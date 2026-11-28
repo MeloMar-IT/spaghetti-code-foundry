@@ -4,14 +4,22 @@
 // names that group in FACTORY_TEST_SLOT_PGID_FILE. Time spent waiting for a test slot, or paused by the load governor,
 // is not silence (the records in FACTORY_TEST_SLOT_WAIT_DIR). The second run starts only when every process of the first
 // one that is known (the group, and the descendants seen with ps) is gone. A signal (the step is cancelled) ends it all.
+// A full run of the Foundry's own test suite is also watched by ../dist/self-tests.js: the time of every attempt that ends
+// by itself is kept, and when it fails the failing test files are run on their own to find the load-sensitive ones
+// (FACTORY_SELF_TEST_DIAGNOSE=no: the caller does that itself). That never changes the exit code.
 // Env: FACTORY_VAR_TEST_SILENCE_MINUTES (0 to 720; default 20; 0 = off), FACTORY_TEST_SILENCE_SEC (seconds instead, for
 //      tests), FACTORY_TEST_SILENCE_GRACE_MS (from SIGTERM to SIGKILL; 10000), FACTORY_TEST_SLOT_TRACK_MS (2000).
 import { spawn } from "node:child_process";
 import { fstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { constants, tmpdir } from "node:os";
 import { join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 const HUNG = 125;
+/** The most output of a watched run that is kept (its end): enough for every file line and failure of the suite. */
+const KEEP_OUTPUT = 4_000_000;
+/** Variables that make vitest print failures only: the file times of a watched run would be missing. */
+const AGENT_VARS = ["CLAUDECODE", "CLAUDE_CODE", "AI_AGENT"];
 const DEFAULT_MINUTES = 20;
 const WAIT_FRESH_MS = 15_000;
 const KILL_WAIT_MS = 5000;
@@ -66,17 +74,27 @@ const groupAlive = (pid) => {
   }
 };
 
-/** One run of the command. Resolves to { code } or { hung: true, stuck } (stuck: a process of it is still there). */
+/**
+ * One run of the command. Resolves to { code } or { hung: true, stuck } (stuck: a process of it is still there), with
+ * `output` (the end of what it printed; only of a watched run), `began` and `ended`.
+ */
 async function once(cmd, args, env, o) {
-  const piped = fileSize() === undefined;
+  const piped = !!o.watched || fileSize() === undefined;
   rmSync(o.pgidFile, { force: true });
+  const began = Date.now();
+  let ended;
+  let output = "";
   const child = spawn(cmd, args, { stdio: piped ? ["inherit", "pipe", "pipe"] : "inherit", env });
   let last = Date.now();
   if (piped) {
     for (const [from, to] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {
+      const decoder = new StringDecoder("utf8");
       from.on("data", (d) => {
         last = Date.now();
         to.write(d);
+        if (!o.watched) return;
+        output += decoder.write(d);
+        if (output.length > 2 * KEEP_OUTPUT) output = output.slice(-KEEP_OUTPUT);
       });
       from.on("error", () => {});
     }
@@ -87,7 +105,10 @@ async function once(cmd, args, env, o) {
       console.error(`test-silence: cannot run ${cmd}: ${e.message}`);
       resolve((exit = 127));
     });
-    child.on("exit", (code, signal) => resolve((exit = code ?? 128 + (constants.signals[signal] ?? 0))));
+    child.on("exit", (code, signal) => {
+      ended = Date.now();
+      resolve((exit = code ?? 128 + (constants.signals[signal] ?? 0)));
+    });
   });
   const closed = new Promise((resolve) => child.on("close", resolve));
 
@@ -177,7 +198,34 @@ async function once(cmd, args, env, o) {
     child.stdout.destroy();
     child.stderr.destroy();
   }
-  return result;
+  return { ...result, output, began, ended: ended ?? Date.now() };
+}
+
+/** What watches a full run of the Foundry's own suite; undefined for every other run, and when it cannot be loaded. */
+async function watcherFor(cmd, args) {
+  try {
+    const m = await import(new URL("../dist/self-tests.js", import.meta.url).href);
+    const run = m.watchedRun([cmd, ...args], process.cwd());
+    return run ? { m, run } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Tells the watcher how an attempt that ended by itself went. A cancel stops its test runs. Never throws. */
+async function observe(r, o) {
+  const { m, run } = o.watched;
+  o.onCancel = () => m.stopAloneRuns();
+  try {
+    await m.observeRun({
+      watched: run, cwd: process.cwd(), output: r.output, ms: m.workingMs(o.waitDir, r.began, r.ended), code: r.code,
+      diagnose: process.env.FACTORY_SELF_TEST_DIAGNOSE !== "no", stopped: () => !!o.cancelled,
+    });
+  } catch (e) {
+    console.error(`self-tests: the test run could not be noted (${e.message})`);
+  } finally {
+    o.onCancel = undefined;
+  }
 }
 
 /** Runs the command under the watchdog and returns the exit code. */
@@ -193,6 +241,7 @@ export async function silence(cmd, args) {
   }
   const env = { ...process.env, FACTORY_TEST_SLOT_WAIT_DIR: o.waitDir, FACTORY_TEST_SLOT_PGID_FILE: o.pgidFile };
   delete env.FACTORY_ENV_STOP_FILE; // only the step's own tools may end the run
+  delete env.FACTORY_SELF_TEST_DIAGNOSE; // it is meant for this watchdog only
   const onSignal = (sig) => {
     o.cancelled ??= sig;
     o.onCancel?.(sig);
@@ -200,11 +249,16 @@ export async function silence(cmd, args) {
   const signals = ["SIGINT", "SIGTERM", "SIGHUP"];
   for (const s of signals) process.on(s, onSignal);
   try {
+    o.watched = await watcherFor(cmd, args);
+    if (o.watched) for (const name of AGENT_VARS) delete env[name];
     for (let attempt = 1; ; attempt++) {
       if (o.cancelled) return 128 + constants.signals[o.cancelled];
       const r = await once(cmd, args, env, o);
       if (o.cancelled) return r.code ?? 128 + constants.signals[o.cancelled];
-      if (!r.hung) return r.code;
+      if (!r.hung) {
+        if (o.watched) await observe(r, o);
+        return o.cancelled ? 128 + constants.signals[o.cancelled] : r.code;
+      }
       if (r.stuck) {
         say(`test-silence: stopped — no output for ${minutes} min, and some processes of the tests could not be stopped`);
         return HUNG;

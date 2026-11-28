@@ -19,6 +19,7 @@ export const REPAIRS: readonly Repair[] = [
   { name: "correct-labels", repair: "auto", where: "src/queue/watcher.ts", description: "An issue's status label that does not match its newest run is corrected." },
   { name: "completed-dependency", repair: "auto", where: "src/queue/deps.ts", description: "A dependency on an issue closed as completed counts as done." },
   { name: "hotfix-merge", repair: "auto", where: "scripts/build-flows.mjs", description: "With Hotfixes on, a bug story is merged into main and then into develop." },
+  { name: "retry-load-sensitive-test", repair: "auto", where: "src/self-tests.ts", description: "In a self-update, a failed test file runs again on its own, and a load-sensitive one does not fail the update." },
 ];
 
 /** The names of entries without a valid class (empty when all are fine). */

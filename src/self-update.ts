@@ -4,7 +4,8 @@ import { githubKey, tryParseRepoUrl } from "./auth/repo-url.js";
 import type { SelfUpdateConfig } from "./config.js";
 import { redactText } from "./credentials/redact.js";
 import { cleanLine } from "./errors.js";
-import { TESTED_DIR, detectTestCmd, failingTests, passedBefore, pinsTests, sameTests, slotStep } from "./self-update-tests.js";
+import { diagnoseStep, type Diagnosis } from "./self-tests.js";
+import { TESTED_DIR, detectTestCmd, failingTests, hung, lastAttempt, passedBefore, pinsTests, sameTests, slotStep } from "./self-update-tests.js";
 import {
   branchOf, DEFAULT_STEPS, foundryDir, git, headOf, isClean, killSteps, loadUpdateState, readVersion, rollBack, runStep, short, TEST_TRIES, updateFile, updateState,
   type FailStage, type UpdateStep,
@@ -47,7 +48,7 @@ export interface UpdaterOptions {
   interrupt?: (runIds: string[]) => Promise<boolean>;
   // for tests:
   testCmd?: (cwd: string) => Promise<string | undefined> | string | undefined;
-  slot?: { waitSec?: number; slots?: number; pollMs?: number } | false;
+  slot?: { waitSec?: number; slots?: number; pollMs?: number; silenceSec?: number } | false;
   dir?: string;
   file?: string;
   steps?: UpdateStep[];
@@ -429,11 +430,19 @@ export class SelfUpdater {
         }
         // the tests wait for a test slot, like the tests of stories; the tool is the running version's
         const run = name === "test" && this.o.slot !== false
-          ? slotStep(step, { tool: join(this.dir, "tools", "test-slot"), slotsDir: join(dirname(this.file), "test-slots"), waitDir: join(dirname(this.file), "test-slot-waits"), ...this.o.slot })
+          ? slotStep(step, { tool: join(this.dir, "tools", "test-slot"), envTool: join(this.dir, "tools", "test-env"), slotsDir: join(dirname(this.file), "test-slots"), waitDir: join(dirname(this.file), "test-slot-waits"), ...this.o.slot })
           : step;
         const r = await runStep(run, this.stageDir());
         if (r.killed || this.stopped) return "stopped";
-        if (!r.ok) return fail(name, r.output, r.timedOut ? (run.timeoutMs ?? 10 * 60_000) : undefined);
+        if (r.ok) continue;
+        // the watchdog may have run the tests twice: only the last attempt says what failed
+        const output = name === "test" ? lastAttempt(r.output) : r.output;
+        if (name === "test" && !r.timedOut && !hung(r.output)) {
+          const alone = await this.alone(step, commit, output);
+          if (alone === "stopped" || this.stopped) return "stopped";
+          if (alone === "passed") continue;
+        }
+        return fail(name, output, r.timedOut ? (run.timeoutMs ?? 10 * 60_000) : undefined);
       }
       updateState((s) => {
         s.tested = { commit, at: new Date().toISOString() };
@@ -449,6 +458,18 @@ export class SelfUpdater {
       }
       this.working = false;
     }
+  }
+
+  /** Runs the failing test files of a failed test step on their own (see self-tests.ts). A step without `alone` never does. */
+  private async alone(step: UpdateStep, commit: string, output: string): Promise<Diagnosis["outcome"]> {
+    const { alone } = step;
+    if (!alone) return "failed";
+    const d = await diagnoseStep({ ...step, alone }, this.stageDir(), { output, data: dirname(this.file), commit, stopped: () => this.stopped, redact: this.o.redact });
+    if (d.marked.length) {
+      const then = d.outcome === "passed" ? "so the tests count as passed" : "the tests still count as failed";
+      this.say(`self-update: ${short(commit)}: failed in the full run and passed alone (load-sensitive): ${d.marked.join(", ")}; ${then}`);
+    }
+    return d.outcome;
   }
 
   /** What the skip check needs, read before the install: the tree of `commit` and the test command the release check detects in a

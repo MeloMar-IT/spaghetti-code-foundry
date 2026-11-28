@@ -18,6 +18,8 @@ export interface StoryOptions {
   builtinSteps: BuiltinSteps;
   /** Cleaned names of failing tests; undefined when they could not be cleaned with certainty. */
   tests?: string[];
+  /** Cleaned "file (N s)" lines of the slowest test files; undefined when they could not be cleaned with certainty. */
+  slowest?: string[];
 }
 
 interface Template {
@@ -85,6 +87,22 @@ const TEMPLATES: Record<string, Template> = {
     expected: "The tests of main pass, and the Foundry installs the commit.",
     reproduce: ["Check out the commit named in the evidence.", "Run `npm ci`, then `npm run build`.", "Run `npm test`: the tests named in the evidence fail."],
     where: ["The tests named in the evidence, and the code they cover.", "`src/self-update.ts` (the test tries of an update)"],
+  },
+  "test-suite-slow": {
+    title: "A full test run of the Foundry is much slower than usual",
+    happened: "A full run of the Foundry's own tests took more than twice as long as the usual (median) run of the same command before it.",
+    effect: "Stories, release checks and self-updates wait longer, and a run may reach its time limit.",
+    expected: "A full test run takes about as long as before.",
+    reproduce: ["Check out the commit named in the evidence.", "Run `npm ci`, then `npm run build`, then `npm test`.", "Compare the time of the run and of the test files in the evidence with the usual time."],
+    where: ["The slowest test files named in the evidence, and the code they cover.", "`vitest.config.ts` (workers and time limits)"],
+  },
+  "load-sensitive-test": {
+    title: "A test of the Foundry fails when the machine is busy",
+    happened: "A test file failed in a full run of the Foundry's own tests and passed when it ran on its own.",
+    effect: "A full run fails although the code may be right. A self-update accepts such a file after it passes alone, so a real defect that only shows under load can get through.",
+    expected: "The tests pass in a full run, also on a busy machine.",
+    reproduce: ["Check out the commit named in the evidence.", "Run `npm ci`, then `npm run build`, then `npm test` while the machine is busy: the tests named in the evidence fail.", "Run the test file alone with `npm test -- <file>`: it passes."],
+    where: ["The tests named in the evidence, and the code they cover.", "Look for a shared port, a fixed wait, a tight time limit or state shared between tests.", "`src/self-tests.ts` (how a test is found to be load-sensitive)"],
   },
   "detector-failed": {
     title: "A detector of the monitor crashes",
@@ -161,9 +179,14 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
   const testsText = !rawTests ? ""
     : o.tests === undefined ? "The names of the failing tests are left out: they could not be cleaned with certainty."
     : `Failing tests:\n\n${fenced(o.tests)}${rawTests > o.tests.length ? `\n\n${rawTests - o.tests.length} more name${rawTests - o.tests.length === 1 ? " is" : "s are"} left out.` : ""}`;
+  const rawSlow = Array.isArray(ev.slowest) ? ev.slowest.length : 0;
+  const slowText = !rawSlow ? ""
+    : o.slowest === undefined || !o.slowest.length ? "The slowest test files are left out: they could not be cleaned with certainty."
+    : `Slowest test files:\n\n${fenced(o.slowest)}${rawSlow > o.slowest.length ? `\n\n${rawSlow - o.slowest.length} more file${rawSlow - o.slowest.length === 1 ? " is" : "s are"} left out.` : ""}`;
   const evidenceText = [
     evidence.length ? list(evidence) : "No numbers were recorded.",
     testsText,
+    slowText,
     o.lines === undefined ? "The log lines are left out: they could not be cleaned with certainty." : o.lines.length ? fenced(o.lines) : "",
   ].filter(Boolean).join("\n\n");
 

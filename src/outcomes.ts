@@ -186,6 +186,22 @@ export function issueToPrTimes(runsIn: readonly RunSummary[], facts: Facts, wind
 }
 
 /**
+ * The share of the runs with an evidence stream whose evidence is complete: the `evidence_completeness` measure. `ended` are
+ * the runs of the window (no refinement runs). On its own for callers that need only this one: all measures cost much more.
+ */
+export function evidenceCompleteness(ended: readonly RunSummary[], facts: Facts): { value: number | null; complete: number; counted: number } {
+  let counted = 0;
+  let complete = 0;
+  for (const r of ended) {
+    const e = facts?.get?.(r.runId)?.evidence;
+    if (!e?.stream) continue;
+    counted++;
+    if (e.manifest && !e.incomplete) complete++;
+  }
+  return { value: share(complete, counted), complete, counted };
+}
+
+/**
  * The ten measures over the window [from, to). Never throws: on an error or a bad window every measure is null.
  * Runs count by when they ended; work items by the end of their first delivery.
  */
@@ -264,9 +280,8 @@ function compute(runsIn: readonly RunSummary[], facts: Facts, window: OutcomeWin
 
   // evidence_completeness
   {
-    const counted = inWin.filter((r) => fx(r)?.evidence.stream);
-    const complete = counted.filter((r) => fx(r)!.evidence.manifest && !fx(r)!.evidence.incomplete).length;
-    set("evidence_completeness", share(complete, counted.length), { complete }, counted.length, inWin.length - counted.length);
+    const { value, complete, counted } = evidenceCompleteness(inWin, facts);
+    set("evidence_completeness", value, { complete }, counted, inWin.length - counted);
   }
 
   // resume_count

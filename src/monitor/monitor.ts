@@ -14,6 +14,7 @@ import { appendLiveLog } from "../engine/state.js";
 import { allLockRoots } from "../engine/running.js";
 import { ownerRepo, runDetectors, type ActiveRun, type AreaLock, type DetectorLike, type DetectorInput, type LogLine, type WaitingUnlisted } from "./detectors.js";
 import { loadUpdateState, type UpdateState } from "../self-update-state.js";
+import { loadSelfTests, type SelfTests } from "../self-tests.js";
 import { type Seen, decideBreaker, failedFixes, forgetSkip, isStoryRun, keepEarlier, storyKeys, withoutStoryRuns, type FixFailure } from "./breaker.js";
 import { checkFixes, fixCommitOf, fixRunsOf, type FixEvent } from "./fix.js";
 import { findingsFile, loadFindings, readFindings, type Finding, mergeFindings, saveFindings } from "./findings.js";
@@ -51,6 +52,8 @@ export interface MonitorDeps {
   detectors?: DetectorLike[];
   now?: () => Date;
   selfUpdate?: () => { state: UpdateState; broken: boolean };
+  /** The times of the Foundry's own test runs and its load-sensitive tests (default: read from the data folder). */
+  selfTests?: () => SelfTests;
   /** The guard rails: without it there is no circuit breaker and no counting of failed fixes. `beforeOpen` is for tests. */
   guard?: { startedAt?: Date; onLogError?: (msg: string) => void; beforeOpen?: () => void };
   /** The running Foundry's own build: its GitHub repository and whether it contains a commit. Without it, the fix commit is not known. */
@@ -318,7 +321,7 @@ export class Monitor {
       queue: { ...queue, pending: queue.pending.filter((p) => !isStoryRun({ githubRepo: p.githubRepo, issue: p.issue }, stories)) }, monitorId: this.cfg.id,
       ...(this.wokeAt ? { wokeAt: this.wokeAt } : {}),
       active: seen.active, areaLocks: this.areaLocks(start, activeIds, seen.locks), unlisted: this.waitingUnlisted(start, briefs, seen.watchers, stories), issueLists: this.issueLists(briefs, seen.watchers, stories), lastStart: this.d.scheduler.lastStart?.(), restart: this.d.restart?.(), history,
-      update: (this.d.selfUpdate ?? loadUpdateState)(), measures: sloIn.measures, evidence: sloIn.evidence,
+      update: (this.d.selfUpdate ?? loadUpdateState)(), measures: sloIn.measures, evidence: sloIn.evidence, selfTests: (this.d.selfTests ?? loadSelfTests)(),
     });
     const merged = mergeFindings(stored.findings, found, start, new Set([...freedNow.keys()].map((r) => `orphan-lock|area|${r}`)));
     let findings = merged.findings;

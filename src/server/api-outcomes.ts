@@ -20,8 +20,12 @@ export const OUTCOME_DAYS_DEFAULT = 30;
 const DAY_MS = 86_400_000;
 const NAME_MAX = 200;
 const LOAD_YIELD = 25;
-/** The file check of a run folder (evidence stream, manifest, marker) is kept this long, so a request does not look at every folder (#934). */
-const FILE_CHECK_TTL_MS = 2000;
+/**
+ * The file check of a run folder (evidence stream, manifest, marker) is kept this long, so a request does not look at every
+ * folder (#934). Looking again at thousands of folders costs several times the CPU of the rest of a request, and 2 seconds
+ * ran out between two ordinary requests. Only runs that ended 2 minutes ago or more are looked at, so their files rarely change.
+ */
+const FILE_CHECK_TTL_MS = 10_000;
 
 export interface OutcomeFilter { days: number; repo?: string; flow?: string; model?: string; policy?: string }
 

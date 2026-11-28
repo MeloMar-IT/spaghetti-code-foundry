@@ -9,6 +9,7 @@ import { deadChains } from "./chains.js";
 import { DETECTORS, failure, HOUR, iso, latest, ownerRepo, plural, uniq, when, type Detector } from "./detectors.js";
 import type { FindingInput } from "./findings.js";
 import type { MeasureOwner } from "./measures.js";
+import { SELF_TEST_DETECTORS } from "./self-test-detectors.js";
 import { SLO_DETECTORS } from "./slo-detectors.js";
 import { SKILL_SOURCE_DETECTOR } from "./skill-source-findings.js";
 
@@ -436,7 +437,7 @@ const deadChain: Detector = {
 
 export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, labelMismatch, waitingUnlisted, deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep];
 
-export const ALL_DETECTORS: Detector[] = [...DETECTORS, ...WORK_DETECTORS, ...SLO_DETECTORS];
+export const ALL_DETECTORS: Detector[] = [...DETECTORS, ...WORK_DETECTORS, ...SLO_DETECTORS, ...SELF_TEST_DETECTORS];
 
 export interface DetectorInfo { name: string; description: string; repair: RepairClass; slo?: { owner: MeasureOwner; threshold: string; window: string; action: string } }
 

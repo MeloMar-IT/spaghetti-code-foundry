@@ -14,7 +14,9 @@ export const V1: Record<string, string> = {
   "install.sh": "[ -e break-install ] && exit 1\nexit 0\n",
   "build.sh": '[ -e break-build ] && { echo "build broke"; exit 1; }\nmkdir -p dist && cp app.txt dist/app.js\n',
   "test.sh": "exit 0\n",
-  // the updater runs the tests through the running version's test slot tool
+  // the updater runs the tests through the running version's silence watchdog and test slot tool
+  "tools/test-env": readFileSync(resolve("tools/test-env"), "utf8"),
+  "tools/test-silence.mjs": readFileSync(resolve("tools/test-silence.mjs"), "utf8"),
   "tools/test-slot": readFileSync(resolve("tools/test-slot"), "utf8"),
   "tools/detect-commands": readFileSync(resolve("tools/detect-commands"), "utf8"),
 };

@@ -21,6 +21,8 @@ export interface Evidence {
   tests?: string[];
   /** The commit (40 hex digits) the finding is about. */
   commit?: string;
+  /** The slowest test files of a slow run (at most 10): cleaned before a story shows them. */
+  slowest?: { file: string; seconds: number }[];
 }
 
 /** What a detector returns. */
@@ -123,6 +125,8 @@ export function evidenceLines(e: Evidence | undefined): string[] {
     if (parts.length) out.push(cleanText(`Counts: ${parts.join(", ")}`));
   }
   out.push(...list("Times", e.times, 5), ...list("Steps", e.steps, 5), ...list("Failing tests", e.tests, 5));
+  const slow = Array.isArray(e.slowest) ? e.slowest.filter((s) => typeof s?.file === "string" && Number.isFinite(s.seconds)).map((s) => `${s.file} (${s.seconds} s)`) : [];
+  out.push(...list("Slowest test files", slow, 5));
   if (Array.isArray(e.lines)) for (const l of e.lines.filter((x): x is string => typeof x === "string").slice(0, 5)) if (cleanText(l)) out.push(cleanText(l));
   return out.slice(0, MAX_EVIDENCE_LINES);
 }

@@ -28,6 +28,69 @@ export function failingTests(output: string): string[] {
   return [...all].slice(0, 20);
 }
 
+/** A test file name that is safe to pass to a command: no shell characters, relative, no "..", never read as an option. */
+const SAFE_FILE = /^[\w./-]+\.(?:test|spec)\.\w+$/;
+export const safeTestFile = (file: unknown): file is string =>
+  typeof file === "string" && file.length <= 200 && SAFE_FILE.test(file) && !file.includes("..") && !/^[/-]/.test(file);
+
+/** " FAIL  file > name", or " FAIL  file [ file ]" for a file that did not load. */
+const FAIL_FILE = /^\s*FAIL\s+(\S+\.(?:test|spec)\.\w+)(?=\s+(?:>|\[)|\s*$)/;
+
+const plainLines = (output: string): string[] => output.replace(ANSI, "").split("\n").map((l) => l.replace(/\r$/, ""));
+
+/** The distinct safe test files that have a FAIL line. */
+export function failingFiles(output: string): string[] {
+  const out = new Set<string>();
+  for (const l of plainLines(output)) {
+    const file = FAIL_FILE.exec(l)?.[1];
+    if (safeTestFile(file)) out.add(file);
+  }
+  return [...out];
+}
+
+/** The number in vitest's last "Test Files  N failed" summary line; undefined when there is none. */
+export function failedFileCount(output: string): number | undefined {
+  let n: number | undefined;
+  for (const l of plainLines(output)) {
+    const m = /^\s*Test Files\s+(\d+) failed\b/.exec(l);
+    if (m) n = Number(m[1]);
+  }
+  return n;
+}
+
+/** True when vitest's summary counts errors outside any test ("Errors  1 error"). */
+export const hasUnhandledErrors = (output: string): boolean => plainLines(output).some((l) => /^\s*Errors\s+\d+ errors?\b/.test(l));
+
+/** For each FAIL block of `file`: its FAIL line and the first line of its error. At most `max` lines. */
+export function failureLines(output: string, file: string, max = 5): string[] {
+  const out = new Set<string>();
+  let mine = false;
+  for (const l of plainLines(output)) {
+    const other = FAIL_FILE.exec(l)?.[1];
+    if (other !== undefined) {
+      if (other === file) {
+        out.add(l.trim().slice(0, 300));
+        mine = true;
+      }
+      continue;
+    }
+    if (!mine || !l.trim()) continue;
+    if (!/^\s*⎯/.test(l)) out.add(l.trim().slice(0, 300));
+    mine = false;
+  }
+  return [...out].slice(0, max);
+}
+
+/** The output of the last attempt of a run under the silence watchdog: what follows its "run once more" line, without start marks. */
+export function lastAttempt(output: string): string {
+  const again = [...output.matchAll(/^test-silence: no output for .*run once more\r?$/gm)].at(-1);
+  const tail = again ? output.slice(again.index + again[0].length).replace(/^\n/, "") : output;
+  return tail.replace(/^scf-tests-start-[0-9a-f]{16}(?:\n|$)/gm, "");
+}
+
+/** True when the silence watchdog finally stopped the tests. */
+export const hung = (output: string): boolean => /^test-silence: stopped\b/m.test(output);
+
 /** Removes the first line that is exactly `mark` from a stream that comes in pieces. Holds back only a tail that could still be the start of the mark. */
 export function markFinder(mark: string): { push(piece: string): string; found(): boolean; rest(): string } {
   const needle = `${mark}\n`;
@@ -133,22 +196,27 @@ export function sameTests(step: UpdateStep | undefined, cmd: string | undefined)
   return cmd === base || cmd === `npm ci && ${base}`;
 }
 
-/** The same step, run through tools/test-slot; it prints a start mark right before the command starts. */
+/**
+ * The same step, run through tools/test-slot under the silence watchdog (`envTool silence`); it prints a start mark right before
+ * the command starts. The updater diagnoses a failure itself, so the watchdog is told not to.
+ */
 export function slotStep(
   step: UpdateStep,
-  o: { tool: string; slotsDir: string; waitDir?: string; slots?: number; waitSec?: number; pollMs?: number },
+  o: { tool: string; envTool: string; slotsDir: string; waitDir?: string; slots?: number; waitSec?: number; pollMs?: number; silenceSec?: number },
 ): UpdateStep {
   const mark = `scf-tests-start-${randomBytes(8).toString("hex")}`; // letters, digits and "-" only: safe inside the shell text
   const waitSec = o.waitSec ?? 900;
   return {
     ...step,
     cmd: "node",
-    args: [o.tool, o.slotsDir, "sh", "-c", `echo ${mark}; exec "$@"`, "sh", step.cmd, ...step.args],
+    args: [o.envTool, "silence", "node", o.tool, o.slotsDir, "sh", "-c", `echo ${mark}; exec "$@"`, "sh", step.cmd, ...step.args],
     env: {
       ...step.env,
       FACTORY_VAR_TEST_SLOTS: String(o.slots ?? 2),
       FACTORY_TEST_SLOT_WAIT_SEC: String(waitSec),
       FACTORY_TEST_SLOT_POLL_MS: String(o.pollMs ?? 2000),
+      FACTORY_SELF_TEST_DIAGNOSE: "no",
+      ...(o.silenceSec !== undefined ? { FACTORY_TEST_SILENCE_SEC: String(o.silenceSec) } : {}),
     },
     waitMs: waitSec * 1000,
     startMark: mark,
