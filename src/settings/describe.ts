@@ -144,7 +144,7 @@ export function isCovered(key: string): boolean {
   // No generated control can edit these safely: src/settings/exceptions.ts says why.
   if (key === "help.disabled_accounts" || key === "help.pilot_accounts" || key === "help.sensitive_patterns" || key === "governance.owner" || key === "metrics_sharing.endpoint" || key === "metrics_sharing.timeout_ms" || key.startsWith("skills.releases.auto_key.")) return false;
   if (["ui.redesign", "runs_archive_days", "default_model", "router.fallback", "router.fallback_on", "isolate_agents", "cost_limits", "daily_budget_usd", "simple_project_daily_budget_usd", "concurrency", "protected_branches", "hotfix_to_main", "secret_scan", "delivery.signing_key_path", "delivery.required_checks", "delivery.artifacts", "delivery.provenance", "policy.enforce", "promotion.enforce"].includes(key)) return true;
-  return ["limits.", "monitor.", "step_env.", "skills.", "sandbox.", "server.", "audit.", "notify.", "bot.", "github_app.", "self_update.", "failure_summary.", "help.", "governor.", "governance.", "auto_retry.", "simple.", "metrics_sharing."].some((p) => key.startsWith(p));
+  return ["limits.", "monitor.", "step_env.", "skills.", "sandbox.", "server.", "audit.", "notify.", "bot.", "github_app.", "self_update.", "failure_summary.", "help.", "governor.", "governance.", "auto_retry.", "restarts.", "simple.", "metrics_sharing.", "watchdog."].some((p) => key.startsWith(p));
 }
 
 type Text = { label: string; help: string; effect: SettingEffect; control?: string };
@@ -163,6 +163,8 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "router.fallback": A("Fallback models", "Models tried in order when an agent step hits a rate or usage limit, or a budget for free targets.", "new-runs", "models.js"),
   "router.fallback_on": A("Fall back on", "Whether a rate limit, a used-up budget or both make an agent step try the fallback models.", "new-runs", "models.js"),
   runs_archive_days: A("Move old runs to the archive after (days)", "Housekeeping moves runs that ended this many days ago (failed and stopped ones after at least 90) to runs-archive once a night; they still open by their address but are in no list.", "now"),
+  "watchdog.pump_minutes": G("Queue stands still (minutes)", "When a job could start but the queue has not moved for this long, the watchdog (scf watchdog install) restarts the server, at most once in 24 hours, and a second time it asks you."),
+  "watchdog.watcher_minutes": G("Watchers stand still (minutes)", "When a job could start and no watcher has finished a check for this long (at least three of its intervals), the watchdog restarts the server, at most once in 24 hours."),
   "governor.priority": N("Priority of runs", "How much processor time the agents, builds and tests of a run leave to your other programs; background can slow runs a lot on macOS."),
   "governor.usage_percent": G("Slow down at this share of a weekly limit (%)", "When about this share (1 to 100) of the Claude or Codex weekly limit is used, the limits helper keeps the runs at once at 1, or at Lowest runs at the same time when that is higher, until the reset; needs scf limits auto on and a reading (scf limits set), and not set means it only slows down when a limit would be reached before its reset."),
   "governor.floor": G("Lowest runs at the same time", "The lowest number of runs at once the governor may go down to; 0 stops new runs while the machine is overloaded, not set means half of Runs at the same time (at least 2), and a higher number than that setting counts as that setting."),
@@ -180,23 +182,28 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "delivery.provenance": G("Provenance required", "Whether a delivery contract requires provenance; applies from the next step."),
   "policy.enforce": N("Enforced built-in rules", "Rule ids of the built-in policy (foundry.baseline), such as path-forbidden, that decide in block mode and are asked first; a deny stops the step or the run (at a push it is only recorded), and if the built-in policy cannot be used, the steps of those rules are denied."),
   "auto_retry.timeouts": N("Retries after a time limit", "How often a story of a watcher is tried again by itself when a step ran out of time, counted per story over all its runs, where 0 turns it off and a time limit then goes to Needs you as before, and a run you start yourself is never retried."),
+  "restarts.drain_limit_minutes": G("Longest wait for a restart (minutes)", "When a restart for a new version, a self-update, a changed setting or a moved data folder waits longer than this for active runs, the server restarts at a safe moment: push, merge and release steps finish first, the other runs stop and resume after the restart; 0 waits for the runs as before."),
   "promotion.enforce": N("Use only promoted versions", "Whether a new run checks that its flow, sub-flows, policy packs, model routes and tool profile are promoted (scf promote): off does not check, warn logs what is not promoted, on refuses the run, and scf run --local-test is always allowed."),
   "simple.help_contact": G("Help contact", "Who people in the Simple view can ask, shown as plain text on their Help page, for example a name and an e-mail address; empty hides the line."),
   "simple.hidden_starters": G("Hidden starters", "Ids of built-in starters that are not offered for a new project, where an own starter of yours is always offered and an empty list offers all."),
   "simple.projects_folder": G("Projects folder", "An absolute path outside the Foundry data folder where new projects from a starter are made; not set means scf-projects in the home folder of the person who runs the Foundry."),
   "metrics_sharing.allowed": G("Ask to share metrics", "Whether each account is asked once to share the numbers-only metrics of its runs and can change it in Account settings; off, nobody is asked, nothing is sent, and the answers given are kept."),
   "help.enabled": G("Ask Foundry", "Switch on the help assistant; off, nobody can ask."),
-  "help.paused": G("Pause Ask Foundry", "Emergency stop: nobody can ask, try again or check a page; running answers finish and history stays readable."),
+  "help.paused": G("Pause Ask Foundry", "Emergency stop: nobody can ask, try again or check a page; an answer that is looking things up is stopped, other running answers finish and history stays readable."),
   "help.audience": G("Who may ask", "Every account, administrators only, or administrators and the pilot accounts; not set means every account."),
   "help.actions": G("Ask Foundry may propose actions", "Lets Ask Foundry propose to resume or cancel a person's own run, and later carry it out after they confirm; off, it only explains."),
   "help.keep_days": G("Keep conversations (days)", "A conversation nobody changed for this many days is deleted; not set means 90."),
   "help.model": G("Ask Foundry model", "The model that answers, a Claude Code target; not set means the default model."),
-  "help.timeout_seconds": G("Time for one answer (seconds)", "A turn that takes longer is stopped."),
+  "help.timeout_seconds": G("Time for one answer (seconds)", "One model call of an answer that takes longer is stopped."),
   "help.max_parallel": G("Answers at the same time", "Turns answered at the same time, over all accounts."),
   "help.max_queued": G("Questions that may wait", "Turns that may wait for a free place; one more is refused."),
   "help.turns_per_user_per_day": G("Questions per account per day", "Turns one account may start per day, counted in UTC."),
-  "help.max_cost_usd_per_turn": G("Most cost of one answer ($)", "The most one turn may cost; not applied without cost limits or for a model without a price."),
+  "help.max_cost_usd_per_turn": G("Most cost of one answer ($)", "The most one model call of an answer may cost; not applied without cost limits or for a model without a price."),
   "help.daily_budget_usd": G("Daily budget of Ask Foundry ($)", "The most all turns of a day may cost together; not set means no daily limit."),
+  "help.investigate.enabled": G("Ask Foundry may look things up", "While it answers, Ask Foundry can read the runs the person may see; it changes nothing, and off means one model call per answer."),
+  "help.investigate.max_rounds": G("Most look-ups per question", "After this many look-ups one last model call has to answer."),
+  "help.investigate.max_seconds": G("Most time per question (seconds)", "When this time is used up, no more look-ups are made and one last model call has to answer."),
+  "help.investigate.max_cost_usd": G("Most cost per question ($)", "When this is used up, one last model call has to answer; the daily budgets apply to every call, and without cost limits or for a model without a price this is not applied."),
   "monitor.restart_loop.resumes": M("Resumes before a restart loop", "The same run resumed more than this many times within the time below is reported."),
   "monitor.restart_loop.within_minutes": M("Restart loop window (minutes)", "The time in which the resumes of one run are counted."),
   "monitor.watcher_error.checks": M("Failed checks of a watcher", "A watcher whose check failed more than this many checks in a row is reported."),
@@ -290,6 +297,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "server.allowed_hosts": A("Allowed host names", "Host names, besides localhost, that people may type to reach this page.", "now"),
   "server.public_url": A("Public address", "The https address of this server for links in notifications and in the Foundry's issue comments; empty uses this Mac's local address.", "now"),
   "server.allow_insecure_http": A("Allow plain HTTP", "Accept other computers over plain HTTP, which sends passwords and cookies unencrypted.", "now"),
+  "server.memory_limit_mb": A("Memory limit (MB)", "When the server's memory stays above this, it restarts at the next safe moment and the monitor files one bug story with the samples; 0 turns this off.", "now"),
   "audit.retention_days": A("Keep the audit log (days)", "Audit lines older than this are removed when the server starts and once a day.", "now"),
   protected_branches: A("Protected branches", "Pushes to these branches are refused during runs; glob patterns are allowed.", "new-runs"),
   hotfix_to_main: A("Hotfixes", "Build bug stories of the built-in issue-gitflow on a hotfix branch and merge them into main without a person.", "new-runs"),

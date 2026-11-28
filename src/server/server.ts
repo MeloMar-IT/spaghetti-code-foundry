@@ -14,10 +14,14 @@ import { allRunsDirs, loadRun, type RunSummary } from "../engine/state.js";
 import { hideKeyVars, redactText } from "../credentials/redact.js";
 import { providerKeyVars } from "../agents/targets.js";
 import { TOKEN_MIN } from "../credentials/store.js";
+import { aiTokenStartLine, hideAiToken } from "../auth/ai-token.js";
+import { aiSignIn, probeAiSignIn, recheckAiSignIn } from "../auth/ai-sign-in.js";
+import { startSignInSweep } from "./sign-in-sweep.js";
 import { FACTORY_HOME } from "../flow/load.js";
 import { homeMoved } from "../home.js";
 import { sweepSignInDirs } from "../engine/repo-access.js";
 import { RUNNING_SWEEP_MS, sweepStaleRunning, type StaleSweep } from "../engine/running.js";
+import { settleDeadRuns } from "./dead-runs.js";
 import { cleanLine } from "../errors.js";
 import { BREAK_GLASS_WATCH_MS, breakGlassWatch } from "../engine/policy-break-glass.js";
 import { Scheduler } from "../queue/scheduler.js";
@@ -131,6 +135,8 @@ export interface ServerOptions {
   refinementSweepMs?: number;
   /** How often stopped runs that the daily cap of their project stopped are looked at again, in ms (#792; default 300000). */
   projectBudgetSweepMs?: number;
+  /** How often runs that stopped for the AI sign-in are looked at again, in ms (default 60000). */
+  signInSweepMs?: number;
   /** The clock of the sign-in waits and locks, in ms (default Date.now). A test moves it. */
   signInClock?: () => number;
   /** The clock of the "view as user" previews, in ms (default Date.now). A test moves it. */
@@ -229,9 +235,11 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       shortKeys.add(name);
       log(`! the key in ${name} is shorter than ${TOKEN_MIN} characters, so it is not hidden in output`);
     }
+    hideAiToken();
     return c;
   };
   let config = readConfig();
+  log(aiTokenStartLine(log));
   // The effective config: config.yaml plus the runnable stored watchers (refreshed in every sync()).
   let effective: Config = config;
   let blocked: BlockedWatcher[] = [];
@@ -283,10 +291,13 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   const startSweep = sweepStaleRunning(opts.runsDir, () => false, { atStart: true });
   let gapSweep: SkillGapSweeper | undefined;
   // The run index is built in the background and refreshed every few seconds. Tests set FACTORY_RUN_INDEX_SYNC=1: every read looks at the files.
+  // Before the queue exists: restored jobs must not start before a missing AI sign-in is known. The probe has a time limit and never throws.
+  await probeAiSignIn({ claudeBin: opts.claudeBin });
   const runIndex = new RunIndex(opts.runsDir, { live: process.env.FACTORY_RUN_INDEX_SYNC !== "1" });
   loaded.runIndex = runIndex;
   runIndex.start();
   const scheduler = new Scheduler({
+    aiSignIn: { missing: () => aiSignIn().missing, recheck: () => void recheckAiSignIn() },
     runIndex,
     runsDir: opts.runsDir,
     claudeBin: opts.claudeBin,
@@ -392,6 +403,11 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   // Ask Foundry: a reply that a stopped server left unfinished is marked as interrupted, and the retention policy is applied.
   // Stopped runs of a project at its daily cap go on by themselves the next day (#792): at start, then every few minutes.
   const stopProjectSweep = startProjectBudgetSweep({ scheduler, runsDir: opts.runsDir, log: sink }, opts.projectBudgetSweepMs);
+  // Runs that stopped for the AI sign-in and that no issues watcher handles go on by themselves once it is set.
+  const stopSignInSweep = startSignInSweep(
+    { scheduler, runsDir: opts.runsDir, watchers: () => ctx.config().watchers, log: sink, reprobe: () => probeAiSignIn({ claudeBin: opts.claudeBin }) },
+    opts.signInSweepMs,
+  );
   const helpSweep = helpSweeper(log, () => ctx.config().help.keep_days);
   helpSweep();
   const auditSweep = auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog);
@@ -549,15 +565,20 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   const tidyReleases = () => {
     reconcileSupersededInBatches(scheduler, { log, retained: () => retainedSuccesses(opts.runsDir) }).catch((e: Error) => log(`! could not archive old release runs: ${e.message}`));
   };
-  if (runIndex.ready) {
+  // Runs whose process is gone are saved as interrupted: those behind a freed marker at once, every other stored running
+  // run when the run index is there and then with every sweep, so a write that did not work is tried again.
+  const settle = (o: { ids?: string[]; ownPidDead?: boolean } = {}) =>
+    void settleDeadRuns(scheduler, { ...o, log, act: (m) => watchers.monitorAct(m), retained: () => retainedSuccesses(opts.runsDir) });
+  let closed = false;
+  const firstLook = () => {
     adopt();
+    if (closed) return;
+    // Nothing runs yet in this process: a run that names this pid is a leftover of a process that had the same pid.
+    settle({ ownPidDead: true });
     tidyReleases();
-  } else {
-    void runIndex.build().then(() => {
-      adopt();
-      tidyReleases();
-    });
-  }
+  };
+  if (runIndex.ready) firstLook();
+  else void runIndex.build().then(firstLook);
   const adoptTimer = setInterval(adopt, opts.adoptEveryMs ?? 60_000);
   adoptTimer.unref();
   const sweepTimer = setInterval(sweep, opts.accountSweepMs ?? ACCOUNT_SWEEP_MS);
@@ -609,7 +630,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     servicesWatch.start();
   }
   // What the sweeps freed goes to the log and the monitor's activity; the monitor closes the orphan-lock finding at its next check.
-  const reportFreed = (s: StaleSweep) => {
+  const reportFreed = (s: StaleSweep, atStart = false) => {
     for (const id of s.markers) {
       const m = `freed the running marker of run ${id} (it is not running)`;
       log(m);
@@ -620,12 +641,17 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       log(m);
       watchers.monitorAct(m);
     }
+    // saved before the watchers look again: they must not find a dead run that still says running
+    settle({ ids: s.markers, ownPidDead: atStart });
     if (s.locks.length) watchers.locksFreed([...new Set(s.locks.map((l) => l.repo))]);
   };
-  reportFreed(startSweep);
+  reportFreed(startSweep, true);
   const busyTimer = setInterval(() => renewBusy(ctx.config().governor.busy_runs), BUSY_RENEW_MS);
   busyTimer.unref();
-  const staleTimer = setInterval(() => reportFreed(sweepStaleRunning(opts.runsDir, (id) => scheduler.isActive(id))), RUNNING_SWEEP_MS);
+  const staleTimer = setInterval(() => {
+    reportFreed(sweepStaleRunning(opts.runsDir, (id) => scheduler.isActive(id)));
+    if (scheduler.runIndexReady()) settle();
+  }, RUNNING_SWEEP_MS);
   staleTimer.unref();
   const notices = new NoticeLog({ log });
   ctx.notices = notices;
@@ -658,12 +684,14 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     ctx,
     notifier,
     close: () => {
+      closed = true;
       clarity.stop();
       feed.stop();
       clearInterval(adoptTimer);
       clearInterval(sweepTimer);
       clearInterval(refinementTimer);
       stopProjectSweep();
+      stopSignInSweep();
       clearInterval(helpTimer);
       helpTurnsOf(ctx).stopAll();
       void previewsOf(ctx).stopAll();

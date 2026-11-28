@@ -27,6 +27,11 @@ describe("serverFrom", () => {
     expect(ui.serverFrom({ publicUrl: "  https://f.example.com " }).public_url).toBe("https://f.example.com");
     expect(ui.serverFrom({ publicUrl: "" }).public_url).toBeUndefined();
   });
+  it("reads the memory limit; an empty field is the default, and 0 stays 0", () => {
+    expect(ui.serverFrom({ memoryMb: "3000" }).memory_limit_mb).toBe(3000);
+    expect(ui.serverFrom({ memoryMb: "" }).memory_limit_mb).toBe(2048);
+    expect(ui.serverFrom({ memoryMb: "0" }).memory_limit_mb).toBe(0);
+  });
   it("makes insecure a boolean", () => {
     expect(ui.serverFrom({ insecure: undefined }).allow_insecure_http).toBe(false);
     expect(ui.serverFrom({ insecure: true }).allow_insecure_http).toBe(true);
@@ -98,9 +103,19 @@ describe("Settings → Network", () => {
     main.all("button").find((b) => b.textContent === "Save")!.click();
     await flush();
     expect(puts).toHaveLength(1);
-    expect(puts[0].server).toEqual({ listen: "0.0.0.0", allowed_hosts: ["mymac.local"], allow_insecure_http: true });
+    expect(puts[0].server).toEqual({ listen: "0.0.0.0", allowed_hosts: ["mymac.local"], allow_insecure_http: true, memory_limit_mb: 2048 });
     expect(puts[0].concurrency).toBe(2);
     expect(puts[0].protected_branches).toContain("main");
+  });
+
+  it("shows the memory limit, and saving another setting keeps it", async () => {
+    const { main, card, puts } = await render({ memory_limit_mb: 3000 });
+    expect(card.textContent).toContain("Memory limit (MB)");
+    expect(card.all("input").find((i) => i.attrs.type === "number")!.value).toBe("3000");
+    card.all("select")[0]!.value = "::1";
+    main.all("button").find((b) => b.textContent === "Save")!.click();
+    await flush();
+    expect(puts[0].server.memory_limit_mb).toBe(3000);
   });
 
   it("shows the message of a failed save", async () => {
@@ -168,6 +183,19 @@ describe("Settings → Ask Foundry", () => {
     expect(ConfigSchema.safeParse(JSON.parse(JSON.stringify(puts[0]))).success).toBe(true);
   });
 
+  it("shows the four controls of the look-ups, and saves them nested", async () => {
+    const { main, puts } = await render({}, "127.0.0.1", 200, { help: { ...stored, investigate: { enabled: true, max_rounds: 3, max_seconds: 180, max_cost_usd: 0.5 } } });
+    const card = cardOf(main, "Ask Foundry");
+    for (const label of ["Ask Foundry may look things up", "Most look-ups per question", "Most time per question (seconds)", "Most cost per question ($)"]) expect(card.textContent).toContain(label);
+    const rounds = card.all("input").find((i) => i.attrs.type === "number" && (i as any).value === "3") as any;
+    rounds.value = "5";
+    rounds.fire("change", { target: rounds });
+    main.all("button").find((b) => b.textContent === "Save")!.click();
+    await flush();
+    expect(puts[0].help.investigate).toEqual({ enabled: true, max_rounds: 5, max_seconds: 180, max_cost_usd: 0.5 });
+    expect(ConfigSchema.safeParse(JSON.parse(JSON.stringify(puts[0]))).success).toBe(true);
+  });
+
   it("shows the hint of the redesign switch", async () => {
     const { main } = await render({});
     expect(cardOf(main, "Redesign").textContent).toContain("Takes effect at once.");
@@ -202,6 +230,22 @@ describe("Settings → Policy", () => {
     expect(puts[0].policy.packs).toEqual(["org"]);
     expect(puts[0].policy.enforce).toEqual(["path-forbidden"]);
     expect(ConfigSchema.safeParse(JSON.parse(JSON.stringify(puts[0]))).success).toBe(true);
+  });
+});
+
+describe("Settings → Restarts", () => {
+  it("shows the longest wait for a restart and saves a change", async () => {
+    const { main, puts } = await render({});
+    const card = main.all("div").find((d) => (d.attrs.class ?? "").split(" ").includes("card") && d.all("h3")[0]?.textContent === "Restarts")!;
+    expect(card.textContent).toContain("Longest wait for a restart (minutes)");
+    const input = card.all("input")[0] as any;
+    expect(String(input.value)).toBe("60");
+    input.value = "15";
+    input.fire("input", { target: input });
+    input.fire("change", { target: input });
+    main.all("button").find((b) => b.textContent === "Save")!.click();
+    await flush();
+    expect(puts[0].restarts).toEqual({ drain_limit_minutes: 15 });
   });
 });
 

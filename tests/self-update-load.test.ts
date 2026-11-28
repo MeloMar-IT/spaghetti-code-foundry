@@ -1,6 +1,7 @@
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { repairsSince } from "../src/monitor/repair-log.js";
 import { readLoadSensitive } from "../src/self-tests.js";
 import { fixture, removeFixtures, STEPS, updater, type Fx } from "./helpers/self-update.js";
 
@@ -18,6 +19,7 @@ const script = (f: Fx, full: string, alone = "exit 0") =>
   `if [ -n "$1" ]; then echo "$1" >> "${f.root}/alone"\n${alone}\nfi\necho x >> "${f.root}/full"\n${full}`;
 const lines = (f: Fx, name: string) => (existsSync(join(f.root, name)) ? readFileSync(join(f.root, name), "utf8").trim().split("\n") : []);
 const marks = (f: Fx) => readLoadSensitive(join(f.root, "data")).map((m) => m.file);
+const repairs = (f: Fx) => repairsSince(0, { file: join(f.root, "data", "monitor-repairs.jsonl") }).map((e) => [e.repair, e.result]);
 const make = (f: Fx, silenceSec?: number) => updater(f, { steps, slot: { waitSec: 0, pollMs: 50, ...(silenceSec ? { silenceSec } : {}) } });
 const hangFirst = (f: Fx, then: string) => `if [ ! -f "${f.root}/again" ]; then touch "${f.root}/again"; ${report(B).replace("exit 1\n", "sleep 60")}; fi\n${then}`;
 
@@ -31,6 +33,7 @@ describe("self-update: load-sensitive tests", () => {
     expect(lines(f, "alone")).toEqual([A, A]);
     expect(marks(f)).toEqual([A]);
     expect(t.logs.some((l) => l.includes("load-sensitive") && l.includes("count as passed"))).toBe(true);
+    expect(repairs(f)).toEqual([["retry-load-sensitive-test", "done"]]);
 
     appendFileSync(join(f.root, "alone"), "-\n");
     const v3 = f.publish({ "app.txt": "v3\n" });
@@ -47,6 +50,7 @@ describe("self-update: load-sensitive tests", () => {
     expect(f.state().tested).toBeUndefined();
     expect(f.state().retry?.tries).toBe(1);
     expect(marks(f)).toEqual([B]);
+    expect(repairs(f)).toEqual([["retry-load-sensitive-test", "failed"]]);
   });
 
   it("is tested when the run after a hang passes", async () => {

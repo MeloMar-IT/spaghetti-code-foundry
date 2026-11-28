@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
@@ -136,7 +136,21 @@ describe("what is described", () => {
     expect(isCovered("simple.help_contact")).toBe(true);
     expect(described.find((d) => d.key === "simple.help_contact")).toMatchObject({ kind: "text", optional: true, effect: "now", control: "generated" });
     expect(described.find((d) => d.key === "simple.help_contact")?.default).toBeUndefined();
-    expect(described).toHaveLength(157);
+    expect(described.find((d) => d.key === "restarts.drain_limit_minutes")).toMatchObject({ kind: "number", integer: true, min: 0, max: 10080, default: 60, effect: "now", control: "generated" });
+    expect(described).toHaveLength(165);
+  });
+
+  it("describes the look-ups of Ask Foundry, and says that the limits of one call are per model call", () => {
+    const of = (key: string) => described.find((d) => d.key === key)!;
+    expect(of("help.investigate.enabled")).toMatchObject({ label: "Ask Foundry may look things up", kind: "yes-no", default: true, control: "generated" });
+    expect(of("help.investigate.max_rounds")).toMatchObject({ label: "Most look-ups per question", integer: true, min: 1, max: 10, default: 3 });
+    expect(of("help.investigate.max_seconds")).toMatchObject({ label: "Most time per question (seconds)", integer: true, min: 10, max: 1800, default: 180 });
+    expect(of("help.investigate.max_cost_usd")).toMatchObject({ label: "Most cost per question ($)", exclusiveMin: 0, max: 100, default: 0.5 });
+    for (const key of ["help.timeout_seconds", "help.max_cost_usd_per_turn"]) expect(of(key).help, key).toMatch(/one model call of an answer/i);
+  });
+
+  it("describes server.memory_limit_mb", () => {
+    expect(described.find((d) => d.key === "server.memory_limit_mb")).toMatchObject({ kind: "number", integer: true, min: 0, default: 2048, effect: "now", control: "admin.js" });
   });
 
   it("describes governance.auto_demote as a generated boolean that defaults to true", () => {
@@ -187,6 +201,17 @@ describe("what is described", () => {
     for (const v of [0, 101, 50.5]) expect(ConfigSchema.safeParse({ governor: { usage_percent: v } }).success).toBe(false);
     for (const v of [0, 101, 50.5]) expect(issuesAt("governor.usage_percent", v)).not.toHaveLength(0);
     expect(issuesAt("governor.usage_percent", 80)).toHaveLength(0);
+  });
+
+  it("has two watchdog limits: whole minutes from 5 to 1440, 30 by default, in a generated card", () => {
+    expect(ConfigSchema.parse({}).watchdog).toEqual({ pump_minutes: 30, watcher_minutes: 30 });
+    for (const key of ["pump_minutes", "watcher_minutes"]) {
+      expect(isCovered(`watchdog.${key}`)).toBe(true);
+      expect(describeSettings().find((d) => d.key === `watchdog.${key}`)).toMatchObject({ kind: "number", integer: true, min: 5, max: 1440, default: 30, effect: "now", control: "generated" });
+      for (const v of [5, 1440]) expect(ConfigSchema.safeParse({ watchdog: { [key]: v } }).success).toBe(true);
+      for (const v of [4, 1441, 5.5]) expect(ConfigSchema.safeParse({ watchdog: { [key]: v } }).success).toBe(false);
+    }
+    expect(readFileSync("ui/admin.js", "utf8")).toContain('generatedSection("Watchdog", "watchdog."');
   });
 
   it("lists the keys down to the leaves, lists of records once by their item shape", () => {

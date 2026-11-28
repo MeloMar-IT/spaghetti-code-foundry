@@ -291,6 +291,8 @@ const ServerSchema = z
     allow_insecure_http: z.boolean().default(false),
     /** The https address people use to reach this server, for links in notifications and issue comments. Not set: links use this Mac's local address. */
     public_url: z.string().max(2048).refine(isPublicUrl, PUBLIC_URL_MESSAGE).optional(),
+    /** When the server's memory stays above this many MB, it restarts at a safe moment and the monitor files one bug story (0: off). */
+    memory_limit_mb: z.number().int().min(0).max(1_048_576).default(2048),
   })
   .strict()
   .prefault({});
@@ -562,6 +564,11 @@ export const ConfigSchema = z
       .strict()
       .prefault({}),
     /**
+     * Watchdog (`scf watchdog`, #961): how long, while a job could start, the queue (`pump_minutes`) or every watcher
+     * (`watcher_minutes`, at least three of the shortest watcher interval) may stand still before the server is restarted.
+     */
+    watchdog: z.object({ pump_minutes: z.number().int().min(5).max(1440).default(30), watcher_minutes: z.number().int().min(5).max(1440).default(30) }).strict().prefault({}),
+    /**
      * Governance (#645): what a component must show before it earns the next autonomy level. `min_runs`: the fewest runs in the
      * window; `evidence_completeness` and `eval_pass_rate`: the lowest shares; `within_days`: the window. Nothing is enforced by these.
      * `owner` (#646): the id of the admin account that approves promotions; not set (or no longer an active admin): the first active admin.
@@ -610,7 +617,8 @@ export const ConfigSchema = z
       .default({ enabled: true, model: "haiku" }),
     /**
      * Ask Foundry, the help assistant: off until an admin switches it on. A turn is one question; it runs through the
-     * provider of `model` with no tools, and stops at these limits.
+     * provider of `model` and stops at these limits. A model call never has tools of its own; with `investigate` the
+     * server does read-only look-ups between the calls of one answer.
      */
     help: z
       .object({
@@ -618,8 +626,9 @@ export const ConfigSchema = z
         /** Lets Ask Foundry propose a resume or cancel of a person's own run (and, after #568, carry it out once they confirm). Off: every proposed action is dropped. */
         actions: z.boolean().default(false),
         /**
-         * Emergency stop: nobody can ask, try again or check a page; turns that already run finish and every account keeps
-         * reading, exporting and deleting its conversations. `enabled: false` is "never set up" and shows no button.
+         * Emergency stop: nobody can ask, try again or check a page; an answer that is looking things up is stopped, other
+         * running turns finish, and every account keeps reading, exporting and deleting its conversations.
+         * `enabled: false` is "never set up" and shows no button.
          */
         paused: z.boolean().default(false),
         /** Who may ask when Ask Foundry is on: every account (also without the setting), administrators only, or administrators and `pilot_accounts`. */
@@ -632,15 +641,15 @@ export const ConfigSchema = z
         keep_days: z.number().int().min(1).max(3650).optional(),
         /** Model spec for a help turn; without it `default_model`. Only a Claude Code target can answer: it is the one that runs with no tools at all. */
         model: z.string().optional(),
-        /** A turn that takes longer is stopped. */
-        timeout_seconds: z.number().int().min(5).max(600).default(60),
+        /** One model call of an answer that takes longer is stopped. */
+        timeout_seconds:z.number().int().min(5).max(600).default(60),
         /** Turns answered at the same time, over all accounts. One account has one turn at a time. */
         max_parallel: z.number().int().min(1).max(8).default(1),
         /** Turns that may wait for a free place; one more is refused. */
         max_queued: z.number().int().min(0).max(100).default(10),
         /** Turns one account may start per day (UTC). */
         turns_per_user_per_day: z.number().int().min(1).max(10_000).default(30),
-        /** The most one turn may cost (not applied with `cost_limits: false` or a model without a price). */
+        /** The most one model call of an answer may cost (not applied with `cost_limits: false` or a model without a price). */
         max_cost_usd_per_turn: z.number().positive().max(100).default(0.1),
         /** The most all help turns of a day may cost together; without it only the limits above apply. */
         daily_budget_usd: z.number().positive().optional(),
@@ -649,6 +658,17 @@ export const ConfigSchema = z
          * credentials and the common shapes of tokens and keys. What matches is taken out of every text before Ask Foundry stores it or sends it to a model.
          */
         sensitive_patterns: z.array(z.string().min(1).max(PATTERN_MAX).refine(usablePattern, { message: "not a regular expression, or one that matches the empty text" })).max(PATTERN_LIMIT).optional(),
+        /** While it answers, the server can look the person's runs up for the model: read-only, within these limits of one question. */
+        investigate: z
+          .object({
+            enabled: z.boolean().default(true),
+            max_rounds: z.number().int().min(1).max(10).default(3),
+            max_seconds: z.number().int().min(10).max(1800).default(180),
+            /** Not applied without cost limits or for a model without a price. The one last call that has to answer is not bound by it. */
+            max_cost_usd: z.number().positive().max(100).default(0.5),
+          })
+          .strict()
+          .prefault({}),
       })
       .strict()
       .prefault({}),
@@ -912,6 +932,8 @@ export const ConfigSchema = z
      * runs of its issue). 0 turns it off. The retry waits for a free slot, and a step with its own failure path is not retried.
      */
     auto_retry: z.object({ timeouts: z.number().int().min(0).default(2) }).strict().prefault({}),
+    /** A restart that waits longer than this for active runs restarts at a safe moment instead (0: it waits for the runs). */
+    restarts: z.object({ drain_limit_minutes: z.number().int().min(0).max(10080).default(60) }).strict().prefault({}),
     /** Delivery contracts written at pull-request creation: the signing key and what a contract requires (installation-wide, then per repository). Read from issue 3 on. */
     delivery: z
       .object({

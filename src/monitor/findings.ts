@@ -21,9 +21,16 @@ export interface Evidence {
   tests?: string[];
   /** The commit (40 hex digits) the finding is about. */
   commit?: string;
+  /** Memory samples (at most 12): times and whole MB only. */
+  memory?: { at: string; mb: number }[];
   /** The slowest test files of a slow run (at most 10): cleaned before a story shows them. */
   slowest?: { file: string; seconds: number }[];
 }
+
+/** A memory sample that is safe to show: an ISO time and a whole number of MB. */
+export function isMemorySample(x: unknown): x is { at: string; mb: number } {
+  const m = x as { at?: unknown; mb?: unknown } | null;
+  return !!m && typeof m.at === "string" && /^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/.test(m.at) && !Number.isNaN(Date.parse(m.at)) && Number.isInteger(m.mb) && (m.mb as number) >= 0;
 
 /** What a detector returns. */
 export interface FindingInput {
@@ -125,6 +132,10 @@ export function evidenceLines(e: Evidence | undefined): string[] {
     if (parts.length) out.push(cleanText(`Counts: ${parts.join(", ")}`));
   }
   out.push(...list("Times", e.times, 5), ...list("Steps", e.steps, 5), ...list("Failing tests", e.tests, 5));
+  if (Array.isArray(e.memory)) {
+    const samples = e.memory.filter(isMemorySample).slice(-5).map((m) => `${m.at} ${m.mb}`);
+    if (samples.length) out.push(cleanText(`Memory (MB): ${samples.join(", ")}`));
+  }
   const slow = Array.isArray(e.slowest) ? e.slowest.filter((s) => typeof s?.file === "string" && Number.isFinite(s.seconds)).map((s) => `${s.file} (${s.seconds} s)`) : [];
   out.push(...list("Slowest test files", slow, 5));
   if (Array.isArray(e.lines)) for (const l of e.lines.filter((x): x is string => typeof x === "string").slice(0, 5)) if (cleanText(l)) out.push(cleanText(l));

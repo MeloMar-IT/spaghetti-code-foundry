@@ -14,12 +14,14 @@ import { appendLiveLog } from "../engine/state.js";
 import { allLockRoots } from "../engine/running.js";
 import { ownerRepo, runDetectors, type ActiveRun, type AreaLock, type DetectorLike, type DetectorInput, type LogLine, type WaitingUnlisted } from "./detectors.js";
 import { loadUpdateState, type UpdateState } from "../self-update-state.js";
+import { loadMemoryRecord, markMemoryHanded, type MemoryRecord } from "../memory-watch.js";
 import { loadSelfTests, type SelfTests } from "../self-tests.js";
 import { type Seen, decideBreaker, failedFixes, forgetSkip, isStoryRun, keepEarlier, storyKeys, withoutStoryRuns, type FixFailure } from "./breaker.js";
 import { checkFixes, fixCommitOf, fixRunsOf, type FixEvent } from "./fix.js";
 import { findingsFile, loadFindings, readFindings, type Finding, mergeFindings, saveFindings } from "./findings.js";
 import { describeEntry, inQuietTime, loadGuard, openBreaker, storiesState, writeLog, type Loaded } from "./guard.js";
 import { activeMutes, expireMutes, muteFor } from "./mutes.js";
+import { bugStoryFixFailed, recordRepair } from "./repair-log.js";
 import type { Reporter, StoryNowResult } from "./report.js";
 import { withStory } from "./state.js";
 import { SloInputCache, sloLookbackHours } from "./slo-input.js";
@@ -52,6 +54,9 @@ export interface MonitorDeps {
   detectors?: DetectorLike[];
   now?: () => Date;
   selfUpdate?: () => { state: UpdateState; broken: boolean };
+  /** The saved memory growth, and marking it as taken over by the bug stories. */
+  memory?: () => MemoryRecord | undefined;
+  memoryHanded?: (at: string, now: Date) => void;
   /** The times of the Foundry's own test runs and its load-sensitive tests (default: read from the data folder). */
   selfTests?: () => SelfTests;
   /** The guard rails: without it there is no circuit breaker and no counting of failed fixes. `beforeOpen` is for tests. */
@@ -92,6 +97,18 @@ export function lastLogWrite(runDir: string): string | undefined {
   // a step that waits for a test slot is alive: test-slot touches its wait file at least every 5 s
   newest = Math.max(newest, newestSlotWait(runDir));
   return newest ? new Date(Math.round(newest)).toISOString() : undefined;
+}
+
+/**
+ * True when the bug stories took over the growth seen at `at`: a story is owed, a person decides, or a story covers it. A
+ * closed story does not cover a growth from after its fix started to run: that one waits until a new story is owed.
+ */
+export function memoryTakenOver(f: Pick<Finding, "due" | "needsYou" | "report">, at: string): boolean {
+  if (f.due || f.needsYou) return true;
+  const m = f.report;
+  if (!m) return false;
+  if (!m.closedAt || m.muted || !m.clockAt) return true;
+  return Date.parse(at) <= Date.parse(m.clockAt) || Date.parse(m.at) >= Date.parse(at);
 }
 
 /** Where the lock tool keeps its locks (a folder per repository). */
@@ -315,13 +332,14 @@ export class Monitor {
       storyRuns.flatMap((b) => [b.runId, b.dirName]),
     );
     const sloIn = await this.slo.build(seen.runs, new Map(briefs.map((b) => [b.runDir, b.updatedAt])), start, config);
+    const memory = (this.d.memory ?? loadMemoryRecord)();
     const found = runDetectors(this.d.detectors ?? ALL_DETECTORS, {
       now: start, asleep, config, runs: seen.runs, watchers: seen.watchers, log: this.d.serverLog?.() ?? [], rate: this.d.rateLimit?.(),
       // A queued story job is not looked at either; the active jobs stay, they fill the slots.
       queue: { ...queue, pending: queue.pending.filter((p) => !isStoryRun({ githubRepo: p.githubRepo, issue: p.issue }, stories)) }, monitorId: this.cfg.id,
       ...(this.wokeAt ? { wokeAt: this.wokeAt } : {}),
       active: seen.active, areaLocks: this.areaLocks(start, activeIds, seen.locks), unlisted: this.waitingUnlisted(start, briefs, seen.watchers, stories), issueLists: this.issueLists(briefs, seen.watchers, stories), lastStart: this.d.scheduler.lastStart?.(), restart: this.d.restart?.(), history,
-      update: (this.d.selfUpdate ?? loadUpdateState)(), measures: sloIn.measures, evidence: sloIn.evidence, selfTests: (this.d.selfTests ?? loadSelfTests)(),
+      update: (this.d.selfUpdate ?? loadUpdateState)(), memory, measures: sloIn.measures, evidence: sloIn.evidence, selfTests: (this.d.selfTests ?? loadSelfTests)(),
     });
     const merged = mergeFindings(stored.findings, found, start, new Set([...freedNow.keys()].map((r) => `orphan-lock|area|${r}`)));
     let findings = merged.findings;
@@ -353,6 +371,7 @@ export class Monitor {
     for (const x of failed) {
       writeLog({ event: "fix-failed", detector: x.finding.detector, fingerprint: x.finding.fingerprint, repo: x.repo, issue: x.issue, count: x.count }, { now: start, onError: guard?.onLogError });
       this.act(describeEntry({ event: "fix-failed", detector: x.finding.detector, issue: x.issue, count: x.count }));
+      recordRepair(bugStoryFixFailed({ detector: x.finding.detector, fingerprint: x.finding.fingerprint, repo: x.repo, issue: x.issue, count: x.count, at: x.finding.fixFailed?.at }));
     }
     for (const x of fixEvents) {
       const entry = { event: x.event, detector: x.finding.detector, fingerprint: x.finding.fingerprint, repo: x.finding.report?.repo, issue: x.issue, ...(x.reason ? { reason: x.reason } : {}), ...(x.count !== undefined ? { count: x.count } : {}) };
@@ -394,7 +413,18 @@ export class Monitor {
       this.noted = new Set(r.notes);
       this.status.notes = r.notes.length ? r.notes : undefined;
     }
+    if (memory && !memory.handed) this.handOverMemory(memory, file, start);
     return start.getTime();
+  }
+
+  /** Marks the memory growth once the saved findings show that a bug story is owed or covers it. Tried again at the next check. */
+  private handOverMemory(memory: MemoryRecord, file: string, now: Date): void {
+    try {
+      const f = readFindings(file).findings.find((x) => x.fingerprint === "memory-growth");
+      if (f && memoryTakenOver(f, memory.at)) (this.d.memoryHanded ?? markMemoryHanded)(memory.at, now);
+    } catch {
+      // not marked: the growth stays a finding
+    }
   }
 
   private autoDemoteOn(): boolean {

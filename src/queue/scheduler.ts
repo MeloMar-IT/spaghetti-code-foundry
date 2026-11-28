@@ -9,7 +9,7 @@ import { knownWorkspace, limitsOf as workspaceLimitsOf, workspaceForJob } from "
 import { DEFAULT_WORKSPACE, validWorkspaceId, type WorkspaceLimits } from "../workspaces/list.js";
 import type { RunInputFile } from "../engine/workspace.js";
 import { AnswerRefused, cancelStoppedRun, cancelWaitingRun, effectiveVars, newRunId, resumeRun, runFlow, saveAnswer, skillWriteRefused } from "../engine/runner.js";
-import { RESTART_INTERRUPT, RESTART_INTERRUPTED } from "../engine/running.js";
+import { markRunInterrupted, RESTART_INTERRUPT, RESTART_INTERRUPTED } from "../engine/running.js";
 import { RunIndex } from "../engine/run-index.js";
 import { listAllRunIds, listRunBriefs, listRunBriefsAsync, loadRun, loadRunAsync, noteRunWritten, projectOfVars, readIndexSlot, slimRunOf, spentToday, type SlimRun, type RunIndexEntry, readLiveLog, runDirOf, runIdTaken, runUpdatedAt, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, setRunArchived, setRunParked, clearRunParked, spentThisMonth, spentThisMonthByWorkspace, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunReferences, type RunSummary } from "../engine/state.js";
 import type { Flow } from "../flow/schema.js";
@@ -28,10 +28,11 @@ import { runAutonomyAtStart } from "../governance/run-autonomy.js";
 export const choreWatcherOf = (source?: string): string | undefined => /^watcher (\S+) schedule$/.exec(source ?? "")?.[1];
 export const isChoreRun =(source?: string): boolean => typeof source === "string" && /^watcher \S+ schedule$/.test(source);
 /** Runs that use no story slot: architect runs of a refinement session and schedule chores. */
-const ownLane = (source?: string): boolean => isRefinementRun(source) || isChoreRun(source);
+export const ownLane = (source?: string): boolean => isRefinementRun(source) || isChoreRun(source);
 import { runIdsStartedToday } from "./usage.js";
 import { MERGE_GUARD, mergeStarted } from "./overrule.js";
-import { stepIs } from "../next-step.js";
+import { stepIs, type QueueLimit } from "../next-step.js";
+import { needsClaudeSignIn } from "../agents/targets.js";
 import type { Actor } from "../evidence/identity.js";
 import { actorOf } from "../evidence/record.js";
 
@@ -117,7 +118,10 @@ interface Active {
 }
 
 /** Which per-user limit holds a job back. */
-export type UserLimit = "concurrent" | "per_day" | "budget" | "project" | "workspace" | "workspace_budget" | "install_budget";
+export type UserLimit = QueueLimit;
+
+/** How often the queue looks again while a missing AI sign-in holds jobs back: a token set by another process sends no event. */
+const SIGN_IN_RECHECK_MS = 30_000;
 
 export interface SchedulerOptions {
   runsDir: string;
@@ -157,6 +161,10 @@ export interface SchedulerOptions {
   monthRecheckMs?: number;
   /** New runs of an account that started today. Default: counted from the run files. */
   startedToday?: (accountId: string) => number;
+  /** The AI sign-in of the server: while it is missing, jobs that need Claude wait. `missing` must not block (cached state). Without it (CLI, tests), no job is held. */
+  aiSignIn?: { missing: () => boolean; recheck: () => void };
+  /** Test hook: milliseconds between two looks while a missing sign-in holds jobs back. */
+  signInRecheckMs?: number;
   onFinished?: (summary: RunSummary, job: QueuedJob) => void;
   /** Called once the finished run has left the active list (after onFinished); errors are ignored. */
   onSettled?: (summary: RunSummary, job: QueuedJob) => void;
@@ -199,6 +207,9 @@ export class Scheduler {
   /** Stop requests of active runs: the reason they stop with before their next step. Memory only. */
   private stopRequests = new Map<string, string>();
   private lastStartAt = new Date().toISOString();
+  private pumpedAt?: string;
+  /** Publishes what must not be cut (the restart guard); a reason stops the run before its step. */
+  private stepGate?: () => string | undefined;
   private recent = new Map<string, Active>(); // finished, kept briefly for late subscribers
   /** Viewers of runs that are not running right now; attached when the run starts. */
   private pendingListeners = new Map<string, Set<(e: RunEvent) => void>>();
@@ -583,6 +594,27 @@ export class Scheduler {
     return "done";
   }
 
+  /**
+   * Saves a stored `running` run whose process is gone as interrupted, and shows it to viewers. Refuses a run that is
+   * active or queued here, or read-only. Returns the saved run, or undefined when nothing was written. Never throws.
+   */
+  markInterrupted(runId: string, o: { ownPidDead?: boolean } = {}): RunSummary | undefined {
+    try {
+      if (this.isActive(runId) || this.isQueued(runId) || this.inRunsArchive(runId) || this.removedRun(runId)) return undefined;
+      if (!markRunInterrupted(runDirOf(this.o.runsDir, runId) ?? join(this.o.runsDir, runId), o)) return undefined;
+      const summary = this.get(runId);
+      if (summary) this.announce(summary);
+      return summary;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The runs that are stored as running but are not active or queued here. From the run index: old runs are not read. */
+  staleRunIds(): string[] {
+    return this.rawBriefs().filter((b) => b.status === "running" && !this.isActive(b.runId) && !this.isQueued(b.runId)).map((b) => b.runId);
+  }
+
   /** Cancel a run that waits for approval (no process runs for it). */
   private cancelWaiting(runId: string, by?: Actor): boolean {
     const summary = cancelWaitingRun(this.o.runsDir, runId, this.o.config(), by);
@@ -913,6 +945,7 @@ export class Scheduler {
   private closed = false;
   private capTimer?: NodeJS.Timeout;
   private monthTimer?: NodeJS.Timeout;
+  private signInTimer?: NodeJS.Timeout;
 
   /** The server shuts down: nothing starts from now on, and no timer is left. Active jobs and the queue file are not touched. */
   close(): void {
@@ -924,6 +957,12 @@ export class Scheduler {
     if (this.capTimer) clearTimeout(this.capTimer);
     this.capTimer = undefined;
     this.stopMonthTimer();
+    this.stopSignInTimer();
+  }
+
+  private stopSignInTimer(): void {
+    if (this.signInTimer) clearTimeout(this.signInTimer);
+    this.signInTimer = undefined;
   }
 
   private stopMonthTimer(): void {
@@ -1132,7 +1171,38 @@ export class Scheduler {
       if (valid(max) && wsActive(ws) >= max) return "workspace";
       return wsBudgetOver(ws) ? "workspace_budget" : undefined;
     };
+    // No AI sign-in: jobs with a Claude step wait. Asked once per pump; a job's flow is only looked at while it is missing.
+    let missing: boolean | undefined;
+    const noSignIn = (): boolean => {
+      if (missing !== undefined) return missing;
+      missing = false;
+      try {
+        if (!this.o.localTest) missing = this.o.aiSignIn?.missing() ?? false;
+      } catch {
+        missing = false;
+      }
+      return missing;
+    };
+    const claudeJobs = new Map<string, boolean>();
+    const signInHold = (q: QueuedJob): boolean => {
+      if (!noSignIn()) return false;
+      let needs = claudeJobs.get(q.runId);
+      if (needs === undefined) {
+        try {
+          if (q.job.kind === "run") needs = needsClaudeSignIn(q.job.flow, this.o.config(), q.job.repo);
+          else {
+            const run = loadRun(this.o.runsDir, q.runId);
+            needs = !!run?.flowDef && needsClaudeSignIn(run.flowDef, this.o.config(), run.repo);
+          }
+        } catch {
+          needs = false;
+        }
+        claudeJobs.set(q.runId, needs);
+      }
+      return needs;
+    };
     const limitOf = (q: QueuedJob): UserLimit | undefined => {
+      if (signInHold(q)) return "sign_in";
       const acc = accountOf(q);
       if (acc && this.o.userLimits) {
         const l = limitsOf(acc);
@@ -1167,7 +1237,7 @@ export class Scheduler {
     // takes no story slot and does not wait for stories or a helper's cap; only its lock, the account's state and the
     // account's daily budget hold it. A concurrency of 0 (nothing starts) holds it too, and so does a cap of 0 for a new one.
     if (limit >= 1 && ![...this.active.values()].some((a) => isChoreRun(a.queued.source))) {
-      const q = this.pending.find((p) => isChoreRun(p.source) && !(capped < 1 && p.job.kind === "run") && !locked(p) && !held(p) && limitOf(p) !== "budget" && !wsHold(p) && !installOver() && !projectOver(p));
+      const q = this.pending.find((p) => isChoreRun(p.source) && !(capped < 1 && p.job.kind === "run") && !locked(p) && !held(p) && !signInHold(p) && limitOf(p) !== "budget" && !wsHold(p) && !installOver() && !projectOver(p));
       if (q) {
         const account = accountOf(q);
         this.pending.splice(this.pending.indexOf(q), 1);
@@ -1220,7 +1290,7 @@ export class Scheduler {
       }
     }
     this.limited = new Map();
-    if (this.o.userLimits || this.o.projectDailyBudget || this.o.workspaceLimits || installOver() || this.pending.some((q) => queuedWorkspace(q) !== DEFAULT_WORKSPACE)) {
+    if (this.o.userLimits || this.o.projectDailyBudget || this.o.workspaceLimits || installOver() || noSignIn() || this.pending.some((q) => queuedWorkspace(q) !== DEFAULT_WORKSPACE)) {
       for (const q of this.pending) {
         if (held(q)) continue;
         const l = limitOf(q);
@@ -1262,6 +1332,26 @@ export class Scheduler {
         this.monthTimer.unref();
       }
     } else this.stopMonthTimer();
+    // A sign-in set by another process (`scf auth set-token`) sends no event either.
+    if ([...this.limited.values()].includes("sign_in")) {
+      if (!this.signInTimer) {
+        this.signInTimer = setTimeout(() => {
+          this.signInTimer = undefined;
+          try {
+            this.o.aiSignIn?.recheck();
+          } catch {
+            // looked at again next time
+          }
+          try {
+            this.pump();
+          } catch {
+            // the next queue change writes the file again
+          }
+        }, this.o.signInRecheckMs ?? SIGN_IN_RECHECK_MS);
+        this.signInTimer.unref();
+      }
+    } else this.stopSignInTimer();
+    this.pumpedAt = new Date().toISOString();
     this.persist();
   }
 
@@ -1296,6 +1386,28 @@ export class Scheduler {
   /** Looks again at what can start, e.g. after a limit changed. */
   recheck(): void {
     this.pump();
+  }
+
+  /** When the queue was last pumped to the end (not while it drains or is closed). */
+  lastPump(): string | undefined {
+    return this.pumpedAt;
+  }
+
+  /**
+   * `gate` is called before every step, after every run that ends, and once now (for the runs already active).
+   * It is synchronous; a reason it returns stops the run before that step.
+   */
+  setStepGate(gate: () => string | undefined): void {
+    this.stepGate = gate;
+    this.passGate();
+  }
+
+  private passGate(): string | undefined {
+    try {
+      return this.stepGate?.();
+    } catch {
+      return "the restart guard failed";
+    }
   }
 
   /** When a job last started, or the scheduler was created. */
@@ -1356,6 +1468,8 @@ export class Scheduler {
       // a stop request (an overrule) ends the run before this step, never once a merge started
       stopBefore: (stepId: string) => {
         a.step = stepId;
+        const refused = this.passGate();
+        if (refused) return refused;
         const why = this.stopRequests.get(q.runId);
         this.stopRequests.delete(q.runId);
         if (stepIs(stepId, MERGE_GUARD) || (a.summary && mergeStarted(a.summary, 0))) {
@@ -1398,6 +1512,7 @@ export class Scheduler {
       .finally(() => {
         this.stopRequests.delete(q.runId);
         this.active.delete(q.runId);
+        this.passGate();
         // saved before `done` resolves, so a restart that waits for this run cannot exit without it
         if (a.requeue && ended?.status === "cancelled" && ended.reason === RESTART_INTERRUPTED) this.requeueInterrupted(q, common.log);
         this.recent.set(q.runId, a);

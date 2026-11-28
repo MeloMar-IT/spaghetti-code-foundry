@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { execFileSync, spawn } from "node:child_process";
+import { RESTART_INTERRUPTED } from "../src/engine/running.js";
 import type { RunSummary, StepRecord } from "../src/engine/state.js";
 import { blockers, cycles, dependencyWaits, fileWaits, watcherRepos } from "../src/ops/blockage.js";
 import { capsPath, loadCaps, runLimit, setCap } from "../src/ops/caps.js";
@@ -856,6 +857,13 @@ describe("the digest", () => {
   // the process of r2 is gone: the server or the machine stopped under it
   const alive = (pid: unknown) => pid === 11;
 
+  it("says interrupted for a run the server saved as interrupted, however old, but not once it is archived", () => {
+    const saved = (o: Partial<RunSummary> = {}) => run("i1", { issue: "8", status: "failed", reason: RESTART_INTERRUPTED, at: NOW.getTime() - 90 * HOUR, ...o });
+    expect(digestFacts([saved()], NOW, 24, alive)).toMatchObject({ failed: [], interrupted: ["#8 — its process is gone; resume it"] });
+    expect(digestFacts([saved({ archivedAt: NOW.toISOString() })], NOW, 24, alive).interrupted).toEqual([]);
+    expect(blockers([{ story: "acme/app#9", on: "acme/app#8", why: "files" }], [saved()], NOW, alive)[0]!.state).toBe("interrupted — resume it");
+  });
+
   it("takes the newest run of each story from the last day; what waits for you stays however old", () => {
     expect(digestFacts(runs, NOW, 24, alive)).toEqual({ done: ["#1: Add a page"], split: ["#2"], failed: ["#3 — the tests still fail"], waiting: ["#4 — Approve the plan?"], working: 1, interrupted: ["#7 — its process is gone; resume it"] });
   });
@@ -1068,6 +1076,29 @@ describe("the login agents of the helpers", () => {
     writeFileSync(join(none.agentsDir, `${labelOf("governor")}.plist`), "<plist/>");
     expect(jobState("governor", none)).toBe("loaded");
     expect(jobState("governor", { ...gone, platform: "linux" })).toBe("loaded");
+  });
+
+  it("the watchdog runs every five minutes; without a heartbeat a run says one line and restarts nothing", async () => {
+    const { JOBS } = await import("../src/ops/cli.js");
+    expect(JOBS.watchdog).toEqual({ name: "watchdog", everySec: 300 });
+    rmSync(join(process.env.FACTORY_HOME!, "heartbeat.json"), { force: true });
+    const calls: string[][] = [];
+    const host = fakeHost(() => "", calls);
+    const said: string[] = [];
+    expect(await opsCommand("watchdog", ["status"], "/x/cli.js", (l) => said.push(l), host)).toBe(0);
+    expect(said).toEqual(["watchdog is installed"]);
+    calls.length = 0;
+    expect(await opsCommand("watchdog", ["run"], "/x/cli.js", (l) => said.push(l), host)).toBe(0);
+    expect(said).toHaveLength(2);
+    expect(said[1]).toContain("no usable heartbeat");
+    expect(calls).toEqual([]);
+    const report: string[] = [];
+    await opsCommand("watchdog", ["report"], "/x/cli.js", (l) => report.push(l), host);
+    expect(report[0]).toContain("Last check:");
+    expect(installJob(JOBS.watchdog!, "/x/cli.js", fakeHost((a) => {
+      if (a[0] === "print") throw refused("Could not find service");
+      return "";
+    }))).toContain("runs every 5 minutes");
   });
 
   it("uninstall stops the helper first and clears its cap after; status says when nothing runs", async () => {
