@@ -5,7 +5,8 @@
 //   test-slot <slots-dir> <command> [args…]
 // The command's output and exit code pass through unchanged. A slot is a folder <slots-dir>/slot-N
 // with the pid of its holder; the slot of a process that is gone is taken over. If no slot comes
-// free in time, the command runs anyway — waiting must never stop a story. The command runs at a lower priority
+// free in time, the command runs anyway — waiting must never stop a story (an agent's own full test run is the
+// exception, see FACTORY_TEST_SLOT_AGENT). The command runs at a lower priority
 // (nice), so the server, the pages and the agents stay responsive while tests work; it gets FACTORY_IN_TEST_SLOT=1,
 // so the test gate of agent steps (tools/agent-bin) does not ask for a second slot inside this one.
 // Env: FACTORY_VAR_TEST_SLOTS (how many at once; default 2, 0 = no limit),
@@ -21,13 +22,17 @@
 //        a folder that cannot be written changes nothing),
 //      FACTORY_TEST_SLOT_PGID_FILE (the id of the command's process group is written here; the command does not get the variable),
 //      FACTORY_TEST_SLOT_TRACK_MS (how often the processes are noted while a limit or a track file is set; default 2000).
+//      FACTORY_TEST_SLOT_AGENT (set by the test gate of agent steps; the command does not get the variable; any other value
+//        changes nothing): "full" — when no machine slot comes free in time, the command is not run, every slot is released
+//        and the exit code is 75 (a slots folder that cannot be used still runs it); "narrow" (a few test files, or only
+//        what changed) — no machine slot, no workspace slot, no wait and no pause; nice and the workers file still apply.
 // Workspace limit (#819): FACTORY_WORKSPACE (a workspace id, checked against ^[a-z0-9][a-z0-9-]{0,39}$ before it is used in a
 // path; anything else is ignored) and FACTORY_WORKSPACE_TEST_SLOTS (1 or more) limit the test runs of one workspace: the
 // command first takes a slot in <slots-dir>/workspaces/<id>/slot-N, then a machine slot, always in that order. The machine
 // total still applies. A workspace limit is never skipped: when no workspace slot comes free in time, or its folder cannot be
 // made, or when the machine slot does not come free in time, the command is not run and test-slot exits with 75 (every slot it
 // holds is released) — also with FACTORY_VAR_TEST_SLOTS=0 (no machine slots) and without FACTORY_TEST_SLOT_STRICT.
-// Without the two variables nothing changes.
+// Without the two variables nothing changes. A "narrow" agent run is not limited.
 // <slots-dir>/workers (one number W, written by the load governor at every check while the machine is busy, ignored after
 // 4 minutes like the cap) limits the workers of the tests: the command gets WORKERS_VAR=W and Gradle's
 // org.gradle.workers.max=W (appended to GRADLE_OPTS and JDK_JAVA_OPTIONS — the second one is read by a java that a Gradle
@@ -56,7 +61,8 @@ if (!dir || !cmd) {
 const num = (v, d) => (/^\d+$/.test(v ?? "") ? Number(v) : d);
 // <slots-dir>/cap (one number, written by the load governor at every check while it holds) lowers the number of
 // slots; 0 = no limit stays 0. A cap file that was not written for 4 minutes is ignored: its governor has stopped.
-const asked = num(process.env.FACTORY_VAR_TEST_SLOTS, 2);
+const agentMode = ["full", "narrow"].includes(process.env.FACTORY_TEST_SLOT_AGENT ?? "") ? process.env.FACTORY_TEST_SLOT_AGENT : "";
+const asked = agentMode === "narrow" ? 0 : num(process.env.FACTORY_VAR_TEST_SLOTS, 2);
 const CAP_HOLD_MS = 4 * 60_000;
 /** The whole number (1 or more) in <slots-dir>/<name> when the file was written within the hold time; NaN otherwise. */
 function fresh(name) {
@@ -133,7 +139,7 @@ const alive = (pid) => {
 // The workspace limit (see the header). Only a valid id with a limit of 1 or more counts.
 const wsId = process.env.FACTORY_WORKSPACE ?? "";
 const wsLimit = /^\d+$/.test(process.env.FACTORY_WORKSPACE_TEST_SLOTS ?? "") ? Number(process.env.FACTORY_WORKSPACE_TEST_SLOTS) : 0;
-const wsWanted = /^[a-z0-9][a-z0-9-]{0,39}$/.test(wsId) && wsLimit >= 1;
+const wsWanted = agentMode !== "narrow" && /^[a-z0-9][a-z0-9-]{0,39}$/.test(wsId) && wsLimit >= 1;
 const wsDir = join(dir, "workspaces", wsId);
 /** Take slot number `i` in `parent` if it is free, or if its holder is gone. Returns its folder, or undefined. */
 function takeSlot(i) {
@@ -227,6 +233,13 @@ if ((slots > 0 && usable) || wsWanted) {
         console.error(`test-slot: no free slot after ${secs} s and FACTORY_TEST_SLOT_STRICT is set — not running`);
         process.exit(75);
       }
+      // An agent's full run must not start next to the one in the slot: refuse, and name the way out.
+      if (agentMode === "full") {
+        endWait();
+        releaseAll();
+        console.error(`test-slot: no test slot came free in ${secs} s — the full test run did not start, so the machine is not overloaded. Run single test files instead (for example: npx vitest run tests/foo.test.ts), or try again later.`);
+        process.exit(75);
+      }
       console.log(`test-slot: no free slot after ${secs} s — running anyway`);
       break;
     }
@@ -234,6 +247,7 @@ if ((slots > 0 && usable) || wsWanted) {
       console.log(wsWanted && !wsSlot
         ? `test-slot: the workspace ${wsId} already has ${wsLimit} test run(s) working — waiting for a free slot`
         : `test-slot: ${slots} test run(s) are already working on this machine — waiting for a free slot`);
+      if (agentMode === "full") console.log("test-slot: single test files do not wait (for example: npx vitest run tests/foo.test.ts)");
       beginWait(start);
     }
     said = true;
@@ -261,6 +275,7 @@ const env = { ...process.env, FACTORY_IN_TEST_SLOT: "1" };
 // Where the group of the command is named, for the watchdog of tools/test-env; a test-slot inside the command must not write it.
 const pgidFile = process.env.FACTORY_TEST_SLOT_PGID_FILE || "";
 delete env.FACTORY_TEST_SLOT_PGID_FILE;
+delete env.FACTORY_TEST_SLOT_AGENT; // this run only: a test-slot inside the command behaves as usual
 
 /** The last org.gradle.workers.max (1 or more) in a text of options; undefined when there is none. */
 function lastOpt(text) {

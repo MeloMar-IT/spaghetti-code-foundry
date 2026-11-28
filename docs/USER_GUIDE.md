@@ -4769,8 +4769,13 @@ flowchart LR
   absolute path), count too when they run a test goal: `test`, `check`, `build`, `verify`,
   `integrationTest`, `connectedCheck`, `install`, or a task such as `:app:test`. A Gradle run in a
   slot gets a low-priority Gradle daemon. Other goals, such as `./gradlew assemble`, run unchanged.
-  An agent waits at most 5 minutes for a slot (`FACTORY_AGENT_TEST_WAIT_SEC`), then its tests run
-  anyway. Every other command runs unchanged. Not covered: other test scripts started by path, such
+  An agent waits at most 5 minutes for a slot (`FACTORY_AGENT_TEST_WAIT_SEC`). A full test run that
+  gets no slot in that time does not start: the command exits with code 75 and tells the agent to run
+  single test files instead (for example `npx vitest run tests/foo.test.ts`) or to try again later, so
+  two full suites never run at once. A narrow run takes no slot and never waits: a few test files
+  (up to 5, each a path with its folder, such as `tests/foo.test.ts`) or only what changed or is
+  related (`--changed`, `--onlyChanged`, `--findRelatedTests`, `vitest related`). Narrow runs still run
+  at low priority and follow the worker limit. Every other command runs unchanged. Not covered: other test scripts started by path, such
   as `./scripts/test.sh`, and steps of a user's run in the OS sandbox.
 - **Small sessions for easy steps.** Writing the docs and resolving a merge conflict each start a
   fresh session with only what they need, instead of continuing the whole coding conversation. If
