@@ -4,7 +4,8 @@ import { watcherOwner } from "../auth/run-owner.js";
 import type { WatcherConfig } from "../config.js";
 import { isTimeLimitNote, retryComment, retryNoteMarker } from "../engine/auto-retry.js";
 import { OVERRULED_REASON, appendLiveLog, isOverruledStop, isStoppedCancel, isProjectBudgetStop, isTimeLimitStop, isUserBudgetStop, loadRun, readLiveLog, runDirOf, spentToday, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunSummary } from "../engine/state.js";
-import { errorLine, explainError } from "../errors.js";
+import { errorLine, explainError, isSignInStop } from "../errors.js";
+import { signInRetry } from "../auth/ai-sign-in.js";
 import { ActorSchema, RepositorySchema } from "../evidence/identity.js";
 import { watcherRef } from "../telemetry/envelope.js";
 import { emitLiveTelemetry } from "../telemetry/telemetry.js";
@@ -22,7 +23,8 @@ import { flowRetired } from "../run-gate.js";
 import { LABEL_WORDS } from "../words.js";
 import { RELEASE_BUILD_FLOW, RELEASE_BUILD_SUBMISSION_VAR, RELEASE_BUILD_VAR } from "../release/auto-build.js";
 import { effectiveVars } from "../engine/runner.js";
-import { DEPS_MARK, dependencies, foundryDependsOn, openDependencies, type DoneRule } from "./deps.js";
+import { closedDependencies, DEPS_MARK, dependencies, foundryDependsOn, openDependencies, type DoneRule } from "./deps.js";
+import { dependencyCountedDone, labelCorrected, recordRepair } from "../monitor/repair-log.js";
 import { checkReleaseBuild, inOrder, mainBranchOf, readMain, releaseCheckEvery } from "./release-trigger.js";
 import { dockerApiProblem, dockerApiStateFile, fileDockerApiStories } from "../test-env-story.js";
 import { NO_STORY_AUTONOMY, NO_STORY_HOTFIX, checkRed, greenOf, labelNames as issueLabelNames, readBaseStop, readCommits, redBaseFacts, redComment, redFile, redLine, readRed, runBody, writeRed, stoppedOnRed, storyHeld, judgeStops, type BaseGreen, type BaseStop, type RedResult } from "../red-base.js";
@@ -39,6 +41,10 @@ import { notCodeStop, parkedComment, wantsPark } from "./park.js";
 import { ackedNotPlanned, acceptedComment, codeMerged, findOverrules, FOLLOWUP_SEARCH_LIMIT, followUpComment, followUpSince, hasPlanStep, noteComment, overruleAction, parseOverrule, PLANNED_LINE, plannedKeys, type Overrule } from "./overrule.js";
 import { filesToCheck, idleAnswers, openOwnerAsk, OWNER_FILE_MARK } from "./owner-action.js";
 import { validBranchName } from "../auth/repo-settings.js";
+import { restartInterrupted } from "../engine/running.js";
+import { releasedLater, retainedSuccesses, SUPERSEDED_BY } from "../release/superseded.js";
+import { RELEASE_FLOWS } from "../next-step.js";
+import { interruptedLockKey } from "./interrupted-runs.js";
 
 /** Status labels the watcher puts on issues. Remove one to have the issue picked up again. */
 export const STATUS_LABELS = {
@@ -141,6 +147,8 @@ export interface WatcherDeps {
   repoGh?: (repoId: string) => RepoGhIdentity;
   /** Is every unknown skill of a skill-gap stop in the catalogue now? Without it, such a run is never resumed here. */
   skillReady?: (run: RunSummary) => boolean;
+  /** May a run that stopped for the AI sign-in go on now? Default: `signInRetry`. */
+  signInReady?: (run: RunSummary) => boolean;
 }
 
 export interface WatcherStatus {
@@ -532,10 +540,47 @@ export class Watcher {
     const needsGitHub = this.access.local ? localWatcherProblem(this.cfg) : undefined;
     if (needsGitHub) throw new Error(needsGitHub);
     await this.setup();
+    if (token === this.tickToken) this.resumeInterrupted();
     if (this.cfg.source === "issues") await this.tickIssues(token, checkStartedAt);
     else if (this.cfg.source === "pr-feedback") await this.tickPrs();
     else if (this.cfg.source === "ci-failures") await this.tickCi();
     else await this.tickSchedule(token);
+  }
+
+  /** The interruptions (run id and end time) this watcher queued a resume for: a resume that cannot start is not queued again and again. */
+  private resumedInterruptions = new Set<string>();
+
+  /**
+   * Resumes the runs of this watcher that a restart or the end of their process interrupted, the oldest first (not issue
+   * runs, see interruptedLockKey). A release run that a later release already did is archived as superseded instead;
+   * that is checked here, just before the resume, so it does not matter what else has run before.
+   */
+  private resumeInterrupted(): void {
+    let retained: ReturnType<typeof retainedSuccesses> | undefined;
+    const prefix = `watcher ${this.cfg.id} `;
+    const sch = this.d.scheduler;
+    for (const b of sch.briefs().reverse()) {
+      if (!b.interrupted || b.archived || !b.source?.startsWith(prefix)) continue;
+      try {
+        if (sch.isActive(b.runId) || sch.isQueued(b.runId)) continue;
+        sch.markInterrupted(b.runId); // still stored as running: save it first (a live run is left alone)
+        const run = sch.get(b.runId);
+        if (!run || !restartInterrupted(run) || run.archivedAt || run.vars?.github_repo !== this.repo || flowRetired(run)) continue;
+        const lockKey = interruptedLockKey(this.cfg.id, this.repo, run);
+        if (!lockKey) continue;
+        if (RELEASE_FLOWS.includes(run.flow) && releasedLater(run, [...sch.briefs(), ...(retained ??= retainedSuccesses(this.d.runsDir))])) {
+          if (sch.setArchived(run.runId, true, SUPERSEDED_BY) === "done") this.act(`run ${run.runId} was interrupted and a later ${run.flow} run succeeded → archived as superseded`);
+          continue;
+        }
+        const key = `${run.runId}|${run.finishedAt}`;
+        if (this.resumedInterruptions.has(key) || sch.isLocked(lockKey) || !this.budgetLeft() || !this.budgetLeftFor(run.owner) || !this.projectLeftNow()) continue;
+        this.queue({ kind: "resume", runId: run.runId }, { lockKey, source: run.source });
+        this.resumedInterruptions.add(key);
+        this.act(`run ${run.runId} was interrupted → resuming it`);
+      } catch (e) {
+        this.d.log(`[${this.cfg.id}] ! could not resume interrupted run ${b.runId}: ${errorLine((e as Error).message)}`);
+      }
+    }
   }
 
   /** Latest run per issue/PR number for this repo (newest first in the list). */
@@ -1308,6 +1353,18 @@ export class Watcher {
     }
   }
 
+  /** Sets a status label that did not match the newest run (no work starts), and logs the repair with its result. */
+  private async correctLabel(n: number, label: string | undefined, runId: string, remove: string[]) {
+    const repair = { repo: this.repo, issue: n, label, runId, at: new Date().toISOString() };
+    try {
+      await this.store.setLabels(n, label, remove);
+    } catch (e) {
+      recordRepair(labelCorrected(repair, "failed"));
+      throw e;
+    }
+    recordRepair(labelCorrected(repair, "done"));
+  }
+
   private async tickIssues(mine: number, checkStartedAt: number) {
     // A check that was given up (timeout) must not start runs or store holds next to a newer check.
     // `mine` is the token of the tick itself, so a check whose sign-in or setup outlasted the timeout is already given up here.
@@ -1478,11 +1535,33 @@ export class Watcher {
     const limited = (issue: Issue, runId?: string) =>
       firstStarted > 0 ? this.held("bug_first", issue, { runId }) : this.held("starting", issue, { maxPerTick: this.cfg.max_per_tick, runId });
 
+    /** The gate let a story through: each dependency that counts as done because it is closed is one automatic repair. */
+    const noteClosedDeps = async (issue: Issue) => {
+      const body = issue.body ?? "";
+      const refs: string[] = [];
+      try {
+        if (/depends\s+on|blocked\s+by/i.test(body) || body.includes(DEPS_MARK)) {
+          const mine = this.cfg.wait_for_dependencies
+            ? dependencies(body, issue.number, await allIssues())
+            : foundryDependsOn(body).filter((n) => n !== issue.number);
+          if (mine.length) refs.push(...closedDependencies(mine, await allIssues()).map((n) => `#${n}`));
+        }
+        if (body.includes("#")) refs.push(...(await cross.completed(issue, !this.cfg.wait_for_dependencies)).map(refText));
+      } catch (e) {
+        this.d.log(`[${this.cfg.id}] ! #${issue.number} repair log: ${errorLine((e as Error).message)}`);
+      }
+      for (const dependency of refs) recordRepair(dependencyCountedDone({ repo: this.repo, issue: issue.number, dependency }));
+    };
+
     /** A story with open dependencies neither starts nor resumes: all "Depends on" issues with wait_for_dependencies, else only those in the Foundry's marked part. True when it is held. */
     const holdForDeps = async (issue: Issue, runId?: string): Promise<boolean> => {
       const blockers = await blockedBy(issue);
       alive();
-      if (!blockers.length) return false;
+      if (!blockers.length) {
+        await noteClosedDeps(issue);
+        alive();
+        return false;
+      }
       const msg = `#${issue.number} waits for ${blockers.map(refText).join(", ")} (depends on)`;
       if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
       for (const b of blockers.filter((x) => x.notPlanned)) {
@@ -1723,7 +1802,7 @@ export class Watcher {
       if (workingRun || queuedId !== undefined) {
         // Mixed labels: the label goes to working whatever the order (the first status label may be working already).
         if (mixed || (status && status !== this.L.working)) {
-          await this.store.setLabels(n, this.L.working, this.allStatus);
+          await this.correctLabel(n, this.L.working, workingRun ? run!.runId : queuedId!, this.allStatus);
           this.act(`#${n} label → ${this.L.working} (its run is working)`);
           this.labelWhenDone(n, workingRun ? run!.runId : queuedId!);
         }
@@ -1883,7 +1962,7 @@ export class Watcher {
         const resumable = run.status === "cancelled" || /interrupted/.test(run.reason ?? "") ||
           (run.status === "stopped" && /daily budget/.test(run.reason ?? "") && budgetLeft) ||
           (run.status === "stopped" && isUserBudgetStop(run.reason) && budgetLeft && this.budgetLeftFor(run.owner) && (!isProjectBudgetStop(run.reason) || projectLeft)) ||
-          (run.status === "stopped" && /usage limit reached|signed out —/.test(run.reason ?? "") && retryLimitAfter(run)) ||
+          (run.status === "stopped" && /usage limit reached|signed out —/.test(run.reason ?? "") && (isSignInStop(run.reason) ? (this.d.signInReady ?? signInRetry)(run) : retryLimitAfter(run))) ||
           (run.status === "stopped" && isSkillGapStop(run) && !paused && this.areaMayBeFree(run) && this.d.skillReady?.(run) === true) ||
           (run.status === "stopped" && isPaused(run) && !isSkillGapStop(run) && !isUserBudgetStop(run.reason) && !/daily budget|usage limit reached|signed out —/.test(run.reason ?? "") && !paused && this.areaMayBeFree(run) &&
             // a retry after a time limit waits for the budget like any run that starts again (it would stop at its first step)
@@ -1909,7 +1988,7 @@ export class Watcher {
           // the project reached its daily cap: the run would stop at its first step (#792)
           holds.push(this.held("project_limit", issue, { runId: run.runId }));
         } else if (resumable && !overLimit(isFirst)) {
-          this.resume(n, run.runId, why(n, run.status !== "stopped" ? "was interrupted" : /daily budget/.test(run.reason ?? "") ? "budget available again" : isProjectBudgetStop(run.reason) ? "the project's limit allows it again" : isUserBudgetStop(run.reason) ? "the owner's limit allows it again" : /usage limit/.test(run.reason ?? "") ? "trying again after the usage limit" : isTimeLimitStop(run.reason) ? "trying again after it ran out of time" : isSkillGapStop(run) ? "the missing skill is in the catalogue now" : "can continue now"), undefined, false, first, undefined, isTimeLimitStop(run.reason));
+          this.resume(n, run.runId, why(n, run.status !== "stopped" ? "was interrupted" : /daily budget/.test(run.reason ?? "") ? "budget available again" : isProjectBudgetStop(run.reason) ? "the project's limit allows it again" : isUserBudgetStop(run.reason) ? "the owner's limit allows it again" : isSignInStop(run.reason) ? "trying again with the AI sign-in" : /usage limit/.test(run.reason ?? "") ? "trying again after the usage limit" : isTimeLimitStop(run.reason) ? "trying again after it ran out of time" : isSkillGapStop(run) ? "the missing skill is in the catalogue now" : "can continue now"), undefined, false, first, undefined, isTimeLimitStop(run.reason));
           this.labelWhenDone(n, run.runId);
           started++;
           if (isFirst) firstStarted++;
@@ -1937,7 +2016,7 @@ export class Watcher {
         } else if (!late) {
           // The comments could not be read: change nothing, say nothing (it is listed from its label).
         } else if (!resumable && labelFor(run, this.L) !== this.L.working) {
-          await this.store.setLabels(n, labelFor(run, this.L), this.allStatus);
+          await this.correctLabel(n, labelFor(run, this.L), run.runId, this.allStatus);
           this.act(`#${n} label → ${labelFor(run, this.L)}`);
         } else if (!resumable) {
           // Paused on a limit, a code area or an interruption: say why nothing happens.
@@ -1955,7 +2034,7 @@ export class Watcher {
         // Reconcile: the label does not match the newest run (e.g. approved in the UI, or the
         // server restarted meanwhile). A done label is left alone.
         const label = labelFor(run, this.L);
-        await this.store.setLabels(n, label, run.status === "succeeded" ? [...this.allStatus, ...this.cfg.remove_on_done] : this.allStatus);
+        await this.correctLabel(n, label, run.runId, run.status === "succeeded" ? [...this.allStatus, ...this.cfg.remove_on_done] : this.allStatus);
         this.act(`#${n} label → ${label}`);
       } else if (status === this.L.needsInfo && run?.status === "stopped") {
         const comments = await reads.read(n);

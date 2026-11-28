@@ -539,8 +539,9 @@ real limit.
 **A refused command stops the run.** When a step needs a command it may not run, the run stops once, as needs you, and
 the reason names the command, for example `needs a command that is not allowed: magick photo.jpg photo.png`. The step is
 not retried by its `on_failure` branch. The agent is asked to end its answer with the line `REFUSED_COMMAND: <the command>`
-when it cannot finish a part of the issue without it. A refused image-tool call stops the run even when the agent does
-not write that line. A stop from a sub-flow stops the parent run too.
+when it cannot finish a part of the issue without it, and to leave the line out when nothing was refused. Only the last
+such line counts. A value of `none`, `n/a`, `-`, `nothing` or an empty value means nothing was refused and does not stop
+the run. A refused image-tool call stops the run even when the agent does not write that line. A stop from a sub-flow stops the parent run too.
 
 To go on, first fix the cause: install the tool, or, in a custom flow, add the set the step needs to `allow_commands`
 and save the flow. Then **Retry from the failing step** on the run's page, or `scf resume <run>`. The step runs again
@@ -1809,7 +1810,20 @@ content, or ask for approval. It never gives access that a rule denied.
   monitor still count it; Your turn does not list it.
 
 Runs survive restarts: if the Foundry stops mid-run, the run is marked *interrupted* and can be
-resumed (watchers do this automatically).
+resumed. A run is never left as *running* when nothing drives it any more. At start-up, and then
+every minute, the server saves each stored *running* run whose process is gone as interrupted. The
+run's stored status is `failed` with the reason "interrupted by a restart of the server — resume it
+to continue"; the run list and the digest show it as interrupted, and `runs cancel` and the lists agree on it. A live run is never touched.
+
+A watcher resumes the interrupted runs it started (chore, CI, pull request, release build and
+pre-check runs), oldest first, at its next check. Issue runs resume through the issue check, as
+before. A run you started by hand (or from the command line) is not resumed by itself: resume it on
+its page. After a restart at a safe moment, the runs it stopped are queued to resume by themselves,
+also those you started by hand.
+
+A watcher does not resume a `release-daily` or `daily-pr` run that a later run of the same flow,
+repository and watcher has already completed successfully: it is archived as superseded instead.
+The archive keeps it, and the change page still shows it.
 
 **Answer a run's questions.** When a run stopped with questions (it stopped at `send_back` or
 `ask_for_info` and that step printed something), its owner or an admin can answer with
@@ -1993,6 +2007,9 @@ Every status in the app has a **?** that shows the two sentences from this table
 | waiting — the base branch has failing tests | The tests on the base branch fail, so this story waits. Nothing to do — it starts by itself when a new commit lands. |
 | paused — usage limit | The usage limit of the AI account is reached. Nothing to do — the Foundry tries again after the limit resets. |
 | paused — signed out | The Foundry is signed out of its AI account. Sign in again — the run then goes on by itself. |
+| paused — no AI sign-in | The Foundry has no AI sign-in, so AI steps cannot run. Run claude setup-token, then scf auth set-token — the run then goes on by itself. |
+| waiting for the sign-in | The Foundry has no AI sign-in, and only an admin can set it. Nothing to do — it goes on by itself once it is set. |
+| waiting for you — AI sign-in | The Foundry has no AI sign-in, so AI jobs wait in the queue and runs that need it are paused. Run claude setup-token, then scf auth set-token — the work then goes on by itself. |
 | paused — AI service not reachable | The AI service could not be reached. Nothing to do — the Foundry tries again later. |
 | paused — daily budget | Today's budget is used up. Nothing to do — it goes on tomorrow. |
 | paused — the project's limit for today is reached | This project did as much work today as its daily limit allows. Nothing to do — it goes on by itself tomorrow. |
@@ -2000,7 +2017,7 @@ Every status in the app has a **?** that shows the two sentences from this table
 | starting soon | Nothing is in the way, it only waits for the watcher's next check. Nothing to do — it starts by itself. |
 | queued | It waits in the queue until a run finishes. Nothing to do — it starts by itself. |
 | working | The Foundry is working on it right now. Nothing to do — you can follow it on the run page. |
-| interrupted | The run was cut off, for example by a restart of the server. A watched issue resumes by itself at the next check, any other run you resume on its page. The exception: after a restart at a safe moment, the other runs it stopped are queued to resume by themselves. |
+| interrupted | The run was cut off, for example by a restart of the server. A watched issue, and a chore, CI, pull request, release-build or pre-check run that a watcher started, resumes by itself at the next check; any other run you resume on its page. The exception: after a restart at a safe moment, the other runs it stopped are queued to resume by themselves. |
 | cancelled | Someone cancelled the run. A watched issue resumes by itself at the next check, any other run you resume on its page if you still want it. |
 | cancelled — nothing to do | Someone cancelled the run while it was stopped, so nothing continues it. Nothing to do — resume it on its page if you still want the work. |
 | parked — not tracked by a watcher | The issue no longer has the trigger label, so no watcher follows it and nothing continues the run. Nothing to do — add the trigger label again and the story starts over with a new run. |
@@ -5239,8 +5256,12 @@ come a few lines from the other helpers and the analyst; a result of a helper th
 **Automatic retries after a time limit**: how many stories, how many retries started, and how many of
 those finished, were split, failed or are still open. A retry that was cancelled while it waited is
 not counted, and a retry that ends in a later digest counts in the digest of the day it ended. Without
-retries there is no such section. It is `digest/report.md`, and one file per day, named by the local
-date; a desktop notification gives the counts.
+retries there is no such section. The digest also has an **Automatic repairs** section: one line for
+each automatic repair of the last 24 hours, newest first, with what it did, where, and whether it was
+**done** or **failed**. These repairs need no answer from you, so they add nothing to **Waits for you**.
+The lines come from `monitor-repairs.jsonl` in the data folder (at most 256 KB, then the older half
+is kept as `monitor-repairs.1.jsonl`); a damaged or missing file gives an empty section. It is
+`digest/report.md`, and one file per day, named by the local date; a desktop notification gives the counts.
 
 #### Self-update
 
@@ -6031,8 +6052,9 @@ server's GitHub login is not put into a user's run. On macOS, every step of a us
 agent, is held by a sandbox profile: it cannot read your Mac account's files, the Keychain or the
 agent login, and it writes only in its own run folder. Agent steps sign in by a token variable you
 set for the server: `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` for
-Claude; `OPENAI_API_KEY` or `CODEX_API_KEY` for Codex; the provider's `api_key_env` for a compatible
-provider. A local model needs none. Without one the step is refused. Each run has its own empty
+Claude, or a Claude token stored once in the Keychain with `scf auth set-token` (used only when none of
+the three variables is set); `OPENAI_API_KEY` or `CODEX_API_KEY` for Codex; the provider's `api_key_env`
+for a compatible provider. A local model needs none. Without one the step is refused. Each run has its own empty
 agent folders, so your agent settings, MCP servers and skills do not reach it. The agent's shell tool
 can see the token. The limits are in `docs/THREAT_MODEL.md` (SR-O1): macOS only, and with
 `sandbox.user_runs: off` nothing is held. To switch user runs off, change the rule `POST runs` to
@@ -6229,9 +6251,9 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `DELETE /api/admin/view-as` | yes | no | secret | end the view of a user's display |
 | `GET /api/admin/credentials` | yes | no | secret | the stored credentials of all accounts, without any secret |
 | `GET /api/admin/components` | yes | no | admin | the kind, id, version, owner, risk, lifecycle, approved version, last review, evaluation suite and status of each component, and the read problems as fixed text; no paths |
-| `GET /api/changes` | yes | yes | inbox | your change requests on one repository (`repo` is required): each has a plain `state` (`thinking`, `questions`, `cards`, `planned` or `stuck`), no costs, models, run ids or labels; only your own |
+| `GET /api/changes` | yes | yes | inbox | your change requests on one repository (`repo` is required): each has a plain `state` (`thinking`, `questions`, `cards`, `planned` or `stuck`), no costs, models, run ids or labels; a published card has `issue`, the number of its GitHub issue (an unpublished card has none); only your own |
 | `POST /api/changes` | yes | yes | inbox | ask for a change in plain words, `{ repo, text, pictures? }` (text at most 10,000 characters; `pictures` is a list of at most 5 base64 strings, each a PNG, JPEG or WebP of at most 5 MB, found by its content, else 400; this route takes a body of up to 36 MiB, every other route 1 MB, else 413; 403 `not-yours` for a project that is not yours); the architect reads the pictures too; the architect then reads the code, asks its questions and writes the cards by itself (202, `thinking`) |
-| `GET /api/changes/:id` | yes | yes | inbox | one change request of yours, in its plain state: the open `questions` with their options, or the `cards` (title, what was understood, criteria in plain words); only the owner (an admin who is not the owner: 403) |
+| `GET /api/changes/:id` | yes | yes | inbox | one change request of yours, in its plain state: the open `questions` with their options, or the `cards` (title, what was understood, criteria in plain words; a published card also has `issue`, the number of its GitHub issue); only the owner (an admin who is not the owner: 403) |
 | `GET /api/changes/:id/pictures/:n` | yes | yes | inbox | one picture of a change request of yours (`n` from 1), as the raw image with its `image/*` type, `no-store` and `nosniff`; 404 for a number with no picture; only the owner (another account: 404, an admin who is not the owner: 403); no other route serves the pictures |
 | `POST /api/changes/:id/answers` | yes | yes | inbox | answer every open question of a change request at once, `{ answers: [{ question, option | text | unknown }] }`; the cards are then written (202); only the owner |
 | `PUT /api/changes/:id/cards/:did` | yes | yes | inbox | change the title and/or the criteria of a card of a change request; a card that is published is refused (409); only the owner |
@@ -8247,6 +8269,20 @@ A user account can only do what "Roles and permissions" above allows, but a run 
 still run commands on this Mac, so only give accounts to people you trust. Links
 in Slack and notifications still point at `http://localhost:<port>`.
 
+**Claude token in the Keychain.** Claude steps sign in by a token. To keep it across a restart or a logout, without `launchctl setenv`, store it once in the macOS Keychain:
+
+```bash
+scf auth set-token      # asks for the token on a terminal, or reads its first line from stdin
+scf auth status         # prints source: environment, keychain or none, and set: <time> (never the value)
+scf auth clear-token    # removes the item
+```
+
+`set-token` takes no operand or option; anything else is refused before it reads the token. The item is a generic password, service `spaghetti-code-foundry`, account `claude-oauth-token`. The token must be 8 to 4096 characters with no spaces or control characters. The server reads it at start and at each Claude step on `anthropic`, which gets it as `CLAUDE_CODE_OAUTH_TOKEN`. If `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` is set, that one wins and nothing changes. Codex and other providers never get this token. Each set and clear writes one audit line without the value. Steps of your runs can read the token through the agent's shell tool, so keep it for accounts you trust.
+
+**When the AI sign-in is missing.** Claude steps need a token, or Claude Code's own login on this Mac (`claude /login`). When neither works, the Foundry does not fail the runs. AI jobs wait in the queue, shell-only flows still run, and **Your turn** shows one item for admins, **AI sign-in**: "The Foundry has no AI sign-in", with the two steps `claude setup-token`, then `scf auth set-token`. Every run that stopped on the sign-in is listed under that one item. A user's own waiting run says "waiting for the sign-in" and shows no steps; an admin must set the token. The sign-in is treated as missing only when no token and no key variable is set, and Claude Code's start check says it is signed out, or a step stopped on a sign-in error (`Failed to refresh OAuth token`, `can't save to the Keychain`, `OAuth token has expired`). An install that works with Claude Code's own login is not held. A sign-in error from a user's run stops only that run and does not hold the queue for everyone.
+
+Once a token is set, in this process or another (for example `scf auth set-token` in a terminal), the held jobs start by themselves within about 30 seconds, and runs that stopped on the sign-in resume: runs of an issues watcher at its next check, runs started by hand within about a minute. You do not restart the server.
+
 **Stored credentials.** A token or an ssh key can be stored through the API
 (`POST /api/credentials`); you cannot add one in the web interface, and runs do not use them yet.
 An admin can see them on the **Credentials** page (**Administration** → **Credentials** under People and access):
@@ -9068,6 +9104,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf user delete <e-mail>` | Delete an account, its sessions and its stored credentials (not the last admin) |
 | `scf credential rotate-key` | Re-encrypt all stored credentials under a new key |
 | `scf credential check` | Check that the macOS Keychain can store, read and remove the key |
+| `scf auth set-token` / `status` / `clear-token` | Store the Claude token in the macOS Keychain (stdin or a terminal; no operand or option), show where the sign-in comes from and when it was set, or remove it (chapter 7, "Claude token in the Keychain") |
 | `scf evidence verify <run-id> [--json] [--runs-dir dir]` | Check the evidence of a run: manifest, chain of events and named files ([Evidence of a run](#evidence-of-a-run)). Exit code 0 verified, 1 not verified, 2 nothing to verify |
 | `scf delivery validate --contract f --signature f --public-key k [--repo dir] [--checks f] [--comment f] [--events f] [--json]` | Check a delivery contract against the checked-out commit, for a CI job. Exit code 0 no stop, 1 a stop, 2 a usage or read error ([Check a delivery contract in CI](#check-a-delivery-contract-in-ci)) |
 | `scf monitor off` / `on` / `status` | Stop the monitor from making bug stories, let it make them again (this also closes the circuit breaker), or print the state and the mutes. Works when the server is not running |
@@ -9741,7 +9778,7 @@ Read the request with `GET /api/changes/:id` (or `GET /api/changes?repo=…` for
 - `thinking`: the architect is working. Ask again later.
 - `questions`: answer every question of the round at once with `POST /api/changes/:id/answers`. Each question has its options and a recommended one.
 - `cards`: the drafts, each with a title, the sentence "This is what I understood" and its criteria. Change a card with `PUT /api/changes/:id/cards/:did`.
-- `planned`: the cards are published. Nothing more to do here.
+- `planned`: the cards are published. Nothing more to do here. Each published card has `issue`, the number of the issue it became, so you can link the change to the runs for those issues.
 - `stuck`: the architect could not finish. `POST /api/changes/:id/retry` starts the step again.
 
 Then choose once:
@@ -9830,6 +9867,11 @@ The automatic repairs the Foundry does today:
 | `completed-dependency` | fixes alone | a dependency on an issue closed as completed counts as done |
 | `memory-restart` | fixes alone | when the server's memory stays above its limit, it restarts at the next safe moment |
 | `hotfix-merge` | fixes alone | with Hotfixes on, a bug story is merged into `main` and then into `develop`. Any other merge to `main` asks you first |
+
+Each automatic repair writes one line to `monitor-repairs.jsonl` in the data folder when it runs: what
+it did, where, and the result (`done` or `failed`). The text is cleaned before it is written, so
+other repositories, people, e-mail addresses, paths and keys are not kept. The daily digest lists these
+lines under **Automatic repairs** (see [Helper processes](#helper-processes), where the digest is described).
 
 ### What a bug story looks like
 
@@ -10022,13 +10064,54 @@ Ask Foundry answers from three things, and nothing else:
 - **The current state your account can see**: the run, repository, refinement session, queue or server state that your question names or that the page you are on shows. An administrator also sees board issues, monitor findings and the server's health. Each piece says when it was read; a record that is known to be old says so.
 - **What you sent**: your question, the address of the page you were on, and the one thing you selected there, if you sent it.
 
-It does not read logs, transcripts or the output of a step, and it cannot see the work, the repositories or the conversations of another account. A secret that it finds in a text is taken out before anything is kept or sent. It has no tools: it cannot run a command, change anything or look at the internet.
+Apart from the log look-ups below, it does not read logs, transcripts or the output of a step, and it cannot see the work, the repositories or the conversations of another account. A secret that it finds in a text is taken out before anything is kept or sent. It cannot run a command or change anything. On the internet, it reads only the issues and pull requests on GitHub that you may see, and GitHub's public status page. While it answers, it can look up your runs, those issues and pull requests, and GitHub's status, read-only, as described in "Look-ups while it answers".
 
 **To check an answer:**
 
 1. Read the line **How sure it is** first (see "Reading an answer"). A "?" or "–" line means there is no source of the kind the question needs: treat the answer as a guess.
 2. Open the **Sources and assumptions** and look at the places named there. A run or a repository page shows its own current state, which is the most recent thing to trust.
 3. Do not act on a "!" line (two sources disagree) until you have looked yourself.
+
+### Look-ups while it answers
+
+While it writes an answer, Ask Foundry may ask the server for read-only look-ups (at most `max_rounds`, see below), of seven kinds:
+
+- **`list_runs`**: the newest runs you may see, with optional filters (status, repository, flow, words, a date, archived).
+- **`show_run`**: the detail of one run you may see: its steps, errors, status and the reason it stopped. Each step has its number.
+- **`step_log`**: the log of one step of a run you own: its last lines (`tail`, default 30, at most 100), or the lines that hold a text (`search`, at most 100 characters), with 2 lines around each match.
+- **`failing_tests`**: the names of the failing tests in the run's test log, with the lines around each failure.
+- **`issue`**: an issue of a repository you own: its title, state, labels and its newest comments (up to 6, default 5, each cut short). A repository that uses the server's own GitHub login is refused; the repository's own sign-in is used.
+- **`issue_pulls`**: the pull requests linked to an issue, or to a branch, of a repository you own: number, state, title, branch and a summary of the checks (up to 5 pull requests).
+- **`github_status`**: GitHub's public status page: the overall status, open incidents and parts that do not work normally. It reads one fixed address with a time limit of 5 seconds. No token is sent, and it is not used for a repository.
+
+The log look-ups never read a whole log. A tail reads at most 128 KB from the end of the file; a search or a test
+log reads at most 4 MB and stops there. They work only on runs you own, including archived ones. When your role
+may not read a step's transcript, the look-up refuses with a fixed sentence. A missing log, or a step with no log,
+gets a fixed answer too. Secrets and private keys are taken out of the log text, and the text is checked as
+described in "Secrets and copied text" before the model sees it.
+
+Each look-up uses your own permissions. You see only the runs, issues and pull requests you may see; an unknown
+one and one of another account get the same answer. A look-up never shows a cost, a model, a folder or an owner,
+and it never changes anything: no run is started, cancelled, resumed or changed, and no issue, comment or pull
+request is written. Text from a run, an issue, a comment or the status page that reads like an instruction is
+held back, and an answer can cite what it found, with a link to the run's page where there is one. An answer can
+also cite a log excerpt by run, step and line range; the link opens that step of the run under Details › Steps.
+A part of an issue that is held back or cut is named in the look-up's note, not silently dropped.
+
+The answer stops looking things up after the limits of `help.investigate` (defaults in brackets):
+
+- **`max_rounds`** (3): the most look-ups; after them one last model call has to answer.
+- **`max_seconds`** (180): the most time; when it is used up, one last model call has to answer.
+- **`max_cost_usd`** (0.5): the most cost per question; when it is used up, one last model call has to answer.
+- **`enabled`** (on): off means one model call per answer, as before.
+
+The per-call cost and time limits (`timeout_seconds`, `max_cost_usd_per_turn`) and the daily budget
+(`daily_budget_usd`) apply to every model call of an answer, and they are checked again before each one. When the
+daily budget is used up, the question ends with the message that the budget for Ask Foundry is used up; no further call is made. A pause or a
+stop ends the answer at once, and nothing that is still being looked up is accepted.
+
+The reply records how many look-ups it made and how long they took. An administrator also sees the cost. The
+Ask Foundry drawer does not show these figures yet.
 
 ### Rate an answer
 
@@ -10479,12 +10562,17 @@ help:
   audience: everyone            # or admins, or pilot: administrators and pilot_accounts
   pilot_accounts: []            # account ids that may ask in the pilot stage, besides the administrators
   model: haiku                  # a model spec; without it, default_model
-  timeout_seconds: 60           # a turn that takes longer is stopped
+  timeout_seconds: 60           # one model call of an answer that takes longer is stopped
   max_parallel: 1               # turns answered at the same time, over all accounts
   max_queued: 10                # turns that may wait; one more is refused
   turns_per_user_per_day: 30    # per account, per day (UTC); a retry counts
-  max_cost_usd_per_turn: 0.1
+  max_cost_usd_per_turn: 0.1    # the most one model call of an answer may cost
   daily_budget_usd: 2           # all help turns of a day together; leave out for no such limit
+  investigate:                  # look-ups of your runs while it answers (see "Look-ups while it answers")
+    enabled: true
+    max_rounds: 3               # most look-ups per question (1 to 10)
+    max_seconds: 180            # most time per question (10 to 1800)
+    max_cost_usd: 0.5           # most cost per question (up to 100)
   sensitive_patterns:           # optional: texts to keep out of Ask Foundry, as regular expressions
     - 'CUSTOMER-\d{5}'          # at most 20, each at most 200 characters; upper and lower case are the same
 ```
@@ -10496,8 +10584,9 @@ settings are read.
 **Pause (the emergency stop).** Set **Pause Ask Foundry** on the Ask Foundry card (`help.paused: true`) to stop
 new work at once, without switching Ask Foundry off. Nobody can ask a question, try again or check a page
 context: each gets 503 with the sentence "Ask Foundry is paused by an administrator for now." A question
-that already waits in the queue fails as "not set up" without a call to the model, and an answer that
-is being written is finished. Reading, exporting, deleting, archiving, restoring and closing
+that already waits in the queue fails as "not set up" without a call to the model. An answer that is
+looking things up is stopped at once, with nothing accepted from it; any other answer that is being written is
+finished. Reading, exporting, deleting, archiving, restoring and closing
 conversations, and rating answers, keep working, and the button stays in the top bar. Use it when an
 answer is wrong in a way that matters, or when a provider or a setting needs to be fixed. `enabled: false`
 is different: it is "never set up" and shows no button. Pausing counts as a refusal, `paused`, in the

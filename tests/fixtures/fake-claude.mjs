@@ -25,6 +25,7 @@
 // Probes for the OS sandbox tests: "READ <path>", "CHILD READ <path>", "CHILD WRITE <path> <text>" (see the lines above).
 import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 
 const probeRead = (p) => (statSync(p).isDirectory() ? readdirSync(p).length : readFileSync(p).length);
 const CHILD_READ = 'const fs=require("fs");const p=process.argv[1];console.log(fs.statSync(p).isDirectory()?fs.readdirSync(p).length:fs.readFileSync(p).length)';
@@ -150,6 +151,9 @@ for (const line of prompt.split("\n")) {
   // "SHOWVARS A B": one A=<value> or A=(unset) line per name; "SHOWGHDIR": what $GH_CONFIG_DIR is.
   const sv = line.match(/^SHOWVARS (.*)$/);
   if (sv) shown.push(...sv[1].split(/\s+/).filter(Boolean).map((n) => `${n}=${process.env[n] ?? "(unset)"}`));
+  // "SHOWHASH A": "hash of A: <SHA-256>" (or "(unset)"), to prove which value a step got when the output hides it.
+  const sh = line.match(/^SHOWHASH (\S+)$/);
+  if (sh) shown.push(`hash of ${sh[1]}: ${process.env[sh[1]] === undefined ? "(unset)" : createHash("sha256").update(process.env[sh[1]]).digest("hex")}`);
   // "SHOWALLENV": "env: " and the sorted names (no values) of its environment.
   if (line === "SHOWALLENV") shown.push(`env: ${Object.keys(process.env).sort().join(" ")}`);
   if (line === "SHOWGHDIR") {
@@ -161,6 +165,11 @@ for (const line of prompt.split("\n")) {
 }
 if (prompt.includes("CLAUDE_SIGNED_OUT")) {
   emit({ type: "result", subtype: "success", is_error: true, result: "Failed to authenticate: OAuth session expired and could not be refreshed", session_id: "s", total_cost_usd: 0, num_turns: 1 });
+  process.exit(1);
+}
+for (const [word, result] of [["CLAUDE_TOKEN_EXPIRED", "OAuth token has expired"], ["CLAUDE_BAD_KEY", "invalid api key"]]) {
+  if (!prompt.includes(word)) continue;
+  emit({ type: "result", subtype: "success", is_error: true, result, session_id: "s", total_cost_usd: 0, num_turns: 1 });
   process.exit(1);
 }
 if (prompt.includes("CLAUDE_UNREACHABLE")) {
@@ -214,7 +223,9 @@ let canned;
 let cost = 0.01;
 if (prompt.includes("You are Ask Foundry, the help assistant")) {
   // A help turn of Ask Foundry. FAKE_HELP replaces the JSON answer; FAKE_HELP=ECHO puts the CLI arguments, the working folder, its content and the token state in the explanation.
-  const h = process.env.FAKE_HELP;
+  // FAKE_HELP_FIRST, when set, answers the call that offers look-ups and has made none yet (for example with a look-up request).
+  const first = process.env.FAKE_HELP_FIRST;
+  const h = first && prompt.includes("TOOLS (") && !prompt.includes('"round":') ? first : process.env.FAKE_HELP;
   const echo = `args=${args.filter((a, i) => a !== "--append-system-prompt" && args[i - 1] !== "--append-system-prompt").join(" ")} cwd=${process.cwd()} files=${readdirSync(".").join(",")} gh_token=${ghSeen}`;
   canned = h === "ECHO" ? JSON.stringify({ type: "product-help", summary: "Echo.", explanation: echo, certainty: "confirmed" }) : h ?? JSON.stringify({ type: "product-help", summary: "A run is one start of a flow.", explanation: "It goes through the steps of the flow.", certainty: "confirmed", recommendations: ["Open the run to see its steps."], links: [{ to: "#/runs" }] });
   cost = 0.003;

@@ -85,6 +85,7 @@ Every shell step and every Claude or Codex step of a user's run starts under `/u
 
 **Still open.**
 - The Mac account's agent login, files and Keychain are out of reach of a user's run (SR-O1, fixed in #302). The server's token variable is visible to the agent's shell tool (see "OS sandbox for steps of a user's run").
+- The Claude token kept by `scf auth set-token` (#977) is a generic password item of the Mac account, service `spaghetti-code-foundry`, account `claude-oauth-token`. Anyone who runs commands as that account can read it (for example with `security find-generic-password -w`). The Keychain lookups of a sandboxed step are denied, but every Claude step on `anthropic` still gets the value as `CLAUDE_CODE_OAUTH_TOKEN` when no variable is set, so the agent's shell tool can read it, as it can read a token variable. The value is never written to a file, the audit log, a log line or an error; the time it was set is in `ai-token.json` and holds no secret. A Keychain problem gives no token and one log line. Do not set the token for a user account you do not trust with it.
 - Global redaction uses every account's secrets on every answer. It is not only protection: a short token such as a common word is replaced in everyone's answers and confirms a guess of another account's secret (SR-O10).
 - The Slack webhook is shown to admins, and `GET /api/since` uses the server's login (SR-O9).
 - The agent's own provider key is still visible to the agent's shell tool unless the agent CLI hides it (left open from SR-O2).
@@ -454,6 +455,41 @@ move the install's retries, and only until the 7-day limit of the push. Nothing 
   the totals over time can see which changes come from one install while few installs share.
 - The access log of the web server in front of the receiver is a deployment setting that the code cannot check.
 - The endpoint can still be changed through `PUT /api/config` (see "Shared metrics push (#889)" above).
+
+## Ask Foundry investigation (#970)
+
+Ask Foundry can look up the asker's runs while it answers (`src/help/investigate.ts`, `src/help/tools.ts`, `src/server/help-tools.ts`).
+
+- **No tools in a model call.** A model call never has a tool of its own. The model can only write a short JSON request for one of the seven look-ups; the server checks it and carries it out, or refuses it.
+- **A fixed, read-only list.** Only `list_runs`, `show_run`, `step_log`, `failing_tests`, `issue`, `issue_pulls` and `github_status` exist. `list_runs` and `show_run` map to the `GET` route for runs; the log look-ups are in "Ask Foundry log look-ups (#971)" below; the issue look-ups map to `GET your-turn/detail` and, with `github_status`, are in "Ask Foundry GitHub look-ups and status page (#973)" below. `github_status` reads only a public page and has no route. For every other look-up the server checks the route rule (`findRule`, `authorize`) for the account that asks now, not for the account that asked earlier; the run list uses the same scoping as `GET runs`. A request with another name, an extra key, a bad id or a bad date is refused before anything is read. Refused names are never repeated to the model: the next prompt holds fixed words only.
+- **One answer for no access.** An unknown run and another account's run give the same result, so a look-up cannot tell them apart. The result leaves out the cost, the model, the run folder and the owner.
+- **Guarded, capped results.** Each value from a run (step errors, issue titles, task lines) is guarded on its own before it reaches the model: a secret is removed, and text that reads like an instruction is held back. The note in the tool log is guarded again and cut to a fixed length. A source that a read limit cuts or drops is named as such. Excerpts stay in the JSON part of the prompt; a reply may cite only the sources the server gave it.
+- **Cost, time and daily budget.** The per-call cost (`max_cost_usd_per_turn`), the time of one call (`timeout_seconds`), the question's limits (`max_rounds`, `max_seconds`, `max_cost_usd`) and the daily budget (`daily_budget_usd`) are checked before every model call. The cap of each call is the smaller of what is left of the question and of the day. Spend of another source between two calls counts. A used-up daily budget ends the question; the last call that has to answer is not made in that case.
+- **Stop and pause.** A stop or a pause ends the answer: no further model call, no further look-up and no accepted answer, and the temporary folder of each call is removed.
+- **Remaining risk.** Turns that run at the same time can each see the same daily amount left and go past it together, and the model CLI can go slightly past its own cap. Model-chosen look-ups cross the permission boundary only inside the asker's own rights; a misled model can read only the runs, issues and pull requests that the asker may read.
+
+## Ask Foundry GitHub look-ups and status page (#973)
+
+Ask Foundry can read an issue, its pull requests and GitHub's public status while it answers (`src/server/help-github.ts`, `src/server/help-github-status.ts`, `src/help/guard.ts` `guardedLine`, `src/stories/github-store.ts`).
+
+- **Who may read an issue.** The `issue` and `issue_pulls` look-ups follow the rule of `GET your-turn/detail`: a user reads only a repository the user owns (`ownsRepo`). An unknown repository and another person's repository get the same answer. The repository's own GitHub sign-in is used, never the server's login for a user; a repository that uses the server's login is refused. A local project has no issue on GitHub and no pull request, and is answered as such.
+- **Only read calls, with checked values.** The `gh` calls are `issue view` (fields `number,title,state,labels,comments` and `closedByPullRequestsReferences`), `pr list` with `--head` and a pull request's `api` GET, and the timeline `api` GET of an issue. The store accepts only these forms (`isLookUpCall`); a number is a checked integer and a branch name must match `BRANCH_PATTERN` (no leading `-`, no `..`). Issue text never goes into a command line. No token reaches the model call, and the `gh` environment is the repository's own.
+- **Comments and titles are untrusted.** Each text from GitHub (title, label, comment, branch, check name) passes `guardedLine` on its own: the whole original text is checked with its line breaks first, then made one line, and it is checked again after the flattening. A secret is removed. Text that reads like an order is replaced by `(held back)`. A text too long to check is held back as a whole.
+- **Capped reads.** At most 5 pull requests are shown, the timeline is read for at most 3 pages, and at most 6 comments are shown (default 5). Each source handed to the model is split into small pieces of whole entries; a source that is held back or cut is named in the look-up's note.
+- **Outside address.** `github_status` reads one fixed address (`https://www.githubstatus.com/api/v2/summary.json`) with no token, no cookie and no redirect (`redirect: "error"`). The time limit of 5 seconds covers the headers and the body together, and the body is limited to 512 KB while it is read. An unreachable or late page, or an unreadable answer, gives one fixed note and no source. Every field of the page is validated and treated as untrusted text.
+- **Known limits.** The linked pull requests come from `closedByPullRequestsReferences`; its shape was tested only against the fake `gh`, so a field that is missing is reported as "manual links not read" and an entry of another shape is skipped. Two comments that together read like an order can be held back as one source; nothing unsafe is shown, but the comments are not shown either.
+- **Not yet covered.** `list_runs` and `show_run` still make their text one line before the check, so a line that reads like `system:` could pass; this is a follow-up to #973.
+
+## Ask Foundry log look-ups (#971)
+
+Ask Foundry can read the log of one step (`step_log`) and the failing tests of a run (`failing_tests`) while it answers (`src/server/help-log-tools.ts`, `src/help/log-read.ts`). **Log text now goes to the model**, which it did not do before: this is the new exposure.
+
+- **Same rule as the transcript route.** A log look-up passes the rule of `GET runs/:id/transcript/:n` for the account as it is now. A role that may not read a transcript gets the fixed sentence "Refused: your role may not read the logs of a run." The asker must also own the run (archived runs included), also for an administrator; another account's run gets the same answer as an unknown one.
+- **Path inside the run folder.** The log path is checked as written and again after it is resolved (real path, and the file actually opened). A log outside the run folder is refused with a fixed sentence, and a missing log gets a fixed answer.
+- **Bounded reads.** A tail reads at most 128 KB from the end; a search or a test log streams at most 4 MB and stops at the cap. A read never loads a whole log, and the window is the only text the look-up sees.
+- **Guard before cut and numbering.** Lines are made readable, private key blocks are masked over the whole window, and secrets are removed (`guard.ts`, with `help.sensitive_patterns`, and the `keepLines` option so removals keep the line numbers) before any line is cut or numbered. Lines that read like an order are held back. A window that is cut at its edge is checked with the context beside the edge, so a secret split by the cap is still removed.
+- **Fixed notes.** The tool note holds only fixed words and numbers; the search text is guarded before it is used. A line is cut to a fixed length.
+- **Remaining risk.** The guard recognises known kinds of secret and the patterns that the administrator configured. A secret of a kind it does not know, in a log the asker may read, reaches the model and the model provider as text. Lines that an answer cites are only those the server gave it.
 
 ## Open findings
 
