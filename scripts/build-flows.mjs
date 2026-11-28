@@ -879,11 +879,16 @@ write("issue-plan", {
   // twice, end the run (tools/test-env writes the reason for the engine).
   const DOCKER_UP = 'node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1';
   const REALLY_RAN = 'node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1';
+  // The time of each test file goes to <run-dir>/test-times.json (tools/test-times.mjs), read from the report the tests
+  // wrote; a runner that knows FACTORY_TEST_REPORT_DIR writes it there. It never changes the step's result.
+  const REPORT_DIR = 'export FACTORY_TEST_REPORT_DIR="{{run.dir}}"';
+  const TEST_TIMES = 'node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true';
   const testsRunFull = [
     'git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers',
     'cmd="$FACTORY_VAR_TEST_CMD"',
     'if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi',
     'if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi',
+    REPORT_DIR,
     'marker="{{run.dir}}/tests.marker"; touch "$marker"',
     'echo "\\$ $cmd"',
     DOCKER_UP,
@@ -891,6 +896,7 @@ write("issue-plan", {
     'tail -150 "{{run.dir}}/tests.log"',
     'echo; echo "=== summary ==="',
     '{ "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"',
+    TEST_TIMES,
     REALLY_RAN,
     'exit "$code"',
   ].join("\n");
@@ -915,6 +921,7 @@ write("issue-plan", {
     'cmd="$FACTORY_VAR_TEST_CMD"',
     'if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi',
     'if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi',
+    REPORT_DIR,
     'marker="{{run.dir}}/tests.marker"; touch "$marker"',
     // tested-v2: only runs that check the tests really ran write here (see TESTED_DIR in src/self-update-tests.ts)
     'passed_dir="{{run.dir}}/../../tested-v2"; key=""',
@@ -930,6 +937,7 @@ write("issue-plan", {
     '  tail -150 "{{run.dir}}/tests.log"',
     '  echo; echo "=== summary ==="',
     '  { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"',
+    '  ' + TEST_TIMES,
     '  ' + REALLY_RAN,
     '  # Remember a pass of a clean tree (it must still be clean: the tests may not have changed tracked files).',
     '  if [ "$code" -eq 0 ] && [ -n "$key" ] && [ -z "$(git status --porcelain 2>/dev/null)" ]; then mkdir -p "$passed_dir" && echo "run $FACTORY_RUN_ID, $(date -u +%Y-%m-%dT%H:%MZ)" > "$passed_dir/$key"; fi',
@@ -973,6 +981,8 @@ write("issue-plan", {
     '  if [ "$code" -ne 0 ] && node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code"; then',
     '    tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="',
     '    { "$FACTORY_TOOLS/test-summary" "$marker"; echo "result: FAILED (exit $code) — tests that failed before still fail; the whole suite did not run"; } | tee "{{run.dir}}/last-tests.txt"',
+    // This run ends the step here, so its times are kept now (a passing one is followed by the whole suite).
+    '    ' + TEST_TIMES,
     '    ' + REALLY_RAN,
     '    exit 1',
     '  fi',

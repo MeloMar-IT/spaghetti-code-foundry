@@ -1,0 +1,29 @@
+{
+  "numTotalTests": 3,
+  "testResults": [
+    {
+      "name": "/work/repo/tests/shared.test.ts",
+      "status": "passed",
+      "startTime": 1000,
+      "endTime": 1500,
+      "assertionResults": [{ "status": "passed", "duration": 500 }]
+    },
+    {
+      "name": "/work/repo/tests/shared.test.ts",
+      "status": "failed",
+      "startTime": 2000,
+      "endTime": 2250,
+      "assertionResults": [
+        { "status": "passed", "duration": 100 },
+        { "status": "failed", "duration": 150 }
+      ]
+    },
+    {
+      "name": "/work/repo/tests/other.test.ts",
+      "status": "passed",
+      "startTime": 3000,
+      "endTime": 3100,
+      "assertionResults": [{ "status": "passed", "duration": 100 }]
+    }
+  ]
+}
