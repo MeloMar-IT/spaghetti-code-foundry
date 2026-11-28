@@ -4733,6 +4733,7 @@ flowchart LR
   not run. If they pass, the whole suite runs as before, and a story still merges only after a passing
   full run. A run that passes clears the list. When the test command is not a known runner, or the
   list has no usable target (or more than 50), the step runs the whole suite as before.
+- **Time of each test file (#988).** Every test step writes `test-times.json` to the run folder: one entry per test file, slowest first, with `file`, `tests`, `time` (seconds) and `result` (`passed`, `failed` or `skipped`), and a `total` with the sums and the worst result. The Foundry reads the report that the tests of this step wrote: a JUnit XML report (`TEST-*.xml` or `junit*.xml`), or a vitest or jest JSON report. Under the Foundry, the vitest run writes its JSON report there too, next to the usual output, which does not change. For pytest's default output, the file is worked out from the test class name. Without a report nothing is written. A report that cannot be read prints one `test-times:` line. The file never changes the step's result or exit code.
 - **Tests that did not really run are never green.** A test step first checks Docker when its tests
   need it: a Testcontainers or Docker Compose dependency in a build file (up to 3 folders deep), or a
   `docker` command in `test_cmd`. If Docker does not answer, on macOS the Foundry starts Docker
