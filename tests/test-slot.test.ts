@@ -76,6 +76,55 @@ describe("tools/test-slot", () => {
     expect(existsSync(join(d, "slot-1"))).toBe(true); // the other holder keeps its slot
   });
 
+  describe("an agent's own run (FACTORY_TEST_SLOT_AGENT)", () => {
+    const go = (d: string, mode: string, extra: Record<string, string> = {}) =>
+      spawnSync(tool, [d, "sh", "-c", 'echo "ran a=${FACTORY_TEST_SLOT_AGENT:-}"'], { env: env({ FACTORY_VAR_TEST_SLOTS: "1", FACTORY_TEST_SLOT_WAIT_SEC: "0", FACTORY_TEST_SLOT_AGENT: mode, ...extra }), encoding: "utf8" });
+    const heldWorkspace = () => {
+      const d = dir();
+      mkdirSync(join(d, "workspaces", "team-a", "slot-1"), { recursive: true });
+      writeFileSync(join(d, "workspaces", "team-a", "slot-1", "pid"), String(process.pid));
+      return d;
+    };
+    const WS = { FACTORY_WORKSPACE: "team-a", FACTORY_WORKSPACE_TEST_SLOTS: "1" };
+
+    it("full: does not run when no slot comes free in time; the holder keeps its slot", () => {
+      const d = held();
+      const r = go(d, "full");
+      expect(r.status).toBe(75);
+      expect(r.stdout).not.toContain("ran");
+      expect(r.stderr).toContain("the full test run did not start");
+      expect(readdirSync(d)).toEqual(["slot-1"]);
+    });
+
+    it("full: still runs when the slots folder cannot be made, or with a free slot, and does not pass the variable on", () => {
+      const blocker = join(dir(), "file");
+      writeFileSync(blocker, "x");
+      const r = go(join(blocker, "slots"), "full");
+      expect(r.stdout).toContain("running without a slot");
+      expect(r.stdout).toContain("ran a=\n");
+      expect(r.status).toBe(0);
+      expect(go(dir(), "full").stdout).toBe("ran a=\n");
+    });
+
+    it("narrow: runs at once and takes no slot, also when the machine or the workspace slot is taken", () => {
+      const d = held();
+      const r = go(d, "narrow", { FACTORY_TEST_SLOT_WAIT_SEC: "30" });
+      expect(r.stdout).toBe("ran a=\n");
+      expect(r.status).toBe(0);
+      expect(readdirSync(d)).toEqual(["slot-1"]);
+      const w = heldWorkspace();
+      expect(go(w, "narrow", { ...WS, FACTORY_TEST_SLOT_WAIT_SEC: "30" }).stdout).toBe("ran a=\n");
+      expect(readdirSync(w)).toEqual(["workspaces"]);
+    });
+
+    it("without a known mode nothing changes: it runs anyway; the workspace limit holds without a mode and in full mode", () => {
+      const r = go(held(), "bogus");
+      expect(r.stdout).toContain("running anyway");
+      expect(r.stdout).toContain("ran");
+      for (const mode of ["", "full"]) expect(go(heldWorkspace(), mode, WS).status).toBe(75);
+    });
+  });
+
   it("with 0 slots there is no limit and no folder", () => {
     const d = join(dir(), "none");
     const r = spawnSync(tool, [d, "sh", "-c", "echo free"], { env: env({ FACTORY_VAR_TEST_SLOTS: "0" }), encoding: "utf8" });
@@ -232,17 +281,23 @@ describe.concurrent("tools/test-slot time limit", () => {
     }
   });
 
-  it("remembers a detached process across two calls with the track file; the limit of the second call stops it", async () => {
+  it("remembers a detached process across two calls with the track file; the limit of the second call stops it", { timeout: 30_000 }, async () => {
     const d = dir();
     const w = tmp();
     const track = join(w, "track");
+    // A ps that says when two of its tables held the grandchild. The tracker reads one table at a time, so when the
+    // second one is read, it has noted the grandchild from the first.
+    const markPs = join(w, "ps");
+    writeFileSync(markPs, `#!/bin/sh\nt=$(ps "$@") || exit 1\ng=$(cat ${w}/gc 2>/dev/null)\nif [ -n "$g" ] && printf '%s\\n' "$t" | grep -q "^ *$g "; then\n  if [ -f ${w}/once ]; then : > ${w}/twice; else : > ${w}/once; fi\nfi\nprintf '%s\\n' "$t"\n`);
+    chmodSync(markPs, 0o755);
     let gc: number | undefined;
     try {
       // call 1 has no limit; its command stays up until the tracker has noted the grandchild (the track file is written at exit)
-      const first = run(d, ["node", "-e", parent], { FACTORY_TEST_SLOT_TRACK_FILE: track, FACTORY_TEST_SLOT_TRACK_MS: "100", CHILD: `echo $$ > ${w}/gc; exec sleep 60`, PIDF: join(w, "p"), GO: join(w, "go") });
+      const first = run(d, ["node", "-e", parent], { FACTORY_TEST_SLOT_TRACK_FILE: track, FACTORY_TEST_SLOT_TRACK_MS: "100", FACTORY_TEST_SLOT_PS: markPs, CHILD: `echo $$ > ${w}/gc; exec sleep 60`, PIDF: join(w, "p"), GO: join(w, "go") });
       gc = await pidOf(join(w, "gc"));
       await pidOf(join(w, "p"));
-      await new Promise((r) => setTimeout(r, 600)); // several polls of 100 ms
+      for (let i = 0; i < 800 && !existsSync(join(w, "twice")); i++) await new Promise((r) => setTimeout(r, 25));
+      expect(existsSync(join(w, "twice"))).toBe(true);
       writeFileSync(join(w, "go"), "");
       expect((await first).code).toBe(0);
       expect(readFileSync(track, "utf8")).toMatch(new RegExp(`^${gc} `, "m"));
@@ -259,9 +314,11 @@ describe.concurrent("tools/test-slot time limit", () => {
   it("keeps stopping until a detached child that ignores TERM is confirmed and killed, when ps is slow and the group dies at once", { timeout: 30_000 }, async ({ onTestFinished }) => {
     const d = dir();
     const w = tmp();
-    // a ps that answers after 0.5 s (under the 1.5 s and 2 s reads the tool makes)
+    // a ps that answers after 0.2 s: slower than the group takes to die, and well inside every read the tool makes. The
+    // shortest is the one after SIGKILL: the signal goes out at 5 s and the stop ends at 6 s. 0.5 s left too little of
+    // that second for the real ps (and the shell) on a busy machine.
     const slowPs = join(w, "ps");
-    writeFileSync(slowPs, '#!/bin/sh\nsleep 0.5\nexec ps "$@"\n');
+    writeFileSync(slowPs, '#!/bin/sh\nsleep 0.2\nexec ps "$@"\n');
     chmodSync(slowPs, 0o755);
     // a cleanup per test (these tests run at the same time): the whole groups, whatever the result
     const procs = new Watched();
@@ -269,8 +326,9 @@ describe.concurrent("tools/test-slot time limit", () => {
     procs.file(join(w, "gc"));
     procs.file(join(w, "p"));
     // the parent dies on TERM at once; the child keeps running in its own group and ignores TERM. The limit leaves the
-    // child time to start on a busy machine: a child that only starts after the tool's last look can never be found.
-    const r = await run(d, ["node", "-e", parent], { FACTORY_TEST_SLOT_LIMIT_SEC: "3", FACTORY_TEST_SLOT_PS: slowPs, CHILD: `trap "" TERM; echo $$ > ${w}/gc; exec sleep 60`, PIDF: join(w, "p") });
+    // child time to start, and the tool time for several looks (one every 2 s), on a busy machine: a child that no look
+    // has seen while the parent lived can never be found. With 3 s there was one look, with about 1 s for the slow ps.
+    const r = await run(d, ["node", "-e", parent], { FACTORY_TEST_SLOT_LIMIT_SEC: "12",FACTORY_TEST_SLOT_PS: slowPs, CHILD: `trap "" TERM; echo $$ > ${w}/gc; exec sleep 60`, PIDF: join(w, "p") });
     const gc = await pidOf(join(w, "gc"));
     const p = await pidOf(join(w, "p"));
     expect(r.code).toBe(124);
