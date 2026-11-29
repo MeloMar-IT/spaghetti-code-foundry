@@ -377,6 +377,8 @@ const selfUpdate: Detector = {
   },
 };
 
+export { selfUpdate as selfUpdateDetector };
+
 /** How long a growth that the bug stories took over is still shown. */
 const MEMORY_SHOWN_MS = 24 * HOUR;
 
