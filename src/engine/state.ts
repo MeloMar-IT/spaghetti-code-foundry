@@ -259,6 +259,8 @@ export interface RunBrief {
   updatedAt: string;
   /** `vars.github_repo` and `vars.issue` of the run, when it has them. */
   githubRepo?: string;
+  /** `vars.repo_id` of a local project (no GitHub repository), when it has one. */
+  repoId?: string;
   /** True when run.json has archivedAt. */
   archived?: boolean;
   /** `timeLimits` of the run, when it has them. */
@@ -554,7 +556,7 @@ export function noteRunWritten(runDir: string, run: object, o: { stat?: boolean 
 }
 
 function briefFrom(s: RunSummary, id: string, mtimeMs: number): RunBrief {
-  return { runId: s.runId, flow: s.flow, status: s.status, startedAt: s.startedAt, finishedAt: s.finishedAt, source: s.source, owner: s.owner, runDir: s.runDir, dirName: id, updatedAt: new Date(Math.round(mtimeMs)).toISOString(), ...(typeof s.vars?.github_repo === "string" ? { githubRepo: s.vars.github_repo } : {}), ...(typeof s.archivedAt === "string" ? { archived: true } : {}), ...(typeof s.vars?.issue === "string" ? { issue: s.vars.issue } : {}), ...(Array.isArray(s.timeLimits) ? { timeLimits: s.timeLimits } : {}), ...(typeof s.vars?.pr === "string" ? { pr: s.vars.pr } : {}), ...(typeof s.vars?.ci_run === "string" ? { ciRun: s.vars.ci_run } : {}), ...(typeof s.vars?.chore_day === "string" ? { choreDay: s.vars.chore_day } : {}), ...(typeof s.vars?.chore_watcher === "string" ? { choreWatcher: s.vars.chore_watcher } : {}), ...(taskLineOf(s.task) !== undefined ? { taskLine: taskLineOf(s.task) } : {}), ...(issueTitleOf(s) !== undefined ? { issueTitle: issueTitleOf(s) } : {}), ...(s.autonomy !== undefined ? { autonomy: s.autonomy } : {}), ...(s.localTest ? { localTest: true as const } : {}), ...(typeof s.workspace === "string" ? { workspace: s.workspace } : {}), ...((s.status === "failed" || s.status === "cancelled") && /^interrupted\b/.test(s.reason ?? "") ? { interrupted: true as const } : {}) };
+  return { runId: s.runId, flow: s.flow, status: s.status, startedAt: s.startedAt, finishedAt: s.finishedAt, source: s.source, owner: s.owner, runDir: s.runDir, dirName: id, updatedAt: new Date(Math.round(mtimeMs)).toISOString(), ...(typeof s.vars?.github_repo === "string" ? { githubRepo: s.vars.github_repo } : {}), ...(typeof s.vars?.repo_id === "string" && !s.vars?.github_repo ? { repoId: s.vars.repo_id } : {}), ...(typeof s.archivedAt === "string" ? { archived: true } : {}), ...(typeof s.vars?.issue === "string" ? { issue: s.vars.issue } : {}), ...(Array.isArray(s.timeLimits) ? { timeLimits: s.timeLimits } : {}), ...(typeof s.vars?.pr === "string" ? { pr: s.vars.pr } : {}), ...(typeof s.vars?.ci_run === "string" ? { ciRun: s.vars.ci_run } : {}), ...(typeof s.vars?.chore_day === "string" ? { choreDay: s.vars.chore_day } : {}), ...(typeof s.vars?.chore_watcher === "string" ? { choreWatcher: s.vars.chore_watcher } : {}), ...(taskLineOf(s.task) !== undefined ? { taskLine: taskLineOf(s.task) } : {}), ...(issueTitleOf(s) !== undefined ? { issueTitle: issueTitleOf(s) } : {}), ...(s.autonomy !== undefined ? { autonomy: s.autonomy } : {}), ...(s.localTest ? { localTest: true as const } : {}), ...(typeof s.workspace === "string" ? { workspace: s.workspace } : {}), ...((s.status === "failed" || s.status === "cancelled") && /^interrupted\b/.test(s.reason ?? "") ? { interrupted: true as const } : {}) };
 }
 
 export const runFile = (runDir: string) => join(runDir, "run.json");
