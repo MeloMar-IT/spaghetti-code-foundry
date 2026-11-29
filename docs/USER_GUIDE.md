@@ -4467,6 +4467,29 @@ scf resume <run-id> --from merge_develop
 baseline on `main` for a release is not changed. You cannot switch the baseline check off for a
 repository with this.
 
+#### Test rules for fix agents
+
+The fix steps of a story (`fix_tests`, `fix_tests_1`) and the `address_review` steps that act on
+review comments get the same short section, "Rules for tests", in their prompt. It holds what the
+Foundry learned from its own test suite, so that agents in every repository fix the cause and not
+the symptom:
+
+- Before raising a timeout, run the failing test file alone. If it passes alone, the failure is
+  load, not code: the agent says so and does not change the timeout. If the file cannot be run
+  alone, the agent skips this check, says why, and goes on with the fix.
+- A test helper does not start a new process for each call when an in-process fake works.
+- Tests never write to the real Keychain, home folder or user settings: they use a temporary home
+  folder and fakes.
+- A test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when
+  it fails.
+- A test that checks timing uses a generous limit or a fake clock.
+
+The section gives example commands for vitest, jest, pytest, Gradle and Maven. It works for any test
+runner: a runner-specific command that does not apply is simply not used. The section never stops a
+story by itself. The prompts of these steps stay under their size limits. The section is defined
+once in `scripts/build-flows.mjs` (`TEST_RULES`) and is generated into `flows/issue-gitflow.yaml` and
+`flows/issue-code-daily.yaml`.
+
 #### A red base branch
 
 When the tests on the base branch fail, every new story would stop at the same place. The Foundry

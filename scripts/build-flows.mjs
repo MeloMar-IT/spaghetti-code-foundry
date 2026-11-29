@@ -385,6 +385,18 @@ const CODING_TOOLS = [
   "Bash(ls*)", "Bash(find *)", "Bash(grep *)", "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(wc *)",
 ];
 const RUN_HINT = "You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}";
+// Lessons from this repository's own test suite (#979, #981, #982, #985, #923), for fix agents in every repository.
+const TEST_RULES = [
+  "Rules for tests (for every test runner):",
+  "- Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,",
+  "  `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).",
+  "  If it passes alone, it is load, not code: say so and don't change the timeout.",
+  "  If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.",
+  "- In a test helper, don't start a new process for each call when an in-process fake works.",
+  "- Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.",
+  "- The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.",
+  "- A test that checks timing uses a generous limit or a fake clock.",
+].join("\n");
 
 // ── Label-driven pipeline: issue-plan → issue-code-daily → daily-pr ──
 // Watchers move issues through labels (e.g. Factory_ready → Factory_planned → Factory_code → Factory_done).
@@ -1014,6 +1026,8 @@ write("issue-plan", {
         "change a test only if the test itself is wrong, and say so.",
         RUN_HINT,
         "",
+        TEST_RULES,
+        "",
         `{{steps.${id}.output}}`,
       ].join("\n"),
       on_success: id,
@@ -1048,6 +1062,8 @@ write("issue-plan", {
       prompt: [
         "A reviewer (Codex) looked at your changes. Fix every point you agree with. For points you",
         "disagree with, explain why in one line each. Keep tests passing; don't write docs yet.",
+        "",
+        TEST_RULES,
         "",
         `{{steps.review_${n}.output}}`,
       ].join("\n"),
