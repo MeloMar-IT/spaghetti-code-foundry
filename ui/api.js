@@ -297,6 +297,7 @@ export const api = {
   clarity: () => req("GET", "/api/clarity"),
   board: () => req("GET", "/api/board"),
   stats: () => req("GET", "/api/stats"),
+  testTimes: () => req("GET", "/api/test-times"),
   /** `params`: { repo, flow, model, policy, days }; only the ones that are set, in that order. */
   outcomes: (params) => {
     const p = params ?? {};
