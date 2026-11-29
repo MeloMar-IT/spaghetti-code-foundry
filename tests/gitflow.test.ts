@@ -609,7 +609,7 @@ describe("gitflow pipeline", () => {
     const reused = again.history.find((h) => h.id === "verify")!.output;
     expect(reused).toContain("not run again");
     expect(reused).toContain("CHECKS: yes");
-  });
+  }, 180_000); // a pipeline run and four release runs: about 35 s alone, over the 60 s default on a busy machine
 
   it("creates the release pull request as a draft when the checks fail", async () => {
     issues(5);

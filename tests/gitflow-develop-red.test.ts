@@ -94,7 +94,7 @@ describe("gitflow: a red merge gives up develop", () => {
     const fix = gh.remoteGit("log", "--format=%H", "--grep=Fix #6 after merging into develop", "develop").trim();
     expect(fix).not.toBe(""); // the fix commit is part of develop
     expect(locks()).toBe("");
-  });
+  }, 180_000); // two pipeline runs: about 35 s alone, over the 60 s default on a busy machine
 
   it("gives up after 2 fix attempts that did not make it green: develop is not changed, the work stays on the feature branch", async () => {
     process.env.FAKE_FIX_NOOP = "1";
