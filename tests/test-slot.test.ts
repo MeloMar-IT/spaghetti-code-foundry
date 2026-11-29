@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
 import { Watched } from "./helpers/stray-procs.js";
 import { stubbornArgs } from "./helpers/stray-tag.js";
+import { waitForFile } from "./helpers/gate-wait.js";
 
 const tool = resolve("tools/test-slot");
 const env = (extra: Record<string, string> = {}) => ({ ...process.env, FACTORY_TEST_SLOT_POLL_MS: "50", ...extra });
@@ -203,6 +204,163 @@ describe("tools/test-slot", () => {
       expect(readdirSync(waits)).toEqual([file.slice(waits.length + 1)]);
       expect(statSync(file).mtimeMs).toBeGreaterThan(first);
     });
+  });
+});
+
+describe("tools/test-slot: taking over a stale slot (#1029)", () => {
+  const OLD_START = "Mon Jan  1 00:00:00 2001";
+  const strict = (extra: Record<string, string> = {}) => env({ FACTORY_VAR_TEST_SLOTS: "1", FACTORY_TEST_SLOT_WAIT_SEC: "0", FACTORY_TEST_SLOT_STRICT: "1", ...extra });
+  const go = (d: string, extra: Record<string, string> = {}, args = ["echo", "ran"]) => spawnSync(tool, [d, ...args], { env: strict(extra), encoding: "utf8" });
+  /** A slots folder whose slot-1 has these files. */
+  const slotWith = (files: Record<string, string>) => {
+    const d = dir();
+    mkdirSync(join(d, "slot-1"));
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(d, "slot-1", name), text);
+    return d;
+  };
+  const age = (path: string) => {
+    const old = new Date(Date.now() - 31_000);
+    utimesSync(path, old, old);
+  };
+  const oneLine = (text: string) => text.trim().replace(/\s+/g, " ");
+  const lstart = (pid: number) =>
+    oneLine(spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { env: { ...process.env, LC_ALL: "C", TZ: "UTC0" }, encoding: "utf8" }).stdout);
+  const expectTaken = (d: string, r: { stdout: string; status: number | null }) => {
+    expect(r.stdout).toBe("ran\n");
+    expect(r.status).toBe(0);
+    expect(readdirSync(d)).toEqual([]);
+  };
+
+  it.each(["", "0", "-5", "1.5", "abc", "\n"])("takes over a slot whose pid is %j", (pid) => {
+    const d = slotWith({ pid });
+    expectTaken(d, go(d));
+  });
+
+  it("leaves a new folder without a pid alone, and takes it over after 30 s", () => {
+    const d = slotWith({});
+    expect(go(d).status).toBe(75);
+    expect(existsSync(join(d, "slot-1"))).toBe(true);
+    age(join(d, "slot-1"));
+    expectTaken(d, go(d));
+  });
+
+  it("keeps an old slot whose pid cannot be read", () => {
+    const d = slotWith({});
+    mkdirSync(join(d, "slot-1", "pid")); // reading it fails (also as root), but not with "no such file"
+    age(join(d, "slot-1"));
+    expect(go(d).status).toBe(75);
+    expect(readdirSync(join(d, "slot-1"))).toEqual(["pid"]);
+  });
+
+  it("takes over the slot of a reused pid; the real start time, no start and an empty start keep it", () => {
+    const reused = slotWith({ pid: String(process.pid), start: OLD_START });
+    expectTaken(reused, go(reused));
+    const kept: Record<string, string>[] = [{ start: `${lstart(process.pid)}\n` }, {}, { start: "" }];
+    for (const files of kept) {
+      const d = slotWith({ pid: String(process.pid), ...files });
+      expect(go(d).status).toBe(75);
+      expect(readFileSync(join(d, "slot-1", "pid"), "utf8")).toBe(String(process.pid));
+    }
+  });
+
+  it("records pid and start time, in UTC whatever the TZ, and leaves no temporary file", () => {
+    const d = dir();
+    const probe = 'ls "$0/slot-1"; cat "$0/slot-1/start"; LC_ALL=C TZ=UTC0 ps -o lstart= -p "$(cat "$0/slot-1/pid")"';
+    const lines = go(d, { TZ: "Pacific/Auckland" }, ["sh", "-c", probe, d]).stdout.trim().split("\n").map(oneLine);
+    expect(lines).toHaveLength(4);
+    expect(lines.slice(0, 2)).toEqual(["pid", "start"]);
+    expect(lines[2]).toBe(lines[3]);
+  });
+
+  it("a holder and a waiter with different time zones agree: the slot stays taken", () => {
+    const d = dir();
+    // the command of the holder starts the waiter, so the waiter runs while the slot is held
+    const r = go(d, { TZ: "Pacific/Auckland", W: tool }, ["sh", "-c", 'TZ=America/New_York "$W" "$0" echo inside; echo "code=$?"', d]);
+    expect(r.stdout).toBe("code=75\n");
+  });
+
+  it("without ps a live holder keeps its slot, and a new slot has no start file", () => {
+    const none = { FACTORY_TEST_SLOT_PS: "/nonexistent" };
+    expect(go(slotWith({ pid: String(process.pid), start: OLD_START }), none).status).toBe(75);
+    const d = dir();
+    expect(go(d, none, ["ls", join(d, "slot-1")]).stdout).toBe("pid\n");
+    expect(readdirSync(d)).toEqual([]);
+  });
+
+  it("the same holds for a workspace slot", () => {
+    const d = dir();
+    const slot = join(d, "workspaces", "team-a", "slot-1");
+    mkdirSync(slot, { recursive: true });
+    writeFileSync(join(slot, "pid"), "");
+    const r = go(d, { FACTORY_WORKSPACE: "team-a", FACTORY_WORKSPACE_TEST_SLOTS: "1" });
+    expect(r.stdout).toBe("ran\n");
+    expect(readdirSync(join(d, "workspaces", "team-a"))).toEqual([]);
+  });
+
+  it("does not take over while another process holds the lock; a lock that was left behind is superseded", () => {
+    const d = slotWith({ pid: "" });
+    mkdirSync(join(d, "slot-1.lock.1"));
+    expect(go(d).status).toBe(75);
+    expect(readdirSync(d).sort()).toEqual(["slot-1", "slot-1.lock.1"]);
+    age(join(d, "slot-1.lock.1"));
+    expectTaken(d, go(d)); // the stale lock is superseded by the next one, which is removed again when done
+  });
+
+  it("a stale takeover does not remove a newer lock that another process made", () => {
+    const d = slotWith({ pid: "" });
+    mkdirSync(join(d, "slot-1.lock.1"));
+    age(join(d, "slot-1.lock.1"));
+    mkdirSync(join(d, "slot-1.lock.2")); // the replacement, made by another waiter: fresh, so it is not touched
+    const r = go(d, { FACTORY_TEST_SLOT_WAIT_SEC: "0" });
+    expect(r.status).toBe(75);
+    expect(readdirSync(d).sort()).toEqual(["slot-1", "slot-1.lock.1", "slot-1.lock.2"]); // the newer lock is untouched
+  });
+
+  it("does not remove a slot that names another holder by now", () => {
+    const d = dir();
+    expect(go(d, {}, ["sh", "-c", 'echo 999999 > "$0/slot-1/pid"', d]).status).toBe(0);
+    expect(readFileSync(join(d, "slot-1", "pid"), "utf8")).toBe("999999\n");
+  });
+
+  it("two waiters that saw the same stale holder: only one command is in the slot", { timeout: 30_000 }, async ({ onTestFinished }) => {
+    const d = slotWith({ pid: String(process.pid), start: OLD_START });
+    const w = dir();
+    // A ps that, asked about the old holder, answers only when both waiters have asked. One gets its answer at once; the
+    // other one when the first command is already in the slot, so what it saw is out of date by then. Only the first
+    // question of each waiter is held back.
+    const ps = join(w, "ps");
+    writeFileSync(ps, `#!/bin/sh
+for last; do :; done
+if [ "$last" = "${process.pid}" ] && mkdir "${w}/asked.$PPID" 2>/dev/null; then
+  i=0; while [ "$(ls "${w}" | grep -c '^asked')" -lt 2 ] && [ $i -lt 1200 ]; do sleep 0.02; i=$((i+1)); done
+  if ! mkdir "${w}/first.lock" 2>/dev/null; then
+    ${waitForFile(w, "inside")}
+    : > "${w}/late"
+  fi
+fi
+exec ps "$@"
+`);
+    chmodSync(ps, 0o755);
+    const script = `mkdir "${w}/inside" || : > "${w}/overlap"; ${waitForFile(w, "go")}; rmdir "${w}/inside"`;
+    const outs = ["", ""];
+    const runs = outs.map((_, i) => {
+      const c = spawn(tool, [d, "sh", "-c", script], { env: env({ FACTORY_VAR_TEST_SLOTS: "1", FACTORY_TEST_SLOT_PS: ps }) });
+      c.stdout.on("data", (b: Buffer) => { outs[i] += b.toString(); });
+      return { c, exited: new Promise<number | null>((r) => c.on("exit", (code) => r(code))) };
+    });
+    onTestFinished(() => {
+      writeFileSync(join(w, "go"), "");
+      for (const r of runs) r.c.kill("SIGTERM");
+    });
+    // the late waiter has its out-of-date answer, and one of the two says it waits (or, wrongly, both are inside)
+    const settled = () => existsSync(join(w, "overlap")) || (existsSync(join(w, "late")) && outs.some((o) => o.includes("waiting for a free slot")));
+    for (let i = 0; i < 800 && !settled(); i++) await new Promise((r) => setTimeout(r, 25));
+    expect(settled()).toBe(true);
+    expect(existsSync(join(w, "overlap"))).toBe(false);
+    writeFileSync(join(w, "go"), "");
+    expect(await Promise.all(runs.map((r) => r.exited))).toEqual([0, 0]);
+    expect(existsSync(join(w, "overlap"))).toBe(false);
+    expect(readdirSync(d)).toEqual([]);
   });
 });
 

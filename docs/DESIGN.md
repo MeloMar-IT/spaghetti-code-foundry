@@ -281,6 +281,11 @@ The limits are enforced by the scheduler (`src/queue/scheduler.ts`), not by a se
   fixed so two waiters cannot each hold one and wait for the other. The id is checked against
   `^[a-z0-9][a-z0-9-]{0,39}$` before it is used in a path. A workspace limit is never skipped: when the slot does
   not come free, the command is not run and the tool exits 75.
+  A slot folder holds `pid` (the holder's pid only, written through a rename) and `start` (the holder's start time,
+  `ps -o lstart=` in UTC). A slot is taken over when its pid is not a positive whole number, when it has no pid and
+  is older than 30 s, when the holder is gone, or when the pid now has another start time (reused). A slot that cannot
+  be read, or has no or an empty `start` while its holder is alive, stays held. A takeover runs under `slot-N.lock.<n>`
+  (newest generation only, 30 s stale limit), and a holder removes a slot only while its `pid` is still its own (#1029).
 
 ### Workspace folders (#824)
 
