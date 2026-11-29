@@ -573,7 +573,7 @@ async function main(argv: string[]): Promise<number> {
       // a step of the updater runs in its own process group: it must not outlive the server
       // (the groups of shell steps are killed by the exit hook in steps/process.ts)
       for (const [sig, code] of [["SIGTERM", 143], ["SIGINT", 130]] as const) process.on(sig, () => { updater.stop(); void Promise.all([previewsOf(ctx).stopAll(), ctx.services?.stop()]).finally(() => exitAfterTelemetry(code)); });
-      // other restarts wait while the updater builds
+      // other restarts wait while the updater installs (not while it builds and tests)
       const idle = () => queueIdle() && !updater.busy();
       restartOnNewBuild({
         distDir: dirname(fileURLToPath(import.meta.url)),

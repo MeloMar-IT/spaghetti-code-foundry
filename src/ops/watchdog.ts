@@ -65,7 +65,7 @@ function blockers(hb: Heartbeat, guard: Guard | undefined): { key: string; text:
   const out = guard.items.map((r) => ({ key: `uncut|${r.runId}:${r.step}`, text: `run ${r.runId} is in step ${r.step}` }));
   const more = guard.count - guard.items.length;
   if (more > 0) out.push({ key: out.at(-1)?.key ?? "uncut|unknown:unknown", text: `${more} more run(s) are in a step that must not be cut` });
-  if (guard.updating) out.push({ key: "update", text: "the self-update runs" });
+  if (guard.updating) out.push({ key: "update", text: "the self-update installs a new version" });
   return out;
 }
 

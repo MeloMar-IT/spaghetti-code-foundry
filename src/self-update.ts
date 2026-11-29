@@ -41,7 +41,7 @@ export interface UpdaterOptions {
   drain: () => void;
   beforeExit: () => void;
   log: (m: string) => void;
-  /** Called at every change of `busy()`; when it turns true, before the first step of the work. */
+  /** Called at every change of `busy()` (the install); when it turns true, before the first step of the install. */
   busyChanged?: () => void;
   /** The active runs that are stuck; `all`: every active run is stuck. */
   stuck?: () => { runs: StuckRun[]; all: boolean };
@@ -115,7 +115,7 @@ export class SelfUpdater {
     killSteps();
   }
 
-  /** A step runs (staging or install): other restarts wait. */
+  /** The install runs (in place): other restarts wait. Not while it builds and tests: a restart stops that, and the try runs again. */
   busy(): boolean {
     return this.working;
   }
@@ -399,10 +399,9 @@ export class SelfUpdater {
 
   /**
    * Builds and tests `commit` in a separate worktree, as try `n`. "ok": it passed and `tested` is written. "retry": the tests failed and
-   * `retry` is written. "failed": `failed` is written. "stopped": it was cut off and nothing is written.
+   * `retry` is written. "failed": `failed` is written. "stopped": `stop()` cut it off (no restart waits for it); the try is not counted.
    */
   private async stage(commit: string, n: number): Promise<"ok" | "failed" | "retry" | "stopped"> {
-    this.setWorking(true);
     try {
       updateState((s) => {
         s.tested = undefined;
@@ -430,6 +429,7 @@ export class SelfUpdater {
         return "failed";
       };
       const added = await git(this.dir, ["worktree", "add", "--detach", this.stageDir(), commit]);
+      if (this.stopped) return "stopped"; // stop() does not kill git: a failure that comes after it does not count
       if (!added.ok) return fail("install", added.out);
       const known = await this.known(commit); // before the install: a fresh clone, as the release check sees it
       if (this.stopped) return "stopped";
@@ -463,7 +463,6 @@ export class SelfUpdater {
       } catch {
         // the next staging removes what is left
       }
-      this.setWorking(false);
     }
   }
 
