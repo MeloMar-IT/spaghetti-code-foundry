@@ -20,6 +20,18 @@ describe("failingTests", () => {
     expect(failingTests("   × alone 12ms\n   × again (retry x2)\n   × plain\n")).toEqual(["alone", "again", "plain"]);
   });
 
+  it("reads FAIL and × lines with a project label", () => {
+    for (const label of ["|main| ", "main  "]) {
+      const out = ` FAIL  ${label}tests/a.test.ts > adds\n × ${label}tests/a.test.ts > adds 3ms\n × ${label}tests/b.test.ts > other 2ms (retry x1)\n`;
+      expect(failingTests(out)).toEqual(["tests/a.test.ts > adds", "tests/b.test.ts > other"]);
+    }
+    expect(failingTests("\x1b[41m FAIL \x1b[49m \x1b[46m main \x1b[49m tests/a.test.ts > adds\n")).toEqual(["tests/a.test.ts > adds"]);
+  });
+
+  it("keeps a bare × name with two spaces as it was", () => {
+    expect(failingTests("   × adds  numbers 2ms\n")).toEqual(["adds  numbers"]);
+  });
+
   it("does not add a × name that a FAIL name already has", () => {
     const out = " FAIL  tests/a.test.ts > suite > adds\n   × adds 3ms\n   × alone 2ms\n";
     expect(failingTests(out)).toEqual(["tests/a.test.ts > suite > adds", "alone"]);

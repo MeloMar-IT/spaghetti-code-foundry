@@ -14,6 +14,8 @@ import { activeMutes } from "../monitor/mutes.js";
 import { Monitor, type MonitorStoryResult } from "../monitor/monitor.js";
 import { buildLabelFor, Reporter } from "../monitor/report.js";
 import type { BuiltinSteps } from "../monitor/story.js";
+import { fileUpdateStory, type UpdateStoryResult } from "../monitor/update-story.js";
+import type { UpdateState } from "../self-update-state.js";
 import type { RunSummary } from "../engine/state.js";
 import { type RepoGhIdentity, repoGhIdentity } from "./gh-identity.js";
 import { skillGapReady } from "../skills/gap-issues.js";
@@ -195,25 +197,38 @@ export class WatcherManager {
       log: this.o.log,
       guard: { startedAt: this.o.startedAt, onLogError: (m) => this.o.log(`[${cfg.id}] ${m}`) },
       self: this.self ? { repo: this.self.repo, contains: (c) => selfContains(c) } : undefined,
-      reporter: new Reporter({
-        config: () => this.o.config().monitor,
-        buildLabel: (r) => buildLabelFor(this.o.config().watchers, r),
-        names: (t) => collectNames(t, this.o.config()),
-        builtinSteps: () => this.builtinSteps(),
-        rateLimit: () => this.rate,
-        guard: () => storiesVerdict({ startedAt: this.o.startedAt, cooldownMinutes: this.o.config().monitor.cooldown_minutes }),
-        mutes: (now) => activeMutes(loadGuard(), now),
-        record: (e) => {
-          writeLog(e, { onError: (m) => this.o.log(`[${cfg.id}] ${m}`) });
-          // A made story reaches the activity through the check's actions; only the log gets this line.
-          if (e.event !== "story-made") monitor.act(describeEntry(e));
-        },
-        log: this.o.log,
-      }),
+      reporter: this.makeReporter(cfg.id, (m) => monitor.act(m)),
     });
     this.monitor = { monitor, key: key! };
     monitor.start();
     this.o.log(`[${cfg.id}] monitoring the Foundry every ${cfg.every}`);
+  }
+
+  /** What writes bug stories, for the monitor and the self-update. `target` replaces `monitor.report_to`. */
+  private makeReporter(id: string, act: (msg: string) => void, target?: string): Reporter {
+    return new Reporter({
+      config: () => ({ ...this.o.config().monitor, ...(target ? { report_to: target } : {}) }),
+      buildLabel: (r) => buildLabelFor(this.o.config().watchers, r),
+      names: (t) => collectNames(t, this.o.config()),
+      builtinSteps: () => this.builtinSteps(),
+      rateLimit: () => this.rate,
+      guard: () => storiesVerdict({ startedAt: this.o.startedAt, cooldownMinutes: this.o.config().monitor.cooldown_minutes }),
+      mutes: (now) => activeMutes(loadGuard(), now),
+      record: (e) => {
+        writeLog(e, { onError: (m) => this.o.log(`[${id}] ${m}`) });
+        // A made story reaches the activity through the check's actions; only the log gets this line.
+        if (e.event !== "story-made") act(describeEntry(e));
+      },
+      log: this.o.log,
+    });
+  }
+
+  /** The bug story of a self-update whose tests failed for good; it needs no monitor. Goes to `report_to`, else to the self-update's repository. */
+  async updateStory(state: UpdateState): Promise<UpdateStoryResult> {
+    const cfg = this.o.config();
+    const target = cfg.monitor.report_to ?? cfg.self_update.repo;
+    if (!target) return { ok: false, code: "no_target" };
+    return fileUpdateStory(state, { reporter: this.makeReporter("self-update", (m) => this.monitorAct(m), target), target });
   }
 
   /** When the server started, if it told us. */

@@ -25,6 +25,7 @@ import type { Reporter, StoryNowResult } from "./report.js";
 import { withStory } from "./state.js";
 import { SloInputCache, sloLookbackHours } from "./slo-input.js";
 import { markerHash } from "./story.js";
+import { adoptUpdateStories } from "./update-story.js";
 import { ALL_DETECTORS } from "./work-detectors.js";
 import { chainLists } from "./chains.js";
 import { newestSlotWait } from "../steps/slot-waits.js";
@@ -330,13 +331,14 @@ export class Monitor {
     );
     const sloIn = await this.slo.build(seen.runs, new Map(briefs.map((b) => [b.runDir, b.updatedAt])), start, config);
     const memory = (this.d.memory ?? loadMemoryRecord)();
+    const update = (this.d.selfUpdate ?? loadUpdateState)();
     const found = runDetectors(this.d.detectors ?? ALL_DETECTORS, {
       now: start, asleep, config, runs: seen.runs, watchers: seen.watchers, log: this.d.serverLog?.() ?? [], rate: this.d.rateLimit?.(),
       // A queued story job is not looked at either; the active jobs stay, they fill the slots.
       queue: { ...queue, pending: queue.pending.filter((p) => !isStoryRun({ githubRepo: p.githubRepo, issue: p.issue }, stories)) }, monitorId: this.cfg.id,
       ...(this.wokeAt ? { wokeAt: this.wokeAt } : {}),
       active: seen.active, areaLocks: this.areaLocks(start, activeIds, seen.locks), unlisted: this.waitingUnlisted(start, briefs, seen.watchers, stories), issueLists: this.issueLists(briefs, seen.watchers, stories), lastStart: this.d.scheduler.lastStart?.(), restart: this.d.restart?.(), history,
-      update: (this.d.selfUpdate ?? loadUpdateState)(), memory, measures: sloIn.measures, evidence: sloIn.evidence,
+      update, memory, measures: sloIn.measures, evidence: sloIn.evidence,
     });
     const merged = mergeFindings(stored.findings, found, start, new Set([...freedNow.keys()].map((r) => `orphan-lock|area|${r}`)));
     let findings = merged.findings;
@@ -361,6 +363,8 @@ export class Monitor {
       // The breaker is closed again: stories that were skipped because of it are written to the log again if it reopens.
       if (loaded.ok && !loaded.data.breaker?.open) findings = forgetSkip(findings, "breaker");
     }
+    // A story the self-update filed is known from here on. Last: the marks above are set on the merged objects themselves.
+    if (config.report_to) findings = adoptUpdateStories(findings, update.state, config.report_to);
     saveFindings(findings, file);
     // Acknowledged only once saved (a failed check keeps them). A notice that came in during the check has a newer number and stays.
     for (const [r, n] of freedNow) if (this.freed.get(r) === n) this.freed.delete(r);
@@ -398,19 +402,25 @@ export class Monitor {
         }
       }
     }
+    let filed = 0;
     const wish = this.wish;
     this.wish = undefined;
     if (wish && this.d.reporter?.storyNow) {
       // A wished check makes that one story and nothing else: no "seen again", no other story, no comment, no notes.
       wish.result = await this.makeWished(findings, wish, start, file);
+      if (wish.result.ok && wish.result.made) filed = 1;
     } else if (this.d.reporter) {
       const r = await this.d.reporter.report(findings, start, (f) => saveFindings(keepEarlier(findings, f), file));
       for (const a of r.actions) this.act(a);
       for (const n of r.notes) if (!this.noted.has(n)) this.d.log(`[${this.cfg.id}] ${n}`);
       this.noted = new Set(r.notes);
       this.status.notes = r.notes.length ? r.notes : undefined;
+      filed = r.made ?? 0;
     }
     if (memory && !memory.handed) this.handOverMemory(memory, file, start);
+    // One line per check in the server log (not in the card's recent activity), so it can be seen that the monitor ran.
+    const bugs = config.report_to ? `${filed} bug stories filed` : "no bug stories (monitor.report_to is not set)";
+    this.d.log(`[${this.cfg.id}] check: ${findings.filter((f) => !f.gone).length} findings (${merged.fresh.length} new), ${bugs}`);
     return start.getTime();
   }
 

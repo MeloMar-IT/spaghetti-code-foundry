@@ -10,6 +10,7 @@ import type { LogEntry, Mute, Verdict } from "./guard.js";
 import { muteFor } from "./mutes.js";
 import { bugStoryMade, recordRepair } from "./repair-log.js";
 import { buildStory, fixedComment, hashIn, isFixedComment, markerHash, seenAgainComment, type BuiltinSteps } from "./story.js";
+import { withStoryLock } from "./story-lock.js";
 
 const HOUR = 3_600_000;
 const RANK: Record<Severity, number> = { critical: 0, major: 1, minor: 2 };
@@ -107,6 +108,8 @@ export interface ReportResult {
   actions: string[];
   /** What waits or is wrong, as plain sentences (shown on the monitor's card). */
   notes: string[];
+  /** How many bug stories this check made. */
+  made?: number;
 }
 
 const same = (a: string | undefined, b: string | undefined) => (a ?? "").toLowerCase() === (b ?? "").toLowerCase();
@@ -137,7 +140,13 @@ export class Reporter {
    * circuit breaker) do not apply. The off switch, the mutes, "only once" and the two tries do. Makes at most that one story
    * (or takes up the one that is on GitHub already) and calls `save` with the changed finding. Never throws.
    */
-  async storyNow(input: Finding[], fingerprint: string, now: Date, by: string, save: (f: Finding) => void): Promise<StoryNowResult> {
+  storyNow(input: Finding[], fingerprint: string, now: Date, by: string, save: (f: Finding) => void): Promise<StoryNowResult> {
+    const target = this.d.config().report_to;
+    const make = () => this.makeOne(input, fingerprint, now, by, save);
+    return target ? withStoryLock(target, make) : make();
+  }
+
+  private async makeOne(input: Finding[], fingerprint: string, now: Date, by: string, save: (f: Finding) => void): Promise<StoryNowResult> {
     const no = (code: StoryNowCode): StoryNowResult => ({ ok: false, code });
     const found = input.find((x) => x.fingerprint === fingerprint);
     if (!found) return no("unknown");
@@ -203,10 +212,16 @@ export class Reporter {
     }
   }
 
-  async report(input: Finding[], now: Date, save: (findings: Finding[]) => void): Promise<ReportResult> {
+  report(input: Finding[], now: Date, save: (findings: Finding[]) => void): Promise<ReportResult> {
+    const target = this.d.config().report_to;
+    const check = () => this.reportAll(input, now, save);
+    return target ? withStoryLock(target, check) : check();
+  }
+
+  private async reportAll(input: Finding[], now: Date, save: (findings: Finding[]) => void): Promise<ReportResult> {
     const cfg = this.d.config();
     const target = cfg.report_to;
-    if (!target) return { findings: input, actions: [], notes: [] };
+    if (!target) return { findings: input, actions: [], notes: [], made: 0 };
     const { per_day, per_check } = cfg.report_limits;
     const findings = input.map((f) => ({ ...f }));
     const actions: string[] = [];
@@ -214,6 +229,7 @@ export class Reporter {
     const t = now.getTime();
     const stamp = now.toISOString();
     let touched = false;
+    let made = 0;
     const commit = () => {
       save(findings);
       touched = false;
@@ -228,7 +244,7 @@ export class Reporter {
       }
       for (const f of findings) if (f.report && same(f.report.repo, target) && f.report.muted && !f.gone) notes.push(`Bug story #${f.report.issue} was closed as not planned: no new story until it is reopened.`);
       if (touched) commit();
-      return { findings, actions, notes };
+      return { findings, actions, notes, made };
     };
 
     const seenNow = (f: Finding) => !f.gone && f.lastSeen === stamp;
@@ -418,7 +434,6 @@ export class Reporter {
       queue = queueOf().filter((f) => !unresolved.has(f));
       const allowed = allowedNow();
       const dayLeft = per_day - madeToday();
-      let made = 0;
       let budgetOut = false;
       const names = queue.length ? this.d.names(target) : undefined;
       for (const f of queue.slice(0, allowed)) {

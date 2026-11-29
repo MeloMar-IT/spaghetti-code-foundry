@@ -281,6 +281,11 @@ The limits are enforced by the scheduler (`src/queue/scheduler.ts`), not by a se
   fixed so two waiters cannot each hold one and wait for the other. The id is checked against
   `^[a-z0-9][a-z0-9-]{0,39}$` before it is used in a path. A workspace limit is never skipped: when the slot does
   not come free, the command is not run and the tool exits 75.
+  A slot folder holds `pid` (the holder's pid only, written through a rename) and `start` (the holder's start time,
+  `ps -o lstart=` in UTC). A slot is taken over when its pid is not a positive whole number, when it has no pid and
+  is older than 30 s, when the holder is gone, or when the pid now has another start time (reused). A slot that cannot
+  be read, or has no or an empty `start` while its holder is alive, stays held. A takeover runs under `slot-N.lock.<n>`
+  (newest generation only, 30 s stale limit), and a holder removes a slot only while its `pid` is still its own (#1029).
 
 ### Workspace folders (#824)
 
@@ -2112,7 +2117,7 @@ Everything is in the data folder (`~/.spaghetti-code-foundry`):
 | `red-base.json` | The red base branch state (`version: 1`): per repository and branch, the failing tests of the red commit, the prior commits, the fix story and a `pending` entry. Written in one synchronous step with a rename, so another repository's entry is kept; a broken file reads as no state (`src/red-base.ts`) |
 | `issue-states/` | One file per watched repository: open or closed for each issue with an unfinished run |
 | `issue-lists/` | One file per watched repository: the last full issue list read by the watchers (number, title, state, labels, links, dependencies; no issue text), with `readAt` and `cut`. Written atomically; removed when no watcher is left for the repository |
-| `self-update.json` | The self-update record: `pending` (an install not confirmed yet), `tested`, `retry` (a test failure waiting for the next try: commit, tries, time), `failed` (with `tries` and the failing `tests` after the last try), `updated` |
+| `self-update.json` | The self-update record: `pending` (an install not confirmed yet), `tested`, `retry` (a test failure waiting for the next try: commit, tries, time), `failed` (with `tries` and the failing `tests` after the last try), `updated`, `reports` (up to 20 commits whose tests failed three times, each kept until its bug story exists, with `errors`, `nextAt` and the `story` once filed) |
 | `flows/` | Your own flows (repository flows live in `<repo>/.claude-factory/flows`) |
 
 A save of `config.yaml` edits the file text in place (`src/config-edit.ts`, `editConfigText` in `src/config.ts`): comments and key order stay, only the changed keys are written, and the result is parsed again before it is written. The settings and watcher reads send `X-Config-Version`, the sha256 of the file text; a `PUT /api/config` with a stale version gets 409.
