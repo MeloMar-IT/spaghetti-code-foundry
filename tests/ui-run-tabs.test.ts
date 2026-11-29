@@ -365,6 +365,19 @@ describe("evidencePanel", () => {
     expect(sources.update).toHaveBeenCalledWith({}, prev);
     expect(record.update).toHaveBeenCalledWith({}, prev);
   });
+  it("places the test times after the sources and gives them every update", () => {
+    const parts = ["record", "sources", "tests"].map(() => {
+      const node = el("section");
+      return { node, part: { build: vi.fn(() => node), update: vi.fn() } };
+    });
+    const [record, sources, tests] = parts.map((x) => x.part);
+    const p = mod.evidencePanel({ record, sources, tests });
+    const node = p.build();
+    parts.forEach((x, i) => expect(node.children[i]).toBe(x.node));
+    const prev = { finishedAt: undefined };
+    p.update({}, prev);
+    expect(tests!.update).toHaveBeenCalledWith({}, prev);
+  });
   it("shows the questions of an administrator's stopped run, read from the step that asked", () => {
     const p = mod.evidencePanel();
     const node = p.build();
