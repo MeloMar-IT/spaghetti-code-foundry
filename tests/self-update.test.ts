@@ -11,7 +11,7 @@ import { ConfigSchema } from "../src/config.js";
 import { SelfUpdater } from "../src/self-update.js";
 import { confirmStart, loadUpdateState, readVersion, saveUpdateState, startGuard } from "../src/self-update-state.js";
 import { buildStamp, RESTART_CODE, supervise, type StartGuard } from "../src/supervise.js";
-import { fixture, git, removeFixtures, sha7, STEPS, updater, V1, type Fx } from "./helpers/self-update.js";
+import { fixture, git, installV2, removeFixtures, sha7, STEPS, updater, V1, type Fx } from "./helpers/self-update.js";
 
 vi.setConfig({ testTimeout: 60_000 });
 
@@ -26,17 +26,6 @@ async function until(cond: () => boolean, ms = 10_000) {
 }
 
 afterEach(removeFixtures);
-
-/** Publishes v2, tests it while the queue is busy, then installs it. */
-async function installV2(f: Fx, files: Record<string, string> = { "app.txt": "v2\n" }) {
-  const v2 = f.publish(files);
-  const t = updater(f);
-  t.idle = false;
-  await t.u.tick(true);
-  t.idle = true;
-  await t.u.tick(true);
-  return { v2, t };
-}
 
 describe("self-update: the update path", () => {
   it("builds and tests first, installs when the queue is idle, and confirms the start", async () => {
@@ -325,7 +314,7 @@ describe("self-update: going back", () => {
     await next.u.tick(true);
     expect(f.head()).toBe(v1);
     expect(next.exits).toEqual([]);
-    expect(next.u.view().update?.text).toBe(`An update is waiting (${sha7(v2)}): it did not start healthy and the Foundry went back to ${sha7(v1)}. The Foundry waits for a newer commit on main.`);
+    expect(next.u.view().update?.text).toBe(`An update is waiting (${sha7(v2)}): it did not start healthy and the Foundry went back to ${sha7(v1)}. The Foundry waits for a newer commit on main. Stop and start the Foundry once, so that it can try a failed start again. "scf update retry" tries it again.`);
   });
 
   it("goes back when the new version does not answer in time", async () => {
@@ -401,7 +390,7 @@ describe("self-update: going back", () => {
     expect(await confirm(stamp)).toBe(false); // HEAD is not the installed commit
     expect(f.state().pending).toBeDefined();
     saveUpdateState({ pending: { from: v1, to: v2, phase: "installed", stamp } }, f.file);
-    expect(await confirmStart("http://127.0.0.1:1", { stamp, log, dir: f.install, file: f.file, fetch: async () => false })).toBe(false); // no answer
+    expect(await confirmStart("http://127.0.0.1:1", { stamp, log, dir: f.install, file: f.file, fetch: async () => false, untilMs: 0 })).toBe(false); // no answer
     expect(f.state().pending).toBeDefined();
     expect(await confirm(stamp)).toBe(true);
   });

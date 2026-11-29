@@ -5,12 +5,29 @@ import {
   APP_BROKEN_RUN, APP_FAILED_RUN, APP_NOT_INSTALLED_RUN, APP_NOT_SET_UP_RUN, APP_RATE_LIMIT_RUN, APP_REFUSED_RUN, APP_TOKEN_EXPIRED, APP_UNREACHABLE_RUN,
   DEPLOY_KEY_NO_GH, KEY_NOT_READY, KEY_REFUSED_RUN, NO_COMMIT_IDENTITY, SIGN_IN_NOT_REMOVED,
 } from "../src/engine/guards.js";
-import { errorLine, explainError, isCantReachGitHub, isTemporaryGitHubError, isTimedOut, type ErrorAbout } from "../src/errors.js";
+import { RESTART_INTERRUPTED } from "../src/engine/running.js";
+import { errorLine, explainError, isCantReachGitHub, isRestartStop, isTemporaryGitHubError, isTimedOut, type ErrorAbout } from "../src/errors.js";
 
 type Row = [string, string, ErrorAbout, string, boolean?];
 const WHY_GENERAL = "the error is not one the Foundry can explain";
 
 const CONNECTION = ["The watcher can't reach GitHub", "watcher", "GitHub did not answer or did not let it in"] as const;
+
+describe("a run the Foundry stopped for an update or a restart", () => {
+  it("is explained as such, also when a step wraps the reason", () => {
+    for (const text of [RESTART_INTERRUPTED, `step "build" failed: ${RESTART_INTERRUPTED}`]) {
+      expect(explainError(text)).toMatchObject({ what: "The Foundry stopped the run for an update or a restart", why: "it goes on after the restart", todo: "Nothing — it goes on by itself after the restart" });
+      expect(explainError(text, "run", true).todo).toBe("Nothing — it goes on by itself after the restart");
+    }
+  });
+
+  it("does not explain another cancel or a watcher error that way", () => {
+    expect(explainError("cancelled by user").why).toBe(WHY_GENERAL);
+    expect(explainError(RESTART_INTERRUPTED, "watcher").why).toBe(WHY_GENERAL);
+    expect(isRestartStop("cancelled by user")).toBe(false);
+    expect(isRestartStop(undefined)).toBe(false);
+  });
+});
 
 describe("errorLine", () => {
   it("keeps the first output line of a failed command", () => {

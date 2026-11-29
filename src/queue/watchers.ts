@@ -38,6 +38,8 @@ export interface WatcherManagerOptions {
   startedAt?: Date;
   /** Called at the start of every sync(): the server reads the stored watchers again here. */
   beforeSync?: () => void;
+  /** While true, sync() starts nothing (no watcher, no monitor): the server confirms its own start first. */
+  held?: () => boolean;
   /** The GitHub sign-in of a stored repository (tests replace it). */
   ghIdentity?: (repoId: string) => RepoGhIdentity;
 }
@@ -117,6 +119,7 @@ export class WatcherManager {
 
   sync() {
     this.o.beforeSync?.();
+    if (this.o.held?.()) return;
     const wanted = new Map(this.o.config().watchers.filter((w) => w.enabled && w.source !== "monitor").map((w) => [w.id, w]));
     // While the server waits to restart the running watchers go on (removed or changed ones stop) and no watcher starts;
     // the monitor follows the saved config. A cancelled wait calls sync() again.

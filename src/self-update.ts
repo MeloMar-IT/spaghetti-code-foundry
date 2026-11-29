@@ -6,12 +6,15 @@ import { redactText } from "./credentials/redact.js";
 import { cleanLine } from "./errors.js";
 import { TESTED_DIR, detectTestCmd, failingTests, passedBefore, pinsTests, sameTests, slotStep } from "./self-update-tests.js";
 import {
-  branchOf, DEFAULT_STEPS, foundryDir, git, headOf, isClean, killSteps, loadUpdateState, readVersion, rollBack, runStep, short, TEST_TRIES, updateFile, updateState,
-  type FailStage, type UpdateStep,
+  branchOf, DEFAULT_STEPS, foundryDir, git, headOf, isClean, killSteps, loadUpdateState, readVersion, rollBack, runStep, short, START_TRIES, TEST_TRIES, updateFile, updateState,
+  type FailStage, type UpdateState, type UpdateStep,
 } from "./self-update-state.js";
+import { calmLoad, loadPerCore } from "./ops/governor.js";
 import { buildStamp, RESTART_CODE } from "./supervise.js";
 
 export const CHECK_EVERY_MS = 300_000;
+/** How long a drained update waits for a calm machine, with no run active, before the drain is given up. */
+const CALM_WAIT_MS = 15 * 60_000;
 export /** A time limit in words: "30 minutes", "1 minute", "2 seconds". */
 const spell = (ms: number) => {
   const [n, unit] = ms >= 60_000 ? [Math.round(ms / 60_000), "minute"] : [Math.max(1, Math.round(ms / 1000)), "second"];
@@ -20,7 +23,7 @@ const spell = (ms: number) => {
 const RETRY_WAIT_MS = 20 * 60_000;
 
 export type UpdateReason = "broken_state" | "needs_repair" | "not_git" | "unsupervised" | "wrong_repo" | "unreachable"
-  | "not_main" | "local_changes" | "no_fast_forward" | "failed_before" | "building" | "runs" | "retry_wait";
+  | "not_main" | "local_changes" | "no_fast_forward" | "failed_before" | "building" | "runs" | "retry_wait" | "calm_wait" | "needs_restart";
 
 /** An active run that makes no progress: it waits for a code-area lock, or nothing of it changed for a long time. */
 export interface StuckRun {
@@ -61,6 +64,12 @@ export interface UpdaterOptions {
   checkEveryMs?: number;
   retryWaitMs?: number;
   now?: () => number;
+  /** Is the machine calm enough for a second start of a version that did not start (default: the load governor's rule)? */
+  calm?: () => boolean;
+  /** How long a drained update waits for that, with no run active (default 15 minutes). */
+  calmWaitMs?: number;
+  /** Does the supervisor guard a second start of a commit (default: it set FACTORY_START_RETRY)? Without it a failed start is final. */
+  startRetry?: boolean;
 }
 
 type Check =
@@ -76,6 +85,9 @@ const STAGE_TEXT: Record<FailStage, string> = {
   apply: "it could not be installed",
   start: "it did not start healthy",
 };
+
+/** The failed start of this commit, which building it again must not forget. */
+const startFailureOf = (s: UpdateState, commit: string): UpdateState["failed"] => (s.failed?.commit === commit && s.failed.stage === "start" ? s.failed : undefined);
 
 /** Checks main of the Foundry's own repository and, when it is safe, builds, tests and installs it, then restarts. */
 export class SelfUpdater {
@@ -95,6 +107,8 @@ export class SelfUpdater {
   private stuckText = "";
   private runsCommit?: string;
   private lastNotStopped = false;
+  /** Since when a drained update with no active run waits for a calm machine, and for which commit. */
+  private busySince?: { commit: string; at: number };
 
   constructor(private o: UpdaterOptions) {
     this.dir = o.dir ?? foundryDir();
@@ -172,6 +186,7 @@ export class SelfUpdater {
     }
     // a tested update waits for the runs: nothing to look at until the queue is idle, unless every active run is stuck
     if (this.drained && !this.o.idle()) {
+      this.busySince = undefined;
       const s = this.stuckNow();
       this.noteStuck(s);
       if (!s.all) return;
@@ -194,26 +209,53 @@ export class SelfUpdater {
       if (!this.o.config().enabled) return this.set(undefined); // switched off while it built: no drain
       if (out === "retry") this.block("retry_wait", res.commit);
       else if (out === "failed") this.block("failed_before", res.commit);
-      else if (out === "ok") this.waitForRuns(res.commit);
-      if (out === "ok" && !this.drained) {
-        this.drained = true;
-        this.say(`self-update: ${short(res.commit)} is tested; no new runs start, and it is installed when the active runs are done`);
-        this.o.drain();
+      else if (out === "ok") {
+        if (!this.drained && this.waitsForCalm(res.commit)) return this.block("calm_wait", res.commit);
+        this.waitForRuns(res.commit);
+        this.startDrain(res.commit);
       }
       return;
     }
     if (res.kind === "ready") {
-      if (!this.drained) {
-        this.drained = true;
-        this.say(`self-update: ${short(res.commit)} is tested; no new runs start, and it is installed when the active runs are done`);
-        this.o.drain();
+      if (!this.drained && this.waitsForCalm(res.commit)) return this.block("calm_wait", res.commit);
+      this.startDrain(res.commit);
+      if (!(await this.runsDone())) {
+        this.busySince = undefined;
+        return this.waitForRuns(res.commit);
       }
-      if (!(await this.runsDone())) return this.waitForRuns(res.commit);
       if (this.stopped) return;
+      // checked again: the machine may have got busy while the runs finished
+      if (this.waitsForCalm(res.commit)) return this.waitDrainedForCalm(res.commit);
+      this.busySince = undefined;
       return this.install(res.commit, res.head, cfg.repo);
     }
     // nothing to install now: a drain that was announced has to end
     if (this.drained && (await this.runsDone())) this.leave();
+  }
+
+  private startDrain(commit: string) {
+    if (this.drained) return;
+    this.drained = true;
+    this.say(`self-update: ${short(commit)} is tested; no new runs start, and it is installed when the active runs are done`);
+    this.o.drain();
+  }
+
+  /** True for a second try of a version that did not start, while the machine is not calm. */
+  private waitsForCalm(commit: string): boolean {
+    const f = loadUpdateState(this.file).state.failed;
+    if (f?.commit !== commit || f.stage !== "start") return false;
+    try {
+      return !(this.o.calm ?? (() => calmLoad(loadPerCore())))();
+    } catch {
+      return true;
+    }
+  }
+
+  /** Drained and no run active, but the machine is busy: after a while the drain is given up, so the Foundry does not stay idle. */
+  private waitDrainedForCalm(commit: string) {
+    this.block("calm_wait", commit);
+    if (this.busySince?.commit !== commit) this.busySince = { commit, at: this.now() };
+    else if (this.now() - this.busySince.at >= (this.o.calmWaitMs ?? CALM_WAIT_MS)) this.leave();
   }
 
   private waitForRuns(commit: string) {
@@ -277,13 +319,24 @@ export class SelfUpdater {
     this.runsCommit = undefined;
     const { state } = loadUpdateState(this.file);
     const text = this.text(reason, commit, state.failed);
-    this.update = { waiting: ["not_main", "local_changes", "no_fast_forward", "failed_before", "building", "runs", "retry_wait"].includes(reason), ...(commit ? { commit } : {}), text };
+    this.update = { waiting: ["not_main", "local_changes", "no_fast_forward", "failed_before", "building", "runs", "retry_wait", "calm_wait", "needs_restart"].includes(reason), ...(commit ? { commit } : {}), text };
     const key = `${reason}|${commit ?? ""}`;
     if (key !== this.lastLogged) this.say(`self-update: ${text}`);
     this.lastLogged = key;
   }
 
-  private text(reason: UpdateReason, commit?: string, failed?: { commit: string; stage: FailStage; back?: string; tries?: number; tests?: string[] }): string {
+  private startRetry(): boolean {
+    return this.o.startRetry ?? process.env.FACTORY_START_RETRY === "1";
+  }
+
+  /** What a version that did not start says, with what an admin can do. */
+  private startText(f: NonNullable<UpdateState["failed"]>): string {
+    const twice = (f.startTries ?? 1) >= START_TRIES;
+    const hint = this.startRetry() ? "" : " Stop and start the Foundry once, so that it can try a failed start again.";
+    return `it did not start healthy${twice ? " twice" : ""} and the Foundry went back to ${f.back ? short(f.back) : "the previous version"}. The Foundry waits for a newer commit on main.${hint} "scf update retry" tries it again.`;
+  }
+
+  private text(reason: UpdateReason, commit?: string, failed?: UpdateState["failed"]): string {
     const sha = commit ? short(commit) : "";
     const repo = this.o.config().repo ?? "";
     switch (reason) {
@@ -306,9 +359,12 @@ export class SelfUpdater {
         const m = Math.max(1, Math.ceil((r ? this.waitLeft(r.at) : 0) / 60_000));
         return `An update is waiting (${sha}): its tests failed (try ${r?.tries ?? 1} of ${TEST_TRIES}). They run again in about ${m} minute${m === 1 ? "" : "s"}.`;
       }
+      case "calm_wait": return `An update is waiting (${sha}): it did not start in time on a busy machine; it is installed again once the machine is calm.`;
+      case "needs_restart": return `An update is waiting (${sha}): stop and start the Foundry once, so that it can try this update again.`;
       case "failed_before": {
         const f = failed ?? loadUpdateState(this.file).state.failed;
-        let x = f?.stage === "start" ? `it did not start healthy and the Foundry went back to ${f.back ? short(f.back) : "the previous version"}` : STAGE_TEXT[f?.stage ?? "install"];
+        if (f?.stage === "start") return `An update is waiting (${sha}): ${this.startText(f)}`;
+        let x = STAGE_TEXT[f?.stage ?? "install"];
         if (f?.stage === "test" && (f.tries ?? 1) > 1) {
           const t = f.tests ?? [];
           const shown = t.slice(0, 3).join(", ") + (t.length > 3 ? `, and ${t.length - 3} more` : "");
@@ -342,7 +398,13 @@ export class SelfUpdater {
     if (tip === head) return { kind: "none" };
     if ((await branchOf(this.dir)) !== "main") return blocked("not_main", tip);
     if (!(await isClean(this.dir))) return blocked("local_changes", tip);
-    if (state.failed?.commit === tip) return blocked("failed_before", tip);
+    // a retry from the CLI waits for a supervisor that guards the second start: an older one would not go back
+    const unguarded = (c: string) => state.needsSupervisor === c && !this.startRetry();
+    // a first failed start (with a good go-back) does not block the commit
+    const final = (c: string) => state.failed?.commit === c
+      && !(state.failed.stage === "start" && state.failed.backOk !== false && (state.failed.startTries ?? 1) < START_TRIES && this.startRetry());
+    if (unguarded(tip)) return blocked("needs_restart", tip);
+    if (final(tip)) return blocked("failed_before", tip);
 
     const fetched = await git(this.dir, ["fetch", "--quiet", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"]);
     const got = fetched.ok ? await git(this.dir, ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/main^{commit}"]) : undefined;
@@ -352,7 +414,8 @@ export class SelfUpdater {
     }
     const commit = got.out; // what was fetched is what is tested and installed (main may have moved since ls-remote)
     if (commit === head) return { kind: "none" };
-    if (state.failed?.commit === commit) return blocked("failed_before", commit);
+    if (unguarded(commit)) return blocked("needs_restart", commit);
+    if (final(commit)) return blocked("failed_before", commit);
     if (!(await git(this.dir, ["merge-base", "--is-ancestor", head, commit])).ok) return blocked("no_fast_forward", commit);
     if (state.retry?.commit === commit && this.waitLeft(state.retry.at) > 0) return blocked("retry_wait", commit);
     return state.tested?.commit === commit ? { kind: "ready", commit, head } : { kind: "stage", commit, try: state.retry?.commit === commit ? state.retry.tries + 1 : 1 };
@@ -417,7 +480,7 @@ export class SelfUpdater {
         if (stage === "test" && n < TEST_TRIES) {
           updateState((s) => {
             s.retry = { commit, tries: n, at: new Date(this.now()).toISOString() };
-            s.failed = undefined;
+            s.failed = startFailureOf(s, commit);
           }, this.file);
           this.say(`self-update: ${short(commit)} failed at test (try ${n} of ${TEST_TRIES}): ${lines.join(" | ")}${names}`);
           return "retry";
@@ -453,7 +516,7 @@ export class SelfUpdater {
       }
       updateState((s) => {
         s.tested = { commit, at: new Date().toISOString() };
-        s.failed = undefined;
+        s.failed = startFailureOf(s, commit);
         s.retry = undefined;
       }, this.file);
       return "ok";

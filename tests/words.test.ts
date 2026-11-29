@@ -71,8 +71,13 @@ describe("glossary", () => {
     expect(statusHelp("dependency", { dropped: ["acme/lib#3"] })).toMatch(/^It needs acme\/lib#3, .*not planned.*\. Reopen it/);
   });
 
+  it("says that a run the Foundry stopped for an update or a restart was stopped for it", () => {
+    expect(statusName("cancelled", { restart: true })).toBe("stopped for an update or a restart");
+    expect(statusHelp("cancelled", { restart: true })).toMatch(/^The Foundry stopped the run to install an update or to restart\. A watched issue goes on by itself after the restart/);
+  });
+
   it("has two sentences of help for every kind", () => {
-    for (const facts of [{}, { blockers: [87, 88] }, { blockers: [] }, { releaseAt: "17:00" }, { factory: true }, { user: true }, { perDay: true }, { user: true, perDay: true }, { budget: true }, { user: true, budget: true }, { develop: true }] as WordFacts[]) {
+    for (const facts of [{ restart: true }, {}, { blockers: [87, 88] }, { blockers: [] }, { releaseAt: "17:00" }, { factory: true }, { user: true }, { perDay: true }, { user: true, perDay: true }, { budget: true }, { user: true, budget: true }, { develop: true }] as WordFacts[]) {
       for (const k of KINDS) expect(statusHelp(k, facts), k).toMatch(/^[^.!?]+[.!?] [^.!?]+[.!?]$/);
     }
   });
