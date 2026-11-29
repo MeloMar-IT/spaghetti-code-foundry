@@ -4,10 +4,11 @@ import { githubKey, tryParseRepoUrl } from "./auth/repo-url.js";
 import type { SelfUpdateConfig } from "./config.js";
 import { redactText } from "./credentials/redact.js";
 import { cleanLine } from "./errors.js";
+import type { UpdateStoryResult } from "./monitor/update-story.js";
 import { TESTED_DIR, detectTestCmd, failingTests, passedBefore, pinsTests, sameTests, slotStep } from "./self-update-tests.js";
 import {
-  branchOf, DEFAULT_STEPS, foundryDir, git, headOf, isClean, killSteps, loadUpdateState, readVersion, rollBack, runStep, short, TEST_TRIES, updateFile, updateState,
-  type FailStage, type UpdateStep,
+  addReport, branchOf, DEFAULT_STEPS, foundryDir, git, headOf, isClean, killSteps, loadUpdateState, readVersion, rollBack, runStep, short, TEST_TRIES, updateFile, updateState,
+  type FailStage, type UpdateState, type UpdateStep,
 } from "./self-update-state.js";
 import { buildStamp, RESTART_CODE } from "./supervise.js";
 
@@ -18,6 +19,8 @@ const spell = (ms: number) => {
   return `${n} ${unit}${n === 1 ? "" : "s"}`;
 };
 const RETRY_WAIT_MS = 20 * 60_000;
+/** The longest wait between two tries to file a bug story. */
+export const MAX_STORY_WAIT_MS = 6 * 3_600_000;
 
 export type UpdateReason = "broken_state" | "needs_repair" | "not_git" | "unsupervised" | "wrong_repo" | "unreachable"
   | "not_main" | "local_changes" | "no_fast_forward" | "failed_before" | "building" | "runs" | "retry_wait";
@@ -47,6 +50,8 @@ export interface UpdaterOptions {
   stuck?: () => { runs: StuckRun[]; all: boolean };
   /** Stops these runs so that they can be resumed after the restart. True when they ended. */
   interrupt?: (runIds: string[]) => Promise<boolean>;
+  /** Files the bug story of a commit whose tests failed for good. Without it, no story is owed. */
+  fileStory?: (state: UpdateState) => Promise<UpdateStoryResult>;
   // for tests:
   testCmd?: (cwd: string) => Promise<string | undefined> | string | undefined;
   slot?: { waitSec?: number; slots?: number; pollMs?: number } | false;
@@ -95,6 +100,8 @@ export class SelfUpdater {
   private stuckText = "";
   private runsCommit?: string;
   private lastNotStopped = false;
+  /** `commit|reason` of the waits for a bug story that were logged. */
+  private storyWaits = new Set<string>();
 
   constructor(private o: UpdaterOptions) {
     this.dir = o.dir ?? foundryDir();
@@ -163,7 +170,13 @@ export class SelfUpdater {
 
   private async round(force: boolean): Promise<void> {
     if (this.stopped) return;
-    const cfg = this.o.config();
+    let cfg = this.o.config();
+    // before the early returns below: neither a drain that waits nor the time between two checks may delay a bug story
+    if (cfg.enabled && cfg.repo && this.o.fileStory) {
+      await this.reportDue();
+      if (this.stopped) return;
+      cfg = this.o.config();
+    }
     if (!cfg.enabled || !cfg.repo) {
       this.update = undefined;
       // switched off while it waited to restart: finish the drain on the unchanged version once the active runs are done
@@ -195,6 +208,7 @@ export class SelfUpdater {
       if (out === "retry") this.block("retry_wait", res.commit);
       else if (out === "failed") this.block("failed_before", res.commit);
       else if (out === "ok") this.waitForRuns(res.commit);
+      if (out === "failed") await this.reportDue(); // a new bug story is filed in the same round
       if (out === "ok" && !this.drained) {
         this.drained = true;
         this.say(`self-update: ${short(res.commit)} is tested; no new runs start, and it is installed when the active runs are done`);
@@ -214,6 +228,69 @@ export class SelfUpdater {
     }
     // nothing to install now: a drain that was announced has to end
     if (this.drained && (await this.runsDone())) this.leave();
+  }
+
+  /** Files the bug stories that are owed and due (see `reports` in the record). Never throws. */
+  private async reportDue(): Promise<void> {
+    const fileStory = this.o.fileStory;
+    if (!fileStory) return;
+    try {
+      const { state, broken } = loadUpdateState(this.file);
+      if (broken) return;
+      // a failure that was recorded without an entry (by an older version)
+      const probe: UpdateState = { reports: state.reports };
+      addReport(probe, state.failed);
+      if (probe.reports !== state.reports) updateState((s) => addReport(s, s.failed), this.file);
+      const due = (loadUpdateState(this.file).state.reports ?? []).filter((r) => {
+        const left = Date.parse(r.nextAt ?? "") - this.now();
+        // a time that cannot be read, or is further ahead than any wait, is due now
+        return !r.story && !(left > 0 && left <= MAX_STORY_WAIT_MS);
+      });
+      for (const r of due) {
+        if (this.stopped || !this.o.config().enabled) return;
+        const failed = { stage: "test" as const, commit: r.commit, tries: r.tries, at: r.at, ...(r.lines ? { lines: r.lines } : {}), ...(r.tests ? { tests: r.tests } : {}) };
+        let res: UpdateStoryResult;
+        try {
+          res = await fileStory({ failed });
+        } catch {
+          res = { ok: false, code: "failed" };
+        }
+        this.noteStory(r.commit, res);
+      }
+    } catch (e) {
+      this.say(`self-update: the bug stories could not be handled (${this.safe(String((e as Error)?.message ?? e)).slice(0, 120)})`);
+    }
+  }
+
+  /** Saves what became of one try to file a bug story, and logs it. */
+  private noteStory(commit: string, res: UpdateStoryResult) {
+    const base = this.o.checkEveryMs ?? CHECK_EVERY_MS;
+    // not errors: a person switched something off, and it is looked at again soon
+    const held = !res.ok && (res.code === "off" || res.code === "unreadable" || res.code === "muted");
+    let wait = base;
+    updateState((s) => {
+      const r = s.reports?.find((x) => x.commit === commit);
+      if (!r) return;
+      if (res.ok) {
+        r.story = { repo: res.repo, issue: res.issue, url: res.url, at: new Date(this.now()).toISOString() };
+        delete r.errors;
+        delete r.nextAt;
+        return;
+      }
+      if (!held) {
+        r.errors = (r.errors ?? 0) + 1;
+        wait = Math.min(base * 2 ** (r.errors - 1), MAX_STORY_WAIT_MS);
+      }
+      r.nextAt = new Date(this.now() + wait).toISOString();
+    }, this.file);
+    const what = `the failed tests of ${short(commit)}`;
+    if (res.ok) this.say(`self-update: bug story #${res.issue} ${res.made ? "filed" : "found"} for ${what} (${res.repo})`);
+    else if (!held) this.say(`self-update: the bug story for ${what} could not be filed (${res.code}); it is tried again in ${spell(wait)}`);
+    else if (!this.storyWaits.has(`${commit}|${res.code}`)) {
+      this.storyWaits.add(`${commit}|${res.code}`);
+      const why = res.code === "off" ? "bug stories are switched off" : res.code === "muted" ? "the finding is muted" : "the state file monitor-guard.json cannot be read";
+      this.say(`self-update: the bug story for ${what} waits: ${why}`);
+    }
   }
 
   private waitForRuns(commit: string) {
@@ -417,7 +494,6 @@ export class SelfUpdater {
         if (stage === "test" && n < TEST_TRIES) {
           updateState((s) => {
             s.retry = { commit, tries: n, at: new Date(this.now()).toISOString() };
-            s.failed = undefined;
           }, this.file);
           this.say(`self-update: ${short(commit)} failed at test (try ${n} of ${TEST_TRIES}): ${lines.join(" | ")}${names}`);
           return "retry";
@@ -425,6 +501,7 @@ export class SelfUpdater {
         updateState((s) => {
           s.failed = { commit, stage, ...(stage === "test" ? { tries: n, ...(tests.length ? { tests } : {}) } : {}), lines, at: new Date().toISOString() };
           s.retry = undefined;
+          if (this.o.fileStory) addReport(s, s.failed);
         }, this.file);
         this.say(`self-update: ${short(commit)} failed at ${stage}: ${lines.join(" | ")}${names}`);
         return "failed";
