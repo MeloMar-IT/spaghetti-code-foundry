@@ -10046,15 +10046,24 @@ It does not read logs, transcripts or the output of a step, and it cannot see th
 
 ### Look-ups while it answers
 
-While it writes an answer, Ask Foundry may ask the server for up to two read-only look-ups:
+While it writes an answer, Ask Foundry may ask the server for read-only look-ups:
 
 - **`list_runs`**: the newest runs you may see, with optional filters (status, repository, flow, words, a date, archived).
 - **`show_run`**: the detail of one run you may see: its steps, errors, status and the reason it stopped.
+- **`workspace_status`**: what is not committed in the workspace of a run you may see: staged, changed and new files, at most 40 entries.
+- **`workspace_diff`**: what a run changed, at most 1000 characters; optionally the diff of one path.
+- **`workspace_log`**: the last commits of a run's workspace, newest first (1 to 20, default 10).
+- **`read_file`**: lines of one file in a run's workspace, at most 200 lines and 1000 characters, optionally from and to a line number.
 
 Each look-up uses your own permissions. You see only the runs you may see; an unknown run and a run of another
-account get the same answer. A look-up never shows a cost, a model, a folder or an owner, and it never changes
-anything: no run is started, cancelled, resumed or changed. Text from a run that reads like an instruction is
-held back, and an answer can cite a run it found, with a link to that run's page.
+account get the same answer. The workspace look-ups follow the rule of the run's changes: a run that works in the
+server's folder shows its changes to an administrator only. `read_file` does not read a file that may hold a
+secret, judged by its name: `.env` files, `*.pem` and `*.key` files, `id_*` files and anything in the `.git`
+folder. It refuses paths outside the workspace, including links that lead out of it. A look-up never shows a cost,
+a model, a folder or an owner, and it never changes anything: no run is started, cancelled, resumed or changed,
+and the workspace is not written. Text from a run or a file that reads like an instruction, or that holds a
+secret, is held back or removed. An answer can cite a run it found, with a link to that run's page, and a file
+with its line range, with a link that opens the run on **What changed**.
 
 The answer stops looking things up after the limits of `help.investigate` (defaults in brackets):
 

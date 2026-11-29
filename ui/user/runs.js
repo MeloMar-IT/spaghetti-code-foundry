@@ -256,7 +256,7 @@ export async function renderMyRuns(main, { a = api, ask = confirmDialog, readOnl
 const plain = (s) => ({ id: s.id, visit: s.visit, ok: s.ok, durationMs: s.durationMs, slotWaitMs: s.slotWaitMs, error: s.error, startedAt: s.startedAt, parent: s.parent, type: s.type === "claude" ? "agent" : s.type });
 
 /** The run page. Returns a cleanup that stops the stream and the timer. */
-export function renderMyRun(main, runId, { a = api, ask = confirmDialog, decide = decisionDialog, go = (hash) => { location.hash = hash; }, readOnly = false, onName = null } = {}) {
+export function renderMyRun(main, runId, { a = api, ask = confirmDialog, decide = decisionDialog, go = (hash) => { location.hash = hash; }, readOnly = false, onName = null, tab } = {}) {
   let summary = null;
   let job = null;
   let runError = null;
@@ -317,6 +317,8 @@ export function renderMyRun(main, runId, { a = api, ask = confirmDialog, decide 
       }),
     },
   ], { initial: "overview" });
+  // A tab named in the address counts as the reader's choice: a failed run then stays on it.
+  if (tab) tabs.show(tab, { byUser: true });
   mount(tabsBox, tabs.el);
   // The stream is made here, started below. A closed stream asks the server: a refusal or a missing run ends the view.
   const stream = runStream({

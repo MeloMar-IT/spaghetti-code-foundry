@@ -204,6 +204,19 @@ describe("renderRunDetail states", () => {
   const actionButtons = () => main.all("div").filter((d) => (d.attrs.class ?? "").includes("run-actions")).flatMap((d) => d.all("button"));
   const tabsBox = () => one(main, "button", { "data-tab": "details" }).parent!.parent!;
 
+  it("opens What changed when the address names it, also for a failed run", async () => {
+    const failed = { ...RUN, status: "failed", history: [{ id: "build", type: "shell", visit: 1, ok: false, error: "exit 1", startedAt: RUN.startedAt, durationMs: 1 }] };
+    table["/api/runs/r1"] = { body: failed };
+    table["/api/runs/r1/diff"] = { body: { patch: "+a", stat: "1 file" } };
+    main = connected();
+    stop = runs.renderRunDetail(main, "r1", { tab: "changes" });
+    await flush();
+    update(0, failed);
+    const selected = main.all("button").filter((b) => b.attrs["data-tab"] && b.attrs["aria-selected"] === "true").map((b) => b.textContent);
+    expect(selected).toEqual(["What changed"]);
+    expect(asked).toContain("/api/runs/r1/diff");
+  });
+
   it("shows the skeleton and hides the tabs until the run arrives", async () => {
     table["/api/runs/r1"] = { hang: true };
     await open();

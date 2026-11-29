@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { ReadOptions } from "../engine/workspace-read.js";
 import { subjectPage } from "../help/actions.js";
 import { aboutOf } from "../help/contract.js";
 import { GUARD_MAX, GuardError, guardExcerpt, type GuardOptions } from "../help/guard.js";
@@ -8,6 +9,7 @@ import { sinceMs } from "../since-date.js";
 import { runsFor } from "./api-runs.js";
 import { currentAccount, runWithNext } from "./help-context.js";
 import { STATE_EXCERPT_MAX, stateId } from "./help-evidence.js";
+import { NOT_FOUND, workspaceLook } from "./help-workspace.js";
 import { nextFor, ownRecord } from "./next.js";
 import { authorize, findRule } from "./permissions.js";
 import type { RunFilter } from "./run-filter.js";
@@ -19,10 +21,11 @@ import { runInScope } from "./workspace-scope.js";
  * Carries out the look-ups of Ask Foundry (`help/tools.ts`). It has no rules of its own: each look-up asks the
  * permission table for the `GET` call that reads the same thing, reads through the reader of that call with its owner
  * check, for the account as it is now, and keeps a short list of plain fields in a user's words (also for an
- * administrator: no cost, model, folder or owner). Nothing is written.
+ * administrator: no cost, model, folder or owner). Nothing is written. The look-ups in the workspace of a run are in
+ * `help-workspace.ts`.
  */
 
-export const NOT_FOUND = "No run with that id was found for this person.";
+export { NOT_FOUND };
 export const NO_RUNS = "No runs were found.";
 const FAILED = "The look-up could not be done.";
 const HELD_BACK = "(held back)";
@@ -133,11 +136,18 @@ async function showRun(ctx: ApiContext, asker: Asker, id: string, guard: GuardOp
 }
 
 /** The look-ups of this server. A `GuardError` goes on to the caller: then nothing more may be sent. */
-export function helpTools(ctx: ApiContext): ToolRunner {
+export function helpTools(ctx: ApiContext, opts: ReadOptions = {}): ToolRunner {
   return async (asker, call) => {
     try {
       const guard: GuardOptions = { patterns: ctx.config().help.sensitive_patterns ?? [] };
-      return call.tool === "list_runs" ? await listRuns(ctx, asker, call.args, guard) : await showRun(ctx, asker, call.args.id, guard);
+      switch (call.tool) {
+        case "list_runs":
+          return await listRuns(ctx, asker, call.args, guard);
+        case "show_run":
+          return await showRun(ctx, asker, call.args.id, guard);
+        default:
+          return await workspaceLook(ctx, asker, call, guard, opts);
+      }
     } catch (e) {
       if (e instanceof GuardError) throw e;
       ctx.diagLog?.("help: a look-up could not be done");

@@ -447,7 +447,7 @@ export function actions(s, run = () => {}) {
 }
 
 /** Live run page. Returns a cleanup function that closes the event stream. */
-export function renderRunDetail(main, runId, { admin = true, onName = null } = {}) {
+export function renderRunDetail(main, runId, { admin = true, onName = null, tab } = {}) {
   const log = createLog();
   const status = statusAnnouncer();
   const head = h("div");
@@ -477,6 +477,8 @@ export function renderRunDetail(main, runId, { admin = true, onName = null } = {
       ...detailsPanel({ steps: { el: timeline.el, update: (s) => timeline.update(s) }, evidence, skills: (s) => skillsCard(s.skillView, { admin, repo: s.vars?.github_repo, heading: false }), log }),
     },
   ], { initial: "overview" });
+  // A tab named in the address counts as the reader's choice: a failed run then stays on it.
+  if (tab) tabs.show(tab, { byUser: true });
   const tabsBox = tabs.el;
 
   const header = createRunHeader({ admin, actions: (s) => actions(s, run), onMark: async (cid, mark, rev) => { const r = await api.markCheck(runId, cid, mark, rev); load(); return r; }, onSendBack: async (note) => { await api.rejectRun(runId, note); load(); }, onAddCheck: async (t, e, rev) => { const r = await api.addCheck(runId, t, e, rev); load(); return r; }, onFailedStep: (i) => { tabs.show("steps", { byUser: true }); timeline.open(i); }, onTitle: onName, backLabel: "Back to Runs" });

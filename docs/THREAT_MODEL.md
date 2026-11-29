@@ -467,6 +467,19 @@ Ask Foundry can look up the asker's runs while it answers (`src/help/investigate
 - **Stop and pause.** A stop or a pause ends the answer: no further model call, no further look-up and no accepted answer, and the temporary folder of each call is removed.
 - **Remaining risk.** Turns that run at the same time can each see the same daily amount left and go past it together, and the model CLI can go slightly past its own cap. Model-chosen look-ups cross the permission boundary only inside the asker's own rights; a misled model can read only the runs that the asker may read.
 
+## Ask Foundry workspace look-ups (#972)
+
+Ask Foundry can look at a run's workspace while it answers: `workspace_status`, `workspace_diff`, `workspace_log` and `read_file` (`src/help/workspace-paths.ts`, `src/engine/workspace-read.ts`, `src/server/help-workspace.ts`, `src/engine/diff.ts`).
+
+- **Same rule as the diff route.** A look-up is allowed only when `GET runs/:id/diff` would be: the same `changesHidden` check as `api-runs.ts`, so a run that works in the server's folder shows its changes to an admin only. An unknown run, another account's run and a hidden one give the same answer.
+- **Git with fixed arguments.** Git runs with an argument array and no shell, from the allowlist that `runDiff` uses, with `GIT_OPTIONAL_LOCKS=0`, a time limit, `--no-ext-diff --no-textconv`, and the `SAFE_OPTIONS` of `diff.ts` (no fsmonitor, hooks path, attributes or excludes file from the workspace). Status and the unstaged check ignore submodule changes (`--ignore-submodules=dirty`), so a submodule's own git settings are never run; the cost is that status does not report changes inside a submodule. The index and HEAD are read from a private copy, so the workspace's own `.git/index` is not written; its modification time is kept so git does not miss a very recent edit. A test checks that files, `.git/index` and HEAD are unchanged after each look-up.
+- **No model text in a command.** A path from the model is checked (`isWorkspacePathSyntax`, `checkWorkspacePath`) and goes only after `--` as a checked argument. Nothing else from the model reaches git.
+- **Paths.** `read_file` refuses absolute paths, `..` and empty parts, and a link whose target lies outside the workspace (the file is read through a short-lived process that first confirms it is inside the checked folder). The asker's own rights are checked again for each call.
+- **Secret names are never read.** A file is refused by name, with a fixed sentence, when its name is `.env*`, `*.pem`, `*.key`, `id_*`, or it lies under `.git/`. This is a recommendation (issue #972, Q1 option b) and it does not depend on the guard: the guard only catches known patterns, so these files never reach the model. Binary files and files too large to check are not shown.
+- **Guarded text, capped.** Diff and file text pass the secret and instruction guard before the model sees it. Each look-up has a read cap (`STATUS_ENTRIES`, `LOG_MAX`, `FILE_LINES_MAX`, `TEXT_CHARS`); a cut is named in the result. A reply may cite a file and line range; the link opens the run on **What changed**.
+- **Remaining risk.** A diff section is checked on its own. A multi-line secret that starts outside the section shows only its middle lines, which the secret filter cannot recognise, so such a secret can reach the model. Large diffs that cannot be checked in full are not shown; the asker can ask for one path instead.
+- **Remaining risk (shared).** The daily budget and the model CLI limits described above apply to these look-ups too; a misled model can read only the workspaces that the asker may read.
+
 ## Open findings
 
 Issues are filed without the label `Factory_go`. In this build `gh` was not available, so the
