@@ -204,6 +204,7 @@ const EXAMPLES: Record<string, Example> = {
   "GET runs/:id/diff": { path: "runs/nope/diff", user: 404, admin: 404 },
   "GET runs/:id/evidence": { path: "runs/nope/evidence", user: 404, admin: 404 },
   "GET runs/:id/context": { path: "runs/nope/context", user: 404, admin: 404 },
+  "GET runs/:id/test-times": { path: "runs/nope/test-times", user: 404, admin: 404 },
   "GET runs/:id/transcript/:n": no("runs/nope/transcript/0", 404),
   "GET next": no("next", 200),
   "GET health": no("health", 200),
@@ -604,6 +605,7 @@ describe("own runs", () => {
     "GET runs/:id/diff": 200,
     "GET runs/:id/evidence": 200,
     "GET runs/:id/context": 200,
+    "GET runs/:id/test-times": 200,
   };
   const own = RULES.filter((r) => r.user === "own");
 

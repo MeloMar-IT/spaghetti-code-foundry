@@ -882,8 +882,12 @@ write("issue-plan", {
   // The time of each test file goes to <run-dir>/test-times.json (tools/test-times.mjs), read from the report the tests
   // wrote; a runner that knows FACTORY_TEST_REPORT_DIR writes it there. It never changes the step's result.
   const REPORT_DIR = 'export FACTORY_TEST_REPORT_DIR="{{run.dir}}"';
+  // The times of an earlier test step go first, before the command is even detected: a step that ends early (no test
+  // command, no report) must not leave them behind as this step's times.
+  const CLEAR_TIMES = 'rm -f "{{run.dir}}/test-times.json"';
   const TEST_TIMES = 'node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true';
   const testsRunFull = [
+    CLEAR_TIMES,
     'git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers',
     'cmd="$FACTORY_VAR_TEST_CMD"',
     'if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi',
@@ -918,6 +922,7 @@ write("issue-plan", {
   // Also: when this exact code (a clean tree) already passed these tests in another run, they are not run
   // again — the tests before a change run on the develop the previous story just tested.
   const testsRunReuse = [
+    CLEAR_TIMES,
     'cmd="$FACTORY_VAR_TEST_CMD"',
     'if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi',
     'if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi',

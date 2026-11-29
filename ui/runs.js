@@ -12,6 +12,7 @@ import { approveLabel } from "./run-checks.js";
 import { createLog, diffView } from "./run-output.js";
 import { evidenceRecordSection } from "./run-evidence.js";
 import { contextSourcesSection } from "./run-sources.js";
+import { testTimesSection } from "./run-test-times.js";
 import { skillsCard } from "./run-skills.js";
 import { dialogOpen, keepScroll, poller } from "./live.js";
 import { adminRunActions } from "./run-dialogs.js";
@@ -477,7 +478,7 @@ export function renderRunDetail(main, runId, { admin = true, onName = null, step
 
   const timeline = createTimeline({ runId, admin });
   // The reader's tab is never moved by an update; a failed run opens on Details › Steps once (see showFailedOnce).
-  const evidence = evidencePanel({ record: evidenceRecordSection({ load: () => api.evidence(runId), admin, runId }), sources: contextSourcesSection({ load: () => api.context(runId), admin, runId }) });
+  const evidence = evidencePanel({ record: evidenceRecordSection({ load: () => api.evidence(runId), admin, runId }), sources: contextSourcesSection({ load: () => api.context(runId), admin, runId }), tests: testTimesSection({ load: () => api.testTimes(runId) }) });
   const tabs = createTabs([
     { id: "progress", label: "Progress", aliases: ["overview"], ...progressPanel({ admin, request: createRequestBox({ a: api, runId }) }) },
     { id: "diff", label: "What changed", aliases: ["changes"], ...changesPanel({ view: diffView, loading: "Computing diff…", load: () => api.diff(runId) }) },
