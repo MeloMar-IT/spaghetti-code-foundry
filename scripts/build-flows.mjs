@@ -924,8 +924,9 @@ write("issue-plan", {
     REPORT_DIR,
     'marker="{{run.dir}}/tests.marker"; touch "$marker"',
     // tested-v2: only runs that check the tests really ran write here (see TESTED_DIR in src/self-update-tests.ts)
-    'passed_dir="{{run.dir}}/../../tested-v2"; key=""',
-    'if [ "$FACTORY_VAR_REUSE_TEST_RESULTS" != no ] && [ -z "$(git status --porcelain 2>/dev/null)" ]; then key=$(printf \'%s\\n%s\\n\' "$(git rev-parse "HEAD^{tree}" 2>/dev/null)" "$cmd" | shasum | cut -c1-40); fi',
+    'passed_dir="{{run.dir}}/../../tested-v2"; key=""; tree=""',
+    // A key only for a tree that git says is clean: a git call that fails is not a clean tree.
+    'if [ "$FACTORY_VAR_REUSE_TEST_RESULTS" != no ] && st=$(git status --porcelain 2>/dev/null) && [ -z "$st" ] && t=$(git rev-parse "HEAD^{tree}" 2>/dev/null); then tree="$t"; key=$(printf \'%s\\n%s\\n\' "$tree" "$cmd" | shasum | cut -c1-40); fi',
     'echo "\\$ $cmd"',
     'if [ -n "$key" ] && [ -f "$passed_dir/$key" ]; then',
     '  code=0; echo "not run again: this exact code already passed these tests ($(cat "$passed_dir/$key"))"',
@@ -939,8 +940,10 @@ write("issue-plan", {
     '  { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"',
     '  ' + TEST_TIMES,
     '  ' + REALLY_RAN,
-    '  # Remember a pass of a clean tree (it must still be clean: the tests may not have changed tracked files).',
-    '  if [ "$code" -eq 0 ] && [ -n "$key" ] && [ -z "$(git status --porcelain 2>/dev/null)" ]; then mkdir -p "$passed_dir" && echo "run $FACTORY_RUN_ID, $(date -u +%Y-%m-%dT%H:%MZ)" > "$passed_dir/$key"; fi',
+    // The "checked" form says that the tree was clean and the same before and after the tests. release-daily may pass such a
+    // result on to self-update; the older form without a tree is only reused.
+    '  # Remember a pass: the tree must still be clean and the same (the tests may not change tracked files or move HEAD).',
+    '  if [ "$code" -eq 0 ] && [ -n "$key" ] && st=$(git status --porcelain 2>/dev/null) && [ -z "$st" ] && after_tree=$(git rev-parse "HEAD^{tree}" 2>/dev/null) && [ "$after_tree" = "$tree" ]; then mkdir -p "$passed_dir" && printf \'run %s, %s, checked %s\\n\' "$FACTORY_RUN_ID" "$(date -u +%Y-%m-%dT%H:%MZ)" "$tree" > "$passed_dir/$key"; fi',
     'fi',
     'exit "$code"',
   ].join("\n");
@@ -2614,8 +2617,7 @@ write("release-daily", {
     },
     {
       id: "verify",
-      type: "shell",
-      description: "Full tests and build on develop",
+      type: "shell",      description: "Full tests and build on develop",
       timeout_sec: 68400, // the engine backstop: 6 h slot wait + 12 h largest limit + 1 h; the real limit is verify_timeout_min
       run: [
         // Once a day and with a time limit of its own: it takes a test slot like every test run (so the others count it,
@@ -2625,24 +2627,32 @@ write("release-daily", {
         'export FACTORY_TEST_SLOT_WAIT_SEC="${FACTORY_TEST_SLOT_WAIT_SEC:-300}"',
         'cmd="$FACTORY_VAR_TEST_CMD"; if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi',
         CHECK_LIMIT,
-        // A green run on a clean tree is recorded in tested-v2/ (the checked form, with the tree), so that self-update can skip
-        // its own tests on the same code. Every git exit status is checked. The clean-tree checks run right after the tests, before
-        // the build, so the build cannot hide what the tests left behind; the record itself is written after the build, and only
-        // when no check timed out (a time-out writes no record). A record that fails changes nothing.
+        // A green run on a clean tree is recorded in FACTORY_TESTED_DIR, the folder self-update reads (the "tree" form), so that
+        // it can skip its own tests on the same code. Every git exit status is checked. The clean-tree checks run right after the
+        // tests, before the build, so the build cannot hide what the tests left behind; the record itself is written after the
+        // build, and only when no check timed out (a time-out writes no record). A record that fails changes nothing.
         'tree=""; if t=$(git rev-parse "HEAD^{tree}") && st=$(git status --porcelain) && [ -z "$st" ]; then tree="$t"; fi',
         // The commit that is tested, taken before the tests (safe points, #863): TESTED is printed only for a clean tree.
         'sha0=""; if [ -n "$tree" ]; then sha0=$(git rev-parse HEAD 2>/dev/null) || sha0=""; fi',
-        // Reuse (reuse_test_results): a record in tested-v2/ under the key of this clean tree and this command, from a story
-        // ("run <id>, <time>") or a release check ("run <id>, <time>, tree <sha>"), means these tests already passed on this
-        // exact code. Only the matched "run <id>, <time>" text is shown, and a hit writes no record, so a story record never
-        // becomes the release form that self-update trusts.
-        'hit=""; if [ "$FACTORY_VAR_REUSE_TEST_RESULTS" != no ] && [ -n "$tree" ] && [ -n "$cmd" ]; then',
-        '  key=$(printf \'%s\\n%s\\n\' "$tree" "$cmd" | shasum | cut -c1-40); f="{{run.dir}}/../../tested-v2/$key"',
-        '  if [ "${#key}" -eq 40 ] && [ -f "$f" ] && [ ! -L "$f" ]; then',
-        '    line=$(head -c 200 "$f" 2>/dev/null | head -1)',
-        '    hit=$(printf \'%s\\n\' "$line" | sed -nE \'s/^(run [A-Za-z0-9_-]{1,64}, [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z)(, tree [0-9a-f]{40})?$/\\1/p\')',
-        '    case "$line" in *", tree "*) [ "$line" = "$hit, tree $tree" ] || hit="" ;; esac',
-        '  fi',
+        // Reuse (reuse_test_results): a record under the key of this clean tree and this command, in FACTORY_TESTED_DIR or in
+        // the folder next to the runs of this workspace (story runs), means these tests already passed on this exact code. The
+        // whole file must be one line of a known form: a release check ("run <id>, <time>, tree <sha>"), a story that checked
+        // its tree ("…, checked <sha>") or an older story ("run <id>, <time>"), and a sha must be this tree. Only the matched
+        // "run <id>, <time>" text is used. A result with a tree is passed on as a release record (promote); an older story
+        // result is only reused, never passed on.
+        'local_dir="{{run.dir}}/../../tested-v2"; rel_dir="${FACTORY_TESTED_DIR:-$local_dir}"',
+        'hit=""; promote=""; if [ "$FACTORY_VAR_REUSE_TEST_RESULTS" != no ] && [ -n "$tree" ] && [ -n "$cmd" ]; then',
+        '  key=$(printf \'%s\\n%s\\n\' "$tree" "$cmd" | shasum | cut -c1-40)',
+        '  if [ "${#key}" -eq 40 ]; then for f in "$rel_dir/$key" "$local_dir/$key"; do',
+        '    [ -z "$hit" ] && [ -f "$f" ] && [ ! -L "$f" ] || continue',
+        '    size=$(wc -c < "$f") && [ "$size" -le 200 ] || continue',
+        '    count=$(awk \'END{print NR}\' "$f") && [ "$count" -eq 1 ] || continue',
+        // no extra line, no NUL byte, and the newline is there: the line written again is the whole file
+        '    line=$(cat "$f" 2>/dev/null) && printf \'%s\\n\' "$line" | cmp -s - "$f" || continue',
+        '    found=$(printf \'%s\\n\' "$line" | sed -nE \'s/^(run [A-Za-z0-9_-]{1,64}, [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z)(, (tree|checked) [0-9a-f]{40})?$/\\1/p\')',
+        '    [ -n "$found" ] || continue',
+        '    case "$line" in "$found") hit="$found" ;; "$found, tree $tree"|"$found, checked $tree") hit="$found"; promote=yes ;; esac',
+        '  done; fi',
         'fi',
         'marker="{{run.dir}}/tests.marker"; touch "$marker"; ok=yes',
         'timed=""; bnote=""; used=0',
@@ -2650,11 +2660,16 @@ write("release-daily", {
         'else',
         CHECK_TESTS,
         'fi',
-        'record=no; if [ "$ok" = yes ] && [ -z "$hit" ] && [ -n "$tree" ] && [ -n "$cmd" ] && st=$(git status --porcelain) && [ -z "$st" ] && after_tree=$(git rev-parse "HEAD^{tree}") && [ "$after_tree" = "$tree" ]; then record=yes; fi',
+        'record=no; if [ "$ok" = yes ] && { [ -z "$hit" ] || [ "$promote" = yes ]; } && [ -n "$tree" ] && [ -n "$cmd" ] && st=$(git status --porcelain) && [ -z "$st" ] && after_tree=$(git rev-parse "HEAD^{tree}") && [ "$after_tree" = "$tree" ]; then record=yes; fi',
         CHECK_BUILD,
         'if [ "$record" = yes ] && [ -z "$timed" ]; then',
         '  key=$(printf \'%s\\n%s\\n\' "$tree" "$cmd" | shasum | cut -c1-40)',
-        '  if [ "${#key}" -eq 40 ]; then { mkdir -p "{{run.dir}}/../../tested-v2" && printf \'run %s, %s, tree %s\\n\' "$FACTORY_RUN_ID" "$(date -u +%Y-%m-%dT%H:%MZ)" "$tree" > "{{run.dir}}/../../tested-v2/$key"; } 2>/dev/null || true; fi',
+        // a reused result keeps the id and time of the run that tested the code
+        '  by="$hit"; [ -n "$by" ] || by="run $FACTORY_RUN_ID, $(date -u +%Y-%m-%dT%H:%MZ)"',
+        // written beside it and moved into place: no half-written record is read, and a link at the path is not followed
+        '  if [ "${#key}" -eq 40 ]; then dest="$rel_dir/$key"; part="$rel_dir/.tmp-$key-$$"',
+        '    { mkdir -p "$rel_dir" && printf \'%s, tree %s\\n\' "$by" "$tree" > "$part" && { [ ! -L "$dest" ] || rm -f "$dest"; } && [ ! -d "$dest" ] && mv -f "$part" "$dest"; } 2>/dev/null || rm -f "$part" 2>/dev/null || true',
+        '  fi',
         'fi',
         '{ echo "### Checks on $FACTORY_VAR_DEVELOP_BRANCH"; echo \'```\'; echo "\\$ $cmd"; if [ -n "$hit" ]; then echo "not run again: this exact code already passed these tests ($hit)"; else "$FACTORY_TOOLS/test-summary" "$marker"; fi',
         CHECK_BUILD_LINE,

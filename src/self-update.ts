@@ -1,10 +1,10 @@
 import { rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { githubKey, tryParseRepoUrl } from "./auth/repo-url.js";
-import type { SelfUpdateConfig } from "./config.js";
+import { loadRepoVars, type SelfUpdateConfig } from "./config.js";
 import { redactText } from "./credentials/redact.js";
 import { cleanLine } from "./errors.js";
-import { TESTED_DIR, detectTestCmd, failingTests, passedBefore, pinsTests, sameTests, slotStep } from "./self-update-tests.js";
+import { TESTED_DIR, detectTestCmd, failingTests, releaseRecord, slotStep, updaterCmds } from "./self-update-tests.js";
 import {
   branchOf, DEFAULT_STEPS, foundryDir, git, headOf, isClean, killSteps, loadUpdateState, readVersion, rollBack, runStep, short, TEST_TRIES, updateFile, updateState,
   type FailStage, type UpdateStep,
@@ -47,6 +47,8 @@ export interface UpdaterOptions {
   stuck?: () => { runs: StuckRun[]; all: boolean };
   /** Stops these runs so that they can be resumed after the restart. True when they ended. */
   interrupt?: (runIds: string[]) => Promise<boolean>;
+  /** The test commands configured for the repository outside its code (the watchers). A throw means: run the tests. */
+  projectTestCmds?: () => readonly string[];
   // for tests:
   testCmd?: (cwd: string) => Promise<string | undefined> | string | undefined;
   slot?: { waitSec?: number; slots?: number; pollMs?: number } | false;
@@ -68,6 +70,9 @@ type Check =
   | { kind: "blocked"; reason: UpdateReason; commit?: string }
   | { kind: "stage"; commit: string; try: number }
   | { kind: "ready"; commit: string; head: string };
+
+/** What the skip check knows about a commit, or why it cannot be trusted to skip the tests. */
+type Known = { doubt: string } | { tree: string; cmds: string[]; project: string[] };
 
 const STAGE_TEXT: Record<FailStage, string> = {
   install: "its install failed",
@@ -437,11 +442,12 @@ export class SelfUpdater {
         const step = this.steps.find((s) => s.name === name);
         if (!step) continue;
         if (name === "test") {
-          const by = this.testedBefore(step, known);
-          if (by) {
-            this.say(`self-update: ${short(commit)} is not tested again: the release check passed these tests on this code (${by})`);
+          const before = this.testedBefore(step, known);
+          if ("by" in before) {
+            this.say(`self-update: ${short(commit)} is not tested again: the release check passed these tests on this code (${before.by})`);
             continue;
           }
+          this.say(`self-update: ${short(commit)} runs its tests: ${this.safe(before.why).slice(0, 300)}`);
         }
         // the tests wait for a test slot, like the tests of stories; the tool is the running version's
         const run = name === "test" && this.o.slot !== false
@@ -467,28 +473,36 @@ export class SelfUpdater {
     }
   }
 
-  /** What the skip check needs, read before the install: the tree of `commit` and the test command the release check detects in a
-   *  fresh clone of it. Every doubt (a pinned test_cmd, no command, an error) leaves it empty. Never throws. */
-  private async known(commit: string): Promise<{ tree?: string; cmd?: string }> {
+  /** What the skip check needs, read before the install: the tree of `commit`, the test command the release check detects in a
+   *  fresh clone of it, and the configured test commands. Any failure gives a doubt, never a part of the facts. Never throws. */
+  private async known(commit: string): Promise<Known> {
+    let doubt = "the repository's .claude-factory/config.yaml could not be read";
     try {
       const dir = this.stageDir();
-      if (pinsTests(dir)) return {};
+      const pin = loadRepoVars(dir).test_cmd;
+      doubt = "the configured test commands could not be read";
+      const configured = this.o.projectTestCmds?.() ?? [];
+      const project = [...new Set([...(pin && pin !== "auto" ? [pin] : []), ...configured])];
+      doubt = "no test command is known for this code";
       const cmd = await (this.o.testCmd ?? ((cwd: string) => detectTestCmd(cwd, join(this.dir, "tools", "detect-commands"))))(dir);
+      if (!cmd) return { doubt };
+      doubt = "the tree of this commit is not known";
       const tree = await git(this.dir, ["rev-parse", "--verify", "--quiet", `${commit}^{tree}`]);
-      return cmd && tree.ok ? { tree: tree.out, cmd } : {};
+      return tree.ok ? { tree: tree.out, cmds: [cmd, ...project], project } : { doubt };
     } catch {
-      return {};
+      return { doubt };
     }
   }
 
-  /** "run <id>, <time>" when the release check passed exactly these tests on exactly this code. Not async on purpose: nothing is
-   *  awaited between the build and the tests, so a stop cannot slip in. Every doubt, and every error, is undefined. */
-  private testedBefore(step: UpdateStep, k: { tree?: string; cmd?: string }): string | undefined {
+  /** "by": the release check passed the full tests on exactly this code. Else why the tests run. Not async on purpose: nothing is
+   *  awaited between the build and the tests, so a stop cannot slip in. Every doubt, and every error, gives a "why". */
+  private testedBefore(step: UpdateStep, k: Known): { by: string } | { why: string } {
     try {
-      if (!k.tree || !k.cmd || !sameTests(step, k.cmd)) return undefined;
-      return passedBefore(join(dirname(this.file), TESTED_DIR), k.tree, k.cmd);
+      if ("doubt" in k) return { why: k.doubt };
+      const cmds = [...new Set([...updaterCmds(step), ...k.cmds])];
+      return releaseRecord(join(dirname(this.file), TESTED_DIR), k.tree, step, cmds, k.project);
     } catch {
-      return undefined;
+      return { why: "the record could not be read" };
     }
   }
 

@@ -9,6 +9,7 @@ import { TOOLS_DIR } from "../src/engine/guards.js";
 import { resetSandboxCache, sandboxAvailable } from "../src/engine/os-sandbox.js";
 import { runFlow } from "../src/engine/runner.js";
 import { hasCommit } from "../src/release/build-claims.js";
+import { testedDir } from "../src/self-update-tests.js";
 import { resetRedactCache } from "../src/credentials/redact.js";
 import { parseFlow } from "../src/flow/load.js";
 import { runProcess } from "../src/steps/process.js";
@@ -87,6 +88,13 @@ describe.skipIf(!basic)("a user's shell step in the OS sandbox", () => {
     expect(existsSync(outside)).toBe(false);
     expect(existsSync(join(TOOLS_DIR, "zz-probe"))).toBe(false);
     expect(JSON.parse(readFileSync(join(s.runDir, "run.json"), "utf8")).runId).toBe(s.runId);
+  });
+
+  it("cannot write a release record that the self-update would trust", async () => {
+    mkdirSync(testedDir(), { recursive: true });
+    const s = await go(flowOf('echo forged > "$FACTORY_TESTED_DIR/forged"; echo end'), user.id);
+    expect(out(s)).toMatch(/Operation not permitted/);
+    expect(existsSync(join(testedDir(), "forged"))).toBe(false);
   });
 
   it("cannot write the context bundle, its marker or the context folder, but can write another file of the run folder", async () => {
