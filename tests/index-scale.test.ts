@@ -10,7 +10,7 @@ import { runReadCount } from "../src/engine/state.js";
 import { saveIssueList, type IssueRecord } from "../src/queue/issue-list.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
 import { startTestServer } from "./helpers/port.js";
-import { speedProblems, type SpeedSample } from "./helpers/speed.js";
+import { cpuMsOf, QUIET_REF_MS, referenceWork, speedNote, speedProblems, type SpeedSample } from "./helpers/speed.js";
 import { signInAs, TEST_PASSWORD, type TestSession } from "./helpers/session.js";
 
 // #934: 5,000 planted runs, 20 of them about 2 MB. Every list endpoint of #930-#932 answers fast from the run
@@ -22,6 +22,7 @@ const LARGE_EVERY = 250; // 20 large runs
 const BIG = 1_000_000;
 const LIMIT_MS = 200; // of CPU time, not wall time
 const CALLS = 5;
+const STAND_IN_MS = 60; // the stand-in endpoint on a quiet machine
 const HEAP_MAX = 500 * 1024 * 1024;
 const DAY = 86_400_000;
 
@@ -36,6 +37,7 @@ let ann: TestSession;
 let annRepo: string;
 let maxHeap = 0;
 let sampler: NodeJS.Timeout | undefined;
+let quietRef: number; // CPU ms of one referenceWork() when quiet; see loadScale()
 
 /** Remembers the highest heap seen. Called by a timer during the build and after every response. */
 function sampleHeap(): number {
@@ -109,6 +111,8 @@ beforeAll(async () => {
     { number: 1, title: "Epic", state: "open", labels: ["claude-factory"], createdAt: d(10), dependsOn: [], stories: [2], updatedAt: d(1) } as IssueRecord,
     { number: 2, title: "Story", state: "closed", closedAt: d(1), epic: 1, labels: ["claude-factory"], createdAt: d(10), dependsOn: [], updatedAt: d(1) } as IssueRecord,
   ], new Date(), false);
+  // Never above the constant, so a run that starts on a busy machine does not take that for quiet.
+  quietRef = Math.min(...Array.from({ length: 5 }, () => cpuMsOf(() => referenceWork())), QUIET_REF_MS);
 }, 120_000);
 
 afterAll(async () => {
@@ -169,6 +173,33 @@ async function call(who: "admin" | "ann", path: string) {
   return { status: r.status, wallMs, cpuMs, parses, text };
 }
 
+/**
+ * One warm-up call, then CALLS measured ones, each right after a timing of the reference workload. Prints a line when
+ * a busy machine raised the limits, and returns the problems.
+ */
+async function measure(label: string, once: () => SpeedSample | Promise<SpeedSample>): Promise<string[]> {
+  await once(); // warm-up: code compiled, the per-run facts of outcomes and autonomy filled
+  const samples: SpeedSample[] = [];
+  for (let n = 0; n < CALLS; n++) {
+    const refMs = cpuMsOf(() => referenceWork());
+    samples.push({ ...(await once()), refMs });
+  }
+  const o = { limitMs: LIMIT_MS, maxParses: 1, quietRefMs: quietRef };
+  const note = speedNote(label, samples, o);
+  if (note) console.log(note);
+  return speedProblems(label, samples, o);
+}
+
+/** A stand-in endpoint with a known cost: the reference workload, run `rounds` times. */
+function standIn(rounds: number): () => SpeedSample {
+  return () => {
+    const before = runReadCount();
+    const t0 = performance.now();
+    const cpuMs = cpuMsOf(() => referenceWork(rounds));
+    return { cpuMs, wallMs: performance.now() - t0, parses: runReadCount() - before };
+  };
+}
+
 describe("the run index at 5,000 runs", () => {
   it("the index holds all runs, and the heap stayed under 500 MB while it was built", () => {
     expect(ctx.scheduler.briefs().length).toBe(TOTAL);
@@ -199,22 +230,28 @@ describe("the run index at 5,000 runs", () => {
     }
   });
 
-  it("every list endpoint has a median under 200 ms of CPU over 5 calls after one warm-up, and no call reaches 400 ms", async () => {
+  it("every list endpoint has a median under 200 ms of CPU over 5 calls after one warm-up, scaled by the reference workload; a call fails only as an outlier", async () => {
     // process.cpuUsage() counts the whole process, which is right only while each test file has its own process.
     expect(isMainThread, "the test files must run in forked processes, not threads").toBe(true);
     const problems: string[] = [];
     for (const { path, who } of endpoints()) {
-      await call(who, path); // warm-up: code compiled, the per-run facts of outcomes and autonomy filled
-      const samples: SpeedSample[] = [];
-      for (let n = 0; n < CALLS; n++) {
+      const label = `${who} ${path}`;
+      problems.push(...await measure(label, async () => {
         const r = await call(who, path);
-        expect(r.status, `${who} ${path}`).toBe(200);
-        samples.push({ cpuMs: r.cpuMs, wallMs: r.wallMs, parses: r.parses });
-      }
-      problems.push(...speedProblems(`${who} ${path}`, samples, { limitMs: LIMIT_MS, maxParses: 1 }));
+        expect(r.status, label).toBe(200);
+        return { cpuMs: r.cpuMs, wallMs: r.wallMs, parses: r.parses };
+      }));
     }
     expect(problems, problems.join("\n")).toEqual([]);
   });
+
+  it("the speed check passes a stand-in of about 60 ms and fails it at 5 ×", async () => {
+    // Rounds from the measured quiet value, so that the cost is about the same on a fast and a slow machine.
+    const k = Math.max(1, Math.round(STAND_IN_MS / quietRef));
+    const fine = await measure("stand-in ×1", standIn(k));
+    expect(fine, fine.join("\n")).toEqual([]);
+    expect((await measure("stand-in ×5", standIn(5 * k))).join("\n")).toContain("median");
+  }, 120_000); // wall time: on a busy machine it is many times the CPU time
 
   it("the heap never went over 500 MB, in the build or after any response", () => {
     // Sampled every 20 ms during the build and after every response; a peak between two samples is not seen.
