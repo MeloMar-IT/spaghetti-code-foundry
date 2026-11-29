@@ -135,6 +135,8 @@ export interface SchedulerOptions {
   pathPrefix?: string[];
   /** Where pending jobs are saved so they survive restarts. */
   queueFile?: string;
+  /** While this promise is not settled nothing starts: the server confirms its own start first. */
+  held?: Promise<unknown>;
   /** Test hook: milliseconds between two looks at the queue while a helper's cap holds new runs back. */
   capRecheckMs?: number;
   /** False when the account is blocked or gone: the jobs it queued wait. Without it, no job is held. */
@@ -235,8 +237,23 @@ export class Scheduler {
         this.pending = [];
       }
     }
+    if (o.held) {
+      this.holding = true;
+      const release = () => {
+        this.holding = false;
+        try {
+          this.pump();
+        } catch {
+          // the next queue change writes the file again
+        }
+      };
+      void o.held.then(release, release);
+    }
     queueMicrotask(() => this.pump());
   }
+
+  /** Set until `held` settles. */
+  private holding = false;
 
   /** A run id that no queued, active or saved run uses. */
   private freeId(): string {
@@ -982,7 +999,7 @@ export class Scheduler {
   }
 
   private pump() {
-    if (this.paused || this.closed) return;
+    if (this.paused || this.closed || this.holding) return;
     // Helper processes (load governor, limit forecaster) may lower the number for a while. Their cap holds back new
     // runs only: a run that already started may hold the turn to merge or a file area that the others wait for, so
     // keeping it out of a slot would stop everything. Resumes are bound by the configured number alone. A cap of 0

@@ -255,7 +255,7 @@ export function decide(prev: GovernorState, s: Sample, configured: number, now: 
     downs = [...downs, now.toISOString()];
     notes.push(`runs at once ${have} → ${runs} (${why})`);
   } else if (!loaded) {
-    const quiet = (s.load1 <= set.low && s.load5 <= set.low) || (cpuIdle && s.load1 <= set.high && s.load5 <= set.high);
+    const quiet = calmLoad(s, set) || (cpuIdle && s.load1 <= set.high && s.load5 <= set.high);
     calm = quiet && !cpuSaturated && (fit === undefined || fit > have) ? prev.calm + 1 : 0;
     if (calm >= set.calmChecks) {
       if (have >= configured) calm = 0;
@@ -294,9 +294,19 @@ export function decide(prev: GovernorState, s: Sample, configured: number, now: 
   return { state, ...(notes.length ? { change: notes.join("; ") } : {}) };
 }
 
-export function sample(): Sample {
+/** The load averages divided by the number of cores. */
+export function loadPerCore(): Pick<Sample, "load1" | "load5" | "load15"> {
   const cores = availableParallelism();
   const [l1, l5, l15] = loadavg();
+  return { load1: l1! / cores, load5: l5! / cores, load15: l15! / cores };
+}
+
+/** Is the machine calm by its load: the 1- and 5-minute load per core both at or below `low`. */
+export const calmLoad = (l: Pick<Sample, "load1" | "load5">, set: Settings = DEFAULTS): boolean => l.load1 <= set.low && l.load5 <= set.low;
+
+export function sample(): Sample {
+  const cores = availableParallelism();
+  const load = loadPerCore();
   let pressure = 1;
   try {
     pressure = Number(execFileSync("/usr/sbin/sysctl", ["-n", "kern.memorystatus_vm_pressure_level"], { encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "ignore"] }).trim()) || 1;
@@ -318,9 +328,7 @@ export function sample(): Sample {
     // not macOS
   }
   return {
-    load1: l1! / cores,
-    load5: l5! / cores,
-    load15: l15! / cores,
+    ...load,
     pressure,
     cores,
     ...(cpu ? { cpu } : {}),

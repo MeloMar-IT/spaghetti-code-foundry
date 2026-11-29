@@ -23,6 +23,11 @@ export const SIGN_IN_REASON = `signed out — ${NO_AI_SIGN_IN}. Run "claude setu
 /** Did a run stop because Claude has no sign-in? The wording of older versions counts too; a Codex stop never does. */
 export const isSignInStop = (reason?: string): boolean => /^signed out — (?:The Foundry has no AI sign-in\b|the Claude Code login has expired)/.test(reason ?? "");
 
+/** The stored reason of a run the Foundry itself stopped, for an update or a restart (RESTART_INTERRUPTED of engine/running.ts). */
+const RESTART_STOP_RE = /^interrupted by a restart of the server\b/;
+export const isRestartStop = (reason?: string): boolean => RESTART_STOP_RE.test(reason ?? "");
+export const RESTART_STOP_WHAT = "The Foundry stopped the run for an update or a restart";
+
 type Parts = { what: string; why: string; todo: string; startOver?: boolean; limit?: true };
 type Ctx = { step?: string };
 interface Row {
@@ -56,6 +61,7 @@ export const CANT_REACH_GITHUB = "The watcher can't reach GitHub";
 export const isCantReachGitHub = (text: string | undefined): boolean => explainError(text, "watcher").what === CANT_REACH_GITHUB;
 
 const ROWS: Row[] = [
+  { re: RESTART_STOP_RE, only: "run", make: () => ({ what: RESTART_STOP_WHAT, why: "it goes on after the restart", todo: "Nothing — it goes on by itself after the restart" }) },
   { re: /^exit code \S+/, make: (_m, s) => ({ what: stepWhat(s), why: "its command ended with an error", todo: OUTPUT }) },
   { re: /^timed out \(waited (\d+ (?:s|min)) for a test slot, which did not count\)/, make: (m, s) => ({ what: stepWhat(s), why: `it ran longer than its time limit; it waited ${m[1]} for a test slot, which did not count`, todo: "Look at the output of the step to see what took so long" }) },
   { re: /^timed out \(waited (\d+ (?:s|min)) for a test slot, more than the (\d+ (?:s|min)) that can be left out\)/, make: (m, s) => ({ what: stepWhat(s), why: `it ran longer than its time limit; it waited ${m[1]} for a test slot, capped at ${m[2]}`, todo: "Look at the output of the step to see what took so long" }) },
