@@ -51,6 +51,7 @@ export const API_ONLY: Record<string, string> = {
   "GET runs/:id/events": "a live stream that does not end; the command line reads a whole answer before it prints",
   "GET autonomy/history": "the changes of the autonomy levels for the Autonomy page; the command line reads the same lines with `scf audit list --action autonomy-promote` and the other `autonomy-` actions, one at a time",
   "GET outcomes": "the outcome measures for the dashboard (#157); a command for it comes with the dashboard work",
+  "GET test-times": "the slowest test files for the dashboard card (#990); the terminal has no dashboard",
   "GET governor": "the Load governor card of the Overview page; the command line reads the same with `scf governor report` and `scf governor status` on the data folder",
   "GET busy":"the state of busy mode, shown by the switch in the top bar",
   "POST busy": "switches busy mode on; done with the switch in the top bar",

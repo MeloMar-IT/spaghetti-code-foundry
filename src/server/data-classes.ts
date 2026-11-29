@@ -19,7 +19,7 @@ export const CLASS_KEYS: Readonly<Record<GrantableClass, readonly string[]>> = {
     "GET your-turn", "POST your-turn/dismiss", "POST your-turn/restore", "GET your-turn/detail", "POST your-turn/act", "GET your-turn/mine", "GET clarity", "GET notices",
   ],
   summary: [
-    "GET stats", "GET queue", "GET runs", "GET run-owners", "GET run-filters", "GET outcomes", "POST runs", "GET runs/:id",
+    "GET stats", "GET queue", "GET runs", "GET run-owners", "GET run-filters", "GET outcomes", "GET test-times","POST runs", "GET runs/:id",
     "POST runs/:id/cancel", "POST runs/:id/archive", "POST runs/:id/unarchive", "POST runs/:id/resume", "GET runs/:id/evidence", "GET runs/:id/context",
     "GET next", "GET board", "GET search", "GET since", "GET feed","GET repos", "GET repos/:id/ready", "GET repos/:id/epics", "GET repos/:id/epics/:issue", "GET repos/:id/safe-points",
   ],
