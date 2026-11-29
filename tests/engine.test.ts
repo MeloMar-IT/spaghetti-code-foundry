@@ -648,6 +648,13 @@ steps:
   });
 });
 
+describe("the folder of release records", () => {
+  it("is given to shell steps as FACTORY_TESTED_DIR, next to self-update.json", async () => {
+    const s = await start(`name: t\nworkspace: inplace\nsteps:\n  - {id: a, type: shell, run: 'printf %s "$FACTORY_TESTED_DIR"'}\n`);
+    expect(s.history[0]!.output.trim()).toBe(join(process.env.FACTORY_HOME!, "tested-v2"));
+  });
+});
+
 describe("schema", () => {
   it("validates new step types", () => {
     expect(() => parseFlow("name: t\nsteps:\n  - {id: p, type: parallel, steps: [a, nope]}\n  - {id: a, type: shell, run: x}")).toThrow(/unknown step "nope"/);
