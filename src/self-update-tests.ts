@@ -6,10 +6,11 @@ import { fileURLToPath } from "node:url";
 import type { UpdateStep } from "./self-update-state.js";
 
 const ANSI =/\x1b\[[0-9;?]*[ -/]*[@-~]/g;
-const FAIL = /^\s*FAIL\s+(\S+\.(?:test|spec)\.\w+ > .+)$/;
-const CROSS = /^\s*[×✗]\s+(.+?)(?:\s+\d+\s?ms)?(?:\s+\(retry x\d+\))?\s*$/;
+const FAIL = /^\s*FAIL\s+(?:\|[^|\s]+\|\s+|[\w-]+\s{2,})?(\S+\.(?:test|spec)\.\w+ > .+)$/;
+// A × line may hold a bare test name, so the `word  ` form of a project label counts only before a test file.
+const CROSS = /^\s*[×✗]\s+(?:\|[^|\s]+\|\s+|[\w-]+\s{2,}(?=\S+\.(?:test|spec)\.\w+))?(.+?)(?:\s+\d+\s?ms)?(?:\s+\(retry x\d+\))?\s*$/;
 
-/** The names of the failing tests in the output of a vitest run: " FAIL  file > name" and "×" lines. At most 20; [] when none. */
+/** The names of the failing tests in the output of a vitest run: " FAIL  file > name" and "×" lines, with or without a project label (not part of the name). At most 20; [] when none. */
 export function failingTests(output: string): string[] {
   const lines = output.replace(ANSI, "").split("\n");
   const fails = new Set<string>();

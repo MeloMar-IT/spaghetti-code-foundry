@@ -35,6 +35,17 @@ const StateSchema = z.object({
     })
     .optional(),
   updated: z.object({ from: Sha, to: Sha, at: z.string() }).optional(),
+  /** Commits whose tests failed for good, until (and after) their bug story is filed. No length limit here: a long list must not make the record broken. */
+  reports: z
+    .array(
+      z.object({
+        commit: Sha, at: z.string(), tries: z.number().int(), lines: z.array(z.string().max(300)).max(5).optional(), tests: z.array(z.string().max(300)).max(20).optional(),
+        /** Filing errors so far, and when it is tried again. */
+        errors: z.number().int().optional(), nextAt: z.string().optional(),
+        story: z.object({ repo: z.string(), issue: z.number().int(), url: z.string(), at: z.string() }).optional(),
+      }),
+    )
+    .optional(),
 });
 export type UpdateState = z.infer<typeof StateSchema>;
 
@@ -77,6 +88,25 @@ export function updateState(change: (s: UpdateState) => void, file = updateFile(
 }
 
 export const short = (sha: string): string => sha.slice(0, 7);
+
+export const MAX_REPORTS = 20;
+
+/**
+ * Notes that a bug story is owed for `f`: only for tests that failed for good, once per commit. Assigns a new list only when it
+ * adds one. Above MAX_REPORTS, the oldest reported entries go; an unreported one is never dropped, so the list may be longer.
+ */
+export function addReport(s: UpdateState, f: UpdateState["failed"]): void {
+  if (!f || f.stage !== "test" || (f.tries ?? 0) < TEST_TRIES || f.backOk === false) return;
+  if (s.reports?.some((r) => r.commit === f.commit)) return;
+  const list: NonNullable<UpdateState["reports"]> = [
+    ...(s.reports ?? []),
+    { commit: f.commit, at: f.at, tries: f.tries!, ...(f.lines ? { lines: f.lines } : {}), ...(f.tests ? { tests: f.tests } : {}) },
+  ];
+  for (let reported = list.findIndex((r) => r.story); list.length > MAX_REPORTS && reported >= 0; reported = list.findIndex((r) => r.story)) {
+    list.splice(reported, 1);
+  }
+  s.reports = list;
+}
 
 // ---- git ----
 

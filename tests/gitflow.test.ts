@@ -176,7 +176,7 @@ describe("gitflow pipeline", () => {
     expect(gh.remoteGit("log", "--format=%s", "develop")).not.toMatch(/Merge main into develop/);
   });
 
-  it("low-risk plan: no revision, Codex's notes go to the coder; riskier plan: Opus revises", async () => {
+  it("low-risk plan: no revision, Codex's notes go to the coder; also not for a riskier plan up to 75", async () => {
     process.env.FAKE_CODEX_PLAN_VERDICT = "Use the existing helper.\nRISK_SCORE: 20\nVERDICT: CHANGES";
     issues(5);
     const w = watcher();
@@ -195,10 +195,14 @@ describe("gitflow pipeline", () => {
     await w.tick();
     await settle();
     expect(runOf("6")!.history.map((h) => h.id)).not.toContain("revise_plan");
+  });
 
+  // A test of its own: three whole pipelines in one test came too close to the time limit on a busy machine.
+  it("riskier plan: Opus revises", async () => {
+    process.env.FAKE_CODEX_PLAN_VERDICT = "Use the existing helper.\nRISK_SCORE: 20\nVERDICT: CHANGES";
     process.env.FAKE_RISK = "80"; // a plan a person approves anyway: Opus revises it first
     issues(7);
-    await w.tick();
+    await watcher().tick();
     await settle();
     expect(runOf("7")!.history.map((h) => h.id)).toContain("revise_plan");
   });

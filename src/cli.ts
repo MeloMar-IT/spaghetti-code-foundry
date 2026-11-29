@@ -555,6 +555,7 @@ async function main(argv: string[]): Promise<number> {
           return { runs: s.runs, all: s.active > 0 && s.runs.length === s.active };
         },
         interrupt: (ids) => ctx.scheduler.interrupt(ids),
+        fileStory: (s) => ctx.watchers.updateStory(s),
         busyChanged: () => void gate.publish(),
       });
       // before a push, merge or release step (or the updater) starts, the watchdog can see it
