@@ -4754,6 +4754,16 @@ flowchart LR
     first run is gone. Time spent waiting for a test slot is not silence.
   - **Limit.** Inside a Docker sandbox the step can only see the "no Docker environment" and
     API-version messages; it cannot see other skipped tests or hangs there.
+  - **A busy machine is not a fault (#995).** When a test step fails and every failing test failed by
+    a timeout or a silence stop, the Foundry first runs only those test files again, with one worker,
+    in a test slot, before any fix step. If they pass alone, the step says `failed on load, passed
+    alone`, does not start the fix step, and runs the full suite once more when the machine is calmer
+    (the load governor's reading). A second load failure fails the step with `the machine was too busy`.
+    That counts as a Foundry failure, not a code failure, so the run can be resumed when the machine is
+    calmer. If the files fail alone too, the fix step runs as before, and its prompt gets the output of
+    the run alone. A mix of timeouts and assertion failures goes to the fix step as before. A runner
+    without a per-file run, or one that cannot be limited to one worker, says so in the step log and
+    the step goes on as before.
 - **A wait for a slot does not use up a step's time limit.** While a step waits for a test slot, its
   time limit stops: the wait is moved back, at most `FACTORY_TEST_SLOT_WAIT_SEC` seconds (default
   `5400`, 90 minutes). A step never runs longer than its limit plus that bound, so a step that waits

@@ -888,6 +888,7 @@ write("issue-plan", {
     'cmd="$FACTORY_VAR_TEST_CMD"',
     'if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi',
     'if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi',
+    'fullcmd="$cmd"',
     REPORT_DIR,
     'marker="{{run.dir}}/tests.marker"; touch "$marker"',
     'echo "\\$ $cmd"',
@@ -921,6 +922,7 @@ write("issue-plan", {
     'cmd="$FACTORY_VAR_TEST_CMD"',
     'if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi',
     'if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi',
+    'fullcmd="$cmd"',
     REPORT_DIR,
     'marker="{{run.dir}}/tests.marker"; touch "$marker"',
     // tested-v2: only runs that check the tests really ran write here (see TESTED_DIR in src/self-update-tests.ts)
@@ -965,42 +967,134 @@ write("issue-plan", {
   // Used on every full run that gates a push or merge (the report files of this very run are read, never a cache).
   // The old reports go first, so a runner that skips unchanged work (Gradle's UP-TO-DATE) has to write new ones.
   const withPurge = (run) => swap(run, 'touch "$marker"', 'touch "$marker"\nnode "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"');
+  // A busy machine (tools/load-check.mjs): when every failing test of a step that a fix follows failed by a timeout (or
+  // the run was stopped for silence), only those test files run again, with one worker, in a test slot. When they pass
+  // alone, no fix step runs: the whole suite runs once more when the load governor says the machine is calmer, and a
+  // second such failure ends the run ("the machine was too busy"; on_failure is not followed). Whatever the check cannot
+  // do leaves the step as without it. load_check returns 0 (failed on load, passed alone; the wait is over), 1 (they fail
+  // alone too) or 2 (the check does not apply or could not run). The EXIT trap puts the output of a failing run alone at
+  // the very end of the step output, where the fix step's prompt keeps it. The run alone comes after the full run's
+  // reports were read (times, failed-tests.txt): it may overwrite them.
+  const SHOW_ALONE = 'if [ -n "$alone_failed" ]; then echo; echo "load check: they fail alone too (exit $alone_failed) — the fix step gets the output of the run alone:"; tail -100 "{{run.dir}}/tests.alone.log"; fi';
+  const LOAD_FUNCTIONS = [
+    'loads=0; alone_failed=""; alone_left=""',
+    `trap '${SHOW_ALONE}' EXIT`,
+    'load_check() {',
+    // Container tests that did not run are never a matter of load (REALLY_RAN then ends the run as always).
+    '  FACTORY_ENV_STOP_FILE=/dev/null node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" no-hung >/dev/null 2>&1 || return 2',
+    // The command comes only from focusedCommand, which checks and quotes every test file.
+    '  alone=$(node "$FACTORY_TOOLS/load-check.mjs" judge "$marker" "{{run.dir}}" "$1") && [ -n "$alone" ] || return 2',
+    '  echo "load check: every failing test failed by a timeout — running only those test files, with one worker:"; echo "\\$ $alone"',
+    '  adir="{{run.dir}}/load-alone"; rm -rf "$adir"; rm -f "{{run.dir}}/tests.alone.log"',
+    '  mkdir -p "$adir" && node "$FACTORY_TOOLS/load-check.mjs" snapshot "$adir" || return 2',
+    // The variable vitest.config.ts of some repositories reads, spelled in two parts (see tools/test-slot).
+    '  w=SCF; env "${w}_TEST_WORKERS=1" PYTEST_XDIST_AUTO_NUM_WORKERS=1 FACTORY_TEST_REPORT_DIR="$adir" node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$alone" > "{{run.dir}}/tests.alone.log" 2>&1; acode=$?',
+    '  alone_left=yes',
+    '  result=$(node "$FACTORY_TOOLS/load-check.mjs" alone "{{run.dir}}" "$adir" "{{run.dir}}/tests.alone.log" "$acode") || result=unproven',
+    '  if [ "$result" = failed ]; then alone_failed=$acode; return 1; fi',
+    '  if [ "$result" != passed ]; then',
+    '    if [ "$result" = unfinished ]; then echo "load check: the run alone did not finish or could not run (exit $acode) — the step goes on as without this check"',
+    '    else echo "load check: cannot tell that the run alone ran the tests of every one of those files — the step goes on as without this check"; fi',
+    '    echo "the end of the run alone:"; tail -15 "{{run.dir}}/tests.alone.log"',
+    '    echo "load check: the end of the failed run:"; tail -60 "{{run.dir}}/tests.log"; return 2',
+    '  fi',
+    '  loads=$((loads + 1)); alone_left=""',
+    '  if [ "$loads" -ge 2 ]; then',
+    // A step that holds the merge turn gives it up: the run ends here and no later step would.
+    '    if [ -n "$holds_develop" ]; then "$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" @develop >/dev/null 2>&1 || echo "load check: could not give up develop"; fi',
+    '    node "$FACTORY_TOOLS/load-check.mjs" busy "{{run.dir}}"; exit 1',
+    '  fi',
+    '  echo "load check: failed on load, passed alone — the whole suite runs once more when the machine is calmer"',
+    '  node "$FACTORY_TOOLS/load-check.mjs" calm "{{run.dir}}" || true',
+    '  return 0',
+    '}',
+  ].join("\n");
+  const PURGE_AGAIN = 'if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi';
   // A step that follows a fix first runs only the test files that failed last time (tools/failed-first.mjs). One of them
-  // still failing fails the step at once; else the whole suite runs as before, so the gate is the same. Only a full run or
-  // such a failure writes <run-dir>/failed-tests.txt. Every first run is checked (REALLY_RAN) before the marker, the
-  // reports or tests.log change. Order: wrap the finished templates (testsRunRetry built later would add its second run
-  // to the first run), and wrap before withPurge and the swaps of `exit "$code"`: their anchors are the template's own.
+  // still failing fails the step at once (unless it failed on load); else the whole suite runs as before, so the gate is
+  // the same. Only a full run or such a failure writes <run-dir>/failed-tests.txt. Every first run is checked
+  // (REALLY_RAN) before the marker, the reports or tests.log change. Order: wrap the finished templates, and wrap before
+  // withPurge and the swaps of `exit "$code"`: their anchors are the template's own.
   const RECORD = 'node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true';
+  // The final check of the step. After a run alone that failed, the silence stop of the full run is not the reason the
+  // step ends (the failing tests are real): the other environment checks still run, and the fix step follows.
+  const REALLY_RAN_LOAD = 'node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" ${alone_failed:+no-hung} || exit 1';
   const FAILED_FIRST = [
     'first=""; [ -s "{{run.dir}}/failed-tests.txt" ] && first=$(node "$FACTORY_TOOLS/failed-first.mjs" command "{{run.dir}}" "$cmd")',
     'if [ -n "$first" ]; then',
     '  full="$cmd"; cmd="$first"',
     '  echo "first the tests that failed last time (the whole suite runs when they pass):"; echo "\\$ $cmd"',
     '  ' + RUN_TESTS,
-    '  cmd="$full"',
+    '  cmd="$full"; loaded=""',
     '  if [ "$code" -ne 0 ] && node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code"; then',
     '    tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="',
     '    { "$FACTORY_TOOLS/test-summary" "$marker"; echo "result: FAILED (exit $code) — tests that failed before still fail; the whole suite did not run"; } | tee "{{run.dir}}/last-tests.txt"',
     // This run ends the step here, so its times are kept now (a passing one is followed by the whole suite).
     '    ' + TEST_TIMES,
-    '    ' + REALLY_RAN,
-    '    exit 1',
+    '    if load_check "$cmd"; then loaded=yes',
+    '    else',
+    '      ' + REALLY_RAN_LOAD,
+    '      exit 1',
+    '    fi',
     '  fi',
-    '  ' + REALLY_RAN,
-    '  if [ "$code" -eq 0 ]; then echo "they pass now — running the whole suite"; else tail -20 "{{run.dir}}/tests.log"; echo "the first run named no failing test — running the whole suite"; fi',
-    '  touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi',
+    // After a failure on load the whole suite runs with the full command, not the quick one.
+    '  if [ -n "$loaded" ]; then',
+    '    cmd="$fullcmd"; echo "\\$ $cmd"',
+    '    ' + DOCKER_UP,
+    '  else',
+    '    ' + REALLY_RAN,
+    '    if [ "$code" -eq 0 ]; then echo "they pass now — running the whole suite"; else tail -20 "{{run.dir}}/tests.log"; echo "the first run named no failing test — running the whole suite"; fi',
+    '  fi',
+    '  touch "$marker"; ' + PURGE_AGAIN,
+    'fi',
+  ].join("\n");
+  // The load check of the step's own run. `retry`: the template ran failing tests once more (testsOnceMore). That second
+  // run happens here instead: after a failure on load it is the calmer run, none follows tests that fail alone too, and
+  // every other failure gets it as before.
+  // The loop runs a second full run (the ordinary retry, or the calmer run after a failure on load). A failure of that run
+  // is checked the same way; load_check counts its calmer runs, so the loop ends at the second one ("too busy").
+  const loadBlock = (retry) => [
+    'if [ "$code" -ne 0 ]; then',
+    '  load_check "$cmd"; lc=$?; again=""',
+    '  if [ "$lc" -eq 0 ]; then',
+    '    again=load; cmd="$fullcmd"; echo "\\$ $cmd"',
+    '    ' + DOCKER_UP,
+    ...(retry ? [
+      '  elif [ "$lc" -eq 2 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then',
+      '    again=once; echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"',
+    ] : []),
+    '  fi',
+    '  while [ -n "$again" ]; do',
+    '    alone_left=""; touch "$marker"; ' + PURGE_AGAIN,
+    '    mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"',
+    '    ' + RUN_TESTS,
+    '    tail -150 "{{run.dir}}/tests.log"',
+    '    echo; echo "=== summary ==="',
+    '    { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"',
+    '    ' + TEST_TIMES,
+    '    ' + RECORD,
+    // The log of the first run is kept only when the second run passes: it names the tests `scf flaky` reads.
+    '    again=""',
+    '    if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi',
+    '    if [ "$code" -ne 0 ] && load_check "$cmd"; then again=load; cmd="$fullcmd"; echo "\\$ $cmd"; ' + DOCKER_UP + '; fi',
+    '  done',
     'fi',
   ].join("\n");
   // RECORD goes in first: after FAILED_FIRST the first REALLY_RAN would be the one of the first run.
-  const withFailedFirst = (run) => {
-    const pad = run.includes("\n  " + REALLY_RAN) ? "  " : ""; // testsRunReuse runs them inside an `if`
-    const recorded = swap(run, REALLY_RAN, RECORD + "\n" + pad + REALLY_RAN);
-    const first = swap(recorded, DOCKER_UP, DOCKER_UP + "\n" + pad + FAILED_FIRST.split("\n").join("\n" + pad));
+  const withFailedFirst = (template) => {
+    const pad = template.includes("\n  " + REALLY_RAN) ? "  " : ""; // testsRunReuse runs them inside an `if`
+    const indent = (text) => text.split("\n").join("\n" + pad);
+    const retry = template.includes(testsOnceMore);
+    const run = retry ? swap(template, "\n" + pad + testsOnceMore, "") : template;
+    const recorded = swap(run, REALLY_RAN, indent(RECORD + "\n" + loadBlock(retry) + "\n" + REALLY_RAN_LOAD));
+    const first = swap(recorded, DOCKER_UP, indent(LOAD_FUNCTIONS + "\n" + DOCKER_UP + "\n" + FAILED_FIRST));
     // A pass taken from an earlier run (only testsRunReuse) is a pass too: the list goes.
     return first.replace('code=0; echo "not run again:', () => 'code=0; rm -f "{{run.dir}}/failed-tests.txt"; echo "not run again:');
   };
   const verifyCheck ='if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" verify "$marker" "{{run.dir}}" || code=1; fi';
-  const tests = (id, fixId, next) => [
+  // After a run alone that did not pass, the reports are no longer those of the full run (the step has failed already).
+  const verifyAfterLoad = swap(verifyCheck, 'if [ -f', 'if [ -z "$alone_left" ] && [ -f');
+  const tests =(id, fixId, next) => [
     { id, type: "shell", timeout_sec: 7200, run: withFailedFirst(testsRun), on_failure: fixId, ...(next ? { on_success: next } : {}) },
     {
       id: fixId,
@@ -1182,7 +1276,7 @@ write("issue-plan", {
       description: "A story that fixes failing tests: the named tests pass now and every test that passed before still passes",
       run: [
         '[ -f "{{run.dir}}/baseline-red.json" ] || { echo "nothing to check: the tests passed before the change"; exit 0; }',
-        swap(withPurge(withFailedFirst(testsRunRetry)), 'exit "$code"', verifyCheck + '\nif [ "$code" -ne 0 ]; then exit 1; fi'),
+        swap(withPurge(withFailedFirst(testsRunRetry)), 'exit "$code"', verifyAfterLoad + '\nif [ "$code" -ne 0 ]; then exit 1; fi'),
       ].join("\n"),
       on_success: "commit",
       on_failure: "fix_fixed_tests",
@@ -1853,7 +1947,7 @@ write("issue-plan", {
     jump_only: true,
     timeout_sec: 3600,
     description: "Hotfix: develop with main merged in must pass the tests before it is pushed",
-    run: withFailedFirst(testsRunRetry),
+    run: "holds_develop=yes\n" + withFailedFirst(testsRunRetry),
     on_success: "push_back",
     on_failure: "red_back",
   };
@@ -2103,9 +2197,10 @@ write("issue-plan", {
       '[ -z "$tip" ] || git merge-base --is-ancestor "$tip" HEAD || untested "$f has commits that are not in $dev"',
       '[ -z "$(git status --porcelain --untracked-files=no)" ] || untested "$dev has changes that are not committed (they are kept, but the tests would not test a commit)"',
       'tested=$(git rev-parse HEAD)',
+      'holds_develop=yes',
       'export FACTORY_VAR_TEST_SLOTS=0',
       '[ -f "{{run.dir}}/baseline-red.json" ] && export FACTORY_VAR_REUSE_TEST_RESULTS=no',
-      swap(withPurge(withFailedFirst(testsRunReuse)), '\nexit "$code"', "\n" + verifyCheck +
+      swap(withPurge(withFailedFirst(testsRunReuse)), '\nexit "$code"', "\n" + verifyAfterLoad +
         '\n# Recorded only when the tests passed on exactly this commit: HEAD did not move and no tracked file changed meanwhile.' +
         '\nif [ "$code" -eq 0 ] && [ "$(git rev-parse HEAD)" = "$tested" ] && [ -z "$(git status --porcelain --untracked-files=no)" ]; then printf \'%s\\n\' "$tested" > "{{run.dir}}/develop-tested"; fi' +
         '\nexit "$code"'),

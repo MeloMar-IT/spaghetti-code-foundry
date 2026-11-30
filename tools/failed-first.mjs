@@ -14,6 +14,9 @@
 // name can be empty (a test file that could not be loaded). Targets come from test output: each one is checked against a
 // strict pattern for its runner and single-quoted before it is part of a command.
 //
+// With `oneWorker` (the load check, tools/load-check.mjs) the command also holds the runner to one worker: other worker
+// settings are replaced. A package script with worker settings of its own gets no command: they cannot be replaced.
+//
 // A command that selects tests by path (`pytest tests/`, `vitest run src`) has those paths replaced by the failing
 // targets: appending would still run everything under them. A flag whose meaning is not known, followed by a word,
 // could take that word as its value or not, so such a command gets no focused run.
@@ -42,7 +45,7 @@ function dedupe(list) {
 
 const JS_FILE = String.raw`[\w./@+-]+\.(?:[cm]?[jt]sx?|vue|svelte)`;
 /** vitest `FAIL  file > suite > test` and `FAIL  file [ file ]`; jest `FAIL file (1.2 s)`. A project name may come first. */
-const JS_FAIL = new RegExp(String.raw`^\s*FAIL\s+(?:\|[^|]*\|\s+)?(${JS_FILE})(?:\s+>\s+(.+?)|\s+\[[^\]]*\]|\s+\([\d.]+\s*m?s\))?\s*$`);
+export const JS_FAIL = new RegExp(String.raw`^\s*FAIL\s+(?:\|[^|]*\|\s+)?(${JS_FILE})(?:\s+>\s+(.+?)|\s+\[[^\]]*\]|\s+\([\d.]+\s*m?s\))?\s*$`);
 
 /** The failing targets a test log names: vitest, jest, pytest, go, gradle and maven lines. */
 export function targetsFromLog(text) {
@@ -244,13 +247,44 @@ function jsCall(tokens) {
     }
   }
   const parsed = parseArgs(args, JS_FLAGS);
-  return parsed && { head, ...parsed };
+  return parsed && { head, runner, ...parsed };
 }
+
+// ── one worker ──
+
+/** The arguments without the flags that match; a `valued` one also takes the next word with it. */
+function without(args, match, valued) {
+  const out = [];
+  for (let i = 0; i < args.length; i++) {
+    if (!match.test(args[i])) out.push(args[i]);
+    else if (valued?.test(args[i]) && args[i + 1] !== undefined && !args[i + 1].startsWith("-")) i++;
+  }
+  return out;
+}
+
+const ONE_WORKER = {
+  vitest: {
+    add: "--no-file-parallelism",
+    has: /^--no-file-parallelism$/,
+    drop: /^--(?:maxWorkers|minWorkers|max-workers|min-workers|fileParallelism|file-parallelism|no-file-parallelism|poolOptions\.[\w.-]+)(?:=.*)?$/,
+    valued: /^--(?:maxWorkers|minWorkers|max-workers|min-workers)$/,
+  },
+  jest: {
+    add: "--runInBand",
+    has: /^(?:--runInBand|-i)$/,
+    drop: /^(?:(?:--maxWorkers|--max-workers|--runInBand)(?:=.*)?|-w(?:=?[\d%]+)?|-i)$/,
+    valued: /^(?:--maxWorkers|--max-workers|-w)$/,
+  },
+};
+
+/** Every way to give pytest-xdist a number of workers: -n 4, -n=4, -n4, -nauto, --numprocesses[=]4, --maxprocesses. */
+const PY_WORKERS = /^(?:-n(?:=?(?:\d+|auto|logical))?|--(?:numprocesses|maxprocesses)(?:=.*)?)$/;
+const PY_WORKERS_VALUE = /^(?:-n|--numprocesses|--maxprocesses)$/;
 
 const PACKAGE_SCRIPT = { "npm test": "npm test --", "npm run test": "npm run test --", "pnpm test": "pnpm test", "pnpm run test": "pnpm run test", "yarn test": "yarn test", "yarn run test": "yarn run test", "bun run test": "bun run test" };
 
 /** How the last part of a test command runs chosen targets: the kind of target, and the command for them. Null: unknown. */
-function runnerOf(part, packageJson) {
+function runnerOf(part, packageJson, oneWorker = false, pytestSpreads = false) {
   const tokens = words(part);
   const script = PACKAGE_SCRIPT[tokens.join(" ")];
   if (script) {
@@ -260,33 +294,65 @@ function runnerOf(part, packageJson) {
     const call = jsCall(words(test));
     // A path inside the script cannot be replaced, and the files appended to it would run next to everything under it.
     if (!call || call.others.length) return null;
-    return { kind: "file", build: (t) => `${script} ${t}` };
+    if (!oneWorker) return { kind: "file", build: (t) => `${script} ${t}` };
+    const one = ONE_WORKER[call.runner];
+    if (call.kept.some((a) => one.drop.test(a) && !one.has.test(a))) return null;
+    const add = call.kept.some((a) => one.has.test(a)) ? "" : `${one.add} `;
+    return { kind: "file", build: (t) => `${script} ${add}${t}` };
   }
   const js = jsCall(tokens);
-  if (js) return { kind: "file", build: (t) => [...js.head, ...js.kept, t].join(" ") };
+  if (js) {
+    if (!oneWorker) return { kind: "file", build: (t) => [...js.head, ...js.kept, t].join(" ") };
+    const one = ONE_WORKER[js.runner];
+    const kept = without(js.kept, one.drop, one.valued);
+    return { kind: "file", build: (t) => [...js.head, ...kept, one.add, t].join(" ") };
+  }
 
   const py = /^(?:pytest|py\.test|python[\d.]* -m pytest)(?= |$)/.exec(tokens.join(" "))?.[0];
   if (py) {
-    const parsed = parseArgs(tokens.slice(words(py).length), PY_FLAGS);
-    return parsed && { kind: "python", build: (t) => [py, ...parsed.kept, t].join(" ") };
+    let args = tokens.slice(words(py).length);
+    let workers = [];
+    if (oneWorker) {
+      // other ways of spreading tests over processes cannot be set to one
+      if (args.some((a) => /^(?:-d$|--tx(?:=|$))/.test(a))) return null;
+      const rest = without(args, PY_WORKERS, PY_WORKERS_VALUE);
+      // -n is only given when the command already had it, or when the configuration or the environment sets workers
+      // (a command-line -n 0 comes after those settings and overrides them). Without pytest-xdist the flag is not known.
+      if (rest.length !== args.length || pytestSpreads) workers = ["-n", "0"];
+      args = rest;
+    }
+    const parsed = parseArgs(args, PY_FLAGS);
+    return parsed && { kind: "python", build: (t) => [py, ...parsed.kept, ...workers, t].join(" ") };
   }
   if (tokens[0] === "go" && tokens[1] === "test") {
     const parsed = parseGoArgs(tokens.slice(2));
     if (!parsed) return null;
-    return { kind: "go", build: (t) => ["go", "test", ...parsed.kept, t].join(" ") };
+    let kept = parsed.kept;
+    if (oneWorker) {
+      kept = [...without(kept, /^--?p(?:=.*)?$/, /^--?p$/), "-p", "1"];
+      // a result from Go's test cache is not a run
+      if (!kept.some((a) => /^--?count(?:=|$)/.test(a))) kept.push("-count=1");
+    }
+    return { kind: "go", build: (t) => ["go", "test", ...kept, t].join(" ") };
   }
   if (/^(?:\.\/gradlew|gradle)$/.test(tokens[0] ?? "")) {
     const parsed = parseArgs(tokens.slice(1), GRADLE_FLAGS);
     // --tests belongs to the one test task before it.
     if (!parsed || parsed.others.length !== 1 || !/^(?::?[\w-]+:)*:?test$/.test(parsed.others[0])) return null;
     const task = parsed.others[0];
-    return { kind: "java", build: (t) => [tokens[0], ...parsed.kept, task, t].join(" "), join: (list) => list.map((c) => `--tests '${c}'`).join(" ") };
+    const kept = !oneWorker ? parsed.kept : [...without(parsed.kept, /^(?:--max-workers(?:=.*)?|--parallel|-Dorg\.gradle\.(?:workers\.max|parallel)(?:=.*)?)$/, /^--max-workers$/), "--max-workers=1"];
+    return { kind: "java", build: (t) => [tokens[0], ...kept, task, t].join(" "), join: (list) => list.map((c) => `--tests '${c}'`).join(" ") };
   }
   if (/^(?:\.\/mvnw|mvn)$/.test(tokens[0] ?? "")) {
     if (tokens.some((a) => a.startsWith("-Dtest="))) return null;
     const parsed = parseArgs(tokens.slice(1), MAVEN_FLAGS);
     if (!parsed || !parsed.others.includes("test") || parsed.others.some((g) => g !== "test" && g !== "clean")) return null;
-    return { kind: "java", build: (t) => `${tokens.join(" ")} ${t}`, join: (list) => `-Dtest='${list.join(",")}' -Dsurefire.failIfNoSpecifiedTests=false` };
+    let all = tokens;
+    if (oneWorker) {
+      const forks = tokens.some((a) => /^-DforkCount(?:=|$)/.test(a)) ? ["-DforkCount=1"] : [];
+      all = [...without(tokens, /^(?:-T.*|--threads(?:=.*)?|-D(?:forkCount|parallel)(?:=.*)?)$/, /^(?:-T|--threads)$/), "-T", "1", ...forks];
+    }
+    return { kind: "java", build: (t) => `${all.join(" ")} ${t}`, join: (list) => `-Dtest='${list.join(",")}' -Dsurefire.failIfNoSpecifiedTests=false` };
   }
   return null;
 }
@@ -299,21 +365,42 @@ const VALID = {
   java: (t) => /^[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)*$/.test(t),
 };
 
-/** The test command that runs only the failing targets; "" when there is no safe one. */
-export function focusedCommand(cmd, targets, { packageJson = null, exists = () => false } = {}) {
+/**
+ * The test command that runs only the failing targets; "" when there is no safe one. `oneWorker`: held to one worker.
+ * `complete`: "" also when one of the targets cannot be selected (without it, that target is left out).
+ */
+export function focusedCommand(cmd, targets, { packageJson = null, exists = () => false, oneWorker = false, complete = false, pytestSpreads = false } = {}) {
   // What comes before the last " && " (an install) stays as it is.
   const at = cmd.lastIndexOf(" && ");
   const prefix = at < 0 ? "" : cmd.slice(0, at + 4);
   const part = at < 0 ? cmd : cmd.slice(at + 4);
   if (!SAFE_COMMAND.test(part)) return "";
-  const runner = runnerOf(part, packageJson);
+  const runner = runnerOf(part, packageJson, oneWorker, pytestSpreads);
   if (!runner) return "";
-  const usable = [...new Set(targets.map((x) => x.target))].filter((t) => VALID[runner.kind](t, exists));
-  if (!usable.length || usable.length > MAX_TARGETS) return "";
+  const named = [...new Set(targets.map((x) => x.target))];
+  const usable = named.filter((t) => VALID[runner.kind](t, exists));
+  if (!usable.length || usable.length > MAX_TARGETS || (complete && usable.length !== named.length)) return "";
   return prefix + runner.build(runner.join ? runner.join(usable) : usable.map((t) => `'${t}'`).join(" "));
 }
 
-function readPackageJson() {
+const PYTEST_CONFIG = ["pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml"];
+// A worker setting of pytest-xdist: -n, --numprocesses, --maxprocesses or --dist (a match only ever costs a fallback to -n 0).
+const PY_SPREAD = /(?:^|[\s"'=])(?:-n(?=[\s=\d"']|$)|--numprocesses|--maxprocesses|--dist(?=[\s=]|$))/m;
+
+/** Whether pytest's configuration in `root` or PYTEST_ADDOPTS may spread the tests over worker processes. */
+export function pytestSpreads(root = ".", env = process.env) {
+  const texts = [env.PYTEST_ADDOPTS ?? ""];
+  for (const f of PYTEST_CONFIG) {
+    try {
+      texts.push(readFileSync(join(root, f), "utf8"));
+    } catch {
+      // no such file
+    }
+  }
+  return texts.some((t) => PY_SPREAD.test(t));
+}
+
+export function readPackageJson() {
   try {
     return JSON.parse(readFileSync("package.json", "utf8"));
   } catch {
@@ -321,7 +408,7 @@ function readPackageJson() {
   }
 }
 
-const isFile = (path) => {
+export const isFile = (path) => {
   try {
     return statSync(path).isFile();
   } catch {

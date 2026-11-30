@@ -186,7 +186,7 @@ function suitesOf(xml) {
 }
 
 /** The Python file of a pytest class name ("tests.test_a.TestX" → tests/test_a.py), when it exists. */
-function pythonFile(dotted, root) {
+export function pythonFile(dotted, root) {
   const parts = String(dotted ?? "").split(".");
   if (!parts.every((p) => /^[\w-]+$/.test(p))) return undefined;
   for (let n = Math.min(parts.length, 20); n > 0; n--) {
