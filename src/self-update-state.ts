@@ -117,6 +117,12 @@ export function readVersion(dir: string): { commit: string; date: string } | und
   }
 }
 
+/** The commit date of `commit`; undefined when the commit is not here. */
+export const commitDate = async (dir: string, commit: string): Promise<string | undefined> => {
+  const r = await git(dir, ["log", "-1", "--format=%cI", commit, "--"]);
+  return r.ok && r.out ? r.out : undefined;
+};
+
 // ---- steps ----
 
 export interface UpdateStep {
@@ -179,8 +185,8 @@ function stepEnv(): NodeJS.ProcessEnv {
   return { ...env, CI: "1" };
 }
 
-/** Runs a step in its own process group. Never throws. `output` is the tail of stdout and stderr. */
-export function runStep(step: UpdateStep, cwd: string): Promise<{ ok: boolean; output: string; killed?: boolean; timedOut?: true }> {
+/** Runs a step in its own process group. Never throws. `output` is the tail of stdout and stderr. `onOutput` watches stdout only. */
+export function runStep(step: UpdateStep, cwd: string, o: { onOutput?: (text: string) => void } = {}): Promise<{ ok: boolean; output: string; killed?: boolean; timedOut?: true }> {
   return new Promise((done) => {
     const mark = killed;
     let output = "";
@@ -199,6 +205,13 @@ export function runStep(step: UpdateStep, cwd: string): Promise<{ ok: boolean; o
     }
     running.add(child);
     const take = (b: Buffer) => { output = (output + b.toString()).slice(-20_000); };
+    const watch = (text: string) => {
+      try {
+        o.onOutput?.(text);
+      } catch {
+        // a watcher that fails must not change the step
+      }
+    };
     const own = step.timeoutMs ?? 10 * MIN;
     const finder = step.startMark ? markFinder(step.startMark) : undefined;
     // The time limit counts working time: the time test-slot paused the step is left out (its pause records in the run's folder).
@@ -223,7 +236,10 @@ export function runStep(step: UpdateStep, cwd: string): Promise<{ ok: boolean; o
       let started = false;
       child.stdout?.on("data", (b: Buffer) => {
         const text = finder.push(b.toString());
-        if (text) output = (output + text).slice(-20_000);
+        if (text) {
+          output = (output + text).slice(-20_000);
+          watch(text);
+        }
         if (!started && finder.found()) {
           started = true;
           clearTimeout(timer);
@@ -231,7 +247,10 @@ export function runStep(step: UpdateStep, cwd: string): Promise<{ ok: boolean; o
         }
       });
     } else {
-      child.stdout?.on("data", take);
+      child.stdout?.on("data", (b: Buffer) => {
+        take(b);
+        if (o.onOutput) watch(b.toString());
+      });
     }
     child.stderr?.on("data", take);
     const end = (ok: boolean, extra = "") => {

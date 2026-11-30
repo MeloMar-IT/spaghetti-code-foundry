@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { execFile } from "node:child_process";
-import { lstatSync, readFileSync } from "node:fs";
+import { lstatSync, opendirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { UpdateStep } from "./self-update-state.js";
@@ -27,6 +27,82 @@ export function failingTests(output: string): string[] {
     all.add(name);
   }
   return [...all].slice(0, 20);
+}
+
+const MAX_LINE = 4_096;
+const MAX_NAME = 300;
+const MAX_FILES = 10_000;
+/** A finished test file in vitest's output: "✓ file", "× file > test", "❯ file (…)", with or without a project label. */
+const FILE_LINE = /^\s*[✓✔×✗↓❯]\s+(?:\|[^|\s]+\|\s+|[\w-]+\s{2,})?(\S+\.(?:test|spec)\.\w+)(?:\s|$)/;
+/** A string of its own: a slice would keep the whole piece it was cut from in memory. */
+const copy = (s: string) => Buffer.from(s, "utf8").toString("utf8");
+
+/**
+ * Counts the test files a vitest run has finished, from its stdout in pieces. Memory is bounded: a line over 4,096 characters
+ * and a name over 300 are skipped. After more than 10,000 files `done()` is undefined for good.
+ */
+export function testProgress(): { push(piece: string): void; done(): number | undefined } {
+  const files = new Set<string>();
+  let tail = "";
+  let skipping = false;
+  let over = false;
+  const take = (line: string) => {
+    const name = FILE_LINE.exec(line.replace(ANSI, ""))?.[1];
+    if (!name || name.length > MAX_NAME || files.has(name)) return;
+    if (files.size >= MAX_FILES) {
+      over = true;
+      files.clear();
+    } else files.add(copy(name));
+  };
+  return {
+    push(piece) {
+      let from = 0;
+      while (!over && from < piece.length) {
+        const i = piece.indexOf("\n", from);
+        const end = i < 0 ? piece.length : i;
+        if (!skipping) {
+          if (tail.length + (end - from) > MAX_LINE) {
+            skipping = true;
+            tail = "";
+          } else tail += piece.slice(from, end);
+        }
+        if (i < 0) break;
+        if (!skipping) take(tail);
+        tail = "";
+        skipping = false;
+        from = i + 1;
+      }
+      tail = over ? "" : copy(tail);
+    },
+    done: () => (over ? undefined : files.size),
+  };
+}
+
+/** The number of `.test.ts` files under `dir`/tests. Undefined when there are none, on an error, or past 10,000 entries. Never throws. */
+export function countTestFiles(dir: string): number | undefined {
+  try {
+    const root = join(dir, "tests");
+    if (!lstatSync(root).isDirectory()) return undefined;
+    const todo = [root];
+    let entries = 0;
+    let found = 0;
+    for (let folder = todo.pop(); folder !== undefined; folder = todo.pop()) {
+      const open = opendirSync(folder);
+      try {
+        for (let e = open.readSync(); e; e = open.readSync()) {
+          if (++entries > MAX_FILES) return undefined;
+          if (e.isDirectory()) {
+            if (e.name !== "node_modules") todo.push(join(folder, e.name));
+          } else if (e.isFile() && e.name.endsWith(".test.ts")) found++;
+        }
+      } finally {
+        open.closeSync();
+      }
+    }
+    return found || undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Removes the first line that is exactly `mark` from a stream that comes in pieces. Holds back only a tail that could still be the start of the mark. */

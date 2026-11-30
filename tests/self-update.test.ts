@@ -158,7 +158,8 @@ describe("self-update: the update path", () => {
     mkdirSync(plain);
     const t = updater(f, { dir: plain });
     await t.u.tick(true);
-    expect(t.u.view()).toEqual({ update: { waiting: false, text: "Self-update does nothing: the Foundry does not run from a git checkout." } });
+    expect(t.u.view().update).toEqual({ waiting: false, text: "Self-update does nothing: the Foundry does not run from a git checkout." });
+    expect(t.u.view()).not.toHaveProperty("version");
   });
 
   it("keeps the old version when the build or the tests fail, and tries again only for a newer commit", async () => {

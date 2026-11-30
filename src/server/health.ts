@@ -2,6 +2,7 @@ import type { RunSummary } from "../engine/state.js";
 import { AGENTS } from "../flow/schema.js";
 import { briefFailure, FAILURE_SHOWN_MS, LIMIT_SHOWN_MS, nextStep, type NextStep } from "../next-step.js";
 import type { UpdateView } from "../self-update.js";
+import type { UpdateStatus } from "../self-update-status.js";
 import { supersededRuns } from "../stats.js";
 import { readFindings } from "../monitor/findings.js";
 import { loadGuard } from "../monitor/guard.js";
@@ -35,6 +36,8 @@ export interface Health {
   monitorFindings?: { open: number; total: number; /** The findings file cannot be read. */ unreadable?: true };
   /** "An update is waiting" or why self-update does nothing. Not a problem: it does not change `ok`. */
   update?: UpdateView["update"];
+  /** What self-update knows and does, in fields (#1009). The `runs` of a tested update are the active runs it waits for. */
+  selfUpdate?: UpdateStatus;
   /** Problems with the skill folders: labels and package folder names, never paths. At most 20 are listed. Absent when there are none. */
   skillProblems?: { source: string; root: string; package?: string; reason: string }[];
   /** How many skill problems are not listed (`scf skills` lists all). */
@@ -206,6 +209,8 @@ export function health(ctx: ApiContext, now = new Date()): Health {
   const serviceProblems = services.filter((x) => x.state === "refused" || x.state === "waiting" || x.problem !== undefined).length;
   const count = list.length + skillAll.length + pluginAll.length + serviceProblems;
   const self = ctx.selfUpdate?.view();
+  const status = self?.status;
+  const selfUpdate = status?.stage?.kind === "tested" ? { ...status, stage: { ...status.stage, runs: q.active.map((a) => a.runId) } } : status;
   const monitorFindings = findingsCount(cfg.monitor.report_to);
   const governorChanges = changesToday(join(process.env.FACTORY_HOME ?? FACTORY_HOME, "governor"), now);
   const pkg = packageVersion();
@@ -223,6 +228,7 @@ export function health(ctx: ApiContext, now = new Date()): Health {
     ...(governorChanges > 0 ? { governor: { changesToday: governorChanges } } : {}),
     ...(self?.version ? { version: self.version } : {}),
     ...(self?.update ? { update: self.update } : {}),
+    ...(selfUpdate ? { selfUpdate } : {}),
     ...(pkg !== undefined ? { package: pkg } : {}),
   };
 }
