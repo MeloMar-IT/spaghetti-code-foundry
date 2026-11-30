@@ -817,12 +817,14 @@ steps:
     expect(p).not.toContain("exit code");
 
     // The longest advice for a watched issue with a long reference still ends whole.
-    const rec = nextStep("failed", {}, { watched: true, failedLabel: "factory:failed", reason: 'step "a" failed: timed out' });
+    const rec = nextStep("failed", {}, { watched: true, failedLabel: "factory:failed", reason: 'step "a" exceeded max_visits (3)' });
     expect(rec.text.endsWith("to continue at the failed step.")).toBe(true);
-    const longRef = { ...s, state: stopAt, task: "t".repeat(400), status: "failed", reason: 'step "a" failed: timed out', vars: { github_repo: "acme/" + "r".repeat(30), issue: "7" } } as typeof s;
-    const lr = await messageFor(longRef);
-    expect(lr.length).toBeLessThanOrEqual(300);
-    expect(lr.endsWith("resume the run on its page.")).toBe(true);
+    for (const [reason, end] of [['step "a" exceeded max_visits (3)', "resume the run on its page."], ['step "a" failed: timed out', "it continues at the step that timed out."]] as const) {
+      const longRef = { ...s, state: stopAt, task: "t".repeat(400), status: "failed", reason, vars: { github_repo: "acme/" + "r".repeat(30), issue: "7" } } as typeof s;
+      const lr = await messageFor(longRef);
+      expect(lr.length).toBeLessThanOrEqual(300);
+      expect(lr.endsWith(end)).toBe(true);
+    }
   });
 
   it("notifyRun does not post to Slack, but still runs the command", async () => {
@@ -880,13 +882,14 @@ describe("the failure note", () => {
     expect(readFileSync(liveLogFile(s.runDir), "utf8")).toContain("✎ why it failed: the tests still fail after the fixes");
   });
 
-  it("is followed by the classification when the model says environment", async () => {
+  it("does not change the kind a fixed rule gives, when the model says environment", async () => {
     process.env.FAKE_EXPLAIN = "KIND: environment\nWHY: Java is not installed";
     const s = await start(FAIL);
-    expect(classifyFailure(s)).toMatchObject({ cause: "factory", what: "Java is not installed" });
+    expect(classifyFailure(s)).toEqual({ cause: "code" });
     const n = runNextStep(s);
-    expect(n.cause).toBe("factory");
-    expect(n.failure).toMatchObject({ byModel: true, why: "Java is not installed." });
+    expect(n.cause).toBe("code");
+    expect(n.why).toBe("The step a failed: its command ended with an error");
+    expect(n.failure?.byModel).toBeUndefined();
   });
 
   it("saves the failed state before the model call, so a crash in it keeps the failure", async () => {

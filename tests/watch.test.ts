@@ -1152,7 +1152,7 @@ describe("watcher", () => {
     const s = { runId: "r9", status: "failed", reason: 'step "a" failed: exit code 1', history: [], failureNote: { kind: "code", why: "the tests keep failing", by: "claude:anthropic:haiku" } } as never;
     const sum = failureSummary(s, { watched: true, failedLabel: "Factory_ERROR" });
     const body = failureComment(s, { who: "Something is wrong", action: "Fix it", why: "x", failure: sum } as never);
-    expect(body).toContain("- **Why:** The tests keep failing.");
+    expect(body).toContain("- **Why:** Its command ended with an error: the tests keep failing.");
     expect(body).toContain("(A model read the output");
     expect(body).toContain("- Retry — remove the Factory_ERROR label");
     expect(failureComment({ ...(s as object), failureNote: undefined } as never, { who: "Something is wrong", action: "Fix it", why: "x" } as never)).not.toContain("(A model read");

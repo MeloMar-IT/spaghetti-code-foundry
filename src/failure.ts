@@ -1,4 +1,4 @@
-import { explainError } from "./errors.js";
+import { explainError, isTimedOut, matchesRule } from "./errors.js";
 import type { RunSummary, StepRecord } from "./engine/state.js";
 
 /** Why a run did not finish: the code, the Foundry (or its environment), a limit, or a person's decision. */
@@ -94,6 +94,45 @@ export function failedIndex(h: StepRecord[]): number {
     idx = next;
   }
   return idx;
+}
+
+type RuledRun = Pick<RunSummary, "status" | "reason" | "history">;
+
+/** The failed record of a run whose step ran past its own time limit, also the child of a parallel step or sub-flow. */
+export function timedOutRecord(run: RuledRun): StepRecord | undefined {
+  // A loop that ran out of tries is explained as such, also when its last try timed out.
+  // Only a reason that names a step can be a time-out: an engine reason (`internal error: …`) is not, whatever an earlier try recorded.
+  if (run.status !== "failed" || !/^step "/.test(run.reason ?? "") || /exceeded max_visits/.test(run.reason ?? "") || !Array.isArray(run.history)) return undefined;
+  const rec = run.history[failedIndex(run.history)];
+  return isTimedOut(rec?.error) ? rec : undefined;
+}
+
+/** A failed run that ran out of time: the fixed rule decides alone. No model is asked, and output or a stored note changes nothing. */
+export function settledByRule(run: RuledRun): boolean {
+  return run.status === "failed" && /^step "/.test(run.reason ?? "") && (!!explainError(run.reason).timedOut || !!timedOutRecord(run));
+}
+
+const took = (ms: number): string => (ms < 60_000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60_000)} min`);
+/** A duration as a time-out error writes it ("40 s", "15 min"); 0 when the pattern is not there. */
+const errorMs = (error: string, re: RegExp): number => {
+  const m = re.exec(error);
+  return m ? Number(m[1]) * (m[2] === "min" ? 60_000 : 1000) : 0;
+};
+
+/** How long a timed-out step worked, and what was left out of its time limit. */
+export function timedOutWhy(rec: Pick<StepRecord, "error" | "durationMs" | "slotWaitMs" | "retried">): string {
+  const error = rec.error ?? "";
+  const wait = rec.slotWaitMs ?? errorMs(error, /waited (\d+) (s|min) for a test slot/);
+  const pause = errorMs(error, /paused (\d+) (s|min) while the machine was overloaded/);
+  const worked = (rec.durationMs ?? 0) - wait - pause;
+  // After more tries inside the step the duration holds them all, but the error tells only of the last: no time is claimed.
+  const known = !rec.retried && worked >= 500;
+  let why = known ? `It worked for about ${took(worked)} and reached its time limit` : "It reached its time limit";
+  const left = /^timed out \((.+), which did not count\)/.exec(error);
+  const capped = /^timed out \((.+), (more than the \d+ (?:s|min) that can be left out)\)/.exec(error);
+  if (left) why += `; it also ${left[1]}, which was left out`;
+  else if (capped) why += `; it also ${capped[1]}, ${capped[2]}, so part of that ${pause ? "time" : "wait"} counted`;
+  return why;
 }
 
 function evidence(h: StepRecord[]): Failure | undefined {
@@ -194,8 +233,8 @@ const oneLine = (s: string) => s.split("\n")[0]!.replace(/\s+/g, " ").trim().sli
 export function classifyFailure(run: Pick<RunSummary, "status" | "reason" | "history" | "failureNote">): Failure {
   const f = rulesFailure(run);
   const note = run.failureNote;
-  // A model's reading may turn a code failure into an environment one; it never changes the other causes.
-  if (run.status === "failed" && f.cause === "code" && note?.kind === "environment" && !isBaselineStop(run.history)) {
+  // A model's reading may turn a code failure into an environment one; it never changes the other causes, nor what a fixed rule says.
+  if (run.status === "failed" && f.cause === "code" && note?.kind === "environment" && !isBaselineStop(run.history) && !matchesRule(run.reason) && !settledByRule(run)) {
     return { cause: "factory", what: note.why, fix: f.fix ?? "fix what the reason says, then retry" };
   }
   return f;
@@ -221,6 +260,8 @@ function rulesFailure(run: Pick<RunSummary, "status" | "reason" | "history">): F
   }
   if (/^run budget of/.test(reason) || /failed: claude result: error_max_budget_usd\b/.test(reason)) return { cause: "limit" };
   if (/^step "[\w./-]+" failed: rejected\b/.test(reason)) return { cause: "decision" };
+  // The step took too long: nothing in its output makes that a fault of the Foundry.
+  if (settledByRule(run)) return { cause: "code" };
   if (/exceeded max_visits/.test(reason)) {
     // The loop ran out of tries: the cause is the record that failed last, not the step that was visited too often.
     if (history && history[failedIndex(history)]?.error === "rejected") return { cause: "decision" };
@@ -333,6 +374,8 @@ export interface FailureSummary {
   byModel?: boolean;
   /** The run stopped because the tests failed before any change: `why` names the tests and is used as it is. */
   baseline?: true;
+  /** A step ran past its own time limit. `what` names it, without the description of the step. */
+  timedOut?: { what: string };
 }
 
 export interface SummaryOptions {
@@ -351,12 +394,14 @@ function approverNote(h: StepRecord[]): string {
 }
 
 /** The four options, for a watched issue or a run by hand. */
-function optionsFor(o: SummaryOptions): string[] {
+function optionsFor(o: SummaryOptions & { timedOut?: boolean }): string[] {
   const resume = o.canResume !== false;
   if (o.watched) {
     const label = o.failedLabel ?? "factory:failed";
     return [
-      `Retry — remove the ${label} label${resume ? ", or resume the run on its page" : ""}`,
+      o.timedOut && resume
+        ? `Retry — resume the run on its page; it continues at the step that timed out. Or remove the ${label} label to start over`
+        : `Retry — remove the ${label} label${resume ? ", or resume the run on its page" : ""}`,
       `Retry with a hint — write your hint as a comment on the issue, then remove the ${label} label`,
       `Change the plan — change the text of the issue, then remove the ${label} label`,
       "Close — close the issue if the work is no longer wanted",
@@ -385,14 +430,20 @@ export function failureSummary(run: SummaryRun, o: SummaryOptions = {}): Failure
     const s = clean(t);
     return /^[a-z]+(?:[._][\w.]+)+\b/.test(s) ? s : upperFirst(s); // keeps names such as bot.gh_token_env
   };
-  const note = !user && run.status === "failed" ? run.failureNote : undefined;
+  const timed = settledByRule(run);
+  const slow = timed ? timedOutRecord(run) : undefined;
+  const note = !user && run.status === "failed" && !timed ? run.failureNote : undefined;
+  const ruled = matchesRule(run.reason);
   const stepId = /^step "(?:[\w-]+\/)*([\w-]+)"/.exec(run.reason ?? "")?.[1];
   // At max_visits the step that ran out of tries may be a handler that succeeded; name the step that failed last.
   const looped = /exceeded max_visits/.test(run.reason ?? "") && stepId;
   const failing = looped ? h[failedIndex(h)] : undefined;
-  const named = failing ? failing.id.split("/").at(-1)! : stepId;
-  const desc = named ? (run.flowDef?.steps ?? []).find((s) => s.id === named)?.description : undefined;
-  let what = looped ? (failing ? `The step ${named} kept failing` : `The loop at step ${stepId} reached its attempt limit`) : e.what;
+  // A time-out names the step that timed out, which in a parallel step or sub-flow is not the one the reason starts with.
+  const found = failing ?? slow;
+  const named = found ? found.id.split("/").at(-1)! : stepId;
+  const desc = named && !slow?.parent ? (run.flowDef?.steps ?? []).find((s) => s.id === named)?.description : undefined;
+  let what = looped ? (failing ? `The step ${named} kept failing` : `The loop at step ${stepId} reached its attempt limit`) : slow ? `The step ${slow.id} took too long` : e.what;
+  const plainWhat = what;
   if (desc && safeSentence(desc, 120)) what += ` (${safeSentence(desc, 120)})`;
 
   let why: string;
@@ -412,8 +463,10 @@ export function failureSummary(run: SummaryRun, o: SummaryOptions = {}): Failure
       break;
     }
     default:
-      if (isBaselineStop(h)) why = sentence(baselineWhy(h[failedIndex(h)]!.output ?? ""));
-      else if (note?.kind === "code") { why = sentence(note.why); byModel = true; }
+      if (timed) why = sentence(slow ? timedOutWhy(slow) : e.why);
+      else if (isBaselineStop(h)) why = sentence(baselineWhy(h[failedIndex(h)]!.output ?? ""));
+      // Where a fixed rule matches, its sentence stays and the model's is only the detail.
+      else if (note?.kind === "code") { why = ruled ? `${sentence(e.why)}: ${clean(note.why)}` : sentence(note.why); byModel = true; }
       else {
         why = sentence(e.why);
         const hint = user ? "" : [f.what, f.fix].filter(Boolean).join(", ");
@@ -421,6 +474,6 @@ export function failureSummary(run: SummaryRun, o: SummaryOptions = {}): Failure
       }
   }
   // A fix that changes the flow counts only for a new run: resuming keeps the used-up total.
-  const options = optionsFor({ ...o, canResume: o.canResume !== false && !e.startOver });
-  return { cause: f.cause, kind: KIND_TEXT[f.cause], what, why: why.replace(/[.!?]+$/, "") + ".", tried: triedText(run, user), options, ...(byModel ? { byModel } : {}), ...(isBaselineStop(h) ? { baseline: true as const } : {}) };
+  const options = optionsFor({ ...o, canResume: o.canResume !== false && !e.startOver, timedOut: timed });
+  return { cause: f.cause, kind: timed ? "The step took too long" : KIND_TEXT[f.cause], what, why: why.replace(/[.!?]+$/, "") + ".", tried: triedText(run, user), options, ...(byModel ? { byModel } : {}), ...(timed ? { timedOut: { what: plainWhat } } : {}), ...(isBaselineStop(h) && !timed ? { baseline: true as const } : {}) };
 }
