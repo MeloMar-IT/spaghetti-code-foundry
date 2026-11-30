@@ -3758,7 +3758,7 @@ log; none calls an AI or GitHub.
 | Develop is red | the tests after a merge into develop failed one after the other | critical | 2 in a row, looking back 24 hours |
 | Slow step | a step took much longer than its usual time (the times kept for estimates; needs 3 earlier runs and more than 2 minutes) | minor | more than 3 times, 3 times in 24 hours |
 | Policy service failed | policy decisions said the policy was unavailable or invalid (`policy.unavailable`, `policy.invalid`) | major | 1 decision in the last hour |
-| Evidence not finalized | a run ended more than 2 minutes ago with `evidence.jsonl` but no `evidence.json`, or its stream was marked incomplete | major | 1 run in the last 24 hours |
+| Evidence not finalized | a run ended more than 2 minutes ago with `evidence.jsonl` but no `evidence.json`, or its stream was marked incomplete. An interrupted run (failed, with a reason that starts with "interrupted") counts only when its stream is marked incomplete | major | 1 run in the last 24 hours |
 | Step latency p95 | the p95 of a step's durations, per repository, flow and step, is above the limit (approval and flow steps are not counted) | minor | p95 above 60 minutes, from at least 5 visits, in the last 24 hours |
 | Repeated tool denial | the same tool was refused again and again in one repository | minor | 3 times in the last 24 hours |
 | Abnormal output | a step's output tokens are above 5 times the median of that flow and step, and above 20000 tokens (the median needs 5 visits) | minor | in the last 24 hours |

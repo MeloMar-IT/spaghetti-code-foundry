@@ -3,12 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
+import { RESTART_INTERRUPTED } from "../src/engine/running.js";
 import { saveRun, type RunSummary } from "../src/engine/state.js";
 import { runDetectors, type DetectorInput } from "../src/monitor/detectors.js";
 import { loadFindings, type FindingInput } from "../src/monitor/findings.js";
 import { Monitor } from "../src/monitor/monitor.js";
 import { median, p95, SLO_DETECTORS } from "../src/monitor/slo-detectors.js";
-import { deniedTool, MAX_EVIDENCE_BYTES, SETTLE_MS, SloInputCache, sloLookbackHours, type EvidenceState, type MeasuredRun, type StepVisit, type ToolDenial } from "../src/monitor/slo-input.js";
+import { deniedTool, interruptedBeforeEnd, MAX_EVIDENCE_BYTES, SETTLE_MS, SloInputCache, sloLookbackHours, type EvidenceState, type MeasuredRun, type StepVisit, type ToolDenial } from "../src/monitor/slo-input.js";
 import { ALL_DETECTORS, detectorInfo } from "../src/monitor/work-detectors.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { emitRunMeasured } from "../src/monitor/measures.js";
@@ -67,6 +68,15 @@ describe("evidence-finalization", () => {
     expect(find("evidence-finalization", { evidence: [evid({ manifest: true })] })).toEqual([]);
     expect(find("evidence-finalization", { evidence: [evid({ stream: false })] })).toEqual([]);
     expect(find("evidence-finalization", { evidence: [evid({ finishedAt: iso(at(25 * HOUR)) })] })).toEqual([]);
+  });
+  it("leaves runs that were interrupted before their end alone", () => {
+    const cut = () => evid({ interrupted: true });
+    expect(find("evidence-finalization", { evidence: [cut()] })).toEqual([]);
+    // three runs cut at the same moment, as in #1068
+    expect(find("evidence-finalization", { evidence: [cut(), cut(), cut()] })).toEqual([]);
+    expect(find("evidence-finalization", { evidence: [cut(), evid()] })[0]!.evidence.counts).toEqual({ runs: 1, no_manifest: 1, incomplete: 0 });
+    // a stream that stopped after a failed write is a fault, interrupted or not
+    expect(find("evidence-finalization", { evidence: [evid({ interrupted: true, incomplete: true })] })[0]!.evidence.counts).toMatchObject({ incomplete: 1 });
   });
   it("counts runs against the threshold", () => {
     const two = withConfig({ evidence_finalization: { runs: 2 } });
@@ -244,6 +254,29 @@ describe("files", () => {
   const stamps = (runs: RunSummary[]) => new Map(runs.map((r) => [r.runDir, "2026-10-01T11:50:00.000Z"]));
 
   describe("SloInputCache", () => {
+    it("marks failed runs that were interrupted, and only those", async () => {
+      const cases: [RunSummary["status"], string | undefined, true | undefined][] = [
+        ["failed", RESTART_INTERRUPTED, true],
+        ["failed", "interrupted — resume it to continue", true],
+        ["cancelled", RESTART_INTERRUPTED, undefined], // ended through the engine, so it must have a manifest
+        ["failed", 'step "build" failed: boom', undefined],
+        ["failed", undefined, undefined],
+      ];
+      const runs = cases.map(([status, reason], i) => {
+        const id = `20261001-11010${i}-abcd`;
+        return makeRun({ runId: id, status, reason }, [started(0, 20, id)]);
+      });
+      const out = await new SloInputCache().build(runs, stamps(runs), NOW, config);
+      expect(out.evidence.map((e) => e.interrupted)).toEqual(cases.map((c) => c[2]));
+      expect(find("evidence-finalization", { evidence: out.evidence })[0]!.evidence.counts).toMatchObject({ runs: 3, no_manifest: 3 });
+    });
+
+    it("takes only a failed run with a reason that starts with the word as interrupted", () => {
+      expect(interruptedBeforeEnd({ status: "failed", reason: 123 as never })).toBe(false);
+      expect(interruptedBeforeEnd({ status: "failed", reason: "interruptedX" })).toBe(false);
+      expect(interruptedBeforeEnd({ status: "failed", reason: "the step was interrupted" })).toBe(false);
+    });
+
     it("reads policy failures and judges them at the time of the decision", async () => {
       const id = "20261001-110000-abcd";
       const r = makeRun({ runId: id, status: "running", finishedAt: undefined }, []);
