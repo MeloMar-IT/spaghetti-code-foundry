@@ -1,12 +1,45 @@
 import { availableParallelism } from "node:os";
-import { defineConfig } from "vitest/config";
+import { join } from "node:path";
+import { configDefaults, defineConfig } from "vitest/config";
+import { JsonReporter, type Reporter, type Vitest } from "vitest/node";
+
+// Vitest's JSON reporter, but the run looks the same with it: it prints no "JSON report written" line, and a report
+// that cannot be written does not fail the run.
+export class QuietJsonReporter extends JsonReporter {
+  override onInit(ctx: Vitest): void {
+    super.onInit({
+      get config() { return ctx.config; },
+      get snapshot() { return ctx.snapshot; },
+      logger: { log: () => {}, warn: (message: string) => ctx.logger.warn(message) },
+    } as unknown as Vitest);
+  }
+
+  override async onTestRunEnd(...args: Parameters<JsonReporter["onTestRunEnd"]>): Promise<void> {
+    try {
+      await super.onTestRunEnd(...args);
+    } catch {
+      // The report is an extra (tools/test-times.mjs reads it); the tests decide the result.
+    }
+  }
+}
+
+// A Foundry test step sets FACTORY_TEST_REPORT_DIR to its run folder: the JSON report with the time of each test
+// file goes there, next to the usual reporters. Without it nothing changes.
+export function reportOptions(env: NodeJS.ProcessEnv = process.env): { reporters?: (string | Reporter)[] } {
+  const dir = env.FACTORY_TEST_REPORT_DIR;
+  if (!dir) return {};
+  // configDefaults.reporters is what runs without this setting (it differs under an agent and in GitHub Actions).
+  return { reporters: [...(configDefaults.reporters as string[]), new QuietJsonReporter({ outputFile: join(dir, "test-report.json") })] };
+}
 
 export default defineConfig({
   // The browser loads the YAML library from the server (/vendor/yaml); tests use the installed package.
   resolve: { alias: { "/vendor/yaml/index.js": "yaml" } },
   test: {
+    ...reportOptions(),
     include: ["tests/**/*.test.ts"],
-    setupFiles: ["tests/setup.ts"],
+    setupFiles: ["tests/setup.ts", "tests/setup-keychain.ts"],
+    sequence: { setupFiles: "list" }, // setup-keychain.ts reads what setup.ts sets
     // Fails the run when a process the tests started is still alive at the end.
     globalSetup: ["tests/global-setup.ts"],
     // End-to-end flow tests spawn many processes; keep parallelism modest so they stay fast.
@@ -20,6 +53,6 @@ export default defineConfig({
     maxWorkers: Number(process.env.SCF_TEST_WORKERS) || Math.max(4, Math.floor(availableParallelism() / 2)),
     // `vitest run --changed` (the quick tests inside a story) picks the tests that import a changed file. A change
     // to one of these is read by many tests without being imported, so it runs all of them.
-    forceRerunTriggers: ["**/package.json/**", "**/vitest.config.*/**", "**/flows/**", "**/blocks/**", "**/tools/**", "**/scripts/**", "**/tests/fixtures/**", "**/tests/helpers/**", "**/tests/setup.ts", "**/tests/global-setup.ts"],
+    forceRerunTriggers: ["**/package.json/**", "**/vitest.config.*/**", "**/flows/**", "**/blocks/**", "**/tools/**", "**/scripts/**", "**/tests/fixtures/**", "**/tests/helpers/**", "**/tests/setup.ts", "**/tests/setup-keychain.ts", "**/tests/global-setup.ts"],
   },
 });

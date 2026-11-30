@@ -302,12 +302,14 @@ steps:
       [ -n "$base_sha" ] && [ -z "$(git status --porcelain 2>/dev/null)" ] && [ "$(git rev-parse "HEAD^{tree}" 2>/dev/null)" = "$(git rev-parse "$base_sha^{tree}" 2>/dev/null)" ] && base_clean=yes
       export FACTORY_BASE_BRANCH="$base" FACTORY_BASE_SHA="$base_sha" FACTORY_BASE_CLEAN="$base_clean"
       node "$FACTORY_TOOLS/baseline-tests" known-red "{{run.dir}}" || { rm -f "{{run.dir}}/tests.log"; exit 1; }
+      rm -f "{{run.dir}}/test-times.json"
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
+      export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
-      passed_dir="{{run.dir}}/../../tested-v2"; key=""
-      if [ "$FACTORY_VAR_REUSE_TEST_RESULTS" != no ] && [ -z "$(git status --porcelain 2>/dev/null)" ]; then key=$(printf '%s\n%s\n' "$(git rev-parse "HEAD^{tree}" 2>/dev/null)" "$cmd" | shasum | cut -c1-40); fi
+      passed_dir="{{run.dir}}/../../tested-v2"; key=""; tree=""
+      if [ "$FACTORY_VAR_REUSE_TEST_RESULTS" != no ] && st=$(git status --porcelain 2>/dev/null) && [ -z "$st" ] && t=$(git rev-parse "HEAD^{tree}" 2>/dev/null); then tree="$t"; key=$(printf '%s\n%s\n' "$tree" "$cmd" | shasum | cut -c1-40); fi
       echo "\$ $cmd"
       if [ -n "$key" ] && [ -f "$passed_dir/$key" ]; then
         code=0; echo "not run again: this exact code already passed these tests ($(cat "$passed_dir/$key"))"
@@ -319,9 +321,10 @@ steps:
         tail -150 "{{run.dir}}/tests.log"
         echo; echo "=== summary ==="
         { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
+        node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true
         node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
-        # Remember a pass of a clean tree (it must still be clean: the tests may not have changed tracked files).
-        if [ "$code" -eq 0 ] && [ -n "$key" ] && [ -z "$(git status --porcelain 2>/dev/null)" ]; then mkdir -p "$passed_dir" && echo "run $FACTORY_RUN_ID, $(date -u +%Y-%m-%dT%H:%MZ)" > "$passed_dir/$key"; fi
+        # Remember a pass: the tree must still be clean and the same (the tests may not change tracked files or move HEAD).
+        if [ "$code" -eq 0 ] && [ -n "$key" ] && st=$(git status --porcelain 2>/dev/null) && [ -z "$st" ] && after_tree=$(git rev-parse "HEAD^{tree}" 2>/dev/null) && [ "$after_tree" = "$tree" ]; then mkdir -p "$passed_dir" && printf 'run %s, %s, checked %s\n' "$FACTORY_RUN_ID" "$(date -u +%Y-%m-%dT%H:%MZ)" "$tree" > "$passed_dir/$key"; fi
       fi
       if [ "$code" -ne 0 ]; then node "$FACTORY_TOOLS/baseline-tests" red "$marker" "{{run.dir}}" && code=0
       else node "$FACTORY_TOOLS/baseline-tests" green "{{run.dir}}" || true; fi
@@ -342,10 +345,12 @@ steps:
       git checkout -q -B "$FACTORY_VAR_MAIN_BRANCH" "origin/$FACTORY_VAR_MAIN_BRANCH" || { echo "cannot switch to $FACTORY_VAR_MAIN_BRANCH"; exit 1; }
       rm -f "{{run.dir}}/baseline-red.json" "{{run.dir}}/baseline-note.md" "{{run.dir}}/baseline-verdict.txt" "{{run.dir}}/baseline-stop.json"
       rm -f "{{run.dir}}/baseline-sha"; git rev-parse HEAD > "{{run.dir}}/baseline-sha.new"
+      rm -f "{{run.dir}}/test-times.json"
       git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
+      export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
       echo "\$ $cmd"
       node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
@@ -354,6 +359,7 @@ steps:
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
       { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
+      node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
       if [ "$code" -ne 0 ]; then node "$FACTORY_TOOLS/baseline-tests" red "$marker" "{{run.dir}}" && code=0
       else node "$FACTORY_TOOLS/baseline-tests" green "{{run.dir}}" || true; fi
@@ -1122,10 +1128,12 @@ steps:
     type: shell
     timeout_sec: 7200
     run: |-
+      rm -f "{{run.dir}}/test-times.json"
       git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
+      export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
       if [ -n "$FACTORY_VAR_QUICK_TEST_CMD" ]; then cmd="$FACTORY_VAR_QUICK_TEST_CMD"; echo "the quick tests of this story (the full tests run on the merge result):"; fi
       echo "\$ $cmd"
@@ -1139,6 +1147,7 @@ steps:
         if [ "$code" -ne 0 ] && node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code"; then
           tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
           { "$FACTORY_TOOLS/test-summary" "$marker"; echo "result: FAILED (exit $code) — tests that failed before still fail; the whole suite did not run"; } | tee "{{run.dir}}/last-tests.txt"
+          node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true
           node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
           exit 1
         fi
@@ -1150,6 +1159,7 @@ steps:
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
       { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
+      node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true
       node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
       exit "$code"
@@ -1217,10 +1227,12 @@ steps:
     type: shell
     timeout_sec: 7200
     run: |-
+      rm -f "{{run.dir}}/test-times.json"
       git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
+      export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
       if [ -n "$FACTORY_VAR_QUICK_TEST_CMD" ]; then cmd="$FACTORY_VAR_QUICK_TEST_CMD"; echo "the quick tests of this story (the full tests run on the merge result):"; fi
       echo "\$ $cmd"
@@ -1234,6 +1246,7 @@ steps:
         if [ "$code" -ne 0 ] && node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code"; then
           tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
           { "$FACTORY_TOOLS/test-summary" "$marker"; echo "result: FAILED (exit $code) — tests that failed before still fail; the whole suite did not run"; } | tee "{{run.dir}}/last-tests.txt"
+          node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true
           node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
           exit 1
         fi
@@ -1245,6 +1258,7 @@ steps:
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
       { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
+      node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true
       node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
       exit "$code"
@@ -1325,10 +1339,12 @@ steps:
     type: shell
     timeout_sec: 7200
     run: |-
+      rm -f "{{run.dir}}/test-times.json"
       git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
+      export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
       if [ -n "$FACTORY_VAR_QUICK_TEST_CMD" ]; then cmd="$FACTORY_VAR_QUICK_TEST_CMD"; echo "the quick tests of this story (the full tests run on the merge result):"; fi
       echo "\$ $cmd"
@@ -1342,6 +1358,7 @@ steps:
         if [ "$code" -ne 0 ] && node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code"; then
           tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
           { "$FACTORY_TOOLS/test-summary" "$marker"; echo "result: FAILED (exit $code) — tests that failed before still fail; the whole suite did not run"; } | tee "{{run.dir}}/last-tests.txt"
+          node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true
           node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
           exit 1
         fi
@@ -1353,6 +1370,7 @@ steps:
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
       { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
+      node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true
       node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
       exit "$code"
@@ -1429,10 +1447,12 @@ steps:
     description: "A story that fixes failing tests: the named tests pass now and every test that passed before still passes"
     run: |-
       [ -f "{{run.dir}}/baseline-red.json" ] || { echo "nothing to check: the tests passed before the change"; exit 0; }
+      rm -f "{{run.dir}}/test-times.json"
       git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
+      export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
       node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"
       echo "\$ $cmd"
@@ -1446,6 +1466,7 @@ steps:
         if [ "$code" -ne 0 ] && node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code"; then
           tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
           { "$FACTORY_TOOLS/test-summary" "$marker"; echo "result: FAILED (exit $code) — tests that failed before still fail; the whole suite did not run"; } | tee "{{run.dir}}/last-tests.txt"
+          node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true
           node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
           exit 1
         fi
@@ -1458,6 +1479,7 @@ steps:
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
       { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
+      node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true
       node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
       if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" verify "$marker" "{{run.dir}}" || code=1; fi
@@ -1541,12 +1563,14 @@ steps:
     run: |-
       dev="$FACTORY_VAR_DEVELOP_BRANCH"; f=$(cat "{{run.dir}}/feature-branch" 2>/dev/null)
       if [ ! -s "{{run.dir}}/trial-merge" ]; then echo "nothing to test ahead"; exit 0; fi
-      ( cmd="$FACTORY_VAR_TEST_CMD"
+      ( rm -f "{{run.dir}}/test-times.json"
+        cmd="$FACTORY_VAR_TEST_CMD"
         if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
         if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
+        export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
         marker="{{run.dir}}/tests.marker"; touch "$marker"
-        passed_dir="{{run.dir}}/../../tested-v2"; key=""
-        if [ "$FACTORY_VAR_REUSE_TEST_RESULTS" != no ] && [ -z "$(git status --porcelain 2>/dev/null)" ]; then key=$(printf '%s\n%s\n' "$(git rev-parse "HEAD^{tree}" 2>/dev/null)" "$cmd" | shasum | cut -c1-40); fi
+        passed_dir="{{run.dir}}/../../tested-v2"; key=""; tree=""
+        if [ "$FACTORY_VAR_REUSE_TEST_RESULTS" != no ] && st=$(git status --porcelain 2>/dev/null) && [ -z "$st" ] && t=$(git rev-parse "HEAD^{tree}" 2>/dev/null); then tree="$t"; key=$(printf '%s\n%s\n' "$tree" "$cmd" | shasum | cut -c1-40); fi
         echo "\$ $cmd"
         if [ -n "$key" ] && [ -f "$passed_dir/$key" ]; then
           code=0; echo "not run again: this exact code already passed these tests ($(cat "$passed_dir/$key"))"
@@ -1558,9 +1582,10 @@ steps:
           tail -150 "{{run.dir}}/tests.log"
           echo; echo "=== summary ==="
           { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
+          node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true
           node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
-          # Remember a pass of a clean tree (it must still be clean: the tests may not have changed tracked files).
-          if [ "$code" -eq 0 ] && [ -n "$key" ] && [ -z "$(git status --porcelain 2>/dev/null)" ]; then mkdir -p "$passed_dir" && echo "run $FACTORY_RUN_ID, $(date -u +%Y-%m-%dT%H:%MZ)" > "$passed_dir/$key"; fi
+          # Remember a pass: the tree must still be clean and the same (the tests may not change tracked files or move HEAD).
+          if [ "$code" -eq 0 ] && [ -n "$key" ] && st=$(git status --porcelain 2>/dev/null) && [ -z "$st" ] && after_tree=$(git rev-parse "HEAD^{tree}" 2>/dev/null) && [ "$after_tree" = "$tree" ]; then mkdir -p "$passed_dir" && printf 'run %s, %s, checked %s\n' "$FACTORY_RUN_ID" "$(date -u +%Y-%m-%dT%H:%MZ)" "$tree" > "$passed_dir/$key"; fi
         fi
         exit "$code" ); code=$?
       # The test environment could not be used: back to the feature branch, then the run ends here (a resume makes the merge again).
@@ -1662,13 +1687,15 @@ steps:
       tested=$(git rev-parse HEAD)
       export FACTORY_VAR_TEST_SLOTS=0
       [ -f "{{run.dir}}/baseline-red.json" ] && export FACTORY_VAR_REUSE_TEST_RESULTS=no
+      rm -f "{{run.dir}}/test-times.json"
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
+      export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
       node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"
-      passed_dir="{{run.dir}}/../../tested-v2"; key=""
-      if [ "$FACTORY_VAR_REUSE_TEST_RESULTS" != no ] && [ -z "$(git status --porcelain 2>/dev/null)" ]; then key=$(printf '%s\n%s\n' "$(git rev-parse "HEAD^{tree}" 2>/dev/null)" "$cmd" | shasum | cut -c1-40); fi
+      passed_dir="{{run.dir}}/../../tested-v2"; key=""; tree=""
+      if [ "$FACTORY_VAR_REUSE_TEST_RESULTS" != no ] && st=$(git status --porcelain 2>/dev/null) && [ -z "$st" ] && t=$(git rev-parse "HEAD^{tree}" 2>/dev/null); then tree="$t"; key=$(printf '%s\n%s\n' "$tree" "$cmd" | shasum | cut -c1-40); fi
       echo "\$ $cmd"
       if [ -n "$key" ] && [ -f "$passed_dir/$key" ]; then
         code=0; rm -f "{{run.dir}}/failed-tests.txt"; echo "not run again: this exact code already passed these tests ($(cat "$passed_dir/$key"))"
@@ -1684,6 +1711,7 @@ steps:
           if [ "$code" -ne 0 ] && node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code"; then
             tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
             { "$FACTORY_TOOLS/test-summary" "$marker"; echo "result: FAILED (exit $code) — tests that failed before still fail; the whole suite did not run"; } | tee "{{run.dir}}/last-tests.txt"
+            node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true
             node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
             exit 1
           fi
@@ -1696,10 +1724,11 @@ steps:
         tail -150 "{{run.dir}}/tests.log"
         echo; echo "=== summary ==="
         { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
+        node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true
         node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true
         node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
-        # Remember a pass of a clean tree (it must still be clean: the tests may not have changed tracked files).
-        if [ "$code" -eq 0 ] && [ -n "$key" ] && [ -z "$(git status --porcelain 2>/dev/null)" ]; then mkdir -p "$passed_dir" && echo "run $FACTORY_RUN_ID, $(date -u +%Y-%m-%dT%H:%MZ)" > "$passed_dir/$key"; fi
+        # Remember a pass: the tree must still be clean and the same (the tests may not change tracked files or move HEAD).
+        if [ "$code" -eq 0 ] && [ -n "$key" ] && st=$(git status --porcelain 2>/dev/null) && [ -z "$st" ] && after_tree=$(git rev-parse "HEAD^{tree}" 2>/dev/null) && [ "$after_tree" = "$tree" ]; then mkdir -p "$passed_dir" && printf 'run %s, %s, checked %s\n' "$FACTORY_RUN_ID" "$(date -u +%Y-%m-%dT%H:%MZ)" "$tree" > "$passed_dir/$key"; fi
       fi
       if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" verify "$marker" "{{run.dir}}" || code=1; fi
       # Recorded only when the tests passed on exactly this commit: HEAD did not move and no tracked file changed meanwhile.
@@ -1901,10 +1930,12 @@ steps:
       [ "$FACTORY_HOTFIX" = on ] || { echo "hotfixes to $FACTORY_VAR_MAIN_BRANCH are not allowed for this run (the setting is off, or the flow is a changed copy) — nothing was pushed"; exit 1; }
       [ "$(git branch --show-current)" = "$FACTORY_VAR_MAIN_BRANCH" ] || { echo "not on $FACTORY_VAR_MAIN_BRANCH"; exit 1; }
       rm -f "{{run.dir}}/main-tested"; tested=$(git rev-parse HEAD)
+      rm -f "{{run.dir}}/test-times.json"
       git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
+      export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
       node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"
       echo "\$ $cmd"
@@ -1914,6 +1945,7 @@ steps:
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
       { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
+      node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
       if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" verify "$marker" "{{run.dir}}" || code=1; fi
       if [ "$code" -eq 0 ]; then printf '%s\n' "$tested" > "{{run.dir}}/main-tested"; fi
@@ -2043,10 +2075,12 @@ steps:
     timeout_sec: 3600
     description: "Hotfix: develop with main merged in must pass the tests before it is pushed"
     run: |-
+      rm -f "{{run.dir}}/test-times.json"
       git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
+      export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
       echo "\$ $cmd"
       node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
@@ -2059,6 +2093,7 @@ steps:
         if [ "$code" -ne 0 ] && node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code"; then
           tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
           { "$FACTORY_TOOLS/test-summary" "$marker"; echo "result: FAILED (exit $code) — tests that failed before still fail; the whole suite did not run"; } | tee "{{run.dir}}/last-tests.txt"
+          node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true
           node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
           exit 1
         fi
@@ -2071,6 +2106,7 @@ steps:
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
       { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
+      node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true
       node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
       exit "$code"

@@ -6,9 +6,13 @@ import { developWait } from "../src/server/next.js";
 import { WatcherSchema } from "../src/config.js";
 import { STOPPED_CANCEL_REASON, USER_BUDGET_REASON, type RunSummary } from "../src/engine/state.js";
 import { statusName } from "../src/words.js";
+import { SIGN_IN_REASON } from "../src/errors.js";
+import { userWords } from "../src/server/next.js";
 import type { RunNextOptions } from "../src/next-step.js";
 import { blockerUrl, briefFailure, COMMENT_KINDS, REPORT_KINDS, reportFirst, commentFirst, commentText, firstLine, countQuestions, nextStep, nextStepEnv, releaseAtFor, releaseWatchersFor, runClosedIssue, runNextStep, splitMade, trackingWatcher, type NextKind, type NextStep } from "../src/next-step.js";
 import { needsUser } from "../src/your-turn.js";
+import { RESTART_INTERRUPTED } from "../src/engine/running.js";
+import { finishedLine, labelLies } from "../src/queue/watcher.js";
 
 const run = (over: Partial<RunSummary> = {}) =>
   ({
@@ -582,10 +586,32 @@ describe("until", () => {
     expect(limited("usage limit reached: busy", "2026-10-01T09:00:00Z").until).toBe("the next check");
   });
   it("signed out: it is the owner's turn, with the exact command", () => {
-    const n = limited('signed out — the Claude Code login has expired. Sign in again: run "claude" in a terminal and type /login. The run continues by itself after that.');
+    const n = limited('signed out — the Codex login has expired. Sign in again: run "codex login". The run continues by itself after that.');
     expect(n.who).toBe("You");
-    expect(n.why).toBe("Claude Code is signed out (its login has expired)");
-    expect(JSON.stringify(n)).toContain("/login");
+    expect(n.why).toBe("Codex is signed out (its login has expired)");
+    expect(JSON.stringify(n)).toContain("codex login");
+    expect(n).not.toHaveProperty("signIn");
+  });
+  it("no AI sign-in: an admin gets the two steps, also for a stop of an older version", () => {
+    for (const reason of [SIGN_IN_REASON, 'signed out — the Claude Code login has expired. Sign in again: run "claude" in a terminal and type /login.']) {
+      const n = limited(reason);
+      expect(n).toMatchObject({ kind: "usage_limit", signIn: true, who: "You", why: "The Foundry has no AI sign-in", status: "paused — no AI sign-in" });
+      expect(n.text).toContain('run "claude setup-token", then "scf auth set-token"');
+    }
+  });
+  it("no AI sign-in: a user waits for an admin, without the steps", () => {
+    const stopped = run({ status: "stopped", reason: SIGN_IN_REASON });
+    const n = runNextStep(stopped, { ...watched, forUser: true });
+    expect(n).toMatchObject({ why: "Waiting for the sign-in; an admin must set it", status: "waiting for the sign-in", who: "Foundry", signIn: true });
+    expect(JSON.stringify(n)).not.toMatch(/setup-token|set-token|\/login/);
+    // a watcher's hold is worded again for a user: it stays the same record
+    expect(userWords(limited(SIGN_IN_REASON))).toMatchObject({ why: n.why, status: n.status, signIn: true });
+  });
+  it("no AI sign-in: a queued job it holds reads the same, and the notice counts the runs", () => {
+    expect(runNextStep(run({ status: "stopped" }), { queued: { limit: "sign_in" } })).toMatchObject({ kind: "usage_limit", signIn: true, why: "The Foundry has no AI sign-in" });
+    expect(nextStep("sign_in", {}, {})).toMatchObject({ who: "You", why: "The Foundry has no AI sign-in", where: { url: "#/runs" } });
+    expect(nextStep("sign_in", {}, { waitingRuns: 1 }).why).toBe("The Foundry has no AI sign-in; 1 run waits for it");
+    expect(nextStep("sign_in", {}, { waitingRuns: 2 }).why).toBe("The Foundry has no AI sign-in; 2 runs wait for it");
   });
   it("daily budget: tomorrow, no amount", () => {
     const n = limited("daily budget of $5 reached — resume tomorrow");
@@ -643,7 +669,7 @@ describe("paused runs", () => {
     expect(paused("daily budget of $5 reached — resume tomorrow").status).toBe("paused — daily budget");
   });
   it("signed out reads its own status, for an administrator and for a user", () => {
-    const reason = 'signed out — the Claude Code login has expired. Sign in again: run "claude" in a terminal and type /login.';
+    const reason = 'signed out — the Codex login has expired. Sign in again: run "codex login".';
     expect(paused(reason).status).toBe("paused — signed out");
     expect(paused(reason, [], { forUser: true }).status).toBe("paused — signed out");
     expect(paused(reason).failure).toBeUndefined();
@@ -688,6 +714,30 @@ describe("runNextStep: a story waiting for another story", () => {
   it("leaves the other wait steps alone", () => {
     expect(stoppedAt("wait_for_merge", []).kind).toBe("release");
     expect(stoppedAt("wait_for_area", []).kind).toBe("area_lock");
+  });
+});
+
+describe("a run the Foundry stopped for an update or a restart", () => {
+  const stopped = run({ status: "cancelled", reason: RESTART_INTERRUPTED, totalCostUsd: 1.5 });
+  const labels = { working: "factory:working", done: "factory:done", needsInfo: "factory:needs-info", waiting: "factory:waiting", failed: "factory:failed" } as Parameters<typeof labelLies>[3];
+
+  it("says so, and that it goes on after the restart when it is watched", () => {
+    const n = runNextStep(stopped, watched);
+    expect(n).toMatchObject({ kind: "cancelled", status: "stopped for an update or a restart", who: "Foundry" });
+    expect(n.text).toBe("The Foundry stopped the run for an update or a restart — nothing to do, it goes on after the restart.");
+    expect(runNextStep(stopped).text).toBe("The Foundry stopped the run for an update or a restart — resume the run on its page if you want it.");
+  });
+
+  it("leaves other cancels as they were", () => {
+    expect(runNextStep(run({ status: "cancelled" }), watched).text).toBe("The run was cancelled — nothing to do, it resumes at the next check.");
+    expect(runNextStep(stopped, { ...watched, retired: true })).toMatchObject({ why: "The run was cancelled", status: "cancelled" });
+  });
+
+  it("keeps the working label, and the watcher's log line says why it ended", () => {
+    expect(labelLies(labels.working, false, stopped, labels)).toBeUndefined();
+    expect(finishedLine(7, stopped, labels.working, "x: y")).toBe("#7 → stopped for an update or a restart; it goes on after the restart · $1.500 · label → factory:working");
+    expect(finishedLine(7, run({ status: "failed", totalCostUsd: 0 }), undefined, "x: y")).toBe("#7 → failed (x: y) · $0.000 · label → none");
+    expect(finishedLine(7, run({ status: "succeeded", totalCostUsd: 0 }), "factory:done")).toBe("#7 → succeeded · $0.000 · label → factory:done");
   });
 });
 
@@ -1106,7 +1156,7 @@ describe("records for a user", () => {
     const budget = run({ status: "stopped", reason: "daily budget of $5 reached" });
     expect(asUser(budget).status).toBe("paused — the administrator's limit was reached");
     expect(runNextStep(budget).status).toBe("paused — daily budget");
-    const out = asUser(run({ status: "stopped", reason: "signed out — the Claude Code login has expired" }));
+    const out = asUser(run({ status: "stopped", reason: "signed out — the Codex login has expired" }));
     expect(out.who).not.toBe("You");
     expect(out.text).toContain("administrator");
     expect(asUser(failed("run budget of $2 reached")).status).toBe("stopped — the administrator's limit was reached");

@@ -20,15 +20,32 @@ export function buildStamp(distDir: string): number {
 }
 
 /** An install of a new version that the server has not confirmed yet (kept in `self-update.json`). */
-export interface PendingUpdate { from: string; to: string; phase: "apply" | "installed" }
+export interface PendingUpdate { from: string; to: string; phase: "apply" | "installed"; stamp?: number }
+
+export const HEALTH_MS = 180_000;
+export const LOAD_STEP_MS = 30_000;
+export const MAX_HEALTH_MS = 600_000;
+
+/** How long a new version may take to confirm its start: the base, plus a step for each unit of load per core above 1, at most `maxMs` (never less than the base). */
+export function healthWaitMs(loadPerCore: number, o: { baseMs?: number; stepMs?: number; maxMs?: number } = {}): number {
+  const base = o.baseMs ?? HEALTH_MS;
+  if (!Number.isFinite(loadPerCore)) return base;
+  return Math.round(Math.max(base, Math.min(o.maxMs ?? MAX_HEALTH_MS, base + Math.max(0, loadPerCore - 1) * (o.stepMs ?? LOAD_STEP_MS))));
+}
 
 export interface StartGuard {
   /** An install that is not confirmed yet. */
   pending: () => PendingUpdate | undefined;
   /** Puts the previous version back. Never throws. False: it could not. */
   rollBack: (why: "exit" | "timeout" | "interrupted", p: PendingUpdate) => Promise<boolean>;
-  /** How long a new version has to confirm it is healthy (default 180 000). */
+  /** How long a new version has to confirm it is healthy on a machine that is not loaded (default 180 000). */
   healthMs?: number;
+  /** The 1-minute load per core now: a loaded machine gets a longer wait. Without it the wait is `healthMs`. */
+  load?: () => number;
+  /** How much longer the wait gets for each unit of load per core above 1 (default 30 000). */
+  loadStepMs?: number;
+  /** The longest wait a load can give (default 600 000). */
+  maxHealthMs?: number;
   /** How often the record is read (default 1 000). */
   pollMs?: number;
 }
@@ -48,7 +65,9 @@ export async function supervise(cliPath: string, args: string[], log: (m: string
     stopping = true;
     child?.kill("SIGTERM");
   });
-  const tried = new Set<string>(); // commits that were put back: not guarded again
+  // installs that were put back: not guarded again. A later install of the same commit has a new build stamp and is guarded.
+  const tried = new Set<string>();
+  const keyOf = (p: PendingUpdate) => `${p.to}@${p.phase === "apply" ? "apply" : p.stamp}`;
   const readPending = () => {
     try {
       return guard?.pending();
@@ -57,7 +76,7 @@ export async function supervise(cliPath: string, args: string[], log: (m: string
     }
   };
   const goBack = async (why: "exit" | "timeout" | "interrupted", p: PendingUpdate): Promise<boolean> => {
-    tried.add(p.to);
+    tried.add(keyOf(p));
     try {
       return await guard!.rollBack(why, p);
     } catch {
@@ -70,7 +89,7 @@ export async function supervise(cliPath: string, args: string[], log: (m: string
     let watch: PendingUpdate | undefined;
     if (guard) {
       const p = readPending();
-      if (p && !tried.has(p.to)) {
+      if (p && !tried.has(keyOf(p))) {
         if (p.phase === "apply") {
           // an install that was cut off: finish going back first
           if (!(await goBack("interrupted", p))) log("could not go back to the previous version; starting the server as it is (see the Health view)");
@@ -81,21 +100,41 @@ export async function supervise(cliPath: string, args: string[], log: (m: string
     }
     const c = spawn(process.execPath, [cliPath, ...args], {
       stdio: "inherit",
-      env: { ...process.env, FACTORY_SUPERVISED: "1", ...(guard ? { FACTORY_START_GUARD: "1" } : {}), ...(restarted ? { FACTORY_NO_OPEN: "1" } : {}) },
+      // FACTORY_START_RETRY: this supervisor also guards a second start of a commit, so the server may try a failed update again
+      env: { ...process.env, FACTORY_SUPERVISED: "1", ...(guard ? { FACTORY_START_GUARD: "1", FACTORY_START_RETRY: "1" } : {}), ...(restarted ? { FACTORY_NO_OPEN: "1" } : {}) },
     });
     child = c;
     const exit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((r) => c.once("exit", (code, signal) => r({ code, signal })));
     let verdict: "exit" | "timeout" | "healthy" = "healthy";
     if (watch) {
       // decided in memory, with the values read before the start: a record that is cleared right after cannot change it
-      const deadline = Date.now() + (guard!.healthMs ?? 180_000);
+      const started = Date.now();
+      const base = guard!.healthMs ?? HEALTH_MS;
+      let allowed = base; // grows with the load, never shrinks
+      let toldBusy = false;
+      const stretch = () => {
+        if (!guard!.load) return;
+        let load: number;
+        try {
+          load = guard!.load();
+        } catch {
+          return;
+        }
+        const wait = healthWaitMs(load, { baseMs: base, stepMs: guard!.loadStepMs, maxMs: guard!.maxHealthMs });
+        if (wait <= allowed) return;
+        allowed = wait;
+        if (toldBusy) return;
+        toldBusy = true;
+        log(`the machine is busy (load ${load.toFixed(1)} per core); the new version may take up to ${Math.ceil(wait / 1000)} s to start`);
+      };
       let over = false;
       const poll = async (): Promise<"timeout" | "healthy" | "exit"> => {
         for (;;) {
           await sleep(guard!.pollMs ?? 1_000);
           if (over) return "exit";
           if (!readPending()) return "healthy";
-          if (Date.now() >= deadline) return "timeout";
+          stretch();
+          if (Date.now() - started >= allowed) return "timeout";
         }
       };
       verdict = await Promise.race([exit.then(() => "exit" as const), poll()]);

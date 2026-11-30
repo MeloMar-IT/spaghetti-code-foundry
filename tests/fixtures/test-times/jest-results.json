@@ -1,0 +1,19 @@
+{
+  "numTotalTests": 3,
+  "testResults": [
+    {
+      "name": "src/a.test.js",
+      "status": "passed",
+      "perfStats": { "start": 5000, "end": 7500 },
+      "assertionResults": [{ "status": "passed", "duration": 10 }]
+    },
+    {
+      "name": "src/b.test.js",
+      "status": "passed",
+      "assertionResults": [
+        { "status": "passed", "duration": 300 },
+        { "status": "pending", "duration": null }
+      ]
+    }
+  ]
+}

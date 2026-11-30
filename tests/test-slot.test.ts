@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
 import { Watched } from "./helpers/stray-procs.js";
 import { stubbornArgs } from "./helpers/stray-tag.js";
+import { waitForFile } from "./helpers/gate-wait.js";
 
 const tool = resolve("tools/test-slot");
 const env = (extra: Record<string, string> = {}) => ({ ...process.env, FACTORY_TEST_SLOT_POLL_MS: "50", ...extra });
@@ -74,6 +75,55 @@ describe("tools/test-slot", () => {
     expect(waited.stdout).toContain("running anyway");
     expect(waited.stdout).toContain("ran");
     expect(existsSync(join(d, "slot-1"))).toBe(true); // the other holder keeps its slot
+  });
+
+  describe("an agent's own run (FACTORY_TEST_SLOT_AGENT)", () => {
+    const go = (d: string, mode: string, extra: Record<string, string> = {}) =>
+      spawnSync(tool, [d, "sh", "-c", 'echo "ran a=${FACTORY_TEST_SLOT_AGENT:-}"'], { env: env({ FACTORY_VAR_TEST_SLOTS: "1", FACTORY_TEST_SLOT_WAIT_SEC: "0", FACTORY_TEST_SLOT_AGENT: mode, ...extra }), encoding: "utf8" });
+    const heldWorkspace = () => {
+      const d = dir();
+      mkdirSync(join(d, "workspaces", "team-a", "slot-1"), { recursive: true });
+      writeFileSync(join(d, "workspaces", "team-a", "slot-1", "pid"), String(process.pid));
+      return d;
+    };
+    const WS = { FACTORY_WORKSPACE: "team-a", FACTORY_WORKSPACE_TEST_SLOTS: "1" };
+
+    it("full: does not run when no slot comes free in time; the holder keeps its slot", () => {
+      const d = held();
+      const r = go(d, "full");
+      expect(r.status).toBe(75);
+      expect(r.stdout).not.toContain("ran");
+      expect(r.stderr).toContain("the full test run did not start");
+      expect(readdirSync(d)).toEqual(["slot-1"]);
+    });
+
+    it("full: still runs when the slots folder cannot be made, or with a free slot, and does not pass the variable on", () => {
+      const blocker = join(dir(), "file");
+      writeFileSync(blocker, "x");
+      const r = go(join(blocker, "slots"), "full");
+      expect(r.stdout).toContain("running without a slot");
+      expect(r.stdout).toContain("ran a=\n");
+      expect(r.status).toBe(0);
+      expect(go(dir(), "full").stdout).toBe("ran a=\n");
+    });
+
+    it("narrow: runs at once and takes no slot, also when the machine or the workspace slot is taken", () => {
+      const d = held();
+      const r = go(d, "narrow", { FACTORY_TEST_SLOT_WAIT_SEC: "30" });
+      expect(r.stdout).toBe("ran a=\n");
+      expect(r.status).toBe(0);
+      expect(readdirSync(d)).toEqual(["slot-1"]);
+      const w = heldWorkspace();
+      expect(go(w, "narrow", { ...WS, FACTORY_TEST_SLOT_WAIT_SEC: "30" }).stdout).toBe("ran a=\n");
+      expect(readdirSync(w)).toEqual(["workspaces"]);
+    });
+
+    it("without a known mode nothing changes: it runs anyway; the workspace limit holds without a mode and in full mode", () => {
+      const r = go(held(), "bogus");
+      expect(r.stdout).toContain("running anyway");
+      expect(r.stdout).toContain("ran");
+      for (const mode of ["", "full"]) expect(go(heldWorkspace(), mode, WS).status).toBe(75);
+    });
   });
 
   it("with 0 slots there is no limit and no folder", () => {
@@ -157,6 +207,163 @@ describe("tools/test-slot", () => {
   });
 });
 
+describe("tools/test-slot: taking over a stale slot (#1029)", () => {
+  const OLD_START = "Mon Jan  1 00:00:00 2001";
+  const strict = (extra: Record<string, string> = {}) => env({ FACTORY_VAR_TEST_SLOTS: "1", FACTORY_TEST_SLOT_WAIT_SEC: "0", FACTORY_TEST_SLOT_STRICT: "1", ...extra });
+  const go = (d: string, extra: Record<string, string> = {}, args = ["echo", "ran"]) => spawnSync(tool, [d, ...args], { env: strict(extra), encoding: "utf8" });
+  /** A slots folder whose slot-1 has these files. */
+  const slotWith = (files: Record<string, string>) => {
+    const d = dir();
+    mkdirSync(join(d, "slot-1"));
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(d, "slot-1", name), text);
+    return d;
+  };
+  const age = (path: string) => {
+    const old = new Date(Date.now() - 31_000);
+    utimesSync(path, old, old);
+  };
+  const oneLine = (text: string) => text.trim().replace(/\s+/g, " ");
+  const lstart = (pid: number) =>
+    oneLine(spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], { env: { ...process.env, LC_ALL: "C", TZ: "UTC0" }, encoding: "utf8" }).stdout);
+  const expectTaken = (d: string, r: { stdout: string; status: number | null }) => {
+    expect(r.stdout).toBe("ran\n");
+    expect(r.status).toBe(0);
+    expect(readdirSync(d)).toEqual([]);
+  };
+
+  it.each(["", "0", "-5", "1.5", "abc", "\n"])("takes over a slot whose pid is %j", (pid) => {
+    const d = slotWith({ pid });
+    expectTaken(d, go(d));
+  });
+
+  it("leaves a new folder without a pid alone, and takes it over after 30 s", () => {
+    const d = slotWith({});
+    expect(go(d).status).toBe(75);
+    expect(existsSync(join(d, "slot-1"))).toBe(true);
+    age(join(d, "slot-1"));
+    expectTaken(d, go(d));
+  });
+
+  it("keeps an old slot whose pid cannot be read", () => {
+    const d = slotWith({});
+    mkdirSync(join(d, "slot-1", "pid")); // reading it fails (also as root), but not with "no such file"
+    age(join(d, "slot-1"));
+    expect(go(d).status).toBe(75);
+    expect(readdirSync(join(d, "slot-1"))).toEqual(["pid"]);
+  });
+
+  it("takes over the slot of a reused pid; the real start time, no start and an empty start keep it", () => {
+    const reused = slotWith({ pid: String(process.pid), start: OLD_START });
+    expectTaken(reused, go(reused));
+    const kept: Record<string, string>[] = [{ start: `${lstart(process.pid)}\n` }, {}, { start: "" }];
+    for (const files of kept) {
+      const d = slotWith({ pid: String(process.pid), ...files });
+      expect(go(d).status).toBe(75);
+      expect(readFileSync(join(d, "slot-1", "pid"), "utf8")).toBe(String(process.pid));
+    }
+  });
+
+  it("records pid and start time, in UTC whatever the TZ, and leaves no temporary file", () => {
+    const d = dir();
+    const probe = 'ls "$0/slot-1"; cat "$0/slot-1/start"; LC_ALL=C TZ=UTC0 ps -o lstart= -p "$(cat "$0/slot-1/pid")"';
+    const lines = go(d, { TZ: "Pacific/Auckland" }, ["sh", "-c", probe, d]).stdout.trim().split("\n").map(oneLine);
+    expect(lines).toHaveLength(4);
+    expect(lines.slice(0, 2)).toEqual(["pid", "start"]);
+    expect(lines[2]).toBe(lines[3]);
+  });
+
+  it("a holder and a waiter with different time zones agree: the slot stays taken", () => {
+    const d = dir();
+    // the command of the holder starts the waiter, so the waiter runs while the slot is held
+    const r = go(d, { TZ: "Pacific/Auckland", W: tool }, ["sh", "-c", 'TZ=America/New_York "$W" "$0" echo inside; echo "code=$?"', d]);
+    expect(r.stdout).toBe("code=75\n");
+  });
+
+  it("without ps a live holder keeps its slot, and a new slot has no start file", () => {
+    const none = { FACTORY_TEST_SLOT_PS: "/nonexistent" };
+    expect(go(slotWith({ pid: String(process.pid), start: OLD_START }), none).status).toBe(75);
+    const d = dir();
+    expect(go(d, none, ["ls", join(d, "slot-1")]).stdout).toBe("pid\n");
+    expect(readdirSync(d)).toEqual([]);
+  });
+
+  it("the same holds for a workspace slot", () => {
+    const d = dir();
+    const slot = join(d, "workspaces", "team-a", "slot-1");
+    mkdirSync(slot, { recursive: true });
+    writeFileSync(join(slot, "pid"), "");
+    const r = go(d, { FACTORY_WORKSPACE: "team-a", FACTORY_WORKSPACE_TEST_SLOTS: "1" });
+    expect(r.stdout).toBe("ran\n");
+    expect(readdirSync(join(d, "workspaces", "team-a"))).toEqual([]);
+  });
+
+  it("does not take over while another process holds the lock; a lock that was left behind is superseded", () => {
+    const d = slotWith({ pid: "" });
+    mkdirSync(join(d, "slot-1.lock.1"));
+    expect(go(d).status).toBe(75);
+    expect(readdirSync(d).sort()).toEqual(["slot-1", "slot-1.lock.1"]);
+    age(join(d, "slot-1.lock.1"));
+    expectTaken(d, go(d)); // the stale lock is superseded by the next one, which is removed again when done
+  });
+
+  it("a stale takeover does not remove a newer lock that another process made", () => {
+    const d = slotWith({ pid: "" });
+    mkdirSync(join(d, "slot-1.lock.1"));
+    age(join(d, "slot-1.lock.1"));
+    mkdirSync(join(d, "slot-1.lock.2")); // the replacement, made by another waiter: fresh, so it is not touched
+    const r = go(d, { FACTORY_TEST_SLOT_WAIT_SEC: "0" });
+    expect(r.status).toBe(75);
+    expect(readdirSync(d).sort()).toEqual(["slot-1", "slot-1.lock.1", "slot-1.lock.2"]); // the newer lock is untouched
+  });
+
+  it("does not remove a slot that names another holder by now", () => {
+    const d = dir();
+    expect(go(d, {}, ["sh", "-c", 'echo 999999 > "$0/slot-1/pid"', d]).status).toBe(0);
+    expect(readFileSync(join(d, "slot-1", "pid"), "utf8")).toBe("999999\n");
+  });
+
+  it("two waiters that saw the same stale holder: only one command is in the slot", { timeout: 30_000 }, async ({ onTestFinished }) => {
+    const d = slotWith({ pid: String(process.pid), start: OLD_START });
+    const w = dir();
+    // A ps that, asked about the old holder, answers only when both waiters have asked. One gets its answer at once; the
+    // other one when the first command is already in the slot, so what it saw is out of date by then. Only the first
+    // question of each waiter is held back.
+    const ps = join(w, "ps");
+    writeFileSync(ps, `#!/bin/sh
+for last; do :; done
+if [ "$last" = "${process.pid}" ] && mkdir "${w}/asked.$PPID" 2>/dev/null; then
+  i=0; while [ "$(ls "${w}" | grep -c '^asked')" -lt 2 ] && [ $i -lt 1200 ]; do sleep 0.02; i=$((i+1)); done
+  if ! mkdir "${w}/first.lock" 2>/dev/null; then
+    ${waitForFile(w, "inside")}
+    : > "${w}/late"
+  fi
+fi
+exec ps "$@"
+`);
+    chmodSync(ps, 0o755);
+    const script = `mkdir "${w}/inside" || : > "${w}/overlap"; ${waitForFile(w, "go")}; rmdir "${w}/inside"`;
+    const outs = ["", ""];
+    const runs = outs.map((_, i) => {
+      const c = spawn(tool, [d, "sh", "-c", script], { env: env({ FACTORY_VAR_TEST_SLOTS: "1", FACTORY_TEST_SLOT_PS: ps }) });
+      c.stdout.on("data", (b: Buffer) => { outs[i] += b.toString(); });
+      return { c, exited: new Promise<number | null>((r) => c.on("exit", (code) => r(code))) };
+    });
+    onTestFinished(() => {
+      writeFileSync(join(w, "go"), "");
+      for (const r of runs) r.c.kill("SIGTERM");
+    });
+    // the late waiter has its out-of-date answer, and one of the two says it waits (or, wrongly, both are inside)
+    const settled = () => existsSync(join(w, "overlap")) || (existsSync(join(w, "late")) && outs.some((o) => o.includes("waiting for a free slot")));
+    for (let i = 0; i < 800 && !settled(); i++) await new Promise((r) => setTimeout(r, 25));
+    expect(settled()).toBe(true);
+    expect(existsSync(join(w, "overlap"))).toBe(false);
+    writeFileSync(join(w, "go"), "");
+    expect(await Promise.all(runs.map((r) => r.exited))).toEqual([0, 0]);
+    expect(existsSync(join(w, "overlap"))).toBe(false);
+    expect(readdirSync(d)).toEqual([]);
+  });
+});
+
 describe.concurrent("tools/test-slot time limit", () => {
   const procTree = resolve("dist/steps/proc-tree.js");
   beforeAll(() => {
@@ -232,17 +439,23 @@ describe.concurrent("tools/test-slot time limit", () => {
     }
   });
 
-  it("remembers a detached process across two calls with the track file; the limit of the second call stops it", async () => {
+  it("remembers a detached process across two calls with the track file; the limit of the second call stops it", { timeout: 30_000 }, async () => {
     const d = dir();
     const w = tmp();
     const track = join(w, "track");
+    // A ps that says when two of its tables held the grandchild. The tracker reads one table at a time, so when the
+    // second one is read, it has noted the grandchild from the first.
+    const markPs = join(w, "ps");
+    writeFileSync(markPs, `#!/bin/sh\nt=$(ps "$@") || exit 1\ng=$(cat ${w}/gc 2>/dev/null)\nif [ -n "$g" ] && printf '%s\\n' "$t" | grep -q "^ *$g "; then\n  if [ -f ${w}/once ]; then : > ${w}/twice; else : > ${w}/once; fi\nfi\nprintf '%s\\n' "$t"\n`);
+    chmodSync(markPs, 0o755);
     let gc: number | undefined;
     try {
       // call 1 has no limit; its command stays up until the tracker has noted the grandchild (the track file is written at exit)
-      const first = run(d, ["node", "-e", parent], { FACTORY_TEST_SLOT_TRACK_FILE: track, FACTORY_TEST_SLOT_TRACK_MS: "100", CHILD: `echo $$ > ${w}/gc; exec sleep 60`, PIDF: join(w, "p"), GO: join(w, "go") });
+      const first = run(d, ["node", "-e", parent], { FACTORY_TEST_SLOT_TRACK_FILE: track, FACTORY_TEST_SLOT_TRACK_MS: "100", FACTORY_TEST_SLOT_PS: markPs, CHILD: `echo $$ > ${w}/gc; exec sleep 60`, PIDF: join(w, "p"), GO: join(w, "go") });
       gc = await pidOf(join(w, "gc"));
       await pidOf(join(w, "p"));
-      await new Promise((r) => setTimeout(r, 600)); // several polls of 100 ms
+      for (let i = 0; i < 800 && !existsSync(join(w, "twice")); i++) await new Promise((r) => setTimeout(r, 25));
+      expect(existsSync(join(w, "twice"))).toBe(true);
       writeFileSync(join(w, "go"), "");
       expect((await first).code).toBe(0);
       expect(readFileSync(track, "utf8")).toMatch(new RegExp(`^${gc} `, "m"));
@@ -259,9 +472,11 @@ describe.concurrent("tools/test-slot time limit", () => {
   it("keeps stopping until a detached child that ignores TERM is confirmed and killed, when ps is slow and the group dies at once", { timeout: 30_000 }, async ({ onTestFinished }) => {
     const d = dir();
     const w = tmp();
-    // a ps that answers after 0.5 s (under the 1.5 s and 2 s reads the tool makes)
+    // a ps that answers after 0.2 s: slower than the group takes to die, and well inside every read the tool makes. The
+    // shortest is the one after SIGKILL: the signal goes out at 5 s and the stop ends at 6 s. 0.5 s left too little of
+    // that second for the real ps (and the shell) on a busy machine.
     const slowPs = join(w, "ps");
-    writeFileSync(slowPs, '#!/bin/sh\nsleep 0.5\nexec ps "$@"\n');
+    writeFileSync(slowPs, '#!/bin/sh\nsleep 0.2\nexec ps "$@"\n');
     chmodSync(slowPs, 0o755);
     // a cleanup per test (these tests run at the same time): the whole groups, whatever the result
     const procs = new Watched();
@@ -269,8 +484,9 @@ describe.concurrent("tools/test-slot time limit", () => {
     procs.file(join(w, "gc"));
     procs.file(join(w, "p"));
     // the parent dies on TERM at once; the child keeps running in its own group and ignores TERM. The limit leaves the
-    // child time to start on a busy machine: a child that only starts after the tool's last look can never be found.
-    const r = await run(d, ["node", "-e", parent], { FACTORY_TEST_SLOT_LIMIT_SEC: "3", FACTORY_TEST_SLOT_PS: slowPs, CHILD: `trap "" TERM; echo $$ > ${w}/gc; exec sleep 60`, PIDF: join(w, "p") });
+    // child time to start, and the tool time for several looks (one every 2 s), on a busy machine: a child that no look
+    // has seen while the parent lived can never be found. With 3 s there was one look, with about 1 s for the slow ps.
+    const r = await run(d, ["node", "-e", parent], { FACTORY_TEST_SLOT_LIMIT_SEC: "12",FACTORY_TEST_SLOT_PS: slowPs, CHILD: `trap "" TERM; echo $$ > ${w}/gc; exec sleep 60`, PIDF: join(w, "p") });
     const gc = await pidOf(join(w, "gc"));
     const p = await pidOf(join(w, "p"));
     expect(r.code).toBe(124);

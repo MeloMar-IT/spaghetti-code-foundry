@@ -5,12 +5,14 @@ import { defaultGo, filterBar, filterEmpty, sameRepo } from "./filters.js";
 import { pageViews } from "./views.js";
 import { nextStatus, whenParts, whereLink, whoClass } from "./next.js";
 import { STEP_TYPES } from "./step-types.js";
+import { splitHash } from "./ia.js";
 // This module and ./run-header.js import each other: neither uses the other at the top level, only inside functions.
 import { createRunHeader } from "./run-header.js";
 import { approveLabel } from "./run-checks.js";
 import { createLog, diffView } from "./run-output.js";
 import { evidenceRecordSection } from "./run-evidence.js";
 import { contextSourcesSection } from "./run-sources.js";
+import { testTimesSection } from "./run-test-times.js";
 import { skillsCard } from "./run-skills.js";
 import { dialogOpen, keepScroll, poller } from "./live.js";
 import { adminRunActions } from "./run-dialogs.js";
@@ -446,8 +448,16 @@ export function actions(s, run = () => {}) {
   return b;
 }
 
-/** Live run page. Returns a cleanup function that closes the event stream. */
-export function renderRunDetail(main, runId, { admin = true, onName = null, tab } = {}) {
+/** The step an address asks for (`…?step=3`), or null. */
+const stepOfHash = (hash) => new URLSearchParams(splitHash(hash).query).get("step");
+
+/**
+ * Live run page. Returns a cleanup function that closes the event stream. `step`: a history index to open under
+ * Details › Steps; without it an administrator's page reads it from the address. `tab`: the tab the address names.
+ */
+export function renderRunDetail(main, runId, { admin = true, onName = null, step = null, tab } = {}) {
+  const wanted = String(step ?? (admin ? stepOfHash(globalThis.location?.hash) : null) ?? "");
+  let asked = /^\d{1,4}$/.test(wanted) ? Number(wanted) : null; // opened once, with the first summary that has it
   const log = createLog();
   const status = statusAnnouncer();
   const head = h("div");
@@ -468,7 +478,7 @@ export function renderRunDetail(main, runId, { admin = true, onName = null, tab 
 
   const timeline = createTimeline({ runId, admin });
   // The reader's tab is never moved by an update; a failed run opens on Details › Steps once (see showFailedOnce).
-  const evidence = evidencePanel({ record: evidenceRecordSection({ load: () => api.evidence(runId), admin, runId }), sources: contextSourcesSection({ load: () => api.context(runId), admin, runId }) });
+  const evidence = evidencePanel({ record: evidenceRecordSection({ load: () => api.evidence(runId), admin, runId }), sources: contextSourcesSection({ load: () => api.context(runId), admin, runId }), tests: testTimesSection({ load: () => api.runTestTimes(runId) }) });
   const tabs = createTabs([
     { id: "progress", label: "Progress", aliases: ["overview"], ...progressPanel({ admin, request: createRequestBox({ a: api, runId }) }) },
     { id: "diff", label: "What changed", aliases: ["changes"], ...changesPanel({ view: diffView, loading: "Computing diff…", load: () => api.diff(runId) }) },
@@ -574,6 +584,12 @@ export function renderRunDetail(main, runId, { admin = true, onName = null, tab 
     header.update(s, { names });
     showFailedOnce(tabs, s, prev);
     tabs.update(s, prev);
+    if (asked !== null && s.history?.[asked]) {
+      const i = asked;
+      asked = null;
+      tabs.show("steps", { byUser: true });
+      timeline.open(i);
+    }
   };
 
   if (admin) api.users().then((list) => { names = ownerNames(list); if (open && (held ?? summary)) draw(held ?? summary); }).catch(() => {});

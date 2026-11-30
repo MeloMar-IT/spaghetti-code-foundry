@@ -121,7 +121,8 @@ describe("show_run", () => {
     expect(text(r)).toMatch(/flow: deliver\nstatus: failed\n/);
     expect(text(r)).toContain("repository: acme/app\nissue: 12");
     expect(text(r)).toContain("nextStatus: ");
-    expect(text(r)).toMatch(/- tests \(visit 2\): failed · .+\n- build \(visit 1\): succeeded/);
+    // the number of each step is its place in the history: what `step_log` takes
+    expect(text(r)).toMatch(/- tests \(visit 2, step 1\): failed · .+\n- build \(visit 1, step 0\): succeeded/);
     for (const hidden of [SECRET_MODEL, "4.37", tmp, ann.user.id]) expect(JSON.stringify(r)).not.toContain(hidden);
     expect(r.note).toBe("Read the run: its status is failed.");
   });
@@ -197,18 +198,26 @@ describe("the look-ups only read", () => {
     await list(asAdmin(), { q: "login" });
     await show(asUser(ann), "run-ann-1");
     await show(asUser(ann), "run-bob-1");
+    for (const who of [asUser(ann), asAdmin()]) {
+      await tools(who, { tool: "step_log", args: { id: "run-ann-1", step: 0 } });
+      await tools(who, { tool: "failing_tests", args: { id: "run-ann-1" } });
+    }
     expect({ files: hashes(), briefs: JSON.stringify(started.ctx.scheduler.briefs()) }).toEqual(before);
   });
 
   it("each is a read-only GET call that the permission table knows, with no word of a change in its name", () => {
     for (const t of TOOLS) {
       expect(t.readOnly, t.name).toBe(true);
-      expect(t.call.method, t.name).toBe("GET");
-      expect(findRule(t.call.method, t.call.path.split("/").map((s) => (s === ":id" ? "x" : s))), t.name).toBeDefined();
-      // a look-up in a workspace follows the rule of the diff, and has a read cap
-      if (t.name === "read_file" || t.name.startsWith("workspace_")) {
-        expect(t.call.path, t.name).toBe("runs/:id/diff");
-        expect(t.cap?.chars, t.name).toBeGreaterThan(0);
+      // GitHub's public status page has no API call of the Foundry that reads the same thing
+      if (t.name === "github_status") expect(t.call).toBeUndefined();
+      else {
+        expect(t.call!.method, t.name).toBe("GET");
+        expect(findRule(t.call!.method, t.call!.path.split("/").map((s) => (s === ":id" ? "x" : s))), t.name).toBeDefined();
+        // a look-up in a workspace follows the rule of the diff, and has a read cap
+        if (t.name === "read_file" || t.name.startsWith("workspace_")) {
+          expect(t.call!.path, t.name).toBe("runs/:id/diff");
+          expect(t.cap?.chars, t.name).toBeGreaterThan(0);
+        }
       }
       expect(t.name).not.toMatch(/cancel|resume|approve|reject|start|stop|delete|remove|write|set|create|update|post|push|merge/);
     }

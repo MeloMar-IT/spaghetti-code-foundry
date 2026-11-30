@@ -14,6 +14,9 @@ import { allRunsDirs, loadRun, type RunSummary } from "../engine/state.js";
 import { hideKeyVars, redactText } from "../credentials/redact.js";
 import { providerKeyVars } from "../agents/targets.js";
 import { TOKEN_MIN } from "../credentials/store.js";
+import { aiTokenStartLine, hideAiToken } from "../auth/ai-token.js";
+import { aiSignIn, probeAiSignIn, recheckAiSignIn } from "../auth/ai-sign-in.js";
+import { startSignInSweep } from "./sign-in-sweep.js";
 import { FACTORY_HOME } from "../flow/load.js";
 import { homeMoved } from "../home.js";
 import { sweepSignInDirs } from "../engine/repo-access.js";
@@ -32,6 +35,7 @@ import { metricsShareRoutes } from "./api-metrics-share.js";
 import { adminRoutes } from "./api-admin.js";
 import { autonomyRoutes } from "./api-autonomy.js";
 import { outcomeRoutes } from "./api-outcomes.js";
+import { testTimeRoutes } from "./api-test-times.js";
 import { skillRoutes } from "./api-skills.js";
 import { credentialRoutes } from "./api-credentials.js";
 import { monitorRoutes } from "./api-monitor.js";
@@ -132,6 +136,8 @@ export interface ServerOptions {
   refinementSweepMs?: number;
   /** How often stopped runs that the daily cap of their project stopped are looked at again, in ms (#792; default 300000). */
   projectBudgetSweepMs?: number;
+  /** How often runs that stopped for the AI sign-in are looked at again, in ms (default 60000). */
+  signInSweepMs?: number;
   /** The clock of the sign-in waits and locks, in ms (default Date.now). A test moves it. */
   signInClock?: () => number;
   /** The clock of the "view as user" previews, in ms (default Date.now). A test moves it. */
@@ -146,6 +152,13 @@ export interface ServerOptions {
   openIssuePages?: number;
   /** How often the change feed takes a snapshot, in ms (#868; default 5000). A test makes it short. */
   feedTickMs?: number;
+  /**
+   * Called once the server listens. The heavy start-up work (starting queued runs, the first look at the runs, the watchers and
+   * the managed services) waits until it settles, at most `afterListenMaxMs`. Without it, that work is done at once.
+   */
+  afterListen?: (url: string) => unknown;
+  /** The longest the start-up work waits for `afterListen`, in ms (default 60000). */
+  afterListenMaxMs?: number;
 }
 
 export interface ApiContext {
@@ -189,7 +202,7 @@ export interface ApiContext {
 /** A route handler: returns true when it handled the request. */
 export type Route = (ctx: ApiContext, req: IncomingMessage, res: ServerResponse, seg: string[], method: string, user: User) => Promise<boolean>;
 
-const ROUTES: Route[] = [passwordRoutes, meRoutes, metricsShareRoutes, monitorRoutes, credentialRoutes, repoRoutes, epicRoutes, safePointRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, adminRoutes, outcomeRoutes, autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
+const ROUTES: Route[] = [passwordRoutes, meRoutes, metricsShareRoutes, monitorRoutes, credentialRoutes, repoRoutes, epicRoutes, safePointRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, adminRoutes, outcomeRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
 
 type StartedServer = { url: string; port: number; close: () => void; ctx: ApiContext; notifier?: TurnNotifier };
 
@@ -230,9 +243,11 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       shortKeys.add(name);
       log(`! the key in ${name} is shorter than ${TOKEN_MIN} characters, so it is not hidden in output`);
     }
+    hideAiToken();
     return c;
   };
   let config = readConfig();
+  log(aiTokenStartLine(log));
   // The effective config: config.yaml plus the runnable stored watchers (refreshed in every sync()).
   let effective: Config = config;
   let blocked: BlockedWatcher[] = [];
@@ -284,10 +299,18 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   const startSweep = sweepStaleRunning(opts.runsDir, () => false, { atStart: true });
   let gapSweep: SkillGapSweeper | undefined;
   // The run index is built in the background and refreshed every few seconds. Tests set FACTORY_RUN_INDEX_SYNC=1: every read looks at the files.
+  // Before the queue exists: restored jobs must not start before a missing AI sign-in is known. The probe has a time limit and never throws.
+  await probeAiSignIn({ claudeBin: opts.claudeBin });
   const runIndex = new RunIndex(opts.runsDir, { live: process.env.FACTORY_RUN_INDEX_SYNC !== "1" });
   loaded.runIndex = runIndex;
   runIndex.start();
+  // With `afterListen`, the queue and the watchers are held until the start is confirmed (see startWork below).
+  let holding = !!opts.afterListen;
+  let endHold: (() => void) | undefined;
+  const held = holding ? new Promise<void>((r) => (endHold = r)) : undefined;
   const scheduler = new Scheduler({
+    held,
+    aiSignIn: { missing: () => aiSignIn().missing, recheck: () => void recheckAiSignIn() },
     runIndex,
     runsDir: opts.runsDir,
     claudeBin: opts.claudeBin,
@@ -355,7 +378,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   const watchers = new WatcherManager({ scheduler, runsDir: opts.runsDir, repo: opts.repo, config: () => effective, areaWait, log, serverLog: ring.lines, restart: () => ctx.restart,
     // Read on every monitor check; files only. It must never throw into the monitor, not even before ctx exists.
     needsYou: () => { try { return listedIssues(turnFor(ctx).all); } catch { return undefined; } },
-    startedAt: new Date(), beforeSync: refreshStored });
+    startedAt: new Date(), beforeSync: refreshStored, held: () => holding });
   const ctx: ApiContext = {
     opts,
     diagLog: sink,
@@ -393,6 +416,11 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   // Ask Foundry: a reply that a stopped server left unfinished is marked as interrupted, and the retention policy is applied.
   // Stopped runs of a project at its daily cap go on by themselves the next day (#792): at start, then every few minutes.
   const stopProjectSweep = startProjectBudgetSweep({ scheduler, runsDir: opts.runsDir, log: sink }, opts.projectBudgetSweepMs);
+  // Runs that stopped for the AI sign-in and that no issues watcher handles go on by themselves once it is set.
+  const stopSignInSweep = startSignInSweep(
+    { scheduler, runsDir: opts.runsDir, watchers: () => ctx.config().watchers, log: sink, reprobe: () => probeAiSignIn({ claudeBin: opts.claudeBin }) },
+    opts.signInSweepMs,
+  );
   const helpSweep = helpSweeper(log, () => ctx.config().help.keep_days);
   helpSweep();
   const auditSweep = auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog);
@@ -562,8 +590,6 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     settle({ ownPidDead: true });
     tidyReleases();
   };
-  if (runIndex.ready) firstLook();
-  else void runIndex.build().then(firstLook);
   const adoptTimer = setInterval(adopt, opts.adoptEveryMs ?? 60_000);
   adoptTimer.unref();
   const sweepTimer = setInterval(sweep, opts.accountSweepMs ?? ACCOUNT_SWEEP_MS);
@@ -582,38 +608,32 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   breakGlassTick();
   const breakGlassTimer = setInterval(breakGlassTick, BREAK_GLASS_WATCH_MS);
   breakGlassTimer.unref();
-  if (opts.watchers !== false) watchers.sync();
   // Managed services (#867): after the server listens and the watchers are in place; config.yaml as it was at start
   // always made, so services added to config.yaml later can start (#941); an empty supervisor creates no files
-  let servicesWatch: ReturnType<typeof watchServiceConfig> | undefined;
-  {
-    const supervisor = new ServiceSupervisor({
-      services: ctx.started?.services ?? config.services,
-      home: process.env.FACTORY_HOME ?? FACTORY_HOME,
-      runsDir: opts.runsDir,
-      url: localUrl(listen, opts.port),
-      log,
-      checkScope: (scope) => {
-        try {
-          checkServiceScope(scope);
-          return undefined;
-        } catch {
-          return "the scope is not valid";
-        }
-      },
-    });
-    ctx.services = supervisor;
-    supervisor.start();
-    servicesWatch = watchServiceConfig({
-      read: () => readConfigText(),
-      parse: (t) => parseConfigTextStrict(t).services,
-      initial: ctx.started?.services ?? config.services,
-      apply: (l) => void supervisor.update(l),
-      log,
-      everyMs: opts.servicesWatchMs,
-    });
-    servicesWatch.start();
-  }
+  const supervisor = new ServiceSupervisor({
+    services: ctx.started?.services ?? config.services,
+    home: process.env.FACTORY_HOME ?? FACTORY_HOME,
+    runsDir: opts.runsDir,
+    url: localUrl(listen, opts.port),
+    log,
+    checkScope: (scope) => {
+      try {
+        checkServiceScope(scope);
+        return undefined;
+      } catch {
+        return "the scope is not valid";
+      }
+    },
+  });
+  ctx.services = supervisor;
+  const servicesWatch = watchServiceConfig({
+    read: () => readConfigText(),
+    parse: (t) => parseConfigTextStrict(t).services,
+    initial: ctx.started?.services ?? config.services,
+    apply: (l) => void supervisor.update(l),
+    log,
+    everyMs: opts.servicesWatchMs,
+  });
   // What the sweeps freed goes to the log and the monitor's activity; the monitor closes the orphan-lock finding at its next check.
   const reportFreed = (s: StaleSweep, atStart = false) => {
     for (const id of s.markers) {
@@ -630,7 +650,36 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     settle({ ids: s.markers, ownPidDead: atStart });
     if (s.locks.length) watchers.locksFreed([...new Set(s.locks.map((l) => l.repo))]);
   };
-  reportFreed(startSweep, true);
+  /** The heavy start-up work: with `afterListen` it waits, so the start is confirmed on a server that is not busy yet. */
+  const startWork = () => {
+    if (closed) return;
+    holding = false;
+    endHold?.(); // the queue starts
+    if (runIndex.ready) firstLook();
+    else void runIndex.build().then(firstLook);
+    if (opts.watchers !== false) watchers.sync();
+    supervisor.start();
+    servicesWatch.start();
+    reportFreed(startSweep, true);
+  };
+  const hook = opts.afterListen;
+  if (!hook) startWork();
+  else {
+    let limit: NodeJS.Timeout | undefined;
+    const waited = new Promise<void>((r) => {
+      limit = setTimeout(r, opts.afterListenMaxMs ?? 60_000);
+      limit.unref();
+    });
+    const confirmed = Promise.resolve().then(() => hook(localUrl(listen, opts.port))).catch(() => {});
+    void Promise.race([confirmed, waited]).then(() => {
+      clearTimeout(limit);
+      try {
+        startWork();
+      } catch (e) {
+        log(`! the start-up work failed: ${(e as Error).message}`);
+      }
+    });
+  }
   const busyTimer = setInterval(() => renewBusy(ctx.config().governor.busy_runs), BUSY_RENEW_MS);
   busyTimer.unref();
   const staleTimer = setInterval(() => {
@@ -676,10 +725,11 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       clearInterval(sweepTimer);
       clearInterval(refinementTimer);
       stopProjectSweep();
+      stopSignInSweep();
       clearInterval(helpTimer);
       helpTurnsOf(ctx).stopAll();
       void previewsOf(ctx).stopAll();
-      servicesWatch?.stop();
+      servicesWatch.stop();
       void ctx.services?.stop();
       clearInterval(auditTimer);
       clearInterval(skillTimer);
