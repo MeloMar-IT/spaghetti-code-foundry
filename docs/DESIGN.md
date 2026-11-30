@@ -2204,6 +2204,14 @@ checks `main` of the named repository, builds and tests the new commit in a git 
 the active runs are done installs that exact commit in place (`git merge --ff-only`, `npm ci` if
 the lock file changed, `npm run build`). It writes a journal first (`self-update.json`, `pending`
 with phase `apply`, then `installed` with the build stamp) and exits with the restart code. The
+supervisor's own code is versioned by `supervisorCode()` (`src/supervise.ts`: a hash over the built
+files in `SUPERVISOR_FILES`). After an update that changed it, the server asks for one more restart
+(`restartForNewSupervisor`), and the running supervisor (`selfRestart()` in `src/self-update-state.ts`
+decides when it may) starts the new one as a child with the `FACTORY_SUPERVISOR_RELAY` marker. The
+child says `ready` over IPC and waits for `go`; the parent then only waits for it, so the pid stays.
+A child that is not ready in 30 seconds, or ends early, is stopped and the parent keeps running (exit
+code 76 asks the original for a further renewal). The startup code is in `src/supervisor-start.ts`,
+so changes to it count as supervisor changes. The
 supervisor guards the first start after an install: it reads the journal, finishes going back
 when an install was cut off, and puts the previous commit back once when the server stops or
 does not confirm in time. The new server confirms with `GET /api/ready` (loopback only) after it

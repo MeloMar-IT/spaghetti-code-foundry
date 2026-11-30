@@ -285,6 +285,17 @@ describe("health(): version and update", () => {
   });
 });
 
+describe("health(): the supervisor (#1027)", () => {
+  it("shows it when the server is supervised, and it is never a problem", () => {
+    const without = health(ctxOf(), NOW);
+    expect(without).not.toHaveProperty("supervisor");
+    const supervisor = { commit: "a".repeat(40), code: "b".repeat(12), current: false, canRestartItself: false };
+    const h = health({ ...ctxOf(), supervisor }, NOW);
+    expect(h.supervisor).toEqual(supervisor);
+    expect([h.ok, h.summary, h.problems]).toEqual([without.ok, without.summary, without.problems]);
+  });
+});
+
 describe("health()", () => {
   const dirs: string[] = [];
   afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });

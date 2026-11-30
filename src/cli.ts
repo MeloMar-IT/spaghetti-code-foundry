@@ -32,8 +32,9 @@ import { DEFAULT_FLOWS, Watcher } from "./queue/watcher.js";
 import { installService, serviceStatus, uninstallService } from "./service.js";
 import { fileURLToPath } from "node:url";
 import { dirname } from "node:path";
-import { buildStamp, restartOnNewBuild, supervise } from "./supervise.js";
-import { confirmStart, startGuard } from "./self-update-state.js";
+import { buildStamp, restartForNewSupervisor, restartOnNewBuild, supervisorCode, supervisorFromEnv, supervisorView } from "./supervise.js";
+import { startSupervisor } from "./supervisor-start.js";
+import { confirmStart } from "./self-update-state.js";
 import { SelfUpdater } from "./self-update.js";
 import { stuckRuns } from "./server/stuck-runs.js";
 import { withSignal } from "./release/git.js";
@@ -507,14 +508,11 @@ async function main(argv: string[]): Promise<number> {
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("--port must be 1-65535");
       // Run the server as a child that is restarted when a new build is installed.
       if (process.env.FACTORY_SUPERVISED !== "1" && process.env.FACTORY_NO_SUPERVISE !== "1") {
-        // supervise() sets FACTORY_SUPERVISED/FACTORY_NO_OPEN for the child; drop the SCF_ copies so its mirror can't undo them.
-        delete process.env.SCF_SUPERVISED;
-        delete process.env.SCF_NO_OPEN;
-        delete process.env.SCF_START_GUARD;
-        const say = (m: string) => process.stdout.write(`${new Date().toISOString()} ${m}\n`);
-        return supervise(fileURLToPath(import.meta.url), process.argv.slice(2), say, startGuard(say));
+        return startSupervisor(fileURLToPath(import.meta.url), process.argv.slice(2));
       }
       const stamp = buildStamp(dirname(fileURLToPath(import.meta.url)));
+      const supervisor = supervisorFromEnv();
+      const installedSupervisor = supervisorCode(dirname(fileURLToPath(import.meta.url)));
       // Before the server listens: the watchers start with it.
       pinBuiltinSkillsAtStart(loadConfig().skills, (m) => process.stdout.write(m + "\n"));
       const startedAt = new Date().toISOString();
@@ -530,6 +528,7 @@ async function main(argv: string[]): Promise<number> {
         runsDir: resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs")),
         log,
       });
+      ctx.supervisor = supervisorView(supervisor, installedSupervisor);
       const n = ctx.config().watchers.filter((w) => w.enabled).length;
       process.stdout.write(`Spaghetti Code Foundry → ${url}\n  repo: ${repo}\n  data: ${FACTORY_HOME}\n  watchers: ${n}\n${values.dev ? `  gallery: ${url}/gallery/\n` : ""}  Ctrl+C to stop\n`);
       const { adminHint } = await import("./auth/cli.js");
@@ -622,7 +621,10 @@ async function main(argv: string[]): Promise<number> {
         beat: () => void gate.publish(),
         log: ctx.opts.log ?? log,
       });
-      void confirmStart(url, { stamp, log });
+      void confirmStart(url, { stamp, log }).then((confirmed) => {
+        // after an update that changed the supervisor too: one more restart, so that it can start its new code
+        if (confirmed) restartForNewSupervisor({ supervisor, installed: installedSupervisor, idle, drain, beforeExit, log });
+      });
       updater.start();
       return new Promise<number>(() => {}); // run until killed
     }

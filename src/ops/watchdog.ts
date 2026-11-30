@@ -113,14 +113,16 @@ export function parentOf(pid: number): number | undefined {
 }
 
 /**
- * Is the heartbeat from the server that launchd runs? Under launchd the agent is the supervisor and the server is its child,
- * so both must fit now: this also rejects a server of a terminal and a heartbeat left by an earlier child.
+ * Is the heartbeat from the server that launchd runs? Under launchd the agent is the supervisor and the server is its child.
+ * After the supervisor started its new code, the active supervisor is a child of the agent, and the server is its child.
+ * The whole chain must fit now: this also rejects a server of a terminal and a heartbeat left by an earlier child.
  */
 export function isServerAgent(hb: Heartbeat, agent: number | undefined, parent: (pid: number) => number | undefined): boolean {
   if (agent === undefined) return false;
   if (hb.supervisorPid === undefined) return agent === hb.pid;
   try {
-    return agent === hb.supervisorPid && parent(hb.pid) === hb.supervisorPid;
+    if (parent(hb.pid) !== hb.supervisorPid) return false;
+    return hb.supervisorPid === agent || parent(hb.supervisorPid) === agent;
   } catch {
     return false;
   }
