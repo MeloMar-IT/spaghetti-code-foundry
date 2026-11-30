@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SelfUpdater } from "../src/self-update.js";
 import { saveUpdateState } from "../src/self-update-state.js";
 import { RESTART_CODE } from "../src/supervise.js";
+import { waitForFile } from "./helpers/gate-wait.js";
 import { fixture, git, removeFixtures, sha7, updater, V1, type Fx } from "./helpers/self-update.js";
 
 vi.setConfig({ testTimeout: 60_000 });
@@ -35,7 +36,7 @@ const slotWaits = (dir: string) => existsSync(dir) && readdirSync(dir, { recursi
 function hold(f: Fx) {
   const started = join(f.root, "started");
   const go = join(f.root, "go");
-  const sh = `touch "${started}"\nwhile [ ! -e "${go}" ] && [ -d "${f.root}" ]; do sleep 0.05; done\n`;
+  const sh = `touch "${started}"\n${waitForFile(f.root, "go")}\n`;
   return { started, go, sh, release: () => writeFileSync(go, "") };
 }
 

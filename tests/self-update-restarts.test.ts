@@ -8,6 +8,7 @@ import { SafeRestart, type StepScheduler } from "../src/safe-restart.js";
 import type { SelfUpdater } from "../src/self-update.js";
 import { SettingsRestart } from "../src/server/api-restart.js";
 import { buildStamp, RESTART_CODE, restartOnNewBuild } from "../src/supervise.js";
+import { waitForFile } from "./helpers/gate-wait.js";
 import { fixture, removeFixtures, sha7, updater, V1, type Fx } from "./helpers/self-update.js";
 
 // Each restart path of src/cli.ts, connected to a real updater in the same way: idle = the queue is empty and the updater is not busy.
@@ -142,7 +143,7 @@ describe("self-update: other restarts while it installs", () => {
     const started = join(f.root, "started");
     const go = join(f.root, "go");
     // the build waits only once `hold` exists: the stage builds right through, the install is held
-    const wait = `if [ -e "${mark}" ]; then touch "${started}"; while [ ! -e "${go}" ] && [ -d "${f.root}" ]; do sleep 0.05; done; fi\n`;
+    const wait = `if [ -e "${mark}" ]; then touch "${started}"; ${waitForFile(f.root, "go")}; fi\n`;
     f.publish({ "build.sh": wait + V1["build.sh"], "app.txt": "v2\n" });
     const t = updater(f);
     await t.u.tick(true);
