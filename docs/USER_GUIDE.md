@@ -175,6 +175,16 @@ in the same browser has its own, and another browser starts with System, Comfort
 sign-in form uses the last choice. Other open tabs of the same browser pick up a change at once, without
 a reload. If the browser blocks storage, the page still works with System, Comfortable and Calm.
 
+**Layout.** Below the three choices, **Layout** picks how the pages are arranged. **Current** (the default) is the
+interface this guide describes. Ten other layouts keep the same pages, actions and permissions: **Hearth**,
+**Launchpad**, **Storyboard**, **Workbench**, **Studio**, **Fieldnotes**, **Signal**, **Playroom**, **Concierge** and
+**Atlas**. A layout changes the navigation, adds a view switch at the top, and arranges Today (Simple), a change
+(Advanced) and the Administration overview in its own way; the rest of each of those pages follows below. Other pages
+look as before inside the layout's frame. In Atlas, the change portfolio is on the Changes list. The view switch lists
+only the views your account has. With a layout, **Layout colours and type** is **Layout default** or **My look**; your
+saved Look is not changed, and your Theme and Density always apply. The open page is redrawn when you close the dialog.
+If it holds text you typed, it stays as it is until you open it again.
+
 ![The Appearance dialog: theme, density and look](images/preferences.png)
 
 ![The five looks side by side: Calm, Midnight, Friendly, Editorial and Bento](images/looks.png)

@@ -232,10 +232,10 @@ describe("status pills show a glyph, not colour alone", () => {
 });
 
 describe("pages", () => {
-  it("load /tokens.css, /looks.css, /style.css, then /kit/kit.css", () => {
+  it("load /tokens.css, /looks.css, /style.css, /kit/kit.css, then /layouts.css", () => {
     for (const p of ["ui/index.html", "ui/user/index.html"]) {
       const hrefs = [...read(p).matchAll(/<link rel="stylesheet" href="([^"]+)"/g)].map((m) => m[1]);
-      expect(hrefs, p).toEqual(["/tokens.css", "/looks.css", "/style.css", "/kit/kit.css"]);
+      expect(hrefs, p).toEqual(["/tokens.css", "/looks.css", "/style.css", "/kit/kit.css", "/layouts.css"]);
     }
   });
 });
