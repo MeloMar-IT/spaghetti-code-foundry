@@ -50,6 +50,7 @@ describe("glossary", () => {
     ["watcher_error", {}, "watcher error"],
     ["monitor_stopped", {}, "bug stories stopped"],
     ["monitor_needs_you", {}, "waiting for you — two fixes did not work"],
+    ["monitor_needs_you", { ask: true }, "waiting for you — approve a change"],
     ["restart", {}, "restarting soon"],
     ["chore_late", {}, "schedule run late"],
     ["superseded", {}, "replaced by a newer run"],

@@ -7,6 +7,19 @@ import { aiProps, h, modal, mount, toast } from "./dom.js";
 const SHOW = { questions: "Show questions", planner_questions: "Show questions", owner_action: "Show question", approve_plan: "Show plan", approve_split: "Show split", approval: "Show request" };
 export const FILLER ="Go with the recommendation.";
 
+/** The one button of a monitor item ("Approve" or "Try again"); `onMonitor(call)` runs the call and reads the page again. */
+export function monitorButtons(item, onMonitor) {
+  const m = item.next.monitor;
+  if (!m || (m.act === "approve" && m.noTarget)) return [];
+  const approve = m.act === "approve";
+  const press = (btn) => {
+    btn.disabled = true;
+    onMonitor(() => (approve ? api.monitorStory(m.finding) : api.retryMonitor(m.finding)))
+      .then(() => toast("Done — continuing"), (e) => { btn.disabled = false; toast(e.message, "error"); });
+  };
+  return [h("button", { class: "primary", onClick: (e) => press(e?.currentTarget ?? e?.target ?? {}) }, approve ? "Approve" : "Try again")];
+}
+
 /** Buttons for an item with `acts`; `onAct(body)` posts and returns a promise. */
 export function actButtons(item, onAct) {
   const kind = item.next.kind;

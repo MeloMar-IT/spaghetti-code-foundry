@@ -213,6 +213,19 @@ describe("next-step records, one per kind", () => {
     }
   });
 
+  it("words a monitor finding that asks first, with the change outside the text", () => {
+    const monitor = { finding: "0123456789abcdef", act: "approve" as const };
+    const n = nextStep("monitor_needs_you", base, { reason: "2 stories wait for #4.", change: "Close the issue.", monitor });
+    expect(n).toMatchObject({ status: "waiting for you — approve a change", change: "Close the issue.", monitor, action: "Press Approve to make the bug story, or mute the finding on the Watchers page" });
+    expect(n.why).toBe("The monitor asks you first: 2 stories wait for #4");
+    expect(n.text).not.toContain("Close the issue");
+    const without = nextStep("monitor_needs_you", base, { reason: "x", monitor: { ...monitor, noTarget: true } });
+    expect(without.action).toBe("Set monitor.report_to on the Watchers page so the Foundry can make the bug story");
+    const again = nextStep("monitor_needs_you", base, { reason: "x", monitor: { ...monitor, act: "try_again" } });
+    expect(again).toMatchObject({ status: "waiting for you — two fixes did not work", action: "Press Try again or mute the finding on the Watchers page" });
+    expect(again.why.startsWith("The monitor gave up after two bug stories")).toBe(true);
+  });
+
   it("words the first line for spot checks and odd records", () => {
     expect(firstLine(nextStep("questions", base, { ...data, questions: 3 }))).toMatch(/Answer 3 questions\.$/);
     const failed = firstLine(nextStep("failed", base, data));

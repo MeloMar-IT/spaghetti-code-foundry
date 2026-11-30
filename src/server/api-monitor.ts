@@ -111,7 +111,7 @@ const STORY_NOW: Record<string, [number, string]> = {
   muted: [409, "this finding is muted"],
   two_tries: [409, "two bug stories did not fix this finding: it needs a person (use Try again)"],
   gone: [409, "this finding is gone"],
-  no_target: [409, "no repository is set for bug stories (monitor.report_to)"],
+  no_target: [409, "Set monitor.report_to on the Watchers page so the Foundry can make the bug story"],
   unknown: [400, "unknown finding"],
   github: [502, "GitHub did not answer or refused the call"],
   failed: [502, "the check of the monitor failed"],

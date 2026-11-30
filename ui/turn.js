@@ -8,7 +8,7 @@ import { ownerLabel } from "./runs.js";
 import { setCount } from "./shell.js";
 import { STUCK } from "./simple-words.js";
 import { TODAY } from "./today.js";
-import { actButtons } from "./turn-act.js";
+import { actButtons, monitorButtons } from "./turn-act.js";
 
 // The "Your turn" page: only what waits for the owner, from GET /api/your-turn. No wording of
 // its own except labels; the text of each item comes from its next-step record.
@@ -107,7 +107,7 @@ function storyLink(s, focus) {
 const turnHead = (embedded, count = 0) =>
   embedded ? h("h2", {}, count > 0 ? `Your turn (${count})` : "Your turn") : h("div", { class: "toolbar" }, h("h1", {}, "Your turn"));
 
-function itemView(item, { onDismiss, onLeave, onAct }, embedded = false) {
+function itemView(item, { onDismiss, onLeave, onAct, onMonitor }, embedded = false) {
   const n = item.next;
   const k = item.key;
   // The buttons of an item are named by what they say, so a button that appears or goes does not change the others' names.
@@ -119,7 +119,8 @@ function itemView(item, { onDismiss, onLeave, onAct }, embedded = false) {
   const issueOk = n.issue && /^[\w.-]+\/[\w.-]+$/.test(n.repo ?? "");
   const target = whereTarget(n.where);
   const acts = item.acts?.length > 0 && onAct;
-  const cls = acts ? "btn" : "btn primary"; // the in-app buttons are the main action; the link stays beside them
+  const monitorActs = onMonitor ? monitorButtons(item, onMonitor) : [];
+  const cls = acts || monitorActs.length ? "btn" : "btn primary"; // the in-app buttons are the main action; the link stays beside them
   const action = !target
     ? h("span", { class: "muted" }, n.where?.label ?? "")
     : target.external
@@ -140,12 +141,14 @@ function itemView(item, { onDismiss, onLeave, onAct }, embedded = false) {
         : h("div", { class: "muted" }, plainServerText(n.why)),
       n.issueUnchecked ? h("div", { class: "muted" }, ISSUE_UNCHECKED) : null,
       n.evidence?.length ? h("div", { class: "muted" }, n.evidence.map((l) => h("div", {}, l))) : null,
+      n.change ? h("div", {}, `The change: ${plainServerText(n.change)}`) : null,
       n.stories?.length ? h("div", {}, "Bug changes: ", n.stories.flatMap((s, i) => [i ? ", " : null, storyLink(s, `turn-story-${k}-${s.issue}`)])) : null,
       item.unblocks > 0 ? h("div", { class: "muted" }, `${stories(item.unblocks)} ${item.unblocks === 1 ? "waits" : "wait"} for this`) : null,
       since ? h("div", { class: "muted", title: new Date(item.since).toLocaleString() }, since) : null,
       ownerLabel(item.ownerName) ? h("div", { class: "muted" }, `Owner: ${ownerLabel(item.ownerName)}`) : null),
     h("div", { class: "turn-side" },
       ...(acts ? actButtons(item, onAct).map(named) : []),
+      ...monitorActs.map(named),
       action,
       item.dismissable ? h("button", { class: "ghost small", "data-focus": `turn-dismiss-${k}`, onClick: () => onDismiss(item.key) }, "Dismiss") : null));
 }
@@ -165,7 +168,7 @@ function continuingView(item) {
 }
 
 /** The page for one answer of the server. */
-export function turnView(data, { onDismiss, onRestore, onLeave, onAct }, { embedded = false, keep } = {}) {
+export function turnView(data, { onDismiss, onRestore, onLeave, onAct, onMonitor }, { embedded = false, keep } = {}) {
   // `keep` leaves out items (Home hides what Today already shows, or what the person put aside); groups left empty go too.
   const groups = typeof keep === "function"
     ? (data.groups ?? []).map((g) => ({ ...g, items: g.items.filter((i) => keep(i)) })).filter((g) => g.items.length > 0)
@@ -175,7 +178,7 @@ export function turnView(data, { onDismiss, onRestore, onLeave, onAct }, { embed
     turnHead(embedded, count),
     count === 0 ? h("div", { class: embedded ? "home-clear" : "empty" }, embedded ? null : character(), data.empty ?? "Nothing needs you.") : null,
     ...groups.map((g) =>
-      h("div", { class: "card turn-group" }, h("h3", {}, g.repo), ...g.items.map((i) => itemView(i, { onDismiss, onLeave, onAct }, embedded)))),
+      h("div", { class: "card turn-group" }, h("h3", {}, g.repo), ...g.items.map((i) => itemView(i, { onDismiss, onLeave, onAct, onMonitor }, embedded)))),
     data.continuing?.length
       ? h("div", { class: "card turn-group" }, h("h3", {}, "Done — continuing"), ...data.continuing.map(continuingView))
       : null,
@@ -208,6 +211,10 @@ export async function renderYourTurn(main, { embedded = false, onData, focus, ke
     onAct: async (body) => {
       const data = await api.actTurn(body);
       await refresh(async () => data);
+    },
+    onMonitor: async (call) => {
+      await call();
+      await refresh().catch(() => {}); // the action is done; the next poll reads the page again
     },
   };
   let poll;

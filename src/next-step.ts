@@ -65,6 +65,9 @@ export interface NextStep {
   /** `monitor_needs_you`: the finding's evidence as plain lines, and its bug stories. Never in `text`. */
   evidence?: string[];
   stories?: { issue: number; url?: string }[];
+  /** `monitor_needs_you`: the exact change a bug story would make, and the one action the item offers. Never in `text`. */
+  change?: string;
+  monitor?: MonitorAct;
   /** The last check of the issue on GitHub failed and nothing is stored. */
   issueUnchecked?: true;
   /** The flow of the run is gone: it cannot be resumed. */
@@ -83,6 +86,13 @@ export interface NextStep {
   final?: true;
   /** `usage_limit`: it waits for the AI sign-in. Your turn shows all of these as one item. */
   signIn?: true;
+}
+
+/** The one action of a monitor item, on a finding (named by its hash). `noTarget`: no repository is set, so it cannot be approved. */
+export interface MonitorAct {
+  finding: string;
+  act: "approve" | "try_again";
+  noTarget?: true;
 }
 
 /** The approval step of the daily release of a local project, and the title its record gets. */
@@ -226,6 +236,8 @@ export interface NextData {
   /** `monitor_needs_you`: the evidence lines and the bug stories of the finding. */
   evidence?: string[];
   stories?: { issue: number; url?: string }[];
+  change?: string;
+  monitor?: MonitorAct;
 }
 
 export interface NextBase {
@@ -736,9 +748,12 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
     }
     case "monitor_needs_you": {
       who = "Something is wrong";
-      why = `The monitor gave up after two bug stories: ${clean(d.reason) || "a problem it cannot fix"}`;
-      action = "Press Try again or mute the finding on the Watchers page";
-      say = "press Try again or mute the finding on the Watchers page";
+      const asked = d.monitor?.act === "approve";
+      why = `${asked ? "The monitor asks you first" : "The monitor gave up after two bug stories"}: ${clean(d.reason) || "a problem it cannot fix"}`;
+      if (!asked) action = "Press Try again or mute the finding on the Watchers page";
+      else if (d.monitor?.noTarget) action = "Set monitor.report_to on the Watchers page so the Foundry can make the bug story";
+      else action = "Press Approve to make the bug story, or mute the finding on the Watchers page";
+      say = lowerFirst(action);
       w = WATCHERS;
       break;
     }
@@ -865,7 +880,7 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       break;
   }
 
-  const facts = { releaseAt: kind === "release" && !d.pr ? d.releaseAt : undefined, blockers: (d.blockers ?? []).map((b) => (b.repo ? refOf(b) : b.issue)), dropped: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.notPlanned).map(refOf) : undefined, unread: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.noSignIn).map(refOf) : undefined, factory: kind === "failed" && d.cause === "factory", user: d.forUser, redProblem: kind === "red_base" && !issue, ended: kind === "cancelled" && !!d.ended, limit, perDay: kind === "user_limit" && d.userLimit === "per_day", budget: kind === "user_limit" && (d.userLimit === "budget" || d.userLimit === "workspace_budget" || d.userLimit === "install_budget"), month: kind === "user_limit" && d.userLimit === "install_budget", workspace: kind === "user_limit" && /^workspace/.test(d.userLimit ?? ""),signIn, signedOut: kind === "usage_limit" && !d.unreachable && /signed out/.test(d.reason ?? ""), unreachable: kind === "usage_limit" && d.unreachable, develop: kind === "area_lock" && d.areaWait?.areas === "@develop", restart: restartStopped(kind, d) };
+  const facts = { ask: kind === "monitor_needs_you" && d.monitor?.act === "approve", releaseAt: kind === "release" && !d.pr ? d.releaseAt : undefined, blockers: (d.blockers ?? []).map((b) => (b.repo ? refOf(b) : b.issue)), dropped: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.notPlanned).map(refOf) : undefined, unread: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.noSignIn).map(refOf) : undefined, factory: kind === "failed" && d.cause === "factory", user: d.forUser, redProblem: kind === "red_base" && !issue, ended: kind === "cancelled" && !!d.ended, limit, perDay: kind === "user_limit" && d.userLimit === "per_day", budget: kind === "user_limit" && (d.userLimit === "budget" || d.userLimit === "workspace_budget" || d.userLimit === "install_budget"), month: kind === "user_limit" && d.userLimit === "install_budget", workspace: kind === "user_limit" && /^workspace/.test(d.userLimit ?? ""),signIn, signedOut: kind === "usage_limit" && !d.unreachable && /signed out/.test(d.reason ?? ""), unreachable: kind === "usage_limit" && d.unreachable, develop: kind === "area_lock" && d.areaWait?.areas === "@develop", restart: restartStopped(kind, d) };
   return {
     kind, status: statusName(kind, facts), help: statusHelp(kind, facts), who, why, action, where: w, until,
     repo: base.repo ?? "", user: "", issue, title: base.title ?? "", runId: base.runId,
@@ -883,6 +898,8 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
     ...(kind === "failed" && d.failure ? { failure: d.failure } : {}),
     ...(kind === "monitor_needs_you" && d.evidence?.length ? { evidence: d.evidence } : {}),
     ...(kind === "monitor_needs_you" && d.stories?.length ? { stories: d.stories } : {}),
+    ...(kind === "monitor_needs_you" && d.change ? { change: d.change } : {}),
+    ...(kind === "monitor_needs_you" && d.monitor ? { monitor: d.monitor } : {}),
   };
 }
 
