@@ -35,6 +35,7 @@ import { dirname } from "node:path";
 import { buildStamp, restartOnNewBuild, supervise } from "./supervise.js";
 import { confirmStart, startGuard } from "./self-update-state.js";
 import { SelfUpdater } from "./self-update.js";
+import { configuredTestSlots } from "./self-update-tests.js";
 import { stuckRuns } from "./server/stuck-runs.js";
 import { withSignal } from "./release/git.js";
 import { reportDockerApi } from "./test-env-report.js";
@@ -555,6 +556,7 @@ async function main(argv: string[]): Promise<number> {
           return { runs: s.runs, all: s.active > 0 && s.runs.length === s.active };
         },
         interrupt: (ids) => ctx.scheduler.interrupt(ids),
+        testSlots: () => configuredTestSlots(ctx.config().watchers),
         busyChanged: () => void gate.publish(),
       });
       // before a push, merge or release step (or the updater) starts, the watchdog can see it

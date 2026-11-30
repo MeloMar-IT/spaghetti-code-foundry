@@ -2585,6 +2585,7 @@ write("release-daily", {
     "",
     "clone → develop ahead of main? ─┬─ no → end",
     "                                └─ full tests (skipped when this exact code already passed them: reuse_test_results) + build on develop (limit verify_timeout_min, 180 min; the slot wait does not count)",
+    "                                   (the tests never run without a test slot: none after 90 min → postponed to the next daily run → end)",
     "                                   → open / update the PR develop → main",
     "                                   (lists and closes the merged issues; draft while red or not finished in time) → comment the checks",
     "                                   → handoff (check the contract, then ready or draft)",
@@ -2618,11 +2619,13 @@ write("release-daily", {
       description: "Full tests and build on develop",
       timeout_sec: 68400, // the engine backstop: 6 h slot wait + 12 h largest limit + 1 h; the real limit is verify_timeout_min
       run: [
-        // Once a day and with a time limit of its own: it takes a test slot like every test run (so the others count it,
-        // and the load governor's limit on test runs holds for it too), but waits five minutes at most instead of
-        // queueing behind the stories for as long as it takes; after that it runs anyway. A value that is set stays.
-        // The wait does not count against the time limit.
-        'export FACTORY_TEST_SLOT_WAIT_SEC="${FACTORY_TEST_SLOT_WAIT_SEC:-300}"',
+        // The full tests never run without a test slot (strict): the other test runs count them, and the load governor's
+        // limit on test runs holds for them too. They wait up to 90 minutes; with no slot then, the check is postponed to the
+        // next daily run. A wait that is set stays. The wait does not count against the time limit. test_slots 0 would skip
+        // the slot even in strict mode, so these tests then use 2.
+        'export FACTORY_TEST_SLOT_WAIT_SEC="${FACTORY_TEST_SLOT_WAIT_SEC:-5400}"',
+        'export FACTORY_TEST_SLOT_STRICT=1',
+        'case "$FACTORY_VAR_TEST_SLOTS" in ""|*[!0-9]*|*[1-9]*) ;; *) export FACTORY_VAR_TEST_SLOTS=2; echo "test_slots 0: the release tests still take a test slot — using 2" ;; esac',
         'cmd="$FACTORY_VAR_TEST_CMD"; if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi',
         CHECK_LIMIT,
         // A green run on a clean tree is recorded in tested-v2/ (the checked form, with the tree), so that self-update can skip
@@ -2649,6 +2652,18 @@ write("release-daily", {
         'if [ -n "$hit" ]; then echo "\\$ $cmd"; echo "not run again: this exact code already passed these tests ($hit)"',
         'else',
         CHECK_TESTS,
+        // Postponed: test-slot exited 75 and never started the tests (no started file). Nothing is recorded, no CHECKS: line
+        // is printed and the route goes to the end. The wait is read from test-slot's own lines, not from the started file,
+        // which a pause moves forward; an unusable slots folder fails at once (0 s).
+        '  last=$(tail -n 1 "{{run.dir}}/tests.log")',
+        '  if [ "$code" -eq 75 ] && [ ! -s "$started" ] && printf \'%s\\n\' "$last" | grep -q "^test-slot: .* — not running$"; then',
+        '    n=$(printf \'%s\\n\' "$last" | sed -n \'s/.*no free .*slot after \\([0-9][0-9]*\\) s.*/\\1/p\')',
+        '    echo "waited $(fmt "${n:-0}") for a test slot"',
+        '    why=$(printf \'%s\\n\' "$last" | sed -e \'s/^test-slot: //\' -e \'s/ and FACTORY_TEST_SLOT_STRICT is set//\' -e \'s/ — not running$//\')',
+        '    echo "POSTPONED: the checks did not start — $why. No pull request is changed and nothing is recorded; the next daily check tries again."',
+        '    exit 0',
+        '  fi',
+        '  if [ -s "$started" ]; then n=$(sed -n \'s/^test-slot: got a slot after \\([0-9][0-9]*\\) s$/\\1/p\' "{{run.dir}}/tests.log" | head -n 1); echo "waited $(fmt "${n:-0}") for a test slot"; fi',
         'fi',
         'record=no; if [ "$ok" = yes ] && [ -z "$hit" ] && [ -n "$tree" ] && [ -n "$cmd" ] && st=$(git status --porcelain) && [ -z "$st" ] && after_tree=$(git rev-parse "HEAD^{tree}") && [ "$after_tree" = "$tree" ]; then record=yes; fi',
         CHECK_BUILD,
@@ -2665,6 +2680,7 @@ write("release-daily", {
         'if [ "$ok" = yes ] && [ -z "$timed" ] && [ -n "$sha0" ] && { [ -n "$hit" ] || [ "$record" = yes ]; } && now=$(git rev-parse HEAD 2>/dev/null) && [ "$now" = "$sha0" ]; then echo "TESTED: $sha0"; fi',
         'echo "CHECKS: $ok"',
       ].join("\n"),
+      routes: [{ if: "^POSTPONED:", goto: "end" }],
     },
     {
       id: "release_pr",

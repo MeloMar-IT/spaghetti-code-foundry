@@ -5,6 +5,7 @@
 # 
 # clone → develop ahead of main? ─┬─ no → end
 #                                 └─ full tests (skipped when this exact code already passed them: reuse_test_results) + build on develop (limit verify_timeout_min, 180 min; the slot wait does not count)
+#                                    (the tests never run without a test slot: none after 90 min → postponed to the next daily run → end)
 #                                    → open / update the PR develop → main
 #                                    (lists and closes the merged issues; draft while red or not finished in time) → comment the checks
 #                                    → handoff (check the contract, then ready or draft)
@@ -78,7 +79,9 @@ steps:
     description: Full tests and build on develop
     timeout_sec: 68400
     run: |-
-      export FACTORY_TEST_SLOT_WAIT_SEC="${FACTORY_TEST_SLOT_WAIT_SEC:-300}"
+      export FACTORY_TEST_SLOT_WAIT_SEC="${FACTORY_TEST_SLOT_WAIT_SEC:-5400}"
+      export FACTORY_TEST_SLOT_STRICT=1
+      case "$FACTORY_VAR_TEST_SLOTS" in ""|*[!0-9]*|*[1-9]*) ;; *) export FACTORY_VAR_TEST_SLOTS=2; echo "test_slots 0: the release tests still take a test slot — using 2" ;; esac
       cmd="$FACTORY_VAR_TEST_CMD"; if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       whole() { case "$1" in ""|0*|*[!0-9]*) return 1 ;; esac; [ "${#1}" -le 6 ] && [ "$1" -le "$2" ]; }
       mins=180; v="$FACTORY_VAR_VERIFY_TIMEOUT_MIN"
@@ -115,6 +118,15 @@ steps:
       if [ "$code" -eq 124 ] && tail -n 1 "{{run.dir}}/tests.log" | grep -q "^test-slot: stopped after "; then timed=tests; fi
       t0=$(head -n 1 "$started" 2>/dev/null); case "$t0" in ""|*[!0-9]*) t0=$before ;; esac
       used=$(($(date +%s) - t0)); [ "$used" -ge 0 ] || used=0
+        last=$(tail -n 1 "{{run.dir}}/tests.log")
+        if [ "$code" -eq 75 ] && [ ! -s "$started" ] && printf '%s\n' "$last" | grep -q "^test-slot: .* — not running$"; then
+          n=$(printf '%s\n' "$last" | sed -n 's/.*no free .*slot after \([0-9][0-9]*\) s.*/\1/p')
+          echo "waited $(fmt "${n:-0}") for a test slot"
+          why=$(printf '%s\n' "$last" | sed -e 's/^test-slot: //' -e 's/ and FACTORY_TEST_SLOT_STRICT is set//' -e 's/ — not running$//')
+          echo "POSTPONED: the checks did not start — $why. No pull request is changed and nothing is recorded; the next daily check tries again."
+          exit 0
+        fi
+        if [ -s "$started" ]; then n=$(sed -n 's/^test-slot: got a slot after \([0-9][0-9]*\) s$/\1/p' "{{run.dir}}/tests.log" | head -n 1); echo "waited $(fmt "${n:-0}") for a test slot"; fi
       fi
       record=no; if [ "$ok" = yes ] && [ -z "$hit" ] && [ -n "$tree" ] && [ -n "$cmd" ] && st=$(git status --porcelain) && [ -z "$st" ] && after_tree=$(git rev-parse "HEAD^{tree}") && [ "$after_tree" = "$tree" ]; then record=yes; fi
       if [ -n "$FACTORY_VAR_BUILD_CMD" ]; then
@@ -136,6 +148,9 @@ steps:
       cat "{{run.dir}}/checks.md"
       if [ "$ok" = yes ] && [ -z "$timed" ] && [ -n "$sha0" ] && { [ -n "$hit" ] || [ "$record" = yes ]; } && now=$(git rev-parse HEAD 2>/dev/null) && [ "$now" = "$sha0" ]; then echo "TESTED: $sha0"; fi
       echo "CHECKS: $ok"
+    routes:
+      - if: "^POSTPONED:"
+        goto: end
   - id: release_pr
     type: shell
     repo_access: true
