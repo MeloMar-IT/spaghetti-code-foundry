@@ -211,7 +211,7 @@ export interface LogEntry {
   count?: number;
   minutes?: number;
   reset?: boolean;
-  /** clock-started: `update`, `restart` or `waited` in `reason`; `count` is then the days waited. Why a story was skipped: off, cooldown, unreadable, muted, two_tries, day_limit, check_limit, request_limit, github. mute-ended: `expired` for a mute that ran out. */
+  /** clock-started: `update`, `restart` or `waited` in `reason`; `count` is then the days waited. Why a story was skipped: off, cooldown, unreadable, muted, two_tries, ask, day_limit, check_limit, request_limit, github. mute-ended: `expired` for a mute that ran out. */
   reason?: string;
   /** The id of a mute, its reason text, and when it ends (for mute-made, mute-ended and a story skipped because of a mute). */
   mute?: string;
@@ -266,6 +266,7 @@ export function describeEntry(e: LogEntry): string {
         github: "GitHub did not answer",
         muted: "muted",
         two_tries: `two bug stories did not fix it: it needs a person${e.issue ? ` (newest: #${e.issue})` : ""}`,
+        ask: "it asks you first: it waits in Your turn",
       };
       return `bug story skipped (${e.detector ?? ""}): ${why[e.reason ?? ""] ?? e.reason ?? ""}${e.reason === "muted" && e.text ? `: ${e.text}` : ""}`;
     }

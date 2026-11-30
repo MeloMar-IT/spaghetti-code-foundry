@@ -9,6 +9,7 @@ import { deadChains } from "./chains.js";
 import { DETECTORS, failure, HOUR, iso, latest, ownerRepo, plural, uniq, when, type Detector } from "./detectors.js";
 import type { FindingInput } from "./findings.js";
 import type { MeasureOwner } from "./measures.js";
+import { repairFailed } from "./repair-state.js";
 import { SLO_DETECTORS } from "./slo-detectors.js";
 import { SKILL_SOURCE_DETECTOR } from "./skill-source-findings.js";
 
@@ -412,6 +413,7 @@ function chainLine(c: number[]): string {
 const deadChain: Detector = {
   name: "dead-chain",
   repair: "ask",
+  ask: "Build, label or close the issue the chain waits for, or take it out of the waiting stories' dependencies.",
   description: "Open stories with the trigger label wait, directly or through other issues, for an issue that will never be built. The whole chain stands still until someone builds, labels or closes that issue.",
   run({ issueLists }) {
     const out: FindingInput[] = [];
@@ -436,15 +438,24 @@ const deadChain: Detector = {
 
 export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, labelMismatch, waitingUnlisted, deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep];
 
-export const ALL_DETECTORS: Detector[] = [...DETECTORS, ...WORK_DETECTORS, ...SLO_DETECTORS];
+export const ALL_DETECTORS: Detector[] = [...DETECTORS, ...WORK_DETECTORS, ...SLO_DETECTORS, repairFailed];
 
-export interface DetectorInfo { name: string; description: string; repair: RepairClass; slo?: { owner: MeasureOwner; threshold: string; window: string; action: string } }
+export interface DetectorInfo { name: string; description: string; repair: RepairClass; ask?: string; slo?: { owner: MeasureOwner; threshold: string; window: string; action: string } }
 
 /** Name and description of every finding the monitor can make, for the app. With `config`, a detector with an SLO also gives its owner, threshold, window and next action as texts. */
 export function detectorInfo(config?: MonitorConfig): DetectorInfo[] {
   return [
-    ...ALL_DETECTORS.map(({ name, description, repair, slo }): DetectorInfo => ({ name, description, repair, ...(slo && config ? { slo: { owner: slo.owner, threshold: slo.threshold(config), window: slo.window(config), action: slo.action } } : {}) })),
-    { name: SKILL_SOURCE_DETECTOR, repair: "ask", description: "A scheduled check of a skill source of the catalogue ended with PROBLEM. Check the reported problem before continuing with the source update." },
+    ...ALL_DETECTORS.map(({ name, description, repair, ask, slo }): DetectorInfo => ({ name, description, repair, ...(ask ? { ask } : {}), ...(slo && config ? { slo: { owner: slo.owner, threshold: slo.threshold(config), window: slo.window(config), action: slo.action } } : {}) })),
+    { name: SKILL_SOURCE_DETECTOR, repair: "ask", ask: "Fix the problem the skill source check reported, then continue the source update.", description: "A scheduled check of a skill source of the catalogue ended with PROBLEM. Check the reported problem before continuing with the source update." },
     { name: "detector-failed", repair: "auto", description: "A detector of the monitor crashed, so the problems it looks for are not checked. The monitor itself needs a fix." },
   ];
 }
+
+let infoByName: Map<string, DetectorInfo> | undefined;
+const infoOf = (name: string): DetectorInfo | undefined => (infoByName ??= new Map(detectorInfo().map((d) => [d.name, d]))).get(name);
+
+/** Does the Foundry ask the owner first about this detector's findings? False for an unknown name. */
+export const isAskDetector = (name: string): boolean => infoOf(name)?.repair === "ask";
+
+/** The change a bug story would make, for a detector that asks first. */
+export const askText = (name: string): string | undefined => infoOf(name)?.ask;

@@ -303,6 +303,50 @@ describe("renderYourTurn", () => {
     cleanup();
   });
 
+  describe("a monitor item", () => {
+    const monitorItem = (act: "approve" | "try_again", noTarget?: true) =>
+      item({ key: "monitor|x", dismissable: false }, nextStep("monitor_needs_you", { title: "Monitor" }, { reason: "It breaks.", change: "Close the issue.", monitor: { finding: "0123456789abcdef", act, ...(noTarget ? { noTarget } : {}) } }));
+    const button = (main: FakeElement, name: string) => main.all("button").find((b) => b.textContent === name);
+
+    it.each([["approve", "Approve", "/api/monitor/story"], ["try_again", "Try again", "/api/monitor/retry"]] as const)("%s calls its route and reads the page again", async (act, name, url) => {
+      const { main, cleanup } = await open(data([monitorItem(act)]));
+      expect(main.textContent).toContain("The change: Close the issue.");
+      click(button(main, name)!);
+      await flush();
+      const post = calls.shift()!;
+      expect(post).toMatchObject({ method: "POST", url, body: JSON.stringify({ finding: "0123456789abcdef" }) });
+      post.answer({});
+      await flush();
+      const read = calls.shift()!;
+      expect(read.url).toBe("/api/your-turn");
+      read.answer(data([]));
+      await flush();
+      expect(button(main, name)).toBeUndefined();
+      cleanup();
+    });
+
+    it("shows the error and enables the button again when the call fails", async () => {
+      const { main, cleanup } = await open(data([monitorItem("approve")]));
+      const b = button(main, "Approve")!;
+      b.listeners.click![0]!({ currentTarget: b } as never);
+      expect((b as any).disabled).toBe(true);
+      await flush();
+      calls.shift()!.answer({ error: "this finding has a bug story already" }, false);
+      await flush();
+      expect((b as any).disabled).toBe(false);
+      expect(document.getElementById("toast")!.textContent).toContain("this finding has a bug story already");
+      cleanup();
+    });
+
+    it("has no button without a repository, and says what to set", async () => {
+      const { main, cleanup } = await open(data([monitorItem("approve", true)]));
+      expect(button(main, "Approve")).toBeUndefined();
+      // the page says "bug-fix change" for the server's "bug story", as everywhere
+      expect(main.textContent).toContain("Set monitor.report_to on the Watchers page so the Foundry can make the bug-fix change");
+      cleanup();
+    });
+  });
+
   describe("Undo after Dismiss", () => {
     const toastEl = () => document.getElementById("toast") as unknown as FakeElement;
     const undoBtn = () => toastEl().all("button").find((b) => b.textContent === "Undo");

@@ -233,6 +233,15 @@ describe("POST /api/monitor/retry", () => {
       expect(await turnKeys()).not.toContain(`monitor|needs|${markerHash(A)}`);
     });
   });
+  it("works without report_to, where a story cannot be made and says what to set", async () => {
+    seed([needy(A)]);
+    const story = await call("POST", "/api/monitor/story", { finding: markerHash(A) });
+    expect(story.status).toBe(409);
+    expect(((await story.json()) as { error: string }).error).toMatch(/Set monitor\.report_to on the Watchers page so the Foundry can make the bug story|the monitor is not running/);
+    expect((await call("POST", "/api/monitor/retry", { finding: markerHash(A) })).status).toBe(200);
+    expect(stored()[0]).toMatchObject({ tries: 0 });
+    expect(stored()[0]!.needsYou).toBeUndefined();
+  });
   it("also works when the story is closed as not planned", async () => {
     await withTarget(async () => {
       seed([needy(A, { report: story(2, { muted: true }) })]);
