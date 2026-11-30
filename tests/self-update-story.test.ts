@@ -7,7 +7,7 @@ import { DETECTORS } from "../src/monitor/detectors.js";
 import type { Finding } from "../src/monitor/findings.js";
 import { Monitor } from "../src/monitor/monitor.js";
 import { Reporter } from "../src/monitor/report.js";
-import { markerFor } from "../src/monitor/story.js";
+import { buildStory, markerFor } from "../src/monitor/story.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { fakeGithub } from "./helpers/fake-github.js";
 
@@ -38,6 +38,15 @@ describe("the story of a self-update whose tests fail", () => {
 
   it("files no finding for one or two failed tries (they only write `retry`)", () => {
     expect(findingFor({ retry: { commit: sha("a"), tries: 2, at: T0.toISOString() } })).toEqual([]);
+  });
+
+  it("tells the story of mixed failures without saying that the tests failed three times", () => {
+    const [f] = findingFor(failed(sha("a"), { tries: 3, mixed: true, tests: TESTS }));
+    const { body } = buildStory(f!, { builtinSteps: {}, lines: [], tests: [TESTS[0]!] });
+    expect(body).toContain("tests/a.test.ts > adds numbers");
+    expect(body).toContain("the last try failed in the tests");
+    expect(body).toContain("update tries: 3");
+    expect(body).not.toMatch(/failed three times|failed tries|failed 3 times/);
   });
 
   it("files one story per commit, with the failing tests and without private text", async () => {

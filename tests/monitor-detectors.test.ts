@@ -323,6 +323,21 @@ describe("self-update", () => {
     expect(check({ failed: failed({ tries: 3, tests: Array.from({ length: 20 }, (_, i) => `t${i}`) }) })[0]!.evidence.tests).toHaveLength(20);
   });
 
+  it("does not say the tests failed every time when an earlier try failed before them", () => {
+    const [f] = check({ failed: failed({ tries: 3, mixed: true, tests: ["a.test.ts > adds"] }) });
+    expect(f).toMatchObject({
+      severity: "major", fingerprint: `self-update|test|${sha}`,
+      summary: "The update to aaaaaaa was given up after 3 tries; the last one failed in the tests; the old version keeps running.",
+      evidence: { steps: ["test"], commit: sha, tests: ["a.test.ts > adds"] },
+    });
+    expect(f!.evidence.counts).toEqual({ update_tries: 3 });
+  });
+
+  it("calls a failed set-up set-up, not install", () => {
+    const [f] = check({ failed: failed({ stage: "install", tries: 3, setup: true }) });
+    expect(f).toMatchObject({ severity: "major", fingerprint: "self-update|install", summary: "The update to aaaaaaa failed at set-up; the old version keeps running." });
+  });
+
   it("keeps the old fingerprint for a record without three tries, another stage, or a failed way back", () => {
     expect(check({ failed: failed() })[0]!.fingerprint).toBe("self-update|test");
     expect(check({ failed: failed({ tries: 2 }) })[0]!.fingerprint).toBe("self-update|test");

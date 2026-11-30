@@ -14,24 +14,36 @@ import type { PendingUpdate, StartGuard } from "./supervise.js";
  * git calls, the install steps, going back to the previous version and confirming a healthy start.
  */
 
-/** How many times the tests of one commit run before the update is given up (the monitor files a story after the last). */
+/**
+ * How many times one commit is staged (set-up, install, build, tests) before the update is given up. The stages share the count.
+ * The monitor files a story per commit when the last try failed in the tests.
+ */
 export const TEST_TRIES = 3;
 
 const Sha = z.string().regex(/^[0-9a-f]{40}$/);
 export const STAGES = ["install", "build", "test", "apply", "start"] as const;
 export type FailStage = (typeof STAGES)[number];
+/** The stages of staging that are tried again. "setup": the stage folder and its worktree. */
+export const RETRY_STAGES = ["setup", "install", "build", "test"] as const;
+export type RetryStage = (typeof RETRY_STAGES)[number];
 
 const StateSchema = z.object({
   /** An install that is not confirmed yet. */
   pending: z.object({ from: Sha, to: Sha, phase: z.enum(["apply", "installed"]), stamp: z.number().optional() }).optional(),
   /** The commit of main that built and passed its tests in the stage folder. */
   tested: z.object({ commit: Sha, at: z.string() }).optional(),
-  /** The test step failed; the same commit is tried again after a wait. */
-  retry: z.object({ commit: Sha, tries: z.number().int().min(1), at: z.string() }).optional(),
+  /**
+   * A staging step failed; the same commit is tried again after a wait. No `stage`: the tests failed.
+   * `mixed`: at least one try of this commit failed before the tests (no key: none did).
+   */
+  retry: z.object({ commit: Sha, tries: z.number().int().min(1), at: z.string(), stage: z.enum(RETRY_STAGES).optional(), mixed: z.boolean().optional() }).optional(),
   failed: z
     .object({
       commit: Sha, stage: z.enum(STAGES), back: Sha.optional(), backOk: z.boolean().optional(), lines: z.array(z.string().max(300)).max(5).optional(), at: z.string(),
       tries: z.number().int().optional(), tests: z.array(z.string().max(300)).max(20).optional(),
+      // `mixed`: the last try failed in the tests, an earlier one before them. `setup`: the last try failed at set-up (`stage` is then
+      // "install", so that an older supervisor can still read the record). No key: not the case.
+      mixed: z.boolean().optional(), setup: z.boolean().optional(),
     })
     .optional(),
   updated: z.object({ from: Sha, to: Sha, at: z.string() }).optional(),

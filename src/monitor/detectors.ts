@@ -349,14 +349,17 @@ const selfUpdate: Detector = {
     if (!f) return [];
     const sha = f.commit.slice(0, 7);
     if (f.stage === "test" && (f.tries ?? 0) >= TEST_TRIES && f.backOk !== false) {
-      // The third failed try of one commit: one finding (and so one story) per commit.
+      // The third failed try of one commit, in the tests: one finding (and so one story) per commit.
+      // `mixed`: an earlier try failed before the tests, so the tests did not fail every time.
       return [{
         detector: "self-update",
         fingerprint: `self-update|test|${f.commit}`,
         severity: "major",
-        summary: `The tests of ${sha} failed ${f.tries} times; the old version keeps running.`,
+        summary: f.mixed
+          ? `The update to ${sha} was given up after ${f.tries} tries; the last one failed in the tests; the old version keeps running.`
+          : `The tests of ${sha} failed ${f.tries} times; the old version keeps running.`,
         evidence: {
-          counts: { failed_tries: f.tries ?? TEST_TRIES }, times: [f.at], steps: ["test"], lines: f.lines ?? [], commit: f.commit,
+          counts: { [f.mixed ? "update_tries" : "failed_tries"]: f.tries ?? TEST_TRIES }, times: [f.at], steps: ["test"], lines: f.lines ?? [], commit: f.commit,
           ...(f.tests?.length ? { tests: f.tests.slice(0, 20) } : {}),
         },
         about: "foundry",
@@ -365,7 +368,7 @@ const selfUpdate: Detector = {
     const [severity, summary]: [Severity, string] =
       f.backOk === false ? ["critical", `The update to ${sha} failed and the Foundry could not go back to the version before it; the checkout must be repaired by hand.`]
       : f.stage === "start" ? ["critical", `The update to ${sha} did not start healthy; the Foundry went back to the version before it.`]
-      : ["major", `The update to ${sha} failed at ${f.stage}; the old version keeps running.`];
+      : ["major", `The update to ${sha} failed at ${f.setup ? "set-up" : f.stage}; the old version keeps running.`];
     return [{
       detector: "self-update",
       fingerprint: `self-update|${f.stage}`,
