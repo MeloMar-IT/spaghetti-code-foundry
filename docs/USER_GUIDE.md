@@ -963,7 +963,7 @@ Today asks again every 30 seconds; Your turn on the admin page every 5 seconds.
 
 **Your turn** lists only what waits for you, one button each: questions to answer, approvals, failed or stopped work, a release pull request to merge, and a watcher that has an error. In the Admin view it is part of **Today**, below the Today cards; the old address `#/your-turn` opens Today. It never lists work that is running, queued, paused by a limit or waiting for another story, and never evaluation runs.
 
-- **The monitor:** admins also see an item when the circuit breaker stopped bug stories, and one item per finding that needs a person (two bug stories did not fix it). That item shows the sentence, the evidence and links to the two stories. It cannot be dismissed; it goes when you press **Try again** or mute the finding on the Watchers page (**Administration → Watchers**; see "Two tries, then a person").
+- **The monitor:** admins also see an item when the circuit breaker stopped bug stories, and one item per finding that needs a person. A finding needs a person in two cases: two bug stories did not fix it (the item offers **Try again**, and shows the sentence, the evidence and links to the two stories), or its detector asks you first (the item shows the sentence, the exact change the bug story would make, and **Approve**, which makes the bug story now). The item is shown with or without `monitor.report_to`; without it, the item says to set `monitor.report_to` on the Watchers page, and neither button works. An item cannot be dismissed; it goes when you press its button or mute the finding on the Watchers page (**Administration → Watchers**; see "Two tries, then a person"). A finding that asks first and is gone, or whose repair later succeeded, removes its item.
 - **Owner (admins):** an item that has a run shows the owner's name, `deleted user` when the account is gone, and nothing otherwise. Users see no owner name.
 - **Order:** the item that holds back the most stories comes first, then the one that waits longest. Items are grouped by repository.
 - **Comments that cannot be read:** an issue whose comments cannot be read in time is listed from its label alone, with no number of questions.
@@ -2026,6 +2026,7 @@ Every status in the app has a **?** that shows the two sentences from this table
 | watcher error | The watcher could not do its check, so its issues do not move. Look at the error on the Watchers page and fix the cause, it then tries again at the next check. |
 | bug stories stopped | The monitor stopped making bug stories, because many new problems appeared at once or its fixes kept failing. Look at what went wrong, then switch bug stories on again on the Watchers page. |
 | waiting for you — two fixes did not work | The monitor made two bug stories for this problem and it is still there, so it makes no third. Press Try again to let it try once more, or mute the finding, on the Watchers page. |
+| waiting for you — approve a change | The monitor found a problem it does not fix alone. Read the change it would make, then press Approve to make the bug story, or mute the finding on the Watchers page. Without `monitor.report_to` the item says what to set instead. |
 | watcher silent | The watcher has not finished a check for a long time, so its issues do not move. Press Check now on the Watchers page. |
 | closed on GitHub, run still busy | The issue was closed on GitHub, but its run is still working and nothing was changed. Cancel the run on its page if the work is no longer wanted. |
 | schedule run late | A daily schedule run such as the release has not started an hour after its time. The line says why, and it goes away when the run starts. |
@@ -3762,7 +3763,8 @@ log; none calls an AI or GitHub.
 | Step latency p95 | the p95 of a step's durations, per repository, flow and step, is above the limit (approval and flow steps are not counted) | minor | p95 above 60 minutes, from at least 5 visits, in the last 24 hours |
 | Repeated tool denial | the same tool was refused again and again in one repository | minor | 3 times in the last 24 hours |
 | Abnormal output | a step's output tokens are above 5 times the median of that flow and step, and above 20000 tokens (the median needs 5 visits) | minor | in the last 24 hours |
-| Self-update failed | an update failed and the old version keeps running (major); the new version did not start healthy, the Foundry could not go back, or `self-update.json` cannot be read (critical). After the third failed test try of one commit, one finding per commit (major), which files a bug story naming the failing tests | major / critical | always (only when a self-update was tried) |
+| Self-update failed | an update failed and the old version keeps running (major); the new version did not start healthy, the Foundry could not go back, or `self-update.json` cannot be read (critical). After the third failed test try of one commit, one finding per commit (major). The self-update files its own bug story naming the failing tests (see [Self-update](#self-update)); the finding asks you first, and while it has no story, **Approve** in Your turn makes it | major / critical | always (only when a self-update was tried) |
+| Repair failed twice | an automatic repair failed twice in a row for the same thing (a managed service, a label, an autonomy level, a retry, a hotfix merge). It asks you first; the finding goes when a later repair of that thing succeeds | major | 2 failures in a row |
 
 *Critical* means work has stopped, *major* means work is slowed or wrong, *minor* means wrong but
 harmless. A detector that crashes shows up as a finding "Detector X failed"; the others still run.
@@ -3875,6 +3877,7 @@ monitor:
   If the problem is seen again after the clock started, with new proof, "fixed" is not said. The
   findings list shows: waiting for the update, being watched, fixed. A story whose problem is not
   seen is still checked on GitHub every 6 hours, so a close or a reopen is noticed.
+- **Asks you first.** A finding of a detector that asks first (class *asks you first*, see the detector table) gets no bug story alone. It shows in Your turn as one admin item with the change the story would make and **Approve**. Approve makes the bug story now, and the normal plan approval still follows. After a story that did not fix it, Approve may make one follow-up story, linked to the earlier one; after two stories the finding goes to "needs you" and **Try again** applies. Nothing about these findings goes into the daily digest.
 - **Two tries, then a person.** The monitor counts the bug stories it made for a finding. After
   two that did not fix it, it makes no third: the finding *needs you*, the log says so once
   (`story-skipped`, reason `two_tries`), and **Needs you** on **Today** shows one item for it. A story that
@@ -5293,7 +5296,9 @@ Every 5 minutes it checks, in this order, and stops at the first reason that app
 6. The same commit did not fail after its last try. It waits for a newer commit. (A failed test run is tried again 20 minutes later, up to 3 tries in all; the wait is shown in the health line. A commit whose start failed once is tried again when the machine is calm, see below; after a second failed start it waits for a newer commit.)
 7. The checkout can fast-forward to `main`.
 
-Then it builds and tests the new commit in a separate folder (`npm ci`, `npm run build`, `npm test`). The tests take a test slot like the tests of stories: 2 run at once, and they wait at most 15 minutes for a free one, then run anyway; their own 30-minute limit starts when they start, and a run that hits it counts as a failed try (the log says the tests ran out of time). If the tests fail, they run again after 20 minutes, up to 3 tries in all, and the health line says which try it is. The log and the health line after the third failure name the failing tests (at most 20 are kept). The third failure also files one bug story for that commit, titled as the monitor's self-update story, with the failing tests. You do not need a monitor watcher for it. It goes to `monitor.report_to` if that is set, else to the repository the self-update names. A try that ran out of time counts the same. If the story cannot be filed (for example GitHub does not answer), it is tried again after 5 minutes, then after 10, 20 and so on, up to 6 hours apart; the wait survives a restart. If bug stories are switched off, the finding is muted, or the state file `monitor-guard.json` cannot be read, the story waits and is checked every 5 minutes. The service log says when a story is filed or waits. A commit gets one story, and a later failed commit does not replace it. If the install or the build fails, it stops after one try. Until the last try ends, the old version keeps running; a failure after the last try gets a monitor finding. After the third failed try of one commit, the monitor also files one bug story for that commit (see "The monitor: the Foundry checks itself"). The story names the failing tests (at most 20), with private data removed; a name that cannot be cleaned with certainty is left out, and the story says so. A further failure of the same commit files no second story; a new commit that fails three times files a new one. A commit whose tests fail once or twice files no story. When all pass, no new runs start (queued runs wait and start after the restart), the watchers keep checking and queue their work, and the server restarts when the active runs are done. If the runs take longer than `restarts.drain_limit_minutes` (default 60), the restart switches to a restart at a safe moment (see **Longest wait for a restart** in section 7): the other runs stop and resume after the update's restart, and if the update has not restarted the server about 5 minutes later (not counting the build and the install), the safe-moment restart does it.
+Then it builds and tests the new commit in a separate folder (`npm ci`, `npm run build`, `npm test`). The tests take a test slot like the tests of stories: 2 run at once, and they wait at most 15 minutes for a free one, then run anyway; their own 30-minute limit starts when they start, and a run that hits it counts as a failed try (the log says the tests ran out of time). If the tests fail, they run again after 20 minutes, up to 3 tries in all, and the health line says which try it is. The log and the health line after the third failure name the failing tests (at most 20 are kept). The third failure also files one bug story for that commit, titled as the monitor's self-update story, with the failing tests. You do not need a monitor watcher for it. It goes to `monitor.report_to` if that is set, else to the repository the self-update names. A try that ran out of time counts the same. If the story cannot be filed (for example GitHub does not answer), it is tried again after 5 minutes, then after 10, 20 and so on, up to 6 hours apart; the wait survives a restart. If bug stories are switched off, the finding is muted, or the state file `monitor-guard.json` cannot be read, the story waits and is checked every 5 minutes. The service log says when a story is filed or waits. A commit gets one story, and a later failed commit does not replace it. If the install or the build fails, it stops after one try. Until the last try ends, the old version keeps running; a failure after the last try gets a monitor finding. The monitor shows the same failure as a finding that asks you first (see "The monitor: the Foundry checks itself"): its own check files no story. It takes up the story above when that is in `monitor.report_to`; while the finding has none there, **Approve** in Your turn makes or takes up the story. The story names the failing tests (at most 20), with private data removed; a name that cannot be cleaned with certainty is left out, and the story says so. A further failure of the same commit files no second story; a new commit that fails three times files a new one. A commit whose tests fail once or twice files no story. When all pass, no new runs start (queued runs wait and start after the restart), the watchers keep checking and queue their work, and the server restarts when the active runs are done. If the runs take longer than `restarts.drain_limit_minutes` (default 60), the restart switches to a restart at a safe moment (see **Longest wait for a restart** in section 7): the other runs stop and resume after the update's restart, and if the update has not restarted the server about 5 minutes later (not counting the build and the install), the safe-moment restart does it.
+
+**Main moves on.** When `main` gets a newer commit while a tested update waits for the runs, the tested commit is not thrown away. If the new `main` still contains it, the tested commit is installed first (the log says so once), and the newer commit is built and tested after the restart. If `main` no longer contains it (for example after a force-push), the Foundry waits for the runs to finish, restarts without that update, and builds the new commit after the restart. Nothing new is built or tested while the runs are paused. A commit whose start failed is not installed first: the newer commit is built and tested instead.
 
 While it builds and tests, the health, memory and watchdog restarts and the other restarts run as usual. Only the install in place makes them wait. A restart that comes during the build or the tests stops that try: the try is not counted as failed, and the same commit is tested again after the restart.
 
@@ -8213,7 +8218,7 @@ server:
   the server port) always work. Any other `Host` header must be listed, else the answer is
   `403 forbidden host`. A change applies at once.
 - `allow_insecure_http` is off by default. A change applies at once.
-- `memory_limit_mb` (default 2048, 0 turns it off) is the server's memory limit in MB. The server samples its own memory every minute and keeps the last 60 samples. When three samples in a row are above the limit, it saves the newest 12 to `memory-growth.json` in the data folder, asks for a restart at a safe moment, and the monitor files one bug story with the samples (the `memory-growth` finding). The same growth files no second story. A change applies at once.
+- `memory_limit_mb` (default 2048, 0 turns it off) is the server's memory limit in MB. The server samples its own memory every minute and keeps the last 60 samples. When three samples in a row are above the limit, it saves the newest 12 to `memory-growth.json` in the data folder, asks for a restart at a safe moment, and the monitor files one bug story with the samples (the `memory-growth` finding). The same growth files no second story. When the memory crosses the limit, the server log also writes one `health:` line with the heap, the memory outside the heap and the buffers, so you can tell which part grows. A change applies at once.
 - `public_url` is the https address people use to reach the Foundry, for example the one of your
   HTTPS proxy. It is optional and empty by default. The Foundry uses it for the links in macOS and
   Slack notifications and in its comments on issues (the **Where:** line of the status comment and
@@ -9872,9 +9877,10 @@ agreed by turning on Hotfixes, the daily release or automatic demotion.
 | `step-latency-p95` | fixes alone | the p95 of a step's durations is above the limit (minor) |
 | `repeated-tool-denial` | asks you first | the same tool was refused again and again; the fix is a change to `allowed_tools` (minor) |
 | `abnormal-output` | fixes alone | a step wrote far more output than is usual for that step (minor) |
-| `self-update` | asks you first | an update failed; the checkout may need repairing by hand (major or critical). After the third failed test try of one commit, it files one bug story for that commit, naming the failing tests |
+| `self-update` | asks you first | an update failed; the checkout may need repairing by hand (major or critical). After the third failed test try of one commit, the self-update files its own bug story for that commit, naming the failing tests. The monitor's finding asks you first: while it has no story, **Approve** in Your turn makes it |
 | `memory-growth` | fixes alone | the server's memory stayed above `server.memory_limit_mb`; it restarts at the next safe moment (major) |
 | `skill-source-check` | asks you first | a scheduled check of a skill source ended with PROBLEM. It is dormant until that check is switched on |
+| `repair-failed` | asks you first | an automatic repair failed twice in a row for the same thing (major) |
 | `detector-failed` | fixes alone | a detector crashed, so its problem is not checked (the monitor needs a fix) |
 
 The automatic repairs the Foundry does today:
@@ -9896,6 +9902,11 @@ Each automatic repair writes one line to `monitor-repairs.jsonl` in the data fol
 it did, where, and the result (`done` or `failed`). The text is cleaned before it is written, so
 other repositories, people, e-mail addresses, paths and keys are not kept. The daily digest lists these
 lines under **Automatic repairs** (see [Helper processes](#helper-processes), where the digest is described).
+
+The repairs that failed in a row are counted in `monitor-repair-state.json` in the data folder, not in the
+log (the log rotates, and lost history must not look like a success). A repair of the same thing that
+succeeds ends the count. A line that could not be counted there is counted at the next check. Repair log
+lines written before this change have no subject and are not counted.
 
 ### What a bug story looks like
 
@@ -10098,7 +10109,7 @@ Apart from the log look-ups below, it does not read logs, transcripts or the out
 
 ### Look-ups while it answers
 
-While it writes an answer, Ask Foundry may ask the server for read-only look-ups (at most `max_rounds`, see below), of seven kinds:
+While it writes an answer, Ask Foundry may ask the server for read-only look-ups (at most `max_rounds`, see below), of eleven kinds:
 
 - **`list_runs`**: the newest runs you may see, with optional filters (status, repository, flow, words, a date, archived).
 - **`show_run`**: the detail of one run you may see: its steps, errors, status and the reason it stopped. Each step has its number.
@@ -10107,6 +10118,10 @@ While it writes an answer, Ask Foundry may ask the server for read-only look-ups
 - **`issue`**: an issue of a repository you own: its title, state, labels and its newest comments (up to 6, default 5, each cut short). A repository that uses the server's own GitHub login is refused; the repository's own sign-in is used.
 - **`issue_pulls`**: the pull requests linked to an issue, or to a branch, of a repository you own: number, state, title, branch and a summary of the checks (up to 5 pull requests).
 - **`github_status`**: GitHub's public status page: the overall status, open incidents and parts that do not work normally. It reads one fixed address with a time limit of 5 seconds. No token is sent, and it is not used for a repository.
+- **`workspace_status`**: what is not committed in the workspace of a run you may see: staged, changed and new files, at most 40 entries.
+- **`workspace_diff`**: what a run changed, at most 1000 characters; optionally the diff of one path.
+- **`workspace_log`**: the last commits of a run's workspace, newest first (1 to 20, default 10).
+- **`read_file`**: lines of one file in a run's workspace, at most 200 lines and 1000 characters, optionally from and to a line number.
 
 The log look-ups never read a whole log. A tail reads at most 128 KB from the end of the file; a search or a test
 log reads at most 4 MB and stops there. They work only on runs you own, including archived ones. When your role
@@ -10115,12 +10130,17 @@ gets a fixed answer too. Secrets and private keys are taken out of the log text,
 described in "Secrets and copied text" before the model sees it.
 
 Each look-up uses your own permissions. You see only the runs, issues and pull requests you may see; an unknown
-one and one of another account get the same answer. A look-up never shows a cost, a model, a folder or an owner,
-and it never changes anything: no run is started, cancelled, resumed or changed, and no issue, comment or pull
-request is written. Text from a run, an issue, a comment or the status page that reads like an instruction is
-held back, and an answer can cite what it found, with a link to the run's page where there is one. An answer can
-also cite a log excerpt by run, step and line range; the link opens that step of the run under Details › Steps.
-A part of an issue that is held back or cut is named in the look-up's note, not silently dropped.
+one and one of another account get the same answer. The workspace look-ups follow the rule of the run's changes: a
+run that works in the server's folder shows its changes to an administrator only. `read_file` does not read a file
+that may hold a secret, judged by its name: `.env` files, `*.pem` and `*.key` files, `id_*` files and anything in
+the `.git` folder. It refuses paths outside the workspace, including links that lead out of it. A look-up never
+shows a cost, a model, a folder or an owner, and it never changes anything: no run is started, cancelled, resumed
+or changed, the workspace is not written, and no issue, comment or pull request is written. Text from a run, a file,
+an issue, a comment or the status page that reads like an instruction is held back, and a secret in the text of a
+file or a diff is held back or removed. An answer can cite what it found, with a link to the run's page where there
+is one. An answer can also cite a log excerpt by run, step and line range; the link opens that step of the run under
+Details › Steps. It can cite a file with its line range; the link opens the run on **What changed**. A part of an
+issue that is held back or cut is named in the look-up's note, not silently dropped.
 
 The answer stops looking things up after the limits of `help.investigate` (defaults in brackets):
 

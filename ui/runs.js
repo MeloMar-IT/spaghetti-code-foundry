@@ -453,9 +453,9 @@ const stepOfHash = (hash) => new URLSearchParams(splitHash(hash).query).get("ste
 
 /**
  * Live run page. Returns a cleanup function that closes the event stream. `step`: a history index to open under
- * Details › Steps; without it an administrator's page reads it from the address.
+ * Details › Steps; without it an administrator's page reads it from the address. `tab`: the tab the address names.
  */
-export function renderRunDetail(main, runId, { admin = true, onName = null, step = null } = {}) {
+export function renderRunDetail(main, runId, { admin = true, onName = null, step = null, tab } = {}) {
   const wanted = String(step ?? (admin ? stepOfHash(globalThis.location?.hash) : null) ?? "");
   let asked = /^\d{1,4}$/.test(wanted) ? Number(wanted) : null; // opened once, with the first summary that has it
   const log = createLog();
@@ -487,6 +487,8 @@ export function renderRunDetail(main, runId, { admin = true, onName = null, step
       ...detailsPanel({ steps: { el: timeline.el, update: (s) => timeline.update(s) }, evidence, skills: (s) => skillsCard(s.skillView, { admin, repo: s.vars?.github_repo, heading: false }), log }),
     },
   ], { initial: "overview" });
+  // A tab named in the address counts as the reader's choice: a failed run then stays on it.
+  if (tab) tabs.show(tab, { byUser: true });
   const tabsBox = tabs.el;
 
   const header = createRunHeader({ admin, actions: (s) => actions(s, run), onMark: async (cid, mark, rev) => { const r = await api.markCheck(runId, cid, mark, rev); load(); return r; }, onSendBack: async (note) => { await api.rejectRun(runId, note); load(); }, onAddCheck: async (t, e, rev) => { const r = await api.addCheck(runId, t, e, rev); load(); return r; }, onFailedStep: (i) => { tabs.show("steps", { byUser: true }); timeline.open(i); }, onTitle: onName, backLabel: "Back to Runs" });

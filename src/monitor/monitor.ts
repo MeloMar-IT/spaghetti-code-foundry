@@ -20,13 +20,14 @@ import { checkFixes, fixCommitOf, fixRunsOf, type FixEvent } from "./fix.js";
 import { findingsFile, loadFindings, readFindings, type Finding, mergeFindings, saveFindings } from "./findings.js";
 import { describeEntry, inQuietTime, loadGuard, openBreaker, storiesState, writeLog, type Loaded } from "./guard.js";
 import { activeMutes, expireMutes, muteFor } from "./mutes.js";
-import { bugStoryFixFailed, recordRepair } from "./repair-log.js";
+import { bugStoryFixFailed, recordRepair, repairsSince } from "./repair-log.js";
+import { openRepairSubjects, pruneRepairSubjects, reconcileRepairs, readRepairSubjects, REPAIR_FAILED, repairedSubjects, repairStateFile } from "./repair-state.js";
 import type { Reporter, StoryNowResult } from "./report.js";
 import { withStory } from "./state.js";
 import { SloInputCache, sloLookbackHours } from "./slo-input.js";
 import { markerHash } from "./story.js";
 import { adoptUpdateStories } from "./update-story.js";
-import { ALL_DETECTORS } from "./work-detectors.js";
+import { ALL_DETECTORS, isAskDetector } from "./work-detectors.js";
 import { chainLists } from "./chains.js";
 import { newestSlotWait } from "../steps/slot-waits.js";
 import { unlistedCandidates, UnlistedTracker, type RunState } from "./unlisted.js";
@@ -72,6 +73,8 @@ const YIELD_EVERY = 25;
 /** A run of a story that cannot be read is tried this many times before it is given up for the fix commit. */
 const READ_TRIES = 3;
 const HOUR = 3_600_000;
+/** The repair log is read this far back for the repairs the state could not count (see repair-state.ts). */
+const REPAIR_WINDOW_MS = 30 * 24 * HOUR;
 /** How many succeeded runs make the usual step times (as many as the estimates read). */
 export const USUAL_RUNS = 500;
 const MAX_LOCKS = 500;
@@ -332,15 +335,22 @@ export class Monitor {
     const sloIn = await this.slo.build(seen.runs, new Map(briefs.map((b) => [b.runDir, b.updatedAt])), start, config);
     const memory = (this.d.memory ?? loadMemoryRecord)();
     const update = (this.d.selfUpdate ?? loadUpdateState)();
+    // The occurrences the repair state could not take are counted now, from the log; then the state is read.
+    reconcileRepairs(repairStateFile(), repairsSince(start.getTime() - REPAIR_WINDOW_MS));
+    const repairs = readRepairSubjects();
     const found = runDetectors(this.d.detectors ?? ALL_DETECTORS, {
       now: start, asleep, config, runs: seen.runs, watchers: seen.watchers, log: this.d.serverLog?.() ?? [], rate: this.d.rateLimit?.(),
       // A queued story job is not looked at either; the active jobs stay, they fill the slots.
       queue: { ...queue, pending: queue.pending.filter((p) => !isStoryRun({ githubRepo: p.githubRepo, issue: p.issue }, stories)) }, monitorId: this.cfg.id,
       ...(this.wokeAt ? { wokeAt: this.wokeAt } : {}),
       active: seen.active, areaLocks: this.areaLocks(start, activeIds, seen.locks), unlisted: this.waitingUnlisted(start, briefs, seen.watchers, stories), issueLists: this.issueLists(briefs, seen.watchers, stories), lastStart: this.d.scheduler.lastStart?.(), restart: this.d.restart?.(), history,
-      update, memory, measures: sloIn.measures, evidence: sloIn.evidence,
+      update, memory, repairs, measures: sloIn.measures, evidence: sloIn.evidence,
     });
-    const merged = mergeFindings(stored.findings, found, start, new Set([...freedNow.keys()].map((r) => `orphan-lock|area|${r}`)));
+    const resolved = new Set([
+      ...[...freedNow.keys()].map((r) => `orphan-lock|area|${r}`),
+      ...repairedSubjects(repairs).map((s) => `${REPAIR_FAILED}|${s}`),
+    ]);
+    const merged = mergeFindings(stored.findings, found, start, resolved);
     let findings = merged.findings;
     // Only findings that appear now can lower a level; a broken file makes every finding look new, so nothing is marked then.
     const autoDemote = this.autoDemoteOn();
@@ -366,13 +376,16 @@ export class Monitor {
     // A story the self-update filed is known from here on. Last: the marks above are set on the merged objects themselves.
     if (config.report_to) findings = adoptUpdateStories(findings, update.state, config.report_to);
     saveFindings(findings, file);
+    // A success is needed until its repair-failed finding is gone (the check above saw it); then it is dropped.
+    pruneRepairSubjects(repairStateFile(), openRepairSubjects(findings));
     // Acknowledged only once saved (a failed check keeps them). A notice that came in during the check has a newer number and stays.
     for (const [r, n] of freedNow) if (this.freed.get(r) === n) this.freed.delete(r);
     this.applyAutoDemotions(findings, allActive, file, autoDemote);
     for (const x of failed) {
       writeLog({ event: "fix-failed", detector: x.finding.detector, fingerprint: x.finding.fingerprint, repo: x.repo, issue: x.issue, count: x.count }, { now: start, onError: guard?.onLogError });
       this.act(describeEntry({ event: "fix-failed", detector: x.finding.detector, issue: x.issue, count: x.count }));
-      recordRepair(bugStoryFixFailed({ detector: x.finding.detector, fingerprint: x.finding.fingerprint, repo: x.repo, issue: x.issue, count: x.count, at: x.finding.fixFailed?.at }));
+      // A finding that asks first never shows in the daily digest.
+      if (!isAskDetector(x.finding.detector)) recordRepair(bugStoryFixFailed({ detector: x.finding.detector, fingerprint: x.finding.fingerprint, repo: x.repo, issue: x.issue, count: x.count, at: x.finding.fixFailed?.at }));
     }
     for (const x of fixEvents) {
       const entry = { event: x.event, detector: x.finding.detector, fingerprint: x.finding.fingerprint, repo: x.finding.report?.repo, issue: x.issue, ...(x.reason ? { reason: x.reason } : {}), ...(x.count !== undefined ? { count: x.count } : {}) };

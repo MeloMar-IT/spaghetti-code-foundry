@@ -139,6 +139,7 @@ const stepLatencyP95: Detector = {
 const repeatedToolDenial: Detector = {
   name: "repeated-tool-denial",
   repair: "ask",
+  ask: "Add the refused tool to `allowed_tools` of the step, or change the prompt so the step does not need it.",
   description: "The agent was refused the same tool again and again in one repository. Its steps may lack a tool they need, or ask for one they should not use.",
   slo: {
     owner: "repository owner",

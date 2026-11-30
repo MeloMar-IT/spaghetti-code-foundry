@@ -140,7 +140,7 @@ describe("which page an address is", () => {
 
   it("lets every page name itself with its address alone, for the roles that have it", () => {
     for (const p of HELP_PAGES) {
-      const route = p.path.replace(/:\w+$/, "abc-123");
+      const route = p.path.replace(/:\w+/, "abc-123");
       expect(checkEnvelope({ page: route }), p.id).toEqual({ page: route });
       for (const role of ["admin", "user"] as const) {
         const found = pageOf(route, role);
@@ -150,6 +150,8 @@ describe("which page an address is", () => {
     }
     expect(pageOf("#/refinement/backlog", "user")?.page.id).toBe("refinement-backlog");
     expect(pageOf("#/runs/a%20b", "user")).toMatchObject({ arg: "a b" });
+    for (const role of ["admin", "user"] as const) expect(pageOf("#/runs/r1/changes", role)).toMatchObject({ page: { id: "run-changes", entity: "run" }, arg: "r1" });
+    for (const bad of ["#/runs/a/b", "#/runs/a/changes/x", "#/runs//changes", "#/home/a/changes"]) expect(pageOf(bad, "admin"), bad).toBeUndefined();
   });
 
   it("gives no page for an old, an unknown or a broken address", () => {

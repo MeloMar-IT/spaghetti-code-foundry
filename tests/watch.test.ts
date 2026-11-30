@@ -1401,6 +1401,8 @@ describe("watcher", () => {
     expect(w.status.lastError).toMatch(/was given up/);
     expect(w.status.lastOk).toBeUndefined();
     hang = false;
+    // the short limit is only for the hung check: a healthy one runs the fake gh, which can take longer on a busy machine
+    w.checkTimeoutMs = 50_000;
     await w.tick();
     expect(w.status.lastError).toBeUndefined();
     expect(w.status.lastOk).toBeDefined();

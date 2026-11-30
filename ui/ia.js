@@ -38,6 +38,7 @@ export const PAGES = [
   { id: "start", path: "#/start", title: "Start work", area: "work", dest: null, parent: null, nav: "action", label: { admin: "Start work", user: "Start work" }, roles: AU },
   { id: "runs", path: "#/runs", title: "Runs", area: "runs", dest: "runs", parent: null, nav: "primary", label: { admin: "Runs", user: "My runs" }, roles: AU, scope: true },
   { id: "run", path: "#/runs/:id", title: "Change", named: true, area: "runs", dest: "runs", parent: "runs", nav: "detail", label: {}, roles: AU },
+  { id: "run-changes", path: "#/runs/:id/changes", title: "Change", named: true, area: "runs", dest: "runs", parent: "runs", nav: "detail", label: {}, roles: AU },
   { id: "repos", path: "#/repos", title: "My repositories", area: "repositories", dest: "repos", parent: null, nav: "secondary", label: { admin: "My repositories", user: "My repositories" }, roles: AU, scope: true },
   { id: "repo", path: "#/repos/:id", title: "Repository", area: "repositories", dest: "repos", parent: "repos", nav: "detail", label: {}, roles: AU },
   { id: "flows", path: "#/flows", title: "Flows", area: "build", dest: "flows", parent: null, nav: "secondary", label: { admin: "Flows" }, roles: A },
@@ -168,7 +169,7 @@ function match(role, parts) {
     const pat = patternOf(p);
     if (pat[1] !== section) continue;
     // A fixed last part ("#/refinement/backlog") is listed before the pattern with a variable part, so it wins.
-    if (pat.length === parts.length && (pat.length === 2 || pat[2].startsWith(":") || pat[2] === parts[2])) return { page: p, arg: parts[2] };
+    if (pat.length === parts.length && pat.every((x, i) => i < 2 || x.startsWith(":") || x === parts[i])) return { page: p, arg: parts[2] };
   }
   return null;
 }
@@ -246,7 +247,8 @@ export function resolve(role, hash) {
   } catch {
     return fallback("unknown");
   }
-  if (parts.length > (parts[1] === "plugins" ? 4 : 3) || (parts.length === 3 && parts[2] === "")) return fallback("unknown");
+  // "#/runs/<id>/changes" has four parts too.
+  if (parts.length > (parts[1] === "plugins" || parts[1] === "runs" ? 4 : 3) || parts.slice(2).includes("")) return fallback("unknown");
   const alias = ALIASES.find((a) => a.from === path && a.roles.includes(role));
   if (alias) return { ...resolve(role, alias.to), hash: alias.to, redirected: true, reason: "alias" };
   const m = match(role, parts);

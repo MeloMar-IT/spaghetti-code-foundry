@@ -257,6 +257,8 @@ export const SIGN_IN_SENTENCES: readonly string[] = [
   KEY_NOT_READY, APP_UNREACHABLE_RUN, APP_RATE_LIMIT_RUN, APP_FAILED_RUN, APP_TOKEN_EXPIRED, SIGN_IN_NOT_REMOVED, NO_COMMIT_IDENTITY,
 ];
 
+const RATE_LIMITED = /rate limit|abuse detection/i;
+
 /** What git and ssh say when a host does not accept a deploy key (or the key has no access). Narrower than classifyGit: test output must not match. */
 const KEY_REFUSED = /Permission denied \(publickey|ERROR: Permission to .* denied|Repository not found|Write access to repository not granted|key you are authenticating with has been marked as read only/i;
 
@@ -264,7 +266,35 @@ const KEY_REFUSED = /Permission denied \(publickey|ERROR: Permission to .* denie
 export const keyRefused = (output: string): boolean => KEY_REFUSED.test(output);
 
 /** Did a command fail because GitHub refused the token? A rate limit is not a refusal. */
-export const tokenRefused = (output: string): boolean => TOKEN_REFUSED.test(output) && !/rate limit|abuse detection/i.test(output);
+export const tokenRefused = (output: string): boolean => TOKEN_REFUSED.test(output) && !RATE_LIMITED.test(output);
+
+/** A check of output that comes line by line: the same answer as the check of the whole text (no pattern goes over a line end). */
+export interface LineScan {
+  line(l: string): void;
+  found(): boolean;
+}
+
+/** `keyRefused`, line by line. */
+export const keyRefusedScan = (): LineScan => {
+  let refused = false;
+  return {
+    line: (l) => void (refused ||= keyRefused(l)),
+    found: () => refused,
+  };
+};
+
+/** `tokenRefused`, line by line. */
+export const tokenRefusedScan = (): LineScan => {
+  let refused = false;
+  let limited = false;
+  return {
+    line: (l) => {
+      refused ||= TOKEN_REFUSED.test(l);
+      limited ||= RATE_LIMITED.test(l);
+    },
+    found: () => refused && !limited,
+  };
+};
 
 /**
  * Output kept for the last step of the question round (tools/refine-round-check): a full checked `impact` answer is about
