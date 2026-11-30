@@ -1899,6 +1899,12 @@ For a code failure the *why* is one sentence written by a small model that read 
 failing output (see "The failure summary call" in Costs). The comment and the card then say so.
 If the model says the cause is the environment, the failure counts as a Foundry failure.
 
+Where a fixed rule explains the run's reason (the table of messages under "When something goes
+wrong"), the rule's sentence and kind stand. The model then adds only detail to that sentence, and
+its verdict of "environment" does not turn the failure into a Foundry failure. A step that ran out
+of time is never called a Foundry failure: it is "The step … took too long", the time it worked is
+given, and a wait for a test slot that did not count is left out. The model is not asked about it.
+
 **A daily cap per project.** Each repository can have its own daily cap in USD, set by an administrator (`PUT /api/admin/repos/:id/budget`, a number above 0, or null to clear it; every change writes an audit line). Without its own cap, a project whose owner uses the Simple view gets the default `simple_project_daily_budget_usd` (5 to start; 0 means no default). A project made by the Get started guide gets the default as its own cap when it is made, because its owner is an admin; a default above 1,000,000 is stored as 1,000,000, and a later change of the default does not change that project's cap. The admin can change or clear it on the repository. The runs that started today and belong to the project count: by GitHub repository for a GitHub project, by repository id for a local one. When the cap is reached, no new run or resume of the project starts, and a running run stops before its next step. The watcher continues it the next day. The cap holds only while `cost_limits` is on. An admin sees and changes these caps on the Users page (see "Simple accounts and their caps"). People see no amount: Simple reads "The Foundry has done enough for today; it continues tomorrow."
 
 A usage limit, the daily budget, a sign-out and an unreachable AI service do not fail a run: they
@@ -9200,10 +9206,10 @@ you can do first. Find yours in the table:
 | Message | What you can do |
 |---|---|
 | The step … failed: its command ended with an error | Look at the output of the step and fix the cause |
-| The step … failed: it ran longer than its time limit | Look at the output of the step to see what took so long |
+| The step … took too long: it ran longer than its time limit | Look at the output of the step to see what took so long, then resume the run on its page |
 | `ran out of time in …; trying again (1 of 2)` (the run is working again) | Nothing to do: the Foundry tries again by itself. After the last try the step fails and the story goes to Needs you |
-| The step … failed: it ran longer than its time limit; it waited 18 min for a test slot, which did not count | Look at the output of the step to see what took so long |
-| The step … failed: it ran longer than its time limit; it waited 95 min for a test slot, capped at 90 min | Look at the output of the step to see what took so long |
+| The step … took too long: it worked for about 40 min and reached its time limit; it also waited 15 min for a test slot, which was left out | Resume the run on its page: it continues at the step that timed out |
+| The step … took too long: it ran longer than its time limit; it waited 95 min for a test slot, capped at 90 min | Look at the output of the step to see what took so long, then resume the run on its page |
 | The step … failed: the agent stopped without a result | Look at the log of the step on the run page |
 | The step … failed: the agent stopped with an error | Look at the log of the step on the run page |
 | The step … failed: the agent used all its turns | Look at the log of the step on the run page |
