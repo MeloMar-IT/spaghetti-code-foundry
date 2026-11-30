@@ -14,7 +14,7 @@ export const RENEW_CODE = 76;
  * `flow/load.js` is left out on purpose: it pulls in much of the server, so almost every update would count.
  */
 export const SUPERVISOR_FILES: readonly string[] = [
-  "supervisor-start.js", "supervise.js", "self-update-state.js", "self-update-tests.js", "steps/proc-tree.js", "steps/slot-waits.js",
+  "supervisor-start.js", "supervise.js", "self-update-state.js", "self-update-claim.js", "self-update-tests.js", "steps/proc-tree.js", "steps/slot-waits.js",
   "home-migrate.js", "auth/repo-url.js", "ops/load.js",
 ];
 
@@ -51,9 +51,12 @@ export function buildStamp(distDir: string): number {
 /** An install of a new version that the server has not confirmed yet (kept in `self-update.json`). */
 export interface PendingUpdate { from: string; to: string; phase: "apply" | "installed"; stamp?: number }
 
+/** How long a new version has to confirm it is healthy on a machine that is not loaded. */
 export const HEALTH_MS = 180_000;
 export const LOAD_STEP_MS = 30_000;
 export const MAX_HEALTH_MS = 600_000;
+/** The least time left to confirm once an unreadable record can be read again. */
+export const GRACE_MS = 30_000;
 
 /** How long a new version may take to confirm its start: the base, plus a step for each unit of load per core above 1, at most `maxMs` (never less than the base). */
 export function healthWaitMs(loadPerCore: number, o: { baseMs?: number; stepMs?: number; maxMs?: number } = {}): number {
@@ -63,8 +66,8 @@ export function healthWaitMs(loadPerCore: number, o: { baseMs?: number; stepMs?:
 }
 
 export interface StartGuard {
-  /** An install that is not confirmed yet. */
-  pending: () => PendingUpdate | undefined;
+  /** An install that is not confirmed yet. "unknown": the record cannot be read (a call that throws counts the same). */
+  pending: () => PendingUpdate | "unknown" | undefined;
   /** Puts the previous version back. Never throws. False: it could not. */
   rollBack: (why: "exit" | "timeout" | "interrupted", p: PendingUpdate) => Promise<boolean>;
   /** How long a new version has to confirm it is healthy on a machine that is not loaded (default 180 000). */
@@ -77,6 +80,12 @@ export interface StartGuard {
   maxHealthMs?: number;
   /** How often the record is read (default 1 000). */
   pollMs?: number;
+  /** Asked before the server is stopped for a timeout. False: the server is confirming this install, so it goes on. */
+  claimTimeout?: (p: PendingUpdate) => boolean;
+  /** Called before each start, while no server runs. */
+  reset?: () => void;
+  /** The least time left to confirm after an unreadable record can be read again (default 30 000). */
+  graceMs?: number;
 }
 
 /** What a supervisor needs to start its own new code. */
@@ -167,11 +176,11 @@ export async function supervise(cliPath: string, args: string[], log: (m: string
   // installs that were put back: not guarded again. A later install of the same commit has a new build stamp and is guarded.
   const tried = new Set<string>();
   const keyOf = (p: PendingUpdate) => `${p.to}@${p.phase === "apply" ? "apply" : p.stamp}`;
-  const readPending = () => {
+  const readPending = (): PendingUpdate | "unknown" | undefined => {
     try {
       return guard?.pending();
     } catch {
-      return undefined;
+      return "unknown";
     }
   };
   const goBack = async (why: "exit" | "timeout" | "interrupted", p: PendingUpdate): Promise<boolean> => {
@@ -236,9 +245,16 @@ export async function supervise(cliPath: string, args: string[], log: (m: string
   let said = false;
   for (;;) {
     let watch: PendingUpdate | undefined;
+    let unknownAtStart = false;
     if (guard) {
+      try {
+        guard.reset?.();
+      } catch {
+        // a leftover claim counts for one install only
+      }
       const p = readPending();
-      if (p && !tried.has(keyOf(p))) {
+      if (p === "unknown") unknownAtStart = true;
+      else if (p && !tried.has(keyOf(p))) {
         if (p.phase === "apply") {
           // an install that was cut off: finish going back first
           if (!(await goBack("interrupted", p))) log("could not go back to the previous version; starting the server as it is (see the Health view)");
@@ -260,11 +276,12 @@ export async function supervise(cliPath: string, args: string[], log: (m: string
     child = c;
     const exit = new Promise<Exit>((r) => c.once("exit", (code, signal) => r({ code, signal })));
     let verdict: "exit" | "timeout" | "healthy" = "healthy";
-    if (watch) {
+    if (watch || unknownAtStart) {
       // decided in memory, with the values read before the start: a record that is cleared right after cannot change it
       const started = Date.now();
       const base = guard!.healthMs ?? HEALTH_MS;
       let allowed = base; // grows with the load, never shrinks
+      let graceUntil = 0; // set when an unreadable record can be read again
       let toldBusy = false;
       const stretch = () => {
         if (!guard!.load) return;
@@ -282,13 +299,41 @@ export async function supervise(cliPath: string, args: string[], log: (m: string
         log(`the machine is busy (load ${load.toFixed(1)} per core); the new version may take up to ${Math.ceil(wait / 1000)} s to start`);
       };
       let over = false;
+      // an unknown record is never a verdict: nothing is stopped or put back, and it is read again
+      let unknown = false;
+      let told = false;
+      const nowUnknown = () => {
+        unknown = true;
+        if (!told) log("self-update: the record could not be read; still watching the start");
+        told = true;
+      };
+      if (unknownAtStart) nowUnknown();
+      const claim = (p: PendingUpdate): boolean => {
+        try {
+          return guard!.claimTimeout?.(p) ?? true;
+        } catch {
+          return true; // going back must still work
+        }
+      };
       const poll = async (): Promise<"timeout" | "healthy" | "exit"> => {
         for (;;) {
           await sleep(guard!.pollMs ?? 1_000);
           if (over) return "exit";
-          if (!readPending()) return "healthy";
+          const p = readPending();
+          if (p === "unknown") {
+            nowUnknown();
+            continue;
+          }
+          if (unknown) graceUntil = Date.now() + (guard!.graceMs ?? GRACE_MS);
+          unknown = false;
+          if (!p) return "healthy";
+          if (!watch) {
+            // unknown before the start: an unconfirmed install is watched from here; a cut-off one is left to the next start
+            if (p.phase !== "installed" || tried.has(keyOf(p))) return "healthy";
+            watch = p;
+          }
           stretch();
-          if (Date.now() - started >= allowed) return "timeout";
+          if (Date.now() >= Math.max(started + allowed, graceUntil) && claim(watch)) return "timeout";
         }
       };
       verdict = await Promise.race([exit.then(() => "exit" as const), poll()]);

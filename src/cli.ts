@@ -14,10 +14,10 @@ import { looksLikeGithubRepo, runTarget } from "./run-target.js";
 import { listBlocks } from "./flow/blocks.js";
 import { pinBuiltinSkillsAtStart } from "./skills/registry.js";
 import { FACTORY_HOME, listFlows, loadFlow, resolveFlowPath } from "./flow/load.js";
-import { startServer } from "./server/server.js";
+import { startServer, type ApiContext } from "./server/server.js";
 import { previewsOf } from "./server/api-preview.js";
 import { withServicesStopped } from "./services/supervisor.js";
-import { recordSafeRestart, settingsRestartFor, type SettingsRestart } from "./server/api-restart.js";
+import { confirmHeldStart, recordSafeRestart, settingsRestartFor, START_HELD_LINE, type SettingsRestart } from "./server/api-restart.js";
 import { restartIdle, safeRestartFor, uncuttableRuns, type SafeRestart } from "./safe-restart.js";
 import { DrainLimit } from "./drain-limit.js";
 import { memoryRestartGapMs, MemoryWatch, restartOnGrowth } from "./memory-watch.js";
@@ -34,7 +34,7 @@ import { fileURLToPath } from "node:url";
 import { dirname } from "node:path";
 import { buildStamp, restartForNewSupervisor, restartOnNewBuild, supervisorCode, supervisorFromEnv, supervisorView } from "./supervise.js";
 import { startSupervisor } from "./supervisor-start.js";
-import { confirmStart } from "./self-update-state.js";
+import { confirmStart, startAwaitsConfirm } from "./self-update-state.js";
 import { SelfUpdater } from "./self-update.js";
 import { configuredTestSlots, watcherTestCmds } from "./self-update-tests.js";
 import { stuckRuns } from "./server/stuck-runs.js";
@@ -523,18 +523,32 @@ async function main(argv: string[]): Promise<number> {
         logAt = new Date().toISOString();
         process.stdout.write(`${logAt} ${m}\n`);
       };
+      // under a guarding supervisor, a new version whose start is not confirmed begins with its work held
+      const guarded = process.env.FACTORY_START_GUARD === "1";
+      const startHeld = guarded && startAwaitsConfirm();
+      if (startHeld) log(START_HELD_LINE);
       // whether this start confirmed an update; read at the end, when a restart for the supervisor can be asked for
       let confirmDone: (confirmed: boolean) => void = () => {};
       const confirmation = new Promise<boolean>((r) => (confirmDone = r));
+      let serverStarted: (ctx: ApiContext) => void = () => {};
+      const server = new Promise<ApiContext>((r) => (serverStarted = r));
+      const confirm = async (ctx: ApiContext, url: string): Promise<boolean> => {
+        if (!guarded) return confirmStart(url, { stamp, log });
+        const confirmed = await confirmHeldStart(ctx, url, { stamp, log });
+        if (ctx.startHeld) log("self-update: the start is not confirmed; runs and watchers stay held");
+        return confirmed;
+      };
       const { url, ctx } = await startServer({
         repo,
         port,
         dev: values.dev === true,
         runsDir: resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs")),
         log,
-        // the start of a new version is confirmed first: resumed runs and watchers wait, so a busy start is not rolled back
-        afterListen: (url) => confirmStart(url, { stamp, log }).then(confirmDone),
+        // the start of a new version is confirmed first: the heavy start-up work waits, so a busy start is not rolled back
+        afterListen: (url) => server.then((ctx) => confirm(ctx, url)).then(confirmDone),
+        startHeld,
       });
+      serverStarted(ctx);
       ctx.supervisor = supervisorView(supervisor, installedSupervisor);
       const n = ctx.config().watchers.filter((w) => w.enabled).length;
       process.stdout.write(`Spaghetti Code Foundry → ${url}\n  repo: ${repo}\n  data: ${FACTORY_HOME}\n  watchers: ${n}\n${values.dev ? `  gallery: ${url}/gallery/\n` : ""}  Ctrl+C to stop\n`);

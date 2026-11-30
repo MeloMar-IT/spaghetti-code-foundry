@@ -5,10 +5,11 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { FACTORY_HOME } from "./flow/load.js";
 import { acquireLock, releaseLock } from "./home-migrate.js";
+import { claimStart, clearClaims, releaseClaim } from "./self-update-claim.js";
 import { markFinder } from "./self-update-tests.js";
 import { descendants, processTable, signalRows, type ProcRow } from "./steps/proc-tree.js";
 import { readSlotWaits, slotClock, slotWaitLimitMs } from "./steps/slot-waits.js";
-import { supervisorCode, type PendingUpdate, type SelfRestart, type StartGuard } from "./supervise.js";
+import { GRACE_MS, supervisorCode, type PendingUpdate, type SelfRestart, type StartGuard } from "./supervise.js";
 
 /**
  * The record of the self-update (`self-update.json` in the data folder) and what both the server and the supervisor do with it:
@@ -447,15 +448,26 @@ export interface ConfirmOptions {
   file?: string;
   /** For tests: true when the server answers. */
   fetch?: (url: string) => Promise<boolean>;
-  /** How long it keeps asking (default 600 000). */
+  /** How long it keeps asking (default 600 000, the longest a supervisor waits). There is always at least one probe. */
   untilMs?: number;
   /** The wait between two tries (default 5 000). */
   everyMs?: number;
   /** For tests: the wait itself. */
   sleep?: (ms: number) => Promise<void>;
+  /** The least time left once an unreadable record can be read again (default GRACE_MS). */
+  graceMs?: number;
+  /** Under a guarding supervisor: an unreadable record does not end the call. */
+  waitForRecord?: boolean;
+  /** Called each time the record shows an unconfirmed install, before anything else happens with it. */
+  onPending?: () => void;
+  /** Called when a readable record has no unconfirmed install: there is nothing left to confirm. */
+  onCleared?: () => void;
 }
 
 const pause = (ms: number) => new Promise<void>((r) => void setTimeout(r, ms).unref());
+
+/** True when the record can be read and shows an install that waits for confirmation. */
+export const startAwaitsConfirm = (file = updateFile()): boolean => loadUpdateState(file).state.pending?.phase === "installed";
 
 /**
  * Called by the server once it listens: when it is the build of an install that is waiting for confirmation, clears the
@@ -465,44 +477,87 @@ const pause = (ms: number) => new Promise<void>((r) => void setTimeout(r, ms).un
 export async function confirmStart(url: string, o: ConfirmOptions): Promise<boolean> {
   try {
     const file = o.file ?? updateFile();
-    const { state, broken } = loadUpdateState(file);
-    if (broken) return o.log("self-update: the record could not be read; the start is not confirmed"), false;
-    const p = state.pending;
-    if (!p) return false;
-    if (p.phase !== "installed") return o.log("self-update: the install is not finished; the start is not confirmed"), false;
-    if ((await headOf(o.dir ?? foundryDir())) !== p.to) return o.log("self-update: the checkout is not at the installed commit; the start is not confirmed"), false;
-    if (p.stamp !== o.stamp) return o.log("self-update: this is not the build that was installed; the start is not confirmed"), false;
     const answer = o.fetch ?? ((u: string) => fetch(u, { signal: AbortSignal.timeout(5000) }).then((r) => r.ok));
-    const probe = `${url.replace(/\/$/, "")}/api/ready`;
-    const same = (q: UpdateState["pending"]) => q?.to === p.to && q.phase === "installed" && q.stamp === o.stamp;
-    const until = Date.now() + (o.untilMs ?? 600_000);
-    for (let n = 0; ; n++) {
-      if (n > 0 && !same(loadUpdateState(file).state.pending)) return false;
-      let why = "the server did not answer";
-      if (await answer(probe).catch(() => false)) {
-        why = "the record could not be written";
-        try {
-          let other = false;
-          const wrote = updateState((s) => {
-            if (!same(s.pending)) {
-              other = true;
-              return false;
-            }
-            s.pending = undefined;
-            s.failed = undefined;
-            s.tested = undefined;
-            if (s.needsSupervisor === p.to) s.needsSupervisor = undefined;
-            s.updated = { from: p.from, to: p.to, at: new Date().toISOString() };
-          }, file);
-          if (wrote) return o.log(`self-update: now running ${short(p.to)}`), true;
-          if (other) return false;
-        } catch {
-          // locked or not writable: asked again below
-        }
+    const wait = () => (o.sleep ?? pause)(o.everyMs ?? 5_000);
+    const said = new Set<string>();
+    const once = (m: string) => {
+      if (!said.has(m)) o.log(`self-update: ${m}`);
+      said.add(m);
+    };
+    const stop = (why: string) => (o.log(`self-update: ${why}; the start is not confirmed`), false);
+    let end = Date.now() + (o.untilMs ?? 600_000);
+    let unknown = false;
+    let probed = false; // the first probe happens whatever the time says
+    let why = "the server did not answer"; // what the last try failed on
+    for (;;) {
+      const { state, broken } = loadUpdateState(file);
+      if (broken) {
+        if (!o.waitForRecord) return stop("the record could not be read");
+        once("the record could not be read; waiting for it before the start is confirmed");
+        unknown = true; // the time cannot run out here
+        await wait();
+        continue;
       }
-      if (Date.now() >= until) return o.log(`self-update: ${why}; the start is not confirmed`), false;
-      if (n === 0) o.log(`self-update: ${why}; asking again`);
-      await (o.sleep ?? pause)(o.everyMs ?? 5_000);
+      if (unknown) end = Math.max(end, Date.now() + (o.graceMs ?? GRACE_MS));
+      unknown = false;
+      const p = state.pending;
+      if (!p) {
+        o.onCleared?.();
+        return false;
+      }
+      if (p.phase !== "installed") return stop("the install is not finished");
+      o.onPending?.();
+      if ((await headOf(o.dir ?? foundryDir())) !== p.to) return stop("the checkout is not at the installed commit");
+      if (p.stamp !== o.stamp) return stop("this is not the build that was installed");
+      if (probed && Date.now() >= end) return stop(why);
+      probed = true;
+      why = "the server did not answer";
+      if (!(await answer(`${url.replace(/\/$/, "")}/api/ready`).catch(() => false))) {
+        if (Date.now() >= end) return stop(why);
+        once(`${why}; asking again`);
+        await wait();
+        continue;
+      }
+      // from here to the write there is no await: the record, the claim and the write belong together
+      const now = loadUpdateState(file);
+      if (now.broken) {
+        probed = false; // probe again once the record is back
+        continue;
+      }
+      const same = (q: UpdateState["pending"]) => q?.to === p.to && q.phase === "installed" && q.stamp === p.stamp;
+      if (!now.state.pending) {
+        o.onCleared?.();
+        return false;
+      }
+      if (!same(now.state.pending)) return stop("the install changed");
+      if (!claimStart(file, p, "confirm")) return stop("the time to confirm has passed");
+      let written = false;
+      let other = false; // another process changed the record before the lock was taken
+      try {
+        written = updateState((s) => {
+          if (!same(s.pending)) {
+            other = true;
+            return false;
+          }
+          s.pending = undefined;
+          s.failed = undefined;
+          s.tested = undefined;
+          if (s.needsSupervisor === p.to) s.needsSupervisor = undefined;
+          s.updated = { from: p.from, to: p.to, at: new Date().toISOString() };
+        }, file);
+      } catch {
+        // locked or not writable: asked again below
+      }
+      if (written) {
+        o.log(`self-update: now running ${short(p.to)}`);
+        return true;
+      }
+      releaseClaim(file, p);
+      if (other) continue; // the top of the loop reads what is there now
+      why = "the record could not be written";
+      if (Date.now() >= end) return stop(why);
+      once(`${why}; asking again`);
+      await wait();
     }
   } catch {
     return false;
@@ -510,7 +565,7 @@ export async function confirmStart(url: string, o: ConfirmOptions): Promise<bool
 }
 
 /** What the supervisor uses to guard the start of a new version. */
-export function startGuard(log: (m: string) => void, o: { dir?: string; file?: string; steps?: UpdateStep[] } & Pick<StartGuard, "healthMs" | "pollMs" | "load" | "loadStepMs" | "maxHealthMs"> = {}): StartGuard {
+export function startGuard(log: (m: string) => void, o: { dir?: string; file?: string; steps?: UpdateStep[] } & Pick<StartGuard, "healthMs" | "pollMs" | "graceMs" | "load" | "loadStepMs" | "maxHealthMs"> = {}): StartGuard {
   let warned = false;
   return {
     pending: () => {
@@ -518,11 +573,14 @@ export function startGuard(log: (m: string) => void, o: { dir?: string; file?: s
       if (broken) {
         if (!warned) log("self-update: self-update.json could not be read; self-update is stopped until a person checks the checkout");
         warned = true;
-        return undefined;
+        return "unknown";
       }
       return state.pending;
     },
     rollBack: (why, p) => rollBack({ why, pending: p, log, dir: o.dir, file: o.file, steps: o.steps }),
+    claimTimeout: (p) => claimStart(o.file ?? updateFile(), p, "timeout"),
+    reset: () => clearClaims(o.file ?? updateFile()),
+    ...(o.graceMs !== undefined ? { graceMs: o.graceMs } : {}),
     ...(o.healthMs !== undefined ? { healthMs: o.healthMs } : {}),
     ...(o.pollMs !== undefined ? { pollMs: o.pollMs } : {}),
     ...(o.load ? { load: o.load } : {}),

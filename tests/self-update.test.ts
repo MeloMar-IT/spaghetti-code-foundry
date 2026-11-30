@@ -558,7 +558,7 @@ describe("self-update: the record", () => {
       await t.u.tick(true);
       expect(t.u.view().update).toEqual({ waiting: false, text: "Self-update is stopped: self-update.json in the data folder could not be read. Check the checkout (git status, git log), then delete the file." });
       expect(readFileSync(f.file, "utf8")).toBe(text);
-      expect(startGuard(() => {}, { file: f.file }).pending()).toBeUndefined();
+      expect(startGuard(() => {}, { file: f.file }).pending()).toBe("unknown");
     }
   });
 
