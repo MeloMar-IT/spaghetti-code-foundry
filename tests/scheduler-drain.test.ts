@@ -64,6 +64,27 @@ describe("Scheduler.drain", () => {
   });
 });
 
+describe("Scheduler held", () => {
+  const dirs: string[] = [];
+  afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
+
+  it.each(["resolves", "rejects"])("starts nothing until the promise %s", async (how) => {
+    const tmp = mkdtempSync(join(tmpdir(), "held-"));
+    dirs.push(tmp);
+    const repo = join(tmp, "repo");
+    mkdirSync(repo);
+    let end!: () => void;
+    const held = new Promise<void>((ok, fail) => (end = how === "resolves" ? ok : () => fail(new Error("no"))));
+    const s = new Scheduler({ runsDir: join(tmp, "runs"), queueFile: join(tmp, "queue.json"), config: () => ConfigSchema.parse({}), held });
+    const id = s.submit({ kind: "run", flow: parseFlow('name: quick\nworkspace: inplace\nsteps:\n  - {id: a, type: shell, run: "true"}\n'), task: "t", repo, vars: {} }, { source: "ui" });
+    expect(s.queue().pending.map((p) => p.runId)).toEqual([id]);
+    end();
+    await held.catch(() => {});
+    expect(s.queue().pending).toEqual([]);
+    await s.idle();
+  });
+});
+
 describe("Scheduler.interrupt", () => {
   const dirs: string[] = [];
   const watched = new Watched();

@@ -9,6 +9,7 @@ import { pageViews } from "../views.js";
 import { createLog } from "../run-output.js";
 import { evidenceRecordSection } from "../run-evidence.js";
 import { contextSourcesSection } from "../run-sources.js";
+import { testTimesSection } from "../run-test-times.js";
 import { skillsCard } from "../run-skills.js";
 import { dialogOpen, keepScroll, poller } from "../live.js";
 import { decisionDialog } from "../run-dialogs.js";
@@ -303,7 +304,7 @@ export function renderMyRun(main, runId, { a = api, ask = confirmDialog, decide 
   const answerBox = h("div", {}, givenBox, answerForm);
   answerForm.hidden = true;
   const timeline = createTimeline({ runId, admin: false, a });
-  const evidence = evidencePanel({ record: evidenceRecordSection({ load: () => a.evidence(runId), admin: false, runId }), sources: contextSourcesSection({ load: () => a.context(runId), admin: false, runId }) });
+  const evidence = evidencePanel({ record: evidenceRecordSection({ load: () => a.evidence(runId), admin: false, runId }), sources: contextSourcesSection({ load: () => a.context(runId), admin: false, runId }), tests: testTimesSection({ load: () => a.runTestTimes(runId) }) });
   const tabs = createTabs([
     { id: "progress", label: "Progress", aliases: ["overview"], ...progressPanel({ admin: false, extra: answerBox, request: createRequestBox({ a, runId, readOnly }) }) },
     { id: "diff", label: "What changed", aliases: ["changes"], ...changesPanel({ view: diffView, none: NO_CHANGES, load: () => a.diff(runId) }) },

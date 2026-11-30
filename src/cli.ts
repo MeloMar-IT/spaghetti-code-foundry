@@ -34,7 +34,9 @@ import { fileURLToPath } from "node:url";
 import { dirname } from "node:path";
 import { buildStamp, restartOnNewBuild, supervise } from "./supervise.js";
 import { confirmStart, startGuard } from "./self-update-state.js";
+import { loadPerCore } from "./ops/governor.js";
 import { SelfUpdater } from "./self-update.js";
+import { watcherTestCmds } from "./self-update-tests.js";
 import { stuckRuns } from "./server/stuck-runs.js";
 import { withSignal } from "./release/git.js";
 import { reportDockerApi } from "./test-env-report.js";
@@ -124,6 +126,7 @@ Usage:
   scf delivery verify <run-id> [--json] [--public-key f]   Check the delivery contracts of a run against the trusted key (offline)
   scf delivery public-key                        Print the configured signing key as an allowed_signers line
   scf doctor [--simple] [--need node] [--json]   Check what this computer needs; plain words with --simple
+  scf update retry [<commit>]                    Try a failed self-update again (clears the failed mark of that commit)
   scf service install|uninstall|status        Keep \`scf serve\` running as a macOS login agent
   scf login | logout | whoami                    Sign the command line in to a running Foundry
   scf <area> <action> … [--json]                 Everything the web interface can do, as commands. Areas: runs, turn,
@@ -511,8 +514,9 @@ async function main(argv: string[]): Promise<number> {
         delete process.env.SCF_SUPERVISED;
         delete process.env.SCF_NO_OPEN;
         delete process.env.SCF_START_GUARD;
+        delete process.env.SCF_START_RETRY;
         const say = (m: string) => process.stdout.write(`${new Date().toISOString()} ${m}\n`);
-        return supervise(fileURLToPath(import.meta.url), process.argv.slice(2), say, startGuard(say));
+        return supervise(fileURLToPath(import.meta.url), process.argv.slice(2), say, startGuard(say, { load: () => loadPerCore().load1 }));
       }
       const stamp = buildStamp(dirname(fileURLToPath(import.meta.url)));
       // Before the server listens: the watchers start with it.
@@ -529,6 +533,8 @@ async function main(argv: string[]): Promise<number> {
         dev: values.dev === true,
         runsDir: resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs")),
         log,
+        // the start of a new version is confirmed first: resumed runs and watchers wait, so a busy start is not rolled back
+        afterListen: (url) => confirmStart(url, { stamp, log }),
       });
       const n = ctx.config().watchers.filter((w) => w.enabled).length;
       process.stdout.write(`Spaghetti Code Foundry → ${url}\n  repo: ${repo}\n  data: ${FACTORY_HOME}\n  watchers: ${n}\n${values.dev ? `  gallery: ${url}/gallery/\n` : ""}  Ctrl+C to stop\n`);
@@ -555,7 +561,9 @@ async function main(argv: string[]): Promise<number> {
           return { runs: s.runs, all: s.active > 0 && s.runs.length === s.active };
         },
         interrupt: (ids) => ctx.scheduler.interrupt(ids),
+        fileStory: (s) => ctx.watchers.updateStory(s),
         busyChanged: () => void gate.publish(),
+        projectTestCmds: () => watcherTestCmds(ctx.config().watchers, ctx.config().self_update.repo),
       });
       // before a push, merge or release step (or the updater) starts, the watchdog can see it
       const gate = createRestartGate({ dir: dataDir(), uncuttable: () => uncuttableRuns(ctx.scheduler), updating: () => updater.busy(), log: ctx.opts.log ?? log });
@@ -622,7 +630,6 @@ async function main(argv: string[]): Promise<number> {
         beat: () => void gate.publish(),
         log: ctx.opts.log ?? log,
       });
-      void confirmStart(url, { stamp, log });
       updater.start();
       return new Promise<number>(() => {}); // run until killed
     }
@@ -777,6 +784,11 @@ async function main(argv: string[]): Promise<number> {
     case "components": {
       const { componentsCommand } = await import("./promotion/cli.js");
       return componentsCommand(positionals.slice(1), (line) => void process.stdout.write(line + "\n"));
+    }
+
+    case "update": {
+      const { updateCommand } = await import("./self-update-cli.js");
+      return updateCommand(positionals.slice(1), {}, (line) => void process.stdout.write(line + "\n"));
     }
 
     case "doctor": {

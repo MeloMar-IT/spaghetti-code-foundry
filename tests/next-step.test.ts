@@ -11,6 +11,8 @@ import { userWords } from "../src/server/next.js";
 import type { RunNextOptions } from "../src/next-step.js";
 import { blockerUrl, briefFailure, COMMENT_KINDS, REPORT_KINDS, reportFirst, commentFirst, commentText, firstLine, countQuestions, nextStep, nextStepEnv, releaseAtFor, releaseWatchersFor, runClosedIssue, runNextStep, splitMade, trackingWatcher, type NextKind, type NextStep } from "../src/next-step.js";
 import { needsUser } from "../src/your-turn.js";
+import { RESTART_INTERRUPTED } from "../src/engine/running.js";
+import { finishedLine, labelLies } from "../src/queue/watcher.js";
 
 const run = (over: Partial<RunSummary> = {}) =>
   ({
@@ -712,6 +714,30 @@ describe("runNextStep: a story waiting for another story", () => {
   it("leaves the other wait steps alone", () => {
     expect(stoppedAt("wait_for_merge", []).kind).toBe("release");
     expect(stoppedAt("wait_for_area", []).kind).toBe("area_lock");
+  });
+});
+
+describe("a run the Foundry stopped for an update or a restart", () => {
+  const stopped = run({ status: "cancelled", reason: RESTART_INTERRUPTED, totalCostUsd: 1.5 });
+  const labels = { working: "factory:working", done: "factory:done", needsInfo: "factory:needs-info", waiting: "factory:waiting", failed: "factory:failed" } as Parameters<typeof labelLies>[3];
+
+  it("says so, and that it goes on after the restart when it is watched", () => {
+    const n = runNextStep(stopped, watched);
+    expect(n).toMatchObject({ kind: "cancelled", status: "stopped for an update or a restart", who: "Foundry" });
+    expect(n.text).toBe("The Foundry stopped the run for an update or a restart — nothing to do, it goes on after the restart.");
+    expect(runNextStep(stopped).text).toBe("The Foundry stopped the run for an update or a restart — resume the run on its page if you want it.");
+  });
+
+  it("leaves other cancels as they were", () => {
+    expect(runNextStep(run({ status: "cancelled" }), watched).text).toBe("The run was cancelled — nothing to do, it resumes at the next check.");
+    expect(runNextStep(stopped, { ...watched, retired: true })).toMatchObject({ why: "The run was cancelled", status: "cancelled" });
+  });
+
+  it("keeps the working label, and the watcher's log line says why it ended", () => {
+    expect(labelLies(labels.working, false, stopped, labels)).toBeUndefined();
+    expect(finishedLine(7, stopped, labels.working, "x: y")).toBe("#7 → stopped for an update or a restart; it goes on after the restart · $1.500 · label → factory:working");
+    expect(finishedLine(7, run({ status: "failed", totalCostUsd: 0 }), undefined, "x: y")).toBe("#7 → failed (x: y) · $0.000 · label → none");
+    expect(finishedLine(7, run({ status: "succeeded", totalCostUsd: 0 }), "factory:done")).toBe("#7 → succeeded · $0.000 · label → factory:done");
   });
 });
 

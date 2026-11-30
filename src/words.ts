@@ -34,6 +34,8 @@ export interface WordFacts {
   month?: boolean;
   /** `cancelled`: cancelled while stopped, so nothing continues the run. */
   ended?: boolean;
+  /** `cancelled`: the Foundry stopped the run for an update or a restart. */
+  restart?: boolean;
   /** `area_lock`: the run waits for the develop branch (its merge turn), not for a code area. */
   develop?: boolean;
 }
@@ -150,8 +152,10 @@ const GLOSSARY: Record<NextKind, Words> = {
   running: { status: "working", help: "The Foundry is working on it right now. Nothing to do — you can follow it on the run page." },
   interrupted: { status: "interrupted", help: "The run was cut off, for example by a restart of the server. A watched issue, and a chore, CI, pull request, release-build or pre-check run that a watcher started, resumes by itself at the next check; any other run you resume on its page." },
   cancelled: {
-    status: (f) => (f.ended ? "cancelled — nothing to do" : "cancelled"),
-    help: (f) => (f.ended
+    status: (f) => (f.ended ? "cancelled — nothing to do" : f.restart ? "stopped for an update or a restart" : "cancelled"),
+    help: (f) => (f.restart
+      ? "The Foundry stopped the run to install an update or to restart. A watched issue goes on by itself after the restart, any other run you resume on its page if it did not go on."
+      : f.ended
       ? "Someone cancelled the run while it was stopped, so nothing continues it. Nothing to do — resume it on its page if you still want the work."
       : "Someone cancelled the run. A watched issue resumes by itself at the next check, any other run you resume on its page if you still want it."),
   },

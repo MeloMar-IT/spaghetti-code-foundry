@@ -9,6 +9,7 @@ import { runDiff } from "../engine/diff.js";
 import { readTranscript } from "../engine/transcript.js";
 import { runContextView } from "./context-view.js";
 import { runEvidenceView } from "./evidence-view.js";
+import { runTestTimesView } from "./test-times-view.js";
 import { auditAction } from "../auth/audit.js";
 import type { User } from "../auth/users.js";
 import { briefInScope, callerWorkspaces, findScopedRepo, inWorkspaces, runInScope, userWorkspaces } from "./workspace-scope.js";
@@ -437,6 +438,7 @@ export const runRoutes: Route = async (ctx, req, res, seg, method, user) => {
   }
   if (action === "evidence" && !seg[3] && method === "GET") return send(res, 200, hide(runEvidenceView(s, admin))), true;
   if (action === "context" && !seg[3] && method === "GET") return send(res, 200, hide(runContextView(s, admin, new Date().toISOString()))), true;
+  if (action === "test-times" && !seg[3] && method === "GET") return send(res, 200, hide(runTestTimesView(s, admin))), true;
   if (action === "transcript" && method === "GET") {
     const n = Number(seg[3]);
     const rec = s.history[n];
