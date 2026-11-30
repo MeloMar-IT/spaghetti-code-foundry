@@ -293,8 +293,8 @@ export const CERTAINTY_WORDS = {
 export const NEEDS = { "product-help": "doc", status: "state", troubleshooting: "state", "guided-resolution": "state" };
 
 const STEP_LINK = /^(#\/runs\/[^/?#]+)\?step=\d{1,4}$/;
-/** The id of a source that is an excerpt of a log: another place of a file, not another view of the same fact. */
-const EXCERPT_ID = /^(log|tests)-[0-9a-f]{10}$/;
+/** The id of a source that is an excerpt of a log or a workspace: another place or part, not another view of the same fact. */
+const EXCERPT_ID = /^(log|tests|tool-workspace-(status|diff|log)|tool-read-file)-[0-9a-f]{10}$/;
 
 /**
  * A link to a page of this interface, or null: `to` must be an address of the form the Foundry uses, without a

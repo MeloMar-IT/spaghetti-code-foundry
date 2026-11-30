@@ -9,7 +9,7 @@ import { switchStories, type Mute } from "../src/monitor/guard.js";
 import { Monitor, type MonitorDeps } from "../src/monitor/monitor.js";
 import { repairsSince } from "../src/monitor/repair-log.js";
 import { Reporter } from "../src/monitor/report.js";
-import { markerFor } from "../src/monitor/story.js";
+import { markerFor, markerHash } from "../src/monitor/story.js";
 import { fileUpdateStory } from "../src/monitor/update-story.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { WatcherManager } from "../src/queue/watchers.js";
@@ -17,7 +17,7 @@ import { SelfUpdater } from "../src/self-update.js";
 import { loadUpdateState, saveUpdateState, type UpdateState } from "../src/self-update-state.js";
 import { fakeGithub } from "./helpers/fake-github.js";
 
-// A self-update whose tests failed three times on one commit becomes one bug story, with the fake gh.
+// A self-update whose tests failed three times on one commit asks first, and becomes one bug story, with the fake gh.
 const T0 = new Date(2026, 9, 1, 12, 0, 0);
 const TARGET = "acme/app";
 const NAMES: Names = { target: TARGET, users: ["Jane Doe"], emails: ["jane@acme.example"], repos: [], watchers: [], complete: true };
@@ -110,19 +110,24 @@ describe("the automatic story of a self-update whose tests fail (monitor checks)
   };
   const storiesFor = (commit: string) => gh.createdBodies().filter((b) => b.body.includes(markerFor(`self-update|test|${commit}`)));
 
-  it("files one story at the second check after the third failed try, and no more for the same commit", async () => {
+  /** An admin presses "Approve" on the finding of this commit. */
+  const approve = async (m: Monitor, commit: string) => {
+    clock += 6;
+    return m.storyNow(markerHash(`self-update|test|${commit}`), "admin-1");
+  };
+
+  it("asks first: no story by itself, one when it is approved, and no more for the same commit", async () => {
     const m = monitor();
     const a = sha("a");
     state = { retry: { commit: a, tries: 1, at: at(0).toISOString() } };
     await check(m);
     state = { retry: { commit: a, tries: 2, at: at(clock).toISOString() } };
     await check(m);
-    expect(gh.createdBodies()).toHaveLength(0);
 
     failTries(a);
-    await check(m); // the first check that sees the third failure: the problem must last
+    for (let i = 0; i < 3; i++) await check(m);
     expect(gh.createdBodies()).toHaveLength(0);
-    await check(m); // the second check in a row
+    expect(await approve(m, a)).toMatchObject({ ok: true, made: true });
     expect(storiesFor(a)).toHaveLength(1);
     const body = gh.createdBodies()[0]!.body;
     expect(body).toContain("tests/a.test.ts > adds numbers");
@@ -134,20 +139,20 @@ describe("the automatic story of a self-update whose tests fail (monitor checks)
     await check(m);
     failTries(a);
     for (let i = 0; i < 3; i++) await check(m);
+    expect(await approve(m, a)).toEqual({ ok: false, code: "exists" });
     expect(gh.createdBodies()).toHaveLength(1);
   });
 
-  it("files a second story for a new commit that fails three times", async () => {
+  it("gives a new commit that fails three times its own story", async () => {
     const m = monitor();
     const a = sha("a");
     const b = sha("b");
     failTries(a);
     await check(m);
-    await check(m);
-    expect(gh.createdBodies()).toHaveLength(1);
+    await approve(m, a);
     failTries(b);
     await check(m);
-    await check(m);
+    expect(await approve(m, b)).toMatchObject({ ok: true, made: true });
     expect(gh.createdBodies()).toHaveLength(2);
     expect(storiesFor(b)).toHaveLength(1);
   });
@@ -273,7 +278,8 @@ describe("a self-update files its own bug story", () => {
   it.each(["self-update", "monitor"])("creates one issue when both file at once and the %s is first", async (first) => {
     const release = gh.hold("labels=bug");
     const byUpdate = () => file();
-    const byMonitor = () => reporter().report([owed()], T0, () => {});
+    // the monitor side is an admin's "Approve": its own check makes no story for a finding that asks first
+    const byMonitor = () => reporter().storyNow([owed()], fingerprint, T0, "admin-1", () => {});
     const one = (first === "monitor" ? byMonitor : byUpdate)();
     const two = (first === "monitor" ? byUpdate : byMonitor)();
     await vi.waitFor(() => expect(gh.ghLog()).toContain("labels=bug"), { timeout: 5000 });
@@ -303,9 +309,12 @@ describe("a self-update files its own bug story", () => {
   it("logs one line per check, with the number of stories filed", async () => {
     const lines: string[] = [];
     const m = monitor({ log: (l) => lines.push(l) });
-    for (let i = 0; i < 3; i++) await m.tick(true);
+    for (let i = 0; i < 2; i++) await m.tick(true);
+    expect(await m.storyNow(markerHash(fingerprint), "admin-1")).toMatchObject({ ok: true, made: true }); // "Approve"
+    await m.tick(true);
     expect(lines.filter((l) => l.includes("] check: "))).toEqual([
       "[mon] check: 1 findings (1 new), 0 bug stories filed",
+      "[mon] check: 1 findings (0 new), 0 bug stories filed",
       "[mon] check: 1 findings (0 new), 1 bug stories filed",
       "[mon] check: 1 findings (0 new), 0 bug stories filed",
     ]);

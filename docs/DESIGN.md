@@ -2209,11 +2209,28 @@ checks `main` of the named repository, builds and tests the new commit in a git 
 the active runs are done installs that exact commit in place (`git merge --ff-only`, `npm ci` if
 the lock file changed, `npm run build`). It writes a journal first (`self-update.json`, `pending`
 with phase `apply`, then `installed` with the build stamp) and exits with the restart code. The
+supervisor's own code is versioned by `supervisorCode()` (`src/supervise.ts`: a hash over the built
+files in `SUPERVISOR_FILES`). After an update that changed it, the server asks for one more restart
+(`restartForNewSupervisor`), and the running supervisor (`selfRestart()` in `src/self-update-state.ts`
+decides when it may) starts the new one as a child with the `FACTORY_SUPERVISOR_RELAY` marker. The
+child says `ready` over IPC and waits for `go`; the parent then only waits for it, so the pid stays.
+A child that is not ready in 30 seconds, or ends early, is stopped and the parent keeps running (exit
+code 76 asks the original for a further renewal). The startup code is in `src/supervisor-start.ts`,
+so changes to it count as supervisor changes. The
 supervisor guards the first start after an install: it reads the journal, finishes going back
 when an install was cut off, and puts the previous commit back once when the server stops or
 does not confirm in time. The new server confirms with `GET /api/ready` (loopback only) after it
-checked that `HEAD` and its build stamp are those of the install. A failed go-back is a terminal
-state (`failed.backOk = false`) that a person must repair. The monitor reads the same file. The release check (`release-daily` `verify`) writes `tested-v2/<key>` (the folder `TESTED_DIR` in `src/self-update-tests.ts`; the old `tested/` is no longer read), with `key` = `printf '%s\n%s\n' <tree> <cmd> | shasum | cut -c1-40`, as the one line `run <id>, <UTC time>, tree <sha>` only for a green run on a clean tree whose `HEAD^{tree}` did not change; self-update skips its test step only when the staged commit's tree and its own test command (alone or after `npm ci && `) match that exact line form, and runs the tests otherwise.
+checked that `HEAD` and its build stamp are those of the install. `confirmStart` asks every 5 s until
+the probe answers or 600 s (`MAX_HEALTH_MS`, the longest the supervisor waits) have passed; with a
+guarding supervisor it also waits while the record cannot be read. Under that supervisor the server
+holds its work (`holdStart`: no queued run, no watcher) while the record shows the `installed` phase,
+and releases it only when the start is confirmed or nothing is left to confirm (`confirmHeldStart`,
+`releaseStartHold`); the 60 s limit of the `afterListen` wait does not end this hold. The supervisor
+reads an unreadable record as `"unknown"` (`StartGuard.pending`), not as healthy, and keeps watching;
+once it can be read again, at least `GRACE_MS` (30 s) is left. Before the server confirms, and before
+the supervisor stops it for a timeout, each takes the exclusive claim file
+`self-update.json.claim-<to>-<stamp>` (`src/self-update-claim.ts`, `claimStart`); only one wins. A failed go-back is a terminal
+state (`failed.backOk = false`) that a person must repair. The monitor reads the same file. The release check (`release-daily` `verify`) writes `tested-v2/<key>` (the folder `TESTED_DIR` in `src/self-update-tests.ts`; the old `tested/` is no longer read), with `key` = `printf '%s\n%s\n' <tree> <cmd> | shasum | cut -c1-40`, as the one line `run <id>, <UTC time>, tree <sha>` only for a green run on a clean tree whose `HEAD^{tree}` did not change; self-update skips its test step only when the staged commit's tree matches that exact line form and the record's command passes `judgeTestCmd` (`src/self-update-tests.ts`): the updater's own step (alone or after `npm ci && `), or the project's configured test command (watcher `test_cmd` or `.claude-factory/config.yaml`) that runs that step once, joined only with an install or a build. `releaseRecord` gives the reason when it runs the tests. The release check also writes the record when it reuses a passed story result (the record names the original run), and every step gets the folder as `FACTORY_TESTED_DIR`.
 
 **The change feed (#868).** `FeedRecorder` (`src/server/feed.ts`) takes a snapshot of what exists every 5 seconds (`feedTickMs`), 20 ms after a run ends (`kick`), and before an answer when the last snapshot is over a second old (`fresh`). A snapshot holds, per object, a fingerprint and its sides (owner, workspace, and for a change request the workspace of its architect run). `diffFeed` (`src/feed.ts`) compares it with the last one and appends one record per added, changed or removed object, with its kind, id, time, and the sides before and after. The record never holds detail. A kind whose source throws keeps its old entries, so a failed read records no false removals. Records are pruned to the last 24 hours and the newest 10,000, never above 20,000; a pruned record moves `floor` up, and a cursor below `floor` gets `reset`.
 

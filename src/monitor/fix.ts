@@ -1,6 +1,7 @@
 import type { RunBrief, StepRecord } from "../engine/state.js";
 import { storyKey } from "./breaker.js";
 import { dayOf, type Finding, type StoryRef } from "./findings.js";
+import { REPAIR_FAILED } from "./repair-state.js";
 
 /**
  * Pure helpers for "did the fix work?": a story closed as completed waits for the update that has the fix, then the problem
@@ -57,10 +58,31 @@ export function triesOf(f: Pick<Finding, "tries" | "report">): number {
 
 /** The finding needs a person now: it is marked, still there, and no story is open or fixed in the target. */
 export function waitsForPerson(f: Finding, target: string | undefined): boolean {
-  if (!f.needsYou || f.gone || !target) return false;
+  if (!f.needsYou || f.gone) return false;
+  if (!target) return true; // "Try again" works without a target too
   const m = f.report;
   if (!m || !same(m.repo, target)) return true;
   return !!(m.closedAt || m.muted) && !m.fixedAt;
+}
+
+/**
+ * May an admin approve another bug story for a finding that asks first and has one? Yes when the problem came back after
+ * its story was closed as completed, or after "Try again" (no tries counted, the story closed and not fixed). Never past
+ * the two tries.
+ */
+export function mayFollow(f: Finding): boolean {
+  const m = f.report;
+  if (!m || triesOf(f) >= MAX_TRIES) return false;
+  if (m.closedAt && !m.muted && m.seenAfter) return true;
+  return f.tries === 0 && !!(m.closedAt || m.muted) && !m.fixedAt;
+}
+
+/** Does this finding wait for an approval? The caller checks that its detector asks first. */
+export function asksPerson(f: Finding, target: string | undefined): boolean {
+  if (f.gone || waitsForPerson(f, target)) return false;
+  // Without a target no story can be told apart: the finding asks.
+  if (!target || !f.report || !same(f.report.repo, target)) return true;
+  return mayFollow(f);
 }
 
 /** "Try again": the count starts anew and the finding no longer needs a person. */
@@ -158,7 +180,8 @@ export function checkFixes(findings: Finding[], o: FixOptions): { findings: Find
         r = { ...rest, seenAfter: stamp };
         events.push({ event: "came-back", finding: f, issue: r.issue });
       }
-    } else if (!r.seenAfter && !r.fixedAt) {
+    } else if (!r.seenAfter && !r.fixedAt && !(f.detector === REPAIR_FAILED && !f.gone)) {
+      // (An open repair-failed finding that was not found has lost its history: that is no work without the problem.)
       const worked = Math.min((r.workedMs ?? 0) + o.worked, Math.max(0, t - clock));
       r = { ...r, workedMs: worked };
       if (worked >= FIXED_AFTER_MS) {

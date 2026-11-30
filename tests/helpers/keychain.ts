@@ -5,7 +5,8 @@ import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { setKeychainBackendForTests } from "../../src/credentials/keychain.js";
 import { resetRedactCache } from "../../src/credentials/redact.js";
 import { fakeSecurity } from "../fixtures/fake-keychain-core.mjs";
-import { allowToolBin, standInBackend } from "./keychain-spawns.js";
+import { useDefaultKeychain } from "./default-keychain.js";
+import { allowToolBin,standInBackend } from "./keychain-spawns.js";
 
 const FAKE = resolve("tests/fixtures/fake-security.mjs");
 
@@ -51,7 +52,6 @@ function setUp(inProcess: boolean): FakeKeychain {
   chmodSync(bin, 0o755);
   const file = join(dir, "items.json");
   const log = join(dir, "calls.log");
-  const before = process.env.SCF_SECURITY_BIN;
   process.env.SCF_SECURITY_BIN = bin;
   process.env.FAKE_KEYCHAIN_FILE = file;
   process.env.FAKE_KEYCHAIN_LOG = log;
@@ -92,8 +92,7 @@ function setUp(inProcess: boolean): FakeKeychain {
     },
     remove: () => {
       setKeychainBackendForTests(standInBackend()); // outside vitest there is none
-      if (before === undefined) delete process.env.SCF_SECURITY_BIN;
-      else process.env.SCF_SECURITY_BIN = before;
+      useDefaultKeychain();
       delete process.env.FAKE_KEYCHAIN_FILE;
       delete process.env.FAKE_KEYCHAIN_LOG;
       delete process.env.FAKE_KEYCHAIN_FAIL;

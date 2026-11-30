@@ -6,6 +6,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished,
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { runFlow } from "../src/engine/runner.js";
 import { loadFlow } from "../src/flow/load.js";
+import { testedDir } from "../src/self-update-tests.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { planSkillRequest } from "../src/skills/request.js";
 import { steppedAsideFor, Watcher } from "../src/queue/watcher.js";
@@ -491,7 +492,7 @@ describe("gitflow pipeline", () => {
     expect(comment).not.toMatch(/^SKILL_REQUEST:/m);
   });
 
-  it("the daily release waits a short time for a test slot, then runs anyway", async () => {
+  it("the daily release never runs its tests without a test slot: it is postponed", async () => {
     issues(5);
     await watcher().tick();
     await settle();
@@ -501,9 +502,10 @@ describe("gitflow pipeline", () => {
       writeFileSync(join(gh.tmp, "test-slots", `slot-${n}`, "pid"), String(process.pid));
     }
     const flow = loadFlow("release-daily", gh.tmp).flow;
-    // the step waits five minutes at most and keeps a value that is set: a short one here
+    // the step waits strictly, 90 minutes at most, and keeps a wait that is set: a short one here
     const script = JSON.stringify(flow.steps.find((s) => s.id === "verify"));
-    expect(script).toContain('FACTORY_TEST_SLOT_WAIT_SEC=\\"${FACTORY_TEST_SLOT_WAIT_SEC:-300}\\"');
+    expect(script).toContain('FACTORY_TEST_SLOT_WAIT_SEC=\\"${FACTORY_TEST_SLOT_WAIT_SEC:-5400}\\"');
+    expect(script).toContain("export FACTORY_TEST_SLOT_STRICT=1");
     // the tests take a slot; only the build runs without one
     const verifyStep = flow.steps.find((s) => s.id === "verify")!;
     const lines = (verifyStep.type === "shell" ? verifyStep.run : "").split("\n");
@@ -516,11 +518,13 @@ describe("gitflow pipeline", () => {
       const r = await runFlow(flow, { task: "", repo: gh.tmp, runsDir: runsDir(), claudeBin, config, vars: { github_repo: REPO, test_cmd: "true" } });
       expect(r.status).toBe("succeeded");
       const verify = r.history.find((h) => h.id === "verify")!;
-      expect(verify.output).toContain("CHECKS: yes");
-      // it asked for a slot (so it is counted when one is free, and the governor's limit holds for it) and went on without one
+      expect(verify.output).toContain("waited 1 s for a test slot");
+      expect(verify.output).toMatch(/^POSTPONED:/m);
+      expect(verify.output).not.toContain("CHECKS:");
+      expect(r.history.map((h) => h.id)).not.toContain("release_pr");
       const log = readFileSync(join(r.runDir, "tests.log"), "utf8");
       expect(log).toContain("waiting for a free slot");
-      expect(log).toContain("no free slot after 1 s — running anyway");
+      expect(log).not.toContain("running anyway");
       expect(verify.durationMs).toBeLessThan(20_000);
     } finally {
       delete process.env.FACTORY_TEST_SLOT_WAIT_SEC;
@@ -577,7 +581,7 @@ describe("gitflow pipeline", () => {
     expect(log).toContain("Closes #5");
     expect(log).toContain("Spaghetti Code Foundry daily release check");
     // the green run left the checked record that self-update reads
-    const records = readdirSync(join(gh.tmp, "tested-v2")).map((n) => readFileSync(join(gh.tmp, "tested-v2", n), "utf8"));
+    const records = readdirSync(testedDir()).map((n) => readFileSync(join(testedDir(), n), "utf8"));
     expect(records.some((c) => new RegExp(`^run ${r.runId}, \\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\dZ, tree [0-9a-f]{40}\\n$`).test(c))).toBe(true);
     const red = await runFlow(flow, { task: "", repo: gh.tmp, runsDir: runsDir(), claudeBin, config, vars: { github_repo: REPO, test_cmd: "false" } });
     expect(red.status).toBe("succeeded");
@@ -609,7 +613,7 @@ describe("gitflow pipeline", () => {
     const reused = again.history.find((h) => h.id === "verify")!.output;
     expect(reused).toContain("not run again");
     expect(reused).toContain("CHECKS: yes");
-  });
+  }, 180_000); // a pipeline run and four release runs: about 35 s alone, over the 60 s default on a busy machine
 
   it("creates the release pull request as a draft when the checks fail", async () => {
     issues(5);
@@ -640,7 +644,7 @@ describe("gitflow pipeline", () => {
       const check = gh.comments().find((c) => c.issue === 99 && c.body.includes("daily release check"))!;
       expect(check.body).toContain("did not finish in time");
       expect(check.body).not.toContain("⚠ **Checks failed**");
-      const tested = join(gh.tmp, "tested-v2");
+      const tested = testedDir();
       const records = existsSync(tested) ? readdirSync(tested).map((n) => readFileSync(join(tested, n), "utf8")) : [];
       expect(records.some((c) => c.includes(`run ${r.runId},`))).toBe(false);
     } finally {

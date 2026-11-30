@@ -54,7 +54,7 @@ describe("known scenarios: the cause is the product's own explanation", () => {
 
   it("a cause a model wrote is a hypothesis, never confirmed", () => {
     const d = diagnose(RUN_FAILED, failed('step "tests" failed: exit code 1', "admin", { kind: "code", why: "the tests still fail after the fixes", by: "small" }))!;
-    expect(d).toMatchObject({ cause: "A problem in the code. The tests still fail after the fixes.", confirmed: false });
+    expect(d).toMatchObject({ cause: "A problem in the code. Its command ended with an error: the tests still fail after the fixes.", confirmed: false });
     expect(d.missing[0]).toContain("written by a model");
     const s = source(d, RUN_FAILED);
     expect(s).toMatchObject({ uncertain: true, title: "Diagnosis of run of the flow deliver (cause not confirmed)" });
@@ -277,11 +277,12 @@ describe("diagnoses on a server", () => {
 
   it("another account's run gets no diagnosis, whatever the page says; an administrator gets it; at most two per question", () => {
     const forged = liveEvidence(started.ctx, input(ann, "user", "#/runs/run-bob-1"));
-    expect(JSON.stringify(forged)).not.toMatch(/run-bob-1|bobs-flow|longer than its time limit/);
+    expect(JSON.stringify(forged)).not.toMatch(/run-bob-1|bobs-flow|took too long|its time limit/);
     expect(forged.filter((s) => s.id.startsWith("diagnosis-")).length).toBeLessThanOrEqual(DIAGNOSES);
     expect(diagnoses(ann, "admin", "#/runs/run-bob-1").map((s) => s.ref)).not.toContain("diagnosis · run run-bob-1 · #/runs/run-bob-1");
     const [bobs] = diagnoses(admin, "admin", "#/runs/run-bob-1");
-    expect(bobs!.excerpt).toContain("it ran longer than its time limit".replace(/^i/, "I"));
+    expect(bobs!.excerpt).toContain("The step tests took too long");
+    expect(bobs!.excerpt).toContain("reached its time limit");
     const many = liveEvidence(started.ctx, { ...input(admin, "admin"), context: { page: "#/runs", entities: ["run-ann-known", "run-ann-odd", "run-bob-1"].map((id) => ({ kind: "run", id })) } as never });
     expect(many.filter((s) => s.id.startsWith("diagnosis-"))).toHaveLength(DIAGNOSES);
     expect(many.length).toBeLessThanOrEqual(8);
