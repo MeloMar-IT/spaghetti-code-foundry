@@ -1,0 +1,5 @@
+/* The fonts of the reference mockups, served by this server. Licences are beside the files. */
+@font-face { font-family: "Open Sans"; src: url("/layouts/fonts/OpenSans-Variable.ttf") format("truetype"); font-weight: 300 800; font-display: swap; }
+@font-face { font-family: "Noto Serif"; src: url("/layouts/fonts/NotoSerif-Variable.ttf") format("truetype"); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: "DejaVu Sans"; src: url("/layouts/fonts/DejaVuSans.ttf") format("truetype"); font-display: swap; }
+@font-face { font-family: "DejaVu Sans Mono"; src: url("/layouts/fonts/DejaVuSansMono.ttf") format("truetype"); font-display: swap; }
