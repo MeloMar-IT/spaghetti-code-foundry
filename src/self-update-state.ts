@@ -227,10 +227,25 @@ function stepEnv(): NodeJS.ProcessEnv {
   return { ...env, CI: "1" };
 }
 
+export interface StepResult {
+  ok: boolean;
+  output: string;
+  killed?: boolean;
+  timedOut?: true;
+  /** The exit code (null: ended by a signal); not there when the step could not be started. */
+  code?: number | null;
+  /** With a start mark: whether the step printed it. */
+  started?: boolean;
+  /** With a start mark: the time from the start of the step to the mark, or to its end when the mark never came. */
+  waitedMs?: number;
+}
+
 /** Runs a step in its own process group. Never throws. `output` is the tail of stdout and stderr. */
-export function runStep(step: UpdateStep, cwd: string): Promise<{ ok: boolean; output: string; killed?: boolean; timedOut?: true }> {
+export function runStep(step: UpdateStep, cwd: string): Promise<StepResult> {
   return new Promise((done) => {
     const mark = killed;
+    const spawnedAt = Date.now();
+    let markedAt: number | undefined;
     let output = "";
     let child: ChildProcess;
     const runWaitDir = step.waitDir ? newRunWaitDir(step.waitDir) : undefined;
@@ -243,7 +258,7 @@ export function runStep(step: UpdateStep, cwd: string): Promise<{ ok: boolean; o
       });
     } catch (e) {
       if (runWaitDir) rmSync(runWaitDir, { recursive: true, force: true });
-      return done({ ok: false, output: String((e as Error).message) });
+      return done({ ok: false, output: String((e as Error).message), ...(step.startMark ? { started: false, waitedMs: 0 } : {}) });
     }
     running.add(child);
     const take = (b: Buffer) => { output = (output + b.toString()).slice(-20_000); };
@@ -268,12 +283,11 @@ export function runStep(step: UpdateStep, cwd: string): Promise<{ ok: boolean; o
     };
     deadline(finder ? (step.waitMs ?? 0) + own : own);
     if (finder) {
-      let started = false;
       child.stdout?.on("data", (b: Buffer) => {
         const text = finder.push(b.toString());
         if (text) output = (output + text).slice(-20_000);
-        if (!started && finder.found()) {
-          started = true;
+        if (markedAt === undefined && finder.found()) {
+          markedAt = Date.now();
           clearTimeout(timer);
           deadline(own);
         }
@@ -282,16 +296,20 @@ export function runStep(step: UpdateStep, cwd: string): Promise<{ ok: boolean; o
       child.stdout?.on("data", take);
     }
     child.stderr?.on("data", take);
-    const end = (ok: boolean, extra = "") => {
+    const end = (ok: boolean, extra = "", code?: number | null) => {
+      const waited = finder ? { started: markedAt !== undefined, waitedMs: (markedAt ?? Date.now()) - spawnedAt } : {};
       if (finder) output = (output + finder.rest()).slice(-20_000);
       if (step.slotsDir && child.pid) freeSlots(step.slotsDir, child.pid);
       clearTimeout(timer);
       running.delete(child);
       if (runWaitDir) rmSync(runWaitDir, { recursive: true, force: true });
-      done({ ok, output: output + extra, ...(killed !== mark ? { killed: true } : {}), ...(timedOut && !ok ? { timedOut: true as const } : {}) });
+      done({
+        ok, output: output + extra, ...(killed !== mark ? { killed: true } : {}), ...(timedOut && !ok ? { timedOut: true as const } : {}),
+        ...(code !== undefined ? { code } : {}), ...waited,
+      });
     };
     child.on("error", (e) => end(false, `\n${e.message}`));
-    child.on("close", (code) => end(code === 0));
+    child.on("close", (code) => end(code === 0, "", code));
   });
 }
 

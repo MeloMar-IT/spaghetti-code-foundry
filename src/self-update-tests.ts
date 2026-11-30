@@ -196,22 +196,53 @@ export function watcherTestCmds(watchers: readonly Pick<WatcherConfig, "github_r
   return [...new Set(cmds.filter((c) => c !== "" && c !== "auto" && c.length <= 1000 && !/[\r\n]/.test(c)))];
 }
 
-/** The same step, run through tools/test-slot; it prints a start mark right before the command starts. */
+/** The longest wait of the self-update's tests for a test slot; past it they are postponed. */
+export const SELF_UPDATE_SLOT_WAIT_SEC = 5400;
+
+const DEFAULT_SLOTS = 2;
+
+/** `v` as a number of test slots: a whole number of 1 or more; else undefined. */
+function slotCount(v: string | undefined): number | undefined {
+  return v !== undefined && /^\d{1,3}$/.test(v) && Number(v) >= 1 ? Number(v) : undefined;
+}
+
+/** The slot count of the self-update's tests: the smallest `test_slots` of 1 or more of the enabled watchers, else the server's
+ *  FACTORY_VAR_TEST_SLOTS when it is 1 or more, else 2. Never 0: the whole suite never runs without a slot. Never throws. */
+export function configuredTestSlots(
+  watchers: ReadonlyArray<{ enabled?: boolean; vars?: Record<string, string> }>,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const counts = watchers
+    .filter((w) => w.enabled)
+    .map((w) => slotCount(w.vars?.test_slots))
+    .filter((n): n is number => n !== undefined);
+  return counts.length ? Math.min(...counts) : (slotCount(env.FACTORY_VAR_TEST_SLOTS) ?? DEFAULT_SLOTS);
+}
+
+/** True when tools/test-slot gave no slot and so never started the command (exit 75 before the start mark). */
+export function slotPostponed(r: { ok: boolean; killed?: boolean; timedOut?: boolean; code?: number | null; started?: boolean }): boolean {
+  return !r.ok && !r.killed && !r.timedOut && r.code === 75 && r.started === false;
+}
+
+/** The same step, run through tools/test-slot in strict mode (never without a slot); it prints a start mark right before the command starts. */
 export function slotStep(
   step: UpdateStep,
   o: { tool: string; slotsDir: string; waitDir?: string; slots?: number; waitSec?: number; pollMs?: number },
 ): UpdateStep {
   const mark = `scf-tests-start-${randomBytes(8).toString("hex")}`; // letters, digits and "-" only: safe inside the shell text
-  const waitSec = o.waitSec ?? 900;
+  const waitSec = o.waitSec ?? SELF_UPDATE_SLOT_WAIT_SEC;
+  // 0 would mean "no limit" to test-slot, which skips the slot even in strict mode
+  const slots = o.slots !== undefined && Number.isInteger(o.slots) && o.slots >= 1 ? o.slots : DEFAULT_SLOTS;
   return {
     ...step,
     cmd: "node",
     args: [o.tool, o.slotsDir, "sh", "-c", `echo ${mark}; exec "$@"`, "sh", step.cmd, ...step.args],
     env: {
       ...step.env,
-      FACTORY_VAR_TEST_SLOTS: String(o.slots ?? 2),
+      FACTORY_VAR_TEST_SLOTS: String(slots),
       FACTORY_TEST_SLOT_WAIT_SEC: String(waitSec),
       FACTORY_TEST_SLOT_POLL_MS: String(o.pollMs ?? 2000),
+      FACTORY_TEST_SLOT_STRICT: "1",
     },
     waitMs: waitSec * 1000,
     startMark: mark,

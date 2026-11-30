@@ -5,7 +5,9 @@ import { loadRepoVars, type SelfUpdateConfig } from "./config.js";
 import { redactText } from "./credentials/redact.js";
 import { cleanLine } from "./errors.js";
 import type { UpdateStoryResult } from "./monitor/update-story.js";
-import { TESTED_DIR, detectTestCmd, failingTests, releaseRecord, slotStep, updaterCmds } from "./self-update-tests.js";
+import {
+  SELF_UPDATE_SLOT_WAIT_SEC, TESTED_DIR, detectTestCmd, failingTests, releaseRecord, slotPostponed, slotStep, updaterCmds,
+} from "./self-update-tests.js";
 import {
   addReport, branchOf, DEFAULT_STEPS, foundryDir, git, headOf, isClean, killSteps, loadUpdateState, readVersion, rollBack, runStep, short, START_TRIES, TEST_TRIES, updateFile, updateState,
   type FailStage, type UpdateState, type UpdateStep,
@@ -26,7 +28,7 @@ const RETRY_WAIT_MS = 20 * 60_000;
 export const MAX_STORY_WAIT_MS = 6 * 3_600_000;
 
 export type UpdateReason = "broken_state" | "needs_repair" | "not_git" | "unsupervised" | "wrong_repo" | "unreachable"
-  | "not_main" | "local_changes" | "no_fast_forward" | "failed_before" | "building" | "runs" | "retry_wait" | "calm_wait" | "needs_restart";
+  | "not_main" | "local_changes" | "no_fast_forward" | "failed_before" | "building" | "runs" | "retry_wait" | "slot_wait" | "calm_wait" | "needs_restart";
 
 /** An active run that makes no progress: it waits for a code-area lock, or nothing of it changed for a long time. */
 export interface StuckRun {
@@ -57,6 +59,8 @@ export interface UpdaterOptions {
   fileStory?: (state: UpdateState) => Promise<UpdateStoryResult>;
   /** The test commands configured for the repository outside its code (the watchers). A throw means: run the tests. */
   projectTestCmds?: () => readonly string[];
+  /** How many test slots the tests of an update share with the other test runs (1 or more). Default 2. */
+  testSlots?: () => number;
   // for tests:
   testCmd?: (cwd: string) => Promise<string | undefined> | string | undefined;
   slot?: { waitSec?: number; slots?: number; pollMs?: number } | false;
@@ -123,6 +127,8 @@ export class SelfUpdater {
   /** Since when a drained update with no active run waits for a calm machine, and for which commit. */
   private busySince?: { commit: string; at: number };
   private lastAhead = "";
+  /** Why the last postponed tests did not start, and how long they waited. */
+  private postponed = { cause: "no test slot came free", waitedMs: 0 };
 
   constructor(private o: UpdaterOptions) {
     this.dir = o.dir ?? foundryDir();
@@ -211,7 +217,7 @@ export class SelfUpdater {
       this.noteStuck(s);
       if (!s.all) return;
     }
-    const now = Date.now();
+    const now = this.now();
     if (!force && !this.drained && now - this.lastCheck < (this.o.checkEveryMs ?? CHECK_EVERY_MS)) return;
     this.lastCheck = now;
 
@@ -233,6 +239,10 @@ export class SelfUpdater {
       const out = await this.stage(res.commit, res.try);
       if (this.stopped) return;
       if (!this.o.config().enabled) return this.set(undefined); // switched off while it built: no drain
+      if (out === "postponed") {
+        this.lastCheck = this.now(); // the wait can be longer than the check interval: the interval starts when it ends
+        return this.block("slot_wait", res.commit);
+      }
       if (out === "retry") this.block("retry_wait", res.commit);
       else if (out === "failed") {
         this.block("failed_before", res.commit);
@@ -414,7 +424,7 @@ export class SelfUpdater {
     this.runsCommit = undefined;
     const { state } = loadUpdateState(this.file);
     const text = this.text(reason, commit, state.failed);
-    this.update = { waiting: ["not_main", "local_changes", "no_fast_forward", "failed_before", "building", "runs", "retry_wait", "calm_wait", "needs_restart"].includes(reason), ...(commit ? { commit } : {}), text };
+    this.update = { waiting: ["not_main", "local_changes", "no_fast_forward", "failed_before", "building", "runs", "retry_wait", "slot_wait", "calm_wait", "needs_restart"].includes(reason), ...(commit ? { commit } : {}), text };
     const key = `${reason}|${commit ?? ""}`;
     if (key !== this.lastLogged) this.say(`self-update: ${text}`);
     this.lastLogged = key;
@@ -456,6 +466,8 @@ export class SelfUpdater {
       }
       case "calm_wait": return `An update is waiting (${sha}): it did not start in time on a busy machine; it is installed again once the machine is calm.`;
       case "needs_restart": return `An update is waiting (${sha}): stop and start the Foundry once, so that it can try this update again.`;
+      case "slot_wait":
+        return `An update is waiting (${sha}): its tests did not start, because ${this.postponed.cause} (waited ${spell(this.postponed.waitedMs)}). The Foundry tries again at a later check; this is not a failed try.`;
       case "failed_before": {
         const f = failed ?? loadUpdateState(this.file).state.failed;
         if (f?.stage === "start") return `An update is waiting (${sha}): ${this.startText(f)}`;
@@ -563,9 +575,10 @@ export class SelfUpdater {
 
   /**
    * Builds and tests `commit` in a separate worktree, as try `n`. "ok": it passed and `tested` is written. "retry": the tests failed and
-   * `retry` is written. "failed": `failed` is written. "stopped": `stop()` cut it off (no restart waits for it); the try is not counted.
+   * `retry` is written. "failed": `failed` is written. "postponed": no test slot could be taken, so the tests did not start and
+   * no result is written (try `n` is still to come). "stopped": `stop()` cut it off (no restart waits for it); the try is not counted.
    */
-  private async stage(commit: string, n: number): Promise<"ok" | "failed" | "retry" | "stopped"> {
+  private async stage(commit: string, n: number): Promise<"ok" | "failed" | "retry" | "postponed" | "stopped"> {
     try {
       updateState((s) => {
         s.tested = undefined;
@@ -610,10 +623,18 @@ export class SelfUpdater {
         }
         // the tests wait for a test slot, like the tests of stories; the tool is the running version's
         const run = name === "test" && this.o.slot !== false
-          ? slotStep(step, { tool: join(this.dir, "tools", "test-slot"), slotsDir: join(dirname(this.file), "test-slots"), waitDir: join(dirname(this.file), "test-slot-waits"), ...this.o.slot })
+          ? slotStep(step, {
+              tool: join(this.dir, "tools", "test-slot"), slotsDir: join(dirname(this.file), "test-slots"), waitDir: join(dirname(this.file), "test-slot-waits"),
+              slots: this.testSlots(), waitSec: SELF_UPDATE_SLOT_WAIT_SEC, ...this.o.slot,
+            })
           : step;
         const r = await runStep(run, this.stageDir());
         if (r.killed || this.stopped) return "stopped";
+        if (run !== step) {
+          if (slotPostponed(r)) return this.postpone(commit, r.output, r.waitedMs ?? 0);
+          const waited = r.waitedMs ?? 0;
+          if (r.started) this.say(`self-update: ${waited < 1000 ? "got a test slot at once" : `waited ${spell(waited)} for a test slot`}`);
+        }
         if (!r.ok) return fail(name, r.output, r.timedOut ? (run.timeoutMs ?? 10 * 60_000) : undefined);
       }
       updateState((s) => {
@@ -629,6 +650,23 @@ export class SelfUpdater {
         // the next staging removes what is left
       }
     }
+  }
+
+  private testSlots(): number {
+    try {
+      return this.o.testSlots?.() ?? 2;
+    } catch {
+      return 2;
+    }
+  }
+
+  /** The tests did not start for want of a slot: keeps why for the text, logs it and writes nothing to the record. */
+  private postpone(commit: string, output: string, waitedMs: number): "postponed" {
+    const unusable = output.split("\n").some((l) => l.startsWith("test-slot:") && l.includes("cannot be used"));
+    const cause = unusable ? "the test slots folder cannot be used" : "no test slot came free";
+    this.postponed = { cause, waitedMs };
+    this.say(`self-update: the tests of ${short(commit)} are postponed after waiting ${spell(waitedMs)} for a test slot: ${this.lines(output).at(-1) ?? cause}; this is not a failed try`);
+    return "postponed";
   }
 
   /** What the skip check needs, read before the install: the tree of `commit`, the test command the release check detects in a

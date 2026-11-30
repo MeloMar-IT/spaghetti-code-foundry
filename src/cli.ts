@@ -36,7 +36,7 @@ import { buildStamp, restartOnNewBuild, supervise } from "./supervise.js";
 import { confirmStart, startGuard } from "./self-update-state.js";
 import { loadPerCore } from "./ops/governor.js";
 import { SelfUpdater } from "./self-update.js";
-import { watcherTestCmds } from "./self-update-tests.js";
+import { configuredTestSlots, watcherTestCmds } from "./self-update-tests.js";
 import { stuckRuns } from "./server/stuck-runs.js";
 import { withSignal } from "./release/git.js";
 import { reportDockerApi } from "./test-env-report.js";
@@ -562,6 +562,7 @@ async function main(argv: string[]): Promise<number> {
         },
         interrupt: (ids) => ctx.scheduler.interrupt(ids),
         fileStory: (s) => ctx.watchers.updateStory(s),
+        testSlots: () => configuredTestSlots(ctx.config().watchers),
         busyChanged: () => void gate.publish(),
         projectTestCmds: () => watcherTestCmds(ctx.config().watchers, ctx.config().self_update.repo),
       });

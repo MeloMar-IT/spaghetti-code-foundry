@@ -1,10 +1,10 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { UpdateStoryResult } from "../src/monitor/update-story.js";
 import { addReport, DEFAULT_STEPS, loadUpdateState, runStep, saveUpdateState, type UpdateState } from "../src/self-update-state.js";
 import { tmpdir } from "node:os";
-import { fixture, removeFixtures, sha7, STEPS, updater } from "./helpers/self-update.js";
+import { fixture, removeFixtures, sha7, STEPS, updater, type Fx } from "./helpers/self-update.js";
 
 vi.setConfig({ testTimeout: 60_000 });
 afterEach(removeFixtures);
@@ -210,17 +210,22 @@ describe("self-update: the tests run in a test slot", () => {
     expect(existsSync(join(slots, "slot-1"))).toBe(false);
   });
 
-  it("runs the tests anyway when both slots are held and no wait is left", async () => {
+  it("counts a command that exits 75 after it started as a failed try", async () => {
     const f = fixture();
-    const slots = join(f.root, "data", "test-slots");
-    for (const n of ["slot-1", "slot-2"]) {
-      mkdirSync(join(slots, n), { recursive: true });
-      writeFileSync(join(slots, n, "pid"), String(process.pid));
-    }
-    const v2 = f.publish({ "test.sh": "# v2\nexit 0\n" });
-    const t = updater(f, { slot: { waitSec: 0, pollMs: 50 } });
+    const v2 = f.publish({ "test.sh": "exit 75\n" });
+    const t = updater(f);
     await t.u.tick(true);
-    expect(f.state().tested?.commit).toBe(v2);
+    expect(f.state().retry).toMatchObject({ commit: v2, tries: 1 });
+    expect(t.logs.some((l) => l.includes("postponed"))).toBe(false);
+  });
+
+  it("logs how long the tests waited for their slot", async () => {
+    const f = fixture();
+    f.publish({ "test.sh": "# v2\nexit 0\n" });
+    const t = updater(f);
+    await t.u.tick(true);
+    // a loaded machine can take more than a second to start the slot tool
+    expect(t.logs.filter((l) => /^self-update: (got a test slot at once|waited \d+ seconds? for a test slot)$/.test(l))).toHaveLength(1);
   });
 
   it("counts a test run that times out as a failed try", async () => {
@@ -234,6 +239,136 @@ describe("self-update: the tests run in a test slot", () => {
     expect(f.state().retry?.tries).toBe(1);
     expect(f.state().tested).toBeUndefined();
     expect(existsSync(f.stage)).toBe(false);
+  });
+});
+
+describe("self-update: no test slot, so the tests are postponed", () => {
+  const slotsOf = (f: Fx) => join(f.root, "data", "test-slots");
+  /** Holds the slots as a live process (this one). */
+  const hold = (f: Fx, ...numbers: number[]) => {
+    for (const n of numbers) {
+      mkdirSync(join(slotsOf(f), `slot-${n}`), { recursive: true });
+      writeFileSync(join(slotsOf(f), `slot-${n}`, "pid"), String(process.pid));
+    }
+  };
+  const free = (f: Fx) => rmSync(slotsOf(f), { recursive: true, force: true });
+  /** A new version whose tests leave a marker (outside the stage folder) when they run. */
+  const publish = (f: Fx, app = "v2") => {
+    const marker = join(f.root, `ran-${app}`);
+    const sha = f.publish({ "test.sh": `touch "${marker}"\nexit 0\n`, "app.txt": `${app}\n` });
+    return { sha, ran: () => existsSync(marker) };
+  };
+  const postponed = (logs: string[]) => logs.filter((l) => l.includes("are postponed"));
+
+  it("does not run the tests and counts no try; the same try runs when a slot is free", async () => {
+    const f = fixture();
+    const v2 = publish(f);
+    hold(f, 1, 2);
+    const t = updater(f);
+    await t.u.tick(true);
+    expect(v2.ran()).toBe(false);
+    expect(f.state().retry).toBeUndefined();
+    expect(f.state().tested).toBeUndefined();
+    expect(f.state().failed).toBeUndefined();
+    expect(t.drained).toBe(0);
+    expect(t.u.busy()).toBe(false);
+    expect(existsSync(f.stage)).toBe(false);
+    for (const n of [1, 2]) expect(readFileSync(join(slotsOf(f), `slot-${n}`, "pid"), "utf8")).toBe(String(process.pid));
+    expect(t.u.view().update).toMatchObject({ waiting: true, commit: v2.sha });
+    expect(t.u.view().update?.text).toMatch(new RegExp(`^An update is waiting \\(${sha7(v2.sha)}\\): its tests did not start, because no test slot came free \\(waited \\d+ seconds?\\)\\. The Foundry tries again at a later check; this is not a failed try\\.$`));
+    expect(postponed(t.logs)).toHaveLength(1);
+    expect(postponed(t.logs)[0]).toMatch(/are postponed after waiting \d+ seconds? for a test slot: test-slot: no free slot after 0 s .*not running; this is not a failed try$/);
+
+    free(f);
+    await t.u.tick(true);
+    expect(v2.ran()).toBe(true);
+    expect(f.state().tested?.commit).toBe(v2.sha);
+    expect(building(t.logs)).toEqual(Array(2).fill(`self-update: building and testing ${sha7(v2.sha)}`));
+  });
+
+  it("starts the next build one check interval after the postponement ended, also after a long wait", async () => {
+    const f = fixture();
+    const v2 = publish(f);
+    hold(f, 1, 2);
+    let clock = start;
+    let long = true;
+    const t = updater(f, {
+      now: () => clock,
+      checkEveryMs: 5 * MIN,
+      // the wait for the slot takes 90 minutes on the updater's clock (the slot count is asked right before the wait)
+      testSlots: () => {
+        if (long) clock += 90 * MIN;
+        return 2;
+      },
+    });
+    await t.u.tick();
+    expect(postponed(t.logs)).toHaveLength(1);
+    long = false;
+    free(f);
+    await t.u.tick();
+    clock += 5 * MIN - 1000;
+    await t.u.tick();
+    expect(building(t.logs)).toHaveLength(1);
+    expect(v2.ran()).toBe(false);
+    clock += 1000;
+    await t.u.tick();
+    expect(building(t.logs)).toHaveLength(2);
+    expect(f.state().tested?.commit).toBe(v2.sha);
+  });
+
+  it("keeps the try number after a failed try", async () => {
+    const f = fixture();
+    let clock = start;
+    const v2 = f.publish({ "test.sh": FAILING });
+    const t = updater(f, { now: () => clock });
+    await t.u.tick(true);
+    const retry = f.state().retry;
+    expect(retry?.tries).toBe(1);
+    clock += 20 * MIN;
+    hold(f, 1, 2);
+    await t.u.tick(true);
+    expect(postponed(t.logs)).toHaveLength(1);
+    expect(f.state().retry).toEqual(retry);
+    expect(f.state().failed).toBeUndefined();
+    free(f);
+    await t.u.tick(true);
+    expect(building(t.logs).slice(1)).toEqual(Array(2).fill(`self-update: building and testing ${sha7(v2)} (try 2 of 3)`));
+    expect(f.state().retry?.tries).toBe(2);
+  });
+
+  it("uses the configured number of slots, and never 0", async () => {
+    const f = fixture();
+    const v2 = publish(f);
+    hold(f, 1);
+    const one = updater(f, { testSlots: () => 1 });
+    await one.u.tick(true);
+    expect(postponed(one.logs)).toHaveLength(1);
+    hold(f, 2);
+    const none = updater(f, { testSlots: () => 0 });
+    await none.u.tick(true);
+    expect(postponed(none.logs)).toHaveLength(1);
+    expect(v2.ran()).toBe(false);
+    rmSync(join(slotsOf(f), "slot-2"), { recursive: true });
+    await updater(f, { testSlots: () => 2 }).u.tick(true);
+    expect(v2.ran()).toBe(true);
+  });
+
+  it("postpones when the slots folder cannot be used, and says so", async () => {
+    const f = fixture();
+    const v2 = publish(f);
+    writeFileSync(slotsOf(f), "a file, not a folder");
+    // the real longest wait: the tool does not wait at all for a folder it cannot use
+    const t = updater(f, { slot: { pollMs: 50 } });
+    await t.u.tick(true);
+    expect(v2.ran()).toBe(false);
+    expect(f.state().retry).toBeUndefined();
+    expect(f.state().failed).toBeUndefined();
+    expect(f.state().tested).toBeUndefined();
+    const text = t.u.view().update?.text ?? "";
+    expect(text).toContain("because the test slots folder cannot be used (waited ");
+    expect(postponed(t.logs)[0]).toContain("the slots folder cannot be used");
+    for (const said of [text, ...t.logs]) expect(said).not.toContain("90 minutes");
+    expect(postponed(t.logs)[0]).toMatch(/after waiting \d+ seconds? for/);
   });
 });
 
