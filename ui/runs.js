@@ -8,6 +8,9 @@ import { STEP_TYPES } from "./step-types.js";
 import { splitHash } from "./ia.js";
 // This module and ./run-header.js import each other: neither uses the other at the top level, only inside functions.
 import { createRunHeader } from "./run-header.js";
+import { createLayoutChange } from "./layout-change.js";
+import { portfolio } from "./layout-portfolio.js";
+import { currentLayout } from "./layout-shell.js";
 import { approveLabel } from "./run-checks.js";
 import { createLog, diffView } from "./run-output.js";
 import { evidenceRecordSection } from "./run-evidence.js";
@@ -135,6 +138,7 @@ export async function askRuns(ask, f, names) {
  * `ask(title, text, yes, no)` is the yes/no question of "Archive N runs".
  */
 export async function renderRunsList(main, { admin = true, query = {}, filter: start, go = defaultGo, alive = () => true, views = pageViews("runs"), ask = confirmDialog, store } = {}) {
+  const atlas = currentLayout() === "atlas" ? portfolio() : null;
   let closed = false;
   let density = readDensity(store);
   let gen = 0; // every request takes a number; the answer or failure of an older one is dropped
@@ -281,7 +285,7 @@ export async function renderRunsList(main, { admin = true, query = {}, filter: s
     const found = secs.length > 0;
 
     // The page is built once; each part changes only when its own content does, so the list keeps its nodes and the focus.
-    if (page.parentNode !== main) mount(main, page);
+    if (page.parentNode !== main) mount(main, atlas, page);
     if (bar) {
       const values = (key) => (data.values?.ok && Array.isArray(data.values.value?.[key]) ? data.values.value[key] : []);
       bar.setValues({ repos: values("repos"), flows: values("flows"), owners });
@@ -502,7 +506,10 @@ export function renderRunDetail(main, runId, { admin = true, onName = null, step
     onLost: () => load(),
     onReopen: () => log.clear(),
   });
-  mount(main, detailPage({ head, sections: [stream.el, alertEl, status.el, tabsBox] }));
+  const layout = currentLayout();
+  const picture = layout && !tab && !step ? createLayoutChange(layout, { parts: header.parts, showDetails: () => tabs.show("details", { byUser: true }) }) : null;
+  const detail = detailPage({ head, sections: [stream.el, alertEl, status.el, tabsBox] });
+  mount(main, picture ? h("div", {}, picture.el, detail) : detail);
 
   const showState = (error) => {
     const key = `${runLoadKind(error)}|${error?.message ?? ""}`;
@@ -582,6 +589,7 @@ export function renderRunDetail(main, runId, { admin = true, onName = null, step
     const prev = summary;
     summary = s;
     header.update(s, { names });
+    picture?.update(s);
     showFailedOnce(tabs, s, prev);
     tabs.update(s, prev);
     if (asked !== null && s.history?.[asked]) {

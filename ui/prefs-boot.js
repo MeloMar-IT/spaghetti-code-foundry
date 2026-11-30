@@ -15,6 +15,11 @@
     if (last.theme === "light" || last.theme === "dark") root.setAttribute("data-theme", last.theme);
     if (last.density === "compact") root.setAttribute("data-density", "compact");
     if (["calm", "midnight", "friendly", "editorial", "bento"].indexOf(last.look) >= 0) root.setAttribute("data-look", last.look);
+    // the list is LAYOUTS in prefs.js (tests/ui-layout-prefs.test.ts keeps them equal)
+    if (["hearth", "launchpad", "storyboard", "workbench", "studio", "fieldnotes", "signal", "playroom", "concierge", "atlas"].indexOf(last.layout) >= 0) {
+      root.setAttribute("data-layout", last.layout);
+      if (last.layoutLook !== "saved") root.setAttribute("data-look", "layout");
+    }
   } catch (e) {
     // no storage or broken data: System, Comfortable and Calm
   }
