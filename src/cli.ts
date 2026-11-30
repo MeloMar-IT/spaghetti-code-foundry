@@ -32,9 +32,9 @@ import { DEFAULT_FLOWS, Watcher } from "./queue/watcher.js";
 import { installService, serviceStatus, uninstallService } from "./service.js";
 import { fileURLToPath } from "node:url";
 import { dirname } from "node:path";
-import { buildStamp, restartOnNewBuild, supervise } from "./supervise.js";
-import { confirmStart, startGuard } from "./self-update-state.js";
-import { loadPerCore } from "./ops/governor.js";
+import { buildStamp, restartForNewSupervisor, restartOnNewBuild, supervisorCode, supervisorFromEnv, supervisorView } from "./supervise.js";
+import { startSupervisor } from "./supervisor-start.js";
+import { confirmStart } from "./self-update-state.js";
 import { SelfUpdater } from "./self-update.js";
 import { configuredTestSlots, watcherTestCmds } from "./self-update-tests.js";
 import { stuckRuns } from "./server/stuck-runs.js";
@@ -510,15 +510,11 @@ async function main(argv: string[]): Promise<number> {
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("--port must be 1-65535");
       // Run the server as a child that is restarted when a new build is installed.
       if (process.env.FACTORY_SUPERVISED !== "1" && process.env.FACTORY_NO_SUPERVISE !== "1") {
-        // supervise() sets FACTORY_SUPERVISED/FACTORY_NO_OPEN for the child; drop the SCF_ copies so its mirror can't undo them.
-        delete process.env.SCF_SUPERVISED;
-        delete process.env.SCF_NO_OPEN;
-        delete process.env.SCF_START_GUARD;
-        delete process.env.SCF_START_RETRY;
-        const say = (m: string) => process.stdout.write(`${new Date().toISOString()} ${m}\n`);
-        return supervise(fileURLToPath(import.meta.url), process.argv.slice(2), say, startGuard(say, { load: () => loadPerCore().load1 }));
+        return startSupervisor(fileURLToPath(import.meta.url), process.argv.slice(2));
       }
       const stamp = buildStamp(dirname(fileURLToPath(import.meta.url)));
+      const supervisor = supervisorFromEnv();
+      const installedSupervisor = supervisorCode(dirname(fileURLToPath(import.meta.url)));
       // Before the server listens: the watchers start with it.
       pinBuiltinSkillsAtStart(loadConfig().skills, (m) => process.stdout.write(m + "\n"));
       const startedAt = new Date().toISOString();
@@ -527,6 +523,9 @@ async function main(argv: string[]): Promise<number> {
         logAt = new Date().toISOString();
         process.stdout.write(`${logAt} ${m}\n`);
       };
+      // whether this start confirmed an update; read at the end, when a restart for the supervisor can be asked for
+      let confirmDone: (confirmed: boolean) => void = () => {};
+      const confirmation = new Promise<boolean>((r) => (confirmDone = r));
       const { url, ctx } = await startServer({
         repo,
         port,
@@ -534,8 +533,9 @@ async function main(argv: string[]): Promise<number> {
         runsDir: resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs")),
         log,
         // the start of a new version is confirmed first: resumed runs and watchers wait, so a busy start is not rolled back
-        afterListen: (url) => confirmStart(url, { stamp, log }),
+        afterListen: (url) => confirmStart(url, { stamp, log }).then(confirmDone),
       });
+      ctx.supervisor = supervisorView(supervisor, installedSupervisor);
       const n = ctx.config().watchers.filter((w) => w.enabled).length;
       process.stdout.write(`Spaghetti Code Foundry → ${url}\n  repo: ${repo}\n  data: ${FACTORY_HOME}\n  watchers: ${n}\n${values.dev ? `  gallery: ${url}/gallery/\n` : ""}  Ctrl+C to stop\n`);
       const { adminHint } = await import("./auth/cli.js");
@@ -630,6 +630,10 @@ async function main(argv: string[]): Promise<number> {
         }),
         beat: () => void gate.publish(),
         log: ctx.opts.log ?? log,
+      });
+      void confirmation.then((confirmed) => {
+        // after an update that changed the supervisor too: one more restart, so that it can start its new code
+        if (confirmed) restartForNewSupervisor({ supervisor, installed: installedSupervisor, idle, drain, beforeExit, log });
       });
       updater.start();
       return new Promise<number>(() => {}); // run until killed

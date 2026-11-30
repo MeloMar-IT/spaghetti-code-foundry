@@ -8,7 +8,7 @@ import { acquireLock, releaseLock } from "./home-migrate.js";
 import { markFinder } from "./self-update-tests.js";
 import { descendants, processTable, signalRows, type ProcRow } from "./steps/proc-tree.js";
 import { readSlotWaits, slotClock, slotWaitLimitMs } from "./steps/slot-waits.js";
-import type { PendingUpdate, StartGuard } from "./supervise.js";
+import { supervisorCode, type PendingUpdate, type SelfRestart, type StartGuard } from "./supervise.js";
 
 /**
  * The record of the self-update (`self-update.json` in the data folder) and what both the server and the supervisor do with it:
@@ -528,5 +528,20 @@ export function startGuard(log: (m: string) => void, o: { dir?: string; file?: s
     ...(o.load ? { load: o.load } : {}),
     ...(o.loadStepMs !== undefined ? { loadStepMs: o.loadStepMs } : {}),
     ...(o.maxHealthMs !== undefined ? { maxHealthMs: o.maxHealthMs } : {}),
+  };
+}
+
+/** What the supervisor uses to start its own new code: the version of that code, and whether the record allows it. */
+export function selfRestart(o: { dir?: string; file?: string } = {}): SelfRestart {
+  const dir = o.dir ?? foundryDir();
+  const dist = o.dir ? join(o.dir, "dist") : dirname(fileURLToPath(import.meta.url));
+  return {
+    code: () => supervisorCode(dist),
+    commit: () => readVersion(dir)?.commit,
+    // pending() is not enough: it hides a broken record, and a go-back that failed clears `pending` too
+    mayRenew: () => {
+      const { state, broken } = loadUpdateState(o.file);
+      return !broken && !state.pending && state.failed?.backOk !== false;
+    },
   };
 }

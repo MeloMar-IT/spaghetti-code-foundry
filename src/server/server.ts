@@ -46,6 +46,7 @@ import { areaWait, forgetHistory, nextRoutes, type RestartState } from "./next.j
 import { governorRoutes } from "./api-governor.js";
 import { healthRoutes } from "./health.js";
 import type { UpdateView } from "../self-update.js";
+import type { SupervisorView } from "../supervise.js";
 import { boardRoutes } from "./board.js";
 import { searchRoutes } from "./search.js";
 import { TurnNotifier } from "./notifier.js";
@@ -176,6 +177,8 @@ export interface ApiContext {
   restart?: RestartState;
   /** The self-updater of the running server: which version runs and whether an update waits. */
   selfUpdate?: { view(): UpdateView };
+  /** The supervisor of this server; only on a supervised server started by the CLI. */
+  supervisor?: SupervisorView;
   /** The address the server is bound to (a changed setting applies after a restart). */
   listen: string;
   /** The restart an admin asked for after a settings change; only on a server started by the CLI. */
