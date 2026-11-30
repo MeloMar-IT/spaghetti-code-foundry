@@ -67,7 +67,8 @@ type Check =
   | { kind: "none" }
   | { kind: "blocked"; reason: UpdateReason; commit?: string }
   | { kind: "stage"; commit: string; try: number }
-  | { kind: "ready"; commit: string; head: string };
+  /** `tip`: the newer main, when an older tested commit is installed first. */
+  | { kind: "ready"; commit: string; head: string; tip?: string };
 
 const STAGE_TEXT: Record<FailStage, string> = {
   install: "its install failed",
@@ -95,6 +96,7 @@ export class SelfUpdater {
   private stuckText = "";
   private runsCommit?: string;
   private lastNotStopped = false;
+  private lastAhead = "";
 
   constructor(private o: UpdaterOptions) {
     this.dir = o.dir ?? foundryDir();
@@ -186,6 +188,12 @@ export class SelfUpdater {
     if (res.kind === "none") this.set(undefined);
     else if (res.kind === "blocked") this.block(res.reason, res.commit);
     if (res.kind === "stage") {
+      // nothing is built while drained: the drain ends with a restart, and the commit is built after it
+      if (this.drained) {
+        if (!(await this.runsDone()) || this.stopped) return;
+        this.say(`self-update: the tested update can no longer be installed (main moved to ${short(res.commit)}); restarting without it, and ${short(res.commit)} is built and tested after the restart`);
+        return this.leave();
+      }
       this.set({ waiting: true, commit: res.commit, text: this.text("building", res.commit) });
       this.lastLogged = `building|${res.commit}`;
       this.say(`self-update: building and testing ${short(res.commit)}${res.try > 1 ? ` (try ${res.try} of ${TEST_TRIES})` : ""}`);
@@ -203,6 +211,10 @@ export class SelfUpdater {
       return;
     }
     if (res.kind === "ready") {
+      if (res.tip && this.lastAhead !== `${res.commit}|${res.tip}`) {
+        this.lastAhead = `${res.commit}|${res.tip}`;
+        this.say(`self-update: main moved on to ${short(res.tip)}; the tested ${short(res.commit)} is installed first, and ${short(res.tip)} is built and tested after the restart`);
+      }
       if (!this.drained) {
         this.drained = true;
         this.say(`self-update: ${short(res.commit)} is tested; no new runs start, and it is installed when the active runs are done`);
@@ -319,7 +331,8 @@ export class SelfUpdater {
     }
   }
 
-  /** The whole check, in order. Nothing is fetched before the checkout is known to be on main, clean and at the right origin. */
+  /** The whole check, in order. Nothing is fetched before the checkout is known to be on main, clean and at the right origin.
+   *  A tested commit that the fetched main still contains is ready, even when main has moved on. */
   private async check(repo: string): Promise<Check> {
     const { state, broken } = loadUpdateState(this.file);
     const blocked = (reason: UpdateReason, commit?: string): Check => ({ kind: "blocked", reason, ...(commit ? { commit } : {}) });
@@ -354,6 +367,11 @@ export class SelfUpdater {
     if (commit === head) return { kind: "none" };
     if (state.failed?.commit === commit) return blocked("failed_before", commit);
     if (!(await git(this.dir, ["merge-base", "--is-ancestor", head, commit])).ok) return blocked("no_fast_forward", commit);
+    // main moved on past a tested commit that it still contains: that one is installed first
+    const t = state.tested?.commit;
+    if (t && t !== commit && t !== head && state.failed?.commit !== t
+      && (await git(this.dir, ["merge-base", "--is-ancestor", head, t])).ok
+      && (await git(this.dir, ["merge-base", "--is-ancestor", t, commit])).ok) return { kind: "ready", commit: t, head, tip: commit };
     if (state.retry?.commit === commit && this.waitLeft(state.retry.at) > 0) return blocked("retry_wait", commit);
     return state.tested?.commit === commit ? { kind: "ready", commit, head } : { kind: "stage", commit, try: state.retry?.commit === commit ? state.retry.tries + 1 : 1 };
   }
@@ -492,7 +510,8 @@ export class SelfUpdater {
     }
   }
 
-  /** Ends a drain without an update: the server restarts so that its watchers start again. */
+  /** Ends a drain without an update (nothing to install, or only a commit that is not tested yet): the server restarts so that its
+   *  watchers start again. */
   private leave() {
     this.say("self-update: nothing to install; restarting to start the watchers again");
     this.o.beforeExit();

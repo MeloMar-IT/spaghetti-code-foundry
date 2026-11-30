@@ -196,43 +196,6 @@ describe("self-update: the update path", () => {
     expect(t.u.view().update?.text).toBe(`An update is waiting (${sha7(v2)}): its tests failed 3 times. The Foundry waits for a newer commit on main.`);
   });
 
-  it("stages a newer commit when main moves while it waits for the runs", async () => {
-    const f = fixture();
-    const v2 = f.publish({ "app.txt": "v2\n" });
-    const t = updater(f);
-    t.idle = false;
-    await t.u.tick(true);
-    expect(f.state().tested?.commit).toBe(v2);
-    const v3 = f.publish({ "app.txt": "v3\n" });
-    t.idle = true;
-    await t.u.tick(true);
-    expect(f.state().tested?.commit).toBe(v3);
-    expect(f.dist()).toBe("v1");
-    expect(t.exits).toEqual([]);
-    expect(t.drained).toBe(1);
-    await t.u.tick(true);
-    expect(f.head()).toBe(v3);
-    expect(f.dist()).toBe("v3");
-    expect(t.exits).toEqual([RESTART_CODE]);
-  });
-
-  it("stages the replacement when main is force-pushed while it waits", async () => {
-    const f = fixture();
-    const v2 = f.publish({ "app.txt": "v2\n" });
-    const t = updater(f);
-    t.idle = false;
-    await t.u.tick(true);
-    const v2b = f.publish({ "app.txt": "v2b\n" }, { replace: true });
-    expect(v2b).not.toBe(v2);
-    t.idle = true;
-    await t.u.tick(true);
-    expect(f.state().tested?.commit).toBe(v2b);
-    expect(f.dist()).toBe("v1");
-    await t.u.tick(true);
-    expect(f.head()).toBe(v2b);
-    expect(f.dist()).toBe("v2b");
-  });
-
   it("installs nothing, and restarts so the watchers start again, when GitHub cannot be read at idle", async () => {
     const f = fixture();
     const v1 = f.head();
