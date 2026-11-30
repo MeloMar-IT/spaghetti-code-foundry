@@ -675,6 +675,12 @@ describe("roles in the page", () => {
     for (const h of ["#/repos/x?repo=a%2Fb", "#/repos/", "", undefined, "#/settings", "#/runs/a/b", "#/set-password/x"]) expect(auth.isUserHash(h), String(h)).toBe(false);
   });
 
+  it("knows a run opened on its changes", () => {
+    expect(auth.userPage("#/runs/abc/changes")).toEqual({ hash: "#/runs/abc/changes", section: "runs", id: "abc", sub: "changes" });
+    for (const h of ["#/runs/a/steps", "#/runs/a/changes/x", "#/runs/a/changes?x=1", "#/repos/a/changes"]) expect(auth.isUserHash(h), h).toBe(false);
+    expect(auth.otherDisplay({ role: "user" }, "admin", "#/runs/abc/changes")).toBe("/user/#/runs/abc/changes");
+  });
+
   it("isUserHash accepts one epic's page, with its repository in the query", () => {
     for (const h of ["#/epics/12", "#/epics/12?repo=a%2Fb", "#/epics/l-x_y"]) expect(auth.isUserHash(h), h).toBe(true);
     for (const h of ["#/epics/a/b", "#/epics/"]) expect(auth.isUserHash(h), h).toBe(false);

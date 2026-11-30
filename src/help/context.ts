@@ -194,6 +194,7 @@ export const HELP_PAGES: readonly HelpPage[] = [
   { id: "start", path: "#/start", title: "Start work", roles: AU },
   { id: "runs", path: "#/runs", title: "Runs", roles: AU },
   { id: "run", path: "#/runs/:id", title: "Run", roles: AU, entity: "run" },
+  { id: "run-changes", path: "#/runs/:id/changes", title: "What changed in a run", roles: AU, entity: "run" },
   { id: "repos", path: "#/repos", title: "My repositories", roles: AU },
   { id: "repo", path: "#/repos/:id", title: "Repository", roles: AU, entity: "repository" },
   { id: "flows", path: "#/flows", title: "Flows", roles: A },
@@ -234,14 +235,12 @@ export interface FoundPage {
 export function pageOf(route: string, role: HelpRole): FoundPage | undefined {
   const alias = HELP_ALIASES.find((a) => a.from === route && a.roles.includes(role));
   const parts = (alias?.to ?? route).split("/");
-  if (parts[0] !== "#" || parts.length < 2 || parts.length > 3 || parts.some((p, i) => i > 0 && p === "")) return undefined;
+  if (parts[0] !== "#" || parts.length < 2 || parts.length > 4 || parts.some((p, i) => i > 0 && p === "")) return undefined;
   for (const page of HELP_PAGES) {
     if (!page.roles.includes(role)) continue;
     const pat = page.path.split("/");
-    if (pat.length !== parts.length || pat[1] !== parts[1]) continue;
-    if (pat.length === 2) return { page };
-    if (pat[2] === parts[2]) return { page };
-    if (!pat[2]!.startsWith(":")) continue;
+    if (pat.length !== parts.length || !pat.every((x, i) => i === 0 || (i >= 2 && x.startsWith(":")) || x === parts[i])) continue;
+    if (pat.length === 2 || pat[2] === parts[2]) return { page };
     let arg: string;
     try {
       arg = decodeURIComponent(parts[2]!);

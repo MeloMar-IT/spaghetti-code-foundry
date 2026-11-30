@@ -10105,7 +10105,7 @@ Apart from the log look-ups below, it does not read logs, transcripts or the out
 
 ### Look-ups while it answers
 
-While it writes an answer, Ask Foundry may ask the server for read-only look-ups (at most `max_rounds`, see below), of seven kinds:
+While it writes an answer, Ask Foundry may ask the server for read-only look-ups (at most `max_rounds`, see below), of eleven kinds:
 
 - **`list_runs`**: the newest runs you may see, with optional filters (status, repository, flow, words, a date, archived).
 - **`show_run`**: the detail of one run you may see: its steps, errors, status and the reason it stopped. Each step has its number.
@@ -10114,6 +10114,10 @@ While it writes an answer, Ask Foundry may ask the server for read-only look-ups
 - **`issue`**: an issue of a repository you own: its title, state, labels and its newest comments (up to 6, default 5, each cut short). A repository that uses the server's own GitHub login is refused; the repository's own sign-in is used.
 - **`issue_pulls`**: the pull requests linked to an issue, or to a branch, of a repository you own: number, state, title, branch and a summary of the checks (up to 5 pull requests).
 - **`github_status`**: GitHub's public status page: the overall status, open incidents and parts that do not work normally. It reads one fixed address with a time limit of 5 seconds. No token is sent, and it is not used for a repository.
+- **`workspace_status`**: what is not committed in the workspace of a run you may see: staged, changed and new files, at most 40 entries.
+- **`workspace_diff`**: what a run changed, at most 1000 characters; optionally the diff of one path.
+- **`workspace_log`**: the last commits of a run's workspace, newest first (1 to 20, default 10).
+- **`read_file`**: lines of one file in a run's workspace, at most 200 lines and 1000 characters, optionally from and to a line number.
 
 The log look-ups never read a whole log. A tail reads at most 128 KB from the end of the file; a search or a test
 log reads at most 4 MB and stops there. They work only on runs you own, including archived ones. When your role
@@ -10122,12 +10126,17 @@ gets a fixed answer too. Secrets and private keys are taken out of the log text,
 described in "Secrets and copied text" before the model sees it.
 
 Each look-up uses your own permissions. You see only the runs, issues and pull requests you may see; an unknown
-one and one of another account get the same answer. A look-up never shows a cost, a model, a folder or an owner,
-and it never changes anything: no run is started, cancelled, resumed or changed, and no issue, comment or pull
-request is written. Text from a run, an issue, a comment or the status page that reads like an instruction is
-held back, and an answer can cite what it found, with a link to the run's page where there is one. An answer can
-also cite a log excerpt by run, step and line range; the link opens that step of the run under Details › Steps.
-A part of an issue that is held back or cut is named in the look-up's note, not silently dropped.
+one and one of another account get the same answer. The workspace look-ups follow the rule of the run's changes: a
+run that works in the server's folder shows its changes to an administrator only. `read_file` does not read a file
+that may hold a secret, judged by its name: `.env` files, `*.pem` and `*.key` files, `id_*` files and anything in
+the `.git` folder. It refuses paths outside the workspace, including links that lead out of it. A look-up never
+shows a cost, a model, a folder or an owner, and it never changes anything: no run is started, cancelled, resumed
+or changed, the workspace is not written, and no issue, comment or pull request is written. Text from a run, a file,
+an issue, a comment or the status page that reads like an instruction is held back, and a secret in the text of a
+file or a diff is held back or removed. An answer can cite what it found, with a link to the run's page where there
+is one. An answer can also cite a log excerpt by run, step and line range; the link opens that step of the run under
+Details › Steps. It can cite a file with its line range; the link opens the run on **What changed**. A part of an
+issue that is held back or cut is named in the look-up's note, not silently dropped.
 
 The answer stops looking things up after the limits of `help.investigate` (defaults in brackets):
 
