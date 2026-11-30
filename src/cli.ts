@@ -17,7 +17,7 @@ import { FACTORY_HOME, listFlows, loadFlow, resolveFlowPath } from "./flow/load.
 import { startServer } from "./server/server.js";
 import { previewsOf } from "./server/api-preview.js";
 import { withServicesStopped } from "./services/supervisor.js";
-import { recordSafeRestart, settingsRestartFor, type SettingsRestart } from "./server/api-restart.js";
+import { confirmHeldStart, recordSafeRestart, settingsRestartFor, START_HELD_LINE, type SettingsRestart } from "./server/api-restart.js";
 import { restartIdle, safeRestartFor, uncuttableRuns, type SafeRestart } from "./safe-restart.js";
 import { DrainLimit } from "./drain-limit.js";
 import { memoryRestartGapMs, MemoryWatch, restartOnGrowth } from "./memory-watch.js";
@@ -33,7 +33,7 @@ import { installService, serviceStatus, uninstallService } from "./service.js";
 import { fileURLToPath } from "node:url";
 import { dirname } from "node:path";
 import { buildStamp, restartOnNewBuild, supervise } from "./supervise.js";
-import { confirmStart, startGuard } from "./self-update-state.js";
+import { confirmStart, startAwaitsConfirm, startGuard } from "./self-update-state.js";
 import { SelfUpdater } from "./self-update.js";
 import { stuckRuns } from "./server/stuck-runs.js";
 import { withSignal } from "./release/git.js";
@@ -523,14 +523,19 @@ async function main(argv: string[]): Promise<number> {
         logAt = new Date().toISOString();
         process.stdout.write(`${logAt} ${m}\n`);
       };
+      // under a guarding supervisor, a new version whose start is not confirmed begins with its work held
+      const guarded = process.env.FACTORY_START_GUARD === "1";
+      const startHeld = guarded && startAwaitsConfirm();
+      if (startHeld) log(START_HELD_LINE);
       const { url, ctx } = await startServer({
         repo,
         port,
         dev: values.dev === true,
         runsDir: resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs")),
         log,
+        startHeld,
       });
-      const n = ctx.config().watchers.filter((w) => w.enabled).length;
+      const n =ctx.config().watchers.filter((w) => w.enabled).length;
       process.stdout.write(`Spaghetti Code Foundry → ${url}\n  repo: ${repo}\n  data: ${FACTORY_HOME}\n  watchers: ${n}\n${values.dev ? `  gallery: ${url}/gallery/\n` : ""}  Ctrl+C to stop\n`);
       const { adminHint } = await import("./auth/cli.js");
       const hint = adminHint();
@@ -622,7 +627,11 @@ async function main(argv: string[]): Promise<number> {
         beat: () => void gate.publish(),
         log: ctx.opts.log ?? log,
       });
-      void confirmStart(url, { stamp, log });
+      if (guarded) {
+        void confirmHeldStart(ctx, url, { stamp, log }).then(() => {
+          if (ctx.startHeld) log("self-update: the start is not confirmed; runs and watchers stay held");
+        });
+      } else void confirmStart(url, { stamp, log });
       updater.start();
       return new Promise<number>(() => {}); // run until killed
     }

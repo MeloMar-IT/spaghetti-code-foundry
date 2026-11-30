@@ -120,6 +120,8 @@ export interface ServerOptions {
   claudeBin?: string;
   /** Run the watchers (default true). */
   watchers?: boolean;
+  /** A new version whose start is not confirmed: no queued run and no watcher starts until releaseStartHold(). */
+  startHeld?: boolean;
   /** Development aids (default false): serve the component gallery at /gallery/. */
   dev?: boolean;
   log?: (msg: string) => void;
@@ -166,6 +168,8 @@ export interface ApiContext {
   reloadConfig: () => void;
   /** Set while the server waits to restart (new version, moved data folder, changed setting, health). */
   restart?: RestartState;
+  /** Set while a new version's start is not confirmed: no queued run and no watcher starts. */
+  startHeld?: { since: string };
   /** The self-updater of the running server: which version runs and whether an update waits. */
   selfUpdate?: { view(): UpdateView };
   /** The address the server is bound to (a changed setting applies after a restart). */
@@ -329,6 +333,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       if (s.vars?.github_repo && !steppedAsideFor(s)) watchers.kickRepo(s.vars.github_repo);
     },
   });
+  // before the first pump (the constructor queues it)
+  if (opts.startHeld) scheduler.drain();
   /**
    * Reads the stored watchers again. Fails closed: when the file cannot be read, no stored watcher runs (a run for an
    * owner that cannot be checked must not start); the log names the file and the kind once, and a timer tries again.
@@ -362,7 +368,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     if (opts.watchers === false || ctx.restart?.why === "data_folder") return void refreshStored();
     watchers.sync();
   };
-  const watchers = new WatcherManager({ scheduler, runsDir: opts.runsDir, repo: opts.repo, config: () => effective, areaWait, log, serverLog: ring.lines, restart: () => ctx.restart,
+  const watchers = new WatcherManager({ scheduler, runsDir: opts.runsDir, repo: opts.repo, config: () => effective, areaWait, log, serverLog: ring.lines, restart: () => ctx.restart, hold: () => !!ctx.startHeld,
     // Read on every monitor check; files only. It must never throw into the monitor, not even before ctx exists.
     needsYou: () => { try { return listedIssues(turnFor(ctx).all); } catch { return undefined; } },
     startedAt: new Date(), beforeSync: refreshStored });
@@ -381,6 +387,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     listen,
     started: config,
     plugins,
+    ...(opts.startHeld ? { startHeld: { since: new Date().toISOString() } } : {}),
   };
   // a stored watcher without a repository is removed before the lists are built
   try {

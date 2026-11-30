@@ -1,12 +1,16 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { auditPath } from "../src/auth/audit.js";
 import { ConfigSchema, WatcherSchema, type Config } from "../src/config.js";
+import { parseFlow } from "../src/flow/load.js";
 import { WatcherManager } from "../src/queue/watchers.js";
-import { recordSafeRestart, SettingsRestart, settingsRestartFor, type SettingsRestartOptions } from "../src/server/api-restart.js";
+import { claimStart, clearClaims } from "../src/self-update-claim.js";
+import { loadUpdateState, saveUpdateState } from "../src/self-update-state.js";
+import { confirmHeldStart, holdStart, recordSafeRestart, releaseStartHold, SettingsRestart, settingsRestartFor, START_HELD_LINE, type SettingsRestartOptions } from "../src/server/api-restart.js";
+import type { ApiContext } from "../src/server/server.js";
 import { repairFile, repairsSince, resetRepairMemory } from "../src/monitor/repair-log.js";
 import { health } from "../src/server/health.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
@@ -148,6 +152,143 @@ describe("WatcherManager.sync during a restart wait", () => {
     const m = new WatcherManager({ scheduler: {} as never, runsDir: "/x", repo: "/x", config: () => config, log: () => {}, restart: () => ({ why: "settings", since: "now" }) } as never);
     m.sync();
     expect(m.tracked()).toEqual([]);
+  });
+});
+
+describe("the hold of a new version's start", () => {
+  const SHA = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(); // confirmHeldStart reads the HEAD of `dir`: this checkout
+  const pending = { from: "a".repeat(40), to: SHA, phase: "installed" as const, stamp: 7 };
+  const savedHome = process.env.FACTORY_HOME;
+  let tmp: string;
+  let file: string;
+  beforeEach(() => {
+    tmp = mkdtempSync(join(tmpdir(), "start-hold-"));
+    file = join(tmp, "self-update.json");
+    process.env.FACTORY_HOME = join(tmp, "home");
+  });
+  afterEach(() => {
+    rmSync(tmp, { recursive: true, force: true });
+    if (savedHome === undefined) delete process.env.FACTORY_HOME;
+    else process.env.FACTORY_HOME = savedHome;
+  });
+
+  const options = (log: string[], answers = true, over: Record<string, unknown> = {}) => ({
+    stamp: 7, file, dir: process.cwd(), log: (m: string) => log.push(m), fetch: async () => answers, retryMs: 5, forMs: 30, graceMs: 30, ...over,
+  });
+
+  /** A context with spies for the scheduler and the watchers. */
+  function fake(over: Partial<ApiContext> = {}, watchersOn = true) {
+    const calls = { drain: vi.fn(), resume: vi.fn(), stopAll: vi.fn(), sync: vi.fn() };
+    const ctx = { opts: { watchers: watchersOn }, scheduler: { drain: calls.drain, resume: calls.resume }, watchers: { stopAll: calls.stopAll, sync: calls.sync }, ...over } as unknown as ApiContext;
+    return { ctx, calls };
+  }
+
+  it("starts no watcher while held", () => {
+    const config: Config = { ...ConfigSchema.parse({}), watchers: [WatcherSchema.parse({ id: "w", source: "issues", flow: "issue-gitflow", github_repo: "o/r" })] };
+    const m = new WatcherManager({ scheduler: {} as never, runsDir: "/x", repo: "/x", config: () => config, log: () => {}, hold: () => true } as never);
+    m.sync();
+    expect(m.tracked()).toEqual([]);
+  });
+
+  it("holds late: drains and stops the watchers, and releases for a record with nothing to confirm", async () => {
+    const { ctx, calls } = fake();
+    writeFileSync(file, "{not json");
+    const log: string[] = [];
+    let probed!: () => void;
+    const probe = new Promise<void>((r) => (probed = r));
+    let repaired = false;
+    const done = confirmHeldStart(ctx, "http://127.0.0.1:1", options(log, false, {
+      forMs: 20_000,
+      fetch: async () => {
+        expect(ctx.startHeld).toBeDefined(); // held before any probe
+        probed();
+        if (repaired) saveUpdateState({}, file);
+        return false;
+      },
+    }));
+    expect(ctx.startHeld).toBeUndefined(); // an unreadable record alone does not hold
+    saveUpdateState({ pending }, file);
+    await probe;
+    expect(calls.drain).toHaveBeenCalledTimes(1);
+    expect(calls.stopAll).toHaveBeenCalledWith(true);
+    expect(calls.resume).not.toHaveBeenCalled();
+    repaired = true;
+    expect(await done).toBe(false);
+    expect(ctx.startHeld).toBeUndefined();
+    expect(calls.resume).toHaveBeenCalledTimes(1);
+    expect(calls.sync).toHaveBeenCalledTimes(1);
+    expect(log.filter((l) => l === START_HELD_LINE)).toHaveLength(1);
+  });
+
+  it("keeps the drain of a waiting restart, and touches no watcher when they are off", () => {
+    const waiting = fake({ restart: { why: "new_version", since: "now" } });
+    holdStart(waiting.ctx);
+    expect(holdStart(waiting.ctx)).toBe(false);
+    expect(releaseStartHold(waiting.ctx)).toBe(true);
+    expect(releaseStartHold(waiting.ctx)).toBe(false);
+    expect(waiting.calls.resume).not.toHaveBeenCalled();
+    expect(waiting.calls.sync).not.toHaveBeenCalled();
+
+    const off = fake({}, false);
+    holdStart(off.ctx);
+    releaseStartHold(off.ctx);
+    expect(off.calls.stopAll).not.toHaveBeenCalled();
+    expect(off.calls.sync).not.toHaveBeenCalled();
+    expect(off.calls.resume).toHaveBeenCalledTimes(1);
+  });
+
+  it("is not ended by a cancelled settings restart", () => {
+    const { ctx, calls } = fake({ startHeld: { since: "now" } });
+    const sr = settingsRestartFor(ctx, { idle: () => false, supervised: () => true, exit: () => {}, beforeExit: () => {}, log: () => {}, everyMs: 3_600_000 });
+    sr.request();
+    expect(sr.cancel()).toBe(true);
+    expect(ctx.restart).toBeUndefined();
+    expect(ctx.startHeld).toBeDefined();
+    expect(calls.resume).not.toHaveBeenCalled();
+    expect(calls.sync).not.toHaveBeenCalled();
+  });
+
+  it("starts no queued job until the start is confirmed: not after a lost claim, and not after the time", async () => {
+    const repo = join(tmp, "repo");
+    mkdirSync(repo);
+    const s = await startTestServer({ repo, runsDir: join(tmp, "runs"), claudeBin, watchers: false, accountSweepMs: 3_600_000, startHeld: true });
+    try {
+      const ctx = s.ctx;
+      expect(ctx.scheduler.draining).toBe(true);
+      const flow = parseFlow('name: t\nsteps:\n  - id: s\n    type: shell\n    run: "true"\n');
+      const id = ctx.scheduler.submit({ kind: "run", flow, task: "t", repo, vars: {} });
+      const stillQueued = () => {
+        expect(ctx.scheduler.queue().pending.map((p) => p.runId)).toEqual([id]);
+        expect(ctx.scheduler.queue().active).toEqual([]);
+        expect(ctx.scheduler.draining).toBe(true);
+        expect(ctx.startHeld).toBeDefined();
+      };
+      stillQueued();
+      saveUpdateState({ pending }, file);
+
+      // no timed release: the server gives up, and the time to confirm and the grace pass
+      const gaveUp: string[] = [];
+      expect(await confirmHeldStart(ctx, s.base, options(gaveUp, false))).toBe(false);
+      expect(gaveUp.join("\n")).toContain("did not answer in time");
+      stillQueued();
+
+      // the supervisor decided on a timeout first: a late answer releases nothing
+      expect(claimStart(file, pending, "timeout")).toBe(true);
+      expect(await confirmHeldStart(ctx, s.base, options([]))).toBe(false);
+      stillQueued();
+      expect(loadUpdateState(file).state.pending).toBeDefined();
+
+      // a confirmation releases it once
+      clearClaims(file);
+      const log: string[] = [];
+      const resume = vi.spyOn(ctx.scheduler, "resume").mockImplementation(() => {});
+      expect(await confirmHeldStart(ctx, s.base, options(log))).toBe(true);
+      expect(ctx.startHeld).toBeUndefined();
+      expect(resume).toHaveBeenCalledTimes(1);
+      expect(log.filter((l) => l.includes("no longer held"))).toHaveLength(1);
+    } finally {
+      s.close();
+    }
   });
 });
 

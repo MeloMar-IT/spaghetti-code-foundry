@@ -401,7 +401,7 @@ describe("self-update: going back", () => {
     expect(await confirm(stamp)).toBe(false); // HEAD is not the installed commit
     expect(f.state().pending).toBeDefined();
     saveUpdateState({ pending: { from: v1, to: v2, phase: "installed", stamp } }, f.file);
-    expect(await confirmStart("http://127.0.0.1:1", { stamp, log, dir: f.install, file: f.file, fetch: async () => false })).toBe(false); // no answer
+    expect(await confirmStart("http://127.0.0.1:1", { stamp, log, dir: f.install, file: f.file, fetch: async () => false, forMs: 0 })).toBe(false); // no answer
     expect(f.state().pending).toBeDefined();
     expect(await confirm(stamp)).toBe(true);
   });
@@ -605,7 +605,7 @@ describe("self-update: the record", () => {
       await t.u.tick(true);
       expect(t.u.view().update).toEqual({ waiting: false, text: "Self-update is stopped: self-update.json in the data folder could not be read. Check the checkout (git status, git log), then delete the file." });
       expect(readFileSync(f.file, "utf8")).toBe(text);
-      expect(startGuard(() => {}, { file: f.file }).pending()).toBeUndefined();
+      expect(startGuard(() => {}, { file: f.file }).pending()).toBe("unknown");
     }
   });
 

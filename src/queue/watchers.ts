@@ -32,6 +32,8 @@ export interface WatcherManagerOptions {
   serverLog?: () => LogLine[];
   /** Set while the server waits to restart, for the monitor. */
   restart?: () => DetectorInput["restart"];
+  /** True while a new version's start is not confirmed: no watcher starts. */
+  hold?: () => boolean;
   /** The issues Needs you lists, for the monitor. */
   needsYou?: () => readonly { repo: string; issue: number }[] | undefined;
   /** When the server started (the monitor's quiet time counts from here; the Monitor object is made again when its config changes). */
@@ -118,9 +120,9 @@ export class WatcherManager {
   sync() {
     this.o.beforeSync?.();
     const wanted = new Map(this.o.config().watchers.filter((w) => w.enabled && w.source !== "monitor").map((w) => [w.id, w]));
-    // While the server waits to restart the running watchers go on (removed or changed ones stop) and no watcher starts;
-    // the monitor follows the saved config. A cancelled wait calls sync() again.
-    if (this.o.restart?.()) {
+    // While the server waits to restart, or holds back a new version's start, the running watchers go on (removed or
+    // changed ones stop) and no watcher starts; the monitor follows the saved config. The end of the wait calls sync() again.
+    if (this.o.restart?.() || this.o.hold?.()) {
       this.stopUnwanted(wanted);
       return this.syncMonitor(this.o.config().watchers.find((w) => w.source === "monitor" && w.enabled));
     }
