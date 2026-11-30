@@ -40,7 +40,7 @@ export interface SafeRestartOptions {
   scheduler: StepScheduler;
   /** Sets the restart state and stops new work from starting. */
   drain: () => void;
-  /** Something else must not be cut (the self-updater builds or installs): wait. */
+  /** Something else must not be cut (the self-updater installs): wait. */
   busy?: () => boolean;
   /** Another restart exits by itself once no run is active (a self-update installs first). */
   handOff?: () => boolean;

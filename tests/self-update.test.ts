@@ -216,10 +216,11 @@ describe("self-update: the update path", () => {
   it("stops a running step when the server stops, and removes a stale stage folder", async () => {
     const f = fixture();
     const mark = join(f.root, "marker");
-    const v2 = f.publish({ "test.sh": `sleep 1.5\ntouch ${mark}\n` });
+    const started = join(f.root, "started");
+    const v2 = f.publish({ "test.sh": `touch "${started}"\nsleep 1.5\ntouch ${mark}\n` });
     const t = updater(f);
     const round = t.u.tick(true);
-    await until(() => t.u.busy());
+    await until(() => existsSync(started));
     t.u.stop();
     await round;
     expect(t.u.busy()).toBe(false);
@@ -486,7 +487,7 @@ describe("self-update: readiness and the switch", () => {
     let enabled = true;
     const t = updater(f, { config: () => ({ enabled, repo: "acme/foundry" }) });
     const round = t.u.tick(true);
-    await until(() => t.u.busy());
+    await until(() => existsSync(f.stage));
     enabled = false;
     await round;
     expect(t.drained).toBe(0);

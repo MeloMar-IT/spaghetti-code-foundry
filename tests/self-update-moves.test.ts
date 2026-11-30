@@ -13,6 +13,11 @@ afterEach(removeFixtures);
 function watched(f: Fx, over: Partial<UpdaterOptions> = {}) {
   const work: boolean[] = [];
   const t: ReturnType<typeof updater> = updater(f, {
+    // a build starts right after its log line (it does not make the updater busy); an install starts when it turns busy
+    log: (m) => {
+      t.logs.push(m);
+      if (m.startsWith("self-update: building and testing ")) work.push(t.u.waitsToInstall());
+    },
     busyChanged: () => { if (t.u.busy()) work.push(t.u.waitsToInstall()); },
     ...over,
   });
