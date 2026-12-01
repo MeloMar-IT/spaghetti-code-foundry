@@ -16,6 +16,7 @@ import { briefInScope, callerWorkspaces, findScopedRepo, inWorkspaces, runInScop
 import { DELETED_OWNER, isRefinementRun, ownerNames } from "../auth/run-owner.js";
 import { isRefinementFlow } from "../flow/usage.js";
 import { AnswerRefused, effectiveVars } from "../engine/runner.js";
+import { heldMessage, RunHeldError } from "../engine/run-driver.js";
 import { ANSWER_MAX_CHARS, answerRoom, runDirOf, RUN_IN_ARCHIVE, WORKSPACE_REMOVED, type RunSummary } from "../engine/state.js";
 import { CHECK_MARKS, addRunCheck, checkMarksOf, checksRevision, cleanCheckPart, publicChecks, setRunCheckMark, type CheckMarkValue } from "../engine/plan-checks.js";
 import { parseFlow, resolveFlowPath } from "../flow/load.js";
@@ -119,11 +120,19 @@ export function jobMetaFor(ctx: ApiContext, user: User, s: RunSummary, source: s
   return { lockKey, source, queuedBy: user.id, ...(story ? { priority: true, storyAt: story.createdAt } : {}) };
 }
 
+/** 409 with the held message for a run that a process outside this scheduler drives. */
+function refuseHeld(scheduler: ApiContext["scheduler"], id: string): void {
+  const holder = scheduler.heldBy(id);
+  if (holder) throw new HttpError(409, heldMessage(holder));
+}
+
 /** The checks of a resume, approve or reject in the route's order: 404 run, 400 from, 403 from for a non-admin, 409 refinement, gate 409, 409 not waiting. Changes nothing. */
 export async function checkResume(ctx: ApiContext, user: User, id: string, action: ResumeAction, body: Record<string, unknown>, gate: typeof gateRun = gateRun): Promise<{ run: RunSummary; from?: string }> {
   const s = ctx.scheduler.get(id);
   if (!s) throw new HttpError(404, "run not found");
   if (ctx.scheduler.inRunsArchive(id)) throw new HttpError(409, RUN_IN_ARCHIVE);
+  // before the state checks and the look at GitHub: a run another process drives says so
+  if (!ctx.scheduler.isQueued(id)) refuseHeld(ctx.scheduler, id);
   const from = str(body, "from", false) || undefined;
   if (from && user.role !== "admin") throw new HttpError(403, "only an admin can restart a run from a step");
   // The one-read-at-a-time rules live in the session: an architect run is continued from there, for every role.
@@ -140,12 +149,17 @@ export function startResume(ctx: ApiContext, user: User, id: string, run: RunSum
   const { scheduler } = ctx;
   // The same answer for both roles; any other failure of submit is unexpected (and generic for a user).
   if (scheduler.isActive(id) || scheduler.isQueued(id)) throw new HttpError(400, `run ${id} is already queued or running`);
-  scheduler.submit(
-    action === "resume"
-      ? { kind: "resume", runId: id, from: opts.from }
-      : { kind: "resume", runId: id, decision: { approved: action === "approve", by: "ui", note: str(opts.body ?? {}, "note", false) || undefined } },
-    jobMetaFor(ctx, user, run, opts.source ?? `ui ${action}`),
-  );
+  try {
+    scheduler.submit(
+      action === "resume"
+        ? { kind: "resume", runId: id, from: opts.from }
+        : { kind: "resume", runId: id, decision: { approved: action === "approve", by: "ui", note: str(opts.body ?? {}, "note", false) || undefined } },
+      jobMetaFor(ctx, user, run, opts.source ?? `ui ${action}`),
+    );
+  } catch (e) {
+    if (e instanceof RunHeldError) throw new HttpError(409, e.message);
+    throw e;
+  }
   auditAction(ctx.diagLog, user.id, `run-${action}`, id);
 }
 
@@ -332,11 +346,13 @@ export const runRoutes: Route = async (ctx, req, res, seg, method, user) => {
     }
     // Everything from here on is synchronous, so two calls cannot both pass.
     if (scheduler.isActive(id) || scheduler.isQueued(id)) throw new HttpError(400, `run ${id} is already queued or running`);
+    refuseHeld(scheduler, id);
     const block = answerBlock(s, ctx.config().watchers);
     if (block) throw new HttpError(409, block);
     try {
       scheduler.answer(id, text, user.id, jobMetaFor(ctx, user, s, "ui answer"));
     } catch (e) {
+      if (e instanceof RunHeldError) throw new HttpError(409, e.message);
       if (e instanceof AnswerRefused) throw new HttpError(e.kind === "state" ? 409 : e.kind === "size" ? 400 : 500, e.message);
       throw e;
     }
