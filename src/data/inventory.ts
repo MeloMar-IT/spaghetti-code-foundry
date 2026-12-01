@@ -25,6 +25,19 @@ export interface UnknownPath {
   bytes: number;
 }
 
+/** One matched history entry (a run folder, a log folder, a file): what its record times cover, and how large it is. */
+export interface HistoryEntry {
+  id: string;
+  bytes: number;
+  oldest: string;
+  newest: string;
+}
+
+export interface InventoryOptions {
+  /** Keep one `HistoryEntry` per matched history entry. */
+  entries?: boolean;
+}
+
 export interface Inventory {
   items: InventoryRow[];
   /** Every topmost path the catalogue does not know. */
@@ -33,6 +46,8 @@ export interface Inventory {
   /** False when some parts could not be read: they are in `errors`. */
   complete: boolean;
   errors: { path: string; code: string }[];
+  /** Only when asked for with `entries: true`. */
+  entries?: HistoryEntry[];
 }
 
 export interface InventoryOps {
@@ -191,6 +206,8 @@ interface Folder {
   rel: string;
   /** The item whose tree this folder is in. */
   owner?: Totals;
+  /** The history entry this folder is part of (only with `entries: true`). */
+  entry?: HistoryEntry;
   /** The unknown path this folder is in: only sizes are added up. */
   stray?: UnknownPath;
 }
@@ -203,7 +220,8 @@ interface Totals {
   newest: number;
 }
 
-export async function dataInventory(root: string, ops: InventoryOps = REAL): Promise<Inventory> {
+export async function dataInventory(root: string, ops: InventoryOps = REAL, o: InventoryOptions = {}): Promise<Inventory> {
+  const entries: HistoryEntry[] = [];
   const totals = new Map(CATALOGUE.map((item) => [item.id, { item, count: 0, bytes: 0, oldest: Infinity, newest: -Infinity } as Totals]));
   const unknown: UnknownPath[] = [];
   const errors: Inventory["errors"] = [];
@@ -226,6 +244,7 @@ export async function dataInventory(root: string, ops: InventoryOps = REAL): Pro
     const next: Folder = { dir, rel };
     let owner = folder.owner;
     let stray = folder.stray;
+    let entry = folder.entry;
     // Inside a tree, names are only matched where an item of its own could be (never in a run workspace or a cache).
     const match = !stray && (!owner || couldMatchBelow(folder.rel));
     let own = match ? exactItem(rel, type) : undefined;
@@ -254,10 +273,19 @@ export async function dataInventory(root: string, ops: InventoryOps = REAL): Pro
       owner.count++;
       owner.oldest = Math.min(owner.oldest, times.oldest);
       owner.newest = Math.max(owner.newest, times.newest);
+      // an item of its own ends the entry around it: its bytes are counted there, not here
+      entry = undefined;
+      if (o.entries && own.history) {
+        entry = { id: own.id, bytes: 0, oldest: new Date(times.oldest).toISOString(), newest: new Date(times.newest).toISOString() };
+        entries.push(entry);
+      }
     }
     if (stray) stray.bytes += size;
-    else owner!.bytes += size;
-    if (type === "dir") queue.push({ ...next, ...(stray ? { stray } : { owner }) });
+    else {
+      owner!.bytes += size;
+      if (entry) entry.bytes += size;
+    }
+    if (type === "dir") queue.push({ ...next, ...(stray ? { stray } : { owner, entry }) });
   };
 
   const read = async (folder: Folder) => {
@@ -294,22 +322,24 @@ export async function dataInventory(root: string, ops: InventoryOps = REAL): Pro
   unknown.sort((a, b) => byPath(a.path, b.path));
   errors.sort((a, b) => byPath(a.path, b.path));
   const totalBytes = [...items, ...unknown].reduce((sum, x) => sum + x.bytes, 0);
-  return { items, unknown, totalBytes, complete: errors.length === 0, errors };
+  return { items, unknown, totalBytes, complete: errors.length === 0, errors, ...(o.entries ? { entries } : {}) };
 }
 
 const running = new Map<string, Promise<Inventory>>();
 
 /** One walk at a time per folder: callers that ask while it runs get the same answer. Nothing is kept afterwards. */
-export function sharedInventory(root: string, ops: InventoryOps = REAL): Promise<Inventory> {
-  let walk = running.get(root);
+export function sharedInventory(root: string, ops: InventoryOps = REAL, o: InventoryOptions = {}): Promise<Inventory> {
+  const key = `${o.entries ? "entries" : "plain"}:${root}`;
+  let walk = running.get(key);
   if (!walk) {
-    walk = dataInventory(root, ops).finally(() => running.delete(root));
-    running.set(root, walk);
+    walk = dataInventory(root, ops, o).finally(() => running.delete(key));
+    running.set(key, walk);
   }
   return walk;
 }
 
-const USAGE = "usage: scf data inventory [--json]   List what the data folder holds; and what the catalogue does not know";
+const USAGE = `usage: scf data inventory [--json]   List what the data folder holds; and what the catalogue does not know
+       scf data export [--selection f] [--save f] [--json]   Choose what a move or backup takes along`;
 
 export function sizeText(bytes: number): string {
   const units = ["B", "KB", "MB", "GB", "TB"];

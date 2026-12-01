@@ -2,6 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { ConfigSchema } from "../src/config.js";
 import { describeSettings, startupSettings } from "../src/settings/describe.js";
 import { audit } from "./helpers/a11y.js";
+import { dataSelectionAnswer } from "./helpers/data-selection.js";
 import { FakeElement, installFakeDom } from "./helpers/fake-dom.js";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -33,6 +34,9 @@ const noViolations = (root: FakeElement) => expect(audit(root)).toEqual([]);
 
 // ---- the fetch stub: every call needs an answer; an unknown call fails the test ----------------------
 
+/** The "Move or back up" card of Settings loads by itself. */
+const DATA_SELECTION = dataSelectionAnswer();
+
 const realFetch = globalThis.fetch;
 let routes: Record<string, unknown>;
 let failures: Record<string, { status: number; error: string }[]>;
@@ -62,6 +66,7 @@ beforeEach(() => {
     if (found === "GET /api/promotions" && !(found in routes)) return { ok: true, status: 200, statusText: "OK", headers: { get: () => null }, json: async () => ({ components: [], problems: [] }) };
     if (found === "GET /api/plugins" && !(found in routes)) return { ok: true, status: 200, statusText: "OK", headers: { get: () => null }, json: async () => ({ apiVersion: "0.1", plugins: [], problems: [] }) };
     if (found === "GET /api/admin/components" && !(found in routes)) return { ok: true, status: 200, statusText: "OK", headers: { get: () => null }, json: async () => ({ components: [], problems: [] }) };
+    if (found === "GET /api/admin/data/selection" && !(found in routes)) return { ok: true, status: 200, statusText: "OK", headers: { get: () => null }, json: async () => DATA_SELECTION };
     if (!(found in routes)) throw new Error(`unexpected call: ${key}`);
     const version = versions[found]?.shift();
     return { ok: true, status: 200, statusText: "OK", headers: { get: (n: string) => (n === "x-config-version" ? (version ?? null) : null) }, json: async () => routes[found] };

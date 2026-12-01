@@ -12,6 +12,8 @@ export const ALL: Cmd[] = [...SYSTEM, ...WORK, ...SETUP, ...PEOPLE, ...REFINE, .
 /** Calls of the server that have no command, each with the reason. A test fails when a call is in neither list. */
 export const API_ONLY: Record<string, string> = {
   "GET admin/data/inventory": "the data folder inventory (#1039); on the server, `scf data inventory` reads the same",
+  "GET admin/data/selection": "what a move or backup takes along (#1040); `scf data export` makes the same choice on the server's computer",
+  "PUT admin/data/selection": "saves what a move or backup takes along (#1040); `scf data export` makes the same choice on the server's computer",
   "GET your-turn/mine": "the items the Simple view's cards act on (#826); the cards come in the next parts of #607, and an admin reads the whole list with `scf turn list`",
   "POST audit/service-line": "a service account's own audit line (#884): only a program with a service token calls it, a person (also on the command line) gets 403",
   "GET feed":"the change feed (#868): a long-poll for programs that ask what changed since a `seq`; `scf api GET 'feed?since=<seq>&wait=30'` makes the call, there is no command for it",
