@@ -26,8 +26,24 @@ const attrs = (el: any) => ["data-layout", "data-look", "data-theme", "data-dens
 describe("layout preference", () => {
   it("adds no key to a record without a layout, or with an unknown one", () => {
     expect(prefs.cleanPrefs(OLD)).toEqual(OLD);
-    expect(prefs.cleanPrefs({ ...OLD, layout: "current", layoutLook: "default" })).toEqual(OLD);
+    expect(prefs.cleanPrefs({ ...OLD, layoutLook: "default" })).toEqual(OLD);
     expect(prefs.cleanPrefs({ ...OLD, layout: "Hearth" })).toEqual(OLD);
+  });
+
+  it("keeps a chosen Current, so it is not replaced by the default", () => {
+    expect(prefs.cleanPrefs({ ...OLD, layout: "current" })).toEqual({ ...OLD, layout: "current" });
+    const s = mem({ v: 1, last: OLD, accounts: {} });
+    prefs.writePrefs("a", { ...OLD, layout: "current" }, s);
+    expect(prefs.readPrefs("a", s).layout).toBe("current");
+  });
+
+  it("shows Hearth to a record without a layout, with Hearth as the default", () => {
+    expect(prefs.DEFAULT_LAYOUT).toBe("hearth");
+    const el: any = new FakeElement("html");
+    prefs.applyPrefs(OLD, el);
+    expect(attrs(el)).toEqual(["hearth", "layout", "dark", "compact"]);
+    prefs.applyPrefs({ ...OLD, layoutLook: "saved" }, el);
+    expect(attrs(el)).toEqual(["hearth", "bento", "dark", "compact"]);
   });
 
   it("keeps each of the ten layouts, beside the saved look", () => {
@@ -52,20 +68,20 @@ describe("layout preference", () => {
     expect(attrs(el)).toEqual(["hearth", "layout", "dark", "compact"]);
     prefs.applyPrefs({ ...OLD, layout: "hearth", layoutLook: "saved" }, el);
     expect(attrs(el)).toEqual(["hearth", "bento", "dark", "compact"]);
-    prefs.applyPrefs(OLD, el);
+    prefs.applyPrefs({ ...OLD, layout: "current" }, el);
     expect(attrs(el)).toEqual([null, "bento", "dark", "compact"]);
   });
 
   it("does not let a saved look rearrange the Simple home inside a layout", () => {
     const el: any = new FakeElement("html");
-    prefs.applyPrefs(OLD, el);
+    prefs.applyPrefs({ ...OLD, layout: "current" }, el);
     expect(home.currentLook(el)).toBe("bento");
     prefs.applyPrefs({ ...OLD, layout: "atlas", layoutLook: "saved" }, el);
     expect(home.currentLook(el)).toBe("calm");
   });
 
   it("sets the same attributes before the first paint as after it", () => {
-    for (const layout of [undefined, ...prefs.LAYOUTS]) {
+    for (const layout of [undefined, "current", ...prefs.LAYOUTS]) {
       for (const layoutLook of [undefined, "saved"]) {
         const p = prefs.cleanPrefs({ ...OLD, layout, layoutLook });
         const before: any = new FakeElement("html");

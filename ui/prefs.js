@@ -8,11 +8,15 @@ export const THEMES = ["system", "light", "dark"];
 export const DENSITIES = ["comfortable", "compact"];
 export const LOOKS = ["calm", "midnight", "friendly", "editorial", "bento"];
 export const DEFAULTS = { theme: "system", density: "comfortable", look: "calm" };
-// The layout owns the geometry of a page. No layout means the current interface, so a record without one stays as it is.
+// The layout owns the geometry of a page. A record without one gets DEFAULT_LAYOUT; "current" is the interface without
+// a layout, and is stored when chosen.
 export const LAYOUTS = ["hearth", "launchpad", "storyboard", "workbench", "studio", "fieldnotes", "signal", "playroom", "concierge", "atlas"];
 /** The layouts the Appearance dialog offers, beside "Current" (the interface without a layout). */
 export const OFFERED_LAYOUTS = [...LAYOUTS];
 const layoutOptions = () => [["current", "Current", null], ...OFFERED_LAYOUTS.map((id) => [id, LAYOUT_OPTIONS_NAMES(id), null])];
+export const DEFAULT_LAYOUT = "hearth";
+/** The layout a record shows: one of LAYOUTS, or "" for the current interface. */
+const shownLayout = (p) => (p.layout === "current" ? "" : (p.layout ?? DEFAULT_LAYOUT));
 export const KEY = "scf.prefs";
 export const MAX_ACCOUNTS = 20;
 
@@ -43,7 +47,7 @@ export function cleanPrefs(x) {
   };
   // Both keys are kept only when set. layoutLook "saved" puts the saved look's colours and type on the layout;
   // without it the layout shows its own. The saved look itself is never changed by choosing a layout.
-  if (LAYOUTS.includes(o.layout)) p.layout = o.layout;
+  if (o.layout === "current" || LAYOUTS.includes(o.layout)) p.layout = o.layout;
   if (o.layoutLook === "saved") p.layoutLook = "saved";
   return p;
 }
@@ -107,11 +111,12 @@ function saveAccount(accountId, prefs, store) {
  */
 export function applyPrefs(prefs, root = document.documentElement) {
   const p = cleanPrefs(prefs);
+  const layout = shownLayout(p);
   try {
     root.setAttribute("data-theme", p.theme);
     root.setAttribute("data-density", p.density);
-    root.setAttribute("data-look", p.layout && p.layoutLook !== "saved" ? "layout" : p.look);
-    if (p.layout) root.setAttribute("data-layout", p.layout);
+    root.setAttribute("data-look", layout && p.layoutLook !== "saved" ? "layout" : p.look);
+    if (layout) root.setAttribute("data-layout", layout);
     // removed only when it is there: a page that never had a layout is not touched
     else if (root.getAttribute?.("data-layout") != null) root.removeAttribute("data-layout");
   } catch {
@@ -178,11 +183,11 @@ export function appearanceDialog(user, { store = defaultStore(), root } = {}) {
       draw();
     };
 
-    // the two layout keys are absent at their defaults
+    // the two layout keys are absent until chosen
     const picker = (label, key, options) => {
       const select = h("select", { name: key, "data-focus": `${key}-select`, onChange: () => choose(key, select.value) },
         options.map(([value, text]) => h("option", { value }, text)));
-      select.value = cur[key] ?? options[0][0];
+      select.value = cur[key] ?? (key === "layout" ? DEFAULT_LAYOUT : options[0][0]);
       return h("label", { class: "field" }, h("span", {}, label), select);
     };
 
@@ -206,7 +211,7 @@ export function appearanceDialog(user, { store = defaultStore(), root } = {}) {
       mount(body, group("Theme", "theme", THEME_OPTIONS), group("Density", "density", DENSITY_OPTIONS), group("Look", "look", LOOK_OPTIONS),
         picker("Layout", "layout", layoutOptions()),
         // inside a layout: its own colours and type, or those of the saved look. The saved look is not changed by this.
-        cur.layout ? picker("Layout colours and type", "layoutLook", LAYOUT_LOOK_OPTIONS) : null,
+        shownLayout(cur) ? picker("Layout colours and type", "layoutLook", LAYOUT_LOOK_OPTIONS) : null,
         note);
     }
     draw();
