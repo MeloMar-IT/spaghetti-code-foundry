@@ -451,7 +451,9 @@ export function collectNext(ctx: ApiContext, list: RunSummary[], forUser = false
       const base = { repo: t.watcher.github_repo, issue: i.issue, title: i.title, runId: i.runId };
       const run = i.runId ? byRun.get(i.runId) : undefined;
       const isLive = !!i.runId && live.has(i.runId);
-      const hold = (t.status.holds ?? []).find((h) => h.issue === i.issue);
+      const watcherHold = (t.status.holds ?? []).find((h) => h.issue === i.issue);
+      // A watcher's hold about a run that has since succeeded is out of date (its reconcile may not have run yet): the run wins.
+      const hold = watcherHold && watcherHold.next.runId && byRun.get(watcherHold.next.runId)?.status === "succeeded" ? undefined : watcherHold;
       const data = { watched: true, issueUrl: `https://github.com/${t.watcher.github_repo}/issues/${i.issue}` };
       let e: Entry;
       const queuedJob = i.runId ? q.pending.find((p) => p.runId === i.runId) : undefined;

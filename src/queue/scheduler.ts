@@ -9,7 +9,7 @@ import { knownWorkspace, limitsOf as workspaceLimitsOf, workspaceForJob } from "
 import { DEFAULT_WORKSPACE, validWorkspaceId, type WorkspaceLimits } from "../workspaces/list.js";
 import type { RunInputFile } from "../engine/workspace.js";
 import { AnswerRefused, cancelStoppedRun, cancelWaitingRun, effectiveVars, newRunId, resumeRun, runFlow, saveAnswer, skillWriteRefused } from "../engine/runner.js";
-import { markRunInterrupted, RESTART_INTERRUPT, RESTART_INTERRUPTED } from "../engine/running.js";
+import { drivenElsewhere, markRunInterrupted, RESTART_INTERRUPT, RESTART_INTERRUPTED } from "../engine/running.js";
 import { RunIndex } from "../engine/run-index.js";
 import { listAllRunIds, listRunBriefs, listRunBriefsAsync, loadRun, loadRunAsync, noteRunWritten, projectOfVars, readIndexSlot, slimRunOf, spentToday, type SlimRun, type RunIndexEntry, readLiveLog, runDirOf, runIdTaken, runUpdatedAt, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, setRunArchived, setRunParked, clearRunParked, spentThisMonth, spentThisMonthByWorkspace, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunReferences, type RunSummary } from "../engine/state.js";
 import type { Flow } from "../flow/schema.js";
@@ -867,6 +867,7 @@ export class Scheduler {
     if (live) return slimRunOf(live);
     const s = e.slim;
     if (s.status !== "running" || this.active.has(s.runId)) return s;
+    if (drivenElsewhere(s, Date.parse(e.brief.updatedAt))) return s;
     return { ...s, status: "failed", reason: "interrupted — resume it to continue", finishedAt: s.finishedAt ?? e.brief.updatedAt };
   }
 
@@ -902,12 +903,44 @@ export class Scheduler {
     const live = this.active.get(b.runId)?.summary;
     if (live) return { ...b, status: live.status };
     // An interrupted run ended when its run.json was last written: a time that stays the same.
+    if (b.status === "running" && !this.active.has(b.runId) && this.elsewhere(b)) return b;
     return b.status === "running" && !this.active.has(b.runId) ? { ...b, status: "failed" as const, finishedAt: b.finishedAt ?? b.updatedAt, interrupted: true } : b;
+  }
+
+  /** True when a run that is stored as running is driven by another live process (a terminal's `scf resume`). */
+  private elsewhere(b: RunBrief): boolean {
+    if (b.status !== "running" || this.active.has(b.runId)) return false;
+    const i = this.idx();
+    const pid = i.ready ? i.entryOf(b.dirName)?.slim.pid : loadRun(this.o.runsDir, b.dirName)?.pid;
+    return drivenElsewhere({ status: "running", pid }, Date.parse(b.updatedAt));
+  }
+
+  /**
+   * Drops queued resumes (no `from`, no approval decision) of runs that ended in another process: a run that succeeded, or a
+   * run that failed, stopped or was cancelled after the watcher queued the resume. Never writes a run.json. Returns the runs.
+   */
+  dropEndedResumes(which: (b: RunBrief) => boolean = () => true, watcherOnly = false): RunBrief[] {
+    if (!this.pending.some((q) => q.job.kind === "resume")) return [];
+    const briefs = new Map(this.rawBriefs().map((b) => [b.runId, b]));
+    const dropped: RunBrief[] = [];
+    for (const q of [...this.pending]) {
+      if (q.job.kind !== "resume" || q.job.from || q.job.decision || this.active.has(q.runId) || (watcherOnly && !q.source?.startsWith("watcher "))) continue;
+      const b = briefs.get(q.runId);
+      if (!b || !which(b)) continue;
+      const later = !!b.finishedAt && Date.parse(b.finishedAt) > Date.parse(q.enqueuedAt);
+      const ended = b.status === "succeeded" || (["failed", "stopped", "cancelled"].includes(b.status) && !!q.source?.startsWith("watcher ") && later && !b.interrupted);
+      if (!ended) continue;
+      this.pending.splice(this.pending.indexOf(q), 1);
+      this.limited.delete(q.runId);
+      dropped.push(b);
+    }
+    if (dropped.length) this.persist();
+    return dropped;
   }
 
   /** A "running" run.json with no live process was interrupted (e.g. the server died). */
   private markStale(s: RunSummary | undefined): RunSummary | undefined {
-    if (s && s.status === "running" && !this.active.has(s.runId)) return { ...s, status: "failed", reason: "interrupted — resume it to continue", finishedAt: s.finishedAt ?? runUpdatedAt(s.runDir) ?? s.startedAt };
+    if (s && s.status === "running" && !this.active.has(s.runId) && !drivenElsewhere(s, Date.parse(runUpdatedAt(s.runDir) ?? ""))) return { ...s, status: "failed", reason: "interrupted — resume it to continue", finishedAt: s.finishedAt ?? runUpdatedAt(s.runDir) ?? s.startedAt };
     return s;
   }
 
@@ -1006,8 +1039,19 @@ export class Scheduler {
     // holds every new run, also architect runs and schedule chores; resumes go on.
     const limit = this.o.config().concurrency;
     const capped = runLimit(limit);
+    // A queued resume of a run that ended in another process is dropped; one whose run another process drives now waits.
+    const resumeHold = new Set<string>();
+    if (this.pending.some((q) => q.job.kind === "resume" && !q.job.from && !q.job.decision)) {
+      this.dropEndedResumes((b) => b.status === "succeeded", true);
+      const byId = new Map(this.rawBriefs().map((b) => [b.runId, b]));
+      for (const q of this.pending) {
+        const b = q.job.kind === "resume" && !q.job.from && !q.job.decision ? byId.get(q.runId) : undefined;
+        if (b && this.elsewhere(b)) resumeHold.add(q.runId);
+      }
+    }
     const states = new Map<string, boolean>();
     const held = (q: QueuedJob) => {
+      if (resumeHold.has(q.runId)) return true;
       const id = queuerOf(q);
       if (id === undefined || !this.o.accountActive) return false;
       let ok = states.get(id);

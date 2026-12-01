@@ -180,6 +180,14 @@ function ownerState(run: { status?: unknown; pid?: unknown }, mtimeMs: number, b
 const bootTime = (): number => Date.now() - uptime() * 1000;
 
 /**
+ * True when the run says `running` and another live process (a terminal's `scf resume`, another server) drives it: its pid is
+ * alive, is not this process, and run.json was written since the machine started. `writtenAtMs` is when run.json was written.
+ */
+export function drivenElsewhere(run: { status?: unknown; pid?: unknown }, writtenAtMs: number | undefined, bootMs: number = bootTime()): boolean {
+  return typeof writtenAtMs === "number" && Number.isFinite(writtenAtMs) && ownerState(run, writtenAtMs, bootMs, true) === "live";
+}
+
+/**
  * Runs `write` while holding the run's state lock. Saving a run as interrupted and starting a resume both take it, so
  * the one cannot overwrite the other between its read and its write, also across processes. Throws when it stays held.
  */

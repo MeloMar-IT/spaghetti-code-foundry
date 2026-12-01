@@ -51,7 +51,7 @@ import { boardRoutes } from "./board.js";
 import { searchRoutes } from "./search.js";
 import { TurnNotifier } from "./notifier.js";
 import { FeedRecorder, feedRoutes } from "./feed.js";
-import { NoticeLog, noticesRoutes } from "./notices.js";
+import { NoticeLog, noticesRoutes, succeededRuns } from "./notices.js";
 import { ClarityRecorder, clarityRoutes } from "./clarity.js";
 import { busyRoutes } from "./api-busy.js";
 import { onboardingRoutes } from "./api-onboarding.js";
@@ -700,6 +700,15 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   const notices = new NoticeLog({ log });
   ctx.notices = notices;
   notices.start();
+  // Turn notices of a run that succeeded are removed, also when notifications are off.
+  const clearTimer = setInterval(() => {
+    try {
+      if (scheduler.runIndexReady()) notices.clearTurns(succeededRuns(scheduler.briefs()));
+    } catch (e) {
+      log(`notices: ${(e as Error).message}`);
+    }
+  }, 30_000);
+  clearTimer.unref();
   let notifier: TurnNotifier | undefined;
   if (process.env.FACTORY_NO_NOTIFY !== "1") {
     notifier = new TurnNotifier(ctx, { baseUrl: localUrl(listen, opts.port), log, record: (n) => notices.record(n) });
@@ -747,6 +756,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       gapSweep?.stop();
       clearInterval(breakGlassTimer);
       clearInterval(staleTimer);
+      clearInterval(clearTimer);
       clearInterval(busyTimer);
       skillSweep.stop();
       metrics?.stop();
