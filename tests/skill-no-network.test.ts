@@ -156,7 +156,9 @@ describe("skill code does not reach the network", () => {
         const text = readFileSync(f, "utf8");
         return text.includes("skill-source-candidates") || modulesOf(text).some((m) => /(?:^|\/)discovery\.js$/.test(m));
       });
-      expect(users.filter((f) => !own.has(f))).toEqual([]);
+      // The data folder catalogue (#1039) names the file, like every file the Foundry keeps, and reads nothing from it.
+      expect(users.filter((f) => !own.has(f) && f !== "src/data/catalogue.ts")).toEqual([]);
+      expect(modulesOf(readFileSync("src/data/catalogue.ts", "utf8"))).toEqual([]);
     });
     it("only src/cli.ts and the skill source sweeper import from src/skill-import/", () => {
       const walk = (d: string): string[] => readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(d, e.name)) : e.name.endsWith(".ts") ? [join(d, e.name)] : []));
