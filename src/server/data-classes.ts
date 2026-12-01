@@ -37,6 +37,7 @@ export const CLASS_KEYS: Readonly<Record<GrantableClass, readonly string[]>> = {
     "GET admin/repos", "GET admin/repos/:id/budget", "PUT admin/repos/:id/budget", "PUT admin/repos/:id/workspace", "PUT admin/repos/:id/ready",
     "POST admin/repos/:id/transfer", "GET admin/repos/:id/watchers", "POST admin/repos/:id/watchers", "PUT admin/repos/:id/watchers/:wid", "DELETE admin/repos/:id/watchers/:wid",
     "GET admin/components", "GET help/usage", "POST audit/service-line", "GET admin/data/inventory",
+    "GET admin/data/selection", "PUT admin/data/selection",
   ],
 };
 
