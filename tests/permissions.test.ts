@@ -345,6 +345,7 @@ const EXAMPLES: Record<string, Example> = {
   "PUT admin/repos/:id/settings": no(`admin/repos/${UNKNOWN}/settings`, 404, { releaseRecipe: "" }),
   "GET admin/credentials": no("admin/credentials", 200),
   "GET admin/components": no("admin/components", 200),
+  "GET admin/data/inventory": no("admin/data/inventory", 200),
   "PUT admin/repos/:id/ready": no(`admin/repos/${UNKNOWN}/ready`, 404, {}),
   "GET admin/repos/:id/budget": no(`admin/repos/${UNKNOWN}/budget`, 404),
   "PUT admin/repos/:id/budget": no(`admin/repos/${UNKNOWN}/budget`, 404, { dailyBudgetUsd: 5 }),

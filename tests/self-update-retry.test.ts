@@ -23,7 +23,7 @@ describe("self-update: the tests are tried again", () => {
     const v2 = f.publish({ "test.sh": `[ -e "${marker}" ] && exit 0\n${FAILING}` });
     const t = updater(f, { now: () => clock });
     await t.u.tick(true);
-    expect(f.state().retry).toEqual({ commit: v2, tries: 1, at: new Date(start).toISOString() });
+    expect(f.state().retry).toEqual({ commit: v2, tries: 1, at: new Date(start).toISOString(), stage: "test" });
     expect(f.state().failed).toBeUndefined();
     expect(f.state().tested).toBeUndefined();
     expect(t.drained).toBe(0);
@@ -120,7 +120,6 @@ describe("self-update: the tests are tried again", () => {
     for (let i = 0; i < 3; i++) await t.u.tick(true);
     const good = f.publish({ "test.sh": "exit 0\n", "app.txt": "v3\n" });
     await t.u.tick(true);
-    expect(t.logs.at(-4)).not.toContain("(try");
     expect(t.logs).toContain(`self-update: building and testing ${sha7(good)}`);
     expect(f.state().tested?.commit).toBe(good);
     expect(f.state().failed).toBeUndefined();
@@ -140,16 +139,15 @@ describe("self-update: the tests are tried again", () => {
     expect(f.state().retry).toBeUndefined();
   });
 
-  it("fails a build at once, also for a commit that has a retry", async () => {
+  it("tries a failed build again, also for a commit that has an old retry", async () => {
     const f = fixture();
     const clock = start;
     const bad = f.publish({ "build.sh": 'echo "build broke"\nexit 1\n' });
     saveUpdateState({ retry: { commit: bad, tries: 1, at: new Date(clock - 21 * MIN).toISOString() } }, f.file);
     const t = updater(f, { now: () => clock });
     await t.u.tick(true);
-    expect(f.state().failed).toMatchObject({ commit: bad, stage: "build" });
-    expect(f.state().failed?.tries).toBeUndefined();
-    expect(f.state().retry).toBeUndefined();
+    expect(f.state().retry).toEqual({ commit: bad, tries: 2, at: new Date(clock).toISOString(), stage: "build", mixed: true });
+    expect(f.state().failed).toBeUndefined();
     await t.u.tick(true);
     expect(building(t.logs)).toHaveLength(1);
   });

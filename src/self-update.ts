@@ -10,7 +10,7 @@ import {
 } from "./self-update-tests.js";
 import {
   addReport, branchOf, DEFAULT_STEPS, foundryDir, git, headOf, isClean, killSteps, loadUpdateState, readVersion, rollBack, runStep, short, START_TRIES, TEST_TRIES, updateFile, updateState,
-  type FailStage, type UpdateState, type UpdateStep,
+  type FailStage, type RetryStage, type UpdateState, type UpdateStep,
 } from "./self-update-state.js";
 import { calmLoad, loadPerCore } from "./ops/governor.js";
 import { buildStamp, RESTART_CODE } from "./supervise.js";
@@ -104,6 +104,10 @@ const STAGE_TEXT: Record<FailStage, string> = {
 /** The failed start of this commit, which building it again must not forget. */
 const startFailureOf = (s: UpdateState, commit: string): UpdateState["failed"] => (s.failed?.commit === commit && s.failed.stage === "start" ? s.failed : undefined);
 
+const STEP_LABEL: Record<RetryStage, string> = { setup: "set-up", install: "install", build: "build", test: "test" };
+const SETUP_TEXT = "the folder to build it in could not be set up";
+const RETRY_TEXT: Record<RetryStage, string> = { setup: SETUP_TEXT, install: STAGE_TEXT.install, build: STAGE_TEXT.build, test: STAGE_TEXT.test };
+
 /** Checks main of the Foundry's own repository and, when it is safe, builds, tests and installs it, then restarts. */
 export class SelfUpdater {
   private dir: string;
@@ -189,7 +193,7 @@ export class SelfUpdater {
     return (this.o.now ?? Date.now)();
   }
 
-  /** How long the wait before the next try of the tests still lasts. A time that cannot be read is due now. */
+  /** How long the wait before the next try of a commit still lasts. A time that cannot be read is due now. */
   private waitLeft(at: string): number {
     const t = Date.parse(at);
     return Number.isNaN(t) ? 0 : Math.max(0, t + (this.o.retryWaitMs ?? RETRY_WAIT_MS) - this.now());
@@ -293,7 +297,7 @@ export class SelfUpdater {
       });
       for (const r of due) {
         if (this.stopped || !this.o.config().enabled) return;
-        const failed = { stage: "test" as const, commit: r.commit, tries: r.tries, at: r.at, ...(r.lines ? { lines: r.lines } : {}), ...(r.tests ? { tests: r.tests } : {}) };
+        const failed = { stage: "test" as const, commit: r.commit, tries: r.tries, at: r.at, ...(r.lines ? { lines: r.lines } : {}), ...(r.tests ? { tests: r.tests } : {}), ...(r.mixed ? { mixed: true } : {}) };
         let res: UpdateStoryResult;
         try {
           res = await fileStory({ failed });
@@ -462,7 +466,9 @@ export class SelfUpdater {
       case "retry_wait": {
         const r = loadUpdateState(this.file).state.retry;
         const m = Math.max(1, Math.ceil((r ? this.waitLeft(r.at) : 0) / 60_000));
-        return `An update is waiting (${sha}): its tests failed (try ${r?.tries ?? 1} of ${TEST_TRIES}). They run again in about ${m} minute${m === 1 ? "" : "s"}.`;
+        const stage = r?.stage ?? "test";
+        const next = stage === "test" ? "They run" : "It is tried";
+        return `An update is waiting (${sha}): ${RETRY_TEXT[stage]} (try ${r?.tries ?? 1} of ${TEST_TRIES}). ${next} again in about ${m} minute${m === 1 ? "" : "s"}.`;
       }
       case "calm_wait": return `An update is waiting (${sha}): it did not start in time on a busy machine; it is installed again once the machine is calm.`;
       case "needs_restart": return `An update is waiting (${sha}): stop and start the Foundry once, so that it can try this update again.`;
@@ -472,10 +478,14 @@ export class SelfUpdater {
         const f = failed ?? loadUpdateState(this.file).state.failed;
         if (f?.stage === "start") return `An update is waiting (${sha}): ${this.startText(f)}`;
         let x = STAGE_TEXT[f?.stage ?? "install"];
-        if (f?.stage === "test" && (f.tries ?? 1) > 1) {
+        const tried = `(try ${f?.tries ?? TEST_TRIES} of ${TEST_TRIES})`;
+        if (f?.setup) x = `${SETUP_TEXT} ${tried}`;
+        else if ((f?.stage === "install" || f?.stage === "build") && (f.tries ?? 1) > 1) x = `${x} ${tried}`;
+        else if (f?.stage === "test" && (f.tries ?? 1) > 1) {
           const t = f.tests ?? [];
           const shown = t.slice(0, 3).join(", ") + (t.length > 3 ? `, and ${t.length - 3} more` : "");
-          x = `its tests failed ${f.tries} times${t.length ? ` (${shown})` : ""}`;
+          // after a try that failed before the tests, the tests did not fail every time
+          x = f.mixed ? `${x} ${tried}${t.length ? `; failing tests: ${shown}` : ""}` : `its tests failed ${f.tries} times${t.length ? ` (${shown})` : ""}`;
         }
         return `An update is waiting (${sha}): ${x}. The Foundry waits for a newer commit on main.`;
       }
@@ -568,15 +578,18 @@ export class SelfUpdater {
 
   private async cleanStage() {
     const dir = this.stageDir();
-    await git(this.dir, ["worktree", "remove", "--force", dir]);
+    // a leftover may be locked; only the stage worktree is unlocked, never a lock file of the main checkout
+    await git(this.dir, ["worktree", "unlock", dir]);
+    await git(this.dir, ["worktree", "remove", "--force", "--force", dir]);
     rmSync(dir, { recursive: true, force: true });
     await git(this.dir, ["worktree", "prune"]);
   }
 
   /**
-   * Builds and tests `commit` in a separate worktree, as try `n`. "ok": it passed and `tested` is written. "retry": the tests failed and
-   * `retry` is written. "failed": `failed` is written. "postponed": no test slot could be taken, so the tests did not start and
-   * no result is written (try `n` is still to come). "stopped": `stop()` cut it off (no restart waits for it); the try is not counted.
+   * Builds and tests `commit` in a separate worktree, as try `n`. "ok": it passed and `tested` is written. "retry": a step failed and
+   * `retry` is written. "failed": the last try failed and `failed` is written. "postponed": no test slot could be taken, so the tests
+   * did not start and no result is written (try `n` is still to come). "stopped": `stop()` cut it off (no restart waits for it); the
+   * try is not counted.
    */
   private async stage(commit: string, n: number): Promise<"ok" | "failed" | "retry" | "postponed" | "stopped"> {
     try {
@@ -584,30 +597,39 @@ export class SelfUpdater {
         s.tested = undefined;
         if (s.retry?.commit !== commit) s.retry = undefined;
       }, this.file);
-      await this.cleanStage(); // a leftover of a server that was stopped while it built
-      const fail = (stage: FailStage, output: string, outOfTime?: number): "failed" | "retry" => {
+      const fail = (step: RetryStage, output: string, outOfTime?: number): "failed" | "retry" => {
+        const stage: FailStage = step === "setup" ? "install" : step;
         // A step stopped at its time limit: say so, the last lines of its output alone look like passing tests.
-        const lines = outOfTime ? [`the ${stage} step ran out of time after ${spell(outOfTime)}`, ...this.lines(output).slice(-2)] : this.lines(output);
-        const tests = stage === "test" ? this.names(output) : [];
+        const lines = step === "setup" ? ["the worktree could not be set up", ...this.lines(output).slice(-4)]
+          : outOfTime ? [`the ${step} step ran out of time after ${spell(outOfTime)}`, ...this.lines(output).slice(-2)] : this.lines(output);
+        const tests = step === "test" ? this.names(output) : [];
         const names = tests.length ? ` — failing tests: ${tests.join(", ")}` : "";
-        if (stage === "test" && n < TEST_TRIES) {
-          updateState((s) => {
-            s.retry = { commit, tries: n, at: new Date(this.now()).toISOString() };
-          }, this.file);
-          this.say(`self-update: ${short(commit)} failed at test (try ${n} of ${TEST_TRIES}): ${lines.join(" | ")}${names}`);
-          return "retry";
-        }
+        const again = n < TEST_TRIES;
         updateState((s) => {
-          s.failed = { commit, stage, ...(stage === "test" ? { tries: n, ...(tests.length ? { tests } : {}) } : {}), lines, at: new Date().toISOString() };
-          s.retry = undefined;
-          if (this.o.fileStory) addReport(s, s.failed);
+          const earlier = s.retry?.commit === commit && s.retry.mixed === true;
+          if (again) {
+            s.retry = { commit, tries: n, at: new Date(this.now()).toISOString(), stage: step, ...(step !== "test" || earlier ? { mixed: true } : {}) };
+          } else {
+            s.failed = {
+              commit, stage, tries: n, ...(tests.length ? { tests } : {}), ...(step === "setup" ? { setup: true } : {}),
+              ...(step === "test" && earlier ? { mixed: true } : {}), lines, at: new Date().toISOString(),
+            };
+            s.retry = undefined;
+            if (this.o.fileStory) addReport(s, s.failed);
+          }
         }, this.file);
-        this.say(`self-update: ${short(commit)} failed at ${stage}: ${lines.join(" | ")}${names}`);
-        return "failed";
+        this.say(`self-update: ${short(commit)} failed at ${STEP_LABEL[step]} (try ${n} of ${TEST_TRIES}): ${lines.join(" | ")}${names}`);
+        return again ? "retry" : "failed";
       };
+      try {
+        await this.cleanStage(); // a leftover of an earlier try, or of a server that was stopped while it built
+      } catch (e) {
+        if (this.stopped) return "stopped";
+        return fail("setup", String((e as Error)?.message ?? e));
+      }
       const added = await git(this.dir, ["worktree", "add", "--detach", this.stageDir(), commit]);
       if (this.stopped) return "stopped"; // stop() does not kill git: a failure that comes after it does not count
-      if (!added.ok) return fail("install", added.out);
+      if (!added.ok) return fail("setup", added.out);
       const known = await this.known(commit); // before the install: a fresh clone, as the release check sees it
       if (this.stopped) return "stopped";
       for (const name of ["install", "build", "test"] as const) {

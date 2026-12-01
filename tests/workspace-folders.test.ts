@@ -17,6 +17,7 @@ import { parseFlow } from "../src/flow/load.js";
 import { migrateDataHome, workspaceHome } from "../src/home.js";
 import { readAllAreaLocks } from "../src/monitor/monitor.js";
 import { pluginBlockedDirs } from "../src/server/server.js";
+import { notADataFolder } from "./setup-data-catalogue.js";
 
 let data: string;
 let runs: string;
@@ -353,6 +354,8 @@ describe("clean and owner", () => {
 describe("moving the data folder", () => {
   const opts = (from: string, to: string) => ({ from, to, env: {} as NodeJS.ProcessEnv, freeBytes: () => 1e15, sizeBytes: () => 1000 });
   it("waits for a running team run and keeps a team run's checkout files as they are", () => {
+    // The old and new data folders are made up here, inside this folder, and the move makes its lock and staging folders beside them.
+    notADataFolder(data);
     const from = join(data, "old-home");
     const to = join(data, "new-home");
     const dir = join(from, "workspaces", "team-a", "runs", "r1");

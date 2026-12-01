@@ -1,0 +1,345 @@
+/**
+ * The catalogue of everything the Foundry keeps in its data folder (#1039). Every new file or folder in the data
+ * folder gets an item here: the test setup (tests/setup-data-catalogue.ts) fails for a path that has none.
+ * Paths are `/`-separated and relative to the data folder. `*` matches any characters of one segment; a leading
+ * `**\/` means "at any depth". Folders that only hold items are not items: they are in CONTAINERS.
+ */
+
+export type ItemKind = "essential" | "state" | "history" | "cache" | "machine" | "lock";
+export type ItemScope = "install" | "workspace" | "user";
+export type Sensitivity = "secret" | "personal" | "normal";
+export type HistoryType = "runs" | "audit" | "usage" | "telemetry" | "digests" | "findings";
+/** Can a newer Foundry use what an older one wrote? `none`: the item is bound to this computer. */
+export type Upgrade = "reads-older" | "rebuilt" | "none";
+/** `file` matches a file or a link, `tree` a folder and everything in it, `any` all three. */
+export type ItemType = "file" | "tree" | "any";
+export type EntryType = "file" | "dir" | "link";
+
+export interface CatalogueItem {
+  id: string;
+  path: string;
+  type: ItemType;
+  kind: ItemKind;
+  scope: ItemScope;
+  sensitivity: Sensitivity;
+  /** Only for kind `history`. `time`: the JSON field with the time of a record, `mtime` or `file-name`. */
+  history?: { type: HistoryType; time: string };
+  /** The version this Foundry writes (1 for files without one); `field`: the key that holds it, when there is one. */
+  schema: { version: number; field?: string; upgrade: Upgrade };
+  what: string;
+}
+
+export const UPGRADE_OF: Readonly<Record<ItemKind, Upgrade>> = {
+  essential: "reads-older",
+  state: "reads-older",
+  history: "reads-older",
+  cache: "rebuilt",
+  lock: "rebuilt",
+  machine: "none",
+};
+
+interface Extra {
+  type?: ItemType;
+  scope?: ItemScope;
+  sensitivity?: Sensitivity;
+  history?: { type: HistoryType; time: string };
+  /** The schema version, and the key that holds it. */
+  v?: number;
+  field?: "version" | "schema";
+  id?: string;
+}
+
+function item(kind: ItemKind, path: string, what: string, x: Extra = {}): CatalogueItem {
+  return {
+    id: x.id ?? path,
+    path,
+    type: x.type ?? "file",
+    kind,
+    scope: x.scope ?? "install",
+    sensitivity: x.sensitivity ?? "normal",
+    ...(x.history ? { history: x.history } : {}),
+    schema: { version: x.v ?? 1, ...(x.field ? { field: x.field } : {}), upgrade: UPGRADE_OF[kind] },
+    what,
+  };
+}
+
+const tree = (kind: ItemKind, path: string, what: string, x: Extra = {}) => item(kind, path, what, { ...x, type: "tree" });
+const history = (path: string, what: string, type: HistoryType, time: string, x: Extra = {}) => item("history", path, what, { ...x, history: { type, time } });
+
+const SECRET: Extra = { sensitivity: "secret" };
+const PERSONAL: Extra = { sensitivity: "personal" };
+const VERSIONED: Extra = { v: 1, field: "version" };
+
+const ACCOUNTS: CatalogueItem[] = [
+  item("essential", "config.yaml", "settings, with the Slack webhook and service environment", SECRET),
+  item("state", "config.yaml.before-watcher-move-*", "the settings as they were before watchers moved to repositories", SECRET),
+  item("essential", "users.json", "accounts", { ...SECRET, ...VERSIONED }),
+  item("state", "sessions.json", "browser and command line sessions", { ...SECRET, ...VERSIONED }),
+  item("essential", "credentials.json", "stored credentials", { ...SECRET, ...VERSIONED }),
+  item("essential", "repos.json", "connected repositories", { ...PERSONAL, v: 2, field: "version" }),
+  item("essential", "app-repos.json", "repositories of the GitHub App", { ...PERSONAL, ...VERSIONED }),
+  item("essential", "limits.json", "limits per account", { ...PERSONAL, ...VERSIONED }),
+  item("essential", "services-accounts.json", "the accounts of managed services", { ...PERSONAL, ...VERSIONED }),
+  item("essential", "autonomy.json", "autonomy levels", { ...PERSONAL, ...VERSIONED }),
+  item("essential", "repo-watchers.json", "watchers of repositories", VERSIONED),
+  item("essential", "known_hosts", "SSH host keys"),
+  tree("essential", "delivery-keys", "keys that sign delivery contracts", SECRET),
+  item("essential", "skill-lifecycle.jsonl", "quarantined and revoked skill versions (a security record, never cleaned up)"),
+  item("state", "ai-token.json", "notes about the AI token", VERSIONED),
+  item("machine", "cli-session.json", "the command line's sign-in", { ...SECRET, scope: "user" }),
+  item("machine", "codex-logins/*.json", "Codex sign-ins of this computer", { ...PERSONAL, ...VERSIONED }),
+  item("lock", "codex-logins/write-back.lock", "lock for writing a Codex sign-in back"),
+  item("state", "onboarding/agents.json", "onboarding answers about the agents", VERSIONED),
+  item("state", "onboarding-progress.json", "where each account is in the Get started guide", { ...PERSONAL, ...VERSIONED }),
+  item("state", "policy-break-glass.json", "the active policy break-glass", { ...PERSONAL, ...VERSIONED }),
+  item("lock", ".policy-break-glass.json.ending", "a break-glass that is being ended"),
+  tree("lock", "auth.lock", "lock for writing accounts and settings"),
+];
+
+const CONTENT: CatalogueItem[] = [
+  tree("essential", "flows", "your own flows"),
+  tree("essential", "blocks", "your own blocks"),
+  tree("essential", "policies", "policy packs, their last-known-good copies and replaced versions"),
+  tree("essential", "promotions", "component versions and promotion records"),
+  tree("essential", "tool-profiles", "tool profiles"),
+  tree("essential", "context-selectors", "context selectors"),
+  tree("essential", "starters", "your own starters"),
+  tree("essential", "skill-releases", "published skill releases"),
+  tree("essential", "skills", "administrator skills", { scope: "workspace" }),
+  item("essential", "skills.lock.json", "pinned skill versions"),
+  item("essential", "skill-overrides.yaml", "skill choices of the administrator", { v: 1, field: "schema" }),
+  item("essential", "skill-approvals.json", "approved skill versions", { v: 1, field: "schema" }),
+];
+
+const SERVER: CatalogueItem[] = [
+  item("state", "queue.json", "the run queue", PERSONAL),
+  item("state", "your-turn.json", "what waits for a person", PERSONAL),
+  item("state", "status-comments.json", "status comments on issues"),
+  item("state", "notices.json", "notices for the Mac", VERSIONED),
+  item("state", "feed.json", "the change feed", VERSIONED),
+  item("state", "clarity.json", "clarity results", VERSIONED),
+  item("state", "notifications.json", "notifications already sent"),
+  item("state", "red-base.json", "repositories whose base branch is red"),
+  item("state", "docker-api-stories.json", "stories made about the Docker API"),
+  item("state", "split-links.json", "links between split stories"),
+  item("state", "issue-limits.json", "limits per issue", PERSONAL),
+  item("state", "refinements.json", "refinements", { ...PERSONAL, ...VERSIONED }),
+  item("state", "help.json", "Ask Foundry conversations", { ...PERSONAL, ...VERSIONED }),
+  history("help-stats.json", "daily quality numbers of Ask Foundry", "telemetry", "day", VERSIONED),
+  tree("state", "change-pictures", "pictures of change requests", PERSONAL),
+  tree("state", "release-builds", "state of release builds"),
+  tree("state", "releases", "built release files"),
+  tree("state", "evals", "eval reports"),
+  tree("cache", "issue-lists", "issue lists read from GitHub", PERSONAL),
+  tree("cache", "issue-states", "issue states read from GitHub"),
+  tree("cache", "epic-forecasts", "epic forecasts"),
+  tree("cache", "previews", "previews of repositories"),
+  tree("cache", "generate", "logs of flow generation"),
+  item("state", "metrics-share.json", "state of shared metrics", VERSIONED),
+  item("cache", "metrics-share-last.json", "the last shared metrics report"),
+  item("lock", "metrics-share.lock", "lock for sending shared metrics"),
+  item("lock", "move-*.lock", "lock for moving a local project's stories"),
+  item("lock", "project-*.lock", "lock for moving a local project to GitHub"),
+];
+
+const MACHINE: CatalogueItem[] = [
+  item("machine", "heartbeat.json", "the server's sign of life"),
+  item("machine", "restart-guard.json", "guard against restart loops"),
+  item("machine", "restart-intent.json", "a restart that was asked for"),
+  item("machine", "self-update.json", "state of the self-update"),
+  tree("lock", "self-update.json.lock", "lock for changing the state of the self-update"),
+  item("machine", "self-update.json.claim-*", "who decided about a new version that was not yet confirmed"),
+  tree("machine", "self-update-stage", "the build of a new version"),
+  tree("machine", "test-slot-waits", "runs waiting for a test slot"),
+  item("machine", "memory-growth.json", "memory measurements of the server"),
+  item("machine", "service.log", "the log of the login service"),
+  tree("machine", "services", "logs of managed services"),
+  item("machine", ".migrated-from", "where this data folder was moved from"),
+  item("machine", "MOVED-TO-SPAGHETTI-CODE-FOUNDRY.txt", "the note in an old data folder that was moved"),
+  tree("cache", "hooks", "the git hook of runs (written again when needed)"),
+  tree("lock", "hooks/allow", "tokens that allow one protected push", SECRET),
+  tree("cache", "tested-v2", "versions that passed their tests"),
+];
+
+const HISTORY: CatalogueItem[] = [
+  history("audit.jsonl", "the audit log", "audit", "time", PERSONAL),
+  history("usage/usage-*.jsonl", "usage events", "usage", "time"),
+  history("telemetry/events-*.jsonl", "telemetry events", "telemetry", "time", { ...PERSONAL, v: 2, field: "version" }),
+  history("monitor-findings.json", "monitor findings", "findings", "lastSeen", VERSIONED),
+  history("monitor-log*.jsonl", "the monitor's log", "findings", "at"),
+  history("monitor-repairs*.jsonl", "automatic repairs", "findings", "at"),
+  history("digest/*-*-*.md", "daily digests", "digests", "file-name"),
+];
+
+const JOBS: CatalogueItem[] = [
+  item("state", "monitor-findings.json.broken", "a findings file that could not be read"),
+  item("state", "monitor-guard.json", "the monitor's switch and circuit breaker", PERSONAL),
+  item("state", "monitor-guard.json.broken*", "a guard file that could not be read", PERSONAL),
+  item("state", "monitor-repair-state.json", "how often in a row each automatic repair failed", VERSIONED),
+  item("state", "monitor-repair-state.json.broken", "a repair state file that could not be read"),
+  tree("lock", "monitor-repair-state.lock", "lock of the repair state"),
+  tree("lock", "monitor.lock", "lock of the monitor"),
+  tree("lock", "monitor-log.lock", "lock of the monitor's log"),
+  tree("lock", "monitor-repairs.lock", "lock of the repair log"),
+  item("machine", "digest/report.md", "the last digest"),
+  item("machine", "digest/digest.log", "the log of the digest job"),
+  tree("machine", "governor", "the governor's state and caps"),
+  tree("machine", "watchdog", "the watchdog's state"),
+  tree("machine", "housekeeping", "the housekeeping job's state"),
+  tree("state", "analyst", "advice and tuning of the analyst"),
+  tree("state", "flaky", "flaky tests"),
+  tree("state", "limits", "advice about limits"),
+  tree("cache", "blockage", "the blockage report"),
+];
+
+const SKILLS: CatalogueItem[] = [
+  ...["skill-approvals", "skill-auto-updates", "skill-update-checks", "skill-plans", "skill-quarantine"].map((n) =>
+    tree("lock", `${n}.lock`, "a lock of the skill store"),
+  ),
+  tree("lock", "skill-auto-update-*.lock", "lock of the automatic update of one skill source"),
+  item("state", "skill-auto-updates.json", "automatic skill updates", { v: 1, field: "schema" }),
+  item("state", "skill-update-checks.json", "checks for skill updates", { v: 1, field: "schema" }),
+  item("state", "skill-gaps.json", "missing skills", VERSIONED),
+  item("cache", "skill-source-candidates.json", "found skill sources"),
+  tree("state", "skill-quarantine", "imported skills that wait for review"),
+  tree("state", "skill-evaluations", "evaluations of staged skills"),
+  tree("state", "skill-effects", "measured effects of skills"),
+  tree("state", "skill-plans", "skill requests of plans"),
+];
+
+const RUN_DATA: CatalogueItem[] = [
+  tree("lock", "locks", "area locks and markers of running runs", { scope: "workspace" }),
+  tree("lock", "test-slots", "the test slots of this computer"),
+  item("lock", "workspaces/*/test-slots", "a workspace's link to the test slots", { id: "workspace-test-slots-link" }),
+  tree("state", "learnings", "what runs learned about repositories", { scope: "workspace" }),
+  tree("cache", "agent-java", "the Java stand-in for agents", { scope: "workspace" }),
+  tree("cache", "cache", "package caches of sandboxed steps", { scope: "workspace" }),
+];
+
+/** The items of one run folder. A run folder is one record: flows may write any file into it. */
+function runItems(root: string, prefix: string, scope: ItemScope): CatalogueItem[] {
+  const at = (path: string) => ({ id: `${prefix}${path}`, scope });
+  const run = (rel: string) => `${root}/${rel}`;
+  return [
+    history(root, "run records", "runs", "startedAt", { ...at(root), ...PERSONAL, type: "tree" }),
+    tree("machine", run("workspace"), "run workspaces", at(run("workspace"))),
+    ...["home", "sign-in"].map((n) => tree("machine", run(n), n === "home" ? "agent home folders of runs" : "sign-in files of runs", { ...at(run(n)), ...SECRET })),
+    ...["tmp", "reference", "release"].map((n) => tree("cache", run(n), `the ${n} folders of runs`, at(run(n)))),
+    history(run("logs"), "step logs", "runs", "mtime", { ...at(run("logs")), ...PERSONAL, type: "tree" }),
+    history(run("tests*.log"), "test records", "runs", "mtime", at(run("tests*.log"))),
+    item("lock", run(".state.lock"), "lock of a run's state", { ...at(run(".state.lock")), type: "tree" }),
+    item("lock", run("step-pids"), "processes of running steps", { ...at(run("step-pids")), type: "tree" }),
+    item("lock", run("slot-waits"), "steps waiting for a test slot", { ...at(run("slot-waits")), type: "tree" }),
+  ];
+}
+
+/**
+ * Temporary copies beside a secret or personal file: they hold what their source holds, so they have its sensitivity.
+ * (A temporary file inside a tree belongs to the tree.)
+ */
+function tempItems(source: CatalogueItem): CatalogueItem[] {
+  if (source.type !== "file" || source.sensitivity === "normal") return [];
+  const cut = source.path.lastIndexOf("/") + 1;
+  const dir = source.path.slice(0, cut);
+  const name = source.path.slice(cut);
+  return [`${source.path}.tmp`, `${source.path}.*.tmp`, `${source.path}.tmp-*`, `${dir}.${name}.*.tmp`].map((path) =>
+    item("cache", path, `a temporary copy of ${source.path}`, { scope: source.scope, sensitivity: source.sensitivity }),
+  );
+}
+
+/** Leftovers that may be anywhere. Every other item wins over them. */
+const ANYWHERE: CatalogueItem[] = [
+  ...["**/*.tmp", "**/*.tmp-*", "**/.tmp-*", "**/.DS_Store"].map((p) => item("cache", p, "a temporary or system file", { type: "any" })),
+  ...["**/*.break", "**/*.stale-*"].map((p) => item("lock", p, "left over from breaking a stale lock", { type: "any" })),
+];
+
+const NAMED: CatalogueItem[] = [
+  ...ACCOUNTS, ...CONTENT, ...SERVER, ...MACHINE, ...HISTORY, ...JOBS, ...SKILLS, ...RUN_DATA,
+  ...runItems("runs/*", "", "workspace"),
+  ...runItems("runs-archive/*", "archived-", "install"),
+];
+
+export const CATALOGUE: readonly CatalogueItem[] = [...NAMED, ...NAMED.flatMap(tempItems), ...ANYWHERE];
+
+/** Folders that only hold items. */
+export const CONTAINERS: readonly string[] = [
+  "runs", "workspaces/*/runs", "runs-archive", "workspaces", "workspaces/*", "codex-logins", "onboarding", "usage", "telemetry", "digest",
+];
+
+/** The patterns of an item: one of scope `workspace` is also in every workspace folder. */
+export function patternsOf(i: CatalogueItem): string[] {
+  return i.scope === "workspace" ? [i.path, `workspaces/*/${i.path}`] : [i.path];
+}
+
+const segmentRe = (s: string) => new RegExp(`^${s.split("*").map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[^/]*")}$`, "s");
+
+interface Pattern {
+  item: CatalogueItem;
+  segments: RegExp[];
+  anywhere: boolean;
+  /** Specificity: literal segments, then fewer stars, then longer literal text. */
+  rank: [number, number, number];
+}
+
+function compile(i: CatalogueItem, pattern: string): Pattern {
+  const anywhere = pattern.startsWith("**/");
+  const parts = (anywhere ? pattern.slice(3) : pattern).split("/");
+  const rest = parts.join("/");
+  const stars = rest.split("*").length - 1;
+  return { item: i, segments: parts.map(segmentRe), anywhere, rank: [parts.filter((p) => !p.includes("*")).length, -stars, rest.length - stars] };
+}
+
+const bySpecificity = (a: Pattern, b: Pattern) => b.rank[0] - a.rank[0] || b.rank[1] - a.rank[1] || b.rank[2] - a.rank[2];
+const ALL_PATTERNS = CATALOGUE.flatMap((i) => patternsOf(i).map((p) => compile(i, p)));
+const EXACT = ALL_PATTERNS.filter((p) => !p.anywhere).sort(bySpecificity);
+const LEFTOVER = ALL_PATTERNS.filter((p) => p.anywhere).sort(bySpecificity);
+const CONTAINER_SEGMENTS = CONTAINERS.map((c) => c.split("/").map(segmentRe));
+
+const fits = (type: ItemType, entry: EntryType) => type === "any" || (type === "tree" ? entry === "dir" : entry !== "dir");
+const sameSegments = (res: RegExp[], segs: string[]) => res.length === segs.length && res.every((re, n) => re.test(segs[n]!));
+
+/** The item whose own pattern names this path (not a leftover, and not the tree around it). */
+export function exactItem(rel: string, entry: EntryType): CatalogueItem | undefined {
+  const segs = rel.split("/");
+  return EXACT.find((p) => fits(p.item.type, entry) && sameSegments(p.segments, segs))?.item;
+}
+
+/** The `**\/` item of this path. */
+export function leftoverItem(rel: string, entry: EntryType): CatalogueItem | undefined {
+  const name = rel.slice(rel.lastIndexOf("/") + 1);
+  return LEFTOVER.find((p) => fits(p.item.type, entry) && p.segments[0]!.test(name))?.item;
+}
+
+export function isContainer(rel: string, entry: EntryType): boolean {
+  const segs = rel.split("/");
+  return entry === "dir" && CONTAINER_SEGMENTS.some((c) => sameSegments(c, segs));
+}
+
+/** True when an item (not a leftover) could name something below this folder. */
+export function couldMatchBelow(rel: string): boolean {
+  const segs = rel.split("/");
+  return EXACT.some((p) => p.segments.length > segs.length && segs.every((s, n) => p.segments[n]!.test(s)));
+}
+
+/**
+ * The most specific item of a path: the item that names it, else the nearest tree around it, else a leftover item
+ * (of the path itself, or of a folder around it). Undefined for a container and for a path the catalogue does not know.
+ */
+export function matchItem(rel: string, entry: EntryType): CatalogueItem | undefined {
+  const exact = exactItem(rel, entry);
+  if (exact) return exact;
+  const segs = rel.split("/");
+  const parents = segs.slice(1).map((_, n) => segs.slice(0, n + 1).join("/")).reverse(); // nearest first
+  for (const parent of parents) {
+    const around = exactItem(parent, "dir");
+    if (around) return around;
+  }
+  if (isContainer(rel, entry)) return undefined;
+  const own = leftoverItem(rel, entry);
+  if (own) return own;
+  for (const parent of parents) {
+    const around = isContainer(parent, "dir") ? undefined : leftoverItem(parent, "dir");
+    if (around) return around;
+  }
+  return undefined;
+}
