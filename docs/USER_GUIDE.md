@@ -101,7 +101,12 @@ admin for a new one.
 ### Your first tour
 
 After you sign in, every page has the same frame: a **top bar**, a **sidebar** on the left and the page in the
-middle. What the sidebar lists depends on your **view**: Simple, Advanced or Admin. Your account menu has the
+middle. The pages first show in the **Hearth** layout: the sidebar has the logo at the top and **Appearance** and
+your name at the bottom, and the top bar names the workspace and has buttons for the views your account has.
+The repository switcher is near the bottom of the sidebar, above **Appearance**. The top bar does not show the product
+name or the name of the page, and the sidebar has no divider. The rest of this tour names the places as they are in
+**Current**; where Hearth differs, it is as said here. In Hearth, open Today with **Today** in the sidebar.
+**Appearance** can pick another layout, or **Current**, the interface without a layout (see **Appearance** below). What the sidebar lists depends on your **view**: Simple, Advanced or Admin. Your account menu has the
 **View** box; see [Simple, Advanced and Admin view](#simple-advanced-and-admin-view) for the rules.
 
 **The sidebar.** It starts with the repository switcher. Then come five places that every view has: **Today**,
@@ -139,7 +144,7 @@ Flows (Flows, Library) and Administration. Administration has labelled sections:
 Problems, Watchers, Models, Dashboard), **People and access** (Users, All repositories, Credentials, Audit,
 Autonomy) and **System** (Settings, Maintenance).
 
-**The repository switcher.** At the top of the sidebar you choose the repository you are working on, or
+**The repository switcher.** In the sidebar (at its top in **Current**, near its bottom in **Hearth**) you choose the repository you are working on, or
 **All repositories**. Pages that follow it (such as Changes, Ideas, Releases and the Board) then show only that
 repository, and the choice is in the address (`?repo=owner/name`; `repo=all` for all of them). It is kept in
 this browser for your account.
@@ -171,13 +176,24 @@ only for what needs you. The administration pages are inverted (black ground, wh
 of Today in the Simple view (see [Simple: My projects](#simple-my-projects-and-the-project-page)). A choice applies at once,
 with no reload. The chosen option has a check mark and is announced as pressed, so it does not depend on
 colour. The choice is kept in this browser, per account, and is not sent to the server: a second account
-in the same browser has its own, and another browser starts with System, Comfortable and Calm. The
+in the same browser has its own, and another browser starts with System, Comfortable, Calm and the Hearth layout. The
 sign-in form uses the last choice. Other open tabs of the same browser pick up a change at once, without
-a reload. If the browser blocks storage, the page still works with System, Comfortable and Calm.
+a reload. If the browser blocks storage, the page still works with those defaults.
+
+**Layout.** Below the three choices, **Layout** picks how the pages are arranged. **Hearth** is the default, also
+for anyone who has not chosen a layout. **Current** is the interface this guide describes; once you choose it, it
+stays. Ten layouts keep the same pages, actions and permissions: **Hearth**,
+**Launchpad**, **Storyboard**, **Workbench**, **Studio**, **Fieldnotes**, **Signal**, **Playroom**, **Concierge** and
+**Atlas**. A layout changes the navigation, adds a view switch at the top, and arranges Today (Simple), a change
+(Advanced) and the Administration overview in its own way; the rest of each of those pages follows below. Other pages
+look as before inside the layout's frame. In Atlas, the change portfolio is on the Changes list. The view switch lists
+only the views your account has. With a layout, **Layout colours and type** is **Layout default** or **My look**; your
+saved Look is not changed, and your Theme and Density always apply. The open page is redrawn when you close the dialog.
+If it holds text you typed, it stays as it is until you open it again.
 
 ![The Appearance dialog: theme, density and look](images/preferences.png)
 
-![The five looks side by side: Calm, Midnight, Friendly, Editorial and Bento](images/looks.png)
+![The five looks side by side, in the Current interface: Calm, Midnight, Friendly, Editorial and Bento](images/looks.png)
 
 **Navigation details.** On wide screens the sidebar is always shown and does not collapse. The current place is
 marked, also for screen readers; the main area is named after the page, focus moves to it after each page change,
@@ -935,11 +951,41 @@ The left sidebar is the same in every view: **Today**, **Changes**, **Ideas**, *
 
 The Simple view keeps the same five places but has its own Today and no list of changes: **Changes** opens Today, and each counter on Today opens its list there. See [Simple: My projects](#simple-my-projects-and-the-project-page).
 
+### Why a change takes longer than asking an assistant yourself
+
+You can ask Claude Code or Codex to make a change while you watch. The same change through the Foundry usually takes longer from start to finish. We have not timed one change both ways, so there is no fixed figure. The reasons come from how the default flow, `issue-gitflow`, works.
+
+**It does more for each change.** In a session of your own, you decide what is checked. The flow takes these steps for a story that changes code:
+
+- **A plan first.** The plan is written before any code, and for many stories Codex checks it against the code. Checks on size and risk can split a story, or hold the plan until a person approves it.
+- **Tests at several points.** Tests run before the change, after the code is written, after fixes from the review, and on the merge with `develop` before it is pushed. A failed run starts a fix step, and the tests run again. A large test suite makes this the biggest part of the time.
+- **A second opinion and the paperwork.** Codex reviews the code, the review's findings are addressed, the documentation is updated, and a guard checks what changed before the commit.
+- **A fresh start.** Each run works in its own copy of the code. It reads the story and the code again, and knows nothing about a conversation you had elsewhere.
+
+**It waits.** The time from start to finish also counts waiting:
+
+- **For you:** questions, a plan that needs approval, or a run that stopped and needs to be resumed. In your own session you answer at once.
+- **For the machine:** only a few test commands run at a time (`test_slots`, 2 by default), at a lower priority, so the computer stays usable.
+- **For other changes:** a change that touches the same part of the code as another one waits for it, and changes take turns to merge into `develop`.
+- **For limits:** the number of runs at once, the usage limit of a model and your spending limits can all hold work back.
+
+**What you get for the time.** The Foundry works while you do something else, runs changes in different parts of the code side by side, applies the same checks every time, and keeps a record of each step. A direct session can be quicker because it may skip checks: it often runs only some of the tests while working, and has no second review or merge gate unless you ask for them. Compare the two with that in mind.
+
+**When to use which.** Working directly suits a change that you want now and will follow yourself, for example while you are still deciding what it should be. The Foundry suits a backlog of clear changes that you do not want to watch.
+
+**To make it quicker:**
+
+- **Find where the time goes.** A change's page shows how long each step took and how long it waited for a test slot. The run folder's `test-times.json` lists the test files, slowest first.
+- **Make the tests faster.** The watcher's `quick_test_cmd` can run only the tests a change touches inside a story; the full tests still run before the change and on the merge. Keep **reuse of test results** (`reuse_test_results`) on, so that code which already passed is not tested again.
+- **Write the story so that nothing needs asking:** what you want, how you can tell it works, and your choices where there is more than one.
+- **Look at Needs you** on Today, so a question or approval does not sit unanswered.
+- **Leave the second review off** (`review_twice_above_risk`, off by default) unless you want it.
+
 ### Home
 
 ![Today in the Admin view: what needs you, the four counters and what is being built](images/home.png)
 
-**Today** is the first page. Open it with **Today** in the sidebar, or with the Foundry's name at the top left. Advanced and Admin show the same layout. (Simple has its own Today, see [Simple: My projects](#simple-my-projects-and-the-project-page).) It starts with a greeting ("Good morning", "Good afternoon" or "Good evening") and one summary line, for example "1 thing needs you, 1 change is being built, 3 finished today". With nothing to say it reads "Nothing needs you".
+**Today** is the first page. Open it with **Today** in the sidebar (in **Current**, also with the Foundry's name at the top left). Advanced and Admin show the same layout. (Simple has its own Today, see [Simple: My projects](#simple-my-projects-and-the-project-page).) It starts with a greeting ("Good morning", "Good afternoon" or "Good evening") and one summary line, for example "1 thing needs you, 1 change is being built, 3 finished today". With nothing to say it reads "Nothing needs you".
 
 - **Needs you:** at most one card for each item that needs you. The card shows the change's own title (the issue title), one sentence on what happened and what it means, and one main button. **See what happened** opens the technical cause. Items that are closed on GitHub, put aside with **Not now**, or finished as a split are not shown as needing you.
 - **Four counters:** **Waiting**, **Building**, **Needs your check** and **Finished today**. Each one opens **Changes** filtered to that list.
@@ -1389,7 +1435,7 @@ Rules:
 
 ### Repository context
 
-The switcher sits at the top of the sidebar, on both displays. It shows your current repository
+The switcher sits in the sidebar, on both displays (at its top in **Current**, near its bottom in **Hearth**). It shows your current repository
 so that you do not filter each page yourself.
 
 - **No repository:** the switcher shows a short text. **One repository:** a plain label. **Two or

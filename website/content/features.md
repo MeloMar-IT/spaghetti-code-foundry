@@ -9,9 +9,9 @@ runs named "Seeded … run".
 
 ## One web app, three views
 
-Every page has the same frame: a sidebar on the left and a top bar. The sidebar has five places: **Today**,
+In the default layout, **Hearth**, every page has the same frame: a sidebar on the left and a top bar. The sidebar has five places: **Today**,
 **Changes**, **Ideas**, **Releases** and **Help**. **+ New change** in the top bar is the one main button. Pick your
-view in the account menu:
+view with the view buttons in the top bar, or in the account menu:
 
 - **Simple** for people who are not developers: your projects in plain words, questions as cards, results to check.
   No logs, costs, models, branches or flow names.
@@ -118,13 +118,18 @@ changes unless you review and confirm an action. An admin switches it on.
 
 How-to: [ask Foundry for help](/how-to/ask-scf/)
 
-## Five looks, your choice
+## Ten layouts, your choice
 
-**Appearance** in the account menu sets the theme (System, Light or Dark), the density and the look: **Calm**,
-**Midnight**, **Friendly**, **Editorial** or **Bento**. The choice is kept per person. In the Simple view the look
-also picks the layout of Today: cards, a list or tiles.
+**Hearth** is the default layout. **Appearance** also offers **Launchpad**, **Storyboard**, **Workbench**,
+**Studio**, **Fieldnotes**, **Signal**, **Playroom**, **Concierge** and **Atlas**, and **Current**, the interface
+without a layout. A layout changes the navigation and how Today, a change and the Administration overview are
+arranged. Pages, actions and permissions stay the same.
 
-![The five looks side by side: Calm, Midnight, Friendly, Editorial and Bento](../../docs/images/looks.png)
+It also sets the theme (System, Light or Dark), the density and the look: **Calm**, **Midnight**, **Friendly**,
+**Editorial** or **Bento**. A layout shows its own colours and type unless you choose **My look**. With **Current**,
+the look also picks how Today is arranged in the Simple view: cards, a list or tiles. The choice is kept per person.
+
+![The five looks side by side, in the Current interface: Calm, Midnight, Friendly, Editorial and Bento](../../docs/images/looks.png)
 
 ## Ideas and releases
 
