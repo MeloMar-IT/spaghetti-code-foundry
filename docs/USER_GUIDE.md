@@ -270,6 +270,21 @@ The same check runs in a terminal: `scf doctor --simple` prints the items with t
 versions, and `--json` prints the report. `--need node` adds Node.js. The command exits with 0 only when everything
 needed is ready, so it can be used in a script. It does not need the data folder to be set up.
 
+**Clean up the credential key items (`scf doctor keychain`).** This command checks the macOS Keychain items of the
+credential key (service `claude-factory-credential-key`) against the data folder's `credentials.json`. It prints the
+data folder, whether `credentials.json` was found, the number of key items, how many are in use (the current key and
+the retired keys listed in the file), how many are unused, and how many are "other" (accounts that are not UUIDs).
+It never prints a key value. Without `--delete` it only counts and exits 0 when `credentials.json` was found. With
+`--delete` it first shows the count, then removes only the unused items, in batches of 200. Each batch re-reads
+`credentials.json` under the auth lock, so a key that comes into use meanwhile is kept. Other items are never removed.
+It stops after 10 failures in a row, and exits 1 when an unused item is left or the run stopped. `--delete` is refused
+(exit 1, nothing removed) when `credentials.json` is missing, unreadable or invalid.
+
+**Warning:** `--delete` removes the other items for good. The keys of another data folder on the same Mac are lost too,
+and the credentials that use them can no longer be read. Run `scf doctor keychain` without `--delete` first and check
+that the count looks right. The listing is read from `security dump-keychain`, so a Keychain that is locked or a very
+large one can take a while or stop the command with an error.
+
 **Sign in from the Foundry (API).** Two admin-only routes help with the same two steps. `POST /api/onboarding/sign-in`
 with `{ "tool": "claude" }` or `{ "tool": "codex" }` starts the tool's own sign-in (`claude auth login` or
 `codex login`). The sign-in window opens on the computer that runs the Foundry, not in your browser. The Foundry asks
@@ -9084,6 +9099,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf serve [--port 4777] [--dev]` | The same without opening a browser. `--dev` (also on `scf ui`) serves the component gallery at `/gallery/` for developers; leave it off in normal use |
 | `scf service install \| uninstall \| status` | Run `scf serve` in the background (macOS) |
 | `scf doctor [--simple] [--need node] [--json]` | Check what this computer needs (git, Claude Code and Codex with their sign-ins, and with `--need node` Node.js) and print how to fix each problem; `--simple` prints plain words only. Exits 0 only when everything needed is ready ([Setup check](#setup-check)) |
+| `scf doctor keychain [--delete]` | Count the credential key items in the macOS Keychain and how many `credentials.json` uses; `--delete` removes the unused ones for good (keys of another data folder included). Prints no key values ([Setup check](#setup-check)) |
 | `scf run <flow> --task "…" [--var k=v] [--repo dir\|owner/name] [--ref ref]` | Run a flow. `--repo owner/name` is for flows that clone the repository themselves (`release-build`); `--ref` sets the variable `ref` |
 | `scf resume <run-id> [--from <step>] [--force]` | Continue a run. Refused when its issue is closed on GitHub; `--force` continues anyway |
 | `scf approve <run-id> [--note "…"] [--force]` / `scf reject …` | Decide on a waiting run. Refused for a closed issue, like resume |
