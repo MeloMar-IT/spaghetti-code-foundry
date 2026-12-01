@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildHistory, runProgress, runTiming, slowVisits, withWaitLeft } from "../src/estimate.js";
+import { buildHistory, runProgress, runTiming, slowVisits, stepVisits, withWaitLeft } from "../src/estimate.js";
 import type { RunSummary } from "../src/engine/state.js";
 import { nextStep } from "../src/next-step.js";
 
@@ -203,6 +203,30 @@ describe("slowVisits", () => {
     expect(slowVisits(run({ flowDef: undefined }), h)).toEqual([]);
     expect(slowVisits(slow(50), new Map())).toEqual([]);
     expect(slowVisits({ runId: "x" } as unknown as RunSummary, h)).toEqual([]);
+  });
+});
+
+describe("stepVisits", () => {
+  const h = buildHistory(five()); // step b: 10, 10, 15, 25, 25 minutes (median 15)
+
+  it("gives every visit, slow or not", () => {
+    const v = stepVisits(done(50, { runId: "judged" }), h);
+    expect(v.map((x) => [x.id, x.slow])).toEqual([["a", false], ["b", true], ["c", false]]);
+    expect(v[1]!.usualSlowShare).toBe(0);
+  });
+
+  it("says which share of the usual times was slow", () => {
+    const spread = buildHistory([2, 2, 2, 2, 2, 2, 2, 15, 15, 15].map((b, i) => done(b, { runId: `s${i}` })));
+    expect(stepVisits(done(15, { runId: "judged" }), spread)[1]).toMatchObject({ id: "b", slow: true, usualSlowShare: 0.3 });
+  });
+
+  it("needs the number of samples asked for", () => {
+    expect(stepVisits(done(50, { runId: "judged" }), h, 3, 10)).toEqual([]);
+  });
+
+  it("leaves out a visit without a readable start", () => {
+    const r = run({ history: [rec("a", 5), rec("b", 50, { startedAt: "nonsense" }), rec("c", 10)] });
+    expect(stepVisits(r, h).map((v) => v.id)).toEqual(["a", "c"]);
   });
 });
 

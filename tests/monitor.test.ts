@@ -527,7 +527,7 @@ describe("monitor", () => {
 
     it("finds a slow step end to end, and builds the usual times once for two checks", async () => {
       const def = flowDef([{ id: "a", type: "shell", run: "x" }]);
-      const base = [0, 1, 2].map(() => makeRun({ status: "succeeded", reason: undefined, flowDef: def, finishedAt: ago(48 * 3600_000), startedAt: ago(49 * 3600_000), history: [step({ durationMs: 10 * MIN })] as never }));
+      const base = Array.from({ length: 10 }, () => makeRun({ status: "succeeded", reason: undefined, flowDef: def, finishedAt: ago(48 * 3600_000), startedAt: ago(49 * 3600_000), history: [step({ durationMs: 10 * MIN })] as never }));
       for (const b of base) old(join(b.runDir, "run.json"), 48 * 3600_000);
       for (let i = 0; i < 3; i++) makeRun({ status: "succeeded", reason: undefined, flowDef: def, finishedAt: ago(3600_000), startedAt: ago(2 * 3600_000), history: [step({ durationMs: 60 * MIN })] as never });
       const calls: string[] = [];
@@ -538,7 +538,24 @@ describe("monitor", () => {
       await m.tick();
       expect(stored()).toContain("slow-step|acme/app|issue-gitflow|a");
       const dirs = base.map((b) => b.runId);
-      expect(calls.filter((c) => dirs.includes(c))).toHaveLength(3);
+      expect(calls.filter((c) => dirs.includes(c))).toHaveLength(10);
+    });
+
+    it("keeps a slow-step finding that is no longer found until 24 hours after it was last seen", async () => {
+      const seen = Date.now();
+      const at = new Date(seen).toISOString();
+      const fp = "slow-step|acme/app|issue-gitflow|address_review_1";
+      saveFindings([{ detector: "slow-step", fingerprint: fp, severity: "minor", summary: "s", evidence: {}, about: "foundry", firstSeen: at, lastSeen: at, count: 5, gone: false }], file);
+      let now = seen;
+      const m = monitor({ now: () => new Date(now) });
+      const checkAt = async (after: number) => {
+        now = seen + after;
+        await m.tick(true);
+        return loadFindings(file).findings.find((f) => f.fingerprint === fp)!;
+      };
+      expect(await checkAt(5 * 60_000)).toMatchObject({ gone: false, lastSeen: at });
+      expect(await checkAt(24 * 3600_000 - 60_000)).toMatchObject({ gone: false, lastSeen: at });
+      expect(await checkAt(24 * 3600_000)).toMatchObject({ gone: true });
     });
 
     it("finds develop is red end to end from run files", async () => {

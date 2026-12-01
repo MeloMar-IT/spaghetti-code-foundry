@@ -9925,7 +9925,7 @@ agreed by turning on Hotfixes, the daily release or automatic demotion.
 | `queue-stalled` | fixes alone | jobs are queued, slots are free, and nothing starts (critical) |
 | `restart-overdue` | fixes alone | a new version is installed and the server has not restarted (major) |
 | `develop-red` | fixes alone | the tests after a merge into `develop` fail one after the other (critical) |
-| `slow-step` | fixes alone | a step took much longer than usual (minor) |
+| `slow-step` | fixes alone | a step took much longer than usual, and did so clearly more often than its usual times show: at least `times` more slow visits than expected and more than twice the expected number. Needs at least 10 usual times for the step (minor) |
 | `policy-service-failure` | fixes alone | policy decisions said the policy was unavailable or invalid (major) |
 | `evidence-finalization` | fixes alone | a run ended but its evidence has no `evidence.json`, or its stream stopped (major) |
 | `step-latency-p95` | fixes alone | the p95 of a step's durations is above the limit (minor) |
