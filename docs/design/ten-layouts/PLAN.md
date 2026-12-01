@@ -54,7 +54,9 @@ The existing `npm run test:ui` suite was not run for the same reason. Fixtures e
 
 - One app. Routing, API calls, permissions and renderers stay shared. A layout adds no server code.
 - `layout` joins theme, density and look in `ui/prefs.js` (same per-account browser record, same cross-tab events).
-  No `layout` key means the current interface, so existing records are never rewritten.
+  No `layout` key means the default, Hearth (changed after the first release, where it meant the current interface).
+  A chosen "Current" is stored as `layout: "current"`. A record from the first release without a key cannot be told
+  apart from one that never chose, so it shows Hearth too.
 - `<html data-layout="…">` selects a layout. Without it, every existing style applies as before.
 - Each layout has: native tokens, a shell (navigation, top bar, view switch, Appearance), and adapters for the three
   pictured screens (Today or selected change; selected change at Plan or ready to check; Administration overview).

@@ -265,7 +265,7 @@ describe("ensureSignedIn on the fake DOM", () => {
     vi.stubGlobal("localStorage", { getItem: () => { throw new Error("x"); }, setItem: () => { throw new Error("x"); } });
     expect(await auth.ensureSignedIn(fakeApi(SESSION), reload)).toEqual(SESSION.user);
     const root = (document as any).documentElement as FakeElement;
-    expect(root.attrs).toMatchObject({ "data-theme": "system", "data-density": "comfortable", "data-look": "calm" });
+    expect(root.attrs).toMatchObject({ "data-theme": "system", "data-density": "comfortable", "data-look": "layout", "data-layout": "hearth" });
   });
 
   it("the sign-out button signs out and reloads", async () => {
