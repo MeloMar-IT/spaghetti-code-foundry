@@ -30,6 +30,7 @@ import { resolveClaudeBinAsync } from "../steps/claude.js";
 import { parseNeeds, sharedSetupCheck } from "../setup-check.js";
 import { resolveCodexBin } from "../steps/codex.js";
 import { componentsView, listGoverned } from "../promotion/governed.js";
+import { sharedInventory } from "../data/inventory.js";
 import type { Route } from "./server.js";
 
 /** The settings in this text of the file; undefined when it cannot be read (the running ones are used then). */
@@ -312,5 +313,8 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
     return send(res, 200, { ...stats, byUser }), true;
   }
   if (seg[0] === "admin" && seg[1] === "components" && seg.length === 2 && method === "GET") return send(res, 200, componentsView(listGoverned())), true;
+  if (seg[0] === "admin" && seg[1] === "data" && seg[2] === "inventory" && seg.length === 3 && method === "GET") {
+    return send(res, 200, await sharedInventory(process.env.FACTORY_HOME ?? FACTORY_HOME)), true;
+  }
   return false;
 };

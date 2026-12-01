@@ -124,6 +124,7 @@ Usage:
   scf delivery verify <run-id> [--json] [--public-key f]   Check the delivery contracts of a run against the trusted key (offline)
   scf delivery public-key                        Print the configured signing key as an allowed_signers line
   scf doctor [--simple] [--need node] [--json]   Check what this computer needs; plain words with --simple
+  scf data inventory [--json]   List what the data folder holds: kind, size, dates; and what the catalogue does not know
   scf service install|uninstall|status        Keep \`scf serve\` running as a macOS login agent
   scf login | logout | whoami                    Sign the command line in to a running Foundry
   scf <area> <action> … [--json]                 Everything the web interface can do, as commands. Areas: runs, turn,
@@ -326,12 +327,18 @@ async function main(argv: string[]): Promise<number> {
   // `scf components` only reads; `components record` writes only promotions/versions.json, through withAuthLock (claimHomeWrite).
   // `scf promote` only reads; with `--report` it writes only promotions/records.json, the same way.
   // `scf delivery verify` and `public-key` only read: no migration, no config load before the command, no path in a message.
-  if (cmd !== "components" && cmd !== "promote" && cmd !== "delivery" && cmd !== "doctor" && !(cmd === "skills" && (arg === "review" || arg === "sources" || arg === "profiles" || arg === "selections" || arg === "scan" || arg === "assess" || arg === "compare" || arg === "overlap" || arg === "evaluate" || arg === "promote" || arg === "score" || arg === "effect" || arg === "gate" || arg === "release" || arg === "releases" || arg === "connectors"))) {
+  // `scf data inventory` only reads: FACTORY_HOME already names the explicit, new or legacy folder without moving it.
+  if (cmd !== "components" && cmd !== "promote" && cmd !== "delivery" && cmd !== "doctor" && !(cmd === "data" && arg === "inventory") &&!(cmd === "skills" && (arg === "review" || arg === "sources" || arg === "profiles" || arg === "selections" || arg === "scan" || arg === "assess" || arg === "compare" || arg === "overlap" || arg === "evaluate" || arg === "promote" || arg === "score" || arg === "effect" || arg === "gate" || arg === "release" || arg === "releases" || arg === "connectors"))) {
     const moved = prepareDataHome({ checkConfig: (p) => void loadConfig(p) });
     if (moved.reason === "moved-missing" || moved.reason === "incomplete") throw new Error(moved.message);
   }
 
   switch (cmd) {
+    case "data": {
+      const { dataCommand } = await import("./data/inventory.js");
+      return dataCommand(positionals.slice(1), { json: values.json, home: FACTORY_HOME }, (line) => void process.stdout.write(line + "\n"));
+    }
+
     case "run": {
       if (!arg) throw new Error("usage: scf run <flow> --task \"...\"");
       const task = values.task ?? (values["task-file"] ? readFileSync(values["task-file"], "utf8") : undefined);
