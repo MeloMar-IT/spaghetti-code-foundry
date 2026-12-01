@@ -1769,6 +1769,17 @@ a **What happens next** block with **You** as who and the approval message as th
 
 ![A change waiting for a decision, with Approve and Reject in its header](images/run-waiting.png)
 
+#### What the writers may ask you to check
+
+The steps that write a plan, a split, story text or acceptance criteria (the plan, a revised plan, a split, the
+suggestions of a refinement session, and the verify step of a repo review) are given the same list, "What the
+coding agents may run". The coding agents may run only the image tools and the repository's own build and test
+scripts (`project_scripts`), and the read-only checks (`git status`, `git diff`, `git log`, `ls`, `grep` and the
+like). They may never make CPU or memory load, start long-running background processes, touch the system
+Keychain, run `git push`, or reach the network unless the step allows it. So a "Done when" or "Tests" line
+names only checks inside that list. A check that needs more (for example a test under load) is not written as a
+check; the writer says a person checks it instead.
+
 #### Checks to try
 
 A READY plan has a **Try it** section (`## Try it`) right after the acceptance criteria. It lists 2 to 4 things
