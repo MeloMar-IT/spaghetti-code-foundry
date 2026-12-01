@@ -9,6 +9,7 @@ import { pageViews } from "../views.js";
 import { createLog } from "../run-output.js";
 import { evidenceRecordSection } from "../run-evidence.js";
 import { contextSourcesSection } from "../run-sources.js";
+import { testTimesSection } from "../run-test-times.js";
 import { skillsCard } from "../run-skills.js";
 import { dialogOpen, keepScroll, poller } from "../live.js";
 import { decisionDialog } from "../run-dialogs.js";
@@ -256,7 +257,7 @@ export async function renderMyRuns(main, { a = api, ask = confirmDialog, readOnl
 const plain = (s) => ({ id: s.id, visit: s.visit, ok: s.ok, durationMs: s.durationMs, slotWaitMs: s.slotWaitMs, error: s.error, startedAt: s.startedAt, parent: s.parent, type: s.type === "claude" ? "agent" : s.type });
 
 /** The run page. Returns a cleanup that stops the stream and the timer. */
-export function renderMyRun(main, runId, { a = api, ask = confirmDialog, decide = decisionDialog, go = (hash) => { location.hash = hash; }, readOnly = false, onName = null } = {}) {
+export function renderMyRun(main, runId, { a = api, ask = confirmDialog, decide = decisionDialog, go = (hash) => { location.hash = hash; }, readOnly = false, onName = null, tab } = {}) {
   let summary = null;
   let job = null;
   let runError = null;
@@ -303,7 +304,7 @@ export function renderMyRun(main, runId, { a = api, ask = confirmDialog, decide 
   const answerBox = h("div", {}, givenBox, answerForm);
   answerForm.hidden = true;
   const timeline = createTimeline({ runId, admin: false, a });
-  const evidence = evidencePanel({ record: evidenceRecordSection({ load: () => a.evidence(runId), admin: false, runId }), sources: contextSourcesSection({ load: () => a.context(runId), admin: false, runId }) });
+  const evidence = evidencePanel({ record: evidenceRecordSection({ load: () => a.evidence(runId), admin: false, runId }), sources: contextSourcesSection({ load: () => a.context(runId), admin: false, runId }), tests: testTimesSection({ load: () => a.runTestTimes(runId) }) });
   const tabs = createTabs([
     { id: "progress", label: "Progress", aliases: ["overview"], ...progressPanel({ admin: false, extra: answerBox, request: createRequestBox({ a, runId, readOnly }) }) },
     { id: "diff", label: "What changed", aliases: ["changes"], ...changesPanel({ view: diffView, none: NO_CHANGES, load: () => a.diff(runId) }) },
@@ -317,6 +318,8 @@ export function renderMyRun(main, runId, { a = api, ask = confirmDialog, decide 
       }),
     },
   ], { initial: "overview" });
+  // A tab named in the address counts as the reader's choice: a failed run then stays on it.
+  if (tab) tabs.show(tab, { byUser: true });
   mount(tabsBox, tabs.el);
   // The stream is made here, started below. A closed stream asks the server: a refusal or a missing run ends the view.
   const stream = runStream({

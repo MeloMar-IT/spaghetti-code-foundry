@@ -31,18 +31,49 @@ export function cleanEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv 
 
 export const SAFE_OPTIONS = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null", "-c", "core.excludesFile=/dev/null"];
 
-/** Runs git with a clean environment and what is left of the time budget. */
+/**
+ * Every git call of `runDiff`, of the `paths` work and of the workspace look-ups: no transport and no lazy fetch,
+ * whatever the checkout's own config says. `GIT_ALLOW_PROTOCOL` overrides every `protocol.<name>.allow` of the
+ * repository, so an empty list allows none.
+ */
+const NO_FETCH = ["-c", "protocol.allow=never"];
+const NO_FETCH_ENV = { GIT_ALLOW_PROTOCOL: "", GIT_NO_LAZY_FETCH: "1", GIT_OPTIONAL_LOCKS: "0" };
+
+/**
+ * Where a git call of `runDiff` or of a workspace look-up works: on the workspace's own git folder, to make the
+ * private folder (`setup`), or with the private folder as `GIT_DIR`.
+ */
+export type GitPlace = "workspace" | "setup" | "private";
+
+/**
+ * The only git subcommands each place may run. On the workspace's own git folder only `rev-parse` and `merge-base`
+ * run: they read no index and no work-tree file. `read-tree` and `add` write only into the private folder.
+ */
+const GIT_ALLOWED: Record<GitPlace, readonly string[]> = {
+  workspace: ["rev-parse", "merge-base"],
+  setup: ["init"],
+  private: ["read-tree", "add", "diff", "ls-files", "log"],
+};
+
+export const allowedGitCall = (where: GitPlace, args: readonly string[]): boolean => GIT_ALLOWED[where].includes(args[0] ?? "");
+
+/** The place of a call: `private` only when the server set `GIT_DIR`. */
+export const gitPlace = (args: readonly string[], extra?: Record<string, string>): GitPlace =>
+  extra?.GIT_DIR ? "private" : args[0] === "init" ? "setup" : "workspace";
+
+/** Runs git with a clean environment and what is left of the time budget; only allowed calls, and never a fetch. */
 function makeGit(bin: string, budgetMs: number) {
   const deadline = Date.now() + budgetMs;
   return (cwd: string, args: string[], extra?: Record<string, string>): string => {
+    if (!allowedGitCall(gitPlace(args, extra), args)) throw new Error("this git call is not allowed");
     const left = deadline - Date.now();
     if (left <= 0) throw new DiffTimeout();
     try {
-      return execFileSync(bin, [...SAFE_OPTIONS, ...args], {
+      return execFileSync(bin, [...SAFE_OPTIONS, ...NO_FETCH, ...args], {
         cwd,
         encoding: "utf8",
         maxBuffer: 50_000_000,
-        env: cleanEnv(extra),
+        env: cleanEnv({ ...extra, ...NO_FETCH_ENV }),
         stdio: ["ignore", "pipe", "pipe"],
         timeout: left,
         killSignal: "SIGKILL",
@@ -107,6 +138,62 @@ export function runDiff(s: RunSummary, opts: DiffOptions = {}): { base?: string;
   }
 }
 
+export interface DiffResult {
+  base?: string;
+  stat: string;
+  patch: string;
+  truncated: boolean;
+}
+
+/**
+ * Like runDiff, but async, so the time limit runs without blocking the server (the look-ups of Ask Foundry use it).
+ * `select` takes the wanted part of the patch before the cap applies, so a small file is not lost behind a large one.
+ * Every git call goes through `allowedGitCall`.
+ */
+export async function runDiffAsync(s: RunSummary, opts: DiffOptions & { select?: (patch: string) => string } = {}): Promise<DiffResult> {
+  const cwd = s.workdir;
+  const none: DiffResult = { stat: "", patch: "", truncated: false };
+  if (!cwd || !existsSync(join(cwd, ".git"))) return none;
+  const run = makeAsyncGit(opts.gitBin ?? "git", opts.budgetMs ?? BUDGET_MS);
+  const git = (dir: string, args: string[], extra?: Record<string, string>): Promise<string> =>
+    allowedGitCall(gitPlace(args, extra), args) ? run(dir, args, extra) : Promise.reject(new Error("this git call is not allowed"));
+  let base = s.baseSha || undefined;
+  if (!base) {
+    for (const ref of ["origin/HEAD", "origin/main", "origin/master"]) {
+      try {
+        base = (await git(cwd, ["merge-base", "HEAD", ref])).trim();
+        break;
+      } catch (e) {
+        if (e instanceof DiffTimeout) throw e;
+      }
+    }
+  }
+  if (!base) return none;
+  const head = (await git(cwd, ["rev-parse", "HEAD"])).trim();
+  const objects = resolve(cwd, (await git(cwd, ["rev-parse", "--git-path", "objects"])).trim());
+  const format = (await git(cwd, ["rev-parse", "--show-object-format"])).trim();
+  if (format !== "sha1" && format !== "sha256") throw new Error("the repository uses an object format the diff does not know");
+  const tmp = await mkdtemp(join(tmpdir(), "factory-diff-"));
+  try {
+    const priv = join(tmp, "git");
+    await git(tmp, ["init", "--quiet", "--bare", "--template=", `--object-format=${format}`, priv]);
+    await mkdir(join(priv, "objects", "info"), { recursive: true });
+    await writeFile(join(priv, "objects", "info", "alternates"), `${objects}\n`);
+    const env = { GIT_DIR: priv, GIT_WORK_TREE: cwd };
+    await git(cwd, ["read-tree", head], env);
+    await git(cwd, ["add", "-A"], env);
+    const cached = ["diff", "--cached", "--no-ext-diff", "--no-textconv"];
+    const stat = await git(cwd, [...cached, "--stat", base], env);
+    let patch = await git(cwd, [...cached, "--no-color", base], env);
+    if (opts.select) patch = opts.select(patch);
+    const truncated = patch.length > MAX_DIFF;
+    if (truncated) patch = patch.slice(0, MAX_DIFF);
+    return { base, stat, patch, truncated };
+  } finally {
+    await rm(tmp, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
 const MAX_PATHS = 5000;
 const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
@@ -117,15 +204,8 @@ export interface PathsOptions extends DiffOptions {
   maxPaths?: number;
 }
 
-/**
- * Every call of the `paths` work: no transport and no lazy fetch, whatever the checkout's own config says.
- * `GIT_ALLOW_PROTOCOL` overrides every `protocol.<name>.allow` of the repository, so an empty list allows none.
- */
-const NO_FETCH = ["-c", "protocol.allow=never"];
-const NO_FETCH_ENV = { GIT_ALLOW_PROTOCOL: "", GIT_NO_LAZY_FETCH: "1", GIT_OPTIONAL_LOCKS: "0" };
-
 /** Like makeGit, but async: it follows the cancel signal and never blocks the server. A caller cannot override the no-fetch settings. */
-function makeAsyncGit(bin: string, budgetMs: number, signal?: AbortSignal) {
+export function makeAsyncGit(bin: string, budgetMs: number, signal?: AbortSignal) {
   const deadline = Date.now() + budgetMs;
   return (cwd: string, args: string[], extra?: Record<string, string>, input?: string): Promise<string> => {
     const left = deadline - Date.now();

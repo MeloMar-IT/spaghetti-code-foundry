@@ -313,6 +313,10 @@ describe("links", () => {
     expect(m.pageLink("user", "#/runs/r-1", { fixed: true })).toBeNull();
     expect(m.pageLink("user", "#/repos/acme%2Fapp", { fixed: true })).toBeNull();
     expect(m.pageLink("user", "#/runs/r-1")).toEqual({ href: "#/runs/r-1", title: "Change" });
+    for (const role of ["admin", "user"]) {
+      expect(m.pageLink(role, "#/runs/r-1/changes")).toEqual({ href: "#/runs/r-1/changes", title: "Change" });
+      for (const no of ["#/runs/r-1/steps", "#/runs/r-1/changes/x"]) expect(m.pageLink(role, no), no).toBeNull();
+    }
     expect(m.pageLink("admin", "#/problems/p-1")).toMatchObject({ href: "#/problems/p-1" });
     expect(m.pageLink("user", "#/problems/p-1")).toBeNull();
     expect(m.pageLink("user", "#/refinement/backlog", { fixed: true })).toMatchObject({ href: "#/refinement/backlog" });
@@ -384,6 +388,12 @@ describe("how sure a reply is", () => {
     expect(trust(reply({ type: "status", evidence: tests }))).toMatchObject({ state: "confirmed" });
     expect(trust(reply({ type: "status", evidence: [...tests].reverse() }))).toMatchObject({ state: "confirmed" });
     expect(trust(reply({ type: "status", evidence: [...tests, stateSrc({ id: "s2", title: "Run r-1 is done" })] }))).toMatchObject({ state: "conflict" });
+  });
+
+  it("workspace look-ups of one run share a link and do not disagree", () => {
+    const ref = "#/runs/r-1/changes";
+    const ids = ["tool-workspace-status-0000000001", "tool-workspace-diff-0000000002", "tool-workspace-log-0000000003", "tool-read-file-0000000004"];
+    expect(m.sourcesDisagree(ids.map((id) => stateSrc({ id, ref, title: id })))).toBe(false);
   });
 });
 

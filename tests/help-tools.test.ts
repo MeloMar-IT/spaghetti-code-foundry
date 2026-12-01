@@ -213,6 +213,11 @@ describe("the look-ups only read", () => {
       else {
         expect(t.call!.method, t.name).toBe("GET");
         expect(findRule(t.call!.method, t.call!.path.split("/").map((s) => (s === ":id" ? "x" : s))), t.name).toBeDefined();
+        // a look-up in a workspace follows the rule of the diff, and has a read cap
+        if (t.name === "read_file" || t.name.startsWith("workspace_")) {
+          expect(t.call!.path, t.name).toBe("runs/:id/diff");
+          expect(t.cap?.chars, t.name).toBeGreaterThan(0);
+        }
       }
       expect(t.name).not.toMatch(/cancel|resume|approve|reject|start|stop|delete|remove|write|set|create|update|post|push|merge/);
     }

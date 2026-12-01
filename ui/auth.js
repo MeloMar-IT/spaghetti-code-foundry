@@ -266,6 +266,8 @@ export async function ensureSignedIn(a = api, reload = () => location.reload(), 
 export const isAdmin = (user) => user?.role === "admin";
 
 const USER_HASH = /^#\/(home|setup|agents|help|change\/[\w-]+|start-guide|start|epics(\/[\w-]+)?|runs(\/[\w-]+)?|refinement(\/[\w-]+)?|repos(\/[\w-]+)?|plugins\/[a-z0-9-]+\/[a-z0-9-]+)$/;
+// One run opened on its "What changed" tab: the same page as the run, so it is not a route of its own.
+const USER_RUN_TAB = /^#\/runs\/[\w-]+\/changes$/;
 // Only these pages take a query (filters, or the tools Setup check is asked about) in their address.
 const USER_QUERY = /^#\/(runs|refinement|repos|setup|epics(\/[\w-]+)?)$/;
 
@@ -276,17 +278,17 @@ export const isNoHash = (hash) => !hash || hash === "#" || hash === "#/";
 export const isUserHash = (hash) => {
   const text = typeof hash === "string" ? hash : "";
   const { path } = splitHash(text);
-  return USER_HASH.test(path) && (path === text || USER_QUERY.test(path));
+  return (USER_HASH.test(path) || USER_RUN_TAB.test(path)) && (path === text || USER_QUERY.test(path));
 };
 
 /** The hash the user display draws: the given one when it has that page, else the Runs list. */
 export const userHash = (hash) => (isUserHash(hash) ? hash : "#/runs");
 
-/** The page of the user display for a hash: { hash, section, id }. `id` is undefined for a list. */
+/** The page of the user display for a hash: { hash, section, id }, and `sub` for the tab of a run. `id` is undefined for a list. */
 export function userPage(hash) {
   const to = userHash(hash);
-  const [, section, id] = splitHash(to).path.split("/");
-  return { hash: to, section, id };
+  const [, section, id, sub] = splitHash(to).path.split("/");
+  return { hash: to, section, id, ...(section === "runs" && sub ? { sub } : {}) };
 }
 
 /**

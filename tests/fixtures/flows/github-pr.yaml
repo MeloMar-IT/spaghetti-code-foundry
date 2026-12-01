@@ -141,6 +141,8 @@ steps:
     sandbox: true
     timeout_sec: 3600
     run: |
+      # The times of an earlier test step never stand for this one: removed before anything else can end the step.
+      rm -f "{{run.dir}}/test-times.json"
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "⚠ no test command found (set var test_cmd); skipping tests"; exit 0; fi

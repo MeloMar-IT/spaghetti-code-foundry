@@ -12,6 +12,7 @@ import { TEST_TRIES, type UpdateState } from "../self-update-state.js";
 import type { Evidence, FindingInput, Severity } from "./findings.js";
 import type { MeasureOwner } from "./measures.js";
 import type { RepairClass } from "./repairs.js";
+import type { RepairSubject } from "./repair-state.js";
 import type { EvidenceState, MeasuredRun } from "./slo-input.js";
 
 export interface LogLine { at: string; text: string }
@@ -61,6 +62,8 @@ export interface DetectorInput {
   measures?: MeasuredRun[];
   /** The evidence files of the runs that ended within the SLO windows. */
   evidence?: EvidenceState[];
+  /** How often in a row the repair of each thing failed (see repair-state.ts). */
+  repairs?: RepairSubject[];
 }
 
 /** A saved issue list of a repository that enabled issue watchers check (for `dead-chain`). */
@@ -97,6 +100,8 @@ export interface Detector {
   description: string;
   /** auto: the Foundry fixes it alone; ask: it asks the owner first. */
   repair: RepairClass;
+  /** Required for class `ask`: one sentence, the change the bug story would make. */
+  ask?: string;
   run(input: DetectorInput): FindingInput[];
   slo?: Slo;
 }
@@ -333,6 +338,7 @@ const selfUpdate: Detector = {
   name: "self-update",
   repair: "ask",
   description: "A self-update failed, could not go back, or its record cannot be read. The Foundry then keeps running an old version, or self-update is stopped until a person checks the checkout.",
+  ask: "Find why the update failed and repair the checkout or the failing tests, so the next self-update installs.",
   run({ update }) {
     if (!update) return [];
     if (update.broken) {
@@ -379,6 +385,8 @@ const selfUpdate: Detector = {
     }];
   },
 };
+
+export { selfUpdate as selfUpdateDetector };
 
 /** How long a growth that the bug stories took over is still shown. */
 const MEMORY_SHOWN_MS = 24 * HOUR;

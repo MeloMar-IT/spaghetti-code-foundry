@@ -307,15 +307,17 @@ export function detailsPanel({ steps, evidence, skills, log }) {
  * The Evidence panel: what the run already has (see `evidenceItems`). Redrawn only when the items changed.
  * `record`: the Evidence record section (ui/run-evidence.js), placed above the list and given every update first.
  * `sources`: the Context sources section (ui/run-sources.js), placed after the record and given every update too.
+ * `tests`: the Slowest test files section (ui/run-test-times.js), placed after the sources and given every update too.
  */
-export function evidencePanel({ record, sources } = {}) {
+export function evidencePanel({ record, sources, tests } = {}) {
   const box = h("div");
   let key = null;
   return {
-    build: () => (record || sources ? h("div", {}, record?.build(), sources?.build(), box) : box),
+    build: () => (record || sources || tests ? h("div", {}, record?.build(), sources?.build(), tests?.build(), box) : box),
     update(s, prev) {
       record?.update(s, prev);
       sources?.update(s, prev);
+      tests?.update(s, prev);
       const items = evidenceItems(withQuestions(s));
       const k = JSON.stringify(items);
       if (k === key) return;

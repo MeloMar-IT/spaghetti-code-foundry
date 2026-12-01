@@ -119,6 +119,52 @@ describe("make a story now", () => {
     expect(gh.ghLog()).not.toContain("gh api");
   });
 
+  describe("a finding that asks first and has a story", () => {
+    const old = (over: Record<string, unknown> = {}) => ({ repo: TARGET, issue: 101, url: "u", at: T0.toISOString(), seen: 1, closedAt: T0.toISOString(), ...over });
+    const closed: Partial<FakeIssue> = { state: "closed", state_reason: "completed", closed_at: T0.toISOString() };
+    const chain = (over: Partial<Finding>) => finding("a", { detector: "dead-chain", ...over });
+
+    it("gets a follow-up story when its fix failed (the problem came back)", async () => {
+      gh.setBugIssues([issue(101, "a", closed)]);
+      found = [chain({ tries: 1, report: old({ clockAt: T0.toISOString(), seenAfter: T0.toISOString() }) })];
+      const r = await press(reporter());
+      expect(r).toMatchObject({ ok: true, made: true });
+      expect(gh.createdBodies()).toHaveLength(1);
+      expect(gh.createdBodies()[0]!.body).toContain("#101");
+      expect(saved.at(-1)).toMatchObject({ tries: 2 });
+      expect(saved.at(-1)!.report!.issue).not.toBe(101);
+    });
+
+    it("gets one after Try again, also when the old story is not in the list any more", async () => {
+      for (const listed of [true, false]) {
+        saved = [];
+        gh.setBugIssues(listed ? [issue(101, "a", closed)] : []);
+        found = [chain({ tries: 0, report: old() })];
+        expect(await press(reporter())).toMatchObject({ ok: true, made: true });
+        expect(saved.at(-1)).toMatchObject({ tries: 1 });
+      }
+    });
+
+    it("takes up the old story when it is open again", async () => {
+      gh.setBugIssues([issue(101, "a", { state: "open", state_reason: "reopened" })]);
+      found = [chain({ tries: 0, report: old() })];
+      expect(await press(reporter())).toMatchObject({ ok: true, made: false, issue: 101 });
+      expect(gh.createdBodies()).toEqual([]);
+    });
+
+    it("is refused while the story waits for its fix, after two tries, and for a detector that fixes alone", async () => {
+      for (const [f, code] of [
+        [chain({ tries: 1, report: old() }), "exists"],
+        [chain({ tries: 2, report: old({ clockAt: T0.toISOString(), seenAfter: T0.toISOString() }) }), "exists"],
+        [finding("a", { tries: 0, report: old() }), "exists"],
+      ] as const) {
+        found = [f];
+        expect(await press(reporter())).toEqual({ ok: false, code });
+      }
+      expect(gh.createdBodies()).toEqual([]);
+    });
+  });
+
   it("takes up a story whose save was lost: no new story, one more try", async () => {
     for (const [over, check] of [
       [{}, (f: Finding) => expect(f.report?.closedAt).toBeUndefined()],

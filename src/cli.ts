@@ -14,10 +14,10 @@ import { looksLikeGithubRepo, runTarget } from "./run-target.js";
 import { listBlocks } from "./flow/blocks.js";
 import { pinBuiltinSkillsAtStart } from "./skills/registry.js";
 import { FACTORY_HOME, listFlows, loadFlow, resolveFlowPath } from "./flow/load.js";
-import { startServer } from "./server/server.js";
+import { startServer, type ApiContext } from "./server/server.js";
 import { previewsOf } from "./server/api-preview.js";
 import { withServicesStopped } from "./services/supervisor.js";
-import { recordSafeRestart, settingsRestartFor, type SettingsRestart } from "./server/api-restart.js";
+import { confirmHeldStart, recordSafeRestart, settingsRestartFor, START_HELD_LINE, type SettingsRestart } from "./server/api-restart.js";
 import { restartIdle, safeRestartFor, uncuttableRuns, type SafeRestart } from "./safe-restart.js";
 import { DrainLimit } from "./drain-limit.js";
 import { memoryRestartGapMs, MemoryWatch, restartOnGrowth } from "./memory-watch.js";
@@ -32,9 +32,11 @@ import { DEFAULT_FLOWS, Watcher } from "./queue/watcher.js";
 import { installService, serviceStatus, uninstallService } from "./service.js";
 import { fileURLToPath } from "node:url";
 import { dirname } from "node:path";
-import { buildStamp, restartOnNewBuild, supervise } from "./supervise.js";
-import { confirmStart, startGuard } from "./self-update-state.js";
+import { buildStamp, restartForNewSupervisor, restartOnNewBuild, supervisorCode, supervisorFromEnv, supervisorView } from "./supervise.js";
+import { startSupervisor } from "./supervisor-start.js";
+import { confirmStart, startAwaitsConfirm } from "./self-update-state.js";
 import { SelfUpdater } from "./self-update.js";
+import { configuredTestSlots, watcherTestCmds } from "./self-update-tests.js";
 import { stuckRuns } from "./server/stuck-runs.js";
 import { withSignal } from "./release/git.js";
 import { reportDockerApi } from "./test-env-report.js";
@@ -124,6 +126,7 @@ Usage:
   scf delivery verify <run-id> [--json] [--public-key f]   Check the delivery contracts of a run against the trusted key (offline)
   scf delivery public-key                        Print the configured signing key as an allowed_signers line
   scf doctor [--simple] [--need node] [--json]   Check what this computer needs; plain words with --simple
+  scf update retry [<commit>]                    Try a failed self-update again (clears the failed mark of that commit)
   scf service install|uninstall|status        Keep \`scf serve\` running as a macOS login agent
   scf login | logout | whoami                    Sign the command line in to a running Foundry
   scf <area> <action> … [--json]                 Everything the web interface can do, as commands. Areas: runs, turn,
@@ -507,14 +510,11 @@ async function main(argv: string[]): Promise<number> {
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("--port must be 1-65535");
       // Run the server as a child that is restarted when a new build is installed.
       if (process.env.FACTORY_SUPERVISED !== "1" && process.env.FACTORY_NO_SUPERVISE !== "1") {
-        // supervise() sets FACTORY_SUPERVISED/FACTORY_NO_OPEN for the child; drop the SCF_ copies so its mirror can't undo them.
-        delete process.env.SCF_SUPERVISED;
-        delete process.env.SCF_NO_OPEN;
-        delete process.env.SCF_START_GUARD;
-        const say = (m: string) => process.stdout.write(`${new Date().toISOString()} ${m}\n`);
-        return supervise(fileURLToPath(import.meta.url), process.argv.slice(2), say, startGuard(say));
+        return startSupervisor(fileURLToPath(import.meta.url), process.argv.slice(2));
       }
       const stamp = buildStamp(dirname(fileURLToPath(import.meta.url)));
+      const supervisor = supervisorFromEnv();
+      const installedSupervisor = supervisorCode(dirname(fileURLToPath(import.meta.url)));
       // Before the server listens: the watchers start with it.
       pinBuiltinSkillsAtStart(loadConfig().skills, (m) => process.stdout.write(m + "\n"));
       const startedAt = new Date().toISOString();
@@ -523,13 +523,33 @@ async function main(argv: string[]): Promise<number> {
         logAt = new Date().toISOString();
         process.stdout.write(`${logAt} ${m}\n`);
       };
+      // under a guarding supervisor, a new version whose start is not confirmed begins with its work held
+      const guarded = process.env.FACTORY_START_GUARD === "1";
+      const startHeld = guarded && startAwaitsConfirm();
+      if (startHeld) log(START_HELD_LINE);
+      // whether this start confirmed an update; read at the end, when a restart for the supervisor can be asked for
+      let confirmDone: (confirmed: boolean) => void = () => {};
+      const confirmation = new Promise<boolean>((r) => (confirmDone = r));
+      let serverStarted: (ctx: ApiContext) => void = () => {};
+      const server = new Promise<ApiContext>((r) => (serverStarted = r));
+      const confirm = async (ctx: ApiContext, url: string): Promise<boolean> => {
+        if (!guarded) return confirmStart(url, { stamp, log });
+        const confirmed = await confirmHeldStart(ctx, url, { stamp, log });
+        if (ctx.startHeld) log("self-update: the start is not confirmed; runs and watchers stay held");
+        return confirmed;
+      };
       const { url, ctx } = await startServer({
         repo,
         port,
         dev: values.dev === true,
         runsDir: resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs")),
         log,
+        // the start of a new version is confirmed first: the heavy start-up work waits, so a busy start is not rolled back
+        afterListen: (url) => server.then((ctx) => confirm(ctx, url)).then(confirmDone),
+        startHeld,
       });
+      serverStarted(ctx);
+      ctx.supervisor = supervisorView(supervisor, installedSupervisor);
       const n = ctx.config().watchers.filter((w) => w.enabled).length;
       process.stdout.write(`Spaghetti Code Foundry → ${url}\n  repo: ${repo}\n  data: ${FACTORY_HOME}\n  watchers: ${n}\n${values.dev ? `  gallery: ${url}/gallery/\n` : ""}  Ctrl+C to stop\n`);
       const { adminHint } = await import("./auth/cli.js");
@@ -555,7 +575,10 @@ async function main(argv: string[]): Promise<number> {
           return { runs: s.runs, all: s.active > 0 && s.runs.length === s.active };
         },
         interrupt: (ids) => ctx.scheduler.interrupt(ids),
+        fileStory: (s) => ctx.watchers.updateStory(s),
+        testSlots: () => configuredTestSlots(ctx.config().watchers),
         busyChanged: () => void gate.publish(),
+        projectTestCmds: () => watcherTestCmds(ctx.config().watchers, ctx.config().self_update.repo),
       });
       // before a push, merge or release step (or the updater) starts, the watchdog can see it
       const gate = createRestartGate({ dir: dataDir(), uncuttable: () => uncuttableRuns(ctx.scheduler), updating: () => updater.busy(), log: ctx.opts.log ?? log });
@@ -573,7 +596,7 @@ async function main(argv: string[]): Promise<number> {
       // a step of the updater runs in its own process group: it must not outlive the server
       // (the groups of shell steps are killed by the exit hook in steps/process.ts)
       for (const [sig, code] of [["SIGTERM", 143], ["SIGINT", 130]] as const) process.on(sig, () => { updater.stop(); void Promise.all([previewsOf(ctx).stopAll(), ctx.services?.stop()]).finally(() => exitAfterTelemetry(code)); });
-      // other restarts wait while the updater builds
+      // other restarts wait while the updater installs (not while it builds and tests)
       const idle = () => queueIdle() && !updater.busy();
       restartOnNewBuild({
         distDir: dirname(fileURLToPath(import.meta.url)),
@@ -622,7 +645,10 @@ async function main(argv: string[]): Promise<number> {
         beat: () => void gate.publish(),
         log: ctx.opts.log ?? log,
       });
-      void confirmStart(url, { stamp, log });
+      void confirmation.then((confirmed) => {
+        // after an update that changed the supervisor too: one more restart, so that it can start its new code
+        if (confirmed) restartForNewSupervisor({ supervisor, installed: installedSupervisor, idle, drain, beforeExit, log });
+      });
       updater.start();
       return new Promise<number>(() => {}); // run until killed
     }
@@ -777,6 +803,11 @@ async function main(argv: string[]): Promise<number> {
     case "components": {
       const { componentsCommand } = await import("./promotion/cli.js");
       return componentsCommand(positionals.slice(1), (line) => void process.stdout.write(line + "\n"));
+    }
+
+    case "update": {
+      const { updateCommand } = await import("./self-update-cli.js");
+      return updateCommand(positionals.slice(1), {}, (line) => void process.stdout.write(line + "\n"));
     }
 
     case "doctor": {

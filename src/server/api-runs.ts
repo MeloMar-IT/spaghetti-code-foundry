@@ -9,6 +9,7 @@ import { runDiff } from "../engine/diff.js";
 import { readTranscript } from "../engine/transcript.js";
 import { runContextView } from "./context-view.js";
 import { runEvidenceView } from "./evidence-view.js";
+import { runTestTimesView } from "./test-times-view.js";
 import { auditAction } from "../auth/audit.js";
 import type { User } from "../auth/users.js";
 import { briefInScope, callerWorkspaces, findScopedRepo, inWorkspaces, runInScope, userWorkspaces } from "./workspace-scope.js";
@@ -36,6 +37,11 @@ import { matchesRun, parseRunFilter, runFilterValues, type RunFilter } from "./r
 import type { ApiContext, Route } from "./server.js";
 
 const NEXT_RECHECK_MS = 2_000;
+
+export const CHANGES_ADMIN_ONLY = "only an admin can see the changes of a run that works in the server's folder";
+
+/** Whether the changes of a run are kept from this account: a run in the server's own folder shows them to an admin only. */
+export const changesHidden = (s: RunSummary, admin: boolean): boolean => !admin && (s.flowDef?.workspace === "inplace" || (s.workdir !== undefined && s.workdir === s.repo));
 
 /** A run loaded by folder name. With an owner, the runId and owner inside the file must agree with it. A run.json that cannot be read gives undefined. */
 export function readRun(scheduler: ApiContext["scheduler"], dirName: string, owner?: string): RunSummary | undefined {
@@ -432,11 +438,12 @@ export const runRoutes: Route = async (ctx, req, res, seg, method, user) => {
   if (!s) throw new HttpError(404, "run not found");
   if (!action && method === "GET") return send(res, 200, hide(shape({ ...withSkills(s), ...storyOf(s), ...answerable(s), ...pausedOf(s), next: view(nextFor(ctx, undefined, !admin)(s)) }))), true;
   if (action === "diff" && method === "GET") {
-    if (!admin && (s.flowDef?.workspace === "inplace" || (s.workdir !== undefined && s.workdir === s.repo))) throw new HttpError(403, "only an admin can see the changes of a run that works in the server's folder");
+    if (changesHidden(s, admin)) throw new HttpError(403, CHANGES_ADMIN_ONLY);
     return send(res, 200, runDiff(s)), true;
   }
   if (action === "evidence" && !seg[3] && method === "GET") return send(res, 200, hide(runEvidenceView(s, admin))), true;
   if (action === "context" && !seg[3] && method === "GET") return send(res, 200, hide(runContextView(s, admin, new Date().toISOString()))), true;
+  if (action === "test-times" && !seg[3] && method === "GET") return send(res, 200, hide(runTestTimesView(s, admin))), true;
   if (action === "transcript" && method === "GET") {
     const n = Number(seg[3]);
     const rec = s.history[n];

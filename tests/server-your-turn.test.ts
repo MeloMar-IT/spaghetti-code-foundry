@@ -12,6 +12,7 @@ import { listedIssues, onHome } from "../src/your-turn.js";
 import { saveFindings } from "../src/monitor/findings.js";
 import { saveGuard, switchStories } from "../src/monitor/guard.js";
 import { markerHash } from "../src/monitor/story.js";
+import { askText } from "../src/monitor/work-detectors.js";
 import { nextStep, type NextStep } from "../src/next-step.js";
 import type { Notice } from "../src/notify.js";
 import type { RaisedNotice } from "../src/notices.js";
@@ -626,7 +627,13 @@ describe("Your turn dismissals", () => {
       seed(needy());
       expect(turn(conf(), [])).toEqual([]);
       expect(turn(conf(), [{ ...monitor, enabled: false }])).toEqual([]);
-      expect(turn(conf(""))).toEqual([]);
+      expect(turn(conf(""))).toMatchObject([{ key: `monitor|needs|${markerHash(S)}`, next: { monitor: { act: "try_again" } } }]);
+    });
+    it("offers Try again, also for a detector that asks first: one item only", () => {
+      seed(needy());
+      expect(turn()[0]!.next.monitor).toEqual({ finding: markerHash(S), act: "try_again" });
+      seed(needy({ detector: "dead-chain" }));
+      expect(turn().map((i) => i.key)).toEqual([`monitor|needs|${markerHash(S)}`]);
     });
     it("a mute hides the item and a mute that ended shows it again", () => {
       seed(needy());
@@ -637,6 +644,64 @@ describe("Your turn dismissals", () => {
       expect(turn()).toEqual([]);
       saveGuard({ version: 1, mutes: [mute({ until: ago(0.01) }) as never] });
       expect(turn()).toHaveLength(1);
+    });
+  });
+
+  describe("a finding that asks first", () => {
+    const monitor = { id: "mon", source: "monitor", every: "1h", enabled: true };
+    const conf = (report_to: string | undefined = "acme/app") => ConfigSchema.parse({ monitor: report_to ? { report_to } : {} });
+    const S = "dead-chain|secret/fingerprint#4";
+    const asking = (over: Record<string, unknown> = {}) => ({
+      detector: "dead-chain", fingerprint: S, severity: "minor", summary: "2 stories wait for #4, which has no go label.", about: "foundry",
+      evidence: { lines: ["#6 → #4"] }, firstSeen: ago(3), lastSeen: ago(0.1), count: 1, gone: false, ...over,
+    }) as never as import("../src/monitor/findings.js").Finding;
+    const turn = (c = conf(), statuses: unknown[] = [monitor]) => items(stub({ config: c, statuses }));
+    const key = `monitor|ask|${markerHash(S)}`;
+
+    it("gives one admin item with the sentence, the exact change and Approve", () => {
+      saveFindings([asking()]);
+      const out = turn();
+      expect(out).toHaveLength(1);
+      expect(out[0]).toMatchObject({ key, dismissable: false, since: ago(3), next: { kind: "monitor_needs_you", change: askText("dead-chain"), monitor: { finding: markerHash(S), act: "approve" } } });
+      expect(out[0]!.next.why).toContain("2 stories wait for #4");
+      expect(out[0]!.next.evidence).toEqual(["#6 → #4"]);
+      expect(JSON.stringify(out)).not.toContain(S);
+      expect(() => dismissTurn(stub({ config: conf(), statuses: [monitor] }), key, NOW)).toThrow(expect.objectContaining({ status: 404 }));
+    });
+    it("shows no item when gone, muted, with an open story, or without a monitor", () => {
+      const story = { repo: "acme/app", issue: 9, url: "u", at: ago(2), seen: 1 };
+      for (const f of [asking({ gone: true }), asking({ report: story })]) {
+        saveFindings([f]);
+        expect(turn()).toEqual([]);
+      }
+      saveFindings([asking()]);
+      expect(turn(conf(), [])).toEqual([]);
+      for (const mute of [{ kind: "finding", fingerprint: S }, { kind: "detector" }]) {
+        saveGuard({ version: 1, mutes: [{ id: "0123456789abcdef", detector: "dead-chain", reason: "r", since: ago(1), by: "cli", ...mute } as never] });
+        expect(turn()).toEqual([]);
+      }
+      saveGuard({ version: 1 });
+    });
+    it("shows without report_to, with what to set in place of Approve", () => {
+      saveFindings([asking()]);
+      const out = turn(conf(""));
+      expect(out).toHaveLength(1);
+      expect(out[0]!.next.monitor).toEqual({ finding: markerHash(S), act: "approve", noTarget: true });
+      expect(out[0]!.next.action).toBe("Set monitor.report_to on the Watchers page so the Foundry can make the bug story");
+    });
+    it("keeps one item for a repair that failed again", () => {
+      const repair = (count: number) => asking({ detector: "repair-failed", fingerprint: "repair-failed|0123456789abcdef", summary: `The repair start-service failed ${count} times in a row.`, count });
+      saveFindings([repair(2)]);
+      const first = turn();
+      saveFindings([repair(3)]);
+      const second = turn();
+      expect(second.map((i) => i.key)).toEqual(first.map((i) => i.key));
+      expect(second).toHaveLength(1);
+      expect(second[0]!.next.change).toBe(askText("repair-failed"));
+    });
+    it("asks again, with a new time, when the fix did not work", () => {
+      saveFindings([asking({ tries: 1, report: { repo: "acme/app", issue: 9, url: "u", at: ago(2), seen: 1, closedAt: ago(2), clockAt: ago(2), seenAfter: ago(0.2) } })]);
+      expect(turnFor(stub({ config: conf(), statuses: [monitor] }), NOW).all).toMatchObject([{ key, stamp: ago(0.2), next: { monitor: { act: "approve" } } }]);
     });
   });
 

@@ -281,6 +281,11 @@ The limits are enforced by the scheduler (`src/queue/scheduler.ts`), not by a se
   fixed so two waiters cannot each hold one and wait for the other. The id is checked against
   `^[a-z0-9][a-z0-9-]{0,39}$` before it is used in a path. A workspace limit is never skipped: when the slot does
   not come free, the command is not run and the tool exits 75.
+  A slot folder holds `pid` (the holder's pid only, written through a rename) and `start` (the holder's start time,
+  `ps -o lstart=` in UTC). A slot is taken over when its pid is not a positive whole number, when it has no pid and
+  is older than 30 s, when the holder is gone, or when the pid now has another start time (reused). A slot that cannot
+  be read, or has no or an empty `start` while its holder is alive, stays held. A takeover runs under `slot-N.lock.<n>`
+  (newest generation only, 30 s stale limit), and a holder removes a slot only while its `pid` is still its own (#1029).
 
 ### Workspace folders (#824)
 
@@ -2112,7 +2117,7 @@ Everything is in the data folder (`~/.spaghetti-code-foundry`):
 | `red-base.json` | The red base branch state (`version: 1`): per repository and branch, the failing tests of the red commit, the prior commits, the fix story and a `pending` entry. Written in one synchronous step with a rename, so another repository's entry is kept; a broken file reads as no state (`src/red-base.ts`) |
 | `issue-states/` | One file per watched repository: open or closed for each issue with an unfinished run |
 | `issue-lists/` | One file per watched repository: the last full issue list read by the watchers (number, title, state, labels, links, dependencies; no issue text), with `readAt` and `cut`. Written atomically; removed when no watcher is left for the repository |
-| `self-update.json` | The self-update record: `pending` (an install not confirmed yet), `tested`, `retry` (a staging failure waiting for the next try: commit, tries, time, and the optional `stage` (`setup`, `install`, `build` or `test`; no `stage` means the tests of older records) and `mixed`), `failed` (with `tries` and the failing `tests` after the last try, the optional `setup` and `mixed` flags), `updated` |
+| `self-update.json` | The self-update record: `pending` (an install not confirmed yet), `tested`, `retry` (a staging failure waiting for the next try: commit, tries, time, and the optional `stage` (`setup`, `install`, `build` or `test`; no `stage` means the tests of older records) and `mixed`), `failed` (with `tries` and the failing `tests` after the last try, the optional `setup` and `mixed` flags), `updated`, `reports` (up to 20 commits given up after three tries with the last one failing in the tests, each kept until its bug story exists, with `mixed`, `errors`, `nextAt` and the `story` once filed) |
 | `flows/` | Your own flows (repository flows live in `<repo>/.claude-factory/flows`) |
 
 A save of `config.yaml` edits the file text in place (`src/config-edit.ts`, `editConfigText` in `src/config.ts`): comments and key order stay, only the changed keys are written, and the result is parsed again before it is written. The settings and watcher reads send `X-Config-Version`, the sha256 of the file text; a `PUT /api/config` with a stale version gets 409.
@@ -2204,11 +2209,28 @@ checks `main` of the named repository, builds and tests the new commit in a git 
 the active runs are done installs that exact commit in place (`git merge --ff-only`, `npm ci` if
 the lock file changed, `npm run build`). It writes a journal first (`self-update.json`, `pending`
 with phase `apply`, then `installed` with the build stamp) and exits with the restart code. The
+supervisor's own code is versioned by `supervisorCode()` (`src/supervise.ts`: a hash over the built
+files in `SUPERVISOR_FILES`). After an update that changed it, the server asks for one more restart
+(`restartForNewSupervisor`), and the running supervisor (`selfRestart()` in `src/self-update-state.ts`
+decides when it may) starts the new one as a child with the `FACTORY_SUPERVISOR_RELAY` marker. The
+child says `ready` over IPC and waits for `go`; the parent then only waits for it, so the pid stays.
+A child that is not ready in 30 seconds, or ends early, is stopped and the parent keeps running (exit
+code 76 asks the original for a further renewal). The startup code is in `src/supervisor-start.ts`,
+so changes to it count as supervisor changes. The
 supervisor guards the first start after an install: it reads the journal, finishes going back
 when an install was cut off, and puts the previous commit back once when the server stops or
 does not confirm in time. The new server confirms with `GET /api/ready` (loopback only) after it
-checked that `HEAD` and its build stamp are those of the install. A failed go-back is a terminal
-state (`failed.backOk = false`) that a person must repair. The monitor reads the same file. The release check (`release-daily` `verify`) writes `tested-v2/<key>` (the folder `TESTED_DIR` in `src/self-update-tests.ts`; the old `tested/` is no longer read), with `key` = `printf '%s\n%s\n' <tree> <cmd> | shasum | cut -c1-40`, as the one line `run <id>, <UTC time>, tree <sha>` only for a green run on a clean tree whose `HEAD^{tree}` did not change; self-update skips its test step only when the staged commit's tree and its own test command (alone or after `npm ci && `) match that exact line form, and runs the tests otherwise.
+checked that `HEAD` and its build stamp are those of the install. `confirmStart` asks every 5 s until
+the probe answers or 600 s (`MAX_HEALTH_MS`, the longest the supervisor waits) have passed; with a
+guarding supervisor it also waits while the record cannot be read. Under that supervisor the server
+holds its work (`holdStart`: no queued run, no watcher) while the record shows the `installed` phase,
+and releases it only when the start is confirmed or nothing is left to confirm (`confirmHeldStart`,
+`releaseStartHold`); the 60 s limit of the `afterListen` wait does not end this hold. The supervisor
+reads an unreadable record as `"unknown"` (`StartGuard.pending`), not as healthy, and keeps watching;
+once it can be read again, at least `GRACE_MS` (30 s) is left. Before the server confirms, and before
+the supervisor stops it for a timeout, each takes the exclusive claim file
+`self-update.json.claim-<to>-<stamp>` (`src/self-update-claim.ts`, `claimStart`); only one wins. A failed go-back is a terminal
+state (`failed.backOk = false`) that a person must repair. The monitor reads the same file. The release check (`release-daily` `verify`) writes `tested-v2/<key>` (the folder `TESTED_DIR` in `src/self-update-tests.ts`; the old `tested/` is no longer read), with `key` = `printf '%s\n%s\n' <tree> <cmd> | shasum | cut -c1-40`, as the one line `run <id>, <UTC time>, tree <sha>` only for a green run on a clean tree whose `HEAD^{tree}` did not change; self-update skips its test step only when the staged commit's tree matches that exact line form and the record's command passes `judgeTestCmd` (`src/self-update-tests.ts`): the updater's own step (alone or after `npm ci && `), or the project's configured test command (watcher `test_cmd` or `.claude-factory/config.yaml`) that runs that step once, joined only with an install or a build. `releaseRecord` gives the reason when it runs the tests. The release check also writes the record when it reuses a passed story result (the record names the original run), and every step gets the folder as `FACTORY_TESTED_DIR`.
 
 **The change feed (#868).** `FeedRecorder` (`src/server/feed.ts`) takes a snapshot of what exists every 5 seconds (`feedTickMs`), 20 ms after a run ends (`kick`), and before an answer when the last snapshot is over a second old (`fresh`). A snapshot holds, per object, a fingerprint and its sides (owner, workspace, and for a change request the workspace of its architect run). `diffFeed` (`src/feed.ts`) compares it with the last one and appends one record per added, changed or removed object, with its kind, id, time, and the sides before and after. The record never holds detail. A kind whose source throws keeps its old entries, so a failed read records no false removals. Records are pruned to the last 24 hours and the newest 10,000, never above 20,000; a pruned record moves `floor` up, and a cursor below `floor` gets `reset`.
 

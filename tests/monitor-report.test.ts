@@ -6,7 +6,7 @@ import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import type { Names } from "../src/monitor/clean.js";
 import type { FindingInput } from "../src/monitor/findings.js";
 import type { RateReading } from "../src/github.js";
-import { loadFindings } from "../src/monitor/findings.js";
+import { loadFindings, saveFindings } from "../src/monitor/findings.js";
 import { Monitor } from "../src/monitor/monitor.js";
 import { buildLabelFor, Reporter } from "../src/monitor/report.js";
 import { markerFor } from "../src/monitor/story.js";
@@ -105,6 +105,49 @@ describe("bug stories from the monitor", () => {
     await check(1);
     await check(2);
     expect(repairsSince(0)).toMatchObject([{ repair: "bug-story", result: "done", where: TARGET, what: "bug story #101 made for restart-loop" }]);
+  });
+
+  describe("a finding that asks first", () => {
+    const chain = (over: Partial<FindingInput> = {}) => fi("chain", "critical", { detector: "dead-chain", ...over });
+    const skips: { reason?: string; detector?: string }[] = [];
+    const asking = () => new Reporter({ config: cfg, buildLabel: () => label, names: () => NAMES, builtinSteps: () => ({}), record: (e) => skips.push(e), log: () => {} });
+
+    beforeEach(() => {
+      skips.length = 0;
+      monitor = newMonitor(asking());
+    });
+
+    it("gets no story by itself and is logged once, while another finding gets its story", async () => {
+      rmSync(repairFile(), { force: true });
+      resetRepairMemory();
+      limits = { per_day: 3, per_check: 3 };
+      found = [chain(), fi("a")];
+      for (const h of [0, 1, 2]) await check(h);
+      expect(gh.createdBodies()).toHaveLength(1);
+      const kept = stored().find((f) => f.detector === "dead-chain")!;
+      expect(kept.report).toBeUndefined();
+      expect(kept.due).toBeUndefined();
+      expect(skips.filter((e) => e.detector === "dead-chain")).toMatchObject([{ reason: "ask" }]);
+      expect(repairsSince(0).map((e) => e.what)).toEqual(["bug story #101 made for restart-loop"]);
+    });
+
+    it("forgets a story that was owed before it asked first", async () => {
+      found = [chain()];
+      await check(0);
+      saveFindings(stored().map((f) => ({ ...f, due: at(0).toISOString() })), file);
+      await check(1);
+      expect(stored()[0]!.due).toBeUndefined();
+      expect(gh.createdBodies()).toEqual([]);
+    });
+
+    it("still goes to a person when two stories did not fix it", async () => {
+      const report = { repo: TARGET, issue: 101, url: "u", at: at(0).toISOString(), seen: 1, closedAt: at(0).toISOString(), clockAt: at(0).toISOString(), seenAfter: at(0).toISOString() };
+      gh.setBugIssues([{ ...issue(101, "chain", { state: "closed", state_reason: "completed", closed_at: at(0).toISOString() }), body: `text\n\n${markerFor("restart-loop|chain")}` }]);
+      const f = { ...chain(), firstSeen: at(0).toISOString(), lastSeen: at(2).toISOString(), count: 3, streak: 3, gone: false, tries: 2, report };
+      const r = await asking().report([f], at(2), () => {});
+      expect(r.findings[0]!.needsYou).toBe(at(2).toISOString());
+      expect(gh.createdBodies()).toEqual([]);
+    });
   });
 
   it("writes only the label bug and says so when no watcher builds stories; picks the issue-gitflow watcher's label", async () => {
