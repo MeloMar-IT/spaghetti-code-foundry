@@ -229,6 +229,7 @@ function runItems(root: string, prefix: string, scope: ItemScope): CatalogueItem
     history(run("logs"), "step logs", "runs", "mtime", { ...at(run("logs")), ...PERSONAL, type: "tree" }),
     history(run("tests*.log"), "test records", "runs", "mtime", at(run("tests*.log"))),
     item("lock", run(".state.lock"), "lock of a run's state", { ...at(run(".state.lock")), type: "tree" }),
+    item("lock", run("driver.lock"), "which process drives a run", { ...at(run("driver.lock")), v: 1, field: "version" }),
     item("lock", run("step-pids"), "processes of running steps", { ...at(run("step-pids")), type: "tree" }),
     item("lock", run("slot-waits"), "steps waiting for a test slot", { ...at(run("slot-waits")), type: "tree" }),
   ];

@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync,readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -112,6 +112,55 @@ describe("ensureSkillLock with a carry", () => {
     t.summary.skillCarry = carry(digestOf("2"));
     t.summary.skillLock = { ...t.summary.skillLock!, lockDigest: digestOf("9") };
     expect(ensureSkillLock(t.engine, { discover: () => reg(sk("a")), commitOf })).toBe(SKILL_LOCK_CHANGED);
+  });
+});
+
+describe("ensureSkillLock after a new plan", () => {
+  const registry = () => reg(sk("a"), sk("b"), sk("c"));
+  const copy = (runDir: string, n: number) => join(runDir, `skill-lock.${n}.json`);
+  const replan = (t: ReturnType<typeof setup>, id: string) => {
+    t.summary.history.push(gate(gateOutput([id])));
+    return skillSession(t.engine, { discover: registry, commitOf });
+  };
+
+  it("keeps each earlier lock as skill-lock.<n>.json and starts the session with the new one", () => {
+    const t = setup(gateOutput(["a"]));
+    expect(ensureSkillLock(t.engine, { discover: registry, commitOf })).toBeUndefined();
+    const first = readFileSync(file(t.runDir));
+    const session = replan(t, "b");
+    expect("payload" in session && session.payload?.loaded).toEqual(["b@1.0.0"]);
+    expect(readFileSync(copy(t.runDir, 1))).toEqual(first);
+    expect(statSync(copy(t.runDir, 1)).mode & 0o777).toBe(0o600);
+    expect(t.summary.skillLock!.skills.map((s) => s.id)).toEqual(["b"]);
+    expect(t.logs).toContain("    · skill lock: the lock of the earlier plan is kept as skill-lock.1.json");
+    const second = readFileSync(file(t.runDir));
+    expect(replan(t, "c")).not.toHaveProperty("refused");
+    expect(readFileSync(copy(t.runDir, 1))).toEqual(first);
+    expect(readFileSync(copy(t.runDir, 2))).toEqual(second);
+  });
+
+  it("keeps no copy of a lock that was edited by hand: it still refuses", () => {
+    const t = setup(gateOutput(["a"]));
+    ensureSkillLock(t.engine, { discover: registry, commitOf });
+    writeFileSync(file(t.runDir), readFileSync(file(t.runDir), "utf8").replace(digestOf("a"), digestOf("b")));
+    expect(replan(t, "b")).toEqual({ refused: SKILL_LOCK_CHANGED });
+    expect(existsSync(copy(t.runDir, 1))).toBe(false);
+  });
+
+  it("writes no new lock when the earlier one cannot be kept", () => {
+    const t = setup(gateOutput(["a"]));
+    ensureSkillLock(t.engine, { discover: registry, commitOf });
+    const first = readFileSync(file(t.runDir));
+    mkdirSync(copy(t.runDir, 1));
+    expect(replan(t, "b")).toEqual({ refused: "skill integrity: the skill lock of this run could not be written" });
+    expect(readFileSync(file(t.runDir))).toEqual(first);
+    expect(existsSync(copy(t.runDir, 2))).toBe(false);
+  });
+
+  it("starts no session and writes nothing for a driver that lost the run", () => {
+    const t = setup(gateOutput(["a"]));
+    expect(skillSession({ ...t.engine, lost: () => true }, { discover: registry, commitOf })).toEqual({ refused: "another process drives this run now" });
+    expect(existsSync(file(t.runDir))).toBe(false);
   });
 });
 

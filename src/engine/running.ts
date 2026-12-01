@@ -1,9 +1,8 @@
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { uptime } from "node:os";
 import { join } from "node:path";
 import { FACTORY_HOME } from "../flow/load.js";
-import { acquireLock, releaseLock } from "../home-migrate.js";
+import { bootTime, runDriverHolder, withRunStateLock } from "./run-driver.js";
 import { DEFAULT_WORKSPACE, validWorkspaceId } from "../workspaces/list.js";
 import { appendLiveLog, pidAlive, rewriteRunMark, runDirOf, runFile, saveRun, workspaceFolderIn, workspaceFoldersIn, type RunSummary } from "./state.js";
 
@@ -177,21 +176,7 @@ function ownerState(run: { status?: unknown; pid?: unknown }, mtimeMs: number, b
   return run.status === "running" && alive && mtimeMs >= bootMs - 60_000 ? "live" : "dead";
 }
 
-const bootTime = (): number => Date.now() - uptime() * 1000;
-
-/**
- * Runs `write` while holding the run's state lock. Saving a run as interrupted and starting a resume both take it, so
- * the one cannot overwrite the other between its read and its write, also across processes. Throws when it stays held.
- */
-export function withRunStateLock<T>(runDir: string, write: () => T, waitMs = 5_000): T {
-  const lock = join(runDir, ".state.lock");
-  if (!acquireLock(lock, waitMs)) throw new Error("another scf process is writing the state of this run; try again");
-  try {
-    return write();
-  } finally {
-    releaseLock(lock);
-  }
-}
+export { bootTime, withRunStateLock };
 
 /** The first save of a resumed run: from here on it has a live process again. */
 export function saveResumedRun(run: RunSummary, waitMs?: number): void {
@@ -200,12 +185,15 @@ export function saveResumedRun(run: RunSummary, waitMs?: number): void {
 
 /**
  * Saves a `running` run whose process is gone as interrupted (`failed` with RESTART_INTERRUPTED). A live run is never
- * touched. `ownPidDead`: this process's pid counts as gone (only true at the start of a server). Returns true when
+ * touched, nor is a run whose driver lock a live process holds (see run-driver.ts). `ownPidDead`: this process's pid
+ * counts as gone (only true at the start of a server). Returns true when
  * run.json was replaced; false when there was nothing to do or the write did not work (try again later). Never throws.
  */
 export function markRunInterrupted(runDir: string, o: { ownPidDead?: boolean; bootMs?: number; hooks?: { beforeSwap?: () => void } } = {}): boolean {
   const bootMs = o.bootMs ?? bootTime();
+  const held = () => runDriverHolder(runDir, { bootMs, ownPidDead: o.ownPidDead }) !== undefined;
   const change = (s: Record<string, unknown>): Record<string, unknown> | undefined => {
+    if (held()) return undefined;
     const mtimeMs = lstatSync(runFile(runDir)).mtimeMs;
     if (s.status !== "running" || ownerState(s, mtimeMs, bootMs, o.ownPidDead === true) === "live") return undefined;
     const next: Record<string, unknown> = { ...s, status: "failed", reason: RESTART_INTERRUPTED, finishedAt: s.finishedAt ?? new Date(Math.round(mtimeMs)).toISOString() };
@@ -214,6 +202,7 @@ export function markRunInterrupted(runDir: string, o: { ownPidDead?: boolean; bo
     return next;
   };
   try {
+    if (held()) return false;
     const done = withRunStateLock(runDir, () => rewriteRunMark(runDir, change, o.hooks), 0);
     if (done) appendLiveLog(runDir, "■ interrupted: its process was gone, so the server saved it as interrupted");
     return done;

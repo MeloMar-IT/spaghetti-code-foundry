@@ -33,6 +33,7 @@ import { readDecidedQuestions } from "./questions.js";
 import { readRunOutputs } from "./run-outputs.js";
 import { shortEnv,shortEnvRun } from "./short-env.js";
 import { shellImage, shellSandboxed, stepAfterPaths } from "./step-facts.js";
+import { DRIVER_LOST } from "./run-driver.js";
 import { redBaseEnv } from "../red-base.js";
 import type { RunSummary, StepRecord } from "./state.js";
 import { GitIdentitySchema, RepositorySchema, type Actor, type StepIdentity } from "../evidence/identity.js";
@@ -114,6 +115,8 @@ export interface Engine {
   dailyCostUsd?: () => number;
   log: (msg: string) => void;
   save: () => void;
+  /** True once another process holds the driver lock of the run: nothing more is recorded and no agent session starts. */
+  lost?: () => boolean;
   /** Remaining budget in USD for the next claude call (undefined = unlimited). */
   remainingBudget: () => number | undefined;
   runLoop: (scope: Scope, startAt: string | null) => Promise<LoopResult>;
@@ -607,6 +610,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
           const lf = newLogFile(engine, scope.prefix + id);
           const identity = stepIdentity(sub, scope.prefix, visit);
           const gate = await engine.stepGate?.(sub, scope, visit);
+          if (engine.lost?.()) return { id, res: { ok: false, output: "", error: DRIVER_LOST } as StepResult };
           if (gate) {
             engine.nestedStop ??= gate;
             scope.visits[id] = visit - 1;
@@ -625,7 +629,9 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
             }
             res = applyChecks(sub, res);
           }
-          const rec = recordStep(sub, scope, engine, res, started, lf, visit, meter, await stepAfterPaths(engine));
+          const paths = await stepAfterPaths(engine);
+          if (engine.lost?.()) return { id, res };
+          const rec = recordStep(sub, scope, engine, res, started, lf, visit, meter, paths);
           res = { ...res, ok: rec.ok, error: rec.error, held: rec.held, limited: rec.limited };
           // a step that still needs a refused command stops the run, not only this branch
           if (res.refusedCommand) engine.nestedStop ??= res.error ?? refusedCommandReason(sub.id, res.refusedCommand);

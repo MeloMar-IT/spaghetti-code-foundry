@@ -1861,6 +1861,8 @@ every minute, the server saves each stored *running* run whose process is gone a
 run's stored status is `failed` with the reason "interrupted by a restart of the server — resume it
 to continue"; the run list and the digest show it as interrupted, and `runs cancel` and the lists agree on it. A live run is never touched.
 
+Only one process drives a run at a time. Resuming, approving, rejecting, retrying or answering a run takes a lock in the run folder (`driver.lock`, with the process id, the host and the start time). While the lock is held, a second request is refused with "this run is already running (process …, since …)" and changes nothing. This holds for the command line (`scf resume`), the server and the watchers alike. A run that another process still drives is shown as running after a restart, and the server does not resume it. A lock whose process is gone is taken over, and the run log says so. A lock that names another host always counts as held: on a Mac the host name can change with the network, so after a crash on the same machine a lock may need removing by hand. A lock file that cannot be read is never taken over either; if no process drives the run, remove `driver.lock` from the run folder.
+
 A watcher resumes the interrupted runs it started (chore, CI, pull request, release build and
 pre-check runs), oldest first, at its next check. Issue runs resume through the issue check, as
 before. A run you started by hand (or from the command line) is not resumed by itself: resume it on
@@ -1989,6 +1991,7 @@ the code", what went wrong and the fix. The causes and fixes:
 - Wrong model or provider settings, or a missing `claude` or `codex` program: fix the setting or
   install the program, then resume.
 - An interrupted run: resume it (a watcher does this by itself).
+- "This run is already running (process …, since …)": another process drives the run now. Wait for it to finish, or stop the run, before you resume it. Do not remove its `driver.lock` while that process is alive.
 
 A failed test, guard or review, too many visits of a step and a push blocked by the secret scan
 are code failures and keep the usual text. A step budget that is used up is a limit, and a
@@ -8080,7 +8083,7 @@ skills:
 
 When a run has a plan that is ready to code, the first agent step resolves the plan's skill request and saves the result as `skill-lock.json` in the run folder. It names each skill by `id@version` and digest, with its source kind (`admin` or `builtin`), reason and evidence, and holds the plan hash and the repository commit. It holds no credentials, no paths and no issue text. `run.json` keeps a short copy (`skillLock`).
 
-- **Resume:** a resumed run uses the locked versions, not the newest ones. The lock is made once per plan; if the run plans again, a new lock is made.
+- **Resume:** a resumed run uses the locked versions, not the newest ones. The lock is made once per plan; if the run plans again, a new lock is made. Before the new lock is written, the old one is kept as `skill-lock.<n>.json` in the run folder (for example `skill-lock.1.json`). If the old lock cannot be kept, the session is refused.
 - **Newer releases do not break it.** When a newer catalogue version is published and approved, the older approved release stays in `skill-releases/` and in `skills.releases.approved`. A run locked to its packages still resumes: the old packages are found by exact `id@version` and digest, and they are not chosen for new plans, where the newest approved packages are active. Removing the old release from `skills.releases.approved` makes the lock fail with `skill integrity: … is missing`.
 - **Checked before every agent session:** each locked skill must still exist at that version, be approved and pinned, and have the same digest. If not, the step stops before the agent starts, with a reason that begins `skill integrity:`. A missing, changed or invalid `skill-lock.json` stops it the same way. To go on, restore the exact package and pin, or plan again, then resume. `scf skills release list` shows which runs lock a stored release, so you can see who depends on it before you change `skills.releases.approved`.
 - **Lifecycle.** A locked skill whose version is `deprecated` or `retired` goes on, with a `skill lifecycle:` note in the run log. A `quarantined` version stops the run unless an administrator allowed this run (`scf skills allow-run`). A `revoked` version always stops it. See "Skill lifecycle" in "Trust".

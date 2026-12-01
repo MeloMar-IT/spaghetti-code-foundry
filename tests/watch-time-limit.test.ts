@@ -1,4 +1,5 @@
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { aiTokenPath } from "../src/auth/ai-token.js";
@@ -126,6 +127,34 @@ describe("a story that ran out of time", () => {
     } finally {
       rmSync(aiTokenPath(), { force: true });
     }
+  });
+
+  it("leaves a run that another process drives to it, also at the first check after a restart", async () => {
+    const s = loadRun(runs(), runId)!;
+    const lock = join(s.runDir, "driver.lock");
+    writeFileSync(lock, JSON.stringify({ version: 1, pid: process.ppid, host: hostname(), startedAt: new Date().toISOString(), token: "cli" }));
+    // stopped but still held (the other process is finishing): no resume is queued
+    const w = mk(held);
+    await w.tick();
+    expect(held.queue().pending).toHaveLength(0);
+    expect(w.status.lastError).toBeUndefined();
+    expect(w.status.lastActions.join("\n")).toContain(`#8 run ${runId} is driven by another process → left to it`);
+    // `scf resume` drives it: the run stays running, nothing is queued and no second run starts
+    Object.assign(s, { status: "running", reason: undefined, pid: process.ppid });
+    saveRun(s);
+    const before = readFileSync(join(s.runDir, "run.json"), "utf8");
+    gh.ghLog();
+    const restarted = new Scheduler({ runsDir: runs(), config: () => idle, claudeBin });
+    for (const label of ["factory:working", undefined]) {
+      issues(label);
+      const again = mk(restarted);
+      await again.tick();
+      expect(again.status.lastError).toBeUndefined();
+    }
+    expect(restarted.queue().pending).toHaveLength(0);
+    expect(restarted.briefs().find((b) => b.runId === runId)).toMatchObject({ status: "running" });
+    expect(readFileSync(join(s.runDir, "run.json"), "utf8")).toBe(before);
+    expect(gh.ghLog()).not.toMatch(/issue edit .*--add-label (Factory_ERROR|factory:failed)/);
   });
 
   it("does not comment when the run stopped for another reason", async () => {
