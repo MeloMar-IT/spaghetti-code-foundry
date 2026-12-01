@@ -174,7 +174,7 @@ const MonitorSchema = z
     restart_overdue: z.object({ hours: z.number().min(0.1).max(168).default(2) }).strict().prefault({}),
     /** The tests after a merge into develop failed `failures` times in a row; looks back `within_hours`. */
     develop_red: z.object({ failures: z.number().int().min(1).max(100).default(2), within_hours: z.number().int().min(1).max(720).default(24) }).strict().prefault({}),
-    /** A step took more than `factor` times its usual time, `times` times within `within_hours`. */
+    /** A step took more than `factor` times its usual time: at least `times` more often than its usual times show, and more than twice as often, within `within_hours`. */
     slow_step: z.object({ factor: z.number().min(1.5).max(100).default(3), times: z.number().int().min(1).max(1000).default(3), within_hours: z.number().int().min(1).max(720).default(24) }).strict().prefault({}),
     /** Decisions with policy.unavailable or policy.invalid: `decisions` or more within `within_hours`. */
     policy_service_failure: z.object({ decisions: z.number().int().min(1).max(1000).default(1), within_hours: z.number().int().min(1).max(720).default(1) }).strict().prefault({}),

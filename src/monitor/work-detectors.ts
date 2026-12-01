@@ -1,7 +1,7 @@
 import type { MonitorConfig } from "../config.js";
 import type { RepairClass } from "./repairs.js";
 import { cleanLine } from "../errors.js";
-import { slowVisits } from "../estimate.js";
+import { stepVisits } from "../estimate.js";
 import { failedIndex } from "../failure.js";
 import type { RunSummary } from "../engine/state.js";
 import { parseInterval } from "../queue/watcher.js";
@@ -375,36 +375,49 @@ const developRed: Detector = {
   },
 };
 
-/** A step took much longer than usual, several times. */
+/** The usual times a visit needs before the slow-step check judges it: fewer say too little about how often a step is slow. */
+export const SLOW_STEP_MIN_SAMPLES = 10;
+/** Room for rounding in a sum of shares: ten times 0.3 gives 2.9999999999999996. */
+const ROUNDING = 1e-9;
+
+/** A step took much longer than usual, clearly more often than its usual times show. */
 const slowStep: Detector = {
   name: "slow-step",
   repair: "auto",
-  description: "A step took much longer than its usual time, several times in a day, not counting waits for a test slot. Something may have slowed down, such as a tool, the network or the machine.",
+  description: "A step took much longer than its usual time, more often than it usually does and several times in a day, not counting waits for a test slot. Something may have slowed down, such as a tool, the network or the machine.",
   run({ now, config, runs, history }) {
     if (!history?.size) return [];
     const { factor, times, within_hours } = config.slow_step;
     const from = now.getTime() - within_hours * HOUR;
-    const groups = new Map<string, { flow: string; step: string; repo: string; ends: number[]; slowest: number; usual: number }>();
+    const groups = new Map<string, { flow: string; step: string; repo: string; visits: number; expected: number; ends: number[]; slowest: number; usual: number }>();
     for (const run of runs) {
-      for (const v of slowVisits(run, history, factor)) {
+      for (const v of stepVisits(run, history, factor, SLOW_STEP_MIN_SAMPLES)) {
         if (v.endedAt < from || v.endedAt > now.getTime()) continue;
         const key = `${repoOf(run)}|${run.flow}|${v.id}`;
-        const g = groups.get(key) ?? { flow: run.flow, step: v.id, repo: repoOf(run), ends: [], slowest: 0, usual: v.usualMs };
+        const g = groups.get(key) ?? { flow: run.flow, step: v.id, repo: repoOf(run), visits: 0, expected: 0, ends: [], slowest: 0, usual: Infinity };
+        groups.set(key, g);
+        g.visits += 1;
+        g.expected += v.usualSlowShare;
+        if (!v.slow) continue;
         g.ends.push(v.endedAt);
         g.slowest = Math.max(g.slowest, v.durationMs);
         g.usual = Math.min(g.usual, v.usualMs);
-        groups.set(key, g);
       }
     }
-    return [...groups].filter(([, g]) => g.ends.length >= times).map(([key, g]) => ({
-      detector: "slow-step",
-      fingerprint: `slow-step|${key}`,
-      severity: "minor" as const,
-      summary: `Step ${g.step} of flow ${g.flow} took more than ${factor} times its usual time, ${g.ends.length} times in ${within_hours} hours.`,
-      evidence: { counts: { slow_visits: g.ends.length, slowest_minutes: Math.round(g.slowest / MIN), usual_minutes: Math.round(g.usual / MIN) }, times: latest(g.ends), steps: [g.step], flows: [g.flow], ...(g.repo ? { repos: [g.repo] } : {}) },
-      about: "foundry" as const,
-      ...(g.repo ? { repo: g.repo } : {}),
-    }));
+    // At least `times` more slow visits than expected, and more than twice the expected number.
+    const tooOften = [...groups].filter(([, g]) => g.ends.length - g.expected >= times - ROUNDING && g.ends.length - 2 * g.expected > ROUNDING);
+    return tooOften.map(([key, g]) => {
+      const percent = Math.round((100 * g.expected) / g.visits);
+      return {
+        detector: "slow-step",
+        fingerprint: `slow-step|${key}`,
+        severity: "minor" as const,
+        summary: `Step ${g.step} of flow ${g.flow} took more than ${factor} times its usual time, ${g.ends.length} of ${g.visits} times in ${within_hours} hours (usually ${percent}% of its visits).`,
+        evidence: { counts: { slow_visits: g.ends.length, visits: g.visits, usual_slow_percent: percent, usual_minutes: Math.round(g.usual / MIN), slowest_minutes: Math.round(g.slowest / MIN) }, times: latest(g.ends), steps: [g.step], flows: [g.flow], ...(g.repo ? { repos: [g.repo] } : {}) },
+        about: "foundry" as const,
+        ...(g.repo ? { repo: g.repo } : {}),
+      };
+    });
   },
 };
 

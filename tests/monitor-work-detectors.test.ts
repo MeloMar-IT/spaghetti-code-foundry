@@ -399,26 +399,26 @@ describe("slow step", () => {
   const flow = flowDef([{ id: "a", type: "shell", run: "x" }, { id: "b", type: "shell", run: "x" }]);
   const done = (b: number, over: Partial<RunSummary> = {}) =>
     run({ status: "succeeded", flowDef: flow, history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "b", durationMs: b * MIN, startedAt: ago(40 * MIN) })], ...over });
-  const history = buildHistory([10, 10, 12, 15, 20].map((b) => done(b)));
+  const history = buildHistory([10, 10, 12, 15, 20, 10, 10, 12, 15, 20].map((b) => done(b)));
   const slow = (endedMinAgo: number) => done(60, { history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "b", durationMs: 60 * MIN, startedAt: ago(endedMinAgo * MIN + 60 * MIN) })] });
 
   it("finds three slow visits, not two", () => {
     expect(find("slow-step", { runs: [slow(10), slow(20)], history })).toEqual([]);
     const f = find("slow-step", { runs: [slow(10), slow(20), slow(30)], history });
     expect(f).toHaveLength(1);
-    expect(f[0]).toMatchObject({ severity: "minor", fingerprint: "slow-step|acme/app|issue-gitflow|b", about: "foundry", evidence: { counts: { slow_visits: 3, slowest_minutes: 60, usual_minutes: 12 }, steps: ["b"] } });
+    expect(f[0]).toMatchObject({ severity: "minor", fingerprint: "slow-step|acme/app|issue-gitflow|b", about: "foundry", evidence: { counts: { slow_visits: 3, visits: 3, usual_slow_percent: 0, slowest_minutes: 60, usual_minutes: 12 }, steps: ["b"] } });
   });
 
   it("does not report time spent waiting for a test slot", () => {
     // Made-up examples with the reported numbers: how the 103 minutes split into waiting and working is assumed.
-    const usual = buildHistory([5, 5, 5].map((b) => done(b)));
+    const usual = buildHistory(Array.from({ length: 10 }, () => done(5))); // the check needs 10 usual times
     const long = (waited: number) =>
       [10, 20, 30].map((end) =>
         done(103, { history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "b", durationMs: 103 * MIN, slotWaitMs: waited * MIN, startedAt: ago((end + 103) * MIN) })] }));
     expect(find("slow-step", { runs: long(90), history: usual })).toEqual([]);
     const f = find("slow-step", { runs: long(43), history: usual });
     expect(f).toHaveLength(1);
-    expect(f[0]!.evidence.counts).toEqual({ slow_visits: 3, slowest_minutes: 60, usual_minutes: 5 });
+    expect(f[0]!.evidence.counts).toEqual({ slow_visits: 3, visits: 3, usual_slow_percent: 0, slowest_minutes: 60, usual_minutes: 5 });
   });
 
   it("does not count a visit outside the window, and needs a history", () => {
@@ -431,6 +431,46 @@ describe("slow step", () => {
     const runs = [slow(10), slow(20), slow(30)];
     expect(find("slow-step", { runs, history, config: withConfig({ slow_step: { times: 4 } }) })).toEqual([]);
     expect(find("slow-step", { runs, history, config: withConfig({ slow_step: { factor: 6 } }) })).toEqual([]);
+  });
+
+  it("needs 10 usual times", () => {
+    const short = buildHistory([10, 10, 12, 15, 20, 10, 10, 12, 15].map((b) => done(b)));
+    expect(find("slow-step", { runs: [slow(10), slow(20), slow(30)], history: short })).toEqual([]);
+  });
+
+  /** A visit of b that took `minutes` and ended `endedMinAgo` ago. */
+  const took = (minutes: number, endedMinAgo = 10) => done(minutes, { history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "b", durationMs: minutes * MIN, startedAt: ago((endedMinAgo + minutes) * MIN) })] });
+  /** Usual times of b: `quick` times 2 minutes and `long` times 15 minutes. */
+  const varied = (quick: number, long: number) => buildHistory([...Array<number>(quick).fill(2), ...Array<number>(long).fill(15)].map((b) => done(b)));
+  /** The slow-step findings for `quick` visits of 2 minutes and `long` visits of 15 minutes. */
+  const judge = (usual: ReturnType<typeof varied>, quick: number, long: number) =>
+    find("slow-step", { runs: [...Array.from({ length: quick }, () => took(2)), ...Array.from({ length: long }, () => took(15))], history: usual });
+
+  // Modelled on the report about address_review_1; the real run times were not available.
+  it("a step that is often slow is not reported (address_review_1)", () => {
+    expect(judge(varied(7, 3), 6, 4)).toEqual([]);
+  });
+
+  it("reports a step that is often slow only when it is slow clearly more often", () => {
+    const usual = varied(7, 3);
+    const f = judge(usual, 2, 8);
+    expect(f).toHaveLength(1);
+    expect(f[0]!.evidence.counts).toEqual({ slow_visits: 8, visits: 10, usual_slow_percent: 30, usual_minutes: 2, slowest_minutes: 15 });
+    expect(f[0]!.summary).toContain("8 of 10 times in 24 hours (usually 30% of its visits)");
+    expect(judge(usual, 3, 7)).toHaveLength(1);
+    expect(judge(usual, 4, 6)).toEqual([]); // exactly twice the expected number, although the sum of shares is just under 3
+  });
+
+  it("reports an excess of exactly `times`, also when the sum of shares is rounded up", () => {
+    const f = judge(varied(9, 1), 15, 5);
+    expect(f).toHaveLength(1);
+    expect(f[0]!.evidence.counts).toMatchObject({ slow_visits: 5, visits: 20, usual_slow_percent: 10 });
+  });
+
+  it("does not count visits outside the window", () => {
+    const old = [...Array.from({ length: 5 }, () => took(2, 25 * 60)), took(60, 25 * 60)];
+    const f = find("slow-step", { runs: [slow(10), slow(20), slow(30), ...old], history });
+    expect(f[0]!.evidence.counts).toMatchObject({ slow_visits: 3, visits: 3 });
   });
 });
 

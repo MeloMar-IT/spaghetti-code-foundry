@@ -222,7 +222,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "monitor.develop_red.failures": M("Develop red: failures", "The tests after a merge into develop failed for this many different stories in a row."),
   "monitor.develop_red.within_hours": M("Develop red window (hours)", "How far back the failed tests after merges are looked at."),
   "monitor.slow_step.factor": M("Slow step: factor", "A step that took more than this many times its usual time counts as slow."),
-  "monitor.slow_step.times": M("Slow step: times", "A report is made when steps were slow this many times within the window below."),
+  "monitor.slow_step.times": M("Slow step: times", "A report is made when a step was slow at least this many times more than its usual times show, and more than twice as often, within the window below."),
   "monitor.slow_step.within_hours": M("Slow step window (hours)", "The time in which slow steps are counted."),
   "monitor.policy_service_failure.decisions": M("Policy service failure: decisions", "A report is made when this many policy decisions say the policy was unavailable or invalid."),
   "monitor.policy_service_failure.within_hours": M("Policy service failure window (hours)", "The time in which policy decisions that failed are counted."),
