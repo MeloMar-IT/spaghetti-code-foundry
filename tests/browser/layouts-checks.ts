@@ -145,7 +145,7 @@ try {
     restored = (await c.page.evaluate("!document.documentElement.hasAttribute('data-layout') && !document.querySelector('.layout-screen, .layout-brand, .layout-logo, .layout-views') && document.querySelector('#side a[data-extra]') !== null")) as boolean;
   }
   check(restored, "Current removes every layout part and puts the page's own links back");
-  check((await stored()).look === "friendly" && !("layout" in (await stored())), "the saved record is the old shape again");
+  check((await stored()).look === "friendly" && (await stored()).layout === "current", "the saved record keeps the choice of Current beside the look");
   await c.context.close();
 
   // one real approval through a layout: the run leaves the waiting state on the server

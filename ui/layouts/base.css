@@ -3,7 +3,8 @@
    so the current interface is not touched. Where each block goes is in screens.css. */
 
 /* ── both families ── */
-html[data-layout] .brand, html[data-layout] .page-title, html[data-layout] .side-divider { display: none; }
+/* signed out, a layout adds no brand of its own, so the page keeps the product name */
+html[data-layout] body:not(.signed-out) .brand, html[data-layout] .page-title, html[data-layout] .side-divider { display: none; }
 html[data-layout] .layout-workspace { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 html[data-layout] .layout-views { display: flex; width: 322px; height: 46px; padding: 3px; border: 1px solid var(--color-border); border-radius: var(--radius-md); background: var(--color-bg); }
 html[data-layout] .layout-views button { flex: 1; border: 0; background: transparent; border-radius: var(--radius-md); color: var(--color-text); }

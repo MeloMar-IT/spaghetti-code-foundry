@@ -101,6 +101,10 @@ export const PREPARE: Record<string, ShotPrep> = {
   // One picture of the five looks: the Simple Today page is taken in each look, then #main shows the five pictures side by side.
   // The frame around them is in the default look (Calm).
   looks: {
+    // the looks arrange Today only without a layout, so this picture is taken in Current
+    before: async (page) => {
+      await page.addInitScript(() => localStorage.setItem("scf.prefs", JSON.stringify({ v: 1, last: { layout: "current" }, accounts: {} })));
+    },
     act: async (page) => {
       await page.locator("#main .simple-home").waitFor();
       const shots: string[] = [];
