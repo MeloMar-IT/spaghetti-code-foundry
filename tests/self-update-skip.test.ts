@@ -125,7 +125,8 @@ describe("self-update: tests the release check already passed", () => {
     record(f, v2, FULL);
     const t = updater(f, { steps: NPM_STEPS });
     await t.u.tick(true);
-    expect(f.state().failed?.stage).toBe("build");
+    expect(f.state().retry?.stage).toBe("build");
+    expect(f.state().failed).toBeUndefined();
     expect(f.state().tested).toBeUndefined();
     expect(ran(f)).toBe(false);
   });

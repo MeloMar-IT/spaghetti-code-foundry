@@ -3,6 +3,9 @@
 import { api } from "../api.js";
 import { errorText } from "../auth.js";
 import { h, modal, mount, toast } from "../dom.js";
+import { createLayoutChange } from "../layout-change.js";
+import { portfolio } from "../layout-portfolio.js";
+import { currentLayout } from "../layout-shell.js";
 import { answerable, createRunHeader, firstLine, runActions, workText } from "../run-header.js";
 import { filterBar, filterEmpty, defaultGo, sameRepo } from "../filters.js";
 import { pageViews } from "../views.js";
@@ -68,6 +71,7 @@ export async function renderMyRuns(main, { a = api, ask = confirmDialog, readOnl
   let live;
   // A user never filters by owner.
   let filter = { ...emptyFilter(), ...(start ?? filterOf(query)), owner: "" };
+  const atlas = currentLayout() === "atlas" ? portfolio({ a }) : null;
   const alertEl = h("p", { class: "status bad", role: "alert" });
   const list = h("div");
   const sections = h("div", { class: "run-sections" });
@@ -81,7 +85,7 @@ export async function renderMyRuns(main, { a = api, ask = confirmDialog, readOnl
   let closed = false;
   const gone = () => closed || !alive();
   const refresh = () => live.refresh();
-  mount(main, h("div", { class: "toolbar" }, h("h1", {}, "My runs"), h("span", { class: "spacer" }), h("a", { class: "btn", href: "#/start" }, "Start work")), alertEl, list);
+  mount(main, atlas, h("div", { class: "toolbar" }, h("h1", {}, "My runs"), h("span", { class: "spacer" }), h("a", { class: "btn", href: "#/start" }, "Start work")), alertEl, list);
   const states = runsLiveStates({ body: list, label: "Loading your runs", rows: 4, shape: "cards", what: "Could not load your runs.", denied: "You are not allowed to see your runs.", retry: refresh, focus: "my-runs" });
 
   const bar = runsBar({ admin: false, density, onChange: (next) => setFilters(next), onDensity: (d) => { density = d; writeDensity(d, store); render(); } });
@@ -275,6 +279,8 @@ export function renderMyRun(main, runId, { a = api, ask = confirmDialog, decide 
   // The header is built once; its buttons carry aria-disabled, not disabled, so a button keeps the focus while a call is out.
   const header = createRunHeader({ admin: false, onAction: readOnly ? null : onAction, onMark: readOnly ? null : async (cid, mark, rev) => { const r = await a.markCheck(runId, cid, mark, rev); refresh(); return r; }, onSendBack: readOnly ? null : async (note) => { await a.rejectRun(runId, note); refresh(); }, onAddCheck: readOnly ? null : async (t, e, rev) => { const r = await a.addCheck(runId, t, e, rev); refresh(); return r; }, onFailedStep: (i) => { tabs.show("steps", { byUser: true }); timeline.open(i); }, onTitle: onName, backLabel: "Back to My runs" });
   const taskBox = h("div");
+  const layout = currentLayout();
+  const picture = layout && !tab ? createLayoutChange(layout, { parts: header.parts, showDetails: () => tabs.show("details", { byUser: true }), a }) : null;
   let mode = null; // what `head` holds: "state" (loading, not found, error) or "header"
   let stateKey = null; // the state drawn in `head`: an unchanged one is not drawn again
   const alertEl = h("p", { class: "status bad", role: "alert" });
@@ -354,7 +360,7 @@ export function renderMyRun(main, runId, { a = api, ask = confirmDialog, decide 
     onLost: () => refresh(),
     onReopen: () => log.clear(),
   });
-  mount(main, head, stream.el, alertEl, status.el, tabsBox);
+  mount(main, picture?.el ?? null, head, stream.el, alertEl, status.el, tabsBox);
 
   /** A summary older than an answer sent here: it asks questions with fewer answers than the run now has (answers only grow). */
   const staleAfterSend = (s) => expectAnswers > 0 && !!s?.questions && (Array.isArray(s.answers) ? s.answers.length : 0) < expectAnswers;
@@ -364,6 +370,7 @@ export function renderMyRun(main, runId, { a = api, ask = confirmDialog, decide 
     if (dialogOpen) return;
     status.say(summary ?? (job ? { next: job.next } : null));
     drawHead();
+    if (summary) picture?.update(summary, job);
     drawAnswer();
     if (summary && summary !== drawn) {
       const prev = drawn;

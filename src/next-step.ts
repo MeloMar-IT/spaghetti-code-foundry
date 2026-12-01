@@ -1,7 +1,7 @@
 import { isLocalRepoName } from "./auth/local-name.js";
 import { validGithubName } from "./auth/repo-url.js";
 import type { WatcherConfig } from "./config.js";
-import { explainError, isRestartStop, isSignInStop, NO_AI_SIGN_IN, RESTART_STOP_WHAT, SIGN_IN_STEPS } from "./errors.js";
+import { explainError, isRestartStop, isSignInStop, matchesRule, NO_AI_SIGN_IN, RESTART_STOP_WHAT, SIGN_IN_STEPS } from "./errors.js";
 import { isIssueLimitStop, isProjectBudgetStop, isStoppedCancel, isTimeLimitStop, isUserBudgetStop, type RunSummary } from "./engine/state.js";
 import { classifyFailure, failureSummary, type FailureCause, type FailureSummary } from "./failure.js";
 import { parseWaitsFor } from "./queue/waits-for.js";
@@ -673,6 +673,8 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       const factory = d.cause === "factory";
       limit = !!e.limit;
       const startOver = (!factory && e.startOver) || d.canResume === false || !!d.retired;
+      const timed = factory ? undefined : d.failure?.timedOut;
+      const timedOut = !factory && (!!timed || !!e.timedOut);
       if (factory && d.forUser) {
         why = "The Foundry failed, not the code";
       } else if (factory) {
@@ -680,10 +682,13 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
         why = `The Foundry failed, not the code${what ? `: ${what}` : ""}`;
       } else {
         // A baseline stop has its own sentence (the failing tests); a model's sentence follows the step's name.
-        why = d.failure?.baseline ? d.failure.why.replace(/[.!?]+$/, "")
-          : d.failure?.byModel ? `${e.what}: ${d.failure.why.replace(/[.!?]+$/, "")}` : `${e.what}: ${e.why}`;
+        // A time-out has its own sentence too: the step that timed out and how long it worked.
+        const told = d.failure?.why.replace(/[.!?]+$/, "") ?? "";
+        why = timed ? `${timed.what}: ${lowerFirst(told)}`
+          : d.failure?.baseline ? told
+          : d.failure?.byModel ? `${e.what}: ${matchesRule(d.reason) ? lowerFirst(told) : told}` : `${e.what}: ${e.why}`;
         // A blocked command is only a hint for a code failure.
-        const hint = d.forUser || d.failure?.baseline ? "" : [clean(d.what), clean(d.fix)].filter(Boolean).join(", ");
+        const hint = d.forUser || d.failure?.baseline || timedOut ? "" : [clean(d.what), clean(d.fix)].filter(Boolean).join(", ");
         if (hint) why += ` (${hint})`;
       }
       let retry: string;
@@ -699,6 +704,10 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       // A retired run cannot be resumed: a fix that says "resume" would contradict "start a new run".
       const todo = factory ? (d.forUser ? "ask the administrator" : d.retired ? "" : clean(d.fix)) : lowerFirst(e.todo);
       say = todo ? `${todo}, ${retry}` : retry.replace(/^then /, "");
+      if (timedOut && !startOver) {
+        say = "resume the run on its page; it continues at the step that timed out";
+        w = runWhere ?? w;
+      }
       action = upperFirst(say);
       break;
     }

@@ -12,7 +12,7 @@ import type { RunNextOptions } from "../src/next-step.js";
 import { blockerUrl, briefFailure, COMMENT_KINDS, REPORT_KINDS, reportFirst, commentFirst, commentText, firstLine, countQuestions, nextStep, nextStepEnv, releaseAtFor, releaseWatchersFor, runClosedIssue, runNextStep, splitMade, trackingWatcher, type NextKind, type NextStep } from "../src/next-step.js";
 import { needsUser } from "../src/your-turn.js";
 import { RESTART_INTERRUPTED } from "../src/engine/running.js";
-import { finishedLine, labelLies } from "../src/queue/watcher.js";
+import { failureComment, finishedLine, labelLies } from "../src/queue/watcher.js";
 
 const run = (over: Partial<RunSummary> = {}) =>
   ({
@@ -429,8 +429,12 @@ describe("next-step records, one per kind", () => {
       expect(w.text).not.toContain("resume");
       expect(nextStep("failed", base, { reason }).action.endsWith("then start a new run")).toBe(true);
     }
-    for (const reason of ['step "a" failed: timed out', 'step "a" exceeded max_visits (3)']) {
-      expect(nextStep("failed", base, { ...data, reason }).action).toContain("or resume the run on its page");
+    expect(nextStep("failed", base, { ...data, reason: 'step "a" exceeded max_visits (3)' }).action).toContain("or resume the run on its page");
+    for (const d of [data, {}]) {
+      const t = nextStep("failed", base, { ...d, reason: 'step "a" failed: timed out' });
+      expect(t.why).toBe("The step a took too long: it ran longer than its time limit");
+      expect(t.action).toBe("Resume the run on its page; it continues at the step that timed out");
+      expect(t.where.url).toBe("#/runs/r1");
     }
     const n = nextStep("failed", base, { ...data, reason: 'step "x" failed: exit code 1' });
     expect(n.text).toBe(`${n.why} — ${n.action.charAt(0).toLowerCase()}${n.action.slice(1)}.`);
@@ -1332,5 +1336,60 @@ describe("splitMade", () => {
     expect(runNextStep(failedSplit({ ok: false, output: "#826 Part A" }))).toMatchObject({ kind: "failed", splitMade: "some" });
     expect(runNextStep(run({ status: "failed" })).splitMade).toBeUndefined();
     expect(runNextStep(run({ status: "running", history: failedSplit({ ok: false, output: "#1 x" }).history })).splitMade).toBeUndefined();
+  });
+});
+
+describe("a run whose step ran out of time", () => {
+  const LEFT = "timed out (waited 15 min for a test slot, which did not count)";
+  const record = (over: Record<string, unknown>) => ({ id: "resolve_conflicts", type: "claude", visit: 1, ok: false, output: "", startedAt: "x", logFile: "l", ...over });
+  const timedRun = (over: Record<string, unknown> = {}, error = LEFT, minutes = 55, waited = 15) =>
+    run({
+      status: "failed", reason: `step "resolve_conflicts" failed: ${error}`,
+      history: [record({ error, durationMs: minutes * 60_000, slotWaitMs: waited * 60_000 })],
+      state: { next: "resolve_conflicts", steps: {}, visits: {} },
+      failureNote: { kind: "environment", why: "The step timed out waiting 15 minutes for a test slot", by: "m" },
+      ...over,
+    } as never);
+  const RESUME = "Resume the run on its page; it continues at the step that timed out";
+
+  it("says it took too long, and to resume it, watched or not", () => {
+    for (const o of [watched, {}]) {
+      const n = runNextStep(timedRun(), o);
+      expect(n.why).toBe("The step resolve_conflicts took too long: it worked for about 40 min and reached its time limit; it also waited 15 min for a test slot, which was left out");
+      expect(n.cause).toBe("code");
+      expect(n.action).toBe(RESUME);
+      expect(n.where.url).toBe("#/runs/r1");
+      expect(n.text).not.toContain("The Foundry failed");
+      expect(n.text).not.toContain("factory:failed");
+    }
+    expect(runNextStep(timedRun(), { forUser: true }).why).toContain("took too long");
+  });
+
+  it("starts over when there is no step to resume at", () => {
+    const r = timedRun({ state: { next: null, steps: {}, visits: {} } });
+    expect(runNextStep(r).action.endsWith("then start a new run")).toBe(true);
+    expect(runNextStep(r, watched).action.endsWith("then remove the `factory:failed` label to start over")).toBe(true);
+  });
+
+  it("names the child of a parallel step", () => {
+    const history = [record({ id: "a", parent: "p", type: "shell", error: "timed out", durationMs: 5000 }), record({ id: "p", type: "parallel", error: "failed: a", durationMs: 5000 })];
+    const r = timedRun({ reason: 'step "p" failed: failed: a', history });
+    expect(runNextStep(r).why).toBe("The step a took too long: it worked for about 5 s and reached its time limit");
+    expect(failureComment(r, runNextStep(r, watched))).toContain("**What happened:** The step a took too long.");
+  });
+
+  it("still says so when a capped wait counted in part", () => {
+    const capped = "timed out (waited 95 min for a test slot, more than the 90 min that can be left out)";
+    expect(runNextStep(timedRun({}, capped, 125, 95)).why).toContain("more than the 90 min that can be left out, so part of that wait counted");
+  });
+
+  it("puts the advice on the first line of the issue comment", () => {
+    const r = timedRun();
+    const body = failureComment(r, runNextStep(r, watched));
+    expect(body.split("\n")[0]).toBe(`**What you need to do:** ${RESUME}.`);
+    expect(body).toContain("took too long");
+    expect(body).not.toContain("itself failed");
+    expect(body).not.toContain("The Foundry failed");
+    expect(body).not.toContain("A model read");
   });
 });

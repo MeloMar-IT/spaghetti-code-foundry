@@ -14,6 +14,8 @@ export interface Explained {
   startOver: boolean;
   /** Only for a user: a limit the administrator set stopped the run. */
   limit?: true;
+  /** The step ran past its own time limit: the fixed rule explains it. */
+  timedOut?: true;
 }
 
 /** The one notice when the Foundry has no working AI sign-in, and the steps that fix it. */
@@ -34,6 +36,7 @@ interface Row {
   re: RegExp;
   only?: ErrorAbout;
   startOver?: true;
+  timedOut?: true;
   /** What a user reads instead: no money, no setup. */
   user?: (m: RegExpExecArray, s: Ctx) => Parts;
   make: (m: RegExpExecArray, s: Ctx) => Parts;
@@ -44,13 +47,15 @@ const RUN_PAGE_LOG = "Look at the steps and the log on the run page";
 const WATCHER_TODO = "Look at Error details on the Watchers page";
 
 const stepWhat = (s: Ctx) => (s.step ? `The step ${s.step} failed` : "The run failed");
-const OUTPUT = "Look at the output of the step and fix the cause";
+const tooLong = (s: Ctx) => (s.step ? `The step ${s.step} took too long` : "The run took too long");
+const OUTPUT ="Look at the output of the step and fix the cause";
 const LOG = "Look at the log of the step on the run page";
 
 /** A step error that says the time limit was reached: `timed out`, or `timed out (waited … for a test slot, …)`. */
 export const isTimedOut = (e?: string): boolean => /^timed out\b/.test(e ?? "");
 
 export const NOT_EXPLAINED ="the error is not one the Foundry can explain";
+const NO_REASON = "no reason was saved";
 
 /** A short GitHub failure: HTTP 499 or 5xx, a timeout, a dropped connection. Never a refusal (401, 403, 404, 422) or a rate limit. */
 export const GITHUB_TEMPORARY_RE = /^(?![\s\S]*(?:HTTP 40[134]\b|HTTP 422\b|API rate limit|secondary rate limit))[\s\S]*?(?:HTTP 499\b|HTTP 5\d\d\b|timeout|ECONNRESET|connection reset by peer|ETIMEDOUT|EAI_AGAIN|stream error|unexpected EOF)/i;
@@ -63,9 +68,9 @@ export const isCantReachGitHub = (text: string | undefined): boolean => explainE
 const ROWS: Row[] = [
   { re: RESTART_STOP_RE, only: "run", make: () => ({ what: RESTART_STOP_WHAT, why: "it goes on after the restart", todo: "Nothing — it goes on by itself after the restart" }) },
   { re: /^exit code \S+/, make: (_m, s) => ({ what: stepWhat(s), why: "its command ended with an error", todo: OUTPUT }) },
-  { re: /^timed out \(waited (\d+ (?:s|min)) for a test slot, which did not count\)/, make: (m, s) => ({ what: stepWhat(s), why: `it ran longer than its time limit; it waited ${m[1]} for a test slot, which did not count`, todo: "Look at the output of the step to see what took so long" }) },
-  { re: /^timed out \(waited (\d+ (?:s|min)) for a test slot, more than the (\d+ (?:s|min)) that can be left out\)/, make: (m, s) => ({ what: stepWhat(s), why: `it ran longer than its time limit; it waited ${m[1]} for a test slot, capped at ${m[2]}`, todo: "Look at the output of the step to see what took so long" }) },
-  { re: /^timed out\b/, make: (_m, s) => ({ what: stepWhat(s), why: "it ran longer than its time limit", todo: "Look at the output of the step to see what took so long" }) },
+  { re: /^timed out \(waited (\d+ (?:s|min)) for a test slot, which did not count\)/, timedOut: true, make: (m, s) => ({ what: tooLong(s), why: `it ran longer than its time limit; it waited ${m[1]} for a test slot, which did not count`, todo: "Look at the output of the step to see what took so long" }) },
+  { re: /^timed out \(waited (\d+ (?:s|min)) for a test slot, more than the (\d+ (?:s|min)) that can be left out\)/, timedOut: true, make: (m, s) => ({ what: tooLong(s), why: `it ran longer than its time limit; it waited ${m[1]} for a test slot, capped at ${m[2]}`, todo: "Look at the output of the step to see what took so long" }) },
+  { re: /^timed out\b/, timedOut: true, make: (_m, s) => ({ what: tooLong(s), why: "it ran longer than its time limit", todo: "Look at the output of the step to see what took so long" }) },
   { re: /^signed out — (?:The Foundry has no AI sign-in|the Claude Code login has expired)|Failed to refresh OAuth token|can['’]t save to the Keychain|OAuth token has expired/i, only: "run", user: (_m, s) => ({ what: stepWhat(s), why: "the Foundry has no AI sign-in", todo: ASK }), make: (_m, s) => ({ what: stepWhat(s), why: "the Foundry has no AI sign-in", todo: 'Run "claude setup-token", then "scf auth set-token"' }) },
   { re: /^claude exited with code/, make: (_m, s) => ({ what: stepWhat(s), why: "the agent stopped without a result", todo: LOG }) },
   { re: /^codex CLI not found/, user: (_m, s) => ({ what: stepWhat(s), why: "an AI tool of the Foundry is not set up", todo: ASK }), make: (_m, s) => ({ what: stepWhat(s), why: "Codex is not installed on this computer", todo: "Install Codex on the computer that runs the Foundry" }) },
@@ -128,11 +133,11 @@ export function explainError(raw: string | undefined, about: ErrorAbout = "run",
   const general = (s: Ctx): Parts =>
     about === "watcher"
       ? { what: "The watcher has an error", why: "the error is not one the Foundry can explain", todo: WATCHER_TODO }
-      : { what: stepWhat(s), why: "the error is not one the Foundry can explain", todo: DETAILS };
+      : { what: stepWhat(s), why: NOT_EXPLAINED, todo: DETAILS };
   if (!detail) {
     return fin(about === "watcher"
       ? { what: "The watcher has an error", why: "no reason was saved", todo: WATCHER_TODO }
-      : { what: "The run failed", why: "no reason was saved", todo: RUN_PAGE_LOG });
+      : { what: "The run failed", why: NO_REASON, todo: RUN_PAGE_LOG });
   }
 
   // Unwrap "step "x" failed: " and "sub-flow x failed: ", keeping the innermost step id.
@@ -148,13 +153,19 @@ export function explainError(raw: string | undefined, about: ErrorAbout = "run",
   const maxVisits = /^step "([\w./-]+)" (exceeded max_visits \(\d+\))/.exec(text);
   if (maxVisits) { ctx.step = maxVisits[1]; text = maxVisits[2]!; }
 
-  if (!text) return fin({ what: stepWhat(ctx), why: "no reason was saved", todo: RUN_PAGE_LOG });
+  if (!text) return fin({ what: stepWhat(ctx), why: NO_REASON, todo: RUN_PAGE_LOG });
   for (const row of ROWS) {
     if (row.only && row.only !== about) continue;
     const m = row.re.exec(text);
-    if (m) return fin({ startOver: row.startOver ?? false, ...(forUser && row.user ? row.user(m, ctx) : row.make(m, ctx)) });
+    if (m) return { ...fin({ startOver: row.startOver ?? false, ...(forUser && row.user ? row.user(m, ctx) : row.make(m, ctx)) }), ...(row.timedOut ? { timedOut: true as const } : {}) };
   }
   return fin(general(ctx));
+}
+
+/** Does a fixed rule explain this run reason? Then its sentence and kind stand; a model may only add detail. */
+export function matchesRule(raw: string | undefined): boolean {
+  const { why } = explainError(raw);
+  return why !== NOT_EXPLAINED && why !== NO_REASON;
 }
 
 /** Text that says GitHub's request limit was hit. */

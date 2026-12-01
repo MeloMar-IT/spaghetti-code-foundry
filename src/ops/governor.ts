@@ -1,10 +1,13 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { availableParallelism, cpus, loadavg } from "node:os";
+import { availableParallelism, cpus } from "node:os";
 import { join } from "node:path";
 import { setCap } from "./caps.js";
 import { localDay } from "./digest.js";
+import { loadPerCore } from "./load.js";
 import { readBack } from "./read-back.js";
+
+export { loadPerCore };
 
 /** What the governor measures each minute. */
 export interface Sample {
@@ -292,13 +295,6 @@ export function decide(prev: GovernorState, s: Sample, configured: number, now: 
     ...(stamp !== undefined ? { changedAt: new Date(stamp).toISOString() } : {}),
   };
   return { state, ...(notes.length ? { change: notes.join("; ") } : {}) };
-}
-
-/** The load averages divided by the number of cores. */
-export function loadPerCore(): Pick<Sample, "load1" | "load5" | "load15"> {
-  const cores = availableParallelism();
-  const [l1, l5, l15] = loadavg();
-  return { load1: l1! / cores, load5: l5! / cores, load15: l15! / cores };
 }
 
 /** Is the machine calm by its load: the 1- and 5-minute load per core both at or below `low`. */

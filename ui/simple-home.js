@@ -2,7 +2,7 @@ import { character } from "./character.js";
 import { h } from "./dom.js";
 import { phaseStrip } from "./kit/product.js";
 import { PHASES } from "./phases.js";
-import { DEFAULTS, LOOKS } from "./prefs.js";
+import { DEFAULTS, LOOKS, LAYOUTS as PAGE_LAYOUTS } from "./prefs.js";
 import { HOME } from "./simple-words.js";
 import { SHOWN, actionNode, attentionCard, buildingItem, causeDetails, summaryLine } from "./today.js";
 
@@ -18,6 +18,8 @@ export const layoutOf = (look) => (typeof look === "string" && Object.hasOwn(LAY
 /** The look on the page (`data-look` of <html>, set by prefs.js); the default look when there is none or it is not a look. */
 export function currentLook(root = globalThis.document?.documentElement) {
   try {
+    // A layout owns the arrangement: a saved look must not rearrange it, so the default arrangement is used.
+    if (PAGE_LAYOUTS.includes(root?.getAttribute?.("data-layout"))) return DEFAULTS.look;
     const look = root?.getAttribute?.("data-look");
     return LOOKS.includes(look) ? look : DEFAULTS.look;
   } catch {

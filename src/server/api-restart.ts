@@ -1,5 +1,6 @@
 import { DETAIL_MAX, auditAction } from "../auth/audit.js";
 import { memoryRestartRepair, recordRepair, safeRestartRepair } from "../monitor/repair-log.js";
+import { confirmStart, type ConfirmOptions } from "../self-update-state.js";
 import { describeSettings } from "../settings/describe.js";
 import { RESTART_CODE } from "../supervise.js";
 import { HttpError, send } from "./http.js";
@@ -103,11 +104,54 @@ export function settingsRestartFor(ctx: ApiContext, o: Pick<SettingsRestartOptio
     undrain: () => {
       if (ctx.restart?.why !== "settings") return;
       ctx.restart = undefined;
+      if (ctx.startHeld) return; // the new version's start is not confirmed: nothing starts yet
       ctx.scheduler.resume();
       if (ctx.opts.watchers !== false) ctx.watchers.sync();
     },
     other: () => !!ctx.restart && ctx.restart.why !== "settings",
   });
+}
+
+/** The line the server logs when it holds back a new version's work. */
+export const START_HELD_LINE = "self-update: a new version starts — no runs and no watchers start until its start is confirmed";
+
+/** Holds back all new work: no queued run and no watcher starts (active runs and the monitor go on). True when newly held. */
+export function holdStart(ctx: ApiContext): boolean {
+  if (ctx.startHeld) return false;
+  ctx.startHeld = { since: new Date().toISOString() };
+  ctx.scheduler.drain();
+  if (ctx.opts.watchers !== false) ctx.watchers.stopAll(true);
+  return true;
+}
+
+/** Ends the hold. A restart that waits keeps its drain. False when nothing was held. */
+export function releaseStartHold(ctx: ApiContext): boolean {
+  if (!ctx.startHeld) return false;
+  ctx.startHeld = undefined;
+  if (ctx.restart) return true;
+  ctx.scheduler.resume();
+  if (ctx.opts.watchers !== false) ctx.watchers.sync();
+  return true;
+}
+
+/**
+ * confirmStart() under a guarding supervisor: the server holds its work as soon as the record shows an unconfirmed
+ * install, and lets it go only when the start is confirmed or nothing is left to confirm. Time alone never does.
+ */
+export async function confirmHeldStart(ctx: ApiContext, url: string, options: Omit<ConfirmOptions, "waitForRecord" | "onPending" | "onCleared">): Promise<boolean> {
+  const release = () => {
+    if (releaseStartHold(ctx)) options.log("self-update: runs and watchers are no longer held");
+  };
+  const confirmed = await confirmStart(url, {
+    ...options,
+    waitForRecord: true,
+    onPending: () => {
+      if (holdStart(ctx)) options.log(START_HELD_LINE);
+    },
+    onCleared: release,
+  });
+  if (confirmed) release();
+  return confirmed;
 }
 
 export interface RestartNeed { key: string; label: string; running: string; saved: string }
