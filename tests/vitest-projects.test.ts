@@ -32,7 +32,7 @@ describe("vitest projects", () => {
   });
 
   it("keeps the shared options at the root, where both projects inherit them", () => {
-    expect(test.setupFiles).toEqual(["tests/setup.ts", "tests/setup-keychain.ts"]);
+    expect(test.setupFiles).toEqual(["tests/setup.ts", "tests/setup-keychain.ts", "tests/setup-data-catalogue.ts"]);
     expect(test.sequence?.setupFiles).toBe("list");
     expect(test.globalSetup).toEqual(["tests/global-setup.ts"]);
     expect(test.maxWorkers).toBeGreaterThan(0);

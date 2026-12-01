@@ -156,9 +156,8 @@ describe("self-update: the update path", () => {
       const v1 = f.head();
       const bad = f.publish({ ...files, "app.txt": "v2\n" });
       const t = updater(f, { retryWaitMs: 0 });
-      const tries = stage === "test" ? 3 : 1;
-      for (let i = 0; i < tries; i++) await t.u.tick(true);
-      expect(f.state().failed).toMatchObject({ commit: bad, stage });
+      for (let i = 0; i < 3; i++) await t.u.tick(true);
+      expect(f.state().failed).toMatchObject({ commit: bad, stage, tries: 3 });
       expect(f.state().tested).toBeUndefined();
       expect(f.head()).toBe(v1);
       expect(f.dist()).toBe("v1");
@@ -167,7 +166,7 @@ describe("self-update: the update path", () => {
       expect(existsSync(f.stage)).toBe(false);
       expect(t.u.view().update?.text).toContain("The Foundry waits for a newer commit on main.");
       await t.u.tick(true);
-      expect(t.logs.filter((l) => l.includes("building and testing"))).toHaveLength(tries);
+      expect(t.logs.filter((l) => l.includes("building and testing"))).toHaveLength(3);
 
       const good = f.publish({ "build.sh": V1["build.sh"]!, "test.sh": "exit 0\n", "install.sh": V1["install.sh"]!, "app.txt": "v3\n" });
       await t.u.tick(true);
@@ -240,16 +239,16 @@ describe("self-update: the update path", () => {
   it("keeps secrets out of the record and the log", async () => {
     const f = fixture();
     f.publish({ "build.sh": 'echo "token=hunter2-secret"\nexit 1\n' });
-    const t = updater(f, { redact: (s) => s.replaceAll("hunter2-secret", "<hidden>") });
-    await t.u.tick(true);
+    const t = updater(f, { retryWaitMs: 0, redact: (s) => s.replaceAll("hunter2-secret", "<hidden>") });
+    for (let i = 0; i < 3; i++) await t.u.tick(true);
     expect(readFileSync(f.file, "utf8")).not.toContain("hunter2-secret");
     expect(t.logs.join("\n")).not.toContain("hunter2-secret");
     expect(f.state().failed?.lines?.join(" ")).toContain("hidden");
 
     const g = fixture();
     g.publish({ "build.sh": 'echo "token=hunter2-secret"\nexit 1\n' });
-    const s = updater(g, { redact: () => { throw new Error("store unreadable"); } });
-    await s.u.tick(true);
+    const s = updater(g, { retryWaitMs: 0, redact: () => { throw new Error("store unreadable"); } });
+    for (let i = 0; i < 3; i++) await s.u.tick(true);
     expect(g.state().failed?.lines).toEqual(["the output is not shown"]);
     expect(readFileSync(g.file, "utf8")).not.toContain("hunter2-secret");
   });

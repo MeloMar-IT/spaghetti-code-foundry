@@ -219,7 +219,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "monitor.orphan_lock.minutes": M("Orphan lock (minutes)", "A lock held by a run that is not running for longer than this is reported."),
   "monitor.queue_stalled.minutes": M("Queue stalled (minutes)", "Queued jobs with free slots and nothing started for this long are reported."),
   "monitor.restart_overdue.hours": M("Restart overdue (hours)", "A new version is installed and the server waited longer than this to restart."),
-  "monitor.develop_red.failures": M("Develop red: failures", "The tests after a merge into develop failed this many times in a row."),
+  "monitor.develop_red.failures": M("Develop red: failures", "The tests after a merge into develop failed for this many different stories in a row."),
   "monitor.develop_red.within_hours": M("Develop red window (hours)", "How far back the failed tests after merges are looked at."),
   "monitor.slow_step.factor": M("Slow step: factor", "A step that took more than this many times its usual time counts as slow."),
   "monitor.slow_step.times": M("Slow step: times", "A report is made when a step was slow at least this many times more than its usual times show, and more than twice as often, within the window below."),

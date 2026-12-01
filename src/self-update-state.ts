@@ -16,7 +16,10 @@ import { GRACE_MS, supervisorCode, type PendingUpdate, type SelfRestart, type St
  * git calls, the install steps, going back to the previous version and confirming a healthy start.
  */
 
-/** How many times the tests of one commit run before the update is given up (the monitor files a story after the last). */
+/**
+ * How many times one commit is staged (set-up, install, build, tests) before the update is given up. The stages share the count.
+ * A bug story is filed per commit when the last try failed in the tests.
+ */
 export const TEST_TRIES = 3;
 /** How many times a commit may fail to start before it is blocked. */
 export const START_TRIES = 2;
@@ -26,20 +29,29 @@ const LOCK_WAIT_MS = 5_000;
 const Sha = z.string().regex(/^[0-9a-f]{40}$/);
 export const STAGES = ["install", "build", "test", "apply", "start"] as const;
 export type FailStage = (typeof STAGES)[number];
+/** The stages of staging that are tried again. "setup": the stage folder and its worktree. */
+export const RETRY_STAGES = ["setup", "install", "build", "test"] as const;
+export type RetryStage = (typeof RETRY_STAGES)[number];
 
 const StateSchema = z.object({
   /** An install that is not confirmed yet. */
   pending: z.object({ from: Sha, to: Sha, phase: z.enum(["apply", "installed"]), stamp: z.number().optional() }).optional(),
   /** The commit of main that built and passed its tests in the stage folder. */
   tested: z.object({ commit: Sha, at: z.string() }).optional(),
-  /** The test step failed; the same commit is tried again after a wait. */
-  retry: z.object({ commit: Sha, tries: z.number().int().min(1), at: z.string() }).optional(),
+  /**
+   * A staging step failed; the same commit is tried again after a wait. No `stage`: the tests failed.
+   * `mixed`: at least one try of this commit failed before the tests (no key: none did).
+   */
+  retry: z.object({ commit: Sha, tries: z.number().int().min(1), at: z.string(), stage: z.enum(RETRY_STAGES).optional(), mixed: z.boolean().optional() }).optional(),
   failed: z
     .object({
       commit: Sha, stage: z.enum(STAGES), back: Sha.optional(), backOk: z.boolean().optional(), lines: z.array(z.string().max(300)).max(5).optional(), at: z.string(),
       tries: z.number().int().optional(), tests: z.array(z.string().max(300)).max(20).optional(),
       /** How often this commit failed to start. Absent on a `start` failure: once. */
       startTries: z.number().int().min(1).optional(),
+      // `mixed`: the last try failed in the tests, an earlier one before them. `setup`: the last try failed at set-up (`stage` is then
+      // "install", so that an older supervisor can still read the record). No key: not the case.
+      mixed: z.boolean().optional(), setup: z.boolean().optional(),
     })
     .optional(),
   /** `scf update retry` cleared a failed start or apply of this commit: only a supervisor that can guard it again may install it. */
@@ -50,6 +62,8 @@ const StateSchema = z.object({
     .array(
       z.object({
         commit: Sha, at: z.string(), tries: z.number().int(), lines: z.array(z.string().max(300)).max(5).optional(), tests: z.array(z.string().max(300)).max(20).optional(),
+        /** As in `failed`: an earlier try failed before the tests. */
+        mixed: z.boolean().optional(),
         /** Filing errors so far, and when it is tried again. */
         errors: z.number().int().optional(), nextAt: z.string().optional(),
         story: z.object({ repo: z.string(), issue: z.number().int(), url: z.string(), at: z.string() }).optional(),
@@ -119,7 +133,7 @@ export function addReport(s: UpdateState, f: UpdateState["failed"]): void {
   if (s.reports?.some((r) => r.commit === f.commit)) return;
   const list: NonNullable<UpdateState["reports"]> = [
     ...(s.reports ?? []),
-    { commit: f.commit, at: f.at, tries: f.tries!, ...(f.lines ? { lines: f.lines } : {}), ...(f.tests ? { tests: f.tests } : {}) },
+    { commit: f.commit, at: f.at, tries: f.tries!, ...(f.lines ? { lines: f.lines } : {}), ...(f.tests ? { tests: f.tests } : {}), ...(f.mixed ? { mixed: true } : {}) },
   ];
   for (let reported = list.findIndex((r) => r.story); list.length > MAX_REPORTS && reported >= 0; reported = list.findIndex((r) => r.story)) {
     list.splice(reported, 1);
