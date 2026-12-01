@@ -72,7 +72,7 @@ const TEMPLATES: Record<string, Template> = {
   },
   "self-update": {
     title: "A self-update of the Foundry fails",
-    happened: "The running Foundry tried to update itself from main. The build or its tests failed, the new version did not start healthy, going back failed, or the update record cannot be read.",
+    happened: "The running Foundry tried to update itself from main. Preparing the build (set-up or install), the build or its tests failed, the new version did not start healthy, going back failed, or the update record cannot be read.",
     effect: "The Foundry keeps running an old version, so a fix that reached main does not take effect. When going back failed, self-update stays off until a person repairs the checkout.",
     expected: "A version of main that builds and passes its tests is installed, and the server starts healthy on it.",
     reproduce: ["Switch on self-update and publish a commit on main that fails in the stage named in the evidence.", "Wait for the check (every 5 minutes).", "The update fails and the old version keeps running."],
@@ -80,7 +80,7 @@ const TEMPLATES: Record<string, Template> = {
   },
   "self-update-tests": {
     title: "The tests of main fail, so the Foundry does not update itself",
-    happened: "The Foundry tried to update itself from main. The tests of one commit of main failed three times in a row, so the update was given up for that commit.",
+    happened: "The Foundry tried to update itself from main. It gave up on one commit of main after three tries, and the last try failed in the tests.",
     effect: "The Foundry keeps running an old version, so a fix that reached main does not take effect until a newer commit passes its tests.",
     expected: "The tests of main pass, and the Foundry installs the commit.",
     reproduce: ["Check out the commit named in the evidence.", "Run `npm ci`, then `npm run build`.", "Run `npm test`: the tests named in the evidence fail."],
@@ -93,6 +93,14 @@ const TEMPLATES: Record<string, Template> = {
     expected: "The memory of the server stays well under the limit while it works.",
     reproduce: ["Run the server under the supervisor with a low `server.memory_limit_mb`.", "Wait for a few memory samples: the server asks for a restart.", "With the usual limit, watch which work makes the memory grow and not come down again."],
     where: ["`src/memory-watch.ts` (the memory samples and the limit)", "`src/safe-restart.ts` (the restart at a safe moment)", "what the server keeps in memory for as long as it runs (caches, lists, timers, listeners)"],
+  },
+  "develop-red": {
+    title: "The tests fail after merges into develop, story after story",
+    happened: "The tests on the merge with develop failed for several different stories in a row, with no passing test run between them. The merges are tested before they are pushed. So this does not show that develop alone fails, or that the same tests failed each time. The cause may be on develop, in the test environment or in the stories.",
+    effect: "A story does not reach develop while the tests of its merge fail.",
+    expected: "The tests of a merge pass, or fail only for a fault of the story itself.",
+    reproduce: ["Look at the failed test runs of the affected stories in the watched repository named on the Problems page, and compare the failing tests.", "Make each affected merge with develop again, without pushing it, and run its tests the way the `test_develop` step does.", "To compare, run the same tests on develop without the story. This shows whether the fault is already there."],
+    where: ["`src/monitor/work-detectors.ts` (the `develop-red` detector)", "`scripts/build-flows.mjs` (the `test_develop` and `red_develop` steps)"],
   },
   "detector-failed": {
     title: "A detector of the monitor crashes",

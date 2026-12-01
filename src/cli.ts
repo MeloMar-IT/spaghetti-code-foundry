@@ -14,10 +14,10 @@ import { looksLikeGithubRepo, runTarget } from "./run-target.js";
 import { listBlocks } from "./flow/blocks.js";
 import { pinBuiltinSkillsAtStart } from "./skills/registry.js";
 import { FACTORY_HOME, listFlows, loadFlow, resolveFlowPath } from "./flow/load.js";
-import { startServer } from "./server/server.js";
+import { startServer, type ApiContext } from "./server/server.js";
 import { previewsOf } from "./server/api-preview.js";
 import { withServicesStopped } from "./services/supervisor.js";
-import { recordSafeRestart, settingsRestartFor, type SettingsRestart } from "./server/api-restart.js";
+import { confirmHeldStart, recordSafeRestart, settingsRestartFor, START_HELD_LINE, type SettingsRestart } from "./server/api-restart.js";
 import { restartIdle, safeRestartFor, uncuttableRuns, type SafeRestart } from "./safe-restart.js";
 import { DrainLimit } from "./drain-limit.js";
 import { memoryRestartGapMs, MemoryWatch, restartOnGrowth } from "./memory-watch.js";
@@ -32,9 +32,9 @@ import { DEFAULT_FLOWS, Watcher } from "./queue/watcher.js";
 import { installService, serviceStatus, uninstallService } from "./service.js";
 import { fileURLToPath } from "node:url";
 import { dirname } from "node:path";
-import { buildStamp, restartOnNewBuild, supervise } from "./supervise.js";
-import { confirmStart, startGuard } from "./self-update-state.js";
-import { loadPerCore } from "./ops/governor.js";
+import { buildStamp, restartForNewSupervisor, restartOnNewBuild, supervisorCode, supervisorFromEnv, supervisorView } from "./supervise.js";
+import { startSupervisor } from "./supervisor-start.js";
+import { confirmStart, startAwaitsConfirm } from "./self-update-state.js";
 import { SelfUpdater } from "./self-update.js";
 import { configuredTestSlots, watcherTestCmds } from "./self-update-tests.js";
 import { stuckRuns } from "./server/stuck-runs.js";
@@ -128,6 +128,7 @@ Usage:
   scf doctor [--simple] [--need node] [--json]   Check what this computer needs; plain words with --simple
   scf doctor keychain [--delete]                 Count the credential key items; --delete removes the unused ones for good
   scf update retry [<commit>]                    Try a failed self-update again (clears the failed mark of that commit)
+  scf data inventory [--json]                    List what the data folder holds: kind, size, dates; and what the catalogue does not know
   scf service install|uninstall|status        Keep \`scf serve\` running as a macOS login agent
   scf login | logout | whoami                    Sign the command line in to a running Foundry
   scf <area> <action> … [--json]                 Everything the web interface can do, as commands. Areas: runs, turn,
@@ -331,12 +332,18 @@ async function main(argv: string[]): Promise<number> {
   // `scf components` only reads; `components record` writes only promotions/versions.json, through withAuthLock (claimHomeWrite).
   // `scf promote` only reads; with `--report` it writes only promotions/records.json, the same way.
   // `scf delivery verify` and `public-key` only read: no migration, no config load before the command, no path in a message.
-  if (cmd !== "components" && cmd !== "promote" && cmd !== "delivery" && (cmd !== "doctor" || arg === "keychain") && !(cmd === "skills" && (arg === "review" || arg === "sources" || arg === "profiles" || arg === "selections" || arg === "scan" || arg === "assess" || arg === "compare" || arg === "overlap" || arg === "evaluate" || arg === "promote" || arg === "score" || arg === "effect" || arg === "gate" || arg === "release" || arg === "releases" || arg === "connectors"))) {
+  // `scf data inventory` only reads: FACTORY_HOME already names the explicit, new or legacy folder without moving it.
+  if (cmd !== "components" && cmd !== "promote" && cmd !== "delivery" && (cmd !== "doctor" || arg === "keychain") && !(cmd === "data" && arg === "inventory") && !(cmd === "skills" && (arg === "review" || arg === "sources" || arg === "profiles" || arg === "selections" || arg === "scan" || arg === "assess" || arg === "compare" || arg === "overlap" || arg === "evaluate" || arg === "promote" || arg === "score" || arg === "effect" || arg === "gate" || arg === "release" || arg === "releases" || arg === "connectors"))) {
     const moved = prepareDataHome({ checkConfig: (p) => void loadConfig(p) });
     if (moved.reason === "moved-missing" || moved.reason === "incomplete") throw new Error(moved.message);
   }
 
   switch (cmd) {
+    case "data": {
+      const { dataCommand } = await import("./data/inventory.js");
+      return dataCommand(positionals.slice(1), { json: values.json, home: FACTORY_HOME }, (line) => void process.stdout.write(line + "\n"));
+    }
+
     case "run": {
       if (!arg) throw new Error("usage: scf run <flow> --task \"...\"");
       const task = values.task ?? (values["task-file"] ? readFileSync(values["task-file"], "utf8") : undefined);
@@ -512,15 +519,11 @@ async function main(argv: string[]): Promise<number> {
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("--port must be 1-65535");
       // Run the server as a child that is restarted when a new build is installed.
       if (process.env.FACTORY_SUPERVISED !== "1" && process.env.FACTORY_NO_SUPERVISE !== "1") {
-        // supervise() sets FACTORY_SUPERVISED/FACTORY_NO_OPEN for the child; drop the SCF_ copies so its mirror can't undo them.
-        delete process.env.SCF_SUPERVISED;
-        delete process.env.SCF_NO_OPEN;
-        delete process.env.SCF_START_GUARD;
-        delete process.env.SCF_START_RETRY;
-        const say = (m: string) => process.stdout.write(`${new Date().toISOString()} ${m}\n`);
-        return supervise(fileURLToPath(import.meta.url), process.argv.slice(2), say, startGuard(say, { load: () => loadPerCore().load1 }));
+        return startSupervisor(fileURLToPath(import.meta.url), process.argv.slice(2));
       }
       const stamp = buildStamp(dirname(fileURLToPath(import.meta.url)));
+      const supervisor = supervisorFromEnv();
+      const installedSupervisor = supervisorCode(dirname(fileURLToPath(import.meta.url)));
       // Before the server listens: the watchers start with it.
       pinBuiltinSkillsAtStart(loadConfig().skills, (m) => process.stdout.write(m + "\n"));
       const startedAt = new Date().toISOString();
@@ -529,15 +532,33 @@ async function main(argv: string[]): Promise<number> {
         logAt = new Date().toISOString();
         process.stdout.write(`${logAt} ${m}\n`);
       };
+      // under a guarding supervisor, a new version whose start is not confirmed begins with its work held
+      const guarded = process.env.FACTORY_START_GUARD === "1";
+      const startHeld = guarded && startAwaitsConfirm();
+      if (startHeld) log(START_HELD_LINE);
+      // whether this start confirmed an update; read at the end, when a restart for the supervisor can be asked for
+      let confirmDone: (confirmed: boolean) => void = () => {};
+      const confirmation = new Promise<boolean>((r) => (confirmDone = r));
+      let serverStarted: (ctx: ApiContext) => void = () => {};
+      const server = new Promise<ApiContext>((r) => (serverStarted = r));
+      const confirm = async (ctx: ApiContext, url: string): Promise<boolean> => {
+        if (!guarded) return confirmStart(url, { stamp, log });
+        const confirmed = await confirmHeldStart(ctx, url, { stamp, log });
+        if (ctx.startHeld) log("self-update: the start is not confirmed; runs and watchers stay held");
+        return confirmed;
+      };
       const { url, ctx } = await startServer({
         repo,
         port,
         dev: values.dev === true,
         runsDir: resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs")),
         log,
-        // the start of a new version is confirmed first: resumed runs and watchers wait, so a busy start is not rolled back
-        afterListen: (url) => confirmStart(url, { stamp, log }),
+        // the start of a new version is confirmed first: the heavy start-up work waits, so a busy start is not rolled back
+        afterListen: (url) => server.then((ctx) => confirm(ctx, url)).then(confirmDone),
+        startHeld,
       });
+      serverStarted(ctx);
+      ctx.supervisor = supervisorView(supervisor, installedSupervisor);
       const n = ctx.config().watchers.filter((w) => w.enabled).length;
       process.stdout.write(`Spaghetti Code Foundry → ${url}\n  repo: ${repo}\n  data: ${FACTORY_HOME}\n  watchers: ${n}\n${values.dev ? `  gallery: ${url}/gallery/\n` : ""}  Ctrl+C to stop\n`);
       const { adminHint } = await import("./auth/cli.js");
@@ -632,6 +653,10 @@ async function main(argv: string[]): Promise<number> {
         }),
         beat: () => void gate.publish(),
         log: ctx.opts.log ?? log,
+      });
+      void confirmation.then((confirmed) => {
+        // after an update that changed the supervisor too: one more restart, so that it can start its new code
+        if (confirmed) restartForNewSupervisor({ supervisor, installed: installedSupervisor, idle, drain, beforeExit, log });
       });
       updater.start();
       return new Promise<number>(() => {}); // run until killed

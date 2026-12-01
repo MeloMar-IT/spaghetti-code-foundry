@@ -18,6 +18,8 @@ const MIME: Record<string, string> = {
   ".svg": "image/svg+xml",
   ".png": "image/png",
   ".webp": "image/webp",
+  ".jpg": "image/jpeg",
+  ".ttf": "font/ttf",
 };
 
 export class HttpError extends Error {

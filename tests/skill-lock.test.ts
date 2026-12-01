@@ -239,8 +239,11 @@ describe("write problems", () => {
 describe("the data-folder move", () => {
   let oldHome: string;
   let newHome: string;
+  // The move makes its lock and staging folders next to the new data folder, in the home folder: its own, not the data folder.
+  let moveHome: string;
   beforeEach(() => {
-    process.env.HOME = home;
+    moveHome = realpathSync(mkdtempSync(join(tmpdir(), "skilllock-home-")));
+    process.env.HOME = moveHome;
     delete process.env.FACTORY_HOME;
     delete process.env.SCF_HOME;
     ({ oldHome, newHome } = homePaths());
@@ -248,6 +251,8 @@ describe("the data-folder move", () => {
     writeFileSync(join(oldHome, "config.yaml"), "concurrency: 2\n");
     setFactoryHome(oldHome);
   });
+
+  afterEach(() => rmSync(moveHome, { recursive: true, force: true }));
 
   it("refuses to pin after the move, and releases both locks", () => {
     mkdirSync(newHome);

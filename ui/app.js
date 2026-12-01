@@ -6,6 +6,7 @@ import { createFlowPage } from "./flow-page.js";
 import { resolve, splitHash } from "./ia.js";
 import { initContext } from "./context.js";
 import { initPalette } from "./palette.js";
+import { initLayoutShell } from "./layout-shell.js";
 import { initShell, namePage, showPage } from "./shell.js";
 import { errorState, explainError } from "./states.js";
 import { renderLibrary } from "./library.js";
@@ -321,6 +322,7 @@ document.addEventListener("keydown", (e) => {
 const me = await enterDisplay("admin");
 S.me = me.id;
 initShell("admin", { user: me });
+initLayoutShell(me);
 // Ask Foundry: its button and drawer appear only when it is switched on. The pages do not wait for it.
 void initAsk("admin");
 initPalette({ role: "admin", user: me });

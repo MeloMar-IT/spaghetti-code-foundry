@@ -330,15 +330,18 @@ const restartOverdue: Detector = {
   },
 };
 
-/** The tests after a merge into develop failed several times in a row. */
+/**
+ * The tests after a merge into develop failed for several different stories in a row. `test_develop` tests a merge that is
+ * not pushed yet, so one story that fails again and again says nothing about develop. A story is its issue, or its run.
+ */
 const developRed: Detector = {
   name: "develop-red",
   repair: "auto",
-  description: "The tests after a merge into the develop branch failed several times in a row. Every new story starts from a broken branch until it is fixed.",
+  description: "The tests after a merge into the develop branch failed for several different stories in a row. The cause may be on develop or in the test environment, and those stories cannot merge while their tests fail.",
   run({ now, config, runs }) {
     const { failures, within_hours } = config.develop_red;
     const from = now.getTime() - within_hours * HOUR;
-    const byRepo = new Map<string, { at: number; ok: boolean; run: string }[]>();
+    const byRepo = new Map<string, { at: number; ok: boolean; story: string; flow: string }[]>();
     for (const run of runs) {
       if (run.status === "cancelled") continue;
       for (const r of Array.isArray(run.history) ? run.history : []) {
@@ -346,7 +349,8 @@ const developRed: Detector = {
         const at = num(r.startedAt) + (Number.isFinite(r.durationMs) ? r.durationMs : 0);
         if (!at || at < from || at > now.getTime()) continue;
         const list = byRepo.get(repoOf(run)) ?? [];
-        list.push({ at, ok: r.ok, run: run.runId });
+        const story = run.vars?.issue ? `issue:${run.vars.issue}` : `run:${run.runId}`;
+        list.push({ at, ok: r.ok, story, flow: run.flow });
         byRepo.set(repoOf(run), list);
       }
     }
@@ -355,13 +359,14 @@ const developRed: Detector = {
       list.sort((a, b) => b.at - a.at);
       const streak = list.findIndex((x) => x.ok);
       const red = list.slice(0, streak < 0 ? list.length : streak);
-      if (red.length < failures) continue;
+      const stories = new Set(red.map((x) => x.story)).size;
+      if (stories < failures) continue;
       out.push({
         detector: "develop-red",
         fingerprint: `develop-red|${repo}`,
         severity: "critical",
-        summary: `The tests after a merge into develop failed ${red.length} times in a row${repo ? ` in ${repo}` : ""}.`,
-        evidence: { counts: { failures_in_a_row: red.length, stories: new Set(red.map((x) => x.run)).size }, times: latest(red.map((x) => x.at)), steps: ["test_develop"], ...(repo ? { repos: [repo] } : {}) },
+        summary: `The tests after a merge into develop failed for ${stories === 1 ? "1 story" : `${stories} different stories in a row`}${repo ? ` in ${repo}` : ""}.`,
+        evidence: { counts: { failures_in_a_row: red.length, stories }, times: latest(red.map((x) => x.at)), steps: ["test_develop"], flows: uniq(red.map((x) => x.flow)).sort(), ...(repo ? { repos: [repo] } : {}) },
         about: "project",
         ...(repo ? { repo } : {}),
       });
@@ -374,7 +379,7 @@ const developRed: Detector = {
 const slowStep: Detector = {
   name: "slow-step",
   repair: "auto",
-  description: "A step took much longer than its usual time, several times in a day. Something may have slowed down, such as a tool, the network or the machine.",
+  description: "A step took much longer than its usual time, several times in a day, not counting waits for a test slot. Something may have slowed down, such as a tool, the network or the machine.",
   run({ now, config, runs, history }) {
     if (!history?.size) return [];
     const { factor, times, within_hours } = config.slow_step;

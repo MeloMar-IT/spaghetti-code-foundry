@@ -19,6 +19,7 @@ import { renderSimpleHelp, renderSimpleHome, renderSimpleProject } from "/simple
 import { renderStart } from "/user/start.js";
 import { addPluginMenu, loadPluginUi, renderPluginPage } from "/plugins.js";
 import { initPalette } from "/palette.js";
+import { initLayoutShell } from "/layout-shell.js";
 import { initShell, namePage, showPage } from "/shell.js";
 import { errorState, explainError } from "/states.js";
 import { beginView } from "/view-as.js";
@@ -156,6 +157,8 @@ const view = beginView(as, me, {
   },
 });
 readOnly = view.readOnly;
+// A read-only preview has no view switch.
+initLayoutShell(me, { views: !readOnly });
 shownView = readOnly ? "advanced" : viewOf(me);
 ownAdmin = isAdmin(me) && !readOnly;
 if (!readOnly) showViewNav(shownView);
