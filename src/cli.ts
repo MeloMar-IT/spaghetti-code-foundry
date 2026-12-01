@@ -18,7 +18,7 @@ import { startServer, type ApiContext } from "./server/server.js";
 import { previewsOf } from "./server/api-preview.js";
 import { withServicesStopped } from "./services/supervisor.js";
 import { confirmHeldStart, recordSafeRestart, settingsRestartFor, START_HELD_LINE, type SettingsRestart } from "./server/api-restart.js";
-import { restartIdle, safeRestartFor, uncuttableRuns, type SafeRestart } from "./safe-restart.js";
+import { otherRestartIdle, restartIdle, safeRestartFor, uncuttableRuns, type SafeRestart } from "./safe-restart.js";
 import { DrainLimit } from "./drain-limit.js";
 import { memoryRestartGapMs, MemoryWatch, restartOnGrowth } from "./memory-watch.js";
 import { createRestartGate } from "./restart-gate.js";
@@ -617,8 +617,9 @@ async function main(argv: string[]): Promise<number> {
       // a step of the updater runs in its own process group: it must not outlive the server
       // (the groups of shell steps are killed by the exit hook in steps/process.ts)
       for (const [sig, code] of [["SIGTERM", 143], ["SIGINT", 130]] as const) process.on(sig, () => { updater.stop(); void Promise.all([previewsOf(ctx).stopAll(), ctx.services?.stop()]).finally(() => exitAfterTelemetry(code)); });
-      // other restarts wait while the updater installs (not while it builds and tests)
-      const idle = () => queueIdle() && !updater.busy();
+      // other restarts wait while the updater installs (not while it builds and tests), and while a health restart waits:
+      // that one may wait for build and tests, or hand over to the updater. The updater's own idle is queueIdle alone.
+      const idle = otherRestartIdle(queueIdle, () => updater.busy(), () => !!ctx.safeRestart?.waiting());
       restartOnNewBuild({
         distDir: dirname(fileURLToPath(import.meta.url)),
         idle,
@@ -635,8 +636,8 @@ async function main(argv: string[]): Promise<number> {
       ctx.selfUpdate = updater;
       const settingsRestart: SettingsRestart = settingsRestartFor(ctx, { idle, beforeExit: () => { settingsRestart.stop(); beforeExit(); }, log });
       ctx.settingsRestart = settingsRestart;
-      // waits only for push, merge and release steps (and the updater); the health checks ask for it
-      const safeRestart: SafeRestart = safeRestartFor(ctx, { busy: () => updater.busy(), handOff: () => updater.waitsToInstall(), beforeExit: () => { safeRestart.stop(); settingsRestart.stop(); beforeExit(); }, log });
+      // waits only for push, merge and release steps and for the updater (this restart also installs a tested update); the health checks ask for it
+      const safeRestart: SafeRestart = safeRestartFor(ctx, { busy: () => updater.busy(), handOff: () => updater.waitsToInstall(), hold: () => updater.holdsRestart(), onRequest: (r) => updater.restartDue(r), beforeExit: () => { safeRestart.stop(); settingsRestart.stop(); beforeExit(); }, log });
       ctx.safeRestart = safeRestart;
       // a restart that waits too long for the runs switches to the safe restart (#963)
       new DrainLimit({ restart: () => ctx.restart, limitMinutes: () => ctx.config().restarts.drain_limit_minutes, safeRestart, log }).start();

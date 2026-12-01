@@ -8,6 +8,9 @@ import { RESTART_CODE } from "./supervise.js";
 /** Steps of the built-in flows that must not be cut: cutting one can leave a branch or a release half-done. */
 export const UNCUTTABLE_STEPS: readonly string[] = ["push", "push_feature", "merge_develop", "push_develop", "merge_main", "push_main", "merge_back", "push_back", "release_pr", "publish"];
 
+/** How long a restart at a safe moment waits for the self-updater (`hold`). The tests of an update take 19 to 31 minutes. */
+export const UPDATE_HOLD_MS = 45 * 60_000;
+
 /** True for a step that must not be cut (also with a `group/` prefix). */
 export function mustNotCut(stepId: string | null | undefined): boolean {
   return !!stepId && stepIs(stepId, UNCUTTABLE_STEPS);
@@ -36,6 +39,15 @@ export function watcherResumes(source: string | undefined, watchers: readonly Pi
   return id !== undefined && watchers.some((w) => w.id === id && w.enabled);
 }
 
+/**
+ * The idle rule of the other restarts (new build, data folder, settings, new supervisor). While a restart at a safe moment waits
+ * they are never idle: it ends in its own exit or in the self-updater's, and another exit could cut a build or its tests, or come
+ * before a tested update is installed. `healthWaits` is asked first, because `queueIdle` can try to save resumes.
+ */
+export function otherRestartIdle(queueIdle: () => boolean, busy: () => boolean, healthWaits: () => boolean): () => boolean {
+  return () => !healthWaits() && queueIdle() && !busy();
+}
+
 export interface SafeRestartOptions {
   scheduler: StepScheduler;
   /** Sets the restart state and stops new work from starting. */
@@ -46,6 +58,13 @@ export interface SafeRestartOptions {
   handOff?: () => boolean;
   /** How many checks the other restart gets before this one exits itself (default 60). */
   handOffChecks?: number;
+  /** What the restart waits for, in words, before it stops any run (the self-updater builds and tests). Only for `holdMs`. */
+  hold?: () => string | undefined;
+  /** The longest wait for `hold` (default 45 minutes). After it, `hold` is ignored. */
+  holdMs?: number;
+  /** Called once, when the restart is asked for. */
+  onRequest?: (reason: string) => void;
+  now?: () => number;
   /** True for the source of a run that a watcher resumes. All other interrupted runs get a saved resume job. */
   watcherResumes?: (source: string | undefined) => boolean;
   beforeExit: () => void;
@@ -67,6 +86,9 @@ export class SafeRestart {
   private handedOff = 0;
   /** What was logged last, so a line comes only when something changes. */
   private told = "";
+  /** Since when `hold` gives a reason to wait. */
+  private holdSince?: number;
+  private holdGivenUp = false;
 
   constructor(private o: SafeRestartOptions) {}
 
@@ -85,6 +107,11 @@ export class SafeRestart {
     this.state = { since: new Date().toISOString(), reason };
     this.o.drain();
     this.o.log(`health: restart asked for (${reason}) — no new runs start; restarting once no push, merge or release step runs`);
+    try {
+      this.o.onRequest?.(reason);
+    } catch {
+      // a hook that fails must not stop the restart
+    }
     // the first check is one tick away
     this.timer = setInterval(() => void this.tick(), this.o.everyMs ?? 5_000);
     this.timer.unref();
@@ -112,11 +139,35 @@ export class SafeRestart {
     this.state = undefined;
     this.told = "";
     this.handedOff = 0;
+    this.holdSince = undefined;
+    this.holdGivenUp = false;
+  }
+
+  /** True while `hold` gives a reason to wait and the time for it has not run out. */
+  private held(): boolean {
+    if (this.holdGivenUp) return false;
+    let what: string | undefined;
+    try {
+      what = this.o.hold?.();
+    } catch {
+      return false;
+    }
+    if (!what) return false;
+    const now = (this.o.now ?? Date.now)();
+    this.holdSince ??= now;
+    const limit = this.o.holdMs ?? UPDATE_HOLD_MS;
+    if (now - this.holdSince < limit) {
+      this.say(`update|${what}`, `health: waits for the self-update: ${what}`);
+      return true;
+    }
+    this.holdGivenUp = true;
+    this.o.log(`health: the self-update did not finish within ${Math.round(limit / 60_000)} minutes; restarting without waiting for it (a cut build or test runs again after the restart; the try is not counted)`);
+    return false;
   }
 
   private async check(): Promise<void> {
     const s = this.o.scheduler;
-    if (this.o.busy?.()) return;
+    if (this.o.busy?.() || this.held()) return;
     const held = uncuttableRuns(s);
     if (held.length) {
       const shown = held.slice(0, 5).map((r) => `${r.runId} (${r.step})`).join(", ") + (held.length > 5 ? `, and ${held.length - 5} more` : "");
@@ -136,7 +187,7 @@ export class SafeRestart {
     // a resume that could not be saved would be lost with the process: wait until it is saved
     if (!s.retryResumes()) return this.say("resume-unsaved", "health: a resume could not be saved; trying again");
     // looked at again after the wait, with nothing awaited from here to the exit
-    if (!this.state || this.o.busy?.() || s.queue().active.length > 0) return;
+    if (!this.state || this.o.busy?.() || this.held() || s.queue().active.length > 0) return;
     if (this.o.handOff?.()) {
       // bounded: the other restart may never get to its exit (its journal cannot be written, its check keeps failing)
       if (++this.handedOff <= (this.o.handOffChecks ?? 60)) return this.say("hand-off", "health: the runs are stopped; the self-update installs its version and restarts");

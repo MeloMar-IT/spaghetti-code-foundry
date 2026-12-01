@@ -16,6 +16,8 @@ import { calmLoad, loadPerCore } from "./ops/governor.js";
 import { buildStamp, RESTART_CODE } from "./supervise.js";
 
 export const CHECK_EVERY_MS = 300_000;
+/** The longest a health restart waits for one new look at a saved tested update. */
+export const UPDATE_LOOK_MS = 5 * 60_000;
 /** How long a drained update waits for a calm machine, with no run active, before the drain is given up. */
 const CALM_WAIT_MS = 15 * 60_000;
 export /** A time limit in words: "30 minutes", "1 minute", "2 seconds". */
@@ -28,7 +30,7 @@ const RETRY_WAIT_MS = 20 * 60_000;
 export const MAX_STORY_WAIT_MS = 6 * 3_600_000;
 
 export type UpdateReason = "broken_state" | "needs_repair" | "not_git" | "unsupervised" | "wrong_repo" | "unreachable"
-  | "not_main" | "local_changes" | "no_fast_forward" | "failed_before" | "building" | "runs" | "retry_wait" | "slot_wait" | "calm_wait" | "needs_restart";
+  | "not_main" | "local_changes" | "no_fast_forward" | "failed_before" | "building" | "runs" | "retry_wait" | "slot_wait" | "calm_wait" | "needs_restart" | "restart_wait";
 
 /** An active run that makes no progress: it waits for a code-area lock, or nothing of it changed for a long time. */
 export interface StuckRun {
@@ -131,6 +133,12 @@ export class SelfUpdater {
   /** Since when a drained update with no active run waits for a calm machine, and for which commit. */
   private busySince?: { commit: string; at: number };
   private lastAhead = "";
+  /** Why a health restart was asked for. From then on nothing new is built: the restart comes first. */
+  private restartFor?: string;
+  /** The commit that is being built and tested. */
+  private staging?: string;
+  /** A health restart waits for one new look at this saved tested commit. */
+  private look?: { commit: string; since: number };
   /** Why the last postponed tests did not start, and how long they waited. */
   private postponed = { cause: "no test slot came free", waitedMs: 0 };
 
@@ -153,9 +161,29 @@ export class SelfUpdater {
     killSteps();
   }
 
-  /** The install runs (in place): other restarts wait. Not while it builds and tests: a restart stops that, and the try runs again. */
+  /**
+   * The install runs (in place): other restarts wait. Not while it builds and tests: a restart stops that, and the try runs again.
+   * Only a health restart waits for build and tests, for a limited time (`holdsRestart()`).
+   */
   busy(): boolean {
     return this.working;
+  }
+
+  /** A health restart was asked for. A saved tested update that is not drained yet is looked at once more, without the pause between checks. */
+  restartDue(reason: string): void {
+    if (this.restartFor !== undefined) return;
+    this.restartFor = reason;
+    const cfg = this.o.config();
+    if (!cfg.enabled || !cfg.repo || this.drained) return;
+    const { tested, pending } = loadUpdateState(this.file).state;
+    if (tested && !pending) this.look = { commit: tested.commit, since: this.now() };
+  }
+
+  /** What a health restart should wait for: the build and tests that run, or the one new look that is still to come. */
+  holdsRestart(): string | undefined {
+    if (this.staging) return `${short(this.staging)} is being built and tested`;
+    if (this.look && !this.drained && this.now() - this.look.since < UPDATE_LOOK_MS) return `${short(this.look.commit)} is tested and is looked at again before the restart`;
+    return undefined;
   }
 
   view(): UpdateView {
@@ -209,6 +237,7 @@ export class SelfUpdater {
       cfg = this.o.config();
     }
     if (!cfg.enabled || !cfg.repo) {
+      this.look = undefined;
       this.update = undefined;
       // switched off while it waited to restart: finish the drain on the unchanged version once the active runs are done
       if (this.drained && (await this.runsDone())) this.leave();
@@ -222,10 +251,16 @@ export class SelfUpdater {
       if (!s.all) return;
     }
     const now = this.now();
-    if (!force && !this.drained && now - this.lastCheck < (this.o.checkEveryMs ?? CHECK_EVERY_MS)) return;
+    if (!force && !this.drained && !this.look && now - this.lastCheck < (this.o.checkEveryMs ?? CHECK_EVERY_MS)) return;
     this.lastCheck = now;
 
-    const res = await this.check(cfg.repo);
+    let res: Check;
+    try {
+      res = await this.check(cfg.repo);
+    } finally {
+      // whatever it found: the health restart had its one look. When the update is ready, the drain below holds on to it.
+      this.look = undefined;
+    }
     if (this.stopped) return;
     if (!this.o.config().enabled) return this.set(undefined); // switched off while it looked: the next round cleans up
     if (res.kind === "none") this.set(undefined);
@@ -237,10 +272,17 @@ export class SelfUpdater {
         this.say(`self-update: the tested update can no longer be installed (main moved to ${short(res.commit)}); restarting without it, and ${short(res.commit)} is built and tested after the restart`);
         return this.leave();
       }
+      if (this.restartFor !== undefined) return this.block("restart_wait", res.commit);
       this.set({ waiting: true, commit: res.commit, text: this.text("building", res.commit) });
       this.lastLogged = `building|${res.commit}`;
       this.say(`self-update: building and testing ${short(res.commit)}${res.try > 1 ? ` (try ${res.try} of ${TEST_TRIES})` : ""}`);
-      const out = await this.stage(res.commit, res.try);
+      let out: Awaited<ReturnType<SelfUpdater["stage"]>>;
+      this.staging = res.commit;
+      try {
+        out = await this.stage(res.commit, res.try);
+      } finally {
+        this.staging = undefined;
+      }
       if (this.stopped) return;
       if (!this.o.config().enabled) return this.set(undefined); // switched off while it built: no drain
       if (out === "postponed") {
@@ -428,7 +470,7 @@ export class SelfUpdater {
     this.runsCommit = undefined;
     const { state } = loadUpdateState(this.file);
     const text = this.text(reason, commit, state.failed);
-    this.update = { waiting: ["not_main", "local_changes", "no_fast_forward", "failed_before", "building", "runs", "retry_wait", "slot_wait", "calm_wait", "needs_restart"].includes(reason), ...(commit ? { commit } : {}), text };
+    this.update = { waiting: ["not_main", "local_changes", "no_fast_forward", "failed_before", "building", "runs", "retry_wait", "slot_wait", "calm_wait", "needs_restart", "restart_wait"].includes(reason), ...(commit ? { commit } : {}), text };
     const key = `${reason}|${commit ?? ""}`;
     if (key !== this.lastLogged) this.say(`self-update: ${text}`);
     this.lastLogged = key;
@@ -472,6 +514,7 @@ export class SelfUpdater {
       }
       case "calm_wait": return `An update is waiting (${sha}): it did not start in time on a busy machine; it is installed again once the machine is calm.`;
       case "needs_restart": return `An update is waiting (${sha}): stop and start the Foundry once, so that it can try this update again.`;
+      case "restart_wait": return `An update is waiting (${sha}): a restart at a safe moment waits; it is built and tested after that restart.`;
       case "slot_wait":
         return `An update is waiting (${sha}): its tests did not start, because ${this.postponed.cause} (waited ${spell(this.postponed.waitedMs)}). The Foundry tries again at a later check; this is not a failed try.`;
       case "failed_before": {
@@ -772,7 +815,8 @@ export class SelfUpdater {
       if ((await headOf(this.dir)) !== commit) return back();
       const stamp = buildStamp(join(this.dir, "dist"));
       updateState((s) => { s.pending = { from, to: commit, phase: "installed", stamp }; }, this.file);
-      this.say(`self-update: installed ${short(commit)}; restarting`);
+      const also = this.restartFor === undefined ? "" : ` — this is also the restart for health (${this.restartFor})`;
+      this.say(`self-update: installed ${short(commit)}; restarting${also}`);
     } finally {
       this.setWorking(false);
     }

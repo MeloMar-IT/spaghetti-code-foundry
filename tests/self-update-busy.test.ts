@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { SelfUpdater } from "../src/self-update.js";
+import { UPDATE_LOOK_MS, type SelfUpdater } from "../src/self-update.js";
 import { saveUpdateState } from "../src/self-update-state.js";
 import { RESTART_CODE } from "../src/supervise.js";
 import { waitForFile } from "./helpers/gate-wait.js";
@@ -184,5 +184,71 @@ describe("self-update: a restart cuts off the build or the tests", () => {
     expect(f.state().failed).toBeUndefined();
     expect(f.state().tested).toBeUndefined();
     expect(t.logs.join("\n")).not.toContain("failed at");
+  });
+});
+
+describe("self-update: after a health restart is asked for", () => {
+  it("builds nothing new and says that it comes after the restart", async () => {
+    const f = fixture();
+    const v2 = f.publish({ "app.txt": "v2\n" });
+    const t = updater(f);
+    t.u.restartDue("memory");
+    expect(t.u.holdsRestart()).toBeUndefined();
+    await t.u.tick(true);
+    expect(building(t.logs)).toEqual([]);
+    expect(t.u.view().update).toEqual({ waiting: true, commit: v2, text: `An update is waiting (${sha7(v2)}): a restart at a safe moment waits; it is built and tested after that restart.` });
+    expect(f.state().tested).toBeUndefined();
+    expect(f.state().retry).toBeUndefined();
+    expect(t.drained).toBe(0);
+  });
+
+  it("holds the restart while it builds and tests, and not after that", async () => {
+    const f = fixture();
+    const h = hold(f);
+    const v2 = f.publish({ "test.sh": h.sh });
+    const t = updater(f);
+    const round = t.u.tick(true);
+    held.push({ u: t.u, round, release: h.release });
+    await until(() => existsSync(h.started));
+    expect(t.u.holdsRestart()).toBe(`${sha7(v2)} is being built and tested`);
+    h.release();
+    await round;
+    expect(t.u.holdsRestart()).toBeUndefined();
+  });
+
+  it("holds for a saved tested commit until it was looked at, and no longer than the limit", async () => {
+    const f = fixture();
+    const v2 = f.publish({ "app.txt": "v2\n" });
+    saveUpdateState({ tested: { commit: v2, at: new Date(start).toISOString() } }, f.file);
+    let now = start;
+    const slow = updater(f, { now: () => now });
+    slow.u.restartDue("memory");
+    expect(slow.u.holdsRestart()).toBe(`${sha7(v2)} is tested and is looked at again before the restart`);
+    now += UPDATE_LOOK_MS;
+    expect(slow.u.holdsRestart()).toBeUndefined();
+
+    const failing = updater(f, { originRepo: () => undefined });
+    failing.u.restartDue("memory");
+    expect(failing.u.holdsRestart()).toBeDefined();
+    await failing.u.tick();
+    expect(failing.u.holdsRestart()).toBeUndefined();
+    expect(failing.drained).toBe(0);
+  });
+
+  it("looks at nothing with no tested commit, with an install that is pending or when it is switched off", () => {
+    const f = fixture();
+    const commit = f.head();
+    const tested = { commit, at: new Date(start).toISOString() };
+    const asked = (over: Parameters<typeof updater>[1] = {}) => {
+      const t = updater(f, over);
+      t.u.restartDue("memory");
+      return t.u.holdsRestart();
+    };
+    expect(asked()).toBeUndefined();
+    saveUpdateState({ tested, pending: { from: commit, to: commit, phase: "installed" } }, f.file);
+    expect(asked()).toBeUndefined();
+    saveUpdateState({ tested }, f.file);
+    expect(asked({ config: () => ({ enabled: false, repo: "acme/foundry" }) })).toBeUndefined();
+    expect(asked()).toBeDefined();
   });
 });
