@@ -374,7 +374,7 @@ const developRed: Detector = {
 const slowStep: Detector = {
   name: "slow-step",
   repair: "auto",
-  description: "A step took much longer than its usual time, several times in a day. Something may have slowed down, such as a tool, the network or the machine.",
+  description: "A step took much longer than its usual time, several times in a day, not counting waits for a test slot. Something may have slowed down, such as a tool, the network or the machine.",
   run({ now, config, runs, history }) {
     if (!history?.size) return [];
     const { factor, times, within_hours } = config.slow_step;

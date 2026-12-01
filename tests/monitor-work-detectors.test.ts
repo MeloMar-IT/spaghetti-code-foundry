@@ -386,6 +386,18 @@ describe("slow step", () => {
     expect(f[0]).toMatchObject({ severity: "minor", fingerprint: "slow-step|acme/app|issue-gitflow|b", about: "foundry", evidence: { counts: { slow_visits: 3, slowest_minutes: 60, usual_minutes: 12 }, steps: ["b"] } });
   });
 
+  it("does not report time spent waiting for a test slot", () => {
+    // Made-up examples with the reported numbers: how the 103 minutes split into waiting and working is assumed.
+    const usual = buildHistory([5, 5, 5].map((b) => done(b)));
+    const long = (waited: number) =>
+      [10, 20, 30].map((end) =>
+        done(103, { history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "b", durationMs: 103 * MIN, slotWaitMs: waited * MIN, startedAt: ago((end + 103) * MIN) })] }));
+    expect(find("slow-step", { runs: long(90), history: usual })).toEqual([]);
+    const f = find("slow-step", { runs: long(43), history: usual });
+    expect(f).toHaveLength(1);
+    expect(f[0]!.evidence.counts).toEqual({ slow_visits: 3, slowest_minutes: 60, usual_minutes: 5 });
+  });
+
   it("does not count a visit outside the window, and needs a history", () => {
     expect(find("slow-step", { runs: [slow(10), slow(20), slow(25 * 60)], history })).toEqual([]);
     expect(find("slow-step", { runs: [slow(10), slow(20), slow(30)] })).toEqual([]);
