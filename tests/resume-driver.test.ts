@@ -18,18 +18,22 @@ const DEAD = 999999;
 const config = () => ConfigSchema.parse({ protected_branches: [] });
 
 let tmp: string;
+/** The files a step and its test signal each other with: not in the data folder, where only the Foundry writes. */
+let flags: string;
 let runsDir: string;
 let savedHome: string | undefined;
 beforeEach(() => {
   tmp = mkdtempSync(join(tmpdir(), "resume-driver-"));
+  flags = mkdtempSync(join(tmpdir(), "resume-driver-flags-"));
   runsDir = join(tmp, "runs");
   savedHome = process.env.FACTORY_HOME;
   process.env.FACTORY_HOME = tmp;
 });
 afterEach(() => {
-  writeFileSync(join(tmp, "go"), ""); // a step that still waits ends
+  writeFileSync(join(flags, "go"), ""); // a step that still waits ends
   process.env.FACTORY_HOME = savedHome;
   rmSync(tmp, { recursive: true, force: true });
+  rmSync(flags, { recursive: true, force: true });
 });
 
 /**
@@ -43,10 +47,10 @@ steps:
   - id: wait
     type: shell
     run: |
-      [ -f "${tmp}/tried" ] || { touch "${tmp}/tried"; exit 1; }
-      touch "${tmp}/started"
-      while [ -d "${tmp}" ] && [ ! -f "${tmp}/go" ]; do sleep 0.05; done
-      if [ -f "${tmp}/fail" ]; then exit 1; fi
+      [ -f "${flags}/tried" ] || { touch "${flags}/tried"; exit 1; }
+      touch "${flags}/started"
+      while [ -d "${flags}" ] && [ ! -f "${flags}/go" ]; do sleep 0.05; done
+      if [ -f "${flags}/fail" ]; then exit 1; fi
   - {id: after, type: shell, run: "echo after"}
 `);
   const run = await runFlow(flow, { task: "t", repo: tmp, runsDir, config: config() });
@@ -61,12 +65,12 @@ const bytes = (r: RunSummary) => readFileSync(join(r.runDir, "run.json"), "utf8"
 const logText = (r: RunSummary) => readLiveLog(r.runDir).join("\n");
 const resumes = (r: RunSummary) => readLiveLog(r.runDir).filter((l) => l.startsWith("↻ resuming")).length;
 const resume = (r: RunSummary) => resumeRun({ runsDir, runId: r.runId, config: config() });
-const go = () => writeFileSync(join(tmp, "go"), "");
+const go = () => writeFileSync(join(flags, "go"), "");
 /** Waits for the event itself: a file that the step writes. */
 const until = async (what: () => boolean) => {
   while (!what()) await new Promise((r) => setTimeout(r, 20));
 };
-const started = () => until(() => existsSync(join(tmp, "started")));
+const started = () => until(() => existsSync(join(flags, "started")));
 
 describe("one driver per run", () => {
   it("a new run holds the lock while it runs and removes it at its end", async () => {
@@ -135,7 +139,7 @@ describe("one driver per run", () => {
 
   it("removes the lock after a failure, a stop and a refusal, so a later resume works", async () => {
     const run = await failedRun();
-    writeFileSync(join(tmp, "fail"), "");
+    writeFileSync(join(flags, "fail"), "");
     go();
     expect((await resume(run)).status).toBe("failed");
     expect(existsSync(lockFile(run))).toBe(false);
@@ -143,7 +147,7 @@ describe("one driver per run", () => {
     expect(existsSync(lockFile(run))).toBe(false);
     await expect(resumeRun({ runsDir, runId: run.runId, config: config(), from: "nope" })).rejects.toThrow('unknown step "nope"');
     expect(existsSync(lockFile(run))).toBe(false);
-    rmSync(join(tmp, "fail"));
+    rmSync(join(flags, "fail"));
     expect((await resume(run)).status).toBe("succeeded");
   });
 
