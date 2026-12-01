@@ -3762,7 +3762,7 @@ log; none calls an AI or GitHub.
 | Lock without owner | a code-area lock or a run lock is held by a run that is not running | major | more than 10 minutes |
 | Queue not moving | jobs are queued, slots are free, and nothing started | critical | 15 minutes |
 | Restart overdue | a new version is installed and the server has not restarted | major | more than 2 hours |
-| Develop is red | the tests after a merge into develop failed one after the other | critical | 2 in a row, looking back 24 hours |
+| Develop is red | the tests after merges into develop failed for several different stories in a row | critical | 2 different stories in a row, looking back 24 hours |
 | Slow step | a step took much longer than its usual time (the times kept for estimates; needs 3 earlier runs and more than 2 minutes) | minor | more than 3 times, 3 times in 24 hours |
 | Policy service failed | policy decisions said the policy was unavailable or invalid (`policy.unavailable`, `policy.invalid`) | major | 1 decision in the last hour |
 | Evidence not finalized | a run ended more than 2 minutes ago with `evidence.jsonl` but no `evidence.json`, or its stream was marked incomplete. An interrupted run (failed, with a reason that starts with "interrupted") counts only when its stream is marked incomplete | major | 1 run in the last 24 hours |
@@ -3812,8 +3812,9 @@ Notes:
 - A run inside a sub-flow step is not checked for being stuck.
 - Same step keeps failing counts runs that ended failed, not steps that failed and were fixed in
   the same run. A step that only handles another step's failure is not named.
-- Develop is red counts every test run after a merge, also several of one story, and looks back
-  `within_hours`.
+- Develop is red counts different stories, not test runs. A story is its issue (or its run, when it
+  has no issue), so one story that fails its merge tests again and again is not a finding. It
+  looks back `within_hours`.
 - A lock without owner is counted from the check that first saw it. A lock whose owner's `run.json`
   cannot be read is counted the same way.
 - Slow step compares with the newest 500 succeeded runs that finished before the last
@@ -9876,7 +9877,7 @@ agreed by turning on Hotfixes, the daily release or automatic demotion.
 | `orphan-lock` | fixes alone | a lock is held by a run that is not running (major). The server frees such markers and locks itself, at start and every minute |
 | `queue-stalled` | fixes alone | jobs are queued, slots are free, and nothing starts (critical) |
 | `restart-overdue` | fixes alone | a new version is installed and the server has not restarted (major) |
-| `develop-red` | fixes alone | the tests after a merge into `develop` fail one after the other (critical) |
+| `develop-red` | fixes alone | the tests after merges into `develop` fail for several different stories in a row (critical) |
 | `slow-step` | fixes alone | a step took much longer than usual (minor) |
 | `policy-service-failure` | fixes alone | policy decisions said the policy was unavailable or invalid (major) |
 | `evidence-finalization` | fixes alone | a run ended but its evidence has no `evidence.json`, or its stream stopped (major) |
