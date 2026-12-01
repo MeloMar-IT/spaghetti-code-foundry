@@ -712,6 +712,21 @@ steps:
 
       Split this issue into smaller issues, each small enough for one coding turn and buildable and testable on its
       own, in order. If the issue has a comment from the Spaghetti Code Foundry with a plan, use that plan for the parts.
+      === What the coding agents may run ===
+      The steps that write the code may use only this (from their permission rules):
+      - Tools: `Read`, `Edit`, `Write`, `Glob`, `Grep`
+      - Build and test tools: `./gradlew`, `gradle`, `./mvnw`, `mvn`, `npm`, `npx`, `yarn`, `pnpm`, `pytest`, `python3 -m pytest`, `python -m pytest`, `go test`, `go build`, `go vet`, `cargo`, `make`
+      - Read-only checks: `git status`, `git diff`, `git log`, `git show`, `ls`, `find`, `grep`, `cat`, `head`, `tail`, `wc`
+      - Command sets of the code steps: `images` (the installed image tools magick, sips, cwebp, dwebp, pngquant and qlmanage -t, inside the checkout only); `project_scripts` (the repository's own build and test scripts: the build and test scripts of the root package.json, with npm, pnpm or yarn)
+      They may never do this:
+      - never make CPU or memory load (busy loops, stress tools, many processes at once)
+      - never start long-running background processes (servers, watchers, daemons) that outlive a command
+      - never touch the system Keychain (securityd) or saved passwords
+      - never reach the network, unless the step allows it
+      - never run `git push` (always refused)
+      Write acceptance criteria, "Done when" and "Tests" lines only for checks these steps can run within this list. Leave out a check that needs anything else (for example a test under CPU load, or one that needs the network); say instead that a person checks it.
+      === End of what the coding agents may run ===
+
       For TOO_BIG, write the split in exactly this format so the factory can create the issues:
         ## Split
         ### ISSUE 1: <title>

@@ -3,11 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
-  deniedProgram, findOnPath, imageToolRules, installedImageTools, projectScriptRules, readGateRefusals, refusedCommand, refusedCommandReason, refusedCommandStop, stepCommands,
+  IMAGE_TOOLS, deniedProgram, findOnPath, imageToolRules, installedImageTools, projectScriptRules, readGateRefusals, refusedCommand, refusedCommandReason, refusedCommandStop, stepCommands,
 } from "../src/agents/command-allow.js";
 import { mergeRules, writable } from "../src/agents/run.js";
-import { loadFlow } from "../src/flow/load.js";
-import type { ClaudeStep } from "../src/flow/schema.js";
+import { loadFlow, parseFlow } from "../src/flow/load.js";
+import { ALLOW_COMMAND_SETS, type ClaudeStep } from "../src/flow/schema.js";
+import { buildClaudeArgs } from "../src/steps/claude.js";
 
 let tmp: string;
 let bin: string;
@@ -280,5 +281,87 @@ describe("the shipped flows", () => {
   it("the conflict prompt mentions the build scripts", () => {
     const step = loadFlow("issue-gitflow", process.cwd()).flow.steps.find((s) => s.id === "resolve_conflicts") as ClaudeStep;
     expect(step.prompt).toContain("npm run build");
+  });
+});
+
+describe("what the writers are told the agents may run", () => {
+  const START = "=== What the coding agents may run ===";
+  const END = "=== End of what the coding agents may run ===";
+  const TARGETS: Array<[string, string[]]> = [
+    ["flows/issue-gitflow.yaml", ["plan", "revise_plan", "force_split"]],
+    ["flows/issue-plan.yaml", ["plan", "revise_plan"]],
+    ["tests/fixtures/flows/issue-deliver.yaml", ["plan", "revise_plan"]],
+    ["flows/issue-code-daily.yaml", ["force_split"]],
+    ["flows/refine-round.yaml", ["round"]],
+    ["flows/repo-review.yaml", ["verify"]],
+  ];
+  const flowOf = (file: string) => parseFlow(readFileSync(file, "utf8"), file);
+  const promptOf = (file: string, id: string) => (flowOf(file).steps.find((s) => s.id === id) as ClaudeStep).prompt;
+  const blockOf = (prompt: string) => prompt.slice(prompt.indexOf(START), prompt.indexOf(END) + END.length);
+  const cells = (block: string, label: string) =>
+    [...(block.split("\n").find((l) => l.startsWith(`- ${label}:`)) ?? "").matchAll(/`([^`]+)`/g)].map((m) => m[1]);
+  const strip = (r: string) => r.replace(/^Bash\((.*)\)$/, "$1").replace(/\*$/, "").trim();
+  const generatorTools = () => {
+    const src = readFileSync("scripts/build-flows.mjs", "utf8");
+    const from = src.indexOf("const CODING_TOOLS = [");
+    const body = src.slice(from, src.indexOf("];", from));
+    return [...body.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  };
+  const reference = blockOf(promptOf("flows/issue-gitflow.yaml", "plan"));
+
+  for (const [file, ids] of TARGETS) {
+    for (const id of ids) {
+      it(`${file} ${id}: holds the block once, and the same block everywhere`, () => {
+        const p = promptOf(file, id);
+        expect(p.split(START).length - 1).toBe(1);
+        expect(p.indexOf(END)).toBeGreaterThan(p.indexOf(START));
+        for (const w of ["never make CPU or memory load", "never start long-running background processes", "never touch the system Keychain", "never reach the network", '"Done when" and "Tests" lines only for checks']) {
+          expect(p, w).toContain(w);
+        }
+        expect(blockOf(p)).toBe(reference);
+      });
+    }
+  }
+
+  it("the commands follow the permission rules, in the shipped flow and in the generator", () => {
+    const expected = (flowOf("flows/issue-gitflow.yaml").defaults?.allowed_tools ?? []).map(strip);
+    expect(expected.length).toBeGreaterThan(5);
+    expect(generatorTools().map(strip)).toEqual(expected);
+    const found = [...cells(reference, "Tools"), ...cells(reference, "Build and test tools"), ...cells(reference, "Read-only checks")];
+    expect([...found].sort()).toEqual([...expected].sort());
+    expect(new Set(found).size).toBe(found.length);
+  });
+
+  it("the command sets follow the schema and the code steps", () => {
+    const line = reference.split("\n").find((l) => l.startsWith("- Command sets of the code steps:")) ?? "";
+    const names = line.split(";").map((part) => /`([^`]+)`/.exec(part)?.[1]);
+    expect(names).toEqual([...ALLOW_COMMAND_SETS]);
+    for (const f of ["flows/issue-gitflow.yaml", "flows/issue-code-daily.yaml"]) {
+      expect((flowOf(f).steps.find((s) => s.id === "implement") as ClaudeStep).allow_commands).toEqual([...ALLOW_COMMAND_SETS]);
+    }
+    // The image words must name exactly the commands of the real permission rules, in order: a removed or added tool fails.
+    const documented = /the installed image tools (.*?), inside the checkout only/.exec(line)?.[1];
+    const commands = imageToolRules([...IMAGE_TOOLS]).map((r) => r.replace(/^Bash\((.*)\)$/, "$1").replace(/ \*$/, ""));
+    const phrase = commands.length > 1 ? `${commands.slice(0, -1).join(", ")} and ${commands[commands.length - 1]}` : commands.join("");
+    expect(documented).toBe(phrase);
+    expect(line).toContain("package.json");
+  });
+
+  it("every always-refused rule shows up as a never", () => {
+    const args = buildClaudeArgs({ prompt: "x", cwd: ".", logFile: "l" });
+    const rules = args[args.indexOf("--disallowedTools") + 1].split(",");
+    expect(rules.length).toBeGreaterThan(0);
+    for (const r of rules) expect(reference).toContain(`never run \`${strip(r)}\``);
+  });
+
+  it("a story about a flaky test under load still gets the block in the daily split prompt", () => {
+    const raw = promptOf("flows/issue-code-daily.yaml", "force_split");
+    const p = raw.replace("{{steps.pull_ticket.output}}", "Flaky test under load: with 16 busy CPU loops running alongside, the suite passes 10 times out of 10");
+    expect(p).toContain("never make CPU or memory load");
+    expect(p).toContain('"Done when" and "Tests" lines only for checks');
+  });
+
+  it("the steps that write the code do not hold the block", () => {
+    for (const id of ["implement", "review_1", "docs"]) expect(promptOf("flows/issue-gitflow.yaml", id), id).not.toContain(START);
   });
 });
