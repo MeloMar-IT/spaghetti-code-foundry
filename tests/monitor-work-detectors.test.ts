@@ -3,7 +3,8 @@ import { invalidRepairClasses, isRepairClass, REPAIRS } from "../src/monitor/rep
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
-import { saveRun, type RunSummary, type StepRecord } from "../src/engine/state.js";
+import { saveRun, testLeftoversOf, type RunBrief, type RunSummary, type StepRecord } from "../src/engine/state.js";
+import { testRunsOf } from "../src/monitor/monitor.js";
 import { buildHistory } from "../src/estimate.js";
 import { runDetectors, type ActiveRun, type DetectorInput, type IssueListInput } from "../src/monitor/detectors.js";
 import type { IssueRecord } from "../src/queue/issue-list.js";
@@ -540,6 +541,51 @@ describe("a chain that can never start", () => {
   });
 });
 
+describe("test leftovers", () => {
+  const DAY = 24 * HOUR;
+  const checked = (days: number, processes: number, repo = "acme/app") => ({ repo, at: NOW.getTime() - days * DAY, processes, steps: processes ? ["run_tests"] : [] });
+
+  it("finds a repository whose 3 newest checked runs left processes behind, also across many days", () => {
+    const f = find("test-leftovers", { testRuns: [checked(9, 1), checked(1, 2), checked(5, 3), checked(12, 0)] });
+    expect(f).toHaveLength(1);
+    expect(f[0]).toMatchObject({ severity: "minor", about: "project", repo: "acme/app", fingerprint: "test-leftovers|acme/app", evidence: { counts: { runs_in_a_row: 3, processes: 6 }, steps: ["run_tests"] } });
+  });
+
+  it("is quiet after 2 in a row, when the newest left none, and for a repository that has been quiet for a month", () => {
+    expect(find("test-leftovers", { testRuns: [checked(1, 1), checked(2, 1), checked(3, 0), checked(4, 1)] })).toEqual([]);
+    expect(find("test-leftovers", { testRuns: [checked(1, 0), checked(2, 1), checked(3, 1), checked(4, 1)] })).toEqual([]);
+    expect(find("test-leftovers", { testRuns: [checked(31, 1), checked(32, 1), checked(33, 1)] })).toEqual([]);
+    expect(find("test-leftovers", {})).toEqual([]);
+  });
+
+  it("keeps repositories apart", () => {
+    const f = find("test-leftovers", { testRuns: [checked(1, 1), checked(2, 1), checked(1, 1, "acme/web"), checked(2, 1, "acme/web"), checked(3, 1, "acme/web")] });
+    expect(f.map((x) => x.repo)).toEqual(["acme/web"]);
+  });
+
+  const step = (leftovers?: StepRecord["leftovers"], id = "run_tests") => rec({ id, ...(leftovers ? { leftovers } : {}) });
+  const left = (stopped: number, more: object = {}) => ({ stopped, kept: 0, programs: [], ...more });
+
+  it("takes from a run's steps whether it left processes, and says nothing when that is not known", () => {
+    expect(testLeftoversOf([step()])).toBeUndefined();
+    expect(testLeftoversOf([step(left(0), "baseline_tests"), step(left(2))])).toMatchObject({ processes: 2, steps: ["run_tests"] });
+    expect(testLeftoversOf([step(left(0))])).toMatchObject({ processes: 0 });
+    // not checked completely, or only stopped at a time limit: neither clean nor left behind
+    expect(testLeftoversOf([step(left(0)), step(left(0, { unchecked: true }))])).toBeUndefined();
+    expect(testLeftoversOf([step(left(3, { atLimit: 3 }))])).toBeUndefined();
+    expect(testLeftoversOf([step(left(1, { unchecked: true }))])).toMatchObject({ processes: 1 });
+  });
+
+  it("is made from the run list: ended runs of a GitHub repository, of any age", () => {
+    const brief = (over: Partial<RunBrief>) => ({ status: "succeeded", githubRepo: "acme/app", testLeftovers: { at: 1, processes: 1, steps: [] }, ...over }) as RunBrief;
+    const out = testRunsOf([
+      brief({}), brief({ status: "failed" }), brief({ status: "cancelled" }), brief({ status: "running" }), brief({ status: "waiting" }),
+      brief({ githubRepo: "owner/repo" }), brief({ githubRepo: undefined }), brief({ testLeftovers: undefined }),
+    ]);
+    expect(out).toEqual([{ repo: "acme/app", at: 1, processes: 1, steps: [] }, { repo: "acme/app", at: 1, processes: 1, steps: [] }]);
+  });
+});
+
 describe("repair classes", () => {
   it("every detector and every automatic repair has a valid class", () => {
     expect(invalidRepairClasses(detectorInfo())).toEqual([]);
@@ -551,9 +597,9 @@ describe("repair classes", () => {
     expect(invalidRepairClasses([{ name: "a", repair: "auto" }, { name: "b" }, { name: "c", repair: "maybe" }])).toEqual(["b", "c"]);
   });
 
-  it("the ask detectors are exactly the four of the rule", () => {
+  it("the ask detectors are exactly the five of the rule", () => {
     const info = detectorInfo();
-    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["dead-chain", "repeated-tool-denial", "self-update", "skill-source-check"]);
+    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["dead-chain", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
     expect(info.find((d) => d.name === "detector-failed")!.repair).toBe("auto");
   });
 
@@ -576,8 +622,8 @@ describe("repair classes", () => {
 describe("descriptions", () => {
   it("every detector has a unique name and a description of two sentences, at most 240 characters", () => {
     const info = detectorInfo();
-    expect(info).toHaveLength(24); // 21 (with the 5 SLO detectors), the self-update and memory detectors and the skill source check
-    expect(new Set(info.map((d) => d.name)).size).toBe(24);
+    expect(info).toHaveLength(25); // 22 (with the 5 SLO detectors), the self-update and memory detectors and the skill source check
+    expect(new Set(info.map((d) => d.name)).size).toBe(25);
     expect(info.map((d) => d.name)).toContain("skill-source-check");
     expect(info.map((d) => d.name)).toContain("detector-failed");
     for (const d of info) {

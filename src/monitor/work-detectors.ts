@@ -434,7 +434,44 @@ const deadChain: Detector = {
   },
 };
 
-export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, labelMismatch, waitingUnlisted, deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep];
+/** This many checked runs of a repository in a row left processes behind: it is the tests, not one bad run. */
+const LEFTOVER_RUNS = 3;
+/** A repository whose newest checked run is older than this is not reported any more: nothing new can end its streak. */
+const LEFTOVER_MAX_AGE = 30 * 24 * HOUR;
+
+const testLeftovers: Detector = {
+  name: "test-leftovers",
+  repair: "ask",
+  description: "The tests of a repository left processes running after they ended, in several runs in a row. The Foundry stops them each time, but they slow every run on the machine until the tests end what they start.",
+  run({ now, testRuns }) {
+    const byRepo = new Map<string, NonNullable<typeof testRuns>>();
+    for (const r of testRuns ?? []) {
+      const list = byRepo.get(r.repo);
+      if (list) list.push(r);
+      else byRepo.set(r.repo, [r]);
+    }
+    const out: FindingInput[] = [];
+    for (const [repo, list] of byRepo) {
+      list.sort((a, b) => b.at - a.at);
+      const clean = list.findIndex((x) => x.processes === 0);
+      const streak = list.slice(0, clean < 0 ? list.length : clean);
+      if (streak.length < LEFTOVER_RUNS || now.getTime() - streak[0]!.at > LEFTOVER_MAX_AGE) continue;
+      const processes = streak.reduce((n, x) => n + x.processes, 0);
+      out.push({
+        detector: "test-leftovers",
+        fingerprint: `test-leftovers|${repo}`,
+        severity: "minor",
+        summary: `The tests left processes running in ${streak.length} runs in a row in ${repo}; the Foundry stopped ${processes} of them.`,
+        evidence: { counts: { runs_in_a_row: streak.length, processes }, times: latest(streak.map((x) => x.at)), steps: uniq(streak.flatMap((x) => x.steps)), repos: [repo] },
+        about: "project",
+        repo,
+      });
+    }
+    return out;
+  },
+};
+
+export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, labelMismatch, waitingUnlisted, deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep, testLeftovers];
 
 export const ALL_DETECTORS: Detector[] = [...DETECTORS, ...WORK_DETECTORS, ...SLO_DETECTORS];
 

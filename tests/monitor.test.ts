@@ -65,6 +65,16 @@ describe("monitor", () => {
     expect(loadFindings(file).findings.length).toBeGreaterThan(1);
   });
 
+  it("reports 3 leaking runs in a row that lie days apart, outside every look-back", async () => {
+    const day = 24 * 60 * MIN;
+    for (const days of [9, 6, 3]) {
+      const at = ago(days * day);
+      makeRun({ status: "succeeded", reason: undefined, startedAt: at, finishedAt: at, history: [{ id: "run_tests", type: "shell", visit: 1, ok: true, output: "", startedAt: at, durationMs: 1, logFile: "x", leftovers: { stopped: 1, kept: 0, programs: ["sleep"] } }] as never });
+    }
+    await monitor().tick();
+    expect(loadFindings(file).findings.filter((f) => f.detector === "test-leftovers")).toMatchObject([{ fingerprint: "test-leftovers|acme/app", evidence: { counts: { runs_in_a_row: 3, processes: 3 } } }]);
+  });
+
   describe("locksFreed", () => {
     const orphan = (repo: string) => ({ detector: "orphan-lock", fingerprint: `orphan-lock|area|${repo}`, severity: "major" as const, summary: "s", evidence: {}, about: "foundry" as const, firstSeen: ago(MIN), lastSeen: ago(MIN), count: 1, gone: false });
     const state = () => loadFindings(file).findings.find((f) => f.fingerprint === "orphan-lock|area|a/b")!;

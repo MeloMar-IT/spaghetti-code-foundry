@@ -1,6 +1,6 @@
 import type { MonitorConfig, WatcherConfig } from "../config.js";
 import type { DurationHistory } from "../estimate.js";
-import type { RunSummary } from "../engine/state.js";
+import type { RunLeftovers, RunSummary } from "../engine/state.js";
 import { cleanLine, errorKind, explainError, GITHUB_LIMIT_RE, NOT_EXPLAINED } from "../errors.js";
 import { classifyFailure, failedIndex } from "../failure.js";
 import type { RateReading } from "../github.js";
@@ -61,6 +61,8 @@ export interface DetectorInput {
   measures?: MeasuredRun[];
   /** The evidence files of the runs that ended within the SLO windows. */
   evidence?: EvidenceState[];
+  /** Every ended run whose tests were checked for processes left behind, of any age: "in a row" is not bound to a time window. */
+  testRuns?: ({ repo: string } & RunLeftovers)[];
 }
 
 /** A saved issue list of a repository that enabled issue watchers check (for `dead-chain`). */
