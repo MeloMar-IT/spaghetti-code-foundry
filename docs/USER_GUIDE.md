@@ -4587,6 +4587,37 @@ story by itself. The prompts of these steps stay under their size limits. The se
 once in `scripts/build-flows.mjs` (`TEST_RULES`) and is generated into `flows/issue-gitflow.yaml` and
 `flows/issue-code-daily.yaml`.
 
+#### Test rules and time budget for coding steps
+
+The `implement` step and both reviews (`review_1`, `review_2`) get the same "Rules for tests" section
+as the fix steps. The reviews also check the new and changed tests against it.
+
+Before each review, the Foundry runs every new or changed test file alone and compares its time with
+the budget. This check has its own step (`test_budget_1`, `test_budget_2`) and never stops a story:
+
+- **Over the budget.** A file slower than `test_file_budget_sec` (default `20` seconds) gets a
+  medium point in the review. The fix is to make the test faster, or to add a comment line in the
+  file that starts with `test-budget:` and says why it needs the time, for example
+  `// test-budget: starts a real database once` (`#` in Python). A reason the reviewer finds clearly
+  wrong is still a point.
+- **Not checked.** When a file cannot be timed alone, the step says so in one line and the review
+  goes on. Go runs a whole package, so its files are not timed. Gradle and Maven files are timed only
+  from a new test report that names the file. Measuring stops after 3000 seconds; the files after
+  that are listed as not measured.
+- **Cost.** Each file runs once more before its review, in a test slot, so the check takes time and
+  a slot like any other test run.
+
+The settings are variables of `issue-gitflow` and `issue-code-daily`, with a label and help text on
+the settings page:
+
+- `test_rules` (default `yes`): `no` turns off the "Rules for tests" section. The time budget still
+  applies.
+- `test_file_budget_sec` (default `20`): the budget in seconds. `0` turns off the budget.
+- `propose_testing_doc` (default `yes`): when the repository has no `docs/TESTING.md`, the story
+  report shows a short template for one. `no` turns the template off.
+
+A repository that has `docs/TESTING.md` follows it where it differs from the Foundry's rules.
+
 #### A red base branch
 
 When the tests on the base branch fail, every new story would stop at the same place. The Foundry
