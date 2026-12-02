@@ -5433,6 +5433,16 @@ is kept as `monitor-repairs.1.jsonl`); a damaged or missing file gives an empty 
 
 Off by default, because it lets merged code run on this machine without a person looking. For a Foundry that runs from a git checkout of its own repository. Switch it on in **Settings** (Admin view: **Administration**, then **Settings** under **System**), section **Safety**, with the checkbox **Self-update**, and name the repository in **Repository the Foundry may update from** (`self_update: { enabled: true, repo: owner/name }` in `config.yaml`). After upgrading, stop and start the Foundry once, so that it can go back after a bad update.
 
+**Update channels.** The setting **Update channel** (`self_update.channel`) picks which commits this Foundry takes:
+
+- **early** follows the newest commit of `main`, as before. After each commit has run for 24 hours of running time without a rollback and without a finding from the monitor about the Foundry itself (policy service failure, evidence not finalized, or a slow step), it publishes a signed "good" note for that commit. A rollback or such a finding publishes a "bad" note. Running time counts only while the monitor is up and its last good check is recent; a gap longer than 2 minutes does not count.
+- **stable** takes only the newest commit of `main` that has a good note and no bad note. A commit marked bad is skipped, and the Foundry waits for the next commit with a good note. The health line says "this Foundry takes the stable channel" while it waits.
+- **automatic** (the default when the setting is not set) is **early** when the GitHub login of the Foundry can push to `self_update.repo`, and **stable** otherwise. A login that can push is the one that can start the workflow that publishes the notes.
+
+The notes are signed with GitHub build attestation by the workflow `.github/workflows/release-note.yml` of the repository, and kept as assets of the prerelease `update-notes`. The workflow must be on `main` before any note can be published. A **stable** install checks the note again right before an install. An install whose login cannot push now takes only commits with a good note: set `self_update.channel: early` in `config.yaml` to keep the old behaviour.
+
+To mark a commit bad by hand, for example after a release that broke in a way no check catches, run `scf update mark-bad <commit>` (7 to 40 hex characters). It asks the workflow for a bad note; the note appears on `update-notes` within a few minutes. A bad note always wins over a good note for the same commit.
+
 Every 5 minutes it checks, in this order, and stops at the first reason that applies (the health line shows it):
 
 1. The record `self-update.json` can be read, and no earlier go-back failed.

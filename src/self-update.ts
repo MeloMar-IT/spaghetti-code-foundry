@@ -4,9 +4,14 @@ import { githubKey, tryParseRepoUrl } from "./auth/repo-url.js";
 import { loadRepoVars, type SelfUpdateConfig } from "./config.js";
 import { redactText } from "./credentials/redact.js";
 import { cleanLine } from "./errors.js";
+import { findingsFile } from "./monitor/findings.js";
 import type { UpdateStoryResult } from "./monitor/update-story.js";
 import { loadSensitiveRetry, recordRepair } from "./monitor/repair-log.js";
 import { diagnoseStep, type Diagnosis } from "./self-tests.js";
+import {
+  COUNT_EVERY_MS, ChannelResolver, NoteChecker, candidates, channelFileFor, ghChannel, isMarkedBad, loadChannelRecord, monitorFresh, observeFiles, publishVerdicts,
+  type Channel, type ChannelGh,
+} from "./self-update-channel.js";
 import {
   SELF_UPDATE_SLOT_WAIT_SEC, TESTED_DIR, detectTestCmd, failingTests, hung, lastAttempt, releaseRecord, slotPostponed, slotStep, updaterCmds,
 } from "./self-update-tests.js";
@@ -32,7 +37,8 @@ const RETRY_WAIT_MS = 20 * 60_000;
 export const MAX_STORY_WAIT_MS = 6 * 3_600_000;
 
 export type UpdateReason = "broken_state" | "needs_repair" | "not_git" | "unsupervised" | "wrong_repo" | "unreachable"
-  | "not_main" | "local_changes" | "no_fast_forward" | "failed_before" | "building" | "runs" | "retry_wait" | "slot_wait" | "calm_wait" | "needs_restart" | "restart_wait";
+  | "not_main" | "local_changes" | "no_fast_forward" | "failed_before" | "building" | "runs" | "retry_wait" | "slot_wait" | "calm_wait" | "needs_restart" | "restart_wait"
+  | "no_good_release" | "notes_unreadable" | "marked_bad";
 
 /** An active run that makes no progress: it waits for a code-area lock, or nothing of it changed for a long time. */
 export interface StuckRun {
@@ -65,7 +71,12 @@ export interface UpdaterOptions {
   projectTestCmds?: () => readonly string[];
   /** How many test slots the tests of an update share with the other test runs (1 or more). Default 2. */
   testSlots?: () => number;
+  /** When the monitor's last good check ran. Without it, no running time counts for a good note. */
+  monitorOkAt?: () => Date | undefined;
   // for tests:
+  channelGh?: ChannelGh;
+  findingsFile?: string;
+  channelFile?: string;
   testCmd?: (cwd: string) => Promise<string | undefined> | string | undefined;
   slot?: { waitSec?: number; slots?: number; pollMs?: number; silenceSec?: number } | false;
   dir?: string;
@@ -144,17 +155,87 @@ export class SelfUpdater {
   /** Why the last postponed tests did not start, and how long they waited. */
   private postponed = { cause: "no test slot came free", waitedMs: 0 };
 
+  private channelGh: ChannelGh;
+  private channels: ChannelResolver;
+  private notes: NoteChecker;
+  private channelFile: string;
+  private channelSaid?: Channel;
+  private blindSaid = false;
+  /** The last look at the running version, and the last try to publish verdicts. */
+  private observedAt?: number;
+  private publishedAt?: number;
+
   constructor(private o: UpdaterOptions) {
     this.dir = o.dir ?? foundryDir();
     this.file = o.file ?? updateFile();
     this.steps = o.steps ?? DEFAULT_STEPS;
     this.version = readVersion(this.dir);
+    this.channelGh = o.channelGh ?? ghChannel();
+    this.channels = new ChannelResolver(this.channelGh, () => this.now());
+    this.notes = new NoteChecker(this.channelGh, () => this.now(), (m) => this.say(m));
+    this.channelFile = o.channelFile ?? channelFileFor(this.file);
   }
 
   start(): void {
     this.stopped = false;
-    this.timer = setInterval(() => void this.tick(), this.o.everyMs ?? 15_000);
+    this.observe();
+    // apart from the round: a build and test can hold a round for a long time
+    this.timer = setInterval(() => {
+      this.observe();
+      void this.tick();
+    }, this.o.everyMs ?? 15_000);
     this.timer.unref();
+  }
+
+  /** Judges the running version for its update note (at most once a minute). Synchronous; never throws. */
+  observe(): void {
+    try {
+      const cfg = this.o.config();
+      if (!cfg.enabled || !cfg.repo || !this.version) {
+        this.observedAt = undefined;
+        return;
+      }
+      const now = this.now();
+      if (this.observedAt !== undefined && now - this.observedAt < COUNT_EVERY_MS) return;
+      // the first look of a process adds no time
+      const elapsedMs = this.observedAt === undefined ? 0 : now - this.observedAt;
+      this.observedAt = now;
+      const monitorOkAt = this.o.monitorOkAt?.();
+      // the channel is known after the first round; until then nothing is judged (a stable install never counts running time)
+      const early = this.channels.known(cfg) === "early";
+      const record = observeFiles({
+        file: this.channelFile, findingsFile: this.o.findingsFile ?? findingsFile(), commit: this.version.commit,
+        state: loadUpdateState(this.file).state, monitorOkAt, elapsedMs, now, early,
+      });
+      const blind = !!record.trial && elapsedMs > 0 && !monitorFresh(monitorOkAt, now) && early;
+      if (blind && !this.blindSaid) this.say("self-update: no running time counts for a good note: the monitor is off or its last good check is too old");
+      this.blindSaid = blind;
+    } catch (e) {
+      this.say(`self-update: the running version could not be judged (${this.safe(String((e as Error)?.message ?? e)).slice(0, 120)})`);
+    }
+  }
+
+  private async channel(cfg: SelfUpdateConfig): Promise<Channel> {
+    const { channel, why } = await this.channels.resolve(cfg);
+    if (channel !== this.channelSaid) {
+      this.channelSaid = channel;
+      this.say(`self-update: this Foundry takes the ${channel} channel (${why})`);
+    }
+    return channel;
+  }
+
+  /** On `early`: sends the verdicts that are due. Never throws. */
+  private async publishDue(): Promise<void> {
+    const cfg = this.o.config();
+    const now = this.now();
+    if (!cfg.repo || (this.publishedAt !== undefined && now - this.publishedAt < (this.o.checkEveryMs ?? CHECK_EVERY_MS))) return;
+    this.publishedAt = now;
+    if (!loadChannelRecord(this.channelFile).pending.length) return;
+    if ((await this.channels.resolve(cfg)).channel !== "early" || this.stopped) return;
+    await publishVerdicts({
+      file: this.channelFile, repo: cfg.repo, gh: this.channelGh, now: () => this.now(),
+      go: () => !this.stopped && this.o.config().enabled, say: (m) => this.say(m),
+    });
   }
 
   stop(): void {
@@ -235,6 +316,11 @@ export class SelfUpdater {
     // before the early returns below: neither a drain that waits nor the time between two checks may delay a bug story
     if (cfg.enabled && cfg.repo && this.o.fileStory) {
       await this.reportDue();
+      if (this.stopped) return;
+      cfg = this.o.config();
+    }
+    if (cfg.enabled && cfg.repo) {
+      await this.publishDue();
       if (this.stopped) return;
       cfg = this.o.config();
     }
@@ -472,7 +558,7 @@ export class SelfUpdater {
     this.runsCommit = undefined;
     const { state } = loadUpdateState(this.file);
     const text = this.text(reason, commit, state.failed);
-    this.update = { waiting: ["not_main", "local_changes", "no_fast_forward", "failed_before", "building", "runs", "retry_wait", "slot_wait", "calm_wait", "needs_restart", "restart_wait"].includes(reason), ...(commit ? { commit } : {}), text };
+    this.update = { waiting: ["not_main", "local_changes", "no_fast_forward", "failed_before", "building", "runs", "retry_wait", "slot_wait", "calm_wait", "needs_restart", "restart_wait", "no_good_release", "marked_bad"].includes(reason), ...(commit ? { commit } : {}), text };
     const key = `${reason}|${commit ?? ""}`;
     if (key !== this.lastLogged) this.say(`self-update: ${text}`);
     this.lastLogged = key;
@@ -517,6 +603,9 @@ export class SelfUpdater {
       case "calm_wait": return `An update is waiting (${sha}): it did not start in time on a busy machine; it is installed again once the machine is calm.`;
       case "needs_restart": return `An update is waiting (${sha}): stop and start the Foundry once, so that it can try this update again.`;
       case "restart_wait": return `An update is waiting (${sha}): a restart at a safe moment waits; it is built and tested after that restart.`;
+      case "no_good_release": return `An update is waiting (${sha}): this Foundry takes the stable channel, and no newer commit of main has run well on an early install yet.`;
+      case "notes_unreadable": return `Self-update does nothing: the update notes of ${repo} could not be read.`;
+      case "marked_bad": return `An update is waiting (${sha}): it was marked bad, so it is not installed; the Foundry waits for the next commit that ran well on an early install.`;
       case "slot_wait":
         return `An update is waiting (${sha}): its tests did not start, because ${this.postponed.cause} (waited ${spell(this.postponed.waitedMs)}). The Foundry tries again at a later check; this is not a failed try.`;
       case "failed_before": {
@@ -550,6 +639,7 @@ export class SelfUpdater {
     const name = origin.ok ? (this.o.originRepo ?? ((u: string) => tryParseRepoUrl(u)?.github))(origin.out) : undefined;
     if (!name || githubKey(name) !== githubKey(repo)) return blocked("wrong_repo");
 
+    const stable = (await this.channel({ ...this.o.config(), repo })) === "stable";
     const ls = await git(this.dir, ["ls-remote", "origin", "refs/heads/main"]);
     const tip = /^([0-9a-f]{40})\s+refs\/heads\/main$/m.exec(ls.out)?.[1];
     if (!ls.ok || !tip) {
@@ -566,8 +656,9 @@ export class SelfUpdater {
     // a first failed start (with a good go-back) does not block the commit
     const final = (c: string) => state.failed?.commit === c
       && !(state.failed.stage === "start" && state.failed.backOk !== false && (state.failed.startTries ?? 1) < START_TRIES && this.startRetry());
-    if (unguarded(tip)) return blocked("needs_restart", tip);
-    if (final(tip)) return blocked("failed_before", tip);
+    // on `stable` the tip is not what is installed: these are asked about the commit that is picked below
+    if (!stable && unguarded(tip)) return blocked("needs_restart", tip);
+    if (!stable && final(tip)) return blocked("failed_before", tip);
 
     const fetched = await git(this.dir, ["fetch", "--quiet", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"]);
     const got = fetched.ok ? await git(this.dir, ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/main^{commit}"]) : undefined;
@@ -575,18 +666,65 @@ export class SelfUpdater {
       this.say(`self-update: main could not be fetched (${this.safe(fetched.out).slice(0, 200)})`);
       return blocked("unreachable");
     }
-    const commit = got.out; // what was fetched is what is tested and installed (main may have moved since ls-remote)
+    let commit = got.out; // what was fetched is what is tested and installed (main may have moved since ls-remote)
     if (commit === head) return { kind: "none" };
-    if (unguarded(commit)) return blocked("needs_restart", commit);
-    if (final(commit)) return blocked("failed_before", commit);
+    if (!stable && unguarded(commit)) return blocked("needs_restart", commit);
+    if (!stable && final(commit)) return blocked("failed_before", commit);
     if (!(await git(this.dir, ["merge-base", "--is-ancestor", head, commit])).ok) return blocked("no_fast_forward", commit);
     // main moved on past a tested commit that it still contains: that one is installed first
-    const t = state.tested?.commit;
+    let t = state.tested?.commit;
+    if (stable) {
+      const picked = await this.pickStable(repo, head, commit, t);
+      if ("reason" in picked) return blocked(picked.reason, picked.commit);
+      commit = picked.commit;
+      t = picked.tested;
+      if (unguarded(commit)) return blocked("needs_restart", commit);
+      if (final(commit)) return blocked("failed_before", commit);
+    }
     if (t && t !== commit && t !== head && state.failed?.commit !== t
       && (await git(this.dir, ["merge-base", "--is-ancestor", head, t])).ok
       && (await git(this.dir, ["merge-base", "--is-ancestor", t, commit])).ok) return { kind: "ready", commit: t, head, tip: commit };
     if (state.retry?.commit === commit && this.waitLeft(state.retry.at) > 0) return blocked("retry_wait", commit);
     return state.tested?.commit === commit ? { kind: "ready", commit, head } : { kind: "stage", commit, try: state.retry?.commit === commit ? state.retry.tries + 1 : 1 };
+  }
+
+  /**
+   * What a `stable` install takes of `head..tip`: the newest commit with a verified good note and no bad note. `tested` is returned
+   * only when the saved tested commit passes the same check.
+   */
+  private async pickStable(repo: string, head: string, tip: string, tested?: string): Promise<{ commit: string; tested?: string } | { reason: UpdateReason; commit: string }> {
+    // no count limit: a good commit may be far behind the tip
+    const list = await git(this.dir, ["rev-list", "--topo-order", "--ancestry-path", `${head}..${tip}`]);
+    if (!list.ok) return { reason: "unreachable", commit: tip };
+    let names: string[];
+    try {
+      names = await this.channelGh.noteNames(repo);
+    } catch (e) {
+      this.say(`self-update: the update notes could not be read (${this.safe(String((e as Error)?.message ?? e)).slice(0, 200)})`);
+      return { reason: "notes_unreadable", commit: tip };
+    }
+    const ahead = list.out.split("\n").filter(Boolean);
+    const good = candidates(ahead, names);
+    const commit = await this.notes.first(repo, good);
+    if (!commit) {
+      return tested && ahead.includes(tested) && isMarkedBad(names, tested) ? { reason: "marked_bad", commit: tested } : { reason: "no_good_release", commit: tip };
+    }
+    const usable = tested && good.includes(tested) && (await this.notes.first(repo, [tested])) === tested;
+    return { commit, ...(usable ? { tested } : {}) };
+  }
+
+  /** On `stable`, right before the install: the notes are read and the good note is verified once more. */
+  private async noLongerGood(commit: string, repo: string): Promise<UpdateReason | undefined> {
+    if ((await this.channel(this.o.config())) !== "stable") return undefined;
+    let names: string[];
+    try {
+      names = await this.channelGh.noteNames(repo);
+    } catch {
+      return "notes_unreadable";
+    }
+    if (isMarkedBad(names, commit)) return "marked_bad";
+    if (!candidates([commit], names).length || !(await this.notes.verify(repo, commit)).ok) return "no_good_release";
+    return undefined;
   }
 
   private safe(text: string): string {
@@ -804,6 +942,9 @@ export class SelfUpdater {
 
   /** The reason when something the check relied on is no longer true: setting, origin, branch, changes, HEAD, the commit itself. */
   private async changed(commit: string, head: string, repo: string): Promise<UpdateReason | undefined> {
+    // first: it asks GitHub, and the checks of the checkout below must be the last before the journal
+    const refused = await this.noLongerGood(commit, repo);
+    if (refused) return refused;
     const cfg = this.o.config();
     if (!cfg.enabled || cfg.repo !== repo) return "wrong_repo";
     const origin = await git(this.dir, ["remote", "get-url", "origin"]);
@@ -823,6 +964,7 @@ export class SelfUpdater {
       // The check was a while ago (git calls, the idle test): everything it relied on must still hold, right before the journal.
       const changed = await this.changed(commit, from, repo);
       if (changed) return this.block(changed, commit);
+      if (this.stopped) return;
       if (!updateState((s) => { s.pending = { from, to: commit, phase: "apply" }; }, this.file)) return;
       const pending = { from, to: commit, phase: "apply" as const };
       const back = async (lines?: string[]) => {

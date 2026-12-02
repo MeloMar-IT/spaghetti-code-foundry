@@ -1,0 +1,70 @@
+name: Release note
+
+# A signed note on how a commit of main ran: "good" (24 hours on an early install) or "bad". Stable installs of the Foundry only
+# take a commit with a good note and no bad note. The notes are assets of the prerelease "update-notes".
+# No concurrency group: GitHub cancels an older pending run of a group, and its note would be lost.
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: The commit of main (40 hex characters)
+        required: true
+        type: string
+      verdict:
+        description: How it ran
+        required: true
+        type: choice
+        options: [good, bad]
+
+permissions: {}
+
+jobs:
+  note:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      COMMIT: ${{ inputs.commit }}
+      VERDICT: ${{ inputs.verdict }}
+      REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Check the inputs
+        run: |
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "not a full commit"; exit 1; }
+          [[ "$VERDICT" == good || "$VERDICT" == bad ]] || { echo "not a verdict"; exit 1; }
+          git merge-base --is-ancestor "$COMMIT" HEAD || { echo "the commit is not on main"; exit 1; }
+      - name: Write the note
+        run: |
+          node -e '
+            const { COMMIT: commit, VERDICT: verdict, REPO: repo } = process.env;
+            const note = { version: 1, repo, commit, verdict, at: new Date().toISOString() };
+            require("node:fs").writeFileSync(`note-${commit}-${verdict}.json`, JSON.stringify(note) + "\n");
+          '
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: note-${{ inputs.commit }}-${{ inputs.verdict }}.json
+      - name: Upload the note
+        run: |
+          gh release view update-notes >/dev/null 2>&1 \
+            || gh release create update-notes --prerelease --latest=false --title "Update notes" --notes "Signed notes on how versions ran. Used by the self-update." \
+            || gh release view update-notes >/dev/null
+          gh release upload update-notes "note-$COMMIT-$VERDICT.json" --clobber
+      - name: Keep the newest 200 good notes (bad notes are never removed)
+        run: |
+          ids=$(gh api "repos/$REPO/releases/tags/update-notes" \
+            --jq '[.assets[] | select(.name | test("^note-[0-9a-f]{40}-good[.]json$"))] | sort_by(.created_at) | reverse | .[200:] | .[].id')
+          for id in $ids; do
+            if ! err=$(gh api -X DELETE "repos/$REPO/releases/assets/$id" 2>&1); then
+              case "$err" in
+                *"HTTP 404"*) echo "already gone: $id" ;;
+                *) echo "$err"; exit 1 ;;
+              esac
+            fi
+          done
