@@ -67,6 +67,33 @@ describe("make a story now", () => {
     expect(records).toEqual([expect.objectContaining({ event: "story-made", by: "admin-1", fingerprint: "restart-loop|a" })]);
   });
 
+  describe("for a heavy test file", () => {
+    const FP = "slow-test-file|acme/app|tests/a.test.ts";
+    const slow = () => [finding("a", { detector: "slow-test-file", fingerprint: FP })];
+    const ask = () => reporter().storyNow(slow(), FP, now(), "admin-1", (f) => saved.push(f));
+    const open = (n: number, body = "another story") => issue(n, "none", { body, labels: [{ name: "enhancement" }] });
+    const many = (n: number) => Array.from({ length: n }, (_, i) => open(i + 1));
+
+    it("makes it with only the enhancement label", async () => {
+      expect(await ask()).toMatchObject({ ok: true, made: true });
+      expect(gh.createdBodies()[0]!.labels).toEqual(["enhancement"]);
+      expect(gh.ghLog()).toContain("labels=enhancement");
+      expect(gh.ghLog()).not.toContain("labels=bug");
+    });
+
+    it("finds an open one beyond the first page", async () => {
+      gh.setBugIssues([...many(100), open(150, markerFor(FP))]);
+      expect(await ask()).toMatchObject({ ok: true, made: false, issue: 150 });
+      expect(gh.createdBodies()).toEqual([]);
+    });
+
+    it("makes none when not every open story can be searched", async () => {
+      gh.setBugIssues(many(1000));
+      expect(await ask()).toEqual({ ok: false, code: "incomplete" });
+      expect(gh.createdBodies()).toEqual([]);
+    }, 20_000);
+  });
+
   it("makes a story for a minor finding seen on one day, and ignores the limits", async () => {
     found = [finding("a", { severity: "minor" }), finding("b", { report: { repo: TARGET, issue: 5, url: "u", at: T0.toISOString(), seen: 1 } })];
     expect(await press(reporter())).toMatchObject({ ok: true, made: true });
@@ -117,6 +144,52 @@ describe("make a story now", () => {
     report_to = undefined;
     expect(await press(reporter())).toEqual({ ok: false, code: "no_target" });
     expect(gh.ghLog()).not.toContain("gh api");
+  });
+
+  describe("a finding that asks first and has a story", () => {
+    const old = (over: Record<string, unknown> = {}) => ({ repo: TARGET, issue: 101, url: "u", at: T0.toISOString(), seen: 1, closedAt: T0.toISOString(), ...over });
+    const closed: Partial<FakeIssue> = { state: "closed", state_reason: "completed", closed_at: T0.toISOString() };
+    const chain = (over: Partial<Finding>) => finding("a", { detector: "dead-chain", ...over });
+
+    it("gets a follow-up story when its fix failed (the problem came back)", async () => {
+      gh.setBugIssues([issue(101, "a", closed)]);
+      found = [chain({ tries: 1, report: old({ clockAt: T0.toISOString(), seenAfter: T0.toISOString() }) })];
+      const r = await press(reporter());
+      expect(r).toMatchObject({ ok: true, made: true });
+      expect(gh.createdBodies()).toHaveLength(1);
+      expect(gh.createdBodies()[0]!.body).toContain("#101");
+      expect(saved.at(-1)).toMatchObject({ tries: 2 });
+      expect(saved.at(-1)!.report!.issue).not.toBe(101);
+    });
+
+    it("gets one after Try again, also when the old story is not in the list any more", async () => {
+      for (const listed of [true, false]) {
+        saved = [];
+        gh.setBugIssues(listed ? [issue(101, "a", closed)] : []);
+        found = [chain({ tries: 0, report: old() })];
+        expect(await press(reporter())).toMatchObject({ ok: true, made: true });
+        expect(saved.at(-1)).toMatchObject({ tries: 1 });
+      }
+    });
+
+    it("takes up the old story when it is open again", async () => {
+      gh.setBugIssues([issue(101, "a", { state: "open", state_reason: "reopened" })]);
+      found = [chain({ tries: 0, report: old() })];
+      expect(await press(reporter())).toMatchObject({ ok: true, made: false, issue: 101 });
+      expect(gh.createdBodies()).toEqual([]);
+    });
+
+    it("is refused while the story waits for its fix, after two tries, and for a detector that fixes alone", async () => {
+      for (const [f, code] of [
+        [chain({ tries: 1, report: old() }), "exists"],
+        [chain({ tries: 2, report: old({ clockAt: T0.toISOString(), seenAfter: T0.toISOString() }) }), "exists"],
+        [finding("a", { tries: 0, report: old() }), "exists"],
+      ] as const) {
+        found = [f];
+        expect(await press(reporter())).toEqual({ ok: false, code });
+      }
+      expect(gh.createdBodies()).toEqual([]);
+    });
   });
 
   it("takes up a story whose save was lost: no new story, one more try", async () => {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildHistory, runProgress, runTiming, slowVisits, withWaitLeft } from "../src/estimate.js";
+import { buildHistory, runProgress, runTiming, slowVisits, stepVisits, withWaitLeft } from "../src/estimate.js";
 import type { RunSummary } from "../src/engine/state.js";
 import { nextStep } from "../src/next-step.js";
 
@@ -203,6 +203,82 @@ describe("slowVisits", () => {
     expect(slowVisits(run({ flowDef: undefined }), h)).toEqual([]);
     expect(slowVisits(slow(50), new Map())).toEqual([]);
     expect(slowVisits({ runId: "x" } as unknown as RunSummary, h)).toEqual([]);
+  });
+});
+
+describe("slow visits leave out the wait for a test slot", () => {
+  const h = buildHistory(five()); // step b: median 15 minutes
+  const judged = (b: number, extra: object = {}, history = h) =>
+    slowVisits(done(b, { runId: "judged", history: [rec("a", 5), rec("b", b, extra), rec("c", 10)] }), history);
+  /** Earlier runs where b takes 40 minutes, `wait` of them waiting. */
+  const forty = (wait: number) =>
+    buildHistory([1, 2, 3].map((i) => run({ runId: `w${i}`, history: [rec("a", 5), rec("b", 40, { slotWaitMs: wait * MIN }), rec("c", 10)] })));
+
+  it("takes the wait off the judged visit", () => {
+    expect(judged(60, { slotWaitMs: 50 * MIN })).toEqual([]);
+    expect(judged(60).map((v) => v.id)).toEqual(["b"]);
+    for (const bad of [-MIN, NaN, null, "x"]) expect(judged(60, { slotWaitMs: bad })[0]!.durationMs).toBe(60 * MIN);
+  });
+
+  it("applies the 2-minute floor to the working time", () => {
+    const quick = buildHistory([1, 2, 3].map((i) => run({ runId: `q${i}`, history: [rec("a", 0.5), rec("b", 0.5), rec("c", 0.5)] })));
+    const waited = (wait: number) =>
+      slowVisits(run({ history: [rec("a", 0.5), rec("b", 10, { slotWaitMs: wait * MIN }), rec("c", 0.5)] }), quick).map((v) => v.id);
+    expect(waited(8.2)).toEqual([]); // 1.8 min of work: more than 3 times, but under the floor
+    expect(waited(7.5)).toEqual(["b"]);
+  });
+
+  it("keeps the real end of the visit", () => {
+    expect(judged(80, { slotWaitMs: 20 * MIN, startedAt: ago(90) })).toEqual([
+      { id: "b", visit: 1, endedAt: Date.parse(ago(90)) + 80 * MIN, durationMs: 60 * MIN, usualMs: 15 * MIN },
+    ]);
+  });
+
+  it("takes the usual time from working time", () => {
+    expect(judged(35, {}, forty(30)).map((v) => v.usualMs)).toEqual([10 * MIN]);
+    expect(judged(35, {}, forty(0))).toEqual([]);
+  });
+
+  it("counts a wait longer than the visit as 0", () => {
+    const [x] = [...forty(50).values()];
+    expect(x!.work["b#1"]).toEqual([0, 0, 0]);
+    expect(judged(60, { slotWaitMs: 70 * MIN })).toEqual([]);
+  });
+
+  it("still judges retried visits", () => {
+    for (const retried of [{ blips: 0, models: 1 }, { blips: 2, models: 0 }]) {
+      expect(judged(60, { retried }).map((v) => v.id)).toEqual(["b"]);
+    }
+  });
+
+  it("leaves run estimates on clock time", () => {
+    const waited = buildHistory(five().map((r) => ({ ...r, history: r.history.map((s) => ({ ...s, slotWaitMs: 4 * MIN })) })));
+    for (const min of [5, 44, 50]) expect(runTiming(running("b", min), waited, NOW)).toEqual(runTiming(running("b", min), h, NOW));
+    expect(runTiming(running("b", 50), waited, NOW)).toMatchObject({ usualTotalMs: [25 * MIN, 40 * MIN], leftMs: 10 * MIN, slow: true });
+  });
+});
+
+describe("stepVisits", () => {
+  const h = buildHistory(five()); // step b: 10, 10, 15, 25, 25 minutes (median 15)
+
+  it("gives every visit, slow or not", () => {
+    const v = stepVisits(done(50, { runId: "judged" }), h);
+    expect(v.map((x) => [x.id, x.slow])).toEqual([["a", false], ["b", true], ["c", false]]);
+    expect(v[1]!.usualSlowShare).toBe(0);
+  });
+
+  it("says which share of the usual times was slow", () => {
+    const spread = buildHistory([2, 2, 2, 2, 2, 2, 2, 15, 15, 15].map((b, i) => done(b, { runId: `s${i}` })));
+    expect(stepVisits(done(15, { runId: "judged" }), spread)[1]).toMatchObject({ id: "b", slow: true, usualSlowShare: 0.3 });
+  });
+
+  it("needs the number of samples asked for", () => {
+    expect(stepVisits(done(50, { runId: "judged" }), h, 3, 10)).toEqual([]);
+  });
+
+  it("leaves out a visit without a readable start", () => {
+    const r = run({ history: [rec("a", 5), rec("b", 50, { startedAt: "nonsense" }), rec("c", 10)] });
+    expect(stepVisits(r, h).map((v) => v.id)).toEqual(["a", "c"]);
   });
 });
 

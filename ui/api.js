@@ -136,6 +136,7 @@ export const api = {
   diff: (id) => req("GET", `/api/runs/${enc(id)}/diff`),
   evidence: (id) => req("GET", `/api/runs/${enc(id)}/evidence`),
   context: (id) => req("GET", `/api/runs/${enc(id)}/context`),
+  runTestTimes: (id) =>req("GET", `/api/runs/${enc(id)}/test-times`),
   repos: () => req("GET", "/api/repos"),
   epics: (id) => req("GET", `/api/repos/${enc(id)}/epics`),
   safePoints: (id) => req("GET", `/api/repos/${enc(id)}/safe-points`),
@@ -192,6 +193,8 @@ export const api = {
   plugins: () => req("GET", "/api/plugins"),
   pluginUi: () => req("GET", "/api/plugins/ui"),
   adminComponents:() => req("GET", "/api/admin/components"),
+  dataSelection: () => req("GET", "/api/admin/data/selection"),
+  saveDataSelection: (selection) => req("PUT", "/api/admin/data/selection", { selection }),
   // `stay`: a 401 must not reload the page while a typed idea is kept in memory
   refinement: (stay = false) => req("GET", "/api/refinement", undefined, stay),
   // `stay`: a 401 must not reload the page, so the typed idea is still there
@@ -297,6 +300,7 @@ export const api = {
   clarity: () => req("GET", "/api/clarity"),
   board: () => req("GET", "/api/board"),
   stats: () => req("GET", "/api/stats"),
+  testTimes: () => req("GET", "/api/test-times"),
   /** `params`: { repo, flow, model, policy, days }; only the ones that are set, in that order. */
   outcomes: (params) => {
     const p = params ?? {};

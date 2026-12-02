@@ -265,7 +265,7 @@ describe("ensureSignedIn on the fake DOM", () => {
     vi.stubGlobal("localStorage", { getItem: () => { throw new Error("x"); }, setItem: () => { throw new Error("x"); } });
     expect(await auth.ensureSignedIn(fakeApi(SESSION), reload)).toEqual(SESSION.user);
     const root = (document as any).documentElement as FakeElement;
-    expect(root.attrs).toMatchObject({ "data-theme": "system", "data-density": "comfortable", "data-look": "calm" });
+    expect(root.attrs).toMatchObject({ "data-theme": "system", "data-density": "comfortable", "data-look": "layout", "data-layout": "hearth" });
   });
 
   it("the sign-out button signs out and reloads", async () => {
@@ -673,6 +673,12 @@ describe("roles in the page", () => {
     for (const h of ["#/start", "#/runs", "#/runs/abc-1", "#/repos", "#/refinement", "#/refinement/s-1"]) expect(auth.isUserHash(h), h).toBe(true);
     expect(auth.isUserHash("#/repos/0f3c9a1e-5b2d-4c7a-9e11-aa00bb11cc22")).toBe(true);
     for (const h of ["#/repos/x?repo=a%2Fb", "#/repos/", "", undefined, "#/settings", "#/runs/a/b", "#/set-password/x"]) expect(auth.isUserHash(h), String(h)).toBe(false);
+  });
+
+  it("knows a run opened on its changes", () => {
+    expect(auth.userPage("#/runs/abc/changes")).toEqual({ hash: "#/runs/abc/changes", section: "runs", id: "abc", sub: "changes" });
+    for (const h of ["#/runs/a/steps", "#/runs/a/changes/x", "#/runs/a/changes?x=1", "#/repos/a/changes"]) expect(auth.isUserHash(h), h).toBe(false);
+    expect(auth.otherDisplay({ role: "user" }, "admin", "#/runs/abc/changes")).toBe("/user/#/runs/abc/changes");
   });
 
   it("isUserHash accepts one epic's page, with its repository in the query", () => {

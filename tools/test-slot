@@ -3,9 +3,19 @@
 // work on this machine at the same time (several stories testing at once make every run slow and
 // timing-sensitive tests fail).
 //   test-slot <slots-dir> <command> [args…]
-// The command's output and exit code pass through unchanged. A slot is a folder <slots-dir>/slot-N
-// with the pid of its holder; the slot of a process that is gone is taken over. If no slot comes
-// free in time, the command runs anyway — waiting must never stop a story. The command runs at a lower priority
+// The command's output and exit code pass through unchanged. A slot is a folder <slots-dir>/slot-N with `pid` (only the pid
+// of its holder, written through a rename) and `start` (the holder's start time as `ps -o lstart=` shows it with LC_ALL=C
+// and TZ=UTC0; left out when ps cannot tell). A slot is taken over when `pid` is not a positive whole number, when there is
+// no `pid` and the folder is older than 30 s, when the holder is gone, or when the live process with that pid has another
+// start time (the pid was reused). A `pid` that cannot be read, a missing or empty `start` and a ps that fails keep a slot
+// taken. A takeover is made under a lock: the folder slot-N.lock.<n> with the newest number n (a new one is made only when
+// the newest is older than 30 s, and no process removes another's lock). It looks at the slot again under the lock. A
+// holder only removes a slot whose `pid` is still its own. If no slot comes
+// free in time, the command of a caller that is not strict runs anyway — waiting must never stop a story (an agent's own
+// full test run is an exception, see FACTORY_TEST_SLOT_AGENT). Strict callers (FACTORY_TEST_SLOT_STRICT=1: the release
+// build, and the tests of the self-update and of the daily release check) never run without a slot: the command is not run
+// and the exit code is 75, also when the slots folder cannot be used. Strict does not cover 0 slots, so the self-update and
+// the daily release check never pass 0. The command runs at a lower priority
 // (nice), so the server, the pages and the agents stay responsive while tests work; it gets FACTORY_IN_TEST_SLOT=1,
 // so the test gate of agent steps (tools/agent-bin) does not ask for a second slot inside this one.
 // Env: FACTORY_VAR_TEST_SLOTS (how many at once; default 2, 0 = no limit),
@@ -27,20 +37,25 @@
 //        a folder that cannot be written changes nothing),
 //      FACTORY_TEST_SLOT_PGID_FILE (the id of the command's process group is written here; the command does not get the variable),
 //      FACTORY_TEST_SLOT_TRACK_MS (how often the processes are noted while a limit or a track file is set; default 2000).
+//      FACTORY_TEST_SLOT_AGENT (set by the test gate of agent steps; the command does not get the variable; any other value
+//        changes nothing): "full" — when no machine slot comes free in time, the command is not run, every slot is released
+//        and the exit code is 75 (a slots folder that cannot be used still runs it); "narrow" (a few test files, or only
+//        what changed) — no machine slot, no workspace slot, no wait and no pause; nice and the workers file still apply.
 // Workspace limit (#819): FACTORY_WORKSPACE (a workspace id, checked against ^[a-z0-9][a-z0-9-]{0,39}$ before it is used in a
 // path; anything else is ignored) and FACTORY_WORKSPACE_TEST_SLOTS (1 or more) limit the test runs of one workspace: the
 // command first takes a slot in <slots-dir>/workspaces/<id>/slot-N, then a machine slot, always in that order. The machine
 // total still applies. A workspace limit is never skipped: when no workspace slot comes free in time, or its folder cannot be
 // made, or when the machine slot does not come free in time, the command is not run and test-slot exits with 75 (every slot it
 // holds is released) — also with FACTORY_VAR_TEST_SLOTS=0 (no machine slots) and without FACTORY_TEST_SLOT_STRICT.
-// Without the two variables nothing changes.
+// Without the two variables nothing changes. A "narrow" agent run is not limited.
 // <slots-dir>/workers (one number W, written by the load governor at every check while the machine is busy, ignored after
 // 4 minutes like the cap) limits the workers of the tests: the command gets WORKERS_VAR=W and Gradle's
 // org.gradle.workers.max=W (appended to GRADLE_OPTS and JDK_JAVA_OPTIONS — the second one is read by a java that a Gradle
 // wrapper script started, which has already turned GRADLE_OPTS into arguments). A limit the user set is never raised:
 // WORKERS_VAR from 1 to W stays, and the Gradle setting is left out when the one that applies (command line, GRADLE_OPTS,
 // JAVA_OPTS, GRADLE_USER_HOME/gradle.properties, gradle.properties of the build root) is W or less. The command line is not changed.
-// The process tracker is loaded from ../dist/steps/proc-tree.js (FACTORY_TEST_SLOT_PS there sets the ps path, for tests).
+// The process tracker is loaded from ../dist/steps/proc-tree.js. FACTORY_TEST_SLOT_PS sets the ps path (for tests), there
+// and for the start times of the slots.
 // The command always runs in its own process group; SIGINT, SIGTERM and SIGHUP go to the whole group, each followed by SIGCONT.
 // Pause: while <slots-dir>/pause is fresh (the load governor writes it at every check while the machine stays overloaded; one
 // that was not written for 4 minutes is ignored, like cap), every command except the one that holds slot-1 is stopped with
@@ -49,11 +64,11 @@
 // <startMs>-<pid>-pause.wait (touched at least every 5 s, renamed to .done), and paused time counts against no limit: the
 // limit counts working time only, and the started file is moved forward by the paused time. A group that is paused when
 // this process exits is continued first. No pause with FACTORY_VAR_TEST_SLOTS=0 or a slots folder that cannot be used.
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { getPriority } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 const [dir, cmd, ...args] = process.argv.slice(2);
 if (!dir || !cmd) {
@@ -63,7 +78,8 @@ if (!dir || !cmd) {
 const num = (v, d) => (/^\d+$/.test(v ?? "") ? Number(v) : d);
 // <slots-dir>/cap (one number, written by the load governor at every check while it holds) lowers the number of
 // slots; 0 = no limit stays 0. A cap file that was not written for 4 minutes is ignored: its governor has stopped.
-const asked = num(process.env.FACTORY_VAR_TEST_SLOTS, 2);
+const agentMode = ["full", "narrow"].includes(process.env.FACTORY_TEST_SLOT_AGENT ?? "") ? process.env.FACTORY_TEST_SLOT_AGENT : "";
+const asked = agentMode === "narrow" ? 0 : num(process.env.FACTORY_VAR_TEST_SLOTS, 2);
 const CAP_HOLD_MS = 4 * 60_000;
 /** The whole number (1 or more) in <slots-dir>/<name> when the file was written within the hold time; NaN otherwise. */
 function fresh(name) {
@@ -140,32 +156,149 @@ const alive = (pid) => {
 // The workspace limit (see the header). Only a valid id with a limit of 1 or more counts.
 const wsId = process.env.FACTORY_WORKSPACE ?? "";
 const wsLimit = /^\d+$/.test(process.env.FACTORY_WORKSPACE_TEST_SLOTS ?? "") ? Number(process.env.FACTORY_WORKSPACE_TEST_SLOTS) : 0;
-const wsWanted = /^[a-z0-9][a-z0-9-]{0,39}$/.test(wsId) && wsLimit >= 1;
+const wsWanted = agentMode !== "narrow" && /^[a-z0-9][a-z0-9-]{0,39}$/.test(wsId) && wsLimit >= 1;
 const wsDir = join(dir, "workspaces", wsId);
+const NO_PID_GRACE_MS = 30_000; // a new holder may still be about to write its pid
+const LOCK_STALE_MS = 30_000; // a takeover takes a few seconds at most
+const START_RE = /^[A-Z][a-z]{2} [A-Z][a-z]{2} \d{1,2} \d{1,2}:\d{2}:\d{2} \d{4}$/; // as in src/steps/proc-tree.ts
+/** The text as a pid (a positive whole number), or undefined. */
+function validPid(text) {
+  const n = Number(text);
+  return /^\d+$/.test(text) && Number.isSafeInteger(n) && n > 0 ? n : undefined;
+}
+const blanks = (text) => text.trim().replace(/\s+/g, " ");
+/** The start time of a process, or undefined when ps cannot tell. Always in UTC: holder and waiter may have another TZ. */
+function startOf(pid) {
+  try {
+    const text = blanks(execFileSync(process.env.FACTORY_TEST_SLOT_PS || "ps", ["-o", "lstart=", "-p", String(pid)], {
+      env: { ...process.env, LC_ALL: "C", TZ: "UTC0" }, encoding: "utf8", timeout: 1500, stdio: ["ignore", "pipe", "ignore"],
+    }));
+    return START_RE.test(text) ? text : undefined;
+  } catch {
+    return undefined;
+  }
+}
+let myStart;
+/** Our own start time, asked once. */
+function ownStart() {
+  myStart ??= { value: startOf(process.pid) };
+  return myStart.value;
+}
+/** The text of a file in a slot, trimmed; undefined when there is no such file. Throws when it cannot be read. */
+function slotText(slot, name) {
+  try {
+    return readFileSync(join(slot, name), "utf8").trim();
+  } catch (e) {
+    if (e.code === "ENOENT") return undefined;
+    throw e;
+  }
+}
+const slotStart = (slot) => blanks(slotText(slot, "start") ?? "");
+/** Whether the slot folder must be left alone. When in doubt it is held. */
+function heldBy(slot) {
+  try {
+    const text = slotText(slot, "pid");
+    if (text === undefined) return Date.now() - statSync(slot).mtimeMs <= NO_PID_GRACE_MS;
+    const pid = validPid(text);
+    if (pid === undefined) return false;
+    const recorded = slotStart(slot);
+    if (alive(pid)) {
+      const now = recorded ? startOf(pid) : undefined;
+      if (now === undefined || now === recorded) return true;
+    }
+    // The holder may have freed the slot while we looked, and another may have taken it: only an unchanged slot is stale.
+    return slotText(slot, "pid") !== text || slotStart(slot) !== recorded;
+  } catch {
+    return true; // cannot be read, or just gone: the next look sees it
+  }
+}
+/** Removes a slot this process holds; a slot that names another holder by now stays. */
+function freeSlot(folder) {
+  try {
+    if (slotText(folder, "pid") !== String(process.pid)) return;
+  } catch {
+    return; // not known to be ours
+  }
+  rmSync(folder, { recursive: true, force: true });
+}
+/** Writes our name into the slot folder we just made. Returns the folder, or undefined when that fails. */
+function claim(folder) {
+  const tmp = join(folder, `pid.${process.pid}.tmp`);
+  try {
+    const started = ownStart();
+    // `start` first: whoever sees our pid also sees our start time. The rename keeps anyone from reading half a pid.
+    if (started) writeFileSync(join(folder, "start"), `${started}\n`);
+    writeFileSync(tmp, String(process.pid));
+    renameSync(tmp, join(folder, "pid"));
+    return folder;
+  } catch {
+    try {
+      if (slotText(folder, "pid") === undefined) rmSync(folder, { recursive: true, force: true });
+    } catch { /* left behind: it is taken over later */ }
+    return undefined;
+  }
+}
+/** Makes the folder; false when it cannot be made (it is there already, or no access). */
+function makeDir(folder) {
+  try {
+    mkdirSync(folder);
+    return true;
+  } catch {
+    return false;
+  }
+}
+/** The lock generations of a slot, `<slot>.lock.<n>` folders, oldest first. */
+function lockGens(folder) {
+  const parent = dirname(folder);
+  const prefix = `${basename(folder)}.lock.`;
+  let names;
+  try {
+    names = readdirSync(parent);
+  } catch {
+    return [];
+  }
+  return names
+    .filter((n) => n.startsWith(prefix) && /^\d+$/.test(n.slice(prefix.length)))
+    .map((n) => ({ n: Number(n.slice(prefix.length)), path: join(parent, n) }))
+    .sort((a, b) => a.n - b.n);
+}
+/** The age of a lock generation in ms; a generation that is gone counts as old. */
+function lockAge(path) {
+  try {
+    return Date.now() - statSync(path).mtimeMs;
+  } catch {
+    return Infinity;
+  }
+}
+/**
+ * Clears a stale slot and takes it. Only the newest lock generation counts. A process takes the lock by making the next
+ * generation, which only one process can do (mkdir fails for the others), and nobody removes a generation that is not
+ * its own, except the older ones, which no one needs. So no cleanup can delete a replacement lock of another process.
+ */
+function takeOver(folder) {
+  const gens = lockGens(folder);
+  const newest = gens.at(-1);
+  if (newest && lockAge(newest.path) <= LOCK_STALE_MS) return undefined; // another takeover is going on
+  const next = join(dirname(folder), `${basename(folder)}.lock.${(newest?.n ?? 0) + 1}`);
+  if (!makeDir(next)) return undefined; // another process made it first
+  try {
+    for (const g of gens) rmSync(g.path, { recursive: true, force: true }); // superseded by ours
+    if (heldBy(folder)) return undefined; // looked at again: it may be someone's new slot by now
+    rmSync(folder, { recursive: true, force: true });
+    // A process that finds no folder needs no lock: whoever makes it first gets it.
+    return makeDir(folder) ? claim(folder) : undefined;
+  } finally {
+    rmSync(next, { recursive: true, force: true });
+  }
+}
 /** Take slot number `i` in `parent` if it is free, or if its holder is gone. Returns its folder, or undefined. */
 function takeSlot(i) {
   return takeSlotIn(dir, i);
 }
 function takeSlotIn(parent, i) {
-  const slot = join(parent, `slot-${i}`);
-  try {
-    mkdirSync(slot);
-  } catch {
-    let pid = NaN;
-    try {
-      pid = Number(readFileSync(join(slot, "pid"), "utf8"));
-    } catch { /* just taken by another process, its pid is not written yet */ }
-    if (Number.isNaN(pid) || alive(pid)) return undefined;
-    // The holder is gone: clear its slot; whoever makes the folder first gets it.
-    rmSync(slot, { recursive: true, force: true });
-    try {
-      mkdirSync(slot);
-    } catch {
-      return undefined;
-    }
-  }
-  writeFileSync(join(slot, "pid"), String(process.pid));
-  return slot;
+  const folder = join(parent, `slot-${i}`);
+  if (makeDir(folder)) return claim(folder);
+  return heldBy(folder) ? undefined : takeOver(folder);
 }
 /** Take a free slot, or the slot of a holder that is gone. Returns its folder, or undefined. */
 function take() {
@@ -234,6 +367,13 @@ if ((slots > 0 && usable) || wsWanted) {
         console.error(`test-slot: no free slot after ${secs} s and FACTORY_TEST_SLOT_STRICT is set — not running`);
         process.exit(75);
       }
+      // An agent's full run must not start next to the one in the slot: refuse, and name the way out.
+      if (agentMode === "full") {
+        endWait();
+        releaseAll();
+        console.error(`test-slot: no test slot came free in ${secs} s — the full test run did not start, so the machine is not overloaded. Run single test files instead (for example: npx vitest run tests/foo.test.ts), or try again later.`);
+        process.exit(75);
+      }
       console.log(`test-slot: no free slot after ${secs} s — running anyway`);
       break;
     }
@@ -241,6 +381,7 @@ if ((slots > 0 && usable) || wsWanted) {
       console.log(wsWanted && !wsSlot
         ? `test-slot: the workspace ${wsId} already has ${wsLimit} test run(s) working — waiting for a free slot`
         : `test-slot: ${slots} test run(s) are already working on this machine — waiting for a free slot`);
+      if (agentMode === "full") console.log("test-slot: single test files do not wait (for example: npx vitest run tests/foo.test.ts)");
       beginWait(start);
     }
     said = true;
@@ -253,13 +394,13 @@ if ((slots > 0 && usable) || wsWanted) {
 }
 /** Frees the machine slot only (the pause swaps it). */
 function releaseMachine() {
-  if (slot) rmSync(slot, { recursive: true, force: true });
+  if (slot) freeSlot(slot);
   slot = undefined;
 }
 /** Frees every slot this process holds. */
 function releaseAll() {
   releaseMachine();
-  if (wsSlot) rmSync(wsSlot, { recursive: true, force: true });
+  if (wsSlot) freeSlot(wsSlot);
   wsSlot = undefined;
 }
 const release = releaseAll;
@@ -268,6 +409,7 @@ const env = { ...process.env, FACTORY_IN_TEST_SLOT: "1" };
 // Where the group of the command is named, for the watchdog of tools/test-env; a test-slot inside the command must not write it.
 const pgidFile = process.env.FACTORY_TEST_SLOT_PGID_FILE || "";
 delete env.FACTORY_TEST_SLOT_PGID_FILE;
+delete env.FACTORY_TEST_SLOT_AGENT; // this run only: a test-slot inside the command behaves as usual
 // A test-slot inside the command must not share the track file of this one.
 delete env.FACTORY_TEST_SLOT_TRACK_FILE;
 // The mark every process of the command inherits. A name of its own per call, so a test-slot inside keeps this one.

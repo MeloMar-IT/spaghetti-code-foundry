@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { cleanLine } from "../errors.js";
 import { FACTORY_HOME } from "../flow/load.js";
 import { appendCapped } from "./guard.js";
+import { countRepair, repairStateFile } from "./repair-state.js";
 import { isRepairClass, isRepairName, REPAIRS, type RepairClass, type RepairName } from "./repairs.js";
 
 /**
@@ -20,11 +21,15 @@ export interface RepairInput {
   result: RepairResult;
   /** Names one occurrence of the repair. Only a hash of it is stored. */
   key: string;
+  /** Names the thing being repaired, the same for every occurrence. Only a hash of it is stored. */
+  subject?: string;
 }
 
 export interface RepairEntry extends RepairInput {
   at: string;
   class: RepairClass;
+  /** Set when the repair state could not take this occurrence: the monitor counts it at its next check. */
+  uncounted?: true;
 }
 
 export interface RepairOptions {
@@ -72,12 +77,14 @@ function alreadyWritten(file: string, key: string, result: RepairResult): boolea
   return false;
 }
 
+const hash = (s: string): string => createHash("sha256").update(s).digest("hex").slice(0, 16);
+
 /** Writes one line. False when nothing was written (unknown name, repeated report, or the file cannot be written). Never throws. */
 export function recordRepair(r: RepairInput, o: RepairOptions = {}): boolean {
   try {
     if (!isRepairName(r.repair) || (r.result !== "done" && r.result !== "failed")) return false;
     const file = o.file ?? repairFile();
-    const key = createHash("sha256").update(r.key).digest("hex").slice(0, 16);
+    const key = hash(r.key);
     const seen = `${file}|${key}|${r.result}`;
     if (written.has(seen) || alreadyWritten(file, key, r.result)) {
       written.add(seen);
@@ -91,8 +98,13 @@ export function recordRepair(r: RepairInput, o: RepairOptions = {}): boolean {
       where: cleanLine(r.where).slice(0, 100),
       result: r.result,
       key,
+      ...(r.subject ? { subject: hash(r.subject) } : {}),
     };
-    const ok = appendCapped(file, JSON.stringify(entry) + "\n", {
+    // Counted in the repair state first. A line the state could not take is flagged, so the monitor counts it at its next check.
+    const counted = entry.subject === undefined
+      || countRepair(repairStateFile(dirname(file)), { at: entry.at, repair: entry.repair, what: entry.what, where: entry.where, result: entry.result, subject: entry.subject, key }, o.onError);
+    const line: RepairEntry = counted ? entry : { ...entry, uncounted: true };
+    const ok = appendCapped(file, JSON.stringify(line) + "\n", {
       older: olderRepairFile(file), lock: join(dirname(file), "monitor-repairs.lock"),
       maxBytes: o.maxBytes ?? MAX_REPAIR_BYTES, label: "the repair log", onError: o.onError,
     });
@@ -115,7 +127,10 @@ function parseEntry(line: string): RepairEntry | undefined {
     const e = JSON.parse(line) as RepairEntry;
     const ok = typeof e.at === "string" && !Number.isNaN(Date.parse(e.at)) && isRepairName(e.repair) && isRepairClass(e.class)
       && typeof e.what === "string" && typeof e.where === "string" && (e.result === "done" || e.result === "failed") && typeof e.key === "string";
-    return ok ? e : undefined;
+    if (!ok) return undefined;
+    // A subject that is not a hash is dropped; the line stays.
+    if (e.subject !== undefined && !(typeof e.subject === "string" && /^[0-9a-f]{16}$/.test(e.subject))) delete e.subject;
+    return e;
   } catch {
     return undefined;
   }
@@ -156,6 +171,7 @@ export function retryRepair(r: { runId: string; repo: string; issue: string; ste
     where: r.repo,
     result: started ? "done" : "failed",
     key: `retry|${r.runId}|${r.attempt}|${r.at}`,
+    subject: `retry|${r.repo}|${r.issue}`,
   };
 }
 
@@ -175,23 +191,26 @@ interface Demotion { kind: string; id: string; name: string; detector: string; f
 const component = (r: Demotion) => `${r.kind === "flows" ? "flow" : "repository"} ${r.name}`;
 const demotionKey = (r: Demotion) => `autonomy|${r.kind}|${r.id}|${r.fingerprint}|${r.at}`;
 
+const demotionSubject = (r: Demotion) => `autonomy|${r.kind}|${r.id}`;
+
 export const autonomyLowered = (r: Demotion & { from: string; to: string }): RepairInput => ({
-  repair: "lower-autonomy", what: `autonomy of the ${component(r)} lowered from ${r.from} to ${r.to} (finding: ${r.detector})`, where: r.name, result: "done", key: demotionKey(r),
+  repair: "lower-autonomy", what: `autonomy of the ${component(r)} lowered from ${r.from} to ${r.to} (finding: ${r.detector})`, where: r.name, result: "done", key: demotionKey(r), subject: demotionSubject(r),
 });
 
 export const autonomyRefused = (r: Demotion): RepairInput => ({
-  repair: "lower-autonomy", what: `autonomy of the ${component(r)} could not be lowered (finding: ${r.detector})`, where: r.name, result: "failed", key: demotionKey(r),
+  repair: "lower-autonomy", what: `autonomy of the ${component(r)} could not be lowered (finding: ${r.detector})`, where: r.name, result: "failed", key: demotionKey(r), subject: demotionSubject(r),
 });
 
 interface ServiceStart { name: string; restarts: number; at: string }
 const serviceKey = (r: ServiceStart) => `service|${r.name}|${r.restarts}|${r.at}`;
+const serviceSubject = (r: ServiceStart) => `service|${r.name}`;
 
 export const serviceStarted = (r: ServiceStart): RepairInput => ({
-  repair: "start-service", what: `managed service ${r.name} started again after it stopped`, where: HERE, result: "done", key: serviceKey(r),
+  repair: "start-service", what: `managed service ${r.name} started again after it stopped`, where: HERE, result: "done", key: serviceKey(r), subject: serviceSubject(r),
 });
 
 export const serviceNotStarted = (r: ServiceStart): RepairInput => ({
-  repair: "start-service", what: `managed service ${r.name} could not be started again`, where: HERE, result: "failed", key: serviceKey(r),
+  repair: "start-service", what: `managed service ${r.name} could not be started again`, where: HERE, result: "failed", key: serviceKey(r), subject: serviceSubject(r),
 });
 
 export function safeRestartRepair(restart: { why: "new_version" | "data_folder" | "settings" | "health"; since: string } | undefined, at: string): RepairInput {
@@ -214,6 +233,7 @@ export const wedgedServerRestart = (r: { at: string }, result: RepairResult): Re
   where: HERE,
   result,
   key: `wedged|${r.at}`,
+  subject: "wedged",
 });
 
 export const labelCorrected = (r: { repo: string; issue: number; label: string | undefined; runId: string; at: string }, result: RepairResult): RepairInput => ({
@@ -222,6 +242,7 @@ export const labelCorrected = (r: { repo: string; issue: number; label: string |
   where: r.repo,
   result,
   key: `label|${r.repo}|${r.issue}|${r.runId}|${r.label ?? ""}|${r.at}`,
+  subject: `label|${r.repo}|${r.issue}`,
 });
 
 /** `dependency` is "#12" or "owner/name#12". One story and dependency is one occurrence. */
@@ -246,5 +267,6 @@ export function hotfixMergeRepair(r: { hotfix: string | undefined; stepId: strin
     where: r.vars.github_repo || HERE,
     result: pushed ? "done" : "failed",
     key: `hotfix|${r.runId}|${r.stepId}|${r.visit}|${r.at}`,
+    subject: `hotfix|${r.vars.github_repo || HERE}|${r.vars.issue || r.runId}`,
   };
 }

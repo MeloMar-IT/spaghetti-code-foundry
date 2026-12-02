@@ -940,6 +940,16 @@ describe("renderMyRun", () => {
       expect(selected()).toEqual(["Details"]);
     });
 
+    it("opens What changed when the address names it, and a failed run stays there", async () => {
+      main = document.createElement("div") as unknown as FakeElement;
+      const off = ui.renderMyRun(main, "r1", { a, ask, go, tab: "changes" }) as () => void;
+      await flush();
+      expect(selected()).toEqual(["What changed"]);
+      emit("update", { summary: summaryOf(failed) });
+      expect(selected()).toEqual(["What changed"]);
+      off();
+    });
+
     it("opens Details once when the run fails, and not after the reader picked a tab", async () => {
       await open();
       emit("update", { summary: summaryOf(failed) });

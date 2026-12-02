@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mustNotCut, restartIdle, SafeRestart,safeRestartFor, uncuttableRuns, UNCUTTABLE_STEPS, watcherResumes, type SafeRestartOptions } from "../src/safe-restart.js";
+import { mustNotCut, otherRestartIdle, restartIdle, SafeRestart,safeRestartFor, uncuttableRuns, UNCUTTABLE_STEPS, UPDATE_HOLD_MS, watcherResumes, type SafeRestartOptions } from "../src/safe-restart.js";
 import { settingsRestartFor } from "../src/server/api-restart.js";
 import { RESTART_CODE } from "../src/supervise.js";
 
@@ -58,6 +58,23 @@ describe("restartIdle", () => {
     const s = scheduler(1, 0, true);
     restartIdle(s);
     expect(s.retryResumes).not.toHaveBeenCalled();
+  });
+});
+
+describe("otherRestartIdle", () => {
+  it("is never idle while a health restart waits, and does not ask the queue then", () => {
+    const state = { health: true, queue: true, busy: false };
+    const queueIdle = vi.fn(() => state.queue);
+    const idle = otherRestartIdle(queueIdle, () => state.busy, () => state.health);
+    expect(idle()).toBe(false);
+    expect(queueIdle).not.toHaveBeenCalled();
+    state.health = false;
+    expect(idle()).toBe(true);
+    state.busy = true;
+    expect(idle()).toBe(false);
+    state.busy = false;
+    state.queue = false;
+    expect(idle()).toBe(false);
   });
 });
 
@@ -186,6 +203,71 @@ describe("SafeRestart", () => {
     t.r.request("memory");
     await t.r.tick();
     expect(t.exit).not.toHaveBeenCalled();
+    await t.r.tick();
+    expect(t.exit).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops no run while something holds it; after the release it stops them and exits once", async () => {
+    let what: string | undefined = "abc is being built and tested";
+    const t = setup({ a: "implement" }, { hold: () => what });
+    t.r.request("memory");
+    await t.r.tick();
+    await t.r.tick();
+    expect(t.scheduler.interrupt).not.toHaveBeenCalled();
+    expect(t.exit).not.toHaveBeenCalled();
+    expect(t.lines.filter((l) => l === "health: waits for the self-update: abc is being built and tested")).toHaveLength(1);
+    what = undefined;
+    await t.r.tick();
+    expect(t.scheduler.interrupt).toHaveBeenCalledTimes(1);
+    expect(t.exit).toHaveBeenCalledTimes(1);
+  });
+
+  it("restarts when the hold lasts too long, and says so once", async () => {
+    let now = 1_000;
+    const t = setup({ a: "push" }, { hold: () => "abc is being built and tested", now: () => now });
+    t.r.request("memory");
+    await t.r.tick();
+    now += UPDATE_HOLD_MS - 1;
+    await t.r.tick();
+    expect(t.lines.filter((l) => l.includes("did not finish"))).toEqual([]);
+    now += 1;
+    await t.r.tick(); // the push step still holds it
+    expect(t.exit).not.toHaveBeenCalled();
+    t.steps.set("a", "implement");
+    await t.r.tick();
+    expect(t.exit).toHaveBeenCalledTimes(1);
+    expect(t.lines.filter((l) => l.includes("did not finish within 45 minutes"))).toHaveLength(1);
+  });
+
+  it("does not exit when a hold appears while the runs stop", async () => {
+    let what: string | undefined;
+    const t = setup({ a: "implement" }, { hold: () => what });
+    t.scheduler.interrupt.mockImplementationOnce(async () => {
+      t.steps.clear();
+      what = "abc is being built and tested";
+      return true;
+    });
+    t.r.request("memory");
+    await t.r.tick();
+    expect(t.exit).not.toHaveBeenCalled();
+    what = undefined;
+    await t.r.tick();
+    expect(t.exit).toHaveBeenCalledTimes(1);
+  });
+
+  it("takes a hold that throws as no hold", async () => {
+    const t = setup({}, { hold: () => { throw new Error("boom"); } });
+    t.r.request("memory");
+    await t.r.tick();
+    expect(t.exit).toHaveBeenCalledTimes(1);
+  });
+
+  it("tells about the request once; a hook that throws stops nothing", async () => {
+    const onRequest = vi.fn((_reason: string) => { throw new Error("hook"); });
+    const t = setup({}, { onRequest });
+    expect(t.r.request("memory")).toBe("started");
+    t.r.request("again");
+    expect(onRequest.mock.calls).toEqual([["memory"]]);
     await t.r.tick();
     expect(t.exit).toHaveBeenCalledTimes(1);
   });

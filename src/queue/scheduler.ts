@@ -10,6 +10,7 @@ import { DEFAULT_WORKSPACE, validWorkspaceId, type WorkspaceLimits } from "../wo
 import type { RunInputFile } from "../engine/workspace.js";
 import { AnswerRefused, cancelStoppedRun, cancelWaitingRun, effectiveVars, newRunId, resumeRun, runFlow, saveAnswer, skillWriteRefused } from "../engine/runner.js";
 import { markRunInterrupted, RESTART_INTERRUPT, RESTART_INTERRUPTED } from "../engine/running.js";
+import { runDriverHolder, RunHeldError, withRunStateLock, type DriverHolder } from "../engine/run-driver.js";
 import { RunIndex } from "../engine/run-index.js";
 import { listAllRunIds, listRunBriefs, listRunBriefsAsync, loadRun, loadRunAsync, noteRunWritten, projectOfVars, readIndexSlot, slimRunOf, spentToday, type SlimRun, type RunIndexEntry, readLiveLog, runDirOf, runIdTaken, runUpdatedAt, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, setRunArchived, setRunParked, clearRunParked, spentThisMonth, spentThisMonthByWorkspace, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunReferences, type RunSummary } from "../engine/state.js";
 import type { Flow } from "../flow/schema.js";
@@ -135,6 +136,8 @@ export interface SchedulerOptions {
   pathPrefix?: string[];
   /** Where pending jobs are saved so they survive restarts. */
   queueFile?: string;
+  /** While this promise is not settled nothing starts: the server confirms its own start first. */
+  held?: Promise<unknown>;
   /** Test hook: milliseconds between two looks at the queue while a helper's cap holds new runs back. */
   capRecheckMs?: number;
   /** False when the account is blocked or gone: the jobs it queued wait. Without it, no job is held. */
@@ -235,8 +238,23 @@ export class Scheduler {
         this.pending = [];
       }
     }
+    if (o.held) {
+      this.holding = true;
+      const release = () => {
+        this.holding = false;
+        try {
+          this.pump();
+        } catch {
+          // the next queue change writes the file again
+        }
+      };
+      void o.held.then(release, release);
+    }
     queueMicrotask(() => this.pump());
   }
+
+  /** Set until `held` settles. */
+  private holding = false;
 
   /** A run id that no queued, active or saved run uses. */
   private freeId(): string {
@@ -315,16 +333,25 @@ export class Scheduler {
     if (this.removedRun(runId)) throw new AnswerRefused("state", WORKSPACE_REMOVED);
     if (this.inRunsArchive(runId)) throw new AnswerRefused("state", RUN_IN_ARCHIVE);
     if (this.isActive(runId) || this.isQueued(runId)) throw new Error(`run ${runId} is already queued or running`);
-    const { undo } = saveAnswer(this.o.runsDir, runId, text, by);
-    try {
-      this.put({ kind: "resume", runId }, meta);
-    } catch (e) {
-      // the job is not in the queue file and nothing started: take the answer back
-      const i = this.pending.findIndex((p) => p.runId === runId);
-      if (i >= 0) this.pending.splice(i, 1);
-      undo(); // if this write fails too, the answer stays without a job; a later resume reads it
-      throw e;
-    }
+    const save = () => {
+      const holder = this.heldBy(runId);
+      if (holder) throw new RunHeldError(holder);
+      const { undo } = saveAnswer(this.o.runsDir, runId, text, by);
+      try {
+        this.put({ kind: "resume", runId }, meta);
+      } catch (e) {
+        // the job is not in the queue file and nothing started: take the answer back
+        const i = this.pending.findIndex((p) => p.runId === runId);
+        if (i >= 0) this.pending.splice(i, 1);
+        undo(); // if this write fails too, the answer stays without a job; a later resume reads it
+        throw e;
+      }
+    };
+    // Under the run's state lock, which taking the driver lock needs too: no other process can start to drive the run
+    // between the look at its holder, the write of the answer and (when the job fails) the old bytes going back.
+    const dir = runDirOf(this.o.runsDir, runId);
+    if (dir) withRunStateLock(dir, save);
+    else save(); // no such run: saveAnswer refuses
     try {
       this.pump();
     } catch {
@@ -385,6 +412,9 @@ export class Scheduler {
     const runId = job.kind === "run" ? this.freeId() : job.runId;
     if (job.kind === "resume" && (this.isActive(runId) || this.isQueued(runId))) throw new Error(`run ${runId} is already queued or running`);
     if (job.kind === "resume" && this.inRunsArchive(runId)) throw new Error(RUN_IN_ARCHIVE);
+    // refused before it is queued; resumeRun takes the driver lock itself when the job starts
+    const holder = job.kind === "resume" ? this.heldBy(runId) : undefined;
+    if (holder) throw new RunHeldError(holder);
     const repoLock = this.repoLockFor(job);
     const { priority, storyAt, workspace: givenWorkspace, ...rest } = meta;
     const workspace = this.workspaceFor(job, givenWorkspace, meta.owner);
@@ -456,6 +486,20 @@ export class Scheduler {
 
   isActive(runId: string) {
     return this.active.has(runId);
+  }
+
+  /**
+   * The process that drives this run when it is not a job of this scheduler: another process (`scf resume`), or a driver
+   * this scheduler did not start. Undefined for an active run. Never throws.
+   */
+  heldBy(runId: string): DriverHolder | undefined {
+    if (this.active.has(runId)) return undefined;
+    try {
+      const dir = runDirOf(this.o.runsDir, runId);
+      return dir ? runDriverHolder(dir) : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   isQueued(runId: string) {
@@ -555,8 +599,9 @@ export class Scheduler {
           const { lockKey, source, owner, queuedBy, priority, storyAt, asNewRun, workspace } = q;
           this.put({ kind: "resume", runId }, { lockKey, source, owner, queuedBy, priority, storyAt, asNewRun, workspace });
         }
-      } catch {
-        return false;
+      } catch (e) {
+        // another process drives the run now: it is left to that process, and the restart does not wait for it
+        if (!(e instanceof RunHeldError)) return false;
       }
       this.unsavedResumes.delete(runId);
     }
@@ -849,7 +894,8 @@ export class Scheduler {
     const live = this.active.get(e.brief.runId)?.summary;
     if (live) return slimRunOf(live);
     const s = e.slim;
-    if (s.status !== "running" || this.active.has(s.runId)) return s;
+    // a run another process drives is running, not interrupted
+    if (s.status !== "running" || this.active.has(s.runId) || this.heldBy(e.brief.dirName)) return s;
     return { ...s, status: "failed", reason: "interrupted — resume it to continue", finishedAt: s.finishedAt ?? e.brief.updatedAt };
   }
 
@@ -885,12 +931,12 @@ export class Scheduler {
     const live = this.active.get(b.runId)?.summary;
     if (live) return { ...b, status: live.status };
     // An interrupted run ended when its run.json was last written: a time that stays the same.
-    return b.status === "running" && !this.active.has(b.runId) ? { ...b, status: "failed" as const, finishedAt: b.finishedAt ?? b.updatedAt, interrupted: true } : b;
+    return b.status === "running" && !this.active.has(b.runId) && !this.heldBy(b.dirName) ? { ...b, status: "failed" as const, finishedAt: b.finishedAt ?? b.updatedAt, interrupted: true } : b;
   }
 
   /** A "running" run.json with no live process was interrupted (e.g. the server died). */
   private markStale(s: RunSummary | undefined): RunSummary | undefined {
-    if (s && s.status === "running" && !this.active.has(s.runId)) return { ...s, status: "failed", reason: "interrupted — resume it to continue", finishedAt: s.finishedAt ?? runUpdatedAt(s.runDir) ?? s.startedAt };
+    if (s && s.status === "running" && !this.active.has(s.runId) && !runDriverHolder(s.runDir)) return { ...s, status: "failed", reason: "interrupted — resume it to continue", finishedAt: s.finishedAt ?? runUpdatedAt(s.runDir) ?? s.startedAt };
     return s;
   }
 
@@ -982,7 +1028,7 @@ export class Scheduler {
   }
 
   private pump() {
-    if (this.paused || this.closed) return;
+    if (this.paused || this.closed || this.holding) return;
     // Helper processes (load governor, limit forecaster) may lower the number for a while. Their cap holds back new
     // runs only: a run that already started may hold the turn to merge or a file area that the others wait for, so
     // keeping it out of a slot would stop everything. Resumes are bound by the configured number alone. A cap of 0

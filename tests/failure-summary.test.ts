@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest";
 import type { RunSummary, StepRecord } from "../src/engine/state.js";
-import { classifyFailure, failureSummary, hideFolders, safeSentence, triedOf, triedText } from "../src/failure.js";
+import { classifyFailure, failureSummary, hideFolders, safeSentence, timedOutWhy, triedOf,triedText } from "../src/failure.js";
 
 const rec = (over: Partial<StepRecord> & { id: string }): StepRecord =>
   ({ type: "shell", visit: 1, ok: false, output: "", startedAt: "x", durationMs: 1, logFile: "l", ...over }) as StepRecord;
 const run = (status: RunSummary["status"], reason: string | undefined, history: StepRecord[] = [], over: Partial<RunSummary> = {}) =>
   ({ status, reason, history, ...over }) as RunSummary;
 const FAILED = 'step "s" failed: exit code 1';
+/** A reason that no fixed rule of src/errors.ts explains. */
+const UNMATCHED = 'step "s" failed: the check said no';
 
 describe("classifyFailure: the kinds", () => {
   it("a rejection is a person's decision, a step budget is a limit", () => {
@@ -61,9 +63,11 @@ describe("classifyFailure: the kinds", () => {
   it("a model's note turns a code failure into an environment one, and nothing else", () => {
     const note = { kind: "environment" as const, why: "Java is not installed", by: "m" };
     const denied = [rec({ id: "x", ok: true, denied: ["Bash: gradle build"] }), rec({ id: "s" })];
-    expect(classifyFailure(run("failed", FAILED, [rec({ id: "s" })], { failureNote: note }))).toEqual({ cause: "factory", what: note.why, fix: "fix what the reason says, then retry" });
-    expect(classifyFailure(run("failed", FAILED, denied, { failureNote: note }))).toMatchObject({ cause: "factory", what: "Java is not installed", fix: "allow it in the flow if it was needed" });
-    expect(classifyFailure(run("failed", FAILED, [rec({ id: "s" })], { failureNote: { ...note, kind: "code" } })).cause).toBe("code");
+    expect(classifyFailure(run("failed", UNMATCHED, [rec({ id: "s" })], { failureNote: note }))).toEqual({ cause: "factory", what: note.why, fix: "fix what the reason says, then retry" });
+    expect(classifyFailure(run("failed", UNMATCHED, denied, { failureNote: note }))).toMatchObject({ cause: "factory", what: "Java is not installed", fix: "allow it in the flow if it was needed" });
+    expect(classifyFailure(run("failed", UNMATCHED, [rec({ id: "s" })], { failureNote: { ...note, kind: "code" } })).cause).toBe("code");
+    // where a fixed rule matches, its kind stays
+    expect(classifyFailure(run("failed", FAILED, [rec({ id: "s" })], { failureNote: note })).cause).toBe("code");
     expect(classifyFailure(run("failed", "run budget of $2 reached", [], { failureNote: note })).cause).toBe("limit");
     expect(classifyFailure(run("failed", 'step "a" failed: rejected', [], { failureNote: note })).cause).toBe("decision");
     expect(classifyFailure(run("failed", "internal error: x", [], { failureNote: note }))).toMatchObject({ cause: "factory", fix: "restart or update the Foundry" });
@@ -198,11 +202,17 @@ describe("failureSummary", () => {
   });
   it("marks a model sentence, and only then", () => {
     const note = { kind: "code" as const, why: "the tests expect 2 but get 3", by: "m" };
-    expect(failureSummary({ ...code, failureNote: note } as never)).toMatchObject({ why: "The tests expect 2 but get 3.", byModel: true });
+    const unmatched = { ...code, reason: UNMATCHED };
+    expect(failureSummary({ ...unmatched, failureNote: note } as never)).toMatchObject({ why: "The tests expect 2 but get 3.", byModel: true });
     expect(failureSummary(code).byModel).toBeUndefined();
     expect(failureSummary({ ...code, failureNote: note } as never, { forUser: true }).byModel).toBeUndefined();
-    const env = failureSummary({ ...code, failureNote: { kind: "environment", why: "Java is not installed", by: "m" } } as never);
-    expect(env).toMatchObject({ cause: "factory", why: "Java is not installed.", byModel: true });
+    const env = { kind: "environment", why: "Java is not installed", by: "m" };
+    expect(failureSummary({ ...unmatched, failureNote: env } as never)).toMatchObject({ cause: "factory", why: "Java is not installed.", byModel: true });
+    // a fixed rule matches: its sentence stays, the model only adds detail, and another kind is dropped
+    expect(failureSummary({ ...code, failureNote: note } as never)).toMatchObject({ cause: "code", why: "Its command ended with an error: the tests expect 2 but get 3.", byModel: true });
+    const dropped = failureSummary({ ...code, failureNote: env } as never);
+    expect(dropped).toMatchObject({ cause: "code", why: "Its command ended with an error." });
+    expect(dropped.byModel).toBeUndefined();
   });
   it("holds no money, setup or tool names for a user", () => {
     const cases = [
@@ -253,5 +263,101 @@ describe("failureSummary: the tests failed before any change (baseline_failed)",
     expect(s.cause).toBe("code");
     expect(s.why).not.toContain("broken local setup");
     expect(s.byModel).toBeUndefined();
+  });
+});
+
+describe("a step that ran out of time", () => {
+  const LEFT = "timed out (waited 15 min for a test slot, which did not count)";
+  const CAPPED = "timed out (waited 95 min for a test slot, more than the 90 min that can be left out)";
+  const note = { kind: "environment" as const, why: "The step timed out waiting 15 minutes for a test slot on a busy machine", by: "m" };
+  const slow = (over: Partial<StepRecord> = {}) => rec({ id: "resolve_conflicts", type: "claude", error: LEFT, durationMs: 55 * 60_000, slotWaitMs: 15 * 60_000, ...over });
+  const reason = `step "resolve_conflicts" failed: ${LEFT}`;
+
+  it("says how long the step worked and that the wait was left out", () => {
+    expect(timedOutWhy(slow())).toBe("It worked for about 40 min and reached its time limit; it also waited 15 min for a test slot, which was left out");
+    expect(timedOutWhy(slow({ slotWaitMs: undefined }))).toContain("about 40 min");
+    expect(timedOutWhy(slow({ error: "timed out", slotWaitMs: undefined, durationMs: 5200 }))).toBe("It worked for about 5 s and reached its time limit");
+    expect(timedOutWhy(slow({ error: "timed out", slotWaitMs: undefined, durationMs: 0 }))).toBe("It reached its time limit");
+  });
+
+  it("says that part of a capped wait counted", () => {
+    expect(timedOutWhy(slow({ error: CAPPED, durationMs: 125 * 60_000, slotWaitMs: 95 * 60_000 }))).toBe(
+      "It worked for about 30 min and reached its time limit; it also waited 95 min for a test slot, more than the 90 min that can be left out, so part of that wait counted",
+    );
+  });
+
+  it("does not count pauses of an overloaded machine as work", () => {
+    const paused = slow({ error: "timed out (paused 20 min while the machine was overloaded, which did not count)", slotWaitMs: undefined });
+    expect(timedOutWhy(paused)).toBe("It worked for about 35 min and reached its time limit; it also paused 20 min while the machine was overloaded, which was left out");
+    const both = slow({ error: "timed out (waited 15 min for a test slot and paused 10 min while the machine was overloaded, which did not count)" });
+    expect(timedOutWhy(both)).toContain("about 30 min");
+    const cappedPause = slow({ error: "timed out (paused 95 min while the machine was overloaded, more than the 90 min that can be left out)", slotWaitMs: undefined, durationMs: 100 * 60_000 });
+    expect(timedOutWhy(cappedPause)).toBe("It worked for about 5 min and reached its time limit; it also paused 95 min while the machine was overloaded, more than the 90 min that can be left out, so part of that time counted");
+    const cappedBoth = slow({ error: "timed out (waited 60 min for a test slot and paused 40 min while the machine was overloaded, more than the 90 min that can be left out)", slotWaitMs: 60 * 60_000, durationMs: 130 * 60_000 });
+    expect(timedOutWhy(cappedBoth)).toContain("about 30 min");
+  });
+
+  it("claims no working time when the step was tried more than once, or the times do not add up", () => {
+    expect(timedOutWhy(slow({ retried: { blips: 1, models: 0 } }))).toMatch(/^It reached its time limit; it also waited 15 min/);
+    expect(timedOutWhy(slow({ durationMs: 10 * 60_000 }))).toMatch(/^It reached its time limit;/);
+  });
+
+  it("stays a code failure, whatever a stored model note says", () => {
+    expect(classifyFailure(run("failed", reason, [slow()], { failureNote: note }))).toEqual({ cause: "code" });
+    expect(classifyFailure(run("failed", reason, [slow()]))).toEqual({ cause: "code" });
+    const s = failureSummary(run("failed", reason, [slow()], { failureNote: note }));
+    expect(s).toMatchObject({ cause: "code", kind: "The step took too long", what: "The step resolve_conflicts took too long", timedOut: { what: "The step resolve_conflicts took too long" } });
+    expect(s.why).toBe("It worked for about 40 min and reached its time limit; it also waited 15 min for a test slot, which was left out.");
+    expect(s.byModel).toBeUndefined();
+  });
+
+  it.each([
+    "fatal: unable to access 'https://github.com/o/r.git/': Could not resolve host: github.com",
+    "To get started with GitHub CLI, please run:  gh auth login",
+  ])("is not the Foundry because of its output: %s", (line) => {
+    const h = [rec({ id: "s", error: "timed out", output: line, denied: ["Bash: gradle build"] })];
+    expect(classifyFailure(run("failed", 'step "s" failed: timed out', h))).toEqual({ cause: "code" });
+  });
+
+  it("names the child of a parallel step or a sub-flow", () => {
+    const parallel = [slow({ id: "a", parent: "p" }), rec({ id: "b", ok: true, parent: "p" }), rec({ id: "p", type: "parallel", error: "failed: a" })];
+    const flowDef = { name: "f", steps: [{ id: "a", type: "shell", description: "Another step" }] } as never;
+    const p = failureSummary(run("failed", 'step "p" failed: failed: a', parallel, { failureNote: note, flowDef }));
+    expect(p).toMatchObject({ cause: "code", what: "The step a took too long", timedOut: { what: "The step a took too long" } });
+    expect(p.why).toContain("about 40 min");
+    const inner = [slow({ id: "b/t/a", parent: "b/t" }), rec({ id: "b/t", type: "flow", parent: "b", error: "sub-flow Inner failed: x" }), rec({ id: "b", type: "flow", error: "sub-flow Child failed: x" })];
+    const nested = failureSummary(run("failed", 'step "b" failed: sub-flow Child failed: step "b/t" failed: sub-flow Inner failed: x', inner));
+    expect(nested.what).toBe("The step b/t/a took too long");
+  });
+
+  it.each([{ history: [] }, { history: undefined }])("uses the rule's sentence when no record tells more: $history", ({ history }) => {
+    const r = { status: "failed", reason, history, failureNote: note } as unknown as RunSummary;
+    expect(classifyFailure(r)).toEqual({ cause: "code" });
+    const s = failureSummary(r, { watched: true });
+    expect(s).toMatchObject({ kind: "The step took too long", what: "The step resolve_conflicts took too long", why: "It ran longer than its time limit; it waited 15 min for a test slot, which did not count." });
+    expect(s.options[0]).toMatch(/^Retry — resume the run on its page/);
+  });
+
+  it("a loop that ran out of tries is not a time-out, also when its last try timed out", () => {
+    const s = failureSummary(run("failed", 'step "resolve_conflicts" exceeded max_visits (3)', [slow()]));
+    expect(s.timedOut).toBeUndefined();
+    expect(s.what).toBe("The step resolve_conflicts kept failing");
+  });
+
+  it("puts resume first for a watched issue, and only when the run can be resumed", () => {
+    const r = run("failed", reason, [slow()]);
+    expect(failureSummary(r, { watched: true }).options[0]).toBe("Retry — resume the run on its page; it continues at the step that timed out. Or remove the factory:failed label to start over");
+    expect(failureSummary(r, { watched: true, canResume: false }).options[0]).toBe("Retry — remove the factory:failed label");
+    expect(failureSummary(r).options[0]).toBe("Retry — resume the run on its page");
+  });
+
+  it("an engine error after an earlier time-out keeps its own cause and sentence", () => {
+    const h = [slow()];
+    const r = run("failed", "internal error: boom", h);
+    expect(classifyFailure(r)).toMatchObject({ cause: "factory", fix: "restart or update the Foundry" });
+    const s = failureSummary(r, { watched: true });
+    expect(s).toMatchObject({ cause: "factory", kind: "A problem with the environment or the Foundry" });
+    expect(s.timedOut).toBeUndefined();
+    expect(s.options[0]).not.toContain("resume the run on its page; it continues");
   });
 });

@@ -39,6 +39,21 @@ describe("failing-tests: fromLog", () => {
     expect(fromLog("\u001b[31m FAIL \u001b[0m  a.test.ts > x\n FAIL  a.test.ts > x\n").map((t: { test: string }) => t.test)).toEqual(["a.test.ts > x"]);
     expect(fromLog("everything is on fire\nbut in no known format")).toEqual([]);
   });
+
+  it("drops a vitest project label before the file", () => {
+    const lines = [
+      " FAIL  |main| tests/a.test.ts > x",
+      "FAIL  main  tests/a.test.ts > x",
+      " FAIL  tests/a.test.ts > x",
+      "\u001b[31m FAIL \u001b[0m \u001b[46m main \u001b[49m tests/a.test.ts > x",
+    ];
+    for (const line of lines) expect(fromLog(line)).toEqual([{ test: "tests/a.test.ts > x", message: "" }]);
+    expect(fromLog(" FAIL  |main| tests/a.test.ts > x [ tests/a.test.ts ]\nError: boom")).toEqual([{ test: "tests/a.test.ts > x", message: "Error: boom" }]);
+  });
+
+  it("keeps a word before a name that is no test file", () => {
+    expect(fromLog(" FAIL  foo  bar").map((t: { test: string }) => t.test)).toEqual(["foo  bar"]);
+  });
 });
 
 describe("failing-tests: fromReports", () => {

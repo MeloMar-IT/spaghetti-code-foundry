@@ -3,13 +3,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { loadCaps, runLimit } from "../src/ops/caps.js";
-import { CAP_ENDED, changesToday, clearGovernor, DEFAULTS, HOLD_MS, decide, loadState, runGovernor, testWorkers, type Decision, type GovernorState, type Sample, type Settings } from "../src/ops/governor.js";
+import { calmLoad, CAP_ENDED, changesToday, clearGovernor, DEFAULTS, HOLD_MS, decide, loadState, runGovernor, testWorkers, type Decision, type GovernorState, type Sample, type Settings } from "../src/ops/governor.js";
 import { minutes, withAverages } from "./fixtures/governor-days.js";
 
 const T0 = new Date(2026, 9, 20, 9, 0);
 const at = (min: number) => new Date(T0.getTime() + min * 60_000);
 const s = (load1: number, load5: number, pressure = 1, load15 = load5): Sample => ({ load1, load5, load15, pressure });
 const calm = s(0.5, 0.5);
+
+describe("calmLoad", () => {
+  it("is calm with the 1- and 5-minute load per core at 1.2 or below", () => {
+    expect(calmLoad({ load1: 1.2, load5: 1.2 })).toBe(true);
+    expect(calmLoad({ load1: 1.21, load5: 0.5 })).toBe(false);
+    expect(calmLoad({ load1: 0.5, load5: 1.21 })).toBe(false);
+  });
+});
 const band = s(1.8, 1.8);
 
 /** Feeds samples one minute apart from minute `start`; returns the last decision and the minutes with a runs change. */

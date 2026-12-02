@@ -35,6 +35,7 @@ import { metricsShareRoutes } from "./api-metrics-share.js";
 import { adminRoutes } from "./api-admin.js";
 import { autonomyRoutes } from "./api-autonomy.js";
 import { outcomeRoutes } from "./api-outcomes.js";
+import { testTimeRoutes } from "./api-test-times.js";
 import { skillRoutes } from "./api-skills.js";
 import { credentialRoutes } from "./api-credentials.js";
 import { monitorRoutes } from "./api-monitor.js";
@@ -45,6 +46,7 @@ import { areaWait, forgetHistory, nextRoutes, type RestartState } from "./next.j
 import { governorRoutes } from "./api-governor.js";
 import { healthRoutes } from "./health.js";
 import type { UpdateView } from "../self-update.js";
+import type { SupervisorView } from "../supervise.js";
 import { boardRoutes } from "./board.js";
 import { searchRoutes } from "./search.js";
 import { TurnNotifier } from "./notifier.js";
@@ -120,6 +122,8 @@ export interface ServerOptions {
   claudeBin?: string;
   /** Run the watchers (default true). */
   watchers?: boolean;
+  /** A new version whose start is not confirmed: no queued run and no watcher starts until releaseStartHold(). */
+  startHeld?: boolean;
   /** Development aids (default false): serve the component gallery at /gallery/. */
   dev?: boolean;
   log?: (msg: string) => void;
@@ -151,6 +155,13 @@ export interface ServerOptions {
   openIssuePages?: number;
   /** How often the change feed takes a snapshot, in ms (#868; default 5000). A test makes it short. */
   feedTickMs?: number;
+  /**
+   * Called once the server listens. The heavy start-up work (starting queued runs, the first look at the runs, the watchers and
+   * the managed services) waits until it settles, at most `afterListenMaxMs`. Without it, that work is done at once.
+   */
+  afterListen?: (url: string) => unknown;
+  /** The longest the start-up work waits for `afterListen`, in ms (default 60000). */
+  afterListenMaxMs?: number;
 }
 
 export interface ApiContext {
@@ -166,8 +177,12 @@ export interface ApiContext {
   reloadConfig: () => void;
   /** Set while the server waits to restart (new version, moved data folder, changed setting, health). */
   restart?: RestartState;
+  /** Set while a new version's start is not confirmed: no queued run and no watcher starts. */
+  startHeld?: { since: string };
   /** The self-updater of the running server: which version runs and whether an update waits. */
   selfUpdate?: { view(): UpdateView };
+  /** The supervisor of this server; only on a supervised server started by the CLI. */
+  supervisor?: SupervisorView;
   /** The address the server is bound to (a changed setting applies after a restart). */
   listen: string;
   /** The restart an admin asked for after a settings change; only on a server started by the CLI. */
@@ -194,7 +209,7 @@ export interface ApiContext {
 /** A route handler: returns true when it handled the request. */
 export type Route = (ctx: ApiContext, req: IncomingMessage, res: ServerResponse, seg: string[], method: string, user: User) => Promise<boolean>;
 
-const ROUTES: Route[] = [passwordRoutes, meRoutes, metricsShareRoutes, monitorRoutes, credentialRoutes, repoRoutes, epicRoutes, safePointRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, adminRoutes, outcomeRoutes, autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
+const ROUTES: Route[] = [passwordRoutes, meRoutes, metricsShareRoutes, monitorRoutes, credentialRoutes, repoRoutes, epicRoutes, safePointRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, adminRoutes, outcomeRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
 
 type StartedServer = { url: string; port: number; close: () => void; ctx: ApiContext; notifier?: TurnNotifier };
 
@@ -296,7 +311,12 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   const runIndex = new RunIndex(opts.runsDir, { live: process.env.FACTORY_RUN_INDEX_SYNC !== "1" });
   loaded.runIndex = runIndex;
   runIndex.start();
+  // With `afterListen`, the queue and the watchers are held until the start is confirmed (see startWork below).
+  let holding = !!opts.afterListen;
+  let endHold: (() => void) | undefined;
+  const held = holding ? new Promise<void>((r) => (endHold = r)) : undefined;
   const scheduler = new Scheduler({
+    held,
     aiSignIn: { missing: () => aiSignIn().missing, recheck: () => void recheckAiSignIn() },
     runIndex,
     runsDir: opts.runsDir,
@@ -329,6 +349,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       if (s.vars?.github_repo && !steppedAsideFor(s)) watchers.kickRepo(s.vars.github_repo);
     },
   });
+  // before the first pump (the constructor queues it)
+  if (opts.startHeld) scheduler.drain();
   /**
    * Reads the stored watchers again. Fails closed: when the file cannot be read, no stored watcher runs (a run for an
    * owner that cannot be checked must not start); the log names the file and the kind once, and a timer tries again.
@@ -362,10 +384,10 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     if (opts.watchers === false || ctx.restart?.why === "data_folder") return void refreshStored();
     watchers.sync();
   };
-  const watchers = new WatcherManager({ scheduler, runsDir: opts.runsDir, repo: opts.repo, config: () => effective, areaWait, log, serverLog: ring.lines, restart: () => ctx.restart,
+  const watchers = new WatcherManager({ scheduler, runsDir: opts.runsDir, repo: opts.repo, config: () => effective, areaWait, log, serverLog: ring.lines, restart: () => ctx.restart, hold: () => !!ctx.startHeld,
     // Read on every monitor check; files only. It must never throw into the monitor, not even before ctx exists.
     needsYou: () => { try { return listedIssues(turnFor(ctx).all); } catch { return undefined; } },
-    startedAt: new Date(), beforeSync: refreshStored });
+    startedAt: new Date(), beforeSync: refreshStored, held: () => holding });
   const ctx: ApiContext = {
     opts,
     diagLog: sink,
@@ -381,6 +403,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     listen,
     started: config,
     plugins,
+    ...(opts.startHeld ? { startHeld: { since: new Date().toISOString() } } : {}),
   };
   // a stored watcher without a repository is removed before the lists are built
   try {
@@ -577,8 +600,6 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     settle({ ownPidDead: true });
     tidyReleases();
   };
-  if (runIndex.ready) firstLook();
-  else void runIndex.build().then(firstLook);
   const adoptTimer = setInterval(adopt, opts.adoptEveryMs ?? 60_000);
   adoptTimer.unref();
   const sweepTimer = setInterval(sweep, opts.accountSweepMs ?? ACCOUNT_SWEEP_MS);
@@ -597,38 +618,32 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   breakGlassTick();
   const breakGlassTimer = setInterval(breakGlassTick, BREAK_GLASS_WATCH_MS);
   breakGlassTimer.unref();
-  if (opts.watchers !== false) watchers.sync();
   // Managed services (#867): after the server listens and the watchers are in place; config.yaml as it was at start
   // always made, so services added to config.yaml later can start (#941); an empty supervisor creates no files
-  let servicesWatch: ReturnType<typeof watchServiceConfig> | undefined;
-  {
-    const supervisor = new ServiceSupervisor({
-      services: ctx.started?.services ?? config.services,
-      home: process.env.FACTORY_HOME ?? FACTORY_HOME,
-      runsDir: opts.runsDir,
-      url: localUrl(listen, opts.port),
-      log,
-      checkScope: (scope) => {
-        try {
-          checkServiceScope(scope);
-          return undefined;
-        } catch {
-          return "the scope is not valid";
-        }
-      },
-    });
-    ctx.services = supervisor;
-    supervisor.start();
-    servicesWatch = watchServiceConfig({
-      read: () => readConfigText(),
-      parse: (t) => parseConfigTextStrict(t).services,
-      initial: ctx.started?.services ?? config.services,
-      apply: (l) => void supervisor.update(l),
-      log,
-      everyMs: opts.servicesWatchMs,
-    });
-    servicesWatch.start();
-  }
+  const supervisor = new ServiceSupervisor({
+    services: ctx.started?.services ?? config.services,
+    home: process.env.FACTORY_HOME ?? FACTORY_HOME,
+    runsDir: opts.runsDir,
+    url: localUrl(listen, opts.port),
+    log,
+    checkScope: (scope) => {
+      try {
+        checkServiceScope(scope);
+        return undefined;
+      } catch {
+        return "the scope is not valid";
+      }
+    },
+  });
+  ctx.services = supervisor;
+  const servicesWatch = watchServiceConfig({
+    read: () => readConfigText(),
+    parse: (t) => parseConfigTextStrict(t).services,
+    initial: ctx.started?.services ?? config.services,
+    apply: (l) => void supervisor.update(l),
+    log,
+    everyMs: opts.servicesWatchMs,
+  });
   // What the sweeps freed goes to the log and the monitor's activity; the monitor closes the orphan-lock finding at its next check.
   const reportFreed = (s: StaleSweep, atStart = false) => {
     for (const id of s.markers) {
@@ -645,7 +660,36 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     settle({ ids: s.markers, ownPidDead: atStart });
     if (s.locks.length) watchers.locksFreed([...new Set(s.locks.map((l) => l.repo))]);
   };
-  reportFreed(startSweep, true);
+  /** The heavy start-up work: with `afterListen` it waits, so the start is confirmed on a server that is not busy yet. */
+  const startWork = () => {
+    if (closed) return;
+    holding = false;
+    endHold?.(); // the queue starts
+    if (runIndex.ready) firstLook();
+    else void runIndex.build().then(firstLook);
+    if (opts.watchers !== false) watchers.sync();
+    supervisor.start();
+    servicesWatch.start();
+    reportFreed(startSweep, true);
+  };
+  const hook = opts.afterListen;
+  if (!hook) startWork();
+  else {
+    let limit: NodeJS.Timeout | undefined;
+    const waited = new Promise<void>((r) => {
+      limit = setTimeout(r, opts.afterListenMaxMs ?? 60_000);
+      limit.unref();
+    });
+    const confirmed = Promise.resolve().then(() => hook(localUrl(listen, opts.port))).catch(() => {});
+    void Promise.race([confirmed, waited]).then(() => {
+      clearTimeout(limit);
+      try {
+        startWork();
+      } catch (e) {
+        log(`! the start-up work failed: ${(e as Error).message}`);
+      }
+    });
+  }
   const busyTimer = setInterval(() => renewBusy(ctx.config().governor.busy_runs), BUSY_RENEW_MS);
   busyTimer.unref();
   const staleTimer = setInterval(() => {
@@ -695,7 +739,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       clearInterval(helpTimer);
       helpTurnsOf(ctx).stopAll();
       void previewsOf(ctx).stopAll();
-      servicesWatch?.stop();
+      servicesWatch.stop();
       void ctx.services?.stop();
       clearInterval(auditTimer);
       clearInterval(skillTimer);

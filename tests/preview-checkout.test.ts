@@ -178,9 +178,19 @@ describe("checkoutPreview", () => {
 
     it("kills the group after the time limit", async () => {
       const s = slowGit();
-      const r = await checkoutPreview({ source: path(bare), branch: "develop", dir: target(), gitBin: s.bin, timeoutMs: 1500 });
-      expect(r).toMatchObject({ ok: false, reason: "checkout-failed" });
-      await dead(s.read());
+      // the limit is passed by hand, once git runs: on a busy machine it may need long to start
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const p = checkoutPreview({ source: path(bare), branch: "develop", dir: target(), gitBin: s.bin, timeoutMs: 60_000 });
+        const pids = await s.ready();
+        expect(pids.every(alive)).toBe(true);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(await p).toMatchObject({ ok: false, reason: "checkout-failed" });
+        vi.useRealTimers();
+        await dead(pids);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("does not start git when the signal is aborted already", async () => {

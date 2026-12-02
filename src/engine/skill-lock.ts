@@ -12,11 +12,12 @@ import { CANONICAL_STOP_PREFIX } from "../skills/canonical-rules.js";
 import { canonicalResolve, liveCanonicalDeps, type CanonicalDeps, type CanonicalSelectionRecord } from "../skills/run-canonical.js";
 import { dataHome } from "../auth/store.js";
 import {
-  buildRunSkillLock, integrityReason, planHashOf, readRunSkillLock, runSkillLockNotes, runSkillLockReasons, runSkillLockSummary, verifyRunSkillLock, writeRunSkillLock,
+  archiveRunSkillLock, buildRunSkillLock, integrityReason, planHashOf, readRunSkillLock, runSkillLockNotes, runSkillLockReasons, runSkillLockSummary, verifyRunSkillLock, writeRunSkillLock,
   type RunSkillLock,
 } from "../skills/run-lock.js";
 import { checkSkillTools, type SessionTools, type SkillToolNeed, type ToolCheck } from "../skills/tool-policy.js";
 import type { Engine } from "./execute.js";
+import { DRIVER_LOST } from "./run-driver.js";
 
 // The skill lock of a run, made at the first agent step after a checked plan (or a plan record carried at plan_check) and verified before every agent session.
 // A flow with skills.mode off has no lock; one with mode explicit locks the ids it names.
@@ -198,6 +199,8 @@ function ensure(engine: Pick<Engine, "summary" | "config" | "log" | "save">, dep
     if (record) s.skillSelection = { planHash, canonical: record };
     else delete s.skillSelection;
     if (record || hadSelection) engine.save();
+    // the lock of the earlier plan is kept; when it cannot be, no new lock is written (the catch below refuses)
+    if (read.ok) engine.log(`    · skill lock: the lock of the earlier plan is kept as ${archiveRunSkillLock(s.runDir)}`);
     const { lockDigest } = writeRunSkillLock(s.runDir, built);
     s.skillLock = runSkillLockSummary(built, lockDigest);
     engine.save();
@@ -222,7 +225,7 @@ export type SkillSession =
   /** `draft`: The block is for a draft plan under review; the run has no lock for it. */
   | { payload?: SkillPayload; draft?: true; tools?: ToolCheck };
 
-type SessionEngine = Pick<Engine, "summary" | "config" | "log" | "save">;
+type SessionEngine = Pick<Engine, "summary" | "config" | "log" | "save" | "lost">;
 
 /** The payload skills of a lock; a package that is gone is an integrity refusal. */
 function lockList(lock: RunSkillLock, reg: EnsureOut["reg"]): PayloadSkill[] | { refused: string } {
@@ -301,6 +304,8 @@ function reviewSession(engine: SessionEngine, list: PayloadSkill[], reg: ReturnT
  */
 export function skillSession(engine: SessionEngine, deps: SkillLockDeps = {}, role: StepSkillRole = "coder", block = true, tools?: SessionTools): SkillSession {
   try {
+    // no session for a driver that lost the run: it would also write the skill lock of the run it lost
+    if (engine.lost?.()) return { refused: DRIVER_LOST };
     if (flowSkillSource(engine.summary.flowDef).mode === "off") return {};
     // A step with `skills: off` (block = false) still has the lock made or verified, but gets no skill block.
     if (!block) {

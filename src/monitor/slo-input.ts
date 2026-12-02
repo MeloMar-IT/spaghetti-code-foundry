@@ -44,6 +44,8 @@ export interface EvidenceState {
   stream: boolean;
   manifest: boolean;
   incomplete: boolean;
+  /** The run's process was gone before it ended (saved or shown as failed and interrupted): its stream has no end yet, a resume continues it. */
+  interrupted?: boolean;
 }
 export interface SloInput { measures: MeasuredRun[]; evidence: EvidenceState[] }
 
@@ -57,6 +59,11 @@ export function deniedTool(text: string): string | undefined {
   if (typeof text !== "string") return undefined;
   const name = text.split(":")[0]!.trim().slice(0, 100);
   return name || undefined;
+}
+
+/** A run whose process was gone before it ended: saved by markRunInterrupted, or shown so by the scheduler. */
+export function interruptedBeforeEnd(run: Pick<RunSummary, "status" | "reason">): boolean {
+  return run.status === "failed" && typeof run.reason === "string" && /^interrupted\b/.test(run.reason);
 }
 
 type Tools = Map<string, { count: number; at: number }>;
@@ -264,7 +271,7 @@ export class SloInputCache {
         if (settled || this.cache.has(run.runDir)) seen.add(run.runDir);
         out.measures.push(measured);
         if (ended) {
-          out.evidence.push({ runId: run.runId, flow: run.flow, ...(measured.repo ? { repo: measured.repo } : {}), finishedAt: run.finishedAt!, ...(await evidenceFiles(run.runDir)) });
+          out.evidence.push({ runId: run.runId, flow: run.flow, ...(measured.repo ? { repo: measured.repo } : {}), finishedAt: run.finishedAt!, ...(interruptedBeforeEnd(run) ? { interrupted: true } : {}), ...(await evidenceFiles(run.runDir)) });
         }
       } catch {
         // a run that cannot be read is left out

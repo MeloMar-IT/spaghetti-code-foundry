@@ -99,6 +99,22 @@ describe("MemoryWatch", () => {
     expect(t.grown).toHaveLength(1);
   });
 
+  it("logs once, at the growth, how the memory is split up", () => {
+    const t = watch(file, { usage: () => ({ heapUsed: 3072 * MB, external: 100 * MB, arrayBuffers: 50 * MB }) });
+    const split = () => t.lines.filter((l) => l.startsWith("health: memory at the limit:"));
+    t.take(200, 200);
+    expect(split()).toEqual([]);
+    t.take(200, 200, 200);
+    expect(split()).toEqual(["health: memory at the limit: heap 3072 MB, outside the heap 100 MB, buffers 50 MB"]);
+  });
+
+  it("records the growth also when the split cannot be read", () => {
+    const t = watch(file, { usage: () => { throw new Error("no"); } });
+    t.take(200, 200, 200);
+    expect(t.grown).toHaveLength(1);
+    expect(loadMemoryRecord(file)).toEqual(t.grown[0]);
+  });
+
   it("does not throw when the reader does", () => {
     const t = watch(file, { read: () => { throw new Error("no memory today"); } });
     expect(t.w.sample()).toBeUndefined();

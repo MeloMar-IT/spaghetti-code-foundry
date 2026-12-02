@@ -5,12 +5,29 @@ import {
   APP_BROKEN_RUN, APP_FAILED_RUN, APP_NOT_INSTALLED_RUN, APP_NOT_SET_UP_RUN, APP_RATE_LIMIT_RUN, APP_REFUSED_RUN, APP_TOKEN_EXPIRED, APP_UNREACHABLE_RUN,
   DEPLOY_KEY_NO_GH, KEY_NOT_READY, KEY_REFUSED_RUN, NO_COMMIT_IDENTITY, SIGN_IN_NOT_REMOVED,
 } from "../src/engine/guards.js";
-import { errorLine, explainError, isCantReachGitHub, isTemporaryGitHubError, isTimedOut, type ErrorAbout } from "../src/errors.js";
+import { RESTART_INTERRUPTED } from "../src/engine/running.js";
+import { errorLine, explainError, isCantReachGitHub, isRestartStop, isTemporaryGitHubError, isTimedOut, matchesRule, type ErrorAbout } from "../src/errors.js";
 
 type Row = [string, string, ErrorAbout, string, boolean?];
 const WHY_GENERAL = "the error is not one the Foundry can explain";
 
 const CONNECTION = ["The watcher can't reach GitHub", "watcher", "GitHub did not answer or did not let it in"] as const;
+
+describe("a run the Foundry stopped for an update or a restart", () => {
+  it("is explained as such, also when a step wraps the reason", () => {
+    for (const text of [RESTART_INTERRUPTED, `step "build" failed: ${RESTART_INTERRUPTED}`]) {
+      expect(explainError(text)).toMatchObject({ what: "The Foundry stopped the run for an update or a restart", why: "it goes on after the restart", todo: "Nothing — it goes on by itself after the restart" });
+      expect(explainError(text, "run", true).todo).toBe("Nothing — it goes on by itself after the restart");
+    }
+  });
+
+  it("does not explain another cancel or a watcher error that way", () => {
+    expect(explainError("cancelled by user").why).toBe(WHY_GENERAL);
+    expect(explainError(RESTART_INTERRUPTED, "watcher").why).toBe(WHY_GENERAL);
+    expect(isRestartStop("cancelled by user")).toBe(false);
+    expect(isRestartStop(undefined)).toBe(false);
+  });
+});
 
 describe("errorLine", () => {
   it("keeps the first output line of a failed command", () => {
@@ -43,8 +60,8 @@ const rows: Row[] = [
   [`step "m" failed: ${SIGN_IN_NOT_REMOVED}`, "The step m failed", "run", "a folder with the repository's sign-in was left in the run folder"],
   [`step "m" failed: ${NO_COMMIT_IDENTITY}`, "The step m failed", "run", "the account that owns the run is gone, so its commits have no name"],
   ['step "x" failed: exit code null', "The step x failed", "run", "its command ended with an error"],
-  ['step "plan" failed: timed out', "The step plan failed", "run", "it ran longer than its time limit"],
-  ['step "plan" failed: timed out after 10m', "The step plan failed", "run", "it ran longer than its time limit"],
+  ['step "plan" failed: timed out', "The step plan took too long", "run", "it ran longer than its time limit"],
+  ['step "plan" failed: timed out after 10m', "The step plan took too long", "run", "it ran longer than its time limit"],
   ['step "plan" failed: claude exited with code 1 and no result. boom\nline 2', "The step plan failed", "run", "the agent stopped without a result"],
   ['step "review" failed: codex exited with code 2. oops', "The step review failed", "run", "the agent stopped with an error"],
   ['step "plan" failed: claude result: error_max_turns', "The step plan failed", "run", "the agent used all its turns"],
@@ -153,11 +170,17 @@ describe("explainError", () => {
     const left = "timed out (waited 18 min for a test slot, which did not count)";
     const capped = "timed out (waited 95 min for a test slot, more than the 90 min that can be left out)";
     const e = explainError(`step "plan" failed: ${left}`);
-    expect(e).toMatchObject({ what: "The step plan failed", why: "it ran longer than its time limit; it waited 18 min for a test slot, which did not count" });
+    expect(e).toMatchObject({ what: "The step plan took too long", why: "it ran longer than its time limit; it waited 18 min for a test slot, which did not count", timedOut: true });
     expect(explainError(`step "plan" failed: ${capped}`).why).toBe("it ran longer than its time limit; it waited 95 min for a test slot, capped at 90 min");
     expect(explainError(`step "plan" failed: ${capped}`, "run", true).why).toBe("it ran longer than its time limit; it waited 95 min for a test slot, capped at 90 min");
     expect(e.detail).toContain(left);
-    expect(explainError("timed out").why).toBe("it ran longer than its time limit");
+    expect(explainError("timed out")).toMatchObject({ what: "The run took too long", why: "it ran longer than its time limit", timedOut: true });
+    expect(explainError('step "plan" failed: exit code 1').timedOut).toBeUndefined();
+  });
+
+  it("matchesRule tells a reason with a fixed rule from one without", () => {
+    for (const reason of ['step "a" failed: exit code 1', 'step "a" failed: timed out', 'step "a" exceeded max_visits (3)', "run budget of $2 reached"]) expect(matchesRule(reason), reason).toBe(true);
+    for (const reason of ['step "a" failed: boom', 'step "p" failed: failed: a', 'step "a" failed', "boom", "", undefined]) expect(matchesRule(reason), String(reason)).toBe(false);
   });
 
   it("isTimedOut tells the plain and the waited time-out from other errors", () => {

@@ -143,6 +143,21 @@ describe("watchdog", () => {
     expect(direct.run().action).toBe("restart");
   });
 
+  it("restarts after a handover, when the active supervisor is a direct child of the agent (#1027)", () => {
+    const NEW_SUPERVISOR = 7777;
+    const parents = (of: number | undefined) => (pid: number) => (pid === SERVER ? NEW_SUPERVISOR : pid === NEW_SUPERVISOR ? of : undefined);
+    for (const [what, of] of [["another parent", 1], ["an unknown parent", undefined], ["a grandchild of the agent", 8888]] as const) {
+      const s = setup();
+      s.beat({ supervisorPid: NEW_SUPERVISOR });
+      expect(s.run({ parentOf: parents(of) }), what).toMatchObject({ action: "none" });
+      expect(s.t.kicks, what).toEqual([]);
+    }
+    const s = setup();
+    s.beat({ supervisorPid: NEW_SUPERVISOR });
+    expect(s.run({ parentOf: parents(AGENT) }).action).toBe("restart");
+    expect(s.t.kicks).toEqual([KICK]);
+  });
+
   it("never cuts a push, also one that started after the last heartbeat", () => {
     const s = setup();
     s.beat({ at: iso(NOW - 45 * MIN) });
