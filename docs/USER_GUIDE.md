@@ -2070,6 +2070,8 @@ Every status in the app has a **?** that shows the two sentences from this table
 | waiting for develop | Another run is merging into `develop` and testing it, and only one run does that at a time. It shows who holds the turn and since when. Nothing to do — it goes on when that run has pushed `develop` or given up its turn. |
 | waiting for another run in the same code | Another run is changing the same part of the code. Nothing to do — it goes on when that run is finished. |
 | waiting — a bug story goes first | A story with a bug label is repaired before other work. Nothing to do — it goes on by itself after that. |
+| waiting — fewer runs at once for now | A helper lowered the number of runs at the same time for a while, because the machine is busy or a usage limit is near. Nothing to do — it starts by itself when the cap is lifted. |
+| held, reason unknown | The Foundry keeps it back, but no known reason applies: no bug story, lock, limit, cap or restart. The monitor reports it — look at the queue on the Runs page. |
 | waiting — the base branch has failing tests | The tests on the base branch fail, so this story waits. Nothing to do — it starts by itself when a new commit lands. |
 | paused — usage limit | The usage limit of the AI account is reached. Nothing to do — the Foundry tries again after the limit resets. |
 | paused — signed out | The Foundry is signed out of its AI account. Sign in again — the run then goes on by itself. |
@@ -4638,7 +4640,18 @@ Issues with an excluded label (e.g. `geni`) are never picked up, whatever other 
 #### Why is nothing happening?
 
 A line can say "waiting — a bug story goes first": a story with a `bug` label is repaired before
-anything new is built. There is nothing to do; the story goes on by itself after that.
+anything new is built. It says this only while a bug story of the same repository is really queued
+or running. There is nothing to do; the story goes on by itself after that.
+
+The reason a story waits is worked out from what the Foundry knows at the time you look, in this
+order: the server drains before a restart ("the server finishes its runs before it restarts"), the
+run it waits for (with a link), a code area or limit, the cap on runs at the same time ("waiting —
+fewer runs at once for now", when a helper lowered it), a bug story ahead, else it is simply queued.
+The status comment and **Your turn** name the same reason. When no known reason holds, the line says
+**held, reason unknown** and the owner has to look at the queue on the **Runs** page. The monitor
+reports this as the `held-unknown` finding, once the story has been held for more than two checks of
+the watcher. A stored "bug story goes first" hold with no bug story in the queue is shown as **held,
+reason unknown** instead.
 
 A line can say "waiting — the base branch has failing tests": the tests on the base branch fail, and
 the story starts by itself when a new commit lands. See [A red base branch](#a-red-base-branch).
@@ -10033,6 +10046,7 @@ agreed by turning on Hotfixes, the daily release or automatic demotion.
 | `same-step-failing` | fixes alone | the same step ended runs as failed for different issues (major) |
 | `label-mismatch` | fixes alone | an issue's status label does not match its newest run (major) |
 | `waiting-unlisted` | fixes alone | an open issue has a waiting label, but Needs you does not list it (minor) |
+| `held-unknown` | fixes alone | a watcher keeps a story back for no known reason (major) |
 | `dead-chain` | asks you first | open stories wait for an issue that will never be built; the owner decides (minor) |
 | `orphan-lock` | fixes alone | a lock is held by a run that is not running (major). The server frees such markers and locks itself, at start and every minute |
 | `queue-stalled` | fixes alone | jobs are queued, slots are free, and nothing starts (critical). It stays quiet while a restart or drain holds new work back on purpose; `restart-overdue` reports that wait instead |
