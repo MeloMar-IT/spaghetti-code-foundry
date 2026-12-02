@@ -10864,6 +10864,18 @@ A result is never shown before it has been read back. The newest 10 results are 
 belong to. Each confirmation that runs, and each one that is refused, is written to the audit log
 (`help-action`).
 
+**Resume from a step.** An administrator can also resume one of their own runs from an earlier step, with
+the action **Resume the run from a step** (reversible: the run can be cancelled on its page afterwards, but
+what the steps did again is not taken back). It is offered only for a run that stopped, failed, was cancelled or succeeded, and is
+not queued or running. On the card, press **Review the change**: a **Pick a step** dialog lists the steps the
+run has done, in order, and only those that its flow still has. Press **Show the change** to get the preview
+for that step; the preview names the step, and the confirmation works only for that step. A step that is not in
+the run's history is refused: "pick one of the steps this run has done". Ask Foundry never picks the step for
+you. The run then goes on from the step you picked, and that step and the ones after it run again. The result
+is read back in one of these words: the run went on from that step, the resume waits in the queue, or the run
+did not start again from that step and is still as it was. Nothing is changed by picking a step; cancel the
+dialog to change nothing.
+
 **Reviewing a change in the drawer.** On a card that offers an action, press **Review the change**. The
 server prepares its preview, and a dialog shows six rows, in the server's words: **Action**, **Now**,
 **What changes**, **Impact** (High impact or Reversible), **Undo** and **Who may do this**. Nothing has
