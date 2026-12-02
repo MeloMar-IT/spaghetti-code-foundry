@@ -102,6 +102,14 @@ const TEMPLATES: Record<string, Template> = {
     reproduce: ["Look at the failed test runs of the affected stories in the watched repository named on the Problems page, and compare the failing tests.", "Make each affected merge with develop again, without pushing it, and run its tests the way the `test_develop` step does.", "To compare, run the same tests on develop without the story. This shows whether the fault is already there."],
     where: ["`src/monitor/work-detectors.ts` (the `develop-red` detector)", "`scripts/build-flows.mjs` (the `test_develop` and `red_develop` steps)"],
   },
+  "monitor-blind": {
+    title: "The monitor sees nothing while a measure stands still",
+    happened: "A measure that should always move (runs started while work is ready, watcher checks, or lines in the server log) stood still for its limit, and no detector that covers it reported anything. The monitor ran its detectors again and it did not help.",
+    effect: "A broken Foundry may go unseen: work stands still and the monitor stays quiet.",
+    expected: "When such a measure stands still, a detector says why, or the monitor reports that it is blind.",
+    reproduce: ["Look at the measure named in the evidence on the Problems page.", "Run the detectors on the state of the Foundry at that time and compare what each one found.", "Find why none of them reports the standstill, and make the one that should do it speak."],
+    where: ["`src/monitor/blind.ts` (the measures and the second run)", "`src/monitor/work-detectors.ts` (the detectors that cover a measure)"],
+  },
   "detector-failed": {
     title: "A detector of the monitor crashes",
     happened: "A detector of the monitor threw an error, so the problems it looks for are not checked.",

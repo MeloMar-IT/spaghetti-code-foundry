@@ -27,9 +27,9 @@ import { runAutonomyAtStart } from "../governance/run-autonomy.js";
  * nothing; their only load is one test run, which still waits for a test slot.
  */
 export const choreWatcherOf = (source?: string): string | undefined => /^watcher (\S+) schedule$/.exec(source ?? "")?.[1];
-export const isChoreRun =(source?: string): boolean => typeof source === "string" && /^watcher \S+ schedule$/.test(source);
-/** Runs that use no story slot: architect runs of a refinement session and schedule chores. */
-export const ownLane = (source?: string): boolean => isRefinementRun(source) || isChoreRun(source);
+// The lane rule lives in lanes.ts (pure), so the monitor can use it without importing the scheduler.
+import { isChoreRun, ownLane } from "./lanes.js";
+export { isChoreRun, ownLane };
 import { runIdsStartedToday } from "./usage.js";
 import { MERGE_GUARD, mergeStarted } from "./overrule.js";
 import { stepIs, type QueueLimit } from "../next-step.js";

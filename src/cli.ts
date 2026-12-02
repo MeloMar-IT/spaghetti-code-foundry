@@ -631,7 +631,7 @@ async function main(argv: string[]): Promise<number> {
         // takes over a wait for a changed setting: it can no longer be cancelled, and this restart applies the settings too
         if (!ctx.restart || ctx.restart.why === "settings") ctx.restart = { why: "data_folder", since: new Date().toISOString() };
         ctx.scheduler.drain();
-        ctx.watchers.stopAll(); // drain, as for a new version: start nothing new while the restart waits
+        ctx.watchers.stopAll(true); // drain, as for a new version: start nothing new while the restart waits; the monitor keeps watching the drain
       } });
       ctx.selfUpdate = updater;
       const settingsRestart: SettingsRestart = settingsRestartFor(ctx, { idle, beforeExit: () => { settingsRestart.stop(); beforeExit(); }, log });

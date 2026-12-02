@@ -297,6 +297,15 @@ describe("queue not moving", () => {
     expect(find("queue-stalled", { ...input, restart: { why: "new_version", since: ago(MIN) } })).toEqual([]);
   });
 
+  it("does not count architect runs and chores as used slots, as the scheduler does not", () => {
+    const own = { pending: [job()], active: [{ runId: "a0", source: "refinement x" }, { runId: "a1", source: "watcher w schedule" }], concurrency: 2 } as never;
+    expect(find("queue-stalled", { queue: own, lastStart: ago(HOUR) })).toHaveLength(1);
+    const full = { pending: [job()], active: [{ runId: "a0", source: "watcher w" }, { runId: "a1", source: "refinement x" }], concurrency: 2 } as never;
+    expect(find("queue-stalled", { queue: full, lastStart: ago(HOUR) })).toHaveLength(1);
+    const both = { pending: [job()], active: [{ runId: "a0", source: "watcher w" }, { runId: "a1", source: "watcher w" }, { runId: "a2", source: "refinement x" }], concurrency: 2 } as never;
+    expect(find("queue-stalled", { queue: both, lastStart: ago(HOUR) })).toEqual([]);
+  });
+
   it("is quiet with full slots, when every job waits for a lock, after a recent start, a recent job, or when asleep", () => {
     const old = ago(HOUR);
     expect(find("queue-stalled", { queue: q([job()], 2), lastStart: old })).toEqual([]);
@@ -327,6 +336,30 @@ describe("restart overdue", () => {
   it("is not found for a moved data folder or without a restart", () => {
     expect(find("restart-overdue", { restart: { why: "data_folder", since: ago(9 * HOUR) } })).toEqual([]);
     expect(find("restart-overdue")).toEqual([]);
+  });
+
+  describe("a drain that holds work", () => {
+    const pending = [{ runId: "q1", enqueuedAt: ago(5 * HOUR), kind: "run" as const }] as never;
+    const running = (): ActiveRun => ({
+      run: run({ status: "running", finishedAt: undefined, flow: "issue-gitflow", state: { next: "push_main", steps: {}, visits: {} }, flowDef: flowDef([{ id: "push_main", type: "shell", run: "x" }]), vars: { github_repo: "acme/app", issue: "42" } }),
+    });
+    const queue = (p = pending) => ({ pending: p, active: [{ runId: "a0" }], concurrency: 1 }) as never;
+
+    it.each(["data_folder", "settings", "health"] as const)("is found for %s once ready work waited more than 2 hours, and names the run, not its id", (why) => {
+      const input = { restart: { why, since: ago(2 * HOUR + MIN) }, queue: queue(), active: [running()] };
+      const f = find("restart-overdue", input);
+      expect(f).toHaveLength(1);
+      expect(f[0]).toMatchObject({ fingerprint: "restart-overdue", evidence: { counts: { waited_minutes: 121, held_jobs: 1, runs: 1 }, flows: ["issue-gitflow"], steps: ["push_main"], repos: ["acme/app"] } });
+      expect(f[0]!.summary).toContain("issue-gitflow at step push_main");
+      expect(JSON.stringify(f)).not.toMatch(/20261001-/);
+      expect(find("restart-overdue", { ...input, restart: { why, since: ago(2 * HOUR) } })).toEqual([]);
+    });
+
+    it("is quiet for those kinds when no ready work is held, and a new version is still found without work", () => {
+      expect(find("restart-overdue", { restart: { why: "data_folder", since: ago(3 * HOUR) }, queue: queue([] as never) })).toEqual([]);
+      expect(find("restart-overdue", { restart: { why: "settings", since: ago(3 * HOUR) }, queue: queue([{ runId: "q", waitingFor: "a0", enqueuedAt: ago(HOUR) }] as never) })).toEqual([]);
+      expect(find("restart-overdue", { restart: { why: "new_version", since: ago(3 * HOUR) }, queue: queue([] as never) })).toHaveLength(1);
+    });
   });
 
   it("makes the watcher-silent detector quiet while a restart waits", () => {
@@ -633,8 +666,9 @@ describe("repair classes", () => {
   });
 
   it("the repair list has unique names, one-sentence descriptions and sources that exist", () => {
-    expect(REPAIRS).toHaveLength(10);
-    expect(new Set(REPAIRS.map((r) => r.name)).size).toBe(10);
+    expect(REPAIRS).toHaveLength(11);
+    expect(new Set(REPAIRS.map((r) => r.name)).size).toBe(11);
+    expect(REPAIRS.find((r) => r.name === "rerun-detectors")).toMatchObject({ repair: "auto", where: "src/monitor/blind.ts" });
     expect(REPAIRS.find((r) => r.name === "restart-wedged-server")!.repair).toBe("auto");
     const detectors = detectorInfo().map((d) => d.name);
     for (const r of REPAIRS) {
@@ -651,8 +685,9 @@ describe("repair classes", () => {
 describe("descriptions", () => {
   it("every detector has a unique name and a description of two sentences, at most 240 characters", () => {
     const info = detectorInfo();
-    expect(info).toHaveLength(25); // 21 (with the 5 SLO detectors), the self-update, memory and repair-failed detectors and the skill source check
-    expect(new Set(info.map((d) => d.name)).size).toBe(25);
+    expect(info).toHaveLength(26); // 21 (with the 5 SLO detectors), the self-update, memory and repair-failed detectors, the skill source check and monitor-blind
+    expect(new Set(info.map((d) => d.name)).size).toBe(26);
+    expect(info.find((d) => d.name === "monitor-blind")!.repair).toBe("auto");
     expect(info.map((d) => d.name)).toContain("skill-source-check");
     expect(info.map((d) => d.name)).toContain("detector-failed");
     for (const d of info) {

@@ -218,6 +218,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "monitor.label_mismatch.checks": M("Label mismatch (checks)", "An issue label that did not match its newest run for more than this many checks is reported."),
   "monitor.orphan_lock.minutes": M("Orphan lock (minutes)", "A lock held by a run that is not running for longer than this is reported."),
   "monitor.queue_stalled.minutes": M("Queue stalled (minutes)", "Queued jobs with free slots and nothing started for this long are reported."),
+  "monitor.monitor_blind.minutes": M("Blind monitor (minutes)", "A measure that should move (runs started, watcher checks, log lines) that stands still this long, with no detector reporting it, is reported."),
   "monitor.restart_overdue.hours": M("Restart overdue (hours)", "A new version is installed and the server waited longer than this to restart."),
   "monitor.develop_red.failures": M("Develop red: failures", "The tests after a merge into develop failed for this many different stories in a row."),
   "monitor.develop_red.within_hours": M("Develop red window (hours)", "How far back the failed tests after merges are looked at."),

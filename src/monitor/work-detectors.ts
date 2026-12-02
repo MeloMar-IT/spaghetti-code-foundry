@@ -6,7 +6,8 @@ import { failedIndex } from "../failure.js";
 import type { RunSummary } from "../engine/state.js";
 import { parseInterval } from "../queue/watcher.js";
 import { deadChains } from "./chains.js";
-import { DETECTORS, failure, HOUR, iso, latest, ownerRepo, plural, uniq, when, type Detector } from "./detectors.js";
+import { ownLane } from "../queue/lanes.js";
+import { DETECTORS, failure, HOUR, iso, latest, ownerRepo, plural, uniq, when, type Detector, type DetectorInput } from "./detectors.js";
 import type { FindingInput } from "./findings.js";
 import type { MeasureOwner } from "./measures.js";
 import { repairFailed } from "./repair-state.js";
@@ -281,18 +282,28 @@ const orphanLock: Detector = {
   },
 };
 
-/** Jobs are queued, slots are free, and nothing started. */
+/**
+ * The jobs that could start now and the free slots, by the scheduler's slot rule: an active job of an own lane (architect
+ * runs, schedule chores) uses no slot. A job with `waitingFor` waits for a lock on purpose, one with `limit` for a limit of
+ * its owner, and one with `capped` for a helper's temporary cap on the runs at once; the others could start now.
+ */
+export function readyWork(queue: DetectorInput["queue"]): { ready: DetectorInput["queue"]["pending"]; free: number } {
+  const used = queue.active.filter((a) => !ownLane(a.source)).length;
+  return { ready: queue.pending.filter((p) => !p.waitingFor && !p.limit && !p.capped), free: queue.concurrency - used };
+}
+
+/**
+ * Jobs are queued, slots are free, and nothing started. Quiet while the server waits to restart, on purpose: a drain holds
+ * new work back. `restart-overdue` reports a drain that holds work too long, and `monitor-blind` (blind.ts) reports starts
+ * that stay away while a restart is pending.
+ */
 const queueStalled: Detector = {
   name: "queue-stalled",
   repair: "auto",
   description: "Jobs wait in the queue while a slot is free, and nothing starts. All new work stands still.",
   run({ now, asleep, config, queue, lastStart, wokeAt, restart }) {
-    // While the server waits to restart nothing queued starts, on purpose.
     if (asleep || !lastStart || restart) return [];
-    const free = queue.concurrency - queue.active.length;
-    // A job with `waitingFor` waits for a lock on purpose, one with `limit` for a limit of its owner, and one with `capped` for a
-    // helper's temporary cap on the runs at once (machine load, usage limits); the others could start now.
-    const ready = queue.pending.filter((p) => !p.waitingFor && !p.limit && !p.capped);
+    const { ready, free } = readyWork(queue);
     if (free <= 0 || !ready.length) return [];
     const queued = Math.min(...ready.map((p) => num(p.enqueuedAt)));
     const since = Math.max(num(lastStart), queued, num(wokeAt));
@@ -309,22 +320,65 @@ const queueStalled: Detector = {
   },
 };
 
-/** A new version is installed and the server has waited too long to restart. */
+const DRAIN_WHAT: Record<NonNullable<DetectorInput["restart"]>["why"], string> = {
+  new_version: "a new version",
+  data_folder: "a moved data folder",
+  settings: "a changed setting",
+  health: "its health",
+};
+
+/** The runs that run now, as flow, step, repo and issue number (never the run id). */
+function waitsFor(active: DetectorInput["active"], queue: DetectorInput["queue"]) {
+  const lines: string[] = [];
+  const flows = new Set<string>();
+  const steps = new Set<string>();
+  const repos = new Set<string>();
+  let runs = 0;
+  for (const { run } of active ?? []) {
+    if (run.status !== "running" || ownLane(queue.active.find((a) => a.runId === run.runId)?.source)) continue;
+    runs++;
+    const step = currentStep(run)?.id;
+    const repo = repoOf(run);
+    flows.add(run.flow);
+    if (step) steps.add(step);
+    if (repo) repos.add(repo);
+    const issue = run.vars?.issue;
+    lines.push(`flow ${run.flow}${step ? ` at step ${step}` : ""}${repo ? ` in ${repo}` : ""}${issue ? ` (issue #${issue})` : ""}`);
+  }
+  return { lines: lines.slice(0, 5), flows: [...flows].sort(), steps: [...steps].sort(), repos: [...repos].sort(), runs };
+}
+
+/** The server waits to restart and has waited too long: for a new version, or while a drain holds ready work. */
 const restartOverdue: Detector = {
   name: "restart-overdue",
   repair: "auto",
-  description: "A new version is installed, but the server has waited too long to restart. Fixes stay out of use and new work is held back meanwhile.",
-  run({ now, config, restart, wokeAt }) {
-    if (restart?.why !== "new_version") return [];
+  description: "The server waits to restart (for a new version, a moved data folder, a changed setting or its health) and has waited too long. New work is held back meanwhile, and the finding names the runs it waits for.",
+  run({ now, config, restart, wokeAt, queue, active }) {
+    if (!restart) return [];
     const since = Math.max(num(restart.since), num(wokeAt));
     const waited = now.getTime() - since;
     if (!since || waited <= config.restart_overdue.hours * HOUR) return [];
+    const held = queue.pending.filter((p) => !p.waitingFor && !p.limit && !p.capped).length;
+    // A new version is reported with no work held; the other kinds only while ready work is held back.
+    if (restart.why !== "new_version" && !held) return [];
+    const w = waitsFor(active, queue);
+    const minutes = Math.round(waited / MIN);
+    const waitText = w.lines.length ? ` It waits for: ${w.lines.join("; ")}.` : "";
     return [{
       detector: "restart-overdue",
       fingerprint: "restart-overdue",
       severity: "major",
-      summary: `A new version is installed and the server has waited ${Math.round(waited / MIN)} minutes to restart.`,
-      evidence: { counts: { waited_minutes: Math.round(waited / MIN) }, times: [restart.since] },
+      summary: restart.why === "new_version" && !held
+        ? `A new version is installed and the server has waited ${minutes} minutes to restart.${waitText}`
+        : `The server has waited ${minutes} minutes to restart for ${DRAIN_WHAT[restart.why] ?? "a restart"}, and ${plural(held, "job")} wait.${waitText}`,
+      evidence: {
+        counts: { waited_minutes: minutes, held_jobs: held, runs: w.runs },
+        times: [restart.since],
+        ...(w.flows.length ? { flows: w.flows } : {}),
+        ...(w.steps.length ? { steps: w.steps } : {}),
+        ...(w.repos.length ? { repos: w.repos } : {}),
+        ...(w.lines.length ? { lines: w.lines } : {}),
+      },
       about: "foundry",
     }];
   },
@@ -465,6 +519,8 @@ export function detectorInfo(config?: MonitorConfig): DetectorInfo[] {
   return [
     ...ALL_DETECTORS.map(({ name, description, repair, ask, slo }): DetectorInfo => ({ name, description, repair, ...(ask ? { ask } : {}), ...(slo && config ? { slo: { owner: slo.owner, threshold: slo.threshold(config), window: slo.window(config), action: slo.action } } : {}) })),
     { name: SKILL_SOURCE_DETECTOR, repair: "ask", ask: "Fix the problem the skill source check reported, then continue the source update.", description: "A scheduled check of a skill source of the catalogue ended with PROBLEM. Check the reported problem before continuing with the source update." },
+    // Made by the blind check (blind.ts), which needs the findings of the other detectors, so it is not one of them.
+    { name: "monitor-blind", repair: "auto", description: "A measure that should always move (runs started, watcher checks, log lines) stood still for its limit, and no detector that covers it reports anything. The monitor may be blind to a broken Foundry." },
     { name: "detector-failed", repair: "auto", description: "A detector of the monitor crashed, so the problems it looks for are not checked. The monitor itself needs a fix." },
   ];
 }
