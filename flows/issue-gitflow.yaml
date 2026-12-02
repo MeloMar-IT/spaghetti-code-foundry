@@ -80,6 +80,7 @@ vars:
   revise_above_risk: "75"
   review_twice_above_risk: off
   reuse_test_results: yes
+  static_check_cmd: auto
   quick_test_cmd: ""
   test_slots: "2"
   test_silence_minutes: "20"
@@ -181,9 +182,13 @@ var_info:
     label: Reuse test results
     help: Skip a test run when the same code was already tested.
     kind: yes_no
+  static_check_cmd:
+    label: Static check command
+    help: "Type check, lint or schema checks that run after every agent change, before the tests. auto: found from the project files (lint or typecheck script, go vet, cargo clippy, Gradle check, Maven verify, ruff). Empty or off: no static checks."
+    kind: text
   quick_test_cmd:
     label: Quick test command
-    help: "A faster command for the checks between steps. Empty: use the test command."
+    help: "A faster command for the tests inside a story. Empty or off: the full test command. The full tests then normally run once, on the merge with develop; also before the change when this code was not tested yet, and when the quick tests cannot be used."
     kind: text
   test_slots:
     label: Parallel test runs
@@ -310,6 +315,9 @@ steps:
       marker="{{run.dir}}/tests.marker"; touch "$marker"
       passed_dir="{{run.dir}}/../../tested-v2"; key=""; tree=""
       if [ "$FACTORY_VAR_REUSE_TEST_RESULTS" != no ] && st=$(git status --porcelain 2>/dev/null) && [ -z "$st" ] && t=$(git rev-parse "HEAD^{tree}" 2>/dev/null); then tree="$t"; key=$(printf '%s\n%s\n' "$tree" "$cmd" | shasum | cut -c1-40); fi
+      alt=""; bare=$(printf '%s\n' "$cmd" | sed -E '1s/^(npm ci|npm install|pnpm install --frozen-lockfile|yarn install --frozen-lockfile|bun install) && //')
+      [ -n "$key" ] && [ "$bare" != "$cmd" ] && alt=$(printf '%s\n%s\n' "$tree" "$bare" | shasum | cut -c1-40)
+      if [ -n "$alt" ] && [ ! -f "$passed_dir/$key" ] && [ -f "$passed_dir/$alt" ]; then key="$alt"; fi
       echo "\$ $cmd"
       if [ -n "$key" ] && [ -f "$passed_dir/$key" ]; then
         code=0; echo "not run again: this exact code already passed these tests ($(cat "$passed_dir/$key"))"
@@ -328,6 +336,23 @@ steps:
       fi
       if [ "$code" -ne 0 ]; then node "$FACTORY_TOOLS/baseline-tests" red "$marker" "{{run.dir}}" && code=0
       else node "$FACTORY_TOOLS/baseline-tests" green "{{run.dir}}" || true; fi
+      rm -f "{{run.dir}}/static-check-off" "{{run.dir}}/static-due"
+      if [ "$code" -eq 0 ]; then
+      sc="$FACTORY_VAR_STATIC_CHECK_CMD"
+      case "$sc" in
+        ""|off|no|none) sc=""; echo "static checks: off (static_check_cmd is empty or off)" ;;
+        auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;
+      esac
+      if [ -n "$sc" ]; then
+        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?
+        case "$scode" in
+          0) echo "static checks passed" ;;
+          126|127) why="the command could not run (exit $scode)" ;;
+          *) why="it already fails before the change (exit $scode)" ;;
+        esac
+        if [ "$scode" -ne 0 ]; then tail -20 "{{run.dir}}/static.log"; printf '%s\n' "$why" > "{{run.dir}}/static-check-off"; echo "static checks: off for this story — $why"; fi
+      fi
+      fi
       exit "$code"
     on_failure: baseline_failed
     description: Tests must pass before we change anything, unless every failing test is one the issue names to fix (a failing run is tried once more)
@@ -364,6 +389,23 @@ steps:
       if [ "$code" -ne 0 ]; then node "$FACTORY_TOOLS/baseline-tests" red "$marker" "{{run.dir}}" && code=0
       else node "$FACTORY_TOOLS/baseline-tests" green "{{run.dir}}" || true; fi
       if [ "$code" -eq 0 ]; then mv "{{run.dir}}/baseline-sha.new" "{{run.dir}}/baseline-sha"; fi
+      rm -f "{{run.dir}}/static-check-off" "{{run.dir}}/static-due"
+      if [ "$code" -eq 0 ]; then
+      sc="$FACTORY_VAR_STATIC_CHECK_CMD"
+      case "$sc" in
+        ""|off|no|none) sc=""; echo "static checks: off (static_check_cmd is empty or off)" ;;
+        auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;
+      esac
+      if [ -n "$sc" ]; then
+        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?
+        case "$scode" in
+          0) echo "static checks passed" ;;
+          126|127) why="the command could not run (exit $scode)" ;;
+          *) why="it already fails before the change (exit $scode)" ;;
+        esac
+        if [ "$scode" -ne 0 ]; then tail -20 "{{run.dir}}/static.log"; printf '%s\n' "$why" > "{{run.dir}}/static-check-off"; echo "static checks: off for this story — $why"; fi
+      fi
+      fi
       exit "$code"
     on_failure: baseline_failed
     description: "Hotfix: the tests must pass on the newest main before we change anything"
@@ -424,6 +466,21 @@ steps:
         were built. Check how the code is tested today (test style, helpers, fixtures).
       - Verify every class, file, function and module you mention actually exists as you describe it.
         If something must be created, say so explicitly.
+
+      === What the coding agents may run ===
+      The steps that write the code may use only this (from their permission rules):
+      - Tools: `Read`, `Edit`, `Write`, `Glob`, `Grep`
+      - Build and test tools: `./gradlew`, `gradle`, `./mvnw`, `mvn`, `npm`, `npx`, `yarn`, `pnpm`, `pytest`, `python3 -m pytest`, `python -m pytest`, `go test`, `go build`, `go vet`, `cargo`, `make`
+      - Read-only checks: `git status`, `git diff`, `git log`, `git show`, `ls`, `find`, `grep`, `cat`, `head`, `tail`, `wc`
+      - Command sets of the code steps: `images` (the installed image tools magick, sips, cwebp, dwebp, pngquant and qlmanage -t, inside the checkout only); `project_scripts` (the repository's own build and test scripts: the build and test scripts of the root package.json, with npm, pnpm or yarn)
+      They may never do this:
+      - never make CPU or memory load (busy loops, stress tools, many processes at once)
+      - never start long-running background processes (servers, watchers, daemons) that outlive a command
+      - never touch the system Keychain (securityd) or saved passwords
+      - never reach the network, unless the step allows it
+      - never run `git push` (always refused)
+      Write acceptance criteria, "Done when" and "Tests" lines only for checks these steps can run within this list. Leave out a check that needs anything else (for example a test under CPU load, or one that needs the network); say instead that a person checks it.
+      === End of what the coding agents may run ===
 
       Then decide:
       - NOT_CODE: not a coding task (legal, approval, research, rollout, …). Explain why.
@@ -565,6 +622,8 @@ steps:
       - Is every choice the issue does not settle marked ASSUMED, and no guess marked ASKED?
       - Are the CHECK lines (or the NO_CHECKS reason) things a person can really try, taken from the acceptance criteria?
       Report only real problems, each with what is wrong and what the plan should say instead.
+      If review checks given to you ask for a checklist with one answer per item, write it too, before your
+      closing lines; its answers are not problems.
 
       {{steps.pull_ticket.output}}
 
@@ -641,6 +700,20 @@ steps:
         NO_CHECKS: <one line why>
         Start these lines at the first column, outside any code block; no other line starts with CHECK: or NO_CHECKS:.
       Keep the "## Try it" section of the draft (its CHECK lines, or the NO_CHECKS line), updated to the final plan.
+      === What the coding agents may run ===
+      The steps that write the code may use only this (from their permission rules):
+      - Tools: `Read`, `Edit`, `Write`, `Glob`, `Grep`
+      - Build and test tools: `./gradlew`, `gradle`, `./mvnw`, `mvn`, `npm`, `npx`, `yarn`, `pnpm`, `pytest`, `python3 -m pytest`, `python -m pytest`, `go test`, `go build`, `go vet`, `cargo`, `make`
+      - Read-only checks: `git status`, `git diff`, `git log`, `git show`, `ls`, `find`, `grep`, `cat`, `head`, `tail`, `wc`
+      - Command sets of the code steps: `images` (the installed image tools magick, sips, cwebp, dwebp, pngquant and qlmanage -t, inside the checkout only); `project_scripts` (the repository's own build and test scripts: the build and test scripts of the root package.json, with npm, pnpm or yarn)
+      They may never do this:
+      - never make CPU or memory load (busy loops, stress tools, many processes at once)
+      - never start long-running background processes (servers, watchers, daemons) that outlive a command
+      - never touch the system Keychain (securityd) or saved passwords
+      - never reach the network, unless the step allows it
+      - never run `git push` (always refused)
+      Write acceptance criteria, "Done when" and "Tests" lines only for checks these steps can run within this list. Leave out a check that needs anything else (for example a test under CPU load, or one that needs the network); say instead that a person checks it.
+      === End of what the coding agents may run ===
       Keep the citations of the draft that are still right; fix the ones the review changed.
       Write the skill line again for the final plan, in the same form: SKILL_REQUEST: {"version":1,"skills":[…]}
       It replaces the draft's line; do not keep skills the final plan no longer needs.
@@ -913,6 +986,21 @@ steps:
 
       Split this issue into smaller issues instead, each within the limit and buildable and testable on its
       own, in order. Use the plan you made (and the review notes, if any) for the parts.
+      === What the coding agents may run ===
+      The steps that write the code may use only this (from their permission rules):
+      - Tools: `Read`, `Edit`, `Write`, `Glob`, `Grep`
+      - Build and test tools: `./gradlew`, `gradle`, `./mvnw`, `mvn`, `npm`, `npx`, `yarn`, `pnpm`, `pytest`, `python3 -m pytest`, `python -m pytest`, `go test`, `go build`, `go vet`, `cargo`, `make`
+      - Read-only checks: `git status`, `git diff`, `git log`, `git show`, `ls`, `find`, `grep`, `cat`, `head`, `tail`, `wc`
+      - Command sets of the code steps: `images` (the installed image tools magick, sips, cwebp, dwebp, pngquant and qlmanage -t, inside the checkout only); `project_scripts` (the repository's own build and test scripts: the build and test scripts of the root package.json, with npm, pnpm or yarn)
+      They may never do this:
+      - never make CPU or memory load (busy loops, stress tools, many processes at once)
+      - never start long-running background processes (servers, watchers, daemons) that outlive a command
+      - never touch the system Keychain (securityd) or saved passwords
+      - never reach the network, unless the step allows it
+      - never run `git push` (always refused)
+      Write acceptance criteria, "Done when" and "Tests" lines only for checks these steps can run within this list. Leave out a check that needs anything else (for example a test under CPU load, or one that needs the network); say instead that a person checks it.
+      === End of what the coding agents may run ===
+
       For TOO_BIG, write the split in exactly this format so the factory can create the issues:
         ## Split
         ### ISSUE 1: <title>
@@ -1130,12 +1218,35 @@ steps:
     run: |-
       rm -f "{{run.dir}}/test-times.json"
       git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers
+      if [ -f "{{run.dir}}/static-check-off" ]; then echo "static checks: off for this story — $(cat "{{run.dir}}/static-check-off")"
+      else
+      sc="$FACTORY_VAR_STATIC_CHECK_CMD"
+      case "$sc" in
+        ""|off|no|none) sc=""; echo "static checks: off (static_check_cmd is empty or off)" ;;
+        auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;
+      esac
+      if [ -n "$sc" ]; then
+        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?
+        case "$scode" in
+          0) echo "static checks passed" ;;
+          126|127) tail -20 "{{run.dir}}/static.log"; echo "static checks could not run (exit $scode) — skipped" ;;
+          *) tail -150 "{{run.dir}}/static.log"; echo "static checks FAILED (exit $scode) — the tests of this loop did not run"
+            exit 1 ;;
+        esac
+      fi
+      fi
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
       export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
-      if [ -n "$FACTORY_VAR_QUICK_TEST_CMD" ]; then cmd="$FACTORY_VAR_QUICK_TEST_CMD"; echo "the quick tests of this story (the full tests run on the merge result):"; fi
+      all_cmd="$cmd"; q="$FACTORY_VAR_QUICK_TEST_CMD"
+      case "$q" in
+        ""|off|no|none) q=""; echo "quick tests: none set (quick_test_cmd) — the full suite runs" ;;
+        auto) q=""; echo "quick tests: quick_test_cmd is auto, but no way to pick the quick tests is known yet — the full suite runs" ;;
+        *) cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):" ;;
+      esac
+      if [ -n "$q" ] && [ -f package.json ]; then s=$(printf '%s\n' "$q" | sed -nE 's/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\2/p'); if [ -n "$s" ] && ! grep -Fq "\"$s\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi
       echo "\$ $cmd"
       node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
       first=""; [ -s "{{run.dir}}/failed-tests.txt" ] && first=$(node "$FACTORY_TOOLS/failed-first.mjs" command "{{run.dir}}" "$cmd")
@@ -1156,6 +1267,11 @@ steps:
         touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
       fi
       node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      if { [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; } && [ -n "$q" ] && [ "$cmd" = "$q" ]; then
+        echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"; touch "$marker"
+        node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
+        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      fi
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
       { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
@@ -1170,9 +1286,19 @@ steps:
     jump_only: true
     max_visits: 3
     prompt: |-
-      The tests fail. Fix the code so they pass. Never delete, disable or weaken tests to make them pass;
+      The tests fail. Fix the code so they pass. A failed static check (type check, lint) counts as a failing test: fix what it reports. Never delete, disable or weaken tests to make them pass;
       change a test only if the test itself is wrong, and say so.
       You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
+
+      Rules for tests (for every test runner):
+      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
+        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
+        If it passes alone, it is load, not code: say so and don't change the timeout.
+        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      - In a test helper, don't start a new process for each call when an in-process fake works.
+      - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
+      - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
+      - A test that checks timing uses a generous limit or a fake clock.
 
       {{steps.run_tests.output}}
 
@@ -1199,6 +1325,8 @@ steps:
       commits of this change: read them with `git diff origin/{{vars.develop_branch}}...HEAD` too. Review them strictly for
       correctness, edge cases, security, error handling, test coverage and fit with the existing code.
       Report only real problems, each with file, line, problem and the fix. No style nitpicks.
+      If review checks given to you ask for a checklist with one answer per item, write it too, before the
+      two closing lines; its answers are not problems.
       Start each problem with [high] (wrong behaviour, data loss, security, a crash), [medium] or [low].
 
       {{steps.pull_ticket.output}}
@@ -1215,6 +1343,16 @@ steps:
       A reviewer (Codex) looked at your changes. Fix every point you agree with. For points you
       disagree with, explain why in one line each. Keep tests passing; don't write docs yet.
 
+      Rules for tests (for every test runner):
+      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
+        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
+        If it passes alone, it is load, not code: say so and don't change the timeout.
+        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      - In a test helper, don't start a new process for each call when an in-process fake works.
+      - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
+      - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
+      - A test that checks timing uses a generous limit or a fake clock.
+
       {{steps.review_1.output}}
 
       If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
@@ -1229,12 +1367,35 @@ steps:
     run: |-
       rm -f "{{run.dir}}/test-times.json"
       git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers
+      if [ -f "{{run.dir}}/static-check-off" ]; then echo "static checks: off for this story — $(cat "{{run.dir}}/static-check-off")"
+      else
+      sc="$FACTORY_VAR_STATIC_CHECK_CMD"
+      case "$sc" in
+        ""|off|no|none) sc=""; echo "static checks: off (static_check_cmd is empty or off)" ;;
+        auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;
+      esac
+      if [ -n "$sc" ]; then
+        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?
+        case "$scode" in
+          0) echo "static checks passed" ;;
+          126|127) tail -20 "{{run.dir}}/static.log"; echo "static checks could not run (exit $scode) — skipped" ;;
+          *) tail -150 "{{run.dir}}/static.log"; echo "static checks FAILED (exit $scode) — the tests of this loop did not run"
+            exit 1 ;;
+        esac
+      fi
+      fi
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
       export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
-      if [ -n "$FACTORY_VAR_QUICK_TEST_CMD" ]; then cmd="$FACTORY_VAR_QUICK_TEST_CMD"; echo "the quick tests of this story (the full tests run on the merge result):"; fi
+      all_cmd="$cmd"; q="$FACTORY_VAR_QUICK_TEST_CMD"
+      case "$q" in
+        ""|off|no|none) q=""; echo "quick tests: none set (quick_test_cmd) — the full suite runs" ;;
+        auto) q=""; echo "quick tests: quick_test_cmd is auto, but no way to pick the quick tests is known yet — the full suite runs" ;;
+        *) cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):" ;;
+      esac
+      if [ -n "$q" ] && [ -f package.json ]; then s=$(printf '%s\n' "$q" | sed -nE 's/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\2/p'); if [ -n "$s" ] && ! grep -Fq "\"$s\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi
       echo "\$ $cmd"
       node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
       first=""; [ -s "{{run.dir}}/failed-tests.txt" ] && first=$(node "$FACTORY_TOOLS/failed-first.mjs" command "{{run.dir}}" "$cmd")
@@ -1255,6 +1416,11 @@ steps:
         touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
       fi
       node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      if { [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; } && [ -n "$q" ] && [ "$cmd" = "$q" ]; then
+        echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"; touch "$marker"
+        node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
+        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      fi
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
       { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
@@ -1269,9 +1435,19 @@ steps:
     jump_only: true
     max_visits: 3
     prompt: |-
-      The tests fail. Fix the code so they pass. Never delete, disable or weaken tests to make them pass;
+      The tests fail. Fix the code so they pass. A failed static check (type check, lint) counts as a failing test: fix what it reports. Never delete, disable or weaken tests to make them pass;
       change a test only if the test itself is wrong, and say so.
       You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
+
+      Rules for tests (for every test runner):
+      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
+        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
+        If it passes alone, it is load, not code: say so and don't change the timeout.
+        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      - In a test helper, don't start a new process for each call when an in-process fake works.
+      - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
+      - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
+      - A test that checks timing uses a generous limit or a fake clock.
 
       {{steps.run_tests_1.output}}
 
@@ -1311,6 +1487,8 @@ steps:
       commits of this change: read them with `git diff origin/{{vars.develop_branch}}...HEAD` too. Review them strictly for
       correctness, edge cases, security, error handling, test coverage and fit with the existing code.
       Report only real problems, each with file, line, problem and the fix. No style nitpicks.
+      If review checks given to you ask for a checklist with one answer per item, write it too, before the
+      two closing lines; its answers are not problems.
       Start each problem with [high] (wrong behaviour, data loss, security, a crash), [medium] or [low].
 
       {{steps.pull_ticket.output}}
@@ -1327,6 +1505,16 @@ steps:
       A reviewer (Codex) looked at your changes. Fix every point you agree with. For points you
       disagree with, explain why in one line each. Keep tests passing; don't write docs yet.
 
+      Rules for tests (for every test runner):
+      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
+        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
+        If it passes alone, it is load, not code: say so and don't change the timeout.
+        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      - In a test helper, don't start a new process for each call when an in-process fake works.
+      - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
+      - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
+      - A test that checks timing uses a generous limit or a fake clock.
+
       {{steps.review_2.output}}
 
       If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
@@ -1341,12 +1529,35 @@ steps:
     run: |-
       rm -f "{{run.dir}}/test-times.json"
       git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers
+      if [ -f "{{run.dir}}/static-check-off" ]; then echo "static checks: off for this story — $(cat "{{run.dir}}/static-check-off")"
+      else
+      sc="$FACTORY_VAR_STATIC_CHECK_CMD"
+      case "$sc" in
+        ""|off|no|none) sc=""; echo "static checks: off (static_check_cmd is empty or off)" ;;
+        auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;
+      esac
+      if [ -n "$sc" ]; then
+        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?
+        case "$scode" in
+          0) echo "static checks passed" ;;
+          126|127) tail -20 "{{run.dir}}/static.log"; echo "static checks could not run (exit $scode) — skipped" ;;
+          *) tail -150 "{{run.dir}}/static.log"; echo "static checks FAILED (exit $scode) — the tests of this loop did not run"
+            exit 1 ;;
+        esac
+      fi
+      fi
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
       export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
-      if [ -n "$FACTORY_VAR_QUICK_TEST_CMD" ]; then cmd="$FACTORY_VAR_QUICK_TEST_CMD"; echo "the quick tests of this story (the full tests run on the merge result):"; fi
+      all_cmd="$cmd"; q="$FACTORY_VAR_QUICK_TEST_CMD"
+      case "$q" in
+        ""|off|no|none) q=""; echo "quick tests: none set (quick_test_cmd) — the full suite runs" ;;
+        auto) q=""; echo "quick tests: quick_test_cmd is auto, but no way to pick the quick tests is known yet — the full suite runs" ;;
+        *) cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):" ;;
+      esac
+      if [ -n "$q" ] && [ -f package.json ]; then s=$(printf '%s\n' "$q" | sed -nE 's/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\2/p'); if [ -n "$s" ] && ! grep -Fq "\"$s\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi
       echo "\$ $cmd"
       node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
       first=""; [ -s "{{run.dir}}/failed-tests.txt" ] && first=$(node "$FACTORY_TOOLS/failed-first.mjs" command "{{run.dir}}" "$cmd")
@@ -1367,6 +1578,11 @@ steps:
         touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
       fi
       node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      if { [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; } && [ -n "$q" ] && [ "$cmd" = "$q" ]; then
+        echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"; touch "$marker"
+        node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
+        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      fi
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
       { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
@@ -1381,9 +1597,19 @@ steps:
     jump_only: true
     max_visits: 3
     prompt: |-
-      The tests fail. Fix the code so they pass. Never delete, disable or weaken tests to make them pass;
+      The tests fail. Fix the code so they pass. A failed static check (type check, lint) counts as a failing test: fix what it reports. Never delete, disable or weaken tests to make them pass;
       change a test only if the test itself is wrong, and say so.
       You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
+
+      Rules for tests (for every test runner):
+      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
+        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
+        If it passes alone, it is load, not code: say so and don't change the timeout.
+        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      - In a test helper, don't start a new process for each call when an in-process fake works.
+      - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
+      - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
+      - A test that checks timing uses a generous limit or a fake clock.
 
       {{steps.run_tests_2.output}}
 
@@ -1449,12 +1675,37 @@ steps:
       [ -f "{{run.dir}}/baseline-red.json" ] || { echo "nothing to check: the tests passed before the change"; exit 0; }
       rm -f "{{run.dir}}/test-times.json"
       git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers
+      if [ -f "{{run.dir}}/static-check-off" ]; then echo "static checks: off for this story — $(cat "{{run.dir}}/static-check-off")"
+      else
+      sc="$FACTORY_VAR_STATIC_CHECK_CMD"
+      case "$sc" in
+        ""|off|no|none) sc=""; echo "static checks: off (static_check_cmd is empty or off)" ;;
+        auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;
+      esac
+      if [ -n "$sc" ]; then
+        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?
+        case "$scode" in
+          0) echo "static checks passed" ;;
+          126|127) tail -20 "{{run.dir}}/static.log"; echo "static checks could not run (exit $scode) — skipped" ;;
+          *) tail -150 "{{run.dir}}/static.log"; echo "static checks FAILED (exit $scode) — the tests of this loop did not run"
+            exit 1 ;;
+        esac
+      fi
+      fi
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
       export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
       node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"
+      all_cmd="$cmd"; q="$FACTORY_VAR_QUICK_TEST_CMD"
+      case "$q" in
+        ""|off|no|none) q=""; echo "quick tests: none set (quick_test_cmd) — the full suite runs" ;;
+        auto) q=""; echo "quick tests: quick_test_cmd is auto, but no way to pick the quick tests is known yet — the full suite runs" ;;
+        *) cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):" ;;
+      esac
+      if [ -n "$q" ] && [ -f package.json ]; then s=$(printf '%s\n' "$q" | sed -nE 's/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\2/p'); if [ -n "$s" ] && ! grep -Fq "\"$s\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi
+      if [ -n "$q" ] && grep -q '"build":true' "{{run.dir}}/baseline-red.json"; then echo "the full suite runs here, not quick_test_cmd: no test was named before the change, so a quick run cannot be compared"; cmd="$all_cmd"; q=""; fi
       echo "\$ $cmd"
       node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
       first=""; [ -s "{{run.dir}}/failed-tests.txt" ] && first=$(node "$FACTORY_TOOLS/failed-first.mjs" command "{{run.dir}}" "$cmd")
@@ -1475,6 +1726,11 @@ steps:
         touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
       fi
       node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      if { [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; } && [ -n "$q" ] && [ "$cmd" = "$q" ]; then
+        echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"; touch "$marker"
+        node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
+        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      fi
       if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
@@ -1482,7 +1738,23 @@ steps:
       node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true
       node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
-      if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" verify "$marker" "{{run.dir}}" || code=1; fi
+      v=0; vout=""; if [ -f "{{run.dir}}/baseline-red.json" ]; then vout=$(node "$FACTORY_TOOLS/baseline-tests" verify "$marker" "{{run.dir}}") || v=1; fi
+      if [ "$v" -ne 0 ] && [ "$code" -eq 0 ] && [ -n "$q" ] && [ "$cmd" = "$q" ]; then
+        printf '%s\n' "$vout"
+        echo "the quick tests do not show every test this check needs — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"
+        touch "$marker"; node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"
+        node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
+        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
+        tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
+        { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
+        node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true
+        node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true
+        node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
+        v=0; vout=""; if [ -f "{{run.dir}}/baseline-red.json" ]; then vout=$(node "$FACTORY_TOOLS/baseline-tests" verify "$marker" "{{run.dir}}") || v=1; fi
+      fi
+      [ -z "$vout" ] || printf '%s\n' "$vout"
+      [ "$v" -eq 0 ] || code=1
       if [ "$code" -ne 0 ]; then exit 1; fi
     on_success: commit
     on_failure: fix_fixed_tests
@@ -1500,6 +1772,8 @@ steps:
       {{steps.fixed_tests.output}}
 
       If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
+
+      A failed static check (type check, lint) counts as a failing test: fix what it reports.
 
       If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
     on_success: final_guard
@@ -1568,9 +1842,19 @@ steps:
         if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
         if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
         export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
+        all_cmd="$cmd"; q="$FACTORY_VAR_QUICK_TEST_CMD"
+        case "$q" in
+          ""|off|no|none) q=""; echo "quick tests: none set (quick_test_cmd) — the full suite runs" ;;
+          auto) q=""; echo "quick tests: quick_test_cmd is auto, but no way to pick the quick tests is known yet — the full suite runs" ;;
+          *) cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):" ;;
+        esac
+        if [ -n "$q" ] && [ -f package.json ]; then s=$(printf '%s\n' "$q" | sed -nE 's/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\2/p'); if [ -n "$s" ] && ! grep -Fq "\"$s\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi
         marker="{{run.dir}}/tests.marker"; touch "$marker"
         passed_dir="{{run.dir}}/../../tested-v2"; key=""; tree=""
         if [ "$FACTORY_VAR_REUSE_TEST_RESULTS" != no ] && st=$(git status --porcelain 2>/dev/null) && [ -z "$st" ] && t=$(git rev-parse "HEAD^{tree}" 2>/dev/null); then tree="$t"; key=$(printf '%s\n%s\n' "$tree" "$cmd" | shasum | cut -c1-40); fi
+        alt=""; bare=$(printf '%s\n' "$cmd" | sed -E '1s/^(npm ci|npm install|pnpm install --frozen-lockfile|yarn install --frozen-lockfile|bun install) && //')
+        [ -n "$key" ] && [ "$bare" != "$cmd" ] && alt=$(printf '%s\n%s\n' "$tree" "$bare" | shasum | cut -c1-40)
+        if [ -n "$alt" ] && [ ! -f "$passed_dir/$key" ] && [ -f "$passed_dir/$alt" ]; then key="$alt"; fi
         echo "\$ $cmd"
         if [ -n "$key" ] && [ -f "$passed_dir/$key" ]; then
           code=0; echo "not run again: this exact code already passed these tests ($(cat "$passed_dir/$key"))"
@@ -1578,6 +1862,12 @@ steps:
         else
           node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
           node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+          if { [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; } && [ -n "$q" ] && [ "$cmd" = "$q" ]; then
+            echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"; touch "$marker"
+            [ -n "$key" ] && key=$(printf '%s\n%s\n' "$tree" "$all_cmd" | shasum | cut -c1-40)
+            node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
+            node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+          fi
           if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
           tail -150 "{{run.dir}}/tests.log"
           echo; echo "=== summary ==="
@@ -1643,6 +1933,8 @@ steps:
       Resolve every conflict so that BOTH changes keep working: keep the other work and fit this change in.
       Remove all conflict markers, then `git add` the resolved files. Do not commit and do not run
       git merge, rebase or reset. You may run the repository's own build and test scripts (for example `npm run build` to make a generated file again).
+      A generated file is made again, not merged by hand: after a conflict in flows/ or blocks/ or scripts/build-flows.mjs run `npm run flows`.
+      Change files with the Edit and Write tools, not with a script or sed. To run one test file, use `npm test -- <file>`.
       Finish with one line per file saying how you resolved it.
 
       If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
@@ -1657,6 +1949,7 @@ steps:
       - Bash(git add*)
       - Bash(git log*)
       - Bash(git show*)
+      - Bash(npm run flows)
     on_success: finish_merge
     allow_commands:
       - images
@@ -1668,7 +1961,7 @@ steps:
       left=$(git diff --name-only --diff-filter=U); [ -z "$left" ] || { echo "still unresolved:"; echo "$left"; exit 1; }
       markers=""; for f in $(git diff --cached --name-only); do [ -f "$f" ] && grep -qE "^(<<<<<<< |>>>>>>> )" "$f" && markers="$markers $f"; done
       [ -z "$markers" ] || { echo "conflict markers left in:$markers"; exit 1; }
-      git commit -q --no-edit && echo "merge committed after resolving conflicts"
+      git commit -q --no-edit && echo "merge committed after resolving conflicts" && : > "{{run.dir}}/static-due"
     on_success: test_develop
     on_failure: resolve_conflicts
   - id: test_develop
@@ -1685,6 +1978,28 @@ steps:
       [ -z "$tip" ] || git merge-base --is-ancestor "$tip" HEAD || untested "$f has commits that are not in $dev"
       [ -z "$(git status --porcelain --untracked-files=no)" ] || untested "$dev has changes that are not committed (they are kept, but the tests would not test a commit)"
       tested=$(git rev-parse HEAD)
+      if [ -f "{{run.dir}}/static-due" ]; then
+      if [ -f "{{run.dir}}/static-check-off" ]; then echo "static checks: off for this story — $(cat "{{run.dir}}/static-check-off")"
+      else
+      sc="$FACTORY_VAR_STATIC_CHECK_CMD"
+      case "$sc" in
+        ""|off|no|none) sc=""; echo "static checks: off (static_check_cmd is empty or off)" ;;
+        auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;
+      esac
+      if [ -n "$sc" ]; then
+        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?
+        case "$scode" in
+          0) echo "static checks passed" ;;
+          126|127) tail -20 "{{run.dir}}/static.log"; echo "static checks could not run (exit $scode) — skipped" ;;
+          *) tail -150 "{{run.dir}}/static.log"; echo "static checks FAILED (exit $scode) — the tests of this loop did not run"
+            rm -f "{{run.dir}}/tests.log"; touch "{{run.dir}}/tests.marker"
+            echo; echo "=== summary ==="; echo "result: FAILED (static checks, exit $scode)" | tee "{{run.dir}}/last-tests.txt"
+            exit 1 ;;
+        esac
+      fi
+      fi
+      rm -f "{{run.dir}}/static-due"
+      fi
       export FACTORY_VAR_TEST_SLOTS=0
       [ -f "{{run.dir}}/baseline-red.json" ] && export FACTORY_VAR_REUSE_TEST_RESULTS=no
       rm -f "{{run.dir}}/test-times.json"
@@ -1696,6 +2011,9 @@ steps:
       node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"
       passed_dir="{{run.dir}}/../../tested-v2"; key=""; tree=""
       if [ "$FACTORY_VAR_REUSE_TEST_RESULTS" != no ] && st=$(git status --porcelain 2>/dev/null) && [ -z "$st" ] && t=$(git rev-parse "HEAD^{tree}" 2>/dev/null); then tree="$t"; key=$(printf '%s\n%s\n' "$tree" "$cmd" | shasum | cut -c1-40); fi
+      alt=""; bare=$(printf '%s\n' "$cmd" | sed -E '1s/^(npm ci|npm install|pnpm install --frozen-lockfile|yarn install --frozen-lockfile|bun install) && //')
+      [ -n "$key" ] && [ "$bare" != "$cmd" ] && alt=$(printf '%s\n%s\n' "$tree" "$bare" | shasum | cut -c1-40)
+      if [ -n "$alt" ] && [ ! -f "$passed_dir/$key" ] && [ -f "$passed_dir/$alt" ]; then key="$alt"; fi
       echo "\$ $cmd"
       if [ -n "$key" ] && [ -f "$passed_dir/$key" ]; then
         code=0; rm -f "{{run.dir}}/failed-tests.txt"; echo "not run again: this exact code already passed these tests ($(cat "$passed_dir/$key"))"
@@ -1805,6 +2123,8 @@ steps:
       The end of the test output:
       {{steps.test_develop.output}}
 
+      A failed static check (type check, lint) counts as a failing test: fix what it reports.
+
       If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
     on_success: commit_develop_fix
     allow_commands:
@@ -1819,6 +2139,7 @@ steps:
       [ -n "$f" ] && [ "$(git rev-parse --abbrev-ref HEAD)" = "$f" ] || { echo "not on the feature branch ($f)"; exit 1; }
       case "$f" in "$FACTORY_VAR_FEATURE_PREFIX"*) ;; *) echo "refusing to push $f: not a feature branch"; exit 1;; esac
       git add -A
+      : > "{{run.dir}}/static-due"
       if git diff --cached --quiet; then echo "the fix changed nothing — merging with the newest develop and testing again"
       else git commit -q -m "Fix #$FACTORY_VAR_ISSUE after merging into develop" && git log --oneline -1 || exit 1; fi
       loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes ;; esac
@@ -2036,6 +2357,8 @@ steps:
       Resolve every conflict so that BOTH changes keep working: keep the other work and fit this change in.
       Remove all conflict markers, then `git add` the resolved files. Do not commit and do not run
       git merge, rebase or reset. You may run the repository's own build and test scripts (for example `npm run build` to make a generated file again).
+      A generated file is made again, not merged by hand: after a conflict in flows/ or blocks/ or scripts/build-flows.mjs run `npm run flows`.
+      Change files with the Edit and Write tools, not with a script or sed. To run one test file, use `npm test -- <file>`.
       Finish with one line per file saying how you resolved it.
 
       If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
@@ -2050,6 +2373,7 @@ steps:
       - Bash(git add*)
       - Bash(git log*)
       - Bash(git show*)
+      - Bash(npm run flows)
     on_success: finish_back
     allow_commands:
       - images
@@ -2063,7 +2387,7 @@ steps:
       left=$(git diff --name-only --diff-filter=U); [ -z "$left" ] || fail "still unresolved: $left"
       markers=""; for f in $(git diff --cached --name-only); do [ -f "$f" ] && grep -qE "^(<<<<<<< |>>>>>>> )" "$f" && markers="$markers $f"; done
       [ -z "$markers" ] || fail "conflict markers left in:$markers"
-      if git commit -q --no-edit; then echo "merge committed after resolving conflicts"; else fail "the merge could not be committed"; fi
+      if git commit -q --no-edit; then : > "{{run.dir}}/static-due"; echo "merge committed after resolving conflicts"; else fail "the merge could not be committed"; fi
     routes:
       - if: "^DEVELOP_BEHIND:"
         goto: hotfix_done
@@ -2075,6 +2399,28 @@ steps:
     timeout_sec: 3600
     description: "Hotfix: develop with main merged in must pass the tests before it is pushed"
     run: |-
+      if [ -f "{{run.dir}}/static-due" ]; then
+      if [ -f "{{run.dir}}/static-check-off" ]; then echo "static checks: off for this story — $(cat "{{run.dir}}/static-check-off")"
+      else
+      sc="$FACTORY_VAR_STATIC_CHECK_CMD"
+      case "$sc" in
+        ""|off|no|none) sc=""; echo "static checks: off (static_check_cmd is empty or off)" ;;
+        auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;
+      esac
+      if [ -n "$sc" ]; then
+        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?
+        case "$scode" in
+          0) echo "static checks passed" ;;
+          126|127) tail -20 "{{run.dir}}/static.log"; echo "static checks could not run (exit $scode) — skipped" ;;
+          *) tail -150 "{{run.dir}}/static.log"; echo "static checks FAILED (exit $scode) — the tests of this loop did not run"
+            rm -f "{{run.dir}}/tests.log"; touch "{{run.dir}}/tests.marker"
+            echo; echo "=== summary ==="; echo "result: FAILED (static checks, exit $scode)" | tee "{{run.dir}}/last-tests.txt"
+            exit 1 ;;
+        esac
+      fi
+      fi
+      rm -f "{{run.dir}}/static-due"
+      fi
       rm -f "{{run.dir}}/test-times.json"
       git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers
       cmd="$FACTORY_VAR_TEST_CMD"
@@ -2140,6 +2486,8 @@ steps:
       The end of the test output:
       {{steps.test_back.output}}
 
+      A failed static check (type check, lint) counts as a failing test: fix what it reports.
+
       If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
     on_success: commit_back_fix
     allow_commands:
@@ -2148,7 +2496,9 @@ steps:
   - id: commit_back_fix
     type: shell
     jump_only: true
-    run: 'git add -A; if git diff --cached --quiet; then echo "the fix changed nothing — testing again"; else git commit -q -m "Fix #$FACTORY_VAR_ISSUE after merging main into develop" && git log --oneline -1; fi'
+    run: |-
+      : > "{{run.dir}}/static-due"
+      git add -A; if git diff --cached --quiet; then echo "the fix changed nothing — testing again"; else git commit -q -m "Fix #$FACTORY_VAR_ISSUE after merging main into develop" && git log --oneline -1; fi
     on_success: test_back
   - id: push_back
     type: shell

@@ -109,6 +109,7 @@ const CONTENT: CatalogueItem[] = [
   item("essential", "skills.lock.json", "pinned skill versions"),
   item("essential", "skill-overrides.yaml", "skill choices of the administrator", { v: 1, field: "schema" }),
   item("essential", "skill-approvals.json", "approved skill versions", { v: 1, field: "schema" }),
+  item("essential", "data-selection.json", "the choice of what a move or backup takes along", VERSIONED),
 ];
 
 const SERVER: CatalogueItem[] = [
@@ -123,7 +124,7 @@ const SERVER: CatalogueItem[] = [
   item("state", "docker-api-stories.json", "stories made about the Docker API"),
   item("state", "split-links.json", "links between split stories"),
   item("state", "issue-limits.json", "limits per issue", PERSONAL),
-  item("state", "refinements.json", "refinements", { ...PERSONAL, ...VERSIONED }),
+  item("essential", "refinements.json", "refinements", { ...PERSONAL, ...VERSIONED }),
   item("state", "help.json", "Ask Foundry conversations", { ...PERSONAL, ...VERSIONED }),
   history("help-stats.json", "daily quality numbers of Ask Foundry", "telemetry", "day", VERSIONED),
   tree("state", "change-pictures", "pictures of change requests", PERSONAL),
@@ -147,6 +148,7 @@ const MACHINE: CatalogueItem[] = [
   item("machine", "restart-guard.json", "guard against restart loops"),
   item("machine", "restart-intent.json", "a restart that was asked for"),
   item("machine", "self-update.json", "state of the self-update"),
+  item("machine", "self-update-channel.json", "how the versions of the self-update ran, and the notes still to publish"),
   tree("lock", "self-update.json.lock", "lock for changing the state of the self-update"),
   item("machine", "self-update.json.claim-*", "who decided about a new version that was not yet confirmed"),
   tree("machine", "self-update-stage", "the build of a new version"),
@@ -188,6 +190,7 @@ const JOBS: CatalogueItem[] = [
   tree("machine", "housekeeping", "the housekeeping job's state"),
   tree("state", "analyst", "advice and tuning of the analyst"),
   tree("state", "flaky", "flaky tests"),
+  tree("state", "test-runs", "times of full runs of the Foundry's own tests"),
   tree("state", "limits", "advice about limits"),
   tree("cache", "blockage", "the blockage report"),
 ];
@@ -228,6 +231,7 @@ function runItems(root: string, prefix: string, scope: ItemScope): CatalogueItem
     history(run("logs"), "step logs", "runs", "mtime", { ...at(run("logs")), ...PERSONAL, type: "tree" }),
     history(run("tests*.log"), "test records", "runs", "mtime", at(run("tests*.log"))),
     item("lock", run(".state.lock"), "lock of a run's state", { ...at(run(".state.lock")), type: "tree" }),
+    item("lock", run("driver.lock"), "which process drives a run", { ...at(run("driver.lock")), v: 1, field: "version" }),
     item("lock", run("step-pids"), "processes of running steps", { ...at(run("step-pids")), type: "tree" }),
     item("lock", run("slot-waits"), "steps waiting for a test slot", { ...at(run("slot-waits")), type: "tree" }),
   ];

@@ -193,6 +193,8 @@ export const api = {
   plugins: () => req("GET", "/api/plugins"),
   pluginUi: () => req("GET", "/api/plugins/ui"),
   adminComponents:() => req("GET", "/api/admin/components"),
+  dataSelection: () => req("GET", "/api/admin/data/selection"),
+  saveDataSelection: (selection) => req("PUT", "/api/admin/data/selection", { selection }),
   // `stay`: a 401 must not reload the page while a typed idea is kept in memory
   refinement: (stay = false) => req("GET", "/api/refinement", undefined, stay),
   // `stay`: a 401 must not reload the page, so the typed idea is still there

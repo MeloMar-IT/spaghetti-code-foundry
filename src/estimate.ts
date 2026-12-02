@@ -8,6 +8,8 @@ export const MIN_SAMPLES = 3;
 const SLOW_FACTOR = 3;
 const SLOW_FLOOR_MS = 2 * 60_000;
 const MIN = 60_000;
+/** The rule for a slow visit: more than `factor` times the usual time, and more than 2 minutes. */
+const slowBy = (ms: number, usualMs: number, factor: number) => ms > factor * usualMs && ms > SLOW_FLOOR_MS;
 /** Steps that only split an issue into smaller ones; the run still ends as succeeded. */
 const SPLIT_STEPS = ["create_split", "force_split"];
 
@@ -19,6 +21,8 @@ export interface FlowHistory {
   built: number[];
   /** Time of one visit of a step ("id#visit"). */
   ms: Record<string, number[]>;
+  /** Time of one visit of a step ("id#visit") without the wait for a test slot. */
+  work: Record<string, number[]>;
   /** Time from the start of a step visit ("id#visit") to the end of the run. */
   left: Record<string, number[]>;
   /** Time after a step visit has ended, to the end of the run. */
@@ -28,6 +32,11 @@ export interface FlowHistory {
 export type DurationHistory = Map<string, FlowHistory>;
 
 const validMs = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0;
+
+/** A step's time without the wait for a test slot, never below 0. It can still hold overload pauses and retries. */
+export function workMs(r: Pick<StepRecord, "durationMs" | "slotWaitMs">): number {
+  return Math.max(0, r.durationMs - (validMs(r.slotWaitMs) ? r.slotWaitMs : 0));
+}
 
 function keyOf(run: RunSummary): string | undefined {
   const gh = run.vars?.github_repo;
@@ -71,7 +80,7 @@ export function buildHistory(runs: RunSummary[]): DurationHistory {
     if (!key) continue;
     const recs = counted(run);
     if (!recs.length || !recs.every((r) => validMs(r.durationMs))) continue;
-    const h = out.get(key) ?? { totals: [], built: [], ms: {}, left: {}, after: {} };
+    const h = out.get(key) ?? { totals: [], built: [], ms: {}, work: {}, left: {}, after: {} };
     out.set(key, h);
     const total = recs.reduce((a, r) => a + r.durationMs, 0);
     h.totals.push(total);
@@ -81,6 +90,7 @@ export function buildHistory(runs: RunSummary[]): DurationHistory {
     for (const r of recs) {
       const visit = (seen[r.id] = (seen[r.id] ?? 0) + 1);
       push(h.ms, `${r.id}#${visit}`, r.durationMs);
+      push(h.work, `${r.id}#${visit}`, workMs(r));
       push(h.left, `${r.id}#${visit}`, total - done);
       done += r.durationMs;
       push(h.after, `${r.id}#${visit}`, total - done);
@@ -90,7 +100,7 @@ export function buildHistory(runs: RunSummary[]): DurationHistory {
   for (const h of out.values()) {
     sort(h.totals);
     sort(h.built);
-    for (const o of [h.ms, h.left, h.after]) for (const a of Object.values(o)) sort(a);
+    for (const o of [h.ms, h.work, h.left, h.after]) for (const a of Object.values(o)) sort(a);
   }
   return out;
 }
@@ -179,30 +189,52 @@ export function runTiming(run: RunSummary, history: DurationHistory, now: Date =
   return out;
 }
 
-/** A visit of a step that took much longer than usual. */
+/** A visit of a step that took much longer than usual. Both times leave out the wait for a test slot; `endedAt` is the real end. */
 export interface SlowVisit { id: string; visit: number; endedAt: number; durationMs: number; usualMs: number }
 
+/** A visit of a step compared with the usual times of the same visit. */
+export interface StepVisit extends SlowVisit {
+  /** More than `factor` times the median of the usual times, and more than 2 minutes. */
+  slow: boolean;
+  /** Share (0–1) of the usual times of this visit that were slow by the same rule. */
+  usualSlowShare: number;
+}
+
 /**
- * The visits of a run that took more than `factor` times the median of the same visit in the history (and more than
- * 2 minutes). Needs MIN_SAMPLES samples. Visits cut short by a limit and children of other steps are ignored.
+ * Every visit of a run with at least `minSamples` usual times of the same visit, and a valid start and duration.
+ * Visits cut short by a limit and children of other steps are ignored.
  */
-export function slowVisits(run: RunSummary, history: DurationHistory, factor = SLOW_FACTOR): SlowVisit[] {
+export function stepVisits(run: RunSummary, history: DurationHistory, factor = SLOW_FACTOR, minSamples = MIN_SAMPLES): StepVisit[] {
   const key = keyOf(run);
   const h = key ? history.get(key) : undefined;
   if (!h) return [];
-  const out: SlowVisit[] = [];
+  const out: StepVisit[] = [];
   const seen: Record<string, number> = {};
   for (const r of counted(run)) {
     const visit = (seen[r.id] = (seen[r.id] ?? 0) + 1);
-    const ms = h.ms[`${r.id}#${visit}`];
-    if (!enough(ms) || !validMs(r.durationMs)) continue;
-    const usualMs = quantile(ms, 0.5);
+    const ms = h.work[`${r.id}#${visit}`];
+    if (!ms || ms.length < minSamples || !validMs(r.durationMs)) continue;
+    const took = workMs(r);
     const started = Date.parse(r.startedAt);
-    if (r.durationMs > factor * usualMs && r.durationMs > SLOW_FLOOR_MS && Number.isFinite(started)) {
-      out.push({ id: r.id, visit, endedAt: started + r.durationMs, durationMs: r.durationMs, usualMs: Math.round(usualMs) });
-    }
+    if (!Number.isFinite(started)) continue;
+    const usualMs = quantile(ms, 0.5);
+    out.push({
+      id: r.id, visit, endedAt: started + r.durationMs, durationMs: took, usualMs: Math.round(usualMs),
+      slow: slowBy(took, usualMs, factor),
+      usualSlowShare: ms.filter((m) => slowBy(m, usualMs, factor)).length / ms.length,
+    });
   }
   return out;
+}
+
+/**
+ * The visits of a run that took more than `factor` times the median of the same visit in the history (and more than
+ * 2 minutes), both without the wait for a test slot (`workMs`). Needs MIN_SAMPLES samples. Visits cut short by a limit and children of other steps are ignored.
+ */
+export function slowVisits(run: RunSummary, history: DurationHistory, factor = SLOW_FACTOR): SlowVisit[] {
+  return stepVisits(run, history, factor)
+    .filter((v) => v.slow)
+    .map(({ id, visit, endedAt, durationMs, usualMs }) => ({ id, visit, endedAt, durationMs, usualMs }));
 }
 
 /** "after #88" becomes "after #88 (about 20 min left)". */

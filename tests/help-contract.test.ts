@@ -55,12 +55,15 @@ describe("the Ask Foundry contract", () => {
     expect(new Set(PART_KINDS.map((k) => PART_RULES[k].what)).size).toBe(PART_KINDS.length);
   });
 
-  it("is read-only by default: two actions of the asker's own runs, each with a fixed effect that claims no result", () => {
+  it("is read-only by default: three actions of the asker's own runs, each with a fixed effect that claims no result", () => {
     expect(READ_ONLY_BY_DEFAULT).toBe(true);
     expect(ACTIONS.map((a) => [a.id, a.impact, a.undoable, a.roles])).toEqual([
       ["resume-run", "reversible", true, ["admin", "user"]],
       ["cancel-run", "high", false, ["admin", "user"]],
+      ["resume-from-step", "reversible", true, ["admin"]],
     ]);
+    expect(actionAllowed("admin", "resume-from-step")).toBe(true);
+    expect(actionAllowed("user", "resume-from-step")).toBe(false);
     for (const a of ACTIONS) {
       expect(a.effect.length).toBeGreaterThan(0);
       expect(a.effect.length).toBeLessThanOrEqual(TEXT_MAX.item);
@@ -328,6 +331,9 @@ describe("binding an action", () => {
     expect(c.dropped).toEqual([]);
     expect(ReplySchema.safeParse(c.reply).success).toBe(true);
     expect(displayText(c.reply)).toContain(`- Resume the run: ${ACTIONS[0]!.effect}`);
+    // a step named by the model is dropped, and a user is never offered the action
+    expect(check([act({ id: "resume-from-step", step: "a" })], {}, "admin").reply.actions).toEqual([{ id: "resume-from-step", title: "Resume the run from a step", impact: ACTIONS[2]!.effect, source: "S1", about: { kind: "run", id: "run-1" } }]);
+    expect(check([act({ id: "resume-from-step" })]).reply.actions).toEqual([]);
     const cancel = check([act({ id: "cancel-run" })], {}, "admin");
     expect(cancel.reply.actions[0]).toMatchObject({ id: "cancel-run", impact: ACTIONS[1]!.effect, about: { id: "run-1" } });
   });

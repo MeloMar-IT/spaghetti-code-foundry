@@ -5,18 +5,22 @@ import { workspaceSkillsDir } from "../home.js";
 import { renderReviewPayload, renderSkillPayload, type PayloadSkill, type ReviewSkill, type SkillPayload } from "../skills/payload.js";
 import type { StepSkillRole } from "../skills/schema.js";
 import { flowSkillSource } from "../skills/run-plan.js";
+import { isDerivedReliability, isRiskyStory, RELIABILITY_SKILL, withReliabilityEntry } from "../skills/reliability-rules.js";
+import { CATALOGUE_ISSUE_STEP, catalogueTaskText } from "../skills/run-catalogue.js";
+import type { RunSummary } from "./state.js";
 import { assessSkills } from "../skills/unresolved.js";
-import { draftSkillRequest, planGateRecord, planSkillRequest } from "../skills/request.js";
-import { resolveOptionsFrom, resolveSkills, type SkillResolution } from "../skills/resolve.js";
+import { draftSkillRequest, PLAN_PHASE_STEPS, planGateRecord, planSkillRequest, type SkillRequest } from "../skills/request.js";
+import { resolveOptionsFrom, resolveSkills, type ResolveOptions, type SkillResolution } from "../skills/resolve.js";
 import { CANONICAL_STOP_PREFIX } from "../skills/canonical-rules.js";
 import { canonicalResolve, liveCanonicalDeps, type CanonicalDeps, type CanonicalSelectionRecord } from "../skills/run-canonical.js";
 import { dataHome } from "../auth/store.js";
 import {
-  buildRunSkillLock, integrityReason, planHashOf, readRunSkillLock, runSkillLockNotes, runSkillLockReasons, runSkillLockSummary, verifyRunSkillLock, writeRunSkillLock,
+  archiveRunSkillLock, buildRunSkillLock, integrityReason, planHashOf, readRunSkillLock, runSkillLockNotes, runSkillLockReasons, runSkillLockSummary, verifyRunSkillLock, writeRunSkillLock,
   type RunSkillLock,
 } from "../skills/run-lock.js";
 import { checkSkillTools, type SessionTools, type SkillToolNeed, type ToolCheck } from "../skills/tool-policy.js";
 import type { Engine } from "./execute.js";
+import { DRIVER_LOST } from "./run-driver.js";
 
 // The skill lock of a run, made at the first agent step after a checked plan (or a plan record carried at plan_check) and verified before every agent session.
 // A flow with skills.mode off has no lock; one with mode explicit locks the ids it names.
@@ -69,6 +73,44 @@ export function headCommit(workdir: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** The story a run is about: its task and its issue text (the output of the issue step), cut for ranking. */
+export function storyText(s: Pick<RunSummary, "task" | "history">): string {
+  const issue = [...(s.history ?? [])].reverse().find((r) => r.id === CATALOGUE_ISSUE_STEP && !r.parent)?.output;
+  return catalogueTaskText(s.task, issue);
+}
+
+/**
+ * The request with the reliability checklist, when the story is risky and the checklist resolves after every other requested skill
+ * without pushing one out. Otherwise the request as it is: the administrator's excludes, pins and budgets decide.
+ */
+function addReliability(engine: Pick<Engine, "summary" | "log">, request: SkillRequest, risky: boolean, reg: ReturnType<Discover>, opts: ResolveOptions): SkillRequest {
+  if (!risky || request.skills.some((s) => s.id === RELIABILITY_SKILL)) return request;
+  const more = withReliabilityEntry(request);
+  if (more === request) return request;
+  const ids = request.skills.map((i) => i.id);
+  const before = resolveSkills(reg, ids, opts);
+  const after = resolveSkills(reg, [...ids, RELIABILITY_SKILL], { ...opts, later: [RELIABILITY_SKILL] });
+  const got = new Set(after.selected.map((x) => x.id));
+  if (!after.ok || !got.has(RELIABILITY_SKILL) || before.selected.some((x) => !got.has(x.id))) {
+    const why = after.decisions.find((d) => d.id === RELIABILITY_SKILL && d.outcome === "rejected")?.code;
+    if (why && why !== "unknown") engine.log(`    ! skill lock: ${RELIABILITY_SKILL} not added to this risky story: ${why}`);
+    return request;
+  }
+  return more;
+}
+
+/**
+ * The request a plan or a carry gives, with the checklist decided. An entry the Foundry added when the plan was written (see writeRecord
+ * in plan-carry.ts) is treated as optional again here, so it can be dropped by the registry, the administrator or a budget.
+ * The story is judged again from the plan text (gate) and the run's own story (carry), so a plan without its text still counts.
+ */
+function riskRequest(engine: Pick<Engine, "summary" | "log">, asked: SkillRequest | undefined, planOutput: string, reg: ReturnType<Discover>, opts: ResolveOptions): SkillRequest {
+  const plain: SkillRequest = { version: 1, skills: (asked?.skills ?? []).filter((s) => !isDerivedReliability(s)) };
+  const derived = asked?.skills.some(isDerivedReliability) ?? false;
+  const risky = derived || isRiskyStory(storyText(engine.summary), planOutput, plain);
+  return addReliability(engine, plain, risky, reg, opts);
 }
 
 /** Undefined: go on. A string: the reason the agent session must not start. Synchronous; never throws. */
@@ -152,10 +194,14 @@ function ensure(engine: Pick<Engine, "summary" | "config" | "log" | "save">, dep
 
   // Make the lock.
   try {
-    const request = src.mode === "explicit" ? src.request : gate ? planSkillRequest({ history: s.history, flowDef: s.flowDef }) : carry!.request;
-    if (!request) return undefined;
+    const asked = src.mode === "explicit" ? src.request : gate ? planSkillRequest({ history: s.history, flowDef: s.flowDef }) : carry!.request;
+    // A plan without a request line still gets the reliability checklist when the story is risky.
+    if (!asked && !gate) return undefined;
     const reg = discover(engine.config.skills);
     const opts = { role: "coder" as const, ...resolveOptionsFrom(engine.config.skills) };
+    // An explicit flow names its skills itself.
+    const request = src.mode === "explicit" ? asked! : riskRequest(engine, asked, gate?.output ?? "", reg, opts);
+    if (!asked && request.skills.length === 0) return undefined;
     const ids = request.skills.map((i) => i.id);
     let resolution: SkillResolution;
     let record: CanonicalSelectionRecord[] | undefined;
@@ -198,6 +244,8 @@ function ensure(engine: Pick<Engine, "summary" | "config" | "log" | "save">, dep
     if (record) s.skillSelection = { planHash, canonical: record };
     else delete s.skillSelection;
     if (record || hadSelection) engine.save();
+    // the lock of the earlier plan is kept; when it cannot be, no new lock is written (the catch below refuses)
+    if (read.ok) engine.log(`    · skill lock: the lock of the earlier plan is kept as ${archiveRunSkillLock(s.runDir)}`);
     const { lockDigest } = writeRunSkillLock(s.runDir, built);
     s.skillLock = runSkillLockSummary(built, lockDigest);
     engine.save();
@@ -222,7 +270,7 @@ export type SkillSession =
   /** `draft`: The block is for a draft plan under review; the run has no lock for it. */
   | { payload?: SkillPayload; draft?: true; tools?: ToolCheck };
 
-type SessionEngine = Pick<Engine, "summary" | "config" | "log" | "save">;
+type SessionEngine = Pick<Engine, "summary" | "config" | "log" | "save" | "lost">;
 
 /** The payload skills of a lock; a package that is gone is an integrity refusal. */
 function lockList(lock: RunSkillLock, reg: EnsureOut["reg"]): PayloadSkill[] | { refused: string } {
@@ -240,9 +288,13 @@ function lockList(lock: RunSkillLock, reg: EnsureOut["reg"]): PayloadSkill[] | {
 function draftList(engine: SessionEngine, reg: ReturnType<Discover>, deps: SkillLockDeps): PayloadSkill[] | { refused: string } | undefined {
   const none = (why: string) => (engine.log(`    · review context: none (${why})`), undefined);
   try {
-    const request = draftSkillRequest({ history: engine.summary.history ?? [] });
-    if (!request || request.skills.length === 0) return undefined;
+    const history = engine.summary.history ?? [];
+    const asked = draftSkillRequest({ history });
+    const plan = [...history].reverse().find((r) => !r.parent && PLAN_PHASE_STEPS.has(r.id));
+    if (plan?.id !== "plan" || !plan.ok) return undefined;
     const opts = { role: "coder" as const, ...resolveOptionsFrom(engine.config.skills) };
+    const request = riskRequest(engine, asked, plan.output, reg, opts);
+    if (request.skills.length === 0) return undefined;
     const ids = request.skills.map((i) => i.id);
     let resolution: SkillResolution;
     const canon = canonicalDepsOf(engine, deps);
@@ -301,6 +353,8 @@ function reviewSession(engine: SessionEngine, list: PayloadSkill[], reg: ReturnT
  */
 export function skillSession(engine: SessionEngine, deps: SkillLockDeps = {}, role: StepSkillRole = "coder", block = true, tools?: SessionTools): SkillSession {
   try {
+    // no session for a driver that lost the run: it would also write the skill lock of the run it lost
+    if (engine.lost?.()) return { refused: DRIVER_LOST };
     if (flowSkillSource(engine.summary.flowDef).mode === "off") return {};
     // A step with `skills: off` (block = false) still has the lock made or verified, but gets no skill block.
     if (!block) {

@@ -1,0 +1,192 @@
+/**
+ * The manifest of an export bundle (#1095), and the read-back check. The bundle is a tar file: `manifest.json` is the
+ * first member, every data file follows as `data/<path>` (the path is relative to the data folder). `format: 1` and the
+ * `data/` prefix are a contract with the import that comes later.
+ */
+import { createReadStream } from "node:fs";
+import type { HistoryType } from "./catalogue.js";
+import { parseSelection, type Keep, type Selection } from "./selection.js";
+import { KEEP_BYTES, readTar, TarError } from "./tar.js";
+
+export const MANIFEST_NAME = "manifest.json";
+export const DATA_PREFIX = "data/";
+
+export type TakenGroup = "essential" | "state" | "history" | "rebuildable";
+
+export interface ManifestFile {
+  path: string;
+  size: number;
+  sha256: string;
+}
+
+export interface LeftOut {
+  id: string;
+  path: string;
+  reason: "secret-not-encrypted" | "out-of-range";
+}
+
+/**
+ * How one history type was cut (#1096). `cut` is null for `all` and `none`. A record is a line of a log, an entry of a
+ * document, a digest or a run folder; `records` is null for `none` (nothing is read).
+ */
+export interface HistoryCut {
+  keep: Keep;
+  cut: string | null;
+  records: { kept: number; dropped: number } | null;
+  files: { kept: number; dropped: number };
+}
+
+export interface Manifest {
+  format: 1;
+  createdAt: string;
+  foundry: { version: string | null; commit: string | null };
+  source: { host: string; dataFolder: string };
+  selection: Selection;
+  items: { id: string; schema: number; group: TakenGroup; count: number; bytes: number }[];
+  groups: Record<TakenGroup, { count: number; bytes: number }>;
+  files: ManifestFile[];
+  encrypted: false;
+  leftOut: LeftOut[];
+  /** Absent in a bundle written before #1096. */
+  history?: Record<HistoryType, HistoryCut>;
+}
+
+const GROUPS: readonly TakenGroup[] = ["essential", "state", "history", "rebuildable"];
+
+export function buildManifest(i: {
+  createdAt: string;
+  foundry: Manifest["foundry"];
+  source: Manifest["source"];
+  selection: Selection;
+  files: (ManifestFile & { id: string; schema: number; group: TakenGroup })[];
+  leftOut: LeftOut[];
+  history?: Manifest["history"];
+}): Manifest {
+  const groups = Object.fromEntries(GROUPS.map((g) => [g, { count: 0, bytes: 0 }])) as Manifest["groups"];
+  const items = new Map<string, Manifest["items"][number]>();
+  for (const f of i.files) {
+    groups[f.group].count++;
+    groups[f.group].bytes += f.size;
+    const row = items.get(f.id) ?? { id: f.id, schema: f.schema, group: f.group, count: 0, bytes: 0 };
+    row.count++;
+    row.bytes += f.size;
+    items.set(f.id, row);
+  }
+  return {
+    format: 1,
+    createdAt: i.createdAt,
+    foundry: i.foundry,
+    source: i.source,
+    selection: i.selection,
+    items: [...items.values()].sort((a, b) => (a.id < b.id ? -1 : 1)),
+    groups,
+    files: i.files.map((f) => ({ path: f.path, size: f.size, sha256: f.sha256 })),
+    encrypted: false,
+    leftOut: i.leftOut,
+    ...(i.history ? { history: i.history } : {}),
+  };
+}
+
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** Checks a manifest read from a bundle. Throws an `Error` with a short reason. */
+export function parseManifest(value: unknown): Manifest {
+  if (!isObject(value)) throw new Error("it is not a JSON object");
+  if (value.format !== 1) throw new Error('"format" must be 1');
+  if (value.encrypted !== false) throw new Error('"encrypted" must be false');
+  if (!Array.isArray(value.files)) throw new Error('"files" must be a list');
+  const seen = new Set<string>();
+  for (const f of value.files) {
+    if (!isObject(f) || typeof f.path !== "string" || !f.path || !Number.isSafeInteger(f.size) || (f.size as number) < 0 || typeof f.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(f.sha256)) {
+      throw new Error("a file record is not valid");
+    }
+    if (seen.has(f.path)) throw new Error("a file is listed twice");
+    seen.add(f.path);
+  }
+  for (const key of ["items", "leftOut"]) if (!Array.isArray(value[key])) throw new Error(`"${key}" must be a list`);
+  if (!isObject(value.foundry) || !isObject(value.source) || !isObject(value.groups)) throw new Error('"foundry", "source" and "groups" must be objects');
+  if (value.history !== undefined && !isObject(value.history)) throw new Error('"history" must be an object');
+  return { ...(value as unknown as Manifest), selection: parseSelection(value.selection) };
+}
+
+export interface CheckResult {
+  ok: boolean;
+  files: number;
+  bytes: number;
+  problems: string[];
+  /** The SHA-256 of the manifest member, as it is in the bundle. */
+  manifestSha256?: string;
+}
+
+const MAX_PROBLEMS = 20;
+/** A path from a bundle may hold control characters: none of them reaches a message. */
+export const printable = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f]/g, "?");
+
+/** Reads the bundle back and compares every member with the manifest in it. Never throws. */
+export async function checkBundle(file: string): Promise<CheckResult> {
+  const problems: string[] = [];
+  const found = new Map<string, { size: number; sha256: string }>();
+  let manifestBytes: Buffer | undefined;
+  let manifestSha256: string | undefined;
+  let n = 0;
+  const add = (p: string) => void problems.push(p);
+  try {
+    const stream = createReadStream(file);
+    try {
+      for await (const m of readTar(stream, { keep: (x) => x.path === MANIFEST_NAME, keepBytes: KEEP_BYTES })) {
+        n++;
+        const name = printable(m.path);
+        if (m.path === MANIFEST_NAME) {
+          if (manifestBytes) add("manifest.json: twice in the bundle");
+          else {
+            if (n !== 1) add("manifest.json is not the first member");
+            manifestBytes = m.content;
+            manifestSha256 = m.sha256;
+          }
+        } else if (m.type !== "file") add(`${name}: not a file`);
+        else if (found.has(m.path)) add(`${name}: twice in the bundle`);
+        else found.set(m.path, { size: m.size, sha256: m.sha256 });
+      }
+    } finally {
+      stream.destroy();
+    }
+  } catch (e) {
+    add(`the bundle cannot be read: ${e instanceof TarError ? e.message : (e as NodeJS.ErrnoException).code ?? "error"}`);
+    return result(problems, 0, 0);
+  }
+  if (!manifestBytes) {
+    add("manifest.json is missing");
+    return result(problems, 0, 0);
+  }
+  let manifest: Manifest;
+  try {
+    manifest = parseManifest(JSON.parse(manifestBytes.toString("utf8")));
+  } catch (e) {
+    add(`manifest.json is not valid: ${(e as Error).message}`);
+    return result(problems, 0, 0, manifestSha256);
+  }
+  const listed = new Set<string>();
+  let bytes = 0;
+  for (const f of manifest.files) {
+    const member = DATA_PREFIX + f.path;
+    listed.add(member);
+    const got = found.get(member);
+    const name = printable(f.path);
+    if (!got) add(`${name}: in the manifest but not in the bundle`);
+    else if (got.size !== f.size) add(`${name}: size differs (manifest ${f.size}, bundle ${got.size})`);
+    else if (got.sha256 !== f.sha256) add(`${name}: SHA-256 differs from the manifest`);
+    bytes += f.size;
+  }
+  for (const member of found.keys()) if (!listed.has(member)) add(`${printable(member)}: in the bundle but not in the manifest`);
+  return result(problems, manifest.files.length, bytes, manifestSha256);
+}
+
+function result(all: string[], files: number, bytes: number, manifestSha256?: string): CheckResult {
+  const problems = all.length > MAX_PROBLEMS ? [...all.slice(0, MAX_PROBLEMS), `… and ${all.length - MAX_PROBLEMS} more`] : all;
+  return { ok: all.length === 0, files, bytes, problems, ...(manifestSha256 ? { manifestSha256 } : {}) };
+}
+
+export function manifestSummary(m: Manifest): Omit<Manifest, "files"> & { fileCount: number; bytes: number } {
+  const { files, ...rest } = m;
+  return { ...rest, fileCount: files.length, bytes: files.reduce((sum, f) => sum + f.size, 0) };
+}

@@ -10,6 +10,7 @@ import { DEFAULT_WORKSPACE, validWorkspaceId, type WorkspaceLimits } from "../wo
 import type { RunInputFile } from "../engine/workspace.js";
 import { AnswerRefused, cancelStoppedRun, cancelWaitingRun, effectiveVars, newRunId, resumeRun, runFlow, saveAnswer, skillWriteRefused } from "../engine/runner.js";
 import { markRunInterrupted, RESTART_INTERRUPT, RESTART_INTERRUPTED } from "../engine/running.js";
+import { runDriverHolder, RunHeldError, withRunStateLock, type DriverHolder } from "../engine/run-driver.js";
 import { RunIndex } from "../engine/run-index.js";
 import { listAllRunIds, listRunBriefs, listRunBriefsAsync, loadRun, loadRunAsync, noteRunWritten, projectOfVars, readIndexSlot, slimRunOf, spentToday, type SlimRun, type RunIndexEntry, readLiveLog, runDirOf, runIdTaken, runUpdatedAt, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, setRunArchived, setRunParked, clearRunParked, spentThisMonth, spentThisMonthByWorkspace, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunReferences, type RunSummary } from "../engine/state.js";
 import type { Flow } from "../flow/schema.js";
@@ -26,9 +27,9 @@ import { runAutonomyAtStart } from "../governance/run-autonomy.js";
  * nothing; their only load is one test run, which still waits for a test slot.
  */
 export const choreWatcherOf = (source?: string): string | undefined => /^watcher (\S+) schedule$/.exec(source ?? "")?.[1];
-export const isChoreRun =(source?: string): boolean => typeof source === "string" && /^watcher \S+ schedule$/.test(source);
-/** Runs that use no story slot: architect runs of a refinement session and schedule chores. */
-export const ownLane = (source?: string): boolean => isRefinementRun(source) || isChoreRun(source);
+// The lane rule lives in lanes.ts (pure), so the monitor can use it without importing the scheduler.
+import { isChoreRun, ownLane } from "./lanes.js";
+export { isChoreRun, ownLane };
 import { runIdsStartedToday } from "./usage.js";
 import { MERGE_GUARD, mergeStarted } from "./overrule.js";
 import { stepIs, type QueueLimit } from "../next-step.js";
@@ -332,16 +333,25 @@ export class Scheduler {
     if (this.removedRun(runId)) throw new AnswerRefused("state", WORKSPACE_REMOVED);
     if (this.inRunsArchive(runId)) throw new AnswerRefused("state", RUN_IN_ARCHIVE);
     if (this.isActive(runId) || this.isQueued(runId)) throw new Error(`run ${runId} is already queued or running`);
-    const { undo } = saveAnswer(this.o.runsDir, runId, text, by);
-    try {
-      this.put({ kind: "resume", runId }, meta);
-    } catch (e) {
-      // the job is not in the queue file and nothing started: take the answer back
-      const i = this.pending.findIndex((p) => p.runId === runId);
-      if (i >= 0) this.pending.splice(i, 1);
-      undo(); // if this write fails too, the answer stays without a job; a later resume reads it
-      throw e;
-    }
+    const save = () => {
+      const holder = this.heldBy(runId);
+      if (holder) throw new RunHeldError(holder);
+      const { undo } = saveAnswer(this.o.runsDir, runId, text, by);
+      try {
+        this.put({ kind: "resume", runId }, meta);
+      } catch (e) {
+        // the job is not in the queue file and nothing started: take the answer back
+        const i = this.pending.findIndex((p) => p.runId === runId);
+        if (i >= 0) this.pending.splice(i, 1);
+        undo(); // if this write fails too, the answer stays without a job; a later resume reads it
+        throw e;
+      }
+    };
+    // Under the run's state lock, which taking the driver lock needs too: no other process can start to drive the run
+    // between the look at its holder, the write of the answer and (when the job fails) the old bytes going back.
+    const dir = runDirOf(this.o.runsDir, runId);
+    if (dir) withRunStateLock(dir, save);
+    else save(); // no such run: saveAnswer refuses
     try {
       this.pump();
     } catch {
@@ -402,6 +412,9 @@ export class Scheduler {
     const runId = job.kind === "run" ? this.freeId() : job.runId;
     if (job.kind === "resume" && (this.isActive(runId) || this.isQueued(runId))) throw new Error(`run ${runId} is already queued or running`);
     if (job.kind === "resume" && this.inRunsArchive(runId)) throw new Error(RUN_IN_ARCHIVE);
+    // refused before it is queued; resumeRun takes the driver lock itself when the job starts
+    const holder = job.kind === "resume" ? this.heldBy(runId) : undefined;
+    if (holder) throw new RunHeldError(holder);
     const repoLock = this.repoLockFor(job);
     const { priority, storyAt, workspace: givenWorkspace, ...rest } = meta;
     const workspace = this.workspaceFor(job, givenWorkspace, meta.owner);
@@ -473,6 +486,20 @@ export class Scheduler {
 
   isActive(runId: string) {
     return this.active.has(runId);
+  }
+
+  /**
+   * The process that drives this run when it is not a job of this scheduler: another process (`scf resume`), or a driver
+   * this scheduler did not start. Undefined for an active run. Never throws.
+   */
+  heldBy(runId: string): DriverHolder | undefined {
+    if (this.active.has(runId)) return undefined;
+    try {
+      const dir = runDirOf(this.o.runsDir, runId);
+      return dir ? runDriverHolder(dir) : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   isQueued(runId: string) {
@@ -572,8 +599,9 @@ export class Scheduler {
           const { lockKey, source, owner, queuedBy, priority, storyAt, asNewRun, workspace } = q;
           this.put({ kind: "resume", runId }, { lockKey, source, owner, queuedBy, priority, storyAt, asNewRun, workspace });
         }
-      } catch {
-        return false;
+      } catch (e) {
+        // another process drives the run now: it is left to that process, and the restart does not wait for it
+        if (!(e instanceof RunHeldError)) return false;
       }
       this.unsavedResumes.delete(runId);
     }
@@ -741,6 +769,7 @@ export class Scheduler {
         const vars = job.kind === "run" ? job.vars : undefined;
         return {
           runId, lockKey, repoLock, source, enqueuedAt, kind: job.kind, waitingFor: blocker?.runId,
+          ...(this.paused ? { draining: true as const } : {}),
           ...(priority ? { priority: true as const } : {}),
           ...(limit ? { limit } : {}),
           // nothing but a helper's cap keeps this new run waiting: on purpose, not a queue that stands still
@@ -748,18 +777,35 @@ export class Scheduler {
           ...(!priority && !limit && this.priorityAhead(i) ? { behindPriority: true as const } : {}),
           ...(typeof vars?.chore_day === "string" ? { choreDay: vars.chore_day } : {}),
           githubRepo: vars?.github_repo, issue: vars?.issue,
+          // a resume job carries no vars: the repository of the run it continues (kept apart from githubRepo, which marks a new run)
+          ...(job.kind === "resume" ? { runRepo: this.repoOfRun(runId) } : {}),
           flow: job.kind === "run" ? job.flow.name : undefined,
           repo: job.kind === "run" ? job.repo : undefined, task: job.kind === "run" ? job.task : undefined,
         };
       }),
       active: [...this.active.values()].map((a) => {
         const cd = a.queued.job.kind === "run" ? a.queued.job.vars?.chore_day : undefined;
-        return { runId: a.queued.runId, lockKey: a.queued.lockKey, repoLock: a.queued.repoLock, source: a.queued.source, ...(typeof cd === "string" ? { choreDay: cd } : {}) };
+        const job = a.queued.job;
+        const repo = (job.kind === "run" ? job.vars?.github_repo : undefined) ?? a.summary?.vars?.github_repo ?? (job.kind === "resume" ? this.repoOfRun(a.queued.runId) : undefined);
+        return {
+          runId: a.queued.runId, lockKey: a.queued.lockKey, repoLock: a.queued.repoLock, source: a.queued.source, ...(typeof cd === "string" ? { choreDay: cd } : {}),
+          ...(a.queued.priority ? { priority: true as const } : {}),
+          ...(repo ? { githubRepo: repo } : {}),
+        };
       }),
       // the configured number; `cap` is there only while a helper's cap lowers it for new runs
       concurrency,
       ...(cap < concurrency ? { cap } : {}),
     };
+  }
+
+  /** The repository of a run that a resume job continues, from the run index (no run file is read once it is ready). */
+  private repoOfRun(runId: string): string | undefined {
+    try {
+      return this.active.get(runId)?.summary?.vars?.github_repo ?? this.slimOf(runId)?.vars?.github_repo;
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -866,7 +912,8 @@ export class Scheduler {
     const live = this.active.get(e.brief.runId)?.summary;
     if (live) return slimRunOf(live);
     const s = e.slim;
-    if (s.status !== "running" || this.active.has(s.runId)) return s;
+    // a run another process drives is running, not interrupted
+    if (s.status !== "running" || this.active.has(s.runId) || this.heldBy(e.brief.dirName)) return s;
     return { ...s, status: "failed", reason: "interrupted — resume it to continue", finishedAt: s.finishedAt ?? e.brief.updatedAt };
   }
 
@@ -902,12 +949,12 @@ export class Scheduler {
     const live = this.active.get(b.runId)?.summary;
     if (live) return { ...b, status: live.status };
     // An interrupted run ended when its run.json was last written: a time that stays the same.
-    return b.status === "running" && !this.active.has(b.runId) ? { ...b, status: "failed" as const, finishedAt: b.finishedAt ?? b.updatedAt, interrupted: true } : b;
+    return b.status === "running" && !this.active.has(b.runId) && !this.heldBy(b.dirName) ? { ...b, status: "failed" as const, finishedAt: b.finishedAt ?? b.updatedAt, interrupted: true } : b;
   }
 
   /** A "running" run.json with no live process was interrupted (e.g. the server died). */
   private markStale(s: RunSummary | undefined): RunSummary | undefined {
-    if (s && s.status === "running" && !this.active.has(s.runId)) return { ...s, status: "failed", reason: "interrupted — resume it to continue", finishedAt: s.finishedAt ?? runUpdatedAt(s.runDir) ?? s.startedAt };
+    if (s && s.status === "running" && !this.active.has(s.runId) && !runDriverHolder(s.runDir)) return { ...s, status: "failed", reason: "interrupted — resume it to continue", finishedAt: s.finishedAt ?? runUpdatedAt(s.runDir) ?? s.startedAt };
     return s;
   }
 

@@ -43,6 +43,10 @@ describe("the table", () => {
     expect(UPGRADE_OF).toEqual({ essential: "reads-older", state: "reads-older", history: "reads-older", cache: "rebuilt", lock: "rebuilt", machine: "none" });
   });
 
+  it("keeps the refinements and the choice of what to move with the essentials (#1040)", () => {
+    for (const path of ["refinements.json", "data-selection.json"]) expect(matchItem(path, "file")?.kind, path).toBe("essential");
+  });
+
   it("marks the secrets", () => {
     const secret: [string, EntryType][] = [
       ["config.yaml", "file"], ["config.yaml.before-watcher-move-2026", "file"], ["credentials.json", "file"], ["users.json", "file"], ["sessions.json", "file"],

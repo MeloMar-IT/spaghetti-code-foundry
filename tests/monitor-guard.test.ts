@@ -185,6 +185,29 @@ describe("storiesState", () => {
     expect(storiesState(ok, { startedAt: started, cooldownMinutes: 10, now: new Date(started.getTime() + 10 * MIN - 1) })).toEqual({ state: "quiet", until: new Date(started.getTime() + 10 * MIN).toISOString() });
     expect(storiesState(ok, { startedAt: started, cooldownMinutes: 10, now: new Date(started.getTime() + 10 * MIN) })).toEqual({ state: "on" });
   });
+  it("the quiet time after a start ends by itself: the verdict goes from cooldown to go with nothing else changed", () => {
+    const o = (ms: number) => ({ startedAt: started, cooldownMinutes: 10, now: new Date(started.getTime() + ms) });
+    expect(storiesVerdict(o(10 * MIN - 1000))).toMatchObject({ go: false, reason: "cooldown" });
+    expect(storiesVerdict(o(10 * MIN))).toEqual({ go: true });
+    expect(storiesVerdict(o(10 * HOUR))).toEqual({ go: true });
+  });
+
+  it("a finding first seen after the quiet time is not marked as seen in it", async () => {
+    const f = join(home, "monitor-findings.json");
+    let clock = new Date(started.getTime() + 9 * MIN);
+    const m = new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "5m" }), {
+      scheduler: new Scheduler({ runsDir: join(home, "runs"), config: () => ConfigSchema.parse({}) }),
+      watchers: () => [], thresholds: () => ConfigSchema.parse({ monitor: { cooldown_minutes: 10 } }).monitor, log: () => {}, file: f, now: () => clock,
+      guard: { startedAt: started },
+      detectors: [{ name: "t", description: "test", run: () => [{ detector: "t", fingerprint: "a", severity: "minor", summary: "a", evidence: {}, about: "foundry" }, ...(clock.getTime() > started.getTime() + 10 * MIN ? [{ detector: "t", fingerprint: "b", severity: "minor" as const, summary: "b", evidence: {}, about: "foundry" as const }] : [])] }],
+    });
+    await m.tick(true);
+    clock = new Date(started.getTime() + 11 * MIN);
+    await m.tick(true);
+    const by = Object.fromEntries(loadFindings(f).findings.map((x) => [x.fingerprint, x.quietStart]));
+    expect(by).toEqual({ a: true, b: undefined });
+  });
+
   it("is on with no cool-down or no start", () => {
     expect(storiesState(loadGuard(), { startedAt: started, cooldownMinutes: 0, now: started })).toEqual({ state: "on" });
     expect(storiesState(loadGuard(), { cooldownMinutes: 10, now: started })).toEqual({ state: "on" });

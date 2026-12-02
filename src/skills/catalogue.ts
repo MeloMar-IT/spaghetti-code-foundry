@@ -15,6 +15,7 @@ import {
 import { SKILL_RULES } from "./candidate-rules.js";
 import { detectSkillCandidates } from "./candidates.js";
 import { detectIntegrationCandidates } from "./integration-candidates.js";
+import { riskySignals } from "./reliability-rules.js";
 import { RepoProfileSchema, type RepoProfile } from "./repo-profile.js";
 import type { RegisteredSkill, SkillRegistry } from "./registry.js";
 import { relativePathProblem, SKILL_ID_RE, SkillIdSchema, SkillVersionSchema, type SkillProvider } from "./schema.js";
@@ -186,6 +187,28 @@ export function renderSkillCatalogue(c: SkillCatalogue): string {
   return [head, ...lines].join("\n");
 }
 
+const validIds = (list: readonly string[] | undefined, max: number) => (list ?? []).slice(0, max).filter((id) => typeof id === "string" && SKILL_ID_RE.test(id));
+
+/** The catalogue items, best first: pinned, then score, then id, then version. */
+function rankItems(skills: readonly RegisteredSkill[], opts: CatalogueOptions, pins: ReadonlySet<string>): Item[] {
+  const modules = normaliseModules(opts.modules);
+  const task = (opts.task ?? "").slice(0, S.taskChars);
+  // The reliability signal is added here and not in `detect`, which also names the technologies of a repository.
+  const detected = [...detect(opts.profile, modules), ...riskySignals(task, modules)];
+  const items = skills.map((s) => ({ ...scoreEntry(s, detected, task), pinned: pins.has(s.id) }));
+  return items.sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.score - a.score || cmp(a.skill.id, b.skill.id) || cmp(a.skill.version, b.skill.version));
+}
+
+/** The active, not excluded skills in the order the catalogue shows them. Throws for an invalid profile. */
+export function rankCatalogueSkills(
+  registry: Pick<SkillRegistry, "skills">,
+  opts: Pick<CatalogueOptions, "profile" | "task" | "modules" | "include" | "exclude">,
+): RegisteredSkill[] {
+  const exclude = new Set(validIds(opts.exclude, CATALOGUE_RANGE.exclude));
+  const pins = new Set(validIds(opts.include, CATALOGUE_RANGE.include));
+  return rankItems(registry.skills.filter((s) => s.active && !exclude.has(s.id)), opts, pins).map((i) => i.skill);
+}
+
 /** Pure. Throws for an invalid profile (zod) and Error("pinned skills do not fit the catalogue limits"). */
 export function buildSkillCatalogue(registry: Pick<SkillRegistry, "skills">, opts: CatalogueOptions = {}): SkillCatalogue {
   const limits = {
@@ -214,10 +237,7 @@ export function buildSkillCatalogue(registry: Pick<SkillRegistry, "skills">, opt
   const pins = new Set([...include].filter((id) => known.has(id) && !exclude.has(id)));
 
   const eligibleSkills = active.filter((s) => !exclude.has(s.id));
-  const detected = detect(opts.profile, normaliseModules(opts.modules));
-  const task = (opts.task ?? "").slice(0, S.taskChars);
-  const items = eligibleSkills.map((s) => ({ ...scoreEntry(s, detected, task), pinned: pins.has(s.id) }));
-  items.sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.score - a.score || cmp(a.skill.id, b.skill.id) || cmp(a.skill.version, b.skill.version));
+  const items = rankItems(eligibleSkills, opts, pins);
 
   if (pins.size > limits.maxCandidates) throw new Error(TOO_MANY_PINS);
 

@@ -120,6 +120,26 @@ describe("the time of each history item", () => {
   });
 });
 
+describe("the history entries (only when asked for)", () => {
+  it("gives one entry per matched history entry, without the bytes of items of their own", async () => {
+    const startedAt = "2025-03-04T05:06:07.000Z";
+    const record = JSON.stringify({ runId: "r1", startedAt });
+    put("runs/r1/run.json", record);
+    put("runs/r1/evidence/a", "1234");
+    put("runs/r1/workspace/deep/file.bin", "1234567");
+    put("runs/r1/logs/step.log", "12", "2026-01-02T00:00:00Z");
+    put("usage/usage-2026-10.jsonl", "{}\n");
+    put("usage/usage-2026-11.jsonl", "{}\n");
+    const i = await dataInventory(root, undefined, { entries: true });
+    expect(i.entries!.filter((e) => e.id === "runs/*")).toEqual([{ id: "runs/*", bytes: record.length + 4, oldest: startedAt, newest: startedAt }]);
+    expect(i.entries!.filter((e) => e.id === "runs/*/logs").map((e) => e.bytes)).toEqual([2]);
+    expect(i.entries!.filter((e) => e.id === "usage/usage-*.jsonl")).toHaveLength(2);
+    const plain = await dataInventory(root);
+    expect(plain).not.toHaveProperty("entries");
+    expect({ ...i, entries: undefined }).toEqual({ ...plain, entries: undefined });
+  });
+});
+
 describe("parts that cannot be read", () => {
   it("skips an entry that vanishes during the walk", async () => {
     put("queue.json");
@@ -150,6 +170,31 @@ describe("parts that cannot be read", () => {
     expect(row(i, "queue.json").bytes).toBe(3);
     expect(JSON.stringify(i)).not.toContain("secret words");
     expect(JSON.stringify(i)).not.toContain(root);
+  });
+
+  it("keeps the files below the items it is asked for, with their history entry, and the owner of an error", async () => {
+    put("runs/r1/run.json", JSON.stringify({ startedAt: "2026-01-01T00:00:00Z" }));
+    put("runs/r1/workspace/f");
+    put("repos.json", "[]");
+    symlinkSync(join(root, "repos.json"), join(root, "flows-link"));
+    put("audit.jsonl", "{}\n");
+    const plain = await dataInventory(root, REAL, { entries: true });
+    expect(plain).not.toHaveProperty("files");
+    const i = await dataInventory(root, {
+      ...REAL,
+      open: (async (...args: Parameters<typeof open>) => {
+        if (String(args[0]).endsWith("audit.jsonl")) throw failure("EACCES", String(args[0]));
+        return open(...args);
+      }) as unknown as InventoryOps["open"],
+    }, { entries: true, files: () => true });
+    const run = i.files!.find((f) => f.path === "runs/r1/run.json");
+    expect(run).toMatchObject({ id: "runs/*", type: "file", entry: { id: "runs/*" } });
+    expect(i.files!.find((f) => f.path === "runs/r1/workspace/f")).toMatchObject({ id: "runs/*/workspace" });
+    expect(i.files!.find((f) => f.path === "runs/r1/workspace/f")).not.toHaveProperty("entry");
+    expect(i.files!.map((f) => f.path)).toEqual([...i.files!.map((f) => f.path)].sort());
+    expect(i.fileErrors).toEqual([{ path: "audit.jsonl", code: "EACCES", id: "audit.jsonl" }]);
+    const none = await dataInventory(root, REAL, { files: (item) => item.id === "repos.json" });
+    expect(none.files!.map((f) => f.path)).toEqual(["repos.json"]);
   });
 
   it.each(["open", "read"])("closes the file when its first line fails at %s", async (at) => {
