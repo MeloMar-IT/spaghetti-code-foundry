@@ -36,7 +36,8 @@ const VAR_INFO = {
   max_files: { label: "Most files per issue", help: "A plan that changes more files than this is split instead of built.", kind: "number", min: 1 },
   max_code_lines: { label: "Most code lines per issue", help: "A plan with more lines of new or changed production code than this is split instead of built.", kind: "number", min: 1 },
   test_cmd: { label: "Test command", help: "Use auto to find the command from the project files, or type the command that builds and tests the project.", kind: "text" },
-  quick_test_cmd: { label: "Quick test command", help: "A faster command for the checks between steps. Empty: use the test command.", kind: "text" },
+  quick_test_cmd: { label: "Quick test command", help: "A faster command for the tests inside a story. Empty or off: the full test command. The full tests then normally run once, on the merge with develop; also before the change when this code was not tested yet, and when the quick tests cannot be used.", kind: "text" },
+  static_check_cmd: { label: "Static check command", help: "Type check, lint or schema checks that run after every agent change, before the tests. auto: found from the project files (lint or typecheck script, go vet, cargo clippy, Gradle check, Maven verify, ruff). Empty or off: no static checks.", kind: "text" },
   build_cmd: { label: "Build command", help: "The command that builds the project. Empty: no build.", kind: "text" },
   test_silence_minutes: { label: "Test silence limit (minutes)", help: "A test run with no output for this long is stopped and run once more; a second silence fails the step. 0 = off.", kind: "number", min: 0, max: 720 },
   test_slots: { label: "Parallel test runs", help: "How many test runs may run at the same time on this machine.", kind: "number", min: 0 },
@@ -934,6 +935,7 @@ write("issue-plan", {
 });
 
 {
+  const ADD_NEW = 'git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers';
   // Before the tests: Docker answers when they need it. After them: container tests that did not run, or a run that hung
   // twice, end the run (tools/test-env writes the reason for the engine).
   const DOCKER_UP = 'node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1';
@@ -947,7 +949,7 @@ write("issue-plan", {
   const TEST_TIMES = 'node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true';
   const testsRunFull = [
     CLEAR_TIMES,
-    'git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers',
+    ADD_NEW,
     'cmd="$FACTORY_VAR_TEST_CMD"',
     'if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi',
     'if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi',
@@ -963,13 +965,29 @@ write("issue-plan", {
     REALLY_RAN,
     'exit "$code"',
   ].join("\n");
-  // Inside a story (after coding, after review fixes) a quicker command may run instead, for example only
-  // the tests the change touches (`quick_test_cmd`). The full command always runs before the change and
-  // on the merge result, so nothing reaches develop without the full tests.
-  const testsRun = testsRunFull.replace(
-    'echo "\\$ $cmd"',
-    'if [ -n "$FACTORY_VAR_QUICK_TEST_CMD" ]; then cmd="$FACTORY_VAR_QUICK_TEST_CMD"; echo "the quick tests of this story (the full tests run on the merge result):"; fi\necho "\\$ $cmd"',
-  );
+  // Inside a story (after coding, after fixes, ahead of the merge) a quicker command may run instead, for example only
+  // the tests the change touches (`quick_test_cmd`). The full command always runs on the merge result, so nothing
+  // reaches develop without the full tests. The names all_cmd and q are its own: FAILED_FIRST uses `full` and `first`.
+  const QUICK_PICK = [
+    'all_cmd="$cmd"; q="$FACTORY_VAR_QUICK_TEST_CMD"',
+    'case "$q" in',
+    '  ""|off|no|none) q=""; echo "quick tests: none set (quick_test_cmd) — the full suite runs" ;;',
+    '  auto) q=""; echo "quick tests: quick_test_cmd is auto, but no way to pick the quick tests is known yet — the full suite runs" ;;',
+    '  *) cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):" ;;',
+    'esac',
+    // A package script that package.json does not have exits 1 like a failing test: it is not run, the full suite is.
+    'if [ -n "$q" ] && [ -f package.json ]; then s=$(printf \'%s\\n\' "$q" | sed -nE \'s/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\\2/p\'); if [ -n "$s" ] && ! grep -Fq "\\"$s\\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi',
+  ].join("\n");
+  // A quick command that cannot run (126: not executable, 127: not found) is replaced by the full command.
+  const quickFallback = (extra = []) => [
+    'if { [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; } && [ -n "$q" ] && [ "$cmd" = "$q" ]; then',
+    '  echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\\$ $cmd"; touch "$marker"',
+    ...extra,
+    '  ' + DOCKER_UP,
+    '  ' + RUN_TESTS,
+    'fi',
+  ].join("\n");
+  const testsRun = swap(swap(testsRunFull, 'echo "\\$ $cmd"', QUICK_PICK + '\necho "\\$ $cmd"'), RUN_TESTS, RUN_TESTS + "\n" + quickFallback());
   // Tests of code that was already tested (before the change, after the merge) run once more when they
   // fail: on a busy machine a timing-sensitive test can fail by chance. A real failure fails twice.
   // The log of the first run is kept as tests.first.log when the second run passes (and only then): it names the
@@ -991,6 +1009,10 @@ write("issue-plan", {
     'passed_dir="{{run.dir}}/../../tested-v2"; key=""; tree=""',
     // A key only for a tree that git says is clean: a git call that fails is not a clean tree.
     'if [ "$FACTORY_VAR_REUSE_TEST_RESULTS" != no ] && st=$(git status --porcelain 2>/dev/null) && [ -z "$st" ] && t=$(git rev-parse "HEAD^{tree}" 2>/dev/null); then tree="$t"; key=$(printf \'%s\\n%s\\n\' "$tree" "$cmd" | shasum | cut -c1-40); fi',
+    // detect-commands puts an install step in front in a fresh clone; the same tests may be recorded without it.
+    'alt=""; bare=$(printf \'%s\\n\' "$cmd" | sed -E \'1s/^(npm ci|npm install|pnpm install --frozen-lockfile|yarn install --frozen-lockfile|bun install) && //\')',
+    '[ -n "$key" ] && [ "$bare" != "$cmd" ] && alt=$(printf \'%s\\n%s\\n\' "$tree" "$bare" | shasum | cut -c1-40)',
+    'if [ -n "$alt" ] && [ ! -f "$passed_dir/$key" ] && [ -f "$passed_dir/$alt" ]; then key="$alt"; fi',
     'echo "\\$ $cmd"',
     'if [ -n "$key" ] && [ -f "$passed_dir/$key" ]; then',
     '  code=0; echo "not run again: this exact code already passed these tests ($(cat "$passed_dir/$key"))"',
@@ -1011,6 +1033,63 @@ write("issue-plan", {
     'fi',
     'exit "$code"',
   ].join("\n");
+  // The same with the quick tests (ahead of the merge). The key is of the command that really runs: a quick pass is
+  // never recorded as a full pass, and after the fallback the full command is recorded.
+  const testsRunReuseQuick = swap(
+    swap(testsRunReuse, REPORT_DIR, REPORT_DIR + "\n" + QUICK_PICK),
+    "  " + RUN_TESTS,
+    "  " + RUN_TESTS + "\n  " + quickFallback(['  [ -n "$key" ] && key=$(printf \'%s\\n%s\\n\' "$tree" "$all_cmd" | shasum | cut -c1-40)']).split("\n").join("\n  "),
+  );
+  // ── Static checks (T0, issue-gitflow only): type check, lint or schema checks after every agent change ──
+  // They never stop a story on their own: already failing before the change, or not runnable, they are skipped.
+  const STATIC_PICK = [
+    'sc="$FACTORY_VAR_STATIC_CHECK_CMD"',
+    'case "$sc" in',
+    '  ""|off|no|none) sc=""; echo "static checks: off (static_check_cmd is empty or off)" ;;',
+    '  auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;',
+    'esac',
+  ].join("\n");
+  const RUN_STATIC = 'sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?';
+  // On the untouched code, after the tests passed.
+  const STATIC_PROBE = [
+    'rm -f "{{run.dir}}/static-check-off" "{{run.dir}}/static-due"',
+    'if [ "$code" -eq 0 ]; then',
+    STATIC_PICK,
+    'if [ -n "$sc" ]; then',
+    '  echo "static checks: \\$ $sc"; ' + RUN_STATIC,
+    '  case "$scode" in',
+    '    0) echo "static checks passed" ;;',
+    '    126|127) why="the command could not run (exit $scode)" ;;',
+    '    *) why="it already fails before the change (exit $scode)" ;;',
+    '  esac',
+    '  if [ "$scode" -ne 0 ]; then tail -20 "{{run.dir}}/static.log"; printf \'%s\\n\' "$why" > "{{run.dir}}/static-check-off"; echo "static checks: off for this story — $why"; fi',
+    'fi',
+    'fi',
+  ].join("\n");
+  // After a change. `onFail` runs before the step fails.
+  const staticGate = (onFail = []) => [
+    'if [ -f "{{run.dir}}/static-check-off" ]; then echo "static checks: off for this story — $(cat "{{run.dir}}/static-check-off")"',
+    'else',
+    STATIC_PICK,
+    'if [ -n "$sc" ]; then',
+    '  echo "static checks: \\$ $sc"; ' + RUN_STATIC,
+    '  case "$scode" in',
+    '    0) echo "static checks passed" ;;',
+    '    126|127) tail -20 "{{run.dir}}/static.log"; echo "static checks could not run (exit $scode) — skipped" ;;',
+    '    *) tail -150 "{{run.dir}}/static.log"; echo "static checks FAILED (exit $scode) — the tests of this loop did not run"',
+    ...onFail,
+    '      exit 1 ;;',
+    '  esac',
+    'fi',
+    'fi',
+  ].join("\n");
+  // The merge steps run them only after an agent changed the merge (static-due). The failure looks like a finished
+  // test run (summary line, no old log), so red_develop and red_back send it to their fixer.
+  const STATIC_DUE = 'if [ -f "{{run.dir}}/static-due" ]; then\n' + staticGate([
+    '      rm -f "{{run.dir}}/tests.log"; touch "{{run.dir}}/tests.marker"',
+    '      echo; echo "=== summary ==="; echo "result: FAILED (static checks, exit $scode)" | tee "{{run.dir}}/last-tests.txt"',
+  ]) + '\nrm -f "{{run.dir}}/static-due"\nfi';
+  const SET_STATIC_DUE = ': > "{{run.dir}}/static-due"';
   // A story that fixes failing tests: when the tests fail before any change and every failing test is one the issue
   // names ("## Failing tests to fix"), the run goes on (tools/baseline-tests decides, from the JUnit reports).
   const BASELINE_CLEAN = 'rm -f "{{run.dir}}/baseline-red.json" "{{run.dir}}/baseline-note.md" "{{run.dir}}/baseline-verdict.txt" "{{run.dir}}/baseline-stop.json"';
@@ -1067,6 +1146,37 @@ write("issue-plan", {
     return first.replace('code=0; echo "not run again:', () => 'code=0; rm -f "{{run.dir}}/failed-tests.txt"; echo "not run again:');
   };
   const verifyCheck ='if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" verify "$marker" "{{run.dir}}" || code=1; fi';
+  // fixed_tests with the quick tests: their reports must show every test the comparison needs, else the full suite runs
+  // and decides. A build fix has no test names to compare, so it always runs the full suite.
+  const fixedTestsRun = () => {
+    const picked = swap(testsRunRetry, 'echo "\\$ $cmd"', [
+      QUICK_PICK,
+      'if [ -n "$q" ] && grep -q \'"build":true\' "{{run.dir}}/baseline-red.json"; then echo "the full suite runs here, not quick_test_cmd: no test was named before the change, so a quick run cannot be compared"; cmd="$all_cmd"; q=""; fi',
+      'echo "\\$ $cmd"',
+    ].join("\n"));
+    const fallback = swap(picked, RUN_TESTS + "\n" + testsOnceMore, RUN_TESTS + "\n" + quickFallback() + "\n" + testsOnceMore);
+    const verify = 'v=0; vout=""; if [ -f "{{run.dir}}/baseline-red.json" ]; then vout=$(node "$FACTORY_TOOLS/baseline-tests" verify "$marker" "{{run.dir}}") || v=1; fi';
+    return swap(withPurge(withFailedFirst(fallback)), 'exit "$code"', [
+      verify,
+      'if [ "$v" -ne 0 ] && [ "$code" -eq 0 ] && [ -n "$q" ] && [ "$cmd" = "$q" ]; then',
+      '  printf \'%s\\n\' "$vout"',
+      '  echo "the quick tests do not show every test this check needs — running the full suite"; cmd="$all_cmd"; echo "\\$ $cmd"',
+      '  touch "$marker"; node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"',
+      '  ' + DOCKER_UP,
+      '  ' + RUN_TESTS,
+      '  ' + testsOnceMore,
+      '  tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="',
+      '  { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"',
+      '  ' + TEST_TIMES,
+      '  ' + RECORD,
+      '  ' + REALLY_RAN,
+      '  ' + verify,
+      'fi',
+      '[ -z "$vout" ] || printf \'%s\\n\' "$vout"',
+      '[ "$v" -eq 0 ] || code=1',
+      'if [ "$code" -ne 0 ]; then exit 1; fi',
+    ].join("\n"));
+  };
   const tests = (id, fixId, next) => [
     { id, type: "shell", timeout_sec: 7200, run: withFailedFirst(testsRun), on_failure: fixId, ...(next ? { on_success: next } : {}) },
     {
@@ -1253,7 +1363,7 @@ write("issue-plan", {
       description: "A story that fixes failing tests: the named tests pass now and every test that passed before still passes",
       run: [
         '[ -f "{{run.dir}}/baseline-red.json" ] || { echo "nothing to check: the tests passed before the change"; exit 0; }',
-        swap(withPurge(withFailedFirst(testsRunRetry)), 'exit "$code"', verifyCheck + '\nif [ "$code" -ne 0 ]; then exit 1; fi'),
+        fixedTestsRun(),
       ].join("\n"),
       on_success: "commit",
       on_failure: "fix_fixed_tests",
@@ -1914,7 +2024,7 @@ write("issue-plan", {
       'left=$(git diff --name-only --diff-filter=U); [ -z "$left" ] || fail "still unresolved: $left"',
       'markers=""; for f in $(git diff --cached --name-only); do [ -f "$f" ] && grep -qE "^(<<<<<<< |>>>>>>> )" "$f" && markers="$markers $f"; done',
       '[ -z "$markers" ] || fail "conflict markers left in:$markers"',
-      'if git commit -q --no-edit; then echo "merge committed after resolving conflicts"; else fail "the merge could not be committed"; fi',
+      'if git commit -q --no-edit; then ' + SET_STATIC_DUE + '; echo "merge committed after resolving conflicts"; else fail "the merge could not be committed"; fi',
     ].join("\n"),
     routes: [{ if: "^DEVELOP_BEHIND:", goto: "hotfix_done" }],
     on_success: "test_back",
@@ -1926,7 +2036,7 @@ write("issue-plan", {
     jump_only: true,
     timeout_sec: 3600,
     description: "Hotfix: develop with main merged in must pass the tests before it is pushed",
-    run: withFailedFirst(testsRunRetry),
+    run: STATIC_DUE + "\n" + withFailedFirst(testsRunRetry),
     on_success: "push_back",
     on_failure: "red_back",
   };
@@ -2101,7 +2211,7 @@ write("issue-plan", {
       'left=$(git diff --name-only --diff-filter=U); [ -z "$left" ] || { echo "still unresolved:"; echo "$left"; exit 1; }',
       'markers=""; for f in $(git diff --cached --name-only); do [ -f "$f" ] && grep -qE "^(<<<<<<< |>>>>>>> )" "$f" && markers="$markers $f"; done',
       '[ -z "$markers" ] || { echo "conflict markers left in:$markers"; exit 1; }',
-      'git commit -q --no-edit && echo "merge committed after resolving conflicts"',
+      'git commit -q --no-edit && echo "merge committed after resolving conflicts" && ' + SET_STATIC_DUE,
     ].join("\n"),
     on_success: "test_develop",
     on_failure: "resolve_conflicts",
@@ -2146,7 +2256,7 @@ write("issue-plan", {
     run: [
       'dev="$FACTORY_VAR_DEVELOP_BRANCH"; f=$(cat "{{run.dir}}/feature-branch" 2>/dev/null)',
       'if [ ! -s "{{run.dir}}/trial-merge" ]; then echo "nothing to test ahead"; exit 0; fi',
-      '( ' + testsRunReuse.split("\n").join("\n  ") + ' ); code=$?',
+      '( ' + testsRunReuseQuick.split("\n").join("\n  ") + ' ); code=$?',
       '# The test environment could not be used: back to the feature branch, then the run ends here (a resume makes the merge again).',
       'if [ -s "$FACTORY_ENV_STOP_FILE" ]; then rm -f "{{run.dir}}/trial-merge"; git checkout -q -f "$f" || echo "cannot go back to $f"; exit 1; fi',
       '[ "$code" -eq 0 ] && echo "tested ahead: $f merged with $dev at $(cat "{{run.dir}}/trial-merge")" || echo "the tests fail on the merge with $dev — the merge step runs them again and the fix follows"',
@@ -2176,6 +2286,7 @@ write("issue-plan", {
       '[ -z "$tip" ] || git merge-base --is-ancestor "$tip" HEAD || untested "$f has commits that are not in $dev"',
       '[ -z "$(git status --porcelain --untracked-files=no)" ] || untested "$dev has changes that are not committed (they are kept, but the tests would not test a commit)"',
       'tested=$(git rev-parse HEAD)',
+      STATIC_DUE,
       'export FACTORY_VAR_TEST_SLOTS=0',
       '[ -f "{{run.dir}}/baseline-red.json" ] && export FACTORY_VAR_REUSE_TEST_RESULTS=no',
       swap(withPurge(withFailedFirst(testsRunReuse)), '\nexit "$code"', "\n" + verifyCheck +
@@ -2276,6 +2387,7 @@ write("issue-plan", {
       '[ -n "$f" ] && [ "$(git rev-parse --abbrev-ref HEAD)" = "$f" ] || { echo "not on the feature branch ($f)"; exit 1; }',
       'case "$f" in "$FACTORY_VAR_FEATURE_PREFIX"*) ;; *) echo "refusing to push $f: not a feature branch"; exit 1;; esac',
       'git add -A',
+      SET_STATIC_DUE,
       'if git diff --cached --quiet; then echo "the fix changed nothing — merging with the newest develop and testing again"',
       'else git commit -q -m "Fix #$FACTORY_VAR_ISSUE after merging into develop" && git log --oneline -1 || exit 1; fi',
       LOCAL_YES,
@@ -2313,7 +2425,7 @@ write("issue-plan", {
     id: "commit_back_fix",
     type: "shell",
     jump_only: true,
-    run: 'git add -A; if git diff --cached --quiet; then echo "the fix changed nothing — testing again"; else git commit -q -m "Fix #$FACTORY_VAR_ISSUE after merging main into develop" && git log --oneline -1; fi',
+    run: SET_STATIC_DUE + '\ngit add -A; if git diff --cached --quiet; then echo "the fix changed nothing — testing again"; else git commit -q -m "Fix #$FACTORY_VAR_ISSUE after merging main into develop" && git log --oneline -1; fi',
     on_success: "test_back",
   };
   const pushDevelop = {
@@ -2561,6 +2673,15 @@ write("issue-plan", {
   }
   gitflowSteps.find((x) => x.id === "push_feature").on_success = "pretest_merge";
   gitflowSteps.find((x) => x.id === "push_develop").on_success = "report";
+  // Static checks (copies: other flows use the same step objects).
+  const STATIC_NOTE = "A failed static check (type check, lint) counts as a failing test: fix what it reports.";
+  const FIX_TESTS = "The tests fail. Fix the code so they pass.";
+  for (const [i, x] of gitflowSteps.entries()) {
+    if (["run_tests", "run_tests_1", "run_tests_2", "fixed_tests"].includes(x.id)) gitflowSteps[i] = { ...x, run: swap(x.run, ADD_NEW, ADD_NEW + "\n" + staticGate()) };
+    else if (["baseline_tests", "baseline_main"].includes(x.id)) gitflowSteps[i] = { ...x, run: swap(x.run, '\nexit "$code"', "\n" + STATIC_PROBE + '\nexit "$code"') };
+    else if (["fix_tests", "fix_tests_1", "fix_tests_2"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: swap(x.prompt, FIX_TESTS, FIX_TESTS + " " + STATIC_NOTE) };
+    else if (["fix_fixed_tests", "fix_develop", "fix_back"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: x.prompt + "\n\n" + STATIC_NOTE };
+  }
   write("issue-gitflow", {
     title: "Plan and code an issue on a feature branch, merged into develop (gitflow)",
     lines: [
@@ -2590,7 +2711,7 @@ write("issue-plan", {
       forbidden_paths: "", docs_required: "", union_merge_files: "", agent_env: "",
       risk_threshold: "75", review_plan_label: "Factory_review_plan", auto_split_max_risk: "50", split_family_gate: "ask", trigger_label: "",
       max_files: "15", max_code_lines: "800", delete_merged_branches: "yes", close_when_merged: "yes",
-      revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", quick_test_cmd: "", test_slots: "2", test_silence_minutes: "20",
+      revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", static_check_cmd: "auto", quick_test_cmd: "", test_slots: "2", test_silence_minutes: "20",
       hotfix_labels: "bug", hotfix_prefix: "hotfix/",
     },
     steps: gitflowSteps,
