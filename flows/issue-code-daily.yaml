@@ -66,6 +66,9 @@ vars:
   test_rules: yes
   test_file_budget_sec: "20"
   propose_testing_doc: yes
+  develop_branch: ""
+  reuse_test_results: yes
+  quick_test_cmd: ""
 var_info:
   github_repo: &a1
     set_by_run: true
@@ -121,6 +124,18 @@ var_info:
     label: Propose a TESTING.md
     help: When the repository has no docs/TESTING.md, the story report shows a short template for one. no = off.
     kind: yes_no
+  develop_branch:
+    label: Develop branch
+    help: The branch that feature branches are merged into.
+    kind: text
+  reuse_test_results:
+    label: Reuse test results
+    help: Skip a test run when the same code was already tested.
+    kind: yes_no
+  quick_test_cmd:
+    label: Quick test command
+    help: "A faster command for the checks between steps. Empty: use the test command."
+    kind: text
 steps:
   - id: pull_ticket
     type: shell

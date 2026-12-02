@@ -3472,6 +3472,10 @@ group that holds it.
   the YAML tab, the cursor goes to the line. A YAML syntax error links to its line and column. A
   problem without a place is plain text. If you have edited the text since the check, rows do
   nothing until you check again.
+- **Warnings** — a valid flow can still show warnings (a step nothing reaches, a loop with no
+  `max_visits`, an undeclared `{{vars.…}}` or `$FACTORY_VAR_…`, a `jump_only` step nothing points
+  at). They are listed in their own box under the problems and do not stop Save or Run. The same
+  warnings are printed by `scf flows` and `scf validate` (see [Flow authoring](FLOW_AUTHORING.md), "Warnings").
 
 ### Let any AI write a flow
 
@@ -3490,8 +3494,9 @@ scf flow-guide > flow-guide.md        # or copy docs/FLOW_AUTHORING.md
    3 fix rounds, Codex reviews once, then push the branch and open a PR."*
 2. Save the YAML it answers with as `<repo>/.claude-factory/flows/<name>.yaml` (or in
    `~/.spaghetti-code-foundry/flows/`).
-3. Check it: `scf validate <name>` — it names the field and step for anything that is wrong;
-   paste that back to the assistant to fix it. Then open it in the editor to see the graph.
+3. Check it: `scf validate <name>` — it names the field and step for anything that is wrong, and
+   prints warnings for things that still run but look wrong (an unreachable step, a loop with no
+   `max_visits`, an undeclared variable); paste that back to the assistant to fix it. Then open it in the editor to see the graph.
 
 **✨ Draft flow with Claude** in the editor uses the same guide, so both ways produce the same
 kind of flow. The examples in the guide are checked by the test suite, so they always match the
@@ -6395,7 +6400,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/blocks` | yes | no | admin | list blocks |
 | `PUT /api/blocks/:id` | yes | no | admin | save a block |
 | `DELETE /api/blocks/:id` | yes | no | admin | delete a block |
-| `POST /api/validate` | yes | no | admin | check a flow; answers `{ ok, flow }` or `{ ok: false, error, issues }` (`issues` is `[{ path, message }]`, empty for a YAML syntax error) |
+| `POST /api/validate` | yes | no | admin | check a flow; answers `{ ok, flow, warnings }` (`warnings` is `[{ path, message }]`: things that still run but look wrong) or `{ ok: false, error, issues }` (`issues` is `[{ path, message }]`, empty for a YAML syntax error) |
 | `POST /api/generate` | yes | no | admin | write a flow with AI |
 | `GET /api/queue` | yes | yes | summary | the queue (a user sees their own queued runs and how many are ahead) |
 | `GET /api/runs` | yes | yes | summary | list runs that are not archived (a user sees their own); `?archived=1` lists the archived ones; `q`, `repo`, `flow`, `status` and `since` narrow the list before the 200-run cap |
@@ -9328,7 +9333,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf approve <run-id> [--note "…"] [--force]` / `scf reject …` | Decide on a waiting run. Refused for a closed issue, like resume |
 | `scf metrics preview [--day YYYY-MM-DD]` | Print the numbers-only shared metrics report of one UTC day (default yesterday) as JSON. It covers only the runs of accounts that are not service accounts. Nothing is sent; a note on stderr says so |
 | `scf metrics send [--day YYYY-MM-DD]` | Send the shared metrics report of one ended UTC day (default yesterday) to the receiver now (admins; for testing). Refused when nobody shares, for today or a later day, a day over 7 days old, or a day already accepted ([Shared metrics](#shared-metrics)) |
-| `scf flows` / `scf blocks` | List flows / library blocks |
+| `scf flows` / `scf blocks` | List flows (each with its warnings, if any) / library blocks |
 | `scf components [kind]` / `scf components record [kind]` | Print the version, SHA-256 and governance status (owner, risk, lifecycle, review) of each flow, policy pack, tool profile, model route set and context selector; `record` gives new hashes their version in `promotions/versions.json`. Exits 1 when a component is a problem ([Versions of the components](#versions-of-the-components)) |
 | `scf autonomy status [--json]` | Print the autonomy level of each repository and flow and its promotion gate, check by check; read-only; needs a running, signed-in server (admin) ([Promotion gate](#promotion-gate)) |
 | `scf autonomy promote <repos\|flows> <id> <to> --reason "…"` | Ask for one level more when the gate passes; prints the token the owner needs ([Change a level](#change-a-level)) |
@@ -9360,7 +9365,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf skills gate <source-id> [<suite-file>]` | Print `PASSED`, `FAILED` (with reason codes, including the effect codes), `DECISION` or `PROBLEM` per staged skill from its newest evaluation record and its newest effect record; offline and read-only; exits 1 when a skill fails or a `PROBLEM` is printed ([Score and gate an import](#score-and-gate-an-import)) |
 | `scf skills effect <source-id> <skill-id> [<suite-file>]` or `scf skills effect <id@version> [<suite-file>]` | Run the skill's sample tasks with and without the skill in the macOS sandbox and store the verdict (`helps`, `no-measurable-effect` or `harms`) under `skill-effects/`; prints `RUN`, `SKIPPED`, `EFFECT`, `STORED` lines; exits 1 on a `PROBLEM` or an interrupt ([Measure the effect of a skill](#measure-the-effect-of-a-skill)) |
 | `scf release-build init --repo <owner/name> [--write]` | Print a suggested `.factory/release-build.yaml` from the build files of a repository; `--write` opens a pull request that adds it, on the branch `release-build-recipe` ([Suggest a recipe](#suggest-a-recipe)) |
-| `scf validate <flow or file>` | Check a flow |
+| `scf validate <flow or file>` | Check a flow without running it; prints its warnings too and exits 0 when there are only warnings |
 | `scf flow-guide` | Print the flow-writing guide for AI assistants ([Let any AI write a flow](#let-any-ai-write-a-flow)) |
 | `scf watch [flow] --var github_repo=o/r [--source …] [--once]` | Run one watcher from the terminal |
 | `scf plugins` (or `scf plugins list`) | List the plugins loaded at server start, with version, module and what each registered; needs a running, signed-in server (admin) ([Plugins](#plugins)) |

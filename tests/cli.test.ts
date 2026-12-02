@@ -37,6 +37,26 @@ describe("scf command", () => {
     expect(lock.packages[""].bin).toEqual(pkg.bin);
   });
 
+  it("shows the warnings of a flow in flows and validate", () => {
+    const home = mkdtempSync(join(tmpdir(), "scf-warn-"));
+    try {
+      mkdirSync(join(home, "flows"));
+      const idle = join(home, "flows", "idle.yaml");
+      writeFileSync(idle, "name: idle\nsteps:\n  - {id: a, type: shell, run: x}\n  - {id: orphan, type: shell, run: x, jump_only: true}\n");
+      writeFileSync(join(home, "flows", "broken.yaml"), "name: broken\nsteps:\n  - {id: a, type: shell, run: x, on_success: nope}\n");
+      const env = { SCF_HOME: home, FACTORY_HOME: home };
+      const list = run(resolve("dist/cli.js"), ["flows"], env);
+      expect(list.status).toBe(0);
+      expect(list.stdout).toMatch(/idle\.yaml\n +⚠ step "orphan" is jump_only/);
+      expect(list.stdout).toMatch(/broken +INVALID/);
+      const one = run(resolve("dist/cli.js"), ["validate", idle], env);
+      expect(one.status).toBe(0);
+      expect(one.stdout).toMatch(/✔ .*idle\.yaml\n.*\n  ⚠ step "orphan"/);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it("factory prints the notice once; scf prints none", () => {
     const f = run(resolve("dist/factory.js"), ["--help"]);
     expect(f.status).toBe(0);
