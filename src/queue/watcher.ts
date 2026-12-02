@@ -35,6 +35,7 @@ import { freshIssueList, isTrackingEpic } from "./issue-list.js";
 import type { RepoGhIdentity } from "./gh-identity.js";
 import { CrossDeps } from "./cross-deps.js";
 import type { Scheduler } from "./scheduler.js";
+import { bugStoryLive, runIsLive } from "./wait-reason.js";
 import { StatusComments } from "./status-comment.js";
 import { appBase, appLink } from "../public-url.js";
 import { notCodeStop, parkedComment, wantsPark } from "./park.js";
@@ -1279,6 +1280,14 @@ export class Watcher {
     return toHold(nextStep(kind, { repo: this.repo, issue: issue?.number, title: issue?.title }, { watched: true, issueUrl, ...data }));
   }
 
+  /**
+   * A hold for a story held back for bug stories: "a bug story goes first" only while one of this repository is queued or
+   * running now (read fresh, so a bug story queued earlier in this check counts). Else nothing known holds it.
+   */
+  private bugFirst(issue: { number: number; title: string }, data: NextData = {}): Hold {
+    return this.held(bugStoryLive(this.d.scheduler.queue(), this.repo) ? "bug_first" : "held_unknown", issue, data);
+  }
+
   /** A hold for an issue with the failed label: the run's own record when it failed, else a plain one (a cancelled run also gets the label). */
   private failedHold(issue: { number: number; title: string }, run?: RunSummary, reason?: string): Hold {
     if (run?.status === "failed") {
@@ -1554,7 +1563,8 @@ export class Watcher {
     const overLimit = (isFirst: boolean) => started >= this.cfg.max_per_tick && !isFirst;
     /** Why a story is not started: the per-check limit, or the bug stories that went first. */
     const limited = (issue: Issue, runId?: string) =>
-      firstStarted > 0 ? this.held("bug_first", issue, { runId }) : this.held("starting", issue, { maxPerTick: this.cfg.max_per_tick, runId });
+      // The per-check limit holds it too: a bug story that finished meanwhile does not make the reason unknown.
+      firstStarted > 0 && bugStoryLive(this.d.scheduler.queue(), this.repo) ? this.held("bug_first", issue, { runId }) : this.held("starting", issue, { maxPerTick: this.cfg.max_per_tick, runId });
 
     /** The gate let a story through: each dependency that counts as done because it is closed is one automatic repair. */
     const noteClosedDeps = async (issue: Issue) => {
@@ -2006,8 +2016,12 @@ export class Watcher {
         if (isFirst && holder && !paused) { firstWaits.add(holder); track.claims = holder; }
         if ((resumable || lateDecision || lateAnswers.length) && (await holdForDeps(issue, run.runId))) { offNow.delete(n); delete track.labelOff; continue; }
         if (resumable && !isFirst && holder && firstWaits.has(holder)) {
-          // A bug story waits for the same code area: it gets the area first.
-          holds.push(this.held("bug_first", issue, { runId: run.runId }));
+          // A bug story waits for the same code area: it gets the area first. While the run that holds the area is still
+          // queued or running, that run is the known reason; without it, the bug story is (or is not) the reason.
+          const q = this.d.scheduler.queue();
+          holds.push(runIsLive(q, holder)
+            ? this.held("one_at_a_time", issue, { runId: run.runId, blockingRun: holder })
+            : this.bugFirst(issue, { runId: run.runId }));
         } else if (resumable && !projectLeft) {
           // the project reached its daily cap: the run would stop at its first step (#792)
           holds.push(this.held("project_limit", issue, { runId: run.runId }));
@@ -2132,8 +2146,14 @@ export class Watcher {
       const bugs = toCheck.filter(prio);
       if (bugs.length) {
         const firstAt = bugs.map((i) => i.createdAt).filter((t): t is string => !!t).sort()[0];
+        const before = holds.length;
         await this.precheck(bugs, holds, budgetLeft, { storyAt: firstAt });
-        for (const i of toCheck) if (!prio(i)) holds.push(this.held("bug_first", i));
+        // What holds the bug stories (the precheck lock, a limit) holds the others too; else "a bug story goes first" only while one is live.
+        const why = holds.slice(before).find((h) => ["checking", "daily_budget", "user_limit", "project_limit"].includes(h.next.kind));
+        for (const i of toCheck) {
+          if (prio(i)) continue;
+          holds.push(bugStoryLive(this.d.scheduler.queue(), this.repo) ? this.held("bug_first", i) : why ? this.held(why.next.kind, i, why.next.kind === "user_limit" ? { userLimit: "budget" } : {}) : this.bugFirst(i));
+        }
       } else await this.precheck(toCheck, holds, budgetLeft);
     }
     const swept = await this.sweepMerged({ listed: new Set(issues.map((i) => i.number)), every: everyIssue, excluded, reads, followedUp, alive });

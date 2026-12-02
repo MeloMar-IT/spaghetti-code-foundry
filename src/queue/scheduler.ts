@@ -769,6 +769,7 @@ export class Scheduler {
         const vars = job.kind === "run" ? job.vars : undefined;
         return {
           runId, lockKey, repoLock, source, enqueuedAt, kind: job.kind, waitingFor: blocker?.runId,
+          ...(this.paused ? { draining: true as const } : {}),
           ...(priority ? { priority: true as const } : {}),
           ...(limit ? { limit } : {}),
           // nothing but a helper's cap keeps this new run waiting: on purpose, not a queue that stands still
@@ -776,18 +777,35 @@ export class Scheduler {
           ...(!priority && !limit && this.priorityAhead(i) ? { behindPriority: true as const } : {}),
           ...(typeof vars?.chore_day === "string" ? { choreDay: vars.chore_day } : {}),
           githubRepo: vars?.github_repo, issue: vars?.issue,
+          // a resume job carries no vars: the repository of the run it continues (kept apart from githubRepo, which marks a new run)
+          ...(job.kind === "resume" ? { runRepo: this.repoOfRun(runId) } : {}),
           flow: job.kind === "run" ? job.flow.name : undefined,
           repo: job.kind === "run" ? job.repo : undefined, task: job.kind === "run" ? job.task : undefined,
         };
       }),
       active: [...this.active.values()].map((a) => {
         const cd = a.queued.job.kind === "run" ? a.queued.job.vars?.chore_day : undefined;
-        return { runId: a.queued.runId, lockKey: a.queued.lockKey, repoLock: a.queued.repoLock, source: a.queued.source, ...(typeof cd === "string" ? { choreDay: cd } : {}) };
+        const job = a.queued.job;
+        const repo = (job.kind === "run" ? job.vars?.github_repo : undefined) ?? a.summary?.vars?.github_repo ?? (job.kind === "resume" ? this.repoOfRun(a.queued.runId) : undefined);
+        return {
+          runId: a.queued.runId, lockKey: a.queued.lockKey, repoLock: a.queued.repoLock, source: a.queued.source, ...(typeof cd === "string" ? { choreDay: cd } : {}),
+          ...(a.queued.priority ? { priority: true as const } : {}),
+          ...(repo ? { githubRepo: repo } : {}),
+        };
       }),
       // the configured number; `cap` is there only while a helper's cap lowers it for new runs
       concurrency,
       ...(cap < concurrency ? { cap } : {}),
     };
+  }
+
+  /** The repository of a run that a resume job continues, from the run index (no run file is read once it is ready). */
+  private repoOfRun(runId: string): string | undefined {
+    try {
+      return this.active.get(runId)?.summary?.vars?.github_repo ?? this.slimOf(runId)?.vars?.github_repo;
+    } catch {
+      return undefined;
+    }
   }
 
   /**

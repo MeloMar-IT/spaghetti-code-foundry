@@ -10,7 +10,8 @@ import type { IssueRecord } from "../src/queue/issue-list.js";
 import type { FindingInput } from "../src/monitor/findings.js";
 import { ALL_DETECTORS, detectorInfo, WORK_DETECTORS } from "../src/monitor/work-detectors.js";
 import { Scheduler } from "../src/queue/scheduler.js";
-import { labelLies, labelNames, Watcher } from "../src/queue/watcher.js";
+import { labelLies, labelNames, toHold, Watcher } from "../src/queue/watcher.js";
+import { nextStep } from "../src/next-step.js";
 import { fakeGithub } from "./helpers/fake-github.js";
 
 const NOW = new Date("2026-10-01T12:00:00Z");
@@ -523,6 +524,48 @@ describe("waiting label not under Needs you", () => {
   });
 });
 
+describe("a story held back for no known reason", () => {
+  const cfg = (over: Record<string, unknown> = {}) => WatcherSchema.parse({ id: "w", github_repo: "acme/app", every: "5m", ...over });
+  const holdOf = (kind: "held_unknown" | "bug_first", seen: string | undefined, issue = 5) =>
+    ({ ...toHold(nextStep(kind, { repo: "acme/app", issue, title: "t" }, { watched: true })), seen });
+  const st = (holds: unknown[], lastOk = ago(MIN)) => ({ id: "w", lastActions: [], lastOk, holds }) as never;
+  const go = (holds: unknown[], over: Partial<DetectorInput> = {}, lastOk?: string) =>
+    find("held-unknown", { watchers: [{ cfg: cfg(), status: st(holds, lastOk) }], ...over });
+  const bug = { runId: "b", priority: true, githubRepo: "acme/app" };
+
+  it("fires for a held_unknown hold seen longer than 2 checks, with no run id", () => {
+    const out = go([holdOf("held_unknown", ago(11 * MIN))]);
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({ fingerprint: "held-unknown|w", severity: "major", about: "foundry", repo: "acme/app", evidence: { counts: { issues: 1 }, watchers: ["w"] } });
+    expect(JSON.stringify(out)).not.toMatch(/20261001-/);
+  });
+  it("is quiet for a new hold, for a live bug story, a restart, sleep and a wake-up", () => {
+    expect(go([holdOf("held_unknown", ago(9 * MIN))])).toEqual([]);
+    const old = [holdOf("held_unknown", ago(30 * MIN))];
+    expect(go(old, { queue: { pending: [bug], active: [], concurrency: 2 } as never })).toEqual([]);
+    expect(go(old, { queue: { pending: [], active: [{ runId: "a", priority: true, githubRepo: "Acme/App" }], concurrency: 2 } as never })).toEqual([]);
+    expect(go(old, { restart: { why: "new_version", since: ago(MIN) } })).toEqual([]);
+    expect(go(old, { asleep: true })).toEqual([]);
+    expect(go(old, { wokeAt: ago(2 * MIN) })).toEqual([]);
+  });
+  it("is quiet for other kinds, a disabled watcher and a watcher with an error", () => {
+    expect(go([{ ...holdOf("held_unknown", ago(30 * MIN)), next: nextStep("starting", { repo: "acme/app", issue: 5, title: "t" }, {}) }])).toEqual([]);
+    expect(find("held-unknown", { watchers: [{ cfg: cfg({ enabled: false }), status: st([holdOf("held_unknown", ago(30 * MIN))]) }] })).toEqual([]);
+    expect(find("held-unknown", { watchers: [{ cfg: cfg(), status: { ...(st([holdOf("held_unknown", ago(30 * MIN))]) as object), lastError: "x" } as never }] })).toEqual([]);
+  });
+  it("counts a stored bug_first with no live bug story only when the last check is old", () => {
+    expect(go([holdOf("bug_first", ago(60 * MIN))])).toEqual([]);
+    expect(go([holdOf("bug_first", ago(60 * MIN))], {}, ago(20 * MIN))).toHaveLength(1);
+    expect(go([holdOf("bug_first", ago(60 * MIN))], { queue: { pending: [bug], active: [], concurrency: 2 } as never }, ago(20 * MIN))).toEqual([]);
+  });
+  it("makes one finding per watcher, lists at most five issues in order", () => {
+    const out = go([7, 3, 5, 1, 6, 2, 4].map((n) => holdOf("held_unknown", ago(20 * MIN), n)));
+    expect(out).toHaveLength(1);
+    expect(out[0]!.evidence.lines).toHaveLength(5);
+    expect(out[0]!.evidence.lines![0]).toMatch(/^#1:/);
+  });
+});
+
 describe("a chain that can never start", () => {
   const T = "claude-factory";
   const issue = (number: number, dependsOn: number[] = [], over: Partial<IssueRecord> = {}): IssueRecord =>
@@ -651,8 +694,8 @@ describe("repair classes", () => {
 describe("descriptions", () => {
   it("every detector has a unique name and a description of two sentences, at most 240 characters", () => {
     const info = detectorInfo();
-    expect(info).toHaveLength(26); // 22 (with the 5 SLO detectors), the self-update, memory and repair-failed detectors and the skill source check
-    expect(new Set(info.map((d) => d.name)).size).toBe(26);
+    expect(info).toHaveLength(27); // 23 (with the 5 SLO detectors), the self-update, memory and repair-failed detectors and the skill source check
+    expect(new Set(info.map((d) => d.name)).size).toBe(27);
     expect(info.map((d) => d.name)).toContain("skill-source-check");
     expect(info.map((d) => d.name)).toContain("detector-failed");
     for (const d of info) {
