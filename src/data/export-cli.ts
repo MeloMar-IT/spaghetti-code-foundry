@@ -1,7 +1,7 @@
 /**
  * `scf data export` (#1040): choose what a move or backup takes along, see the count and size of every option, and save
  * the choice as a selection file. With `--out` (#1095) it also writes the bundle: one checked tar file (see bundle.ts).
- * Without `--out` it writes nothing else.
+ * With `--encrypt` (#1097) the bundle is encrypted with a passphrase. Without `--out` it writes nothing else.
  */
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
@@ -10,6 +10,7 @@ import { claimHomeWrite } from "../home.js";
 import { table } from "../remote/render.js";
 import { BundleError, writeBundle } from "./bundle.js";
 import { CATALOGUE } from "./catalogue.js";
+import { checkPassphrase } from "./crypt.js";
 import { drainState } from "./drain.js";
 import { dataInventory, sizeText } from "./inventory.js";
 import { manifestSummary } from "./manifest.js";
@@ -27,8 +28,12 @@ export interface ExportOptions {
   selection?: string;
   /** Save the choice in this file. */
   save?: string;
-  /** Write a checked tar bundle to this file (secrets left out). */
+  /** Write a checked tar bundle to this file (secrets left out unless `encrypt`). */
   out?: string;
+  /** Encrypt the bundle with a passphrase, and take secrets along. */
+  encrypt?: boolean;
+  /** Read the passphrase from the first line of standard input. */
+  passphraseStdin?: boolean;
   /** The runs folder of the server (`--runs-dir`); default `<home>/runs`. */
   runsDir?: string;
   io: UserIo;
@@ -118,6 +123,20 @@ function checkDestination(out: string, home: string): string | undefined {
   return undefined;
 }
 
+/** The passphrase of the bundle: one line of standard input, or typed twice. No error message holds it. */
+async function askPassphrase(io: UserIo, fromStdin: boolean): Promise<string> {
+  if (fromStdin) {
+    const line = await io.readStdinLine();
+    if (line === undefined) throw new Error("no passphrase on standard input: give it as the first line");
+    checkPassphrase(line);
+    return line;
+  }
+  const first = await io.askHidden("Passphrase for the bundle: ");
+  checkPassphrase(first);
+  if ((await io.askHidden("Repeat the passphrase: ")) !== first) throw new Error("the two passphrases are not the same");
+  return first;
+}
+
 export async function exportCommand(o: ExportOptions): Promise<number> {
   const { io } = o;
   const note = (line: string) => (io.err ?? io.out)(line);
@@ -159,10 +178,13 @@ export async function exportCommand(o: ExportOptions): Promise<number> {
     if (o.json) io.out(JSON.stringify({ selection, choices, selected: selectedSize(choices, selection), bundle: { exported: false, error, problems: problems.slice(0, 20) } }, null, 2));
     return 1;
   };
+  if (o.passphraseStdin && !o.encrypt) return failOut("--passphrase-stdin needs --encrypt");
+  if (o.encrypt && !o.out) return failOut("--encrypt needs --out");
   if (o.out !== undefined) {
     const refused = checkDestination(o.out, o.home);
     if (refused) return failOut(refused);
   }
+  if (o.encrypt && !o.passphraseStdin && !io.isTTY) return failOut("--encrypt needs a terminal to ask for the passphrase, or --passphrase-stdin");
 
   // with --json, standard output holds exactly one JSON document: nothing is asked and notes go to standard error
   const interactive = !o.json && !given && io.isTTY;
@@ -176,6 +198,18 @@ export async function exportCommand(o: ExportOptions): Promise<number> {
     if ((e as Error).message !== "cancelled") throw e;
     note("Cancelled.");
     return 1;
+  }
+
+  // asked before anything is written, the selection file included
+  let passphrase: string | undefined;
+  if (o.encrypt) {
+    try {
+      passphrase = await askPassphrase(io, o.passphraseStdin === true);
+    } catch (e) {
+      if ((e as Error).message !== "cancelled") return failOut((e as Error).message);
+      note("Cancelled.");
+      return 1;
+    }
   }
 
   if (save) {
@@ -202,12 +236,13 @@ export async function exportCommand(o: ExportOptions): Promise<number> {
   const selected = selectedSize(choices, selection);
   if (selected.stateIncluded !== before) note(`The Foundry is no longer drained: state is left out of the bundle.`);
   try {
-    const result = await writeBundle({ home: o.home, out: o.out, selection, stateIncluded: selected.stateIncluded, now });
+    const result = await writeBundle({ home: o.home, out: o.out, selection, stateIncluded: selected.stateIncluded, now, passphrase });
     const m = result.manifest;
     if (o.json) io.out(JSON.stringify({ selection, choices, selected, bundle: { file: result.file, bytes: result.bytes, manifest: manifestSummary(m), check: result.check } }, null, 2));
     else {
       io.out(`\nWrote ${result.file}: ${m.files.length} files, ${sizeText(result.bytes)}.`);
       io.out("Checked: every file in the bundle matches the manifest.");
+      if (m.encrypted) io.out("Encrypted with your passphrase (AES-256-GCM, key from scrypt). Keep the passphrase safe: without it the bundle cannot be read.");
       if (m.leftOut.length) {
         io.out("\nLeft out, because secrets are not written without encryption (set them up again on the new computer):");
         for (const l of m.leftOut) io.out(`  - ${l.path}: ${CATALOGUE.find((i) => i.id === l.id)?.what ?? l.id}`);

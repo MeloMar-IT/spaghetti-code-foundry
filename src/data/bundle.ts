@@ -1,7 +1,8 @@
 /**
  * Writes the export bundle (#1095): one tar file with `manifest.json` first, then the selected files as `data/<path>`.
  * The file is written as `<out>.<pid>.tmp`, read back and compared with its manifest, and only then renamed to `<out>`.
- * Secrets are never written (no encryption yet): they are listed in the manifest as left out. Links, folders, unknown
+ * With a passphrase (#1097) the whole tar is encrypted (see crypt.ts) and secrets are included; without one they are
+ * never written, only listed in the manifest as left out. Links, folders, unknown
  * paths and items of this computer are never members. The files are read twice (hash, then write) and a file that
  * changes in between fails the export; every open checks that the folders above the file are still the real ones.
  */
@@ -13,6 +14,7 @@ import { dirname, join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { matchItem, type CatalogueItem } from "./catalogue.js";
+import { encryptStream } from "./crypt.js";
 import { dataInventory } from "./inventory.js";
 import { buildManifest, checkBundle, DATA_PREFIX, MANIFEST_NAME, type CheckResult, type LeftOut, type Manifest, type TakenGroup } from "./manifest.js";
 import { DAYS, groupOf, type Selection } from "./selection.js";
@@ -31,6 +33,8 @@ export interface BundleOptions {
   /** The selection asks for state and the Foundry is drained (`selectedSize(...).stateIncluded`). */
   stateIncluded: boolean;
   now: number;
+  /** Encrypt the bundle with this passphrase, and take secrets along. The caller checks its length. */
+  passphrase?: string;
   foundry?: Manifest["foundry"];
   host?: string;
   /** For tests: runs between the steps. */
@@ -44,7 +48,7 @@ export interface BundleResult {
   check: CheckResult;
 }
 
-/** The items whose files the selection takes (secrets are among them: they are left out later). History is cut by time per entry. */
+/** The items whose files the selection takes (secrets are among them: without a passphrase they are left out later). History is cut by time per entry. */
 export function takenItem(s: Selection, stateIncluded: boolean): (item: CatalogueItem) => boolean {
   return (item) => {
     switch (groupOf(item)) {
@@ -164,17 +168,20 @@ export async function writeBundle(o: BundleOptions): Promise<BundleResult> {
 async function write(o: BundleOptions, out: string, tmp: string, own: () => void): Promise<BundleResult> {
   const taken = takenItem(o.selection, o.stateIncluded);
   const realHome = await realpath(o.home);
-  const inv = await dataInventory(o.home, undefined, { entries: true, files: (i) => taken(i) && i.sensitivity !== "secret" });
+  const { passphrase } = o;
+  const withSecrets = passphrase !== undefined;
+  const writable = (i: Pick<CatalogueItem, "sensitivity">) => withSecrets || i.sensitivity !== "secret";
+  const inv = await dataInventory(o.home, undefined, { entries: true, files: (i) => taken(i) && writable(i) });
 
   const byId = new Map(inv.items.map((i) => [i.id, i]));
   const unread = (inv.fileErrors ?? []).filter((e) => {
     if (e.stray) return false;
     const item = e.id ? byId.get(e.id) : (matchItem(e.path, "file") ?? matchItem(e.path, "dir"));
-    return !item || (taken(item) && item.sensitivity !== "secret");
+    return !item || (taken(item) && writable(item));
   });
   if (unread.length) throw new BundleError("some parts of the data folder could not be read", unread.slice(0, MAX_LISTED).map((e) => `${e.path}: ${e.code}`));
 
-  const leftOut: LeftOut[] = inv.items.filter((i) => taken(i) && i.sensitivity === "secret" && i.count > 0).map((i) => ({ id: i.id, path: i.path, reason: "secret-not-encrypted" }));
+  const leftOut: LeftOut[] = inv.items.filter((i) => taken(i) && !writable(i) && i.count > 0).map((i) => ({ id: i.id, path: i.path, reason: "secret-not-encrypted" }));
 
   // ASSUMED: a history entry is in the range when its newest record is not older than `now - days`; it is then taken whole
   const keepFile = (f: NonNullable<typeof inv.files>[number]): boolean => {
@@ -209,6 +216,7 @@ async function write(o: BundleOptions, out: string, tmp: string, own: () => void
     selection: o.selection,
     files: sources.map((s) => ({ path: s.path, size: s.size, sha256: s.sha256, ...groupOfFile.get(s.path)! })),
     leftOut,
+    encrypted: withSecrets,
   });
   const manifestBytes = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
 
@@ -224,13 +232,14 @@ async function write(o: BundleOptions, out: string, tmp: string, own: () => void
     for (const s of sources) yield { path: DATA_PREFIX + s.path, type: "file", size: s.size, mtime: Math.floor(s.mtimeMs / 1000), mode: s.mode, content: () => fileBytes(realHome, s) };
   }
   try {
-    await pipeline(Readable.from(writeTar(entries())), handle.createWriteStream());
+    const tar = writeTar(entries());
+    await pipeline(Readable.from(passphrase === undefined ? tar : encryptStream(tar, passphrase)), handle.createWriteStream());
   } finally {
     await handle.close();
   }
   await o.hook?.("written", tmp);
 
-  const check = await checkBundle(tmp);
+  const check = await checkBundle(tmp, { passphrase });
   const problems = [...check.problems];
   if (check.manifestSha256 !== createHash("sha256").update(manifestBytes).digest("hex")) problems.push("manifest.json is not what was written");
   if (problems.length) throw new BundleError("the check of the bundle failed", problems);

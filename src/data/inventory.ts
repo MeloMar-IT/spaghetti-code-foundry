@@ -363,7 +363,7 @@ export function sharedInventory(root: string, ops: InventoryOps = REAL, o: Inven
 }
 
 const USAGE = `usage: scf data inventory [--json]   List what the data folder holds; and what the catalogue does not know
-       scf data export [--selection f] [--save f] [--out f] [--json]   Choose what a move or backup takes along`;
+       scf data export [--selection f] [--save f] [--out f [--encrypt [--passphrase-stdin]]] [--json]   Choose what a move or backup takes along`;
 
 export function sizeText(bytes: number): string {
   const units = ["B", "KB", "MB", "GB", "TB"];

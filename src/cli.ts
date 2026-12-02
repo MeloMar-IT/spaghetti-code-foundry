@@ -128,10 +128,10 @@ Usage:
   scf doctor [--simple] [--need node] [--json]   Check what this computer needs; plain words with --simple
   scf update retry [<commit>]                    Try a failed self-update again (clears the failed mark of that commit)
   scf data inventory [--json]                    List what the data folder holds: kind, size, dates; and what the catalogue does not know
-  scf data export [--selection f] [--save f] [--out f] [--json]
+  scf data export [--selection f] [--save f] [--out f [--encrypt [--passphrase-stdin]]] [--json]
                                                  Choose what a move or backup takes along; shows count and size of each
                                                  choice and saves it as a selection file; with --out, writes a checked
-                                                 bundle (a tar file; secrets are left out)
+                                                 bundle (a tar file; secrets are left out unless --encrypt)
   scf service install|uninstall|status        Keep \`scf serve\` running as a macOS login agent
   scf login | logout | whoami                    Sign the command line in to a running Foundry
   scf <area> <action> … [--json]                 Everything the web interface can do, as commands. Areas: runs, turn,
@@ -315,6 +315,8 @@ async function main(argv: string[]): Promise<number> {
       selection: { type: "string" },
       save: { type: "string" },
       out: { type: "string" },
+      encrypt: { type: "boolean" },
+      "passphrase-stdin": { type: "boolean" },
       simple: { type: "boolean" },
       need: { type: "string", multiple: true },
       day: { type: "string" },
@@ -351,6 +353,7 @@ async function main(argv: string[]): Promise<number> {
         const { terminalIo } = await import("./auth/cli.js");
         return exportCommand({
           home: FACTORY_HOME, json: values.json, selection: values.selection, save: values.save, out: values.out,
+          encrypt: values.encrypt, passphraseStdin: values["passphrase-stdin"],
           runsDir: resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs")), io: terminalIo(),
         });
       }
