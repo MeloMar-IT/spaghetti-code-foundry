@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { repairsSince } from "../src/monitor/repair-log.js";
 import { readLoadSensitive } from "../src/self-tests.js";
+import { saveUpdateState } from "../src/self-update-state.js";
 import { fixture, removeFixtures, STEPS, updater, type Fx } from "./helpers/self-update.js";
 
 // A self-update whose test step can run one file alone: `sh test.sh <file>`.
@@ -36,6 +37,8 @@ describe("self-update: load-sensitive tests", () => {
     expect(repairs(f)).toEqual([["retry-load-sensitive-test", "done"]]);
 
     appendFileSync(join(f.root, "alone"), "-\n");
+    // a tested commit is installed before a newer one is built: forget it, so that v3 is tested here
+    saveUpdateState({}, f.file);
     const v3 = f.publish({ "app.txt": "v3\n" });
     await make(f).u.tick(true);
     expect(f.state().tested?.commit).toBe(v3);
