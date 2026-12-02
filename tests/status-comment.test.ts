@@ -81,6 +81,14 @@ describe("statusBody", () => {
     expect(lines(wait)[2]).toBe("Nothing to do, it continues by itself.");
   });
 
+  it("adds a safe Note line after Where, only when there is a note", () => {
+    const next = cases[1]![1];
+    const l = lines(statusBody(next, URL7, undefined, "x <!-- y --> @bob"));
+    expect(l[l.findIndex((x) => x.startsWith("- **Where:**")) + 1]).toBe("- **Note:** x  y  @​bob");
+    expect(statusBody(next, URL7, undefined, undefined)).toBe(statusBody(next, URL7));
+    expect(statusBody(next, URL7)).not.toContain("**Note:**");
+  });
+
   it("neutralises hidden comments and mentions in a record's text", () => {
     const next = { ...nextStep("done", base, data), text: "It is done <!-- x --> thanks @bob" };
     const body = statusBody(next, URL7);
@@ -169,6 +177,10 @@ describe("statusTargets", () => {
     expect(list).toHaveLength(1);
     return list[0]!;
   };
+
+  it("puts the note of a tracked issue in its comment", () => {
+    expect(only(statusTargets(REPO, [view({ tracked: [t7({ note: "Because." })] })], new Map(), true)).body).toContain("- **Note:** Because.");
+  });
 
   it("gives a tracked done issue the done text and a comment to create", () => {
     expect(only(statusTargets(REPO, [view({ tracked: [t7({ done: true })] })], new Map(), true, "https://f.example.com")).body).toContain("- **Where:** ");

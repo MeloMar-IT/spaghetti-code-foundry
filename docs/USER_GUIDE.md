@@ -3877,6 +3877,7 @@ monitor:
   label_mismatch: { checks: 3 }
   orphan_lock: { minutes: 10 }
   queue_stalled: { minutes: 15 }
+  wait_hours: 6   # long-wait: hours a story may wait without starting
   restart_overdue: { hours: 2 }
   monitor_blind: { minutes: 60 }
   develop_red: { failures: 2, within_hours: 24 }
@@ -4786,18 +4787,26 @@ them for every run and issue at `GET /api/next` (and as `next` on each run). The
   The other issue is read in this order (at most 20 reads per check): first with that repository's own
   sign-in, if it has one; then, when both repositories are under the same GitHub account or organisation
   (case is ignored), with the sign-in of this watcher's repository. The first readable issue is the answer,
-  whatever its state. A 403 or 404 means "cannot read", never "done", so the story keeps waiting. When it
+  whatever its state. A 403 or 404 means "cannot read", never "done", so the story keeps waiting, unless the issue is known to be closed (see below). When it
   is closed as not planned, the story shows in Your turn with the reason, because it will never be
   done; reopen it or take it out of **Depends on**.
   A repository with no sign-in of its own (its method is `none`) is read with the server's own access
   only when you added it and you are an admin. A `none` repository that another user or a team member
   added is never read, and neither is a non-admin's `none` repository, with any sign-in. When no way can
-  read the issue, the story waits for you. Its status comment names the issue, says it could not be read
+  read the issue and it is not known to be closed, the story waits for you. Its status comment names the issue, says it could not be read
   and which ways were tried, and gives the two ways out: give that repository a sign-in under My
   repositories, or take the line out of **Depends on** once that issue is done. A read that times out or
   fails for another reason is not taken as "no sign-in": the story keeps waiting and the next check tries
   again. Your turn shows one notice for it, not one on every check, and the notice goes away when the
   story is no longer held. The service log writes the refusal once per story and reason.
+  **Closed, but cannot be read.** When an issue cannot be read in a check but the Foundry last saw it closed
+  as completed, the story does not wait for it. That closed state comes from the last successful read of the
+  issue or from the issue list stored for its repository, whichever is newer; nothing is read to decide it.
+  The story starts, and its status comment has a **Note** line that says the issue could not be read and was
+  counted as done because it was closed when last seen (with the date). The repair log gets one
+  `unread-dependency` line. An issue closed as not planned, or last seen open, still holds the story, and so
+  does one that was not read in this check because of the limit of 20 reads: it may have been reopened. If the
+  issue was reopened and can be read again, the story holds again.
   A blocker in another repository is shown as an `owner/name#72` link to its issue on GitHub (it opens
   in a new tab), on the Work page, in the story panel, on the run page under "What happens next" and
   on the Board. A blocker in this repository is shown as `#72`, as before.
@@ -10151,6 +10160,7 @@ agreed by turning on Hotfixes, the daily release or automatic demotion.
 | `label-mismatch` | fixes alone | an issue's status label does not match its newest run (major) |
 | `waiting-unlisted` | fixes alone | an open issue has a waiting label, but Needs you does not list it (minor) |
 | `held-unknown` | fixes alone | a watcher keeps a story back for no known reason (major) |
+| `long-wait` | fixes alone | a story waited longer than `wait_hours` (6) without starting; time spent waiting for a person does not count; the finding names what it waits for (minor) |
 | `dead-chain` | asks you first | open stories wait for an issue that will never be built; the owner decides (minor) |
 | `orphan-lock` | fixes alone | a lock is held by a run that is not running (major). The server frees such markers and locks itself, at start and every minute |
 | `queue-stalled` | fixes alone | jobs are queued, slots are free, and nothing starts (critical). It stays quiet while a restart or drain holds new work back on purpose; `restart-overdue` reports that wait instead |
@@ -10189,6 +10199,7 @@ The automatic repairs the Foundry does today:
 | `hotfix-merge` | fixes alone | with Hotfixes on, a bug story is merged into `main` and then into `develop`. Any other merge to `main` asks you first |
 | `rerun-detectors` | fixes alone | when a measure stands still and no detector reports it, the monitor logs the state of every detector and runs them again |
 | `retry-load-sensitive-test` | fixes alone | in a self-update, a failed test file runs again on its own, and a load-sensitive one does not fail the update |
+| `unread-dependency` | fixes alone | a dependency on an issue of another repository that cannot be read, but is known to be closed, counts as done |
 
 Each automatic repair writes one line to `monitor-repairs.jsonl` in the data folder when it runs: what
 it did, where, and the result (`done` or `failed`). The text is cleaned before it is written, so

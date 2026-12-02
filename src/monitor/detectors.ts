@@ -38,6 +38,8 @@ export interface DetectorInput {
   rate?: RateReading;
   /** The queue as it is now. */
   queue: ReturnType<Scheduler["queue"]>;
+  /** The queue with the monitor's own story jobs too: only to tell whether a bug story is live. */
+  liveQueue?: ReturnType<Scheduler["queue"]>;
   /** The monitor's own id: its log lines are not evidence. */
   monitorId: string;
   /** When the server woke up after a sleep (set only for the check right after it). */

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { RepoRecord } from "../src/auth/repos.js";
 import { currentGhSession, type RestIssue } from "../src/github.js";
-import { CrossDeps, NOT_ALLOWED, type CrossDepOptions }from "../src/queue/cross-deps.js";
+import { CrossDeps, NOT_ALLOWED, unreadNote, type CrossDepOptions } from "../src/queue/cross-deps.js";
 import type { RepoGhIdentity } from "../src/queue/gh-identity.js";
 
 const rec = (name: string, owner = "ann", method: RepoRecord["method"] = "github-token"): RepoRecord =>
@@ -34,6 +34,77 @@ function setup(o: { recs?: RepoRecord[]; issues?: Record<string, RestIssue[]>; a
   });
   return { cross, acts, warns, reads, stamps };
 }
+
+describe("a dependency that cannot be read but is known to be closed (#967)", () => {
+  const stored = (closed: boolean, at = "2026-12-01T10:00:00Z") => vi.fn(() => ({ closed, at }));
+  /** Checks the story once and says what holds it. */
+  const check = async (t: ReturnType<typeof setup>, s = story("- acme/lib#3")) => {
+    t.cross.startCheck([s]);
+    return t.cross.blockers(s, false);
+  };
+  const held = [{ repo: "acme/lib", issue: 3 }];
+
+  it("counts as done when the stored list says closed, with one line", async () => {
+    const t = setup({ issues: {}, extra: { knownState: stored(true) } });
+    const s = story("- acme/lib#3");
+    expect(await check(t, s)).toEqual([]);
+    expect(t.cross.unreadDone(s)).toEqual([{ repo: "acme/lib", issue: 3, source: "issue-list", at: "2026-12-01T10:00:00Z" }]);
+    expect(t.acts).toEqual(["#7: acme/lib#3 could not be read; counted as done, it was closed when last seen (2026-12-01)"]);
+    t.cross.startCheck([]);
+    expect(t.cross.unreadDone(s)).toEqual([]);
+  });
+
+  it("holds as before when nothing says closed", async () => {
+    expect(await check(setup({ issues: {} }))).toEqual(held);
+    expect(await check(setup({ issues: {}, extra: { knownState: stored(false) } }))).toEqual(held);
+  });
+
+  it("remembers the last successful read; the newer state wins", async () => {
+    const issues: Record<string, RestIssue[]> = { "acme/lib": [issue(3, "closed", "completed")] };
+    const t = setup({ issues });
+    const s = story("- acme/lib#3");
+    expect(await check(t, s)).toEqual([]);
+    issues["acme/lib"] = [];
+    expect(await check(t, s)).toEqual([]);
+    expect(t.cross.unreadDone(s)).toMatchObject([{ source: "last-read" }]);
+
+    const open: Record<string, RestIssue[]> = { "acme/lib": [issue(3)] };
+    const o = setup({ issues: open, extra: { knownState: stored(true, "2020-01-01T00:00:00Z") } });
+    expect(await check(o)).toEqual(held);
+    open["acme/lib"] = [];
+    expect(await check(o)).toEqual(held);
+  });
+
+  it("a readable issue wins over the stored state, which is not asked", async () => {
+    const knownState = stored(true);
+    expect(await check(setup({ extra: { knownState } }))).toEqual(held);
+    expect(knownState).not.toHaveBeenCalled();
+  });
+
+  it("a last read closed as not planned holds", async () => {
+    const issues: Record<string, RestIssue[]> = { "acme/lib": [issue(3, "closed", "not_planned")] };
+    const t = setup({ issues });
+    await check(t);
+    issues["acme/lib"] = [];
+    expect(await check(t)).toEqual(held);
+  });
+
+  it("also for a refused repository and a reference beyond the read cap", async () => {
+    const refused = setup({ recs: [rec("acme/lib", "ann", "none")], extra: { knownState: stored(true) } });
+    expect(await check(refused)).toEqual([]);
+    expect(refused.warns).toEqual([`#7: acme/lib#3 could not be read: ${NOT_ALLOWED}`]);
+    expect(refused.reads).toEqual([]);
+    // not read in this check, so it may have reopened: it holds even when the stored state says closed
+    expect(await check(setup({ extra: { cap: 0, knownState: stored(true) } }))).toEqual(held);
+  });
+
+  it("says it in plain words", () => {
+    const one = { repo: "acme/lib", issue: 3, source: "issue-list" as const, at: "2026-12-01T10:00:00Z" };
+    const text = "acme/lib#3 could not be read, so it counts as done: it was closed when the Foundry last saw it (2026-12-01).";
+    expect(unreadNote([one])).toBe(text);
+    expect(unreadNote([one, { ...one, issue: 4 }])).toBe(`${text} ${text.replace("#3", "#4")}`);
+  });
+});
 
 describe("CrossDeps", () => {
   it("an open issue of the owner's other repository holds the story; the read runs in that repository's session", async () => {

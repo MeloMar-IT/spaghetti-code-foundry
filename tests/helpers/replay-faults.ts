@@ -112,6 +112,8 @@ export const FAULTS: Fault[] = [
     at: (t) => ({ watchers: [{ cfg: cfg(), status: { id: "w", lastActions: [], lastOk: at(t).toISOString() } }], unlisted: t < 0 ? [] : [{ watcher: "w", repo: "acme/app", issue: 12, label: "needs-info" as const, since: T0.toISOString() }] }) },
   { id: "a story is held back for no known reason", detector: "held-unknown", fingerprint: "held-unknown|w", limitMinutes: 15,
     at: (t) => ({ watchers: [{ cfg: cfg(), status: { id: "w", lastActions: [], lastOk: at(t).toISOString(), holds: t < 0 ? [] : [{ ...toHold(nextStep("held_unknown", { repo: "acme/app", issue: 12, title: "t" }, { watched: true })), seen: T0.toISOString() }] } }] }) },
+  { id: "a story waits for hours without starting", detector: "long-wait", fingerprint: "long-wait|acme/app", limitMinutes: config.wait_hours * 60 + CHECK_EVERY,
+    at: (t) => ({ watchers: [{ cfg: cfg(), status: { id: "w", lastActions: [], lastOk: at(t).toISOString(), holds: t < 0 ? [] : [{ ...toHold(nextStep("one_at_a_time", { repo: "acme/app", issue: 12, title: "t" }, { watched: true })), seen: T0.toISOString(), waiting: T0.toISOString() }] } }] }) },
   { id: "a chain waits for an issue closed as not planned", detector: "dead-chain", fingerprint: "dead-chain|acme/app#7", limitMinutes: 5,
     at: (t) => ({ issueLists: [list(t < 0 ? [issue(1, [7]), issue(7)] : [issue(1, [7]), issue(7, [], { labels: [], state: "closed", stateReason: "not_planned" })])] }) },
   // ── the Foundry itself ──
