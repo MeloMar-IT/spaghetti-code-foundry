@@ -141,13 +141,13 @@ async function readWhole(file: string, cap: number, ops: InventoryOps): Promise<
   }
 }
 
-function timeOf(value: unknown): number | undefined {
+export function timeOf(value: unknown): number | undefined {
   const t = typeof value === "string" ? Date.parse(value) : NaN;
   return Number.isNaN(t) ? undefined : t;
 }
 
 /** The time under `field` of one JSON record; undefined when the text is not one or has no time. */
-function timeInRecord(text: string | undefined, field: string): number | undefined {
+export function timeInRecord(text: string | undefined, field: string): number | undefined {
   if (!text) return undefined;
   try {
     return timeOf((JSON.parse(text) as Record<string, unknown> | null)?.[field]);
