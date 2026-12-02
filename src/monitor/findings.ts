@@ -27,6 +27,8 @@ export interface Evidence {
   memory?: { at: string; mb: number }[];
   /** A test file that takes a large share of the suite (slow-test-file): its name and, per local day (oldest first), its share and times. */
   testFile?: { file: string; days: ShareDay[] };
+  /** The slowest test files of a slow run (at most 10): cleaned before a story shows them. */
+  slowest?: { file: string; seconds: number }[];
 }
 
 /** A memory sample that is safe to show: an ISO time and a whole number of MB. */
@@ -146,6 +148,8 @@ export function evidenceLines(e: Evidence | undefined): string[] {
       .slice(-7);
     if (days.length) out.push(cleanText(`Test file: ${test.file}: ${days.join(", ")}`));
   }
+  const slow =Array.isArray(e.slowest) ? e.slowest.filter((s) => typeof s?.file === "string" && Number.isFinite(s.seconds)).map((s) => `${s.file} (${s.seconds} s)`) : [];
+  out.push(...list("Slowest test files", slow, 5));
   if (Array.isArray(e.lines)) for (const l of e.lines.filter((x): x is string => typeof x === "string").slice(0, 5)) if (cleanText(l)) out.push(cleanText(l));
   return out.slice(0, MAX_EVIDENCE_LINES);
 }

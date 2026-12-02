@@ -12,6 +12,7 @@ import { DETECTORS, failure, HOUR, iso, latest, ownerRepo, plural, uniq, when, t
 import type { FindingInput } from "./findings.js";
 import type { MeasureOwner } from "./measures.js";
 import { repairFailed } from "./repair-state.js";
+import { SELF_TEST_DETECTORS } from "./self-test-detectors.js";
 import { SLO_DETECTORS } from "./slo-detectors.js";
 import { SKILL_SOURCE_DETECTOR } from "./skill-source-findings.js";
 import { heavyTestFiles, SHARE_DAYS, SHARE_PERCENT } from "./test-times.js";
@@ -629,7 +630,7 @@ const testLeftovers: Detector = {
 
 export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, labelMismatch, waitingUnlisted, heldUnknown, deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep, slowTestFile, testLeftovers];
 
-export const ALL_DETECTORS: Detector[] = [...DETECTORS, ...WORK_DETECTORS, ...SLO_DETECTORS, repairFailed];
+export const ALL_DETECTORS: Detector[] = [...DETECTORS, ...WORK_DETECTORS, ...SLO_DETECTORS, repairFailed, ...SELF_TEST_DETECTORS];
 
 export interface DetectorInfo { name: string; description: string; repair: RepairClass; ask?: string; slo?: { owner: MeasureOwner; threshold: string; window: string; action: string } }
 

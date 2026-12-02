@@ -9,6 +9,7 @@ import type { IssueRecord } from "../queue/issue-list.js";
 import type { Scheduler } from "../queue/scheduler.js";
 import { parseInterval, type TrackedIssue, type WatcherStatus } from "../queue/watcher.js";
 import { TEST_TRIES, type UpdateState } from "../self-update-state.js";
+import type { SelfTests } from "../self-tests.js";
 import type { Evidence, FindingInput, Severity } from "./findings.js";
 import type { MeasureOwner } from "./measures.js";
 import type { RepairClass } from "./repairs.js";
@@ -69,6 +70,8 @@ export interface DetectorInput {
   repairs?: RepairSubject[];
   /** Every ended run whose tests were checked for processes left behind, of any age: "in a row" is not bound to a time window. */
   testRuns?: ({ repo: string } & RunLeftovers)[];
+  /** The times of the full runs of the Foundry's own tests, and its load-sensitive test files. */
+  selfTests?: SelfTests;
 }
 
 /** A saved issue list of a repository that enabled issue watchers check (for `dead-chain`). */

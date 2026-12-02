@@ -1,6 +1,7 @@
 import type { MonitorConfig } from "../config.js";
 import { errorLine } from "../errors.js";
 import { ghLogin, type RateReading, type RestIssue } from "../github.js";
+import { safeTestFile } from "../self-update-tests.js";
 import { storeFor } from "../stories/store.js";
 import { LABEL_WORDS } from "../words.js";
 import { cleanLines, cleanTestNames, type CleanDeps, type Names } from "./clean.js";
@@ -159,14 +160,20 @@ export interface ReportResult {
 
 const same = (a: string | undefined, b: string | undefined) => (a ?? "").toLowerCase() === (b ?? "").toLowerCase();
 
-/** The cleaned log lines and test names of a finding for its story; undefined when they cannot be cleaned (or the finding is about another repository). */
-async function storyEvidence(f: Finding, target: string, names: Names, deps?: CleanDeps): Promise<{ lines: string[] | undefined; tests: string[] | undefined }> {
+/** "file (N s)" for each entry that really is a safe test file and a time. */
+const slowFiles = (list: Finding["evidence"]["slowest"]): string[] =>
+  (Array.isArray(list) ? list : []).filter((s) => safeTestFile(s?.file) && Number.isFinite(s.seconds) && s.seconds >= 0).map((s) => `${s.file} (${s.seconds} s)`);
+
+/** The cleaned log lines, test names and slow files of a finding for its story; undefined when they cannot be cleaned (or the finding is about another repository). */
+async function storyEvidence(f: Finding, target: string, names: Names, deps?: CleanDeps): Promise<{ lines: string[] | undefined; tests: string[] | undefined; slowest: string[] | undefined }> {
   const foreign = (f.repo !== undefined && !same(f.repo, target)) || (f.evidence?.repos ?? []).some((r) => !same(r, target));
   const raw = f.evidence?.lines ?? [];
   const tests = f.evidence?.tests ?? [];
+  const slow = slowFiles(f.evidence?.slowest);
   return {
     lines: raw.length === 0 ? [] : foreign ? undefined : await cleanLines(raw, names, deps),
     tests: tests.length === 0 ? [] : foreign ? undefined : await cleanTestNames(tests, names, deps),
+    slowest: slow.length === 0 ? [] : foreign ? undefined : await cleanTestNames(slow, names, deps),
   };
 }
 const plural = (n: number) => `${n} bug ${n === 1 ? "story waits" : "stories wait"}`;

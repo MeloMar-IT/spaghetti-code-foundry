@@ -189,6 +189,7 @@ const JOBS: CatalogueItem[] = [
   tree("machine", "housekeeping", "the housekeeping job's state"),
   tree("state", "analyst", "advice and tuning of the analyst"),
   tree("state", "flaky", "flaky tests"),
+  tree("state", "test-runs", "times of full runs of the Foundry's own tests"),
   tree("state", "limits", "advice about limits"),
   tree("cache", "blockage", "the blockage report"),
 ];
