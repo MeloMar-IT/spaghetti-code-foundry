@@ -453,6 +453,16 @@ describe("gitflow pipeline", () => {
     expect(merged).toContain("other work that landed on develop");
   });
 
+  it("lets the conflict step make the flows again, and tells it how to edit and test", () => {
+    const step = loadFlow("issue-gitflow", gh.tmp).flow.steps.find((x) => x.id === "resolve_conflicts");
+    if (step?.type !== "claude") throw new Error("resolve_conflicts is not a claude step");
+    expect(step.allowed_tools).toContain("Bash(npm run flows)");
+    // Only that one script: no other script, no interpreter, no sed.
+    expect(step.allowed_tools!.filter((t) => t.startsWith("Bash(") && !t.startsWith("Bash(git "))).toEqual(["Bash(npm run flows)"]);
+    expect(step.prompt).toContain("npm run flows");
+    expect(step.prompt).toContain("npm test -- <file>");
+  });
+
   it("does not lock docs or whole test folders", () => {
     const dir = mkdtempSync(join(tmpdir(), "lockign-"));
     writeFileSync(join(dir, "run.json"), JSON.stringify({ status: "running" }));
