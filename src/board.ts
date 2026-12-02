@@ -76,7 +76,7 @@ starts("planning", [
   "split_gate", "approve_split", "create_split", "size_gate", "force_split", "risk_gate", "approve_plan", "claim_areas", "post_plan",
 ]);
 starts("coding", ["implement"]);
-starts("reviewing", ["review", "review_1", "review_2"]);
+starts("reviewing", ["test_budget_1", "review", "review_1", "review_2"]);
 starts("merging", ["commit", "push", "push_feature", "push_result", "merge_develop", "open_pr", "wait_ci", "report"]);
 
 /** The phase of every step of a flow, by position. Steps before the first known name are coding. */
