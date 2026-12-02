@@ -976,7 +976,7 @@ You can ask Claude Code or Codex to make a change while you watch. The same chan
 **To make it quicker:**
 
 - **Find where the time goes.** A change's page shows how long each step took and how long it waited for a test slot. The run folder's `test-times.json` lists the test files, slowest first.
-- **Make the tests faster.** The watcher's `quick_test_cmd` can run only the tests a change touches inside a story; the full tests still run before the change and on the merge. Keep **reuse of test results** (`reuse_test_results`) on, so that code which already passed is not tested again.
+- **Make the tests faster.** The watcher's `quick_test_cmd` can run only the tests a change touches inside a story; the full suite runs once, on the merge with `develop` (see **Test tiers** in the story section). Keep **reuse of test results** (`reuse_test_results`) on, so that code which already passed is not tested again.
 - **Write the story so that nothing needs asking:** what you want, how you can tell it works, and your choices where there is more than one.
 - **Look at Needs you** on Today, so a question or approval does not sit unanswered.
 - **Leave the second review off** (`review_twice_above_risk`, off by default) unless you want it.
@@ -4820,12 +4820,26 @@ flowchart LR
   skipped when exactly that code already passed them in another run — which is the normal case for
   the tests before a change: the story starts from the `develop` the previous story just tested.
   The log says "not run again". Set `reuse_test_results: no` to always run them.
-- **One full test run per story.** Inside a story (after coding, after the review fixes) the
-  watcher's `quick_test_cmd` runs when it is set — for example only the tests the change touches
-  (`npx vitest run --changed --passWithNoTests`). The full `test_cmd` runs before the change and on
-  the merge with `develop`, so nothing reaches `develop` without the full tests.
+- **Test tiers: one full test run per story.** A story checks its code in three tiers:
+  - **Static checks** (`static_check_cmd`, default `auto`): a type check, lint or schema check, run
+    after every agent change (the coding step and each fix), before the tests of that loop. A
+    failed check goes to the same fix step as a failed test. `auto` finds the command from the
+    project files: a `typecheck` or `lint` script, `go vet`, `cargo clippy`, `./gradlew check`,
+    `mvn verify -DskipTests` or `ruff`. Empty or `off` turns them off. When no command is found, the
+    log says so in one line and the story goes on. Checks that already fail on the untouched code
+    are switched off for that story, and the log says why.
+  - **Quick tests** (`quick_test_cmd`): the tests inside a story, in every fix loop, in the
+    re-tests of fixed tests and before the merge (`pretest_tests`). For example only the tests the
+    change touches (`npx vitest run --changed --passWithNoTests`). Empty or `off` uses the full
+    `test_cmd`. When the quick command cannot run, the full suite runs instead, and the log says so.
+  - **The full suite** (`test_cmd`): `test_develop` runs it once, on the merge with `develop`, and
+    nothing is pushed to `develop` without it passing. The baseline before the change reuses a
+    full pass on the same commit or tree (also one an earlier story recorded), and runs the suite
+    only when there is none. A repository without a quick or static command keeps the steps it had
+    before; each affected step says so in one line.
 - **The merge is tested ahead of its turn.** A finished story tests its merge with `develop` before
-  it takes its turn at `develop` (steps `pretest_merge` and `pretest_tests`), so several stories test side by side. If
+  it takes its turn at `develop` (steps `pretest_merge` and `pretest_tests`), with the quick tests,
+  so several stories test side by side. `test_develop` then runs the full suite on that merge. If
   `develop` did not move meanwhile, the turn needs no test run and the story is pushed at once.
 - **A few test runs at a time.** At most `test_slots` test commands (default `2`) work on the
   machine at once, over all runs and repositories; the others wait their turn. Many test runs at

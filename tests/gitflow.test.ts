@@ -6,7 +6,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished,
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { runFlow } from "../src/engine/runner.js";
 import { loadFlow } from "../src/flow/load.js";
-import { testedDir } from "../src/self-update-tests.js";
+import { testedDir, testedKey } from "../src/self-update-tests.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { planSkillRequest } from "../src/skills/request.js";
 import { steppedAsideFor, Watcher } from "../src/queue/watcher.js";
@@ -24,6 +24,13 @@ beforeAll(() => {
   process.env.FACTORY_CODEX_BIN = resolve("tests/fixtures/fake-codex.mjs");
   process.env.AREA_LOCK_POLL_MS = "100";
 });
+
+// The steps of a plain story, as they were before the test tiers.
+const TODAY_IDS = [
+  "pull_ticket", "feature_branch", "baseline_tests", "plan", "plan_review", "size_gate", "risk_gate", "close_parts", "claim_areas",
+  "implement", "guard", "run_tests", "review_1", "docs", "final_guard", "commit", "push_feature",
+  "pretest_merge", "pretest_tests", "merge_develop", "test_develop", "push_develop", "report",
+];
 
 describe("gitflow pipeline", () => {
   let gh: ReturnType<typeof fakeGithub>;
@@ -64,6 +71,12 @@ describe("gitflow pipeline", () => {
     const ids = run.history.map((h) => h.id);
     expect(ids.slice(0, 3)).toEqual(["pull_ticket", "feature_branch", "baseline_tests"]);
     expect(ids).toEqual(expect.arrayContaining(["size_gate", "risk_gate", "claim_areas", "implement", "push_feature", "merge_develop", "test_develop", "push_develop", "report"]));
+    // Without tiers there is no extra step, the full command runs, and each tier step says so.
+    expect(ids).toEqual(TODAY_IDS);
+    const said = (id: string) => run.history.find((h) => h.id === id)!.output;
+    expect(said("run_tests")).toContain("static checks: none found for this project");
+    expect(said("run_tests")).toContain("quick tests: none set");
+    for (const id of ["baseline_tests", "run_tests", "pretest_tests"]) expect(said(id), id).toContain(`$ ${VARS.test_cmd}`);
     expect(run.history.find((h) => h.id === "feature_branch")!.output).toContain("BRANCH: feature/5-add-a-feature (new, from develop)");
     expect(gh.remoteGit("log", "--format=%s", "develop")).toMatch(/^Merge #5: Add a feature \(feature\/5-add-a-feature\)/);
     expect(gh.remoteGit("show", "develop:feature.txt")).toBe("implemented #5\n");
@@ -390,20 +403,27 @@ describe("gitflow pipeline", () => {
     expect(run.history.find((h) => h.id === "push_develop")!.output).toContain("PUSHED: develop");
   });
 
-  it("inside a story the quick tests run when set; before the change and on the merge the full tests run", async () => {
+  it("a story with quick tests, a reused baseline and one fix loop runs the full suite once", async () => {
+    const FULL = "echo FULL-SUITE; ! grep -q BUG feature.txt 2>/dev/null";
+    const QUICK = "echo QUICK-ONLY; ! grep -q BUG feature.txt 2>/dev/null";
+    // An earlier story's full pass of the code this one starts from.
+    const passed = join(gh.tmp, "tested-v2"); // {{run.dir}}/../../tested-v2
+    const record = (tree: string) => join(passed, testedKey(tree, FULL));
+    mkdirSync(passed, { recursive: true });
+    writeFileSync(record(gh.remoteGit("rev-parse", "main^{tree}").trim()), "run earlier, 2026-01-01T00:00Z\n");
+    process.env.FAKE_IMPL_BUG = "1";
+    onTestFinished(() => { delete process.env.FAKE_IMPL_BUG; });
     issues(5);
-    await watcher({ quick_test_cmd: "echo QUICK-ONLY", test_cmd: "echo FULL-SUITE" }).tick();
+    await watcher({ quick_test_cmd: QUICK, test_cmd: FULL }).tick();
     await settle();
     const run = runOf("5")!;
-    expect(run.status).toBe("succeeded");
+    expect(run.status, run.reason).toBe("succeeded");
     const out = (id: string) => run.history.find((h) => h.id === id)!.output;
-    expect(out("run_tests")).toContain("the quick tests of this story");
-    expect(out("run_tests")).toContain("$ echo QUICK-ONLY");
-    expect(out("run_tests")).not.toContain("$ echo FULL-SUITE");
-    for (const id of ["baseline_tests", "pretest_tests"]) {
-      expect(out(id), id).toContain("$ echo FULL-SUITE");
-      expect(out(id), id).not.toContain("QUICK-ONLY");
-    }
+    expect(out("baseline_tests")).toContain("not run again");
+    expect(run.history.filter((h) => h.id === "fix_tests")).toHaveLength(1);
+    expect(run.history.filter((h) => /^FULL-SUITE$/m.test(h.output)).map((h) => h.id)).toEqual(["test_develop"]);
+    for (const id of ["run_tests", "pretest_tests"]) expect(out(id), id).toMatch(/^QUICK-ONLY$/m);
+    expect(existsSync(record(gh.remoteGit("rev-parse", "develop^{tree}").trim()))).toBe(true);
   });
 
   it("a retry of a story that an earlier run finished goes straight to the merge, also when it conflicts with develop", async () => {
