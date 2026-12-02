@@ -9188,7 +9188,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf service install \| uninstall \| status` | Run `scf serve` in the background (macOS) |
 | `scf doctor [--simple] [--need node] [--json]` | Check what this computer needs (git, Claude Code and Codex with their sign-ins, and with `--need node` Node.js) and print how to fix each problem; `--simple` prints plain words only. Exits 0 only when everything needed is ready ([Setup check](#setup-check)) |
 | `scf data inventory [--json]` | List what the data folder holds: each kind of item with its kind, scope, sensitivity, count, size and oldest and newest date, the total, and the paths the catalogue does not know. Read only; it never moves an old data folder. `--json` prints the whole result. The same as `GET /api/admin/data/inventory` (admins) |
-| `scf data export [--selection f] [--save f] [--json]` | Choose what a move or backup takes along, and see the count and size of each choice; saves the choice as `data-selection.json` (or to `--save`). Nothing is exported yet ([Choose what a move or backup takes along](#choose-what-a-move-or-backup-takes-along)) |
+| `scf data export [--selection f] [--save f] [--out f] [--json]` | Choose what a move or backup takes along, and see the count and size of each choice; saves the choice as `data-selection.json` (or to `--save`). With `--out`, writes one checked bundle (a tar file; secrets are left out) ([Choose what a move or backup takes along](#choose-what-a-move-or-backup-takes-along), [Write the export bundle](#write-the-export-bundle)) |
 | `scf run <flow> --task "…" [--var k=v] [--repo dir\|owner/name] [--ref ref]` | Run a flow. `--repo owner/name` is for flows that clone the repository themselves (`release-build`); `--ref` sets the variable `ref` |
 | `scf resume <run-id> [--from <step>] [--force]` | Continue a run. Refused when its issue is closed on GitHub; `--force` continues anyway |
 | `scf approve <run-id> [--note "…"] [--force]` / `scf reject …` | Decide on a waiting run. Refused for a closed issue, like resume |
@@ -9285,7 +9285,24 @@ scf data export --json                   # one JSON document on standard output;
 
 Press Enter to keep the default that is shown. Cancelling the questions (for example with Ctrl+C) exits with code 1, prints `Cancelled.` on standard error and saves nothing. Use a saved file with `--selection` to repeat the same choice, for example in a scheduled backup.
 
-Nothing is exported yet. Writing the export itself comes in a later version; the command only shows the plan and saves the choice.
+Without `--out` the command only shows the plan and saves the choice; nothing else is written. To write the bundle, see the next section.
+
+### Write the export bundle
+
+`scf data export --out <file>` writes the choice as one bundle: a tar file that holds a manifest and the files the choice takes. It uses the choice you make (or the one in `--selection`), so the same question and the same drain check apply first.
+
+```bash
+scf data export --selection choice.json --out ~/Desktop/foundry-2026-12-02.tar
+scf data export --out bundle.tar --json   # one JSON document: the manifest summary and the check result
+```
+
+- **Contents.** `manifest.json` is the first member. Every file follows as `data/<path>`, where the path is relative to the data folder. The bundle holds the essentials, state only when the Foundry is drained, run workspaces and caches when you chose them, and history as whole entries whose time falls in the chosen range. Items that are never taken, unknown paths and symbolic links are not written.
+- **Manifest.** It records the format (`1`), the Foundry version and commit, the source host name and data folder, the selection, and per item its catalogue id, schema version, count and size. It has one record per file (path, size and SHA-256), `encrypted: false`, and `leftOut`.
+- **Secrets are left out.** A secret item is never written in plain text, because bundles are not encrypted yet. The command lists each one, and the manifest's `leftOut` gives it the reason `secret-not-encrypted`. Set these up again on the new computer.
+- **Check.** After writing, the bundle is read back. Every member must be in the manifest with the same size and SHA-256, and every manifest file must be in the bundle. A mismatch fails the export with a message that names the problems.
+- **Safe writing.** The file is first written as `<file>.<pid>.tmp` and renamed to `<file>` only when the check passes. On any failure the temporary file is removed and the command exits with code 1. The bundle cannot be written into the data folder, and `--out` cannot be a folder.
+
+The bundle is not an import yet: restoring it on another computer comes in a later version.
 
 ### Environment variables
 

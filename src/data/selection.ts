@@ -11,7 +11,7 @@ import { sizeText, type Inventory } from "./inventory.js";
 
 export type Keep = "none" | "7d" | "30d" | "90d" | "all";
 export const KEEPS: readonly Keep[] = ["none", "7d", "30d", "90d", "all"];
-const DAYS = { "7d": 7, "30d": 30, "90d": 90 } as const;
+export const DAYS = { "7d": 7, "30d": 30, "90d": 90 } as const;
 
 export const HISTORY_TYPES: readonly HistoryType[] = ["runs", "audit", "usage", "telemetry", "digests", "findings"];
 export const HISTORY_LABELS: Readonly<Record<HistoryType, string>> = {
