@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { SelfUpdater, type UpdaterOptions } from "../../src/self-update.js";
+import type { ChannelGh } from "../../src/self-update-channel.js";
 import { loadUpdateState, type UpdateStep } from "../../src/self-update-state.js";
 
 // Local git repositories only: a bare remote, a seed clone that publishes commits, and the install (the checkout the Foundry runs from).
@@ -81,6 +82,16 @@ export function fixture() {
 }
 export type Fx = ReturnType<typeof fixture>;
 
+/** No real GitHub: by default the login can push (the early channel) and there are no notes. */
+export const fakeChannelGh = (over: Partial<ChannelGh> = {}): ChannelGh => ({
+  canPush: async () => true,
+  noteNames: async () => [],
+  verifyGood: async () => ({ ok: true }),
+  dispatch: async () => {},
+  resolveCommit: async (_repo, ref) => ref,
+  ...over,
+});
+
 export function updater(f: Fx, over: Partial<UpdaterOptions> = {}) {
   const t = {
     idle: true, drained: 0, exits: [] as number[], logs: [] as string[], before: 0,
@@ -99,6 +110,8 @@ export function updater(f: Fx, over: Partial<UpdaterOptions> = {}) {
     // set here, so a test that runs inside a Foundry takes nothing from its environment or its load
     startRetry: false,
     calm: () => true,
+    channelGh: fakeChannelGh(),
+    findingsFile: join(f.root, "data", "monitor-findings.json"),
     ...over,
   });
   return Object.assign(t, { u });

@@ -487,6 +487,13 @@ describe("Settings → Safety: self-update", () => {
     await flush();
     expect(puts[0].self_update).toEqual({ enabled: true, repo: "acme/foundry" });
   });
+
+  it("keeps the update channel when it saves", async () => {
+    const { main, puts } = await render({}, "127.0.0.1", 200, { self_update: { enabled: true, repo: "acme/foundry", channel: "stable" } });
+    main.all("button").find((b) => b.textContent === "Save")!.click();
+    await flush();
+    expect(puts[0].self_update.channel).toBe("stable");
+  });
 });
 
 describe("Settings → Safety: audit log", () => {

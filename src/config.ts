@@ -312,6 +312,8 @@ const SelfUpdateSchema = z
     enabled: z.boolean().default(false),
     /** "owner/name": updates come only when the checkout's origin is this GitHub repository. */
     repo: z.string().refine(validGithubName, "not a GitHub repository name (owner/name)").optional(),
+    /** "early": follows main. "stable": only commits that ran well on an early install. Not set: early only for a login that can push. */
+    channel: z.enum(["early", "stable"]).optional(),
   })
   .strict()
   .refine((u) => !u.enabled || u.repo, { message: "name the repository the Foundry may update from (owner/name)", path: ["repo"] })
