@@ -26,6 +26,7 @@ vars:
   main_branch: main
   verify_timeout_min: "180"
   reuse_test_results: yes
+  test_slots: "2"
 var_info:
   github_repo:
     set_by_run: true
@@ -55,6 +56,11 @@ var_info:
     label: Reuse test results
     help: Skip a test run when the same code was already tested.
     kind: yes_no
+  test_slots:
+    label: Parallel test runs
+    help: How many test runs may run at the same time on this machine.
+    kind: number
+    min: 0
 steps:
   - id: clone
     type: shell

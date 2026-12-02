@@ -63,6 +63,9 @@ vars:
   agent_env: ""
   auto_split_max_risk: "50"
   review_plan_label: Factory_review_plan
+  develop_branch: ""
+  reuse_test_results: yes
+  quick_test_cmd: ""
 var_info:
   github_repo: &a1
     set_by_run: true
@@ -103,6 +106,18 @@ var_info:
   review_plan_label:
     label: Review-plan label
     help: "An issue with this label always waits for a person to approve its plan. Empty: no such label."
+    kind: text
+  develop_branch:
+    label: Develop branch
+    help: The branch that feature branches are merged into.
+    kind: text
+  reuse_test_results:
+    label: Reuse test results
+    help: Skip a test run when the same code was already tested.
+    kind: yes_no
+  quick_test_cmd:
+    label: Quick test command
+    help: "A faster command for the checks between steps. Empty: use the test command."
     kind: text
 steps:
   - id: pull_ticket

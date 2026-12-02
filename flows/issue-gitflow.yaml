@@ -217,6 +217,7 @@ steps:
       node "$FACTORY_TOOLS/story" foundry-comments > "{{run.dir}}/issue-foundry-comments.json" 2>/dev/null || rm -f "{{run.dir}}/issue-foundry-comments.json"
       node "$FACTORY_TOOLS/story" body > "{{run.dir}}/issue-body.md" 2>/dev/null || rm -f "{{run.dir}}/issue-body.md"
       node "$FACTORY_TOOLS/story" text
+    max_visits: 5
   - id: feature_branch
     type: shell
     repo_access: true
@@ -996,6 +997,7 @@ steps:
         goto: send_back
     on_success: risk_gate
     on_failure: risk_gate
+    max_visits: 5
   - id: risk_gate
     type: shell
     repo_access: true

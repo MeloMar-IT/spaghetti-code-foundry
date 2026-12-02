@@ -1651,6 +1651,8 @@ write("issue-plan", {
       github_repo: "owner/repo", issue: "", test_cmd: "auto", branch_prefix: "factory/daily-", timezone: "Europe/Berlin",
       forbidden_paths: "", docs_required: "", agent_env: "",
       auto_split_max_risk: "50", review_plan_label: "Factory_review_plan",
+      // read by steps shared with issue-gitflow; these values keep what the daily flow did without them
+      develop_branch: "", reuse_test_results: "yes", quick_test_cmd: "",
     },
     // A rejected split stops the run and keeps the unfinished work: the daily flow has no planner to plan again,
     // and pull_ticket → daily_branch would reset the folder and code the issue straight away.
@@ -2593,7 +2595,8 @@ write("issue-plan", {
       revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", quick_test_cmd: "", test_slots: "2", test_silence_minutes: "20",
       hotfix_labels: "bug", hotfix_prefix: "hotfix/",
     },
-    steps: gitflowSteps,
+    // Each loop needs a step with its own limit (scf validate warns otherwise). 5 is the engine's default.
+    steps: gitflowSteps.map((x) => (x.id === "pull_ticket" || x.id === "force_split" ? { ...x, max_visits: x.max_visits ?? 5 } : x)),
   });
 }
 
@@ -2670,7 +2673,7 @@ write("release-daily", {
   description: "Once a day: full tests and build on develop, then one pull request develop → main that closes the merged issues",
   workspace: "empty",
   defaults: { timeout_sec: 3600 },
-  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes" },
+  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2" },
   steps: [
     clone,
     {
