@@ -4838,10 +4838,25 @@ flowchart LR
   limit the command's whole process tree is stopped (SIGTERM, then SIGKILL 5 s later, at most 6 s in
   all), the slot is freed, the last line says `test-slot: stopped after <n> s — the time limit is <m> s`
   and the exit code is 124. With no limit nothing changes. `FACTORY_TEST_SLOT_STARTED_FILE` gets the
-  epoch seconds just before the command starts. `FACTORY_TEST_SLOT_TRACK_FILE` remembers processes
-  that left the command's process group, so a later call with a limit can stop them, and
-  `FACTORY_TEST_SLOT_TRACK_MS` (default `2000`) sets how often they are noted while a limit or a track
-  file is set.
+  epoch seconds just before the command starts. `FACTORY_TEST_SLOT_TRACK_FILE` turns on the stopping of
+  processes the tests leave behind (see the next item), and `FACTORY_TEST_SLOT_TRACK_MS` (default `2000`)
+  sets how often they are noted while a limit or a track file is set.
+- **Processes the tests leave behind (#994).** When a test command ends, the slot runner stops every
+  process the command started that is still running, also those that left its process group: SIGTERM,
+  then SIGKILL after 5 s. A process is stopped only when its process ID and start time still match, so
+  a process that took over the same ID is never touched. Each stopped process gets one line in the
+  step log with its command and age, and the step's evidence records the count (`leftovers`). The exit
+  code does not change. The same check runs at a time limit. A shared build daemon (Gradle, Kotlin,
+  `mvnd`) and what runs under it are left running and named, because other runs may use them. When a
+  check cannot finish (for example, the process list does not answer), the step goes on and the log
+  says why. Limits: on macOS the Foundry cannot see the environment of system programs such as `sh` or
+  `sleep`, so a process that leaves the command's group and loses its parent before the check sees it
+  can be missed, without a warning. On Linux the check finds any process that keeps the inherited mark.
+  Reading the process list at a time limit can take more than 1 s; past that, processes are still
+  stopped, but the log only says the list could not be read. The monitor reports a GitHub repository
+  whose last 3 checked runs all left processes behind (`test-leftovers`, in the table below). Time-limit
+  stops and checks that stopped nothing do not add to or end that streak. Runs without a GitHub
+  repository are ignored, and the finding clears once the newest checked run is over 30 days old.
 - **Failing tests first after a fix (#983).** When a test run fails, the Foundry writes the failing
   tests to `failed-tests.txt` in the run folder: the test file and the test name, from the test output
   (vitest, jest, pytest, Go, Maven and Gradle with a test filter are read). The test step that follows
@@ -10007,6 +10022,7 @@ agreed by turning on Hotfixes, the daily release or automatic demotion.
 | `develop-red` | fixes alone | the tests after merges into `develop` fail for several different stories in a row (critical) |
 | `slow-step` | fixes alone | a step took much longer than usual (not counting waits for a test slot), and did so clearly more often than its usual times show: at least `times` more slow visits than expected and more than twice the expected number. Needs at least 10 usual times for the step (minor) |
 | `slow-test-file` | fixes alone | one test file of the `report_to` repository took more than 10% of the test suite's time on each of the last 3 days (major). Its story gets only the `enhancement` label, so it is built only after you add your build label |
+| `test-leftovers` | asks you first | the tests of a repository left processes running in 3 runs in a row; fix the tests so they end what they start (minor) |
 | `policy-service-failure` | fixes alone | policy decisions said the policy was unavailable or invalid (major) |
 | `evidence-finalization` | fixes alone | a run ended but its evidence has no `evidence.json`, or its stream stopped (major) |
 | `step-latency-p95` | fixes alone | the p95 of a step's durations is above the limit (minor) |

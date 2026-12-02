@@ -281,6 +281,7 @@ export class RunRecorder {
         durationMs: Math.max(0, Math.round(rec.durationMs)),
         artifacts: this.logOf(rec),
         ...(test ? { test } : {}),
+        ...(rec.leftovers && rec.leftovers.stopped > 0 ? { leftovers: { stopped: rec.leftovers.stopped, programs: rec.leftovers.programs } } : {}),
       };
       return rec.ok ? { type: "step.completed", ...end } : { type: "step.failed", ...end };
     });

@@ -102,6 +102,18 @@ export function lastLogWrite(runDir: string): string | undefined {
 }
 
 /**
+ * The ended runs whose tests were checked for processes left behind, with their GitHub repository. Made from the run list, so
+ * no run is loaded and no look-back applies. A cancelled or unfinished run says nothing.
+ */
+export function testRunsOf(briefs: RunBrief[]): NonNullable<DetectorInput["testRuns"]> {
+  return briefs.flatMap((b) => {
+    if (!b.testLeftovers || isRefinementRun(b.source) || !["succeeded", "failed", "stopped"].includes(b.status)) return [];
+    const repo = ownerRepo({ vars: { github_repo: b.githubRepo } } as unknown as RunSummary);
+    return repo ? [{ repo, ...b.testLeftovers }] : [];
+  });
+}
+
+/**
  * True when the bug stories took over the growth seen at `at`: a story is owed, a person decides, or a story covers it. A
  * closed story does not cover a growth from after its fix started to run: that one waits until a new story is owed.
  */
@@ -348,6 +360,7 @@ export class Monitor {
       ...(this.wokeAt ? { wokeAt: this.wokeAt } : {}),
       active: seen.active, areaLocks: this.areaLocks(start, activeIds, seen.locks), unlisted: this.waitingUnlisted(start, briefs, seen.watchers, stories), issueLists: this.issueLists(briefs, seen.watchers, stories), lastStart: this.d.scheduler.lastStart?.(), restart: this.d.restart?.(), history,
       update, memory, repairs, measures: sloIn.measures, evidence: sloIn.evidence, testTimes,
+      testRuns: testRunsOf(briefs.filter((b) => !isStoryRun(b, stories))),
     });
     const resolved = new Set([
       ...[...freedNow.keys()].map((r) => `orphan-lock|area|${r}`),

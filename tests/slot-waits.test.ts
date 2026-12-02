@@ -1,12 +1,76 @@
-import { mkdirSync, mkdtempSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { lastLogWrite } from "../src/monitor/monitor.js";
 import { userRun } from "../src/server/user-view.js";
 import { lastActivity } from "../src/server/stuck-runs.js";
-import { newestSlotWait, pausedLine, pausedSince, readSlotWaits, SLOT_WAITS_DIR, slotClock, slotWaitLimitMs, slotWaitText, timedOutError, WAIT_STALE_MS, type SlotWait } from "../src/steps/slot-waits.js";
+import { clearForNewTry, newestSlotWait, pausedLine, pausedSince, readLeftovers, readSlotWaits, removeLeftovers, SLOT_WAITS_DIR, slotClock, slotWaitDirOf, slotWaitLimitMs, slotWaitText, timedOutError, TRACK_FILE_NAME, WAIT_STALE_MS, type SlotWait } from "../src/steps/slot-waits.js";
+import { programOf } from "../src/steps/proc-tree.js";
+import { slotWaitsFor } from "../src/engine/execute.js";
 import { slotWaitsRecordable } from "../src/agents/run.js";
+
+describe("reports of processes the tests left behind", () => {
+  const folder = () => mkdtempSync(join(tmpdir(), "leftovers-"));
+  const put = (dir: string, name: string, body: unknown) => writeFileSync(join(dir, name), typeof body === "string" ? body : JSON.stringify(body));
+  const report = (programs: string[], more: object = {}) => ({ version: 1, stopped: programs.map((program) => ({ program, ageSec: 3 })), kept: 0, ...more });
+
+  it("sums the reports and gives each program once, sorted, at most 10", () => {
+    const d = folder();
+    put(d, "1-10.leftovers", report(["sleep", "node"], { kept: 1 }));
+    put(d, "2-11.leftovers", report(["sleep"], { kept: 2 }));
+    expect(readLeftovers(d)).toEqual({ stopped: 3, kept: 3, programs: ["node", "sleep"] });
+    put(d, "3-12.leftovers", report(Array.from({ length: 12 }, (_, i) => `p${String(i).padStart(2, "0")}`)));
+    expect(readLeftovers(d)!.programs).toHaveLength(10);
+  });
+
+  it("keeps what was not checked, and what the time limit stopped, apart", () => {
+    const d = folder();
+    put(d, "1-10.leftovers", report([], { unchecked: true }));
+    expect(readLeftovers(d)).toEqual({ stopped: 0, kept: 0, programs: [], unchecked: true });
+    put(d, "2-11.leftovers", report(["sleep", "sh"], { atLimit: true }));
+    expect(readLeftovers(d)).toMatchObject({ stopped: 2, atLimit: 2, unchecked: true });
+  });
+
+  it("accepts the name programOf gives for a program without a plain name: the report is not lost", () => {
+    const d = folder();
+    put(d, "1-10.leftovers", report([programOf("(odd) x"), "sleep"]));
+    expect(readLeftovers(d)).toEqual({ stopped: 2, kept: 0, programs: ["sleep", "unknown"] });
+  });
+
+  it("ignores bad files, links and other names; nothing valid or no folder gives undefined", () => {
+    const d = folder();
+    put(d, "1-1.leftovers", "{ nope");
+    put(d, "1-2.leftovers", { ...report(["a"]), version: 2 });
+    put(d, "1-3.leftovers", report(["a b"]));
+    put(d, "1-4.leftovers", "null");
+    put(d, "1-5.leftovers", { version: 1, stopped: [null], kept: 0 });
+    put(d, "1-6.leftovers", JSON.stringify(report(["big"])) + " ".repeat(70_000));
+    put(d, "other.leftovers", report(["a"]));
+    const outside = join(folder(), "r.json");
+    writeFileSync(outside, JSON.stringify(report(["linked"])));
+    symlinkSync(outside, join(d, "1-7.leftovers"));
+    expect(readLeftovers(d)).toBeUndefined();
+    expect(readLeftovers(join(d, "missing"))).toBeUndefined();
+    removeLeftovers(d);
+    expect(readFileSync(outside, "utf8")).toContain("linked");
+  });
+
+  it("a new try of a step removes the waits and keeps the reports and the track file", () => {
+    const runDir = folder();
+    const log = join(runDir, "logs", "001-agent.log");
+    const first = slotWaitsFor({ summary: { runDir } as never }, log)!;
+    expect(first.dir).toBe(slotWaitDirOf(runDir, log));
+    put(first.dir, "1-10.done", "");
+    put(first.dir, "1-10.leftovers", report(["sleep"]));
+    put(first.dir, TRACK_FILE_NAME, "");
+    slotWaitsFor({ summary: { runDir } as never }, log);
+    expect(readdirSync(first.dir).sort()).toEqual(["1-10.leftovers", TRACK_FILE_NAME]);
+    removeLeftovers(first.dir);
+    expect(readdirSync(first.dir)).toEqual([TRACK_FILE_NAME]);
+    clearForNewTry(join(first.dir, "missing"));
+  });
+});
 
 const closed = (from: number, to: number): SlotWait => ({ from, to, open: false, kind: "slot" });
 const open = (from: number, to: number): SlotWait => ({ from, to, open: true, kind: "slot" });
