@@ -4,7 +4,7 @@ import { watcherOwner } from "../auth/run-owner.js";
 import type { WatcherConfig } from "../config.js";
 import { isTimeLimitNote, retryComment, retryNoteMarker } from "../engine/auto-retry.js";
 import { OVERRULED_REASON, appendLiveLog, isOverruledStop, isStoppedCancel, isProjectBudgetStop, isTimeLimitStop, isUserBudgetStop, loadRun, readLiveLog, runDirOf, spentToday, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunSummary } from "../engine/state.js";
-import { errorLine, explainError, isSignInStop } from "../errors.js";
+import { errorLine, explainError, isRestartStop, isSignInStop } from "../errors.js";
 import { signInRetry } from "../auth/ai-sign-in.js";
 import { ActorSchema, RepositorySchema } from "../evidence/identity.js";
 import { watcherRef } from "../telemetry/envelope.js";
@@ -261,6 +261,13 @@ function labelFor(s: RunSummary, L: LabelNames): string | undefined {
     case "running": return L.working;
     default: return /interrupted/.test(s.reason ?? "") ? L.working : L.failed;
   }
+}
+
+/** The watcher's log line for a run that ended. `why`: the explained reason, when one is shown. */
+export function finishedLine(issue: number, run: Pick<RunSummary, "status" | "reason" | "totalCostUsd">, label: string | undefined, why?: string): string {
+  const end = `$${run.totalCostUsd.toFixed(3)} · label → ${label ?? "none"}`;
+  if (run.status === "cancelled" && isRestartStop(run.reason)) return `#${issue} → stopped for an update or a restart; it goes on after the restart · ${end}`;
+  return `#${issue} → ${run.status}${why ? ` (${why})` : ""} · ${end}`;
 }
 
 /**
@@ -999,7 +1006,7 @@ export class Watcher {
         if (label === this.L.failed && this.cfg.comment_on_failure) await this.commentFailure(issue, s).catch(() => {});
         const asks = s.status === "stopped" && asksQuestions(s);
         const why = !asks && s.reason && !isTimeLimitStop(s.reason) ? explainError(s.reason) : undefined;
-        this.act(`#${issue} → ${s.status}${asks ? " (asks questions)" : why ? ` (${why.what}: ${why.why})` : ""} · $${s.totalCostUsd.toFixed(3)} · label → ${label ?? "none"}`);
+        this.act(finishedLine(issue, s, label, asks ? "asks questions" : why ? `${why.what}: ${why.why}` : undefined));
       });
     }).catch(() => {}); // prepare() can reject (no sign-in); the next check reconciles the labels
   }

@@ -7,6 +7,8 @@ import { parseFlow } from "../src/flow/load.js";
 import { Monitor, areaLockDir, logRing, readAreaLocks } from "../src/monitor/monitor.js";
 import { loadFindings, saveFindings } from "../src/monitor/findings.js";
 import type { DetectorInput } from "../src/monitor/detectors.js";
+import { recordRepair, repairFile, resetRepairMemory, serviceNotStarted, serviceStarted } from "../src/monitor/repair-log.js";
+import { repairFailed, repairStateFile } from "../src/monitor/repair-state.js";
 import { issueListsDir, saveIssueList } from "../src/queue/issue-list.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { WatcherManager } from "../src/queue/watchers.js";
@@ -50,6 +52,41 @@ describe("monitor", () => {
     makeRun({ status: "stopped", reason: 'stopped at step "wait_for_area"', resumeLog: Array.from({ length: 24 }, (_, i) => ({ at: ago((23 - i) * 25 * SEC), from: "claim_areas" })), ...over });
   const monitor = (over: Partial<ConstructorParameters<typeof Monitor>[1]> = {}, cfg = mcfg()) =>
     new Monitor(cfg, { scheduler, watchers: () => [], thresholds: () => config.monitor, log: (m) => lines.push(m), file, ...over });
+
+  it("finds a repair that failed twice, and closes the finding at the check after it succeeds", async () => {
+    rmSync(repairStateFile(), { force: true });
+    rmSync(repairFile(), { force: true });
+    resetRepairMemory();
+    const m = monitor({ detectors: [repairFailed] });
+    const svc = (restarts: number) => ({ name: "bot", restarts, at: ago(MIN) });
+    recordRepair(serviceNotStarted(svc(1)));
+    recordRepair(serviceNotStarted(svc(2)));
+    await m.tick(true);
+    expect(loadFindings(file).findings).toMatchObject([{ detector: "repair-failed", gone: false }]);
+    recordRepair(serviceStarted(svc(3)));
+    await m.tick(true);
+    expect(loadFindings(file).findings).toMatchObject([{ detector: "repair-failed", gone: true }]);
+    rmSync(repairStateFile(), { force: true });
+    rmSync(repairFile(), { force: true });
+  });
+
+  it("counts a repair that the repair state could not take at the next check", async () => {
+    rmSync(repairStateFile(), { recursive: true, force: true });
+    rmSync(repairFile(), { force: true });
+    resetRepairMemory();
+    const m = monitor({ detectors: [repairFailed] });
+    const svc = (restarts: number) => ({ name: "bot", restarts, at: ago(MIN) });
+    mkdirSync(repairStateFile(), { recursive: true }); // the state cannot be read
+    recordRepair(serviceNotStarted(svc(1)));
+    recordRepair(serviceNotStarted(svc(2)));
+    await m.tick(true);
+    expect(loadFindings(file).findings).toEqual([]);
+    rmSync(repairStateFile(), { recursive: true, force: true });
+    await m.tick(true);
+    expect(loadFindings(file).findings).toMatchObject([{ detector: "repair-failed", gone: false }]);
+    rmSync(repairStateFile(), { force: true });
+    rmSync(repairFile(), { force: true });
+  });
 
   it("makes no finding from a failed or looping run of a bug story, but does for the same runs of another issue", async () => {
     const story = { repo: "acme/app", issue: 12, url: "u", at: ago(60 * MIN), seen: 1 };

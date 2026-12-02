@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { ReadOptions } from "../engine/workspace-read.js";
 import { subjectPage } from "../help/actions.js";
 import { aboutOf } from "../help/contract.js";
 import { GUARD_MAX, GuardError, guardExcerpt, type GuardOptions } from "../help/guard.js";
@@ -11,6 +12,7 @@ import { STATE_EXCERPT_MAX, stateId } from "./help-evidence.js";
 import { githubStatusTool } from "./help-github-status.js";
 import { issuePullsTool, issueTool, type GithubToolOptions } from "./help-github.js";
 import { NOT_FOUND, failingTests, stepLog } from "./help-log-tools.js";
+import { workspaceLook } from "./help-workspace.js";
 import { nextFor, ownRecord } from "./next.js";
 import { authorize, findRule } from "./permissions.js";
 import type { RunFilter } from "./run-filter.js";
@@ -22,7 +24,8 @@ import { runInScope } from "./workspace-scope.js";
  * Carries out the look-ups of Ask Foundry (`help/tools.ts`). It has no rules of its own: each look-up asks the
  * permission table for the `GET` call that reads the same thing, reads through the reader of that call with its owner
  * check, for the account as it is now, and keeps a short list of plain fields in a user's words (also for an
- * administrator: no cost, model, folder or owner). Nothing is written.
+ * administrator: no cost, model, folder or owner). Nothing is written. The look-ups in the workspace of a run are in
+ * `help-workspace.ts`.
  */
 
 export { NOT_FOUND };
@@ -136,7 +139,7 @@ async function showRun(ctx: ApiContext, asker: Asker, id: string, guard: GuardOp
 }
 
 /** The look-ups of this server. A `GuardError` goes on to the caller: then nothing more may be sent. */
-export function helpTools(ctx: ApiContext, options: GithubToolOptions = {}): ToolRunner {
+export function helpTools(ctx: ApiContext, options: GithubToolOptions & ReadOptions = {}): ToolRunner {
   const run = (asker: Asker, call: ToolCall, guard: GuardOptions): Promise<ToolResult> => {
     switch (call.tool) {
       case "list_runs":
@@ -153,6 +156,11 @@ export function helpTools(ctx: ApiContext, options: GithubToolOptions = {}): Too
         return issuePullsTool(ctx, asker, call.args, guard, options);
       case "github_status":
         return githubStatusTool(guard, options);
+      case "workspace_status":
+      case "workspace_diff":
+      case "workspace_log":
+      case "read_file":
+        return workspaceLook(ctx, asker, call, guard, options);
     }
   };
   return async (asker, call) => {

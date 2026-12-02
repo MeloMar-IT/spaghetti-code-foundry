@@ -551,9 +551,9 @@ describe("repair classes", () => {
     expect(invalidRepairClasses([{ name: "a", repair: "auto" }, { name: "b" }, { name: "c", repair: "maybe" }])).toEqual(["b", "c"]);
   });
 
-  it("the ask detectors are exactly the four of the rule", () => {
+  it("the ask detectors are exactly the five of the rule", () => {
     const info = detectorInfo();
-    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["dead-chain", "repeated-tool-denial", "self-update", "skill-source-check"]);
+    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["dead-chain", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check"]);
     expect(info.find((d) => d.name === "detector-failed")!.repair).toBe("auto");
   });
 
@@ -576,8 +576,8 @@ describe("repair classes", () => {
 describe("descriptions", () => {
   it("every detector has a unique name and a description of two sentences, at most 240 characters", () => {
     const info = detectorInfo();
-    expect(info).toHaveLength(24); // 21 (with the 5 SLO detectors), the self-update and memory detectors and the skill source check
-    expect(new Set(info.map((d) => d.name)).size).toBe(24);
+    expect(info).toHaveLength(25); // 21 (with the 5 SLO detectors), the self-update, memory and repair-failed detectors and the skill source check
+    expect(new Set(info.map((d) => d.name)).size).toBe(25);
     expect(info.map((d) => d.name)).toContain("skill-source-check");
     expect(info.map((d) => d.name)).toContain("detector-failed");
     for (const d of info) {

@@ -24,8 +24,8 @@ describe("findingState", () => {
     expect(state(f({ needsYou: at(2), report: story({ closedAt: at(2) }) }))).toBe("needs-you");
     expect(state(f({ needsYou: at(2), report: story({ muted: true }) }))).toBe("needs-you");
   });
-  it("without report_to a finding with needsYou is seen", () => {
-    expect(state(f({ needsYou: at(2) }), {})).toBe("seen");
+  it("without report_to a finding with needsYou still needs you", () => {
+    expect(state(f({ needsYou: at(2) }), {})).toBe("needs-you");
   });
   it("seen for no story, a story elsewhere and no target", () => {
     expect(state(f())).toBe("seen");

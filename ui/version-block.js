@@ -45,9 +45,13 @@ const BLOCKED = {
   not_main: () => `${CANNOT}: the checkout is not on main.`,
   local_changes: () => `${CANNOT}: the checkout has local changes.`,
   no_fast_forward: () => `${CANNOT}: the checkout has commits that are not on main.`,
+  slot_wait: () => "The tests of the update did not start: no test slot could be taken. The Foundry tries again at a later check; this is not a failed try.",
+  calm_wait: () => "The new version did not start in time on a busy machine; it is installed again once the machine is calm.",
+  needs_restart: () => "Stop and start the Foundry once, so that it can try this update again.",
   failed_before: ({ commit, failed: f }) => {
     const why = (f && own(FAILED, f.stage)?.(f)) || "it failed before";
-    return `${CANNOT}${commit ? ` to ${short(commit)}` : ""}: ${why}. The Foundry waits for a newer commit on main.`;
+    const retry = f?.stage === "start" ? ' "scf update retry" tries it again.' : "";
+    return `${CANNOT}${commit ? ` to ${short(commit)}` : ""}: ${why}. The Foundry waits for a newer commit on main.${retry}`;
   },
 };
 

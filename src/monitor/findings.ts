@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { FACTORY_HOME } from "../flow/load.js";
+import { REPAIR_FAILED } from "./repair-state.js";
 
 export type Severity = "critical" | "major" | "minor";
 const RANK: Record<Severity, number> = { critical: 0, major: 1, minor: 2 };
@@ -192,6 +193,9 @@ export function mergeFindings(stored: Finding[], found: FindingInput[], now: Dat
     } else if (f.detector === "skill-source-check") {
       // Not a detector of the monitor: the skill source sweeper opens, refreshes and clears these findings itself.
       out.push(f);
+    } else if (f.detector === REPAIR_FAILED && !resolved?.has(f.fingerprint)) {
+      // Only a repair that succeeded ends it: a state that is lost or cannot be read is no recovery.
+      out.push({ ...f, streak: 0 });
     } else if (age >= GONE_AFTER_MS || resolved?.has(f.fingerprint)) {
       const g = { ...f, gone: true, streak: 0, ...(f.report ? { missedAt: at } : {}) };
       gone.push(g);

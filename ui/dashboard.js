@@ -131,6 +131,31 @@ export function byRepoCard(list) {
       h("td", {}, r.today?.runs ?? 0), h("td", { class: "mono" }, usd(r.today?.costUsd)))), { caption: "By repository", class: "compact" }) : h("p", { class: "muted" }, "No runs yet."));
 }
 
+/** A test time: "2.4 s", "24 s", "2 min 5 s". A very short one keeps its digits ("0.004 s"). */
+export function secondsText(s) {
+  if (s > 0 && s < 0.1) return `${s.toFixed(3)} s`;
+  if (s < 9.95) return `${s.toFixed(1)} s`;
+  const whole = Math.round(s);
+  return whole < 60 ? `${whole} s` : `${Math.floor(whole / 60)} min ${whole % 60} s`;
+}
+
+/** "Slowest test files (7 days)": one table per repository. `data` is the answer of GET /api/test-times. */
+export function testTimesCard(data) {
+  const repos = data?.repos ?? [];
+  const unreadable = data?.unreadable ?? 0;
+  const row = (f) => h("tr", {},
+    h("td", {}, h("span", { class: "mono" }, f.file), f.slower ? " " : null,
+      f.slower ? h("span", { title: "The latest time is more than twice the 7-day median" }, statusPill("warning", "got slower")) : null),
+    h("td", { class: "mono" }, secondsText(f.median)),
+    h("td", { class: "mono" }, secondsText(f.latest)),
+    h("td", {}, f.samples));
+  return h("div", { class: "card span-all" }, h("h3", {}, "Slowest test files (7 days)"),
+    repos.length ? repos.map((r) => h("div", {}, h("h4", { class: "mono" }, r.repo),
+      table(["File", "Median", "Latest", "Runs"], r.files.map(row), { caption: r.repo, class: "compact" })))
+      : h("p", { class: "muted" }, "No test times in the last 7 days. A test step keeps them when the tests write a JUnit, vitest or jest report."),
+    unreadable > 0 ? h("p", { class: "muted" }, unreadable === 1 ? "1 report could not be read." : `${unreadable} reports could not be read.`) : null);
+}
+
 const part = (p) => p.then((value) => ({ value }), (error) => ({ error }));
 
 /** The note in place of a part of the dashboard that could not be loaded. `what` is e.g. "evals". */
@@ -140,8 +165,8 @@ export const partNote = (what, error, onRetry) =>
 export async function renderDashboard(main) {
   mount(main, overviewPage({ title: "Dashboard", sections: loadingState("Loading the dashboard…", { rows: 6, shape: "cards" }) }));
   const outcomes = outcomesSection({ load: api.outcomes, note: partNote });
-  const parts = await Promise.all([api.stats(), api.info(), api.evals(), api.watchers(), api.runs(), api.clarity()].map(part));
-  const [ps, pinfo, pevals, pwatchers, pruns, pclarity] = parts;
+  const parts = await Promise.all([api.stats(), api.info(), api.evals(), api.watchers(), api.runs(), api.clarity(), api.testTimes()].map(part));
+  const [ps, pinfo, pevals, pwatchers, pruns, pclarity, ptimes] = parts;
   const retry = () => renderDashboard(main);
   const note = (p, what) => (p.error ? partNote(what, p.error, retry) : null);
   const s = ps.value;
@@ -185,6 +210,7 @@ export async function renderDashboard(main) {
       s ? h("div", { class: "card" }, h("h3", {}, "Where runs fail"),
         s.failingSteps.length ? table(["Step", "Failures", "Runs"], s.failingSteps.map((f) => h("tr", {}, h("td", { class: "mono" }, f.step), h("td", {}, f.failures), h("td", {}, f.runs))),
           { caption: "Where runs fail", class: "compact" }) : h("p", { class: "muted" }, "Nothing failed. 🎉")) : null,
+      ptimes.error ? partNote("the test times", ptimes.error, retry) : testTimesCard(ptimes.value),
       h("div", { class: "card span-all" }, h("h3", {}, "Evaluations"),
         pevals.error ? partNote("evals", pevals.error, retry) : evals.length ? table(["Suite", "When", "Variant", "Runs", "Pass", "Quality", "Skills", "Controls", "Avg cost", "Avg tokens", "Avg time", "Fix loops"],
           evals.flatMap((e) => e.summary.map((v, i) => h("tr", {},

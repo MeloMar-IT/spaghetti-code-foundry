@@ -5,11 +5,13 @@ import { storeFor } from "../stories/store.js";
 import { LABEL_WORDS } from "../words.js";
 import { cleanLines, cleanTestNames, type CleanDeps, type Names } from "./clean.js";
 import { dayOf, type Finding, type Severity, type StoryRef } from "./findings.js";
-import { cameBack as fixCameBack, fixState, forgetFix, MAX_TRIES, triesOf } from "./fix.js";
+import { cameBack as fixCameBack, fixState, forgetFix, MAX_TRIES, mayFollow, triesOf } from "./fix.js";
 import type { LogEntry, Mute, Verdict } from "./guard.js";
 import { muteFor } from "./mutes.js";
 import { bugStoryMade, recordRepair } from "./repair-log.js";
 import { buildStory, fixedComment, hashIn, isFixedComment, markerHash, seenAgainComment, type BuiltinSteps } from "./story.js";
+import { withStoryLock } from "./story-lock.js";
+import { isAskDetector } from "./work-detectors.js";
 
 const HOUR = 3_600_000;
 const RANK: Record<Severity, number> = { critical: 0, major: 1, minor: 2 };
@@ -20,6 +22,8 @@ export const CALL_BUDGET = 6;
 const CALL_TIMEOUT_MS = 20_000;
 /** The skip reason of a finding that an admin muted. */
 const MUTED = "muted";
+/** The skip reason of a finding of a detector that asks first: its story is only made when an admin approves it. */
+const ASK = "ask";
 const BUG = { name: "bug", color: "d73a4a", description: "Something isn't working" };
 
 /** Pure helper for the watcher manager: the label of the issue watcher of a repository that builds its stories. */
@@ -41,6 +45,8 @@ export interface ReporterDeps {
   record?: (entry: LogEntry) => void;
   /** The admin's mutes in force at a time. Asked at the top of a check and again right before a story or a comment. Without it, nothing is muted. */
   mutes?: (now: Date) => Mute[];
+  /** Does the detector ask first? Default: its class in `detectorInfo()`. */
+  asks?: (detector: string) => boolean;
   /** The server log: only a cleaned error line goes there. */
   log?: (msg: string) => void;
   /** For tests. */
@@ -107,6 +113,8 @@ export interface ReportResult {
   actions: string[];
   /** What waits or is wrong, as plain sentences (shown on the monitor's card). */
   notes: string[];
+  /** How many bug stories this check made. */
+  made?: number;
 }
 
 const same = (a: string | undefined, b: string | undefined) => (a ?? "").toLowerCase() === (b ?? "").toLowerCase();
@@ -132,12 +140,22 @@ export class Reporter {
 
   constructor(private d: ReporterDeps) {}
 
+  private asks(f: Finding): boolean {
+    return (this.d.asks ?? isAskDetector)(f.detector);
+  }
+
   /**
    * An admin asked for the bug story of one finding. The waiting rules (severity, how long, the limits, the quiet time, the
    * circuit breaker) do not apply. The off switch, the mutes, "only once" and the two tries do. Makes at most that one story
    * (or takes up the one that is on GitHub already) and calls `save` with the changed finding. Never throws.
    */
-  async storyNow(input: Finding[], fingerprint: string, now: Date, by: string, save: (f: Finding) => void): Promise<StoryNowResult> {
+  storyNow(input: Finding[], fingerprint: string, now: Date, by: string, save: (f: Finding) => void): Promise<StoryNowResult> {
+    const target = this.d.config().report_to;
+    const make = () => this.makeOne(input, fingerprint, now, by, save);
+    return target ? withStoryLock(target, make) : make();
+  }
+
+  private async makeOne(input: Finding[], fingerprint: string, now: Date, by: string, save: (f: Finding) => void): Promise<StoryNowResult> {
     const no = (code: StoryNowCode): StoryNowResult => ({ ok: false, code });
     const found = input.find((x) => x.fingerprint === fingerprint);
     if (!found) return no("unknown");
@@ -153,21 +171,30 @@ export class Reporter {
     };
     const stop = stopped();
     if (stop) return stop;
-    if (f.report && same(f.report.repo, target)) return no("exists");
+    // A finding that asks first gets its next story here too (an approval), once the one it has did not fix it.
+    const previous = f.report && same(f.report.repo, target) ? f.report.issue : undefined;
+    if (previous !== undefined && !(this.asks(f) && mayFollow(f))) return no("exists");
     if (muteFor(this.d.mutes?.(now) ?? [], f)) return no(MUTED);
     if (triesOf(f) >= MAX_TRIES) return no("two_tries");
     const rate = this.d.rateLimit?.();
     const core = rate && now.getTime() - Date.parse(rate.at) < HOUR ? rate.resources.core : undefined;
     if (core && core.remaining === 0 && core.reset * 1000 > now.getTime()) return no("github");
     try {
-      const match = storiesByMarker(await storeFor(target).listByLabel(BUG.name, CALL_TIMEOUT_MS)).get(markerHash(f.fingerprint));
+      let match = storiesByMarker(await storeFor(target).listByLabel(BUG.name, CALL_TIMEOUT_MS)).get(markerHash(f.fingerprint));
+      // The story that is followed up may be outside the newest 100: it is read, as it may be open again.
+      if (!match && previous !== undefined) match = (await storeFor(target).get(previous, CALL_TIMEOUT_MS)) ?? undefined;
       const afterList = stopped();
       if (afterList) return afterList;
       if (match) {
-        // Made before, and the save or the answer was lost: taken up, and it counts as a try.
+        const number = match.number;
+        const old = previous !== undefined && (number === previous || (f.earlier ?? []).some((e) => same(e.repo, target) && e.issue === number));
+        // A story that is not known was made before, and the save or the answer was lost: taken up, and it counts as a try.
         adoptIssue(f, match, target, stamp);
-        save(f);
-        return { ok: true, made: false, issue: match.number, url: match.html_url };
+        // A story this finding had already, still closed and still to be followed up, does not stand in for the new one.
+        if (!(old && match.state !== "open" && mayFollow(f))) {
+          save(f);
+          return { ok: true, made: false, issue: number, url: match.html_url };
+        }
       }
       const label = this.d.buildLabel(target);
       const wanted = [BUG, ...(label ? [{ name: label, color: "c2410c", description: LABEL_WORDS.trigger }] : [])].filter((l, i, all) => all.findIndex((x) => x.name === l.name) === i);
@@ -177,7 +204,7 @@ export class Reporter {
         const afterLabel = stopped();
         if (afterLabel) return afterLabel;
       }
-      const story = buildStory(f, { ...(await storyEvidence(f, target, this.d.names(target), this.d.clean)), builtinSteps: this.d.builtinSteps() });
+      const story = buildStory(f, { ...(await storyEvidence(f, target, this.d.names(target), this.d.clean)), previous, builtinSteps: this.d.builtinSteps() });
       const late = stopped();
       if (late) return late;
       if (muteFor(this.d.mutes?.(now) ?? [], f)) return no(MUTED);
@@ -203,10 +230,16 @@ export class Reporter {
     }
   }
 
-  async report(input: Finding[], now: Date, save: (findings: Finding[]) => void): Promise<ReportResult> {
+  report(input: Finding[], now: Date, save: (findings: Finding[]) => void): Promise<ReportResult> {
+    const target = this.d.config().report_to;
+    const check = () => this.reportAll(input, now, save);
+    return target ? withStoryLock(target, check) : check();
+  }
+
+  private async reportAll(input: Finding[], now: Date, save: (findings: Finding[]) => void): Promise<ReportResult> {
     const cfg = this.d.config();
     const target = cfg.report_to;
-    if (!target) return { findings: input, actions: [], notes: [] };
+    if (!target) return { findings: input, actions: [], notes: [], made: 0 };
     const { per_day, per_check } = cfg.report_limits;
     const findings = input.map((f) => ({ ...f }));
     const actions: string[] = [];
@@ -214,6 +247,7 @@ export class Reporter {
     const t = now.getTime();
     const stamp = now.toISOString();
     let touched = false;
+    let made = 0;
     const commit = () => {
       save(findings);
       touched = false;
@@ -221,14 +255,14 @@ export class Reporter {
     const done = (): ReportResult => {
       for (const f of findings) {
         // Nothing owed any more (made, gone, adopted): the reasons are written again if it comes back.
-        if (f.skipped && !(f.due && !muted(f) && !open(f)) && !owes(f)) {
+        if (f.skipped && !(f.due && !muted(f) && !open(f)) && !owes(f) && !(f.skipped.includes(ASK) && asks(f) && !f.gone && !mine(f))) {
           delete f.skipped;
           touched = true;
         }
       }
       for (const f of findings) if (f.report && same(f.report.repo, target) && f.report.muted && !f.gone) notes.push(`Bug story #${f.report.issue} was closed as not planned: no new story until it is reopened.`);
       if (touched) commit();
-      return { findings, actions, notes };
+      return { findings, actions, notes, made };
     };
 
     const seenNow = (f: Finding) => !f.gone && f.lastSeen === stamp;
@@ -246,7 +280,9 @@ export class Reporter {
     };
     /** Two bug stories were made since the count started: a third is not made, a person decides. */
     const spent = (f: Finding): boolean => triesOf(f) >= MAX_TRIES;
-    const owes = (f: Finding): boolean => wouldOwe(f) && !spent(f);
+    /** A finding that asks first is never owed a story: an admin approves it. It still goes to a person after two tries. */
+    const asks = (f: Finding): boolean => this.asks(f);
+    const owes = (f: Finding): boolean => !asks(f) && wouldOwe(f) && !spent(f);
     /** The gate: once it has said no in this check, it stays no. */
     let shut = undefined as Extract<Verdict, { go: false }> | undefined; // set by go(); the cast keeps TypeScript from narrowing it to undefined
     const go = (): boolean => {
@@ -290,7 +326,17 @@ export class Reporter {
       }
     }
     // 3. What is owed now.
-    for (const f of findings) markDue(f);
+    for (const f of findings) {
+      if (asks(f)) {
+        // Owed before its detector asked first: nothing is made alone now.
+        if (f.due) {
+          delete f.due;
+          touched = true;
+        }
+        if (seenNow(f) && !mine(f) && !muteOf(f)) skip(f, ASK);
+      }
+      markDue(f);
+    }
 
     for (const f of findings) {
       // A mute that ended: the reason is written again if the finding is muted again.
@@ -418,7 +464,6 @@ export class Reporter {
       queue = queueOf().filter((f) => !unresolved.has(f));
       const allowed = allowedNow();
       const dayLeft = per_day - madeToday();
-      let made = 0;
       let budgetOut = false;
       const names = queue.length ? this.d.names(target) : undefined;
       for (const f of queue.slice(0, allowed)) {

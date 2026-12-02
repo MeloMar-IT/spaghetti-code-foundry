@@ -17,6 +17,7 @@ import { FACTORY_HOME } from "../flow/load.js";
 import { changesToday } from "../ops/governor.js";
 import { pluginProblems, readFilePlugins, type PluginProblem } from "../plugins/load.js";
 import type { ServiceView } from "../services/supervisor.js";
+import type { SupervisorView } from "../supervise.js";
 import { send } from "./http.js";
 import { nextFor, watcherProblem } from "./next.js";
 import { lateChores } from "./late-chores.js";
@@ -32,6 +33,8 @@ export interface Health {
   repos: { repo: string; lastOk?: string }[];
   /** The commit and date of the running version (a checkout only). */
   version?: UpdateView["version"];
+  /** The active supervisor, next to the server's version. Absent when the server is not supervised. Not a problem: it does not change `ok`. */
+  supervisor?: SupervisorView;
   /** The findings of the monitor: how many are open and how many are stored. Absent when none is stored. A count only, never a name. */
   monitorFindings?: { open: number; total: number; /** The findings file cannot be read. */ unreadable?: true };
   /** "An update is waiting" or why self-update does nothing. Not a problem: it does not change `ok`. */
@@ -227,6 +230,7 @@ export function health(ctx: ApiContext, now = new Date()): Health {
     ...(monitorFindings ? { monitorFindings } : {}),
     ...(governorChanges > 0 ? { governor: { changesToday: governorChanges } } : {}),
     ...(self?.version ? { version: self.version } : {}),
+    ...(ctx.supervisor ? { supervisor: ctx.supervisor } : {}),
     ...(self?.update ? { update: self.update } : {}),
     ...(selfUpdate ? { selfUpdate } : {}),
     ...(pkg !== undefined ? { package: pkg } : {}),

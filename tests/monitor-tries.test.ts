@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { evidenceLines, mergeFindings, type Finding, type StoryRef } from "../src/monitor/findings.js";
-import { checkFixes, tryAgain, triesOf, waitsForPerson } from "../src/monitor/fix.js";
+import { asksPerson, checkFixes, tryAgain, triesOf, waitsForPerson } from "../src/monitor/fix.js";
 import { describeEntry, logLine } from "../src/monitor/guard.js";
 
 const T = "2026-10-01T10:00:00.000Z";
@@ -28,12 +28,42 @@ describe("waitsForPerson", () => {
     expect(waitsForPerson(finding({ needsYou: T }), "acme/app")).toBe(true);
     expect(waitsForPerson(finding({ needsYou: T, report: closed }), "ACME/app")).toBe(true);
   });
-  it("is false without the mark, when gone, without a target, and for an open or fixed story", () => {
+  it("is false without the mark, when gone, and for an open or fixed story", () => {
     expect(waitsForPerson(finding({ report: closed }), "acme/app")).toBe(false);
     expect(waitsForPerson(finding({ needsYou: T, gone: true }), "acme/app")).toBe(false);
-    expect(waitsForPerson(finding({ needsYou: T }), undefined)).toBe(false);
+    expect(waitsForPerson(finding({ needsYou: T, gone: true }), undefined)).toBe(false);
     expect(waitsForPerson(finding({ needsYou: T, report: story() }), "acme/app")).toBe(false);
     expect(waitsForPerson(finding({ needsYou: T, report: story({ closedAt: T, fixedAt: T }) }), "acme/app")).toBe(false);
+  });
+  it("is true for the mark without a target", () => {
+    expect(waitsForPerson(finding({ needsYou: T }), undefined)).toBe(true);
+    expect(waitsForPerson(finding({ needsYou: T, report: story() }), undefined)).toBe(true);
+  });
+});
+
+describe("asksPerson", () => {
+  const asks = (o: Partial<Finding> = {}, target: string | undefined = "acme/app") => asksPerson(finding(o), target);
+  it("asks without a story, with a story elsewhere and without a target", () => {
+    expect(asks()).toBe(true);
+    expect(asks({ report: story({ repo: "other/repo" }) })).toBe(true);
+    expect(asksPerson(finding(), undefined)).toBe(true);
+    expect(asksPerson(finding({ report: story() }), undefined)).toBe(true);
+  });
+  it("does not ask when gone, when it needs a person, or while its story is open, waits or is declined", () => {
+    expect(asks({ gone: true })).toBe(false);
+    expect(asks({ needsYou: T })).toBe(false);
+    expect(asks({ report: story() })).toBe(false);
+    expect(asks({ tries: 1, report: story({ closedAt: T }) })).toBe(false);
+    expect(asks({ tries: 1, report: story({ muted: true }) })).toBe(false);
+    expect(asks({ tries: 0, report: story({ closedAt: T, fixedAt: T }) })).toBe(false);
+    expect(asks({ tries: 0, report: story() })).toBe(false);
+  });
+  it("asks again when the problem came back, and after Try again", () => {
+    expect(asks({ tries: 1, report: story({ closedAt: T, clockAt: T, seenAfter: T }) })).toBe(true);
+    expect(asks({ tries: 0, report: story({ closedAt: T }) })).toBe(true);
+    expect(asks({ tries: 0, report: story({ muted: true }) })).toBe(true);
+    // two tries: it goes to a person first
+    expect(asks({ tries: 2, report: story({ closedAt: T, clockAt: T, seenAfter: T }) })).toBe(false);
   });
 });
 

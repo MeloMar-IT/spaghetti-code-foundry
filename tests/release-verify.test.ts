@@ -154,8 +154,8 @@ describe("release-daily verify: the time limit", () => {
     }
   });
 
-  it("caps the wait for a test slot at 6 hours and keeps run-anyway", () => {
-    const test = 'echo "wait=$FACTORY_TEST_SLOT_WAIT_SEC"';
+  it("caps the wait for a test slot at 6 hours, and waits strictly for 90 minutes without a setting", () => {
+    const test = 'echo "wait=$FACTORY_TEST_SLOT_WAIT_SEC strict=$FACTORY_TEST_SLOT_STRICT"';
     let s = setup();
     let r = s.verify({ test }, { FACTORY_TEST_SLOT_WAIT_SEC: "99999" });
     expect(read(s, "tests.log")).toContain("wait=21600");
@@ -166,7 +166,7 @@ describe("release-daily verify: the time limit", () => {
     expect(r.out).not.toContain("capped");
     s = setup();
     s.verify({ test }, { FACTORY_TEST_SLOT_WAIT_SEC: "" });
-    expect(read(s, "tests.log")).toContain("wait=300");
+    expect(read(s, "tests.log")).toContain("wait=5400 strict=1");
   });
 
   it("does not call a failure a time-out", () => {
@@ -177,6 +177,101 @@ describe("release-daily verify: the time limit", () => {
       expect(r.out, test).not.toContain("⏱");
       expect(r.out, test).toContain("CHECKS: no");
     }
+  });
+});
+
+describe("release-daily verify: never without a test slot", () => {
+  /** Holds the machine slots as a live process (this one). */
+  const hold = (s: ReturnType<typeof setup>, ...numbers: number[]) => {
+    for (const n of numbers) {
+      const slot = join(s.root, "data", "test-slots", `slot-${n}`);
+      mkdirSync(slot, { recursive: true });
+      writeFileSync(join(slot, "pid"), String(process.pid));
+    }
+  };
+  const ran = (s: ReturnType<typeof setup>) => existsSync(join(s.repo, "ran-tests"));
+  const expectPostponed = (s: ReturnType<typeof setup>, r: ReturnType<ReturnType<typeof setup>["verify"]>) => {
+    expect(r.status).toBe(0);
+    expect(r.out).toMatch(/^POSTPONED: the checks did not start — .+\. No pull request is changed and nothing is recorded; the next daily check tries again\.$/m);
+    expect(r.out).not.toMatch(/CHECKS:|TESTED:|FACTORY_TEST_SLOT_STRICT|not running/);
+    expect(ran(s)).toBe(false);
+    expect(existsSync(join(s.runDir, "tests.started"))).toBe(false);
+    expect(r.files).toEqual([]);
+  };
+
+  it("postpones the checks when no slot comes free", () => {
+    const s = setup();
+    hold(s, 1);
+    const r = s.verify({ test: "touch ran-tests", build: "touch built" }, { FACTORY_VAR_TEST_SLOTS: "1" });
+    expectPostponed(s, r);
+    expect(r.out).toContain("waited 0 s for a test slot\n");
+    expect(r.out).toContain("POSTPONED: the checks did not start — no free slot after 0 s.");
+    expect(existsSync(join(s.repo, "built"))).toBe(false);
+  });
+
+  it("says how long it waited", () => {
+    const s = setup();
+    hold(s, 1);
+    const r = s.verify({ test: "touch ran-tests" }, { FACTORY_VAR_TEST_SLOTS: "1", FACTORY_TEST_SLOT_WAIT_SEC: "1" });
+    expectPostponed(s, r);
+    expect(r.out).toContain("waited 1 s for a test slot\n");
+  });
+
+  it("still takes a slot with test_slots 0", () => {
+    for (const v of ["0", "00"]) {
+      const s = setup();
+      hold(s, 1, 2);
+      const r = s.verify({ test: "touch ran-tests" }, { FACTORY_VAR_TEST_SLOTS: v });
+      expectPostponed(s, r);
+      expect(r.out, v).toContain("test_slots 0: the release tests still take a test slot — using 2");
+    }
+  });
+
+  it("postpones at once when the slots folder cannot be used", () => {
+    const s = setup();
+    writeFileSync(join(s.root, "data", "test-slots"), "a file, not a folder");
+    const started = Date.now();
+    const r = s.verify({ test: "touch ran-tests" }, { FACTORY_TEST_SLOT_WAIT_SEC: "" });
+    expect(Date.now() - started).toBeLessThan(20_000);
+    expectPostponed(s, r);
+    expect(r.out).toContain("waited 0 s for a test slot\n");
+    expect(r.out).toMatch(/^POSTPONED: .*the slots folder cannot be used/m);
+  });
+
+  it("says that it did not wait when a slot is free", () => {
+    const s = setup();
+    const r = s.verify({ test: "touch ran-tests" });
+    expect(ran(s)).toBe(true);
+    expect(r.out).toContain("waited 0 s for a test slot\n");
+    expect(r.out).toContain("CHECKS: yes");
+    expect(r.out).not.toContain("POSTPONED:");
+    expect(r.out).not.toContain("test_slots 0");
+  });
+
+  it("counts tests that exit 75 themselves as failed checks", () => {
+    for (const test of ["exit 75", 'echo "test-slot: no free slot after 1 s — not running"; exit 75']) {
+      const s = setup();
+      const r = s.verify({ test });
+      expect(r.out, test).toContain("CHECKS: no");
+      expect(r.out, test).not.toContain("POSTPONED:");
+    }
+  });
+
+  it("says nothing about a wait when the result is reused", () => {
+    const s = setup();
+    mkdirSync(s.tested, { recursive: true });
+    writeFileSync(join(s.tested, testedKey(s.git("rev-parse", "HEAD^{tree}"), "touch ran-tests")), "run s1, 2026-10-26T10:00Z\n");
+    hold(s, 1, 2);
+    const r = s.verify({ test: "touch ran-tests" }, { FACTORY_VAR_REUSE_TEST_RESULTS: "yes" });
+    expect(r.out).toContain("CHECKS: yes");
+    expect(r.out).not.toContain("for a test slot");
+  });
+
+  it("goes to the end of the flow when postponed, and leaves daily-pr as it was", () => {
+    const s = setup();
+    const step = (flow: string) => loadFlow(flow, s.repo).flow.steps.find((x) => x.id === "verify")!;
+    expect(step("release-daily").routes).toEqual([{ if: "^POSTPONED:", goto: "end" }]);
+    expect(s.script("daily-pr", "verify")).not.toMatch(/POSTPONED|FACTORY_TEST_SLOT_STRICT|for a test slot"/);
   });
 });
 
@@ -263,12 +358,63 @@ describe("release-daily verify: the record of a pass", () => {
     expect(r.out).toContain("CHECKS: yes");
   });
 
+  it("replaces a link at the record's path, leaves its target alone and leaves no other file", () => {
+    const s = setup();
+    const tree = s.git("rev-parse", "HEAD^{tree}");
+    const target = join(s.root, "target");
+    writeFileSync(target, "keep\n");
+    mkdirSync(s.tested, { recursive: true });
+    symlinkSync(target, join(s.tested, testedKey(tree, "true")));
+    const r = s.verify({ test: "true" });
+    expect(readFileSync(target, "utf8")).toBe("keep\n");
+    expect(r.files).toEqual([testedKey(tree, "true")]);
+    expect(passedBefore(s.tested, tree, "true")).toMatch(/^run r1, /);
+  });
+
+  it("writes to FACTORY_TESTED_DIR when it is set", () => {
+    const s = setup();
+    const tree = s.git("rev-parse", "HEAD^{tree}");
+    const shared = join(s.root, "shared", "tested-v2");
+    const r = s.verify({ test: "true" }, { FACTORY_TESTED_DIR: shared });
+    expect(r.files).toEqual([]);
+    expect(readdirSync(shared)).toEqual([testedKey(tree, "true")]);
+    expect(passedBefore(shared, tree, "true")).toMatch(/^run r1, /);
+  });
+
   it("is not accepted from the story form of baseline_tests", () => {
     const s = setup();
     const tree = s.git("rev-parse", "HEAD^{tree}");
     const r = s.run(s.script("issue-gitflow", "baseline_tests"), { test: "true" });
     expect(r.files).toEqual([testedKey(tree, "true")]);
+    expect(readFileSync(join(s.tested, testedKey(tree, "true")), "utf8")).toMatch(new RegExp(`^run r1, \\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\dZ, checked ${tree}\\n$`));
     expect(passedBefore(s.tested, tree, "true")).toBeUndefined();
+  });
+});
+
+describe("story test step: the record of a pass", () => {
+  /** A fake git that fails the `nth` call whose arguments are `args`. */
+  const failing = (s: ReturnType<typeof setup>, args: string, nth: number) =>
+    s.fakeGit(`if [ "$*" = '${args}' ]; then c=$(cat "${s.root}/nth" 2>/dev/null || echo 0); c=$((c+1)); echo $c > "${s.root}/nth"; [ $c -eq ${nth} ] && exit 1; fi`);
+  const story = (s: ReturnType<typeof setup>, vars: { test: string; bin?: string }) => s.run(s.script("issue-gitflow", "baseline_tests"), vars);
+
+  it("writes nothing when the tests move HEAD to another clean tree or leave a change", () => {
+    for (const test of ["git checkout -q HEAD~1", "touch x", "echo 3 > a.txt"]) {
+      const s = setup();
+      const r = story(s, { test });
+      expect(r.status, test).toBe(0);
+      expect(r.files, test).toEqual([]);
+    }
+  });
+
+  it("writes nothing when git status or git rev-parse fails, before or after the tests", () => {
+    for (const args of ["status --porcelain", "rev-parse HEAD^{tree}"]) {
+      for (const nth of [1, 2]) {
+        const s = setup();
+        const r = story(s, { test: "true", bin: failing(s, args, nth) });
+        expect(r.status, `${args} ${nth}`).toBe(0);
+        expect(r.files, `${args} ${nth}`).toEqual([]);
+      }
+    }
   });
 });
 
@@ -368,6 +514,110 @@ describe("release-daily verify: reuse of a test record", () => {
     expect(r.out).toContain("⚠ **Checks failed**");
     expect(ran(s)).toBe(false);
     expect(snapshot(s.tested)).toEqual(before);
+  });
+
+  const TIME = "run s1, 2026-10-26T10:00Z";
+  const CMD = "touch ran-tests";
+
+  it("passes a checked story result and a release record on to FACTORY_TESTED_DIR", () => {
+    for (const form of ["checked", "tree"]) {
+      const s = setup();
+      const tree = s.git("rev-parse", "HEAD^{tree}");
+      put(s, CMD, `${TIME}, ${form} ${tree}\n`);
+      const shared = join(s.root, "shared", "tested-v2");
+      const r = s.verify({ test: CMD }, { ...REUSE, FACTORY_TESTED_DIR: shared });
+      expect(r.out, form).toContain(`(${TIME})`);
+      expect(ran(s), form).toBe(false);
+      expect(snapshot(shared), form).toEqual([[testedKey(tree, CMD), `${TIME}, tree ${tree}\n`]]);
+      expect(passedBefore(shared, tree, CMD), form).toBe(TIME);
+    }
+  });
+
+  it("makes the release record from a checked result in the same folder, also when the build fails", () => {
+    for (const build of ["", "false", "touch y; false"]) {
+      const s = setup();
+      const tree = s.git("rev-parse", "HEAD^{tree}");
+      put(s, CMD, `${TIME}, checked ${tree}\n`);
+      const r = s.verify({ test: CMD, build }, REUSE);
+      expect(r.out, build).toContain(build ? "CHECKS: no" : "CHECKS: yes");
+      expect(snapshot(s.tested), build).toEqual([[testedKey(tree, CMD), `${TIME}, tree ${tree}\n`]]);
+    }
+  });
+
+  it("reuses a release record in FACTORY_TESTED_DIR", () => {
+    const s = setup();
+    const tree = s.git("rev-parse", "HEAD^{tree}");
+    const shared = join(s.root, "shared");
+    mkdirSync(shared);
+    writeFileSync(join(shared, testedKey(tree, CMD)), `${TIME}, tree ${tree}\n`);
+    const r = s.verify({ test: CMD }, { ...REUSE, FACTORY_TESTED_DIR: shared });
+    expect(r.out).toContain(`(${TIME})`);
+    expect(ran(s)).toBe(false);
+    expect(readdirSync(shared)).toEqual([testedKey(tree, CMD)]);
+  });
+
+  it("does not pass an old story result on", () => {
+    const s = setup();
+    put(s, CMD, `${TIME}\n`);
+    const shared = join(s.root, "shared");
+    const r = s.verify({ test: CMD }, { ...REUSE, FACTORY_TESTED_DIR: shared });
+    expect(r.out).toContain("not run again");
+    expect(r.out).toContain("CHECKS: yes");
+    expect(existsSync(shared)).toBe(false);
+  });
+
+  it("writes no record after a reused result when git fails, the tree is dirty or the build times out", () => {
+    // the 2nd call is the look after the reuse
+    const second = (s: ReturnType<typeof setup>, args: string, then: string) =>
+      s.fakeGit(`if [ "$*" = '${args}' ]; then c=$(cat "${s.root}/nth" 2>/dev/null || echo 0); c=$((c+1)); echo $c > "${s.root}/nth"; if [ $c -eq 2 ]; then ${then}; fi; fi`);
+    const cases: Array<[string, (s: ReturnType<typeof setup>) => Parameters<ReturnType<typeof setup>["verify"]>]> = [
+      ["status fails", (s) => [{ test: CMD, bin: second(s, "status --porcelain", "exit 1") }, REUSE]],
+      ["dirty", (s) => [{ test: CMD, bin: second(s, "status --porcelain", "echo ' M a.txt'; exit 0") }, REUSE]],
+      ["rev-parse fails", (s) => [{ test: CMD, bin: second(s, "rev-parse HEAD^{tree}", "exit 1") }, REUSE]],
+      ["time-out", () => [{ test: CMD, build: "sleep 60" }, { ...REUSE, FACTORY_CHECK_LIMIT_SEC: "2" }]],
+    ];
+    for (const [name, args] of cases) {
+      const s = setup();
+      const tree = s.git("rev-parse", "HEAD^{tree}");
+      put(s, CMD, `${TIME}, checked ${tree}\n`);
+      const shared = join(s.root, "shared");
+      const [vars, env] = args(s);
+      const r = s.verify(vars, { ...env, FACTORY_TESTED_DIR: shared });
+      expect(r.out, name).toContain("not run again");
+      expect(existsSync(shared), name).toBe(false);
+    }
+  });
+
+  it("runs the tests and passes nothing on when the file is not exactly one record of this tree", () => {
+    const cmd = "touch ran-tests; false"; // fails, so no new record can hide a wrong copy
+    const other = "a".repeat(40);
+    const cases: Array<[string, (tree: string) => string]> = [
+      ["over 200 bytes", (t) => `${TIME}, tree ${t}\n${"x".repeat(200)}\n`],
+      ["a long line", () => `${TIME}${"x".repeat(200)}\n`],
+      ["a second line", (t) => `${TIME}, tree ${t}\nmore\n`],
+      ["text after the line without a newline", (t) => `${TIME}, tree ${t}\nmore`],
+      ["an extra blank line", (t) => `${TIME}, tree ${t}\n\n`],
+      ["a NUL byte", (t) => `${TIME}, tree ${t}\0\n`],
+      ["no final newline", (t) => `${TIME}, tree ${t}`],
+      ["a checked result of another tree", () => `${TIME}, checked ${other}\n`],
+      ["a release record of another tree", () => `${TIME}, tree ${other}\n`],
+      ["an unknown form", (t) => `${TIME}, seen ${t}\n`],
+    ];
+    for (const [name, content] of [...cases, ["a link", (t: string) => `${TIME}, tree ${t}\n`] as const]) {
+      const s = setup();
+      const tree = s.git("rev-parse", "HEAD^{tree}");
+      if (name === "a link") {
+        const real = join(s.root, "real-record");
+        writeFileSync(real, content(tree));
+        mkdirSync(s.tested, { recursive: true });
+        symlinkSync(real, join(s.tested, testedKey(tree, cmd)));
+      } else put(s, cmd, content(tree));
+      const shared = join(s.root, "shared");
+      const r = s.verify({ test: cmd }, { ...REUSE, FACTORY_TESTED_DIR: shared });
+      expect(r.out, name).not.toContain("not run again");
+      expect(ran(s), name).toBe(true);
+      expect(existsSync(shared), name).toBe(false);
+    }
   });
 
   it("is only in release-daily", () => {

@@ -4,6 +4,7 @@ import { getPriority } from "node:os";
 import { resolve as resolvePath } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { busyHolds } from "../ops/busy.js";
+import { collected, LineSplitter, MAX_LINE, outputSink, pacedWriter, TailText } from "./output-tail.js";
 import { anyPidAlive, markStep, ProcessTracker, processTable, processTableAsync, signalRows, type ProcRow } from "./proc-tree.js";
 import { pausedLine, readSlotWaits, slotClock, waitedLine, type SlotWaitWatch } from "./slot-waits.js";
 import { combineRedactors, liveRedactor, makeRedactor, redactStream, requireRedaction, type Redactor } from "../credentials/redact.js";
@@ -12,6 +13,8 @@ export interface ProcessResult {
   exitCode: number | null;
   stdout: string;
   stderr: string;
+  /** Streams of which only the tail is in the result (see `keep`). Set only when something was dropped. */
+  cut?: { stdout?: true; stderr?: true };
   timedOut: boolean;
   aborted: boolean;
   /** The time the process waited for a test slot (see slot-waits.ts). Set only when it waited. */
@@ -35,8 +38,13 @@ export interface ProcessOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   logFile: string;
-  /** Called with each complete stdout line. */
+  /** Called with each complete stdout line. A line longer than `maxLine` (default MAX_LINE) is skipped. */
   onLine?: (line: string) => void;
+  maxLine?: number;
+  /** The most characters of each stream kept in the result: its tail. Unset: all of it. */
+  keep?: { stdout?: number; stderr?: number };
+  /** Called with each redacted piece of output as it arrives. */
+  onText?: (stream: "stdout" | "stderr", text: string) => void;
   /** Secrets to hide from the output. Without it the stored credentials are used (and must be readable). */
   redactor?: Redactor;
   /** Secrets of this process, hidden for its whole life even when the stored credentials change meanwhile. Used with the stored ones. */
@@ -333,9 +341,9 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
     };
     if (opts.ownGroup) child.on("exit", () => signalTree("SIGKILL")); // background children must not outlive the step
 
-    let stdout = "";
-    let stderr = "";
-    let pending = "";
+    const [stdout, stderr] = [new TailText(opts.keep?.stdout ?? Infinity), new TailText(opts.keep?.stderr ?? Infinity)];
+    const logPace = pacedWriter(log, [child.stdout, child.stderr]);
+    const lines = opts.onLine ? new LineSplitter((l) => void (l.trim() && opts.onLine!(l)), opts.maxLine ?? MAX_LINE) : undefined;
     let timedOut = false;
     let aborted = false;
 
@@ -364,6 +372,7 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
     const kill = () => {
       const first = !killedAt;
       killedAt ||= Date.now();
+      logPace.release(); // a paused stream would never end, and the step would never close
       if (!killTimer) {
         killTimer = setTimeout(hardKill, 5000);
         if (!grouped) killTimer.unref(); // a group is waited for, so its timer must stay
@@ -432,21 +441,9 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
     if (opts.timeoutMs) timer = setTimeout(atDeadline, opts.timeoutMs);
 
     // One filter for the combined log: halves of a secret that arrive on stdout and stderr must not join unseen.
-    const logFilter = redactStream((s) => void log.write(s), current);
-    const outSink = (s: string) => {
-      stdout += s;
-      if (opts.onLine) {
-        pending += s;
-        const lines = pending.split("\n");
-        pending = lines.pop() ?? "";
-        for (const l of lines) if (l.trim()) opts.onLine(l);
-      }
-    };
-    const errSink = (s: string) => {
-      stderr += s;
-    };
-    const outFilter = redactStream(outSink, current);
-    const errFilter = redactStream(errSink, current);
+    const logFilter = redactStream(logPace.write, current);
+    const outFilter = redactStream(outputSink("stdout", stdout, opts.onText, lines), current);
+    const errFilter = redactStream(outputSink("stderr", stderr, opts.onText), current);
     const outDecoder = new StringDecoder("utf8");
     const errDecoder = new StringDecoder("utf8");
     const feed = (filter: ReturnType<typeof redactStream>, text: string) => {
@@ -491,7 +488,7 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
       outFilter.end();
       errFilter.end();
       logFilter.end();
-      if (opts.onLine && pending.trim()) opts.onLine(pending);
+      lines?.end();
       measure();
       let slotWait: ProcessResult["slotWait"];
       if (opts.slotWaits) {
@@ -513,7 +510,7 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
       }
       log.end((err?: Error | null) => {
         if (err || logError) return reject(new Error(`could not write the log file (${(err as NodeJS.ErrnoException | null | undefined)?.code ?? logError?.code ?? "error"})`));
-        resolve({ exitCode: code, stdout, stderr, timedOut, aborted, ...(slotWait ? { slotWait } : {}) });
+        resolve({ exitCode: code, ...collected(stdout, stderr), timedOut, aborted, ...(slotWait ? { slotWait } : {}) });
       });
     };
 

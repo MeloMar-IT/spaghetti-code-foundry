@@ -139,9 +139,19 @@ describe("changedPaths", () => {
   it("gives undefined and leaves no folder when git is too slow", async () => {
     const dir = repoWithCommit();
     const base = head(dir);
-    const before = readdirSync(tmpdir()).filter((f) => f.startsWith("factory-paths-")).length;
-    expect(await changedPaths(dir, base, { gitBin: fakeGit("slow", { sleep: true }), budgetMs: 300 })).toBeUndefined();
-    expect(readdirSync(tmpdir()).filter((f) => f.startsWith("factory-paths-")).length).toBe(before);
+    const gitBin = fakeGit("slow", { sleep: true });
+    // a temporary folder of its own: other tests and runs make `factory-paths-` folders in the shared one at any time
+    const own = join(tmp, "own-tmp");
+    mkdirSync(own);
+    const saved = process.env.TMPDIR;
+    process.env.TMPDIR = own;
+    try {
+      expect(await changedPaths(dir, base, { gitBin, budgetMs: 300 })).toBeUndefined();
+      expect(readdirSync(own).filter((f) => f.startsWith("factory-paths-"))).toEqual([]);
+    } finally {
+      if (saved === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = saved;
+    }
   });
 
   it("follows the cancel signal", async () => {

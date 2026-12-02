@@ -15,7 +15,7 @@ import { runShell } from "../steps/shell.js";
 import { hotfixMergeRepair, recordRepair } from "../monitor/repair-log.js";
 import { isRefinementRun } from "../auth/run-owner.js";
 import { KEY_UNREADABLE } from "../auth/repos.js";
-import { DEPLOY_KEY_NO_GH, KEY_NOT_READY, KEY_REFUSED_RUN, APP_REFUSED_RUN, APP_TOKEN_EXPIRED, SIGN_IN_NOT_REMOVED, TOKEN_REFUSED_REASON, TOKEN_REFUSED_RUN, grantPush, keyRefused, pushAllowEnv, stepMaxOutput, tokenRefused } from "./guards.js";
+import { DEPLOY_KEY_NO_GH, KEY_NOT_READY, KEY_REFUSED_RUN, APP_REFUSED_RUN, APP_TOKEN_EXPIRED, SIGN_IN_NOT_REMOVED, TOKEN_REFUSED_REASON, TOKEN_REFUSED_RUN, grantPush, keyRefusedScan, pushAllowEnv, stepMaxOutput, tokenRefusedScan } from "./guards.js";
 import { IDENTITY_VARS, heldWorkspace, isolationEnv, stepIsolation } from "./isolation.js";
 import { proxyEnv, shellHosts, sshProxyOption, startEgress, type Egress } from "./egress.js";
 import { appTokenAccess, ghConfigDir, ghStandInCalled, prepareKeyStep, removeGhConfigDir, removeSignInDir, repoTokenEnv, stepRepoAccess, wantsRepoAccess } from "./repo-access.js";
@@ -553,7 +553,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
           dockerEnv,
           // the token or key of this step stays hidden even if the stored one is changed or removed while it runs
           pinnedSecrets: tokenAccess ? [tokenAccess.token] : keyAccess ? [keyAccess.key] : undefined,
-          scan: tokenAccess ? tokenRefused : keyAccess ? keyRefused : undefined,
+          scan: tokenAccess ? tokenRefusedScan : keyAccess ? keyRefusedScan : undefined,
           maxOutput: stepMaxOutput(step, scope.depth, scope.flow.name),
           ownGroup: Boolean(tokenAccess || keyAccess),
           meter,

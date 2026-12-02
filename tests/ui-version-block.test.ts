@@ -91,6 +91,9 @@ describe("the Version block", () => {
     ["not_main", "the checkout is not on main"],
     ["local_changes", "the checkout has local changes"],
     ["no_fast_forward", "commits that are not on main"],
+    ["slot_wait", "no test slot could be taken"],
+    ["calm_wait", "once the machine is calm"],
+    ["needs_restart", "Stop and start the Foundry once"],
     ["something_new", "Self-update cannot update."],
     ["toString", "Self-update cannot update."],
   ])("has a fixed text for %s", (reason, part) => {

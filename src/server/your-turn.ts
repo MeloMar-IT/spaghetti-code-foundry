@@ -5,13 +5,14 @@ import { dirname, join } from "node:path";
 import type { RunSummary } from "../engine/state.js";
 import { FACTORY_HOME } from "../flow/load.js";
 import { evidenceLines, readFindings } from "../monitor/findings.js";
-import { waitsForPerson } from "../monitor/fix.js";
+import { asksPerson, waitsForPerson } from "../monitor/fix.js";
 import { breakerNow, breakerWhy, loadGuard } from "../monitor/guard.js";
 import { activeMutes, muteFor } from "../monitor/mutes.js";
 import { markerHash } from "../monitor/story.js";
+import { askText, isAskDetector } from "../monitor/work-detectors.js";
 import { isWatcherReleaseBuild } from "../release/auto-build.js";
 import { hiddenRuns } from "../release/superseded.js";
-import { nextStep, releaseWatchersFor, trackingWatcher, type NextStep } from "../next-step.js";
+import { nextStep, releaseWatchersFor, trackingWatcher, type NextData, type NextStep } from "../next-step.js";
 import { buildTurn, runOrigin, soonest, type ReleaseTime, type TurnSource, type YourTurn } from "../your-turn.js";
 import { HttpError, readJson, send, str } from "./http.js";
 import { collectNext, indexReady, knownRuns, ownerInfo, runSince, type Entry } from "./next.js";
@@ -129,6 +130,45 @@ function foldSignIn(sources: TurnSource[]): TurnSource[] {
   return [...sources.filter((s) => !s.next.signIn), { key: "sign-in|ai", next, since, stamp: since ?? "", dismissable: false, ...(members.length ? { members } : {}) }];
 }
 
+/**
+ * One item per finding of the monitor that waits for the admin: two bug stories did not fix it ("Try again"), or its
+ * detector asks first ("Approve"). It stays until the action, a mute or the end of the finding, with and without `report_to`.
+ */
+function monitorFindings(target: string | undefined, watcher: string, now: Date): TurnSource[] {
+  const found = readFindings();
+  if (found.broken) return [];
+  const mutes = activeMutes(loadGuard(), now);
+  const out: TurnSource[] = [];
+  for (const f of found.findings) {
+    const needs = waitsForPerson(f, target);
+    if (!needs && !(isAskDetector(f.detector) && asksPerson(f, target))) continue;
+    if (muteFor(mutes, f)) continue;
+    const hash = markerHash(f.fingerprint);
+    const change = askText(f.detector);
+    const data: NextData = { reason: f.summary, evidence: evidenceLines(f.evidence), ...(change ? { change } : {}) };
+    let since: string;
+    if (needs) {
+      const link = (s: { repo: string; issue: number; url?: string }) => ({ issue: s.issue, url: s.url ?? `https://github.com/${s.repo}/issues/${s.issue}` });
+      // The two newest distinct stories, oldest first (the current story and the earlier ones may overlap).
+      const seen = new Set<string>();
+      data.stories = [...(f.earlier ?? []), ...(f.report ? [f.report] : [])]
+        .reverse()
+        .filter((s) => !seen.has(`${s.repo.toLowerCase()}#${s.issue}`) && !!seen.add(`${s.repo.toLowerCase()}#${s.issue}`))
+        .slice(0, 2)
+        .reverse()
+        .map(link);
+      data.monitor = { finding: hash, act: "try_again" };
+      since = f.needsYou!;
+    } else {
+      data.monitor = { finding: hash, act: "approve", ...(target ? {} : { noTarget: true as const }) };
+      // Asked again after a fix that did not work: a new time, so it is told about again.
+      since = (target && f.report?.repo.toLowerCase() === target.toLowerCase() ? f.report.seenAfter : undefined) ?? f.firstSeen;
+    }
+    out.push({ key: `monitor|${needs ? "needs" : "ask"}|${hash}`, next: nextStep("monitor_needs_you", { title: "Monitor" }, data), since, stamp: since, dismissable: false, watcher });
+  }
+  return out;
+}
+
 /** Every current item (dismissed ones too) and the page. */
 export function turnFor(ctx: ApiContext, now = new Date()) {
   const cfg = ctx.config();
@@ -152,28 +192,7 @@ export function turnFor(ctx: ApiContext, now = new Date()) {
     sources.push({ key: "monitor|breaker", next: nextStep("monitor_stopped", { title: "Monitor" }, { reason: breakerWhy(open) }), since: open.since, stamp: open.since, dismissable: false, watcher: mon.id });
   }
 
-  // Two bug stories did not fix a problem: one item per finding for the admin, until "Try again", a mute or another end of the wait.
-  const target = cfg.monitor.report_to;
-  if (mon && target) {
-    const found = readFindings();
-    if (!found.broken) {
-      const mutes = activeMutes(loadGuard(), now);
-      for (const f of found.findings) {
-        if (!waitsForPerson(f, target) || muteFor(mutes, f)) continue;
-        const link = (s: { repo: string; issue: number; url?: string }) => ({ issue: s.issue, url: s.url ?? `https://github.com/${s.repo}/issues/${s.issue}` });
-        // The two newest distinct stories, oldest first (the current story and the earlier ones may overlap).
-        const seen = new Set<string>();
-        const stories = [...(f.earlier ?? []), ...(f.report ? [f.report] : [])]
-          .reverse()
-          .filter((s) => !seen.has(`${s.repo.toLowerCase()}#${s.issue}`) && !!seen.add(`${s.repo.toLowerCase()}#${s.issue}`))
-          .slice(0, 2)
-          .reverse()
-          .map(link);
-        const next = nextStep("monitor_needs_you", { title: "Monitor" }, { reason: f.summary, evidence: evidenceLines(f.evidence), stories });
-        sources.push({ key: `monitor|needs|${markerHash(f.fingerprint)}`, next, since: f.needsYou!, stamp: f.needsYou!, dismissable: false, watcher: mon.id });
-      }
-    }
-  }
+  if (mon) sources.push(...monitorFindings(cfg.monitor.report_to, mon.id, now));
 
   // An issue closed on GitHub while its run is busy is no longer tracked: the watcher's hold is all there is.
   const q = ctx.scheduler.queue();

@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { accessSync, constants } from "node:fs";
 import { delimiter, join } from "node:path";
+import { AGENT_STDERR_KEEP } from "./output-tail.js";
 import { runProcess, type ProcessMeter, type RunPriority } from "./process.js";
 import { timedOutError, type SlotWaitWatch } from "./slot-waits.js";
 
@@ -204,6 +205,7 @@ export async function runCodex(o: CodexRunOptions): Promise<CodexRunResult> {
       timeoutMs: o.timeoutMs,
       signal: o.signal,
       logFile: o.logFile,
+      keep: { stdout: 0, stderr: AGENT_STDERR_KEEP },
       onLine: (line) => {
         let ev: CodexEvent;
         try {
