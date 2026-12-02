@@ -172,6 +172,8 @@ const MonitorSchema = z
     queue_stalled: z.object({ minutes: z.number().int().min(1).max(1440).default(15) }).strict().prefault({}),
     /** A new version is installed and the server waited more than `hours` to restart. */
     restart_overdue: z.object({ hours: z.number().min(0.1).max(168).default(2) }).strict().prefault({}),
+    /** A measure that should always move (runs started, watcher checks, log lines) stood still for `minutes` and no detector reported it. */
+    monitor_blind: z.object({ minutes: z.number().int().min(5).max(1440).default(60) }).strict().prefault({}),
     /** The tests after a merge into develop failed `failures` times in a row; looks back `within_hours`. */
     develop_red: z.object({ failures: z.number().int().min(1).max(100).default(2), within_hours: z.number().int().min(1).max(720).default(24) }).strict().prefault({}),
     /** A step took more than `factor` times its usual time: at least `times` more often than its usual times show, and more than twice as often, within `within_hours`. */

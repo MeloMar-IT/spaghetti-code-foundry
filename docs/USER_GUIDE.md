@@ -3852,6 +3852,7 @@ monitor:
   orphan_lock: { minutes: 10 }
   queue_stalled: { minutes: 15 }
   restart_overdue: { hours: 2 }
+  monitor_blind: { minutes: 60 }
   develop_red: { failures: 2, within_hours: 24 }
   slow_step: { factor: 3, times: 3, within_hours: 24 }
   policy_service_failure: { decisions: 1, within_hours: 1 }
@@ -10034,8 +10035,9 @@ agreed by turning on Hotfixes, the daily release or automatic demotion.
 | `waiting-unlisted` | fixes alone | an open issue has a waiting label, but Needs you does not list it (minor) |
 | `dead-chain` | asks you first | open stories wait for an issue that will never be built; the owner decides (minor) |
 | `orphan-lock` | fixes alone | a lock is held by a run that is not running (major). The server frees such markers and locks itself, at start and every minute |
-| `queue-stalled` | fixes alone | jobs are queued, slots are free, and nothing starts (critical) |
-| `restart-overdue` | fixes alone | a new version is installed and the server has not restarted (major) |
+| `queue-stalled` | fixes alone | jobs are queued, slots are free, and nothing starts (critical). It stays quiet while a restart or drain holds new work back on purpose; `restart-overdue` reports that wait instead |
+| `restart-overdue` | fixes alone | a restart or drain waits too long: a new version is installed, or the server drains for a moved data folder, a changed setting or its health while ready work is held back. It names the run it waits for (major) |
+| `monitor-blind` | fixes alone | a measure that should always move (runs started while work is ready, watcher checks, server log lines) stood still for `monitor_blind.minutes` and no detector that covers it reports anything. The monitor writes the state of every detector to the server log and runs them again; after a second failure in a row, `repair-failed` asks you (major) |
 | `develop-red` | fixes alone | the tests after merges into `develop` fail for several different stories in a row (critical) |
 | `slow-step` | fixes alone | a step took much longer than usual (not counting waits for a test slot), and did so clearly more often than its usual times show: at least `times` more slow visits than expected and more than twice the expected number. Needs at least 10 usual times for the step (minor) |
 | `slow-test-file` | fixes alone | one test file of the `report_to` repository took more than 10% of the test suite's time on each of the last 3 days (major). Its story gets only the `enhancement` label, so it is built only after you add your build label |
@@ -10065,6 +10067,7 @@ The automatic repairs the Foundry does today:
 | `completed-dependency` | fixes alone | a dependency on an issue closed as completed counts as done |
 | `memory-restart` | fixes alone | when the server's memory stays above its limit, it restarts at the next safe moment |
 | `hotfix-merge` | fixes alone | with Hotfixes on, a bug story is merged into `main` and then into `develop`. Any other merge to `main` asks you first |
+| `rerun-detectors` | fixes alone | when a measure stands still and no detector reports it, the monitor logs the state of every detector and runs them again |
 
 Each automatic repair writes one line to `monitor-repairs.jsonl` in the data folder when it runs: what
 it did, where, and the result (`done` or `failed`). The text is cleaned before it is written, so

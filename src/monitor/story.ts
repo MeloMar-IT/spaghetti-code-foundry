@@ -114,6 +114,14 @@ const TEMPLATES: Record<string, Template> = {
     where: ["the test file named in the evidence", "what that file sets up: servers, child processes, git repositories and fixed waits"],
     criteria: ["The file takes at most 10% of the test suite's time on the days after the change.", "Every test of the file still runs and passes; none is skipped or deleted to save time."],
   },
+  "monitor-blind": {
+    title: "The monitor sees nothing while a measure stands still",
+    happened: "A measure that should always move (runs started while work is ready, watcher checks, or lines in the server log) stood still for its limit, and no detector that covers it reported anything. The monitor ran its detectors again and it did not help.",
+    effect: "A broken Foundry may go unseen: work stands still and the monitor stays quiet.",
+    expected: "When such a measure stands still, a detector says why, or the monitor reports that it is blind.",
+    reproduce: ["Look at the measure named in the evidence on the Problems page.", "Run the detectors on the state of the Foundry at that time and compare what each one found.", "Find why none of them reports the standstill, and make the one that should do it speak."],
+    where: ["`src/monitor/blind.ts` (the measures and the second run)", "`src/monitor/work-detectors.ts` (the detectors that cover a measure)"],
+  },
   "detector-failed": {
     title: "A detector of the monitor crashes",
     happened: "A detector of the monitor threw an error, so the problems it looks for are not checked.",

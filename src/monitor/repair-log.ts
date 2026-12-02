@@ -77,6 +77,8 @@ function alreadyWritten(file: string, key: string, result: RepairResult): boolea
   return false;
 }
 
+/** The hash of a repair subject, as the repair log and the repair state store it. */
+export const subjectHash = (s: string): string => hash(s);
 const hash = (s: string): string => createHash("sha256").update(s).digest("hex").slice(0, 16);
 
 /** Writes one line. False when nothing was written (unknown name, repeated report, or the file cannot be written). Never throws. */
@@ -175,7 +177,17 @@ export function retryRepair(r: { runId: string; repo: string; issue: string; ste
   };
 }
 
-export const bugStoryMade = (r: { detector: string; repo: string; issue: number }): RepairInput => ({
+/** The detectors were run again because a measure stood still and no detector reported it (blind.ts). `done`: the second run covers it or the measure moved. */
+export const rerunDetectorsRepair = (r: { measure: string; at: string }, result: RepairResult): RepairInput => ({
+  repair: "rerun-detectors",
+  what: result === "done" ? `the monitor ran its detectors again: ${r.measure} is covered or moves again` : `the monitor ran its detectors again: ${r.measure} still stands still and no detector reports it`,
+  where: "src/monitor/blind.ts",
+  result,
+  key: `monitor-blind|${r.measure}|${r.at}`,
+  subject: `monitor-blind|${r.measure}`,
+});
+
+export const bugStoryMade =(r: { detector: string; repo: string; issue: number }): RepairInput => ({
   repair: "bug-story", what: `bug story #${r.issue} made for ${r.detector}`, where: r.repo, result: "done", key: `bug-story|${r.repo}|${r.issue}`,
 });
 
