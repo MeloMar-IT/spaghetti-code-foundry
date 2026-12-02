@@ -24,7 +24,47 @@ const CALL_TIMEOUT_MS = 20_000;
 const MUTED = "muted";
 /** The skip reason of a finding of a detector that asks first: its story is only made when an admin approves it. */
 const ASK = "ask";
-const BUG = { name: "bug", color: "d73a4a", description: "Something isn't working" };
+/** Pages (100 open stories each) searched for an open story by its marker: in a check (within CALL_BUDGET), and for "make a story now". */
+const LOOKUP_PAGES = 3;
+const NOW_LOOKUP_PAGES = 10;
+/** The least number of calls a check keeps free after the search: one label and the story. */
+const CREATE_CALLS = 2;
+/** A partly read list of open stories is continued by the next checks for this long after its last page; then it starts again. */
+const SCAN_KEEP_MS = COMMENT_EVERY_MS;
+
+/** A search of the open stories with one label that spans checks: the next page to read, when it was last read, and the stories read so far. */
+interface Scan { next: number; at: number; stories: Map<string, RestIssue> }
+
+export interface Label { name: string; color: string; description: string }
+const BUG: Label = { name: "bug", color: "d73a4a", description: "Something isn't working" };
+const ENHANCEMENT: Label = { name: "enhancement", color: "a2eeef", description: "New feature or request" };
+
+/**
+ * The detectors whose stories do not get `bug` and the build label, but exactly these labels: such a story is not built
+ * until a person adds the build label. There is one story per thing (such as a test file), so before one is made all open
+ * stories with its first label are searched for the marker.
+ */
+const STORY_LABELS: Readonly<Record<string, readonly Label[]>> = { "slow-test-file": [ENHANCEMENT] };
+const ownLabels = (detector: string): readonly Label[] | undefined => (Object.hasOwn(STORY_LABELS, detector) ? STORY_LABELS[detector] : undefined);
+
+/** The labels of a new story of a detector. The story is looked up by the first one. */
+export function storyLabels(detector: string, buildLabel: string | undefined): Label[] {
+  const own = ownLabels(detector);
+  if (own) return [...own];
+  return [BUG, ...(buildLabel ? [{ name: buildLabel, color: "c2410c", description: LABEL_WORDS.trigger }] : [])].filter((l, i, all) => all.findIndex((x) => x.name === l.name) === i);
+}
+
+/** `complete`: every open story with the label was read. `calls`: how many calls it took. */
+interface Lookup { stories: Map<string, RestIssue>; calls: number; complete: boolean }
+
+/** The open stories with a label, by marker hash, from at most `pages` pages. */
+async function openStories(target: string, label: string, pages: number): Promise<Lookup> {
+  const r = await storeFor(target).listOpenByLabelPages(label, { fromPage: 1, pages, timeoutMs: CALL_TIMEOUT_MS });
+  const complete = r.next === 1;
+  // A later page that failed was a call too.
+  const calls = r.pages.size + (!complete && r.pages.size < pages ? 1 : 0);
+  return { stories: storiesByMarker([...r.pages.values()].flat()), calls, complete };
+}
 
 /** Pure helper for the watcher manager: the label of the issue watcher of a repository that builds its stories. */
 export function buildLabelFor(watchers: { enabled: boolean; source: string; github_repo: string; flow: string; label: string }[], repo: string): string | undefined {
@@ -103,7 +143,7 @@ export function adoptIssue(f: Finding, issue: RestIssue, target: string, stamp: 
 }
 
 /** Why "make a story now" made none. */
-export type StoryNowCode = "unknown" | "no_target" | "gone" | "off" | "unreadable" | "exists" | "muted" | "two_tries" | "github";
+export type StoryNowCode = "unknown" | "no_target" | "gone" | "off" | "unreadable" | "exists" | "muted" | "two_tries" | "incomplete" | "github";
 /** `made: false`: the story was already on GitHub (its save was lost) and is taken up. */
 export type StoryNowResult = { ok: true; made: boolean; issue: number; url: string } | { ok: false; code: StoryNowCode };
 
@@ -137,8 +177,30 @@ const stories = (n: number) => `${n} new bug ${n === 1 ? "story" : "stories"}`;
 export class Reporter {
   /** `target|label` of labels this process knows to exist. Only a call that succeeded adds to it. */
   private labelsOk = new Set<string>();
+  /** The searches of the automatic check that are not finished yet, by `target|label`. */
+  private scans = new Map<string, Scan>();
 
   constructor(private d: ReporterDeps) {}
+
+  /**
+   * One step of the search for the open stories with a label, for the automatic check: at most `pages` pages, continued where
+   * the last check stopped. Complete only when the last page was read in this search (no story with a marker can be missing).
+   */
+  private async scanOpen(target: string, label: string, pages: number, now: number): Promise<Lookup> {
+    const key = `${target}|${label}`;
+    const have = this.scans.get(key);
+    const s: Scan = have && now - have.at < SCAN_KEEP_MS ? have : { next: 1, at: now, stories: new Map() };
+    const r = await storeFor(target).listOpenByLabelPages(label, { fromPage: s.next, pages, timeoutMs: CALL_TIMEOUT_MS });
+    for (const [hash, issue] of storiesByMarker([...r.pages.values()].flat())) if (!s.stories.has(hash)) s.stories.set(hash, issue);
+    // A later page that failed was a call too.
+    const calls = r.pages.size + (r.next !== 1 && r.pages.size < pages ? 1 : 0);
+    if (r.next === 1) {
+      this.scans.delete(key);
+      return { stories: new Map(s.stories), calls, complete: true };
+    }
+    this.scans.set(key, { next: r.next, at: now, stories: s.stories });
+    return { stories: new Map(s.stories), calls, complete: false };
+  }
 
   private asks(f: Finding): boolean {
     return (this.d.asks ?? isAskDetector)(f.detector);
@@ -180,7 +242,9 @@ export class Reporter {
     const core = rate && now.getTime() - Date.parse(rate.at) < HOUR ? rate.resources.core : undefined;
     if (core && core.remaining === 0 && core.reset * 1000 > now.getTime()) return no("github");
     try {
-      let match = storiesByMarker(await storeFor(target).listByLabel(BUG.name, CALL_TIMEOUT_MS)).get(markerHash(f.fingerprint));
+      const wanted = storyLabels(f.detector, this.d.buildLabel(target));
+      const lookup = ownLabels(f.detector) ? await openStories(target, wanted[0]!.name, NOW_LOOKUP_PAGES) : undefined;
+      let match = (lookup?.stories ?? storiesByMarker(await storeFor(target).listByLabel(BUG.name, CALL_TIMEOUT_MS))).get(markerHash(f.fingerprint));
       // The story that is followed up may be outside the newest 100: it is read, as it may be open again.
       if (!match && previous !== undefined) match = (await storeFor(target).get(previous, CALL_TIMEOUT_MS)) ?? undefined;
       const afterList = stopped();
@@ -196,8 +260,8 @@ export class Reporter {
           return { ok: true, made: false, issue: number, url: match.html_url };
         }
       }
-      const label = this.d.buildLabel(target);
-      const wanted = [BUG, ...(label ? [{ name: label, color: "c2410c", description: LABEL_WORDS.trigger }] : [])].filter((l, i, all) => all.findIndex((x) => x.name === l.name) === i);
+      // Not every open story was read: one with this marker cannot be ruled out, so none is made.
+      if (lookup && !lookup.complete) return no("incomplete");
       for (const l of wanted.filter((x) => !this.labelsOk.has(`${target}|${x.name}`))) {
         await storeFor(target).createLabelIfMissing(l.name, l.color, l.description, CALL_TIMEOUT_MS);
         this.labelsOk.add(`${target}|${l.name}`);
@@ -398,6 +462,8 @@ export class Reporter {
     let calls = 0;
     const spend = (n: number) => (calls + n <= CALL_BUDGET ? ((calls += n), true) : false);
     const unresolved = new Set<Finding>();
+    /** Owed stories that wait because not every open story could be searched for their marker. */
+    const unsearched = new Set<Finding>();
     try {
       // The quiet stories are marked as asked before the call: a failed call waits another 6 hours. A story that is skipped only
       // for lack of budget gets its old time back below.
@@ -410,15 +476,33 @@ export class Reporter {
         commit();
       }
       spend(1);
-      const byHash = storiesByMarker(await storeFor(target).listByLabel(BUG.name, CALL_TIMEOUT_MS));
+      const bugStories = storiesByMarker(await storeFor(target).listByLabel(BUG.name, CALL_TIMEOUT_MS));
+      /** The searches for stories with labels of their own, by the first of those labels. */
+      const lookups = new Map<string, Lookup>();
+      const lookupLabel = (f: Finding): string | undefined => ownLabels(f.detector)?.[0]?.name;
+      const storyOf = (f: Finding): RestIssue | undefined => {
+        const own = lookupLabel(f);
+        return (own === undefined ? bugStories : lookups.get(own)?.stories)?.get(markerHash(f.fingerprint));
+      };
       /** Applies what GitHub says about the story of a finding. */
       const apply = (f: Finding, issue: RestIssue) => {
         if (adoptIssue(f, issue, target, stamp)) actions.push(`bug story #${issue.number} was closed as not planned: muted`);
         touched = true;
       };
       const syncing = findings.filter((f) => !muteOf(f) && (queue.includes(f) || (seenNow(f) && mine(f)) || quiet.includes(f) || f === note));
+      // Only a finding that needs GitHub's word now costs the extra calls.
+      const asked = new Set([...queue, ...look, ...quiet, ...handOver(), ...(note ? [note] : [])]);
+      // The search keeps free what any waiting story needs (its new labels and itself), so it never holds up another story for good.
+      const reserve = Math.max(CREATE_CALLS, ...queue.map((f) => storyLabels(f.detector, label).filter((l) => !this.labelsOk.has(`${target}|${l.name}`)).length + 1));
+      for (const own of new Set(syncing.filter((f) => asked.has(f)).flatMap((f) => lookupLabel(f) ?? []))) {
+        const pages = Math.min(LOOKUP_PAGES, CALL_BUDGET - calls - reserve);
+        if (pages < 1 || !go()) break;
+        const found = await this.scanOpen(target, own, pages, t);
+        calls += found.calls;
+        lookups.set(own, found);
+      }
       for (const f of syncing) {
-        const match = byHash.get(markerHash(f.fingerprint));
+        const match = storyOf(f);
         if (match) {
           apply(f, match);
           continue;
@@ -460,15 +544,21 @@ export class Reporter {
         this.d.record?.({ event: "story-skipped", reason: "two_tries", detector: f.detector, fingerprint: f.fingerprint, repo: target, ...(mine(f) ? { issue: mine(f)!.issue } : {}) });
       }
 
+      // A story with labels of its own is only made when all open stories with that label were searched. It takes no slot while it waits.
+      for (const f of queueOf()) {
+        const own = lookupLabel(f);
+        if (own !== undefined && !lookups.get(own)?.complete) unsearched.add(f);
+      }
+
       // Recount: adopted stories count against the limits.
-      queue = queueOf().filter((f) => !unresolved.has(f));
+      queue = queueOf().filter((f) => !unresolved.has(f) && !unsearched.has(f));
       const allowed = allowedNow();
       const dayLeft = per_day - madeToday();
       let budgetOut = false;
       const names = queue.length ? this.d.names(target) : undefined;
       for (const f of queue.slice(0, allowed)) {
         if (!go()) break;
-        const wanted = [BUG, ...(label ? [{ name: label, color: "c2410c", description: LABEL_WORDS.trigger }] : [])].filter((l, i, all) => all.findIndex((x) => x.name === l.name) === i);
+        const wanted = storyLabels(f.detector, label);
         const missing = wanted.filter((l) => !this.labelsOk.has(`${target}|${l.name}`));
         if (!spend(missing.length + 1)) {
           budgetOut = true;
@@ -600,7 +690,7 @@ export class Reporter {
       // Quiet stories that were not in the newest 100: open and unsettled ones are read, as far as the budget goes.
       for (const f of quiet) {
         const m = mine(f);
-        if (!m || m.lookedAt !== stamp || byHash.has(markerHash(f.fingerprint)) || (f === note && !unresolved.has(f))) continue;
+        if (!m || m.lookedAt !== stamp || storyOf(f) !== undefined || (f === note && !unresolved.has(f))) continue;
         const state = fixState(m);
         if (!(open(f) || state === "waiting" || state === "watched")) continue;
         if (go() && spend(1)) {
@@ -621,7 +711,12 @@ export class Reporter {
       // Settled stories outside the newest 100 are not read one by one (that would cost calls for good): they were asked about as far as the list reaches.
 
       // Notes for what waits.
-      const rest = queueOf();
+      const held = shut ? [] : queueOf().filter((f) => unsearched.has(f));
+      if (held.length) {
+        notes.push(`${plural(held.length)}: not every open story on GitHub could be searched for an earlier one.`);
+        for (const f of held) skip(f, "lookup");
+      }
+      const rest = queueOf().filter((f) => !held.includes(f));
       const left = rest.length;
       if (left) {
         if (shut) {

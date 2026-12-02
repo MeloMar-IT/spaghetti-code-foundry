@@ -12,6 +12,7 @@ import type { MeasureOwner } from "./measures.js";
 import { repairFailed } from "./repair-state.js";
 import { SLO_DETECTORS } from "./slo-detectors.js";
 import { SKILL_SOURCE_DETECTOR } from "./skill-source-findings.js";
+import { heavyTestFiles, SHARE_DAYS, SHARE_PERCENT } from "./test-times.js";
 
 // Detectors of the slower and quieter problems: work that stands still, steps that keep failing, labels that lie.
 // Plain data in, findings out. They never call an AI or GitHub, and no evidence holds a run id.
@@ -421,6 +422,31 @@ const slowStep: Detector = {
   },
 };
 
+/** A test file of the repository the bug stories go to takes a large share of its suite, day after day. */
+const slowTestFile: Detector = {
+  name: "slow-test-file",
+  repair: "auto",
+  description: `One test file took more than ${SHARE_PERCENT}% of the test suite's time on each of the last ${SHARE_DAYS} days. Every story runs the suite, so speeding up that file speeds up every story.`,
+  run({ now, config, testTimes }) {
+    const target = config.report_to;
+    if (!target || !testTimes) return [];
+    const repo = target.toLowerCase();
+    // Every file is returned: the story limits of the reporter decide how many stories are made at once.
+    return heavyTestFiles(testTimes.filter((s) => s.repo.toLowerCase() === repo), { now: now.getTime() }).map(({ file, days }) => {
+      const last = days.at(-1)!;
+      return {
+        detector: "slow-test-file",
+        fingerprint: `slow-test-file|${repo}|${file}`,
+        severity: "major" as const,
+        summary: `Test file ${file} took ${days.map((d) => `${d.percent}%`).join(", ")} of the test suite's time on the last ${days.length} days.`,
+        evidence: { counts: { lowest_share_percent: Math.min(...days.map((d) => d.percent)), file_seconds: last.seconds, suite_seconds: last.suiteSeconds, days: days.length }, testFile: { file, days }, repos: [target] },
+        about: "foundry" as const,
+        repo: target,
+      };
+    });
+  },
+};
+
 /** `#120 → #118 → #7`; a chain of more than 6 issues keeps the first 2 and the last 3. */
 function chainLine(c: number[]): string {
   const at = (n: number) => `#${n}`;
@@ -454,7 +480,7 @@ const deadChain: Detector = {
   },
 };
 
-export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, labelMismatch, waitingUnlisted, deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep];
+export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, labelMismatch, waitingUnlisted, deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep, slowTestFile];
 
 export const ALL_DETECTORS: Detector[] = [...DETECTORS, ...WORK_DETECTORS, ...SLO_DETECTORS, repairFailed];
 

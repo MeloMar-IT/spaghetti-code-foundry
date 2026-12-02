@@ -118,7 +118,10 @@ export function decideBreaker(i: BreakerInput): BreakerWhy | undefined {
   const from = i.from ? Date.parse(i.from) : -Infinity;
   const t = i.now.getTime();
   const fresh = i.findings.filter((f) => !f.quietStart && Date.parse(f.firstSeen) > from && Date.parse(f.firstSeen) >= t - i.config.within_minutes * 60_000);
-  if (fresh.length > i.config.new_findings) return { reason: "findings", count: fresh.length, minutes: i.config.within_minutes };
+  // Heavy test files show up together when their third day is reached: that is no sign that something broke, so they count as one.
+  const heavy = fresh.filter((f) => f.detector === "slow-test-file").length;
+  const count = fresh.length - Math.max(0, heavy - 1);
+  if (count > i.config.new_findings) return { reason: "findings", count, minutes: i.config.within_minutes };
   // A cancelled, stopped or interrupted run neither counts nor resets: only runs that really ended well or badly.
   const done = i.storyRuns
     .filter((b) => b.finishedAt && Date.parse(b.finishedAt) > from && (b.status === "succeeded" || failedRun(b)))
