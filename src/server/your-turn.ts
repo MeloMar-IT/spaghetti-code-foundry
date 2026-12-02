@@ -12,6 +12,7 @@ import { markerHash } from "../monitor/story.js";
 import { isWatcherReleaseBuild } from "../release/auto-build.js";
 import { hiddenRuns } from "../release/superseded.js";
 import { nextStep, releaseWatchersFor, trackingWatcher, type NextStep } from "../next-step.js";
+import { homeChangeLine, homeChangeSummary, homeChangeTitle, homeNotices } from "../test-home.js";
 import { buildTurn, runOrigin, soonest, type ReleaseTime, type TurnSource, type YourTurn } from "../your-turn.js";
 import { HttpError, readJson, send, str } from "./http.js";
 import { collectNext, indexReady, knownRuns, ownerInfo, runSince, type Entry } from "./next.js";
@@ -173,6 +174,12 @@ export function turnFor(ctx: ApiContext, now = new Date()) {
         sources.push({ key: `monitor|needs|${markerHash(f.fingerprint)}`, next, since: f.needsYou!, stamp: f.needsYou!, dismissable: false, watcher: mon.id });
       }
     }
+  }
+
+  // Tests of a repository changed this computer in three runs in a row: one item for the admin, until a clean run ends it.
+  for (const n of homeNotices()) {
+    const next = nextStep("home_changed", { repo: n.repo, title: homeChangeTitle(n) }, { homeSummary: homeChangeSummary(n), evidence: n.changes.slice(0, 5).map(homeChangeLine), lastRun: n.lastRunId });
+    sources.push({ key: n.key, next, since: n.since, stamp: n.since, dismissable: true });
   }
 
   // An issue closed on GitHub while its run is busy is no longer tracked: the watcher's hold is all there is.

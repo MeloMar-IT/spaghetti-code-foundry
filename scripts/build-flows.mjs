@@ -23,6 +23,11 @@ const swap = (text, from, to) => {
 // How every test step runs the tests: in a test slot, under the silence watchdog (tools/test-env silence).
 const RUN_TESTS = 'node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?';
 
+// What the tests change on this computer (the Keychain, the home folder) is reported (tools/home-watch.mjs): a snapshot
+// before every real test run and a comparison after it. Neither ever changes a step's result.
+const HOME_BEFORE = 'node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true';
+const HOME_AFTER = 'node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"';
+
 // How each variable of a shipped flow shows in a form (see var_info in docs/FLOW_AUTHORING.md). Shared by name.
 const RUN_SET = { set_by_run: true };
 const pct = { kind: "number", min: 0, max: 100 };
@@ -877,12 +882,13 @@ write("issue-plan", {
 {
   // Before the tests: Docker answers when they need it. After them: container tests that did not run, or a run that hung
   // twice, end the run (tools/test-env writes the reason for the engine).
-  const DOCKER_UP = 'node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1';
+  // The home snapshot comes after it: a Docker Desktop that the check starts is not counted.
+  const DOCKER_UP = 'node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; ' + HOME_BEFORE;
   const REALLY_RAN = 'node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1';
   // The time of each test file goes to <run-dir>/test-times.json (tools/test-times.mjs), read from the report the tests
   // wrote; a runner that knows FACTORY_TEST_REPORT_DIR writes it there. It never changes the step's result.
   const REPORT_DIR = 'export FACTORY_TEST_REPORT_DIR="{{run.dir}}"';
-  const TEST_TIMES = 'node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true';
+  const TEST_TIMES = 'node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; ' + HOME_AFTER;
   const testsRunFull = [
     'git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers',
     'cmd="$FACTORY_VAR_TEST_CMD"',
@@ -986,7 +992,8 @@ write("issue-plan", {
     '    ' + REALLY_RAN,
     '    exit 1',
     '  fi',
-    '  ' + REALLY_RAN,
+    // this check can end the step too: the home folder is compared first
+    '  node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || { ' + HOME_AFTER + '; exit 1; }',
     '  if [ "$code" -eq 0 ]; then echo "they pass now — running the whole suite"; else tail -20 "{{run.dir}}/tests.log"; echo "the first run named no failing test — running the whole suite"; fi',
     '  touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi',
     'fi',
@@ -2545,8 +2552,10 @@ const CHECK_TESTS = [
   'started="{{run.dir}}/tests.started"; rm -f "$started"; before=$(date +%s); timed=""; bnote=""; envnote=""',
   'if envout=$(FACTORY_ENV_STOP_FILE= node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd"); then',
   '  [ -z "$envout" ] || printf \'%s\\n\' "$envout"',
+  '  ' + HOME_BEFORE,
   '  FACTORY_TEST_SLOT_LIMIT_SEC="$limit" FACTORY_TEST_SLOT_STARTED_FILE="$started" FACTORY_TEST_SLOT_TRACK_FILE="$track" ' + RUN_TESTS,
   '  if ! envout=$(FACTORY_ENV_STOP_FILE= node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}"); then envnote=$(printf \'%s\\n\' "$envout" | tail -n 1); ok=no; fi',
+  '  ' + HOME_AFTER,
   'else code=1; : > "{{run.dir}}/tests.log"; envnote=$(printf \'%s\\n\' "$envout" | tail -n 1); fi',
   '[ -z "$envnote" ] || printf \'%s\\n\' "$envnote"',
   '[ "$code" -eq 0 ] || ok=no',

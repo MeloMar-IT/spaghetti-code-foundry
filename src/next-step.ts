@@ -13,7 +13,7 @@ export type NextKind =
   | "dependency" | "one_at_a_time" | "area_lock" | "usage_limit" | "daily_budget" | "release"
   | "failed" | "restart" | "watcher_error" | "monitor_stopped" | "monitor_needs_you" | "watcher_stale" | "closed_elsewhere"
   | "running" | "queued" | "checking" | "starting" | "interrupted" | "cancelled" | "stopped" | "done"
-  | "red_base" | "superseded" | "bug_first" | "issue_closed" | "user_limit" | "project_limit" | "parked" | "epic" | "owner_action" | "chore_late" | "sign_in";
+  | "red_base" | "superseded" | "bug_first" | "issue_closed" | "user_limit" | "project_limit" | "parked" | "epic" | "owner_action" | "chore_late" | "sign_in" | "home_changed";
 
 /** Which limit holds a queued job; `sign_in`: the Foundry has no AI sign-in. */
 export type QueueLimit = "concurrent" | "per_day" | "budget" | "project" | "workspace" | "workspace_budget" | "install_budget" | "sign_in";
@@ -62,7 +62,7 @@ export interface NextStep {
   cause?: FailureCause;
   /** A failed run explained: what, why, what was tried and the four options. */
   failure?: FailureSummary;
-  /** `monitor_needs_you`: the finding's evidence as plain lines, and its bug stories. Never in `text`. */
+  /** `monitor_needs_you`: the finding's evidence as plain lines, and its bug stories. `home_changed`: the changes. Never in `text`. */
   evidence?: string[];
   stories?: { issue: number; url?: string }[];
   /** The last check of the issue on GitHub failed and nothing is stored. */
@@ -223,9 +223,12 @@ export interface NextData {
   /** `failed`: what went wrong, and the suggested fix. */
   what?: string;
   fix?: string;
-  /** `monitor_needs_you`: the evidence lines and the bug stories of the finding. */
+  /** `monitor_needs_you`: the evidence lines and the bug stories of the finding. `home_changed`: the changes. */
   evidence?: string[];
   stories?: { issue: number; url?: string }[];
+  /** `home_changed`: one bounded sentence that names the repository and what changed, and the last run with changes. */
+  homeSummary?: string;
+  lastRun?: string;
 }
 
 export interface NextBase {
@@ -739,6 +742,15 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       w = WATCHERS;
       break;
     }
+    case "home_changed": {
+      who = "You";
+      why = d.homeSummary || "Tests changed the home folder or the Keychain, 3 runs in a row";
+      action = "Make the tests use a temporary home folder and a fake Keychain";
+      say = lowerFirst(action);
+      // not base.runId: the item stays when that run is archived
+      w = d.lastRun ? { label: "Run page", url: RUN_PAGE(d.lastRun) } : RUNS;
+      break;
+    }
     case "watcher_stale": {
       who = "Something is wrong";
       why = `The watcher for ${base.repo || "this repository"} has not checked since ${hhmm(d.lastCheck, d)}`;
@@ -875,7 +887,7 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
     ...(kind === "cancelled" && d.ended ? { ended: true as const } : {}),
     ...(kind === "approval" && d.final ? { final: true as const } : {}),
     ...(kind === "failed" && d.failure ? { failure: d.failure } : {}),
-    ...(kind === "monitor_needs_you" && d.evidence?.length ? { evidence: d.evidence } : {}),
+    ...((kind === "monitor_needs_you" || kind === "home_changed") && d.evidence?.length ? { evidence: d.evidence } : {}),
     ...(kind === "monitor_needs_you" && d.stories?.length ? { stories: d.stories } : {}),
   };
 }

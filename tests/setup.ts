@@ -22,6 +22,8 @@ writeFileSync(
 );
 chmodSync(standIn, 0o755);
 process.env.SCF_SECURITY_BIN = standIn;
+// No test looks at the real home folder: the home folder check of a test step gets an empty one (see tools/home-watch.mjs).
+process.env.SCF_WATCH_HOME = mkdtempSync(join(tmpdir(), "watch-home-"));
 // Keep tests away from the real ~/.claude-factory (config, hooks, learnings, locks) and notifications.
 process.env.FACTORY_HOME = mkdtempSync(join(tmpdir(), "factory-home-"));
 process.env.FACTORY_LOCK_DIR = join(process.env.FACTORY_HOME, "locks");
