@@ -96,6 +96,9 @@ function headCommit(run: Pick<RunSummary, "workdir" | "baseSha">): string | unde
 }
 
 export class RunRecorder {
+  /** True while nothing may be written: another process drives the run now (see engine/run-driver.ts). */
+  muted?: () => boolean;
+
   constructor(
     private readonly stream: EvidenceStream,
     private readonly runDir: string,
@@ -107,6 +110,7 @@ export class RunRecorder {
    * also given to telemetry, with the same time, even when the evidence stream has stopped.
    */
   private put(make: () => EvidenceEventBody | undefined, time?: string): boolean {
+    if (this.muted?.()) return false;
     let body: EvidenceEventBody | undefined;
     try {
       body = make();
@@ -277,6 +281,7 @@ export class RunRecorder {
         durationMs: Math.max(0, Math.round(rec.durationMs)),
         artifacts: this.logOf(rec),
         ...(test ? { test } : {}),
+        ...(rec.leftovers && rec.leftovers.stopped > 0 ? { leftovers: { stopped: rec.leftovers.stopped, programs: rec.leftovers.programs } } : {}),
       };
       return rec.ok ? { type: "step.completed", ...end } : { type: "step.failed", ...end };
     });

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runStep, type UpdateStep } from "../src/self-update-state.js";
-import { failingTests, markFinder, slotStep } from "../src/self-update-tests.js";
+import { configuredTestSlots, failingTests, markFinder, slotPostponed, slotStep } from "../src/self-update-tests.js";
 
 describe("failingTests", () => {
   it("reads FAIL lines with the file and the whole name", () => {
@@ -18,6 +18,18 @@ describe("failingTests", () => {
 
   it("reads × lines without the time and the retry note", () => {
     expect(failingTests("   × alone 12ms\n   × again (retry x2)\n   × plain\n")).toEqual(["alone", "again", "plain"]);
+  });
+
+  it("reads FAIL and × lines with a project label", () => {
+    for (const label of ["|main| ", "main  "]) {
+      const out = ` FAIL  ${label}tests/a.test.ts > adds\n × ${label}tests/a.test.ts > adds 3ms\n × ${label}tests/b.test.ts > other 2ms (retry x1)\n`;
+      expect(failingTests(out)).toEqual(["tests/a.test.ts > adds", "tests/b.test.ts > other"]);
+    }
+    expect(failingTests("\x1b[41m FAIL \x1b[49m \x1b[46m main \x1b[49m tests/a.test.ts > adds\n")).toEqual(["tests/a.test.ts > adds"]);
+  });
+
+  it("keeps a bare × name with two spaces as it was", () => {
+    expect(failingTests("   × adds  numbers 2ms\n")).toEqual(["adds  numbers"]);
   });
 
   it("does not add a × name that a FAIL name already has", () => {
@@ -93,21 +105,58 @@ describe("slotStep", () => {
     expect(s.cmd).toBe("node");
     expect(s.startMark).toMatch(/^scf-tests-start-[0-9a-f]{16}$/);
     expect(s.args).toEqual(["/t/test-env", "silence", "node", "/t/test-slot", "/d/test-slots", "sh", "-c", `echo ${s.startMark}; exec "$@"`, "sh", "npm", "test", "a b; rm"]);
-    expect(s.env).toEqual({ FACTORY_VAR_TEST_SLOTS: "2", FACTORY_TEST_SLOT_WAIT_SEC: "900", FACTORY_TEST_SLOT_POLL_MS: "2000", FACTORY_SELF_TEST_DIAGNOSE: "no" });
-    expect(s.waitMs).toBe(900_000);
+    expect(s.env).toEqual({ FACTORY_VAR_TEST_SLOTS: "2", FACTORY_TEST_SLOT_WAIT_SEC: "5400", FACTORY_TEST_SLOT_POLL_MS: "2000", FACTORY_TEST_SLOT_STRICT: "1", FACTORY_SELF_TEST_DIAGNOSE: "no" });
+    expect(s.waitMs).toBe(5_400_000);
     expect(s.timeoutMs).toBe(5);
     expect(s.name).toBe("test");
   });
 
   it("takes the slot settings", () => {
     const s = slotStep(step, { tool: "t", envTool: "e", slotsDir: "d", slots: 1, waitSec: 0, pollMs: 50, silenceSec: 3 });
-    expect(s.env).toEqual({ FACTORY_VAR_TEST_SLOTS: "1", FACTORY_TEST_SLOT_WAIT_SEC: "0", FACTORY_TEST_SLOT_POLL_MS: "50", FACTORY_SELF_TEST_DIAGNOSE: "no", FACTORY_TEST_SILENCE_SEC: "3" });
+    expect(s.env).toEqual({ FACTORY_VAR_TEST_SLOTS: "1", FACTORY_TEST_SLOT_WAIT_SEC: "0", FACTORY_TEST_SLOT_POLL_MS: "50", FACTORY_TEST_SLOT_STRICT: "1", FACTORY_SELF_TEST_DIAGNOSE: "no", FACTORY_TEST_SILENCE_SEC: "3" });
     expect(s.waitMs).toBe(0);
+  });
+
+  it("never passes a slot count that would skip the slot", () => {
+    for (const slots of [0, -1, 1.5, Number.NaN]) expect(slotStep(step, { tool: "t", envTool: "e", slotsDir: "d", slots }).env?.FACTORY_VAR_TEST_SLOTS, String(slots)).toBe("2");
   });
 
   it("makes a new mark each time", () => {
     const o = { tool: "t", envTool: "e", slotsDir: "d" };
     expect(slotStep(step, o).startMark).not.toBe(slotStep(step, o).startMark);
+  });
+});
+
+describe("configuredTestSlots", () => {
+  const watcher = (test_slots?: string, enabled = true) => ({ enabled, vars: test_slots === undefined ? {} : { test_slots } });
+
+  it("takes the smallest count of the enabled watchers, before the server's setting", () => {
+    expect(configuredTestSlots([watcher("3"), watcher("1"), watcher()], { FACTORY_VAR_TEST_SLOTS: "4" })).toBe(1);
+  });
+
+  it("ignores disabled watchers, 0 and what is not a whole number", () => {
+    const ignored = [watcher("1", false), watcher("0"), watcher("x"), watcher("1e3"), watcher("-1"), watcher("1.5"), {}];
+    expect(configuredTestSlots(ignored, { FACTORY_VAR_TEST_SLOTS: "4" })).toBe(4);
+    expect(configuredTestSlots([...ignored, watcher("5")], { FACTORY_VAR_TEST_SLOTS: "4" })).toBe(5);
+  });
+
+  it("is 2 without a usable setting, never 0", () => {
+    for (const v of ["0", "00", "x", ""]) expect(configuredTestSlots([watcher("0")], { FACTORY_VAR_TEST_SLOTS: v }), v).toBe(2);
+    expect(configuredTestSlots([], {})).toBe(2);
+  });
+});
+
+describe("slotPostponed", () => {
+  const r = { ok: false, code: 75, started: false };
+
+  it("is true when test-slot ended with 75 before the command started", () => {
+    expect(slotPostponed(r)).toBe(true);
+  });
+
+  it("is false for every other end", () => {
+    for (const other of [{ started: true }, { started: undefined }, { code: 1 }, { code: null }, { killed: true }, { timedOut: true }, { ok: true }]) {
+      expect(slotPostponed({ ...r, ...other }), JSON.stringify(other)).toBe(false);
+    }
   });
 });
 
@@ -118,6 +167,27 @@ describe("runStep with a start mark", () => {
     const r = await runStep({ name: "test", cmd: "sh", args: ["-c", script], startMark: "MARK", ...o }, tmpdir());
     return { ...r, ms: Date.now() - t0 };
   };
+
+  it("says how a step ended that never printed the mark", async () => {
+    const r = await run("exit 75", { timeoutMs: 5000, waitMs: 5000 });
+    expect(r).toMatchObject({ ok: false, code: 75, started: false });
+    expect(r.waitedMs).toBeGreaterThanOrEqual(0);
+    expect(slotPostponed(r)).toBe(true);
+  });
+
+  it("counts the time up to the mark as the wait", async () => {
+    const r = await run("sleep 0.3; echo MARK; exit 75", { timeoutMs: 5000, waitMs: 5000 });
+    expect(r).toMatchObject({ ok: false, code: 75, started: true });
+    expect(r.waitedMs).toBeGreaterThanOrEqual(250);
+    expect(slotPostponed(r)).toBe(false);
+  });
+
+  it("says nothing about a mark without one", async () => {
+    const r = await run("exit 0", { startMark: undefined });
+    expect(r.code).toBe(0);
+    expect(r).not.toHaveProperty("started");
+    expect(r).not.toHaveProperty("waitedMs");
+  });
 
   it("ends a hanging test run after its own limit", async () => {
     const r = await run("echo MARK; sleep 30", { timeoutMs: 300, waitMs: 20_000 });

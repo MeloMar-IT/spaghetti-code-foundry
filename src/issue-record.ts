@@ -1,5 +1,5 @@
 import type { RunSummary } from "./engine/state.js";
-import { nextStep, type NextBase, type NextData, type NextStep, type QueueLimit } from "./next-step.js";
+import { nextStep, queuedNext, type NextBase, type NextData, type NextStep, type QueuedFacts } from "./next-step.js";
 
 /** Where the record of an issue comes from, in the order they are tried. */
 export type IssueSource = "live" | "queued" | "hold" | "run" | "done" | "start";
@@ -11,7 +11,7 @@ export interface IssueRecordInput {
   /** The issue's run is running or queued. */
   live: boolean;
   /** A queued job of the issue (used when it has no run file yet). */
-  queuedJob?: { waitingFor?: string; behindPriority?: boolean; limit?: QueueLimit };
+  queuedJob?: QueuedFacts;
   /** The watcher's record for the issue (why it is not started, a question, a closed issue …). */
   hold?: NextStep;
   /** The issue carries the done label. */
@@ -30,7 +30,8 @@ export interface IssueRecordInput {
 export function issueRecord(i: IssueRecordInput): { source: IssueSource; next: NextStep } {
   if (i.run && i.live) return { source: "live", next: i.nextOf(i.run) };
   if (i.queuedJob && !i.run) {
-    return { source: "queued", next: nextStep(i.queuedJob.waitingFor ? "one_at_a_time" : i.queuedJob.limit ? "user_limit" : i.queuedJob.behindPriority ? "bug_first" : "queued", i.base, { ...i.data, blockingRun: i.queuedJob.waitingFor, userLimit: i.queuedJob.limit }) };
+    const qn = queuedNext(i.queuedJob);
+    return { source: "queued", next: nextStep(qn.kind, i.base, { ...i.data, blockingRun: i.queuedJob.waitingFor, userLimit: i.queuedJob.limit, ...qn.data }) };
   }
   if (i.hold) return { source: "hold", next: i.hold };
   if (i.run) return { source: "run", next: i.nextOf(i.run) };

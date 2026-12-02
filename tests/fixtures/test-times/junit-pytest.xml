@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<testsuites><testsuite name="pytest" errors="0" failures="1" skipped="1" tests="4" time="3.9">
+<testcase classname="tests.test_a" name="test_one" file="tests/test_a.py" line="1" time="0.25" />
+<testcase classname="tests.test_a" name="test_two" file="tests/test_a.py" line="5" time="0.5"><failure message="assert 1 == 2">boom</failure></testcase>
+<testcase classname="tests.test_b.TestB" name="test_three" file="tests/test_b.py" line="2" time="3.0" />
+<testcase classname="tests.test_c" name="test_four" file="tests/test_c.py" line="2" time="0.0"><skipped message="no" /></testcase>
+</testsuite></testsuites>

@@ -82,6 +82,8 @@ export interface MemoryWatchOptions {
   gapMs?: () => number;
   /** The resident memory in bytes. */
   read?: () => number;
+  /** How the memory is split up, in bytes. */
+  usage?: () => Pick<NodeJS.MemoryUsage, "heapUsed" | "external" | "arrayBuffers">;
   now?: () => Date;
   everyMs?: number;
   file?: string;
@@ -149,7 +151,19 @@ export class MemoryWatch {
       return;
     }
     this.seen = true;
+    this.sayUsage();
     this.unsaved = { at: s.at, limit_mb: limit, samples: this.kept.slice(-MEMORY_SAVED) };
+  }
+
+  /** One line at a growth, so a later look can tell heap growth from memory outside the heap. */
+  private sayUsage(): void {
+    try {
+      const u = (this.o.usage ?? (() => process.memoryUsage()))();
+      const mb = (bytes: number) => Math.round(bytes / 1_048_576);
+      this.say(`health: memory at the limit: heap ${mb(u.heapUsed)} MB, outside the heap ${mb(u.external)} MB, buffers ${mb(u.arrayBuffers)} MB`);
+    } catch {
+      // the growth counts without this line
+    }
   }
 
   /**

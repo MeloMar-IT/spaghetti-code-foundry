@@ -11,7 +11,7 @@ import { ConfigSchema } from "../src/config.js";
 import { SelfUpdater } from "../src/self-update.js";
 import { confirmStart, loadUpdateState, readVersion, saveUpdateState, startGuard } from "../src/self-update-state.js";
 import { buildStamp, RESTART_CODE, supervise, type StartGuard } from "../src/supervise.js";
-import { fixture, git, removeFixtures, sha7, STEPS, updater, V1, type Fx } from "./helpers/self-update.js";
+import { fixture, git, installV2, removeFixtures, sha7, STEPS, updater, V1, type Fx } from "./helpers/self-update.js";
 
 vi.setConfig({ testTimeout: 60_000 });
 
@@ -26,17 +26,6 @@ async function until(cond: () => boolean, ms = 10_000) {
 }
 
 afterEach(removeFixtures);
-
-/** Publishes v2, tests it while the queue is busy, then installs it. */
-async function installV2(f: Fx, files: Record<string, string> = { "app.txt": "v2\n" }) {
-  const v2 = f.publish(files);
-  const t = updater(f);
-  t.idle = false;
-  await t.u.tick(true);
-  t.idle = true;
-  await t.u.tick(true);
-  return { v2, t };
-}
 
 describe("self-update: the update path", () => {
   it("builds and tests first, installs when the queue is idle, and confirms the start", async () => {
@@ -167,9 +156,8 @@ describe("self-update: the update path", () => {
       const v1 = f.head();
       const bad = f.publish({ ...files, "app.txt": "v2\n" });
       const t = updater(f, { retryWaitMs: 0 });
-      const tries = stage === "test" ? 3 : 1;
-      for (let i = 0; i < tries; i++) await t.u.tick(true);
-      expect(f.state().failed).toMatchObject({ commit: bad, stage });
+      for (let i = 0; i < 3; i++) await t.u.tick(true);
+      expect(f.state().failed).toMatchObject({ commit: bad, stage, tries: 3 });
       expect(f.state().tested).toBeUndefined();
       expect(f.head()).toBe(v1);
       expect(f.dist()).toBe("v1");
@@ -178,7 +166,7 @@ describe("self-update: the update path", () => {
       expect(existsSync(f.stage)).toBe(false);
       expect(t.u.view().update?.text).toContain("The Foundry waits for a newer commit on main.");
       await t.u.tick(true);
-      expect(t.logs.filter((l) => l.includes("building and testing"))).toHaveLength(tries);
+      expect(t.logs.filter((l) => l.includes("building and testing"))).toHaveLength(3);
 
       const good = f.publish({ "build.sh": V1["build.sh"]!, "test.sh": "exit 0\n", "install.sh": V1["install.sh"]!, "app.txt": "v3\n" });
       await t.u.tick(true);
@@ -194,43 +182,6 @@ describe("self-update: the update path", () => {
     const t = updater(f, { retryWaitMs: 0 });
     for (let i = 0; i < 3; i++) await t.u.tick(true);
     expect(t.u.view().update?.text).toBe(`An update is waiting (${sha7(v2)}): its tests failed 3 times. The Foundry waits for a newer commit on main.`);
-  });
-
-  it("stages a newer commit when main moves while it waits for the runs", async () => {
-    const f = fixture();
-    const v2 = f.publish({ "app.txt": "v2\n" });
-    const t = updater(f);
-    t.idle = false;
-    await t.u.tick(true);
-    expect(f.state().tested?.commit).toBe(v2);
-    const v3 = f.publish({ "app.txt": "v3\n" });
-    t.idle = true;
-    await t.u.tick(true);
-    expect(f.state().tested?.commit).toBe(v3);
-    expect(f.dist()).toBe("v1");
-    expect(t.exits).toEqual([]);
-    expect(t.drained).toBe(1);
-    await t.u.tick(true);
-    expect(f.head()).toBe(v3);
-    expect(f.dist()).toBe("v3");
-    expect(t.exits).toEqual([RESTART_CODE]);
-  });
-
-  it("stages the replacement when main is force-pushed while it waits", async () => {
-    const f = fixture();
-    const v2 = f.publish({ "app.txt": "v2\n" });
-    const t = updater(f);
-    t.idle = false;
-    await t.u.tick(true);
-    const v2b = f.publish({ "app.txt": "v2b\n" }, { replace: true });
-    expect(v2b).not.toBe(v2);
-    t.idle = true;
-    await t.u.tick(true);
-    expect(f.state().tested?.commit).toBe(v2b);
-    expect(f.dist()).toBe("v1");
-    await t.u.tick(true);
-    expect(f.head()).toBe(v2b);
-    expect(f.dist()).toBe("v2b");
   });
 
   it("installs nothing, and restarts so the watchers start again, when GitHub cannot be read at idle", async () => {
@@ -264,10 +215,11 @@ describe("self-update: the update path", () => {
   it("stops a running step when the server stops, and removes a stale stage folder", async () => {
     const f = fixture();
     const mark = join(f.root, "marker");
-    const v2 = f.publish({ "test.sh": `sleep 1.5\ntouch ${mark}\n` });
+    const started = join(f.root, "started");
+    const v2 = f.publish({ "test.sh": `touch "${started}"\nsleep 1.5\ntouch ${mark}\n` });
     const t = updater(f);
     const round = t.u.tick(true);
-    await until(() => t.u.busy());
+    await until(() => existsSync(started));
     t.u.stop();
     await round;
     expect(t.u.busy()).toBe(false);
@@ -287,16 +239,16 @@ describe("self-update: the update path", () => {
   it("keeps secrets out of the record and the log", async () => {
     const f = fixture();
     f.publish({ "build.sh": 'echo "token=hunter2-secret"\nexit 1\n' });
-    const t = updater(f, { redact: (s) => s.replaceAll("hunter2-secret", "<hidden>") });
-    await t.u.tick(true);
+    const t = updater(f, { retryWaitMs: 0, redact: (s) => s.replaceAll("hunter2-secret", "<hidden>") });
+    for (let i = 0; i < 3; i++) await t.u.tick(true);
     expect(readFileSync(f.file, "utf8")).not.toContain("hunter2-secret");
     expect(t.logs.join("\n")).not.toContain("hunter2-secret");
     expect(f.state().failed?.lines?.join(" ")).toContain("hidden");
 
     const g = fixture();
     g.publish({ "build.sh": 'echo "token=hunter2-secret"\nexit 1\n' });
-    const s = updater(g, { redact: () => { throw new Error("store unreadable"); } });
-    await s.u.tick(true);
+    const s = updater(g, { retryWaitMs: 0, redact: () => { throw new Error("store unreadable"); } });
+    for (let i = 0; i < 3; i++) await s.u.tick(true);
     expect(g.state().failed?.lines).toEqual(["the output is not shown"]);
     expect(readFileSync(g.file, "utf8")).not.toContain("hunter2-secret");
   });
@@ -325,7 +277,7 @@ describe("self-update: going back", () => {
     await next.u.tick(true);
     expect(f.head()).toBe(v1);
     expect(next.exits).toEqual([]);
-    expect(next.u.view().update?.text).toBe(`An update is waiting (${sha7(v2)}): it did not start healthy and the Foundry went back to ${sha7(v1)}. The Foundry waits for a newer commit on main.`);
+    expect(next.u.view().update?.text).toBe(`An update is waiting (${sha7(v2)}): it did not start healthy and the Foundry went back to ${sha7(v1)}. The Foundry waits for a newer commit on main. Stop and start the Foundry once, so that it can try a failed start again. "scf update retry" tries it again.`);
   });
 
   it("goes back when the new version does not answer in time", async () => {
@@ -401,7 +353,7 @@ describe("self-update: going back", () => {
     expect(await confirm(stamp)).toBe(false); // HEAD is not the installed commit
     expect(f.state().pending).toBeDefined();
     saveUpdateState({ pending: { from: v1, to: v2, phase: "installed", stamp } }, f.file);
-    expect(await confirmStart("http://127.0.0.1:1", { stamp, log, dir: f.install, file: f.file, fetch: async () => false })).toBe(false); // no answer
+    expect(await confirmStart("http://127.0.0.1:1", { stamp, log, dir: f.install, file: f.file, fetch: async () => false, untilMs: 0 })).toBe(false); // no answer
     expect(f.state().pending).toBeDefined();
     expect(await confirm(stamp)).toBe(true);
   });
@@ -534,7 +486,7 @@ describe("self-update: readiness and the switch", () => {
     let enabled = true;
     const t = updater(f, { config: () => ({ enabled, repo: "acme/foundry" }) });
     const round = t.u.tick(true);
-    await until(() => t.u.busy());
+    await until(() => existsSync(f.stage));
     enabled = false;
     await round;
     expect(t.drained).toBe(0);
@@ -605,7 +557,7 @@ describe("self-update: the record", () => {
       await t.u.tick(true);
       expect(t.u.view().update).toEqual({ waiting: false, text: "Self-update is stopped: self-update.json in the data folder could not be read. Check the checkout (git status, git log), then delete the file." });
       expect(readFileSync(f.file, "utf8")).toBe(text);
-      expect(startGuard(() => {}, { file: f.file }).pending()).toBeUndefined();
+      expect(startGuard(() => {}, { file: f.file }).pending()).toBe("unknown");
     }
   });
 

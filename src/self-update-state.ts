@@ -4,37 +4,72 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { FACTORY_HOME } from "./flow/load.js";
+import { acquireLock, releaseLock } from "./home-migrate.js";
+import { claimStart, clearClaims, releaseClaim } from "./self-update-claim.js";
 import { markFinder } from "./self-update-tests.js";
 import { descendants, processTable, signalRows, type ProcRow } from "./steps/proc-tree.js";
 import { readSlotWaits, slotClock, slotWaitLimitMs } from "./steps/slot-waits.js";
-import type { PendingUpdate, StartGuard } from "./supervise.js";
+import { GRACE_MS, supervisorCode, type PendingUpdate, type SelfRestart, type StartGuard } from "./supervise.js";
 
 /**
  * The record of the self-update (`self-update.json` in the data folder) and what both the server and the supervisor do with it:
  * git calls, the install steps, going back to the previous version and confirming a healthy start.
  */
 
-/** How many times the tests of one commit run before the update is given up (the monitor files a story after the last). */
+/**
+ * How many times one commit is staged (set-up, install, build, tests) before the update is given up. The stages share the count.
+ * A bug story is filed per commit when the last try failed in the tests.
+ */
 export const TEST_TRIES = 3;
+/** How many times a commit may fail to start before it is blocked. */
+export const START_TRIES = 2;
+/** How long a change of the record waits for another process that is writing it. */
+const LOCK_WAIT_MS = 5_000;
 
 const Sha = z.string().regex(/^[0-9a-f]{40}$/);
 export const STAGES = ["install", "build", "test", "apply", "start"] as const;
 export type FailStage = (typeof STAGES)[number];
+/** The stages of staging that are tried again. "setup": the stage folder and its worktree. */
+export const RETRY_STAGES = ["setup", "install", "build", "test"] as const;
+export type RetryStage = (typeof RETRY_STAGES)[number];
 
 const StateSchema = z.object({
   /** An install that is not confirmed yet. */
   pending: z.object({ from: Sha, to: Sha, phase: z.enum(["apply", "installed"]), stamp: z.number().optional() }).optional(),
   /** The commit of main that built and passed its tests in the stage folder. */
   tested: z.object({ commit: Sha, at: z.string() }).optional(),
-  /** The test step failed; the same commit is tried again after a wait. */
-  retry: z.object({ commit: Sha, tries: z.number().int().min(1), at: z.string() }).optional(),
+  /**
+   * A staging step failed; the same commit is tried again after a wait. No `stage`: the tests failed.
+   * `mixed`: at least one try of this commit failed before the tests (no key: none did).
+   */
+  retry: z.object({ commit: Sha, tries: z.number().int().min(1), at: z.string(), stage: z.enum(RETRY_STAGES).optional(), mixed: z.boolean().optional() }).optional(),
   failed: z
     .object({
       commit: Sha, stage: z.enum(STAGES), back: Sha.optional(), backOk: z.boolean().optional(), lines: z.array(z.string().max(300)).max(5).optional(), at: z.string(),
       tries: z.number().int().optional(), tests: z.array(z.string().max(300)).max(20).optional(),
+      /** How often this commit failed to start. Absent on a `start` failure: once. */
+      startTries: z.number().int().min(1).optional(),
+      // `mixed`: the last try failed in the tests, an earlier one before them. `setup`: the last try failed at set-up (`stage` is then
+      // "install", so that an older supervisor can still read the record). No key: not the case.
+      mixed: z.boolean().optional(), setup: z.boolean().optional(),
     })
     .optional(),
+  /** `scf update retry` cleared a failed start or apply of this commit: only a supervisor that can guard it again may install it. */
+  needsSupervisor: Sha.optional(),
   updated: z.object({ from: Sha, to: Sha, at: z.string() }).optional(),
+  /** Commits whose tests failed for good, until (and after) their bug story is filed. No length limit here: a long list must not make the record broken. */
+  reports: z
+    .array(
+      z.object({
+        commit: Sha, at: z.string(), tries: z.number().int(), lines: z.array(z.string().max(300)).max(5).optional(), tests: z.array(z.string().max(300)).max(20).optional(),
+        /** As in `failed`: an earlier try failed before the tests. */
+        mixed: z.boolean().optional(),
+        /** Filing errors so far, and when it is tried again. */
+        errors: z.number().int().optional(), nextAt: z.string().optional(),
+        story: z.object({ repo: z.string(), issue: z.number().int(), url: z.string(), at: z.string() }).optional(),
+      }),
+    )
+    .optional(),
 });
 export type UpdateState = z.infer<typeof StateSchema>;
 
@@ -66,17 +101,45 @@ export function saveUpdateState(state: UpdateState, file = updateFile()): void {
   renameSync(tmp, file);
 }
 
-/** Changes the record. False (and nothing written) when the record is broken. */
-export function updateState(change: (s: UpdateState) => void, file = updateFile()): boolean {
-  const { state, broken } = loadUpdateState(file);
-  if (broken) return false;
-  change(state);
-  const clean = Object.fromEntries(Object.entries(state).filter(([, v]) => v !== undefined));
-  saveUpdateState(clean, file);
-  return true;
+/**
+ * Changes the record, under a lock: the server, the supervisor and the CLI do not overwrite each other. False (and nothing written)
+ * when the record is broken or `change` returns false. Throws (and writes nothing) when the lock cannot be taken within `waitMs`.
+ */
+export function updateState(change: (s: UpdateState) => void | boolean, file = updateFile(), waitMs = LOCK_WAIT_MS): boolean {
+  mkdirSync(dirname(file), { recursive: true });
+  const lock = `${file}.lock`;
+  if (!acquireLock(lock, waitMs)) throw new Error("the self-update record is locked by another process");
+  try {
+    const { state, broken } = loadUpdateState(file);
+    if (broken || change(state) === false) return false;
+    const clean = Object.fromEntries(Object.entries(state).filter(([, v]) => v !== undefined));
+    saveUpdateState(clean, file);
+    return true;
+  } finally {
+    releaseLock(lock);
+  }
 }
 
 export const short = (sha: string): string => sha.slice(0, 7);
+
+export const MAX_REPORTS = 20;
+
+/**
+ * Notes that a bug story is owed for `f`: only for tests that failed for good, once per commit. Assigns a new list only when it
+ * adds one. Above MAX_REPORTS, the oldest reported entries go; an unreported one is never dropped, so the list may be longer.
+ */
+export function addReport(s: UpdateState, f: UpdateState["failed"]): void {
+  if (!f || f.stage !== "test" || (f.tries ?? 0) < TEST_TRIES || f.backOk === false) return;
+  if (s.reports?.some((r) => r.commit === f.commit)) return;
+  const list: NonNullable<UpdateState["reports"]> = [
+    ...(s.reports ?? []),
+    { commit: f.commit, at: f.at, tries: f.tries!, ...(f.lines ? { lines: f.lines } : {}), ...(f.tests ? { tests: f.tests } : {}), ...(f.mixed ? { mixed: true } : {}) },
+  ];
+  for (let reported = list.findIndex((r) => r.story); list.length > MAX_REPORTS && reported >= 0; reported = list.findIndex((r) => r.story)) {
+    list.splice(reported, 1);
+  }
+  s.reports = list;
+}
 
 // ---- git ----
 
@@ -184,10 +247,25 @@ function stepEnv(): NodeJS.ProcessEnv {
   return { ...env, CI: "1" };
 }
 
+export interface StepResult {
+  ok: boolean;
+  output: string;
+  killed?: boolean;
+  timedOut?: true;
+  /** The exit code (null: ended by a signal); not there when the step could not be started. */
+  code?: number | null;
+  /** With a start mark: whether the step printed it. */
+  started?: boolean;
+  /** With a start mark: the time from the start of the step to the mark, or to its end when the mark never came. */
+  waitedMs?: number;
+}
+
 /** Runs a step in its own process group. Never throws. `output` is the tail of stdout and stderr. */
-export function runStep(step: UpdateStep, cwd: string): Promise<{ ok: boolean; output: string; killed?: boolean; timedOut?: true }> {
+export function runStep(step: UpdateStep, cwd: string): Promise<StepResult> {
   return new Promise((done) => {
     const mark = killed;
+    const spawnedAt = Date.now();
+    let markedAt: number | undefined;
     let output = "";
     let child: ChildProcess;
     const runWaitDir = step.waitDir ? newRunWaitDir(step.waitDir) : undefined;
@@ -200,7 +278,7 @@ export function runStep(step: UpdateStep, cwd: string): Promise<{ ok: boolean; o
       });
     } catch (e) {
       if (runWaitDir) rmSync(runWaitDir, { recursive: true, force: true });
-      return done({ ok: false, output: String((e as Error).message) });
+      return done({ ok: false, output: String((e as Error).message), ...(step.startMark ? { started: false, waitedMs: 0 } : {}) });
     }
     running.add(child);
     const take = (b: Buffer) => { output = (output + b.toString()).slice(-20_000); };
@@ -225,12 +303,11 @@ export function runStep(step: UpdateStep, cwd: string): Promise<{ ok: boolean; o
     };
     deadline(finder ? (step.waitMs ?? 0) + own : own);
     if (finder) {
-      let started = false;
       child.stdout?.on("data", (b: Buffer) => {
         const text = finder.push(b.toString());
         if (text) output = (output + text).slice(-20_000);
-        if (!started && finder.found()) {
-          started = true;
+        if (markedAt === undefined && finder.found()) {
+          markedAt = Date.now();
           clearTimeout(timer);
           deadline(own);
         }
@@ -239,16 +316,20 @@ export function runStep(step: UpdateStep, cwd: string): Promise<{ ok: boolean; o
       child.stdout?.on("data", take);
     }
     child.stderr?.on("data", take);
-    const end = (ok: boolean, extra = "") => {
+    const end = (ok: boolean, extra = "", code?: number | null) => {
+      const waited = finder ? { started: markedAt !== undefined, waitedMs: (markedAt ?? Date.now()) - spawnedAt } : {};
       if (finder) output = (output + finder.rest()).slice(-20_000);
       if (step.slotsDir && child.pid) freeSlots(step.slotsDir, [child.pid, ...(killedBelow.get(child) ?? [])]);
       clearTimeout(timer);
       running.delete(child);
       if (runWaitDir) rmSync(runWaitDir, { recursive: true, force: true });
-      done({ ok, output: output + extra, ...(killed !== mark ? { killed: true } : {}), ...(timedOut && !ok ? { timedOut: true as const } : {}) });
+      done({
+        ok, output: output + extra, ...(killed !== mark ? { killed: true } : {}), ...(timedOut && !ok ? { timedOut: true as const } : {}),
+        ...(code !== undefined ? { code } : {}), ...waited,
+      });
     };
     child.on("error", (e) => end(false, `\n${e.message}`));
-    child.on("close", (code) => end(code === 0));
+    child.on("close", (code) => end(code === 0, "", code));
   });
 }
 
@@ -322,7 +403,11 @@ export async function rollBack(o: RollBackOptions): Promise<boolean> {
     if (!p) return false;
     const { from, to } = p;
     // a cut-off go-back is finished at the next start
-    updateState((s) => { s.pending = { ...(s.pending ?? p!), from, to, phase: "apply" }; }, file);
+    try {
+      updateState((s) => { s.pending = { ...(s.pending ?? p!), from, to, phase: "apply" }; }, file);
+    } catch {
+      o.log("the self-update record could not be written"); // going back matters more
+    }
     o.log(`${CAUSE[o.why]}; going back to ${short(from)}`);
 
     let refused: string | undefined;
@@ -344,12 +429,17 @@ export async function rollBack(o: RollBackOptions): Promise<boolean> {
     const backOk = !refused;
     try {
       updateState((s) => {
+        const stage: FailStage = o.why === "apply" || o.why === "interrupted" ? "apply" : "start";
+        const before = s.failed?.commit === to && s.failed.stage === "start" ? (s.failed.startTries ?? 1) : 0;
+        const startTries = stage === "start" ? before + 1 : undefined;
+        // after a first failed start the build stays tested: it is installed again once the machine is calm
+        if (!(startTries !== undefined && startTries < START_TRIES && backOk && s.tested?.commit === to)) s.tested = undefined;
         s.pending = undefined;
-        s.tested = undefined;
         if (s.updated?.to === to) s.updated = undefined;
         s.failed = {
           commit: to,
-          stage: o.why === "apply" || o.why === "interrupted" ? "apply" : "start",
+          stage,
+          ...(startTries !== undefined ? { startTries } : {}),
           back: from,
           backOk,
           ...(o.lines?.length ? { lines: o.lines.slice(0, 5) } : {}),
@@ -378,39 +468,124 @@ export interface ConfirmOptions {
   file?: string;
   /** For tests: true when the server answers. */
   fetch?: (url: string) => Promise<boolean>;
+  /** How long it keeps asking (default 600 000, the longest a supervisor waits). There is always at least one probe. */
+  untilMs?: number;
+  /** The wait between two tries (default 5 000). */
+  everyMs?: number;
+  /** For tests: the wait itself. */
+  sleep?: (ms: number) => Promise<void>;
+  /** The least time left once an unreadable record can be read again (default GRACE_MS). */
+  graceMs?: number;
+  /** Under a guarding supervisor: an unreadable record does not end the call. */
+  waitForRecord?: boolean;
+  /** Called each time the record shows an unconfirmed install, before anything else happens with it. */
+  onPending?: () => void;
+  /** Called when a readable record has no unconfirmed install: there is nothing left to confirm. */
+  onCleared?: () => void;
 }
+
+const pause = (ms: number) => new Promise<void>((r) => void setTimeout(r, ms).unref());
+
+/** True when the record can be read and shows an install that waits for confirmation. */
+export const startAwaitsConfirm = (file = updateFile()): boolean => loadUpdateState(file).state.pending?.phase === "installed";
 
 /**
  * Called by the server once it listens: when it is the build of an install that is waiting for confirmation, clears the
- * record's `pending` and writes `updated`. Every other case logs one fixed line and leaves the record alone.
+ * record's `pending` and writes `updated`. It asks again until `untilMs` is over, while the record holds the same pending install.
+ * Every other case logs a fixed line and leaves the record alone. True only when the record was written.
  */
 export async function confirmStart(url: string, o: ConfirmOptions): Promise<boolean> {
   try {
     const file = o.file ?? updateFile();
-    const { state, broken } = loadUpdateState(file);
-    if (broken) return o.log("self-update: the record could not be read; the start is not confirmed"), false;
-    const p = state.pending;
-    if (!p) return false;
-    if (p.phase !== "installed") return o.log("self-update: the install is not finished; the start is not confirmed"), false;
-    if ((await headOf(o.dir ?? foundryDir())) !== p.to) return o.log("self-update: the checkout is not at the installed commit; the start is not confirmed"), false;
-    if (p.stamp !== o.stamp) return o.log("self-update: this is not the build that was installed; the start is not confirmed"), false;
     const answer = o.fetch ?? ((u: string) => fetch(u, { signal: AbortSignal.timeout(5000) }).then((r) => r.ok));
-    if (!(await answer(`${url.replace(/\/$/, "")}/api/ready`).catch(() => false))) return o.log("self-update: the server did not answer; the start is not confirmed"), false;
-    updateState((s) => {
-      s.pending = undefined;
-      s.failed = undefined;
-      s.tested = undefined;
-      s.updated = { from: p.from, to: p.to, at: new Date().toISOString() };
-    }, file);
-    o.log(`self-update: now running ${short(p.to)}`);
-    return true;
+    const wait = () => (o.sleep ?? pause)(o.everyMs ?? 5_000);
+    const said = new Set<string>();
+    const once = (m: string) => {
+      if (!said.has(m)) o.log(`self-update: ${m}`);
+      said.add(m);
+    };
+    const stop = (why: string) => (o.log(`self-update: ${why}; the start is not confirmed`), false);
+    let end = Date.now() + (o.untilMs ?? 600_000);
+    let unknown = false;
+    let probed = false; // the first probe happens whatever the time says
+    let why = "the server did not answer"; // what the last try failed on
+    for (;;) {
+      const { state, broken } = loadUpdateState(file);
+      if (broken) {
+        if (!o.waitForRecord) return stop("the record could not be read");
+        once("the record could not be read; waiting for it before the start is confirmed");
+        unknown = true; // the time cannot run out here
+        await wait();
+        continue;
+      }
+      if (unknown) end = Math.max(end, Date.now() + (o.graceMs ?? GRACE_MS));
+      unknown = false;
+      const p = state.pending;
+      if (!p) {
+        o.onCleared?.();
+        return false;
+      }
+      if (p.phase !== "installed") return stop("the install is not finished");
+      o.onPending?.();
+      if ((await headOf(o.dir ?? foundryDir())) !== p.to) return stop("the checkout is not at the installed commit");
+      if (p.stamp !== o.stamp) return stop("this is not the build that was installed");
+      if (probed && Date.now() >= end) return stop(why);
+      probed = true;
+      why = "the server did not answer";
+      if (!(await answer(`${url.replace(/\/$/, "")}/api/ready`).catch(() => false))) {
+        if (Date.now() >= end) return stop(why);
+        once(`${why}; asking again`);
+        await wait();
+        continue;
+      }
+      // from here to the write there is no await: the record, the claim and the write belong together
+      const now = loadUpdateState(file);
+      if (now.broken) {
+        probed = false; // probe again once the record is back
+        continue;
+      }
+      const same = (q: UpdateState["pending"]) => q?.to === p.to && q.phase === "installed" && q.stamp === p.stamp;
+      if (!now.state.pending) {
+        o.onCleared?.();
+        return false;
+      }
+      if (!same(now.state.pending)) return stop("the install changed");
+      if (!claimStart(file, p, "confirm")) return stop("the time to confirm has passed");
+      let written = false;
+      let other = false; // another process changed the record before the lock was taken
+      try {
+        written = updateState((s) => {
+          if (!same(s.pending)) {
+            other = true;
+            return false;
+          }
+          s.pending = undefined;
+          s.failed = undefined;
+          s.tested = undefined;
+          if (s.needsSupervisor === p.to) s.needsSupervisor = undefined;
+          s.updated = { from: p.from, to: p.to, at: new Date().toISOString() };
+        }, file);
+      } catch {
+        // locked or not writable: asked again below
+      }
+      if (written) {
+        o.log(`self-update: now running ${short(p.to)}`);
+        return true;
+      }
+      releaseClaim(file, p);
+      if (other) continue; // the top of the loop reads what is there now
+      why = "the record could not be written";
+      if (Date.now() >= end) return stop(why);
+      once(`${why}; asking again`);
+      await wait();
+    }
   } catch {
     return false;
   }
 }
 
 /** What the supervisor uses to guard the start of a new version. */
-export function startGuard(log: (m: string) => void, o: { dir?: string; file?: string; steps?: UpdateStep[]; healthMs?: number; pollMs?: number } = {}): StartGuard {
+export function startGuard(log: (m: string) => void, o: { dir?: string; file?: string; steps?: UpdateStep[] } & Pick<StartGuard, "healthMs" | "pollMs" | "graceMs" | "load" | "loadStepMs" | "maxHealthMs"> = {}): StartGuard {
   let warned = false;
   return {
     pending: () => {
@@ -418,12 +593,33 @@ export function startGuard(log: (m: string) => void, o: { dir?: string; file?: s
       if (broken) {
         if (!warned) log("self-update: self-update.json could not be read; self-update is stopped until a person checks the checkout");
         warned = true;
-        return undefined;
+        return "unknown";
       }
       return state.pending;
     },
     rollBack: (why, p) => rollBack({ why, pending: p, log, dir: o.dir, file: o.file, steps: o.steps }),
+    claimTimeout: (p) => claimStart(o.file ?? updateFile(), p, "timeout"),
+    reset: () => clearClaims(o.file ?? updateFile()),
+    ...(o.graceMs !== undefined ? { graceMs: o.graceMs } : {}),
     ...(o.healthMs !== undefined ? { healthMs: o.healthMs } : {}),
     ...(o.pollMs !== undefined ? { pollMs: o.pollMs } : {}),
+    ...(o.load ? { load: o.load } : {}),
+    ...(o.loadStepMs !== undefined ? { loadStepMs: o.loadStepMs } : {}),
+    ...(o.maxHealthMs !== undefined ? { maxHealthMs: o.maxHealthMs } : {}),
+  };
+}
+
+/** What the supervisor uses to start its own new code: the version of that code, and whether the record allows it. */
+export function selfRestart(o: { dir?: string; file?: string } = {}): SelfRestart {
+  const dir = o.dir ?? foundryDir();
+  const dist = o.dir ? join(o.dir, "dist") : dirname(fileURLToPath(import.meta.url));
+  return {
+    code: () => supervisorCode(dist),
+    commit: () => readVersion(dir)?.commit,
+    // pending() is not enough: it hides a broken record, and a go-back that failed clears `pending` too
+    mayRenew: () => {
+      const { state, broken } = loadUpdateState(o.file);
+      return !broken && !state.pending && state.failed?.backOk !== false;
+    },
   };
 }

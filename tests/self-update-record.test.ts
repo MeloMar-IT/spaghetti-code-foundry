@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { UpdateStep } from "../src/self-update-state.js";
-import { detectTestCmd, passedBefore, pinsTests, sameTests, testedKey } from "../src/self-update-tests.js";
+import { detectTestCmd, judgeTestCmd, passedBefore, releaseRecord, sameTests, testedDir, testedKey, updaterCmds, watcherTestCmds } from "../src/self-update-tests.js";
 
 const dirs: string[] = [];
 const make = (files: Record<string, string> = {}) => {
@@ -78,7 +78,7 @@ describe("passedBefore", () => {
   });
 });
 
-describe("detectTestCmd and pinsTests", () => {
+describe("detectTestCmd", () => {
   const pkg = { "package.json": '{"scripts":{"test":"x"}}', "package-lock.json": "{}" };
 
   it("reads what tools/detect-commands prints", async () => {
@@ -93,18 +93,92 @@ describe("detectTestCmd and pinsTests", () => {
     const tool = join(make({ "t.sh": "echo a\necho b\n" }), "t.sh");
     expect(await detectTestCmd(make(), tool)).toBeUndefined();
   });
+});
 
-  it("pinsTests: false when nothing is pinned, true on any mention or on a file that cannot be read", () => {
-    const cfg = (c: string) => make({ ".claude-factory/config.yaml": c });
-    expect(pinsTests(make())).toBe(false);
-    expect(pinsTests(cfg("vars: { lint_cmd: x }\n"))).toBe(false);
-    expect(pinsTests(make({ ".claude-factory": "file" }))).toBe(false);
-    for (const c of ['test_cmd: "true"\n', "vars:\n  test_cmd: npm ci && npm test\n", 'vars: { test_cmd: "npm test" }\n', '"test_cmd": npm test\n', "test_cmd: auto\n"]) {
-      expect(pinsTests(cfg(c)), c).toBe(true);
+describe("judgeTestCmd", () => {
+  const step: UpdateStep = { name: "test", cmd: "npm", args: ["test"] };
+  const OWN = "not the updater's test step nor the project's test command";
+  const NOT_FULL = "it does not run the full test suite";
+
+  it("accepts the updater's own step, configured or not", () => {
+    for (const c of ["npm test", "npm ci && npm test"]) expect(judgeTestCmd(step, c, []), c).toEqual({ ok: true });
+  });
+
+  it("accepts a configured command that only adds an install or a build", () => {
+    for (const c of ["npm ci && npm run build && npm test", "npm ci --no-audit --no-fund && npm run build && npm test", "npm install --silent && npm test",
+      "npm run build && npm test", "npm ci && npm test && npm run build"]) {
+      expect(judgeTestCmd(step, c, [c]), c).toEqual({ ok: true });
     }
+  });
+
+  it("refuses every other configured command", () => {
+    for (const c of ["true", "exit 0", "npm test -- a.test.ts", "npm test || true", "cd x && npm test", "npm test && npm test", "npm run build",
+      "npm ci && npm install && npm run build && npm run build && npm test", "npm ci -- x && npm test", "npm install left-pad && npm test",
+      "npm ci --prefix=x && npm test", "npm run lint && npm test", "npm run build; npm test", "npm run build&&npm test", " npm test ", "npm test | cat"]) {
+      expect(judgeTestCmd(step, c, [c]), c).toEqual({ ok: false, why: NOT_FULL });
+    }
+  });
+
+  it("refuses a command that is neither the step nor configured, and an empty one", () => {
+    expect(judgeTestCmd(step, "npm run build && npm test", [])).toEqual({ ok: false, why: OWN });
+    expect(judgeTestCmd(step, "true", ["npm test -x"])).toEqual({ ok: false, why: OWN });
+    expect(judgeTestCmd(step, "", [""])).toEqual({ ok: false, why: "no test command" });
+    expect(judgeTestCmd(step, undefined, [])).toEqual({ ok: false, why: "no test command" });
+    expect(judgeTestCmd(undefined, "npm test", [])).toEqual({ ok: false, why: "no test command" });
+  });
+
+  it("trusts nothing for a step with a part that is not plain text", () => {
+    const unsafe: UpdateStep = { name: "test", cmd: "sh", args: ["-c", "npm test"] };
+    expect(updaterCmds(unsafe)).toEqual([]);
+    expect(judgeTestCmd(unsafe, "sh -c npm test", ["sh -c npm test"])).toEqual({ ok: false, why: NOT_FULL });
+    expect(updaterCmds(step)).toEqual(["npm test", "npm ci && npm test"]);
+  });
+});
+
+describe("releaseRecord", () => {
+  const step: UpdateStep = { name: "test", cmd: "npm", args: ["test"] };
+  const tree = "0123456789abcdef0123456789abcdef01234567";
+  const put = (d: string, cmd: string, content = `run r1, 2026-01-01T00:00Z, tree ${tree}\n`) => writeFileSync(join(d, testedKey(tree, cmd)), content);
+
+  it("gives each reason", () => {
     const d = make();
-    mkdirSync(join(d, ".claude-factory", "config.yaml"), { recursive: true });
-    expect(pinsTests(d)).toBe(true);
+    expect(releaseRecord(d, "nope", step, ["npm test"], [])).toEqual({ why: "the tree of this commit is not known" });
+    expect(releaseRecord(d, tree, step, [], [])).toEqual({ why: "no test command is known for this code" });
+    expect(releaseRecord(d, tree, step, ["npm test"], [])).toEqual({ why: "no record for this tree" });
+    put(d, "true");
+    expect(releaseRecord(d, tree, step, ["npm test", "true"], ["true"]))
+      .toEqual({ why: "record made with another command: true (it does not run the full test suite)" });
+    expect(releaseRecord(d, tree, step, null as never, [])).toEqual({ why: "the record could not be read" });
+  });
+
+  it("takes an accepted record even after a refused one", () => {
+    const d = make();
+    put(d, "true");
+    put(d, "npm ci && npm test");
+    expect(releaseRecord(d, tree, step, ["true", "npm ci && npm test"], ["true"])).toEqual({ by: "run r1, 2026-01-01T00:00Z" });
+  });
+
+  it("takes neither form of a story record", () => {
+    for (const content of ["run s1, 2026-01-01T00:00Z\n", `run s1, 2026-01-01T00:00Z, checked ${tree}\n`]) {
+      const d = make();
+      put(d, "npm test", content);
+      expect(releaseRecord(d, tree, step, ["npm test"], []), content).toEqual({ why: "no record for this tree" });
+    }
+  });
+});
+
+describe("watcherTestCmds and testedDir", () => {
+  const w = (github_repo: string, test_cmd?: string) => ({ github_repo, vars: (test_cmd === undefined ? {} : { test_cmd }) as Record<string, string> });
+
+  it("gives the distinct usable test commands of the repository's watchers", () => {
+    const watchers = [w("acme/foundry", "npm test"), w("Acme/Foundry.git", "make"), w("acme/foundry", "npm test"), w("acme/other", "no"), w("", "no"),
+      w("acme/foundry"), w("acme/foundry", ""), w("acme/foundry", "auto"), w("acme/foundry", "a\nb"), w("acme/foundry", "a\rb"), w("acme/foundry", "x".repeat(1001))];
+    expect(watcherTestCmds(watchers, "acme/foundry")).toEqual(["npm test", "make"]);
+    expect(watcherTestCmds(watchers, undefined)).toEqual([]);
+  });
+
+  it("is tested-v2 in the data folder", () => {
+    expect(testedDir()).toBe(join(process.env.FACTORY_HOME!, "tested-v2"));
   });
 });
 

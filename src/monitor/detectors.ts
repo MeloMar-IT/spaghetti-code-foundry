@@ -1,6 +1,6 @@
 import type { MonitorConfig, WatcherConfig } from "../config.js";
 import type { DurationHistory } from "../estimate.js";
-import type { RunSummary } from "../engine/state.js";
+import type { RunLeftovers, RunSummary } from "../engine/state.js";
 import { cleanLine, errorKind, explainError, GITHUB_LIMIT_RE, NOT_EXPLAINED } from "../errors.js";
 import { classifyFailure, failedIndex } from "../failure.js";
 import type { RateReading } from "../github.js";
@@ -13,7 +13,9 @@ import type { SelfTests } from "../self-tests.js";
 import type { Evidence, FindingInput, Severity } from "./findings.js";
 import type { MeasureOwner } from "./measures.js";
 import type { RepairClass } from "./repairs.js";
+import type { RepairSubject } from "./repair-state.js";
 import type { EvidenceState, MeasuredRun } from "./slo-input.js";
+import type { TestTimeSample } from "./test-times.js";
 
 export interface LogLine { at: string; text: string }
 
@@ -52,6 +54,8 @@ export interface DetectorInput {
   issueLists?: IssueListInput[];
   /** Set while the server waits to restart. */
   restart?: { why: "new_version" | "data_folder" | "settings" | "health"; since: string };
+  /** test-times reports of runs on monitor.report_to in the last 7 days; undefined: not known (then nothing is judged). */
+  testTimes?: TestTimeSample[];
   /** Usual step times from older succeeded runs. */
   history?: DurationHistory;
   /** The record of the self-update (`broken`: it could not be read). */
@@ -62,6 +66,10 @@ export interface DetectorInput {
   measures?: MeasuredRun[];
   /** The evidence files of the runs that ended within the SLO windows. */
   evidence?: EvidenceState[];
+  /** How often in a row the repair of each thing failed (see repair-state.ts). */
+  repairs?: RepairSubject[];
+  /** Every ended run whose tests were checked for processes left behind, of any age: "in a row" is not bound to a time window. */
+  testRuns?: ({ repo: string } & RunLeftovers)[];
   /** The times of the full runs of the Foundry's own tests, and its load-sensitive test files. */
   selfTests?: SelfTests;
 }
@@ -100,6 +108,8 @@ export interface Detector {
   description: string;
   /** auto: the Foundry fixes it alone; ask: it asks the owner first. */
   repair: RepairClass;
+  /** Required for class `ask`: one sentence, the change the bug story would make. */
+  ask?: string;
   run(input: DetectorInput): FindingInput[];
   slo?: Slo;
 }
@@ -336,6 +346,7 @@ const selfUpdate: Detector = {
   name: "self-update",
   repair: "ask",
   description: "A self-update failed, could not go back, or its record cannot be read. The Foundry then keeps running an old version, or self-update is stopped until a person checks the checkout.",
+  ask: "Find why the update failed and repair the checkout or the failing tests, so the next self-update installs.",
   run({ update }) {
     if (!update) return [];
     if (update.broken) {
@@ -352,14 +363,17 @@ const selfUpdate: Detector = {
     if (!f) return [];
     const sha = f.commit.slice(0, 7);
     if (f.stage === "test" && (f.tries ?? 0) >= TEST_TRIES && f.backOk !== false) {
-      // The third failed try of one commit: one finding (and so one story) per commit.
+      // The third failed try of one commit, in the tests: one finding (and so one story) per commit.
+      // `mixed`: an earlier try failed before the tests, so the tests did not fail every time.
       return [{
         detector: "self-update",
         fingerprint: `self-update|test|${f.commit}`,
         severity: "major",
-        summary: `The tests of ${sha} failed ${f.tries} times; the old version keeps running.`,
+        summary: f.mixed
+          ? `The update to ${sha} was given up after ${f.tries} tries; the last one failed in the tests; the old version keeps running.`
+          : `The tests of ${sha} failed ${f.tries} times; the old version keeps running.`,
         evidence: {
-          counts: { failed_tries: f.tries ?? TEST_TRIES }, times: [f.at], steps: ["test"], lines: f.lines ?? [], commit: f.commit,
+          counts: { [f.mixed ? "update_tries" : "failed_tries"]: f.tries ?? TEST_TRIES }, times: [f.at], steps: ["test"], lines: f.lines ?? [], commit: f.commit,
           ...(f.tests?.length ? { tests: f.tests.slice(0, 20) } : {}),
         },
         about: "foundry",
@@ -368,7 +382,7 @@ const selfUpdate: Detector = {
     const [severity, summary]: [Severity, string] =
       f.backOk === false ? ["critical", `The update to ${sha} failed and the Foundry could not go back to the version before it; the checkout must be repaired by hand.`]
       : f.stage === "start" ? ["critical", `The update to ${sha} did not start healthy; the Foundry went back to the version before it.`]
-      : ["major", `The update to ${sha} failed at ${f.stage}; the old version keeps running.`];
+      : ["major", `The update to ${sha} failed at ${f.setup ? "set-up" : f.stage}; the old version keeps running.`];
     return [{
       detector: "self-update",
       fingerprint: `self-update|${f.stage}`,
@@ -379,6 +393,8 @@ const selfUpdate: Detector = {
     }];
   },
 };
+
+export { selfUpdate as selfUpdateDetector };
 
 /** How long a growth that the bug stories took over is still shown. */
 const MEMORY_SHOWN_MS = 24 * HOUR;

@@ -12,7 +12,8 @@ import type { Scheduler } from "../queue/scheduler.js";
 import { markAutoDemotions, runAutoDemotions } from "../governance/auto-demote.js";
 import { appendLiveLog } from "../engine/state.js";
 import { allLockRoots } from "../engine/running.js";
-import { ownerRepo, runDetectors, type ActiveRun, type AreaLock, type DetectorLike, type DetectorInput, type LogLine, type WaitingUnlisted } from "./detectors.js";
+import { detectAll, repairBlind } from "./blind.js";
+import { ownerRepo, type ActiveRun, type AreaLock, type DetectorLike, type DetectorInput, type LogLine, type WaitingUnlisted } from "./detectors.js";
 import { loadUpdateState, type UpdateState } from "../self-update-state.js";
 import { loadMemoryRecord, markMemoryHanded, type MemoryRecord } from "../memory-watch.js";
 import { loadSelfTests, type SelfTests } from "../self-tests.js";
@@ -21,14 +22,17 @@ import { checkFixes, fixCommitOf, fixRunsOf, type FixEvent } from "./fix.js";
 import { findingsFile, loadFindings, readFindings, type Finding, mergeFindings, saveFindings } from "./findings.js";
 import { describeEntry, inQuietTime, loadGuard, openBreaker, storiesState, writeLog, type Loaded } from "./guard.js";
 import { activeMutes, expireMutes, muteFor } from "./mutes.js";
-import { bugStoryFixFailed, recordRepair } from "./repair-log.js";
+import { bugStoryFixFailed, recordRepair, repairsSince } from "./repair-log.js";
+import { openRepairSubjects, pruneRepairSubjects, reconcileRepairs, readRepairSubjects, REPAIR_FAILED, repairedSubjects, repairStateFile } from "./repair-state.js";
 import type { Reporter, StoryNowResult } from "./report.js";
 import { withStory } from "./state.js";
 import { SloInputCache, sloLookbackHours } from "./slo-input.js";
 import { markerHash } from "./story.js";
-import { ALL_DETECTORS } from "./work-detectors.js";
+import { adoptUpdateStories } from "./update-story.js";
+import { ALL_DETECTORS, isAskDetector } from "./work-detectors.js";
 import { chainLists } from "./chains.js";
 import { newestSlotWait } from "../steps/slot-waits.js";
+import { collectTestTimes, readTestTimesFile, type TestTimeSample } from "./test-times.js";
 import { unlistedCandidates, UnlistedTracker, type RunState } from "./unlisted.js";
 
 export interface MonitorDeps {
@@ -74,6 +78,8 @@ const YIELD_EVERY = 25;
 /** A run of a story that cannot be read is tried this many times before it is given up for the fix commit. */
 const READ_TRIES = 3;
 const HOUR = 3_600_000;
+/** The repair log is read this far back for the repairs the state could not count (see repair-state.ts). */
+const REPAIR_WINDOW_MS = 30 * 24 * HOUR;
 /** How many succeeded runs make the usual step times (as many as the estimates read). */
 export const USUAL_RUNS = 500;
 const MAX_LOCKS = 500;
@@ -97,6 +103,18 @@ export function lastLogWrite(runDir: string): string | undefined {
   // a step that waits for a test slot is alive: test-slot touches its wait file at least every 5 s
   newest = Math.max(newest, newestSlotWait(runDir));
   return newest ? new Date(Math.round(newest)).toISOString() : undefined;
+}
+
+/**
+ * The ended runs whose tests were checked for processes left behind, with their GitHub repository. Made from the run list, so
+ * no run is loaded and no look-back applies. A cancelled or unfinished run says nothing.
+ */
+export function testRunsOf(briefs: RunBrief[]): NonNullable<DetectorInput["testRuns"]> {
+  return briefs.flatMap((b) => {
+    if (!b.testLeftovers || isRefinementRun(b.source) || !["succeeded", "failed", "stopped"].includes(b.status)) return [];
+    const repo = ownerRepo({ vars: { github_repo: b.githubRepo } } as unknown as RunSummary);
+    return repo ? [{ repo, ...b.testLeftovers }] : [];
+  });
 }
 
 /**
@@ -214,6 +232,7 @@ export class Monitor {
   private wokeAt?: string;
   private slo = new SloInputCache();
   private usualCache?: { at: number; hours: number; history: DurationHistory };
+  private testTimesCache?: { at: number; target: string; samples: TestTimeSample[] };
   /** The notes of the last check: one is logged when it first appears. */
   private noted = new Set<string>();
   /** The problems of the last automatic demotions: one is logged when it first appears. */
@@ -323,6 +342,7 @@ export class Monitor {
       }
     });
     const history = await this.usual(briefs, start, config);
+    const testTimes = await this.testTimes(briefs, stories, start, config);
     const activeIds = queue.active.map((a) => a.runId);
     // Taken just before the locks are read: a lock freed before this point is not in the list the detectors see.
     const freedNow = new Map(this.freed);
@@ -333,15 +353,35 @@ export class Monitor {
     );
     const sloIn = await this.slo.build(seen.runs, new Map(briefs.map((b) => [b.runDir, b.updatedAt])), start, config);
     const memory = (this.d.memory ?? loadMemoryRecord)();
-    const found = runDetectors(this.d.detectors ?? ALL_DETECTORS, {
+    const update = (this.d.selfUpdate ?? loadUpdateState)();
+    // The occurrences the repair state could not take are counted now, from the log; then the state is read.
+    reconcileRepairs(repairStateFile(), repairsSince(start.getTime() - REPAIR_WINDOW_MS));
+    // A queued story job is not looked at either; the active jobs stay, they fill the slots.
+    const noStories = (q: typeof queue) => ({ ...q, pending: q.pending.filter((p) => !isStoryRun({ githubRepo: p.githubRepo, issue: p.issue }, stories)) });
+    const queueNow = () => noStories(this.d.scheduler.queue());
+    const input: DetectorInput = {
       now: start, asleep, config, runs: seen.runs, watchers: seen.watchers, log: this.d.serverLog?.() ?? [], rate: this.d.rateLimit?.(),
-      // A queued story job is not looked at either; the active jobs stay, they fill the slots.
-      queue: { ...queue, pending: queue.pending.filter((p) => !isStoryRun({ githubRepo: p.githubRepo, issue: p.issue }, stories)) }, monitorId: this.cfg.id,
+      queue: noStories(queue), monitorId: this.cfg.id,
       ...(this.wokeAt ? { wokeAt: this.wokeAt } : {}),
       active: seen.active, areaLocks: this.areaLocks(start, activeIds, seen.locks), unlisted: this.waitingUnlisted(start, briefs, seen.watchers, stories), issueLists: this.issueLists(briefs, seen.watchers, stories), lastStart: this.d.scheduler.lastStart?.(), restart: this.d.restart?.(), history,
-      update: (this.d.selfUpdate ?? loadUpdateState)(), memory, measures: sloIn.measures, evidence: sloIn.evidence, selfTests: (this.d.selfTests ?? loadSelfTests)(),
+      update, memory, repairs: readRepairSubjects(), measures: sloIn.measures, evidence: sloIn.evidence, testTimes, selfTests: (this.d.selfTests ?? loadSelfTests)(),
+      testRuns: testRunsOf(briefs.filter((b) => !isStoryRun(b, stories))),
+    };
+    // The monitor checks itself (blind.ts): a measure that stands still while no detector speaks is a finding of its own.
+    const detectors = this.d.detectors ?? ALL_DETECTORS;
+    const blindOpts = { everyMs: every, startedAt: this.status.startedAt, logKnown: !!this.d.serverLog };
+    const found = repairBlind(detectAll(detectors, input, blindOpts), {
+      detectors, input, blind: blindOpts, now: start,
+      again: () => ({ ...input, now: this.now(), queue: queueNow(), lastStart: this.d.scheduler.lastStart?.(), restart: this.d.restart?.() }),
+      log: (l) => this.d.log(`[${this.cfg.id}] ${l}`),
     });
-    const merged = mergeFindings(stored.findings, found, start, new Set([...freedNow.keys()].map((r) => `orphan-lock|area|${r}`)));
+    // Read again: the repair above may have written lines that end or start a repair-failed finding.
+    const repairs = readRepairSubjects();
+    const resolved = new Set([
+      ...[...freedNow.keys()].map((r) => `orphan-lock|area|${r}`),
+      ...repairedSubjects(repairs).map((s) => `${REPAIR_FAILED}|${s}`),
+    ]);
+    const merged = mergeFindings(stored.findings, found, start, resolved);
     let findings = merged.findings;
     // Only findings that appear now can lower a level; a broken file makes every finding look new, so nothing is marked then.
     const autoDemote = this.autoDemoteOn();
@@ -364,14 +404,19 @@ export class Monitor {
       // The breaker is closed again: stories that were skipped because of it are written to the log again if it reopens.
       if (loaded.ok && !loaded.data.breaker?.open) findings = forgetSkip(findings, "breaker");
     }
+    // A story the self-update filed is known from here on. Last: the marks above are set on the merged objects themselves.
+    if (config.report_to) findings = adoptUpdateStories(findings, update.state, config.report_to);
     saveFindings(findings, file);
+    // A success is needed until its repair-failed finding is gone (the check above saw it); then it is dropped.
+    pruneRepairSubjects(repairStateFile(), openRepairSubjects(findings));
     // Acknowledged only once saved (a failed check keeps them). A notice that came in during the check has a newer number and stays.
     for (const [r, n] of freedNow) if (this.freed.get(r) === n) this.freed.delete(r);
     this.applyAutoDemotions(findings, allActive, file, autoDemote);
     for (const x of failed) {
       writeLog({ event: "fix-failed", detector: x.finding.detector, fingerprint: x.finding.fingerprint, repo: x.repo, issue: x.issue, count: x.count }, { now: start, onError: guard?.onLogError });
       this.act(describeEntry({ event: "fix-failed", detector: x.finding.detector, issue: x.issue, count: x.count }));
-      recordRepair(bugStoryFixFailed({ detector: x.finding.detector, fingerprint: x.finding.fingerprint, repo: x.repo, issue: x.issue, count: x.count, at: x.finding.fixFailed?.at }));
+      // A finding that asks first never shows in the daily digest.
+      if (!isAskDetector(x.finding.detector)) recordRepair(bugStoryFixFailed({ detector: x.finding.detector, fingerprint: x.finding.fingerprint, repo: x.repo, issue: x.issue, count: x.count, at: x.finding.fixFailed?.at }));
     }
     for (const x of fixEvents) {
       const entry = { event: x.event, detector: x.finding.detector, fingerprint: x.finding.fingerprint, repo: x.finding.report?.repo, issue: x.issue, ...(x.reason ? { reason: x.reason } : {}), ...(x.count !== undefined ? { count: x.count } : {}) };
@@ -401,19 +446,25 @@ export class Monitor {
         }
       }
     }
+    let filed = 0;
     const wish = this.wish;
     this.wish = undefined;
     if (wish && this.d.reporter?.storyNow) {
       // A wished check makes that one story and nothing else: no "seen again", no other story, no comment, no notes.
       wish.result = await this.makeWished(findings, wish, start, file);
+      if (wish.result.ok && wish.result.made) filed = 1;
     } else if (this.d.reporter) {
       const r = await this.d.reporter.report(findings, start, (f) => saveFindings(keepEarlier(findings, f), file));
       for (const a of r.actions) this.act(a);
       for (const n of r.notes) if (!this.noted.has(n)) this.d.log(`[${this.cfg.id}] ${n}`);
       this.noted = new Set(r.notes);
       this.status.notes = r.notes.length ? r.notes : undefined;
+      filed = r.made ?? 0;
     }
     if (memory && !memory.handed) this.handOverMemory(memory, file, start);
+    // One line per check in the server log (not in the card's recent activity), so it can be seen that the monitor ran.
+    const bugs = config.report_to ? `${filed} bug stories filed` : "no bug stories (monitor.report_to is not set)";
+    this.d.log(`[${this.cfg.id}] check: ${findings.filter((f) => !f.gone).length} findings (${merged.fresh.length} new), ${bugs}`);
     return start.getTime();
   }
 
@@ -668,5 +719,22 @@ export class Monitor {
     const history = buildHistory(await this.load(picked));
     this.usualCache = { at: t, hours, history };
     return history;
+  }
+
+  /** The test times of the runs on the repository the bug stories go to (without story runs). Read once an hour. Undefined: not known. */
+  private async testTimes(briefs: RunBrief[], stories: Set<string>, now: Date, config: MonitorConfig): Promise<TestTimeSample[] | undefined> {
+    const target = config.report_to?.toLowerCase();
+    if (!target) return undefined;
+    const t = now.getTime();
+    const c = this.testTimesCache;
+    if (c && c.target === target && t - c.at >= 0 && t - c.at < HOUR) return c.samples;
+    try {
+      const mine = briefs.filter((b) => b.githubRepo?.toLowerCase() === target && !isStoryRun(b, stories));
+      const { samples } = await collectTestTimes(mine, now, { read: (b) => readTestTimesFile(b.runDir) });
+      this.testTimesCache = { at: t, target, samples };
+      return samples;
+    } catch {
+      return undefined; // the other detectors still run
+    }
   }
 }

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { isMemorySample, type Finding } from "./findings.js";
+import type { ShareDay } from "./test-times.js";
 
 /** The hidden marker in a bug story: a hash of the fingerprint (the fingerprint itself may name things of this install). */
 export const markerHash = (fingerprint: string): string => createHash("sha256").update(fingerprint).digest("hex").slice(0, 16);
@@ -29,6 +30,8 @@ interface Template {
   expected: string;
   reproduce: string[];
   where: string[];
+  /** The acceptance criteria, when the usual two do not fit. */
+  criteria?: string[];
 }
 
 const TEMPLATES: Record<string, Template> = {
@@ -74,7 +77,7 @@ const TEMPLATES: Record<string, Template> = {
   },
   "self-update": {
     title: "A self-update of the Foundry fails",
-    happened: "The running Foundry tried to update itself from main. The build or its tests failed, the new version did not start healthy, going back failed, or the update record cannot be read.",
+    happened: "The running Foundry tried to update itself from main. Preparing the build (set-up or install), the build or its tests failed, the new version did not start healthy, going back failed, or the update record cannot be read.",
     effect: "The Foundry keeps running an old version, so a fix that reached main does not take effect. When going back failed, self-update stays off until a person repairs the checkout.",
     expected: "A version of main that builds and passes its tests is installed, and the server starts healthy on it.",
     reproduce: ["Switch on self-update and publish a commit on main that fails in the stage named in the evidence.", "Wait for the check (every 5 minutes).", "The update fails and the old version keeps running."],
@@ -82,7 +85,7 @@ const TEMPLATES: Record<string, Template> = {
   },
   "self-update-tests": {
     title: "The tests of main fail, so the Foundry does not update itself",
-    happened: "The Foundry tried to update itself from main. The tests of one commit of main failed three times in a row, so the update was given up for that commit.",
+    happened: "The Foundry tried to update itself from main. It gave up on one commit of main after three tries, and the last try failed in the tests.",
     effect: "The Foundry keeps running an old version, so a fix that reached main does not take effect until a newer commit passes its tests.",
     expected: "The tests of main pass, and the Foundry installs the commit.",
     reproduce: ["Check out the commit named in the evidence.", "Run `npm ci`, then `npm run build`.", "Run `npm test`: the tests named in the evidence fail."],
@@ -95,6 +98,31 @@ const TEMPLATES: Record<string, Template> = {
     expected: "The memory of the server stays well under the limit while it works.",
     reproduce: ["Run the server under the supervisor with a low `server.memory_limit_mb`.", "Wait for a few memory samples: the server asks for a restart.", "With the usual limit, watch which work makes the memory grow and not come down again."],
     where: ["`src/memory-watch.ts` (the memory samples and the limit)", "`src/safe-restart.ts` (the restart at a safe moment)", "what the server keeps in memory for as long as it runs (caches, lists, timers, listeners)"],
+  },
+  "develop-red": {
+    title: "The tests fail after merges into develop, story after story",
+    happened: "The tests on the merge with develop failed for several different stories in a row, with no passing test run between them. The merges are tested before they are pushed. So this does not show that develop alone fails, or that the same tests failed each time. The cause may be on develop, in the test environment or in the stories.",
+    effect: "A story does not reach develop while the tests of its merge fail.",
+    expected: "The tests of a merge pass, or fail only for a fault of the story itself.",
+    reproduce: ["Look at the failed test runs of the affected stories in the watched repository named on the Problems page, and compare the failing tests.", "Make each affected merge with develop again, without pushing it, and run its tests the way the `test_develop` step does.", "To compare, run the same tests on develop without the story. This shows whether the fault is already there."],
+    where: ["`src/monitor/work-detectors.ts` (the `develop-red` detector)", "`scripts/build-flows.mjs` (the `test_develop` and `red_develop` steps)"],
+  },
+  "slow-test-file": {
+    title: "A test file takes more than 10% of the test suite's time",
+    happened: "One test file took more than 10% of the total time of the test suite on each of the last 3 days.",
+    effect: "Every story runs the test suite, so the time of this file slows down every story.",
+    expected: "No single test file takes more than 10% of the time of the test suite.",
+    reproduce: ["Run the tests of the project.", "Look at the slowest test files of that run, or of the last 7 days on the Dashboard.", "The file named in the evidence takes more than 10% of the total."],
+    where: ["the test file named in the evidence", "what that file sets up: servers, child processes, git repositories and fixed waits"],
+    criteria: ["The file takes at most 10% of the test suite's time on the days after the change.", "Every test of the file still runs and passes; none is skipped or deleted to save time."],
+  },
+  "monitor-blind": {
+    title: "The monitor sees nothing while a measure stands still",
+    happened: "A measure that should always move (runs started while work is ready, watcher checks, or lines in the server log) stood still for its limit, and no detector that covers it reported anything. The monitor ran its detectors again and it did not help.",
+    effect: "A broken Foundry may go unseen: work stands still and the monitor stays quiet.",
+    expected: "When such a measure stands still, a detector says why, or the monitor reports that it is blind.",
+    reproduce: ["Look at the measure named in the evidence on the Problems page.", "Run the detectors on the state of the Foundry at that time and compare what each one found.", "Find why none of them reports the standstill, and make the one that should do it speak."],
+    where: ["`src/monitor/blind.ts` (the measures and the second run)", "`src/monitor/work-detectors.ts` (the detectors that cover a measure)"],
   },
   "test-suite-slow": {
     title: "A full test run of the Foundry is much slower than usual",
@@ -150,6 +178,25 @@ const countText = (counts: unknown): string[] => {
   return out;
 };
 
+const amount = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1e9;
+
+const isShareDay = (d: ShareDay | null): d is ShareDay =>
+  !!d && typeof d.day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d.day) && amount(d.percent) && d.percent <= 100 && amount(d.seconds) && amount(d.suiteSeconds) && Number.isInteger(d.reports) && d.reports >= 1;
+
+/** The test file of a finding when its name is a plain relative path, with the day entries that are usable (at most 7). */
+function safeTestFile(v: unknown): { file: string; days: ShareDay[] } | undefined {
+  const t = v as { file?: unknown; days?: unknown } | null | undefined;
+  if (!t || typeof t.file !== "string" || t.file.length > 200 || !/^[\w@+.-]+(?:\/[\w@+.-]+)*$/.test(t.file) || t.file.split("/").includes("..")) return undefined;
+  return { file: t.file, days: (Array.isArray(t.days) ? (t.days as (ShareDay | null)[]) : []).filter(isShareDay).slice(-7) };
+}
+
+/** The part of the evidence that names the test file of a `slow-test-file` finding and its times. */
+function testFileEvidence(test: ReturnType<typeof safeTestFile>): string {
+  if (!test) return "The name of the test file is left out: it is not a plain relative path.";
+  if (!test.days.length) return "";
+  return `Share and time per day:\n\n${fenced(test.days.map((d) => `${d.day}  ${d.percent}%  ${d.seconds} s of ${d.suiteSeconds} s  (${d.reports} report${d.reports === 1 ? "" : "s"})`))}`;
+}
+
 const list = (items: string[]) => items.map((i) => `- ${i}`).join("\n");
 
 /** A fence longer than any run of backticks in the text. */
@@ -189,12 +236,16 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
     : `Failing tests:\n\n${fenced(o.tests)}${rawTests > o.tests.length ? `\n\n${rawTests - o.tests.length} more name${rawTests - o.tests.length === 1 ? " is" : "s are"} left out.` : ""}`;
   const samples = (Array.isArray(ev.memory) ? ev.memory : []).filter(isMemorySample).slice(-12);
   const memoryText = samples.length ? `Memory samples (MB):\n\n${fenced(samples.map((m) => `${m.at}  ${m.mb} MB`))}` : "";
+  const slowFile = f.detector === "slow-test-file";
+  const test = slowFile ? safeTestFile(ev.testFile) : undefined;
+  if (test) evidence.unshift(`Test file: \`${test.file}\``);
   const rawSlow = Array.isArray(ev.slowest) ? ev.slowest.length : 0;
   const slowText = !rawSlow ? ""
     : o.slowest === undefined || !o.slowest.length ? "The slowest test files are left out: they could not be cleaned with certainty."
     : `Slowest test files:\n\n${fenced(o.slowest)}${rawSlow > o.slowest.length ? `\n\n${rawSlow - o.slowest.length} more file${rawSlow - o.slowest.length === 1 ? " is" : "s are"} left out.` : ""}`;
   const evidenceText = [
     evidence.length ? list(evidence) : "No numbers were recorded.",
+    slowFile ? testFileEvidence(test) : "",
     memoryText,
     testsText,
     slowText,
@@ -224,12 +275,12 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
     "## Where to look in the code",
     list(where),
     "## Acceptance criteria",
-    "- [ ] The symptom no longer occurs.\n- [ ] A test covers the situation.",
+    (t.criteria ?? ["The symptom no longer occurs.", "A test covers the situation."]).map((c) => `- [ ] ${c}`).join("\n"),
     "## About this story",
     "The monitor of the Foundry wrote this story from a fixed template. It checked its text and left out names of other repositories, people, folders and keys.",
     markerFor(f.fingerprint),
   ].join("\n\n");
-  return { title: t.title, body };
+  return { title: test ? `Speed up the test file ${test.file}` : t.title, body };
 }
 
 /** The short comment on an open story when the problem is seen again. */

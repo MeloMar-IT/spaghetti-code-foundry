@@ -3,6 +3,7 @@ import { isLocalRepoName } from "../auth/local-name.js";
 import { sinceMs } from "../since-date.js";
 import { guardExcerpt, type GuardOptions } from "./guard.js";
 import type { Asker, Source } from "./turn.js";
+import { isWorkspacePathSyntax } from "./workspace-paths.js";
 
 /**
  * The look-ups Ask Foundry can ask the server for while it answers: a fixed list of read-only tools. Pure: what the
@@ -10,7 +11,7 @@ import type { Asker, Source } from "./turn.js";
  * (`server/help-tools.ts`). A model call itself never has a tool: a request is only a text it answers with.
  */
 
-export const TOOL_NAMES = ["list_runs", "show_run", "step_log", "failing_tests", "issue", "issue_pulls", "github_status"] as const;
+export const TOOL_NAMES = ["list_runs", "show_run", "step_log", "failing_tests", "issue", "issue_pulls", "github_status", "workspace_status", "workspace_diff", "workspace_log", "read_file"] as const;
 export type ToolName = (typeof TOOL_NAMES)[number];
 
 const ListRunsSchema = z
@@ -71,6 +72,30 @@ export type IssuePullsArgs = z.infer<typeof IssuePullsSchema>;
 
 const GithubStatusSchema = z.object({}).strict();
 
+// ---- the look-ups in the workspace of a run (#972), each with its read cap -----------------------------
+
+/** The most entries of a status, commits of a log (and how many when none are asked), lines of a file read, and characters of a text. */
+export const STATUS_ENTRIES = 40;
+export const LOG_MAX = 20;
+export const LOG_DEFAULT = 10;
+export const FILE_LINES_MAX = 200;
+export const TEXT_CHARS = 1000;
+
+const RunId = z.string().regex(/^[\w-]{1,100}$/);
+const RelPath = z.string().refine(isWorkspacePathSyntax);
+const Line = z.number().int().min(1).max(1_000_000);
+
+const StatusSchema = z.object({ id: RunId }).strict();
+const DiffSchema = z.object({ id: RunId, path: RelPath.optional() }).strict();
+export type WorkspaceDiffArgs = z.infer<typeof DiffSchema>;
+const LogSchema = z.object({ id: RunId, n: z.number().int().min(1).max(LOG_MAX).optional() }).strict();
+export type WorkspaceLogArgs = z.infer<typeof LogSchema>;
+const FileSchema = z
+  .object({ id: RunId, path: RelPath, from: Line.optional(), to: Line.optional() })
+  .strict()
+  .refine((a) => a.to === undefined || (a.to >= (a.from ?? 1) && a.to - (a.from ?? 1) < FILE_LINES_MAX));
+export type ReadFileArgs = z.infer<typeof FileSchema>;
+
 export type ToolCall =
   | { tool: "list_runs"; args: ListRunsArgs }
   | { tool: "show_run"; args: ShowRunArgs }
@@ -78,14 +103,20 @@ export type ToolCall =
   | { tool: "failing_tests"; args: FailingTestsArgs }
   | { tool: "issue"; args: IssueArgs }
   | { tool: "issue_pulls"; args: IssuePullsArgs }
-  | { tool: "github_status"; args: z.infer<typeof GithubStatusSchema> };
+  | { tool: "github_status"; args: z.infer<typeof GithubStatusSchema> }
+  | { tool: "workspace_status"; args: ShowRunArgs }
+  | { tool: "workspace_diff"; args: WorkspaceDiffArgs }
+  | { tool: "workspace_log"; args: WorkspaceLogArgs }
+  | { tool: "read_file"; args: ReadFileArgs };
 
 export interface ToolDef {
   name: ToolName;
   readOnly: true;
   /** The API call that reads the same thing: its rule decides who may make the look-up. None: it reads a public page. */
-  call?: { method: "GET"; path: "runs" | "runs/:id" | "runs/:id/transcript/:n" | "your-turn/detail" };
+  call?: { method: "GET"; path: "runs" | "runs/:id" | "runs/:id/diff" | "runs/:id/transcript/:n" | "your-turn/detail" };
   description: string;
+  /** The most one look-up gives: characters of text, and entries or lines where it gives those. */
+  cap?: { chars: number; items?: number };
   args: z.ZodType;
 }
 
@@ -138,6 +169,38 @@ export const TOOLS: readonly ToolDef[] = [
     description: "GitHub's public status page: the overall status, open incidents and parts that do not work normally. No `args`.",
     args: GithubStatusSchema,
   },
+  {
+    name: "workspace_status",
+    readOnly: true,
+    call: { method: "GET", path: "runs/:id/diff" },
+    description: `What is not committed in the workspace of a run: staged, changed and new files, at most ${STATUS_ENTRIES}. \`args\`: "id" (the id of the run).`,
+    cap: { chars: TEXT_CHARS, items: STATUS_ENTRIES },
+    args: StatusSchema,
+  },
+  {
+    name: "workspace_diff",
+    readOnly: true,
+    call: { method: "GET", path: "runs/:id/diff" },
+    description: `What a run changed, at most ${TEXT_CHARS} characters of the diff. \`args\`: "id" (the id of the run) and, optional, "path" (one file, relative to the workspace).`,
+    cap: { chars: TEXT_CHARS },
+    args: DiffSchema,
+  },
+  {
+    name: "workspace_log",
+    readOnly: true,
+    call: { method: "GET", path: "runs/:id/diff" },
+    description: `The last commits in the workspace of a run. \`args\`: "id" (the id of the run) and, optional, "n" (1 to ${LOG_MAX}, default ${LOG_DEFAULT}).`,
+    cap: { chars: TEXT_CHARS, items: LOG_MAX },
+    args: LogSchema,
+  },
+  {
+    name: "read_file",
+    readOnly: true,
+    call: { method: "GET", path: "runs/:id/diff" },
+    description: `Lines of one file in the workspace of a run, at most ${FILE_LINES_MAX} lines and ${TEXT_CHARS} characters. \`args\`: "id" (the id of the run), "path" (relative to the workspace) and, optional, "from" and "to" (line numbers). A file that may hold a secret is not read.`,
+    cap: { chars: TEXT_CHARS, items: FILE_LINES_MAX },
+    args: FileSchema,
+  },
 ];
 
 /** What a look-up gave: a short note for the log, and the sources a reply may cite. */
@@ -180,7 +243,7 @@ export function parseToolCall(raw: unknown, guard: GuardOptions = {}): ParsedCal
   const args = def.args.safeParse(o.args === undefined ? {} : o.args);
   if (!args.success) return refused("bad-arguments");
   const values = args.data as Record<string, unknown>;
-  for (const key of ["q", "repo", "flow", "search", "branch"]) {
+  for (const key of ["q", "repo", "flow", "search", "branch", "path"]) {
     const v = values[key];
     if (typeof v !== "string") continue;
     const g = guardExcerpt(v, guard);

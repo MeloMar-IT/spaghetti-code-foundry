@@ -6,6 +6,7 @@ import { DEFAULT_WORKSPACE, validWorkspaceId } from "../workspaces/list.js";
 import type { RunPlanCheck, RunSkillCarry } from "./plan-carry.js";
 import type { CheckMark, PersonCheck } from "./plan-checks.js";
 import type { Flow, Step } from "../flow/schema.js";
+import type { Leftovers } from "../steps/slot-waits.js";
 import type { RunAutonomy } from "../governance/autonomy.js";
 import type { PromotionRecord } from "../promotion/gate.js";
 import type { AppliedChoice } from "../skills/choices.js";
@@ -44,6 +45,8 @@ export interface StepRecord {
   contextTokens?: number;
   /** Time (ms) the step waited for a test slot, over all its tries; the time limit does not count it. Absent on older runs and on steps that did not wait. */
   slotWaitMs?: number;
+  /** What the test runs of the step left running (see tools/test-slot). Absent on older runs and on steps whose tests were not checked. */
+  leftovers?: Leftovers;
   /** The agent hit a usage/rate limit and no fallback model could take over. */
   limited?: boolean;
   /** The AI service could not be reached at all (the limit flag is set so the run pauses). */
@@ -259,10 +262,14 @@ export interface RunBrief {
   updatedAt: string;
   /** `vars.github_repo` and `vars.issue` of the run, when it has them. */
   githubRepo?: string;
+  /** `vars.repo_id` of a local project (no GitHub repository), when it has one. */
+  repoId?: string;
   /** True when run.json has archivedAt. */
   archived?: boolean;
   /** `timeLimits` of the run, when it has them. */
   timeLimits?: TimeLimitEvent[];
+  /** What the run's checked test steps say about processes left behind (see testLeftoversOf). */
+  testLeftovers?: RunLeftovers;
   issue?: string;
   /** `vars.pr` and `vars.ci_run` of the run, when it has them. */
   pr?: string;
@@ -553,8 +560,39 @@ export function noteRunWritten(runDir: string, run: object, o: { stat?: boolean 
   }
 }
 
+/** `processes`: stopped after the tests ended (0 = they left none). `at`: when the last checked step ended (ms). */
+export interface RunLeftovers {
+  at: number;
+  processes: number;
+  steps: string[];
+}
+
+/**
+ * Whether the tests of a run left processes behind. Undefined when that is not known: no step was checked, or none left
+ * anything and one could not be checked completely or ran into its time limit (what is stopped there was not "left behind").
+ */
+export function testLeftoversOf(history: StepRecord[] | undefined): RunLeftovers | undefined {
+  let at = 0;
+  let processes = 0;
+  let unknown = false;
+  const steps = new Set<string>();
+  for (const r of Array.isArray(history) ? history : []) {
+    const l = r?.leftovers;
+    if (!l) continue;
+    const left = l.stopped - (l.atLimit ?? 0);
+    if (left > 0) {
+      processes += left;
+      steps.add(r.id);
+    } else if (l.unchecked || l.atLimit) unknown = true;
+    const end = Date.parse(r.startedAt) + (r.durationMs || 0);
+    if (Number.isFinite(end)) at = Math.max(at, end);
+  }
+  return at && (processes > 0 || !unknown) ? { at, processes, steps: [...steps] } : undefined;
+}
+
 function briefFrom(s: RunSummary, id: string, mtimeMs: number): RunBrief {
-  return { runId: s.runId, flow: s.flow, status: s.status, startedAt: s.startedAt, finishedAt: s.finishedAt, source: s.source, owner: s.owner, runDir: s.runDir, dirName: id, updatedAt: new Date(Math.round(mtimeMs)).toISOString(), ...(typeof s.vars?.github_repo === "string" ? { githubRepo: s.vars.github_repo } : {}), ...(typeof s.archivedAt === "string" ? { archived: true } : {}), ...(typeof s.vars?.issue === "string" ? { issue: s.vars.issue } : {}), ...(Array.isArray(s.timeLimits) ? { timeLimits: s.timeLimits } : {}), ...(typeof s.vars?.pr === "string" ? { pr: s.vars.pr } : {}), ...(typeof s.vars?.ci_run === "string" ? { ciRun: s.vars.ci_run } : {}), ...(typeof s.vars?.chore_day === "string" ? { choreDay: s.vars.chore_day } : {}), ...(typeof s.vars?.chore_watcher === "string" ? { choreWatcher: s.vars.chore_watcher } : {}), ...(taskLineOf(s.task) !== undefined ? { taskLine: taskLineOf(s.task) } : {}), ...(issueTitleOf(s) !== undefined ? { issueTitle: issueTitleOf(s) } : {}), ...(s.autonomy !== undefined ? { autonomy: s.autonomy } : {}), ...(s.localTest ? { localTest: true as const } : {}), ...(typeof s.workspace === "string" ? { workspace: s.workspace } : {}), ...((s.status === "failed" || s.status === "cancelled") && /^interrupted\b/.test(s.reason ?? "") ? { interrupted: true as const } : {}) };
+  const leftovers = testLeftoversOf(s.history);
+  return { ...(leftovers ? { testLeftovers: leftovers } : {}), runId: s.runId, flow: s.flow, status: s.status, startedAt: s.startedAt, finishedAt: s.finishedAt, source: s.source, owner: s.owner, runDir: s.runDir, dirName: id, updatedAt: new Date(Math.round(mtimeMs)).toISOString(), ...(typeof s.vars?.github_repo === "string" ? { githubRepo: s.vars.github_repo } : {}), ...(typeof s.vars?.repo_id === "string" && !s.vars?.github_repo ? { repoId: s.vars.repo_id } : {}), ...(typeof s.archivedAt === "string" ? { archived: true } : {}), ...(typeof s.vars?.issue === "string" ? { issue: s.vars.issue } : {}), ...(Array.isArray(s.timeLimits) ? { timeLimits: s.timeLimits } : {}), ...(typeof s.vars?.pr === "string" ? { pr: s.vars.pr } : {}), ...(typeof s.vars?.ci_run === "string" ? { ciRun: s.vars.ci_run } : {}), ...(typeof s.vars?.chore_day === "string" ? { choreDay: s.vars.chore_day } : {}), ...(typeof s.vars?.chore_watcher === "string" ? { choreWatcher: s.vars.chore_watcher } : {}), ...(taskLineOf(s.task) !== undefined ? { taskLine: taskLineOf(s.task) } : {}), ...(issueTitleOf(s) !== undefined ? { issueTitle: issueTitleOf(s) } : {}), ...(s.autonomy !== undefined ? { autonomy: s.autonomy } : {}), ...(s.localTest ? { localTest: true as const } : {}), ...(typeof s.workspace === "string" ? { workspace: s.workspace } : {}), ...((s.status === "failed" || s.status === "cancelled") && /^interrupted\b/.test(s.reason ?? "") ? { interrupted: true as const } : {}) };
 }
 
 export const runFile = (runDir: string) => join(runDir, "run.json");

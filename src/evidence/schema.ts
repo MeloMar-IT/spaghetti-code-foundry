@@ -80,6 +80,8 @@ const stepEnd = {
   artifacts: z.array(ArtifactRefSchema),
   /** Set when the step was a test run. */
   test: TestResultSchema.optional(),
+  /** Set when processes the step's tests left running were stopped: how many, and the names of their programs. */
+  leftovers: z.object({ stopped: z.number().int().min(1), programs: z.array(z.string().regex(/^[A-Za-z0-9._+-]{1,64}$/)).max(10) }).strict().optional(),
 };
 
 /** Why a step was not allowed to go on. */

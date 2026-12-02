@@ -98,7 +98,21 @@ export function updater(f: Fx, over: Partial<UpdaterOptions> = {}) {
     guarded: true,
     exit: (c) => t.exits.push(c),
     slot: { waitSec: 0, pollMs: 50 },
+    // set here, so a test that runs inside a Foundry takes nothing from its environment or its load
+    startRetry: false,
+    calm: () => true,
     ...over,
   });
   return Object.assign(t, { u });
+}
+
+/** Publishes v2, tests it while the queue is busy, then installs it. */
+export async function installV2(f: Fx, files: Record<string, string> = { "app.txt": "v2\n" }) {
+  const v2 = f.publish(files);
+  const t = updater(f);
+  t.idle = false;
+  await t.u.tick(true);
+  t.idle = true;
+  await t.u.tick(true);
+  return { v2, t };
 }

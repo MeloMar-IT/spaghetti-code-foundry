@@ -1,17 +1,21 @@
 import type { MonitorConfig } from "../config.js";
 import type { RepairClass } from "./repairs.js";
 import { cleanLine } from "../errors.js";
-import { slowVisits } from "../estimate.js";
+import { stepVisits } from "../estimate.js";
 import { failedIndex } from "../failure.js";
 import type { RunSummary } from "../engine/state.js";
 import { parseInterval } from "../queue/watcher.js";
+import { bugStoryLive } from "../queue/wait-reason.js";
 import { deadChains } from "./chains.js";
-import { DETECTORS, failure, HOUR, iso, latest, ownerRepo, plural, uniq, when, type Detector } from "./detectors.js";
+import { ownLane } from "../queue/lanes.js";
+import { DETECTORS, failure, HOUR, iso, latest, ownerRepo, plural, uniq, when, type Detector, type DetectorInput } from "./detectors.js";
 import type { FindingInput } from "./findings.js";
 import type { MeasureOwner } from "./measures.js";
+import { repairFailed } from "./repair-state.js";
 import { SELF_TEST_DETECTORS } from "./self-test-detectors.js";
 import { SLO_DETECTORS } from "./slo-detectors.js";
 import { SKILL_SOURCE_DETECTOR } from "./skill-source-findings.js";
+import { heavyTestFiles, SHARE_DAYS, SHARE_PERCENT } from "./test-times.js";
 
 // Detectors of the slower and quieter problems: work that stands still, steps that keep failing, labels that lie.
 // Plain data in, findings out. They never call an AI or GitHub, and no evidence holds a run id.
@@ -224,6 +228,60 @@ const waitingUnlisted: Detector = {
   },
 };
 
+/**
+ * A watcher holds issues back for no reason that is known now: it stored "held, reason unknown", or "a bug story goes first"
+ * while no bug story of its repository is queued or running. A stored `bug_first` is made new at every check, so it counts only
+ * when the last check is older than the grace; a `held_unknown` counts when it was first seen longer ago than the grace.
+ */
+const heldUnknown: Detector = {
+  name: "held-unknown",
+  repair: "auto",
+  description: "A watcher holds a story back, but no known reason holds: no bug story is queued or running in its repository, and no lock, limit, cap or restart holds it. Nothing tells the story to go on.",
+  run({ now, asleep, restart, watchers, queue, wokeAt }) {
+    if (asleep || restart) return [];
+    const t = now.getTime();
+    const out: FindingInput[] = [];
+    for (const { cfg, status } of watchers) {
+      if (!cfg.enabled || status.lastError || !status.lastOk) continue;
+      let grace: number;
+      try {
+        grace = 2 * parseInterval(cfg.every);
+      } catch {
+        continue;
+      }
+      const repo = cfg.github_repo;
+      const kept: { issue: number; since: number }[] = [];
+      for (const h of status.holds ?? []) {
+        if (h.issue === undefined) continue;
+        if (h.next.kind !== "held_unknown" && h.next.kind !== "bug_first") continue;
+        if (bugStoryLive(queue, h.next.repo || repo)) continue;
+        const since = h.next.kind === "held_unknown" ? num(h.seen) : num(status.lastOk);
+        if (t - Math.max(since, num(wokeAt)) > grace) kept.push({ issue: h.issue, since });
+      }
+      if (!kept.length) continue;
+      kept.sort((a, b) => a.issue - b.issue);
+      const n = kept.length;
+      const mins = (i: { since: number }) => Math.round((t - i.since) / MIN);
+      out.push({
+        detector: "held-unknown",
+        fingerprint: `held-unknown|${cfg.id}`,
+        severity: "major",
+        summary: `${plural(n, "issue")} of ${repo || cfg.id} ${n === 1 ? "is" : "are"} held back for no known reason.`,
+        evidence: {
+          counts: { issues: n, minutes: Math.max(...kept.map(mins)) },
+          lines: kept.slice(0, 5).map((i) => `#${i.issue}: held, reason unknown for ${mins(i)} minutes`),
+          times: latest(kept.map((i) => i.since)),
+          watchers: [cfg.id],
+          ...(repo ? { repos: [repo] } : {}),
+        },
+        about: "foundry",
+        ...(repo ? { repo } : {}),
+      });
+    }
+    return out;
+  },
+};
+
 /** A code-area lock or a run lock is held by a run that is not running. */
 const orphanLock: Detector = {
   name: "orphan-lock",
@@ -281,18 +339,28 @@ const orphanLock: Detector = {
   },
 };
 
-/** Jobs are queued, slots are free, and nothing started. */
+/**
+ * The jobs that could start now and the free slots, by the scheduler's slot rule: an active job of an own lane (architect
+ * runs, schedule chores) uses no slot. A job with `waitingFor` waits for a lock on purpose, one with `limit` for a limit of
+ * its owner, and one with `capped` for a helper's temporary cap on the runs at once; the others could start now.
+ */
+export function readyWork(queue: DetectorInput["queue"]): { ready: DetectorInput["queue"]["pending"]; free: number } {
+  const used = queue.active.filter((a) => !ownLane(a.source)).length;
+  return { ready: queue.pending.filter((p) => !p.waitingFor && !p.limit && !p.capped), free: queue.concurrency - used };
+}
+
+/**
+ * Jobs are queued, slots are free, and nothing started. Quiet while the server waits to restart, on purpose: a drain holds
+ * new work back. `restart-overdue` reports a drain that holds work too long, and `monitor-blind` (blind.ts) reports starts
+ * that stay away while a restart is pending.
+ */
 const queueStalled: Detector = {
   name: "queue-stalled",
   repair: "auto",
   description: "Jobs wait in the queue while a slot is free, and nothing starts. All new work stands still.",
   run({ now, asleep, config, queue, lastStart, wokeAt, restart }) {
-    // While the server waits to restart nothing queued starts, on purpose.
     if (asleep || !lastStart || restart) return [];
-    const free = queue.concurrency - queue.active.length;
-    // A job with `waitingFor` waits for a lock on purpose, one with `limit` for a limit of its owner, and one with `capped` for a
-    // helper's temporary cap on the runs at once (machine load, usage limits); the others could start now.
-    const ready = queue.pending.filter((p) => !p.waitingFor && !p.limit && !p.capped);
+    const { ready, free } = readyWork(queue);
     if (free <= 0 || !ready.length) return [];
     const queued = Math.min(...ready.map((p) => num(p.enqueuedAt)));
     const since = Math.max(num(lastStart), queued, num(wokeAt));
@@ -309,36 +377,82 @@ const queueStalled: Detector = {
   },
 };
 
-/** A new version is installed and the server has waited too long to restart. */
+const DRAIN_WHAT: Record<NonNullable<DetectorInput["restart"]>["why"], string> = {
+  new_version: "a new version",
+  data_folder: "a moved data folder",
+  settings: "a changed setting",
+  health: "its health",
+};
+
+/** The runs that run now, as flow, step, repo and issue number (never the run id). */
+function waitsFor(active: DetectorInput["active"], queue: DetectorInput["queue"]) {
+  const lines: string[] = [];
+  const flows = new Set<string>();
+  const steps = new Set<string>();
+  const repos = new Set<string>();
+  let runs = 0;
+  for (const { run } of active ?? []) {
+    if (run.status !== "running" || ownLane(queue.active.find((a) => a.runId === run.runId)?.source)) continue;
+    runs++;
+    const step = currentStep(run)?.id;
+    const repo = repoOf(run);
+    flows.add(run.flow);
+    if (step) steps.add(step);
+    if (repo) repos.add(repo);
+    const issue = run.vars?.issue;
+    lines.push(`flow ${run.flow}${step ? ` at step ${step}` : ""}${repo ? ` in ${repo}` : ""}${issue ? ` (issue #${issue})` : ""}`);
+  }
+  return { lines: lines.slice(0, 5), flows: [...flows].sort(), steps: [...steps].sort(), repos: [...repos].sort(), runs };
+}
+
+/** The server waits to restart and has waited too long: for a new version, or while a drain holds ready work. */
 const restartOverdue: Detector = {
   name: "restart-overdue",
   repair: "auto",
-  description: "A new version is installed, but the server has waited too long to restart. Fixes stay out of use and new work is held back meanwhile.",
-  run({ now, config, restart, wokeAt }) {
-    if (restart?.why !== "new_version") return [];
+  description: "The server waits to restart (for a new version, a moved data folder, a changed setting or its health) and has waited too long. New work is held back meanwhile, and the finding names the runs it waits for.",
+  run({ now, config, restart, wokeAt, queue, active }) {
+    if (!restart) return [];
     const since = Math.max(num(restart.since), num(wokeAt));
     const waited = now.getTime() - since;
     if (!since || waited <= config.restart_overdue.hours * HOUR) return [];
+    const held = queue.pending.filter((p) => !p.waitingFor && !p.limit && !p.capped).length;
+    // A new version is reported with no work held; the other kinds only while ready work is held back.
+    if (restart.why !== "new_version" && !held) return [];
+    const w = waitsFor(active, queue);
+    const minutes = Math.round(waited / MIN);
+    const waitText = w.lines.length ? ` It waits for: ${w.lines.join("; ")}.` : "";
     return [{
       detector: "restart-overdue",
       fingerprint: "restart-overdue",
       severity: "major",
-      summary: `A new version is installed and the server has waited ${Math.round(waited / MIN)} minutes to restart.`,
-      evidence: { counts: { waited_minutes: Math.round(waited / MIN) }, times: [restart.since] },
+      summary: restart.why === "new_version" && !held
+        ? `A new version is installed and the server has waited ${minutes} minutes to restart.${waitText}`
+        : `The server has waited ${minutes} minutes to restart for ${DRAIN_WHAT[restart.why] ?? "a restart"}, and ${plural(held, "job")} wait.${waitText}`,
+      evidence: {
+        counts: { waited_minutes: minutes, held_jobs: held, runs: w.runs },
+        times: [restart.since],
+        ...(w.flows.length ? { flows: w.flows } : {}),
+        ...(w.steps.length ? { steps: w.steps } : {}),
+        ...(w.repos.length ? { repos: w.repos } : {}),
+        ...(w.lines.length ? { lines: w.lines } : {}),
+      },
       about: "foundry",
     }];
   },
 };
 
-/** The tests after a merge into develop failed several times in a row. */
+/**
+ * The tests after a merge into develop failed for several different stories in a row. `test_develop` tests a merge that is
+ * not pushed yet, so one story that fails again and again says nothing about develop. A story is its issue, or its run.
+ */
 const developRed: Detector = {
   name: "develop-red",
   repair: "auto",
-  description: "The tests after a merge into the develop branch failed several times in a row. Every new story starts from a broken branch until it is fixed.",
+  description: "The tests after a merge into the develop branch failed for several different stories in a row. The cause may be on develop or in the test environment, and those stories cannot merge while their tests fail.",
   run({ now, config, runs }) {
     const { failures, within_hours } = config.develop_red;
     const from = now.getTime() - within_hours * HOUR;
-    const byRepo = new Map<string, { at: number; ok: boolean; run: string }[]>();
+    const byRepo = new Map<string, { at: number; ok: boolean; story: string; flow: string }[]>();
     for (const run of runs) {
       if (run.status === "cancelled") continue;
       for (const r of Array.isArray(run.history) ? run.history : []) {
@@ -346,7 +460,8 @@ const developRed: Detector = {
         const at = num(r.startedAt) + (Number.isFinite(r.durationMs) ? r.durationMs : 0);
         if (!at || at < from || at > now.getTime()) continue;
         const list = byRepo.get(repoOf(run)) ?? [];
-        list.push({ at, ok: r.ok, run: run.runId });
+        const story = run.vars?.issue ? `issue:${run.vars.issue}` : `run:${run.runId}`;
+        list.push({ at, ok: r.ok, story, flow: run.flow });
         byRepo.set(repoOf(run), list);
       }
     }
@@ -355,13 +470,14 @@ const developRed: Detector = {
       list.sort((a, b) => b.at - a.at);
       const streak = list.findIndex((x) => x.ok);
       const red = list.slice(0, streak < 0 ? list.length : streak);
-      if (red.length < failures) continue;
+      const stories = new Set(red.map((x) => x.story)).size;
+      if (stories < failures) continue;
       out.push({
         detector: "develop-red",
         fingerprint: `develop-red|${repo}`,
         severity: "critical",
-        summary: `The tests after a merge into develop failed ${red.length} times in a row${repo ? ` in ${repo}` : ""}.`,
-        evidence: { counts: { failures_in_a_row: red.length, stories: new Set(red.map((x) => x.run)).size }, times: latest(red.map((x) => x.at)), steps: ["test_develop"], ...(repo ? { repos: [repo] } : {}) },
+        summary: `The tests after a merge into develop failed for ${stories === 1 ? "1 story" : `${stories} different stories in a row`}${repo ? ` in ${repo}` : ""}.`,
+        evidence: { counts: { failures_in_a_row: red.length, stories }, times: latest(red.map((x) => x.at)), steps: ["test_develop"], flows: uniq(red.map((x) => x.flow)).sort(), ...(repo ? { repos: [repo] } : {}) },
         about: "project",
         ...(repo ? { repo } : {}),
       });
@@ -370,36 +486,74 @@ const developRed: Detector = {
   },
 };
 
-/** A step took much longer than usual, several times. */
+/** The usual times a visit needs before the slow-step check judges it: fewer say too little about how often a step is slow. */
+export const SLOW_STEP_MIN_SAMPLES = 10;
+/** Room for rounding in a sum of shares: ten times 0.3 gives 2.9999999999999996. */
+const ROUNDING = 1e-9;
+
+/** A step took much longer than usual, clearly more often than its usual times show. */
 const slowStep: Detector = {
   name: "slow-step",
   repair: "auto",
-  description: "A step took much longer than its usual time, several times in a day. Something may have slowed down, such as a tool, the network or the machine.",
+  description: "A step took much longer than its usual time, more often than it usually does and several times in a day, not counting waits for a test slot. Something may have slowed down, such as a tool, the network or the machine.",
   run({ now, config, runs, history }) {
     if (!history?.size) return [];
     const { factor, times, within_hours } = config.slow_step;
     const from = now.getTime() - within_hours * HOUR;
-    const groups = new Map<string, { flow: string; step: string; repo: string; ends: number[]; slowest: number; usual: number }>();
+    const groups = new Map<string, { flow: string; step: string; repo: string; visits: number; expected: number; ends: number[]; slowest: number; usual: number }>();
     for (const run of runs) {
-      for (const v of slowVisits(run, history, factor)) {
+      for (const v of stepVisits(run, history, factor, SLOW_STEP_MIN_SAMPLES)) {
         if (v.endedAt < from || v.endedAt > now.getTime()) continue;
         const key = `${repoOf(run)}|${run.flow}|${v.id}`;
-        const g = groups.get(key) ?? { flow: run.flow, step: v.id, repo: repoOf(run), ends: [], slowest: 0, usual: v.usualMs };
+        const g = groups.get(key) ?? { flow: run.flow, step: v.id, repo: repoOf(run), visits: 0, expected: 0, ends: [], slowest: 0, usual: Infinity };
+        groups.set(key, g);
+        g.visits += 1;
+        g.expected += v.usualSlowShare;
+        if (!v.slow) continue;
         g.ends.push(v.endedAt);
         g.slowest = Math.max(g.slowest, v.durationMs);
         g.usual = Math.min(g.usual, v.usualMs);
-        groups.set(key, g);
       }
     }
-    return [...groups].filter(([, g]) => g.ends.length >= times).map(([key, g]) => ({
-      detector: "slow-step",
-      fingerprint: `slow-step|${key}`,
-      severity: "minor" as const,
-      summary: `Step ${g.step} of flow ${g.flow} took more than ${factor} times its usual time, ${g.ends.length} times in ${within_hours} hours.`,
-      evidence: { counts: { slow_visits: g.ends.length, slowest_minutes: Math.round(g.slowest / MIN), usual_minutes: Math.round(g.usual / MIN) }, times: latest(g.ends), steps: [g.step], flows: [g.flow], ...(g.repo ? { repos: [g.repo] } : {}) },
-      about: "foundry" as const,
-      ...(g.repo ? { repo: g.repo } : {}),
-    }));
+    // At least `times` more slow visits than expected, and more than twice the expected number.
+    const tooOften = [...groups].filter(([, g]) => g.ends.length - g.expected >= times - ROUNDING && g.ends.length - 2 * g.expected > ROUNDING);
+    return tooOften.map(([key, g]) => {
+      const percent = Math.round((100 * g.expected) / g.visits);
+      return {
+        detector: "slow-step",
+        fingerprint: `slow-step|${key}`,
+        severity: "minor" as const,
+        summary: `Step ${g.step} of flow ${g.flow} took more than ${factor} times its usual time, ${g.ends.length} of ${g.visits} times in ${within_hours} hours (usually ${percent}% of its visits).`,
+        evidence: { counts: { slow_visits: g.ends.length, visits: g.visits, usual_slow_percent: percent, usual_minutes: Math.round(g.usual / MIN), slowest_minutes: Math.round(g.slowest / MIN) }, times: latest(g.ends), steps: [g.step], flows: [g.flow], ...(g.repo ? { repos: [g.repo] } : {}) },
+        about: "foundry" as const,
+        ...(g.repo ? { repo: g.repo } : {}),
+      };
+    });
+  },
+};
+
+/** A test file of the repository the bug stories go to takes a large share of its suite, day after day. */
+const slowTestFile: Detector = {
+  name: "slow-test-file",
+  repair: "auto",
+  description: `One test file took more than ${SHARE_PERCENT}% of the test suite's time on each of the last ${SHARE_DAYS} days. Every story runs the suite, so speeding up that file speeds up every story.`,
+  run({ now, config, testTimes }) {
+    const target = config.report_to;
+    if (!target || !testTimes) return [];
+    const repo = target.toLowerCase();
+    // Every file is returned: the story limits of the reporter decide how many stories are made at once.
+    return heavyTestFiles(testTimes.filter((s) => s.repo.toLowerCase() === repo), { now: now.getTime() }).map(({ file, days }) => {
+      const last = days.at(-1)!;
+      return {
+        detector: "slow-test-file",
+        fingerprint: `slow-test-file|${repo}|${file}`,
+        severity: "major" as const,
+        summary: `Test file ${file} took ${days.map((d) => `${d.percent}%`).join(", ")} of the test suite's time on the last ${days.length} days.`,
+        evidence: { counts: { lowest_share_percent: Math.min(...days.map((d) => d.percent)), file_seconds: last.seconds, suite_seconds: last.suiteSeconds, days: days.length }, testFile: { file, days }, repos: [target] },
+        about: "foundry" as const,
+        repo: target,
+      };
+    });
   },
 };
 
@@ -413,6 +567,7 @@ function chainLine(c: number[]): string {
 const deadChain: Detector = {
   name: "dead-chain",
   repair: "ask",
+  ask: "Build, label or close the issue the chain waits for, or take it out of the waiting stories' dependencies.",
   description: "Open stories with the trigger label wait, directly or through other issues, for an issue that will never be built. The whole chain stands still until someone builds, labels or closes that issue.",
   run({ issueLists }) {
     const out: FindingInput[] = [];
@@ -435,17 +590,66 @@ const deadChain: Detector = {
   },
 };
 
-export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, labelMismatch, waitingUnlisted, deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep];
+/** This many checked runs of a repository in a row left processes behind: it is the tests, not one bad run. */
+const LEFTOVER_RUNS = 3;
+/** A repository whose newest checked run is older than this is not reported any more: nothing new can end its streak. */
+const LEFTOVER_MAX_AGE = 30 * 24 * HOUR;
 
-export const ALL_DETECTORS: Detector[] = [...DETECTORS, ...WORK_DETECTORS, ...SLO_DETECTORS, ...SELF_TEST_DETECTORS];
+const testLeftovers: Detector = {
+  name: "test-leftovers",
+  repair: "ask",
+  ask: "Change the tests of the repository so that they end every process they start.",
+  description: "The tests of a repository left processes running after they ended, in several runs in a row. The Foundry stops them each time, but they slow every run on the machine until the tests end what they start.",
+  run({ now, testRuns }) {
+    const byRepo = new Map<string, NonNullable<typeof testRuns>>();
+    for (const r of testRuns ?? []) {
+      const list = byRepo.get(r.repo);
+      if (list) list.push(r);
+      else byRepo.set(r.repo, [r]);
+    }
+    const out: FindingInput[] = [];
+    for (const [repo, list] of byRepo) {
+      list.sort((a, b) => b.at - a.at);
+      const clean = list.findIndex((x) => x.processes === 0);
+      const streak = list.slice(0, clean < 0 ? list.length : clean);
+      if (streak.length < LEFTOVER_RUNS || now.getTime() - streak[0]!.at > LEFTOVER_MAX_AGE) continue;
+      const processes = streak.reduce((n, x) => n + x.processes, 0);
+      out.push({
+        detector: "test-leftovers",
+        fingerprint: `test-leftovers|${repo}`,
+        severity: "minor",
+        summary: `The tests left processes running in ${streak.length} runs in a row in ${repo}; the Foundry stopped ${processes} of them.`,
+        evidence: { counts: { runs_in_a_row: streak.length, processes }, times: latest(streak.map((x) => x.at)), steps: uniq(streak.flatMap((x) => x.steps)), repos: [repo] },
+        about: "project",
+        repo,
+      });
+    }
+    return out;
+  },
+};
 
-export interface DetectorInfo { name: string; description: string; repair: RepairClass; slo?: { owner: MeasureOwner; threshold: string; window: string; action: string } }
+export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, labelMismatch, waitingUnlisted, heldUnknown, deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep, slowTestFile, testLeftovers];
+
+export const ALL_DETECTORS: Detector[] = [...DETECTORS, ...WORK_DETECTORS, ...SLO_DETECTORS, repairFailed, ...SELF_TEST_DETECTORS];
+
+export interface DetectorInfo { name: string; description: string; repair: RepairClass; ask?: string; slo?: { owner: MeasureOwner; threshold: string; window: string; action: string } }
 
 /** Name and description of every finding the monitor can make, for the app. With `config`, a detector with an SLO also gives its owner, threshold, window and next action as texts. */
 export function detectorInfo(config?: MonitorConfig): DetectorInfo[] {
   return [
-    ...ALL_DETECTORS.map(({ name, description, repair, slo }): DetectorInfo => ({ name, description, repair, ...(slo && config ? { slo: { owner: slo.owner, threshold: slo.threshold(config), window: slo.window(config), action: slo.action } } : {}) })),
-    { name: SKILL_SOURCE_DETECTOR, repair: "ask", description: "A scheduled check of a skill source of the catalogue ended with PROBLEM. Check the reported problem before continuing with the source update." },
+    ...ALL_DETECTORS.map(({ name, description, repair, ask, slo }): DetectorInfo => ({ name, description, repair, ...(ask ? { ask } : {}), ...(slo && config ? { slo: { owner: slo.owner, threshold: slo.threshold(config), window: slo.window(config), action: slo.action } } : {}) })),
+    { name: SKILL_SOURCE_DETECTOR, repair: "ask", ask: "Fix the problem the skill source check reported, then continue the source update.", description: "A scheduled check of a skill source of the catalogue ended with PROBLEM. Check the reported problem before continuing with the source update." },
+    // Made by the blind check (blind.ts), which needs the findings of the other detectors, so it is not one of them.
+    { name: "monitor-blind", repair: "auto", description: "A measure that should always move (runs started, watcher checks, log lines) stood still for its limit, and no detector that covers it reports anything. The monitor may be blind to a broken Foundry." },
     { name: "detector-failed", repair: "auto", description: "A detector of the monitor crashed, so the problems it looks for are not checked. The monitor itself needs a fix." },
   ];
 }
+
+let infoByName: Map<string, DetectorInfo> | undefined;
+const infoOf = (name: string): DetectorInfo | undefined => (infoByName ??= new Map(detectorInfo().map((d) => [d.name, d]))).get(name);
+
+/** Does the Foundry ask the owner first about this detector's findings? False for an unknown name. */
+export const isAskDetector = (name: string): boolean => infoOf(name)?.repair === "ask";
+
+/** The change a bug story would make, for a detector that asks first. */
+export const askText = (name: string): string | undefined => infoOf(name)?.ask;

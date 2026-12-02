@@ -1,6 +1,6 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createUser } from "../src/auth/users.js";
@@ -96,6 +96,17 @@ describe("markRunInterrupted", () => {
     make({ pid: process.pid });
     expect(markRunInterrupted(dir(), { bootMs: beforeOld })).toBe(false);
     expect(markRunInterrupted(dir(), { bootMs: beforeOld, ownPidDead: true })).toBe(true);
+  });
+
+  it("leaves a run whose driver lock a live process holds, whatever pid run.json has", () => {
+    make({ pid: 999999 });
+    const lockBy = (pid: number) => writeFileSync(join(dir(), "driver.lock"), JSON.stringify({ version: 1, pid, host: hostname(), startedAt: new Date().toISOString(), token: "t" }));
+    lockBy(process.ppid);
+    expect(markRunInterrupted(dir())).toBe(false);
+    expect(markRunInterrupted(dir(), { ownPidDead: true })).toBe(false);
+    expect(read().status).toBe("running");
+    lockBy(999999);
+    expect(markRunInterrupted(dir())).toBe(true);
   });
 
   it("changes no run that does not say running, and nothing it cannot read", () => {

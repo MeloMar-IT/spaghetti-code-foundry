@@ -7,7 +7,7 @@ import { readOnlyStep, reviewerStepProblem, type ClaudeStep, type Flow } from ".
 import { resolveClaudeBinAsync, runClaude } from "../steps/claude.js";
 import { resolveCodexBin, runCodex, type CodexSandbox } from "../steps/codex.js";
 import type { ProcessMeter } from "../steps/process.js";
-import type { SlotWaitWatch } from "../steps/slot-waits.js";
+import { TRACK_FILE_NAME, uncheckedLeftoversLine, type SlotWaitWatch } from "../steps/slot-waits.js";
 import { DEFAULT_PERMISSION_MODE, autonomyStop, pushLogFor, refuseByPolicy, slotWaitsFor, stepEnv, type Engine, type Scope, type StepResult } from "../engine/execute.js";
 import { type CommitIdentity, ISOLATED_AGENT_ENV, agentNoSignInEnv, heldWorkspace, isolationEnv, stepIsolation, tokenVarNames, userAccount } from "../engine/isolation.js";
 import { evaluationLimits } from "../engine/eval-limits.js";
@@ -136,9 +136,18 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
       if (commands.binDir) env.PATH = [commands.binDir, ...(env.PATH ?? "").split(delimiter).filter((p) => p && p !== commands!.binDir)].join(delimiter);
       // The waits for a slot are recorded in a folder of this try, so the time limit can leave them out. A read-only Codex session cannot write it.
       slotWaits = slotWaitsRecordable(t.agent, gate.mapping.codexSandbox) ? slotWaitsFor(engine, logFile) : undefined;
-      if (slotWaits) env.FACTORY_TEST_SLOT_WAIT_DIR = slotWaits.dir;
+      if (slotWaits) {
+        env.FACTORY_TEST_SLOT_WAIT_DIR = slotWaits.dir;
+        // what the agent's own test runs leave running is stopped when they end
+        env.FACTORY_TEST_SLOT_TRACK_FILE ??= join(slotWaits.dir, TRACK_FILE_NAME);
+      } else {
+        const why = slotWaitsRecordable(t.agent, gate.mapping.codexSandbox) ? "the folder for the report could not be made" : "a read-only Codex session cannot write the report";
+        engine.log(`    · ${uncheckedLeftoversLine(why)}`);
+      }
+    } else {
+      engine.log(`    · ${uncheckedLeftoversLine("a step held by the sandbox profile has no test gate")}`);
+      if (step.allow_commands) engine.log("    · allow_commands: no extra commands — a step held by the sandbox profile has none");
     }
-    else if (step.allow_commands) engine.log("    · allow_commands: no extra commands — a step held by the sandbox profile has none");
     let profile: string | undefined;
     let bin: string | undefined;
     if (boxed) {

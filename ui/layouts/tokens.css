@@ -1,0 +1,283 @@
+/* Taken from SCF-Design-Specification.json 1.3 (palettes and radii).
+   The native side of each light-dark() pair is the specification's palette. The other side is derived, because no
+   mockup shows it. These tokens apply to the layout's own appearance (data-look="layout"). */
+
+html[data-layout="hearth"][data-look="layout"] {
+  --color-bg: light-dark(#f6f3ee, #181714);
+  --color-surface: light-dark(#ffffff, #242320);
+  --color-surface-2: light-dark(#eee9e1, #31312e);
+  --color-border: light-dark(#d7d8d9, #464543);
+  --color-border-strong: light-dark(#777d83, #8d9399);
+  --color-text: light-dark(#25231f, #f3f4f4);
+  --color-text-muted: light-dark(#5d5a55, #bcc1c4);
+  --color-accent: #ffb241;
+  --color-accent-soft: light-dark(#eee9e1, #31312e);
+  --color-on-accent: #2a2115;
+  --color-focus: light-dark(#195b9d, #ffd166);
+  --color-success: light-dark(#17613d, #7fd3a8);
+  --color-success-soft: light-dark(#e7f5ec, #17352a);
+  --color-warning: light-dark(#754605, #f5c565);
+  --color-warning-soft: light-dark(#fff2cd, #3a2e10);
+  --color-danger: light-dark(#9c2525, #f29a9a);
+  --color-danger-soft: light-dark(#fdeded, #3d1d1d);
+  --layout-secondary: light-dark(#356451, #a8d5cf);
+  --font-body: "Open Sans", -apple-system, "Segoe UI", sans-serif;
+  --font-display: "Noto Serif", Georgia, serif;
+  --font-label: var(--font-body);
+  --card-radius: 20px;
+  --radius-lg: 10px;
+  --radius-md: 10px;
+  --button-radius: 10px;
+}
+
+html[data-layout="launchpad"][data-look="layout"] {
+  --color-bg: light-dark(#f0f3f8, #131b24);
+  --color-surface: light-dark(#ffffff, #1f262f);
+  --color-surface-2: light-dark(#e3e9f3, #2d343c);
+  --color-border: light-dark(#d7d8d9, #424950);
+  --color-border-strong: light-dark(#777d83, #8d9399);
+  --color-text: light-dark(#1d2938, #f3f4f4);
+  --color-text-muted: light-dark(#526071, #bcc1c4);
+  --color-accent: #ffab35;
+  --color-accent-soft: light-dark(#e3e9f3, #2d343c);
+  --color-on-accent: #242015;
+  --color-focus: light-dark(#195b9d, #ffd166);
+  --color-success: light-dark(#17613d, #7fd3a8);
+  --color-success-soft: light-dark(#e7f5ec, #17352a);
+  --color-warning: light-dark(#754605, #f5c565);
+  --color-warning-soft: light-dark(#fff2cd, #3a2e10);
+  --color-danger: light-dark(#9c2525, #f29a9a);
+  --color-danger-soft: light-dark(#fdeded, #3d1d1d);
+  --layout-secondary: light-dark(#275d98, #a8d5cf);
+  --font-body: "Open Sans", -apple-system, "Segoe UI", sans-serif;
+  --font-display: var(--font-body);
+  --font-label: var(--font-body);
+  --card-radius: 24px;
+  --radius-lg: 12px;
+  --radius-md: 12px;
+  --button-radius: 12px;
+}
+
+html[data-layout="storyboard"][data-look="layout"] {
+  --color-bg: light-dark(#f8f6f1, #1b1b17);
+  --color-surface: light-dark(#ffffff, #262623);
+  --color-surface-2: light-dark(#f0ece2, #343431);
+  --color-border: light-dark(#d7d8d9, #494945);
+  --color-border-strong: light-dark(#777d83, #8d9399);
+  --color-text: light-dark(#2a2a24, #f3f4f4);
+  --color-text-muted: light-dark(#615f54, #bcc1c4);
+  --color-accent: #f6b73c;
+  --color-accent-soft: light-dark(#f0ece2, #343431);
+  --color-on-accent: #2b2416;
+  --color-focus: light-dark(#195b9d, #ffd166);
+  --color-success: light-dark(#17613d, #7fd3a8);
+  --color-success-soft: light-dark(#e7f5ec, #17352a);
+  --color-warning: light-dark(#754605, #f5c565);
+  --color-warning-soft: light-dark(#fff2cd, #3a2e10);
+  --color-danger: light-dark(#9c2525, #f29a9a);
+  --color-danger-soft: light-dark(#fdeded, #3d1d1d);
+  --layout-secondary: light-dark(#3d6c68, #a8d5cf);
+  --font-body: "Open Sans", -apple-system, "Segoe UI", sans-serif;
+  --font-display: "Noto Serif", Georgia, serif;
+  --font-label: var(--font-body);
+  --card-radius: 14px;
+  --radius-lg: 8px;
+  --radius-md: 8px;
+  --button-radius: 8px;
+}
+
+html[data-layout="workbench"][data-look="layout"] {
+  --color-bg: light-dark(#eef0f1, #151c20);
+  --color-surface: light-dark(#ffffff, #21272b);
+  --color-surface-2: light-dark(#e1e5e8, #2f3539);
+  --color-border: light-dark(#d7d8d9, #44494d);
+  --color-border-strong: light-dark(#777d83, #8d9399);
+  --color-text: light-dark(#202b32, #f3f4f4);
+  --color-text-muted: light-dark(#52616b, #bcc1c4);
+  --color-accent: #f4a736;
+  --color-accent-soft: light-dark(#e1e5e8, #2f3539);
+  --color-on-accent: #252014;
+  --color-focus: light-dark(#195b9d, #ffd166);
+  --color-success: light-dark(#17613d, #7fd3a8);
+  --color-success-soft: light-dark(#e7f5ec, #17352a);
+  --color-warning: light-dark(#754605, #f5c565);
+  --color-warning-soft: light-dark(#fff2cd, #3a2e10);
+  --color-danger: light-dark(#9c2525, #f29a9a);
+  --color-danger-soft: light-dark(#fdeded, #3d1d1d);
+  --layout-secondary: light-dark(#345a68, #a8d5cf);
+  --font-body: "Open Sans", -apple-system, "Segoe UI", sans-serif;
+  --font-display: var(--font-body);
+  --font-label: var(--font-body);
+  --card-radius: 8px;
+  --radius-lg: 6px;
+  --radius-md: 6px;
+  --button-radius: 6px;
+}
+
+html[data-layout="studio"][data-look="layout"] {
+  --color-bg: light-dark(#f2f4f7, #14171b);
+  --color-surface: light-dark(#ffffff, #20252b);
+  --color-surface-2: light-dark(#e4e9ef, #2c333b);
+  --color-border: light-dark(#d3d9e0, #3c4958);
+  --color-border-strong: light-dark(#6f7884, #8994a3);
+  --color-text: light-dark(#18222d, #f5f6f7);
+  --color-text-muted: light-dark(#4f5d6b, #b7c0c9);
+  --color-accent: #ffb13b;
+  --color-accent-soft: light-dark(#e4e9ef, #2c333b);
+  --color-on-accent: #241c11;
+  --color-focus: light-dark(#195b9d, #ffd166);
+  --color-success: light-dark(#17613d, #9ae6b4);
+  --color-success-soft: light-dark(#e7f5ec, #173e30);
+  --color-warning: light-dark(#754605, #ffd580);
+  --color-warning-soft: light-dark(#fff2cd, #493615);
+  --color-danger: light-dark(#9c2525, #ffb2ae);
+  --color-danger-soft: light-dark(#fdeded, #4a232b);
+  --layout-secondary: light-dark(#1f5f5c, #a8d5cf);
+  --font-body: "Open Sans", -apple-system, "Segoe UI", sans-serif;
+  --font-display: var(--font-body);
+  --font-label: var(--font-body);
+  --card-radius: 16px;
+  --radius-lg: 8px;
+  --radius-md: 8px;
+  --button-radius: 8px;
+}
+
+html[data-layout="fieldnotes"][data-look="layout"] {
+  --color-bg: light-dark(#f9f6ef, #1f1c18);
+  --color-surface: light-dark(#fffdf8, #2a2724);
+  --color-surface-2: light-dark(#efe9dc, #383531);
+  --color-border: light-dark(#d7d8d9, #4c4946);
+  --color-border-strong: light-dark(#777d83, #8d9399);
+  --color-text: light-dark(#302b25, #f3f4f4);
+  --color-text-muted: light-dark(#655c50, #bcc1c4);
+  --color-accent: #eea744;
+  --color-accent-soft: light-dark(#efe9dc, #383531);
+  --color-on-accent: #302315;
+  --color-focus: light-dark(#195b9d, #ffd166);
+  --color-success: light-dark(#17613d, #7fd3a8);
+  --color-success-soft: light-dark(#e7f5ec, #17352a);
+  --color-warning: light-dark(#754605, #f5c565);
+  --color-warning-soft: light-dark(#fff2cd, #3a2e10);
+  --color-danger: light-dark(#9c2525, #f29a9a);
+  --color-danger-soft: light-dark(#fdeded, #3d1d1d);
+  --layout-secondary: light-dark(#684b3b, #a8d5cf);
+  --font-body: "Open Sans", -apple-system, "Segoe UI", sans-serif;
+  --font-display: "Noto Serif", Georgia, serif;
+  --font-label: var(--font-body);
+  --card-radius: 4px;
+  --radius-lg: 4px;
+  --radius-md: 4px;
+  --button-radius: 4px;
+}
+
+html[data-layout="signal"][data-look="layout"] {
+  --color-bg: light-dark(#f2f4f7, #101923);
+  --color-surface: light-dark(#ffffff, #192635);
+  --color-surface-2: light-dark(#e4e9ef, #243447);
+  --color-border: light-dark(#d3d9e0, #3c4958);
+  --color-border-strong: light-dark(#6f7884, #8994a3);
+  --color-text: light-dark(#18222d, #f2f5f8);
+  --color-text-muted: light-dark(#4f5d6b, #b5c2d0);
+  --color-accent: #ffc15a;
+  --color-accent-soft: light-dark(#e4e9ef, #243447);
+  --color-on-accent: #242014;
+  --color-focus: light-dark(#195b9d, #ffd166);
+  --color-success: light-dark(#17613d, #9ae6b4);
+  --color-success-soft: light-dark(#e7f5ec, #173e30);
+  --color-warning: light-dark(#754605, #ffd580);
+  --color-warning-soft: light-dark(#fff2cd, #493615);
+  --color-danger: light-dark(#9c2525, #ffb2ae);
+  --color-danger-soft: light-dark(#fdeded, #4a232b);
+  --layout-secondary: light-dark(#1f5f5c, #96d3d2);
+  --font-body: "Open Sans", -apple-system, "Segoe UI", sans-serif;
+  --font-display: var(--font-body);
+  --font-label: var(--font-body);
+  --card-radius: 10px;
+  --radius-lg: 6px;
+  --radius-md: 6px;
+  --button-radius: 6px;
+}
+
+html[data-layout="playroom"][data-look="layout"] {
+  --color-bg: light-dark(#fff9ef, #181818);
+  --color-surface: light-dark(#ffffff, #242424);
+  --color-surface-2: light-dark(#fce8bc, #313131);
+  --color-border: light-dark(#d7d8d9, #464646);
+  --color-border-strong: light-dark(#777d83, #8d9399);
+  --color-text: light-dark(#252525, #f3f4f4);
+  --color-text-muted: light-dark(#5c5651, #bcc1c4);
+  --color-accent: #ffa940;
+  --color-accent-soft: light-dark(#fce8bc, #313131);
+  --color-on-accent: #252018;
+  --color-focus: light-dark(#195b9d, #ffd166);
+  --color-success: light-dark(#17613d, #7fd3a8);
+  --color-success-soft: light-dark(#e7f5ec, #17352a);
+  --color-warning: light-dark(#754605, #f5c565);
+  --color-warning-soft: light-dark(#fff2cd, #3a2e10);
+  --color-danger: light-dark(#9c2525, #f29a9a);
+  --color-danger-soft: light-dark(#fdeded, #3d1d1d);
+  --layout-secondary: light-dark(#173d2a, #cde6d6);
+  --font-body: "Open Sans", -apple-system, "Segoe UI", sans-serif;
+  --font-display: var(--font-body);
+  --font-label: var(--font-body);
+  --card-radius: 18px;
+  --radius-lg: 10px;
+  --radius-md: 10px;
+  --button-radius: 10px;
+}
+
+html[data-layout="concierge"][data-look="layout"] {
+  --color-bg: light-dark(#eef4f5, #172223);
+  --color-surface: light-dark(#ffffff, #232d2e);
+  --color-surface-2: light-dark(#e0ecec, #313a3b);
+  --color-border: light-dark(#d7d8d9, #454e4f);
+  --color-border-strong: light-dark(#777d83, #8d9399);
+  --color-text: light-dark(#233436, #f3f4f4);
+  --color-text-muted: light-dark(#53666a, #bcc1c4);
+  --color-accent: #f5b047;
+  --color-accent-soft: light-dark(#e0ecec, #313a3b);
+  --color-on-accent: #2a2115;
+  --color-focus: light-dark(#195b9d, #ffd166);
+  --color-success: light-dark(#17613d, #7fd3a8);
+  --color-success-soft: light-dark(#e7f5ec, #17352a);
+  --color-warning: light-dark(#754605, #f5c565);
+  --color-warning-soft: light-dark(#fff2cd, #3a2e10);
+  --color-danger: light-dark(#9c2525, #f29a9a);
+  --color-danger-soft: light-dark(#fdeded, #3d1d1d);
+  --layout-secondary: light-dark(#2d6767, #a8d5cf);
+  --font-body: "Open Sans", -apple-system, "Segoe UI", sans-serif;
+  --font-display: "Noto Serif", Georgia, serif;
+  --font-label: var(--font-body);
+  --card-radius: 22px;
+  --radius-lg: 12px;
+  --radius-md: 12px;
+  --button-radius: 12px;
+}
+
+html[data-layout="atlas"][data-look="layout"] {
+  --color-bg: light-dark(#f4f5f7, #172029);
+  --color-surface: light-dark(#ffffff, #232b34);
+  --color-surface-2: light-dark(#e7ebf0, #313941);
+  --color-border: light-dark(#d7d8d9, #454d54);
+  --color-border-strong: light-dark(#777d83, #8d9399);
+  --color-text: light-dark(#23313f, #f3f4f4);
+  --color-text-muted: light-dark(#566574, #bcc1c4);
+  --color-accent: #f5b148;
+  --color-accent-soft: light-dark(#e7ebf0, #313941);
+  --color-on-accent: #282015;
+  --color-focus: light-dark(#195b9d, #ffd166);
+  --color-success: light-dark(#17613d, #7fd3a8);
+  --color-success-soft: light-dark(#e7f5ec, #17352a);
+  --color-warning: light-dark(#754605, #f5c565);
+  --color-warning-soft: light-dark(#fff2cd, #3a2e10);
+  --color-danger: light-dark(#9c2525, #f29a9a);
+  --color-danger-soft: light-dark(#fdeded, #3d1d1d);
+  --layout-secondary: light-dark(#315f7f, #a8d5cf);
+  --font-body: "Open Sans", -apple-system, "Segoe UI", sans-serif;
+  --font-display: var(--font-body);
+  --font-label: var(--font-body);
+  --card-radius: 16px;
+  --radius-lg: 8px;
+  --radius-md: 8px;
+  --button-radius: 8px;
+}

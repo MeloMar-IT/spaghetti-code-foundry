@@ -60,7 +60,7 @@ const evidenceFinalization: Detector = {
   description: "A run ended but its evidence was never finalized, or its evidence stream stopped. The run cannot be verified later.",
   slo: {
     owner: "admin",
-    threshold: (c) => `${plural(c.evidence_finalization.runs, "run")} ended over 2 minutes ago without evidence.json, or with an incomplete stream`,
+    threshold: (c) => `${plural(c.evidence_finalization.runs, "run")} ended over 2 minutes ago without evidence.json, or with an incomplete stream (interrupted runs count only if marked incomplete)`,
     window: (c) => hours(c.evidence_finalization.within_hours),
     action: "Read the run's live log for the line that says why no manifest was written, fix the cause, and check the run with `scf evidence verify <run-id>`.",
   },
@@ -69,6 +69,7 @@ const evidenceFinalization: Detector = {
     const bad = (evidence ?? []).filter((e) => {
       const ended = Date.parse(e.finishedAt);
       if (!inWindow(ended, now, within_hours) || now.getTime() - ended <= SETTLE_MS) return false;
+      if (e.interrupted && !e.incomplete) return false; // not ended yet: a resume continues its stream
       return e.incomplete || (e.stream && !e.manifest);
     });
     if (bad.length < runs) return [];
@@ -139,6 +140,7 @@ const stepLatencyP95: Detector = {
 const repeatedToolDenial: Detector = {
   name: "repeated-tool-denial",
   repair: "ask",
+  ask: "Add the refused tool to `allowed_tools` of the step, or change the prompt so the step does not need it.",
   description: "The agent was refused the same tool again and again in one repository. Its steps may lack a tool they need, or ask for one they should not use.",
   slo: {
     owner: "repository owner",

@@ -6,7 +6,7 @@ import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import type { Names } from "../src/monitor/clean.js";
 import type { FindingInput } from "../src/monitor/findings.js";
 import type { RateReading } from "../src/github.js";
-import { loadFindings } from "../src/monitor/findings.js";
+import { loadFindings, saveFindings } from "../src/monitor/findings.js";
 import { Monitor } from "../src/monitor/monitor.js";
 import { buildLabelFor, Reporter } from "../src/monitor/report.js";
 import { markerFor } from "../src/monitor/story.js";
@@ -105,6 +105,49 @@ describe("bug stories from the monitor", () => {
     await check(1);
     await check(2);
     expect(repairsSince(0)).toMatchObject([{ repair: "bug-story", result: "done", where: TARGET, what: "bug story #101 made for restart-loop" }]);
+  });
+
+  describe("a finding that asks first", () => {
+    const chain = (over: Partial<FindingInput> = {}) => fi("chain", "critical", { detector: "dead-chain", ...over });
+    const skips: { reason?: string; detector?: string }[] = [];
+    const asking = () => new Reporter({ config: cfg, buildLabel: () => label, names: () => NAMES, builtinSteps: () => ({}), record: (e) => skips.push(e), log: () => {} });
+
+    beforeEach(() => {
+      skips.length = 0;
+      monitor = newMonitor(asking());
+    });
+
+    it("gets no story by itself and is logged once, while another finding gets its story", async () => {
+      rmSync(repairFile(), { force: true });
+      resetRepairMemory();
+      limits = { per_day: 3, per_check: 3 };
+      found = [chain(), fi("a")];
+      for (const h of [0, 1, 2]) await check(h);
+      expect(gh.createdBodies()).toHaveLength(1);
+      const kept = stored().find((f) => f.detector === "dead-chain")!;
+      expect(kept.report).toBeUndefined();
+      expect(kept.due).toBeUndefined();
+      expect(skips.filter((e) => e.detector === "dead-chain")).toMatchObject([{ reason: "ask" }]);
+      expect(repairsSince(0).map((e) => e.what)).toEqual(["bug story #101 made for restart-loop"]);
+    });
+
+    it("forgets a story that was owed before it asked first", async () => {
+      found = [chain()];
+      await check(0);
+      saveFindings(stored().map((f) => ({ ...f, due: at(0).toISOString() })), file);
+      await check(1);
+      expect(stored()[0]!.due).toBeUndefined();
+      expect(gh.createdBodies()).toEqual([]);
+    });
+
+    it("still goes to a person when two stories did not fix it", async () => {
+      const report = { repo: TARGET, issue: 101, url: "u", at: at(0).toISOString(), seen: 1, closedAt: at(0).toISOString(), clockAt: at(0).toISOString(), seenAfter: at(0).toISOString() };
+      gh.setBugIssues([{ ...issue(101, "chain", { state: "closed", state_reason: "completed", closed_at: at(0).toISOString() }), body: `text\n\n${markerFor("restart-loop|chain")}` }]);
+      const f = { ...chain(), firstSeen: at(0).toISOString(), lastSeen: at(2).toISOString(), count: 3, streak: 3, gone: false, tries: 2, report };
+      const r = await asking().report([f], at(2), () => {});
+      expect(r.findings[0]!.needsYou).toBe(at(2).toISOString());
+      expect(gh.createdBodies()).toEqual([]);
+    });
   });
 
   it("writes only the label bug and says so when no watcher builds stories; picks the issue-gitflow watcher's label", async () => {
@@ -531,6 +574,98 @@ describe("bug stories from the monitor", () => {
     process.env.FAKE_GH_BUG_ISSUES = "[]";
     await check(2);
     expect(gh.createdBodies()).toHaveLength(2);
+  });
+
+  describe("a heavy test file", () => {
+    const fp = (name: string) => `slow-test-file|acme/app|tests/${name}.test.ts`;
+    const slow = (name = "a"): FindingInput => ({
+      detector: "slow-test-file", fingerprint: fp(name), severity: "major", summary: "s", about: "foundry", repo: TARGET,
+      evidence: { testFile: { file: `tests/${name}.test.ts`, days: [{ day: "2026-10-01", percent: 15, seconds: 15, suiteSeconds: 100, reports: 1 }] } },
+    });
+    const open = (n: number, over: Partial<FakeIssue> = {}) => issue(n, "none", { body: "another story", labels: [{ name: "enhancement" }], ...over });
+    const planted = (n: number, over: Partial<FakeIssue> = {}) => open(n, { body: markerFor(fp("a")), ...over });
+    const many = (n: number) => Array.from({ length: n }, (_, i) => open(i + 1));
+    const enhancementLists = () => calls().filter((l) => l.includes("labels=enhancement"));
+
+    beforeEach(() => {
+      found = [slow()];
+    });
+
+    it("gets one story with only the enhancement label, once per file", async () => {
+      await check(0);
+      expect(calls()).toHaveLength(0);
+      await check(1);
+      expect(gh.createdBodies()).toMatchObject([{ title: "Speed up the test file tests/a.test.ts", labels: ["enhancement"] }]);
+      expect(enhancementLists()).toHaveLength(1);
+      expect(gh.labels()).toEqual(["enhancement"]);
+      for (const h of [2, 3, 8, 15]) await check(h);
+      expect(gh.createdBodies()).toHaveLength(1);
+    });
+
+    it("gives a second file its own story", async () => {
+      await check(0);
+      await check(1);
+      found = [slow(), slow("b")];
+      await check(2);
+      await check(3);
+      expect(gh.createdBodies().map((s) => s.title)).toEqual(["Speed up the test file tests/a.test.ts", "Speed up the test file tests/b.test.ts"]);
+      expect(gh.createdBodies()[1]!.body).toContain(markerFor(fp("b")));
+    });
+
+    it("makes every file's story over the checks, within the limits", async () => {
+      found = ["a", "b", "c", "d", "e"].map(slow);
+      limits = { per_day: 3, per_check: 1 };
+      for (const h of [0, 1, 2, 3, 4]) await check(h);
+      expect(gh.createdBodies()).toHaveLength(3);
+      for (const h of [25, 26, 27]) await check(h);
+      expect(new Set(gh.createdBodies().map((s) => s.title)).size).toBe(5);
+      expect(gh.createdBodies()).toHaveLength(5);
+    });
+
+    it("takes up an open story beyond the first page when the local save was lost", async () => {
+      gh.setBugIssues([...many(100), planted(150)]);
+      await check(0);
+      await check(1);
+      expect(gh.createdBodies()).toEqual([]);
+      expect(stored()[0]!.report).toMatchObject({ issue: 150 });
+      expect(enhancementLists()).toHaveLength(2);
+    });
+
+    it("makes the story once all open stories were searched, though they span more than three pages", async () => {
+      gh.setBugIssues(many(350));
+      await check(0);
+      await check(1);
+      expect(gh.createdBodies()).toEqual([]); // pages 1 to 3 read: 300 open stories, the rest not yet
+      await check(2); // page 4 (the last) read: the search is complete
+      expect(gh.createdBodies()).toMatchObject([{ title: "Speed up the test file tests/a.test.ts", labels: ["enhancement"] }]);
+    });
+
+    it("makes no story while not every open story can be searched", async () => {
+      gh.setBugIssues([...many(300), planted(350)]);
+      await check(0);
+      const status = await check(1);
+      expect(gh.createdBodies()).toEqual([]);
+      expect(status.notes?.join(" ")).toContain("not every open story on GitHub could be searched");
+      expect(stored()[0]!.due).toBeDefined();
+      expect(stored()[0]!.skipped).toEqual(["lookup"]);
+    });
+
+    it("does not hold up a bug story while it waits for the search", async () => {
+      gh.setBugIssues(many(300));
+      found = [slow(), fi("a", "major")];
+      await check(0);
+      await check(1);
+      await check(2);
+      // The bug story is made at check 2 although the search of the open stories is still going; the file's story may follow.
+      expect(gh.createdBodies().map((s) => s.labels)).toContainEqual(["bug", "go"]);
+    });
+
+    it("costs no extra call in a check without such a finding", async () => {
+      found = [fi("a")];
+      await check(0);
+      await check(1);
+      expect(enhancementLists()).toEqual([]);
+    });
   });
 
   it("refuses bad settings and has defaults", () => {

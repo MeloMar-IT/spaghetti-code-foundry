@@ -1,0 +1,33 @@
+{
+  "numTotalTests": 5,
+  "success": false,
+  "testResults": [
+    {
+      "name": "/work/repo/tests/fast.test.ts",
+      "status": "passed",
+      "startTime": 1000,
+      "endTime": 1250.4567,
+      "assertionResults": [
+        { "status": "passed", "title": "one", "duration": 100 },
+        { "status": "skipped", "title": "two" }
+      ]
+    },
+    {
+      "name": "/work/repo/tests/slow.test.ts",
+      "status": "failed",
+      "startTime": 1000,
+      "endTime": 4000,
+      "assertionResults": [
+        { "status": "passed", "title": "one", "duration": 1000 },
+        { "status": "failed", "title": "two", "duration": 2000 }
+      ]
+    },
+    {
+      "name": "/elsewhere/off.test.ts",
+      "status": "passed",
+      "startTime": 1000,
+      "endTime": 1000,
+      "assertionResults": [{ "status": "todo", "title": "later" }]
+    }
+  ]
+}

@@ -4,7 +4,7 @@ import { watcherOwner } from "../auth/run-owner.js";
 import type { WatcherConfig } from "../config.js";
 import { isTimeLimitNote, retryComment, retryNoteMarker } from "../engine/auto-retry.js";
 import { OVERRULED_REASON, appendLiveLog, isOverruledStop, isStoppedCancel, isProjectBudgetStop, isTimeLimitStop, isUserBudgetStop, loadRun, readLiveLog, runDirOf, spentToday, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunSummary } from "../engine/state.js";
-import { errorLine, explainError, isSignInStop } from "../errors.js";
+import { errorLine, explainError, isRestartStop, isSignInStop } from "../errors.js";
 import { signInRetry } from "../auth/ai-sign-in.js";
 import { ActorSchema, RepositorySchema } from "../evidence/identity.js";
 import { watcherRef } from "../telemetry/envelope.js";
@@ -35,6 +35,7 @@ import { freshIssueList, isTrackingEpic } from "./issue-list.js";
 import type { RepoGhIdentity } from "./gh-identity.js";
 import { CrossDeps } from "./cross-deps.js";
 import type { Scheduler } from "./scheduler.js";
+import { bugStoryLive, runIsLive } from "./wait-reason.js";
 import { StatusComments } from "./status-comment.js";
 import { appBase, appLink } from "../public-url.js";
 import { notCodeStop, parkedComment, wantsPark } from "./park.js";
@@ -42,6 +43,7 @@ import { ackedNotPlanned, acceptedComment, codeMerged, findOverrules, FOLLOWUP_S
 import { filesToCheck, idleAnswers, openOwnerAsk, OWNER_FILE_MARK } from "./owner-action.js";
 import { validBranchName } from "../auth/repo-settings.js";
 import { restartInterrupted } from "../engine/running.js";
+import { runDriverHolder } from "../engine/run-driver.js";
 import { releasedLater, retainedSuccesses, SUPERSEDED_BY } from "../release/superseded.js";
 import { RELEASE_FLOWS } from "../next-step.js";
 import { interruptedLockKey } from "./interrupted-runs.js";
@@ -261,6 +263,13 @@ function labelFor(s: RunSummary, L: LabelNames): string | undefined {
     case "running": return L.working;
     default: return /interrupted/.test(s.reason ?? "") ? L.working : L.failed;
   }
+}
+
+/** The watcher's log line for a run that ended. `why`: the explained reason, when one is shown. */
+export function finishedLine(issue: number, run: Pick<RunSummary, "status" | "reason" | "totalCostUsd">, label: string | undefined, why?: string): string {
+  const end = `$${run.totalCostUsd.toFixed(3)} · label → ${label ?? "none"}`;
+  if (run.status === "cancelled" && isRestartStop(run.reason)) return `#${issue} → stopped for an update or a restart; it goes on after the restart · ${end}`;
+  return `#${issue} → ${run.status}${why ? ` (${why})` : ""} · ${end}`;
 }
 
 /**
@@ -999,7 +1008,7 @@ export class Watcher {
         if (label === this.L.failed && this.cfg.comment_on_failure) await this.commentFailure(issue, s).catch(() => {});
         const asks = s.status === "stopped" && asksQuestions(s);
         const why = !asks && s.reason && !isTimeLimitStop(s.reason) ? explainError(s.reason) : undefined;
-        this.act(`#${issue} → ${s.status}${asks ? " (asks questions)" : why ? ` (${why.what}: ${why.why})` : ""} · $${s.totalCostUsd.toFixed(3)} · label → ${label ?? "none"}`);
+        this.act(finishedLine(issue, s, label, asks ? "asks questions" : why ? `${why.what}: ${why.why}` : undefined));
       });
     }).catch(() => {}); // prepare() can reject (no sign-in); the next check reconciles the labels
   }
@@ -1043,9 +1052,22 @@ export class Watcher {
     return runId;
   }
 
-  private resume(issue: number, runId: string, why: string, decision?: { approved: boolean; by: string; note?: string }, labelled = false, first?: { storyAt?: string }, from?: string, asNewRun = false) {
+  /** True when a process that is not a job of this server drives the run (see engine/run-driver.ts). */
+  private drivenElsewhere(runId: string): boolean {
+    if (this.d.scheduler.isActive(runId)) return false;
+    const dir = runDirOf(this.d.runsDir, runId);
+    return !!dir && runDriverHolder(dir) !== undefined;
+  }
+
+  /** Queues the resume. False, and nothing queued, when another process drives the run: it is left to that process. */
+  private resume(issue: number, runId: string, why: string, decision?: { approved: boolean; by: string; note?: string }, labelled = false, first?: { storyAt?: string }, from?: string, asNewRun = false): boolean {
+    if (this.drivenElsewhere(runId)) {
+      this.act(`#${issue} run ${runId} is driven by another process → left to it`);
+      return false;
+    }
     this.submit(issue, "issue", { kind: "resume", runId, ...(from ? { from } : {}), decision }, first, asNewRun);
     this.act(`#${issue} ${why} → resuming run ${runId}${labelled ? ` · label → ${this.L.working}` : ""}`);
+    return true;
   }
 
   /** Keys of the overrules that a run of this issue planned again (the live logs of all its runs). */
@@ -1256,6 +1278,14 @@ export class Watcher {
   private held(kind: NextKind, issue?: { number: number; title: string }, data: NextData = {}): Hold {
     const issueUrl = issue ? `https://github.com/${this.repo}/issues/${issue.number}` : undefined;
     return toHold(nextStep(kind, { repo: this.repo, issue: issue?.number, title: issue?.title }, { watched: true, issueUrl, ...data }));
+  }
+
+  /**
+   * A hold for a story held back for bug stories: "a bug story goes first" only while one of this repository is queued or
+   * running now (read fresh, so a bug story queued earlier in this check counts). Else nothing known holds it.
+   */
+  private bugFirst(issue: { number: number; title: string }, data: NextData = {}): Hold {
+    return this.held(bugStoryLive(this.d.scheduler.queue(), this.repo) ? "bug_first" : "held_unknown", issue, data);
   }
 
   /** A hold for an issue with the failed label: the run's own record when it failed, else a plain one (a cancelled run also gets the label). */
@@ -1533,7 +1563,8 @@ export class Watcher {
     const overLimit = (isFirst: boolean) => started >= this.cfg.max_per_tick && !isFirst;
     /** Why a story is not started: the per-check limit, or the bug stories that went first. */
     const limited = (issue: Issue, runId?: string) =>
-      firstStarted > 0 ? this.held("bug_first", issue, { runId }) : this.held("starting", issue, { maxPerTick: this.cfg.max_per_tick, runId });
+      // The per-check limit holds it too: a bug story that finished meanwhile does not make the reason unknown.
+      firstStarted > 0 && bugStoryLive(this.d.scheduler.queue(), this.repo) ? this.held("bug_first", issue, { runId }) : this.held("starting", issue, { maxPerTick: this.cfg.max_per_tick, runId });
 
     /** The gate let a story through: each dependency that counts as done because it is closed is one automatic repair. */
     const noteClosedDeps = async (issue: Issue) => {
@@ -1742,7 +1773,7 @@ export class Watcher {
                 track.runId = runId;
                 this.labelWhenDone(n, runId);
               } else {
-                this.resume(n, run.runId, `overruled by @${by}`, undefined, true, first, action.replan);
+                if (!this.resume(n, run.runId, `overruled by @${by}`, undefined, true, first, action.replan)) continue;
                 this.plannedAgain(n, run.runId, accepted);
                 this.labelWhenDone(n, run.runId);
               }
@@ -1798,13 +1829,16 @@ export class Watcher {
       // A run that is working (running or queued, e.g. approved or resumed in the UI): the label says so.
       // A queued job for the issue counts too: it may have no run file yet (it waits for a slot), and the newest run file is then
       // an older run, perhaps a parked one, that nothing continues.
-      const workingRun = !!run && (this.d.scheduler.isActive(run.runId) || this.d.scheduler.isQueued(run.runId));
+      // A run that another process drives (`scf resume`) works too: this check leaves it to that process.
+      const elsewhere = !!run && run.status === "running" && !this.d.scheduler.isQueued(run.runId) && this.drivenElsewhere(run.runId);
+      const workingRun = !!run && (elsewhere || this.d.scheduler.isActive(run.runId) || this.d.scheduler.isQueued(run.runId));
       if (workingRun || queuedId !== undefined) {
         // Mixed labels: the label goes to working whatever the order (the first status label may be working already).
         if (mixed || (status && status !== this.L.working)) {
           await this.correctLabel(n, this.L.working, workingRun ? run!.runId : queuedId!, this.allStatus);
           this.act(`#${n} label → ${this.L.working} (its run is working)`);
-          this.labelWhenDone(n, workingRun ? run!.runId : queuedId!);
+          // not for a run of another process: the scheduler cannot wait for its end (a later check labels it)
+          if (!elsewhere) this.labelWhenDone(n, workingRun ? run!.runId : queuedId!);
         }
         if (workingRun) {
           await this.retryNote(n, run!, () => reads.read(n), alive);
@@ -1982,13 +2016,17 @@ export class Watcher {
         if (isFirst && holder && !paused) { firstWaits.add(holder); track.claims = holder; }
         if ((resumable || lateDecision || lateAnswers.length) && (await holdForDeps(issue, run.runId))) { offNow.delete(n); delete track.labelOff; continue; }
         if (resumable && !isFirst && holder && firstWaits.has(holder)) {
-          // A bug story waits for the same code area: it gets the area first.
-          holds.push(this.held("bug_first", issue, { runId: run.runId }));
+          // A bug story waits for the same code area: it gets the area first. While the run that holds the area is still
+          // queued or running, that run is the known reason; without it, the bug story is (or is not) the reason.
+          const q = this.d.scheduler.queue();
+          holds.push(runIsLive(q, holder)
+            ? this.held("one_at_a_time", issue, { runId: run.runId, blockingRun: holder })
+            : this.bugFirst(issue, { runId: run.runId }));
         } else if (resumable && !projectLeft) {
           // the project reached its daily cap: the run would stop at its first step (#792)
           holds.push(this.held("project_limit", issue, { runId: run.runId }));
         } else if (resumable && !overLimit(isFirst)) {
-          this.resume(n, run.runId, why(n, run.status !== "stopped" ? "was interrupted" : /daily budget/.test(run.reason ?? "") ? "budget available again" : isProjectBudgetStop(run.reason) ? "the project's limit allows it again" : isUserBudgetStop(run.reason) ? "the owner's limit allows it again" : isSignInStop(run.reason) ? "trying again with the AI sign-in" : /usage limit/.test(run.reason ?? "") ? "trying again after the usage limit" : isTimeLimitStop(run.reason) ? "trying again after it ran out of time" : isSkillGapStop(run) ? "the missing skill is in the catalogue now" : "can continue now"), undefined, false, first, undefined, isTimeLimitStop(run.reason));
+          if (!this.resume(n, run.runId, why(n, run.status !== "stopped" ?"was interrupted" : /daily budget/.test(run.reason ?? "") ? "budget available again" : isProjectBudgetStop(run.reason) ? "the project's limit allows it again" : isUserBudgetStop(run.reason) ? "the owner's limit allows it again" : isSignInStop(run.reason) ? "trying again with the AI sign-in" : /usage limit/.test(run.reason ?? "") ? "trying again after the usage limit" : isTimeLimitStop(run.reason) ? "trying again after it ran out of time" : isSkillGapStop(run) ? "the missing skill is in the catalogue now" : "can continue now"), undefined, false, first, undefined, isTimeLimitStop(run.reason))) continue;
           this.labelWhenDone(n, run.runId);
           started++;
           if (isFirst) firstStarted++;
@@ -1997,7 +2035,7 @@ export class Watcher {
           offNow.delete(n); delete track.labelOff;
           if (overLimit(isFirst)) holds.push(limited(issue, run.runId));
           else {
-            this.resume(n, run.runId, why(n, `${lateDecision.approved ? "approved" : "rejected"} by @${lateDecision.by}`), lateDecision, false, first);
+            if (!this.resume(n, run.runId, why(n, `${lateDecision.approved ? "approved" : "rejected"} by @${lateDecision.by}`), lateDecision, false, first)) continue;
             this.labelWhenDone(n, run.runId);
             started++;
             if (isFirst) firstStarted++;
@@ -2008,7 +2046,7 @@ export class Watcher {
           offNow.delete(n); delete track.labelOff;
           if (overLimit(isFirst)) holds.push(limited(issue, run.runId));
           else {
-            this.resume(n, run.runId, why(n, `answered by @${answers[0]!.author.login}`), undefined, false, first);
+            if (!this.resume(n, run.runId, why(n, `answered by @${answers[0]!.author.login}`), undefined, false, first)) continue;
             this.labelWhenDone(n, run.runId);
             started++;
             if (isFirst) firstStarted++;
@@ -2061,7 +2099,7 @@ export class Watcher {
         if ((answers.length || auto || owner) && !overLimit(isFirst)) {
           // The file a question waited for is there: say so once (the mark limits it), then go on.
           await this.store.setLabels(n, this.L.working, this.allStatus);
-          this.resume(n, run.runId, why(n, owner ? owner.met : auto ? "answered with the recommendations (auto_defaults)" : `answered by @${answers[0]!.author.login}`), undefined, true, first);
+          if (!this.resume(n, run.runId, why(n, owner ? owner.met : auto ? "answered with the recommendations (auto_defaults)" : `answered by @${answers[0]!.author.login}`), undefined, true, first)) continue;
           this.labelWhenDone(n, run.runId);
           // Written only after the resume went out: a failed resume must not use up the note limit.
           if (owner) {
@@ -2094,7 +2132,7 @@ export class Watcher {
         }
         if (decision) {
           await this.store.setLabels(n, this.L.working, this.allStatus);
-          this.resume(n, run.runId, why(n, `${decision.approved ? "approved" : "rejected"} by @${decision.by}`), decision, true, first);
+          if (!this.resume(n, run.runId, why(n, `${decision.approved ? "approved" : "rejected"} by @${decision.by}`), decision, true, first)) continue;
           this.labelWhenDone(n, run.runId);
         } else {
           holds.push(this.heldRun(issue, run));
@@ -2108,8 +2146,14 @@ export class Watcher {
       const bugs = toCheck.filter(prio);
       if (bugs.length) {
         const firstAt = bugs.map((i) => i.createdAt).filter((t): t is string => !!t).sort()[0];
+        const before = holds.length;
         await this.precheck(bugs, holds, budgetLeft, { storyAt: firstAt });
-        for (const i of toCheck) if (!prio(i)) holds.push(this.held("bug_first", i));
+        // What holds the bug stories (the precheck lock, a limit) holds the others too; else "a bug story goes first" only while one is live.
+        const why = holds.slice(before).find((h) => ["checking", "daily_budget", "user_limit", "project_limit"].includes(h.next.kind));
+        for (const i of toCheck) {
+          if (prio(i)) continue;
+          holds.push(bugStoryLive(this.d.scheduler.queue(), this.repo) ? this.held("bug_first", i) : why ? this.held(why.next.kind, i, why.next.kind === "user_limit" ? { userLimit: "budget" } : {}) : this.bugFirst(i));
+        }
       } else await this.precheck(toCheck, holds, budgetLeft);
     }
     const swept = await this.sweepMerged({ listed: new Set(issues.map((i) => i.number)), every: everyIssue, excluded, reads, followedUp, alive });

@@ -68,6 +68,7 @@ describe("monitor entries in the config", () => {
       orphan_lock: { minutes: 10 },
       queue_stalled: { minutes: 15 },
       restart_overdue: { hours: 2 },
+      monitor_blind: { minutes: 60 },
       develop_red: { failures: 2, within_hours: 24 },
       slow_step: { factor: 3, times: 3, within_hours: 24 },
       policy_service_failure: { decisions: 1, within_hours: 1 },
@@ -84,6 +85,9 @@ describe("monitor entries in the config", () => {
     expect(() => ConfigSchema.parse({ monitor: { slow_step: { factor: 1 } } })).toThrow();
     expect(() => ConfigSchema.parse({ monitor: { stuck_run: { no_timeout_minutes: 10081 } } })).toThrow();
     expect(() => ConfigSchema.parse({ monitor: { queue_stalled: { minutes: 0 } } })).toThrow();
+    expect(() => ConfigSchema.parse({ monitor: { monitor_blind: { minutes: 4 } } })).toThrow();
+    expect(() => ConfigSchema.parse({ monitor: { monitor_blind: { minutes: 1441 } } })).toThrow();
+    expect(ConfigSchema.parse({ monitor: { monitor_blind: { minutes: 5 } } }).monitor.monitor_blind.minutes).toBe(5);
     expect(ConfigSchema.parse({ monitor: { restart_loop: { resumes: 9 } } }).monitor.restart_loop).toEqual({ resumes: 9, within_minutes: 10 });
     expect(() => ConfigSchema.parse({ monitor: { restart_loop: { resumes: 50 } } })).toThrow(); // run.json keeps 50 resumes
     expect(() => ConfigSchema.parse({ monitor: { github_limit: { percent: 0 } } })).toThrow();
@@ -1152,7 +1156,7 @@ describe("watcher", () => {
     const s = { runId: "r9", status: "failed", reason: 'step "a" failed: exit code 1', history: [], failureNote: { kind: "code", why: "the tests keep failing", by: "claude:anthropic:haiku" } } as never;
     const sum = failureSummary(s, { watched: true, failedLabel: "Factory_ERROR" });
     const body = failureComment(s, { who: "Something is wrong", action: "Fix it", why: "x", failure: sum } as never);
-    expect(body).toContain("- **Why:** The tests keep failing.");
+    expect(body).toContain("- **Why:** Its command ended with an error: the tests keep failing.");
     expect(body).toContain("(A model read the output");
     expect(body).toContain("- Retry — remove the Factory_ERROR label");
     expect(failureComment({ ...(s as object), failureNote: undefined } as never, { who: "Something is wrong", action: "Fix it", why: "x" } as never)).not.toContain("(A model read");
@@ -1401,6 +1405,8 @@ describe("watcher", () => {
     expect(w.status.lastError).toMatch(/was given up/);
     expect(w.status.lastOk).toBeUndefined();
     hang = false;
+    // the short limit is only for the hung check: a healthy one runs the fake gh, which can take longer on a busy machine
+    w.checkTimeoutMs = 50_000;
     await w.tick();
     expect(w.status.lastError).toBeUndefined();
     expect(w.status.lastOk).toBeDefined();

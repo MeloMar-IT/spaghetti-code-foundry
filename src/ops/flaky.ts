@@ -18,18 +18,21 @@ const CAUSES: [RegExp, string][] = [
 
 const TEST_FILE = String.raw`\S+\.(?:test|spec)\.\w+`;
 const TOOK = String.raw`\d+(?:\.\d+)?\s*m?s`;
-const VITEST_FAIL = new RegExp(String.raw`^\s*FAIL\s+(${TEST_FILE} > .+)$`);
+/** The optional project label vitest prints before a file: `|main| `, or `main  ` once colours are removed. Not part of a test name. */
+const PROJECT = String.raw`(?:\|[^|\s]+\|\s+|[\w-]+\s{2,})?`;
+const VITEST_FAIL = new RegExp(String.raw`^\s*FAIL\s+${PROJECT}(${TEST_FILE} > .+)$`);
 const GRADLE_FAIL = /^(\S+ > \S.*) FAILED$/;
 /** Vitest with `--reporter=verbose`: " ✓ file > suite > test 2ms (retry x1)", " × file > suite > test 0ms (retry x2)". */
-const VITEST_TEST = new RegExp(String.raw`^\s*([✓×✗])\s+(${TEST_FILE} > .+?)\s+${TOOK}( \(retry x\d+\))?$`);
+const VITEST_TEST = new RegExp(String.raw`^\s*([✓×✗])\s+${PROJECT}(${TEST_FILE} > .+?)\s+${TOOK}( \(retry x\d+\))?$`);
 /** A test file in which every test passed: " ✓ tests/a.test.ts (4 tests) 12ms". */
-const VITEST_FILE = new RegExp(String.raw`^\s*✓\s+(${TEST_FILE}) \(\d+ tests?(?: \| \d+ skipped)?\)`);
+const VITEST_FILE = new RegExp(String.raw`^\s*✓\s+${PROJECT}(${TEST_FILE}) \(\d+ tests?(?: \| \d+ skipped)?\)`);
 
 /**
  * The failing and retried tests in one test log. Understands Vitest (" FAIL  file > suite > test" with the error
  * under it; with `--reporter=verbose` also " ✓ file > suite > test 12ms (retry x1)" — the default reporter prints
  * nothing for a test that passed on a retry) and Gradle ("Class > test FAILED" with the exception under it).
- * A cause is given only to the test whose own error block shows it.
+ * A cause is given only to the test whose own error block shows it. A Vitest project label before the file is not
+ * part of the test name.
  */
 export function parseTestLog(text: string, run: string, issue: string, repo = issue.includes("#") ? issue.slice(0, issue.lastIndexOf("#")) : ""): Hit[] {
   const hits = new Map<string, Hit>();
