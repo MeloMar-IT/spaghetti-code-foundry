@@ -150,6 +150,8 @@ const WatcherSchema = z
 /** Thresholds of the monitor watcher. */
 const MonitorSchema = z
   .object({
+    /** A story that waited longer than this many hours without starting is reported (`long-wait`). */
+    wait_hours: z.number().min(1).max(720).default(6),
     /** The same run resumed more than `resumes` times within `within_minutes` (at most 49: run.json keeps the last 50 resumes). */
     restart_loop: z.object({ resumes: z.number().int().min(1).max(49).default(5), within_minutes: z.number().int().min(1).max(1440).default(10) }).strict().prefault({}),
     /** A watcher's check failed for more than `checks` checks in a row. */

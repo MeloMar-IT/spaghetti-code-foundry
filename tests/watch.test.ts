@@ -56,7 +56,9 @@ describe("monitor entries in the config", () => {
   });
 
   it("the monitor section has defaults, and rejects out-of-range and unknown keys", () => {
+    for (const bad of [0, 721]) expect(() => ConfigSchema.parse({ monitor: { wait_hours: bad } })).toThrow();
     expect(ConfigSchema.parse({}).monitor).toEqual({
+      wait_hours: 6,
       restart_loop: { resumes: 5, within_minutes: 10 },
       watcher_error: { checks: 3 },
       github_limit: { percent: 80 },

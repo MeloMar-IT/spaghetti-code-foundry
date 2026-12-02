@@ -272,6 +272,12 @@ export const dependencyCountedDone = (r: { repo: string; issue: number; dependen
   key: `dependency|${r.repo}|${r.issue}|${r.dependency.toLowerCase()}`,
 });
 
+/** A dependency that could not be read but was closed when last seen. One story and dependency is one occurrence. */
+export const unreadDependencyCountedDone = (r: { repo: string; issue: number; dependency: string; seen: string }): RepairInput => ({
+  repair: "unread-dependency", what: `dependency ${r.dependency} of #${r.issue} could not be read; counted as done because it was closed when last seen (${r.seen.slice(0, 10)})`,
+  where: r.repo, result: "done", key: `unread-dependency|${r.repo}|${r.issue}|${r.dependency.toLowerCase()}`,
+});
+
 /**
  * The entry for a finished step of a hotfix run, or undefined when the step merged nothing and failed nothing:
  * `push_main` that pushed is done; a failed `push_main`, `merge_main` or `red_main` is a merge that could not land.
