@@ -150,6 +150,10 @@ const WatcherSchema = z
 /** Thresholds of the monitor watcher. */
 const MonitorSchema = z
   .object({
+    /** Off: no monitor runs (a risky setting: Your turn tells at once, Health turns red after 2 hours). */
+    enabled: z.boolean().default(true),
+    /** Without `report_to`: write bug stories to the Foundry's own connected repository (set when the built-in monitor is edited). */
+    report_to_own: z.boolean().default(false),
     /** The same run resumed more than `resumes` times within `within_minutes` (at most 49: run.json keeps the last 50 resumes). */
     restart_loop: z.object({ resumes: z.number().int().min(1).max(49).default(5), within_minutes: z.number().int().min(1).max(1440).default(10) }).strict().prefault({}),
     /** A watcher's check failed for more than `checks` checks in a row. */
@@ -172,6 +176,8 @@ const MonitorSchema = z
     queue_stalled: z.object({ minutes: z.number().int().min(1).max(1440).default(15) }).strict().prefault({}),
     /** A new version is installed and the server waited more than `hours` to restart. */
     restart_overdue: z.object({ hours: z.number().min(0.1).max(168).default(2) }).strict().prefault({}),
+    /** A measure that should always move (runs started, watcher checks, log lines) stood still for `minutes` and no detector reported it. */
+    monitor_blind: z.object({ minutes: z.number().int().min(5).max(1440).default(60) }).strict().prefault({}),
     /** The tests after a merge into develop failed `failures` times in a row; looks back `within_hours`. */
     develop_red: z.object({ failures: z.number().int().min(1).max(100).default(2), within_hours: z.number().int().min(1).max(720).default(24) }).strict().prefault({}),
     /** A step took more than `factor` times its usual time: at least `times` more often than its usual times show, and more than twice as often, within `within_hours`. */
@@ -310,6 +316,8 @@ const SelfUpdateSchema = z
     enabled: z.boolean().default(false),
     /** "owner/name": updates come only when the checkout's origin is this GitHub repository. */
     repo: z.string().refine(validGithubName, "not a GitHub repository name (owner/name)").optional(),
+    /** "early": follows main. "stable": only commits that ran well on an early install. Not set: early only for a login that can push. */
+    channel: z.enum(["early", "stable"]).optional(),
   })
   .strict()
   .refine((u) => !u.enabled || u.repo, { message: "name the repository the Foundry may update from (owner/name)", path: ["repo"] })
@@ -1018,7 +1026,14 @@ export const ConfigSchema = z
   });
 
 /** A watcher as the server runs it: from config.yaml, or from the repository store (then with `repoId` and the owner's account id). */
-export type WatcherConfig = z.infer<typeof WatcherSchema> & { repoId?: string; ownerId?: string };
+export type WatcherConfig = z.infer<typeof WatcherSchema> & {
+  repoId?: string;
+  ownerId?: string;
+  /** The built-in monitor (not in config.yaml). */
+  builtin?: true;
+  /** The monitor only: the repository record whose sign-in writes the bug stories. */
+  reportRepoId?: string;
+};
 export type Config = Omit<z.infer<typeof ConfigSchema>, "watchers"> & { watchers: WatcherConfig[] };
 export type ServerConfig = z.infer<typeof ServerSchema>;
 export type SkillsConfig = Config["skills"];

@@ -8,7 +8,7 @@ export const REPAIR_RULE =
   "The Foundry fixes a problem alone when the fix can be undone and touches only its own work. It asks you first for governance, security, secrets, force pushes, deleting data, merging or releasing to main, spending limits and turning a check off, except where you already agreed by turning on Hotfixes, the daily release or automatic demotion.";
 
 /** The names of the automatic repairs; each one writes a line to the repair log (repair-log.ts). */
-export const REPAIR_NAMES = ["retry-after-time-limit", "bug-story", "lower-autonomy", "start-service", "restart-wedged-server", "safe-restart", "correct-labels", "completed-dependency", "memory-restart", "hotfix-merge"] as const;
+export const REPAIR_NAMES = ["retry-after-time-limit", "bug-story", "lower-autonomy", "start-service", "restart-wedged-server", "safe-restart", "correct-labels", "completed-dependency", "memory-restart", "hotfix-merge", "rerun-detectors", "retry-load-sensitive-test"] as const;
 export type RepairName = (typeof REPAIR_NAMES)[number];
 
 export interface Repair { name: RepairName; repair: RepairClass; description: string; where: string }
@@ -25,6 +25,8 @@ export const REPAIRS: readonly Repair[] = [
   { name: "completed-dependency", repair: "auto", where: "src/queue/deps.ts", description: "A dependency on an issue closed as completed counts as done." },
   { name: "memory-restart", repair: "auto", where: "src/memory-watch.ts", description: "When the server's memory stays above its limit, it restarts at the next safe moment." },
   { name: "hotfix-merge", repair: "auto", where: "scripts/build-flows.mjs", description: "With Hotfixes on, a bug story is merged into main and then into develop." },
+  { name: "rerun-detectors", repair: "auto", where: "src/monitor/blind.ts", description: "When a measure stands still and no detector reports it, the monitor logs the state of every detector and runs them again." },
+  { name: "retry-load-sensitive-test", repair: "auto", where: "src/self-tests.ts", description: "In a self-update, a failed test file runs again on its own, and a load-sensitive one does not fail the update." },
 ];
 
 export const isRepairName = (x: unknown): x is RepairName => REPAIRS.some((r) => r.name === x);

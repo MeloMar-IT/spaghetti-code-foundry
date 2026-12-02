@@ -79,6 +79,7 @@ export interface ActionDef {
 export const ACTIONS: readonly ActionDef[] = [
   { id: "resume-run", title: "Resume the run", roles: AU, impact: "reversible", undoable: true, effect: "The run goes on from the step where it stopped. It can be stopped again later." },
   { id: "cancel-run", title: "Cancel the run", roles: AU, impact: "high", undoable: false, effect: "The run stops and is marked as cancelled. Ask Foundry cannot undo this." },
+  { id: "resume-from-step", title: "Resume the run from a step", roles: A, impact: "reversible", undoable: true, effect: "The run goes on from a step it did before, which you pick. That step and the ones after it run again. It can be stopped again later." },
 ];
 
 export const ABOUT_KINDS = ["run"] as const;
