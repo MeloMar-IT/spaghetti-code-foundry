@@ -203,6 +203,36 @@ describe("statusTargets", () => {
     }
   });
 
+  describe("honest wait reasons (#966)", () => {
+    const bodyOf = (over: Partial<StatusView>, appUrl?: string) => only(statusTargets(REPO, [view({ tracked: [t7()], ...over })], new Map(), true, appUrl));
+
+    it("does not say a bug story goes first when none is queued or running; the reason is unknown", () => {
+      const t = bodyOf({ holds: [holdOf(nextStep("bug_first", base, data))] });
+      expect(t.body).not.toContain("a bug story goes first");
+      expect(t.body).toContain("Held, reason unknown");
+      expect(t.urgent).toBe(true);
+    });
+    it("keeps a bug story first while one of the repository is queued", () => {
+      const pending = [{ runId: "b1", githubRepo: REPO, issue: "3", priority: true }];
+      const t = bodyOf({ holds: [holdOf(nextStep("bug_first", base, data))], scheduler: sched({ pending }) });
+      expect(t.body.toLowerCase()).toContain("a bug story goes first");
+      expect(t.urgent).toBe(false);
+    });
+    it("tells a held_unknown record as urgent", () => {
+      const t = bodyOf({ holds: [holdOf(nextStep("held_unknown", base, data))] });
+      expect(t.body).toContain("Held, reason unknown");
+      expect(t.urgent).toBe(true);
+    });
+    it("names a helper's cap, the drain and the run it waits for", () => {
+      const job = { runId: "r1", githubRepo: REPO, issue: "7" };
+      const run1 = (extra: object, app?: string) => bodyOf({ tracked: [t7({ runId: "r1" })], scheduler: sched({ pending: [{ ...job, ...extra }] }) }, app).body;
+      expect(run1({ capped: true }).toLowerCase()).toContain("fewer runs may work at the same time");
+      expect(run1({ draining: true }).toLowerCase()).toContain("finishes its runs before it restarts");
+      expect(run1({ draining: true })).not.toContain("new version");
+      expect(run1({ waitingFor: "r0" }, "https://f.example.com")).toContain("run `r0`");
+    });
+  });
+
   it("says a user limit hold of a watcher as the user's limit for today, with no word about money", () => {
     const hold = holdOf(nextStep("user_limit", base, { ...data, userLimit: "budget" }));
     const t = only(statusTargets(REPO, [view({ tracked: [t7()], holds: [hold] })], new Map(), true));

@@ -7,6 +7,7 @@ import { sameBody, STATUS_MARKER, withGhEnv } from "../github.js";
 import { storeFor } from "../stories/store.js";
 import { issueRank, issueRecord } from "../issue-record.js";
 import { appBase, appLink } from "../public-url.js";
+import { honestHold } from "./wait-reason.js";
 import { firstLine, nextStep, runNextStep, type NextBase, type NextData, type NextKind, type NextStep } from "../next-step.js";
 import type { RepoGhIdentity } from "./gh-identity.js";
 import type { Scheduler } from "./scheduler.js";
@@ -108,6 +109,8 @@ export function statusTargets(repo: string, views: StatusView[], known: Readonly
   const quiet = new Set(views.flatMap((v) => v.quiet ?? []));
   for (const v of views) {
     const { pending, active } = v.scheduler.queue();
+    // a hold for a bug story is checked against the queue now
+    const holds = v.holds.map((h) => honestHold(h, { pending, active }));
     const get = (id: string): RunSummary | undefined => {
       try {
         return v.scheduler.slimOf(id);
@@ -129,21 +132,21 @@ export function statusTargets(repo: string, views: StatusView[], known: Readonly
       const job = runId ? pending.find((p) => p.runId === runId) : undefined;
       const live = !!runId && (!!job || active.some((a) => a.runId === runId));
       const base: NextBase = { repo, issue: n, title, runId };
-      const hold = v.holds.find((h) => h.issue === n);
+      const hold = holds.find((h) => h.issue === n);
 
       /** The record of a run, as `nextFor()` builds it for a user (no estimates). */
       const runRecord = (r: RunSummary): NextStep => {
         const pj = pending.find((p) => p.runId === r.runId);
         const rec = runNextStep(r, {
-          queued: pj && { waitingFor: pj.waitingFor, behindPriority: pj.behindPriority, limit: pj.limit }, watched: true, failedLabel: v.failedLabel, title,
+          queued: pj && { waitingFor: pj.waitingFor, behindPriority: pj.behindPriority, limit: pj.limit, capped: pj.capped, draining: pj.draining }, watched: true, failedLabel: v.failedLabel, title,
           areaWait: v.areaWait?.(r), releaseAt: r.status === "succeeded" ? v.releaseAt?.(r) : undefined, forUser: true,
         });
         if (pj || r.status === "running" || r.status === "waiting") {
-          const closed = v.holds.find((h) => h.next.kind === "closed_elsewhere" && h.next.runId === r.runId);
+          const closed = holds.find((h) => h.next.kind === "closed_elsewhere" && h.next.runId === r.runId);
           if (closed) return closed.next;
         }
         if (LIMITED.includes(rec.kind)) return rec;
-        return v.holds.find((h) => h.next.runId === r.runId && h.next.kind === rec.kind)?.next ?? rec;
+        return holds.find((h) => h.next.runId === r.runId && h.next.kind === rec.kind)?.next ?? rec;
       };
       /** A hold of a limit or a failure carries the administrator's wording: build it again for a user. */
       const holdRecord = (h: Hold): NextStep => {

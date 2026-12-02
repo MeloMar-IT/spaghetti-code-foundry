@@ -1,0 +1,161 @@
+# Set up SonarQube Community for the Foundry
+
+This guide starts a SonarQube Community server in Docker, outside the Foundry, and scans a project by hand. The
+Foundry step that uses it is **not built yet**: see [the design](design/sonarqube/PLAN.md). Everything up to "Try it by
+hand" works today. Version details change between SonarQube releases, so check the
+[official documentation](https://docs.sonarsource.com/sonarqube-community-build/) for the version you run.
+
+## What you need
+
+- **Docker** with Compose, on a machine that stays on while stories run. A different machine than the one running the
+  Foundry is best when that one is busy.
+- **About 4 GB of memory** for Docker (the server and its search engine). On Docker Desktop, raise the memory limit in
+  its settings if it is lower.
+- **On Linux**, three system settings for the search engine (a Mac with Docker Desktop normally needs none of them):
+
+  ```bash
+  sudo sysctl -w vm.max_map_count=524288
+  sudo sysctl -w fs.file-max=131072
+  ```
+
+  Add them to `/etc/sysctl.d/99-sonarqube.conf` to keep them after a restart. The user that runs the container also
+  needs open-file and process limits of at least 131072 and 8192.
+
+## 1. Start the server
+
+Make a folder for it, outside any repository, with a `docker-compose.yml`:
+
+```yaml
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: sonar
+      POSTGRES_PASSWORD: ${SONAR_DB_PASSWORD}
+      POSTGRES_DB: sonar
+    volumes:
+      - sonar_db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sonar"]
+      interval: 10s
+      retries: 10
+  sonarqube:
+    image: sonarqube:community   # pin a version tag once it works, for example one from Docker Hub
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      SONAR_JDBC_URL: jdbc:postgresql://db:5432/sonar
+      SONAR_JDBC_USERNAME: sonar
+      SONAR_JDBC_PASSWORD: ${SONAR_DB_PASSWORD}
+    ports:
+      - "127.0.0.1:9000:9000"   # only this machine; see "Keep it private"
+    volumes:
+      - sonar_data:/opt/sonarqube/data
+      - sonar_extensions:/opt/sonarqube/extensions
+      - sonar_logs:/opt/sonarqube/logs
+volumes:
+  sonar_db:
+  sonar_data:
+  sonar_extensions:
+  sonar_logs:
+```
+
+Put the database password in a file named `.env` in the same folder (never in a repository):
+
+```text
+SONAR_DB_PASSWORD=choose-a-long-random-password
+```
+
+Start it and wait until it answers:
+
+```bash
+docker compose up -d
+curl -s http://127.0.0.1:9000/api/system/status
+```
+
+The server is ready when the answer contains `"status":"UP"`. The first start takes a few minutes. The built-in
+database (H2) is not used here: SonarQube says it is for trials only and cannot be upgraded.
+
+## 2. First login
+
+1. Open `http://127.0.0.1:9000` and sign in as `admin` with the password `admin`.
+2. Change the password when it asks. Store the new one in your password manager.
+
+## 3. A user and a token for the Foundry
+
+1. **Administration → Security → Users → Create user.** Name it `scf-scanner`.
+2. **Administration → Security → Global Permissions.** Give that user **Execute Analysis** and **Create Projects**.
+   Nothing more. The user who creates a project can administer it, which lets the Foundry delete its own throwaway projects.
+3. Sign in as `scf-scanner` (a private window helps), open **My Account → Security** and generate a token. Choose a
+   token type that can analyse and name it `scf`. Copy it at once, because the server shows it only one time.
+4. Keep the token in your password manager. When the Foundry step exists it is stored with the other credentials
+   (Keychain). Do not put it in a repository, a flow, an issue or a chat.
+
+## 4. Try it by hand
+
+Do this on one repository before any Foundry change, to see what SonarQube reports and how long it takes.
+
+```bash
+export SONAR_TOKEN='paste the token here'
+cd /path/to/the/repository
+docker run --rm \
+  -e SONAR_HOST_URL=http://host.docker.internal:9000 \
+  -e SONAR_TOKEN \
+  -v "$PWD:/usr/src" \
+  sonarsource/sonar-scanner-cli \
+  -Dsonar.projectKey=trial-scan \
+  -Dsonar.sources=src
+```
+
+- `host.docker.internal` reaches the server on the same machine from inside Docker Desktop. On Linux add
+  `--add-host=host.docker.internal:host-gateway`, or use the server's address.
+- `-Dsonar.sources=src` names the folder with the source. Add `-Dsonar.exclusions=` for generated files and test data.
+- **Java** needs compiled classes: build first and add `-Dsonar.java.binaries=build/classes` (Gradle) or
+  `-Dsonar.java.binaries=target/classes` (Maven). JavaScript and TypeScript need no build.
+
+Read the result in the browser at `http://127.0.0.1:9000/dashboard?id=trial-scan`, or through the API:
+
+```bash
+curl -s -u "$SONAR_TOKEN:" "http://127.0.0.1:9000/api/issues/search?componentKeys=trial-scan&resolved=false&ps=20"
+curl -s -u "$SONAR_TOKEN:" "http://127.0.0.1:9000/api/qualitygates/project_status?projectKey=trial-scan"
+```
+
+Note the time the scan took and how many findings it reported. Delete the trial project when you are done
+(**Project Settings → Deletion**), so it does not sit on the server.
+
+A first scan counts every line as new code, so the quality gate result on a trial project is not meaningful. The
+Foundry design works around this by looking only at findings on the lines a story changed.
+
+## Keep it private
+
+- The port is published on `127.0.0.1` only. To scan from another machine, put the server behind a VPN or a reverse
+  proxy with HTTPS, not on the open internet.
+- The source goes only to your own server. Check **Administration → Configuration → General → Telemetry** (the name
+  may differ in your version) and decide whether usage data may be sent.
+- Use the `scf-scanner` user for the Foundry. Never use the `admin` account or its token.
+
+## Keep it running
+
+- **Upgrade:** pin the image tag, read the release notes, back up the `sonar_db` volume, then change the tag and run
+  `docker compose up -d`. Upgrade one minor version at a time unless the notes say otherwise.
+- **Back up:** `docker compose exec db pg_dump -U sonar sonar > sonar-backup.sql` while the server runs, kept off the
+  machine.
+- **Stop or remove:** `docker compose down` stops it and keeps the data. `docker compose down -v` also deletes all data.
+- **Logs:** `docker compose logs -f sonarqube`.
+
+## Problems
+
+| What you see | Likely cause |
+|---|---|
+| The container stops with a message about `vm.max_map_count` | The Linux setting in "What you need" is missing. |
+| The server never reaches `UP`, or restarts | Too little memory for Docker. Raise it to 4 GB or more. |
+| `Not authorized` from the scanner | A wrong or expired token, or the user lacks Execute Analysis. |
+| The scan says it found no sources | `sonar.sources` points to a folder that does not exist in the repository. |
+| Java files are skipped | `sonar.java.binaries` is missing or the code was not compiled. |
+
+## When the Foundry step exists
+
+The design plans a per-repository setting `sonar` (off by default), the server address, and the token in the Foundry's
+credential store. This guide will then get a section with the exact settings. Until then nothing in the Foundry
+reads this server.

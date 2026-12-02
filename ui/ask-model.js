@@ -580,7 +580,7 @@ export function planOf(reply, role = "user", done = [], { simple = false } = {})
 // ---- reviewing a change: the preview, the confirmation and what was read back ------------------------
 
 /** The title of each action (ACTIONS in src/help/contract.ts; a test keeps them equal). */
-export const ACTION_TITLES = { "resume-run": "Resume the run", "cancel-run": "Cancel the run" };
+export const ACTION_TITLES = { "resume-run": "Resume the run", "cancel-run": "Cancel the run", "resume-from-step": "Resume the run from a step" };
 export const ACT_NOTE = "Nothing happens until you review the change and confirm it.";
 const UNSAID = "The server did not say.";
 const LEVEL = { high: "High impact", reversible: "Reversible", "read-only": "Read-only" };
@@ -608,6 +608,16 @@ export const REVIEW_TEXT = {
   intro: "This is what the server says the change would do. Nothing has changed yet.",
   note: "You can confirm this once, within 5 minutes. The server checks everything again when you confirm.",
   confirm: "Confirm the change",
+};
+/** The steps to pick from, of a preview that came without a token. No cap: a flow may be long. */
+export function stepChoices(prep) {
+  if (!prep || prep.token) return [];
+  return list(prep.preview?.steps).filter((s) => typeof s === "string" && /^[\w.-]{1,64}$/.test(s));
+}
+export const STEP_TEXT = {
+  title: "Pick a step",
+  intro: "The run goes on from the step you pick. Nothing has changed yet.",
+  confirm: "Show the change",
 };
 export const NOT_STORED_NOTE = "The result could not be saved with the conversation. It is shown here until you leave the conversation.";
 

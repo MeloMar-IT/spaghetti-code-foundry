@@ -1,5 +1,6 @@
-import { lstatSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { lstatSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { basename, join } from "node:path";
+import { PROGRAM_NAME } from "./proc-tree.js";
 
 // The time a step spends waiting for a test slot (tools/test-slot) does not count against its time limit.
 // test-slot writes one file per wait into a folder of the step (FACTORY_TEST_SLOT_WAIT_DIR): `<startMs>-<pid>.wait`
@@ -16,6 +17,98 @@ const MAX_FILES = 1000;
 const OPEN_FLOOR_MS = 1000;
 
 const NAME = /^(\d+)-\d+(-pause)?\.(wait|done)$/;
+
+/** The folder of one step visit in `<runDir>/slot-waits`, named after the step's log file. */
+export function slotWaitDirOf(runDir: string, logFile: string): string {
+  return join(runDir, SLOT_WAITS_DIR, basename(logFile).replace(/\.log$/, ""));
+}
+
+/** The file in that folder where test-slot keeps processes it could not stop (FACTORY_TEST_SLOT_TRACK_FILE). */
+export const TRACK_FILE_NAME = "tests.procs";
+/** What test-slot writes about the processes the tests left behind: `<startMs>-<pid>.leftovers`. */
+const LEFTOVERS_NAME = /^\d+-\d+\.leftovers$/;
+const MAX_LEFTOVERS = { files: 100, bytes: 64 * 1024, programs: 10 };
+
+/** The processes the tests of one step left behind, summed over its test runs. */
+export interface Leftovers {
+  stopped: number;
+  /** Left running: shared build daemons and what runs under them. */
+  kept: number;
+  /** Program names only (never arguments), at most 10. */
+  programs: string[];
+  /** How many of `stopped` were stopped at the time limit of a test run. */
+  atLimit?: number;
+  /** At least one test run could not be checked completely: 0 stopped does not mean that nothing was left. */
+  unchecked?: true;
+}
+
+const isCount = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
+
+/** The reports in `dir` summed up; undefined when there is no valid one. Links, big files and bad content are skipped. Never throws. */
+export function readLeftovers(dir: string): Leftovers | undefined {
+  let names: string[];
+  try {
+    if (!lstatSync(dir).isDirectory()) return undefined;
+    names = readdirSync(dir).filter((n) => LEFTOVERS_NAME.test(n)).sort().slice(0, MAX_LEFTOVERS.files);
+  } catch {
+    return undefined;
+  }
+  let reports = 0;
+  let stopped = 0;
+  let kept = 0;
+  let atLimit = 0;
+  let unchecked = false;
+  const programs = new Set<string>();
+  for (const name of names) {
+    try {
+      const file = join(dir, name);
+      const st = lstatSync(file);
+      if (!st.isFile() || st.size > MAX_LEFTOVERS.bytes) continue;
+      const r = JSON.parse(readFileSync(file, "utf8")) as { version?: unknown; stopped?: unknown; kept?: unknown; atLimit?: unknown; unchecked?: unknown } | null;
+      if (r?.version !== 1 || !Array.isArray(r.stopped) || !isCount(r.kept)) continue;
+      const list = r.stopped as ({ program?: unknown; ageSec?: unknown } | null)[];
+      if (!list.every((p) => typeof p?.program === "string" && PROGRAM_NAME.test(p.program) && isCount(p.ageSec))) continue;
+      reports++;
+      stopped += list.length;
+      kept += r.kept;
+      if (r.atLimit === true) atLimit += list.length;
+      if (r.unchecked === true) unchecked = true;
+      for (const p of list) programs.add(p!.program as string);
+    } catch {
+      // not a report
+    }
+  }
+  if (!reports) return undefined;
+  return { stopped, kept, programs: [...programs].sort().slice(0, MAX_LEFTOVERS.programs), ...(atLimit ? { atLimit } : {}), ...(unchecked ? { unchecked: true as const } : {}) };
+}
+
+/** Removes the reports once the step's record holds them, so a later visit with the same folder does not count them again. */
+export function removeLeftovers(dir: string): void {
+  try {
+    if (!lstatSync(dir).isDirectory()) return;
+    for (const n of readdirSync(dir)) if (LEFTOVERS_NAME.test(n)) rmSync(join(dir, n), { recursive: true, force: true });
+  } catch {
+    // nothing to remove
+  }
+}
+
+/**
+ * Empties the folder for a new try of a step. The reports of earlier tries (retries, other models) and the track file stay:
+ * they belong to the same step visit. A link or a file in the folder's place is removed.
+ */
+export function clearForNewTry(dir: string): void {
+  const st = lstatSync(dir, { throwIfNoEntry: false });
+  if (!st) return;
+  if (!st.isDirectory()) return rmSync(dir, { force: true });
+  for (const n of readdirSync(dir)) {
+    const path = join(dir, n);
+    if ((n === TRACK_FILE_NAME || LEFTOVERS_NAME.test(n)) && lstatSync(path).isFile()) continue;
+    rmSync(path, { recursive: true, force: true });
+  }
+}
+
+/** The log line of a step whose test runs cannot be checked for processes they leave behind. */
+export const uncheckedLeftoversLine = (why: string): string => `processes the tests leave behind are not checked: ${why}`;
 
 export interface SlotWaitWatch {
   dir: string;

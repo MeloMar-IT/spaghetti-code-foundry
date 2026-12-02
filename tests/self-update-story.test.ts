@@ -16,6 +16,7 @@ import { WatcherManager } from "../src/queue/watchers.js";
 import { SelfUpdater } from "../src/self-update.js";
 import { loadUpdateState, saveUpdateState, type UpdateState } from "../src/self-update-state.js";
 import { fakeGithub } from "./helpers/fake-github.js";
+import { fakeChannelGh } from "./helpers/self-update.js";
 
 // A self-update whose tests failed three times on one commit asks first, and becomes one bug story, with the fake gh.
 const T0 = new Date(2026, 9, 1, 12, 0, 0);
@@ -235,7 +236,7 @@ describe("a self-update files its own bug story", () => {
       // the folder is no git checkout: the updater stops at that, after the story
       const updater = () => new SelfUpdater({
         config: () => config.self_update, idle: () => true, drain: () => {}, beforeExit: () => {}, log: (m) => logs.push(m),
-        dir: gh.tmp, file: record, now: () => clock, fileStory: (s) => manager.updateStory(s),
+        dir: gh.tmp, file: record, now: () => clock, fileStory: (s) => manager.updateStory(s), channelGh: fakeChannelGh(),
       });
       return { updater, logs, story: () => loadUpdateState(record).state.reports?.[0]?.story, later: (ms: number) => { clock += ms; } };
     };
