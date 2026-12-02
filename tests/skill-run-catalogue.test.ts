@@ -10,6 +10,7 @@ import type { CollisionCandidate } from "../src/skills/collisions.js";
 import { normalizeSkill, type NormalizeOrigin } from "../src/skills/normalize.js";
 import type { RegisteredSkill } from "../src/skills/registry.js";
 import { buildRepoProfile } from "../src/skills/repo-profile.js";
+import { resolveSkills } from "../src/skills/resolve.js";
 import { catalogueTaskText, runSkillCatalogue, SKILL_CATALOGUE_TAG, type RunCatalogueDeps } from "../src/skills/run-catalogue.js";
 
 const digest = `sha256:${"a".repeat(64)}`;
@@ -137,6 +138,34 @@ describe("runSkillCatalogue", () => {
     expect(r.text.split(`</${SKILL_CATALOGUE_TAG}>`)).toHaveLength(2);
     expect(r.text.match(/</g)).toHaveLength(2);
     expect(lines(r.text)[0]!.description).toContain(`</${SKILL_CATALOGUE_TAG}>`);
+  });
+});
+
+describe("runSkillCatalogue admits by rank", () => {
+  const withEvidence = (s: RegisteredSkill) => {
+    s.pkg.capabilities = ["reliability-review"];
+    return s;
+  };
+  const seven = () => [...["a", "b", "c", "d", "e", "f"].map((id) => sk(id)), withEvidence(sk("z"))];
+  const offered = (skills: RegisteredSkill[], task: string, config = cfg()) => lines(run(skills, config, task).text).map((l) => l.id);
+
+  it("offers a skill with evidence although six sort before it", () => {
+    expect(offered(seven(), "Add a retry")).toEqual(["z", "a", "b", "c", "d", "e"]);
+  });
+
+  it("keeps the first six by id without evidence", () => {
+    expect(offered(seven(), "Rename it")).toEqual(["a", "b", "c", "d", "e", "f"]);
+  });
+
+  it("keeps the better-ranked skill of a conflicting pair", () => {
+    expect(offered([sk("a", { conflicts: ["z"] }), withEvidence(sk("z"))], "Add a retry")).toEqual(["z"]);
+  });
+
+  it("a ranked root that needs a companion still comes after the winner", () => {
+    const skills = reg(sk("alpha-winner"), sk("comp"), sk("top", { deps: [{ id: "comp" }] }));
+    const r = resolveSkills(skills, ["top", "alpha-winner", "comp"], { ranked: true, later: ["comp"], limits: { maxSkills: 2 } });
+    // "top" is ranked first but would take both places with its companion: the winner keeps its place.
+    expect(r.selected.map((s) => s.id)).toEqual(["alpha-winner", "comp"]);
   });
 });
 
