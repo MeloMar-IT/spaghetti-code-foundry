@@ -96,6 +96,41 @@ describe("health(): while the run index is built", () => {
   });
 });
 
+describe("health(): the monitor does not run (#1030)", () => {
+  const check = (last: string, config: Record<string, unknown> = {}) => {
+    rmSync(join(process.env.FACTORY_HOME!, "monitor-alarm.json"), { force: true });
+    const c = ctxOf({ config: { watchers: [{ id: "mon", source: "monitor" }], ...config } });
+    Object.assign(c.watchers, { monitorLastCheck: () => last });
+    return health(c, NOW);
+  };
+
+  it("is a problem after 2 hours without a check", () => {
+    const h = check(ago(180 * MIN));
+    expect(h.ok).toBe(false);
+    expect(kinds(h)).toContain("monitor_silent");
+    expect(kinds(check(ago(10 * MIN)))).not.toContain("monitor_silent");
+  });
+
+  it("says that the monitor is turned off", () => {
+    const h = check(ago(180 * MIN), { monitor: { enabled: false } });
+    expect(h.problems.find((p) => p.kind === "monitor_silent")?.text).toContain("turned off");
+  });
+});
+
+describe("health(): a restart does not end a silence (#1030)", () => {
+  it("stays red after a restart without a new check", () => {
+    rmSync(join(process.env.FACTORY_HOME!, "monitor-alarm.json"), { force: true });
+    const before = ctxOf({ config: { watchers: [{ id: "mon", source: "monitor" }] } });
+    Object.assign(before.watchers, { monitorLastCheck: () => ago(180 * MIN) });
+    expect(kinds(health(before, NOW))).toContain("monitor_silent");
+    const restarted = ctxOf({ config: { watchers: [{ id: "mon", source: "monitor" }] } });
+    Object.assign(restarted.watchers, { monitorLastCheck: () => undefined, startedAt: new Date(NOW.getTime() - 1000) });
+    const h = health(restarted, NOW);
+    expect(h.ok).toBe(false);
+    expect(kinds(h)).toContain("monitor_silent");
+  });
+});
+
 describe("health(): services (#867)", () => {
   const view = (name: string, state: string, over: Record<string, unknown> = {}) => ({ name, state, since: NOW.toISOString(), restarts: 0, ...over });
   it("has no services key without services", () => {

@@ -1056,6 +1056,7 @@ The line has one entry for each problem: who has the next move, what to do, why,
 - **A restart is waiting:** "A new version is waiting — it restarts after 2 runs." The number is the runs that are active or queued.
 - **A restart at a safe moment:** "A health check asked for a restart" lists the runs it waits for. A restart at a safe moment waits only while a push, merge or release step runs (the steps `push`, `push_feature`, `merge_develop`, `push_develop`, `merge_main`, `push_main`, `merge_back`, `push_back`, `release_pr` and `publish`). It starts no new runs meanwhile. When no such step runs, it stops the other active runs and the server restarts; those runs are resumed after the restart. It needs the server to run under the supervisor; otherwise it does nothing. While it waits, the other restarts wait too. If a [self-update](#self-update) is being built or tested, or a tested update is waiting, the restart waits for it (at most 45 minutes) and installs it in the same restart.
 - **Memory restarts are spaced out:** after a restart for memory, the next one waits at least 6 hours, also across restarts of the server. If `monitor.cooldown_minutes` plus one hour is longer than that, the longer wait applies instead, so the story still gets filed. While it waits, the server log says so once. If the record cannot be saved, the Foundry tries again every minute and does not restart until it works. The growth stays in the record until the monitor takes it over; after that it is kept for 24 hours. Without `monitor.report_to`, the finding can stay listed for good.
+- **The monitor is off or silent:** "The monitor is turned off (monitor.enabled)" with the link to the Problems page, or "The monitor has not finished a check since 14:05" with the action to press **Check now** on the monitor's page or restart the server. It is one problem per outage (see [Off, and the alarm](#off-and-the-alarm)).
 - **A usage limit:** one line per agent (Claude, Codex), not per run, with the time it continues. It shows for an hour after the run stopped; a watcher tries again every 30 minutes, so a limit that lasts keeps showing. A used-up daily budget is a problem too; the link goes to Settings.
 - **A watcher error:** it names the repository, for example "The watcher for acme/app can't reach GitHub", with the action to check the network and `gh auth status`. A short GitHub failure (HTTP 499 or 5xx, a timeout, a dropped connection) is read again up to 2 more times, and any "can't reach GitHub" error shows here only after 3 checks in a row failed; the next good check clears it. Error details and the log show every failed check. Equal sentences for one repository show once. A watcher that has not checked for 3× its interval shows too, except while the server waits to restart (the watchers are stopped on purpose then).
 - **A schedule run that is late:** a daily schedule run (the release, the daily report) that has not started an hour after its time shows as "The 17:00 release of acme/app is waiting: <why>". The reason names who has the next move: the server waits to restart, another run goes first, the owner's or the daily budget is used up (the link goes to Settings or Users), or the watcher has a problem (its link goes to Watchers). A run that is queued but not started links to its change page. A run that was never queued, because its watcher did not start it, stays until the next day's time. The line goes away when the run starts.
@@ -2091,6 +2092,7 @@ Every status in the app has a **?** that shows the two sentences from this table
 | failed | A step failed and the run could not go on. Fix the cause if needed, then start over or resume the run at the failed step. When the Foundry itself failed: The Foundry itself failed, not the code: a blocked command, a marker it could not read or a broken setting. Follow the suggested fix, then start over or resume the run. |
 | watcher error | The watcher could not do its check, so its issues do not move. Look at the error on the Watchers page and fix the cause, it then tries again at the next check. |
 | bug stories stopped | The monitor stopped making bug stories, because many new problems appeared at once or its fixes kept failing. Look at what went wrong, then switch bug stories on again on the Watchers page. |
+| monitor not running | The monitor is off or has not finished a check for 2 hours. Self-repair, SLO checks and CI watching do not run until it works again. |
 | waiting for you — two fixes did not work | The monitor made two bug stories for this problem and it is still there, so it makes no third. Press Try again to let it try once more, or mute the finding, on the Watchers page. |
 | waiting for you — approve a change | The monitor found a problem it does not fix alone. Read the change it would make, then press Approve to make the bug story, or mute the finding on the Watchers page. Without `monitor.report_to` the item says what to set instead. |
 | watcher silent | The watcher has not finished a check for a long time, so its issues do not move. Press Check now on the Watchers page. |
@@ -3753,7 +3755,7 @@ Only admins see the Watchers page. No watcher name or status shows anywhere else
 - **Variables.** The form shows one field per variable the chosen flow describes, with its label, help and default (as the placeholder): a number field with its range, a switch, a text box, a list or a choice. Changing the flow changes the fields. A field left at its default is not stored. Variables the flow does not describe go in the box "Variables for each run", one `name=value` per line; a described variable typed there moves to its field when the form opens. `agent_env` is a list of `KEY=value` pairs and may hold secrets.
 - **Edit, enable, disable, delete.** These change the watcher at once. Options the form does not show are kept when you edit. If the server refuses a change, its sentence is shown as it is.
 - **One watcher.** The list is compact: the id (a link to `#/watchers/<id>`, crumbs **Administration › Watchers › <id>**), the state mark, what it does, the last successful check and a problem line. The watcher's page has the next steps, notes, error details and recent activity; for the monitor also the bug-story switch and the findings. **Check now**, **Edit** and **Enable** or **Disable** are together; **Delete** is alone in a **Danger** group. List rows have no Delete button.
-- **The monitor** stays on the page, under "The Foundry itself", and is still saved in `config.yaml`. If only the monitor cannot be loaded, the watchers are still shown and the monitor card says so, with **Retry**.
+- **The monitor** stays on the page, under "The Foundry itself". The built-in monitor is marked **built in**, has no **Delete**, and is saved in `config.yaml` only once you edit it; turn it off with `monitor.enabled` on the Problems page. A monitor you added to `config.yaml` is still saved there. If only the monitor cannot be loaded, the watchers are still shown and the monitor card says so, with **Retry**.
 - **While it works.** The page shows a grey skeleton while it loads. **Check now** shows "Checking…" next to its own button. **Delete** asks first in a dialog. If a reload fails, the list stays and a line says when it was last updated, with **Retry**. The same holds for Users and Problems.
 - **From config.yaml.** A watcher that is still in `config.yaml` (for example while there is no admin account, or at the connection limit) shows read-only with a note, and **Check now**. A watcher whose repository is gone can only be deleted.
 
@@ -3798,12 +3800,34 @@ The watchers are kept in `repo-watchers.json` in the data folder.
 ### The monitor: the Foundry checks itself
 
 The monitor is a watcher that looks at the Foundry itself and writes down what is wrong, so you
-do not have to find it. It is **off until you add it**: on the Watchers page choose **Add watcher**
-and the source **The Foundry itself**. It needs only an id and an interval. It has no repository, no
-flow and no label, only one is allowed, and only an admin can add it. It starts nothing and changes
-no run, label or file of a run; it writes its findings and, if you set `report_to`, bug stories
-(see [Bug stories](#bug-stories-from-the-monitor)). The whole loop, in one place, is in
+do not have to find it. **Every install runs one by default**: a built-in monitor, not a watcher you
+add. It checks every 5 minutes (its `every` default). If `config.yaml` names its own monitor watcher,
+that one is used instead and nothing is added. It has no repository, no flow and no label. It starts
+nothing and changes no run, label or file of a run; it writes its findings and bug stories
+(see [Bug stories](#bug-stories-from-the-monitor)). Bug stories go to `monitor.report_to` when you set
+it; otherwise to the Foundry's own repository when a connected record of it exists, with that
+record's sign-in; otherwise only the findings are shown. An install that already has a monitor
+watcher keeps its settings. An install without one gets the built-in monitor at its next start, and
+the server log says so in one line. The whole loop, in one place, is in
 [chapter 13](#13-self-repair-for-admins).
+
+#### Off, and the alarm
+
+- **Off.** Set `monitor.enabled: false` in `config.yaml`, or press **Turn the monitor off** on the
+  Problems page (a dialog asks first). The monitor then checks nothing. This is a risky setting: self-repair,
+  SLO checks and CI watching stop. Turn it on again with **Turn the monitor on** on the same page.
+- **The alarm.** An install whose monitor is off, or has not finished a check for 2 hours, shows a
+  red "Monitor" problem on the [health line](#the-health-line) and one item on
+  [Your turn](#your-turn). The 2 hours count from the last finished check, or from the server start
+  when there is none. The alarm counts 2 hours whatever the monitor's `every` is, so a monitor that
+  checks less often than every 2 hours shows the alarm between its checks. The alarm is told once per
+  outage: it stays the same across restarts (kept in `monitor-alarm.json` in the data folder) and ends
+  when the monitor works again. An item for a monitor that is off by choice can be dismissed; a silent
+  monitor's item cannot.
+- **Bug-story repository.** The built-in monitor uses the Foundry's own repository for bug stories
+  when `monitor.report_to` is not set and a connected record of that repository exists. Its sign-in is
+  that record's, not the server's `gh` login. Editing the built-in monitor on the Watchers page saves
+  `monitor.report_to_own: true`, which keeps this default; the Problems page shows it as **Bug stories to the own repository**.
 
 Each check runs these detectors. Each one reads the runs, the queue, the watchers and the server
 log; none calls an AI or GitHub.
@@ -3903,8 +3927,9 @@ or is wrong with its bug stories, and lists the findings and the mutes (see
 
 #### Bug stories from the monitor
 
-Set `report_to` and the monitor writes a lasting problem up as one GitHub issue, so the normal flow
-can fix it. The pages call such an issue a **bug-fix change**; this guide calls it a bug story. **Try it on a private repository first**, and read one real story before you point it
+Set `report_to` (or leave it out to use the Foundry's own connected repository, see
+[Off, and the alarm](#off-and-the-alarm)) and the monitor writes a lasting problem up as one GitHub
+issue, so the normal flow can fix it. The pages call such an issue a **bug-fix change**; this guide calls it a bug story. **Try it on a private repository first**, and read one real story before you point it
 at a public one.
 
 ```yaml
@@ -3991,9 +4016,10 @@ from `gh api rate_limit`, read at most once a minute for the server's own login 
 
 One switch stops the monitor from making bug stories. It needs no GitHub.
 
-- **Switch.** On the monitor's card on the Watchers page, the line says "Bug-fix changes: on",
-  "Bug-fix changes: off since 14:05" or "Bug-fix changes: quiet until 14:15 after the restart", and a
-  button switches them off or on. Only an admin can do this. On the command line: `scf monitor off`,
+- **Switch.** On the Problems page, and on the monitor's card on the Watchers page, the line says "Bug-fix changes: on",
+  "Bug-fix changes: off since 14:05" or "Bug-fix changes: quiet until 14:15 after the restart", and the button
+  **Switch bug-fix changes off** or **Switch bug-fix changes on** switches them. This switch leaves the monitor
+  checking; to stop the monitor itself use `monitor.enabled` (see [Off, and the alarm](#off-and-the-alarm)). Only an admin can do this. On the command line: `scf monitor off`,
   `scf monitor on` and `scf monitor status`. The commands only read and write the state file, so
   they work when the server is not running. The server reads the state at every check and again
   right before each GitHub call that makes or touches a story. The state (since when, by whom: the
@@ -4101,8 +4127,9 @@ sidebar, then **Problems** under **Operations**.
 | muted | muted by an admin (with the reason), or the story was closed as not planned |
 | gone | gone: not seen for 24 hours |
 
-- **Actions.** **Switch the monitor off** / **Switch the monitor on** (the same as on the Watchers page; while it is off
-  the monitor still records problems, but makes no bug story and writes no comment). **Mute** and
+- **Actions.** **Switch bug-fix changes off** / **Switch bug-fix changes on** (the same as on the Watchers page; while bug-fix
+  changes are off the monitor still records problems, but makes no bug story and writes no comment). **Turn the monitor off** /
+  **Turn the monitor on** switch the whole monitor (`monitor.enabled`; a confirmation asks first when you turn it off). **Mute** and
   **End mute**. **Try again** for *needs you*. **This is not a problem** mutes the finding for
   good with a reason you give; you can end it here later.
 - **Make a bug-fix change now.** For a finding that is *seen, no change yet*. It skips the waiting rules:
@@ -4119,8 +4146,8 @@ sidebar, then **Problems** under **Operations**.
   window and next action are sentences from the server, and they follow the numbers you set. Change
   a number and press **Save**; this changes the setting `monitor.<detector>` like the **Settings** page.
 - **Thresholds and settings.** The Detectors table has one number field per threshold of each
-  detector. Below the Mutes, the **Monitor settings** section holds two groups. **Bug stories**: the
-  repository (`report_to`), the limits per day and per check, the quiet time after a start and the
+  detector. Below the Mutes, the **Monitor settings** section starts with **Monitor on** (`monitor.enabled`), then holds two groups. **Bug stories**: the
+  repository (`report_to`), **Bug stories to the own repository** (`monitor.report_to_own`), the limits per day and per check, the quiet time after a start and the
   days to wait for a fix. **Circuit breaker**: the new-findings count, the time window and the
   failed fixes. Each field shows what it means, its default, its allowed range and "Takes effect at
   once". A value outside the range, a fraction where a whole number is needed, an empty number or a

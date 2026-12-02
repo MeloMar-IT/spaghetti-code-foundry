@@ -11,7 +11,7 @@ import { statusHelp, statusName } from "./words.js";
 export type NextKind =
   | "questions" | "planner_questions" | "approve_plan" | "approve_split" | "approval"
   | "dependency" | "one_at_a_time" | "area_lock" | "usage_limit" | "daily_budget" | "release"
-  | "failed" | "restart" | "watcher_error" | "monitor_stopped" | "monitor_needs_you" | "watcher_stale" | "closed_elsewhere"
+  | "failed" | "restart" | "watcher_error" | "monitor_stopped" | "monitor_needs_you" | "monitor_silent" | "watcher_stale" | "closed_elsewhere"
   | "running" | "queued" | "checking" | "starting" | "interrupted" | "cancelled" | "stopped" | "done"
   | "red_base" | "superseded" | "bug_first" | "issue_closed" | "user_limit" | "project_limit" | "parked" | "epic" | "owner_action" | "chore_late" | "sign_in";
 
@@ -218,6 +218,8 @@ export interface NextData {
   ended?: boolean;
   /** `watcher_stale`: ISO time of the last finished check. */
   lastCheck?: string;
+  /** monitor_silent: why the monitor is off by choice; absent when it is on but silent. */
+  monitorOff?: "setting" | "watcher";
   /** `restart`: runs the server still waits for (without it the text is the one issue records use). */
   runsLeft?: number;
   /** `usage_limit`: the agent whose limit it is, e.g. "codex". */
@@ -764,6 +766,21 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       else action = "Press Approve to make the bug story, or mute the finding on the Watchers page";
       say = lowerFirst(action);
       w = WATCHERS;
+      break;
+    }
+    case "monitor_silent": {
+      who = "Something is wrong";
+      const stopped = "so self-repair, SLO checks and CI watching do not run";
+      if (d.monitorOff === "setting") {
+        why = `The monitor is turned off (monitor.enabled), ${stopped}`;
+        action = "Turn the monitor on again on the Problems page";
+        w = { label: "Problems page", url: "#/problems" };
+      } else {
+        why = d.monitorOff ? `The monitor watcher is disabled, ${stopped}` : `The monitor has not finished a check since ${hhmm(d.lastCheck, d)}`;
+        action = d.monitorOff ? "Enable the monitor on the Watchers page" : "Press Check now on the monitor's page under Watchers, or restart the server";
+        w = WATCHERS;
+      }
+      say = lowerFirst(action);
       break;
     }
     case "watcher_stale": {
