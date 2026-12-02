@@ -258,6 +258,39 @@ describe("slow visits leave out the wait for a test slot", () => {
   });
 });
 
+describe("slow visits leave out overload pauses", () => {
+  const h = buildHistory(five());
+  const judged = (b: number, extra: object = {}, history = h) =>
+    slowVisits(done(b, { runId: "judged", history: [rec("a", 5), rec("b", b, extra), rec("c", 10)] }), history);
+  const forty = (paused: number) =>
+    buildHistory([1, 2, 3].map((i) => run({ runId: `p${i}`, history: [rec("a", 5), rec("b", 40, { pausedMs: paused * MIN }), rec("c", 10)] })));
+
+  it("takes the pause off the judged visit", () => {
+    expect(judged(60, { pausedMs: 50 * MIN })).toEqual([]);
+    expect(judged(60, { pausedMs: 10 * MIN })[0]!.durationMs).toBe(50 * MIN);
+  });
+
+  it("takes wait and pause off together", () => {
+    expect(judged(60, { slotWaitMs: 25 * MIN, pausedMs: 25 * MIN })).toEqual([]);
+    expect(judged(80, { slotWaitMs: 10 * MIN, pausedMs: 10 * MIN, startedAt: ago(90) })).toEqual([
+      { id: "b", visit: 1, endedAt: Date.parse(ago(90)) + 80 * MIN, durationMs: 60 * MIN, usualMs: 15 * MIN },
+    ]);
+  });
+
+  it("counts invalid values as 0", () => {
+    for (const bad of [-MIN, NaN, null, "x"]) expect(judged(60, { pausedMs: bad })[0]!.durationMs).toBe(60 * MIN);
+  });
+
+  it("takes the usual time from working time", () => {
+    expect(judged(35, {}, forty(30)).map((v) => v.usualMs)).toEqual([10 * MIN]);
+  });
+
+  it("counts a pause and wait longer than the visit as 0", () => {
+    const g = buildHistory([1, 2, 3].map((i) => run({ runId: `z${i}`, history: [rec("a", 5), rec("b", 40, { slotWaitMs: 20 * MIN, pausedMs: 30 * MIN }), rec("c", 10)] })));
+    expect([...g.values()][0]!.work["b#1"]).toEqual([0, 0, 0]);
+  });
+});
+
 describe("runProgress", () => {
   const withJump = flowDef(["a", "b", "c"]);
   (withJump.steps[0] as Record<string, unknown>).jump_only = true;

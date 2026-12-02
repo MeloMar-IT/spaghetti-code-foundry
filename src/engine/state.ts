@@ -44,6 +44,8 @@ export interface StepRecord {
   contextTokens?: number;
   /** Time (ms) the step waited for a test slot, over all its tries; the time limit does not count it. Absent on older runs and on steps that did not wait. */
   slotWaitMs?: number;
+  /** Time (ms) test runs of the step were paused while the machine was overloaded (shell steps); the time limit does not count it. Absent on older runs, agent steps and steps that were not paused. */
+  pausedMs?: number;
   /** The agent hit a usage/rate limit and no fallback model could take over. */
   limited?: boolean;
   /** The AI service could not be reached at all (the limit flag is set so the run pauses). */

@@ -421,6 +421,19 @@ describe("slow step", () => {
     expect(f[0]!.evidence.counts).toEqual({ slow_visits: 3, slowest_minutes: 60, usual_minutes: 5 });
   });
 
+  it("does not report time a test run was paused while the machine was overloaded", () => {
+    // Made-up figures built from the report (91 min against a usual 14 min): how much was paused is assumed.
+    const usual = buildHistory([14, 14, 14].map((b) => done(b)));
+    const long = (extra: Record<string, number>) =>
+      [10, 20, 30].map((end) =>
+        done(91, { history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "b", durationMs: 91 * MIN, ...extra, startedAt: ago((end + 91) * MIN) })] }));
+    expect(find("slow-step", { runs: long({ pausedMs: 60 * MIN }), history: usual })).toEqual([]);
+    const f = find("slow-step", { runs: long({ pausedMs: 20 * MIN }), history: usual });
+    expect(f).toHaveLength(1);
+    expect(f[0]!.evidence.counts).toEqual({ slow_visits: 3, slowest_minutes: 71, usual_minutes: 14 });
+    expect(find("slow-step", { runs: long({ slotWaitMs: 30 * MIN, pausedMs: 30 * MIN }), history: usual })).toEqual([]);
+  });
+
   it("does not count a visit outside the window, and needs a history", () => {
     expect(find("slow-step", { runs: [slow(10), slow(20), slow(25 * 60)], history })).toEqual([]);
     expect(find("slow-step", { runs: [slow(10), slow(20), slow(30)] })).toEqual([]);

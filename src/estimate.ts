@@ -19,7 +19,7 @@ export interface FlowHistory {
   built: number[];
   /** Time of one visit of a step ("id#visit"). */
   ms: Record<string, number[]>;
-  /** Time of one visit of a step ("id#visit") without the wait for a test slot. */
+  /** Time of one visit of a step ("id#visit") without the wait for a test slot and overload pauses. */
   work: Record<string, number[]>;
   /** Time from the start of a step visit ("id#visit") to the end of the run. */
   left: Record<string, number[]>;
@@ -31,9 +31,9 @@ export type DurationHistory = Map<string, FlowHistory>;
 
 const validMs = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0;
 
-/** A step's time without the wait for a test slot, never below 0. It can still hold overload pauses and retries. */
-export function workMs(r: Pick<StepRecord, "durationMs" | "slotWaitMs">): number {
-  return Math.max(0, r.durationMs - (validMs(r.slotWaitMs) ? r.slotWaitMs : 0));
+/** A step's time without the wait for a test slot and overload pauses, never below 0. It can still hold retries. */
+export function workMs(r: Pick<StepRecord, "durationMs" | "slotWaitMs" | "pausedMs">): number {
+  return Math.max(0, r.durationMs - (validMs(r.slotWaitMs) ? r.slotWaitMs : 0) - (validMs(r.pausedMs) ? r.pausedMs : 0));
 }
 
 function keyOf(run: RunSummary): string | undefined {
@@ -187,12 +187,12 @@ export function runTiming(run: RunSummary, history: DurationHistory, now: Date =
   return out;
 }
 
-/** A visit of a step that took much longer than usual. Both times leave out the wait for a test slot; `endedAt` is the real end. */
+/** A visit of a step that took much longer than usual. Both times leave out the wait for a test slot and overload pauses; `endedAt` is the real end. */
 export interface SlowVisit { id: string; visit: number; endedAt: number; durationMs: number; usualMs: number }
 
 /**
  * The visits of a run that took more than `factor` times the median of the same visit in the history (and more than
- * 2 minutes), both without the wait for a test slot (`workMs`). Needs MIN_SAMPLES samples. Visits cut short by a limit and children of other steps are ignored.
+ * 2 minutes), both without the wait for a test slot and overload pauses (`workMs`). Needs MIN_SAMPLES samples. Visits cut short by a limit and children of other steps are ignored.
  */
 export function slowVisits(run: RunSummary, history: DurationHistory, factor = SLOW_FACTOR): SlowVisit[] {
   const key = keyOf(run);

@@ -83,6 +83,16 @@ describe("the time limit and the wait for a test slot", () => {
     expect(s.history[0]!.error).toMatch(/^timed out \(waited \d+ s for a test slot, which did not count\)$/);
   });
 
+  it("a shell step that was paused records the pause, not a slot wait", { timeout: 30_000 }, async () => {
+    const run = `f="$FACTORY_TEST_SLOT_WAIT_DIR/$(date +%s)000-$$-pause"; touch "$f.wait"; sleep 0.5; touch "$f.wait"; mv "$f.wait" "$f.done"; echo ran`;
+    const flow = parseFlow(`name: t\nworkspace: empty\nsteps:\n  - { id: tests, type: shell, run: ${JSON.stringify(run)} }\n`);
+    const s = await runFlow(flow, { task: "t", repo, runsDir, config: config() });
+    const rec = s.history[0]!;
+    expect(rec).toMatchObject({ id: "tests", ok: true });
+    expect(rec.pausedMs).toBeGreaterThan(300);
+    expect(rec.slotWaitMs).toBeUndefined();
+  });
+
   it("an agent step gets the folder for its wait records", { timeout: 30_000 }, async () => {
     const bin = join(tmp, "claude-env");
     writeFileSync(bin, `#!/usr/bin/env node\nprocess.stdin.resume();\nprocess.stdin.on("end", () => console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "dir=" + process.env.FACTORY_TEST_SLOT_WAIT_DIR, session_id: "s", total_cost_usd: 0 })));\n`);
