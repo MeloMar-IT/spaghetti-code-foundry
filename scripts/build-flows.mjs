@@ -40,6 +40,8 @@ const VAR_INFO = {
   build_cmd: { label: "Build command", help: "The command that builds the project. Empty: no build.", kind: "text" },
   test_silence_minutes: { label: "Test silence limit (minutes)", help: "A test run with no output for this long is stopped and run once more; a second silence fails the step. 0 = off.", kind: "number", min: 0, max: 720 },
   test_slots: { label: "Parallel test runs", help: "How many test runs may run at the same time on this machine.", kind: "number", min: 0 },
+  test_sizes: { label: "Test sizes", help: "Give each test file a size (small, medium or large) after the tests: from a test-size marker in the file, the test size rules, or its earlier times.", kind: "yes_no" },
+  test_size_rules: { label: "Test size rules", help: "One rule per line: a glob and a size, for example tests/e2e/** large. A marker in the file wins over a rule.", kind: "list", separator: "line" },
   verify_timeout_min: { label: "Check time limit (minutes)", help: "How long the full tests and build of the daily check may work, in minutes. The wait for a test slot does not count. At the limit they are stopped and the pull request stays a draft. 1 to 720.", kind: "number", min: 1, max: 720 },
   reuse_test_results: { label: "Reuse test results", help: "Skip a test run when the same code was already tested.", kind: "yes_no" },
   delete_merged_branches: { label: "Delete merged branches", help: "Delete the feature branch after it is merged.", kind: "yes_no" },
@@ -939,12 +941,14 @@ write("issue-plan", {
   const DOCKER_UP = 'node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1';
   const REALLY_RAN = 'node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1';
   // The time of each test file goes to <run-dir>/test-times.json (tools/test-times.mjs), read from the report the tests
-  // wrote; a runner that knows FACTORY_TEST_REPORT_DIR writes it there. It never changes the step's result.
+  // wrote; a runner that knows FACTORY_TEST_REPORT_DIR writes it there. Then each file gets a size
+  // (tools/test-sizes.mjs). Neither changes the step's result.
   const REPORT_DIR = 'export FACTORY_TEST_REPORT_DIR="{{run.dir}}"';
   // The times of an earlier test step go first, before the command is even detected: a step that ends early (no test
   // command, no report) must not leave them behind as this step's times.
-  const CLEAR_TIMES = 'rm -f "{{run.dir}}/test-times.json"';
-  const TEST_TIMES = 'node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true';
+  const CLEAR_TIMES = 'rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json"';
+  const TEST_SIZES = 'node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true';
+  const TEST_TIMES = 'node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; ' + TEST_SIZES;
   const testsRunFull = [
     CLEAR_TIMES,
     'git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers',
@@ -2591,6 +2595,7 @@ write("issue-plan", {
       risk_threshold: "75", review_plan_label: "Factory_review_plan", auto_split_max_risk: "50", split_family_gate: "ask", trigger_label: "",
       max_files: "15", max_code_lines: "800", delete_merged_branches: "yes", close_when_merged: "yes",
       revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", quick_test_cmd: "", test_slots: "2", test_silence_minutes: "20",
+      test_sizes: "yes", test_size_rules: "",
       hotfix_labels: "bug", hotfix_prefix: "hotfix/",
     },
     steps: gitflowSteps,

@@ -105,7 +105,7 @@ steps:
     timeout_sec: 3600
     run: |
       # The times of an earlier test step never stand for this one: removed before anything else can end the step.
-      rm -f "{{run.dir}}/test-times.json"
+      rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json"
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "⚠ no test command found (set var test_cmd); skipping tests"; exit 0; fi
@@ -121,6 +121,8 @@ steps:
         cat "{{run.dir}}/tests.log"
         # Keeps the time of each test file in test-times.json; never changes the result.
         node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true
+        # Gives each test file a size (test-sizes.json); never changes the result.
+        node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true
         node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
         exit "$code"
       fi
