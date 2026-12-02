@@ -196,6 +196,16 @@ describe("reviewing a change in the drawer", () => {
     expect(review).not.toHaveBeenCalled();
   });
 
+  it("shows the story on its outcome card, and the story sentence for a story 404", async () => {
+    const about = { kind: "story", repo: "acme/app", issue: 12 };
+    const { d } = await shown({ api: { confirmHelpAction: vi.fn(async () => ({ outcome: outcome({ action: "go-story", about }), stored: false })) } });
+    await d.reviewAction("a1", 0);
+    expect(byClass(d.ui.thread, "ask-card-outcome")[0]!.textContent).toContain("change acme/app#12");
+    const gone = await shown({ api: { prepareHelpAction: vi.fn(async () => { throw refused(404, "story not found"); }) } });
+    await gone.d.reviewAction("a1", 0);
+    expect(gone.d.ui.error.textContent).toBe("This change or this answer is not there any more, or you can no longer change it.");
+  });
+
   it("sends one prepare call for two presses", async () => {
     let release: (v: any) => void = () => {};
     const { d, api } = await shown({ api: { prepareHelpAction: vi.fn(() => new Promise((r) => { release = r; })) } });

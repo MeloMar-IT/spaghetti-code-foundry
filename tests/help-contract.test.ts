@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   ACTIONS,
+  AboutSchema,
   ACTION_DROPPED,
   ACTION_RULES,
   ADMIN_ONLY_KEYS,
@@ -32,6 +33,7 @@ import {
 } from "../src/help/contract.js";
 import { SIMPLE_DROPPED, SIMPLE_FIXED, SIMPLE_PROJECTS_MAX, SIMPLE_TERMS, simplePage } from "../src/help/simple.js";
 import "../src/help/store.js"; // loads before the guard: the store, the guard and the credentials import each other
+import { prepareTurn } from "../src/help/turn.js";
 import { simpleProjects } from "../src/help/simple-projects.js";
 
 const DOC: Evidence = { id: "D1", kind: "doc", title: "The run page", ref: "User guide, chapter 3" };
@@ -55,12 +57,14 @@ describe("the Ask Foundry contract", () => {
     expect(new Set(PART_KINDS.map((k) => PART_RULES[k].what)).size).toBe(PART_KINDS.length);
   });
 
-  it("is read-only by default: three actions of the asker's own runs, each with a fixed effect that claims no result", () => {
+  it("is read-only by default: actions on the asker's own runs and stories, each with a fixed effect that claims no result", () => {
     expect(READ_ONLY_BY_DEFAULT).toBe(true);
     expect(ACTIONS.map((a) => [a.id, a.impact, a.undoable, a.roles])).toEqual([
       ["resume-run", "reversible", true, ["admin", "user"]],
       ["cancel-run", "high", false, ["admin", "user"]],
       ["resume-from-step", "reversible", true, ["admin"]],
+      ["restart-story", "reversible", true, ["admin", "user"]],
+      ["go-story", "reversible", true, ["admin", "user"]],
     ]);
     expect(actionAllowed("admin", "resume-from-step")).toBe(true);
     expect(actionAllowed("user", "resume-from-step")).toBe(false);
@@ -243,6 +247,8 @@ describe("what a normal user never sees", () => {
     expect(user.actions).toEqual([
       { id: "resume-run", title: "Resume the run" },
       { id: "cancel-run", title: "Cancel the run" },
+      { id: "restart-story", title: "Restart the change" },
+      { id: "go-story", title: "Give the change the go" },
     ]);
     expect(contractFor("admin").pages.length).toBe(NAV_PAGES.length);
   });
@@ -407,6 +413,39 @@ describe("binding an action", () => {
     expect(good({ ...a, about: { kind: "repo", id: "r" } })).toBe(false);
     expect(good({ ...a, about: { kind: "run", id: "r", extra: 1 } })).toBe(false);
     expect(good({ ...a, about: { kind: "run", id: "a/b" } })).toBe(false);
+  });
+
+  it("takes a story about, and old run data still parses", () => {
+    const story = { kind: "story", repo: "acme/app", issue: 12 };
+    expect(AboutSchema.safeParse(story).success).toBe(true);
+    expect(AboutSchema.safeParse({ ...story, repo: "local:my-app-0123abcd" }).success).toBe(true);
+    expect(AboutSchema.parse({ kind: "run", id: "r1" })).toEqual({ kind: "run", id: "r1" });
+    for (const bad of [{ repo: "app" }, { repo: "a/b c" }, { repo: "local:x" }, { issue: 0 }, { issue: 1.5 }, { issue: "12" }, { id: "r1" }]) expect(AboutSchema.safeParse({ ...story, ...bad }).success, JSON.stringify(bad)).toBe(false);
+  });
+
+  it("keeps a story action only for a source bound to a story", () => {
+    const run = { kind: "run" as const, id: "run-1" };
+    const story = { kind: "story" as const, repo: "acme/app", issue: 12 };
+    for (const id of ["restart-story", "go-story"]) {
+      const of = (targets: Record<string, unknown>, over: Record<string, unknown> = {}) => check([act({ id })], { targets, ...over }).reply.actions;
+      expect(of({ S1: story })).toMatchObject([{ id, about: story }]);
+      expect(of({ S1: [run, story] })).toMatchObject([{ id, about: story }]);
+      expect(of({ S1: run })).toEqual([]);
+      expect(of({ S1: story }, { uncertain: ["S1"] })).toEqual([]);
+    }
+    // two bindings: each action takes its own kind
+    expect(check([act(), act({ id: "restart-story" })], { targets: { S1: [run, story] } }).reply.actions.map((a) => a.about)).toEqual([run, story]);
+    expect(check([act()], { targets: { S1: story } }).reply.actions).toEqual([]);
+  });
+
+  it("keeps both bindings of a source through a turn, and drops an invalid one", () => {
+    const run = { kind: "run" as const, id: "run-1" };
+    const story = { kind: "story" as const, repo: "acme/app", issue: 12 };
+    const input = { owner: "u", role: "user" as const, question: "Why?", history: [] };
+    const bound = (about: unknown) => prepareTurn(input, [{ ...STATE, about: about as never }]).targets[STATE.id];
+    expect(bound([run, story])).toEqual([run, story]);
+    expect(bound([run, { ...story, issue: -1 }])).toEqual(run);
+    expect(bound({ kind: "story" })).toBeUndefined();
   });
 });
 

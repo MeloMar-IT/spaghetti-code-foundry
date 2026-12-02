@@ -90,4 +90,17 @@ describe("reviewing a change: the model", () => {
     const e = m.entryOf({ id: "a1", role: "assistant", status: "done", text: "", reply: reply() }, { outcomes: () => [outcome()] });
     expect(e.layout.outcomes).toHaveLength(1);
   });
+
+  it("names the story of a story action: card, preview, outcome and 404", () => {
+    const about = { kind: "story", repo: "acme/app", issue: 12 };
+    expect(cards(reply({ actions: [act({ id: "go-story", title: "Give the change the go", about })] }))[0]).toMatchObject({ act: 0, note: m.ACT_NOTE });
+    const rows = m.previewRows({ action: "restart-story", about, now: "The story acme/app#12 is open." });
+    expect(rows[0].text).toBe("Restart the change (change acme/app#12)");
+    expect(rows[1].text).toBe("The change acme/app#12 is open.");
+    expect(m.outcomeOf(outcome({ action: "restart-story", about, result: "partly", words: "Nothing on the story." }))).toMatchObject({ story: "change acme/app#12", words: "Nothing on the change.", word: "Partly done", pill: "sem-warning" });
+    expect(m.outcomeOf(outcome()).story).toBeUndefined();
+    const two = [outcome({ about }), outcome({ about: { ...about, issue: 13 } })];
+    expect(m.outcomesFor({ outcomes: two })).toHaveLength(2);
+    expect(m.explainActionError({ status: 404, message: "story not found" })).toMatch(/^This change or this answer is not there/);
+  });
 });
