@@ -31,6 +31,7 @@ export interface Evidence {
 export function isMemorySample(x: unknown): x is { at: string; mb: number } {
   const m = x as { at?: unknown; mb?: unknown } | null;
   return !!m && typeof m.at === "string" && /^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/.test(m.at) && !Number.isNaN(Date.parse(m.at)) && Number.isInteger(m.mb) && (m.mb as number) >= 0;
+}
 
 /** What a detector returns. */
 export interface FindingInput {
