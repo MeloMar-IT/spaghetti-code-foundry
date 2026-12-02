@@ -1933,6 +1933,8 @@ steps:
       Resolve every conflict so that BOTH changes keep working: keep the other work and fit this change in.
       Remove all conflict markers, then `git add` the resolved files. Do not commit and do not run
       git merge, rebase or reset. You may run the repository's own build and test scripts (for example `npm run build` to make a generated file again).
+      A generated file is made again, not merged by hand: after a conflict in flows/ or blocks/ or scripts/build-flows.mjs run `npm run flows`.
+      Change files with the Edit and Write tools, not with a script or sed. To run one test file, use `npm test -- <file>`.
       Finish with one line per file saying how you resolved it.
 
       If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
@@ -1947,6 +1949,7 @@ steps:
       - Bash(git add*)
       - Bash(git log*)
       - Bash(git show*)
+      - Bash(npm run flows)
     on_success: finish_merge
     allow_commands:
       - images
@@ -2354,6 +2357,8 @@ steps:
       Resolve every conflict so that BOTH changes keep working: keep the other work and fit this change in.
       Remove all conflict markers, then `git add` the resolved files. Do not commit and do not run
       git merge, rebase or reset. You may run the repository's own build and test scripts (for example `npm run build` to make a generated file again).
+      A generated file is made again, not merged by hand: after a conflict in flows/ or blocks/ or scripts/build-flows.mjs run `npm run flows`.
+      Change files with the Edit and Write tools, not with a script or sed. To run one test file, use `npm test -- <file>`.
       Finish with one line per file saying how you resolved it.
 
       If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
@@ -2368,6 +2373,7 @@ steps:
       - Bash(git add*)
       - Bash(git log*)
       - Bash(git show*)
+      - Bash(npm run flows)
     on_success: finish_back
     allow_commands:
       - images

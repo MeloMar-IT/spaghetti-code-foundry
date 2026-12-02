@@ -2202,9 +2202,12 @@ write("issue-plan", {
       "Resolve every conflict so that BOTH changes keep working: keep the other work and fit this change in.",
       "Remove all conflict markers, then `git add` the resolved files. Do not commit and do not run",
       "git merge, rebase or reset. You may run the repository's own build and test scripts (for example `npm run build` to make a generated file again).",
+      "A generated file is made again, not merged by hand: after a conflict in flows/ or blocks/ or scripts/build-flows.mjs run `npm run flows`.",
+      "Change files with the Edit and Write tools, not with a script or sed. To run one test file, use `npm test -- <file>`.",
       "Finish with one line per file saying how you resolved it.",
     ].join("\n"),
-    allowed_tools: ["Read", "Edit", "Write", "Glob", "Grep", "Bash(git status*)", "Bash(git diff*)", "Bash(git add*)", "Bash(git log*)", "Bash(git show*)"],
+    // `npm run flows` makes flows/ again from blocks/ (it is not a build or test script, so project_scripts does not cover it).
+    allowed_tools: ["Read", "Edit", "Write", "Glob", "Grep", "Bash(git status*)", "Bash(git diff*)", "Bash(git add*)", "Bash(git log*)", "Bash(git show*)", "Bash(npm run flows)"],
     on_success: "finish_merge",
   };
   const finishMerge = {
