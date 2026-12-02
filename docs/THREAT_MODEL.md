@@ -504,6 +504,17 @@ Ask Foundry can look at a run's workspace while it answers: `workspace_status`, 
 - **Remaining risk.** A diff section is checked on its own. A multi-line secret that starts outside the section shows only its middle lines, which the secret filter cannot recognise, so such a secret can reach the model. Large diffs that cannot be checked in full are not shown; the asker can ask for one path instead.
 - **Remaining risk (shared).** The daily budget and the model CLI limits described above apply to these look-ups too; a misled model can read only the workspaces that the asker may read.
 
+## Ask Foundry resume from a step (#1106)
+
+Ask Foundry can resume a run from an earlier step (`resume-from-step`, `src/help/contract.ts`, `src/server/help-actions.ts`, `src/help/grants.ts`, `src/help/turn.ts`).
+
+- **Admins only, own runs only.** The action is in the roles of `resume-from-step` (admin only). The preview, the confirmation and the start check the route rule of `resume` with `from` (`checkResume`, SR-4: a user gets 403) and that the run belongs to the asker, also for an administrator. Another account's run gets the same answer as an unknown one.
+- **The step comes from the asker, from the run's history.** `stepsOf` gives the steps in the run's history that its flow still has, each once, and only ids that match `STEP_ID`. The preview without a step returns that list and no token. A step not in the list is refused (`bad-step`), at the preview and again at the confirmation. The model is told never to name a step (`src/help/turn.ts`), so no model text reaches `from`.
+- **The token is bound to the step.** `GrantBinding` carries the optional `step`, and `sameBinding` compares it. A confirmation with another step, or without one, does not match the grant. A new preview for the same reply action replaces the older grant, whatever its step.
+- **Checked again at the confirmation.** The state version (which hashes the run's `from`) must still match the preview, and the step is looked up again in the run's history at that moment. Ask Foundry, the action and the account's rights are checked again, and the run must not be active or queued, nor a refinement run.
+- **Read back, not assumed.** The result says "done" only when the newest resume of the run went on from the chosen step (`resumeLog`); otherwise it is "unconfirmed" and shown as partly done.
+- **Remaining risk.** Going back to a step runs that step and the ones after it again, so their side effects (for example pushes, comments or deployments already made) happen again. The effect text says that the step and the ones after it run again, and the undo text says that what they did is not taken back; the undo is only cancelling the run.
+
 ## Open findings
 
 Issues are filed without the label `Factory_go`. In this build `gh` was not available, so the
