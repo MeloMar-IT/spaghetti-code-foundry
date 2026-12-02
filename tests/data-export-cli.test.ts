@@ -145,6 +145,59 @@ describe("scf data export without questions", () => {
   });
 });
 
+describe("scf data export --out", () => {
+  const out = () => join(root, "b.tar");
+  const sel = () => {
+    put("f.json", JSON.stringify({ version: 1, history: { runs: "all" } }), root);
+    return join(root, "f.json");
+  };
+  const tmps = () => readdirSync(root).filter((n) => n.endsWith(".tmp"));
+
+  it("writes the bundle, names what was left out, and does not print NOT_EXPORTED", async () => {
+    const r = await run({ selection: sel(), out: out() });
+    expect(r.code).toBe(0);
+    expect(existsSync(out())).toBe(true);
+    expect(r.out).toContain(`Wrote ${out()}`);
+    expect(r.out).toContain("Checked: every file in the bundle matches the manifest.");
+    expect(r.out).toMatch(/Left out[^\n]*\n\s+- config\.yaml: /);
+    expect(r.out).not.toContain("Nothing was exported");
+    expect(tmps()).toEqual([]);
+  });
+
+  it("prints one JSON document with the manifest summary and the check", async () => {
+    const r = await run({ selection: sel(), out: out(), json: true });
+    const doc = JSON.parse(r.out) as { bundle: { check: { ok: boolean }; manifest: Record<string, unknown> } };
+    expect(Object.keys(doc)).toEqual(["selection", "choices", "selected", "bundle"]);
+    expect(doc.bundle.check.ok).toBe(true);
+    expect(doc.bundle.manifest).toMatchObject({ encrypted: false, format: 1 });
+    expect(doc.bundle.manifest).not.toHaveProperty("files");
+    expect(r.err).not.toContain("Nothing was exported");
+  });
+
+  it("refuses an out file in the data folder, in a missing folder or a folder, with one JSON document and code 1", async () => {
+    for (const target of [join(home, "b.tar"), join(root, "none", "b.tar"), root]) {
+      const r = await run({ selection: sel(), out: target, json: true });
+      expect(r.code).toBe(1);
+      const doc = JSON.parse(r.out) as { bundle: { exported: boolean; error: string } };
+      expect(doc.bundle.exported).toBe(false);
+      expect(r.err).toContain("The export failed:");
+    }
+    expect(existsSync(join(home, "b.tar"))).toBe(false);
+    expect((await run({ selection: sel(), out: join(home, "b.tar") })).out).not.toContain("Wrote");
+  });
+
+  it("decides again whether state is taken, after the questions", async () => {
+    put("queue.json", "[]");
+    const r = await run({ out: out() }, (q) => {
+      if (q.includes("Save this choice")) put("queue.json", JSON.stringify([{ job: "queued-marker" }]));
+      return q.includes("Save this choice") ? "n" : "";
+    });
+    expect(r.code).toBe(0);
+    expect(r.err).toContain("no longer drained");
+    expect(readFileSync(out()).includes("queued-marker")).toBe(false);
+  });
+});
+
 describe("the real command on a legacy data folder", () => {
   /** Every path of a folder with its size and time: equal before and after means nothing was written. */
   const snapshot = (dir: string, rel = ""): string[] =>
@@ -155,7 +208,7 @@ describe("the real command on a legacy data folder", () => {
     });
 
   // without a terminal there are no questions: this is also what a cancelled choice leaves behind (nothing is saved)
-  it.each([[[]], [["--json"]], [["--selection", "f.json"]]])("moves and changes nothing with %j", (args) => {
+  it.each([[[]], [["--json"]], [["--selection", "f.json"]], [["--selection", "f.json", "--out", "b.tar"]]])("moves and changes nothing with %j", (args) => {
     const user = join(root, "user");
     put(".claude-factory/config.yaml", "concurrency: 2\n", user);
     put("f.json", '{"version":1}', root);
@@ -167,6 +220,7 @@ describe("the real command on a legacy data folder", () => {
     expect(r.status, r.stderr).toBe(0);
     if (args[0] === "--json") expect(JSON.parse(r.stdout)).toHaveProperty("selected");
     else expect(r.stdout).toContain("Total:");
+    if (args.includes("--out")) expect(existsSync(join(root, "b.tar"))).toBe(true);
     expect(snapshot(user)).toEqual(before);
     expect(existsSync(join(user, ".spaghetti-code-foundry"))).toBe(false);
     expect(readFileSync(join(user, ".claude-factory", "config.yaml"), "utf8")).toBe("concurrency: 2\n");

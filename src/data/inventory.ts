@@ -33,9 +33,22 @@ export interface HistoryEntry {
   newest: string;
 }
 
+/** One entry of a tree an item owns, kept for an export (#1095). */
+export interface InventoryFile {
+  path: string;
+  type: EntryType;
+  /** The id of the item that owns it. */
+  id: string;
+  bytes: number;
+  /** The history entry it is part of (only with `entries: true`). */
+  entry?: HistoryEntry;
+}
+
 export interface InventoryOptions {
   /** Keep one `HistoryEntry` per matched history entry. */
   entries?: boolean;
+  /** Keep every file, folder and link below an item this says yes to (`Inventory.files`). Not for `sharedInventory`. */
+  files?: (item: CatalogueItem) => boolean;
 }
 
 export interface Inventory {
@@ -48,6 +61,10 @@ export interface Inventory {
   errors: { path: string; code: string }[];
   /** Only when asked for with `entries: true`. */
   entries?: HistoryEntry[];
+  /** Only when asked for with `files`; sorted by path. */
+  files?: InventoryFile[];
+  /** Only with `files`: the same errors, with the item that owned the path (`stray`: inside an unknown path). */
+  fileErrors?: { path: string; code: string; id?: string; stray?: boolean }[];
 }
 
 export interface InventoryOps {
@@ -225,9 +242,13 @@ export async function dataInventory(root: string, ops: InventoryOps = REAL, o: I
   const totals = new Map(CATALOGUE.map((item) => [item.id, { item, count: 0, bytes: 0, oldest: Infinity, newest: -Infinity } as Totals]));
   const unknown: UnknownPath[] = [];
   const errors: Inventory["errors"] = [];
+  const files: InventoryFile[] = [];
+  const fileErrors: NonNullable<Inventory["fileErrors"]> = [];
   const queue: Folder[] = [{ dir: root, rel: "" }];
-  const failed = (path: string, e: unknown) => {
-    if (!vanished(e)) errors.push({ path: path || ".", code: codeOf(e) });
+  const failed = (path: string, e: unknown, id?: string, stray?: boolean) => {
+    if (vanished(e)) return;
+    errors.push({ path: path || ".", code: codeOf(e) });
+    if (o.files) fileErrors.push({ path: path || ".", code: codeOf(e), ...(id ? { id } : {}), ...(stray ? { stray } : {}) });
   };
 
   const visit = async (folder: Folder, name: string) => {
@@ -237,7 +258,7 @@ export async function dataInventory(root: string, ops: InventoryOps = REAL, o: I
     try {
       stats = await ops.lstat(dir);
     } catch (e) {
-      return failed(rel, e);
+      return failed(rel, e, folder.owner?.item.id, !!folder.stray);
     }
     const type = typeOf(stats);
     const size = type === "dir" ? 0 : Number(stats.size);
@@ -267,7 +288,7 @@ export async function dataInventory(root: string, ops: InventoryOps = REAL, o: I
         try {
           times = await declaredTimes(dir, name, type, own.history.time, mtime, ops);
         } catch (e) {
-          failed(rel, e); // the file's own time is unreadable: its mtime stands
+          failed(rel, e, own.id); // the file's own time is unreadable: its mtime stands
         }
       }
       owner.count++;
@@ -284,6 +305,7 @@ export async function dataInventory(root: string, ops: InventoryOps = REAL, o: I
     else {
       owner!.bytes += size;
       if (entry) entry.bytes += size;
+      if (o.files?.(owner!.item)) files.push({ path: rel, type, id: owner!.item.id, bytes: size, ...(entry ? { entry } : {}) });
     }
     if (type === "dir") queue.push({ ...next, ...(stray ? { stray } : { owner, entry }) });
   };
@@ -293,7 +315,7 @@ export async function dataInventory(root: string, ops: InventoryOps = REAL, o: I
     try {
       entries = await ops.readdir(folder.dir);
     } catch (e) {
-      return failed(folder.rel, e);
+      return failed(folder.rel, e, folder.owner?.item.id, !!folder.stray);
     }
     for (const entry of entries) await visit(folder, entry.name);
   };
@@ -322,13 +344,15 @@ export async function dataInventory(root: string, ops: InventoryOps = REAL, o: I
   unknown.sort((a, b) => byPath(a.path, b.path));
   errors.sort((a, b) => byPath(a.path, b.path));
   const totalBytes = [...items, ...unknown].reduce((sum, x) => sum + x.bytes, 0);
-  return { items, unknown, totalBytes, complete: errors.length === 0, errors, ...(o.entries ? { entries } : {}) };
+  return { items, unknown, totalBytes, complete: errors.length === 0, errors, ...(o.entries ? { entries } : {}),
+    ...(o.files ? { files: files.sort((a, b) => byPath(a.path, b.path)), fileErrors } : {}) };
 }
 
 const running = new Map<string, Promise<Inventory>>();
 
 /** One walk at a time per folder: callers that ask while it runs get the same answer. Nothing is kept afterwards. */
 export function sharedInventory(root: string, ops: InventoryOps = REAL, o: InventoryOptions = {}): Promise<Inventory> {
+  if (o.files) return dataInventory(root, ops, o);
   const key = `${o.entries ? "entries" : "plain"}:${root}`;
   let walk = running.get(key);
   if (!walk) {
@@ -339,7 +363,7 @@ export function sharedInventory(root: string, ops: InventoryOps = REAL, o: Inven
 }
 
 const USAGE = `usage: scf data inventory [--json]   List what the data folder holds; and what the catalogue does not know
-       scf data export [--selection f] [--save f] [--json]   Choose what a move or backup takes along`;
+       scf data export [--selection f] [--save f] [--out f] [--json]   Choose what a move or backup takes along`;
 
 export function sizeText(bytes: number): string {
   const units = ["B", "KB", "MB", "GB", "TB"];
