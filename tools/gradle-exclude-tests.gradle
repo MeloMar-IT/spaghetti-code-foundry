@@ -1,0 +1,10 @@
+// Init script for tools/test-command.mjs: leaves out the tests named in -Dfactory.excludeTests (comma separated).
+def names = (System.getProperty("factory.excludeTests") ?: "").split(",").collect { it.trim() }.findAll { it }
+if (names) {
+  allprojects {
+    tasks.withType(Test).configureEach { t ->
+      names.each { n -> t.filter.excludeTestsMatching(n) }
+      t.filter.failOnNoMatchingTests = false
+    }
+  }
+}

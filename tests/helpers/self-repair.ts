@@ -122,7 +122,13 @@ export async function makeWorld(o: WorldOptions = {}): Promise<World> {
   await createUserWithLink({ name: PRIVATE.name, email: PRIVATE.email });
 
   const ring = logRing();
-  const log = (m: string) => ring.push(m);
+  // The ring stamps lines with the real clock, the monitor runs on the simulated one: each line keeps the offset it was written at.
+  const lineOffsets = new Map<string, number>();
+  const log = (m: string) => {
+    ring.push(m);
+    const last = ring.lines().at(-1)!;
+    lineOffsets.set(`${last.at}|${last.text}`, offset);
+  };
   const scheduler = new Scheduler({ runsDir, config: () => config, claudeBin });
   const watcher = new Watcher(issueCfg, { scheduler, runsDir, repo: gh.tmp, log, watchers: () => config.watchers });
 
@@ -160,7 +166,7 @@ export async function makeWorld(o: WorldOptions = {}): Promise<World> {
       scheduler,
       watchers: () => [{ cfg: issueCfg, status: watcher.status, issues: watcher.tracked }],
       thresholds: () => config.monitor,
-      serverLog: ring.lines,
+      serverLog: () => ring.lines().map((l) => ({ ...l, at: new Date(Date.parse(l.at) + (lineOffsets.get(`${l.at}|${l.text}`) ?? offset)).toISOString() })),
       rateLimit: () => rate,
       beforeCheck: async () => { rate = (await readRateLimit()) ?? rate; },
       log,

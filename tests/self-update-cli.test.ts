@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { updateCommand, UPDATE_USAGE } from "../src/self-update-cli.js";
+import { markBadCommand, updateCommand, UPDATE_USAGE }from "../src/self-update-cli.js";
 import { loadUpdateState, saveUpdateState, updateState, type UpdateState } from "../src/self-update-state.js";
 
 const A = "abc1234" + "0".repeat(33);
@@ -25,6 +25,36 @@ function record(state?: UpdateState) {
   };
 }
 const failed = (over: Partial<NonNullable<UpdateState["failed"]>> = {}): NonNullable<UpdateState["failed"]> => ({ commit: A, stage: "start", back: B, backOk: true, at: "2026-01-01T00:00:00Z", ...over });
+
+describe("scf update mark-bad", () => {
+  const run = async (args: string[], over: { repo?: string; unknown?: boolean; down?: boolean } = { repo: "acme/foundry" }) => {
+    const sent: unknown[] = [];
+    const out: string[] = [];
+    const code = await markBadCommand(args, {
+      repo: () => over.repo,
+      gh: {
+        resolveCommit: async () => { if (over.unknown) throw new Error("HTTP 422"); return A; },
+        dispatch: async (...a) => { if (over.down) throw new Error("down"); sent.push(a); },
+      },
+    }, (l) => out.push(l));
+    return { code, sent, text: out.join("\n") };
+  };
+
+  it("starts the workflow with the full commit", async () => {
+    expect(await run(["ABC1234"])).toMatchObject({ code: 0, sent: [["acme/foundry", A, "bad"]] });
+  });
+
+  it("exits 1 and marks nothing on a bad argument, no repository, an unknown commit or a failed start", async () => {
+    const cases = [
+      await run([]), await run(["main"]), await run(["abc123"]), await run([A, "more"]), await run([A], {}),
+      await run([A], { repo: "acme/foundry", unknown: true }), await run([A], { repo: "acme/foundry", down: true }),
+    ];
+    for (const r of cases) {
+      expect(r).toMatchObject({ code: 1, sent: [] });
+      expect(r.text).toContain("nothing was marked");
+    }
+  });
+});
 
 describe("scf update retry", () => {
   it("clears the failed mark, with and without the commit", () => {

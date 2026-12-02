@@ -1,15 +1,20 @@
 /**
  * `scf data export` (#1040): choose what a move or backup takes along, see the count and size of every option, and save
- * the choice as a selection file. It writes nothing else; writing the export itself comes in a later version.
+ * the choice as a selection file. With `--out` (#1095) it also writes the bundle: one checked tar file (see bundle.ts).
+ * Without `--out` it writes nothing else.
  */
-import { join, resolve } from "node:path";
+import { lstatSync, realpathSync } from "node:fs";
+import { dirname, join, resolve, sep } from "node:path";
 import type { UserIo } from "../auth/cli.js";
 import { claimHomeWrite } from "../home.js";
 import { table } from "../remote/render.js";
+import { BundleError, writeBundle } from "./bundle.js";
+import { CATALOGUE } from "./catalogue.js";
 import { drainState } from "./drain.js";
 import { dataInventory, sizeText } from "./inventory.js";
+import { manifestSummary, printable, type Manifest } from "./manifest.js";
 import {
-  DEFAULT_SELECTION, drainText, KEEPS, readSelection, SELECTION_FILE, SelectionError, selectedSize, writeSelection, dataChoices,
+  DEFAULT_SELECTION, drainText, HISTORY_LABELS, HISTORY_TYPES, KEEPS, readSelection, SELECTION_FILE, SelectionError, selectedSize, writeSelection, dataChoices,
   type DataChoices, type Keep, type Selection, type Sizes,
 } from "./selection.js";
 
@@ -22,6 +27,8 @@ export interface ExportOptions {
   selection?: string;
   /** Save the choice in this file. */
   save?: string;
+  /** Write a checked tar bundle to this file (secrets left out). */
+  out?: string;
   /** The runs folder of the server (`--runs-dir`); default `<home>/runs`. */
   runsDir?: string;
   io: UserIo;
@@ -87,6 +94,52 @@ function plan(c: DataChoices, s: Selection): string[] {
   ];
 }
 
+/** What the bundle holds of each history type, and what was left out. */
+function bundleReport(m: Manifest): string[] {
+  const secrets = m.leftOut.filter((l) => l.reason === "secret-not-encrypted");
+  const old = m.leftOut.filter((l) => l.reason === "out-of-range");
+  const lines = [""];
+  for (const type of HISTORY_TYPES) {
+    const h = m.history?.[type];
+    if (!h) continue;
+    const records = h.records ? `${h.records.kept} of ${h.records.kept + h.records.dropped} records, ` : "";
+    lines.push(`${HISTORY_LABELS[type]} (${KEEP_NAMES[h.keep]}): ${records}${h.files.kept} of ${h.files.kept + h.files.dropped} files`);
+  }
+  if (secrets.length) {
+    lines.push("", "Left out, because secrets are not written without encryption (set them up again on the new computer):");
+    for (const l of secrets) lines.push(`  - ${l.path}: ${CATALOGUE.find((i) => i.id === l.id)?.what ?? l.id}`);
+  }
+  if (old.length) {
+    lines.push("", "Left out, because they are older than the chosen range (kept records refer to them):");
+    for (const l of old) lines.push(`  - ${printable(l.path)}`);
+  }
+  return lines;
+}
+
+/** Why `--out` cannot be used; undefined when it can. */
+function checkDestination(out: string, home: string): string | undefined {
+  const file = resolve(out);
+  let parent: string;
+  try {
+    parent = realpathSync(dirname(file));
+  } catch {
+    return "the folder of --out does not exist";
+  }
+  try {
+    if (lstatSync(file).isDirectory()) return "--out is a folder";
+  } catch {
+    // no file yet: fine
+  }
+  let root: string;
+  try {
+    root = realpathSync(home);
+  } catch {
+    root = resolve(home);
+  }
+  if (parent === root || parent.startsWith(root + sep)) return "the bundle cannot be written into the data folder";
+  return undefined;
+}
+
 export async function exportCommand(o: ExportOptions): Promise<number> {
   const { io } = o;
   const note = (line: string) => (io.err ?? io.out)(line);
@@ -108,7 +161,8 @@ export async function exportCommand(o: ExportOptions): Promise<number> {
   }
 
   const [inventory, drain] = await Promise.all([dataInventory(o.home, undefined, { entries: true }), drainState(o.home, { runsDir: o.runsDir })]);
-  const choices = dataChoices(inventory, { now: o.now ?? Date.now(), drain });
+  const now = o.now ?? Date.now();
+  let choices = dataChoices(inventory, { now, drain });
 
   let selection: Selection = given ?? DEFAULT_SELECTION;
   if (!given) {
@@ -118,6 +172,18 @@ export async function exportCommand(o: ExportOptions): Promise<number> {
       if (!(e instanceof SelectionError)) throw e;
       note(`The saved choice cannot be used: ${e.message}. The defaults are used.`);
     }
+  }
+
+  /** A failed export: one JSON document with --json, and always a note. */
+  const failOut = (error: string, problems: string[] = []): number => {
+    note(`The export failed: ${error}`);
+    for (const p of problems.slice(0, 20)) note(`  ${p}`);
+    if (o.json) io.out(JSON.stringify({ selection, choices, selected: selectedSize(choices, selection), bundle: { exported: false, error, problems: problems.slice(0, 20) } }, null, 2));
+    return 1;
+  };
+  if (o.out !== undefined) {
+    const refused = checkDestination(o.out, o.home);
+    if (refused) return failOut(refused);
   }
 
   // with --json, standard output holds exactly one JSON document: nothing is asked and notes go to standard error
@@ -144,9 +210,30 @@ export async function exportCommand(o: ExportOptions): Promise<number> {
     (o.json ? note : io.out)(`Saved the choice to ${target}`);
   }
 
-  if (o.json) {
-    io.out(JSON.stringify({ selection, choices, selected: selectedSize(choices, selection) }, null, 2));
-    note(NOT_EXPORTED);
-  } else io.out(NOT_EXPORTED);
-  return 0;
+  if (!o.out) {
+    if (o.json) {
+      io.out(JSON.stringify({ selection, choices, selected: selectedSize(choices, selection) }, null, 2));
+      note(NOT_EXPORTED);
+    } else io.out(NOT_EXPORTED);
+    return 0;
+  }
+
+  // the Foundry may have started work during the questions: whether state is taken is decided again, right before writing
+  const before = selectedSize(choices, selection).stateIncluded;
+  choices = dataChoices(inventory, { now, drain: await drainState(o.home, { runsDir: o.runsDir }) });
+  const selected = selectedSize(choices, selection);
+  if (selected.stateIncluded !== before) note(`The Foundry is no longer drained: state is left out of the bundle.`);
+  try {
+    const result = await writeBundle({ home: o.home, out: o.out, selection, stateIncluded: selected.stateIncluded, now });
+    const m = result.manifest;
+    if (o.json) io.out(JSON.stringify({ selection, choices, selected, bundle: { file: result.file, bytes: result.bytes, manifest: manifestSummary(m), check: result.check } }, null, 2));
+    else {
+      io.out(`\nWrote ${result.file}: ${m.files.length} files, ${sizeText(result.bytes)}.`);
+      io.out("Checked: every file in the bundle matches the manifest.");
+      for (const line of bundleReport(m)) io.out(line);
+    }
+    return 0;
+  } catch (e) {
+    return failOut(e instanceof BundleError ? e.message : `${(e as NodeJS.ErrnoException).code ?? (e as Error).message}`, e instanceof BundleError ? e.problems : []);
+  }
 }

@@ -368,7 +368,7 @@ function checkContract(text, sigText, key) {
 // same commit. tests/delivery-validate-events.test.ts builds a valid event for every type and enum value and fails if not.
 
 /** The newest event version this script reads. A higher version is refused, so a validator that falls behind stops delivery. */
-const EVIDENCE_EVENT_VERSION = 11;
+const EVIDENCE_EVENT_VERSION = 12;
 const EVENTS_MAX = 256 * 1024 * 1024;
 const ARTIFACT_KINDS = ["log", "transcript", "diff", "flow", "skill-lock", "test-report", "other"];
 const STEP_TYPES = ["claude", "shell", "approval", "parallel", "flow"];
@@ -492,7 +492,8 @@ const event = (shape) =>
     type: any,
     ...shape,
   });
-const stepEnd = { step, model: opt(model), exitCode: opt(int()), durationMs: int(0), artifacts: arr(artifactRef), test: opt(testResult) };
+const leftovers = obj({ stopped: int(1), programs: arr(re(/^[A-Za-z0-9._+-]{1,64}$/), 10) });
+const stepEnd = { step, model: opt(model), exitCode: opt(int()), durationMs: int(0), artifacts: arr(artifactRef), test: opt(testResult), leftovers: opt(leftovers) };
 const EVENT_TYPES = {
   "run.created": event({ flow: flowIdentity, by: actor, localTest: opt((v) => v === true) }),
   "run.autonomy": event({ level: oneOf(AUTONOMY_LEVELS), repository: opt(oneOf(AUTONOMY_LEVELS)), flow: oneOf(AUTONOMY_LEVELS), resumed: opt((v) => v === true) }),
@@ -588,7 +589,7 @@ function eventRules(e) {
 }
 const isEvent = both(union("type", EVENT_TYPES), eventRules);
 
-/** parseEvidenceEvent: the version is read and upgraded (EVENT_MIGRATIONS 1→2→…→11 only set the version), then the schema holds. */
+/** parseEvidenceEvent: the version is read and upgraded (EVENT_MIGRATIONS 1→2→…→12 only set the version), then the schema holds. */
 function readEvent(raw) {
   const v = raw.version;
   if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > EVIDENCE_EVENT_VERSION) return false;

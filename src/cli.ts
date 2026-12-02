@@ -127,10 +127,12 @@ Usage:
   scf delivery public-key                        Print the configured signing key as an allowed_signers line
   scf doctor [--simple] [--need node] [--json]   Check what this computer needs; plain words with --simple
   scf update retry [<commit>]                    Try a failed self-update again (clears the failed mark of that commit)
+  scf update mark-bad <commit>                   Mark a commit bad, so that stable installs skip it
   scf data inventory [--json]                    List what the data folder holds: kind, size, dates; and what the catalogue does not know
-  scf data export [--selection f] [--save f] [--json]
+  scf data export [--selection f] [--save f] [--out f] [--json]
                                                  Choose what a move or backup takes along; shows count and size of each
-                                                 choice and saves it as a selection file (nothing is exported yet)
+                                                 choice and saves it as a selection file; with --out, writes a checked
+                                                 bundle (a tar file; secrets are left out)
   scf service install|uninstall|status        Keep \`scf serve\` running as a macOS login agent
   scf login | logout | whoami                    Sign the command line in to a running Foundry
   scf <area> <action> … [--json]                 Everything the web interface can do, as commands. Areas: runs, turn,
@@ -313,6 +315,7 @@ async function main(argv: string[]): Promise<number> {
       json: { type: "boolean" },
       selection: { type: "string" },
       save: { type: "string" },
+      out: { type: "string" },
       simple: { type: "boolean" },
       need: { type: "string", multiple: true },
       day: { type: "string" },
@@ -336,7 +339,7 @@ async function main(argv: string[]): Promise<number> {
   // `scf promote` only reads; with `--report` it writes only promotions/records.json, the same way.
   // `scf delivery verify` and `public-key` only read: no migration, no config load before the command, no path in a message.
   // `scf data inventory` only reads: FACTORY_HOME already names the explicit, new or legacy folder without moving it.
-  // `scf data export` only reads too; the selection file it may save goes through claimHomeWrite.
+  // `scf data export` only reads too; the selection file it may save goes through claimHomeWrite, and --out is written outside the data folder.
   if (cmd !== "components" && cmd !== "promote" && cmd !== "delivery" && cmd !== "doctor" && !(cmd === "data" && (arg === "inventory" || arg === "export")) &&!(cmd === "skills" && (arg === "review" || arg === "sources" || arg === "profiles" || arg === "selections" || arg === "scan" || arg === "assess" || arg === "compare" || arg === "overlap" || arg === "evaluate" || arg === "promote" || arg === "score" || arg === "effect" || arg === "gate" || arg === "release" || arg === "releases" || arg === "connectors"))) {
     const moved = prepareDataHome({ checkConfig: (p) => void loadConfig(p) });
     if (moved.reason === "moved-missing" || moved.reason === "incomplete") throw new Error(moved.message);
@@ -348,7 +351,7 @@ async function main(argv: string[]): Promise<number> {
         const { exportCommand } = await import("./data/export-cli.js");
         const { terminalIo } = await import("./auth/cli.js");
         return exportCommand({
-          home: FACTORY_HOME, json: values.json, selection: values.selection, save: values.save,
+          home: FACTORY_HOME, json: values.json, selection: values.selection, save: values.save, out: values.out,
           runsDir: resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs")), io: terminalIo(),
         });
       }
@@ -600,6 +603,10 @@ async function main(argv: string[]): Promise<number> {
         testSlots: () => configuredTestSlots(ctx.config().watchers),
         busyChanged: () => void gate.publish(),
         projectTestCmds: () => watcherTestCmds(ctx.config().watchers, ctx.config().self_update.repo),
+        monitorOkAt: () => {
+          const ok = ctx.watchers.statuses().find((w) => w.source === "monitor")?.status?.lastOk;
+          return ok ? new Date(ok) : undefined;
+        },
       });
       // before a push, merge or release step (or the updater) starts, the watchdog can see it
       const gate = createRestartGate({ dir: dataDir(), uncuttable: () => uncuttableRuns(ctx.scheduler), updating: () => updater.busy(), log: ctx.opts.log ?? log });
@@ -631,7 +638,7 @@ async function main(argv: string[]): Promise<number> {
         // takes over a wait for a changed setting: it can no longer be cancelled, and this restart applies the settings too
         if (!ctx.restart || ctx.restart.why === "settings") ctx.restart = { why: "data_folder", since: new Date().toISOString() };
         ctx.scheduler.drain();
-        ctx.watchers.stopAll(); // drain, as for a new version: start nothing new while the restart waits
+        ctx.watchers.stopAll(true); // drain, as for a new version: start nothing new while the restart waits; the monitor keeps watching the drain
       } });
       ctx.selfUpdate = updater;
       const settingsRestart: SettingsRestart = settingsRestartFor(ctx, { idle, beforeExit: () => { settingsRestart.stop(); beforeExit(); }, log });
@@ -828,8 +835,13 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case "update": {
-      const { updateCommand } = await import("./self-update-cli.js");
-      return updateCommand(positionals.slice(1), {}, (line) => void process.stdout.write(line + "\n"));
+      const { markBadCommand, updateCommand } = await import("./self-update-cli.js");
+      const out = (line: string) => void process.stdout.write(line + "\n");
+      if (positionals[1] === "mark-bad") {
+        const { ghChannel } = await import("./self-update-channel.js");
+        return markBadCommand(positionals.slice(2), { repo: () => loadConfig().self_update.repo, gh: ghChannel() }, out);
+      }
+      return updateCommand(positionals.slice(1), {}, out);
     }
 
     case "doctor": {

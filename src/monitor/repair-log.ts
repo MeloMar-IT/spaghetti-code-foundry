@@ -77,6 +77,8 @@ function alreadyWritten(file: string, key: string, result: RepairResult): boolea
   return false;
 }
 
+/** The hash of a repair subject, as the repair log and the repair state store it. */
+export const subjectHash = (s: string): string => hash(s);
 const hash = (s: string): string => createHash("sha256").update(s).digest("hex").slice(0, 16);
 
 /** Writes one line. False when nothing was written (unknown name, repeated report, or the file cannot be written). Never throws. */
@@ -175,7 +177,17 @@ export function retryRepair(r: { runId: string; repo: string; issue: string; ste
   };
 }
 
-export const bugStoryMade = (r: { detector: string; repo: string; issue: number }): RepairInput => ({
+/** The detectors were run again because a measure stood still and no detector reported it (blind.ts). `done`: the second run covers it or the measure moved. */
+export const rerunDetectorsRepair = (r: { measure: string; at: string }, result: RepairResult): RepairInput => ({
+  repair: "rerun-detectors",
+  what: result === "done" ? `the monitor ran its detectors again: ${r.measure} is covered or moves again` : `the monitor ran its detectors again: ${r.measure} still stands still and no detector reports it`,
+  where: "src/monitor/blind.ts",
+  result,
+  key: `monitor-blind|${r.measure}|${r.at}`,
+  subject: `monitor-blind|${r.measure}`,
+});
+
+export const bugStoryMade =(r: { detector: string; repo: string; issue: number }): RepairInput => ({
   repair: "bug-story", what: `bug story #${r.issue} made for ${r.detector}`, where: r.repo, result: "done", key: `bug-story|${r.repo}|${r.issue}`,
 });
 
@@ -225,6 +237,15 @@ export function safeRestartRepair(restart: { why: "new_version" | "data_folder" 
 /** A restart for memory that stayed above its limit; `at` is when the growth was seen. */
 export const memoryRestartRepair = (r: { at: string; limitMb: number }): RepairInput => ({
   repair: "memory-restart", what: `server restarted because its memory stayed above ${r.limitMb} MB`, where: HERE, result: "done", key: `memory|${r.at}`,
+});
+
+/** A self-update ran failed test files alone and marked these as load-sensitive; `passed`: the tests then counted as passed. */
+export const loadSensitiveRetry = (r: { commit: string; files: string[]; at: string }, passed: boolean): RepairInput => ({
+  repair: "retry-load-sensitive-test",
+  what: `self-update to ${r.commit.slice(0, 7)}: the tests ${passed ? "count as passed" : "still failed"}; passed alone (load-sensitive): ${r.files.join(", ")}`,
+  where: HERE,
+  result: passed ? "done" : "failed",
+  key: `load-test|${r.commit}|${r.at}`,
 });
 
 export const wedgedServerRestart = (r: { at: string }, result: RepairResult): RepairInput => ({
