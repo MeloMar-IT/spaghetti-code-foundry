@@ -30,6 +30,7 @@ import { adoptUpdateStories } from "./update-story.js";
 import { ALL_DETECTORS, isAskDetector } from "./work-detectors.js";
 import { chainLists } from "./chains.js";
 import { newestSlotWait } from "../steps/slot-waits.js";
+import { collectTestTimes, readTestTimesFile, type TestTimeSample } from "./test-times.js";
 import { unlistedCandidates, UnlistedTracker, type RunState } from "./unlisted.js";
 
 export interface MonitorDeps {
@@ -215,6 +216,7 @@ export class Monitor {
   private wokeAt?: string;
   private slo = new SloInputCache();
   private usualCache?: { at: number; hours: number; history: DurationHistory };
+  private testTimesCache?: { at: number; target: string; samples: TestTimeSample[] };
   /** The notes of the last check: one is logged when it first appears. */
   private noted = new Set<string>();
   /** The problems of the last automatic demotions: one is logged when it first appears. */
@@ -324,6 +326,7 @@ export class Monitor {
       }
     });
     const history = await this.usual(briefs, start, config);
+    const testTimes = await this.testTimes(briefs, stories, start, config);
     const activeIds = queue.active.map((a) => a.runId);
     // Taken just before the locks are read: a lock freed before this point is not in the list the detectors see.
     const freedNow = new Map(this.freed);
@@ -344,7 +347,7 @@ export class Monitor {
       queue: { ...queue, pending: queue.pending.filter((p) => !isStoryRun({ githubRepo: p.githubRepo, issue: p.issue }, stories)) }, monitorId: this.cfg.id,
       ...(this.wokeAt ? { wokeAt: this.wokeAt } : {}),
       active: seen.active, areaLocks: this.areaLocks(start, activeIds, seen.locks), unlisted: this.waitingUnlisted(start, briefs, seen.watchers, stories), issueLists: this.issueLists(briefs, seen.watchers, stories), lastStart: this.d.scheduler.lastStart?.(), restart: this.d.restart?.(), history,
-      update, memory, repairs, measures: sloIn.measures, evidence: sloIn.evidence,
+      update, memory, repairs, measures: sloIn.measures, evidence: sloIn.evidence, testTimes,
     });
     const resolved = new Set([
       ...[...freedNow.keys()].map((r) => `orphan-lock|area|${r}`),
@@ -688,5 +691,22 @@ export class Monitor {
     const history = buildHistory(await this.load(picked));
     this.usualCache = { at: t, hours, history };
     return history;
+  }
+
+  /** The test times of the runs on the repository the bug stories go to (without story runs). Read once an hour. Undefined: not known. */
+  private async testTimes(briefs: RunBrief[], stories: Set<string>, now: Date, config: MonitorConfig): Promise<TestTimeSample[] | undefined> {
+    const target = config.report_to?.toLowerCase();
+    if (!target) return undefined;
+    const t = now.getTime();
+    const c = this.testTimesCache;
+    if (c && c.target === target && t - c.at >= 0 && t - c.at < HOUR) return c.samples;
+    try {
+      const mine = briefs.filter((b) => b.githubRepo?.toLowerCase() === target && !isStoryRun(b, stories));
+      const { samples } = await collectTestTimes(mine, now, { read: (b) => readTestTimesFile(b.runDir) });
+      this.testTimesCache = { at: t, target, samples };
+      return samples;
+    } catch {
+      return undefined; // the other detectors still run
+    }
   }
 }

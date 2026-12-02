@@ -3857,13 +3857,23 @@ monitor:
   story that is owed is made later even if the problem has gone away.
 - **What.** Labels `bug` and the build label of the repository's issue watcher (with several
   watchers: the `issue-gitflow` one). With no watcher the story only gets `bug`, and the card says
-  so. The text comes from a fixed template (no AI): what happened, since when, effect, evidence,
-  what should happen, how to see it again, where to look, acceptance criteria.
+  so. The exception is a `slow-test-file` story: it gets only the `enhancement` label, never the
+  build label, so nothing builds it until you add that label yourself. The text comes from a fixed
+  template (no AI): what happened, since when, effect, evidence,
+  what should happen, how to see it again, where to look, acceptance criteria. A `slow-test-file`
+  story names the test file and gives its share and time per day.
 - **Cleaning.** Other repositories, people, e-mail addresses, folders, links and keys are removed.
   In log lines only words of a fixed list stay. If a line cannot be cleaned with certainty, the
   story says the evidence is left out.
 - **Only once.** A hidden marker in the story tells the monitor it exists. While it is open, a
   comment "Seen again: N times since …" is added at most every 6 hours.
+- **Only once, for a test file.** Before a `slow-test-file` story is made, the monitor searches the
+  open `enhancement` issues for the marker: up to 3 pages of 100 in a check, and up to 10 pages for
+  **Make a story now**. If it cannot read all of them, it makes no story and says so (in
+  **Make a story now**, the answer is 409 with `incomplete`). A check with more than about 300 open
+  `enhancement` issues makes no test-file story and shows a note saying why; **Make a story now**
+  works up to just under 1,000. Only open stories count: a test-file story closed as not planned
+  may be made again.
 - **Came back.** If the story was closed as completed and the problem returns after the fix runs
   (new proof from after the 24-hour clock started, see "Did the fix work?"), and the usual rule is
   met (2 checks in a row; minor: 3 different days after the clock started), a new story links the
@@ -3900,7 +3910,9 @@ monitor:
   - **A new count.** A finding that became *fixed* no longer needs you, and starts a new count when
     it is seen again. A finding that needs you is kept (never pruned) until someone acts.
 - **Limits.** 3 new stories a day, 1 per check (most severe first). The rest waits and the card
-  says how many. At most 6 GitHub calls per check. If GitHub cannot be reached or its request limit
+  says how many. At most 6 GitHub calls per check. For the circuit breaker, all `slow-test-file`
+  findings that appear together count as one finding, so several heavy test files do not stop
+  the bug stories on their own. If GitHub cannot be reached or its request limit
   is used up, nothing is lost; the stories are made at a later check.
 
 - **Never a story about a story.** A run that builds a bug story of the monitor is never a finding,
@@ -9880,6 +9892,7 @@ agreed by turning on Hotfixes, the daily release or automatic demotion.
 | `restart-overdue` | fixes alone | a new version is installed and the server has not restarted (major) |
 | `develop-red` | fixes alone | the tests after a merge into `develop` fail one after the other (critical) |
 | `slow-step` | fixes alone | a step took much longer than usual (minor) |
+| `slow-test-file` | fixes alone | one test file of the `report_to` repository took more than 10% of the test suite's time on each of the last 3 days (major). Its story gets only the `enhancement` label, so it is built only after you add your build label |
 | `policy-service-failure` | fixes alone | policy decisions said the policy was unavailable or invalid (major) |
 | `evidence-finalization` | fixes alone | a run ended but its evidence has no `evidence.json`, or its stream stopped (major) |
 | `step-latency-p95` | fixes alone | the p95 of a step's durations is above the limit (minor) |

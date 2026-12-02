@@ -14,6 +14,7 @@ import type { MeasureOwner } from "./measures.js";
 import type { RepairClass } from "./repairs.js";
 import type { RepairSubject } from "./repair-state.js";
 import type { EvidenceState, MeasuredRun } from "./slo-input.js";
+import type { TestTimeSample } from "./test-times.js";
 
 export interface LogLine { at: string; text: string }
 
@@ -52,6 +53,8 @@ export interface DetectorInput {
   issueLists?: IssueListInput[];
   /** Set while the server waits to restart. */
   restart?: { why: "new_version" | "data_folder" | "settings" | "health"; since: string };
+  /** test-times reports of runs on monitor.report_to in the last 7 days; undefined: not known (then nothing is judged). */
+  testTimes?: TestTimeSample[];
   /** Usual step times from older succeeded runs. */
   history?: DurationHistory;
   /** The record of the self-update (`broken`: it could not be read). */

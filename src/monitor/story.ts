@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { isMemorySample, type Finding } from "./findings.js";
+import type { ShareDay } from "./test-times.js";
 
 /** The hidden marker in a bug story: a hash of the fingerprint (the fingerprint itself may name things of this install). */
 export const markerHash = (fingerprint: string): string => createHash("sha256").update(fingerprint).digest("hex").slice(0, 16);
@@ -27,6 +28,8 @@ interface Template {
   expected: string;
   reproduce: string[];
   where: string[];
+  /** The acceptance criteria, when the usual two do not fit. */
+  criteria?: string[];
 }
 
 const TEMPLATES: Record<string, Template> = {
@@ -94,6 +97,15 @@ const TEMPLATES: Record<string, Template> = {
     reproduce: ["Run the server under the supervisor with a low `server.memory_limit_mb`.", "Wait for a few memory samples: the server asks for a restart.", "With the usual limit, watch which work makes the memory grow and not come down again."],
     where: ["`src/memory-watch.ts` (the memory samples and the limit)", "`src/safe-restart.ts` (the restart at a safe moment)", "what the server keeps in memory for as long as it runs (caches, lists, timers, listeners)"],
   },
+  "slow-test-file": {
+    title: "A test file takes more than 10% of the test suite's time",
+    happened: "One test file took more than 10% of the total time of the test suite on each of the last 3 days.",
+    effect: "Every story runs the test suite, so the time of this file slows down every story.",
+    expected: "No single test file takes more than 10% of the time of the test suite.",
+    reproduce: ["Run the tests of the project.", "Look at the slowest test files of that run, or of the last 7 days on the Dashboard.", "The file named in the evidence takes more than 10% of the total."],
+    where: ["the test file named in the evidence", "what that file sets up: servers, child processes, git repositories and fixed waits"],
+    criteria: ["The file takes at most 10% of the test suite's time on the days after the change.", "Every test of the file still runs and passes; none is skipped or deleted to save time."],
+  },
   "detector-failed": {
     title: "A detector of the monitor crashes",
     happened: "A detector of the monitor threw an error, so the problems it looks for are not checked.",
@@ -131,6 +143,25 @@ const countText = (counts: unknown): string[] => {
   }
   return out;
 };
+
+const amount = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1e9;
+
+const isShareDay = (d: ShareDay | null): d is ShareDay =>
+  !!d && typeof d.day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d.day) && amount(d.percent) && d.percent <= 100 && amount(d.seconds) && amount(d.suiteSeconds) && Number.isInteger(d.reports) && d.reports >= 1;
+
+/** The test file of a finding when its name is a plain relative path, with the day entries that are usable (at most 7). */
+function safeTestFile(v: unknown): { file: string; days: ShareDay[] } | undefined {
+  const t = v as { file?: unknown; days?: unknown } | null | undefined;
+  if (!t || typeof t.file !== "string" || t.file.length > 200 || !/^[\w@+.-]+(?:\/[\w@+.-]+)*$/.test(t.file) || t.file.split("/").includes("..")) return undefined;
+  return { file: t.file, days: (Array.isArray(t.days) ? (t.days as (ShareDay | null)[]) : []).filter(isShareDay).slice(-7) };
+}
+
+/** The part of the evidence that names the test file of a `slow-test-file` finding and its times. */
+function testFileEvidence(test: ReturnType<typeof safeTestFile>): string {
+  if (!test) return "The name of the test file is left out: it is not a plain relative path.";
+  if (!test.days.length) return "";
+  return `Share and time per day:\n\n${fenced(test.days.map((d) => `${d.day}  ${d.percent}%  ${d.seconds} s of ${d.suiteSeconds} s  (${d.reports} report${d.reports === 1 ? "" : "s"})`))}`;
+}
 
 const list = (items: string[]) => items.map((i) => `- ${i}`).join("\n");
 
@@ -171,8 +202,12 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
     : `Failing tests:\n\n${fenced(o.tests)}${rawTests > o.tests.length ? `\n\n${rawTests - o.tests.length} more name${rawTests - o.tests.length === 1 ? " is" : "s are"} left out.` : ""}`;
   const samples = (Array.isArray(ev.memory) ? ev.memory : []).filter(isMemorySample).slice(-12);
   const memoryText = samples.length ? `Memory samples (MB):\n\n${fenced(samples.map((m) => `${m.at}  ${m.mb} MB`))}` : "";
+  const slowFile = f.detector === "slow-test-file";
+  const test = slowFile ? safeTestFile(ev.testFile) : undefined;
+  if (test) evidence.unshift(`Test file: \`${test.file}\``);
   const evidenceText = [
     evidence.length ? list(evidence) : "No numbers were recorded.",
+    slowFile ? testFileEvidence(test) : "",
     memoryText,
     testsText,
     o.lines === undefined ? "The log lines are left out: they could not be cleaned with certainty." : o.lines.length ? fenced(o.lines) : "",
@@ -201,12 +236,12 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
     "## Where to look in the code",
     list(where),
     "## Acceptance criteria",
-    "- [ ] The symptom no longer occurs.\n- [ ] A test covers the situation.",
+    (t.criteria ?? ["The symptom no longer occurs.", "A test covers the situation."]).map((c) => `- [ ] ${c}`).join("\n"),
     "## About this story",
     "The monitor of the Foundry wrote this story from a fixed template. It checked its text and left out names of other repositories, people, folders and keys.",
     markerFor(f.fingerprint),
   ].join("\n\n");
-  return { title: t.title, body };
+  return { title: test ? `Speed up the test file ${test.file}` : t.title, body };
 }
 
 /** The short comment on an open story when the problem is seen again. */
