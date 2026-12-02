@@ -1,7 +1,8 @@
 import { z } from "zod";
 import { OFFER_MAX, OfferSchema, offerDef, type Subject } from "./actions.js";
 import { SIMPLE_DROPPED, simplePage, type SimpleProject } from "./simple.js";
-import { PLAN_MAX, PlanStepSchema, STEP_KINDS, STEP_RULES, checkPlan, claimsResult, type Impact } from "./plan.js";
+import { LOCAL_NAME_RE } from "../auth/local-name.js";
+import { PLAN_MAX,PlanStepSchema, STEP_KINDS, STEP_RULES, checkPlan, claimsResult, type Impact } from "./plan.js";
 
 /**
  * The contract of Ask Foundry, the help assistant inside the product: what it answers, what a reply may hold, what
@@ -68,29 +69,51 @@ export interface ActionDef {
   impact: Impact;
   /** Whether the action can be taken back. */
   undoable: boolean;
+  /** What it acts on. */
+  about: "run" | "story";
   /** What it does, in the server's words: the only impact text a kept action shows. */
   effect: string;
 }
 
 /**
- * The actions Ask Foundry may propose: only the asker's own runs, an admin gets no exception (`liveEvidence` enforces
- * this). Nothing is carried out here; the effect texts say what would happen, never what happened.
+ * The actions Ask Foundry may propose: on the asker's own runs (an admin gets no exception; `liveEvidence` enforces
+ * this) and on stories the asker may act on in "Your turn". Nothing is carried out here; the effect texts say what
+ * would happen, never what happened.
  */
 export const ACTIONS: readonly ActionDef[] = [
-  { id: "resume-run", title: "Resume the run", roles: AU, impact: "reversible", undoable: true, effect: "The run goes on from the step where it stopped. It can be stopped again later." },
-  { id: "cancel-run", title: "Cancel the run", roles: AU, impact: "high", undoable: false, effect: "The run stops and is marked as cancelled. Ask Foundry cannot undo this." },
-  { id: "resume-from-step", title: "Resume the run from a step", roles: A, impact: "reversible", undoable: true, effect: "The run goes on from a step it did before, which you pick. That step and the ones after it run again. It can be stopped again later." },
+  { id: "resume-run", title: "Resume the run", roles: AU, impact: "reversible", undoable: true, about: "run", effect: "The run goes on from the step where it stopped. It can be stopped again later." },
+  { id: "cancel-run", title: "Cancel the run", roles: AU, impact: "high", undoable: false, about: "run", effect: "The run stops and is marked as cancelled. Ask Foundry cannot undo this." },
+  { id: "resume-from-step", title: "Resume the run from a step", roles: A, impact: "reversible", undoable: true, about: "run", effect: "The run goes on from a step it did before, which you pick. That step and the ones after it run again. It can be stopped again later." },
+  { id: "restart-story", title: "Restart the change",roles: AU, impact: "reversible", undoable: true, about: "story", effect: "The labels that stopped the story (failed, needs more information) are removed, so the watcher starts it again. They can be added again later." },
+  { id: "go-story", title: "Give the change the go",roles: AU, impact: "reversible", undoable: true, about: "story", effect: "The build label is added to the story, so the watcher starts building it when a slot is free. It can be removed again; work that has started is not taken back." },
 ];
 
-export const ABOUT_KINDS = ["run"] as const;
-export const AboutSchema = z.object({ kind: z.enum(ABOUT_KINDS), id: z.string().regex(/^[\w-]{1,128}$/) }).strict();
+export const ABOUT_KINDS = ["run", "story"] as const;
+const RunAboutSchema = z.object({ kind: z.literal(ABOUT_KINDS[0]), id: z.string().regex(/^[\w-]{1,128}$/) }).strict();
+/** A story: a GitHub `owner/name` or a `local:` project, and the issue number. */
+const StoryAboutSchema = z
+  .object({
+    kind: z.literal(ABOUT_KINDS[1]),
+    repo: z.string().max(140).refine((r) => /^[\w.-]+\/[\w.-]+$/.test(r) || LOCAL_NAME_RE.test(r)),
+    issue: z.number().int().min(1).max(1_000_000_000),
+  })
+  .strict();
+export const AboutSchema = z.discriminatedUnion("kind", [RunAboutSchema, StoryAboutSchema]);
 export type About = z.infer<typeof AboutSchema>;
+export type RunAbout = z.infer<typeof RunAboutSchema>;
+export type StoryAbout = z.infer<typeof StoryAboutSchema>;
 
 /** A checked copy of what a source is about, or undefined. */
 export function aboutOf(v: unknown): About | undefined {
   const p = AboutSchema.safeParse(v);
-  return p.success ? { kind: p.data.kind, id: p.data.id } : undefined;
+  return p.success ? { ...p.data } : undefined;
 }
+/** The checked copies of what a source is about: it can be about a run and about its story. */
+export function aboutsOf(v: unknown): About[] {
+  return (Array.isArray(v) ? v : [v]).map(aboutOf).filter((a): a is About => a !== undefined);
+}
+export const aboutKey = (a: About): string => (a.kind === "run" ? `run:${a.id}` : `story:${a.repo}#${a.issue}`);
+export const sameAbout = (a: About, b: About): boolean => aboutKey(a) === aboutKey(b);
 
 const ACTION_CLAIM = /\b(?:was|were|is|has\s+been|have\s+been|got)\s+(?:resumed|restarted|started|queued|cancelled|canceled|stopped|removed)\b/i;
 const ACTION_CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
@@ -360,7 +383,7 @@ export interface CheckInput {
   /** Ids of offered sources the server marked as old or in disagreement: a reply that cites one is "likely" at most. */
   uncertain?: readonly string[];
   /** What each offered source is about (from `Prepared.targets`). Only an action bound to one of these is kept; without it none is. */
-  targets?: Readonly<Record<string, About>>;
+  targets?: Readonly<Record<string, About | readonly About[]>>;
   /** The subject of each offered state source, by evidence id (`Prepared.subjects`). An offer can point only at one of these. */
   subjects?: Readonly<Record<string, Subject>>;
   /** The Simple view: links only to Home, Help and these projects (read again when the reply is checked); no drafts, actions or offers. */
@@ -379,7 +402,7 @@ const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
 /**
  * Checks what a model answered against the contract and returns the reply the server keeps, or undefined when it is
  * not a reply at all. Nothing in it is trusted: evidence must be one the server offered, a link must be a page the
- * role has, an action must be on the server's list and bound to a cited, current state source the server tied to a run, a limit is replaced by the server's own words, and the
+ * role has, an action must be on the server's list and bound to a cited, current state source the server tied to its run or story, a limit is replaced by the server's own words, and the
  * certainty follows the evidence.
  */
 export function checkReply(raw: unknown, input: CheckInput): Checked | undefined {
@@ -452,14 +475,14 @@ export function checkReply(raw: unknown, input: CheckInput): Checked | undefined
     }
     const source = typeof o?.source === "string" ? o.source : "";
     const cited = evidence.find((e) => e.id === source);
-    const about = Object.hasOwn(targets, source) ? aboutOf(targets[source]) : undefined;
+    const about = Object.hasOwn(targets, source) ? aboutsOf(targets[source]).find((x) => x.kind === def.about) : undefined;
     // the whole raw text: never the cleaned and cut one, which could hide a claim
     const said = typeof o?.impact === "string" ? o.impact : "";
     if (!cited || cited.kind !== "state") dropped.push(ACTION_DROPPED.unbound);
     else if (doubt.includes(source)) dropped.push(ACTION_DROPPED.uncertain);
-    else if (!about || about.kind !== "run") dropped.push(ACTION_DROPPED.unbound);
+    else if (!about) dropped.push(ACTION_DROPPED.unbound);
     else if (claimsAction(said)) dropped.push(ACTION_DROPPED.claimed);
-    else if (!actions.some((x) => x.id === def.id && x.about.id === about.id) && actions.length < LIST_MAX.actions) actions.push({ id: def.id, title: def.title, impact: def.effect, source, about });
+    else if (!actions.some((x) => x.id === def.id && sameAbout(x.about, about))&& actions.length < LIST_MAX.actions) actions.push({ id: def.id, title: def.title, impact: def.effect, source, about });
   }
 
   // an offer is only a type and the id of an offered state source; the title and the subject are the server's own

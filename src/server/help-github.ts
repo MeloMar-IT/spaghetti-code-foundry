@@ -10,7 +10,9 @@ import { repoGhIdentity } from "../queue/gh-identity.js";
 import { isLookUpCall, lookUpArgs } from "../stories/github-store.js";
 import { storeFor } from "../stories/store.js";
 import { currentAccount } from "./help-context.js";
+import type { StoryAbout } from "../help/contract.js";
 import { stateId } from "./help-evidence.js";
+import { storyAboutOf } from "./help-story-actions.js";
 import type { StatusOptions } from "./help-github-status.js";
 import { authorize, findRule } from "./permissions.js";
 import type { ApiContext } from "./server.js";
@@ -165,7 +167,7 @@ async function readIssue(repo: string, n: number, deadline: number): Promise<Iss
   return { title: got.title, state: got.state, labels: Array.isArray(got.labels) ? got.labels : [], comments: list(got.comments) };
 }
 
-function issueResult(repo: string, n: number, issue: IssueRead, wanted: number, guard: GuardOptions): ToolResult {
+function issueResult(repo: string, n: number, issue: IssueRead, wanted: number, guard: GuardOptions, story?: StoryAbout): ToolResult {
   const observedAt = new Date().toISOString();
   const state = line(issue.state.toLowerCase(), guard, 30);
   const labels = issue.labels.map((l) => (typeof l === "string" ? l : (l?.name ?? "")));
@@ -185,6 +187,8 @@ function issueResult(repo: string, n: number, issue: IssueRead, wanted: number, 
     `labels: ${labels.length ? labels.slice(0, LABELS).map((l) => line(l, guard, 50)).join(", ") : "none"}${labels.length > LABELS ? ` and ${labels.length - LABELS} more` : ""}`,
     `comments: ${shown}`,
   ]);
+  // the facts only: a comment is text of others, and nothing is bound to it
+  if (story) facts.about = story;
   const lines = newest.map((c) => {
     const body = c.body ?? "";
     const foundry = isFoundryComment({ body, viewerDidAuthor: c.viewerDidAuthor }) ? " (Foundry)" : "";
@@ -201,7 +205,7 @@ function issueResult(repo: string, n: number, issue: IssueRead, wanted: number, 
 export async function issueTool(ctx: ApiContext, asker: Asker, args: IssueArgs, guard: GuardOptions, o: GithubToolOptions = {}): Promise<ToolResult> {
   return readAs(ctx, asker, args.repo, async () => {
     const got = await readIssue(args.repo, args.number, Date.now() + (o.ghTimeoutMs ?? GH_TIMEOUT_MS));
-    return typeof got === "string" ? nothing(got) : issueResult(args.repo, args.number, got, args.comments ?? COMMENTS_DEFAULT, guard);
+    return typeof got === "string" ? nothing(got) : issueResult(args.repo, args.number, got, args.comments ?? COMMENTS_DEFAULT, guard, storyAboutOf(ctx, asker, { repo: args.repo, issue: args.number }));
   });
 }
 
