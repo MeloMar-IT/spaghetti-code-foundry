@@ -488,6 +488,7 @@ const LEFTOVER_MAX_AGE = 30 * 24 * HOUR;
 const testLeftovers: Detector = {
   name: "test-leftovers",
   repair: "ask",
+  ask: "Change the tests of the repository so that they end every process they start.",
   description: "The tests of a repository left processes running after they ended, in several runs in a row. The Foundry stops them each time, but they slow every run on the machine until the tests end what they start.",
   run({ now, testRuns }) {
     const byRepo = new Map<string, NonNullable<typeof testRuns>>();
