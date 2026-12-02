@@ -482,7 +482,7 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case "watch": {
-      if (values.source === "monitor") throw new Error("the monitor only runs inside the server: add a watcher with source monitor on the Watchers page");
+      if (values.source === "monitor") throw new Error("the monitor only runs inside the server (it runs there by default; monitor.enabled turns it off)");
       const vars = parseVars(values.var);
       const { github_repo, ...rest } = vars;
       if (!github_repo || github_repo === "owner/repo") throw new Error("set the GitHub repo: --var github_repo=owner/repo");

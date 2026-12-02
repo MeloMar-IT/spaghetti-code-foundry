@@ -1,5 +1,5 @@
 import { api, configVersion } from "./api.js";
-import { h, mount, showError, table, toast } from "./dom.js";
+import { confirmDialog, h, mount, showError, table, toast } from "./dom.js";
 import { settingControl } from "./kit/forms.js";
 import { pageHeader } from "./kit/product.js";
 import { confirmUnreadable, mutesTable, muteForm, PAGE, storyCell, untilText } from "./monitor.js";
@@ -110,17 +110,51 @@ function settingsForm(list, m, reload, { saved = "Saved" } = {}) {
   return h("div", {}, fields.map((f) => f.block), h("button", { class: "small", onClick: save }, "Save"), err);
 }
 
+/** The switch for the whole monitor (monitor.enabled). Turning it off is risky, so it is confirmed first. */
+function enabledRow(m, reload) {
+  const [s] = pick(m, "monitor.enabled");
+  if (!s) return null;
+  const on = s.value !== false;
+  const click = async () => {
+    if (on && !(await confirmDialog({ title: "Turn the monitor off?", text: "This is a risky setting: self-repair, SLO checks and CI watching stop. Your turn tells you at once, and Health turns red after 2 hours.", confirm: "Turn off" }))) return;
+    await act(async () => {
+      if (!on) return api.resetSetting("monitor.enabled", configVersion(m));
+      const config = await api.config();
+      setAt(config, "monitor.enabled", false);
+      return api.saveConfig(config, configVersion(m));
+    }, () => (on ? "The monitor is turned off" : "The monitor is turned on"), reload);
+  };
+  return h("div", { class: "row" },
+    h("span", { class: on ? "status ok" : "status bad" }, on ? "The monitor is on: it checks the Foundry." : "The monitor is off: it checks nothing."),
+    h("span", { class: "spacer" }),
+    h("button", { class: "small", onClick: click }, on ? "Turn the monitor off" : "Turn the monitor on"));
+}
+
+/** monitor.report_to_own: saved as soon as it is switched. */
+function ownRepoRow(m, reload) {
+  const [s] = pick(m, "monitor.report_to_own");
+  if (!s) return null;
+  const save = (value) => act(async () => {
+    const config = await api.config();
+    setAt(config, "monitor.report_to_own", value);
+    return api.saveConfig(config, configVersion(m));
+  }, () => "Saved", reload);
+  return settingControl(s, { value: s.value, onChange: save });
+}
+
 /** Bug story limits, the repository and the circuit breaker. Nothing for an answer without `settings`. */
 function monitorSettingsSection(m, reload) {
   if (!m.settings) return null;
   const stories = [...pick(m, "monitor.report_to"), ...under(m, "monitor.report_limits."), ...pick(m, "monitor.cooldown_minutes"), ...pick(m, "monitor.fix_wait_days")];
   const breaker = under(m, "monitor.breaker.");
-  if (!stories.length && !breaker.length) return null;
+  if (!stories.length && !breaker.length && !pick(m, "monitor.enabled").length) return null;
   return h("section", {},
     h("h2", {}, "Monitor settings"),
+    enabledRow(m, reload),
     stories.length ? h("h3", {}, "Bug-fix changes") : null,
     stories.length ? h("p", { class: "muted" }, "Bug-fix changes with their evidence are written as GitHub issues to this repository; everyone who can read it sees them.") : null,
     settingsForm(stories, m, reload),
+    ownRepoRow(m, reload),
     breaker.length ? h("h3", {}, "Circuit breaker") : null,
     settingsForm(breaker, m, reload));
 }
@@ -185,16 +219,16 @@ function switchRow(m, reload) {
   const wantOn = m.state === "off" || m.state === "unreadable" || m.state === "breaker";
   const click = async () => {
     if (m.state === "unreadable" && !(await confirmUnreadable())) return;
-    await act(() => (wantOn ? api.monitorOn() : api.monitorOff()), () => (wantOn ? "The monitor is on" : "The monitor is off"), reload);
+    await act(() => (wantOn ? api.monitorOn() : api.monitorOff()), () => (wantOn ? "Bug-fix changes are on" : "Bug-fix changes are off"), reload);
   };
   const isOn = !wantOn && m.running !== false;
   return h("div", {},
     h("div", { class: "row" },
       h("span", { class: isOn ? "status ok" : "status bad" }, monitorSentence(m)),
       h("span", { class: "spacer" }),
-      h("button", { class: "small", onClick: click }, wantOn ? "Switch the monitor on" : "Switch the monitor off"),
+      h("button", { class: "small", onClick: click }, wantOn ? "Switch bug-fix changes on" : "Switch bug-fix changes off"),
       h("button", { class: "small", title: "Reload", "aria-label": "Reload", onClick: reload }, "↻")),
-    h("p", { class: "muted flush mt-4" }, "While it is off the monitor still records problems, but makes no bug-fix change and writes no comment."));
+    h("p", { class: "muted flush mt-4" }, "While bug-fix changes are off the monitor still records problems, but makes no bug-fix change and writes no comment."));
 }
 
 /** What the finding call returns, as nodes: the evidence, the bug stories and the runs. */

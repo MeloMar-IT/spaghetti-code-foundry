@@ -57,6 +57,8 @@ describe("monitor entries in the config", () => {
 
   it("the monitor section has defaults, and rejects out-of-range and unknown keys", () => {
     expect(ConfigSchema.parse({}).monitor).toEqual({
+      enabled: true,
+      report_to_own: false,
       restart_loop: { resumes: 5, within_minutes: 10 },
       watcher_error: { checks: 3 },
       github_limit: { percent: 80 },

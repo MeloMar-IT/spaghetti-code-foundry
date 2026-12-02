@@ -177,6 +177,7 @@ const GLOSSARY: Record<NextKind, Words> = {
   },
   watcher_error: { status: "watcher error", help: "The watcher could not do its check, so its issues do not move. Look at the error on the Watchers page and fix the cause, it then tries again at the next check." },
   monitor_stopped: { status: "bug stories stopped", help: "The monitor stopped making bug stories, because many new problems appeared at once or its fixes kept failing. Look at what went wrong, then switch bug stories on again on the Watchers page." },
+  monitor_silent: { status: "monitor not running", help: "The monitor is off or has not finished a check for 2 hours. Self-repair, SLO checks and CI watching do not run until it works again." },
   monitor_needs_you: {
     status: (f) => (f.ask ? "waiting for you — approve a change" : "waiting for you — two fixes did not work"),
     help: (f) => f.ask
