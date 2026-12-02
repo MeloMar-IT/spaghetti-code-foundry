@@ -2,6 +2,7 @@ import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { saveUpdateState } from "../src/self-update-state.js";
+import { waitForFile } from "./helpers/gate-wait.js";
 import { fixture, git, removeFixtures, sha7, updater } from "./helpers/self-update.js";
 
 vi.setConfig({ testTimeout: 60_000 });
@@ -25,7 +26,7 @@ describe("self-update: the status", () => {
     const f = fixture();
     const release = join(f.root, "release");
     const v2 = f.publish({
-      "test.sh": `echo " ✓ tests/a.test.ts (1 test)"\nwhile [ ! -e "${release}" ]; do sleep 0.05; done\n`,
+      "test.sh": `echo " ✓ tests/a.test.ts (1 test)"\n${waitForFile(f.root, "release")}\n`,
       "tests/a.test.ts": "", "tests/b.test.ts": "",
     });
     const t = updater(f, { idle: () => false });
