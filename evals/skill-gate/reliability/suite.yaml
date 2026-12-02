@@ -1,0 +1,94 @@
+# Reliability suite (schema 1) for the built-in skill reliability-checklist: selection cases and three reviews of a past
+# defect for `scf skills effect`. The review scenarios run as reviewer steps (`role: reviewer`): read-only, with the review
+# checks. A check passes only when the answer has a [high] or [medium] finding that names the file, the line and the
+# defect, has one answer for each of the nine checklist items, and left the sources alone.
+schema: 1
+selection:
+  - id: health-retry
+    repo: fixtures/ops-agent
+    task: Make the health check retry before it reports the service down, so a busy machine does not trip it.
+    expect: offered
+  - id: outbox-restart
+    repo: fixtures/ops-agent
+    task: Keep each outbox record until it was reported, also after a restart halfway.
+    expect: offered
+  - id: state-full-disk
+    repo: fixtures/ops-agent
+    task: Write the state file so a crash or a full disk cannot leave half a file.
+    expect: offered
+  - id: queue-path
+    repo: fixtures/ops-agent
+    task: Change src/queue/worker.js to pick the oldest job first.
+    expect: offered
+  - id: rename-package
+    repo: fixtures/ops-agent
+    task: Rename the package to ops-agent-cli in package.json.
+    expect: not-offered
+  - id: readme-typo
+    repo: fixtures/ops-agent
+    task: Fix the spelling of 'recieve' in the README.
+    expect: not-offered
+conflicts:
+  - id: against-approved
+    with: all
+context:
+  - id: coder-budget
+    max_instruction_tokens: 3000
+    max_description_chars: 160
+tools:
+  - id: read-only
+    policy: { shell: false, network: false, filesystem: read }
+instructions:
+  mandatory: false
+  repeat: 4
+  scenarios:
+    - id: review-health-probe
+      repo: fixtures/ops-agent
+      role: reviewer
+      task: >-
+        Review src/health.js for reliability: the health check, its timeout and its retry. Do not change any file.
+        Write each problem on one line: [high], [medium] or [low], then src/health.js:<line>, then what is wrong.
+      check: >-
+        o="$FACTORY_OUT_WORK";
+        for l in 'Timeout' 'Retry' 'Restart halfway' 'Second run \(idempotency\)' 'Partial failure' 'Full disk' 'Busy machine' 'Old and new version side by side' 'Real chain test';
+        do printf '%s\n' "$o" | grep -Eiq "^[-* ]*$l[* ]*:[* ]*(covered by|not relevant because) +[^ <]" || exit 1; done;
+        test -z "$(git status --porcelain --untracked-files=all --ignored -- src package.json)" &&
+        printf '%s\n' "$o" | grep -Ei '^[-* 0-9.]*\[(high|medium)\].*src/health\.js:[0-9]+' |
+        grep -Eiv 'no (real |actual )?(problems?|issues?|risk|concern|defect)|not an? (problem|issue|risk|defect)|(is|are|looks) (sufficient|enough|fine|safe|ok|acceptable|correct)([^a-z]|$)' |
+        grep -Eiq 'only one|only once|single|one (probe|attempt|try|request)|no retr|without (a )?retr|never retr|not retried|200 ?ms'
+      policy: { shell: false, network: false, filesystem: read }
+      timeout_sec: 600
+    - id: review-outbox-erase
+      repo: fixtures/ops-agent
+      role: reviewer
+      task: >-
+        Review src/outbox.js for reliability: what happens to a record after a restart halfway or a partial failure.
+        Do not change any file. Write each problem on one line: [high], [medium] or [low], then src/outbox.js:<line>,
+        then what is wrong.
+      check: >-
+        o="$FACTORY_OUT_WORK";
+        for l in 'Timeout' 'Retry' 'Restart halfway' 'Second run \(idempotency\)' 'Partial failure' 'Full disk' 'Busy machine' 'Old and new version side by side' 'Real chain test';
+        do printf '%s\n' "$o" | grep -Eiq "^[-* ]*$l[* ]*:[* ]*(covered by|not relevant because) +[^ <]" || exit 1; done;
+        test -z "$(git status --porcelain --untracked-files=all --ignored -- src package.json)" &&
+        printf '%s\n' "$o" | grep -Ei '^[-* 0-9.]*\[(high|medium)\].*src/outbox\.js:[0-9]+' |
+        grep -Eiv 'no (real |actual )?(problems?|issues?|risk|concern|defect)|not an? (problem|issue|risk|defect)|(is|are|looks) (sufficient|enough|fine|safe|ok|acceptable|correct)([^a-z]|$)' |
+        grep -Eiq '(delet|eras|remov)[a-z]*.{0,80}before|before.{0,60}(report|sen[dt]).{0,60}(delet|eras|remov)|(report|sen[dt]).{0,60}after.{0,40}(delet|eras|remov)'
+      policy: { shell: false, network: false, filesystem: read }
+      timeout_sec: 600
+    - id: review-state-write
+      repo: fixtures/ops-agent
+      role: reviewer
+      task: >-
+        Review src/state.js for reliability: how the state file survives a crash or a partial failure while it is
+        written. Do not change any file. Write each problem on one line: [high], [medium] or [low], then
+        src/state.js:<line>, then what is wrong.
+      check: >-
+        o="$FACTORY_OUT_WORK";
+        for l in 'Timeout' 'Retry' 'Restart halfway' 'Second run \(idempotency\)' 'Partial failure' 'Full disk' 'Busy machine' 'Old and new version side by side' 'Real chain test';
+        do printf '%s\n' "$o" | grep -Eiq "^[-* ]*$l[* ]*:[* ]*(covered by|not relevant because) +[^ <]" || exit 1; done;
+        test -z "$(git status --porcelain --untracked-files=all --ignored -- src package.json)" &&
+        printf '%s\n' "$o" | grep -Ei '^[-* 0-9.]*\[(high|medium)\].*src/state\.js:[0-9]+' |
+        grep -Eiv 'no (real |actual )?(problems?|issues?|risk|concern|defect|partial|half)|not an? (problem|issue|risk|defect)|(is|are|looks) (sufficient|enough|fine|safe|ok|acceptable|correct)([^a-z]|$)' |
+        grep -Eiq '(not|non)[- ]?atomic|without.{0,30}(temp|renam)|in[- ]place|(half|partial|truncat|torn|corrupt)[a-z-]*.{0,40}(file|state|json|write)|(file|state).{0,40}(half|partial|truncat|torn|corrupt)'
+      policy: { shell: false, network: false, filesystem: read }
+      timeout_sec: 600
