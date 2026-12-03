@@ -34,6 +34,8 @@ export const EVENT_ACTIONS = [
   "run-archive",
   "run-unarchive",
   "refinement-publish",
+  "data-export-hold",
+  "data-export-release",
   "repo-add",
   "repo-change",
   "repo-remove",

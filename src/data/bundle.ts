@@ -18,7 +18,7 @@ import { pipeline } from "node:stream/promises";
 import { matchItem, type CatalogueItem, type HistoryType } from "./catalogue.js";
 import { cutDocument, CutError, cutKindOf, cutLines, cutTimeOf, dayNameInRange, DOCUMENT_BYTES, runFolderOf, type CutCount } from "./cut.js";
 import { dataInventory, timeInRecord, type InventoryFile } from "./inventory.js";
-import { buildManifest, checkBundle, DATA_PREFIX, MANIFEST_NAME, type CheckResult, type HistoryCut, type LeftOut, type Manifest, type TakenGroup } from "./manifest.js";
+import { buildManifest, checkBundle, DATA_PREFIX, MANIFEST_NAME, type CheckResult, type HistoryCut, type LeftOut, type Manifest, type ManifestDrain, type TakenGroup } from "./manifest.js";
 import { groupOf, HISTORY_TYPES, type Selection } from "./selection.js";
 import { writeTar, type TarEntry } from "./tar.js";
 
@@ -37,6 +37,12 @@ export interface BundleOptions {
   now: number;
   foundry?: Manifest["foundry"];
   host?: string;
+  /** Recorded in the manifest (#1098). */
+  drain?: ManifestDrain;
+  /** Cancels the export: nothing is left behind and an existing `out` stays. */
+  signal?: AbortSignal;
+  /** Runs after the check, right before the bundle gets its name; a failure fails the export. */
+  beforeRename?: () => Promise<void>;
   /** For tests: runs between the steps. */
   hook?: (stage: "collected" | "hashed" | "written", tmp: string) => void | Promise<void>;
 }
@@ -268,8 +274,14 @@ export async function writeBundle(o: BundleOptions): Promise<BundleResult> {
     return await write(o, out, tmp, () => void (owned = true));
   } catch (e) {
     if (owned) rmSync(tmp, { force: true });
+    // whatever the abort made fail, it is reported as the cancel it is
+    if (o.signal?.aborted) throw new BundleError("cancelled");
     throw e;
   }
+}
+
+function checkCancel(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new BundleError("cancelled");
 }
 
 async function write(o: BundleOptions, out: string, tmp: string, own: () => void): Promise<BundleResult> {
@@ -314,6 +326,7 @@ async function write(o: BundleOptions, out: string, tmp: string, own: () => void
   const groupOfFile = new Map<string, { id: string; schema: number; group: TakenGroup }>();
   for (const f of inv.files ?? []) {
     if (f.type !== "file") continue;
+    checkCancel(o.signal);
     const item = byId.get(f.id)!;
     const group = groupOf(item);
     const kind = group === "history" ? cutKindOf(item) : undefined;
@@ -384,6 +397,7 @@ async function write(o: BundleOptions, out: string, tmp: string, own: () => void
     files: sources.map((s) => ({ path: s.path, size: s.size, sha256: s.sha256, ...groupOfFile.get(s.path)! })),
     leftOut,
     history,
+    drain: o.drain,
   });
   const manifestBytes = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
 
@@ -396,21 +410,33 @@ async function write(o: BundleOptions, out: string, tmp: string, own: () => void
   own();
   async function* entries(): AsyncGenerator<TarEntry> {
     yield { path: MANIFEST_NAME, type: "file", size: manifestBytes.length, content: manifestBytes, mtime: Math.floor(o.now / 1000) };
-    for (const s of sources) yield { path: DATA_PREFIX + s.path, type: "file", size: s.size, mtime: Math.floor(s.mtimeMs / 1000), mode: s.mode, content: () => fileBytes(realHome, s) };
+    for (const s of sources) {
+      checkCancel(o.signal);
+      yield { path: DATA_PREFIX + s.path, type: "file", size: s.size, mtime: Math.floor(s.mtimeMs / 1000), mode: s.mode, content: () => fileBytes(realHome, s) };
+    }
   }
   try {
-    await pipeline(Readable.from(writeTar(entries())), handle.createWriteStream());
+    await pipeline(Readable.from(writeTar(entries())), handle.createWriteStream(), { signal: o.signal });
   } finally {
     await handle.close();
   }
   await o.hook?.("written", tmp);
 
-  const check = await checkBundle(tmp);
+  checkCancel(o.signal);
+  const check = await checkBundle(tmp, o.signal);
+  checkCancel(o.signal);
   const problems = [...check.problems];
   if (check.manifestSha256 !== createHash("sha256").update(manifestBytes).digest("hex")) problems.push("manifest.json is not what was written");
   if (problems.length) throw new BundleError("the check of the bundle failed", problems);
   await checkLeftOut(realHome, runs, emptied);
   const bytes = statSync(tmp).size;
+  try {
+    await o.beforeRename?.();
+  } catch (e) {
+    throw new BundleError((e as Error).message);
+  }
+  // no await between this check and the rename
+  checkCancel(o.signal);
   renameSync(tmp, out);
   return { file: out, bytes, manifest, check };
 }
