@@ -116,6 +116,7 @@ Usage:
   scf credential rotate-key | check              Re-encrypt stored credentials; check the macOS Keychain
   scf auth set-token | status | clear-token      Keep the Claude token in the macOS Keychain (set-token takes no option)
   scf monitor off|on|status                      Stop or allow the monitor's bug stories; print the state
+  scf incidents list [--json]                    List the incidents the Foundry recorded by itself
   scf metrics preview [--day YYYY-MM-DD]         Print the numbers-only shared metrics report of a day (default yesterday); nothing is sent
   scf metrics send [--day YYYY-MM-DD]            Send the shared metrics report of one ended day (default yesterday) to the receiver now
   scf components [kind]                          Print the version, SHA-256 and governance of each flow, policy pack, tool profile, model route set and context selector
@@ -860,6 +861,11 @@ async function main(argv: string[]): Promise<number> {
     case "monitor": {
       const { monitorCommand } = await import("./monitor/cli.js");
       return monitorCommand(positionals.slice(1), (line) => void process.stdout.write(line + "\n"));
+    }
+
+    case "incidents": {
+      const { incidentsCommand } = await import("./monitor/incident-check.js");
+      return incidentsCommand(positionals.slice(1), { json: values.json }, (line) => void process.stdout.write(line + "\n"));
     }
 
     case "metrics": {

@@ -39,7 +39,13 @@ export interface CiWorkflow {
   closing?: { sent?: true };
   problem?: string;
 }
-export interface CiRepo { repo: string; main: string; develop?: string; checkedAt: string; readAt?: string; error?: string; workflows: Record<string, CiWorkflow> }
+export interface CiRepo {
+  repo: string; main: string; develop?: string; checkedAt: string; readAt?: string; error?: string; workflows: Record<string, CiWorkflow>;
+  /** Per branch and workflow: since when its newest run fails (one failed run is enough; for the incident record). */
+  failing?: Record<string, Record<string, CiFailing>>;
+}
+export interface CiFailing { name: string; runId: number; since: string }
+export interface CiRed { repo: string; workflow: number; name: string; branch: string; since: string; runId: number }
 export interface CiMainRed { repo: string; workflow: number; name: string; branch: string; since: string; story?: number }
 export interface CiView {
   watched: boolean; readAt?: string; checkedAt?: string; error?: string;
@@ -175,6 +181,29 @@ export function isDue(cur: CiRepo | undefined, now: Date): boolean {
   return !(since >= 0 && since < CI_READ_EVERY_MS);
 }
 
+/** The workflows whose newest run failed, per watched branch. A red streak keeps the start it had; only a success ends it. */
+function failingOf(cur: CiRepo["failing"], reads: Map<string, CiRun[]>): NonNullable<CiRepo["failing"]> {
+  const out: NonNullable<CiRepo["failing"]> = {};
+  for (const [branch, runs] of reads) {
+    const entries: Record<string, CiFailing> = { ...(cur?.[branch] ?? {}) };
+    for (const id of new Set(runs.map((r) => r.workflow))) {
+      const own = runs.filter((r) => r.workflow === id); // newest first
+      const newest = own[0]!;
+      if (newest.conclusion === "success") delete entries[String(id)];
+      if (!RED.includes(newest.conclusion)) continue;
+      const end = own.findIndex((r) => !RED.includes(r.conclusion));
+      const streak = end < 0 ? own : own.slice(0, end);
+      let had: CiFailing | undefined = entries[String(id)];
+      // A success after the stored start began a new streak.
+      const since = had ? Date.parse(had.since) : 0;
+      if (had && own.some((r) => r.conclusion === "success" && Date.parse(r.at) > since)) had = undefined;
+      entries[String(id)] = { name: cleanName(newest.name) || `workflow ${id}`, runId: newest.id, since: had?.since ?? streak[streak.length - 1]!.at };
+    }
+    if (Object.keys(entries).length) out[branch] = entries;
+  }
+  return out;
+}
+
 /** The next state from the runs of every watched branch. `green`: the entries whose every named branch is green. */
 export function planCi(cur: CiRepo | undefined, o: { repo: string; main: string; develop?: string; reads: Map<string, CiRun[]>; now: string }): { next: CiRepo; wanted: string[]; green: string[] } {
   const workflows: Record<string, CiWorkflow> = structuredClone(cur?.workflows ?? {});
@@ -199,7 +228,8 @@ export function planCi(cur: CiRepo | undefined, o: { repo: string; main: string;
     else if (!w.story && Object.keys(w.red).length) wanted.push(key);
     else if (!w.story && !w.pending) delete workflows[key]; // nothing red and nothing made: nothing to keep
   }
-  const next: CiRepo = { repo: o.repo, main: o.main, ...(o.develop ? { develop: o.develop } : {}), checkedAt: o.now, readAt: o.now, workflows };
+  const failing = failingOf(cur?.failing, o.reads);
+  const next: CiRepo = { repo: o.repo, main: o.main, ...(o.develop ? { develop: o.develop } : {}), checkedAt: o.now, readAt: o.now, workflows, ...(Object.keys(failing).length ? { failing } : {}) };
   return { next, wanted, green };
 }
 
@@ -265,6 +295,24 @@ export function mainReds(file: string): CiMainRed[] {
   } catch {
     return [];
   }
+}
+
+/** Every red branch (develop and main) of every workflow. Throws when the state file cannot be read: then nothing is known. */
+export function ciReds(file: string): CiRed[] {
+  return Object.values(readFile(file).repos).flatMap((raw) => {
+    const s = usable(raw);
+    if (!s) return [];
+    const out = new Map<string, CiRed>();
+    const add = (branch: string, workflow: string, name: string, r: { runId: number; since: string }) => {
+      const key = JSON.stringify([branch, workflow]);
+      const have = out.get(key);
+      if (have && Date.parse(have.since) <= Date.parse(r.since)) return;
+      out.set(key, { repo: s.repo, workflow: Number(workflow), name, branch, since: r.since, runId: r.runId });
+    };
+    for (const [id, w] of Object.entries(s.workflows)) for (const [branch, r] of Object.entries(w.red)) add(branch, id, w.name, r);
+    for (const [branch, byId] of Object.entries(s.failing ?? {})) for (const [id, r] of Object.entries(byId)) add(branch, id, r.name, r);
+    return [...out.values()];
+  });
 }
 
 /** The stored state of one repository for the app (`key` as githubKey gives it). No GitHub call, no log text. */

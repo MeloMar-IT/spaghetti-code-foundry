@@ -169,6 +169,7 @@ const HISTORY: CatalogueItem[] = [
   history("usage/usage-*.jsonl", "usage events", "usage", "time"),
   history("telemetry/events-*.jsonl", "telemetry events", "telemetry", "time", { ...PERSONAL, v: 2, field: "version" }),
   history("monitor-findings.json", "monitor findings", "findings", "lastSeen", VERSIONED),
+  history("monitor-incidents.json", "incidents the Foundry recorded by itself", "findings", "start", VERSIONED),
   history("monitor-log*.jsonl", "the monitor's log", "findings", "at"),
   history("monitor-repairs*.jsonl", "automatic repairs", "findings", "at"),
   history("digest/*-*-*.md", "daily digests", "digests", "file-name"),
@@ -176,7 +177,8 @@ const HISTORY: CatalogueItem[] = [
 
 const JOBS: CatalogueItem[] = [
   item("state", "monitor-findings.json.broken", "a findings file that could not be read"),
-  item("state", "monitor-guard.json", "the monitor's switch and circuit breaker", PERSONAL),
+  item("state", "monitor-incidents.json.broken", "an incident file that could not be read"),
+  item("state", "monitor-guard.json","the monitor's switch and circuit breaker", PERSONAL),
   item("state", "monitor-guard.json.broken*", "a guard file that could not be read", PERSONAL),
   item("state", "monitor-alarm.json", "since when the monitor has been off or silent"),
   item("state", "monitor-repair-state.json","how often in a row each automatic repair failed", VERSIONED),

@@ -61,6 +61,26 @@ function readFile(file: string): RedFile {
   return { version: 1, repos: {} };
 }
 
+export interface LiveRed { repo: string; branch: string; commit: string; since: string }
+
+/** Every stored state that is red now (not cleared). A missing file has none; a file that cannot be read throws: then nothing is known. */
+export function liveReds(file: string): LiveRed[] {
+  let text: string;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw e;
+  }
+  const j = JSON.parse(text) as RedFile;
+  if (!j || j.version !== 1 || !j.repos || typeof j.repos !== "object") throw new Error("red-base.json is not a state file of version 1");
+  return Object.entries(j.repos).flatMap(([repo, branches]) => Object.entries(branches ?? {}).flatMap(([branch, s]) =>
+    s && !s.cleared && typeof s.commit === "string" && Array.isArray(s.failing) && !Number.isNaN(Date.parse(s.since)) ? [{ repo: repo.split("/").slice(-2).join("/"), branch, commit: s.commit, since: s.since }] : []));
+}
+
+/** The base branch the state of a repository is kept for, red or not. */
+export const redBranchOf = (file: string, repo: string): string | undefined => Object.keys(readFile(file).repos[githubKey(repo)] ?? {})[0];
+
 /** The stored state of one repository and branch; never throws. */
 export function readRed(file: string, repo: string, branch: string): RedState | undefined {
   const s = readFile(file).repos[githubKey(repo)]?.[branch];
