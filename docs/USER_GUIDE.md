@@ -1244,7 +1244,7 @@ When a story is set to `go`, the gitflow flow (`issue-gitflow`) does this:
 3. **Merge into develop.** After the tests and the review pass, the feature is merged into `develop` in your folder. The Foundry never pushes into a branch that is checked out in your folder. It moves `develop` only when `develop` has not moved since the run cloned it; if it has, the run merges again with the newer `develop`. If `develop` is the branch you have checked out, the files are updated only when your folder is clean.
 4. **Paused by your work.** If `develop` is checked out with uncommitted changes, or with files the update would replace, the run waits without holding a slot, and it merges again by itself when the way is clear. Commit, stash or move the changes, or switch branch. Your uncommitted work is never overwritten.
 5. **Release.** A feature does not touch `main`. A local project has no release pull request. The daily release check (`release-daily`, 17:00) runs the tests and the build on `develop`. When they pass, it waits under **Needs you** (Simple: **What you need to do**) with **Make this version final**. The card lists the finished stories in plain words.
-   - **Make this version final** merges the tested `develop` into `main` in your folder (no fast-forward), adds the tag `release-<date>` (`-2`, `-3` when the name is taken), and closes the stories that went in. Each story gets a comment with the tag.
+   - **Make this version final** merges the tested `develop` into `main` in your folder (no fast-forward), adds the tag named by the release tag scheme (see "Release tag names" below), and closes the stories that went in. Each story gets a comment with the tag.
    - If the project has a release recipe (`.factory/release-build.yaml`), the release files are kept in `<data folder>/releases/<name>/<tag>/`. No GitHub release is made.
    - **Not yet** keeps everything on `develop`. A reason is optional; it is posted on each story. The next daily check asks again.
    - If the checks fail, nothing is asked. A run that stopped midway finishes the tag, the story closing or the release files when you resume it; it never merges twice.
@@ -1255,6 +1255,17 @@ A hotfix label does not apply to a local project: the story is built as a featur
 The report of a finished story names the commit (its short hash) and says that it is in `develop` in your folder.
 
 **Also push to the remote** (a setting, off by default). It is shown only when your folder has a git remote. When it is on, the Foundry runs a plain `git push` of `develop` from your folder after each merge. No GitHub API is used. Nothing is pushed until you press **Yes, publish** (#796): the step shows the remote and its address (without any sign-in), the develop and main branches and the tags that go along, and it says that the push goes on by itself after each merge until you turn it off. **Cancel** leaves everything local and the setting off. The server checks the confirmation itself: the setting cannot be turned on by a plain settings change (409), and a confirmation is single-use, expires after 10 minutes and is refused when the remotes or the branch names changed since the check. Turning it off needs no confirmation. If the push fails, the report says why, with any sign-in removed from the text, and the merge in your folder stays.
+
+### Release tag names
+
+Every release tag the Foundry makes follows one naming scheme, so tags are predictable and never match a version pattern that starts your own package publishing.
+
+- **Default.** `release-{date}`, where `{date}` is the day in the watcher's time zone (`YYYY-MM-DD`): `release-2026-12-02`. A second release on the same day gets `release-2026-12-02-2`, then `-3`, and so on.
+- **A taken name is never reused, moved or deleted.** The next free `-N` is picked, so an old tag stays where it is.
+- **`release_tag` setting** (per repository, a local project for now; **Settings → Release tag**). The pattern may use `{date}` and `{n}` (each at most once). With `{n}`, the number is put where you write it; without it, the second and later names get `-2`, `-3`. Without the setting, the default applies.
+- **Refused on save:** a pattern longer than 60 characters, control characters, any other `{…}` text, a name that is not a valid git tag name, `HEAD`, and any name that starts with `v` followed by a version (`v1.2.3`-like, which the glob `v*.*.*` matches).
+
+Examples: `release-{date}` gives `release-2026-12-02`; `rel-{date}-{n}` gives `rel-2026-12-02-1`, `rel-2026-12-02-2`.
 
 ### Commits for story changes
 
@@ -6564,7 +6575,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `DELETE /api/repos/:id` | yes | yes | admin | remove your repository and its stored token or key |
 | `DELETE /api/repos/:owner/:name` | yes | yes | admin | remove a GitHub repository by name (old form) |
 | `GET /api/admin/repos` | yes | no | admin | the repositories of all accounts, with their settings and autonomy level |
-| `PUT /api/admin/repos/:id/settings` | yes | no | secret | set the test command, docs, protected branches, branch names, release-build recipe (`releaseRecipe`, YAML text up to 16384 characters, checked like `.factory/release-build.yaml`) and the decide-technical-questions switch (`questions: { decide_technical: boolean }`, on unless `false`) of a repository; writes an audit line. It cannot turn `pushRemote` on (409): that is the owner's Yes, publish (`POST repos/:id/publish-remote`); keeping it on and turning it off work |
+| `PUT /api/admin/repos/:id/settings` | yes | no | secret | set the test command, docs, protected branches, branch names, release-build recipe (`releaseRecipe`, YAML text up to 16384 characters, checked like `.factory/release-build.yaml`), the release tag pattern (`release_tag`, e.g. `release-{date}`; `{date}` and `{n}`; no v1.2.3-like names) and the decide-technical-questions switch (`questions: { decide_technical: boolean }`, on unless `false`) of a repository; writes an audit line. It cannot turn `pushRemote` on (409): that is the owner's Yes, publish (`POST repos/:id/publish-remote`); keeping it on and turning it off work |
 | `GET /api/admin/repos/:id/budget` | yes | no | admin | the daily spending cap of a repository, the Simple default, the cap in effect and today's spend |
 | `PUT /api/admin/repos/:id/budget` | yes | no | admin | set (a number above 0) or clear (null) the daily spending cap of a repository; writes an audit line |
 | `PUT /api/admin/repos/:id/workspace` | yes | no | admin | set the workspace of a repository (`workspace`: an id from `workspaces` in config.yaml or from a plugin; `null` or `default` puts it back in the default workspace); writes an audit line |
