@@ -43,6 +43,8 @@ export interface ActionDeps {
   readBackMs?: number;
   audit?: (by: string, e: ActionAuditEvent) => void;
   now?: () => Date;
+  /** How long a call to GitHub of a filing may take; tests shorten it. */
+  ghTimeoutMs?: number;
 }
 
 const sha = (v: unknown): string => createHash("sha256").update(JSON.stringify(v)).digest("hex");
@@ -123,6 +125,8 @@ export interface Preview {
   steps?: string[];
   /** The step the asker picked. */
   step?: string;
+  /** The story a filing would create: exactly what is sent. */
+  filed?: { repo: string; title: string; body: string };
 }
 
 export const WHO = "Only the owner of the run. An administrator too can do this only for their own runs.";

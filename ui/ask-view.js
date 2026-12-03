@@ -120,7 +120,9 @@ export function reviewDialog({ title, intro, rows, danger, note, confirm }) {
     cancelBtn = h("button", { type: "button", onClick: () => close(false) }, "Cancel");
     return h("div", { class: "stack" },
       h("p", {}, intro),
-      rows.map((r) => h("p", {}, h("strong", {}, `${r.label}: `), r.text)),
+      rows.map((r) => (r.pre
+        ? h("div", { class: "plan" }, h("strong", {}, `${r.label}:`), h("pre", { class: "pre-wrap" }, r.text))
+        : h("p", {}, h("strong", {}, `${r.label}: `), r.text))),
       h("span", { class: `pill ${danger ? "sem-danger" : "sem-warning"}` }, danger ? "High impact" : "Reversible"),
       h("p", { class: "muted" }, note),
       h("div", { class: "row" }, h("span", { class: "spacer" }), cancelBtn,
@@ -156,6 +158,7 @@ export function outcomeNodes(outcomes) {
       h("div", { class: "ask-card-head" }, h("strong", {}, o.title), h("span", { class: `pill ${o.pill}` }, o.word)),
       o.story ? h("p", { class: "ask-card-note muted" }, o.story) : null,
       h("p", { class: "ask-card-text" }, o.words),
+      o.link ? h("a", { href: o.link.href, target: "_blank", rel: "noopener noreferrer" }, o.link.title) : null,
       o.recovery ? h("p", { class: "ask-card-note muted" }, o.recovery) : null,
       o.at ? h("p", { class: "muted" }, `Read back ${timeAgo(o.at)}`) : null)));
 }

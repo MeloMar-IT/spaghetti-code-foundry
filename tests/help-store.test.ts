@@ -39,6 +39,9 @@ import {
   retryTurn,
   settleInterrupted,
   sweepHelp,
+  isFiled,
+  releaseFiling,
+  reserveFiling,
   type Turn,
 } from "../src/help/store.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
@@ -77,6 +80,35 @@ const reply = (summary = "A run is one start of a flow."): Reply => checkReply({
 const ref = (turn: Turn) => ({ message: turn.reply.id, tries: turn.reply.tries! });
 const ask = (owner = ANN, conversation?: string, question = "What is a run?") => addQuestion(owner, { conversation, question, context: { page: "#/runs/r1", kind: "run", id: "r1" } }, at);
 const raw = () => readFileSync(helpPath(), "utf8");
+
+describe("filed drafts", () => {
+  const done = () => {
+    const turn = ask();
+    finishTurn(turn.conversation.id, ref(turn), reply(), at);
+    return { c: turn.conversation.id, m: turn.reply.id };
+  };
+
+  it("reserves a draft once, releases it, keeps it through other writes and drops it with its conversation", () => {
+    const { c, m } = done();
+    expect(JSON.parse(raw())).not.toHaveProperty("filed");
+    expect(code(() => reserveFiling(BOB, c, m, 0, at))).toBe("not-found");
+    expect(reserveFiling(ANN, c, m, 0, at)).toBe(true);
+    expect(reserveFiling(ANN, c, m, 0, at)).toBe(false);
+    expect(isFiled(ANN, c, m, 0, at)).toBe(true);
+    expect(isFiled(ANN, c, m, 1, at)).toBe(false);
+    releaseFiling(ANN, c, m, 0, at);
+    expect(isFiled(ANN, c, m, 0, at)).toBe(false);
+    expect(JSON.parse(raw())).not.toHaveProperty("filed");
+    reserveFiling(ANN, c, m, 0, at);
+    ask(BOB);
+    deleteConversation(ANN, c, at);
+    expect(JSON.parse(raw()).filed).toHaveLength(1);
+    expect(code(() => reserveFiling(ANN, c, m, 1, at))).toBe("deleted");
+    t += DELETED_KEEP_MS + 1;
+    sweepHelp(at);
+    expect(JSON.parse(raw())).not.toHaveProperty("filed");
+  });
+});
 
 describe("a conversation and its messages", () => {
   it("stores a question and the reply that is waited for, with stable ids, times and the page context", () => {

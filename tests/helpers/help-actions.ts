@@ -182,6 +182,25 @@ export function plantStoryConversation(owner: string, action: "restart-story" | 
   return { conversation: turn.conversation.id, message: turn.reply.id };
 }
 
+/** A finished reply with one draft and the proposal to file it in a repository. */
+export function plantDraftConversation(owner: string, repo: string, draft: { title: string; text: string }): { conversation: string; message: string } {
+  const def = ACTIONS.find((a) => a.id === "file-story")!;
+  const turn = addQuestion(owner, { question: "Draft a story for this and file it." });
+  const reply: Reply = {
+    type: "status",
+    summary: "SUMMARY-TEXT-OF-THE-MODEL",
+    explanation: "",
+    certainty: "confirmed",
+    evidence: [],
+    recommendations: [],
+    links: [],
+    drafts: [draft],
+    actions: [{ id: def.id, title: def.title, impact: def.effect, source: "state-x", about: { kind: "repo", repo }, draft: 0 }],
+  };
+  finishTurn(turn.conversation.id, { message: turn.reply.id, tries: 1 }, reply);
+  return { conversation: turn.conversation.id, message: turn.reply.id };
+}
+
 export const waitFor =async (fn: () => boolean, ms = 10_000): Promise<void> => {
   const end = Date.now() + ms;
   while (!fn()) {

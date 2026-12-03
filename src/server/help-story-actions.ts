@@ -13,6 +13,7 @@ import type { LocalStore, LocalStoryFacts } from "../stories/local-store.js";
 import { isLocalRepoName, storeFor } from "../stories/store.js";
 import { ActionRefused, ConfirmBody, OUTCOME_WORDS, PrepareBody, asAsker, auditOf, bad, checkRole, checkSwitches, confirmAction, defOf, prepareAction, refusalOf, replyAction, type ActionDeps, type Preview, type StoryDetail } from "./help-actions.js";
 import { currentAccount } from "./help-context.js";
+import { confirmFileStory, prepareFileStory } from "./help-file-story.js";
 import { HttpError } from "./http.js";
 import { authorize, findRule } from "./permissions.js";
 import type { ApiContext } from "./server.js";
@@ -27,7 +28,7 @@ import { ownsWatcher } from "./turn-actions.js";
  */
 
 /** Every call to GitHub from here gives up after this long. */
-const GH_TIMEOUT_MS = 15_000;
+export const GH_TIMEOUT_MS = 15_000;
 /** The watcher checks this soon after an action. */
 const KICK_MS = 1000;
 const LABEL_MAX = 50;
@@ -106,7 +107,7 @@ export function storyAboutOf(ctx: ApiContext, asker: Asker, of: { repo: unknown;
 // ---- the story -------------------------------------------------------------------------------------
 
 /** The watcher's own sign-in. The host login is never used in place of a stored watcher's. */
-async function signIn(ctx: ApiContext, cfg: WatcherConfig, admin: boolean): Promise<GhSession | undefined> {
+export async function signIn(ctx: ApiContext, cfg: WatcherConfig, admin: boolean): Promise<GhSession | undefined> {
   if (isLocalRepoName(cfg.github_repo) || cfg.repoId === undefined) return undefined; // config.yaml: the host's sign-in is its own
   const refused = () => new ActionRefused("not-applies", 409, "the GitHub sign-in of this repository does not work; check it under My repositories");
   let session: GhSession | undefined;
@@ -360,17 +361,18 @@ const switchedOn = (ctx: ApiContext): boolean => {
   return help.enabled && help.paused !== true && help.actions === true;
 };
 
-/** The preview of the proposed action, about a run or a story. Anything that is not a story action is the run's to answer. */
+/** The preview of the proposed action, about a run, a story or a repository. Anything else is the run's to answer. */
 export async function prepareAnyAction(ctx: ApiContext, user: User, conversation: string, body: unknown, deps: ActionDeps): Promise<{ token?: string; expiresAt?: string; preview: Preview }> {
   const parsed = PrepareBody.safeParse(body);
   if (switchedOn(ctx) && parsed.success) {
-    let story = false;
+    let kind: string | undefined;
     try {
-      story = replyAction(user.id, conversation, parsed.data.message, parsed.data.index).about.kind === "story";
+      kind = replyAction(user.id, conversation, parsed.data.message, parsed.data.index).about.kind;
     } catch {
-      story = false; // refused with the same words below
+      kind = undefined; // refused with the same words below
     }
-    if (story) return prepareStoryAction(ctx, user, conversation, body, deps);
+    if (kind === "story") return prepareStoryAction(ctx, user, conversation, body, deps);
+    if (kind === "repo") return prepareFileStory(ctx, user, conversation, body, deps);
   }
   return prepareAction(ctx, user, conversation, body, deps);
 }
@@ -380,12 +382,13 @@ export async function confirmAnyAction(ctx: ApiContext, user: User, conversation
   if (!switchedOn(ctx)) return confirmAction(ctx, user, conversation, readBody, deps);
   let body: Promise<unknown> | undefined;
   const once = () => (body ??= readBody());
-  let story = false;
+  let kind: string | undefined;
   try {
     const parsed = ConfirmBody.safeParse(await once());
-    story = parsed.success && (deps.grants ?? grantsOf(ctx)).peek(parsed.data.token)?.about.kind === "story";
+    kind = parsed.success ? (deps.grants ?? grantsOf(ctx)).peek(parsed.data.token)?.about.kind : undefined;
   } catch {
-    story = false; // the same rejection is met again below
+    kind = undefined; // the same rejection is met again below
   }
-  return story ? confirmStoryAction(ctx, user, conversation, once, deps) : confirmAction(ctx, user, conversation, once, deps);
+  if (kind === "repo") return confirmFileStory(ctx, user, conversation, once, deps);
+  return kind === "story" ? confirmStoryAction(ctx, user, conversation, once, deps) : confirmAction(ctx, user, conversation, once, deps);
 }

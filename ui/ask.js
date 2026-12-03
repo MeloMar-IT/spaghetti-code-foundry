@@ -1,7 +1,7 @@
 import { api as realApi } from "./api.js";
 import { confirmDialog, mount, tabStops, trapTarget } from "./dom.js";
 import {
-  CONSEQUENCES, MAX_READ_FAILURES, PAUSED_WORDS, QUESTION_MAX, REASON_WORDS, announce, closesOn, contextFor, controlsFor, NOT_STORED_NOTE, REVIEW_TEXT, STEP_TEXT, stepChoices,explainActionError, explainAskError, explainOfferError, feedbackPlan, historyRows, isPausedError, isWaiting, lastOf,
+  CONSEQUENCES, MAX_READ_FAILURES, PAUSED_WORDS, QUESTION_MAX, REASON_WORDS, announce, closesOn, contextFor, controlsFor, NOT_STORED_NOTE, reviewTextFor, STEP_TEXT, stepChoices,explainActionError, explainAskError, explainOfferError, feedbackPlan, historyRows, isPausedError, isWaiting, lastOf,
   offerTarget, outcomeOf, planKey, previewDanger, previewRows, pollDelay, restorePick, sendPlan, solveOffered, staleGuard, suggestionsFor, threadOf, voteNote, waitNote, whereOf,
 } from "./ask-model.js";
 import { actionNodes, askButton, askFrame, entryNode, handoffDialog, historyNodes, rateNodes, reviewDialog, stepDialog, suggestionNodes } from "./ask-view.js";
@@ -326,7 +326,7 @@ export function createAsk(role, {
         if (!again || !prep?.token) return false;
         if (!current()) { await dropToken(id, prep.token); return false; }
       }
-      const yes = await review({ ...REVIEW_TEXT, rows: previewRows(prep.preview), danger: previewDanger(prep.preview) });
+      const yes = await review({ ...reviewTextFor(prep.preview), rows: previewRows(prep.preview), danger: previewDanger(prep.preview) });
       if (!yes || !current()) {
         await dropToken(id, prep.token);
         if (current()) { draw(); say("Nothing was changed."); }
