@@ -121,6 +121,7 @@ const SERVER: CatalogueItem[] = [
   item("state", "clarity.json", "clarity results", VERSIONED),
   item("state", "notifications.json", "notifications already sent"),
   item("state", "red-base.json", "repositories whose base branch is red"),
+  item("state", "ci-watch.json", "GitHub CI of the watched repositories and its bug stories"),
   item("state", "docker-api-stories.json", "stories made about the Docker API"),
   item("state", "split-links.json", "links between split stories"),
   item("state", "issue-limits.json", "limits per issue", PERSONAL),

@@ -23,6 +23,7 @@ let repoGets: (Answer | undefined)[];
 let gates: { reposGet?: (() => void)[]; put?: (() => void)[]; test?: (() => void)[] };
 let testResult: any;
 let previewAnswer: any; // the GET of /preview; "fail" answers 500
+let ciAnswer: any; // the GET of /ci; "fail" answers 500
 const realFetch = globalThis.fetch;
 const APP_URL = "https://github.com/apps/foundry-app/installations/new";
 const SSH = "git@github.com:o/a.git";
@@ -51,6 +52,7 @@ beforeEach(() => {
   gates = {};
   testResult = goodConn();
   previewAnswer = { state: "stopped" };
+  ciAnswer = { watched: false, branches: [] };
   methodsAnswer = { methods: ["github-token", "https-token", "ssh-deploy-key", "none"], githubApp: { available: false } };
   delete (globalThis as any).location;
   (document as any).getElementById("modal-root").replaceChildren();
@@ -64,6 +66,7 @@ beforeEach(() => {
       return reply(runsAnswer.filter((r) => !status || r.status === status));
     }
     if (init.method === "GET" && url.endsWith("/safe-points")) return reply({ branch: "develop", gitflow: true, complete: true, points: [{ commit: "a".repeat(40), short: "aaaaaaa", branch: "develop", at: "2026-11-01T10:00:00.000Z", release: false, changes: [{ issue: 1, title: "One" }], by: { kind: "you" } }] });
+    if (init.method === "GET" && url.endsWith("/ci")) return ciAnswer === "fail" ? reply({ error: "down" }, 500) : reply(ciAnswer);
     if (init.method === "GET" && url.endsWith("/preview")) return previewAnswer === "fail" ? reply({ error: "down" }, 500) : reply(previewAnswer);
     if (init.method === "GET" && url.startsWith("/api/outcomes")) return reply({ values: { flows: [] }, definitions: [], measures: [] });
     if (init.method === "GET" && url.endsWith("/ready")) return reply({ items: [{ id: "a", text: "first" }], isDefault: true });
@@ -149,7 +152,7 @@ describe("a source that returns foreign and back", () => {
 describe("the sections", () => {
   it("draws Overview, Connection and Dangerous actions in that order, the last one as a fail card", async () => {
     await show(rec());
-    expect(titles()).toEqual(["overview", "connection", "outcomes", "preview", "safe-points", "danger"]);
+    expect(titles()).toEqual(["overview", "connection", "outcomes", "preview", "safe-points", "github-ci", "danger"]);
     expect(section("danger").attrs.class).toContain("scf-card--fail");
     expect(section("overview").attrs.class).toContain("scf-card--neutral");
     expect(button(section("danger"), "Generate a new key")).toBeUndefined();
@@ -310,7 +313,7 @@ describe("the sections", () => {
       ...view.SECTIONS,
     ];
     await show(rec(), { sections });
-    expect(titles()).toEqual(["one", "overview", "connection", "outcomes", "preview", "safe-points", "danger"]);
+    expect(titles()).toEqual(["one", "overview", "connection", "outcomes", "preview", "safe-points", "github-ci", "danger"]);
     expect(view.SECTIONS.at(-1).id).toBe("danger");
   });
 });
@@ -349,7 +352,7 @@ describe("unknown repository, name and loading", () => {
   it("tolerates a failed methods call", async () => {
     methodsAnswer = undefined;
     await show(rec());
-    expect(titles()).toEqual(["overview", "connection", "outcomes", "preview", "safe-points", "danger"]);
+    expect(titles()).toEqual(["overview", "connection", "outcomes", "preview", "safe-points", "github-ci", "danger"]);
   });
 });
 
@@ -358,7 +361,7 @@ describe("read-only", () => {
     methodsAnswer = { methods: ["github-app"], githubApp: { available: true, installUrl: APP_URL } };
     const c = { ...badConn(), checks: [{ check: "github-api", ok: false, code: "app-not-installed", message: "The app is not installed." }] };
     await show(rec({ method: "github-app", connection: c }), { readOnly: true });
-    expect(titles()).toEqual(["overview", "connection", "outcomes", "preview", "safe-points", "danger"]);
+    expect(titles()).toEqual(["overview", "connection", "outcomes", "preview", "safe-points", "github-ci", "danger"]);
     expect(buttons()).toEqual([]);
     expect(walk(main()).some((e) => e.attrs.href === APP_URL)).toBe(false);
     expect(section("danger").textContent).toContain("Remove is not available in a read-only view.");
@@ -629,6 +632,42 @@ describe("shared helpers", () => {
     ui.fillRuns(el, [{ status: "running", vars: { github_repo: "o/a" } }], { github: "o/a" });
     expect(el.textContent).toBe("1");
     expect(el.attrs.title).toBeUndefined();
+  });
+});
+
+describe("the GitHub CI section", () => {
+  const settle = async () => { for (let i = 0; i < 5; i++) await flush(); };
+  const links = () => walk(section("github-ci")).filter((e) => e.tag === "a");
+  const view = (url: string) => ({
+    watched: true, readAt: new Date().toISOString(),
+    branches: [
+      { branch: "develop", red: [{ workflow: "Build", since: new Date().toISOString(), story: { issue: 12, url }, problem: "No story could be made." }] },
+      { branch: "main", red: [] },
+    ],
+  });
+
+  it("shows each branch, its red workflows, the story link and the last read", async () => {
+    ciAnswer = view("https://github.com/acme/app/issues/12");
+    await show(rec());
+    await settle();
+    const text = section("github-ci").textContent;
+    for (const part of ["develop", "Build fails since", "bug-fix change #12", "No change could be made.", "main", "No red workflow", "CI last read"]) expect(text).toContain(part);
+    expect(links()[0]!.attrs.href).toBe("https://github.com/acme/app/issues/12");
+  });
+
+  it("links only github.com", async () => {
+    ciAnswer = view("http://evil.example/12");
+    await show(rec());
+    await settle();
+    expect(links()).toHaveLength(0);
+  });
+
+  it("shows an error when loading fails, and the rest of the page is drawn", async () => {
+    ciAnswer = "fail";
+    await show(rec());
+    await settle();
+    expect(section("github-ci").textContent).toContain("Could not load GitHub CI.");
+    expect(section("overview").textContent).toContain("https://github.com/o/a");
   });
 });
 

@@ -1,8 +1,9 @@
+import type { CiMainRed } from "../ci-watch.js";
 import type { MonitorConfig, WatcherConfig } from "../config.js";
 import type { DurationHistory } from "../estimate.js";
 import type { RunLeftovers, RunSummary } from "../engine/state.js";
 import { cleanLine, errorKind, explainError, GITHUB_LIMIT_RE, NOT_EXPLAINED } from "../errors.js";
-import { classifyFailure, failedIndex } from "../failure.js";
+import { classifyFailure, failedIndex, safeSentence } from "../failure.js";
 import type { RateReading } from "../github.js";
 import { MEMORY_FUTURE_MS, type MemoryRecord } from "../memory-watch.js";
 import type { IssueRecord } from "../queue/issue-list.js";
@@ -74,6 +75,8 @@ export interface DetectorInput {
   testRuns?: ({ repo: string } & RunLeftovers)[];
   /** The times of the full runs of the Foundry's own tests, and its load-sensitive test files. */
   selfTests?: SelfTests;
+  /** GitHub CI workflows that are red on main, from the state file of ci-watch.ts. */
+  ciWatch?: CiMainRed[];
 }
 
 /** A saved issue list of a repository that enabled issue watchers check (for `dead-chain`). */
@@ -423,7 +426,26 @@ const memoryGrowth: Detector = {
   },
 };
 
-export const DETECTORS: Detector[] = [restartLoop, watcherError, githubLimit, watcherSilent, unexplainedFailure, selfUpdate, memoryGrowth];
+/** A GitHub CI workflow is red on main (see ci-watch.ts, which makes the bug story). */
+const ciMainRed: Detector = {
+  name: "ci-main-red",
+  repair: "ask",
+  ask: "Fix the GitHub CI workflow that fails on the main branch.",
+  description: "A GitHub CI workflow failed twice in a row on the main branch. What is released from main may be broken.",
+  run({ ciWatch }) {
+    return (ciWatch ?? []).map((r): FindingInput => ({
+      detector: "ci-main-red",
+      fingerprint: `ci-main-red|${r.repo.toLowerCase()}|${r.workflow}`,
+      severity: "major",
+      summary: `GitHub CI workflow ${cleanLine(safeSentence(r.name, 100))} fails on ${cleanLine(r.branch)} of ${r.repo}.`,
+      evidence: { counts: { red_runs: 2 }, times: [r.since], repos: [r.repo] },
+      about: "project",
+      repo: r.repo,
+    }));
+  },
+};
+
+export const DETECTORS: Detector[] = [restartLoop, watcherError, githubLimit, watcherSilent, unexplainedFailure, selfUpdate, memoryGrowth, ciMainRed];
 
 /** Hides what an error message of a crashed detector may hold: folders and long numbers. */
 const safeMessage = (e: unknown) => cleanLine(String((e as Error)?.message ?? e)).slice(0, 200);

@@ -53,6 +53,8 @@ export interface MonitorDeps {
   needsYou?: () => readonly { repo: string; issue: number }[] | undefined;
   /** Writes bug stories for findings that last (only when `report_to` is set). */
   reporter?: Pick<Reporter, "report"> & Partial<Pick<Reporter, "storyNow">>;
+  /** GitHub CI workflows that are red on main (see ci-watch.ts). */
+  ciWatch?: () => DetectorInput["ciWatch"];
   /** For tests. */
   file?: string;
   detectors?: DetectorLike[];
@@ -366,6 +368,7 @@ export class Monitor {
       active: seen.active, areaLocks: this.areaLocks(start, activeIds, seen.locks), unlisted: this.waitingUnlisted(start, briefs, seen.watchers, stories), issueLists: this.issueLists(briefs, seen.watchers, stories), lastStart: this.d.scheduler.lastStart?.(), restart: this.d.restart?.(), history,
       update, memory, repairs: readRepairSubjects(), measures: sloIn.measures, evidence: sloIn.evidence, testTimes, selfTests: (this.d.selfTests ?? loadSelfTests)(),
       testRuns: testRunsOf(briefs.filter((b) => !isStoryRun(b, stories))),
+      ciWatch: this.d.ciWatch?.(),
     };
     // The monitor checks itself (blind.ts): a measure that stands still while no detector speaks is a finding of its own.
     const detectors = this.d.detectors ?? ALL_DETECTORS;

@@ -191,7 +191,18 @@ export const bugStoryMade =(r: { detector: string; repo: string; issue: number }
   repair: "bug-story", what: `bug story #${r.issue} made for ${r.detector}`, where: r.repo, result: "done", key: `bug-story|${r.repo}|${r.issue}`,
 });
 
-export const bugStoryFixFailed = (r: { detector: string; fingerprint: string; repo?: string; issue: number; count: number; at?: string }): RepairInput => ({
+interface CiStory { repo: string; workflow: number; name: string; issue: number }
+const ciSubject = (r: CiStory) => `ci|${r.repo}|${r.workflow}`;
+
+export const ciStoryMade = (r: CiStory): RepairInput => ({
+  repair: "ci-bug-story", what: `bug story #${r.issue} made for the red GitHub CI workflow ${r.name}`, where: r.repo, result: "done", key: `ci-story|${r.repo}|${r.issue}`, subject: ciSubject(r),
+});
+
+export const ciStoryClosed = (r: CiStory): RepairInput => ({
+  repair: "ci-bug-story", what: `bug story #${r.issue} closed: GitHub CI workflow ${r.name} is green again`, where: r.repo, result: "done", key: `ci-green|${r.repo}|${r.issue}`, subject: ciSubject(r),
+});
+
+export const bugStoryFixFailed =(r: { detector: string; fingerprint: string; repo?: string; issue: number; count: number; at?: string }): RepairInput => ({
   repair: "bug-story",
   what: `the fix of bug story #${r.issue} for ${r.detector} failed (${r.count} ${r.count === 1 ? "time" : "times"})`,
   where: r.repo ?? HERE,
