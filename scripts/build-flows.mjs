@@ -38,6 +38,7 @@ const VAR_INFO = {
   test_cmd: { label: "Test command", help: "Use auto to find the command from the project files, or type the command that builds and tests the project.", kind: "text" },
   quick_test_cmd: { label: "Quick test command", help: "A faster command for the tests inside a story. Empty or off: the full test command. The full tests then normally run once, on the merge with develop; also before the change when this code was not tested yet, and when the quick tests cannot be used.", kind: "text" },
   static_check_cmd: { label: "Static check command", help: "Type check, lint or schema checks that run after every agent change, before the tests. auto: found from the project files (lint or typecheck script, go vet, cargo clippy, Gradle check, Maven verify, ruff). Empty or off: no static checks.", kind: "text" },
+  slow_test_cmd: { label: "Slow test command", help: "Large and slow tests (T4) that run in the daily release check after the full tests, and in the nightly slow-tests run. They never run in stories. Empty or off: none. auto: only a slow_test_cmd pinned in .claude-factory/config.yaml.", kind: "text" },
   build_cmd: { label: "Build command", help: "The command that builds the project. Empty: no build.", kind: "text" },
   test_silence_minutes: { label: "Test silence limit (minutes)", help: "A test run with no output for this long is stopped and run once more; a second silence fails the step. 0 = off.", kind: "number", min: 0, max: 720 },
   test_slots: { label: "Parallel test runs", help: "How many test runs may run at the same time on this machine.", kind: "number", min: 0 },
@@ -71,6 +72,7 @@ const describeVars = (vars, own = {}) => Object.fromEntries(Object.keys(vars).ma
 // The shipped flows are two delivery pipelines, what supports them, and the standalone refinement flow:
 //   human in the loop — issue-plan → (you add Factory_code) → issue-code-daily → daily-pr
 //   gitflow           — epic-questions → issue-gitflow → release-daily
+//   slow tests        — nightly-slow-tests (runs slow_test_cmd on the develop branch; pushes nothing)
 //   refinement        — refine-brief (the architect reads a repository and its backlog; changes nothing)
 //                       refine-round — the architect asks the questions of a refinement round, answers one, suggests text for a draft, reviews a draft, says what a draft touches, judges its readiness, or proposes ways to split a draft (read-only)
 //   repository review — repo-review (reviews a whole repository, confirms each finding with a second agent, files the confirmed problems as stories)
@@ -101,7 +103,7 @@ ${header.lines.map((l) => `# ${l}`).join("\n")}
 `;
   // Flows that change code: one run per repository at a time. Planning / PR-only flows run in parallel.
   const { description, workspace, vars, var_info, steps: flowSteps, ...rest } = flow;
-  const coding = !["issue-plan", "daily-pr", "epic-questions", "release-daily", "release-build", "issue-gitflow", "refine-brief", "refine-round", "repo-review", "deps-weekly"].includes(name);
+  const coding = !["issue-plan", "daily-pr", "epic-questions", "release-daily", "release-build", "issue-gitflow", "refine-brief", "refine-round", "repo-review", "deps-weekly", "nightly-slow-tests"].includes(name);
   // Retired flows are no longer shipped; they stay as test material (tests/fixtures/flows) and get no var_info.
   const retired = RETIRED.has(name);
   const described = vars === undefined || retired ? {} : { var_info: describeVars(vars, var_info) };
@@ -2766,7 +2768,50 @@ const CHECK_BUILD_LINE =
   '  [ -n "$envnote" ] && printf \'%s\\n\' "$envnote"\n' +
   '  [ -n "$FACTORY_VAR_BUILD_CMD" ] && echo "\\$ $FACTORY_VAR_BUILD_CMD → ${bnote:-$(grep -q "BUILD SUCCESSFUL" "{{run.dir}}/build.log" 2>/dev/null && echo ok || tail -1 "{{run.dir}}/build.log")}"';
 const CHECK_TIMED_LINE =
-  'if [ -n "$timed" ]; then if [ "$timed" = tests ]; then what="the tests"; else what="the build"; fi; echo "⏱ **Checks did not finish in time** — the time limit of $(fmt "$limit") (verify_timeout_min) ran out before $what finished, so they were stopped. The wait for a test slot does not count. Marked as draft; see the run log."; elif [ "$ok" != yes ]; then echo "⚠ **Checks failed** — marked as draft until they pass. See the run log for details."; fi';
+  'if [ -n "$timed" ]; then case "$timed" in tests) what="the tests" ;; slow) what="the slow tests" ;; *) what="the build" ;; esac; echo "⏱ **Checks did not finish in time** — the time limit of $(fmt "$limit") (verify_timeout_min) ran out before $what finished, so they were stopped. The wait for a test slot does not count. Marked as draft; see the run log."; elif [ "$ok" != yes ]; then echo "⚠ **Checks failed** — marked as draft until they pass. See the run log for details."; fi';
+
+// Large and slow tests (T4, slow_test_cmd): in the daily release check and in nightly-slow-tests, never in stories.
+const SLOW_RESOLVE = [
+  'slow="$FACTORY_VAR_SLOW_TEST_CMD"; slowoff=""',
+  'case "$slow" in',
+  '  ""|off|no|none) slow=""; slowoff="slow_test_cmd is empty or off" ;;',
+  '  auto) slow=$("$FACTORY_TOOLS/detect-commands" slow); [ -n "$slow" ] || slowoff="slow_test_cmd is auto and .claude-factory/config.yaml pins none" ;;',
+  'esac',
+].join("\n");
+// Needs CHECK_LIMIT, and ok, timed and t0 (the start of the checked work). Sets snote. As in CHECK_TESTS, tests that did not
+// really run fail. The log is printed indented: none of its lines may look like a line that routes or later steps read.
+const CHECK_SLOW = [
+  'snote=""',
+  'if [ -z "$slow" ]; then :',
+  'elif [ "$ok" != yes ] || [ -n "$timed" ]; then snote="not run (the checks before it did not pass)"',
+  'else',
+  '  left=$((limit - ($(date +%s) - t0)))',
+  '  if [ "$left" -le 0 ]; then snote="not run (no time left)"; ok=no; timed=slow',
+  '  else',
+  '    sstarted="{{run.dir}}/slow.started"; slog="{{run.dir}}/slow-tests.log"; rm -f "$sstarted"; : > "$slog"; touch "{{run.dir}}/slow.marker"; senv=""',
+  '    if envout=$(FACTORY_ENV_STOP_FILE= node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$slow"); then',
+  '      [ -z "$envout" ] || printf \'%s\\n\' "$envout"',
+  '      FACTORY_TEST_SLOT_LIMIT_SEC="$left" FACTORY_TEST_SLOT_STARTED_FILE="$sstarted" FACTORY_TEST_SLOT_TRACK_FILE="$track" "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$slow" > "$slog" 2>&1; scode=$?',
+  '      last=$(tail -n 1 "$slog")',
+  '      if [ "$scode" -eq 75 ] && [ ! -s "$sstarted" ] && printf \'%s\\n\' "$last" | grep -q "^test-slot: .* — not running$"; then',
+  '        n=$(printf \'%s\\n\' "$last" | sed -n \'s/.*no free .*slot after \\([0-9][0-9]*\\) s.*/\\1/p\')',
+  '        echo "waited $(fmt "${n:-0}") for a test slot"',
+  '        why=$(printf \'%s\\n\' "$last" | sed -e \'s/^test-slot: //\' -e \'s/ and FACTORY_TEST_SLOT_STRICT is set//\' -e \'s/ — not running$//\')',
+  '        echo "POSTPONED: the slow tests did not start — $why. Nothing is changed; the next check tries again."',
+  '        exit 0',
+  '      fi',
+  '      envout=$(FACTORY_ENV_STOP_FILE= node "$FACTORY_TOOLS/test-env" check "{{run.dir}}/slow.marker" "{{run.dir}}" slow-tests.log) || senv=$(printf \'%s\\n\' "$envout" | tail -n 1)',
+  '    else scode=1; senv=$(printf \'%s\\n\' "$envout" | tail -n 1); fi',
+  '    if [ "$scode" -eq 124 ] && tail -n 1 "$slog" | grep -q "^test-slot: stopped after "; then snote="stopped at the time limit"; ok=no; timed=slow',
+  '    elif [ "$scode" -ne 0 ]; then snote="FAILED (exit $scode)"; ok=no',
+  '    elif [ -n "$senv" ]; then snote="FAILED"; ok=no',
+  '    else snote=ok; fi',
+  '    [ -z "$senv" ] || snote="$snote — $senv"',
+  '    [ "$snote" = ok ] || tail -n 30 "$slog" | sed \'s/^/  | /\'',
+  '  fi',
+  'fi',
+].join("\n");
+const CHECK_SLOW_LINE = '  [ -n "$slow" ] && echo "\\$ $slow → $snote (slow tests, T4)"';
 
 // One release-build run per repository at a time (area @release-build). A resume starts at the saved step, and area-lock drops the lock
 // of a run that is not running, so every step that does work takes the lock again (the same run id: harmless).
@@ -2784,6 +2829,7 @@ write("release-daily", {
     "clone → develop ahead of main? ─┬─ no → end",
     "                                └─ full tests (skipped when this exact code already passed them: reuse_test_results) + build on develop (limit verify_timeout_min, 180 min; the slot wait does not count)",
     "                                   (the tests never run without a test slot: none after 90 min → postponed to the next daily run → end)",
+    "                                   → slow tests (T4, slow_test_cmd) when set and all passed, within the same time limit; a failure blocks the release",
     "                                   → open / update the PR develop → main",
     "                                   (lists and closes the merged issues; draft while red or not finished in time) → comment the checks",
     "                                   → handoff (check the contract, then ready or draft)",
@@ -2795,7 +2841,7 @@ write("release-daily", {
   description: "Once a day: full tests and build on develop, then one pull request develop → main that closes the merged issues",
   workspace: "empty",
   defaults: { timeout_sec: 3600 },
-  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes" },
+  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes" },
   steps: [
     clone,
     {
@@ -2814,7 +2860,7 @@ write("release-daily", {
     {
       id: "verify",
       type: "shell",      description: "Full tests and build on develop",
-      timeout_sec: 68400, // the engine backstop: 6 h slot wait + 12 h largest limit + 1 h; the real limit is verify_timeout_min
+      timeout_sec: 90000, // the engine backstop: two slot waits of 6 h (tests, slow tests) + 12 h largest limit + 1 h; the real limit is verify_timeout_min
       run: [
         // The full tests never run without a test slot (strict): the other test runs count them, and the load governor's
         // limit on test runs holds for them too. They wait up to 90 minutes; with no slot then, the check is postponed to the
@@ -2825,6 +2871,8 @@ write("release-daily", {
         'case "$FACTORY_VAR_TEST_SLOTS" in ""|*[!0-9]*|*[1-9]*) ;; *) export FACTORY_VAR_TEST_SLOTS=2; echo "test_slots 0: the release tests still take a test slot — using 2" ;; esac',
         'cmd="$FACTORY_VAR_TEST_CMD"; if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi',
         CHECK_LIMIT,
+        SLOW_RESOLVE,
+        '[ -n "$slow" ] || echo "slow tests (T4): off ($slowoff) — the release checks are the same as before"',
         // A green run on a clean tree is recorded in FACTORY_TESTED_DIR, the folder self-update reads (the "tree" form), so that
         // it can skip its own tests on the same code. Every git exit status is checked. The clean-tree checks run right after the
         // tests, before the build, so the build cannot hide what the tests left behind; the record itself is written after the
@@ -2853,7 +2901,7 @@ write("release-daily", {
         '  done; fi',
         'fi',
         'marker="{{run.dir}}/tests.marker"; touch "$marker"; ok=yes',
-        'timed=""; bnote=""; used=0',
+        'timed=""; bnote=""; used=0; t0=$(date +%s)',
         'if [ -n "$hit" ]; then echo "\\$ $cmd"; echo "not run again: this exact code already passed these tests ($hit)"',
         'else',
         CHECK_TESTS,
@@ -2881,8 +2929,12 @@ write("release-daily", {
         '    { mkdir -p "$rel_dir" && printf \'%s, tree %s\\n\' "$by" "$tree" > "$part" && { [ ! -L "$dest" ] || rm -f "$dest"; } && [ ! -d "$dest" ] && mv -f "$part" "$dest"; } 2>/dev/null || rm -f "$part" 2>/dev/null || true',
         '  fi',
         'fi',
-        '{ echo "### Checks on $FACTORY_VAR_DEVELOP_BRANCH"; echo \'```\'; echo "\\$ $cmd"; if [ -n "$hit" ]; then echo "not run again: this exact code already passed these tests ($hit)"; else "$FACTORY_TOOLS/test-summary" "$marker"; fi',
+        // Read before the slow tests run, so their reports are not counted as reports of the full tests.
+        '[ -n "$hit" ] || "$FACTORY_TOOLS/test-summary" "$marker" > "{{run.dir}}/tests.summary"',
+        CHECK_SLOW,
+        '{ echo "### Checks on $FACTORY_VAR_DEVELOP_BRANCH"; echo \'```\'; echo "\\$ $cmd"; if [ -n "$hit" ]; then echo "not run again: this exact code already passed these tests ($hit)"; else cat "{{run.dir}}/tests.summary"; fi',
         CHECK_BUILD_LINE,
+        CHECK_SLOW_LINE,
         "  echo '```'; " + CHECK_TIMED_LINE + '; } > "{{run.dir}}/checks.md"',
         'cat "{{run.dir}}/checks.md"',
         // TESTED: the commit that passed. Only when the tree was clean before the tests (and after them, or a reuse hit),
@@ -3771,8 +3823,7 @@ write("refine-round", {
   ],
 });
 
-// ── repo-review: review a whole repository and file the verified problems as stories ──
-// clone → checks (build + tests, the failing tests from the JUnit reports) → audit (npm audit of package-lock.json) → list_issues → review (read-only agent) → verify (a second, fresh
+// ── repo-review: review a whole repository and file the verified problems as stories ──// clone → checks (build + tests, the failing tests from the JUnit reports) → audit (npm audit of package-lock.json) → list_issues → review (read-only agent) → verify (a second, fresh
 // agent session) → check_verify (form; a wrong form goes to fix_verify, twice at most) → plan_stories (refs, duplicates, order, cap)
 // → file_stories. A scheduled run (chore_watcher is set) waits at approve_stories first. Only issues and labels are written; nothing is pushed.
 // The shell steps read what the agents wrote only in Node (tools/repo-review), through $FACTORY_OUT_*, never in a shell command.
@@ -3967,6 +4018,65 @@ write("repo-review", {
       repo_access: true,
       description: "Create the missing labels, then the stories (story 1 first); only issues and labels are written",
       run: 'node "$FACTORY_TOOLS/repo-review" file "{{run.dir}}"',
+    },
+  ],
+});
+
+// ── nightly-slow-tests: the large and slow tests (T4) on develop, started by a schedule watcher ──
+// Only the develop branch is tested: unlike repo-review there is no fallback to another branch.
+const NIGHTLY_BRANCH = [
+  'dev="${FACTORY_VAR_DEVELOP_BRANCH:-develop}"',
+  'git -C repo show-ref --verify --quiet "refs/remotes/origin/$dev" || { echo "there is no $dev branch in $r (the variable develop_branch) — nothing was tested"; exit 1; }',
+  'branch=$dev',
+].join("\n");
+write("nightly-slow-tests", {
+  title: "Nightly large and slow tests (T4) on develop",
+  lines: [
+    "scf run nightly-slow-tests --var github_repo=owner/name --var slow_test_cmd=\"npm run test:slow\"",
+    "(a schedule watcher runs this each night: source schedule, flow nightly-slow-tests, at \"02:00\", and a task)",
+    "",
+    "clone (develop only; no way back to the remote) → slow_tests (a strict test slot; limit verify_timeout_min)",
+    "Green: the run succeeds. Red or out of time: the run fails. Off, or no free slot: it ends. Nothing is pushed.",
+  ],
+}, {
+  description: "Runs the large and slow tests (slow_test_cmd) on the develop branch; pushes nothing",
+  workspace: "empty",
+  defaults: { timeout_sec: 3600 },
+  vars: { github_repo: "owner/repo", develop_branch: "develop", slow_test_cmd: "", verify_timeout_min: "360" },
+  var_info: {
+    verify_timeout_min: { label: "Time limit (minutes)", help: "How long the slow tests may work. The wait for a test slot does not count. 1 to 720.", kind: "number", min: 1, max: 720 },
+  },
+  steps: [
+    {
+      ...REVIEW_CLONE,
+      description: "Clone the repository into repo/ and check out the develop branch; the tests cannot push",
+      run: swap(REVIEW_CLONE.run, REVIEW_BRANCH_NEW, NIGHTLY_BRANCH),
+    },
+    {
+      id: "slow_tests",
+      type: "shell",
+      description: "Run the large and slow tests",
+      timeout_sec: 68400, // the engine backstop: 6 h slot wait + 12 h largest limit + 1 h; the real limit is verify_timeout_min
+      run: [
+        "cd repo || exit 1",
+        SLOW_RESOLVE,
+        '[ -n "$slow" ] || { echo "NONE: slow tests (T4): off ($slowoff) — nothing to run"; exit 0; }',
+        'export FACTORY_TEST_SLOT_WAIT_SEC="${FACTORY_TEST_SLOT_WAIT_SEC:-5400}"',
+        'export FACTORY_TEST_SLOT_STRICT=1',
+        'case "$FACTORY_VAR_TEST_SLOTS" in ""|*[!0-9]*|*[1-9]*) ;; *) export FACTORY_VAR_TEST_SLOTS=2; echo "test_slots 0: the slow tests still take a test slot — using 2" ;; esac',
+        CHECK_LIMIT,
+        't0=$(date +%s); ok=yes; timed=""',
+        CHECK_SLOW,
+        '{ echo "### Slow tests on ${FACTORY_VAR_DEVELOP_BRANCH:-develop}"; echo \'```\'',
+        CHECK_SLOW_LINE,
+        "  echo '```'",
+        // No pull request here, so these are not the words of the release check.
+        '  if [ -n "$timed" ]; then echo "⏱ **The slow tests did not finish in time** — the time limit of $(fmt "$limit") (verify_timeout_min) ran out, so they were stopped. The wait for a test slot does not count. See the run log."; elif [ "$ok" != yes ]; then echo "⚠ **The slow tests failed**. See the run log for details."; fi; } > "{{run.dir}}/checks.md"',
+        'cat "{{run.dir}}/checks.md"',
+        'echo "SLOW TESTS: $ok"',
+        '[ "$ok" = yes ] || exit 1',
+      ].join("\n"),
+      routes: [{ if: "^NONE:", goto: "end" }, { if: "^POSTPONED:", goto: "end" }],
     },
   ],
 });

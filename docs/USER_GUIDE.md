@@ -838,6 +838,31 @@ Text from the agents is redacted before it is filed: a token-like string is remo
 
 **What it never writes.** The review writes only issues and labels. It does not push, open pull requests or change the repository.
 
+### Run the slow tests nightly
+
+The large and slow tests (`slow_test_cmd`, see **Test tiers** in the story section) also run every night on `develop`, with the flow `nightly-slow-tests`. They never run in a story. The run clones `develop`; the clone has no way back to the remote, so the run pushes nothing. Its result shows on the run page like the result of any other run: green when the tests pass, failed when they fail or run out of time, and ended when there is nothing to run or no test slot comes free.
+
+Start it by hand, or let a schedule watcher start it each night:
+
+```bash
+scf run nightly-slow-tests --var github_repo=owner/name --var slow_test_cmd="npm run test:slow"
+```
+
+```yaml
+watchers:
+  - id: webshop-slow-tests
+    source: schedule
+    flow: nightly-slow-tests       # runs slow_test_cmd on develop; pushes nothing
+    github_repo: acme/webshop
+    at: "02:00"
+    timezone: Europe/Berlin
+    task: Nightly slow tests
+    vars:
+      slow_test_cmd: npm run test:slow
+```
+
+Variables: `develop_branch` (default `develop`; the run fails when that branch does not exist), `slow_test_cmd` (empty: nothing runs) and `verify_timeout_min` (the time limit, 1 to 720, default `360`). The wait for a test slot does not count against the limit.
+
 ### Check dependencies weekly
 
 `deps-weekly` lists the dependencies of a repository that have a newer version, and the ones with a known vulnerability, and files them as stories on the repository, so each update is built and tested on `develop` before it reaches `main`. It uses no agent. It writes only issues and labels: it opens no pull request and changes nothing in the repository.
@@ -4851,6 +4876,12 @@ flowchart LR
     full pass on the same commit or tree (also one an earlier story recorded), and runs the suite
     only when there is none. A repository without a quick or static command keeps the steps it had
     before; each affected step says so in one line.
+  - **Slow tests** (`slow_test_cmd`, T4): large and slow tests, such as end-to-end or load tests. They
+    never run in a story. They run in the daily release check, after the full suite and the build
+    check, and in the nightly run ([Run the slow tests nightly](#run-the-slow-tests-nightly)). Empty
+    (the default) or `off` means none. `auto` finds no command from the project files: it uses only
+    a `slow_test_cmd` pinned in `.claude-factory/config.yaml`. A failure blocks the release like a
+    failed test.
 - **The merge is tested ahead of its turn.** A finished story tests its merge with `develop` before
   it takes its turn at `develop` (steps `pretest_merge` and `pretest_tests`), with the quick tests,
   so several stories test side by side. `test_develop` then runs the full suite on that merge. If
@@ -4941,6 +4972,7 @@ flowchart LR
   fresh session with only what they need, instead of continuing the whole coding conversation. If
   the tests fail after a resolved conflict, the coding session takes over.
 - Every day at **17:00** (`release-daily`) the Foundry runs the full tests and build on `develop`
+  (then the slow tests, when `slow_test_cmd` is set; without it the checks are the same as before and the log says so in one line)
   and opens (or updates) **one pull request `develop` → `main`** that lists and closes the day's
   issues — a draft while the checks fail. A red run opens a new pull request as a draft from the start; for an existing one it switches the pull request to a draft. If that switch fails, the run says `checks failed — could not mark PR #<n> as a draft` instead of hiding it. **You merge it once a day.** When the tests pass on a clean
   checkout, the run also records that pass in the data folder, so that [self-update](#self-update) can skip its own test run on the same code.
