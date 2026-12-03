@@ -581,11 +581,12 @@ export function planOf(reply, role = "user", done = [], { simple = false } = {})
 // ---- reviewing a change: the preview, the confirmation and what was read back ------------------------
 
 /** The title of each action (ACTIONS in src/help/contract.ts; a test keeps them equal). */
-export const ACTION_TITLES = { "resume-run": "Resume the run", "cancel-run": "Cancel the run", "resume-from-step": "Resume the run from a step", "restart-story": "Restart the change", "go-story": "Give the change the go", "retry-hint": "Retry the change with a hint" };
-/** What an action is about, in a few words: the run or the story; "" when it names neither. */
+export const ACTION_TITLES = { "resume-run": "Resume the run", "cancel-run": "Cancel the run", "resume-from-step": "Resume the run from a step", "restart-story": "Restart the change", "go-story": "Give the change the go", "retry-hint": "Retry the change with a hint", "file-story": "File the draft as a new change" };
+/** What an action is about, in a few words: the run, the story or the repository; "" when it names none. */
 export function aboutLabel(about) {
   if (about?.kind === "run") return str(about.id) ? `run ${str(about.id)}` : "";
   if (about?.kind === "story") return str(about.repo) && Number.isInteger(about.issue) ? `change ${str(about.repo)}#${about.issue}` : "";
+  if (about?.kind === "repo") return str(about.repo) ? `repository ${str(about.repo)}` : "";
   return "";
 }
 export const ACT_NOTE = "Nothing happens until you review the change and confirm it.";
@@ -593,15 +594,25 @@ const UNSAID = "The server did not say.";
 const LEVEL = { high: "High impact", reversible: "Reversible", "read-only": "Read-only" };
 const said = (v) => (typeof v === "string" && v.trim() ? v : UNSAID);
 
-/** The six rows of the review dialog, from the preview the server made. A missing field says so. */
+/**
+ * The six rows of the review dialog, from the preview the server made. A missing field says so. A filing has three
+ * more: the repository, and the title and text exactly as they would be filed.
+ */
 export function previewRows(preview) {
   const p = preview && typeof preview === "object" ? preview : {};
   const title = str(p.title) || ACTION_TITLES[p.action] || "";
   const subject = aboutLabel(p.about);
   // the server says "story" in the sentences of a story action; the page says "change"
-  const words = (v) => (p.about?.kind === "story" ? plainServerText(said(v)) : said(v));
+  const words = (v) => (p.about?.kind === "story" || p.about?.kind === "repo" ? plainServerText(said(v)) : said(v));
   const action = title ? (subject ? `${title} (${subject})` : title) : UNSAID;
   const typed = TEXT_ASKS[p.action];
+  const filed = p.action === "file-story"
+    ? [
+        { label: "Repository", text: said(p.filed?.repo) },
+        { label: "Title", text: said(p.filed?.title), pre: true },
+        { label: "Text", text: said(p.filed?.body), pre: true },
+      ]
+    : [];
   return [
     { label: "Action", text: action },
     { label: "Now", text: words(p.now) },
@@ -611,6 +622,7 @@ export function previewRows(preview) {
     { label: "Who may do this", text: words(p.who) },
     // the person's own text, as the server echoed it: no word of it is changed
     ...(typed && typeof p.text === "string" && p.text ? [{ label: typed.row, text: p.text }] : []),
+    ...filed,
   ];
 }
 export const previewDanger = (p) => p?.impactLevel === "high";
@@ -621,6 +633,14 @@ export const REVIEW_TEXT = {
   note: "You can confirm this once, within 5 minutes. The server checks everything again when you confirm.",
   confirm: "Confirm the change",
 };
+/** The words of the dialog for this preview: a filing is confirmed with "File it". */
+export const reviewTextFor = (preview) => (preview?.action === "file-story" ? { ...REVIEW_TEXT, confirm: "File it" } : REVIEW_TEXT);
+/** The page of a filed story on GitHub; null for a local project and for a name that is not plainly `owner/name`. */
+function filedLink(about) {
+  const repo = str(about?.repo);
+  if (!/^[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+$/.test(repo) || /\/\.\.?$/.test(repo) || !Number.isInteger(about.issue) || about.issue < 1) return null;
+  return { href: `https://github.com/${repo}/issues/${about.issue}`, title: `Open ${repo}#${about.issue} on GitHub` };
+}
 /** The steps to pick from, of a preview that came without a token. No cap: a flow may be long. */
 export function stepChoices(prep) {
   if (!prep || prep.token) return [];
@@ -664,8 +684,9 @@ export function outcomeOf(o) {
   if (!o || typeof o !== "object" || typeof o.words !== "string") return null;
   const [word, pill] = Object.hasOwn(RESULT_WORDS, o.result) ? RESULT_WORDS[o.result] : ["Partly done", "sem-warning"];
   const action = str(o.action);
-  const story = o.about?.kind === "story" ? aboutLabel(o.about) : "";
-  return { action, title: ACTION_TITLES[action] ?? "A change", run: str(o.about?.id), ...(story ? { story } : {}), result: str(o.result), word, pill, words: story ? plainServerText(o.words) : o.words, recovery: story ? plainServerText(str(o.recovery)) : str(o.recovery), at: str(o.at) };
+  const story = o.about?.kind === "story" || o.about?.kind === "repo" ? aboutLabel(o.about) : "";
+  const link = action === "file-story" && o.about?.kind === "story" ? filedLink(o.about) : null;
+  return { action, title: ACTION_TITLES[action] ?? "A change", run: str(o.about?.id), ...(story ? { story } : {}), ...(link ? { link } : {}), result: str(o.result), word, pill, words: story ? plainServerText(o.words) : o.words, recovery: story ? plainServerText(str(o.recovery)) : str(o.recovery), at: str(o.at) };
 }
 
 /** The stored outcomes of a message and the ones this tab holds, once each, oldest first, the newest 10. */

@@ -78,6 +78,28 @@ describe("reviewing a change: the model", () => {
     expect(m.outcomesFor({})).toEqual([]);
   });
 
+  it("shows a filing in full, confirms it with File it and links the new story", async () => {
+    const about = { kind: "repo", repo: "acme/app" };
+    expect(m.aboutLabel(about)).toBe("repository acme/app");
+    const filed = { repo: "acme/app", title: "A story", body: "line one\n<b>two</b> story" };
+    const preview = { action: "file-story", about, filed };
+    const rows = m.previewRows(preview);
+    expect(rows.slice(6)).toEqual([{ label: "Repository", text: "acme/app" }, { label: "Title", text: "A story", pre: true }, { label: "Text", text: filed.body, pre: true }]);
+    expect(m.reviewTextFor(preview).confirm).toBe("File it");
+    expect(m.reviewTextFor({ action: "go-story" })).toBe(m.REVIEW_TEXT);
+
+    const made = (repo: string) => m.outcomeOf(outcome({ action: "file-story", about: { kind: "story", repo, issue: 7 } }));
+    expect(made("acme/app").link).toEqual({ href: "https://github.com/acme/app/issues/7", title: "Open acme/app#7 on GitHub" });
+    for (const repo of ["local:my-app-0123abcd", "acme/..", "a/b/c", "evil.com:x/y"]) expect(made(repo).link, repo).toBeUndefined();
+    expect(m.outcomeOf(outcome({ action: "go-story", about: { kind: "story", repo: "acme/app", issue: 7 } })).link).toBeUndefined();
+
+    const view: any = await import("../ui/ask-view.js" as string);
+    const find = (e: any): any => (e.tag === "a" ? e : (e.children ?? []).map(find).find(Boolean));
+    const a = find(view.outcomeNodes([made("acme/app")]));
+    expect(a.getAttribute("href")).toBe("https://github.com/acme/app/issues/7");
+    expect(a.getAttribute("rel")).toBe("noopener noreferrer");
+  });
+
   it("explains the errors of an action", () => {
     expect(m.explainActionError({ preview: true, message: "This is a preview." })).toBe("This is a preview.");
     expect(m.explainActionError({ status: 403 })).toMatch(/may not do this now/);
