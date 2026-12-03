@@ -474,6 +474,11 @@ export class Watcher {
     this.setupDone = true;
   }
 
+  /** True while a check runs, also one that was given up by its timeout: it may still write. */
+  busy(): boolean {
+    return this.ticking || this.checksRunning > 0;
+  }
+
   /** Check now (e.g. a run just finished): no human needed means no waiting for the next interval. */
   kick() {
     if (this.stopped) return;

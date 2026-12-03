@@ -158,6 +158,7 @@ const shown = (src: string) => src
   .replace(/class(?:=|: )(?:"[^"]*"|`[^`]*`)/g, "") // class names
   .replace(/\bplaceholder\b/g, "") // the attribute name
   .replace(/thresholds?/gi, "") // the monitor's thresholds: the word merely contains "hold"
+  .replace(/"data-export-hold"/g, "") // the name of an audit action (#1098), as the server writes it
   .replace(/\.(?:holds|holdUps)\b|\.jump_only\b|setKey\(step, "jump_only"|\bhold: (?:isHeld|dialogOpen)\b/g, ""); // ... and the `hold` option name of the poller in ui/live.js // property names and the flow key passed to setKey
 
 describe("words in the app", () => {

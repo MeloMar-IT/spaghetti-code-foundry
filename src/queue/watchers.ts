@@ -63,6 +63,9 @@ export class WatcherManager {
   /** Watchers stopped by stopAll() (a drain); read live so a tick still in flight shows up. */
   private drained: Watcher[] = [];
 
+  /** Watchers that were stopped; a check of theirs may still run. */
+  private stopping = new Set<Watcher>();
+
   /** One writer of status comments per repository, shared by its watchers. */
   private boards = new Map<string, StatusComments>();
 
@@ -114,6 +117,7 @@ export class WatcherManager {
       const cfg = wanted.get(id);
       if (!cfg || JSON.stringify(cfg) !== r.key || this.boardKey(cfg) !== r.board) {
         r.watcher.stop(true);
+        this.stopping.add(r.watcher);
         this.board(r.watcher.cfg, r.board).forget(id);
         this.running.delete(id);
         this.o.log(`[${id}] watcher stopped`);
@@ -255,6 +259,13 @@ export class WatcherManager {
     }
   }
 
+  /** True while a check of a watcher or monitor runs, also of one that was stopped (#1098): it may still write. */
+  checksBusy(): boolean {
+    for (const w of this.stopping) if (!w.busy()) this.stopping.delete(w);
+    const monitors = [...(this.monitor ? [this.monitor.monitor] : []), ...this.retired];
+    return this.stopping.size > 0 || [...this.running.values()].some((r) => r.watcher.busy()) || monitors.some((m) => !!m.busy());
+  }
+
   /** Is a monitor running (enabled in the watchers)? */
   monitorRunning(): boolean {
     return !!this.monitor;
@@ -354,7 +365,10 @@ export class WatcherManager {
   /** Stops the watchers; the monitor too, unless `keepMonitor` (it watches the drain of a new version). */
   stopAll(keepMonitor = false) {
     this.drained = [...this.running.values()].map((r) => r.watcher);
-    for (const r of this.running.values()) r.watcher.stop();
+    for (const r of this.running.values()) {
+      r.watcher.stop();
+      this.stopping.add(r.watcher);
+    }
     this.running.clear();
     for (const identity of this.identities.values()) identity.dispose();
     this.identities.clear();
