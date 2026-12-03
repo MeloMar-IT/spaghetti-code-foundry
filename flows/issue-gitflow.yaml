@@ -83,6 +83,7 @@ vars:
   static_check_cmd: auto
   flow_check: yes
   quick_test_cmd: ""
+  agent_quick_tests: yes
   test_slots: "2"
   test_silence_minutes: "20"
   hotfix_labels: bug
@@ -198,6 +199,10 @@ var_info:
     label: Quick test command
     help: "A faster command for the tests inside a story. Empty or off: the full test command. The full tests then normally run once, on the merge with develop; also before the change when this code was not tested yet, and when the quick tests cannot be used."
     kind: text
+  agent_quick_tests:
+    label: Agents run the quick tests
+    help: "When an agent starts the full tests during a story, before the merge with develop, the quick tests (quick_test_cmd) run instead, without waiting for a test slot. The full tests still run once on the merge with develop. No: an agent's full test run waits for a test slot as before."
+    kind: yes_no
   test_slots:
     label: Parallel test runs
     help: How many test runs may run at the same time on this machine.

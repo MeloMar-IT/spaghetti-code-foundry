@@ -11,12 +11,18 @@
 // whose bin/java calls this gate with `--real <real java>`, started by its real path. A `java` found on the PATH is not
 // redirected: it keeps the PATH's own resolution.
 // A Gradle test run gets -Dorg.gradle.priority=low (also inside a slot), so it never lands in a normal-priority daemon.
+// Test tiers: before test_develop, a full run that clearly asks for the whole suite and nothing else runs the quick tests
+// instead, in `narrow` mode (no slot); the rules are in _quick.mjs. The gate prints one `test gate:` line, also when it
+// keeps a full run. A quick command that cannot run (exit 126 or 127) is replaced by the full call.
 // Env: FACTORY_TEST_SLOTS_DIR (the slots folder; without it nothing is gated), FACTORY_AGENT_TEST_WAIT_SEC (longest wait
 //      for a slot; default 300, then a full run is refused), FACTORY_VAR_TEST_SLOTS (slots; see test-slot).
+//      FACTORY_AGENT_QUICK_TEST_CMD (the quick tests), FACTORY_AGENT_QUICK_TEST_DIR (the project folder, where they run),
+//      FACTORY_AGENT_QUICK_TEST_NOTE (why full runs are kept): set by testGateEnv (src/agents/run.ts), empty when unused.
 import { spawn } from "node:child_process";
 import { accessSync, constants, existsSync, realpathSync, statSync } from "node:fs";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { quickSwap } from "./_quick.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const TOOLS = resolve(here, "..");
@@ -247,11 +253,21 @@ function realJava(viaStandIn) {
   return realCommand("java");
 }
 
-function run(cmd, args, env) {
+let current; // the child that gets the signals
+function run(cmd, args, env, onExit = (code) => process.exit(code)) {
+  if (!current) for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, () => { current.kill(sig); });
   const child = spawn(cmd, args, { stdio: "inherit", env });
-  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, () => { child.kill(sig); });
+  current = child;
   child.on("error", (e) => { console.error(`${args[0] ?? cmd}: ${e.message}`); process.exit(127); });
-  child.on("exit", (code, signal) => process.exit(code ?? (signal ? 1 : 0)));
+  child.on("exit", (code, signal) => onExit(code ?? (signal ? 1 : 0)));
+}
+
+/** quickSwap for the call; a `java` start is looked at as its Gradle or Maven call, with the options before it. */
+function swapFor(name, args) {
+  const java = name === "java" ? javaLaunch(args) : undefined;
+  if (!java) return quickSwap(name, args, process.env, process.cwd());
+  const options = args.slice(0, args[java.at - 2] === "-jar" ? java.at - 2 : java.at - 1);
+  return quickSwap(java.tool, args.slice(java.at), process.env, process.cwd(), options);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -270,6 +286,21 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   else {
     const wait = /^\d+$/.test(process.env.FACTORY_AGENT_TEST_WAIT_SEC ?? "") ? process.env.FACTORY_AGENT_TEST_WAIT_SEC : "300";
     const mode = isNarrowTestRun(name, args) ? "narrow" : "full";
-    run(process.execPath, [join(TOOLS, "test-slot"), dir, real, ...gatedArgs(name, args)], { ...process.env, FACTORY_TEST_SLOT_WAIT_SEC: wait, FACTORY_TEST_SLOT_AGENT: mode });
+    const slotted = (command, agentMode, onExit) =>
+      run(process.execPath, [join(TOOLS, "test-slot"), dir, ...command], { ...process.env, FACTORY_TEST_SLOT_WAIT_SEC: wait, FACTORY_TEST_SLOT_AGENT: agentMode }, onExit);
+    const full = () => slotted([real, ...gatedArgs(name, args)], mode);
+    const swap = mode === "full" ? swapFor(name, args) : undefined;
+    if (swap?.run) {
+      console.error(`test gate: running the quick tests instead of this full run: ${swap.run} (quick_test_cmd) — the full suite runs once on the merged develop (test_develop)`);
+      // the command is one argument of sh, never part of a shell line built here
+      slotted(["/bin/sh", "-c", swap.run], "narrow", (code) => {
+        if (code !== 126 && code !== 127) process.exit(code);
+        console.error(`test gate: the quick test command could not run (exit ${code}) — running the full suite`);
+        full();
+      });
+    } else {
+      if (swap) console.error(`test gate: full test run through a test slot — ${swap.keep}`);
+      full();
+    }
   }
 }
