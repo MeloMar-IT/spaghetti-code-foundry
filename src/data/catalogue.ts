@@ -130,6 +130,7 @@ const SERVER: CatalogueItem[] = [
   history("help-stats.json", "daily quality numbers of Ask Foundry", "telemetry", "day", VERSIONED),
   tree("state", "change-pictures", "pictures of change requests", PERSONAL),
   tree("state", "release-builds", "state of release builds"),
+  tree("state", "release-tags", "state of release tags"),
   tree("state", "releases", "built release files"),
   tree("state", "evals", "eval reports"),
   tree("cache", "issue-lists", "issue lists read from GitHub", PERSONAL),

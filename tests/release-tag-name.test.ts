@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { checkRepoSettings, RepoSettingsSchema } from "../src/auth/repo-settings.js";
-import { DEFAULT_RELEASE_TAG, dayIn, nextTagName, RELEASE_TAG_NAME, releaseTagProblem, tagCandidate } from "../src/release/tag-name.js";
+import { DEFAULT_RELEASE_TAG, dayIn, nextTagName, RELEASE_TAG_NAME, releaseTagMatcher, releaseTagPrefix, releaseTagProblem, tagCandidate } from "../src/release/tag-name.js";
 import { TAG_NAME } from "../src/repos/local-branch.js";
 
 const day = "2026-12-02";
@@ -64,6 +64,19 @@ describe("release tag names", () => {
     expect(dayIn("UTC", now)).toBe("2026-12-02");
     expect(dayIn("Asia/Tokyo", now)).toBe("2026-12-03");
     expect(() => dayIn("Nowhere/Zone", now)).toThrow(RangeError);
+  });
+
+  it("matches the names a pattern makes, and no others", () => {
+    const m = releaseTagMatcher(DEFAULT_RELEASE_TAG);
+    for (const ok of [first, `${first}-2`]) expect(m.test(ok), ok).toBe(true);
+    for (const no of [`${first}-x`, `x${first}`, `${first}-0`, "release-today"]) expect(m.test(no), no).toBe(false);
+    const n = releaseTagMatcher("rel.{date}.{n}");
+    expect(n.test(`rel.${day}.4`)).toBe(true);
+    expect(n.test(`relx${day}.4`)).toBe(false);
+    expect(n.test(`rel.${day}.4-2`)).toBe(false);
+    expect(releaseTagPrefix(DEFAULT_RELEASE_TAG)).toBe("release-");
+    expect(releaseTagPrefix("{date}-x")).toBe("");
+    expect(releaseTagPrefix("stable")).toBe("stable");
   });
 
   it("allows only names the local release accepts", () => {

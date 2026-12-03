@@ -63,6 +63,22 @@ export function nextTagName(o: { pattern?: string; day: string; existing: Iterab
   return tagCandidate(pattern, o.day, n);
 }
 
+const escapeRegExp = (t: string): string => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Matches the tag names the (valid) pattern can make, also the "-2", "-3", … ones. */
+export function releaseTagMatcher(pattern: string): RegExp {
+  const body = escapeRegExp(pattern)
+    .replace("\\{date\\}", "\\d{4}-\\d{2}-\\d{2}")
+    .replace("\\{n\\}", "[1-9]\\d*");
+  return new RegExp(`^${body}${pattern.includes("{n}") ? "" : "(?:-[1-9]\\d*)?"}$`);
+}
+
+/** The fixed text every name of the pattern starts with (may be empty). */
+export function releaseTagPrefix(pattern: string): string {
+  const i = pattern.indexOf("{");
+  return i < 0 ? pattern : pattern.slice(0, i);
+}
+
 /** Today ("YYYY-MM-DD") in the time zone (undefined: this machine's). Throws RangeError on an unknown zone. */
 export function dayIn(timeZone: string | undefined, now: Date = new Date()): string {
   const parts = new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(now);
