@@ -2233,6 +2233,22 @@ the supervisor stops it for a timeout, each takes the exclusive claim file
 `self-update.json.claim-<to>-<stamp>` (`src/self-update-claim.ts`, `claimStart`); only one wins. A failed go-back is a terminal
 state (`failed.backOk = false`) that a person must repair. The monitor reads the same file. The release check (`release-daily` `verify`) writes `tested-v2/<key>` (the folder `TESTED_DIR` in `src/self-update-tests.ts`; the old `tested/` is no longer read), with `key` = `printf '%s\n%s\n' <tree> <cmd> | shasum | cut -c1-40`, as the one line `run <id>, <UTC time>, tree <sha>` only for a green run on a clean tree whose `HEAD^{tree}` did not change; self-update skips its test step only when the staged commit's tree matches that exact line form and the record's command passes `judgeTestCmd` (`src/self-update-tests.ts`): the updater's own step (alone or after `npm ci && `), or the project's configured test command (watcher `test_cmd` or `.claude-factory/config.yaml`) that runs that step once, joined only with an install or a build. `releaseRecord` gives the reason when it runs the tests. The release check also writes the record when it reuses a passed story result (the record names the original run), and every step gets the folder as `FACTORY_TESTED_DIR`.
 
+**Warm-up start (#1110, part 1 of #1014).** `scf ui` or `scf serve` started with `FACTORY_WARM_UP=1`
+and a message channel (`process.send`) first loads its config and plugins, builds the run index and
+listens on its port, writing nothing to the data folder. It starts no runs, scheduler pump, watchers,
+timers, services or heartbeat. While warming, `/api/ready` answers, plugin routes and every other API
+route answer `503` with "the server is starting". Over the channel it sends `{ type: "stage", stage }`
+(`config`, `plugins`, `index`, `listening`) and then `{ type: "ready" }` (`src/server/warm-up.ts`, the
+messages only). `FACTORY_WARM_UP` and its `SCF_` copy are read once in `cli.ts` and removed from the
+environment before any child starts. The writes and timers of a start are grouped in `start()`
+(`src/server/server.ts`) and called in the same order as before. On `{ type: "go", port }` the server
+closes the warm-up listener, reads config, queue and run index again (`scheduler.reload()` only while
+the queue is held), listens on `port` and then does the skipped start-up work (`begin()`). Afterwards it
+is the same as a normal start. A channel that closes before `go` ends the process with exit code 0
+and nothing written. A data folder that still needs a move or repair (`dataHomePending()`, `src/home.ts`)
+makes a warm-up refuse with an error, since only a normal start may move it. Warm-up is off by default;
+the supervisor side that sends `go` is part 2 of #1014.
+
 **The change feed (#868).** `FeedRecorder` (`src/server/feed.ts`) takes a snapshot of what exists every 5 seconds (`feedTickMs`), 20 ms after a run ends (`kick`), and before an answer when the last snapshot is over a second old (`fresh`). A snapshot holds, per object, a fingerprint and its sides (owner, workspace, and for a change request the workspace of its architect run). `diffFeed` (`src/feed.ts`) compares it with the last one and appends one record per added, changed or removed object, with its kind, id, time, and the sides before and after. The record never holds detail. A kind whose source throws keeps its old entries, so a failed read records no false removals. Records are pruned to the last 24 hours and the newest 10,000, never above 20,000; a pruned record moves `floor` up, and a cursor below `floor` gets `reset`.
 
 Visibility is decided when the answer is made, not when the change is recorded: `feedAnswer` shows a record when one of its sides is visible to the caller (`sideVisible`), and drops an object that still exists but is no longer readable. Turn items are the exception: their id is opaque, so their records keep the owner they left, and the owner learns the item is gone. A service account sees a kind only when its scope holds that kind's read route (`KIND_ROUTE`).
