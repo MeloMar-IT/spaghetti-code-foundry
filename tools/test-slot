@@ -35,6 +35,10 @@
 //      FACTORY_TEST_SLOT_WAIT_DIR (a folder of the step: each wait for a slot is recorded there as <startMs>-<pid>.wait, touched
 //        at least every 5 s while it lasts and renamed to .done when it ends, so the step's time limit can leave the wait out;
 //        a folder that cannot be written changes nothing),
+//      FACTORY_TEST_SLOT_KIND (set by a test step: "full" or "below"; the command does not get the variable). When the command
+//        starts, one line "full" or "below" ("full" for an agent's full run) is added to <FACTORY_TEST_SLOT_WAIT_DIR>/test-runs;
+//        nothing for a command that cannot start, a narrow agent run or a test-slot inside another one. When the line cannot
+//        be added, test-runs.missing is made instead),
 //      FACTORY_TEST_SLOT_PGID_FILE (the id of the command's process group is written here; the command does not get the variable),
 //      FACTORY_TEST_SLOT_TRACK_MS (how often the processes are noted while a limit or a track file is set; default 2000).
 //      FACTORY_TEST_SLOT_AGENT (set by the test gate of agent steps; the command does not get the variable; any other value
@@ -66,9 +70,9 @@
 // this process exits is continued first. No pause with FACTORY_VAR_TEST_SLOTS=0 or a slots folder that cannot be used.
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { accessSync, appendFileSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { getPriority } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 
 const [dir, cmd, ...args] = process.argv.slice(2);
 if (!dir || !cmd) {
@@ -107,6 +111,10 @@ const trackMs = num(process.env.FACTORY_TEST_SLOT_TRACK_MS, 2000) || 2000;
 const startedFile = process.env.FACTORY_TEST_SLOT_STARTED_FILE || "";
 const trackFile = process.env.FACTORY_TEST_SLOT_TRACK_FILE || "";
 const waitDir = process.env.FACTORY_TEST_SLOT_WAIT_DIR || "";
+// What goes into <waitDir>/test-runs when the command starts: an agent's full run, or what the test step says it runs.
+// A test-slot inside another one records nothing: that run is counted already.
+const asks = agentMode || process.env.FACTORY_TEST_SLOT_KIND;
+const kind = !process.env.FACTORY_IN_TEST_SLOT && (asks === "full" || (!agentMode && asks === "below")) ? asks : "";
 
 // The record of one wait or one pause (see the header): `<startMs>-<pid><suffix>.wait`, renamed to .done at the end.
 // Every function swallows its errors: recording must never stop a story.
@@ -410,6 +418,7 @@ const env = { ...process.env, FACTORY_IN_TEST_SLOT: "1" };
 const pgidFile = process.env.FACTORY_TEST_SLOT_PGID_FILE || "";
 delete env.FACTORY_TEST_SLOT_PGID_FILE;
 delete env.FACTORY_TEST_SLOT_AGENT; // this run only: a test-slot inside the command behaves as usual
+delete env.FACTORY_TEST_SLOT_KIND;
 // A test-slot inside the command must not share the track file of this one.
 delete env.FACTORY_TEST_SLOT_TRACK_FILE;
 // The mark every process of the command inherits. A name of its own per call, so a test-slot inside keeps this one.
@@ -529,6 +538,44 @@ if (startedFile) {
 let have = 0;
 try { have = getPriority(); } catch { /* unknown: count it as normal */ }
 const more = Math.min(nice, 19) - have;
+// The record of the run comes before the command. `test-runs.pending` says a run of this kind may be coming: its line
+// replaces it once the process exists (settleRun), and a command that cannot start removes it again (dropRun). When the
+// pending file cannot be written nothing runs (exit 75): a run that is not recorded must never look like none.
+// With `nice` the process is `nice` itself, which starts even when the command is not there: the command must be a program too.
+const runnable = (file) => {
+  try {
+    accessSync(file, constants.X_OK);
+    return statSync(file).isFile();
+  } catch {
+    return false;
+  }
+};
+const found = () => (cmd.includes("/") ? runnable(cmd) : (env.PATH ?? "").split(delimiter).some((d) => runnable(join(d || ".", cmd))));
+const recordRun = Boolean(waitDir && kind) && (more <= 0 || found());
+const pendingFile = join(waitDir, "test-runs.pending");
+if (recordRun) {
+  try {
+    writeFileSync(pendingFile, `${kind}\n`);
+  } catch {
+    release();
+    try { if (startedFile) rmSync(startedFile, { force: true }); } catch { /* the step reads no start */ }
+    console.error(`test-slot: cannot record the test run in ${waitDir} — not running`);
+    process.exit(75);
+  }
+}
+/** The command started: its line goes in, then the pending file goes. Whatever cannot be written stays as "not known". */
+function settleRun() {
+  try {
+    appendFileSync(join(waitDir, "test-runs"), `${kind}\n`);
+  } catch {
+    try { writeFileSync(join(waitDir, "test-runs.missing"), ""); } catch { return; } // the pending file stays: not known
+  }
+  try { rmSync(pendingFile, { force: true }); } catch { /* stays: not known */ }
+}
+/** The command did not start: nothing ran, so nothing is pending. */
+function dropRun() {
+  try { rmSync(pendingFile, { force: true }); } catch { /* stays: not known */ }
+}
 // Always in a group of its own: only this process signals it (the pause below, the limit, the forwarded signals).
 const opts = { stdio: "inherit", env, detached: true };
 const child = more > 0 ? spawn("nice", ["-n", String(more), cmd, ...args], opts) : spawn(cmd, args, opts);
@@ -539,6 +586,7 @@ if (pgidFile && child.pid) {
     console.error(`test-slot: cannot write the group file (${e.message})`);
   }
 }
+if (recordRun) child.once("spawn", settleRun);
 let ending = false;
 for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
   process.on(sig, () => {
@@ -819,6 +867,7 @@ child.on("error", (e) => {
   clearTimeout(limitTimer);
   stopPause();
   tracker?.stop();
+  if (recordRun) dropRun();
   release();
   console.error(`test-slot: cannot run ${cmd}: ${e.message}`);
   process.exit(127);

@@ -143,6 +143,8 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
       } else {
         const why = slotWaitsRecordable(t.agent, gate.mapping.codexSandbox) ? "the folder for the report could not be made" : "a read-only Codex session cannot write the report";
         engine.log(`    · ${uncheckedLeftoversLine(why)}`);
+        // the gate still runs this session's tests, but nothing records them
+        (engine.unrecordedTests ??= new Set()).add(logFile);
       }
     } else {
       engine.log(`    · ${uncheckedLeftoversLine("a step held by the sandbox profile has no test gate")}`);
