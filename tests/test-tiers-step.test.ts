@@ -39,6 +39,7 @@ describe("the test tiers", () => {
     writeFileSync(join(work, "a.txt"), "a\n");
     git("init", "-q", "-b", "develop");
     git("add", "."); git("commit", "-qm", "start");
+    git("update-ref", "refs/remotes/origin/develop", "HEAD");
   });
   afterEach(() => rmSync(tmp, { recursive: true, force: true }));
 
@@ -163,6 +164,53 @@ describe("the test tiers", () => {
     expect(r.status, r.out).toBe(0);
     expect(r.out).toContain("not run again");
     expect(calls()).toEqual([]);
+  });
+
+  describe("the flow check", () => {
+    const flowFile = () => {
+      mkdirSync(join(work, ".claude-factory", "flows"), { recursive: true });
+      writeFileSync(join(work, ".claude-factory", "flows", "x.yaml"),
+        "name: x\nsteps:\n  - {id: a, type: shell, run: 'true', on_success: end}\n  - {id: lost, type: shell, run: 'true'}\n");
+    };
+
+    it("lists the warnings of a changed flow, and the tests run and pass", () => {
+      flowFile();
+      const r = step("run_tests", { FACTORY_VAR_QUICK_TEST_CMD: "vitest quick" });
+      expect(r.status, r.out).toBe(0);
+      expect(r.out).toContain("flow check: 1 flow file checked — 1 warning");
+      expect(r.out).toContain('nothing reaches step "lost"');
+      expect(calls()).toEqual(["quick"]);
+    });
+
+    it("runs with static checks empty, ahead of them; and can be turned off", () => {
+      flowFile();
+      const on = step("run_tests");
+      expect(on.out).toContain("flow check: 1 flow file");
+      expect(on.out.indexOf("flow check:")).toBeLessThan(on.out.indexOf("static checks:"));
+      const off = step("run_tests", { FACTORY_VAR_FLOW_CHECK: "no" });
+      expect(off.status, off.out).toBe(0);
+      expect(off.out).toContain("flow check: off (flow_check is no)");
+      expect(off.out).not.toContain("lost");
+    });
+
+    it("when it cannot run, the full command runs, not the quick one, and the step does not fail", () => {
+      git("update-ref", "-d", "refs/remotes/origin/develop");
+      const r = step("run_tests", { FACTORY_VAR_QUICK_TEST_CMD: "vitest quick" });
+      expect(r.status, r.out).toBe(0);
+      expect(r.out).toContain("flow check: could not run — no origin/develop to compare with; the full test suite runs");
+      expect(calls()).toEqual(["run"]);
+    });
+
+    it("is in every T0 step, not in test_develop; issue-code-daily says it does not run", () => {
+      for (const id of ["run_tests", "run_tests_1", "run_tests_2", "fixed_tests"]) {
+        expect(script(id), id).toContain('"$FACTORY_TOOLS/flow-check"');
+        expect(script(id), id).toContain('if [ -n "$flow_unchecked" ]; then all_cmd="$cmd"; q=""');
+      }
+      expect(script("test_develop")).not.toContain("flow-check");
+      const daily = parseFlow(readFileSync(resolve("flows/issue-code-daily.yaml"), "utf8"));
+      const runs = daily.steps.filter((s) => String((s as { run?: string }).run).includes("flow check: not run — this flow has no T0 static checks"));
+      expect(runs.map((s) => s.id)).toEqual(["run_tests"]);
+    });
   });
 
   describe("fixed_tests", () => {

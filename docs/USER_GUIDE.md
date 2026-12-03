@@ -4947,6 +4947,16 @@ flowchart LR
     `mvn verify -DskipTests` or `ruff`. Empty or `off` turns them off. When no command is found, the
     log says so in one line and the story goes on. Checks that already fail on the untouched code
     are switched off for that story, and the log says why.
+  - **Flow check** (`flow_check`, default `yes`): when a story changes flow files, the static
+    check of #1058 runs on them after each agent change, before the static checks, and lists the
+    warnings in one short block (at most 15 rows; the rest is named by a count). Flow files are
+    `.claude-factory/flows/*.yaml`, and in the Foundry's own repository also `flows/` and `blocks/`,
+    which are generated into a temporary folder first. Warnings never stop a story. A file that
+    cannot be checked (a link, a file over 1 MB, or one that is not a valid flow) is named as not
+    checked, and the full suite runs. When the check cannot run at all, the full suite runs and the
+    log says why in one line. `no` turns it off, and so does `flow_check: no` in
+    `.claude-factory/config.yaml`. The check does not depend on the test runner. `issue-code-daily`
+    says in one line that it has no flow check.
   - **Quick tests** (`quick_test_cmd`): the tests inside a story, in every fix loop, in the
     re-tests of fixed tests and before the merge (`pretest_tests`). For example only the tests the
     change touches (`npx vitest run --changed --passWithNoTests`). Empty or `off` uses the full

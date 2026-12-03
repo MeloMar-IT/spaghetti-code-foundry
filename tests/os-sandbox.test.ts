@@ -6,6 +6,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createUser } from "../src/auth/users.js";
 import { ConfigSchema } from "../src/config.js";
 import { evaluationLimits, OUTBOUND_REFUSED, READ_DENY_REFUSED, setEvaluationLimits } from "../src/engine/eval-limits.js";
+import { toolDependencyDirs } from "../src/engine/guards.js";
 import { DELIVERY_KEYS_DIR, installDir, ownDir, RUN_DELIVERY_DIR, readPlainFile, resetSandboxCache, SANDBOX_FOLDER_FAILED, SANDBOX_REFUSED, sandboxedRun, sandboxHomeEnv, sandboxProfile, stepSandboxPaths, wrapsStep, type SandboxPaths } from "../src/engine/os-sandbox.js";
 import { spawnTarget } from "../src/steps/process.js";
 import { TEST_PASSWORD } from "./helpers/session.js";
@@ -59,7 +60,15 @@ describe("compiled code for the tools (tools/story loads dist/)", () => {
 
   it("stepSandboxPaths names dist and package.json next to the tools folder", () => {
     const p = stepSandboxPaths({ runDir: "/x/runs/r1", learnings: "/x/l.md" });
-    expect(p.compiled).toEqual({ dir: join(p.tools, "../dist"), files: [join(p.tools, "../package.json")] });
+    expect(p.compiled).toEqual({ dir: join(p.tools, "../dist"), files: [join(p.tools, "../package.json")], dirs: toolDependencyDirs().map((d) => d.dir) });
+    expect(toolDependencyDirs().map((d) => d.name)).toEqual(["yaml", "zod"]);
+  });
+
+  it("the two dependencies are readable, the rest of node_modules is not", () => {
+    const dirs = ["/Users/mac/app/node_modules/yaml", "/Users/mac/app/node_modules/zod"];
+    const profile = sandboxProfile({ ...installed, compiled: { ...installed.compiled!, dirs } }, same);
+    for (const d of dirs) expect(readable(profile, `${d}/package.json`), d).toBe(true);
+    expect(readable(profile, "/Users/mac/app/node_modules/vitest/package.json")).toBe(false);
   });
 });
 
