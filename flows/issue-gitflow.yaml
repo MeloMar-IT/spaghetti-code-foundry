@@ -498,7 +498,7 @@ steps:
       - Tools: `Read`, `Edit`, `Write`, `Glob`, `Grep`
       - Build and test tools: `./gradlew`, `gradle`, `./mvnw`, `mvn`, `npm`, `npx`, `yarn`, `pnpm`, `pytest`, `python3 -m pytest`, `python -m pytest`, `go test`, `go build`, `go vet`, `cargo`, `make`
       - Read-only checks: `git status`, `git diff`, `git log`, `git show`, `ls`, `find`, `grep`, `cat`, `head`, `tail`, `wc`
-      - Command sets of the code steps: `images` (the installed image tools magick, sips, cwebp, dwebp, pngquant and qlmanage -t, inside the checkout only); `project_scripts` (the repository's own build and test scripts: the build and test scripts of the root package.json, with npm, pnpm or yarn)
+      - Command sets of the code steps: `images` (the installed image tools magick, sips, cwebp, dwebp, pngquant and qlmanage -t, inside the checkout only); `project_scripts` (the repository's own build and test scripts: the build and test scripts of the root package.json, with npm, pnpm or yarn); `read_only` (read-only git and gh checks: git log, show, diff, status and rev-parse, git ls-remote origin, git branch -r, and gh run list, run view, pr view, issue view and api (GET only, only when gh is installed, and with no GitHub sign-in))
       They may never do this:
       - never make CPU or memory load (busy loops, stress tools, many processes at once)
       - never start long-running background processes (servers, watchers, daemons) that outlive a command
@@ -731,7 +731,7 @@ steps:
       - Tools: `Read`, `Edit`, `Write`, `Glob`, `Grep`
       - Build and test tools: `./gradlew`, `gradle`, `./mvnw`, `mvn`, `npm`, `npx`, `yarn`, `pnpm`, `pytest`, `python3 -m pytest`, `python -m pytest`, `go test`, `go build`, `go vet`, `cargo`, `make`
       - Read-only checks: `git status`, `git diff`, `git log`, `git show`, `ls`, `find`, `grep`, `cat`, `head`, `tail`, `wc`
-      - Command sets of the code steps: `images` (the installed image tools magick, sips, cwebp, dwebp, pngquant and qlmanage -t, inside the checkout only); `project_scripts` (the repository's own build and test scripts: the build and test scripts of the root package.json, with npm, pnpm or yarn)
+      - Command sets of the code steps: `images` (the installed image tools magick, sips, cwebp, dwebp, pngquant and qlmanage -t, inside the checkout only); `project_scripts` (the repository's own build and test scripts: the build and test scripts of the root package.json, with npm, pnpm or yarn); `read_only` (read-only git and gh checks: git log, show, diff, status and rev-parse, git ls-remote origin, git branch -r, and gh run list, run view, pr view, issue view and api (GET only, only when gh is installed, and with no GitHub sign-in))
       They may never do this:
       - never make CPU or memory load (busy loops, stress tools, many processes at once)
       - never start long-running background processes (servers, watchers, daemons) that outlive a command
@@ -1017,7 +1017,7 @@ steps:
       - Tools: `Read`, `Edit`, `Write`, `Glob`, `Grep`
       - Build and test tools: `./gradlew`, `gradle`, `./mvnw`, `mvn`, `npm`, `npx`, `yarn`, `pnpm`, `pytest`, `python3 -m pytest`, `python -m pytest`, `go test`, `go build`, `go vet`, `cargo`, `make`
       - Read-only checks: `git status`, `git diff`, `git log`, `git show`, `ls`, `find`, `grep`, `cat`, `head`, `tail`, `wc`
-      - Command sets of the code steps: `images` (the installed image tools magick, sips, cwebp, dwebp, pngquant and qlmanage -t, inside the checkout only); `project_scripts` (the repository's own build and test scripts: the build and test scripts of the root package.json, with npm, pnpm or yarn)
+      - Command sets of the code steps: `images` (the installed image tools magick, sips, cwebp, dwebp, pngquant and qlmanage -t, inside the checkout only); `project_scripts` (the repository's own build and test scripts: the build and test scripts of the root package.json, with npm, pnpm or yarn); `read_only` (read-only git and gh checks: git log, show, diff, status and rev-parse, git ls-remote origin, git branch -r, and gh run list, run view, pr view, issue view and api (GET only, only when gh is installed, and with no GitHub sign-in))
       They may never do this:
       - never make CPU or memory load (busy loops, stress tools, many processes at once)
       - never start long-running background processes (servers, watchers, daemons) that outlive a command
@@ -1214,10 +1214,11 @@ steps:
 
       Finish with a short summary of what you changed (files and why).
 
-      If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
     allow_commands:
       - images
       - project_scripts
+      - read_only
   - id: guard
     type: shell
     description: No forbidden paths, no disabled or deleted tests, something changed
@@ -1250,11 +1251,12 @@ steps:
 
       {{steps.guard.output}}
 
-      If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
     on_success: guard
     allow_commands:
       - images
       - project_scripts
+      - read_only
   - id: run_tests
     type: shell
     timeout_sec: 7200
@@ -1358,11 +1360,12 @@ steps:
 
       {{steps.run_tests.output}}
 
-      If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
     on_success: run_tests
     allow_commands:
       - images
       - project_scripts
+      - read_only
   - id: test_budget_1
     type: shell
     timeout_sec: 3600
@@ -1453,10 +1456,11 @@ steps:
 
       {{steps.review_1.output}}
 
-      If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
     allow_commands:
       - images
       - project_scripts
+      - read_only
   - id: run_tests_1
     type: shell
     timeout_sec: 7200
@@ -1560,11 +1564,12 @@ steps:
 
       {{steps.run_tests_1.output}}
 
-      If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
     on_success: run_tests_1
     allow_commands:
       - images
       - project_scripts
+      - read_only
   - id: review_gate
     type: shell
     description: One review per change; a second round only when review_twice_above_risk is set (then after a [high] finding or for riskier stories)
@@ -1668,10 +1673,11 @@ steps:
 
       {{steps.review_2.output}}
 
-      If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
     allow_commands:
       - images
       - project_scripts
+      - read_only
   - id: run_tests_2
     type: shell
     timeout_sec: 7200
@@ -1775,11 +1781,12 @@ steps:
 
       {{steps.run_tests_2.output}}
 
-      If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
     on_success: run_tests_2
     allow_commands:
       - images
       - project_scripts
+      - read_only
   - id: docs
     type: claude
     prompt: |-
@@ -1938,11 +1945,12 @@ steps:
 
       A failed static check (type check, lint) counts as a failing test: fix what it reports.
 
-      If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
     on_success: final_guard
     allow_commands:
       - images
       - project_scripts
+      - read_only
   - id: commit
     type: shell
     repo_access: true
@@ -2102,7 +2110,7 @@ steps:
       Change files with the Edit and Write tools, not with a script or sed. To run one test file, use `npm test -- <file>`.
       Finish with one line per file saying how you resolved it.
 
-      If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
     allowed_tools:
       - Read
       - Edit
@@ -2119,6 +2127,7 @@ steps:
     allow_commands:
       - images
       - project_scripts
+      - read_only
   - id: finish_merge
     type: shell
     jump_only: true
@@ -2310,11 +2319,12 @@ steps:
 
       A failed static check (type check, lint) counts as a failing test: fix what it reports.
 
-      If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
     on_success: commit_develop_fix
     allow_commands:
       - images
       - project_scripts
+      - read_only
   - id: commit_develop_fix
     type: shell
     repo_access: true
@@ -2547,7 +2557,7 @@ steps:
       Change files with the Edit and Write tools, not with a script or sed. To run one test file, use `npm test -- <file>`.
       Finish with one line per file saying how you resolved it.
 
-      If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
     allowed_tools:
       - Read
       - Edit
@@ -2564,6 +2574,7 @@ steps:
     allow_commands:
       - images
       - project_scripts
+      - read_only
   - id: finish_back
     type: shell
     jump_only: true
@@ -2693,11 +2704,12 @@ steps:
 
       A failed static check (type check, lint) counts as a failing test: fix what it reports.
 
-      If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
     on_success: commit_back_fix
     allow_commands:
       - images
       - project_scripts
+      - read_only
   - id: commit_back_fix
     type: shell
     jump_only: true

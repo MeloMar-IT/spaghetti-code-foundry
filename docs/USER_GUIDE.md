@@ -536,7 +536,7 @@ When a run finishes, its branch stays in your repository. Review it, merge it, o
 ### What agent steps may run
 
 An agent step (Claude Code or Codex) may run only the commands its tools allow. A step in a code flow can also ask for
-one of two named sets of extra commands in its flow file, with `allow_commands` (see
+one of three named sets of extra commands in its flow file, with `allow_commands` (see
 [Flow authoring](FLOW_AUTHORING.md)). Only steps that can write may ask for them; a reviewer or read-only step may not.
 
 - **`images`**: the image tools `magick`, `sips`, `cwebp`, `dwebp`, `pngquant` and `qlmanage -t`. Only the tools that
@@ -548,6 +548,13 @@ one of two named sets of extra commands in its flow file, with `allow_commands` 
   and the like), run with `npm run` and `npm test`; pnpm and yarn too when the repository has their lock file. Other
   scripts, such as `lint` or `deploy`, are not allowed. The conflict and fix steps use this set to make generated files
   again.
+- **`read_only`**: read-only checks of `git` and `gh`. `git` allows `log`, `show`, `diff`, `status` and `rev-parse`,
+  `ls-remote origin` (and its `--heads`/`--tags` forms) and `branch -r`. `git log`, `show` and `diff` refuse `--output`
+  and `--ext-diff`; `diff` also refuses `--no-index` and paths outside the workspace. `gh` allows `run list`, `run view`,
+  `pr view`, `issue view` and `api`; `api` is GET only, with no GraphQL, no `--hostname` and no full URL. Write commands
+  and `--web` are refused, and so are unknown options. Ordinary `git` calls such as `add` and `commit` still work. The
+  set adds nothing when the step declares its own tool profile. A step has no GitHub sign-in, so a `gh` check may still
+  fail; a `gh` call that needs sign-in is refused or fails, and the step goes on without it.
 
 The gate is defence in depth, not a sandbox. The operating-system sandbox and Claude's permission rules remain the
 real limit.

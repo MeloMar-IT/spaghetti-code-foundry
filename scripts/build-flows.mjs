@@ -90,9 +90,9 @@ const RETIRED = new Set(["chore", "ci-fix", "github-auto", "github-issue", "gith
 // and that say so when a refused command stops them (the engine then stops the run once and names the command).
 const ALLOW_COMMAND_STEPS = new Set(["implement", "fix_guard", "fix_tests", "fix_tests_1", "fix_tests_2", "fix_fixed_tests", "address_review_1", "address_review_2", "resolve_conflicts", "resolve_back", "fix_develop", "fix_back"]);
 // The allow_commands sets of those steps. The block "What the coding agents may run" names the same sets.
-const CODE_STEP_SETS = ["images", "project_scripts"];
+const CODE_STEP_SETS = ["images", "project_scripts", "read_only"];
 const ALLOW_COMMAND_FLOWS =new Set(["issue-gitflow", "issue-code-daily"]);
-const REFUSED_HINT = "If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.";
+const REFUSED_HINT = "Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.";
 
 function write(name, header, flow) {
   if (ALLOW_COMMAND_FLOWS.has(name)) {
@@ -401,6 +401,7 @@ const READ_ONLY_CHECKS = ["git status", "git diff", "git log", "git show", "ls",
 const ALLOW_COMMAND_SET_WORDS = {
   images: "the installed image tools magick, sips, cwebp, dwebp, pngquant and qlmanage -t, inside the checkout only",
   project_scripts: "the repository's own build and test scripts: the build and test scripts of the root package.json, with npm, pnpm or yarn",
+  read_only: "read-only git and gh checks: git log, show, diff, status and rev-parse, git ls-remote origin, git branch -r, and gh run list, run view, pr view, issue view and api (GET only, only when gh is installed, and with no GitHub sign-in)",
 };
 // Refused for every agent step (buildClaudeArgs in src/steps/claude.ts passes these as --disallowedTools).
 const ALWAYS_BLOCKED = ["Bash(git push*)"];
