@@ -1,12 +1,17 @@
 // `scf data export` (#1040): the questions with a fake terminal, and the real command on a legacy data folder.
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createReadStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UserIo } from "../src/auth/cli.js";
 import { exportCommand, NOT_EXPORTED, type ExportOptions } from "../src/data/export-cli.js";
+import { serverOfHome, type HoldClient } from "../src/data/export-hold-client.js";
+import { MANIFEST_NAME, type Manifest } from "../src/data/manifest.js";
 import { DEFAULT_SELECTION, readSelection } from "../src/data/selection.js";
+import { readTar } from "../src/data/tar.js";
+import { ApiError } from "../src/remote/client.js";
+import type { HoldView } from "../src/server/data-export-hold.js";
 
 let root: string;
 let home: string;
@@ -176,7 +181,7 @@ describe("scf data export --out", () => {
   it("prints one JSON document with the manifest summary and the check", async () => {
     const r = await run({ selection: sel(), out: out(), json: true });
     const doc = JSON.parse(r.out) as { bundle: { check: { ok: boolean }; manifest: Record<string, unknown> } };
-    expect(Object.keys(doc)).toEqual(["selection", "choices", "selected", "bundle"]);
+    expect(Object.keys(doc)).toEqual(["selection", "choices", "selected", "drain", "bundle"]);
     expect(doc.bundle.check.ok).toBe(true);
     expect(doc.bundle.manifest).toMatchObject({ encrypted: false, format: 1 });
     expect(doc.bundle.manifest).not.toHaveProperty("files");
@@ -204,6 +209,122 @@ describe("scf data export --out", () => {
     expect(r.code).toBe(0);
     expect(r.err).toContain("no longer drained");
     expect(readFileSync(out()).includes("queued-marker")).toBe(false);
+  });
+});
+
+describe("--out with a running server (#1098)", () => {
+  const view = (over: Partial<HoldView> = {}): HoldView => ({
+    id: "h1", pid: 42, since: new Date().toISOString(), until: new Date(Date.now() + 10 * 60_000).toISOString(), waitUntil: new Date().toISOString(),
+    waitMinutes: 10, state: "waiting", active: [], finished: [], stopped: [], ...over,
+  });
+  const ready = view({ state: "ready", finished: ["r1"], stopped: ["r2"] });
+  function client(over: Partial<HoldClient> = {}) {
+    return {
+      hold: vi.fn(async (_minutes: number) => view({ active: [{ runId: "r2", step: "push", uncuttable: true }] })),
+      renew: vi.fn(async (_id: string) => ready),
+      status: vi.fn(async (): Promise<HoldView | null> => ready),
+      release: vi.fn(async (_id: string) => ({ released: true })),
+      ...over,
+    };
+  }
+  const tar = () => join(root, "b.tar");
+  const files = () => readdirSync(root).filter((n) => n.startsWith("b.tar"));
+  const held = (c: HoldClient, over: Partial<ExportOptions> = {}) => run({ out: tar(), server: { pid: 42, client: c }, pollMs: 1, ...over }, () => "", false);
+  const manifest = async () => {
+    for await (const m of readTar(createReadStream(tar()), { keep: (x) => x.path === MANIFEST_NAME })) {
+      if (m.path === MANIFEST_NAME) return JSON.parse(m.content!.toString()) as Manifest;
+    }
+    throw new Error("no manifest");
+  };
+  const heartbeat = (pid: number) => put("heartbeat.json", JSON.stringify({ version: 1, at: "2020-01-01T00:00:00Z", startedAt: "2020-01-01T00:00:00Z", pid, watchers: 0, ready: 0, pending: 0, active: 0, draining: false }));
+
+  it("holds, reports, takes state with a queued job, records the drain and releases", async () => {
+    put("queue.json", JSON.stringify([{ runId: "r3" }]));
+    put("data-selection.json", JSON.stringify({ ...DEFAULT_SELECTION, state: true }));
+    const c = client();
+    const r = await held(c);
+    expect(r.code, r.err).toBe(0);
+    expect(c.hold).toHaveBeenCalledWith(10);
+    for (const line of ["holding new runs", "Waits for r2 (push)", "Finished: r1", "Stopped for the export, resumed afterwards: r2", "state is taken along", "Wrote ", "Runs start again."]) {
+      expect(r.out).toContain(line);
+    }
+    const m = await manifest();
+    expect(m.drain).toMatchObject({ server: true, drained: true, waitMinutes: 10, finished: ["r1"], stopped: ["r2"] });
+    expect(m.files.map((f) => f.path)).toContain("queue.json");
+    expect(c.release).toHaveBeenCalledTimes(1);
+  });
+
+  it("releases once and stops renewing when writing the bundle fails", async () => {
+    // the data folder cannot be walked any more once the hold is ready
+    const c = client({ status: vi.fn(async () => (rmSync(home, { recursive: true, force: true }), ready)) });
+    const r = await held(c, { renewMs: 1 });
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("The export failed:");
+    expect(files()).toEqual([]);
+    expect(c.release).toHaveBeenCalledTimes(1);
+    const renewals = c.renew.mock.calls.length;
+    for (let i = 0; i < 3; i++) await new Promise((done) => setTimeout(done, 1));
+    expect(c.renew.mock.calls.length).toBe(renewals);
+  });
+
+  it("writes nothing when the hold was lost before the bundle got its name", async () => {
+    const c = client({ renew: vi.fn(async (): Promise<HoldView> => { throw new Error("this export hold has ended"); }) });
+    const r = await held(c);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("the server ended the hold during the export");
+    expect(files()).toEqual([]);
+    expect(c.release).toHaveBeenCalledTimes(1);
+  });
+
+  it("releases after Ctrl-C during the wait", async () => {
+    const aborter = new AbortController();
+    const c = client({ status: vi.fn(async () => (aborter.abort(), view())) });
+    const r = await held(c, { signal: aborter.signal });
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("cancelled");
+    expect(files()).toEqual([]);
+    expect(c.release).toHaveBeenCalledTimes(1);
+  });
+
+  it("prints a refusal and has nothing to release", async () => {
+    const c = client({ hold: vi.fn(async (): Promise<HoldView> => { throw new ApiError(409, "a restart waits"); }) });
+    const r = await held(c);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("a restart waits");
+    expect(c.release).not.toHaveBeenCalled();
+  });
+
+  it("releases and fails when the sign-in is for another server", async () => {
+    const c = client();
+    const r = await held(c, { server: { pid: 7, client: c } });
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("another server");
+    expect(c.release).toHaveBeenCalledTimes(1);
+    expect(files()).toEqual([]);
+  });
+
+  it("asks to sign in when a server runs without a saved sign-in", async () => {
+    heartbeat(process.pid);
+    const r = await run({ out: tar() }, () => "", false);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("sign in with `scf login`");
+    expect(files()).toEqual([]);
+  });
+
+  it("records no server without one, and prints one JSON document with --json", async () => {
+    const r = await run({ out: tar(), server: null, json: true }, () => "", false);
+    expect(r.code).toBe(0);
+    expect(JSON.parse(r.out).drain).toMatchObject({ server: false, finished: [], stopped: [] });
+    expect((await manifest()).drain?.server).toBe(false);
+  });
+
+  it("finds a live server by its process, however old the heartbeat is", () => {
+    expect(serverOfHome(home)).toBeUndefined();
+    heartbeat(42);
+    expect(serverOfHome(home, { alive: () => true })).toEqual({ pid: 42 });
+    expect(serverOfHome(home, { alive: () => false })).toBeUndefined();
+    put("heartbeat.json", JSON.stringify({ version: 2 }));
+    expect(serverOfHome(home)).toEqual({});
   });
 });
 

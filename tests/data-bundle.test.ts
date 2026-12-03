@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { BundleError, writeBundle, type BundleOptions } from "../src/data/bundle.js";
 import { CATALOGUE } from "../src/data/catalogue.js";
-import { buildManifest, checkBundle, DATA_PREFIX, MANIFEST_NAME, type Manifest } from "../src/data/manifest.js";
+import { buildManifest, checkBundle, DATA_PREFIX, MANIFEST_NAME, parseManifest, type Manifest } from "../src/data/manifest.js";
 import { DEFAULT_SELECTION, type Selection } from "../src/data/selection.js";
 import { readTar, writeTar, type TarEntry } from "../src/data/tar.js";
 import { createReadStream } from "node:fs";
@@ -153,6 +153,40 @@ describe("writeBundle", () => {
     expect(readFileSync(tmp, "utf8")).toBe("not mine");
   });
 
+});
+
+describe("the drain, cancel and the last confirmation (#1098)", () => {
+  const drain = { server: true, at: ago(0), drained: true, waitMinutes: 10, finished: ["r1"], stopped: ["r2"] };
+
+  it("records the drain in the manifest, and refuses a bad one when read", async () => {
+    const r = await writeBundle(options({ drain }));
+    expect(r.manifest.drain).toEqual(drain);
+    expect(r.check.ok).toBe(true);
+    expect(parseManifest(JSON.parse(JSON.stringify(r.manifest))).drain).toEqual(drain);
+    expect(() => parseManifest({ ...r.manifest, drain: { ...drain, stopped: [1] } })).toThrow('"drain" is not valid');
+  });
+
+  it("leaves nothing new when the confirmation fails, and keeps an existing file", async () => {
+    writeFileSync(out, "old");
+    const lost = async () => {
+      throw new Error("the hold was lost");
+    };
+    await expect(writeBundle(options({ beforeRename: lost }))).rejects.toThrow("the hold was lost");
+    expect(readFileSync(out, "utf8")).toBe("old");
+    expect(leftovers()).toEqual([]);
+  });
+
+  it.each(["hashed", "written", "confirm"])("keeps an existing file when it is cancelled at %s", async (at) => {
+    writeFileSync(out, "old");
+    const aborter = new AbortController();
+    const abortAt = (stage: string) => {
+      if (stage === at) aborter.abort();
+    };
+    const promise = writeBundle(options({ signal: aborter.signal, hook: abortAt, beforeRename: async () => abortAt("confirm") }));
+    await expect(promise).rejects.toThrow("cancelled");
+    expect(readFileSync(out, "utf8")).toBe("old");
+    expect(leftovers()).toEqual([]);
+  });
 });
 
 describe("checkBundle", () => {
