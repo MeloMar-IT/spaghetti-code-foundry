@@ -554,7 +554,8 @@ real limit.
 
 **A refused command stops the run only when it blocked the work.** The agent is asked to end its answer with the line
 `REFUSED_COMMAND: <the command>` when it cannot finish a part of the issue without that command, and to leave the line
-out when nothing was refused. Only the last such line counts. A value of `none`, `n/a`, `-`, `nothing` or an empty value
+out after a workaround or when nothing was refused. A refused check, such as a look at a log, does not need the line:
+the agent goes on without it. Only the last such line counts. A value of `none`, `n/a`, `-`, `nothing` or an empty value
 means nothing was refused.
 
 - **Claude Code:** the line stops the run only when that command, or the same program, really was refused. A refused
@@ -562,6 +563,8 @@ means nothing was refused.
 - **Codex:** the line alone stops the run.
 - A refusal the agent worked around does not stop the run, also when it happens again in a later visit. It stays listed
   as blocked on the step.
+- An admin sees each refused command once when the step is opened on the run page, above **Details**. A successful
+  step there says that the run went on. A user's view shows no refusals.
 - Claude Code refuses `NAME=value command` even when `command` is allowed. Such a refusal of an allowed command does
   not count. Commands with `;`, `|`, `&&`, `$` and the like, `gh` and the image tools are always counted.
 

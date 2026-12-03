@@ -105,6 +105,21 @@ describe("milestones", () => {
   });
 });
 
+describe("refusedNote", () => {
+  it("is empty when nothing was refused", () => {
+    for (const s of [undefined, {}, { denied: [] }, { denied: ["", "  "] }, { denied: "Bash: curl x" }, { denied: [1, null] }]) {
+      expect(mod.refusedNote(s)).toBe("");
+    }
+  });
+
+  it("lists each command once, and says a successful step went on", () => {
+    const denied = ["Bash: curl x", "Bash: curl x", "Bash: magick a b"];
+    const list = "Refused commands:\n- Bash: curl x\n- Bash: magick a b";
+    expect(mod.refusedNote({ ok: true, denied })).toBe(`${list}\nThe run went on without them.`);
+    expect(mod.refusedNote({ ok: false, denied })).toBe(list);
+  });
+});
+
 describe("createTimeline", () => {
   let a: any;
   beforeEach(() => {
@@ -177,6 +192,39 @@ describe("createTimeline", () => {
     expect(node.textContent).toContain("Details");
     expect(a.transcript).not.toHaveBeenCalled();
     expect((FakeElement.prototype as any).scrollIntoView).toHaveBeenCalled();
+  });
+
+  it("an opened admin step lists its refused commands before the details", async () => {
+    const t = mod.createTimeline({ runId: "r1", admin: true, a });
+    t.update(run({ history: [rec("a", 1, { type: "claude", agent: "claude", error: "bad", denied: ["Bash: curl x", "Bash: curl x"] })] }));
+    expect(t.el.textContent).not.toContain("Refused");
+    t.open(0);
+    await flush();
+    const node = details(t)[0]!;
+    expect(node.textContent.split("Bash: curl x")).toHaveLength(2);
+    const body = (node.children[1] as FakeElement).children as FakeElement[];
+    expect("data-refused" in body[0]!.attrs).toBe(true);
+    expect(body[1]!.tag).toBe("pre");
+    expect(body[1]!.textContent).toContain("Details");
+  });
+
+  it("a step without refused commands has no note", async () => {
+    const t = mod.createTimeline({ runId: "r1", admin: true, a });
+    t.update(run({ history: [rec("a", 1)] }));
+    t.open(0);
+    await flush();
+    expect(t.el.textContent).not.toContain("Refused");
+    expect(t.el.all("p").filter((p: FakeElement) => "data-refused" in p.attrs)).toHaveLength(0);
+  });
+
+  it("a user never sees refused commands", async () => {
+    const t = mod.createTimeline({ runId: "r1", admin: false, a });
+    t.update(run({ history: [rec("a", 1, { type: "claude", denied: ["Bash: curl x"] })] }));
+    t.open(0);
+    await flush();
+    expect(t.el.textContent).not.toContain("Refused");
+    expect(t.el.textContent).not.toContain("curl");
+    expect(t.el.all("details")).toHaveLength(0);
   });
 
   it("open(index) before the entry exists is applied by the update that brings it", async () => {

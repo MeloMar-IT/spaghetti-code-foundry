@@ -110,6 +110,14 @@ export function testsText(t) {
   return `Full test suites: ${t.fullSuites} · ${t.slotWaitMs > 0 ? `waited ${waitTime(t.slotWaitMs)} for test slots in all` : "no wait for test slots"}`;
 }
 
+/** The refused commands of a step (its stored `denied`), each once; "" when none. A successful step adds that the run went on. */
+export function refusedNote(s) {
+  const denied = Array.isArray(s?.denied) ? s.denied : [];
+  const list = [...new Set(denied.filter((d) => typeof d === "string").map((d) => d.trim()).filter(Boolean))];
+  if (!list.length) return "";
+  return `Refused commands:\n${list.map((d) => `- ${d}`).join("\n")}${s.ok ? "\nThe run went on without them." : ""}`;
+}
+
 function entry(runId, s, i, { label, depth = 0, admin = true, a = api } = {}) {
   const waited = waitedText(s.slotWaitMs) ? h("span", { class: "muted" }, waitedText(s.slotWaitMs)) : null;
   const name = label ?? stepLabel(null, s.id, s.type);
@@ -124,12 +132,17 @@ function entry(runId, s, i, { label, depth = 0, admin = true, a = api } = {}) {
   }
   const body = h("div");
   let loaded = false;
-  // The error and the output are built when the entry is first opened, not before.
+  // The refused commands, the error and the output are built when the entry is first opened, not before.
   const load = async () => {
     if (loaded) return;
     loaded = true;
     const out = h("div");
-    mount(body, [s.error ? h("pre", { class: "mono" }, h("b", {}, "Details"), "\n", s.error) : null, out]);
+    const note = refusedNote(s);
+    mount(body, [
+      note ? h("p", { class: "muted pre-wrap px-12", "data-refused": "" }, note) : null,
+      s.error ? h("pre", { class: "mono" }, h("b", {}, "Details"), "\n", s.error) : null,
+      out,
+    ]);
     if (s.type !== "claude") return mount(out, h("pre", {}, s.output || "(no output)"));
     await loadInto(out, { loading: h("p", { class: "muted px-12" }, "Loading transcript…"), load: () => a.transcript(runId, i), draw: (t) => transcriptView(t.events), what: "Could not load the transcript.", focus: `step-${i}-retry` });
   };
@@ -145,7 +158,7 @@ function entry(runId, s, i, { label, depth = 0, admin = true, a = api } = {}) {
   return { el, open: () => { el.setAttribute("open", ""); return load(); } };
 }
 
-/** One finished step: summary line, and when opened the raw error under "Details" and the output or transcript. `open`: shown opened. */
+/** One finished step: summary line, and when opened the refused commands, the raw error under "Details" and the output or transcript. `open`: shown opened. */
 export function stepEntry(runId, s, i, { open = false, label, depth = 0, admin = true, a = api } = {}) {
   const e = entry(runId, s, i, { label, depth, admin, a });
   if (open) e.open?.();
