@@ -676,12 +676,12 @@ describe("actions in the prompt", () => {
   it("lists the action ids and the binding rule with actions on, for both roles", () => {
     for (const role of ["user", "admin"] as const) {
       const p = turnPrompt({ ...input, role }, [], [], undefined, { actions: true });
-      expect(p).toContain(role === "admin" ? '"id": one of ["resume-run","cancel-run","resume-from-step"]' : '"id": one of ["resume-run","cancel-run"]');
+      expect(p).toContain(role === "admin" ? '"id": one of ["resume-run","cancel-run","resume-from-step","restart-story","go-story"]' : '"id": one of ["resume-run","cancel-run","restart-story","go-story"]');
       expect(p.includes("resume-from-step"), role).toBe(role === "admin");
       expect(p.includes("never name a step"), role).toBe(role === "admin");
       expect(p).toContain("put that source's id in `source`, and list it in `evidence` too");
       expect(p).toContain("it runs only after the person reads the server's preview and confirms it");
-      expect(p).toContain("to resume or cancel one of the person's own runs, answer and propose the action instead");
+      expect(p).toContain("to resume or cancel one of the person's own runs, or to restart a story or give it the go, answer and propose the action instead");
       expect(p).not.toContain('"actions": [],');
       expect(p).not.toContain(OLD_LINE);
     }

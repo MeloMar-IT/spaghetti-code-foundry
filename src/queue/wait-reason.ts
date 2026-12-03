@@ -1,5 +1,5 @@
 import { nextStep } from "../next-step.js";
-import type { Hold } from "./watcher.js";
+import type { Hold, TrackedIssue } from "./watcher.js";
 
 /** The part of Scheduler.queue() that tells whether a bug story is live. */
 export interface LiveJobs {
@@ -32,6 +32,32 @@ export function honestHold(h: Hold, q: LiveJobs): Hold {
   const issueUrl = repo && h.issue !== undefined ? `https://github.com/${repo}/issues/${h.issue}` : undefined;
   const next = nextStep(want, { repo, issue: h.issue, title: h.next.title, runId: h.next.runId }, { watched: true, issueUrl });
   return { ...h, reason: next.text, url: next.where.url, next };
+}
+
+const holdKey = (h: Hold) => `${h.issue ?? ""}|${h.next.kind}|${h.next.runId ?? ""}`;
+
+/**
+ * Since when each issue waits (`long-wait`): the earliest time of its holds and of its queued job in the last check,
+ * whatever the kind. A hold that waited for a person does not count: that wait ended with the answer.
+ */
+export function waitStarts(holds: readonly Hold[], tracked: readonly TrackedIssue[] = []): Map<number, string> {
+  const out = new Map<number, string>();
+  const add = (issue: number, at: string | undefined) => {
+    const have = out.get(issue);
+    if (at && (!have || at < have)) out.set(issue, at);
+  };
+  for (const t of tracked) add(t.issue, t.waiting);
+  for (const h of holds) if (h.issue !== undefined && h.next.who !== "You") add(h.issue, h.waiting ?? h.seen);
+  return out;
+}
+
+/** Sets `seen` (per issue, kind and run) and `waiting` (per issue, from `starts` of the last check) on the holds of this check. */
+export function stampHolds(before: readonly Hold[], holds: Hold[], now: string, starts: ReadonlyMap<number, string> = waitStarts(before)): void {
+  const seen = new Map(before.map((h) => [holdKey(h), h.seen]));
+  for (const h of holds) {
+    h.seen = seen.get(holdKey(h)) ?? now;
+    if (h.issue !== undefined) h.waiting = starts.get(h.issue) ?? h.seen;
+  }
 }
 
 /** The run is queued or running now. Used for the run that holds a code area another story waits for. */

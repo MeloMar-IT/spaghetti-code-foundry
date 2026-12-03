@@ -37,8 +37,8 @@ export const SHIPPED_STEPS = [
   "merge_develop", "merge_main", "pick", "plan", "plan_check", "plan_review", "plan_stories", "post", "post_plan", "pretest_merge", "pretest_tests", "publish", "pull_ticket", "push",
   "push_back", "push_develop", "push_feature", "push_main", "read_issue", "read_issues", "red_back", "red_develop", "red_main", "release_pr", "report", "resolve",
   "resolve_back", "resolve_conflicts", "review", "review_1", "review_2", "review_gate", "revise_gate", "revise_plan", "risk_gate", "round", "run_tests", "run_tests_1",
-  "run_tests_2", "screen", "send_back", "size_gate", "split_gate", "test_back", "test_develop", "test_main", "upload", "verify", "wait_for_area", "wait_for_merge",
-  "wait_for_story", "wait_local_tree", "write", "slow_tests",
+  "run_tests_2", "screen", "send_back", "size_gate", "slow_tests", "split_gate", "test_back", "test_budget_1", "test_budget_2", "test_develop", "test_main", "upload", "verify", "wait_for_area", "wait_for_merge",
+  "wait_for_story", "wait_local_tree", "write",
 ] as const;
 
 /** The model names that are kept: the Claude aliases and ids, and every model of the built-in price table (src/usage/events.ts). */

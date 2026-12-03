@@ -175,7 +175,12 @@ export function shellStepCost(output: string | undefined): number {
   return usd;
 }
 
-export function stepEnv(scope: Scope, engine: Engine, step?: Pick<Step, "id">, o: { bound?: (env: Record<string, string>) => Record<string, string> } = {}): Record<string, string> {
+/** The part of the engine that stepEnv reads (also given by the step harness, src/flow/step-harness.ts). */
+export type StepEnvEngine = Pick<Engine, "baseEnv" | "config" | "hotfix" | "skillPublish" | "finalRelease" | "runsDir" | "deliverySettings"> & {
+  summary?: { history: Pick<StepRecord, "id" | "parent">[]; runDir: string };
+};
+
+export function stepEnv(scope: Scope, engine: StepEnvEngine, step?: Pick<Step, "id">, o: { bound?: (env: Record<string, string>) => Record<string, string> } = {}): Record<string, string> {
   const hotfix = engine.hotfix ?? "off";
   // Never inherited from the server's own environment: only pushAllowEnv() can set it, for one step.
   // FACTORY_NO_PUSH likewise: only the run's own level (in baseEnv) sets it.

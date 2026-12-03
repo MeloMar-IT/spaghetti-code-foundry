@@ -1081,6 +1081,7 @@ The line has one entry for each problem: who has the next move, what to do, why,
 - **A restart is waiting:** "A new version is waiting — it restarts after 2 runs." The number is the runs that are active or queued.
 - **A restart at a safe moment:** "A health check asked for a restart" lists the runs it waits for. A restart at a safe moment waits only while a push, merge or release step runs (the steps `push`, `push_feature`, `merge_develop`, `push_develop`, `merge_main`, `push_main`, `merge_back`, `push_back`, `release_pr` and `publish`). It starts no new runs meanwhile. When no such step runs, it stops the other active runs and the server restarts; those runs are resumed after the restart. It needs the server to run under the supervisor; otherwise it does nothing. While it waits, the other restarts wait too. If a [self-update](#self-update) is being built or tested, or a tested update is waiting, the restart waits for it (at most 45 minutes) and installs it in the same restart.
 - **Memory restarts are spaced out:** after a restart for memory, the next one waits at least 6 hours, also across restarts of the server. If `monitor.cooldown_minutes` plus one hour is longer than that, the longer wait applies instead, so the story still gets filed. While it waits, the server log says so once. If the record cannot be saved, the Foundry tries again every minute and does not restart until it works. The growth stays in the record until the monitor takes it over; after that it is kept for 24 hours. Without `monitor.report_to`, the finding can stay listed for good.
+- **The monitor is off or silent:** "The monitor is turned off (monitor.enabled)" with the link to the Problems page, or "The monitor has not finished a check since 14:05" with the action to press **Check now** on the monitor's page or restart the server. It is one problem per outage (see [Off, and the alarm](#off-and-the-alarm)).
 - **A usage limit:** one line per agent (Claude, Codex), not per run, with the time it continues. It shows for an hour after the run stopped; a watcher tries again every 30 minutes, so a limit that lasts keeps showing. A used-up daily budget is a problem too; the link goes to Settings.
 - **A watcher error:** it names the repository, for example "The watcher for acme/app can't reach GitHub", with the action to check the network and `gh auth status`. A short GitHub failure (HTTP 499 or 5xx, a timeout, a dropped connection) is read again up to 2 more times, and any "can't reach GitHub" error shows here only after 3 checks in a row failed; the next good check clears it. Error details and the log show every failed check. Equal sentences for one repository show once. A watcher that has not checked for 3× its interval shows too, except while the server waits to restart (the watchers are stopped on purpose then).
 - **A schedule run that is late:** a daily schedule run (the release, the daily report) that has not started an hour after its time shows as "The 17:00 release of acme/app is waiting: <why>". The reason names who has the next move: the server waits to restart, another run goes first, the owner's or the daily budget is used up (the link goes to Settings or Users), or the watcher has a problem (its link goes to Watchers). A run that is queued but not started links to its change page. A run that was never queued, because its watcher did not start it, stays until the next day's time. The line goes away when the run starts.
@@ -2118,6 +2119,7 @@ Every status in the app has a **?** that shows the two sentences from this table
 | failed | A step failed and the run could not go on. Fix the cause if needed, then start over or resume the run at the failed step. When the Foundry itself failed: The Foundry itself failed, not the code: a blocked command, a marker it could not read or a broken setting. Follow the suggested fix, then start over or resume the run. |
 | watcher error | The watcher could not do its check, so its issues do not move. Look at the error on the Watchers page and fix the cause, it then tries again at the next check. |
 | bug stories stopped | The monitor stopped making bug stories, because many new problems appeared at once or its fixes kept failing. Look at what went wrong, then switch bug stories on again on the Watchers page. |
+| monitor not running | The monitor is off or has not finished a check for 2 hours. Self-repair, SLO checks and CI watching do not run until it works again. |
 | waiting for you — two fixes did not work | The monitor made two bug stories for this problem and it is still there, so it makes no third. Press Try again to let it try once more, or mute the finding, on the Watchers page. |
 | waiting for you — approve a change | The monitor found a problem it does not fix alone. Read the change it would make, then press Approve to make the bug story, or mute the finding on the Watchers page. Without `monitor.report_to` the item says what to set instead. |
 | watcher silent | The watcher has not finished a check for a long time, so its issues do not move. Press Check now on the Watchers page. |
@@ -3495,6 +3497,10 @@ group that holds it.
   the YAML tab, the cursor goes to the line. A YAML syntax error links to its line and column. A
   problem without a place is plain text. If you have edited the text since the check, rows do
   nothing until you check again.
+- **Warnings** — a valid flow can still show warnings (a step nothing reaches, a loop with no
+  `max_visits`, an undeclared `{{vars.…}}` or `$FACTORY_VAR_…`, a `jump_only` step nothing points
+  at). They are listed in their own box under the problems and do not stop Save or Run. The same
+  warnings are printed by `scf flows` and `scf validate` (see [Flow authoring](FLOW_AUTHORING.md), "Warnings").
 
 ### Let any AI write a flow
 
@@ -3513,8 +3519,9 @@ scf flow-guide > flow-guide.md        # or copy docs/FLOW_AUTHORING.md
    3 fix rounds, Codex reviews once, then push the branch and open a PR."*
 2. Save the YAML it answers with as `<repo>/.claude-factory/flows/<name>.yaml` (or in
    `~/.spaghetti-code-foundry/flows/`).
-3. Check it: `scf validate <name>` — it names the field and step for anything that is wrong;
-   paste that back to the assistant to fix it. Then open it in the editor to see the graph.
+3. Check it: `scf validate <name>` — it names the field and step for anything that is wrong, and
+   prints warnings for things that still run but look wrong (an unreachable step, a loop with no
+   `max_visits`, an undeclared variable); paste that back to the assistant to fix it. Then open it in the editor to see the graph.
 
 **✨ Draft flow with Claude** in the editor uses the same guide, so both ways produce the same
 kind of flow. The examples in the guide are checked by the test suite, so they always match the
@@ -3606,6 +3613,19 @@ variables instead: `$FACTORY_TASK`, `$FACTORY_OUT_<STEP_ID>`, `$FACTORY_VAR_<NAM
 
 An agent step can **continue the session** of an earlier agent step ("Continue session of"), so
 it remembers the conversation.
+
+### Test one shell step alone
+
+To check the logic of one shell step without a full run, use `scf test-step`:
+
+```
+scf test-step <flow> <step-id> [--var key=value] [--out step=file] [--fake-bin <dir>] \
+  [--expect-exit <n>] [--expect-file <path>] [--expect-run-file <path>]
+```
+
+The command runs the step in a new empty workspace and run folder (or the ones you give with `--workspace` and `--run-dir`). It fills in the step's `run` template as a real run does and gives the step the same `FACTORY_*` variables. `--var` overrides a flow variable, `--out` gives the output of an earlier step from a file, and `--fake-bin` puts a folder of fake tools first on `PATH`, so the step uses your fakes instead of the real tools. It prints the step's output, then one line per check, and exits 0 only when every check passes. A step that is not a shell step, or an id the flow does not have, is refused with a message. Run `scf test-step --help` for all options. The temporary folders are removed at the end unless you pass `--keep`.
+
+The step does not get a push grant, repository access, the sandbox or Docker, learnings, `fail_if` or `routes`. Your own shell environment still applies, so do not run it with credentials you would not want the step to see.
 
 ### Variables
 
@@ -3780,7 +3800,7 @@ Only admins see the Watchers page. No watcher name or status shows anywhere else
 - **Variables.** The form shows one field per variable the chosen flow describes, with its label, help and default (as the placeholder): a number field with its range, a switch, a text box, a list or a choice. Changing the flow changes the fields. A field left at its default is not stored. Variables the flow does not describe go in the box "Variables for each run", one `name=value` per line; a described variable typed there moves to its field when the form opens. `agent_env` is a list of `KEY=value` pairs and may hold secrets.
 - **Edit, enable, disable, delete.** These change the watcher at once. Options the form does not show are kept when you edit. If the server refuses a change, its sentence is shown as it is.
 - **One watcher.** The list is compact: the id (a link to `#/watchers/<id>`, crumbs **Administration › Watchers › <id>**), the state mark, what it does, the last successful check and a problem line. The watcher's page has the next steps, notes, error details and recent activity; for the monitor also the bug-story switch and the findings. **Check now**, **Edit** and **Enable** or **Disable** are together; **Delete** is alone in a **Danger** group. List rows have no Delete button.
-- **The monitor** stays on the page, under "The Foundry itself", and is still saved in `config.yaml`. If only the monitor cannot be loaded, the watchers are still shown and the monitor card says so, with **Retry**.
+- **The monitor** stays on the page, under "The Foundry itself". The built-in monitor is marked **built in**, has no **Delete**, and is saved in `config.yaml` only once you edit it; turn it off with `monitor.enabled` on the Problems page. A monitor you added to `config.yaml` is still saved there. If only the monitor cannot be loaded, the watchers are still shown and the monitor card says so, with **Retry**.
 - **While it works.** The page shows a grey skeleton while it loads. **Check now** shows "Checking…" next to its own button. **Delete** asks first in a dialog. If a reload fails, the list stays and a line says when it was last updated, with **Retry**. The same holds for Users and Problems.
 - **From config.yaml.** A watcher that is still in `config.yaml` (for example while there is no admin account, or at the connection limit) shows read-only with a note, and **Check now**. A watcher whose repository is gone can only be deleted.
 
@@ -3822,15 +3842,57 @@ When the server starts after the update, every watcher in `config.yaml` except t
 
 The watchers are kept in `repo-watchers.json` in the data folder.
 
+### GitHub CI on develop and main
+
+For every repository with an enabled **issues** watcher on GitHub, the Foundry reads the newest finished GitHub Actions runs of the `develop` and `main` branches. Local projects are not read. You need no setting for this.
+
+- **How often.** At most once every 15 minutes per repository, however many watchers it has. The read runs at the next watcher check after that wait. A quiet repository costs two requests per read, one per branch. A new red workflow costs two more (its failed job and the job's log).
+- **What counts.** Runs of pull requests, and runs that were cancelled, skipped or neutral, are left out. Runs are grouped by workflow.
+- **Red.** A workflow is red on a branch when its two newest counted runs both failed, timed out or did not start. One red run is not enough.
+- **One bug story.** For each red workflow the Foundry makes one issue in the repository, titled `GitHub CI fails: <workflow> on <branch>`. It names the failing job and step and ends with the last 40 lines of the job's log (at most 4,000 characters). A third red check makes no second story. The story carries the watcher's build label, so it is built like any other story, and it starts at once when the watcher has a free slot.
+- **A story is made once.** Before the Foundry creates a story, it looks for the story's hidden marker among the repository's issues. A crash in the middle does not leave a second story behind.
+- **Closed when green.** When the newest counted run of that workflow is green on every branch the story names, the Foundry adds one comment and closes the story as completed. If you close the story while the workflow is still red, no new story is made; once it is green, the Foundry forgets the entry.
+- **A red `main` asks you.** While `main` is red for a workflow, **Your turn** shows one item, "Fix the GitHub CI workflow that fails on the main branch". There is one such item per repository and workflow, and it goes away when `main` is green again.
+- **Repair log.** Making and closing a story each write one `ci-bug-story` line, listed under **Automatic repairs** in the daily digest.
+- **The page.** The repository's page has a **GitHub CI** section: each watched branch with its red workflows, the open story with a link, and when CI was last read. It shows the stored state only, so opening the page does not call GitHub. Only the repository's owner or an admin can read it (`GET /api/repos/:id/ci`, listed in the API table of chapter 7).
+- **Text from GitHub is untrusted.** The log is cleaned and secrets are removed. Where the Foundry cannot be sure of that, the story is made without a log. Words that would add a hidden marker or a "depends on" or "blocked by" line to the story are broken up.
+- **Autonomy.** When the flow's autonomy level does not let a story be pushed, no story is made. The page shows the reason instead.
+- **Failures.** A failed read is written to the server log, and the watcher's check goes on as before. Every GitHub call has a time limit.
+- **Known limit.** When a red workflow is deleted, its story stays open until someone closes it by hand, and the `main` item stays until the workflow reports green.
+
+The state is kept in `ci-watch.json` in the data folder.
+
 ### The monitor: the Foundry checks itself
 
 The monitor is a watcher that looks at the Foundry itself and writes down what is wrong, so you
-do not have to find it. It is **off until you add it**: on the Watchers page choose **Add watcher**
-and the source **The Foundry itself**. It needs only an id and an interval. It has no repository, no
-flow and no label, only one is allowed, and only an admin can add it. It starts nothing and changes
-no run, label or file of a run; it writes its findings and, if you set `report_to`, bug stories
-(see [Bug stories](#bug-stories-from-the-monitor)). The whole loop, in one place, is in
+do not have to find it. **Every install runs one by default**: a built-in monitor, not a watcher you
+add. It checks every 5 minutes (its `every` default). If `config.yaml` names its own monitor watcher,
+that one is used instead and nothing is added. It has no repository, no flow and no label. It starts
+nothing and changes no run, label or file of a run; it writes its findings and bug stories
+(see [Bug stories](#bug-stories-from-the-monitor)). Bug stories go to `monitor.report_to` when you set
+it; otherwise to the Foundry's own repository when a connected record of it exists, with that
+record's sign-in; otherwise only the findings are shown. An install that already has a monitor
+watcher keeps its settings. An install without one gets the built-in monitor at its next start, and
+the server log says so in one line. The whole loop, in one place, is in
 [chapter 13](#13-self-repair-for-admins).
+
+#### Off, and the alarm
+
+- **Off.** Set `monitor.enabled: false` in `config.yaml`, or press **Turn the monitor off** on the
+  Problems page (a dialog asks first). The monitor then checks nothing. This is a risky setting: self-repair,
+  SLO checks and CI watching stop. Turn it on again with **Turn the monitor on** on the same page.
+- **The alarm.** An install whose monitor is off, or has not finished a check for 2 hours, shows a
+  red "Monitor" problem on the [health line](#the-health-line) and one item on
+  [Your turn](#your-turn). The 2 hours count from the last finished check, or from the server start
+  when there is none. The alarm counts 2 hours whatever the monitor's `every` is, so a monitor that
+  checks less often than every 2 hours shows the alarm between its checks. The alarm is told once per
+  outage: it stays the same across restarts (kept in `monitor-alarm.json` in the data folder) and ends
+  when the monitor works again. An item for a monitor that is off by choice can be dismissed; a silent
+  monitor's item cannot.
+- **Bug-story repository.** The built-in monitor uses the Foundry's own repository for bug stories
+  when `monitor.report_to` is not set and a connected record of that repository exists. Its sign-in is
+  that record's, not the server's `gh` login. Editing the built-in monitor on the Watchers page saves
+  `monitor.report_to_own: true`, which keeps this default; the Problems page shows it as **Bug stories to the own repository**.
 
 Each check runs these detectors. Each one reads the runs, the queue, the watchers and the server
 log; none calls an AI or GitHub.
@@ -3878,6 +3940,7 @@ monitor:
   label_mismatch: { checks: 3 }
   orphan_lock: { minutes: 10 }
   queue_stalled: { minutes: 15 }
+  wait_hours: 6   # long-wait: hours a story may wait without starting
   restart_overdue: { hours: 2 }
   monitor_blind: { minutes: 60 }
   develop_red: { failures: 2, within_hours: 24 }
@@ -3931,8 +3994,9 @@ or is wrong with its bug stories, and lists the findings and the mutes (see
 
 #### Bug stories from the monitor
 
-Set `report_to` and the monitor writes a lasting problem up as one GitHub issue, so the normal flow
-can fix it. The pages call such an issue a **bug-fix change**; this guide calls it a bug story. **Try it on a private repository first**, and read one real story before you point it
+Set `report_to` (or leave it out to use the Foundry's own connected repository, see
+[Off, and the alarm](#off-and-the-alarm)) and the monitor writes a lasting problem up as one GitHub
+issue, so the normal flow can fix it. The pages call such an issue a **bug-fix change**; this guide calls it a bug story. **Try it on a private repository first**, and read one real story before you point it
 at a public one.
 
 ```yaml
@@ -4019,9 +4083,10 @@ from `gh api rate_limit`, read at most once a minute for the server's own login 
 
 One switch stops the monitor from making bug stories. It needs no GitHub.
 
-- **Switch.** On the monitor's card on the Watchers page, the line says "Bug-fix changes: on",
-  "Bug-fix changes: off since 14:05" or "Bug-fix changes: quiet until 14:15 after the restart", and a
-  button switches them off or on. Only an admin can do this. On the command line: `scf monitor off`,
+- **Switch.** On the Problems page, and on the monitor's card on the Watchers page, the line says "Bug-fix changes: on",
+  "Bug-fix changes: off since 14:05" or "Bug-fix changes: quiet until 14:15 after the restart", and the button
+  **Switch bug-fix changes off** or **Switch bug-fix changes on** switches them. This switch leaves the monitor
+  checking; to stop the monitor itself use `monitor.enabled` (see [Off, and the alarm](#off-and-the-alarm)). Only an admin can do this. On the command line: `scf monitor off`,
   `scf monitor on` and `scf monitor status`. The commands only read and write the state file, so
   they work when the server is not running. The server reads the state at every check and again
   right before each GitHub call that makes or touches a story. The state (since when, by whom: the
@@ -4129,8 +4194,9 @@ sidebar, then **Problems** under **Operations**.
 | muted | muted by an admin (with the reason), or the story was closed as not planned |
 | gone | gone: not seen for 24 hours |
 
-- **Actions.** **Switch the monitor off** / **Switch the monitor on** (the same as on the Watchers page; while it is off
-  the monitor still records problems, but makes no bug story and writes no comment). **Mute** and
+- **Actions.** **Switch bug-fix changes off** / **Switch bug-fix changes on** (the same as on the Watchers page; while bug-fix
+  changes are off the monitor still records problems, but makes no bug story and writes no comment). **Turn the monitor off** /
+  **Turn the monitor on** switch the whole monitor (`monitor.enabled`; a confirmation asks first when you turn it off). **Mute** and
   **End mute**. **Try again** for *needs you*. **This is not a problem** mutes the finding for
   good with a reason you give; you can end it here later.
 - **Make a bug-fix change now.** For a finding that is *seen, no change yet*. It skips the waiting rules:
@@ -4147,8 +4213,8 @@ sidebar, then **Problems** under **Operations**.
   window and next action are sentences from the server, and they follow the numbers you set. Change
   a number and press **Save**; this changes the setting `monitor.<detector>` like the **Settings** page.
 - **Thresholds and settings.** The Detectors table has one number field per threshold of each
-  detector. Below the Mutes, the **Monitor settings** section holds two groups. **Bug stories**: the
-  repository (`report_to`), the limits per day and per check, the quiet time after a start and the
+  detector. Below the Mutes, the **Monitor settings** section starts with **Monitor on** (`monitor.enabled`), then holds two groups. **Bug stories**: the
+  repository (`report_to`), **Bug stories to the own repository** (`monitor.report_to_own`), the limits per day and per check, the quiet time after a start and the
   days to wait for a fix. **Circuit breaker**: the new-findings count, the time window and the
   failed fixes. Each field shows what it means, its default, its allowed range and "Takes effect at
   once". A value outside the range, a fraction where a whole number is needed, an empty number or a
@@ -4612,6 +4678,37 @@ story by itself. The prompts of these steps stay under their size limits. The se
 once in `scripts/build-flows.mjs` (`TEST_RULES`) and is generated into `flows/issue-gitflow.yaml` and
 `flows/issue-code-daily.yaml`.
 
+#### Test rules and time budget for coding steps
+
+The `implement` step and both reviews (`review_1`, `review_2`) get the same "Rules for tests" section
+as the fix steps. The reviews also check the new and changed tests against it.
+
+Before each review, the Foundry runs every new or changed test file alone and compares its time with
+the budget. This check has its own step (`test_budget_1`, `test_budget_2`) and never stops a story:
+
+- **Over the budget.** A file slower than `test_file_budget_sec` (default `20` seconds) gets a
+  medium point in the review. The fix is to make the test faster, or to add a comment line in the
+  file that starts with `test-budget:` and says why it needs the time, for example
+  `// test-budget: starts a real database once` (`#` in Python). A reason the reviewer finds clearly
+  wrong is still a point.
+- **Not checked.** When a file cannot be timed alone, the step says so in one line and the review
+  goes on. Go runs a whole package, so its files are not timed. Gradle and Maven files are timed only
+  from a new test report that names the file. Measuring stops after 3000 seconds; the files after
+  that are listed as not measured.
+- **Cost.** Each file runs once more before its review, in a test slot, so the check takes time and
+  a slot like any other test run.
+
+The settings are variables of `issue-gitflow` and `issue-code-daily`, with a label and help text on
+the settings page:
+
+- `test_rules` (default `yes`): `no` turns off the "Rules for tests" section. The time budget still
+  applies.
+- `test_file_budget_sec` (default `20`): the budget in seconds. `0` turns off the budget.
+- `propose_testing_doc` (default `yes`): when the repository has no `docs/TESTING.md`, the story
+  report shows a short template for one. `no` turns the template off.
+
+A repository that has `docs/TESTING.md` follows it where it differs from the Foundry's rules.
+
 #### A red base branch
 
 When the tests on the base branch fail, every new story would stop at the same place. The Foundry
@@ -4753,18 +4850,26 @@ them for every run and issue at `GET /api/next` (and as `next` on each run). The
   The other issue is read in this order (at most 20 reads per check): first with that repository's own
   sign-in, if it has one; then, when both repositories are under the same GitHub account or organisation
   (case is ignored), with the sign-in of this watcher's repository. The first readable issue is the answer,
-  whatever its state. A 403 or 404 means "cannot read", never "done", so the story keeps waiting. When it
+  whatever its state. A 403 or 404 means "cannot read", never "done", so the story keeps waiting, unless the issue is known to be closed (see below). When it
   is closed as not planned, the story shows in Your turn with the reason, because it will never be
   done; reopen it or take it out of **Depends on**.
   A repository with no sign-in of its own (its method is `none`) is read with the server's own access
   only when you added it and you are an admin. A `none` repository that another user or a team member
   added is never read, and neither is a non-admin's `none` repository, with any sign-in. When no way can
-  read the issue, the story waits for you. Its status comment names the issue, says it could not be read
+  read the issue and it is not known to be closed, the story waits for you. Its status comment names the issue, says it could not be read
   and which ways were tried, and gives the two ways out: give that repository a sign-in under My
   repositories, or take the line out of **Depends on** once that issue is done. A read that times out or
   fails for another reason is not taken as "no sign-in": the story keeps waiting and the next check tries
   again. Your turn shows one notice for it, not one on every check, and the notice goes away when the
   story is no longer held. The service log writes the refusal once per story and reason.
+  **Closed, but cannot be read.** When an issue cannot be read in a check but the Foundry last saw it closed
+  as completed, the story does not wait for it. That closed state comes from the last successful read of the
+  issue or from the issue list stored for its repository, whichever is newer; nothing is read to decide it.
+  The story starts, and its status comment has a **Note** line that says the issue could not be read and was
+  counted as done because it was closed when last seen (with the date). The repair log gets one
+  `unread-dependency` line. An issue closed as not planned, or last seen open, still holds the story, and so
+  does one that was not read in this check because of the limit of 20 reads: it may have been reopened. If the
+  issue was reopened and can be read again, the story holds again.
   A blocker in another repository is shown as an `owner/name#72` link to its issue on GitHub (it opens
   in a new tab), on the Work page, in the story panel, on the run page under "What happens next" and
   on the Board. A blocker in this repository is shown as `#72`, as before.
@@ -6360,7 +6465,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/blocks` | yes | no | admin | list blocks |
 | `PUT /api/blocks/:id` | yes | no | admin | save a block |
 | `DELETE /api/blocks/:id` | yes | no | admin | delete a block |
-| `POST /api/validate` | yes | no | admin | check a flow; answers `{ ok, flow }` or `{ ok: false, error, issues }` (`issues` is `[{ path, message }]`, empty for a YAML syntax error) |
+| `POST /api/validate` | yes | no | admin | check a flow; answers `{ ok, flow, warnings }` (`warnings` is `[{ path, message }]`: things that still run but look wrong) or `{ ok: false, error, issues }` (`issues` is `[{ path, message }]`, empty for a YAML syntax error) |
 | `POST /api/generate` | yes | no | admin | write a flow with AI |
 | `GET /api/queue` | yes | yes | summary | the queue (a user sees their own queued runs and how many are ahead) |
 | `GET /api/runs` | yes | yes | summary | list runs that are not archived (a user sees their own); `?archived=1` lists the archived ones; `q`, `repo`, `flow`, `status` and `since` narrow the list before the 200-run cap |
@@ -6452,6 +6557,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/repos/:id/epics` | yes | yes | summary | the epics of your repository with counts, growth, the expected finish and what holds each up, from what the watchers saved (no call to GitHub); saves the day's forecast (an admin: any repository) |
 | `GET /api/repos/:id/epics/:issue` | yes | yes | summary | one epic of your repository: its stories in build order, chains and critical path, the series per day, the pace, the median story time and the forecast per day (an admin: any repository) |
 | `POST /api/repos/:id/safe-points/restore` | yes | yes | admin | Restore a safe point of your repository (an admin: any repository): { commit, dryRun: true } answers the titles of the changes that would be taken back, what a restore does not undo and a single-use confirmation valid for 10 minutes, and changes nothing; { commit, confirm } opens one normal change (an issue with the build label, made with the owner's own GitHub sign-in) that takes the code back to that commit with new revert commits, with tests and review; nothing is pushed directly; 409 when the confirmation is used up or does not fit, the shown points changed, the commit is not a safe point or the project has no enabled issues watcher; writes one audit line |
+| `GET /api/repos/:id/ci` | yes | yes | summary | the GitHub CI of your repository as the Foundry last read it: each watched branch with its red workflows, their bug story and when CI was last read; from the stored state, no call to GitHub (an admin: any repository) |
 | `GET /api/repos/:id/safe-points` | yes | yes | summary | the safe points of your repository: the last 10 commits of its develop branch (gitflow) or main branch that a successful run or a release left green, newest first, with the time, the change titles and who started them; read from the run records, no call to GitHub, changes nothing (an admin: any repository) |
 | `POST /api/repos/:id/preview` | yes | yes | admin | start the develop version, or the version of a run that waits for your check (`version`, `runId`), of your repository (an admin: any repository) in a folder of its own; replaces a running one; answers 202 |
 | `GET /api/repos/:id/preview` | yes | yes | log | the state, URL, reason, version and redacted output of the preview of your repository (an admin: any repository) |
@@ -6533,8 +6639,8 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `POST /api/help/conversations/:id/messages` | yes | yes | inbox | ask the next question in one of your Ask Foundry conversations; the same answers as for a new one |
 | `POST /api/help/conversations/:id/retry` | yes | yes | inbox | try the failed or stopped last answer of one of your Ask Foundry conversations again; no message is added, and it counts as a turn of today |
 | `POST /api/help/conversations/:id/cancel` | yes | yes | inbox | stop the answer that is being written in one of your Ask Foundry conversations |
-| `POST /api/help/conversations/:id/actions` | yes | yes | inbox | follow an offer of an Ask Foundry reply (`message`, `offer`): the server checks again that you may open its page and answers `{type, to}`, or runs a read-only check (read it again, test the connection) and stores its result as a check message of the conversation, answering `{type, outcome, conversation}`; 404 when the thing is gone or you can no longer see it, 403 when you may not do it now, 409 when the conversation is not open, is waiting, is full, changed while the check ran, or already runs a check, 410 for a deleted conversation. Or see what an action Ask Foundry proposed in one of your answers would do (`message`, `index`): the server describes it in its own words and gives a confirmation token that works once for 5 minutes; nothing changes. 503 while Ask Foundry or its actions are switched off |
-| `POST /api/help/conversations/:id/actions/confirm` | yes | yes | inbox | carry out a previewed action with its token (`token`, `message`, `index`): the server checks the token, that the run did not change since the preview, the settings, your account and the rule of the same button on the run's page (your own runs only, an admin too), then reads the result back from the run and answers `{ outcome, stored }`; 409 for a token that is used, expired or does not fit, or a run that changed; writes an audit line |
+| `POST /api/help/conversations/:id/actions` | yes | yes | inbox | follow an offer of an Ask Foundry reply (`message`, `offer`): the server checks again that you may open its page and answers `{type, to}`, or runs a read-only check (read it again, test the connection) and stores its result as a check message of the conversation, answering `{type, outcome, conversation}`; 404 when the thing is gone or you can no longer see it, 403 when you may not do it now, 409 when the conversation is not open, is waiting, is full, changed while the check ran, or already runs a check, 410 for a deleted conversation. Or see what an action Ask Foundry proposed in one of your answers would do (`message`, `index`): the server describes it in its own words and gives a confirmation token that works once for 5 minutes; nothing changes. 503 while Ask Foundry or its actions are switched off. An action about a story (restart it, give it the go) follows the owner rule of Your turn: 404 for a story you may not act on |
+| `POST /api/help/conversations/:id/actions/confirm` | yes | yes | inbox | carry out a previewed action with its token (`token`, `message`, `index`): the server checks the token, that the run did not change since the preview, the settings, your account and the rule of the same button on the run's page (your own runs only, an admin too; for a story action the owner rule of Your turn), then reads the result back from the run or the story and answers `{ outcome, stored }`; 409 for a token that is used, expired or does not fit, or a run or story that changed; writes an audit line |
 | `POST /api/help/conversations/:id/actions/cancel` | yes | yes | inbox | drop the confirmation token of a preview (`token`); nothing changes |
 | `GET /api/help/conversations/:id/handoffs` | yes | yes | inbox | the pages you may take one answer of your Ask Foundry conversation to (`?message=`), with what each would copy; checked again for your account now; nothing is written |
 | `POST /api/help/conversations/:id/handoffs` | yes | yes | inbox | record that you took an answer of your Ask Foundry conversation to another page (`message`, `offer`, and the `page` and `fill` you saw); only the conversation changes, never the target; 409 when the offer, its page or what it copies changed |
@@ -9293,7 +9399,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf approve <run-id> [--note "…"] [--force]` / `scf reject …` | Decide on a waiting run. Refused for a closed issue, like resume |
 | `scf metrics preview [--day YYYY-MM-DD]` | Print the numbers-only shared metrics report of one UTC day (default yesterday) as JSON. It covers only the runs of accounts that are not service accounts. Nothing is sent; a note on stderr says so |
 | `scf metrics send [--day YYYY-MM-DD]` | Send the shared metrics report of one ended UTC day (default yesterday) to the receiver now (admins; for testing). Refused when nobody shares, for today or a later day, a day over 7 days old, or a day already accepted ([Shared metrics](#shared-metrics)) |
-| `scf flows` / `scf blocks` | List flows / library blocks |
+| `scf flows` / `scf blocks` | List flows (each with its warnings, if any) / library blocks |
 | `scf components [kind]` / `scf components record [kind]` | Print the version, SHA-256 and governance status (owner, risk, lifecycle, review) of each flow, policy pack, tool profile, model route set and context selector; `record` gives new hashes their version in `promotions/versions.json`. Exits 1 when a component is a problem ([Versions of the components](#versions-of-the-components)) |
 | `scf autonomy status [--json]` | Print the autonomy level of each repository and flow and its promotion gate, check by check; read-only; needs a running, signed-in server (admin) ([Promotion gate](#promotion-gate)) |
 | `scf autonomy promote <repos\|flows> <id> <to> --reason "…"` | Ask for one level more when the gate passes; prints the token the owner needs ([Change a level](#change-a-level)) |
@@ -9325,7 +9431,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf skills gate <source-id> [<suite-file>]` | Print `PASSED`, `FAILED` (with reason codes, including the effect codes), `DECISION` or `PROBLEM` per staged skill from its newest evaluation record and its newest effect record; offline and read-only; exits 1 when a skill fails or a `PROBLEM` is printed ([Score and gate an import](#score-and-gate-an-import)) |
 | `scf skills effect <source-id> <skill-id> [<suite-file>]` or `scf skills effect <id@version> [<suite-file>]` | Run the skill's sample tasks with and without the skill in the macOS sandbox and store the verdict (`helps`, `no-measurable-effect` or `harms`) under `skill-effects/`; prints `RUN`, `SKIPPED`, `EFFECT`, `STORED` lines; exits 1 on a `PROBLEM` or an interrupt ([Measure the effect of a skill](#measure-the-effect-of-a-skill)) |
 | `scf release-build init --repo <owner/name> [--write]` | Print a suggested `.factory/release-build.yaml` from the build files of a repository; `--write` opens a pull request that adds it, on the branch `release-build-recipe` ([Suggest a recipe](#suggest-a-recipe)) |
-| `scf validate <flow or file>` | Check a flow |
+| `scf validate <flow or file>` | Check a flow without running it; prints its warnings too and exits 0 when there are only warnings |
 | `scf flow-guide` | Print the flow-writing guide for AI assistants ([Let any AI write a flow](#let-any-ai-write-a-flow)) |
 | `scf watch [flow] --var github_repo=o/r [--source …] [--once]` | Run one watcher from the terminal |
 | `scf plugins` (or `scf plugins list`) | List the plugins loaded at server start, with version, module and what each registered; needs a running, signed-in server (admin) ([Plugins](#plugins)) |
@@ -10125,6 +10231,7 @@ agreed by turning on Hotfixes, the daily release or automatic demotion.
 | `label-mismatch` | fixes alone | an issue's status label does not match its newest run (major) |
 | `waiting-unlisted` | fixes alone | an open issue has a waiting label, but Needs you does not list it (minor) |
 | `held-unknown` | fixes alone | a watcher keeps a story back for no known reason (major) |
+| `long-wait` | fixes alone | a story waited longer than `wait_hours` (6) without starting; time spent waiting for a person does not count; the finding names what it waits for (minor) |
 | `dead-chain` | asks you first | open stories wait for an issue that will never be built; the owner decides (minor) |
 | `orphan-lock` | fixes alone | a lock is held by a run that is not running (major). The server frees such markers and locks itself, at start and every minute |
 | `queue-stalled` | fixes alone | jobs are queued, slots are free, and nothing starts (critical). It stays quiet while a restart or drain holds new work back on purpose; `restart-overdue` reports that wait instead |
@@ -10146,6 +10253,7 @@ agreed by turning on Hotfixes, the daily release or automatic demotion.
 | `test-suite-slow` | fixes alone | a full run of the Foundry's own tests took more than twice the median of the runs before it (major) |
 | `load-sensitive-test` | fixes alone | a test file of the Foundry failed in a full run and passed on its own (major) |
 | `detector-failed` | fixes alone | a detector crashed, so its problem is not checked (the monitor needs a fix) |
+| `ci-main-red` | asks you first | a GitHub CI workflow failed twice in a row on `main` of a watched repository (major) |
 
 The automatic repairs the Foundry does today:
 
@@ -10163,6 +10271,8 @@ The automatic repairs the Foundry does today:
 | `hotfix-merge` | fixes alone | with Hotfixes on, a bug story is merged into `main` and then into `develop`. Any other merge to `main` asks you first |
 | `rerun-detectors` | fixes alone | when a measure stands still and no detector reports it, the monitor logs the state of every detector and runs them again |
 | `retry-load-sensitive-test` | fixes alone | in a self-update, a failed test file runs again on its own, and a load-sensitive one does not fail the update |
+| `unread-dependency` | fixes alone | a dependency on an issue of another repository that cannot be read, but is known to be closed, counts as done |
+| `ci-bug-story` | fixes alone | a GitHub CI workflow that is red twice in a row on `develop` or `main` of a watched repository gets one bug story, closed again when it is green (see [GitHub CI on develop and main](#github-ci-on-develop-and-main)) |
 
 Each automatic repair writes one line to `monitor-repairs.jsonl` in the data folder when it runs: what
 it did, where, and the result (`done` or `failed`). The text is cleaned before it is written, so
@@ -10917,7 +11027,7 @@ kept only when the run is current and the evidence agrees (a run that is out of 
 Foundry's own pages disagree about, is not offered). A proposal changes nothing. An older build refuses
 this key in `config.yaml`, so take it out before you go back.
 
-**Approved actions.** With `help.actions` on, a proposed resume or cancel can be carried out through the
+**Approved actions.** With `help.actions` on, a proposed resume, cancel, restart of a story or go for a story can be carried out through the
 API (the rows of Ask Foundry in the permissions table in section 7). The server first makes a preview: the
 action, the run, what is now, what would change, the effect and whether it can be undone, and who may do
 it. It gives a confirmation that works once, for 5 minutes. Confirming checks again, at that moment: that
@@ -10948,6 +11058,13 @@ you. The run then goes on from the step you picked, and that step and the ones a
 is read back in one of these words: the run went on from that step, the resume waits in the queue, or the run
 did not start again from that step and is still as it was. Nothing is changed by picking a step; cancel the
 dialog to change nothing.
+
+**Story actions.** Ask Foundry can also act on a story (a GitHub issue, or a local story), with the actions **Restart the change** and **Give the change the go**. It offers them only for a story you may act on in **Your turn**: the owner of the story's watcher, or an administrator where the role allows it. Another account's story gets the answer "story not found", as for an unknown one.
+
+- **Restart the change** removes the watcher's labels for a failed or needs-information story (by default `Factory_ERROR` and `Factory_needs_info`), so the watcher starts it again. It is refused when the story is closed, or when it has neither label.
+- **Give the change the go** adds the watcher's build label (by default `Factory_go`; `go` on a local story). It is refused for an epic, in the preview and again when you confirm, and for a closed story or one that already has the label.
+
+Both work like the other approved actions: the preview names the story, what is now and what changes, and the confirmation works once for 5 minutes. The story's labels, state and kind are checked again at the confirmation; if any of them changed since the preview, the confirmation is refused as stale and nothing changes. The watcher uses its own GitHub sign-in only, never the server's login. The result is read back from the story, in one of these words: done, partly done (some labels changed, the rest did not), nothing changed, the story is gone, or could not be confirmed. Each confirmation is written to the audit log (`help-action`).
 
 **Reviewing a change in the drawer.** On a card that offers an action, press **Review the change**. The
 server prepares its preview, and a dialog shows six rows, in the server's words: **Action**, **Now**,

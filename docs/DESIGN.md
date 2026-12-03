@@ -2115,6 +2115,7 @@ Everything is in the data folder (`~/.spaghetti-code-foundry`):
 | `help-stats.json` | The Ask Foundry quality numbers: one row per UTC day of counts and latency buckets, no account or text (`src/help/telemetry.ts`) |
 | `telemetry/` | `events-YYYY-MM-DD.jsonl`, one value-free lifecycle event per line per UTC day (0700 folder, 0600 files); old days are removed after `telemetry.keep_days` (`src/telemetry/`) |
 | `red-base.json` | The red base branch state (`version: 1`): per repository and branch, the failing tests of the red commit, the prior commits, the fix story and a `pending` entry. Written in one synchronous step with a rename, so another repository's entry is kept; a broken file reads as no state (`src/red-base.ts`) |
+| `ci-watch.json` | The GitHub CI state (`version: 1`), keyed by repository: per workflow the red branches, the streak's first run, the branches a story names, the story (or a `pending` create or a `closing` entry), the time of the last read and any problem. Written in one synchronous step with a temporary file and a rename, so another repository's entry is kept; a file that cannot be read stops the check and is never overwritten (`src/ci-watch.ts`) |
 | `issue-states/` | One file per watched repository: open or closed for each issue with an unfinished run |
 | `issue-lists/` | One file per watched repository: the last full issue list read by the watchers (number, title, state, labels, links, dependencies; no issue text), with `readAt` and `cut`. Written atomically; removed when no watcher is left for the repository |
 | `self-update.json` | The self-update record: `pending` (an install not confirmed yet), `tested`, `retry` (a staging failure waiting for the next try: commit, tries, time, and the optional `stage` (`setup`, `install`, `build` or `test`; no `stage` means the tests of older records) and `mixed`), `failed` (with `tries` and the failing `tests` after the last try, the optional `setup` and `mixed` flags), `updated`, `reports` (up to 20 commits given up after three tries with the last one failing in the tests, each kept until its bug story exists, with `mixed`, `errors`, `nextAt` and the `story` once filed) |
@@ -2406,6 +2407,11 @@ The rule: every setting of `ConfigSchema` has a control in the interface or a re
 - Each test run has its own temporary data folder.
 - Documents are checked too: flow examples in the authoring guide must validate, and the error
   texts in the user guide must match the code.
+- **Large tests (separate).** Slow end-to-end tests in `tests/large/**/*.test.ts` run in their own
+  vitest project `large`. `npm test` does not run them. Run them before a release with
+  `npm run test:large`, which runs only that project. The project exists only when `SCF_TEST_LARGE=1`
+  is set (the script sets it), so a plain `vitest run` does not pick it up. The project has a 10-minute
+  test timeout and inherits the other shared options (setup files, global setup, retry).
 - **Browser tests (separate).** `npm run test:ui` runs Playwright specs (`tests/browser/*.spec.ts`)
   against the real server in a real browser. `npm test` does not run them and passes with no
   browser installed. Install the browser once with `npx playwright install chromium`.

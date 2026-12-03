@@ -63,6 +63,12 @@ vars:
   agent_env: ""
   auto_split_max_risk: "50"
   review_plan_label: Factory_review_plan
+  test_rules: yes
+  test_file_budget_sec: "20"
+  propose_testing_doc: yes
+  develop_branch: ""
+  reuse_test_results: yes
+  quick_test_cmd: ""
 var_info:
   github_repo: &a1
     set_by_run: true
@@ -103,6 +109,32 @@ var_info:
   review_plan_label:
     label: Review-plan label
     help: "An issue with this label always waits for a person to approve its plan. Empty: no such label."
+    kind: text
+  test_rules:
+    label: Rules for tests
+    help: The agents that write, review and fix tests follow the Foundry's test rules. The repository's docs/TESTING.md wins where it differs. no = off.
+    kind: yes_no
+  test_file_budget_sec:
+    label: Time budget per test file (seconds)
+    help: "Before each review, every new or changed test file runs alone. A file slower than this gets a review point: make it faster or give a reason. 0 = off."
+    kind: number
+    min: 0
+    max: 3600
+  propose_testing_doc:
+    label: Propose a TESTING.md
+    help: When the repository has no docs/TESTING.md, the story report shows a short template for one. no = off.
+    kind: yes_no
+  develop_branch:
+    label: Develop branch
+    help: The branch that feature branches are merged into.
+    kind: text
+  reuse_test_results:
+    label: Reuse test results
+    help: Skip a test run when the same code was already tested.
+    kind: yes_no
+  quick_test_cmd:
+    label: Quick test command
+    help: "A faster command for the checks between steps. Empty: use the test command."
     kind: text
 steps:
   - id: pull_ticket
@@ -190,6 +222,24 @@ steps:
       - Do not write documentation yet; that is a separate step.
       - Do not commit.
       - You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
+
+      Rules for tests (for every test runner):
+      Setting test_rules is `{{vars.test_rules}}`: when it is `no`, ignore every rule below except the time budget.
+      - If the repository has docs/TESTING.md, follow it; where it differs from these rules, it wins.
+      - Test the details in small unit tests (call the function: no server, process or real repository). Keep end-to-end tests few.
+      - Use fakes and a fake clock instead of real processes and fixed waits; wait for the event you expect, never for a fixed time.
+      - Build expensive setup once per file (`beforeAll`, a fixture with module or class scope), not in every test.
+      - In a test helper, don't start a new process for each call when an in-process fake works.
+      - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
+      - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
+      - A test that checks timing uses a generous limit or a fake clock.
+      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
+        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
+        If it passes alone, it is load, not code: say so and don't change the timeout.
+        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
+        each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
+        the file that starts with `test-budget:` and gives the reason.
 
       Things learned from earlier runs in this repo:
       {{learnings}}
@@ -299,14 +349,22 @@ steps:
       You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
 
       Rules for tests (for every test runner):
-      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
-        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
-        If it passes alone, it is load, not code: say so and don't change the timeout.
-        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      Setting test_rules is `{{vars.test_rules}}`: when it is `no`, ignore every rule below except the time budget.
+      - If the repository has docs/TESTING.md, follow it; where it differs from these rules, it wins.
+      - Test the details in small unit tests (call the function: no server, process or real repository). Keep end-to-end tests few.
+      - Use fakes and a fake clock instead of real processes and fixed waits; wait for the event you expect, never for a fixed time.
+      - Build expensive setup once per file (`beforeAll`, a fixture with module or class scope), not in every test.
       - In a test helper, don't start a new process for each call when an in-process fake works.
       - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
       - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
       - A test that checks timing uses a generous limit or a fake clock.
+      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
+        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
+        If it passes alone, it is load, not code: say so and don't change the timeout.
+        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
+        each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
+        the file that starts with `test-budget:` and gives the reason.
 
       {{steps.run_tests.output}}
 
@@ -315,6 +373,16 @@ steps:
     allow_commands:
       - images
       - project_scripts
+  - id: test_budget_1
+    type: shell
+    timeout_sec: 3600
+    description: Runs each new or changed test file alone and compares its time with the budget (test_file_budget_sec); never fails
+    run: |-
+      cmd="$FACTORY_VAR_TEST_CMD"
+      if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
+      node "$FACTORY_TOOLS/test-budget.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" || echo "time budget: not checked — the check stopped with an error"
+      exit 0
+    on_failure: review_1
   - id: review_1
     type: claude
     skill_role: reviewer
@@ -333,6 +401,32 @@ steps:
       two closing lines; its answers are not problems.
       Start each problem with [high] (wrong behaviour, data loss, security, a crash), [medium] or [low].
 
+      Check the new and changed tests against these rules:
+
+      Rules for tests (for every test runner):
+      Setting test_rules is `{{vars.test_rules}}`: when it is `no`, ignore every rule below except the time budget.
+      - If the repository has docs/TESTING.md, follow it; where it differs from these rules, it wins.
+      - Test the details in small unit tests (call the function: no server, process or real repository). Keep end-to-end tests few.
+      - Use fakes and a fake clock instead of real processes and fixed waits; wait for the event you expect, never for a fixed time.
+      - Build expensive setup once per file (`beforeAll`, a fixture with module or class scope), not in every test.
+      - In a test helper, don't start a new process for each call when an in-process fake works.
+      - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
+      - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
+      - A test that checks timing uses a generous limit or a fake clock.
+      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
+        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
+        If it passes alone, it is load, not code: say so and don't change the timeout.
+        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
+        each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
+        the file that starts with `test-budget:` and gives the reason.
+
+      Time of each new or changed test file, run alone (the time budget):
+      {{steps.test_budget_1.output}}
+      For every file marked OVER without a `test-budget:` reason, report a [medium] problem: ask for a faster test or a
+      comment line in the file that starts with `test-budget:` and says why it needs the time. A file with such a reason is
+      fine unless the reason is clearly wrong. A line that says something was not checked or measured is not a problem.
+
       {{steps.pull_ticket.output}}
 
       End with these two lines: SEVERITY: high | medium | low | none   (the most serious problem)
@@ -348,14 +442,22 @@ steps:
       disagree with, explain why in one line each. Keep tests passing; don't write docs yet.
 
       Rules for tests (for every test runner):
-      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
-        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
-        If it passes alone, it is load, not code: say so and don't change the timeout.
-        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      Setting test_rules is `{{vars.test_rules}}`: when it is `no`, ignore every rule below except the time budget.
+      - If the repository has docs/TESTING.md, follow it; where it differs from these rules, it wins.
+      - Test the details in small unit tests (call the function: no server, process or real repository). Keep end-to-end tests few.
+      - Use fakes and a fake clock instead of real processes and fixed waits; wait for the event you expect, never for a fixed time.
+      - Build expensive setup once per file (`beforeAll`, a fixture with module or class scope), not in every test.
       - In a test helper, don't start a new process for each call when an in-process fake works.
       - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
       - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
       - A test that checks timing uses a generous limit or a fake clock.
+      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
+        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
+        If it passes alone, it is load, not code: say so and don't change the timeout.
+        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
+        each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
+        the file that starts with `test-budget:` and gives the reason.
 
       {{steps.review_1.output}}
 
@@ -425,14 +527,22 @@ steps:
       You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
 
       Rules for tests (for every test runner):
-      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
-        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
-        If it passes alone, it is load, not code: say so and don't change the timeout.
-        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      Setting test_rules is `{{vars.test_rules}}`: when it is `no`, ignore every rule below except the time budget.
+      - If the repository has docs/TESTING.md, follow it; where it differs from these rules, it wins.
+      - Test the details in small unit tests (call the function: no server, process or real repository). Keep end-to-end tests few.
+      - Use fakes and a fake clock instead of real processes and fixed waits; wait for the event you expect, never for a fixed time.
+      - Build expensive setup once per file (`beforeAll`, a fixture with module or class scope), not in every test.
       - In a test helper, don't start a new process for each call when an in-process fake works.
       - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
       - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
       - A test that checks timing uses a generous limit or a fake clock.
+      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
+        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
+        If it passes alone, it is load, not code: say so and don't change the timeout.
+        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
+        each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
+        the file that starts with `test-budget:` and gives the reason.
 
       {{steps.run_tests_1.output}}
 
@@ -441,6 +551,16 @@ steps:
     allow_commands:
       - images
       - project_scripts
+  - id: test_budget_2
+    type: shell
+    timeout_sec: 3600
+    description: Runs each new or changed test file alone and compares its time with the budget (test_file_budget_sec); never fails
+    run: |-
+      cmd="$FACTORY_VAR_TEST_CMD"
+      if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
+      node "$FACTORY_TOOLS/test-budget.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" || echo "time budget: not checked — the check stopped with an error"
+      exit 0
+    on_failure: review_2
   - id: review_2
     type: claude
     skill_role: reviewer
@@ -459,6 +579,32 @@ steps:
       two closing lines; its answers are not problems.
       Start each problem with [high] (wrong behaviour, data loss, security, a crash), [medium] or [low].
 
+      Check the new and changed tests against these rules:
+
+      Rules for tests (for every test runner):
+      Setting test_rules is `{{vars.test_rules}}`: when it is `no`, ignore every rule below except the time budget.
+      - If the repository has docs/TESTING.md, follow it; where it differs from these rules, it wins.
+      - Test the details in small unit tests (call the function: no server, process or real repository). Keep end-to-end tests few.
+      - Use fakes and a fake clock instead of real processes and fixed waits; wait for the event you expect, never for a fixed time.
+      - Build expensive setup once per file (`beforeAll`, a fixture with module or class scope), not in every test.
+      - In a test helper, don't start a new process for each call when an in-process fake works.
+      - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
+      - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
+      - A test that checks timing uses a generous limit or a fake clock.
+      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
+        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
+        If it passes alone, it is load, not code: say so and don't change the timeout.
+        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
+        each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
+        the file that starts with `test-budget:` and gives the reason.
+
+      Time of each new or changed test file, run alone (the time budget):
+      {{steps.test_budget_2.output}}
+      For every file marked OVER without a `test-budget:` reason, report a [medium] problem: ask for a faster test or a
+      comment line in the file that starts with `test-budget:` and says why it needs the time. A file with such a reason is
+      fine unless the reason is clearly wrong. A line that says something was not checked or measured is not a problem.
+
       {{steps.pull_ticket.output}}
 
       End with these two lines: SEVERITY: high | medium | low | none   (the most serious problem)
@@ -474,14 +620,22 @@ steps:
       disagree with, explain why in one line each. Keep tests passing; don't write docs yet.
 
       Rules for tests (for every test runner):
-      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
-        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
-        If it passes alone, it is load, not code: say so and don't change the timeout.
-        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      Setting test_rules is `{{vars.test_rules}}`: when it is `no`, ignore every rule below except the time budget.
+      - If the repository has docs/TESTING.md, follow it; where it differs from these rules, it wins.
+      - Test the details in small unit tests (call the function: no server, process or real repository). Keep end-to-end tests few.
+      - Use fakes and a fake clock instead of real processes and fixed waits; wait for the event you expect, never for a fixed time.
+      - Build expensive setup once per file (`beforeAll`, a fixture with module or class scope), not in every test.
       - In a test helper, don't start a new process for each call when an in-process fake works.
       - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
       - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
       - A test that checks timing uses a generous limit or a fake clock.
+      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
+        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
+        If it passes alone, it is load, not code: say so and don't change the timeout.
+        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
+        each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
+        the file that starts with `test-budget:` and gives the reason.
 
       {{steps.review_2.output}}
 
@@ -551,14 +705,22 @@ steps:
       You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
 
       Rules for tests (for every test runner):
-      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
-        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
-        If it passes alone, it is load, not code: say so and don't change the timeout.
-        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      Setting test_rules is `{{vars.test_rules}}`: when it is `no`, ignore every rule below except the time budget.
+      - If the repository has docs/TESTING.md, follow it; where it differs from these rules, it wins.
+      - Test the details in small unit tests (call the function: no server, process or real repository). Keep end-to-end tests few.
+      - Use fakes and a fake clock instead of real processes and fixed waits; wait for the event you expect, never for a fixed time.
+      - Build expensive setup once per file (`beforeAll`, a fixture with module or class scope), not in every test.
       - In a test helper, don't start a new process for each call when an in-process fake works.
       - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
       - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
       - A test that checks timing uses a generous limit or a fake clock.
+      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
+        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
+        If it passes alone, it is load, not code: say so and don't change the timeout.
+        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
+        each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
+        the file that starts with `test-budget:` and gives the reason.
 
       {{steps.run_tests_2.output}}
 
@@ -735,6 +897,7 @@ steps:
         [ -n "$FACTORY_OUT_REVIEW_2" ] && echo "- round 2: $(verdict "$FACTORY_OUT_REVIEW_2")"
         echo; echo "### Tests"; echo '```'; cat "{{run.dir}}/last-tests.txt"; echo '```'
         [ -s "{{run.dir}}/baseline-note.md" ] && { echo; cat "{{run.dir}}/baseline-note.md"; }
+        [ -s "{{run.dir}}/testing-note.md" ] && { echo; cat "{{run.dir}}/testing-note.md"; }
         echo; echo "### Files changed"; echo '```'; git show --stat --format= HEAD | tail -40; echo '```'
         echo; echo "_This goes to main with the release pull request._"
         echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID -->"; } \

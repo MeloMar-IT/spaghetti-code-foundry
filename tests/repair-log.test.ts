@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { autonomyLowered, bugStoryFixFailed, bugStoryMade, dependencyCountedDone, digestRepairLines, hotfixMergeRepair, labelCorrected, olderRepairFile, recordRepair, repairFile, repairsSince, resetRepairMemory, retryRepair, safeRestartRepair, serviceNotStarted, serviceStarted, type RepairEntry, type RepairInput } from "../src/monitor/repair-log.js";
+import { autonomyLowered, bugStoryFixFailed, bugStoryMade, dependencyCountedDone, digestRepairLines, hotfixMergeRepair, labelCorrected, olderRepairFile, recordRepair, repairFile, repairsSince, resetRepairMemory, retryRepair, safeRestartRepair, serviceNotStarted, serviceStarted, unreadDependencyCountedDone, type RepairEntry,type RepairInput } from "../src/monitor/repair-log.js";
 import { isRepairName, REPAIR_NAMES, REPAIRS, type RepairName } from "../src/monitor/repairs.js";
 
 // Unit tests of the repair log: a temporary folder, no server, no child process.
@@ -150,6 +150,8 @@ describe("the entry of each repair", () => {
     expect(safeRestartRepair(undefined, "t").what).toBe("server restarted once no run was active");
     expect(labelCorrected({ repo: "acme/app", issue: 4, label: undefined, runId: "r", at: "t" }, "failed")).toMatchObject({ repair: "correct-labels", result: "failed", what: "label of #4 could not be set to no status label to match its newest run" });
     expect(dependencyCountedDone({ repo: "acme/app", issue: 6, dependency: "#4" })).toMatchObject({ repair: "completed-dependency", result: "done" });
+    expect(unreadDependencyCountedDone({ repo: "acme/app", issue: 6, dependency: "acme/Lib#4", seen: "2026-12-01T10:00:00Z" }))
+      .toMatchObject({ repair: "unread-dependency", result: "done", key: "unread-dependency|acme/app|6|acme/lib#4", what: expect.stringContaining("(2026-12-01)") });
   });
 
   it("tells a hotfix merge that landed from one that could not", () => {

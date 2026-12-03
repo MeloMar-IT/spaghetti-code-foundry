@@ -25,10 +25,10 @@ beforeAll(() => {
   process.env.AREA_LOCK_POLL_MS = "100";
 });
 
-// The steps of a plain story, as they were before the test tiers.
+// The steps of a plain story: the test tiers add none; the time budget of the test files is measured before the review.
 const TODAY_IDS = [
   "pull_ticket", "feature_branch", "baseline_tests", "plan", "plan_review", "size_gate", "risk_gate", "close_parts", "claim_areas",
-  "implement", "guard", "run_tests", "review_1", "docs", "final_guard", "commit", "push_feature",
+  "implement", "guard", "run_tests", "test_budget_1", "review_1", "docs", "final_guard", "commit", "push_feature",
   "pretest_merge", "pretest_tests", "merge_develop", "test_develop", "push_develop", "report",
 ];
 
@@ -451,6 +451,16 @@ describe("gitflow pipeline", () => {
     const merged = gh.remoteGit("show", "develop:feature.txt");
     expect(merged).toContain("implemented #5 by the earlier run");
     expect(merged).toContain("other work that landed on develop");
+  });
+
+  it("lets the conflict step make the flows again, and tells it how to edit and test", () => {
+    const step = loadFlow("issue-gitflow", gh.tmp).flow.steps.find((x) => x.id === "resolve_conflicts");
+    if (step?.type !== "claude") throw new Error("resolve_conflicts is not a claude step");
+    expect(step.allowed_tools).toContain("Bash(npm run flows)");
+    // Only that one script: no other script, no interpreter, no sed.
+    expect(step.allowed_tools!.filter((t) => t.startsWith("Bash(") && !t.startsWith("Bash(git "))).toEqual(["Bash(npm run flows)"]);
+    expect(step.prompt).toContain("npm run flows");
+    expect(step.prompt).toContain("npm test -- <file>");
   });
 
   it("does not lock docs or whole test folders", () => {

@@ -1,5 +1,6 @@
 import { auditAction, type EventAction } from "../auth/audit.js";
 import type { User } from "../auth/users.js";
+import type { WatcherConfig } from "../config.js";
 import { canWrite, commentsAfter, ghActsAsApp, ghLogin, isBot, mayWrite, repoPermission, withGhEnv } from "../github.js";
 import { createHash } from "node:crypto";
 import { isLocalRepoName, isStoryRepoName, storeFor } from "../stories/store.js";
@@ -69,7 +70,12 @@ export const opaqueKey = (key: string) => "m-" + createHash("sha256").update(key
  */
 export function mayActOn(ctx: ApiContext, item: Pick<TurnItem, "watcher">, user: Pick<User, "id">, admin: boolean): boolean {
   if (admin) return true;
-  const cfg = ctx.watchers.tracked().find((t) => t.watcher.id === item.watcher)?.watcher;
+  return ownsWatcher(ctx, ctx.watchers.tracked().find((t) => t.watcher.id === item.watcher)?.watcher, user, false);
+}
+
+/** The same rule for a watcher's settings (also for one that does not run now). */
+export function ownsWatcher(ctx: ApiContext, cfg: WatcherConfig | undefined, user: Pick<User, "id">, admin: boolean): boolean {
+  if (admin) return true;
   if (!cfg || cfg.repoId === undefined || !cfg.ownerId || cfg.ownerId !== user.id) return false;
   if (isLocalRepoName(cfg.github_repo)) return true;
   try {
