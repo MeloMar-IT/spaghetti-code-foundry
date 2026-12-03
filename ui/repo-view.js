@@ -1,4 +1,5 @@
 import { api } from "./api.js";
+import { plainServerText } from "./change-words.js";
 import { h, mount, timeAgo } from "./dom.js";
 import { splitHash } from "./filters.js";
 import { card } from "./kit/display.js";
@@ -203,8 +204,8 @@ function ciPart(id) {
       : null;
     return h("div", { class: "status bad" },
       `${r.workflow} fails since ${timeAgo(r.since)}`,
-      story ? [" · bug story ", story] : null,
-      r.problem ? h("div", { class: "muted" }, r.problem) : null);
+      story ? [" · bug-fix change ", story] : null,
+      r.problem ? h("div", { class: "muted" }, plainServerText(r.problem)) : null);
   };
   const draw = (v) => {
     const again = h("button", { type: "button", onClick: reload }, "Read again");

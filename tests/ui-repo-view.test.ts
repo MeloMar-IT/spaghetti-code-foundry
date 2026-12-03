@@ -651,7 +651,7 @@ describe("the GitHub CI section", () => {
     await show(rec());
     await settle();
     const text = section("github-ci").textContent;
-    for (const part of ["develop", "Build fails since", "#12", "No story could be made.", "main", "No red workflow", "CI last read"]) expect(text).toContain(part);
+    for (const part of ["develop", "Build fails since", "bug-fix change #12", "No change could be made.", "main", "No red workflow", "CI last read"]) expect(text).toContain(part);
     expect(links()[0]!.attrs.href).toBe("https://github.com/acme/app/issues/12");
   });
 
