@@ -6662,6 +6662,58 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/help/usage` | yes | no | admin | Ask Foundry for administrators: whether it is on, the provider and model that answer (or why none can), the limits, the rollout stage (off, paused, administrators, pilot, everyone), what runs and waits now, turns, failures, cost and tokens per account and day, and the quality numbers (daily counts of answers, failures, limits, sources, votes and latency buckets, with no account); no question and no answer |
 
 
+### Risky paths and chain tests
+
+A repository can mark its risky areas in `.claude-factory/config.yaml`. An area names the folders or
+files it covers and the test files (chain tests) that must really run when a change touches it:
+
+```yaml
+risky_paths:
+  - name: queue
+    paths: [src/queue/]
+    chain_tests: [tests/repo-watchers-run.test.ts]
+```
+
+- `name` is lowercase letters, digits and `-` (40 characters at most), and unique.
+- `paths` are repository paths (a prefix may end in `/`). `chain_tests` are test files. An area has at
+  most 50 paths and 20 chain tests; a file has at most 30 areas.
+- A value that is unsafe (for example `..` or an absolute path), a duplicate name and an unknown field
+  are refused. The error names the field, never the value.
+- Without `risky_paths`, there are no risky areas: the check says `RISKY: none` and runs no test.
+
+The check is `tools/risky-check.mjs`. Run it in the top folder of the repository:
+`node tools/risky-check.mjs <run-dir> <slots-dir> <test-cmd>`. No flow calls it yet.
+
+**Which areas are required.** The areas are the union of the config at the story's base (the merge
+base with the develop, main or default branch), at `HEAD` and in the working tree. Removing an area or
+a chain test, even in an earlier commit of the story branch, does not remove it. An invalid config at
+the base or at `HEAD` fails the check; an invalid working-tree config does not pass it.
+
+**Which files changed.** Every file since the base counts: committed, staged, unstaged and untracked
+files. Renames are shown as a delete and an add, so moving a file out of a risky path counts.
+
+**What counts as proof.** A chain test passes only when a report written by this run names it, with at
+least one passed case and no failed case. An exit code of 0 alone, a file that exists, zero tests, all
+tests skipped, or a file the runner left out does not count. There is no "covered by the full suite".
+Vitest, Jest, pytest, Maven, Gradle and Go are handled. Go runs with `-count=1`, so a cached result
+cannot count. A runner that cannot give this proof ends with `RISKY: cannot-check`.
+
+**Time.** One deadline covers all the test-slot waits and test runs: `FACTORY_RISKY_CHECK_SEC`
+(seconds, 1 to 7200, default 3000). When no slot is free or the deadline ends, the check says
+`cannot-check`. This is not a failed test, so it does not start a code-fix round.
+
+**Report.** The check writes `risky-check.json` in the run folder after each result, so an interrupted
+run keeps the finished results. A rerun starts clean. If the report cannot be written and read back,
+the check does not print `RISKY: ok`.
+
+The last line of the output is one of these, with the exit code in brackets:
+
+- `RISKY: none` (0): no risky area is touched.
+- `RISKY: ok` (0): every required chain test has proof.
+- `RISKY: missing` (1): a required chain test has no proof from this run.
+- `RISKY: cannot-check` (3): the check could not give proof, for example no slot, the deadline ended,
+  or the runner cannot report it.
+
 ### Automatic skills
 
 Skills are on by default. For the shipped flows nobody has to set anything up: the Foundry picks the skills, checks them, locks them and loads them. It never installs, downloads or grants anything. This part gives the whole picture and links to the sections below for the detail.
