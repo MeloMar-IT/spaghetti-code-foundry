@@ -36,6 +36,7 @@ import { buildStamp, restartForNewSupervisor, restartOnNewBuild, supervisorCode,
 import { startSupervisor } from "./supervisor-start.js";
 import { confirmStart, startAwaitsConfirm } from "./self-update-state.js";
 import { SelfUpdater } from "./self-update.js";
+import { envSummary, selfUpdateEnv, updaterEnvOptions } from "./self-update-env.js";
 import { configuredTestSlots, watcherTestCmds } from "./self-update-tests.js";
 import { stuckRuns } from "./server/stuck-runs.js";
 import { withSignal } from "./release/git.js";
@@ -588,7 +589,13 @@ async function main(argv: string[]): Promise<number> {
         ctx.scheduler.drain();
         // the watchers keep running (holds stay fresh, Retry works); nothing they queue starts before the restart
       };
+      // for tests and rehearsals: only the environment of the person who starts the server can set these
+      const suEnv = selfUpdateEnv();
+      for (const problem of suEnv.problems) log(`self-update: ${problem}`);
+      const suSummary = envSummary(suEnv);
+      if (suSummary) log(`self-update: ${suSummary}`);
       const updater = new SelfUpdater({
+        ...updaterEnvOptions(suEnv, () => ctx.config().self_update.repo),
         config: () => ctx.config().self_update,
         idle: queueIdle,
         drain,
