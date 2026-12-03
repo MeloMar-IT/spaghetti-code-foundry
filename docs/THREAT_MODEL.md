@@ -527,6 +527,18 @@ Ask Foundry can restart a story and give it the go (`restart-story` and `go-stor
 - **Read back, not assumed.** The story is read again after the write, and the result is `done`, `partly` (some of the labels changed, others not), `not-done`, `missing` or `unconfirmed`. A local write that fails after the file was saved is read back too. The audit line `help-action` records each confirmation.
 - **Remaining risk.** The asker's rights decide only whether Ask Foundry may ask for the change; the change itself is made with the watcher's sign-in, which may have more rights than the asker. A removed build label does not undo work that has already started. `go-story` starts a build when a slot is free, and that build costs money, as it does when the label is added by hand.
 
+## Ask Foundry retry with a hint (#1107)
+
+Ask Foundry can retry a failed story with a hint the asker writes (`retry-hint`, `src/server/help-story-hint.ts`, `src/server/story-retry.ts`, `src/server/turn-actions.ts`, `src/help/contract.ts`, `src/help/turn.ts`, `src/help/grants.ts`). The comment and label writes are shared with the run page's **Retry with a hint**, so both post the same text.
+
+- **The asker's text, never the model's.** The hint comes only from the asker, typed in the preview. The model is told never to write it (`src/help/turn.ts`), and the preview without a text asks for one. The text is not kept on the server: the confirmation binds to it by its SHA-256 (`textDigest`, `src/help/grants.ts`), so a changed or missing text does not fit the token and is refused.
+- **Same checks as the run page.** The hint is refused when it is empty, longer than 60,000 characters, or holds a Foundry marker (`badText`), and when the asker's name holds a marker. The comment is composed with `composeComment("retry_hint")`, the same text as the run page.
+- **Only stories the asker may act on, with the watcher's sign-in.** The checks of the other story actions apply (see "Ask Foundry story actions (#1105)" above), and the comment and label are written with the watcher's sign-in only. The closed-issue check and the failed-label check run at the preview and again at the confirmation.
+- **No double post.** Before every post the story's comments are read for the same hint (`hintOnStory`), not the server's memory, so a second confirmation, a restart of the server or a retry after a partial failure does not post it twice. A local story checks the same under its own lock (`guard` in `LocalStore.comment`), and the label is removed under that lock too.
+- **Partial failure is reported.** If the comment is posted and the label is not removed (or the reverse), the read-back says so: `partly`, with what was posted and whether the label is still there. If a post fails and the story cannot tell whether it landed, the result is `unconfirmed`. Each GitHub call has a limit of 15 seconds.
+- **Refused stale, and busy.** A story that changed since the preview (labels, state or kind) gives 409 `stale` and nothing changes. A second confirmation for the same story while one runs is refused.
+- **Remaining risk.** The hint is posted as the asker typed it, on the story, where anyone who can read the issue sees it. It is not checked for secrets or personal data the way a question to the model is (see "Secrets and copied text" in the user guide), so the asker must not type a secret into it. The asker's rights decide only whether the retry may be asked; the post uses the watcher's sign-in, which may have more rights than the asker. Removing the failed label does not undo work that has already started.
+
 ## Open findings
 
 Issues are filed without the label `Factory_go`. In this build `gh` was not available, so the

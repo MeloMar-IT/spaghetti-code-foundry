@@ -91,6 +91,15 @@ describe("reviewing a change: the model", () => {
     expect(e.layout.outcomes).toHaveLength(1);
   });
 
+  it("knows which preview waits for a text, and shows the text as the person typed it", () => {
+    const preview = { action: "retry-hint", needsText: true, about: { kind: "story", repo: "acme/app", issue: 12 } };
+    expect(m.textAsk({ preview })).toMatchObject({ title: "Write a hint", row: "Your hint", max: 60_000 });
+    for (const no of [null, { token: "t", preview }, { preview: { ...preview, needsText: false } }, { preview: { ...preview, action: "go-story" } }, { preview: { ...preview, action: "toString" } }]) expect(m.textAsk(no)).toBeNull();
+    const rows = m.previewRows({ ...preview, needsText: undefined, text: "Read the story first." });
+    expect(rows).toHaveLength(7);
+    expect(rows[6]).toEqual({ label: "Your hint", text: "Read the story first." });
+  });
+
   it("names the story of a story action: card, preview, outcome and 404", () => {
     const about = { kind: "story", repo: "acme/app", issue: 12 };
     expect(cards(reply({ actions: [act({ id: "go-story", title: "Give the change the go", about })] }))[0]).toMatchObject({ act: 0, note: m.ACT_NOTE });

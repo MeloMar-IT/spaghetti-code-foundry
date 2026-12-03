@@ -374,8 +374,9 @@ export class LocalStore implements StoryStore {
   async setLabels(issue: number, add: string | undefined, remove: string[], timeoutMs?: number, guard?: (story: LocalStoryFacts) => void): Promise<void> {
     await this.write(issue, "labels", { timeoutMs }, (s) => { guard?.(factsOf(s)); return { story: withLabels(s, add, remove), out: undefined }; });
   }
-  async comment(issue: number, body: string, timeoutMs?: number): Promise<string | undefined> {
-    const r = await this.write(issue, "comment", { timeoutMs }, (s, now) => this.addComment(s, now, body));
+  /** `guard` as in `setLabels`. */
+  async comment(issue: number, body: string, timeoutMs?: number, guard?: (story: LocalStoryFacts) => void): Promise<string | undefined> {
+    const r = await this.write(issue, "comment", { timeoutMs }, (s, now) => { guard?.(factsOf(s)); return this.addComment(s, now, body); });
     return r.out;
   }
   private addComment(s: FileStory, now: string, body: string): { story: FileStory; out: string } {
