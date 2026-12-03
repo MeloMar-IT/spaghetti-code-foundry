@@ -21,7 +21,11 @@ const swap = (text, from, to) => {
   return text.replace(from, () => to);
 };
 // How every test step runs the tests: in a test slot, under the silence watchdog (tools/test-env silence).
-const RUN_TESTS = 'node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?';
+// test-slot records the run for the run page: "full" for the whole suite (`$suite`, when the step set it), "below" for less.
+const RUN_TESTS = 'FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?';
+
+// A step that takes an earlier pass records that too (see TEST_RUNS_FILE in src/steps/slot-waits.ts).
+const MARK_REUSED = '[ -z "$FACTORY_TEST_SLOT_WAIT_DIR" ] || { echo reused >> "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs"; } 2>/dev/null || true';
 
 // How each variable of a shipped flow shows in a form (see var_info in docs/FLOW_AUTHORING.md). Shared by name.
 const RUN_SET = { set_by_run: true };
@@ -59,6 +63,9 @@ const VAR_INFO = {
   forbidden_paths: { label: "Forbidden paths", help: "Paths the agents must not change. Separate paths with spaces.", kind: "list", separator: "space" },
   docs_required: { label: "Required docs", help: "Files that must be updated with every change. Separate files with spaces.", kind: "list", separator: "space" },
   union_merge_files: { label: "Union-merge files", help: "Files where merges keep both sides, such as a changelog. Separate files with spaces.", kind: "list", separator: "space" },
+  test_rules: { label: "Rules for tests", help: "The agents that write, review and fix tests follow the Foundry's test rules. The repository's docs/TESTING.md wins where it differs. no = off.", kind: "yes_no" },
+  test_file_budget_sec: { label: "Time budget per test file (seconds)", help: "Before each review, every new or changed test file runs alone. A file slower than this gets a review point: make it faster or give a reason. 0 = off.", kind: "number", min: 0, max: 3600 },
+  propose_testing_doc: { label: "Propose a TESTING.md", help: "When the repository has no docs/TESTING.md, the story report shows a short template for one. no = off.", kind: "yes_no" },
   agent_env: { label: "Agent environment", help: "Environment variables for the agent steps, as KEY=value, one per line. A semicolon also separates them.", kind: "list", separator: "line" },
 };
 // The var_info of a shipped flow: one entry per variable; a variable without a description is an error.
@@ -433,14 +440,22 @@ const RUN_HINT = "You may run the build and the tests yourself (e.g. `./gradlew 
 // Lessons from this repository's own test suite (#979, #981, #982, #985, #923), for fix agents in every repository.
 const TEST_RULES = [
   "Rules for tests (for every test runner):",
-  "- Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,",
-  "  `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).",
-  "  If it passes alone, it is load, not code: say so and don't change the timeout.",
-  "  If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.",
+  "Setting test_rules is `{{vars.test_rules}}`: when it is `no`, ignore every rule below except the time budget.",
+  "- If the repository has docs/TESTING.md, follow it; where it differs from these rules, it wins.",
+  "- Test the details in small unit tests (call the function: no server, process or real repository). Keep end-to-end tests few.",
+  "- Use fakes and a fake clock instead of real processes and fixed waits; wait for the event you expect, never for a fixed time.",
+  "- Build expensive setup once per file (`beforeAll`, a fixture with module or class scope), not in every test.",
   "- In a test helper, don't start a new process for each call when an in-process fake works.",
   "- Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.",
   "- The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.",
   "- A test that checks timing uses a generous limit or a fake clock.",
+  "- Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,",
+  "  `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).",
+  "  If it passes alone, it is load, not code: say so and don't change the timeout.",
+  "  If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.",
+  "- Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):",
+  "  each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in",
+  "  the file that starts with `test-budget:` and gives the reason.",
 ].join("\n");
 
 // ── Label-driven pipeline: issue-plan → issue-code-daily → daily-pr ──
@@ -955,6 +970,7 @@ write("issue-plan", {
     'cmd="$FACTORY_VAR_TEST_CMD"',
     'if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi',
     'if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi',
+    'suite="$cmd"',
     REPORT_DIR,
     'marker="{{run.dir}}/tests.marker"; touch "$marker"',
     'echo "\\$ $cmd"',
@@ -1005,6 +1021,7 @@ write("issue-plan", {
     'cmd="$FACTORY_VAR_TEST_CMD"',
     'if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi',
     'if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi',
+    'suite="$cmd"',
     REPORT_DIR,
     'marker="{{run.dir}}/tests.marker"; touch "$marker"',
     // tested-v2: only runs that check the tests really ran write here (see TESTED_DIR in src/self-update-tests.ts)
@@ -1018,6 +1035,7 @@ write("issue-plan", {
     'echo "\\$ $cmd"',
     'if [ -n "$key" ] && [ -f "$passed_dir/$key" ]; then',
     '  code=0; echo "not run again: this exact code already passed these tests ($(cat "$passed_dir/$key"))"',
+    '  ' + MARK_REUSED,
     '  echo; echo "=== summary ==="; echo "result: PASSED (already tested)" | tee "{{run.dir}}/last-tests.txt"',
     'else',
     '  ' + DOCKER_UP,
@@ -1200,7 +1218,22 @@ write("issue-plan", {
       on_success: id,
     },
   ];
+  // Codex only reads, so a shell step measures the changed test files before each review. It never stops a story.
+  const testBudget = (n) => ({
+    id: `test_budget_${n}`,
+    type: "shell",
+    timeout_sec: 3600,
+    description: "Runs each new or changed test file alone and compares its time with the budget (test_file_budget_sec); never fails",
+    run: [
+      'cmd="$FACTORY_VAR_TEST_CMD"',
+      'if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi',
+      'node "$FACTORY_TOOLS/test-budget.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" || echo "time budget: not checked — the check stopped with an error"',
+      "exit 0",
+    ].join("\n"),
+    on_failure: `review_${n}`,
+  });
   const review = (n, skipTo) => [
+    testBudget(n),
     {
       id: `review_${n}`,
       type: "claude",
@@ -1216,6 +1249,16 @@ write("issue-plan", {
         "If review checks given to you ask for a checklist with one answer per item, write it too, before the",
         "two closing lines; its answers are not problems.",
         "Start each problem with [high] (wrong behaviour, data loss, security, a crash), [medium] or [low].",
+        "",
+        "Check the new and changed tests against these rules:",
+        "",
+        TEST_RULES,
+        "",
+        "Time of each new or changed test file, run alone (the time budget):",
+        `{{steps.test_budget_${n}.output}}`,
+        "For every file marked OVER without a `test-budget:` reason, report a [medium] problem: ask for a faster test or a",
+        "comment line in the file that starts with `test-budget:` and says why it needs the time. A file with such a reason is",
+        "fine unless the reason is clearly wrong. A line that says something was not checked or measured is not a problem.",
         "",
         "{{steps.pull_ticket.output}}",
         "",
@@ -1303,6 +1346,8 @@ write("issue-plan", {
         "- Do not write documentation yet; that is a separate step.",
         "- Do not commit.",
         `- ${RUN_HINT}`,
+        "",
+        TEST_RULES,
         "",
         "Things learned from earlier runs in this repo:",
         "{{learnings}}",
@@ -1424,6 +1469,7 @@ write("issue-plan", {
         '  [ -n "$FACTORY_OUT_REVIEW_2" ] && echo "- round 2: $(verdict "$FACTORY_OUT_REVIEW_2")"',
         '  echo; echo "### Tests"; echo \'```\'; cat "{{run.dir}}/last-tests.txt"; echo \'```\'',
         '  [ -s "{{run.dir}}/baseline-note.md" ] && { echo; cat "{{run.dir}}/baseline-note.md"; }',
+        '  [ -s "{{run.dir}}/testing-note.md" ] && { echo; cat "{{run.dir}}/testing-note.md"; }',
         '  echo; echo "### Files changed"; echo \'```\'; git show --stat --format= HEAD | tail -40; echo \'```\'',
         `  echo; echo "${SHIPS_DAILY}"`,
         '  echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID -->"; } \\',
@@ -1647,6 +1693,7 @@ write("issue-plan", {
       github_repo: "owner/repo", issue: "", test_cmd: "auto", branch_prefix: "factory/daily-", timezone: "Europe/Berlin",
       forbidden_paths: "", docs_required: "", risk_threshold: "75", review_plan_label: "Factory_review_plan",
       auto_split_max_risk: "50", trigger_label: "", agent_env: "",
+      test_rules: "yes", test_file_budget_sec: "20", propose_testing_doc: "yes",
     },
     steps: deliver,
   });
@@ -1765,6 +1812,9 @@ write("issue-plan", {
       github_repo: "owner/repo", issue: "", test_cmd: "auto", branch_prefix: "factory/daily-", timezone: "Europe/Berlin",
       forbidden_paths: "", docs_required: "", agent_env: "",
       auto_split_max_risk: "50", review_plan_label: "Factory_review_plan",
+      test_rules: "yes", test_file_budget_sec: "20", propose_testing_doc: "yes",
+      // read by steps shared with issue-gitflow; these values keep what the daily flow did without them
+      develop_branch: "", reuse_test_results: "yes", quick_test_cmd: "",
     },
     // A rejected split stops the run and keeps the unfinished work: the daily flow has no planner to plan again,
     // and pull_ticket → daily_branch would reset the folder and code the issue straight away.
@@ -2375,6 +2425,8 @@ write("issue-plan", {
       "where it meets the work that landed on develop. Never weaken or delete tests. Do not commit: the Foundry commits",
       "the fix on the feature branch, then merges it with the newest develop and tests again.",
       "",
+      TEST_RULES,
+      "",
       "{{steps.red_develop.output}}",
       "",
       "The end of the test output:",
@@ -2420,6 +2472,8 @@ write("issue-plan", {
     prompt: [
       "Your change is merged into develop (not pushed yet), and the tests now fail. Fix that — in your code or",
       "where it meets the work that landed on develop meanwhile. Never weaken or delete tests. Do not commit.",
+      "",
+      TEST_RULES,
       "",
       "{{steps.red_back.output}}",
       "",
@@ -2574,6 +2628,7 @@ write("issue-plan", {
       '  [ -n "$FACTORY_OUT_REVIEW_2" ] && echo "- round 2: $(verdict "$FACTORY_OUT_REVIEW_2")"',
       '  echo; echo "### Tests"; echo \'```\'; cat "{{run.dir}}/last-tests.txt"; echo \'```\'',
       '  [ -s "{{run.dir}}/baseline-note.md" ] && { echo; cat "{{run.dir}}/baseline-note.md"; }',
+      '  [ -s "{{run.dir}}/testing-note.md" ] && { echo; cat "{{run.dir}}/testing-note.md"; }',
       '  echo; echo "### Files changed"; echo \'```\'; git diff --stat "$from" "$sha" | tail -40; echo \'```\'',
       '  [ -n "$note" ] && { echo; echo "$note"; }',
       '  echo; echo "_${last}_"',
@@ -2670,7 +2725,7 @@ write("issue-plan", {
   gitflowSteps.find((x) => x.id === "approve_plan").on_success = "close_parts";
   for (const id of ["plan", "revise_plan"]) gitflowSteps.find((x) => x.id === id).max_budget_usd = 8;
   for (const x of gitflowSteps) if (["merge_develop", "resolve_conflicts", "finish_merge", "test_develop", "red_develop", "fix_develop", "commit_develop_fix"].includes(x.id)) x.jump_only = true;
-  gitflowSteps.splice(gitflowSteps.findIndex((x) => x.id === "review_2"), 0, reviewGate);
+  gitflowSteps.splice(gitflowSteps.findIndex((x) => x.id === "test_budget_2"), 0, reviewGate);
   // A local project has no pull request: the review reads the commits already on the feature branch as well as the pending changes.
   for (const x of gitflowSteps) {
     if (x.id !== "review_1" && x.id !== "review_2") continue;
@@ -2720,8 +2775,10 @@ write("issue-plan", {
       max_files: "15", max_code_lines: "800", delete_merged_branches: "yes", close_when_merged: "yes",
       revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", static_check_cmd: "auto", quick_test_cmd: "", test_slots: "2", test_silence_minutes: "20",
       hotfix_labels: "bug", hotfix_prefix: "hotfix/",
+      test_rules: "yes", test_file_budget_sec: "20", propose_testing_doc: "yes",
     },
-    steps: gitflowSteps,
+    // Each loop needs a step with its own limit (scf validate warns otherwise). 5 is the engine's default.
+    steps: gitflowSteps.map((x) => (x.id === "pull_ticket" || x.id === "force_split" ? { ...x, max_visits: x.max_visits ?? 5 } : x)),
   });
 }
 
@@ -2798,7 +2855,7 @@ write("release-daily", {
   description: "Once a day: full tests and build on develop, then one pull request develop → main that closes the merged issues",
   workspace: "empty",
   defaults: { timeout_sec: 3600 },
-  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes" },
+  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2" },
   steps: [
     clone,
     {
@@ -2858,6 +2915,7 @@ write("release-daily", {
         'marker="{{run.dir}}/tests.marker"; touch "$marker"; ok=yes',
         'timed=""; bnote=""; used=0',
         'if [ -n "$hit" ]; then echo "\\$ $cmd"; echo "not run again: this exact code already passed these tests ($hit)"',
+        MARK_REUSED,
         'else',
         CHECK_TESTS,
         // Postponed: test-slot exited 75 and never started the tests (no started file). Nothing is recorded, no CHECKS: line

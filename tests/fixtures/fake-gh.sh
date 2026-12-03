@@ -251,6 +251,18 @@ case "$1 $2" in
     esac
     echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
 esac
+# GitHub Actions (src/ci-watch.ts): "api repos/R/actions/runs?branch=B…" answers from $FAKE_GH_ACTION_RUNS (JSON {"branch": [runs]}), else no runs;
+# ".../actions/runs/<id>/jobs" answers $FAKE_GH_ACTION_JOBS (default {"jobs":[]}); ".../actions/jobs/<id>/logs" prints $FAKE_GH_JOB_LOG, else 404.
+case "$1 $2" in
+  "api repos/"*"/actions/runs?"*)
+    if [ -z "${FAKE_GH_ACTION_RUNS:-}" ]; then echo '{"total_count":0,"workflow_runs":[]}'; exit 0; fi
+    node -e 'const b=new URLSearchParams(process.argv[1].split("?")[1]).get("branch");const l=JSON.parse(process.env.FAKE_GH_ACTION_RUNS)[b]||[];console.log(JSON.stringify({total_count:l.length,workflow_runs:l}))' "$2"; exit $? ;;
+  "api repos/"*"/actions/runs/"[0-9]*"/jobs"*)
+    if [ -n "${FAKE_GH_ACTION_JOBS:-}" ]; then printf '%s\n' "$FAKE_GH_ACTION_JOBS"; else echo '{"jobs":[]}'; fi; exit 0 ;;
+  "api repos/"*"/actions/jobs/"[0-9]*"/logs")
+    if [ -z "${FAKE_GH_JOB_LOG:-}" ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
+    printf '%s\n' "$FAKE_GH_JOB_LOG"; exit 0 ;;
+esac
 # Releases. State: $FAKE_GH_LOG.releases.json, a list of { id, tag_name, draft, prerelease, created_at, body, html_url, upload_url, name, target_commitish,
 # assets: [{ id, name, size, text? }] } (a test may write it first). Calls: "api --paginate repos/R/releases?per_page=100 --jq …" (one compact JSON line per
 # release, ordered by $FAKE_GH_RELEASE_ORDER: newest (default), oldest or reverse-id), "api repos/R/releases/<id>" (404 when unknown), "api -X POST repos/R/releases

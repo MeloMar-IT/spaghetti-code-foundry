@@ -341,6 +341,7 @@ export const KIND_WORDS = {
   epic: { line: "" },
   watcher_error: { line: "" },
   monitor_stopped: { line: "" },
+  monitor_silent: { line: "" },
   watcher_stale: { line: "" },
   closed_elsewhere: { line: "" },
   issue_closed: { line: "" },

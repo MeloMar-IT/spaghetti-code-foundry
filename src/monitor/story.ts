@@ -99,6 +99,14 @@ const TEMPLATES: Record<string, Template> = {
     reproduce: ["Run the server under the supervisor with a low `server.memory_limit_mb`.", "Wait for a few memory samples: the server asks for a restart.", "With the usual limit, watch which work makes the memory grow and not come down again."],
     where: ["`src/memory-watch.ts` (the memory samples and the limit)", "`src/safe-restart.ts` (the restart at a safe moment)", "what the server keeps in memory for as long as it runs (caches, lists, timers, listeners)"],
   },
+  "ci-main-red": {
+    title: "GitHub CI fails on the main branch",
+    happened: "A GitHub CI workflow failed twice in a row on the main branch of a watched repository.",
+    effect: "What is released from main may be broken, and later changes are hard to judge while the checks are red.",
+    expected: "The GitHub CI workflows of the main branch pass.",
+    reproduce: ["Open the GitHub Actions page of the repository named on the Problems page.", "Look at the newest runs of the workflow on the main branch.", "Run the failing step on the same commit."],
+    where: ["the workflow files of the repository under `.github/workflows/`", "the code or tests that the failing step runs"],
+  },
   "develop-red": {
     title: "The tests fail after merges into develop, story after story",
     happened: "The tests on the merge with develop failed for several different stories in a row, with no passing test run between them. The merges are tested before they are pushed. So this does not show that develop alone fails, or that the same tests failed each time. The cause may be on develop, in the test environment or in the stories.",

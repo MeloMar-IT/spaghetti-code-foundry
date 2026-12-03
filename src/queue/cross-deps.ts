@@ -2,7 +2,8 @@
  * "Depends on" issues in other repositories ("owner/name#12"): which of them still hold a story. Only a GitHub repository the
  * watcher's account added to the Foundry counts. Its issue is read the repository's own way first (its sign-in, or the server's
  * own access for an admin's `none` repository). Under the same GitHub owner, the sign-in of the watcher's repository is next.
- * A non-admin's `none` repository is never read. Only a readable issue counts; every failure keeps the story held.
+ * A non-admin's `none` repository is never read. A failure keeps the story held, unless the issue is known to be closed
+ * (from the last successful read, or what the caller has stored): then it counts as done. Nothing is read for that.
  */
 import { findOwnedRepo, type RepoRecord } from "../auth/repos.js";
 import { getUser } from "../auth/users.js";
@@ -32,6 +33,14 @@ export interface CrossBlocker {
   noSignIn?: true;
 }
 
+/** A dependency of another repository that could not be read in this check but is known to be closed (not as not planned). */
+export interface UnreadDone { repo: string; issue: number; source: "last-read" | "issue-list"; at: string }
+
+/** The status-comment line for them. */
+export function unreadNote(list: readonly UnreadDone[]): string {
+  return list.map((u) => `${u.repo}#${u.issue} could not be read, so it counts as done: it was closed when the Foundry last saw it (${u.at.slice(0, 10)}).`).join(" ");
+}
+
 export interface CrossDepOptions {
   /** The watcher's repository ("owner/name"): a reference to it is not a cross reference. */
   selfRepo: string;
@@ -51,6 +60,8 @@ export interface CrossDepOptions {
   find?: (owner: string, name: string) => RepoRecord | undefined;
   read?: (repo: string, issue: number, timeoutMs: number) => Promise<RestIssue | undefined>;
   cap?: number;
+  /** What is known of an issue without reading it (the caller's stored issue list); undefined: nothing known. */
+  knownState?: (repo: string, issue: number) => { closed: boolean; at: string } | undefined;
 }
 
 /** A way to read an issue: the other repository's own way, or the sign-in of the watcher's repository. */
@@ -58,7 +69,7 @@ type Way = "own" | "story";
 type Try = { way: Way; why: string; cannotRead: boolean };
 type Readable = { kind: "ok"; rec: RepoRecord; ways: Way[] };
 type Lookup = { kind: "skip" } | { kind: "refused"; why: string; noSignIn?: true } | Readable;
-type Result = { state: CrossState; closed?: true } | { failed: string; noSignIn?: true };
+type Result = { state: CrossState; closed?: true } | { failed: string; noSignIn?: true; skipped?: true };
 type CrossRef = { repo: string; issue: number };
 
 const keyOf = (repo: string, issue: number) => `${repo.toLowerCase()}#${issue}`;
@@ -76,6 +87,10 @@ export class CrossDeps {
    */
   private refusals = new Map<string, { why: string; seen: number }>();
   private capSaid = false;
+  /** What the last successful read of each reference said, kept across checks. */
+  private lastRead = new Map<string, { closed: boolean; at: string }>();
+  /** Per story: the references of this check that count as done although they could not be read. */
+  private unread = new Map<number, UnreadDone[]>();
   /** The number of the check that runs (1 for the first). */
   private serial = 0;
   /** The check in which each reference last got a read slot (absent: never). */
@@ -96,13 +111,15 @@ export class CrossDeps {
 
   /**
    * Starts a check. `bodies` are the issues this check looks at: their references get the read slots (at most `cap`),
-   * the ones read longest ago first, so that no reference is starved by the others. Nothing is kept from earlier checks
-   * (a reopened issue holds again), except which refusals the log has told already, and a reference without a slot holds its story for this check.
+   * the ones read longest ago first, so that no reference is starved by the others. Kept from earlier checks: which refusals
+   * the log has told already, and the last successful read, which only counts when a reference cannot be read (so a reopened
+   * issue that can be read holds again). A reference without a slot is not read, so it holds its story.
    */
   startCheck(bodies: readonly { number: number; body?: string }[] = []): void {
     this.lookups.clear();
     this.results.clear();
     this.said.clear();
+    this.unread.clear();
     // Forget a refusal only when no look at it happened in the whole last check: a story found late in a check still counts.
     for (const [k, e] of this.refusals) if (e.seen < this.serial) this.refusals.delete(k);
     this.capSaid = false;
@@ -120,6 +137,7 @@ export class CrossDeps {
         if (!refs.has(k)) refs.set(k, r);
       }
     }
+    for (const k of [...this.lastRead.keys()]) if (!refs.has(k)) this.lastRead.delete(k);
     const waiting = [...refs.entries()].filter(([, r]) => this.lookup(r.repo).kind === "ok").map(([k]) => k);
     waiting.sort((a, b) => (this.lastSlot.get(a) ?? 0) - (this.lastSlot.get(b) ?? 0) || (a < b ? -1 : a > b ? 1 : 0));
     const slots = new Set(waiting.slice(0, this.cap));
@@ -135,6 +153,15 @@ export class CrossDeps {
     const refs = crossDependencies(issue.body ?? "", { markedOnly });
     const self = this.o.selfRepo.toLowerCase();
     const out: CrossBlocker[] = [];
+    const done: UnreadDone[] = [];
+    /** A reference that could not be read: true when it is known to be closed, so it holds nothing. */
+    const countsAsDone = (ref: CrossRef): boolean => {
+      const known = this.known(ref.repo, ref.issue);
+      if (!known) return false;
+      done.push(known);
+      this.once("act", `#${issue.number}: ${ref.repo}#${ref.issue} could not be read; counted as done, it was closed when last seen (${known.at.slice(0, 10)})`);
+      return true;
+    };
     for (const ref of refs) {
       if (ref.repo.toLowerCase() === self) continue;
       const name = `${ref.repo}#${ref.issue}`;
@@ -147,6 +174,7 @@ export class CrossDeps {
       }
       if (look.kind === "refused") {
         this.refuse(rk, `#${issue.number}: ${name}`, look.why);
+        if (countsAsDone(ref)) continue;
         out.push({ repo: ref.repo, issue: ref.issue, ...(look.noSignIn ? { noSignIn: true as const } : {}) });
         continue;
       }
@@ -154,17 +182,35 @@ export class CrossDeps {
       alive(); // also for a result another call read: a stopped check goes no further
       if ("failed" in r && r.noSignIn) {
         this.refuse(rk, `#${issue.number}: ${name}`, r.failed);
+        if (countsAsDone(ref)) continue;
         out.push({ repo: ref.repo, issue: ref.issue, noSignIn: true });
         continue;
       }
       this.refusals.delete(rk);
       if ("failed" in r) {
         this.once("warn", `#${issue.number}: ${name} could not be read: ${r.failed}`);
+        if (!r.skipped && countsAsDone(ref)) continue;
         out.push({ repo: ref.repo, issue: ref.issue });
       } else if (r.state === "not_planned") out.push({ repo: ref.repo, issue: ref.issue, notPlanned: true });
       else if (r.state === "open") out.push({ repo: ref.repo, issue: ref.issue });
     }
+    if (done.length) this.unread.set(issue.number, done);
+    else this.unread.delete(issue.number);
     return out;
+  }
+
+  /** The dependencies of this story counted as done in this check because they are known to be closed. */
+  unreadDone(issue: { number: number }): UnreadDone[] {
+    return this.unread.get(issue.number) ?? [];
+  }
+
+  /** The newer of the last read and the stored state, when that one says closed. */
+  private known(repo: string, issue: number): UnreadDone | undefined {
+    const read = this.lastRead.get(keyOf(repo, issue));
+    const stored = this.o.knownState?.(repo, issue);
+    const newer = !!stored && (!read || Date.parse(stored.at) > Date.parse(read.at));
+    const state = newer ? stored : read;
+    return state?.closed ? { repo, issue, source: newer ? "issue-list" : "last-read", at: state.at } : undefined;
   }
 
   /** Something only the owner can sort out: told once per story and reason, also across checks. */
@@ -226,7 +272,8 @@ export class CrossDeps {
         this.capSaid = true;
         this.o.warn(`issues of other repositories: at most ${this.cap} are read per check; the others wait for the next check`);
       }
-      p = Promise.resolve({ failed: `not read in this check: at most ${this.cap} issues of other repositories are read per check` });
+      // Not read, so it may have reopened: it holds, even when it was closed at an earlier read (#967).
+      p = Promise.resolve({ failed: `not read in this check: at most ${this.cap} issues of other repositories are read per check`, skipped: true as const });
     } else {
       p = this.readOne(look, repo, issue, alive);
     }
@@ -266,7 +313,12 @@ export class CrossDeps {
         continue;
       }
       alive();
-      if (typeof got?.state === "string") return { state: crossState(got, this.o.rule()), ...(got.state.toLowerCase() === "closed" ? { closed: true as const } : {}) };
+      if (typeof got?.state === "string") {
+        const state = crossState(got, this.o.rule());
+        const closed = got.state.toLowerCase() === "closed";
+        this.lastRead.set(keyOf(repo, issue), { closed: closed && state === "done", at: new Date().toISOString() });
+        return { state, ...(closed ? { closed: true as const } : {}) };
+      }
       failed("GitHub does not know it", true);
     }
     const why = this.failedLine(rec, tries);

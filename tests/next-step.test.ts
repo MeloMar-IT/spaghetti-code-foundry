@@ -180,6 +180,9 @@ describe("next-step records, one per kind", () => {
     ["closed_elsewhere", {}, "You", "Cancel the run if the work is no longer wanted", "#/runs/r1"],
     ["chore_late", { choreAt: "17:00", choreName: "release", choreWait: "other_chore", blockingRun: "r0" }, "Foundry", "Nothing — it continues by itself", "#/runs/r0"],
     ["monitor_stopped", { reason: "7 new findings within 60 minutes" }, "Something is wrong", "Switch bug stories on again on the Watchers page", "#/watchers"],
+    ["monitor_silent", { monitorOff: "setting" }, "Something is wrong", "Turn the monitor on again on the Problems page", "#/problems"],
+    ["monitor_silent", { monitorOff: "watcher" }, "Something is wrong", "Enable the monitor on the Watchers page", "#/watchers"],
+    ["monitor_silent", {}, "Something is wrong", "Press Check now on the monitor's page under Watchers, or restart the server", "#/watchers"],
     ["monitor_needs_you", { reason: "Runs of flow x are resumed again and again." }, "Something is wrong", "Press Try again or mute the finding on the Watchers page", "#/watchers"],
     ["watcher_stale", { lastCheck: "2026-10-01T11:20:00Z", timeZone: "UTC" }, "Something is wrong", "Press Check now on the Watchers page", "#/watchers"],
     ["running", data, "Foundry", "Nothing — it continues by itself", ISSUE],
@@ -382,7 +385,7 @@ describe("next-step records, one per kind", () => {
   });
 
   it("has a kind in the table for every kind", () => {
-    expect(new Set(cases.map((c) => c[0])).size).toBe(31);
+    expect(new Set(cases.map((c) => c[0])).size).toBe(32);
   });
 
   it("words a late schedule run by its reason", () => {

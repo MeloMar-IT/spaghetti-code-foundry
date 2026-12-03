@@ -152,8 +152,9 @@ export function stepDialog({ title, intro, steps, confirm }) {
 /** What the server read back after a confirmed change: a word, its words and what to do next. All text. */
 export function outcomeNodes(outcomes) {
   return h("div", { class: "ask-cards", "aria-label": "What the change did" }, outcomes.map((o) =>
-    h("div", { class: "ask-card ask-card-outcome", role: "group", "aria-label": `${o.title}: ${o.word}` },
+    h("div", { class: "ask-card ask-card-outcome", role: "group", "aria-label": `${o.title}${o.story ? ` (${o.story})` : ""}: ${o.word}` },
       h("div", { class: "ask-card-head" }, h("strong", {}, o.title), h("span", { class: `pill ${o.pill}` }, o.word)),
+      o.story ? h("p", { class: "ask-card-note muted" }, o.story) : null,
       h("p", { class: "ask-card-text" }, o.words),
       o.recovery ? h("p", { class: "ask-card-note muted" }, o.recovery) : null,
       o.at ? h("p", { class: "muted" }, `Read back ${timeAgo(o.at)}`) : null)));

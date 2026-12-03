@@ -67,8 +67,9 @@ describe("the command table", () => {
     const taken: Record<string, string[]> = { monitor: ["on", "off", "status"], user: ["create", "list", "password", "role", "block", "unblock", "delete"], credential: ["rotate-key", "check"], skills: ["pin", "unpin"], service: ["install", "uninstall", "status"] };
     const clash = ALL.filter((c) => taken[c.area]?.includes(c.action)).map((c) => `${c.area} ${c.action}`);
     expect(clash).toEqual([]);
-    for (const helper of ["analyst", "governor", "flaky", "limits", "blockage", "digest", "run", "resume", "approve", "reject", "clean", "serve", "ui"]) expect(ALL.some((c) => c.area === helper)).toBe(false);
+    for (const helper of ["analyst", "governor", "flaky", "limits", "blockage", "digest", "run", "resume", "approve", "reject", "clean", "serve", "ui", "test-step"]) expect(ALL.some((c) => c.area === helper)).toBe(false);
     expect(LOCAL_WORDS).toContain("flows");
+    expect(LOCAL_WORDS).toContain("test-step");
   });
 
   it("guards what a flag cannot: whole-document calls, secrets on the command line, and viewing as a user", () => {

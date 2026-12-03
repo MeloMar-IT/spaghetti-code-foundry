@@ -12,8 +12,9 @@ import { effectiveRepoWatchers, listRepoWatchers } from "./repos/watchers.js";
 import { FORCE_HINT, gateRun } from "./run-gate.js";
 import { looksLikeGithubRepo, runTarget } from "./run-target.js";
 import { listBlocks } from "./flow/blocks.js";
+import { checkFlow } from "./flow/check.js";
 import { pinBuiltinSkillsAtStart } from "./skills/registry.js";
-import { FACTORY_HOME, listFlows, loadFlow, resolveFlowPath } from "./flow/load.js";
+import { FACTORY_HOME, listFlows, loadFlow, parseFlow, resolveFlowPath } from "./flow/load.js";
 import { startServer, type ApiContext } from "./server/server.js";
 import { previewsOf } from "./server/api-preview.js";
 import { withServicesStopped } from "./services/supervisor.js";
@@ -95,6 +96,8 @@ Usage:
   scf skills releases check [<file>]          Check the release requests (default: skill-releases.yaml)
   scf skills discover [<export-file> [<file>]]   Propose skill sources from a saved Skills.sh export (never approves)
   scf validate <flow|file.yaml>                 Check a flow definition
+  scf test-step <flow> <step-id> [--var k=v] [--out step=file] [--fake-bin dir] [--expect-exit n] [--expect-file p] [--expect-run-file p]
+                                                 Run one shell step alone and check it (--help: all options)
   scf flow-guide                                 Print the flow-writing guide for AI assistants
                                                  (give it to any LLM, then ask it for a flow)
   scf new <name> [--from <flow>] [--global]      Create your own flow (copies a template)
@@ -129,10 +132,11 @@ Usage:
   scf update retry [<commit>]                    Try a failed self-update again (clears the failed mark of that commit)
   scf update mark-bad <commit>                   Mark a commit bad, so that stable installs skip it
   scf data inventory [--json]                    List what the data folder holds: kind, size, dates; and what the catalogue does not know
-  scf data export [--selection f] [--save f] [--out f] [--json]
+  scf data export [--selection f] [--save f] [--out f] [--wait minutes] [--json]
                                                  Choose what a move or backup takes along; shows count and size of each
                                                  choice and saves it as a selection file; with --out, writes a checked
-                                                 bundle (a tar file; secrets are left out)
+                                                 bundle (a tar file; secrets are left out). A running server is
+                                                 drained first: runs get --wait minutes (10), then are resumed later
   scf service install|uninstall|status        Keep \`scf serve\` running as a macOS login agent
   scf login | logout | whoami                    Sign the command line in to a running Foundry
   scf <area> <action> … [--json]                 Everything the web interface can do, as commands. Areas: runs, turn,
@@ -250,6 +254,11 @@ async function main(argv: string[]): Promise<number> {
     const code = await remoteCommand(argv, { io: terminalIo() });
     if (code !== undefined) return code;
   }
+  // Takes its own options, which the table below would refuse.
+  if (argv[0] === "test-step") {
+    const { testStepCommand } = await import("./flow/step-harness-cli.js");
+    return testStepCommand(argv.slice(1), { out: (s) => void process.stdout.write(s + "\n"), err: (s) => void process.stderr.write(s + "\n") });
+  }
   // `auth set-token` takes nothing: refused before anything is parsed, read or asked, also for an unknown option or --help.
   if (argv[0] === "auth" && argv[1] === "set-token" && argv.length > 2) throw new Error((await import("./auth/ai-token-cli.js")).AUTH_USAGE);
   const { values, positionals } = parseArgs({
@@ -316,6 +325,7 @@ async function main(argv: string[]): Promise<number> {
       selection: { type: "string" },
       save: { type: "string" },
       out: { type: "string" },
+      wait: { type: "string" },
       simple: { type: "boolean" },
       need: { type: "string", multiple: true },
       day: { type: "string" },
@@ -350,10 +360,18 @@ async function main(argv: string[]): Promise<number> {
       if (arg === "export" && positionals.length === 2) {
         const { exportCommand } = await import("./data/export-cli.js");
         const { terminalIo } = await import("./auth/cli.js");
-        return exportCommand({
-          home: FACTORY_HOME, json: values.json, selection: values.selection, save: values.save, out: values.out,
+        let waitMinutes: number | undefined;
+        if (values.wait !== undefined) {
+          if (values.out === undefined) throw new Error("--wait needs --out");
+          waitMinutes = Number(values.wait);
+          if (!values.wait.trim() || !(waitMinutes >= 0 && waitMinutes <= 1440)) throw new Error("--wait must be minutes from 0 to 1440");
+        }
+        const options = {
+          home: FACTORY_HOME, json: values.json, selection: values.selection, save: values.save, out: values.out, waitMinutes,
           runsDir: resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs")), io: terminalIo(),
-        });
+        };
+        // only with --out: without it nothing is held or written
+        return values.out === undefined ? exportCommand(options) : withSignal((signal) => exportCommand({ ...options, signal }));
       }
       const { dataCommand } = await import("./data/inventory.js");
       return dataCommand(positionals.slice(1), { json: values.json, home: FACTORY_HOME }, (line) => void process.stdout.write(line + "\n"));
@@ -426,6 +444,12 @@ async function main(argv: string[]): Promise<number> {
       for (const f of listFlows(repo)) {
         const desc = f.error ? `INVALID — ${f.error.split("\n")[1]?.trim() ?? f.error}` : (f.description ?? "");
         process.stdout.write(`${f.name.padEnd(18)} ${desc}\n${"".padEnd(18)} ${f.path}\n`);
+        if (f.error) continue;
+        try {
+          for (const w of checkFlow(parseFlow(readFileSync(f.path, "utf8"), f.path))) process.stdout.write(`${"".padEnd(18)} ⚠ ${w.message}\n`);
+        } catch {
+          // the file changed since it was listed: no warnings to show
+        }
       }
       return 0;
     }
@@ -466,6 +490,7 @@ async function main(argv: string[]): Promise<number> {
       if (!arg) throw new Error("usage: scf validate <flow>");
       const { flow, path } = loadFlow(arg, repo);
       process.stdout.write(`✔ ${path}\n  ${flow.name}: ${flow.steps.map((s) => s.id).join(" → ")}\n`);
+      for (const w of checkFlow(flow)) process.stdout.write(`  ⚠ ${w.message}\n`);
       return 0;
     }
 
@@ -482,7 +507,7 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case "watch": {
-      if (values.source === "monitor") throw new Error("the monitor only runs inside the server: add a watcher with source monitor on the Watchers page");
+      if (values.source === "monitor") throw new Error("the monitor only runs inside the server (it runs there by default; monitor.enabled turns it off)");
       const vars = parseVars(values.var);
       const { github_repo, ...rest } = vars;
       if (!github_repo || github_repo === "owner/repo") throw new Error("set the GitHub repo: --var github_repo=owner/repo");

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { nextStep, queuedNext, runNextStep } from "../src/next-step.js";
-import { bugFirstKind, bugStoryLive, honestHold, runIsLive } from "../src/queue/wait-reason.js";
+import { bugFirstKind, bugStoryLive, honestHold, runIsLive, stampHolds, waitStarts } from "../src/queue/wait-reason.js";
 import { toHold } from "../src/queue/watcher.js";
 import { buildTurn } from "../src/your-turn.js";
 
@@ -83,6 +83,35 @@ describe("honestHold", () => {
     expect(honestHold(holdOf("held_unknown"), live).next.kind).toBe("bug_first");
     const still = holdOf("held_unknown");
     expect(honestHold(still, q())).toBe(still);
+  });
+});
+
+describe("stampHolds and waitStarts", () => {
+  const NOW = "2026-10-01T12:00:00Z";
+  const OLD = "2026-10-01T06:00:00Z";
+  const h = (kind: "dependency" | "starting" | "questions", over: object = {}) => ({ ...toHold(nextStep(kind, base, { blockers: [{ issue: 1 }], questions: 1 })), ...over });
+  const stamp = (before: ReturnType<typeof h>[], hold = h("starting"), starts?: Map<number, string>) => {
+    stampHolds(before, [hold], NOW, starts);
+    return hold;
+  };
+
+  it("a new hold starts now; the same hold keeps seen", () => {
+    expect(stamp([])).toMatchObject({ seen: NOW, waiting: NOW });
+    expect(stamp([h("starting", { seen: OLD, waiting: OLD })])).toMatchObject({ seen: OLD, waiting: OLD });
+  });
+  it("keeps the wait start when the kind changes, the earliest of several", () => {
+    expect(stamp([h("dependency", { seen: OLD })])).toMatchObject({ seen: NOW, waiting: OLD });
+    expect(stamp([h("dependency", { seen: NOW }), h("starting", { seen: NOW, waiting: OLD })]).waiting).toBe(OLD);
+  });
+  it("does not count a wait for a person", () => {
+    expect(stamp([h("questions", { seen: OLD, waiting: OLD })]).waiting).toBe(NOW);
+  });
+  it("carries the start over a queued job", () => {
+    const starts = waitStarts([], [{ issue: 3, title: "T", waiting: OLD }]);
+    expect(stamp([], h("starting"), starts).waiting).toBe(OLD);
+  });
+  it("gives a hold without an issue no wait start", () => {
+    expect(stamp([], h("starting", { issue: undefined })).waiting).toBeUndefined();
   });
 });
 

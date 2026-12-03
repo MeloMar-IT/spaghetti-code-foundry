@@ -26,6 +26,7 @@ vars:
   main_branch: main
   verify_timeout_min: "180"
   reuse_test_results: yes
+  test_slots: "2"
 var_info:
   github_repo:
     set_by_run: true
@@ -55,6 +56,11 @@ var_info:
     label: Reuse test results
     help: Skip a test run when the same code was already tested.
     kind: yes_no
+  test_slots:
+    label: Parallel test runs
+    help: How many test runs may run at the same time on this machine.
+    kind: number
+    min: 0
 steps:
   - id: clone
     type: shell
@@ -111,11 +117,12 @@ steps:
       marker="{{run.dir}}/tests.marker"; touch "$marker"; ok=yes
       timed=""; bnote=""; used=0
       if [ -n "$hit" ]; then echo "\$ $cmd"; echo "not run again: this exact code already passed these tests ($hit)"
+      [ -z "$FACTORY_TEST_SLOT_WAIT_DIR" ] || { echo reused >> "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs"; } 2>/dev/null || true
       else
       started="{{run.dir}}/tests.started"; rm -f "$started"; before=$(date +%s); timed=""; bnote=""; envnote=""
       if envout=$(FACTORY_ENV_STOP_FILE= node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd"); then
         [ -z "$envout" ] || printf '%s\n' "$envout"
-        FACTORY_TEST_SLOT_LIMIT_SEC="$limit" FACTORY_TEST_SLOT_STARTED_FILE="$started" FACTORY_TEST_SLOT_TRACK_FILE="$track" node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        FACTORY_TEST_SLOT_LIMIT_SEC="$limit" FACTORY_TEST_SLOT_STARTED_FILE="$started" FACTORY_TEST_SLOT_TRACK_FILE="$track" FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
         if ! envout=$(FACTORY_ENV_STOP_FILE= node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}"); then envnote=$(printf '%s\n' "$envout" | tail -n 1); ok=no; fi
       else code=1; : > "{{run.dir}}/tests.log"; envnote=$(printf '%s\n' "$envout" | tail -n 1); fi
       [ -z "$envnote" ] || printf '%s\n' "$envnote"

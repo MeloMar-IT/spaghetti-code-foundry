@@ -107,6 +107,39 @@ const rowOf = (main: FakeElement, text: string) => main.all("tr").find((r) => r.
 const labels = (row: FakeElement) => row.all("button").map((b) => b.textContent);
 const disabled = (b: FakeElement | undefined) => b?.attrs.disabled !== undefined;
 
+describe("the switch for the whole monitor (monitor.enabled)", () => {
+  const enabled = (value: boolean) => S("monitor.enabled", "Monitor on", { kind: "boolean", default: true, value, stored: !value });
+
+  it("asks before turning off; cancel saves nothing", async () => {
+    state.settings = [...settings(), enabled(true)];
+    const main = await draw();
+    expect(button(main, "Switch bug-fix changes off")).toBeDefined();
+    sent = [];
+    bodies = [];
+    button(main, "Turn the monitor off")!.click();
+    await wait();
+    expect(modalRoot().textContent).toContain("This is a risky setting");
+    button(modalRoot(), "Cancel")!.click();
+    await wait();
+    expect(sent.filter((s) => s.method !== "GET")).toEqual([]);
+
+    button(main, "Turn the monitor off")!.click();
+    await wait();
+    button(modalRoot(), "Turn off")!.click();
+    await wait();
+    expect(bodies[sent.findIndex((s) => s.method === "PUT")]).toMatchObject({ monitor: { enabled: false } });
+  });
+
+  it("turns it on again by going back to the default", async () => {
+    state.settings = [...settings(), enabled(false)];
+    const main = await draw();
+    sent = [];
+    button(main, "Turn the monitor on")!.click();
+    await wait();
+    expect(sent.some((s) => s.method !== "GET" && s.url.includes("reset"))).toBe(true);
+  });
+});
+
 describe("monitorSentence", () => {
   const s = (over: Record<string, unknown> = {}) => ui.monitorSentence({ ...base(), ...over });
   it("says on, with the last check, the count, the limit and the breaker", () => {
@@ -234,14 +267,14 @@ describe("the page", () => {
   it("the switch button sends off or on and reloads", async () => {
     let main = await draw();
     sent = [];
-    button(main, "Switch the monitor off")!.click();
+    button(main, "Switch bug-fix changes off")!.click();
     await wait();
     expect(sent[0]).toEqual({ method: "POST", url: "/api/monitor/off" });
     expect(sent.some((s) => s.url === "/api/monitor")).toBe(true);
     state = { ...base(), state: "off", since: iso(12) };
     main = await draw();
     sent = [];
-    button(main, "Switch the monitor on")!.click();
+    button(main, "Switch bug-fix changes on")!.click();
     await wait();
     expect(sent[0]!.url).toBe("/api/monitor/on");
   });
@@ -718,12 +751,12 @@ describe("states", () => {
     state = { ...base(), state: "unreadable" };
     const main = await draw();
     sent = [];
-    button(main, "Switch the monitor on")!.click();
+    button(main, "Switch bug-fix changes on")!.click();
     await wait();
     dialog("Cancel")!.click();
     await wait();
     expect(sent).toEqual([]);
-    button(main, "Switch the monitor on")!.click();
+    button(main, "Switch bug-fix changes on")!.click();
     await wait();
     dialog("Switch on")!.click();
     await wait();

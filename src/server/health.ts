@@ -3,6 +3,7 @@ import { AGENTS } from "../flow/schema.js";
 import { briefFailure, FAILURE_SHOWN_MS, LIMIT_SHOWN_MS, nextStep, type NextStep } from "../next-step.js";
 import type { UpdateView } from "../self-update.js";
 import { supersededRuns } from "../stats.js";
+import { monitorAlarm } from "../monitor/builtin.js";
 import { readFindings } from "../monitor/findings.js";
 import { loadGuard } from "../monitor/guard.js";
 import { activeMutes, muteFor } from "../monitor/mutes.js";
@@ -154,6 +155,9 @@ export function health(ctx: ApiContext, now = new Date()): Health {
     const p = watcherProblem(w, w.status, t);
     if (p) problems.push(p);
   }
+
+  const alarm = monitorAlarm({ config: cfg, watchersOn: ctx.opts?.watchers !== false, lastCheck: () => ctx.watchers.monitorLastCheck?.(), startedAt: ctx.watchers.startedAt, now });
+  if (alarm?.long) problems.push(nextStep("monitor_silent", { title: "Monitor" }, { lastCheck: alarm.lastCheck, now, ...(alarm.off ? { monitorOff: alarm.off } : {}) }));
 
   // The status of a watcher: `tracked()` still has it after stopAll(), `statuses()` does not.
   problems.push(...lateChores({

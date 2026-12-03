@@ -42,7 +42,8 @@ import { currentAccount, helpSnapshot, snapshotResolver } from "./help-context.j
 import { handoffsFor, recordHandoff } from "./help-handoff.js";
 import { CheckNotStored, liveEvidence, offerConversation, runOffer } from "./help-evidence.js";
 import { helpTools } from "./help-tools.js";
-import { ActionRefused, cancelAction, confirmAction, prepareAction, type ActionDeps } from "./help-actions.js";
+import { ActionRefused, cancelAction, type ActionDeps } from "./help-actions.js";
+import { confirmAnyAction, prepareAnyAction } from "./help-story-actions.js";
 import { FLOW_GUIDE_PATH } from "./generate.js";
 import { HttpError, readJson, send } from "./http.js";
 import { adminOrGranted } from "./permissions.js";
@@ -353,7 +354,7 @@ export const helpRoutes: Route = async (ctx, req, res, seg, method, user) => {
   if (method === "POST" && seg[3] === "actions" && seg.length === 5 && (seg[4] === "confirm" || seg[4] === "cancel")) {
     try {
       if (seg[4] === "cancel") send(res, 200, cancelAction(ctx, user, id, await readJson(req), deps));
-      else send(res, 200, await confirmAction(ctx, user, id, () => readJson(req), deps));
+      else send(res, 200, await confirmAnyAction(ctx, user, id, () => readJson(req), deps));
     } catch (e) {
       if (e instanceof ActionRefused) throw new HttpError(e.status, e.message);
       throw mapped(ctx, e);
@@ -400,7 +401,7 @@ export const helpRoutes: Route = async (ctx, req, res, seg, method, user) => {
       // a body with an `index` and no `offer` asks for the preview of an approved action; anything else is an offer click
       if ("index" in body && !("offer" in body)) {
         preview = true;
-        send(res, 200, prepareAction(ctx, user, id, body, deps));
+        send(res, 200, await prepareAnyAction(ctx, user, id, body, deps));
         return true;
       }
       const done = await guardedHelpAsync(ctx, () => runOffer(ctx, asker, id, body, { patterns: ctx.config().help.sensitive_patterns ?? [] }));

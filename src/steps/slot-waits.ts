@@ -93,8 +93,73 @@ export function removeLeftovers(dir: string): void {
 }
 
 /**
- * Empties the folder for a new try of a step. The reports of earlier tries (retries, other models) and the track file stay:
- * they belong to the same step visit. A link or a file in the folder's place is removed.
+ * The test runs of one step visit, one word per line: `full`, `below` (quick or failed-first tests) or `reused` (an earlier pass).
+ * test-slot and the test steps of the flows append to it.
+ */
+export const TEST_RUNS_FILE = "test-runs";
+/** Made by test-slot when it could not add its line: the counts of the visit are then not complete. */
+export const TEST_RUNS_MISSING_FILE = "test-runs.missing";
+/** Written by test-slot before a test command starts and removed once its line is in: left behind, the record is not known. */
+export const TEST_RUNS_PENDING_FILE = "test-runs.pending";
+const TEST_RUN_MARKERS = [TEST_RUNS_MISSING_FILE, TEST_RUNS_PENDING_FILE];
+const TEST_RUN_KINDS = ["full", "below", "reused"] as const;
+export type TestRuns = Partial<Record<(typeof TEST_RUN_KINDS)[number], number>>;
+
+/**
+ * The test runs recorded in `dir`; `{}` when there were none. Undefined when that cannot be told (no folder, an unreadable,
+ * linked or too big file, a line that could not be written): never read that as zero. Never throws.
+ */
+export function readTestRuns(dir: string): TestRuns | undefined {
+  try {
+    if (!lstatSync(dir).isDirectory()) return undefined;
+    if (TEST_RUN_MARKERS.some((m) => lstatSync(join(dir, m), { throwIfNoEntry: false }))) return undefined;
+    const file = join(dir, TEST_RUNS_FILE);
+    const st = lstatSync(file, { throwIfNoEntry: false });
+    if (!st) return {};
+    if (!st.isFile() || st.size > MAX_LEFTOVERS.bytes) return undefined;
+    const lines = readFileSync(file, "utf8").split("\n");
+    const out: TestRuns = {};
+    for (const kind of TEST_RUN_KINDS) {
+      const n = lines.filter((l) => l === kind).length;
+      if (n) out[kind] = n;
+    }
+    return out;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Removes the test run records once the step's record holds them (see removeLeftovers). */
+export function removeTestRuns(dir: string): void {
+  try {
+    if (!lstatSync(dir).isDirectory()) return;
+    for (const n of [TEST_RUNS_FILE, ...TEST_RUN_MARKERS]) rmSync(join(dir, n), { recursive: true, force: true });
+  } catch {
+    // nothing to remove
+  }
+}
+
+/**
+ * True when a folder of this run that no history record names (a step that did not finish before the run stopped, or a
+ * parallel sibling whose record was lost) holds test run records. The totals of such a run are then not known.
+ * `known` are the log files of the history. Never throws.
+ */
+export function unrecordedTestRuns(runDir: string, known: string[]): boolean {
+  const root = join(runDir, SLOT_WAITS_DIR);
+  let names: string[];
+  try {
+    names = readdirSync(root);
+  } catch {
+    return false;
+  }
+  const named = new Set(known.map((l) => basename(l).replace(/\.log$/, "")));
+  const files = [TEST_RUNS_FILE, ...TEST_RUN_MARKERS];
+  return names.some((n) => !named.has(n) && files.some((f) => lstatSync(join(root, n, f), { throwIfNoEntry: false })));
+}
+
+/**
+ * Empties the folder for a new try of a step. The reports and test run records of earlier tries (retries, other models) and
+ * the track file stay: they belong to the same step visit. A link or a file in the folder's place is removed.
  */
 export function clearForNewTry(dir: string): void {
   const st = lstatSync(dir, { throwIfNoEntry: false });
@@ -102,7 +167,8 @@ export function clearForNewTry(dir: string): void {
   if (!st.isDirectory()) return rmSync(dir, { force: true });
   for (const n of readdirSync(dir)) {
     const path = join(dir, n);
-    if ((n === TRACK_FILE_NAME || LEFTOVERS_NAME.test(n)) && lstatSync(path).isFile()) continue;
+    const keep = n === TRACK_FILE_NAME || n === TEST_RUNS_FILE || TEST_RUN_MARKERS.includes(n) || LEFTOVERS_NAME.test(n);
+    if (keep && lstatSync(path).isFile()) continue;
     rmSync(path, { recursive: true, force: true });
   }
 }
