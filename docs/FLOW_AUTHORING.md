@@ -216,7 +216,7 @@ or running, so fix it when it is a mistake and leave it when it is on purpose.
   only through the image gate, workspace paths only) and `project_scripts` (the build and test scripts of the
   repository's `package.json`). Each value at most once; the list is not empty. It is refused on a reviewer step
   and on a read-only step (`dontAsk` or `plan`), because only a step that can write may use it. With a declared
-  tool profile the sets add nothing. A refused command that the step needs stops the run once, as needs you; see
+  tool profile the sets add nothing. A refused command that blocked the step stops the run once, as needs you; see
   "What agent steps may run" in the user guide.
 - `resume: <id>` continues that step's conversation: the agent already knows the code, so fix
   and follow-up steps are cheaper and better. Only resume steps of the **same agent**.
