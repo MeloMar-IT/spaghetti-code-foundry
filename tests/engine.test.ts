@@ -723,6 +723,8 @@ steps:
     if (existsSync(resolve("dist/stories/store.js"))) expect(mounts).toContain(`${resolve("dist")}:/dist:ro`);
     if (existsSync(resolve("package.json"))) expect(mounts).toContain(`${resolve("package.json")}:/package.json:ro`);
     expect(mounts).toContain(`${TOOLS_DIR}:/factory-tools:ro`);
+    // dist loads yaml and zod from /node_modules (tools/flow-check).
+    for (const name of ["yaml", "zod"]) expect(mounts.some((m) => m.endsWith(`/node_modules/${name}:/node_modules/${name}:ro`)), name).toBe(true);
   });
 
   it("notify commands get both names", async () => {

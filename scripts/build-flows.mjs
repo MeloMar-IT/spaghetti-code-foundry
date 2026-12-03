@@ -43,6 +43,7 @@ const VAR_INFO = {
   quick_test_cmd: { label: "Quick test command", help: "A faster command for the tests inside a story. Empty or off: the full test command. The full tests then normally run once, on the merge with develop; also before the change when this code was not tested yet, and when the quick tests cannot be used.", kind: "text" },
   static_check_cmd: { label: "Static check command", help: "Type check, lint or schema checks that run after every agent change, before the tests. auto: found from the project files (lint or typecheck script, go vet, cargo clippy, Gradle check, Maven verify, ruff). Empty or off: no static checks.", kind: "text" },
   build_cmd: { label: "Build command", help: "The command that builds the project. Empty: no build.", kind: "text" },
+  flow_check: { label: "Flow check", help: "When a story changes flow files (.claude-factory/flows, or flows/ and blocks/ of the Foundry itself), these flows are checked after each agent change and the warnings are listed. Warnings never stop a story. If the check cannot run, the full tests run. no = off.", kind: "yes_no" },
   test_silence_minutes: { label: "Test silence limit (minutes)", help: "A test run with no output for this long is stopped and run once more; a second silence fails the step. 0 = off.", kind: "number", min: 0, max: 720 },
   test_slots: { label: "Parallel test runs", help: "How many test runs may run at the same time on this machine.", kind: "number", min: 0 },
   verify_timeout_min: { label: "Check time limit (minutes)", help: "How long the full tests and build of the daily check may work, in minutes. The wait for a test slot does not count. At the limit they are stopped and the pull request stays a draft. 1 to 720.", kind: "number", min: 1, max: 720 },
@@ -1060,6 +1061,10 @@ write("issue-plan", {
     "  " + RUN_TESTS,
     "  " + RUN_TESTS + "\n  " + quickFallback(['  [ -n "$key" ] && key=$(printf \'%s\\n%s\\n\' "$tree" "$all_cmd" | shasum | cut -c1-40)']).split("\n").join("\n  "),
   );
+  // The flow check of T0 (tools/flow-check): warnings only. It never fails a step; when it cannot run, flow_unchecked
+  // is set and the step runs the full suite, not the quick tests.
+  const FLOW_CHECK = 'flow_unchecked=""; node "$FACTORY_TOOLS/flow-check" 2>&1 || { rc=$?; flow_unchecked=1; [ "$rc" -eq 3 ] || echo "flow check: could not run (exit $rc) — the full test suite runs"; }';
+  const NO_FLOW_CHECK = 'echo "flow check: not run — this flow has no T0 static checks"';
   // ── Static checks (T0, issue-gitflow only): type check, lint or schema checks after every agent change ──
   // They never stop a story on their own: already failing before the change, or not runnable, they are skipped.
   const STATIC_PICK = [
@@ -1790,6 +1795,8 @@ write("issue-plan", {
     ]),
   };
   delete dailyForceSplit.resume;
+  // Its own copy of run_tests (the step objects are shared): it says once that this flow has no flow check.
+  const dailySteps = s.map((x) => (x.id === "run_tests" ? { ...x, run: swap(x.run, ADD_NEW, ADD_NEW + "\n" + NO_FLOW_CHECK) } : x));
   write("issue-code-daily", {
     title: "Code a planned issue on today's branch (label-driven)",
     lines: [
@@ -1818,7 +1825,7 @@ write("issue-plan", {
     },
     // A rejected split stops the run and keeps the unfinished work: the daily flow has no planner to plan again,
     // and pull_ticket → daily_branch would reset the folder and code the issue straight away.
-    steps: [...s, dailyForceSplit, planPhase("risk_gate").find((x) => x.id === "send_back"), ...splitSteps.map((x) => (x.id === "approve_split" ? { ...x, on_failure: "stop" } : x))],
+    steps: [...dailySteps, dailyForceSplit, planPhase("risk_gate").find((x) => x.id === "send_back"), ...splitSteps.map((x) => (x.id === "approve_split" ? { ...x, on_failure: "stop" } : x))],
   });
 
   // A local project (github_repo "local:…"): the run clones the owner's folder, keeps feature branches in its own workspace, and
@@ -2739,7 +2746,11 @@ write("issue-plan", {
   const STATIC_NOTE = "A failed static check (type check, lint) counts as a failing test: fix what it reports.";
   const FIX_TESTS = "The tests fail. Fix the code so they pass.";
   for (const [i, x] of gitflowSteps.entries()) {
-    if (["run_tests", "run_tests_1", "run_tests_2", "fixed_tests"].includes(x.id)) gitflowSteps[i] = { ...x, run: swap(x.run, ADD_NEW, ADD_NEW + "\n" + staticGate()) };
+    if (["run_tests", "run_tests_1", "run_tests_2", "fixed_tests"].includes(x.id)) {
+      const run = swap(x.run, ADD_NEW, [ADD_NEW, FLOW_CHECK, staticGate()].join("\n"));
+      const pick = ['if [ -n "$flow_unchecked" ]; then all_cmd="$cmd"; q=""', "else", QUICK_PICK, "fi"].join("\n");
+      gitflowSteps[i] = { ...x, run: swap(run, QUICK_PICK, pick) };
+    }
     else if (["baseline_tests", "baseline_main"].includes(x.id)) gitflowSteps[i] = { ...x, run: swap(x.run, '\nexit "$code"', "\n" + STATIC_PROBE + '\nexit "$code"') };
     else if (["fix_tests", "fix_tests_1", "fix_tests_2"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: swap(x.prompt, FIX_TESTS, FIX_TESTS + " " + STATIC_NOTE) };
     else if (["fix_fixed_tests", "fix_develop", "fix_back"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: x.prompt + "\n\n" + STATIC_NOTE };
@@ -2773,7 +2784,7 @@ write("issue-plan", {
       forbidden_paths: "", docs_required: "", union_merge_files: "", agent_env: "",
       risk_threshold: "75", review_plan_label: "Factory_review_plan", auto_split_max_risk: "50", split_family_gate: "ask", trigger_label: "",
       max_files: "15", max_code_lines: "800", delete_merged_branches: "yes", close_when_merged: "yes",
-      revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", static_check_cmd: "auto", quick_test_cmd: "", test_slots: "2", test_silence_minutes: "20",
+      revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", static_check_cmd: "auto", flow_check: "yes", quick_test_cmd: "", test_slots: "2", test_silence_minutes: "20",
       hotfix_labels: "bug", hotfix_prefix: "hotfix/",
       test_rules: "yes", test_file_budget_sec: "20", propose_testing_doc: "yes",
     },

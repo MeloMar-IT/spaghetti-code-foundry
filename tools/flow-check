@@ -1,0 +1,38 @@
+#!/usr/bin/env node
+// Checks the flow files that a story changed, without running them, and lists the warnings.
+// Usage: flow-check   (run it with node; the cwd is the checkout)
+// Env: FACTORY_VAR_FLOW_CHECK (no/off/false/none: off), FACTORY_VAR_DEVELOP_BRANCH (changes are counted from origin/<it>).
+//      A line `flow_check: no` (or off) in .claude-factory/config.yaml turns it off too.
+// Output (stdout): one short block, or one line. Warnings never make it fail.
+// Exit 0: checked, off, or no flow files changed. Exit 3: it could not run (all or part), and the output says why.
+// The library is dist/flow/check-changed.js (build first); "off" is decided before it is loaded.
+import { readFileSync } from "node:fs";
+
+const OFF = /^(no|off|false|none)$/i;
+
+function off(value, where) {
+  console.log(`flow check: off (flow_check is ${value}${where})`);
+  process.exit(0);
+}
+
+const set = (process.env.FACTORY_VAR_FLOW_CHECK ?? "").trim();
+if (OFF.test(set)) off(set, "");
+let config = "";
+try {
+  config = readFileSync(".claude-factory/config.yaml", "utf8");
+} catch {
+  // no config file: nothing is turned off there
+}
+const pinned = config.match(/^\s*flow_check:\s*["']?(no|off|false|none)["']?\s*$/im);
+if (pinned) off(pinned[1], " in .claude-factory/config.yaml");
+
+let lib;
+try {
+  lib = await import(new URL("../dist/flow/check-changed.js", import.meta.url).href);
+} catch (e) {
+  console.log(`flow check: could not run — the Foundry library could not be loaded (${String(e?.message || e).split("\n")[0]}); the full test suite runs`);
+  process.exit(3);
+}
+const result = lib.runFlowCheck(process.cwd(), process.env);
+for (const line of result.lines) console.log(line);
+process.exitCode = result.unavailable ? 3 : 0;
