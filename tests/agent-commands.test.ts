@@ -77,11 +77,11 @@ describe("allow_commands: images", () => {
     expect(s.history[0]!.denied).toEqual(["Bash: magick /etc/hosts out.png"]);
   });
 
-  it("stops once on the marker line, does not follow on_failure, and a resume runs the step again", async () => {
-    const yaml = flow("SAY REFUSED_COMMAND: cwebp photo.jpg -o photo.webp", `${images}    on_failure: never\n`, "  - {id: never, type: shell, run: echo no}\n");
+  it("stops once on the marker line with a real refusal, does not follow on_failure, and a resume runs the step again", async () => {
+    const yaml = flow("RUN npx foo --flag\nSAY REFUSED_COMMAND: npx foo --flag", `${images}    on_failure: never\n`, "  - {id: never, type: shell, run: echo no}\n");
     const s = await start(yaml);
     expect(s.status).toBe("stopped");
-    expect(s.reason).toContain("cwebp photo.jpg -o photo.webp");
+    expect(s.reason).toBe('step "a" is blocked by a refused command: npx foo --flag. Allow it in the flow or install the tool, then resume the run.');
     expect(s.history.map((h) => h.id)).toEqual(["a"]);
     expect(s.history[0]!.ok).toBe(false);
     expect(s.state.next).toBe("a");
@@ -90,12 +90,55 @@ describe("allow_commands: images", () => {
     expect(again.status).toBe("stopped");
   });
 
+  it("does not stop on a marker without a refusal of that program", async () => {
+    expect((await start(flow("DENY Bash awk x\nSAY REFUSED_COMMAND: npx foo", images))).status).toBe("succeeded");
+    expect((await start(flow("SAY REFUSED_COMMAND: npx foo", images))).status).toBe("succeeded");
+  });
+
+  it("names the matching refusal among commands that share their first 90 characters", async () => {
+    const prefix = `npx ${"p".repeat(90)}`;
+    const six = Array.from({ length: 6 }, (_, i) => `DENY Bash ${prefix} ${i}`).join("\n");
+    const s = await start(flow(`${six}\nSAY REFUSED_COMMAND: ${prefix} 5`, images));
+    expect(s.status).toBe("stopped");
+    expect(s.reason).toContain(" 5");
+    // the display list cuts at 80 characters before it removes repeats
+    expect(s.history[0]!.denied).toHaveLength(1);
+  });
+
+  it("does not count a refused VAR=value plus an allowed command, but does when the rule was not passed", async () => {
+    const run = "RUN FOO=1 npx foo\nSAY REFUSED_COMMAND: npx foo";
+    const allowed = '    allowed_tools: [Read, Edit, Write, "Bash(npx *)"]\n';
+    expect((await start(flow(run, images + allowed))).status).toBe("succeeded");
+    expect((await start(flow(run, images))).status).toBe("stopped");
+  });
+
+  it("excuses a refused VAR=value plus a script rule that the session was given by allow_commands", async () => {
+    writeFileSync(join(repo, "package.json"), JSON.stringify({ scripts: { build: "true" } }));
+    const s = await start(flow("RUN FOO=1 npm run build\nSAY REFUSED_COMMAND: npm run build", "    allow_commands: [project_scripts]\n"));
+    expect(s.status).toBe("succeeded");
+    expect(s.history[0]!.denied).toEqual(["Bash: FOO=1 npm run build"]);
+  });
+
+  it("cuts a long command in the reason at spaces only, and stores neither refusals nor rules", async () => {
+    const path = Array.from({ length: 60 }, (_, i) => `dir${i}`).join("/");
+    const s = await start(flow(`RUN magick /etc/${path}/a.png ${path}/b.png`, images));
+    expect(s.status).toBe("stopped");
+    const command = /refused command: (.*)\. Allow it/.exec(s.reason ?? "")![1]!;
+    expect(command.length).toBeLessThanOrEqual(200);
+    expect(command.endsWith(" …")).toBe(true);
+    const kept = command.slice(0, -2).split(" ");
+    expect(kept).toEqual(`magick /etc/${path}/a.png ${path}/b.png`.split(" ").slice(0, kept.length));
+    const saved = JSON.stringify(s.history);
+    expect(saved).not.toContain("refusals");
+    expect(saved).not.toContain("allowRules");
+  });
+
   it("ignores the marker in a step without allow_commands", async () => {
     const s = await start(flow("SAY REFUSED_COMMAND: cwebp x"));
     expect(s.status).toBe("succeeded");
   });
 
-  it("stops a fix loop on the second visit that was refused the same program", async () => {
+  it("does not stop a fix loop on a program refused again without the marker", async () => {
     const yaml = `name: t
 workspace: inplace
 steps:
@@ -109,15 +152,17 @@ steps:
       DENY Bash curl x
 `;
     const s = await start(yaml);
-    expect(s.status).toBe("stopped");
-    expect(s.reason).toContain("curl x");
-    expect(s.history.map((h) => h.id)).toEqual(["t", "fix", "t", "fix"]);
+    expect(s.status).not.toBe("stopped");
+    expect(s.reason ?? "").not.toContain("blocked by a refused command");
+    const fixes = s.history.filter((h) => h.id === "fix");
+    expect(fixes.length).toBeGreaterThan(1);
+    for (const h of fixes) expect(h.denied).toEqual(["Bash: curl x"]);
   });
 
   it("stops the parent run when a sub-flow step needs a refused command", async () => {
     const dir = join(repo, ".claude-factory", "flows");
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "sub.yaml"), flow("SAY REFUSED_COMMAND: magick a b", images).replace("name: t", "name: sub"));
+    writeFileSync(join(dir, "sub.yaml"), flow("DENY Bash magick a b\nSAY REFUSED_COMMAND: magick a b", images).replace("name: t", "name: sub"));
     const s = await start("name: t\nworkspace: inplace\nsteps:\n  - {id: s, type: flow, flow: sub, on_failure: never}\n  - {id: never, type: shell, run: echo no}\n");
     expect(s.status).toBe("stopped");
     expect(s.reason).toContain("magick a b");

@@ -58,6 +58,7 @@ import { onboardingRoutes } from "./api-onboarding.js";
 import { stopSignIns } from "../onboarding.js";
 import { restartRoutes, type SettingsRestart } from "./api-restart.js";
 import type { SafeRestart } from "../safe-restart.js";
+import type { ExportHold } from "./data-export-hold.js";
 import { BUSY_RENEW_MS, syncBusyCap } from "../ops/busy.js";
 import { loadPlugins, type PluginRegistry } from "../plugins/load.js";
 import { PLUGIN_PATH, servePluginFile } from "./plugin-files.js";
@@ -192,6 +193,8 @@ export interface ApiContext {
   settingsRestart?: SettingsRestart;
   /** The restart at a safe moment, for the health checks; only on a server started by the CLI. */
   safeRestart?: SafeRestart;
+  /** Set once an export held the runs (#1098). */
+  exportHold?: ExportHold;
   /** config.yaml as it was when the server started (settings that apply after a restart). */
   started?: Config;
   /** The plugins, loaded once at start; absent on a context built without startServer. */
@@ -415,7 +418,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   const watchers = new WatcherManager({ scheduler, runsDir: opts.runsDir, repo: opts.repo, config: () => effective, areaWait, log, serverLog: ring.lines, restart: () => ctx.restart, hold: () => !!ctx.startHeld,
     // Read on every monitor check; files only. It must never throw into the monitor, not even before ctx exists.
     needsYou: () => { try { return listedIssues(turnFor(ctx).all); } catch { return undefined; } },
-    startedAt: new Date(), beforeSync: refreshStored, held: () => holding });
+    startedAt: new Date(), beforeSync: refreshStored, held: () => holding || !!ctx.exportHold?.active() });
   const ctx: ApiContext = {
     opts,
     diagLog: sink,
@@ -758,6 +761,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     notifier,
     close: () => {
       closed = true;
+      ctx.exportHold?.stop();
       clarity.stop();
       feed.stop();
       clearInterval(adoptTimer);

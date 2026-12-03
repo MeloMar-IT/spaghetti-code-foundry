@@ -149,6 +149,23 @@ export function stepDialog({ title, intro, steps, confirm }) {
   return done.then((step) => step || null);
 }
 
+/** The dialog that asks for a text. Resolves with it, or null on Cancel, Escape, the cross or the backdrop. */
+export function textDialog({ title, intro, label, confirm, max }) {
+  let box;
+  const done = modal(title, (close) => {
+    box = h("textarea", { "aria-label": label, rows: "6", maxlength: String(max) });
+    box.value = "";
+    return h("div", { class: "stack" },
+      h("p", {}, intro),
+      box,
+      h("div", { class: "row" }, h("span", { class: "spacer" }),
+        h("button", { type: "button", onClick: () => close(null) }, "Cancel"),
+        h("button", { type: "button", class: "primary", onClick: () => { if (box.value.trim()) close(box.value); } }, confirm)));
+  });
+  box.focus();
+  return done.then((text) => (typeof text === "string" && text ? text : null));
+}
+
 /** What the server read back after a confirmed change: a word, its words and what to do next. All text. */
 export function outcomeNodes(outcomes) {
   return h("div", { class: "ask-cards", "aria-label": "What the change did" }, outcomes.map((o) =>

@@ -1,31 +1,30 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { join, resolve } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseFlow } from "../src/flow/load.js";
+import { runShellStepAlone } from "../src/flow/step-harness.js";
 import { testedKey } from "../src/self-update-tests.js";
 
-// The test tiers of the generated issue-gitflow steps, run for real with a fake `vitest` and `lint`. No server, no agent.
+// The test tiers of the generated issue-gitflow steps, run through the step harness with a fake `vitest` and `lint`.
+// No server, no agent.
 const TOOLS = resolve("tools");
 const flow = parseFlow(readFileSync(resolve("flows/issue-gitflow.yaml"), "utf8"));
 const script = (id: string): string => String((flow.steps.find((s) => s.id === id) as { run?: string }).run);
 
 describe("the test tiers", () => {
   let tmp: string, work: string, fake: string, runDir: string;
-  const env = (extra: Record<string, string>) => ({
-    ...process.env, PATH: `${join(fake, "bin")}${delimiter}${process.env.PATH}`, FAKE: fake, FACTORY_TOOLS: TOOLS, FACTORY_RUN_ID: "r1",
-    FACTORY_VAR_TEST_CMD: "vitest run", FACTORY_VAR_QUICK_TEST_CMD: "", FACTORY_VAR_STATIC_CHECK_CMD: "", FACTORY_VAR_TEST_SLOTS: "0",
-    FACTORY_VAR_REUSE_TEST_RESULTS: "no", FACTORY_VAR_DEVELOP_BRANCH: "develop", FACTORY_ENV_STOP_FILE: join(fake, "env-stop"), FACTORY_RED_BASE: "",
-    GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t", ...extra,
-  });
-  const step = (id: string, extra: Record<string, string> = {}) => {
+  const step = async (stepId: string, vars: Record<string, string> = {}) => {
     rmSync(join(fake, "calls.log"), { force: true });
-    const r = spawnSync("sh", ["-c", script(id).replaceAll("{{run.dir}}", runDir)], { cwd: work, encoding: "utf8", env: env(extra) });
-    return { status: r.status, out: r.stdout + r.stderr };
+    const r = await runShellStepAlone({
+      flow, stepId, workspace: work, runDir, runId: "r1", fakeTools: join(fake, "bin"),
+      vars: { test_cmd: "vitest run", quick_test_cmd: "", static_check_cmd: "", test_slots: "0", reuse_test_results: "no", develop_branch: "develop", ...vars },
+    });
+    return { status: r.exitCode, out: r.output };
   };
   const calls = () => (existsSync(join(fake, "calls.log")) ? readFileSync(join(fake, "calls.log"), "utf8").trimEnd().split("\n") : []);
-  const git = (...a: string[]) => spawnSync("git", a, { cwd: work, encoding: "utf8", env: env({}) }).stdout.trim();
+  const git = (...a: string[]) => spawnSync("git", a, { cwd: work, encoding: "utf8" }).stdout.trim();
   const passedDir = () => join(tmp, "tested-v2");
   const records = () => (existsSync(passedDir()) ? readdirSync(passedDir()) : []);
   const tree = () => git("rev-parse", "HEAD^{tree}");
@@ -37,21 +36,26 @@ describe("the test tiers", () => {
     writeFileSync(join(fake, "bin", "vitest"), '#!/bin/sh\necho "$*" >> "$FAKE/calls.log"\n[ ! -f "$FAKE/BUG" ]\n', { mode: 0o755 });
     writeFileSync(join(fake, "bin", "lint"), '#!/bin/sh\n[ ! -f "$FAKE/LINT" ] || { echo "LINT-ERROR"; exit 1; }\n', { mode: 0o755 });
     writeFileSync(join(work, "a.txt"), "a\n");
+    vi.stubEnv("FAKE", fake);
     git("init", "-q", "-b", "develop");
+    git("config", "user.name", "t"); git("config", "user.email", "t@t");
     git("add", "."); git("commit", "-qm", "start");
     git("update-ref", "refs/remotes/origin/develop", "HEAD");
   });
-  afterEach(() => rmSync(tmp, { recursive: true, force: true }));
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(tmp, { recursive: true, force: true });
+  });
 
-  it("a failed static check fails the step before any test runs; a passing one lets them run", () => {
+  it("a failed static check fails the step before any test runs; a passing one lets them run", async () => {
     writeFileSync(join(fake, "LINT"), "");
-    const bad = step("run_tests", { FACTORY_VAR_STATIC_CHECK_CMD: "lint" });
+    const bad = await step("run_tests", { static_check_cmd: "lint" });
     expect(bad.status, bad.out).toBe(1);
     expect(bad.out).toContain("LINT-ERROR");
     expect(bad.out).toContain("static checks FAILED (exit 1)");
     expect(calls()).toEqual([]);
     rmSync(join(fake, "LINT"));
-    const good = step("run_tests", { FACTORY_VAR_STATIC_CHECK_CMD: "lint" });
+    const good = await step("run_tests", { static_check_cmd: "lint" });
     expect(good.status, good.out).toBe(0);
     expect(good.out).toContain("static checks passed");
     expect(calls()).toEqual(["run"]);
@@ -62,35 +66,35 @@ describe("the test tiers", () => {
     ["off", "static checks: off"],
     ["auto", "static checks: none found for this project"],
     ["no-such-check-xyz", "static checks could not run (exit 127) — skipped"],
-  ])("static_check_cmd %j says so in one line and the tests run", (value, line) => {
-    const r = step("run_tests", { FACTORY_VAR_STATIC_CHECK_CMD: value });
+  ])("static_check_cmd %j says so in one line and the tests run", async (value, line) => {
+    const r = await step("run_tests", { static_check_cmd: value });
     expect(r.status, r.out).toBe(0);
     expect(r.out).toContain(line);
     expect(calls()).toEqual(["run"]);
   });
 
-  it("a static check that already fails before the change is off for the story", () => {
+  it("a static check that already fails before the change is off for the story", async () => {
     writeFileSync(join(fake, "LINT"), "");
-    const base = step("baseline_tests", { FACTORY_VAR_STATIC_CHECK_CMD: "lint" });
+    const base = await step("baseline_tests", { static_check_cmd: "lint" });
     expect(base.status, base.out).toBe(0);
     expect(base.out).toContain("static checks: off for this story — it already fails before the change (exit 1)");
     expect(existsSync(join(runDir, "static-check-off"))).toBe(true);
-    const next = step("run_tests", { FACTORY_VAR_STATIC_CHECK_CMD: "lint" });
+    const next = await step("run_tests", { static_check_cmd: "lint" });
     expect(next.status, next.out).toBe(0);
     expect(next.out).toContain("static checks: off for this story");
     expect(next.out).not.toContain("LINT-ERROR");
   });
 
-  it.each(["test_develop", "test_back"])("%s checks a merge an agent changed, and a failure looks like a finished run", (id) => {
+  it.each(["test_develop", "test_back"])("%s checks a merge an agent changed, and a failure looks like a finished run", async (id) => {
     writeFileSync(join(fake, "LINT"), "");
     writeFileSync(join(runDir, "static-due"), "");
-    const r = step(id, { FACTORY_VAR_STATIC_CHECK_CMD: "lint" });
+    const r = await step(id, { static_check_cmd: "lint" });
     expect(r.status, r.out).toBe(1);
     expect(r.out).toMatch(/^=== summary ===$/m);
     expect(r.out).toContain("result: FAILED (static checks, exit 1)");
     expect(calls()).toEqual([]);
     rmSync(join(fake, "LINT"));
-    const again = step(id, { FACTORY_VAR_STATIC_CHECK_CMD: "lint" });
+    const again = await step(id, { static_check_cmd: "lint" });
     expect(again.status, again.out).toBe(0);
     expect(existsSync(join(runDir, "static-due"))).toBe(false);
   });
@@ -104,63 +108,63 @@ describe("the test tiers", () => {
     ["off", "quick tests: none set"],
     ["no-such-cmd-xyz", "the quick test command could not run (exit 127) — running the full suite"],
     ["./a.txt", "the quick test command could not run (exit 126) — running the full suite"],
-  ])("quick_test_cmd %j falls back to the full suite", (value, line) => {
-    const r = step("run_tests", { FACTORY_VAR_QUICK_TEST_CMD: value });
+  ])("quick_test_cmd %j falls back to the full suite", async (value, line) => {
+    const r = await step("run_tests", { quick_test_cmd: value });
     expect(r.status, r.out).toBe(0);
     expect(r.out).toContain(line);
     expect(calls()).toEqual(["run"]);
   });
 
-  it("a quick script that package.json does not have runs the full suite, not the quick one", () => {
+  it("a quick script that package.json does not have runs the full suite, not the quick one", async () => {
     writeFileSync(join(work, "package.json"), JSON.stringify({ scripts: { test: "vitest run" } }));
-    const missing = step("run_tests", { FACTORY_VAR_QUICK_TEST_CMD: "npm run test:quick" });
+    const missing = await step("run_tests", { quick_test_cmd: "npm run test:quick" });
     expect(missing.status, missing.out).toBe(0);
     expect(missing.out).toContain("quick_test_cmd runs the script test:quick, which package.json does not have — the full suite runs");
     expect(calls()).toEqual(["run"]);
     // A script that package.json has is run as the quick command.
     writeFileSync(join(work, "package.json"), JSON.stringify({ scripts: { "test:quick": "vitest run" } }));
-    const present = step("run_tests", { FACTORY_VAR_QUICK_TEST_CMD: "npm run test:quick" });
+    const present = await step("run_tests", { quick_test_cmd: "npm run test:quick" });
     expect(present.out).toContain("the quick tests of this story");
     expect(present.out).not.toContain("does not have");
   });
 
-  it("disabled or unavailable static checks do not change which tests run", () => {
+  it("disabled or unavailable static checks do not change which tests run", async () => {
     for (const value of ["off", "no-such-check-xyz"]) {
-      const r = step("run_tests", { FACTORY_VAR_STATIC_CHECK_CMD: value, FACTORY_VAR_QUICK_TEST_CMD: "vitest quick" });
+      const r = await step("run_tests", { static_check_cmd: value, quick_test_cmd: "vitest quick" });
       expect(r.status, r.out).toBe(0);
       expect(calls(), value).toEqual(["quick"]);
     }
   });
 
-  it("falls back to the full command, not to the quick one, with a list of failed tests; a real failure stays one", () => {
+  it("falls back to the full command, not to the quick one, with a list of failed tests; a real failure stays one", async () => {
     writeFileSync(join(runDir, "failed-tests.txt"), "a.txt\tworks\n");
-    const r = step("run_tests", { FACTORY_VAR_QUICK_TEST_CMD: "no-such-cmd-xyz" });
+    const r = await step("run_tests", { quick_test_cmd: "no-such-cmd-xyz" });
     expect(r.status, r.out).toBe(0);
     expect(calls()).toEqual(["run"]);
     writeFileSync(join(fake, "BUG"), "");
-    const red = step("run_tests", { FACTORY_VAR_QUICK_TEST_CMD: "vitest quick" });
+    const red = await step("run_tests", { quick_test_cmd: "vitest quick" });
     expect(red.status, red.out).not.toBe(0);
     expect(calls()).toEqual(["quick"]);
   });
 
-  it("ahead of the merge, records the command that really ran", () => {
+  it("ahead of the merge, records the command that really ran", async () => {
     writeFileSync(join(runDir, "trial-merge"), "abc\n");
     writeFileSync(join(runDir, "feature-branch"), "develop\n");
-    const reuse = { FACTORY_VAR_REUSE_TEST_RESULTS: "yes" };
-    const quick = step("pretest_tests", { ...reuse, FACTORY_VAR_QUICK_TEST_CMD: "vitest quick" });
+    const reuse = { reuse_test_results: "yes" };
+    const quick = await step("pretest_tests", { ...reuse, quick_test_cmd: "vitest quick" });
     expect(quick.out).toContain("tested ahead:");
     expect(records()).toEqual([testedKey(tree(), "vitest quick")]);
     rmSync(passedDir(), { recursive: true });
     writeFileSync(join(runDir, "trial-merge"), "abc\n");
-    const fallback = step("pretest_tests", { ...reuse, FACTORY_VAR_QUICK_TEST_CMD: "no-such-cmd-xyz" });
+    const fallback = await step("pretest_tests", { ...reuse, quick_test_cmd: "no-such-cmd-xyz" });
     expect(fallback.out).toContain("running the full suite");
     expect(records()).toEqual([testedKey(tree(), "vitest run")]);
   });
 
-  it("reuses a pass recorded without the install step", () => {
+  it("reuses a pass recorded without the install step", async () => {
     mkdirSync(passedDir(), { recursive: true });
     writeFileSync(join(passedDir(), testedKey(tree(), "vitest run")), "run earlier, 2026-01-01T00:00Z\n");
-    const r = step("baseline_tests", { FACTORY_VAR_TEST_CMD: "npm ci && vitest run", FACTORY_VAR_REUSE_TEST_RESULTS: "yes" });
+    const r = await step("baseline_tests", { test_cmd: "npm ci && vitest run", reuse_test_results: "yes" });
     expect(r.status, r.out).toBe(0);
     expect(r.out).toContain("not run again");
     expect(calls()).toEqual([]);
@@ -222,34 +226,34 @@ describe("the test tiers", () => {
       writeFileSync(join(fake, "bin", "vitest"), '#!/bin/sh\necho "$*" >> "$FAKE/calls.log"\n[ ! -f "$FAKE/$1.xml" ] || cp "$FAKE/$1.xml" "$FAKE/../work/junit.xml"\n', { mode: 0o755 });
       writeFileSync(join(fake, "run.xml"), report("one", "two"));
     });
-    const quick = () => step("fixed_tests", { FACTORY_VAR_QUICK_TEST_CMD: "vitest quick" });
+    const quick = () => step("fixed_tests", { quick_test_cmd: "vitest quick" });
 
-    it("keeps to the quick tests when their reports show every test needed", () => {
+    it("keeps to the quick tests when their reports show every test needed", async () => {
       red();
       writeFileSync(join(fake, "quick.xml"), report("one", "two"));
-      const r = quick();
+      const r = await quick();
       expect(r.status, r.out).toBe(0);
       expect(calls()).toEqual(["quick"]);
       expect(r.out).toContain("FIXED TESTS: ok");
     });
 
-    it.each([["no reports", undefined], ["incomplete reports", report("one")]])("runs the full suite after quick tests with %s", (_name, xml) => {
+    it.each([["no reports", undefined], ["incomplete reports", report("one")]])("runs the full suite after quick tests with %s", async (_name, xml) => {
       red();
       if (xml) writeFileSync(join(fake, "quick.xml"), xml);
-      const r = quick();
+      const r = await quick();
       expect(r.status, r.out).toBe(0);
       expect(calls()).toEqual(["quick", "run"]);
       expect(r.out).toContain("running the full suite");
       // a full run that lost a test still fails
       writeFileSync(join(fake, "run.xml"), report("one"));
-      const bad = quick();
+      const bad = await quick();
       expect(bad.status, bad.out).toBe(1);
       expect(bad.out).toContain("did not run now");
     });
 
-    it("always runs the full suite for a build fix", () => {
+    it("always runs the full suite for a build fix", async () => {
       red(true);
-      const r = quick();
+      const r = await quick();
       expect(r.status, r.out).toBe(0);
       expect(calls()).toEqual(["run"]);
       expect(r.out).toContain("the full suite runs here, not quick_test_cmd");

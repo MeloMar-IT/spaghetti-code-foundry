@@ -86,6 +86,7 @@ export const ACTIONS: readonly ActionDef[] = [
   { id: "resume-from-step", title: "Resume the run from a step", roles: A, impact: "reversible", undoable: true, about: "run", effect: "The run goes on from a step it did before, which you pick. That step and the ones after it run again. It can be stopped again later." },
   { id: "restart-story", title: "Restart the change",roles: AU, impact: "reversible", undoable: true, about: "story", effect: "The labels that stopped the story (failed, needs more information) are removed, so the watcher starts it again. They can be added again later." },
   { id: "go-story", title: "Give the change the go",roles: AU, impact: "reversible", undoable: true, about: "story", effect: "The build label is added to the story, so the watcher starts building it when a slot is free. It can be removed again; work that has started is not taken back." },
+  { id: "retry-hint", title: "Retry the change with a hint", roles: AU, impact: "reversible", undoable: true, about: "story", effect: "Your hint goes on the story as a comment, signed with your name (not a second time when it is there already). The failed label comes off, so the watcher starts the story again with the hint. You can delete the comment and add the label again; work that has started is not taken back." },
 ];
 
 export const ABOUT_KINDS = ["run", "story"] as const;

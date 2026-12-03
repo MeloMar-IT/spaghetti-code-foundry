@@ -1,4 +1,4 @@
-import { mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Config } from "../config.js";
 import { stepFinishedEvent } from "../usage/events.js";
@@ -8,6 +8,7 @@ import { FACTORY_HOME } from "../home.js";
 import { loadFlow } from "../flow/load.js";
 import type { Flow, Step } from "../flow/schema.js";
 import { refusedCommandReason } from "../agents/command-allow.js";
+import type { CommandRefusal } from "../steps/claude.js";
 import { runAgentStep } from "../agents/run.js";
 import type { Target } from "../agents/targets.js";
 import type { ProcessMeter } from "../steps/process.js";
@@ -23,7 +24,7 @@ import { raiseCommand } from "../governance/run-autonomy.js";
 import { AUTONOMY_DENIED, AUTONOMY_POLICY, autonomyOfRun, autonomyRefusal, autonomyRefuses, type AutonomyAction } from "../governance/autonomy.js";
 import { lockRoot } from "./running.js";
 import { ownDir, runSandbox, sandboxHomeEnv, sandboxProfile, stepSandboxPaths, workspaceCacheEnv, workspaceSlotsDir, wrapsStep, type SandboxPaths } from "./os-sandbox.js";
-import { clearForNewTry, readLeftovers, removeLeftovers, SLOT_WAITS_DIR, slotWaitDirOf, slotWaitLimitMs, TRACK_FILE_NAME, uncheckedLeftoversLine, waitedLine, type SlotWaitWatch } from "../steps/slot-waits.js";
+import { clearForNewTry, readLeftovers, readTestRuns, removeLeftovers, removeTestRuns, SLOT_WAITS_DIR, slotWaitDirOf, slotWaitLimitMs, TRACK_FILE_NAME, uncheckedLeftoversLine, waitedLine, type SlotWaitWatch } from "../steps/slot-waits.js";
 import { isTimedOut } from "../errors.js";
 import { stepContextUncited } from "./context-index.js";
 import { clearEnvStop, envStopFile, readEnvStop } from "./env-stop.js";
@@ -92,6 +93,8 @@ export interface Engine {
   skillPublish?: "on" | "other";
   /** Whether this run may move main in the final_merge step of release-daily (see finalReleaseState); "other" when unset. */
   finalRelease?: "on" | "other";
+  /** Log files of step visits with a try whose test runs could not be recorded. */
+  unrecordedTests?: Set<string>;
   logsDir: string;
   claudeBin?: string;
   codexBin?: string;
@@ -147,6 +150,10 @@ export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode"
   oversize?: boolean;
   /** A step with `allow_commands` needed a command that was refused (the command): the loop stops the run there. Not stored. */
   refusedCommand?: string;
+  /** The refused tool calls in full, for the decision about `refusedCommand`. Not stored. */
+  refusals?: CommandRefusal[];
+  /** The allow rules the session was given. Not stored. */
+  allowRules?: string[];
 };
 
 /** Position (1-based) of each step's latest record in the run history, for the steps of `scope` (keys without the scope prefix). */
@@ -217,10 +224,15 @@ export function outputLabel(step: Step, scope: Scope, res: StepResult): StepReco
 
 /** Store a finished step in history and in the scope's template context. */
 export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepResult, startedAt: Date, logFile: string, visit: number, meter?: ProcessMeter, paths?: string[]): StepRecord {
-  const { oversize: _oversize, refusedCommand: _refused, ...stored } = res;
+  const { oversize: _oversize, refusedCommand: _refused, refusals: _refusals, allowRules: _allowRules, ...stored } = res;
   // What test-slot reported about processes the tests left behind, over every try of this visit.
   const reports = slotWaitDirOf(engine.summary.runDir, logFile);
   const leftovers = readLeftovers(reports);
+  // Only shell and agent steps run commands. A folder that is there and cannot be read is missing evidence, not zero.
+  const runsCommands = step.type === "shell" || step.type === "claude";
+  const unrecorded = engine.unrecordedTests?.delete(logFile) === true;
+  const testRuns = runsCommands ? readTestRuns(reports) : undefined;
+  const testRunsMissing = unrecorded || (runsCommands && !testRuns && existsSync(reports));
   const rec: StepRecord = {
     id: scope.prefix + step.id,
     label: outputLabel(step, scope, res),
@@ -231,6 +243,8 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
     logFile,
     ...stored,
     ...(leftovers ? { leftovers } : {}),
+    ...(testRuns ? { testRuns } : {}),
+    ...(testRunsMissing ? { testRunsMissing: true as const } : {}),
     ...(engine.accessFailed && !res.ok ? { accessFailed: true } : {}),
     ...(scope.prefix ? { parent: scope.prefix.slice(0, -1) } : {}),
   };
@@ -267,6 +281,7 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
   else delete engine.summary.planPoints;
   engine.save();
   if (leftovers) removeLeftovers(reports); // saved in the record now
+  if (testRuns || testRunsMissing) removeTestRuns(reports);
   const identity = stepIdentity(step, scope.prefix, visit);
   let daily: number | undefined;
   try {
@@ -550,10 +565,14 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
             stepSandboxPaths({ runDir, learnings: env.FACTORY_LEARNINGS_FILE ?? "", ghDir, claudeBin: engine.claudeBin, codexBin: engine.codexBin, userRead: held ? undefined : engine.config.sandbox.user_read, runsDir: engine.runsDir, lockDir: lockRoot(engine.summary.workspace), ...team }),
           );
         }
-        // the waits of test-slot are recorded for the time limit (a container does not see the folder)
-        const slotWaits = step.sandbox && image ? undefined : slotWaitsFor(engine, logFile);
+        // The step's folder holds its test run records and the waits of test-slot. A container gets it mounted for the records;
+        // its waits still count against the time limit.
+        const contained = Boolean(step.sandbox && image);
+        const stepDir = slotWaitsFor(engine, logFile);
+        const slotWaits = contained ? undefined : stepDir;
+        if (stepDir) stepEnvVars.FACTORY_TEST_SLOT_WAIT_DIR = stepDir.dir;
+        else (engine.unrecordedTests ??= new Set()).add(logFile);
         if (slotWaits) {
-          stepEnvVars.FACTORY_TEST_SLOT_WAIT_DIR = slotWaits.dir;
           // what the tests leave running is stopped when they end; a script's own track file wins
           stepEnvVars.FACTORY_TEST_SLOT_TRACK_FILE ??= join(slotWaits.dir, TRACK_FILE_NAME);
         } else if (step.run.includes("test-slot")) {
@@ -572,6 +591,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
           signal: engine.signal,
           dockerImage: step.sandbox ? image : undefined,
           dockerEnv,
+          dockerMounts: contained && stepDir ? [{ path: stepDir.dir, writable: true }] : undefined,
           // the token or key of this step stays hidden even if the stored one is changed or removed while it runs
           pinnedSecrets: tokenAccess ? [tokenAccess.token] : keyAccess ? [keyAccess.key] : undefined,
           scan: tokenAccess ? tokenRefusedScan : keyAccess ? keyRefusedScan : undefined,
