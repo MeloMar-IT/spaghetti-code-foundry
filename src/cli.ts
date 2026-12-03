@@ -96,6 +96,8 @@ Usage:
   scf skills releases check [<file>]          Check the release requests (default: skill-releases.yaml)
   scf skills discover [<export-file> [<file>]]   Propose skill sources from a saved Skills.sh export (never approves)
   scf validate <flow|file.yaml>                 Check a flow definition
+  scf test-step <flow> <step-id> [--var k=v] [--out step=file] [--fake-bin dir] [--expect-exit n] [--expect-file p] [--expect-run-file p]
+                                                 Run one shell step alone and check it (--help: all options)
   scf flow-guide                                 Print the flow-writing guide for AI assistants
                                                  (give it to any LLM, then ask it for a flow)
   scf new <name> [--from <flow>] [--global]      Create your own flow (copies a template)
@@ -250,6 +252,11 @@ async function main(argv: string[]): Promise<number> {
     const { terminalIo } = await import("./auth/cli.js");
     const code = await remoteCommand(argv, { io: terminalIo() });
     if (code !== undefined) return code;
+  }
+  // Takes its own options, which the table below would refuse.
+  if (argv[0] === "test-step") {
+    const { testStepCommand } = await import("./flow/step-harness-cli.js");
+    return testStepCommand(argv.slice(1), { out: (s) => void process.stdout.write(s + "\n"), err: (s) => void process.stderr.write(s + "\n") });
   }
   // `auth set-token` takes nothing: refused before anything is parsed, read or asked, also for an unknown option or --help.
   if (argv[0] === "auth" && argv[1] === "set-token" && argv.length > 2) throw new Error((await import("./auth/ai-token-cli.js")).AUTH_USAGE);

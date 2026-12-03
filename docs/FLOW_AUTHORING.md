@@ -269,6 +269,9 @@ The output is stdout + stderr (long output is trimmed to the end).
 - A failed sign-in ends the run: `on_failure` is not followed. A refusal on stderr fails the step
   even if the script goes on, so a call you tolerate on purpose must send its error output to
   `/dev/null`.
+- To test one shell step alone, run `scf test-step <flow> <step-id>` (with `--var`, `--out`, `--fake-bin`,
+  `--expect-exit`, `--expect-file`, `--expect-run-file`). It refuses a step that is not a shell step. The
+  step sees the same `FACTORY_*` variables as in a run, so read untrusted values from them there too.
 
 ### `approval` — wait for a human
 
