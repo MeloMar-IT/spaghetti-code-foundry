@@ -552,17 +552,27 @@ one of two named sets of extra commands in its flow file, with `allow_commands` 
 The gate is defence in depth, not a sandbox. The operating-system sandbox and Claude's permission rules remain the
 real limit.
 
-**A refused command stops the run.** When a step needs a command it may not run, the run stops once, as needs you, and
-the reason names the command, for example `needs a command that is not allowed: magick photo.jpg photo.png`. The step is
-not retried by its `on_failure` branch. The agent is asked to end its answer with the line `REFUSED_COMMAND: <the command>`
-when it cannot finish a part of the issue without it, and to leave the line out when nothing was refused. Only the last
-such line counts. A value of `none`, `n/a`, `-`, `nothing` or an empty value means nothing was refused and does not stop
-the run. A refused image-tool call stops the run even when the agent does not write that line. A stop from a sub-flow stops the parent run too.
+**A refused command stops the run only when it blocked the work.** The agent is asked to end its answer with the line
+`REFUSED_COMMAND: <the command>` when it cannot finish a part of the issue without that command, and to leave the line
+out when nothing was refused. Only the last such line counts. A value of `none`, `n/a`, `-`, `nothing` or an empty value
+means nothing was refused.
+
+- **Claude Code:** the line stops the run only when that command, or the same program, really was refused. A refused
+  image-tool call stops the run even without the line.
+- **Codex:** the line alone stops the run.
+- A refusal the agent worked around does not stop the run, also when it happens again in a later visit. It stays listed
+  as blocked on the step.
+- Claude Code refuses `NAME=value command` even when `command` is allowed. Such a refusal of an allowed command does
+  not count. Commands with `;`, `|`, `&&`, `$` and the like, `gh` and the image tools are always counted.
+
+A run that stops waits as needs you, and the reason names the command, for example
+`step "implement" is blocked by a refused command: magick photo.jpg photo.png. Allow it in the flow or install the tool, then resume the run.`
+A long command is shortened at a space. The step is not retried by its `on_failure` branch, and a stop from a sub-flow
+stops the parent run too.
 
 To go on, first fix the cause: install the tool, or, in a custom flow, add the set the step needs to `allow_commands`
 and save the flow. Then **Retry from the failing step** on the run's page, or `scf resume <run>`. The step runs again
-from its first visit. A refused command that is not an image tool stops the run only when the same program is refused
-again on a later visit of the step (for example a fix loop).
+from its first visit. A run keeps the copy of the flow it started with, so a change to a flow file reaches new runs only.
 
 **Check the image tools.** `scf doctor` lists `magick`, `sips`, `cwebp`, `dwebp`, `pngquant` and `qlmanage` as installed
 or missing (`sips` and `qlmanage` only on macOS). On macOS install the missing ones with

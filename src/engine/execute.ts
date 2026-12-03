@@ -8,6 +8,7 @@ import { FACTORY_HOME } from "../home.js";
 import { loadFlow } from "../flow/load.js";
 import type { Flow, Step } from "../flow/schema.js";
 import { refusedCommandReason } from "../agents/command-allow.js";
+import type { CommandRefusal } from "../steps/claude.js";
 import { runAgentStep } from "../agents/run.js";
 import type { Target } from "../agents/targets.js";
 import type { ProcessMeter } from "../steps/process.js";
@@ -149,6 +150,10 @@ export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode"
   oversize?: boolean;
   /** A step with `allow_commands` needed a command that was refused (the command): the loop stops the run there. Not stored. */
   refusedCommand?: string;
+  /** The refused tool calls in full, for the decision about `refusedCommand`. Not stored. */
+  refusals?: CommandRefusal[];
+  /** The allow rules the session was given. Not stored. */
+  allowRules?: string[];
 };
 
 /** Position (1-based) of each step's latest record in the run history, for the steps of `scope` (keys without the scope prefix). */
@@ -219,7 +224,7 @@ export function outputLabel(step: Step, scope: Scope, res: StepResult): StepReco
 
 /** Store a finished step in history and in the scope's template context. */
 export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepResult, startedAt: Date, logFile: string, visit: number, meter?: ProcessMeter, paths?: string[]): StepRecord {
-  const { oversize: _oversize, refusedCommand: _refused, ...stored } = res;
+  const { oversize: _oversize, refusedCommand: _refused, refusals: _refusals, allowRules: _allowRules, ...stored } = res;
   // What test-slot reported about processes the tests left behind, over every try of this visit.
   const reports = slotWaitDirOf(engine.summary.runDir, logFile);
   const leftovers = readLeftovers(reports);
