@@ -57,6 +57,8 @@ export const LOAD_STEP_MS = 30_000;
 export const MAX_HEALTH_MS = 600_000;
 /** The least time left to confirm once an unreadable record can be read again. */
 export const GRACE_MS = 30_000;
+/** How long a new version that reports progress may stay silent before it is stopped. */
+export const STALL_MS = 90_000;
 
 /** How long a new version may take to confirm its start: the base, plus a step for each unit of load per core above 1, at most `maxMs` (never less than the base). */
 export function healthWaitMs(loadPerCore: number, o: { baseMs?: number; stepMs?: number; maxMs?: number } = {}): number {
@@ -65,18 +67,31 @@ export function healthWaitMs(loadPerCore: number, o: { baseMs?: number; stepMs?:
   return Math.round(Math.max(base, Math.min(o.maxMs ?? MAX_HEALTH_MS, base + Math.max(0, loadPerCore - 1) * (o.stepMs ?? LOAD_STEP_MS))));
 }
 
+/**
+ * A message of a starting server: `{type:"beat"}` or `{type:"stage", stage}`. Anything else is undefined and counts for nothing.
+ * Stages are checked by their form, not by a list, so a newer server works under an older supervisor.
+ */
+export function progressOf(m: unknown): { stage?: string } | undefined {
+  if (typeof m !== "object" || m === null || Array.isArray(m)) return undefined;
+  const { type, stage } = m as { type?: unknown; stage?: unknown };
+  if (type === "beat") return {};
+  return type === "stage" && typeof stage === "string" && /^[a-z][a-z-]{0,31}$/.test(stage) ? { stage } : undefined;
+}
+
 export interface StartGuard {
   /** An install that is not confirmed yet. "unknown": the record cannot be read (a call that throws counts the same). */
   pending: () => PendingUpdate | "unknown" | undefined;
   /** Puts the previous version back. Never throws. False: it could not. */
   rollBack: (why: "exit" | "timeout" | "interrupted", p: PendingUpdate) => Promise<boolean>;
-  /** How long a new version has to confirm it is healthy on a machine that is not loaded (default 180 000). */
+  /** How long a new version that sends no progress has to confirm it is healthy on a machine that is not loaded (default 180 000). */
   healthMs?: number;
+  /** How long a version that reports progress may stay silent (default 90 000). */
+  stallMs?: number;
   /** The 1-minute load per core now: a loaded machine gets a longer wait. Without it the wait is `healthMs`. */
   load?: () => number;
   /** How much longer the wait gets for each unit of load per core above 1 (default 30 000). */
   loadStepMs?: number;
-  /** The longest wait a load can give (default 600 000). */
+  /** The longest wait a load can give; for a version that reports progress, the longest total wait (default 600 000). */
   maxHealthMs?: number;
   /** How often the record is read (default 1 000). */
   pollMs?: number;
@@ -266,7 +281,8 @@ export async function supervise(cliPath: string, args: string[], log: (m: string
     if (!said) logVersions();
     said = true;
     const c = spawn(process.execPath, [cliPath, ...args], {
-      stdio: "inherit",
+      // a guarded server reports its start-up progress over the message channel
+      stdio: guard ? ["inherit", "inherit", "inherit", "ipc"] : "inherit",
       // FACTORY_START_RETRY: this supervisor also guards a second start of a commit, so the server may try a failed update again
       env: {
         ...process.env, FACTORY_SUPERVISED: "1", ...(guard ? { FACTORY_START_GUARD: "1", FACTORY_START_RETRY: "1" } : {}), ...(restarted ? { FACTORY_NO_OPEN: "1" } : {}),
@@ -283,6 +299,17 @@ export async function supervise(cliPath: string, args: string[], log: (m: string
       let allowed = base; // grows with the load, never shrinks
       let graceUntil = 0; // set when an unreadable record can be read again
       let toldBusy = false;
+      // only the time of the last valid message and the last stage name are kept
+      let lastProgress: number | undefined;
+      let stage = "unknown";
+      let why = "silent" as "silent" | "stall" | "limit"; // set inside poll()
+      const onMessage = (m: unknown) => {
+        const p = progressOf(m);
+        if (!p) return;
+        lastProgress = Date.now();
+        stage = p.stage ?? stage;
+      };
+      c.on("message", onMessage); // added before any await: nothing is missed
       const stretch = () => {
         if (!guard!.load) return;
         let load: number;
@@ -332,13 +359,28 @@ export async function supervise(cliPath: string, args: string[], log: (m: string
             if (p.phase !== "installed" || tried.has(keyOf(p))) return "healthy";
             watch = p;
           }
-          stretch();
-          if (Date.now() >= Math.max(started + allowed, graceUntil) && claim(watch)) return "timeout";
+          let due: number;
+          if (lastProgress === undefined) {
+            stretch();
+            why = "silent";
+            due = started + allowed;
+          } else {
+            const stalled = lastProgress + (guard!.stallMs ?? STALL_MS);
+            const limit = started + (guard!.maxHealthMs ?? MAX_HEALTH_MS);
+            why = limit <= stalled ? "limit" : "stall";
+            due = Math.min(stalled, limit);
+          }
+          if (Date.now() >= Math.max(due, graceUntil) && claim(watch)) return "timeout";
         }
       };
       verdict = await Promise.race([exit.then(() => "exit" as const), poll()]);
       over = true;
+      c.off("message", onMessage);
       if (verdict === "healthy") logVersions();
+      else if (!stopping && verdict === "timeout") {
+        if (why === "stall") log(`the new version stopped making progress at stage '${stage}'`);
+        else if (why === "limit") log(`the new version was still starting after ${Math.ceil((Date.now() - started) / 1000)} s, the longest wait (last stage '${stage}')`);
+      } else if (!stopping && watch && lastProgress !== undefined) log(`the new version ended during its start at stage '${stage}'`);
     }
     if (verdict === "timeout" && !stopping) await stopChild(c, exit);
     const { code, signal } = await exit;

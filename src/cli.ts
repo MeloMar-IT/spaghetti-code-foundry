@@ -17,6 +17,7 @@ import { pinBuiltinSkillsAtStart } from "./skills/registry.js";
 import { FACTORY_HOME, listFlows, loadFlow, parseFlow, resolveFlowPath } from "./flow/load.js";
 import { startServer, type ApiContext } from "./server/server.js";
 import { warmUpFromEnv } from "./server/warm-up.js";
+import { startProgress } from "./start-progress.js";
 import { previewsOf } from "./server/api-preview.js";
 import { withServicesStopped } from "./services/supervisor.js";
 import { confirmHeldStart, recordSafeRestart, settingsRestartFor, START_HELD_LINE, type SettingsRestart } from "./server/api-restart.js";
@@ -575,8 +576,12 @@ async function main(argv: string[]): Promise<number> {
       const stamp = buildStamp(dirname(fileURLToPath(import.meta.url)));
       const supervisor = supervisorFromEnv();
       const installedSupervisor = supervisorCode(dirname(fileURLToPath(import.meta.url)));
+      // tells a guarding supervisor how far the start is
+      const progress = startProgress();
+      progress.stage("boot");
       // Before the server listens: the watchers start with it.
       const pinSkills = () => pinBuiltinSkillsAtStart(loadConfig().skills, (m) => process.stdout.write(m + "\n"));
+      progress.stage("skills");
       if (!warmUp) pinSkills(); // a warm-up start pins after `go`
       const startedAt = new Date().toISOString();
       let logAt: string | undefined; // for the heartbeat
@@ -593,7 +598,9 @@ async function main(argv: string[]): Promise<number> {
       const confirmation = new Promise<boolean>((r) => (confirmDone = r));
       let serverStarted: (ctx: ApiContext) => void = () => {};
       const server = new Promise<ApiContext>((r) => (serverStarted = r));
+      void confirmation.finally(() => progress.done());
       const confirm = async (ctx: ApiContext, url: string): Promise<boolean> => {
+        progress.stage("confirm");
         if (!guarded) return confirmStart(url, { stamp, log });
         const confirmed = await confirmHeldStart(ctx, url, { stamp, log });
         if (ctx.startHeld) log("self-update: the start is not confirmed; runs and watchers stay held");
@@ -609,6 +616,7 @@ async function main(argv: string[]): Promise<number> {
         afterListen: (url) => server.then((ctx) => confirm(ctx, url)).then(confirmDone),
         startHeld,
         ...(warmUp ? { warmUp: true, onStage: warmUp.stage } : {}),
+        onStartStage: (s) => progress.stage(s),
       });
       const { ctx } = started;
       let { url } = started;

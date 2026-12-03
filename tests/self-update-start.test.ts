@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { updateCommand } from "../src/self-update-cli.js";
 import { confirmStart, rollBack, saveUpdateState, startGuard, updateState, type UpdateState } from "../src/self-update-state.js";
-import { buildStamp, healthWaitMs, RESTART_CODE, supervise, type StartGuard } from "../src/supervise.js";
+import { START_STAGES } from "../src/start-progress.js";
+import { buildStamp, healthWaitMs, progressOf, RESTART_CODE, supervise, type PendingUpdate, type StartGuard } from "../src/supervise.js";
 import { fixture, installV2, removeFixtures, sha7, STEPS, updater, type Fx } from "./helpers/self-update.js";
 
 vi.setConfig({ testTimeout: 60_000 });
@@ -69,6 +70,166 @@ describe("the supervisor", () => {
     expect(calls).toEqual([1, 2]);
     // a guarded server is told that a second start is guarded too
     expect(await supervise(join(f.root, "env.mjs"), [], () => {}, { ...g, pending: () => undefined })).toBe(0);
+  });
+});
+
+describe("progress messages", () => {
+  const P = { from: "a".repeat(40), to: "b".repeat(40), phase: "installed" as const, stamp: 1 };
+
+  /** A fake server in a fixture folder. `body` can use say(message, then?), when(marker, fn) and mark(marker). */
+  function fake(body: string) {
+    const f = fixture();
+    const child = join(f.root, "child.mjs");
+    writeFileSync(child, `if (process.env.FACTORY_NO_OPEN) process.exit(0);
+import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const at = (n) => join(${JSON.stringify(f.root)}, n);
+const mark = (n) => writeFileSync(at(n), "");
+const say = (m, then) => process.send(m, then);
+const when = (n, fn) => { const t = setInterval(() => { if (existsSync(at(n))) { clearInterval(t); fn(); } }, 10); };
+setInterval(() => {}, 1000);
+${body}
+`);
+    const mark = (n: string) => writeFileSync(join(f.root, n), "");
+    const marked = (n: string) => existsSync(join(f.root, n));
+    return { child, mark, marked };
+  }
+
+  async function run(child: string, g: Partial<StartGuard>) {
+    const calls: string[] = [];
+    const logs: string[] = [];
+    let rolledBackAt = 0;
+    const guard: StartGuard = {
+      pending: () => P,
+      rollBack: async (why) => { rolledBackAt = Date.now(); calls.push(why); return true; },
+      pollMs: 20,
+      ...g,
+    };
+    const started = Date.now();
+    const code = await supervise(child, [], (m) => logs.push(m), guard);
+    return { code, calls, log: logs.join("\n"), started, rolledBackAt };
+  }
+
+  /** The load is read on every poll of a silent server only: once it stops growing, progress has arrived. */
+  function arrival() {
+    let loads = 0;
+    let seen = -1;
+    let same = 0;
+    return {
+      load: () => { loads++; return 0; },
+      arrived: () => {
+        same = loads === seen ? same + 1 : 0;
+        seen = loads;
+        return same >= 10;
+      },
+    };
+  }
+
+  it("waits past the old limit while the server keeps reporting, and stops reading the load", async () => {
+    const x = fake(`say({ type: "stage", stage: "index" }); setInterval(() => say({ type: "beat" }), 20); when("done", () => process.exit(0));`);
+    const a = arrival();
+    let first: number | undefined;
+    let cleared = false;
+    const pending = (): PendingUpdate | undefined => {
+      first ??= Date.now();
+      if (!cleared && a.arrived() && Date.now() - first > 2_500) {
+        cleared = true;
+        x.mark("done");
+      }
+      return cleared ? undefined : P;
+    };
+    const r = await run(x.child, { pending, load: a.load, healthMs: 2_000, stallMs: 10_000, maxHealthMs: 30_000 });
+    expect(r.code).toBe(0);
+    expect(r.calls).toEqual([]);
+  });
+
+  it("keeps a start alive through the production sender, past healthMs", async () => {
+    // the child uses the built startProgress() without an injected send: the env gate and the IPC transport are the real ones
+    const dist = join(process.cwd(), "dist", "start-progress.js");
+    const x = fake(`const { startProgress } = await import(${JSON.stringify(dist)});
+const p = startProgress();
+p.stage("index");
+when("done", () => { p.done(); process.exit(0); });`);
+    let first: number | undefined;
+    let cleared = false;
+    const pending = (): PendingUpdate | undefined => {
+      first ??= Date.now();
+      if (!cleared && Date.now() - first > 1_500) {
+        cleared = true;
+        x.mark("done");
+      }
+      return cleared ? undefined : P;
+    };
+    // without progress this start would be put back at healthMs (500 ms)
+    const r = await run(x.child, { pending, healthMs: 500, stallMs: 10_000, maxHealthMs: 30_000 });
+    expect(r.code).toBe(0);
+    expect(r.calls).toEqual([]);
+  });
+
+  it("stops a server that stops reporting, and names its stage", async () => {
+    const x = fake(`say({ type: "stage", stage: "index" });`);
+    // the stall time covers the child's start only after its first message, so a busy machine does not matter
+    const r = await run(x.child, { healthMs: 30_000, stallMs: 150 });
+    expect(r.calls).toEqual(["timeout"]);
+    expect(r.log).toContain("the new version stopped making progress at stage 'index'");
+    expect(r.rolledBackAt - r.started).toBeLessThan(30_000);
+  });
+
+  it("keeps the old limit for a server that sends no valid message, and never logs their text", async () => {
+    const x = fake(`say("hello"); say({ type: "other" }); say({ type: "stage", stage: "Bad Stage\\nX" }); say([1]); say({ stage: "hello" }, () => mark("sent"));`);
+    const r = await run(x.child, { healthMs: 2_000, stallMs: 30 });
+    expect(x.marked("sent")).toBe(true);
+    expect(r.calls).toEqual(["timeout"]);
+    expect(r.rolledBackAt - r.started).toBeGreaterThanOrEqual(2_000);
+    expect(r.log).not.toMatch(/Bad|hello|stopped making progress/);
+  });
+
+  it("is not saved by a message after the upper limit", async () => {
+    const x = fake(`say({ type: "stage", stage: "index" }); setInterval(() => say({ type: "beat" }), 20); when("limit", () => say({ type: "stage", stage: "late" }, () => mark("sent")));`);
+    let after = 0;
+    const claimTimeout = () => {
+      x.mark("limit");
+      return x.marked("sent") && ++after > 10;
+    };
+    const r = await run(x.child, { claimTimeout, healthMs: 30_000, stallMs: 60_000, maxHealthMs: 300 });
+    expect(r.calls).toEqual(["timeout"]);
+    expect(r.log).toMatch(/still starting after \d+ s, the longest wait \(last stage 'late'\)/);
+  });
+
+  it("names the stage of a server that ends during its start", async () => {
+    const x = fake(`say({ type: "stage", stage: "plugins" }); when("received", () => process.exit(1));`);
+    const a = arrival();
+    const pending = () => {
+      if (a.arrived()) x.mark("received");
+      return P;
+    };
+    const r = await run(x.child, { pending, load: a.load });
+    expect(r.calls).toEqual(["exit"]);
+    expect(r.log).toContain("the new version ended during its start at stage 'plugins'");
+  });
+
+  it("still gives the grace period after an unreadable record", async () => {
+    const x = fake(`say({ type: "stage", stage: "index" }, () => mark("sent"));`);
+    let polls = 0;
+    let readable: number | undefined;
+    const pending = () => {
+      if (readable === undefined && !(x.marked("sent") && ++polls > 10)) return "unknown" as const;
+      readable ??= Date.now();
+      return P;
+    };
+    const r = await run(x.child, { pending, healthMs: 30_000, stallMs: 30, graceMs: 500 });
+    expect(r.calls).toEqual(["timeout"]);
+    expect(r.rolledBackAt - readable!).toBeGreaterThanOrEqual(500);
+  });
+
+  it("accepts only a beat or a well-formed stage", () => {
+    expect(progressOf({ type: "beat" })).toEqual({});
+    for (const stage of START_STAGES) expect(progressOf({ type: "stage", stage })).toEqual({ stage });
+    const bad = [
+      { type: "other" }, { type: "stage" }, { type: "stage", stage: 1 }, { type: "stage", stage: "Index" },
+      { type: "stage", stage: "index\n" }, { type: "stage", stage: "a".repeat(33) }, null, undefined, "beat", ["beat"],
+    ];
+    for (const m of bad) expect(progressOf(m), JSON.stringify(m)).toBeUndefined();
   });
 });
 
@@ -307,6 +468,6 @@ describe("the record", () => {
 
   it("gets the load from the start guard", () => {
     const load = () => 2;
-    expect(startGuard(() => {}, { load, loadStepMs: 1, maxHealthMs: 2 })).toMatchObject({ load, loadStepMs: 1, maxHealthMs: 2 });
+    expect(startGuard(() => {}, { load, loadStepMs: 1, maxHealthMs: 2, stallMs: 3 })).toMatchObject({ load, loadStepMs: 1, maxHealthMs: 2, stallMs: 3 });
   });
 });
