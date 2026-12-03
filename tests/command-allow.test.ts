@@ -381,6 +381,7 @@ describe("refusals", () => {
 
 describe("the shipped flows", () => {
   const WITH = ["implement", "fix_guard", "fix_tests", "fix_tests_1", "fix_tests_2", "fix_fixed_tests", "address_review_1", "address_review_2", "resolve_conflicts", "resolve_back", "fix_develop", "fix_back"];
+  const MARKER = "REFUSED_COMMAND: <the command>";
   for (const name of ["issue-gitflow", "issue-code-daily"]) {
     it(`${name}: the code steps carry allow_commands, the reviewers and docs do not`, () => {
       const { flow } = loadFlow(name, process.cwd());
@@ -388,14 +389,23 @@ describe("the shipped flows", () => {
       for (const s of claude) {
         if (WITH.includes(s.id)) {
           expect(s.allow_commands, s.id).toEqual(["images", "project_scripts"]);
-          expect(s.prompt, s.id).toContain("REFUSED_COMMAND:");
-          expect(s.prompt, s.id).toContain("only when a command was refused");
+          expect(s.prompt.split(MARKER).length - 1, s.id).toBe(1);
+          for (const part of ["only when a refusal keeps you from finishing", "Leave this line out when you found a workaround", "only a check", "go on without it", "never write `REFUSED_COMMAND: none`"]) {
+            expect(s.prompt, s.id).toContain(part);
+          }
         } else if (/^review_|^docs$/.test(s.id)) {
           expect(s.allow_commands, s.id).toBeUndefined();
           expect(s.prompt, s.id).not.toContain("REFUSED_COMMAND:");
         }
       }
       expect(claude.some((s) => s.id === "implement" && s.allow_commands)).toBe(true);
+      for (const s of claude) expect(s.prompt.split(MARKER).length - 1, s.id).toBeLessThanOrEqual(1);
+    });
+
+    it(`${name}: the hint itself is not read as a marker`, () => {
+      const step = loadFlow(name, process.cwd()).flow.steps.find((s) => s.id === "implement") as ClaudeStep;
+      const hint = step.prompt.split("\n\n").find((p) => p.includes(MARKER))!;
+      expect(refusedCommand({ output: hint, agent: "codex" })).toBeUndefined();
     });
   }
 
