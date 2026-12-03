@@ -37,7 +37,7 @@ function whereText(n: NextStep, issueUrl: string, appUrl?: string): string {
 }
 
 /** The text of the status comment for a record. `issueUrl` is the issue's own address. */
-export function statusBody(next: NextStep, issueUrl: string, appUrl?: string): string {
+export function statusBody(next: NextStep, issueUrl: string, appUrl?: string, note?: string): string {
   let detail = plain(next.text);
   if (!needsYou(next)) {
     const prefix = `${next.why.replace(/[.!?]+$/, "")} — `;
@@ -50,6 +50,7 @@ export function statusBody(next: NextStep, issueUrl: string, appUrl?: string): s
     "",
     ...(next.until ? [`- **Continues:** ${plain(next.until)}`] : []),
     `- **Where:** ${whereText(next, issueUrl, appUrl)}`,
+    ...(note ? [`- **Note:** ${plain(note)}`] : []),
     "",
     STATUS_NOTE,
     "",
@@ -166,7 +167,7 @@ export function statusTargets(repo: string, views: StatusView[], known: Readonly
         const next = live && !run && !job
           ? nextStep("running", base, data) // a run that just started has no file yet
           : issueRecord({ base, data: job ? { ...data, forUser: true } : data, run, live, queuedJob: job, hold: hold && holdRecord(hold), done: t?.done, nextOf: runRecord }).next;
-        cand = { issue: n, body: statusBody(next, issueUrl, appUrl), create: !!t, urgent: needsYou(next), final: false, rank: issueRank(live, !!t?.done) };
+        cand = { issue: n, body: statusBody(next, issueUrl, appUrl, t?.note), create: !!t, urgent: needsYou(next), final: false, rank: issueRank(live, !!t?.done) };
       } else {
         const finished = run?.status === "succeeded" && run.history.at(-1)?.id !== "create_split";
         cand = { issue: n, body: finished ? statusBody(nextStep("done", base, data), issueUrl, appUrl) : leftBody(v.label), create: false, urgent: false, final: true, rank: 3 };

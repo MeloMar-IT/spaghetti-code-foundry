@@ -8,6 +8,7 @@ import { flowDir, parseFlow } from "../flow/load.js";
 import { readRateLimit, type RateReading } from "../github.js";
 import { dropIssueStates, storedIssueRepos } from "../issue-states.js";
 import { dropIssueList, storedIssueListRepos } from "./issue-list.js";
+import { withRepoSignIn } from "../monitor/builtin.js";
 import { collectNames } from "../monitor/clean.js";
 import type { DetectorInput, LogLine } from "../monitor/detectors.js";
 import { describeEntry, loadGuard, storiesVerdict, writeLog } from "../monitor/guard.js";
@@ -68,7 +69,7 @@ export class WatcherManager {
   private boards = new Map<string, StatusComments>();
 
   /** The monitor (source "monitor"), when one is enabled; it has no repository and no Watcher. */
-  private monitor?: { monitor: Monitor; key: string };
+  private monitor?: { monitor: Monitor; key: string; identity?: RepoGhIdentity };
   /** Monitors that were stopped or replaced; a check of theirs may still run and write the findings. */
   private retired = new Set<Monitor>();
   /** The monitor that was stopped or replaced last: its last check is still the last one while no other has run. */
@@ -183,10 +184,14 @@ export class WatcherManager {
     if (this.monitor && this.monitor.key !== key) {
       this.monitor.monitor.stop();
       this.retire(this.monitor.monitor);
+      this.disposeAfterCheck(this.monitor);
       this.o.log(`[${this.monitor.monitor.cfg.id}] monitor stopped`);
       this.monitor = undefined;
     }
     if (!cfg || this.monitor) return;
+    // Bug stories to a connected repository are written with that repository's own sign-in, not the host's.
+    const identity = cfg.reportRepoId ? this.repoIdentity(cfg.reportRepoId) : undefined;
+    const reporter = this.makeReporter(cfg.id, (m) => monitor.act(m));
     const monitor = new Monitor(cfg, {
       scheduler: this.o.scheduler,
       watchers: () => this.tracked().map(({ watcher, status, issues }) => ({ cfg: watcher, status, issues })),
@@ -205,11 +210,23 @@ export class WatcherManager {
       log: this.o.log,
       guard: { startedAt: this.o.startedAt, onLogError: (m) => this.o.log(`[${cfg.id}] ${m}`) },
       self: this.self ? { repo: this.self.repo, contains: (c) => selfContains(c) } : undefined,
-      reporter: this.makeReporter(cfg.id, (m) => monitor.act(m)),
+      reporter: identity ? withRepoSignIn(reporter, identity, (m) => this.o.log(`[${cfg.id}] ${m}`)) : reporter,
     });
-    this.monitor = { monitor, key: key! };
+    this.monitor = { monitor, key: key!, identity };
     monitor.start();
     this.o.log(`[${cfg.id}] monitoring the Foundry every ${cfg.every}`);
+  }
+
+  private repoIdentity(repoId: string): RepoGhIdentity {
+    return this.o.ghIdentity ? this.o.ghIdentity(repoId) : repoGhIdentity(repoId, { config: this.o.config, log: this.o.log });
+  }
+
+  /** A stopped monitor's sign-in goes when its check in flight is done. */
+  private disposeAfterCheck({ monitor, identity }: { monitor: Monitor; identity?: RepoGhIdentity }) {
+    if (!identity) return;
+    const busy = monitor.busy();
+    if (busy) void busy.then(() => identity.dispose());
+    else identity.dispose();
   }
 
   /** What writes bug stories, for the monitor and the self-update. `target` replaces `monitor.report_to`. */
@@ -236,7 +253,15 @@ export class WatcherManager {
     const cfg = this.o.config();
     const target = cfg.monitor.report_to ?? cfg.self_update.repo;
     if (!target) return { ok: false, code: "no_target" };
-    return fileUpdateStory(state, { reporter: this.makeReporter("self-update", (m) => this.monitorAct(m), target), target });
+    const reporter = this.makeReporter("self-update", (m) => this.monitorAct(m), target);
+    // The own repository as the inferred target: its record's sign-in, as for the monitor.
+    const repoId = target === cfg.monitor.report_to ? cfg.watchers.find((w) => w.reportRepoId)?.reportRepoId : undefined;
+    const identity = repoId ? this.repoIdentity(repoId) : undefined;
+    try {
+      return await fileUpdateStory(state, { reporter: identity ? withRepoSignIn(reporter, identity, this.o.log) : reporter, target });
+    } finally {
+      identity?.dispose();
+    }
   }
 
   /** When the server started, if it told us. */
@@ -368,6 +393,7 @@ export class WatcherManager {
     if (this.monitor) {
       this.monitor.monitor.stop();
       this.retire(this.monitor.monitor);
+      this.disposeAfterCheck(this.monitor);
     }
     this.monitor = undefined;
   }

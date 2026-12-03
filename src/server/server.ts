@@ -75,7 +75,9 @@ import { restoreRoutes } from "./api-restore.js";
 import { getRepo, listAllRepos } from "../auth/repos.js";
 import { StoreError } from "../auth/store.js";
 import { effectiveLimits } from "../auth/limits.js";
-import { type BlockedWatcher, effectiveRepoWatchers, listRepoWatchers, removeOrphanWatchers, repoWatchersMtime } from "../repos/watchers.js";
+import { type BlockedWatcher, effectiveRepoWatchers, listRepoWatchers, removeOrphanWatchers, repoWatchersMtime, watcherRepoProblem } from "../repos/watchers.js";
+import { selfBuild } from "../engine/guards.js";
+import { monitorOff, ownRepoTarget, packageRepo, withMonitor } from "../monitor/builtin.js";
 import { getUser } from "../auth/users.js";
 import { moveConfigWatchers } from "../repos/migrate-watchers.js";
 import { isRefinementRun } from "../auth/run-owner.js";
@@ -212,6 +214,14 @@ export type Route = (ctx: ApiContext, req: IncomingMessage, res: ServerResponse,
 
 const ROUTES: Route[] = [passwordRoutes, meRoutes, metricsShareRoutes, monitorRoutes, credentialRoutes, repoRoutes, epicRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, adminRoutes, outcomeRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
 
+/** One line at the start: the built-in monitor is in use, or the monitor is off. */
+function logMonitorStart(config: Config, log: (msg: string) => void) {
+  const off = monitorOff(config);
+  if (off) return log(`! the monitor is off (${off === "setting" ? "monitor.enabled: false" : "its watcher is disabled"}): self-repair, SLO checks and CI watching do not run`);
+  const mon = config.watchers.find((w) => w.source === "monitor" && w.builtin);
+  if (mon) log(`[${mon.id}] config.yaml names no monitor, so the built-in monitor checks the Foundry every ${mon.every}; bug stories go to ${config.monitor.report_to ?? "no repository (findings are only shown)"} (monitor.enabled: false turns it off)`);
+}
+
 type StartedServer = { url: string; port: number; close: () => void; ctx: ApiContext; notifier?: TurnNotifier };
 
 /** Folders a plugin may not read: the runs folders and the workspace folders, of the runs folder and of the data folder (#824). */
@@ -260,10 +270,24 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let effective: Config = config;
   let blocked: BlockedWatcher[] = [];
   let stored: Config["watchers"] = [];
+  /** The ids of every stored watcher, also the blocked ones. */
+  let storedIds: string[] = [];
   let failure: string | undefined;
   let retryTimer: NodeJS.Timeout | undefined;
   const rebuild = () => {
-    effective = stored.length ? { ...config, watchers: [...config.watchers, ...stored] } : config;
+    effective = withMonitor(config, stored, { builtin: process.env.FACTORY_NO_BUILTIN_MONITOR !== "1", takenIds: storedIds, ownRepo: ownRepo() });
+  };
+  /** The Foundry's own repository, when a connected record of it can call the GitHub API. */
+  const ownRepo = () => {
+    try {
+      const usable = listAllRepos().filter((r) => {
+        const owner = getUser(r.owner);
+        return owner?.status === "active" && !watcherRepoProblem(r, owner);
+      });
+      return ownRepoTarget(config.self_update.repo ?? selfBuild()?.repo ?? packageRepo(), usable);
+    } catch {
+      return undefined; // an unreadable store: findings are only shown
+    }
   };
   const listen = config.server.listen;
   // Plugins load once, in order, before the queue and the watchers exist. A failure stops the start.
@@ -358,7 +382,9 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
    */
   const refreshStored = () => {
     try {
-      const r = effectiveRepoWatchers(listRepoWatchers(), getRepo, getUser, config.watchers.map((w) => w.id));
+      const all = listRepoWatchers();
+      storedIds = all.map((w) => w.id);
+      const r = effectiveRepoWatchers(all, getRepo, getUser, config.watchers.map((w) => w.id));
       stored = r.runnable;
       blocked = r.blocked;
       failure = undefined;
@@ -366,6 +392,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       retryTimer = undefined;
     } catch (e) {
       stored = [];
+      storedIds = [];
       blocked = [];
       const what = e instanceof StoreError ? `${basename(e.file)} ${e.kind}` : "unexpected error";
       if (failure !== what) sink(`repo-watchers: ${what}`);
@@ -417,6 +444,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   // Existing watchers of config.yaml move to their repositories (the store first, the file second) before they are read.
   if (moveConfigWatchers({ log }).changed) config = readConfig();
   refreshStored();
+  if (opts.watchers !== false) logMonitorStart(effective, log);
 
   // Before the first pump and before adopt(): jobs of blocked accounts never start, and a stop-work request made while
   // the server was down does not reach a run that is adopted later.

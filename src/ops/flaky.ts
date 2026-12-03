@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+import type { LoadMark } from "../self-tests.js";
 
 /** One test that failed, or passed only on a retry, in one run. `repo` is the GitHub name of the repository, "" when unknown. */
 export interface Hit { run: string; issue: string; repo: string; test: string; kind: "failed" | "retried"; cause: string }
@@ -174,12 +175,26 @@ export function collectHits(runsDir: string, now: Date, days = 7): { hits: Hit[]
 /** The address of the story filed for a group; `filed` of before repositories were told apart has the bare file name. */
 export const filedFor = (s: Pick<Suspect, "repo" | "test">, filed: Record<string, string>) => filed[groupOf(s)] ?? filed[fileOf(s.test)];
 
-export function flakyReport(list: Suspect[], logs: number, days: number, filed: Record<string, string> = {}): string {
+const LOAD_HEADING = "## Load-sensitive tests of the Foundry";
+
+/** The report with its list of load-sensitive test files (see self-tests.ts) as it is now: an older list is replaced. */
+export function withLoadSensitive(report: string, marks: readonly LoadMark[]): string {
+  const at = report.indexOf(`\n${LOAD_HEADING}\n`);
+  const rest = at < 0 ? report : report.slice(0, at);
+  if (!marks.length) return rest;
+  return [
+    rest.replace(/\n*$/, "\n"), LOAD_HEADING, "", "Test files that failed in a full run of the Foundry's own suite and passed on their own.", "",
+    "| Test file | Seen | First | Last |", "|---|---|---|---|",
+    ...marks.map((m) => `| ${m.file} | ${m.times} | ${m.first.slice(0, 10)} | ${m.last.slice(0, 10)} |`), "",
+  ].join("\n");
+}
+
+export function flakyReport(list: Suspect[], logs: number, days: number, filed: Record<string, string> = {}, marks: readonly LoadMark[] = []): string {
   const out = ["# Unreliable tests", "", `From ${logs} test logs of the last ${days} days. A test is listed when it failed, or passed only on a retry, in at least ${MIN_STORIES} different stories.`, ""];
-  if (!list.length) return [...out, "None found.", ""].join("\n");
+  if (!list.length) return withLoadSensitive([...out, "None found.", ""].join("\n"), marks);
   out.push("| Repository | Test | Failed in | Passed on a retry in | Also passes | Likely cause | Story |", "|---|---|---|---|---|---|---|");
   for (const s of list) out.push(`| ${s.repo || "–"} | ${s.test.replace(/\|/g, "/")} | ${s.failedIn.length} | ${s.retriedIn.length} | ${s.passes ? "yes" : "not seen"} | ${s.cause || "–"} | ${filedFor(s, filed) ?? "–"} |`);
-  return [...out, "", "A story is made only for a test file of a known repository in which at least one listed test was also seen to pass: a test that never passes is broken, not unreliable.", ""].join("\n");
+  return withLoadSensitive([...out, "", "A story is made only for a test file of a known repository in which at least one listed test was also seen to pass: a test that never passes is broken, not unreliable.", ""].join("\n"), marks);
 }
 
 export interface Story { key: string; repo: string; title: string; body: string }

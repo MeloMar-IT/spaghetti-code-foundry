@@ -204,6 +204,8 @@ steps:
       - Is every choice the issue does not settle marked ASSUMED, and no guess marked ASKED?
       - Are the CHECK lines (or the NO_CHECKS reason) things a person can really try, taken from the acceptance criteria?
       Report only real problems, each with what is wrong and what the plan should say instead.
+      If review checks given to you ask for a checklist with one answer per item, write it too, before your
+      closing lines; its answers are not problems.
 
       {{steps.pull_ticket.output}}
 

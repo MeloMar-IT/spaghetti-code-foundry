@@ -12,9 +12,9 @@ import { BundleError, writeBundle } from "./bundle.js";
 import { CATALOGUE } from "./catalogue.js";
 import { drainState } from "./drain.js";
 import { dataInventory, sizeText } from "./inventory.js";
-import { manifestSummary } from "./manifest.js";
+import { manifestSummary, printable, type Manifest } from "./manifest.js";
 import {
-  DEFAULT_SELECTION, drainText, KEEPS, readSelection, SELECTION_FILE, SelectionError, selectedSize, writeSelection, dataChoices,
+  DEFAULT_SELECTION, drainText, HISTORY_LABELS, HISTORY_TYPES, KEEPS, readSelection, SELECTION_FILE, SelectionError, selectedSize, writeSelection, dataChoices,
   type DataChoices, type Keep, type Selection, type Sizes,
 } from "./selection.js";
 
@@ -92,6 +92,28 @@ function plan(c: DataChoices, s: Selection): string[] {
     ...c.redo.map((line) => `  - ${line}`),
     ...(c.complete ? [] : ["", "Partial result: some parts of the data folder could not be read; the real sizes may be larger."]),
   ];
+}
+
+/** What the bundle holds of each history type, and what was left out. */
+function bundleReport(m: Manifest): string[] {
+  const secrets = m.leftOut.filter((l) => l.reason === "secret-not-encrypted");
+  const old = m.leftOut.filter((l) => l.reason === "out-of-range");
+  const lines = [""];
+  for (const type of HISTORY_TYPES) {
+    const h = m.history?.[type];
+    if (!h) continue;
+    const records = h.records ? `${h.records.kept} of ${h.records.kept + h.records.dropped} records, ` : "";
+    lines.push(`${HISTORY_LABELS[type]} (${KEEP_NAMES[h.keep]}): ${records}${h.files.kept} of ${h.files.kept + h.files.dropped} files`);
+  }
+  if (secrets.length) {
+    lines.push("", "Left out, because secrets are not written without encryption (set them up again on the new computer):");
+    for (const l of secrets) lines.push(`  - ${l.path}: ${CATALOGUE.find((i) => i.id === l.id)?.what ?? l.id}`);
+  }
+  if (old.length) {
+    lines.push("", "Left out, because they are older than the chosen range (kept records refer to them):");
+    for (const l of old) lines.push(`  - ${printable(l.path)}`);
+  }
+  return lines;
 }
 
 /** Why `--out` cannot be used; undefined when it can. */
@@ -208,10 +230,7 @@ export async function exportCommand(o: ExportOptions): Promise<number> {
     else {
       io.out(`\nWrote ${result.file}: ${m.files.length} files, ${sizeText(result.bytes)}.`);
       io.out("Checked: every file in the bundle matches the manifest.");
-      if (m.leftOut.length) {
-        io.out("\nLeft out, because secrets are not written without encryption (set them up again on the new computer):");
-        for (const l of m.leftOut) io.out(`  - ${l.path}: ${CATALOGUE.find((i) => i.id === l.id)?.what ?? l.id}`);
-      }
+      for (const line of bundleReport(m)) io.out(line);
     }
     return 0;
   } catch (e) {

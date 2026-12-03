@@ -51,6 +51,26 @@ describe("validation", () => {
     expect(toastShown()).toBe(false);
   });
 
+  it("shows the warnings of a valid flow, still saves and runs, and removes them when it is clean", async () => {
+    const { api } = await open();
+    const flow = { name: "a", workspace: "worktree", vars: {} };
+    api.validate.mockResolvedValue({ ok: true, flow, warnings: [{ path: ["steps", 0], message: "nothing reaches it" }] });
+    const warningsBox = () => main().all("div").find((d) => d.getAttribute("class") === "warnings");
+    changed();
+    saveButton().click();
+    await vi.waitFor(() => expect(api.saveFlow).toHaveBeenCalled());
+    await vi.waitFor(() => expect(warningsBox()?.textContent).toContain("nothing reaches it"));
+    expect(warningsBox()!.textContent).toContain("the flow still runs");
+    expect(errorsBox()).toBeUndefined();
+    await vi.waitFor(() => expect(saveButton().disabled).toBe(false));
+    click(main(), "Test run");
+    await vi.waitFor(() => expect(startButton()).toBeDefined());
+    escape();
+    api.validate.mockResolvedValue({ ok: true, flow, warnings: [] });
+    saveButton().click();
+    await vi.waitFor(() => expect(warningsBox()).toBeUndefined());
+  });
+
   it("puts a bad flow name in the same box", async () => {
     const { api } = await open({ flow: vi.fn(async () => ({ name: "a", scope: "repo", yaml: flowJson("my flow") })) });
     saveButton().click();

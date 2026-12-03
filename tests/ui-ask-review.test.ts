@@ -196,6 +196,16 @@ describe("reviewing a change in the drawer", () => {
     expect(review).not.toHaveBeenCalled();
   });
 
+  it("shows the story on its outcome card, and the story sentence for a story 404", async () => {
+    const about = { kind: "story", repo: "acme/app", issue: 12 };
+    const { d } = await shown({ api: { confirmHelpAction: vi.fn(async () => ({ outcome: outcome({ action: "go-story", about }), stored: false })) } });
+    await d.reviewAction("a1", 0);
+    expect(byClass(d.ui.thread, "ask-card-outcome")[0]!.textContent).toContain("change acme/app#12");
+    const gone = await shown({ api: { prepareHelpAction: vi.fn(async () => { throw refused(404, "story not found"); }) } });
+    await gone.d.reviewAction("a1", 0);
+    expect(gone.d.ui.error.textContent).toBe("This change or this answer is not there any more, or you can no longer change it.");
+  });
+
   it("sends one prepare call for two presses", async () => {
     let release: (v: any) => void = () => {};
     const { d, api } = await shown({ api: { prepareHelpAction: vi.fn(() => new Promise((r) => { release = r; })) } });
@@ -247,5 +257,49 @@ describe("the real review dialog", () => {
     confirmButton().click();
     expect(await run).toBe(true);
     expect(api.confirmHelpAction).toHaveBeenCalled();
+  });
+});
+
+describe("resuming from a step in the drawer", () => {
+  const pick = () => preview({ action: "resume-from-step", title: "Resume the run from a step", steps: ["plan", "build", "bad step", 7] });
+  const twoPrepares = () => vi.fn(async (_id: string, body: any) => (body.step ? { token: "t9", preview: preview({ step: body.step }) } : { preview: pick() }));
+
+  it("asks for a step, then sends it with the second prepare and the confirm", async () => {
+    const stepPicker = vi.fn(async () => "build");
+    const { d, api, review } = await shown({ api: { prepareHelpAction: twoPrepares() }, deps: { stepPicker } });
+    expect(await d.reviewAction("a1", 0)).toBe(true);
+    expect((stepPicker.mock.calls[0] as any[])[0].steps).toEqual(["plan", "build"]);
+    expect(api.prepareHelpAction).toHaveBeenLastCalledWith("c1", { message: "a1", index: 0, step: "build" });
+    expect(review).toHaveBeenCalledTimes(1);
+    expect(api.confirmHelpAction).toHaveBeenCalledWith("c1", { token: "t9", message: "a1", index: 0, step: "build" });
+  });
+
+  it("sends nothing more when no step is picked", async () => {
+    const { d, api, review } = await shown({ api: { prepareHelpAction: twoPrepares() }, deps: { stepPicker: vi.fn(async () => null) } });
+    expect(await d.reviewAction("a1", 0)).toBe(false);
+    expect(api.prepareHelpAction).toHaveBeenCalledTimes(1);
+    expect(api.cancelHelpAction).not.toHaveBeenCalled();
+    expect(api.confirmHelpAction).not.toHaveBeenCalled();
+    expect(review).not.toHaveBeenCalled();
+    expect(d.ui.status.textContent).toBe("Nothing was changed.");
+    expect(d.state.busy).toBe(false);
+  });
+
+  it("has a step dialog that goes on only with a picked step", async () => {
+    const view: any = await import("../ui/ask-view.js" as string);
+    const button = (label: string) => walk(modalRoot()).find((e) => e.tag === "button" && e.textContent === label) as any;
+    let picked: unknown = "open";
+    const done = view.stepDialog({ ...model.STEP_TEXT, steps: ["<b>"] }).then((v: unknown) => (picked = v));
+    button("Show the change").click();
+    await Promise.resolve();
+    expect(picked).toBe("open");
+    expect(modalRoot().textContent).toContain("<b>");
+    (walk(modalRoot()).find((e) => e.tag === "select") as any).value = "<b>";
+    button("Show the change").click();
+    await done;
+    expect(picked).toBe("<b>");
+    const cancelled = view.stepDialog({ ...model.STEP_TEXT, steps: ["a"] });
+    key("Escape");
+    expect(await cancelled).toBeNull();
   });
 });

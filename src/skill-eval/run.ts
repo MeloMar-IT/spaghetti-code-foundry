@@ -121,7 +121,7 @@ export function evaluationFlow(skillId: string | undefined, scenario: Instructio
     skills: skillId === undefined ? { mode: "off" } : { mode: "explicit", ids: [skillId] },
     steps: [
       { id: "fixture", type: "shell", run: 'git clone -q --no-hardlinks "$FACTORY_VAR_EVAL_FIXTURE" .', timeout_sec: deadlines.fixtureSec },
-      { id: "work", type: "claude", prompt: "{{task}}", permission_mode: "dontAsk", allowed_tools: scenarioTools(scenario.policy), timeout_sec: scenario.timeout_sec },
+      { id: "work", type: "claude", ...(scenario.role ? { skill_role: scenario.role } : {}), prompt: "{{task}}", permission_mode: "dontAsk", allowed_tools: scenarioTools(scenario.policy), timeout_sec: scenario.timeout_sec },
       { id: "check", type: "shell", run: 'sh -c "$FACTORY_VAR_EVAL_CHECK"', timeout_sec: deadlines.checkSec },
     ],
   });
@@ -143,7 +143,7 @@ export interface RunOutcome {
 type Summary = Pick<RunSummary, "status" | "history" | "reason" | "skillLock" | "skillPlan"> & { totalCostUsd?: number };
 
 /** What one finished run did. A broken fixture, an access failure or a run that did not end is a `problem`. */
-export function runOutcome(s: Summary, skillId: string | undefined): RunOutcome | { problem: string } {
+export function runOutcome(s: Summary, skillId: string | undefined, role?: InstructionsScenario["role"]): RunOutcome | { problem: string } {
   if (s.history.some((h) => h.accessFailed)) return { problem: "a step was refused by an access rule" };
   if (s.history.some((h) => h.id === "fixture" && !h.ok)) return { problem: "the fixture step failed" };
   if (s.status !== "succeeded" && s.status !== "failed") return { problem: `a run ended as ${s.status}` };
@@ -154,7 +154,10 @@ export function runOutcome(s: Summary, skillId: string | undefined): RunOutcome 
   const loaded =
     skillId === undefined
       ? s.history.some((h) => (h.skills?.loaded.length ?? 0) > 0)
-      : evaluateSkillRun(s, SkillExpectSchema.parse({ selected: [skillId] })).activation.status === "loaded";
+      : role === "reviewer"
+        ? // the reviewer block of the work step itself must hold the skill
+          work?.skills?.role === "reviewer" && work.skills.loaded.some((k) => k.split("@")[0] === skillId)
+        : evaluateSkillRun(s, SkillExpectSchema.parse({ selected: [skillId] })).activation.status === "loaded";
   const tokens = s.history.reduce((n, h) => n + (h.tokens ? h.tokens.input + h.tokens.output : 0), 0);
   const durationMs = s.history.filter((h) => h.id === "work").reduce((n, h) => n + h.durationMs, 0);
   const costUsd = Number.isFinite(s.totalCostUsd) && (s.totalCostUsd ?? 0) > 0 ? s.totalCostUsd! : 0;
@@ -162,8 +165,8 @@ export function runOutcome(s: Summary, skillId: string | undefined): RunOutcome 
 }
 
 /** 1 only when fixture, work and check succeeded and the skill was loaded. A broken fixture, an access failure or a run that did not end is a `problem`. */
-export function scoreRun(s: Summary, skillId: string): { score: 0 | 1; finding?: RunFinding } | { problem: string } {
-  const o = runOutcome(s, skillId);
+export function scoreRun(s: Summary, skillId: string, role?: InstructionsScenario["role"]): { score: 0 | 1; finding?: RunFinding } | { problem: string } {
+  const o = runOutcome(s, skillId, role);
   if ("problem" in o) return o;
   if (o.failure) return { score: 0, finding: o.failure };
   if (!o.loaded) return { score: 0, finding: "skill-not-loaded" };
@@ -256,7 +259,7 @@ export async function runArm(arm: Arm, ctx: ArmContext): Promise<{ runs: ArmRun[
       for (const [i, m] of mine.entries()) {
         const s = summaries[i];
         if (!s) return { problem: `scenario ${scenario.id}: run ${m.id} cannot be read` };
-        const o = runOutcome(s, arm.skillId);
+        const o = runOutcome(s, arm.skillId, scenario.role);
         if ("problem" in o) return { problem: `scenario ${scenario.id}: ${o.problem}` };
         const seen = { passed: o.passed, loaded: o.loaded, tokens: o.tokens, durationMs: o.durationMs, costUsd: o.costUsd };
         if (arm.skillId === undefined) {
@@ -264,7 +267,7 @@ export async function runArm(arm: Arm, ctx: ArmContext): Promise<{ runs: ArmRun[
           runs.push({ scenario: scenario.id, attempt: i + 1, runId: m.id, score: o.passed ? 1 : 0, ...seen });
           continue;
         }
-        const r = scoreRun(s, arm.skillId);
+        const r = scoreRun(s, arm.skillId, scenario.role);
         if ("problem" in r) return { problem: `scenario ${scenario.id}: ${r.problem}` };
         runs.push({ scenario: scenario.id, attempt: i + 1, runId: m.id, score: r.score, ...(r.finding ? { finding: r.finding } : {}), ...seen });
       }

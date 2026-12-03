@@ -566,6 +566,7 @@ export const repoRoutes: Route = async (ctx, req, res, seg, method, caller) => {
       installationId = await lookupInstallation(ctx, app, github);
     }
     const repo = guardedRepos(ctx, () => addRepo(user.id, input, { installationId, authorize, beforeSave: start ? startLevel(start, user.id) : connectLevel }));
+    if (ctx.opts.watchers !== false) ctx.watchers.sync(); // it may be where the built-in monitor writes its bug stories
     auditAction(ctx.diagLog, user.id, "repo-add", repo.id, repo.url);
     const out = shown(repo);
     return send(res, 201, out, publicKeys([out])), true;

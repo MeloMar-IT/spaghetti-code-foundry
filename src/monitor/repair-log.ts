@@ -250,6 +250,15 @@ export const memoryRestartRepair = (r: { at: string; limitMb: number }): RepairI
   repair: "memory-restart", what: `server restarted because its memory stayed above ${r.limitMb} MB`, where: HERE, result: "done", key: `memory|${r.at}`,
 });
 
+/** A self-update ran failed test files alone and marked these as load-sensitive; `passed`: the tests then counted as passed. */
+export const loadSensitiveRetry = (r: { commit: string; files: string[]; at: string }, passed: boolean): RepairInput => ({
+  repair: "retry-load-sensitive-test",
+  what: `self-update to ${r.commit.slice(0, 7)}: the tests ${passed ? "count as passed" : "still failed"}; passed alone (load-sensitive): ${r.files.join(", ")}`,
+  where: HERE,
+  result: passed ? "done" : "failed",
+  key: `load-test|${r.commit}|${r.at}`,
+});
+
 export const wedgedServerRestart = (r: { at: string }, result: RepairResult): RepairInput => ({
   repair: "restart-wedged-server",
   what: result === "done" ? "the watchdog restarted the stalled server" : "the watchdog could not restart the stalled server",
@@ -272,6 +281,12 @@ export const labelCorrected = (r: { repo: string; issue: number; label: string |
 export const dependencyCountedDone = (r: { repo: string; issue: number; dependency: string }): RepairInput => ({
   repair: "completed-dependency", what: `dependency ${r.dependency} of #${r.issue} is closed and counted as done`, where: r.repo, result: "done",
   key: `dependency|${r.repo}|${r.issue}|${r.dependency.toLowerCase()}`,
+});
+
+/** A dependency that could not be read but was closed when last seen. One story and dependency is one occurrence. */
+export const unreadDependencyCountedDone = (r: { repo: string; issue: number; dependency: string; seen: string }): RepairInput => ({
+  repair: "unread-dependency", what: `dependency ${r.dependency} of #${r.issue} could not be read; counted as done because it was closed when last seen (${r.seen.slice(0, 10)})`,
+  where: r.repo, result: "done", key: `unread-dependency|${r.repo}|${r.issue}|${r.dependency.toLowerCase()}`,
 });
 
 /**

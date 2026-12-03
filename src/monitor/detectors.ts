@@ -10,6 +10,7 @@ import type { IssueRecord } from "../queue/issue-list.js";
 import type { Scheduler } from "../queue/scheduler.js";
 import { parseInterval, type TrackedIssue, type WatcherStatus } from "../queue/watcher.js";
 import { TEST_TRIES, type UpdateState } from "../self-update-state.js";
+import type { SelfTests } from "../self-tests.js";
 import type { Evidence, FindingInput, Severity } from "./findings.js";
 import type { MeasureOwner } from "./measures.js";
 import type { RepairClass } from "./repairs.js";
@@ -38,6 +39,8 @@ export interface DetectorInput {
   rate?: RateReading;
   /** The queue as it is now. */
   queue: ReturnType<Scheduler["queue"]>;
+  /** The queue with the monitor's own story jobs too: only to tell whether a bug story is live. */
+  liveQueue?: ReturnType<Scheduler["queue"]>;
   /** The monitor's own id: its log lines are not evidence. */
   monitorId: string;
   /** When the server woke up after a sleep (set only for the check right after it). */
@@ -70,6 +73,8 @@ export interface DetectorInput {
   repairs?: RepairSubject[];
   /** Every ended run whose tests were checked for processes left behind, of any age: "in a row" is not bound to a time window. */
   testRuns?: ({ repo: string } & RunLeftovers)[];
+  /** The times of the full runs of the Foundry's own tests, and its load-sensitive test files. */
+  selfTests?: SelfTests;
   /** GitHub CI workflows that are red on main, from the state file of ci-watch.ts. */
   ciWatch?: CiMainRed[];
 }

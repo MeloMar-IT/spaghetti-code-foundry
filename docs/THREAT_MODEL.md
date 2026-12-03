@@ -504,6 +504,29 @@ Ask Foundry can look at a run's workspace while it answers: `workspace_status`, 
 - **Remaining risk.** A diff section is checked on its own. A multi-line secret that starts outside the section shows only its middle lines, which the secret filter cannot recognise, so such a secret can reach the model. Large diffs that cannot be checked in full are not shown; the asker can ask for one path instead.
 - **Remaining risk (shared).** The daily budget and the model CLI limits described above apply to these look-ups too; a misled model can read only the workspaces that the asker may read.
 
+## Ask Foundry resume from a step (#1106)
+
+Ask Foundry can resume a run from an earlier step (`resume-from-step`, `src/help/contract.ts`, `src/server/help-actions.ts`, `src/help/grants.ts`, `src/help/turn.ts`).
+
+- **Admins only, own runs only.** The action is in the roles of `resume-from-step` (admin only). The preview, the confirmation and the start check the route rule of `resume` with `from` (`checkResume`, SR-4: a user gets 403) and that the run belongs to the asker, also for an administrator. Another account's run gets the same answer as an unknown one.
+- **The step comes from the asker, from the run's history.** `stepsOf` gives the steps in the run's history that its flow still has, each once, and only ids that match `STEP_ID`. The preview without a step returns that list and no token. A step not in the list is refused (`bad-step`), at the preview and again at the confirmation. The model is told never to name a step (`src/help/turn.ts`), so no model text reaches `from`.
+- **The token is bound to the step.** `GrantBinding` carries the optional `step`, and `sameBinding` compares it. A confirmation with another step, or without one, does not match the grant. A new preview for the same reply action replaces the older grant, whatever its step.
+- **Checked again at the confirmation.** The state version (which hashes the run's `from`) must still match the preview, and the step is looked up again in the run's history at that moment. Ask Foundry, the action and the account's rights are checked again, and the run must not be active or queued, nor a refinement run.
+- **Read back, not assumed.** The result says "done" only when the newest resume of the run went on from the chosen step (`resumeLog`); otherwise it is "unconfirmed" and shown as partly done.
+- **Remaining risk.** Going back to a step runs that step and the ones after it again, so their side effects (for example pushes, comments or deployments already made) happen again. The effect text says that the step and the ones after it run again, and the undo text says that what they did is not taken back; the undo is only cancelling the run.
+
+## Ask Foundry story actions (#1105)
+
+Ask Foundry can restart a story and give it the go (`restart-story` and `go-story`, `src/server/help-story-actions.ts`, `src/help/contract.ts`, `src/help/turn.ts`). A story is named by its repository and issue number in the answer's `about`.
+
+- **Only stories the asker may act on.** The watcher is found first, from the issue watchers of the repository that track or hold the issue (otherwise all of them). The asker must pass the rule of **Your turn** (`your-turn/act`) for that watcher. If not, the answer is 404 "story not found", the same as for an unknown story. Another watcher is never put in the place of the story's own (`storyWatcherFor`, `storyWatchers`). More than one watcher, or a switched-off one, is refused (409 `not-applies`).
+- **Only the watcher's own sign-in.** GitHub is reached with the watcher's stored credential (`signIn`). The server's login is never used as a fallback, and a sign-in that does not work is refused (409), not replaced. A local story is read and written under its own lock, with the check again under the lock.
+- **Checked again at the confirmation.** The version of the story hashes the watcher id and its label names, the story's state, labels, kind (epic) and whether it is a pull request. A change since the preview gives 409 `stale` and nothing changes. The asker's rights, the switches and the action's role are checked again.
+- **Refusals in the words of the rule.** A pull request, a closed story, an epic for `go-story` (also an epic by its tracking body, not only its kind), a label that is already there (`go-story`), and a story with neither label (`restart-story`) are refused at the preview and again at the confirmation. A broken local story is refused before the change (its read rejects); it is never read as valid.
+- **Only the watcher's labels.** The labels removed are the watcher's failed and needs-information names, and the label added is the watcher's build label (`go` on a local story). The label names in the words are cut to a fixed length and have control characters removed. No text from the model reaches GitHub.
+- **Read back, not assumed.** The story is read again after the write, and the result is `done`, `partly` (some of the labels changed, others not), `not-done`, `missing` or `unconfirmed`. A local write that fails after the file was saved is read back too. The audit line `help-action` records each confirmation.
+- **Remaining risk.** The asker's rights decide only whether Ask Foundry may ask for the change; the change itself is made with the watcher's sign-in, which may have more rights than the asker. A removed build label does not undo work that has already started. `go-story` starts a build when a slot is free, and that build costs money, as it does when the label is added by hand.
+
 ## Open findings
 
 Issues are filed without the label `Factory_go`. In this build `gh` was not available, so the

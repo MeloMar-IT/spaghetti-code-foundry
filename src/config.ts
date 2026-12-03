@@ -150,6 +150,12 @@ const WatcherSchema = z
 /** Thresholds of the monitor watcher. */
 const MonitorSchema = z
   .object({
+    /** Off: no monitor runs (a risky setting: Your turn tells at once, Health turns red after 2 hours). */
+    enabled: z.boolean().default(true),
+    /** Without `report_to`: write bug stories to the Foundry's own connected repository (set when the built-in monitor is edited). */
+    report_to_own: z.boolean().default(false),
+    /** A story that waited longer than this many hours without starting is reported (`long-wait`). */
+    wait_hours: z.number().min(1).max(720).default(6),
     /** The same run resumed more than `resumes` times within `within_minutes` (at most 49: run.json keeps the last 50 resumes). */
     restart_loop: z.object({ resumes: z.number().int().min(1).max(49).default(5), within_minutes: z.number().int().min(1).max(1440).default(10) }).strict().prefault({}),
     /** A watcher's check failed for more than `checks` checks in a row. */
@@ -312,6 +318,8 @@ const SelfUpdateSchema = z
     enabled: z.boolean().default(false),
     /** "owner/name": updates come only when the checkout's origin is this GitHub repository. */
     repo: z.string().refine(validGithubName, "not a GitHub repository name (owner/name)").optional(),
+    /** "early": follows main. "stable": only commits that ran well on an early install. Not set: early only for a login that can push. */
+    channel: z.enum(["early", "stable"]).optional(),
   })
   .strict()
   .refine((u) => !u.enabled || u.repo, { message: "name the repository the Foundry may update from (owner/name)", path: ["repo"] })
@@ -1020,7 +1028,14 @@ export const ConfigSchema = z
   });
 
 /** A watcher as the server runs it: from config.yaml, or from the repository store (then with `repoId` and the owner's account id). */
-export type WatcherConfig = z.infer<typeof WatcherSchema> & { repoId?: string; ownerId?: string };
+export type WatcherConfig = z.infer<typeof WatcherSchema> & {
+  repoId?: string;
+  ownerId?: string;
+  /** The built-in monitor (not in config.yaml). */
+  builtin?: true;
+  /** The monitor only: the repository record whose sign-in writes the bug stories. */
+  reportRepoId?: string;
+};
 export type Config = Omit<z.infer<typeof ConfigSchema>, "watchers"> & { watchers: WatcherConfig[] };
 export type ServerConfig = z.infer<typeof ServerSchema>;
 export type SkillsConfig = Config["skills"];

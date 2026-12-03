@@ -12,8 +12,9 @@ import { effectiveRepoWatchers, listRepoWatchers } from "./repos/watchers.js";
 import { FORCE_HINT, gateRun } from "./run-gate.js";
 import { looksLikeGithubRepo, runTarget } from "./run-target.js";
 import { listBlocks } from "./flow/blocks.js";
+import { checkFlow } from "./flow/check.js";
 import { pinBuiltinSkillsAtStart } from "./skills/registry.js";
-import { FACTORY_HOME, listFlows, loadFlow, resolveFlowPath } from "./flow/load.js";
+import { FACTORY_HOME, listFlows, loadFlow, parseFlow, resolveFlowPath } from "./flow/load.js";
 import { startServer, type ApiContext } from "./server/server.js";
 import { previewsOf } from "./server/api-preview.js";
 import { withServicesStopped } from "./services/supervisor.js";
@@ -127,6 +128,7 @@ Usage:
   scf delivery public-key                        Print the configured signing key as an allowed_signers line
   scf doctor [--simple] [--need node] [--json]   Check what this computer needs; plain words with --simple
   scf update retry [<commit>]                    Try a failed self-update again (clears the failed mark of that commit)
+  scf update mark-bad <commit>                   Mark a commit bad, so that stable installs skip it
   scf data inventory [--json]                    List what the data folder holds: kind, size, dates; and what the catalogue does not know
   scf data export [--selection f] [--save f] [--out f] [--json]
                                                  Choose what a move or backup takes along; shows count and size of each
@@ -425,6 +427,12 @@ async function main(argv: string[]): Promise<number> {
       for (const f of listFlows(repo)) {
         const desc = f.error ? `INVALID — ${f.error.split("\n")[1]?.trim() ?? f.error}` : (f.description ?? "");
         process.stdout.write(`${f.name.padEnd(18)} ${desc}\n${"".padEnd(18)} ${f.path}\n`);
+        if (f.error) continue;
+        try {
+          for (const w of checkFlow(parseFlow(readFileSync(f.path, "utf8"), f.path))) process.stdout.write(`${"".padEnd(18)} ⚠ ${w.message}\n`);
+        } catch {
+          // the file changed since it was listed: no warnings to show
+        }
       }
       return 0;
     }
@@ -465,6 +473,7 @@ async function main(argv: string[]): Promise<number> {
       if (!arg) throw new Error("usage: scf validate <flow>");
       const { flow, path } = loadFlow(arg, repo);
       process.stdout.write(`✔ ${path}\n  ${flow.name}: ${flow.steps.map((s) => s.id).join(" → ")}\n`);
+      for (const w of checkFlow(flow)) process.stdout.write(`  ⚠ ${w.message}\n`);
       return 0;
     }
 
@@ -481,7 +490,7 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case "watch": {
-      if (values.source === "monitor") throw new Error("the monitor only runs inside the server: add a watcher with source monitor on the Watchers page");
+      if (values.source === "monitor") throw new Error("the monitor only runs inside the server (it runs there by default; monitor.enabled turns it off)");
       const vars = parseVars(values.var);
       const { github_repo, ...rest } = vars;
       if (!github_repo || github_repo === "owner/repo") throw new Error("set the GitHub repo: --var github_repo=owner/repo");
@@ -602,6 +611,10 @@ async function main(argv: string[]): Promise<number> {
         testSlots: () => configuredTestSlots(ctx.config().watchers),
         busyChanged: () => void gate.publish(),
         projectTestCmds: () => watcherTestCmds(ctx.config().watchers, ctx.config().self_update.repo),
+        monitorOkAt: () => {
+          const ok = ctx.watchers.statuses().find((w) => w.source === "monitor")?.status?.lastOk;
+          return ok ? new Date(ok) : undefined;
+        },
       });
       // before a push, merge or release step (or the updater) starts, the watchdog can see it
       const gate = createRestartGate({ dir: dataDir(), uncuttable: () => uncuttableRuns(ctx.scheduler), updating: () => updater.busy(), log: ctx.opts.log ?? log });
@@ -830,8 +843,13 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case "update": {
-      const { updateCommand } = await import("./self-update-cli.js");
-      return updateCommand(positionals.slice(1), {}, (line) => void process.stdout.write(line + "\n"));
+      const { markBadCommand, updateCommand } = await import("./self-update-cli.js");
+      const out = (line: string) => void process.stdout.write(line + "\n");
+      if (positionals[1] === "mark-bad") {
+        const { ghChannel } = await import("./self-update-channel.js");
+        return markBadCommand(positionals.slice(2), { repo: () => loadConfig().self_update.repo, gh: ghChannel() }, out);
+      }
+      return updateCommand(positionals.slice(1), {}, out);
     }
 
     case "doctor": {

@@ -16,6 +16,7 @@ import { detectAll, repairBlind } from "./blind.js";
 import { ownerRepo, type ActiveRun, type AreaLock, type DetectorLike, type DetectorInput, type LogLine, type WaitingUnlisted } from "./detectors.js";
 import { loadUpdateState, type UpdateState } from "../self-update-state.js";
 import { loadMemoryRecord, markMemoryHanded, type MemoryRecord } from "../memory-watch.js";
+import { loadSelfTests, type SelfTests } from "../self-tests.js";
 import { type Seen, decideBreaker, failedFixes, forgetSkip, isStoryRun, keepEarlier, storyKeys, withoutStoryRuns, type FixFailure } from "./breaker.js";
 import { checkFixes, fixCommitOf, fixRunsOf, type FixEvent } from "./fix.js";
 import { findingsFile, loadFindings, readFindings, type Finding, mergeFindings, saveFindings } from "./findings.js";
@@ -62,6 +63,8 @@ export interface MonitorDeps {
   /** The saved memory growth, and marking it as taken over by the bug stories. */
   memory?: () => MemoryRecord | undefined;
   memoryHanded?: (at: string, now: Date) => void;
+  /** The times of the Foundry's own test runs and its load-sensitive tests (default: read from the data folder). */
+  selfTests?: () => SelfTests;
   /** The guard rails: without it there is no circuit breaker and no counting of failed fixes. `beforeOpen` is for tests. */
   guard?: { startedAt?: Date; onLogError?: (msg: string) => void; beforeOpen?: () => void };
   /** The running Foundry's own build: its GitHub repository and whether it contains a commit. Without it, the fix commit is not known. */
@@ -360,10 +363,10 @@ export class Monitor {
     const queueNow = () => noStories(this.d.scheduler.queue());
     const input: DetectorInput = {
       now: start, asleep, config, runs: seen.runs, watchers: seen.watchers, log: this.d.serverLog?.() ?? [], rate: this.d.rateLimit?.(),
-      queue: noStories(queue), monitorId: this.cfg.id,
+      queue: noStories(queue), liveQueue: queue, monitorId: this.cfg.id,
       ...(this.wokeAt ? { wokeAt: this.wokeAt } : {}),
       active: seen.active, areaLocks: this.areaLocks(start, activeIds, seen.locks), unlisted: this.waitingUnlisted(start, briefs, seen.watchers, stories), issueLists: this.issueLists(briefs, seen.watchers, stories), lastStart: this.d.scheduler.lastStart?.(), restart: this.d.restart?.(), history,
-      update, memory, repairs: readRepairSubjects(), measures: sloIn.measures, evidence: sloIn.evidence, testTimes,
+      update, memory, repairs: readRepairSubjects(), measures: sloIn.measures, evidence: sloIn.evidence, testTimes, selfTests: (this.d.selfTests ?? loadSelfTests)(),
       testRuns: testRunsOf(briefs.filter((b) => !isStoryRun(b, stories))),
       ciWatch: this.d.ciWatch?.(),
     };
@@ -372,7 +375,7 @@ export class Monitor {
     const blindOpts = { everyMs: every, startedAt: this.status.startedAt, logKnown: !!this.d.serverLog };
     const found = repairBlind(detectAll(detectors, input, blindOpts), {
       detectors, input, blind: blindOpts, now: start,
-      again: () => ({ ...input, now: this.now(), queue: queueNow(), lastStart: this.d.scheduler.lastStart?.(), restart: this.d.restart?.() }),
+      again: () => ({ ...input, now: this.now(), queue: queueNow(), liveQueue: this.d.scheduler.queue(), lastStart: this.d.scheduler.lastStart?.(), restart: this.d.restart?.() }),
       log: (l) => this.d.log(`[${this.cfg.id}] ${l}`),
     });
     // Read again: the repair above may have written lines that end or start a repair-failed finding.

@@ -5,13 +5,15 @@ import { stepVisits } from "../estimate.js";
 import { failedIndex } from "../failure.js";
 import type { RunSummary } from "../engine/state.js";
 import { parseInterval } from "../queue/watcher.js";
-import { bugStoryLive } from "../queue/wait-reason.js";
+import { bugStoryLive, honestHold } from "../queue/wait-reason.js";
+import { nextStep, queuedNext, type NextKind } from "../next-step.js";
 import { deadChains } from "./chains.js";
 import { ownLane } from "../queue/lanes.js";
 import { DETECTORS, failure, HOUR, iso, latest, ownerRepo, plural, uniq, when, type Detector, type DetectorInput } from "./detectors.js";
 import type { FindingInput } from "./findings.js";
 import type { MeasureOwner } from "./measures.js";
 import { repairFailed } from "./repair-state.js";
+import { SELF_TEST_DETECTORS } from "./self-test-detectors.js";
 import { SLO_DETECTORS } from "./slo-detectors.js";
 import { SKILL_SOURCE_DETECTOR } from "./skill-source-findings.js";
 import { heavyTestFiles, SHARE_DAYS, SHARE_PERCENT } from "./test-times.js";
@@ -627,9 +629,76 @@ const testLeftovers: Detector = {
   },
 };
 
-export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, labelMismatch, waitingUnlisted, heldUnknown, deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep, slowTestFile, testLeftovers];
+/** The kinds of wait that count as "queued without starting" for long-wait. */
+export const LONG_WAIT_KINDS: ReadonlySet<NextKind> = new Set<NextKind>(["queued", "starting", "bug_first", "capped", "one_at_a_time", "area_lock", "red_base", "held_unknown", "dependency"]);
 
-export const ALL_DETECTORS: Detector[] = [...DETECTORS, ...WORK_DETECTORS, ...SLO_DETECTORS, repairFailed];
+const longWait: Detector = {
+  name: "long-wait",
+  repair: "auto",
+  description: "A story waited for hours without starting. The finding names what it waits for.",
+  run({ now, asleep, config, watchers, queue, liveQueue, wokeAt }) {
+    if (asleep) return [];
+    const t = now.getTime();
+    const limit = config.wait_hours * HOUR;
+    type Wait = { repo: string; issue: number; since: number; status: string; watcher?: string };
+    const found = new Map<string, Wait>();
+    const add = (w: Wait) => {
+      const id = `${w.repo.toLowerCase()}#${w.issue}`;
+      if (w.since > 0 && t - Math.max(w.since, num(wokeAt)) > limit && !found.has(id)) found.set(id, w);
+    };
+    for (const { cfg, status } of watchers) {
+      if (!cfg.enabled || status.lastError) continue;
+      for (const held of status.holds ?? []) {
+        // the reason as it holds now: a bug story may have finished, or started, since the check
+        const h = honestHold(held, liveQueue ?? queue);
+        const { kind, who, blockers } = h.next;
+        if (h.issue === undefined || !LONG_WAIT_KINDS.has(kind) || who === "You") continue;
+        // a chain within one repository is normal work (dead-chain looks at those that never move)
+        if (kind === "dependency" && !blockers?.some((b) => b.repo)) continue;
+        add({ repo: h.next.repo || cfg.github_repo, issue: h.issue, since: num(h.waiting ?? h.seen), status: h.next.status, watcher: cfg.id });
+      }
+    }
+    for (const p of queue.pending) {
+      const repo = p.githubRepo ?? p.runRepo;
+      if (ownLane(p.source) || !repo || !/^\d+$/.test(p.issue ?? "")) continue;
+      const issue = Number(p.issue);
+      const { kind, data } = queuedNext(p);
+      if (!LONG_WAIT_KINDS.has(kind)) continue;
+      // the wait before the job was queued counts too
+      const before = watchers.filter((w) => w.cfg.github_repo.toLowerCase() === repo.toLowerCase())
+        .flatMap((w) => w.issues ?? []).filter((i) => i.issue === issue).map((i) => num(i.waiting));
+      const since = Math.min(...[num(p.enqueuedAt), ...before].filter((x) => x > 0));
+      add({ repo, issue, since, status: nextStep(kind, { repo, issue, title: "" }, { watched: true, ...data }).status });
+    }
+    const byRepo = new Map<string, Wait[]>();
+    for (const w of found.values()) byRepo.set(w.repo.toLowerCase(), [...(byRepo.get(w.repo.toLowerCase()) ?? []), w]);
+    return [...byRepo.values()].map((list): FindingInput => {
+      list.sort((a, b) => a.issue - b.issue);
+      const repo = list[0]!.repo;
+      const hours = (w: Wait) => Math.floor((t - w.since) / HOUR);
+      const ids = uniq(list.flatMap((w) => (w.watcher ? [w.watcher] : [])));
+      return {
+        detector: "long-wait",
+        fingerprint: `long-wait|${repo}`,
+        severity: "minor",
+        summary: `${list.length === 1 ? "1 story" : `${list.length} stories`} of ${repo} waited longer than ${config.wait_hours} hours without starting.`,
+        evidence: {
+          counts: { stories: list.length, hours: Math.max(...list.map(hours)) },
+          lines: list.slice(0, 5).map((w) => `#${w.issue}: ${cleanLine(w.status).slice(0, 120)}, for ${hours(w)} hours`),
+          times: latest(list.map((w) => w.since)),
+          repos: [repo],
+          ...(ids.length ? { watchers: ids } : {}),
+        },
+        about: "foundry",
+        repo,
+      };
+    });
+  },
+};
+
+export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, labelMismatch, waitingUnlisted, heldUnknown, longWait,deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep, slowTestFile, testLeftovers];
+
+export const ALL_DETECTORS: Detector[] = [...DETECTORS, ...WORK_DETECTORS, ...SLO_DETECTORS, repairFailed, ...SELF_TEST_DETECTORS];
 
 export interface DetectorInfo { name: string; description: string; repair: RepairClass; ask?: string; slo?: { owner: MeasureOwner; threshold: string; window: string; action: string } }
 

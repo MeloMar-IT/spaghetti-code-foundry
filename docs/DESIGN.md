@@ -2407,6 +2407,11 @@ The rule: every setting of `ConfigSchema` has a control in the interface or a re
 - Each test run has its own temporary data folder.
 - Documents are checked too: flow examples in the authoring guide must validate, and the error
   texts in the user guide must match the code.
+- **Large tests (separate).** Slow end-to-end tests in `tests/large/**/*.test.ts` run in their own
+  vitest project `large`. `npm test` does not run them. Run them before a release with
+  `npm run test:large`, which runs only that project. The project exists only when `SCF_TEST_LARGE=1`
+  is set (the script sets it), so a plain `vitest run` does not pick it up. The project has a 10-minute
+  test timeout and inherits the other shared options (setup files, global setup, retry).
 - **Browser tests (separate).** `npm run test:ui` runs Playwright specs (`tests/browser/*.spec.ts`)
   against the real server in a real browser. `npm test` does not run them and passes with no
   browser installed. Install the browser once with `npx playwright install chromium`.

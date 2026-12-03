@@ -164,6 +164,15 @@ describe("scf data export --out", () => {
     expect(tmps()).toEqual([]);
   });
 
+  it("lists referenced old runs apart from secrets, with one line per history type", async () => {
+    put("runs-archive/a-old/run.json", JSON.stringify({ startedAt: "2000-01-01T00:00:00Z" }));
+    put("audit.jsonl", `${JSON.stringify({ time: new Date().toISOString(), runId: "a-old" })}\n`);
+    put("f.json", JSON.stringify({ version: 1, history: { runs: "90d", audit: "30d" } }), root);
+    const r = await run({ selection: join(root, "f.json"), out: out() });
+    expect(r.out).toContain("Audit log (30 days): 1 of 1 records, 1 of 1 files");
+    expect(r.out).toMatch(/secrets are not written[^\n]*\n {2}- config\.yaml: [^\n]*\n\nLeft out, because they are older[^\n]*\n {2}- runs-archive\/a-old/);
+  });
+
   it("prints one JSON document with the manifest summary and the check", async () => {
     const r = await run({ selection: sel(), out: out(), json: true });
     const doc = JSON.parse(r.out) as { bundle: { check: { ok: boolean }; manifest: Record<string, unknown> } };

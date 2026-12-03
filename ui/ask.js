@@ -1,10 +1,10 @@
 import { api as realApi } from "./api.js";
 import { confirmDialog, mount, tabStops, trapTarget } from "./dom.js";
 import {
-  CONSEQUENCES, MAX_READ_FAILURES, PAUSED_WORDS, QUESTION_MAX, REASON_WORDS, announce, closesOn, contextFor, controlsFor, NOT_STORED_NOTE, REVIEW_TEXT, explainActionError, explainAskError, explainOfferError, feedbackPlan, historyRows, isPausedError, isWaiting, lastOf,
+  CONSEQUENCES, MAX_READ_FAILURES, PAUSED_WORDS, QUESTION_MAX, REASON_WORDS, announce, closesOn, contextFor, controlsFor, NOT_STORED_NOTE, REVIEW_TEXT, STEP_TEXT, stepChoices,explainActionError, explainAskError, explainOfferError, feedbackPlan, historyRows, isPausedError, isWaiting, lastOf,
   offerTarget, outcomeOf, planKey, previewDanger, previewRows, pollDelay, restorePick, sendPlan, solveOffered, staleGuard, suggestionsFor, threadOf, voteNote, waitNote, whereOf,
 } from "./ask-model.js";
-import { actionNodes, askButton, askFrame, entryNode, handoffDialog, historyNodes, rateNodes, reviewDialog, suggestionNodes } from "./ask-view.js";
+import { actionNodes, askButton, askFrame, entryNode, handoffDialog, historyNodes, rateNodes, reviewDialog, stepDialog, suggestionNodes } from "./ask-view.js";
 import { ASK_OPEN_EVENT, isConversationId, offersOf, recordsOf, wishOf } from "./ask-handoff.js";
 import { sendWish } from "./palette-data.js";
 
@@ -60,7 +60,7 @@ export function tabProgress() {
 export function createAsk(role, {
   slot, api = realApi, host = document.body, hash = () => globalThis.location?.hash ?? "", win = globalThis, list = [], paused = false, simple = false, store = tabStore(), progress = tabProgress(), now = () => Date.now(),
   go = (to) => { if (win.location) win.location.hash = to; },
-  confirmer = confirmDialog, previewer = handoffDialog, review = reviewDialog, wish = sendWish, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (t) => clearTimeout(t),
+  confirmer = confirmDialog, previewer = handoffDialog, review = reviewDialog, stepPicker = stepDialog, wish = sendWish, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (t) => clearTimeout(t),
 } = {}) {
   // `restore`: the conversation to read when the drawer opens for the first time after a reload.
   const st = { open: false, view: "talk", conversation: null, busy: false, attach: true, polls: 0, failures: 0, timer: null, rows: [], archived: false, restore: restorePick(list, store.get()), waitKey: "", waitSince: 0, saidSlow: false,
@@ -312,7 +312,20 @@ export function createAsk(role, {
       let prep = null;
       const prepared = await act(async () => { prep = await api.prepareHelpAction(id, { message, index }); }, () => draw(), explainActionError);
       if (!prepared || !prep) return false;
-      if (!current()) { await dropToken(id, prep.token); return false; }
+      if (!current()) { if (prep.token) await dropToken(id, prep.token); return false; }
+      // an action that takes a step: the person picks it, and a second preview shows the exact effect
+      let picked = {};
+      if (!prep.token) {
+        const steps = stepChoices(prep);
+        const step = steps.length ? await stepPicker({ ...STEP_TEXT, steps }) : null;
+        if (!current()) return false;
+        if (!step) { draw(); say("Nothing was changed."); return false; }
+        picked = { step };
+        prep = null;
+        const again = await act(async () => { prep = await api.prepareHelpAction(id, { message, index, ...picked }); }, () => draw(), explainActionError);
+        if (!again || !prep?.token) return false;
+        if (!current()) { await dropToken(id, prep.token); return false; }
+      }
       const yes = await review({ ...REVIEW_TEXT, rows: previewRows(prep.preview), danger: previewDanger(prep.preview) });
       if (!yes || !current()) {
         await dropToken(id, prep.token);
@@ -320,7 +333,7 @@ export function createAsk(role, {
         return false;
       }
       let res = null;
-      const confirmed = await act(async () => { res = await api.confirmHelpAction(id, { token: prep.token, message, index }); }, () => {}, explainActionError);
+      const confirmed = await act(async () => { res = await api.confirmHelpAction(id, { token: prep.token, message, index, ...picked }); }, () => {}, explainActionError);
       if (!confirmed || !res || !current()) return false;
       // the result is drawn and said at once; the read below only brings the stored copy
       st.outcomes.set(message, [...(st.outcomes.get(message) ?? []), res.outcome]);
