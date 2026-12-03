@@ -3580,6 +3580,19 @@ variables instead: `$FACTORY_TASK`, `$FACTORY_OUT_<STEP_ID>`, `$FACTORY_VAR_<NAM
 An agent step can **continue the session** of an earlier agent step ("Continue session of"), so
 it remembers the conversation.
 
+### Test one shell step alone
+
+To check the logic of one shell step without a full run, use `scf test-step`:
+
+```
+scf test-step <flow> <step-id> [--var key=value] [--out step=file] [--fake-bin <dir>] \
+  [--expect-exit <n>] [--expect-file <path>] [--expect-run-file <path>]
+```
+
+The command runs the step in a new empty workspace and run folder (or the ones you give with `--workspace` and `--run-dir`). It fills in the step's `run` template as a real run does and gives the step the same `FACTORY_*` variables. `--var` overrides a flow variable, `--out` gives the output of an earlier step from a file, and `--fake-bin` puts a folder of fake tools first on `PATH`, so the step uses your fakes instead of the real tools. It prints the step's output, then one line per check, and exits 0 only when every check passes. A step that is not a shell step, or an id the flow does not have, is refused with a message. Run `scf test-step --help` for all options. The temporary folders are removed at the end unless you pass `--keep`.
+
+The step does not get a push grant, repository access, the sandbox or Docker, learnings, `fail_if` or `routes`. Your own shell environment still applies, so do not run it with credentials you would not want the step to see.
+
 ### Variables
 
 Flow variables (`vars:`) have defaults in the flow and can be overridden per run, per watcher,
