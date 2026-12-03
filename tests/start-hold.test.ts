@@ -79,6 +79,12 @@ describe("a server that confirms its start first", () => {
     expect(JSON.parse(readFileSync(join(home, "queue.json"), "utf8"))).toEqual([]);
   });
 
+  it("says each start-up stage, in order", async () => {
+    const stages: string[] = [];
+    await start({ watchers: false, onStage: (s) => void stages.push(s) });
+    expect(stages).toEqual(["plugins", "sweep", "sign-in", "index", "watchers", "listen"]);
+  });
+
   it("goes on when the hook does not settle in time, and when it fails", async () => {
     for (const afterListen of [() => new Promise<void>(() => {}), () => Promise.reject(new Error("no"))]) {
       const id = saveQueuedJob();

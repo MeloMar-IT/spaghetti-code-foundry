@@ -47,6 +47,7 @@ import { governorRoutes } from "./api-governor.js";
 import { healthRoutes } from "./health.js";
 import type { UpdateView } from "../self-update.js";
 import type { SupervisorView } from "../supervise.js";
+import type { StartStage } from "../start-progress.js";
 import { boardRoutes } from "./board.js";
 import { searchRoutes } from "./search.js";
 import { TurnNotifier } from "./notifier.js";
@@ -162,6 +163,8 @@ export interface ServerOptions {
   afterListen?: (url: string) => unknown;
   /** The longest the start-up work waits for `afterListen`, in ms (default 60000). */
   afterListenMaxMs?: number;
+  /** Called at each start-up stage, so a supervisor can see that the start goes on. */
+  onStage?: (stage: StartStage) => void;
 }
 
 export interface ApiContext {
@@ -267,6 +270,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   const listen = config.server.listen;
   // Plugins load once, in order, before the queue and the watchers exist. A failure stops the start.
   let plugins: PluginRegistry;
+  opts.onStage?.("plugins");
   try {
     plugins = await loadPlugins(config.plugins, {
       blockedDirs: pluginBlockedDirs(opts.runsDir, process.env.FACTORY_HOME ?? FACTORY_HOME, opts.repo),
@@ -295,6 +299,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   renewBusy(config.governor.busy_runs);
   // a deploy key that a crash left in a run folder is removed now, not only when the run is resumed
   const swept = { removed: 0, failed: 0 };
+  opts.onStage?.("sweep");
   for (const dir of allRunsDirs(opts.runsDir)) {
     const part = sweepSignInDirs(dir);
     swept.removed += part.removed;
@@ -307,7 +312,9 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let gapSweep: SkillGapSweeper | undefined;
   // The run index is built in the background and refreshed every few seconds. Tests set FACTORY_RUN_INDEX_SYNC=1: every read looks at the files.
   // Before the queue exists: restored jobs must not start before a missing AI sign-in is known. The probe has a time limit and never throws.
+  opts.onStage?.("sign-in");
   await probeAiSignIn({ claudeBin: opts.claudeBin });
+  opts.onStage?.("index");
   const runIndex = new RunIndex(opts.runsDir, { live: process.env.FACTORY_RUN_INDEX_SYNC !== "1" });
   loaded.runIndex = runIndex;
   runIndex.start();
@@ -384,6 +391,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     if (opts.watchers === false || ctx.restart?.why === "data_folder") return void refreshStored();
     watchers.sync();
   };
+  opts.onStage?.("watchers");
   const watchers = new WatcherManager({ scheduler, runsDir: opts.runsDir, repo: opts.repo, config: () => effective, areaWait, log, serverLog: ring.lines, restart: () => ctx.restart, hold: () => !!ctx.startHeld,
     // Read on every monitor check; files only. It must never throw into the monitor, not even before ctx exists.
     needsYou: () => { try { return listedIssues(turnFor(ctx).all); } catch { return undefined; } },
@@ -568,6 +576,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     serveStatic(res, UI_DIR, path === "/gallery" || path === "/gallery/" ? "gallery/index.html" : path === "/" ? "index.html" : path === "/user" || path === "/user/" ? "user/index.html" : path.slice(1));
   });
 
+  opts.onStage?.("listen");
   await new Promise<void>((ok, fail) => {
     server.once("error", fail);
     server.listen(opts.port, listen, () => ok());
