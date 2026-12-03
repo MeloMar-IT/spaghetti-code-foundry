@@ -989,7 +989,7 @@ You can ask Claude Code or Codex to make a change while you watch. The same chan
 **To make it quicker:**
 
 - **Find where the time goes.** A change's page shows how long each step took and how long it waited for a test slot. The run folder's `test-times.json` lists the test files, slowest first.
-- **Make the tests faster.** The watcher's `quick_test_cmd` can run only the tests a change touches inside a story; the full suite runs once, on the merge with `develop` (see **Test tiers** in the story section). Keep **reuse of test results** (`reuse_test_results`) on, so that code which already passed is not tested again.
+- **Make the tests faster.** The watcher's `quick_test_cmd` can run only the tests a change touches inside a story, and the full test runs an agent starts before the merge use it too (`agent_quick_tests`); the full suite runs once, on the merge with `develop` (see **Test tiers** in the story section). Keep **reuse of test results** (`reuse_test_results`) on, so that code which already passed is not tested again.
 - **Write the story so that nothing needs asking:** what you want, how you can tell it works, and your choices where there is more than one.
 - **Look at Needs you** on Today, so a question or approval does not sit unanswered.
 - **Leave the second review off** (`review_twice_above_risk`, off by default) unless you want it.
@@ -5027,6 +5027,9 @@ flowchart LR
     re-tests of fixed tests and before the merge (`pretest_tests`). For example only the tests the
     change touches (`npx vitest run --changed --passWithNoTests`). Empty or `off` uses the full
     `test_cmd`. When the quick command cannot run, the full suite runs instead, and the log says so.
+    Before the merge with `develop` (`test_develop` not yet run in the run), a full test run that an
+    agent starts itself is swapped for the quick command too (see **Tests an agent starts itself**
+    below).
   - **The full suite** (`test_cmd`): `test_develop` runs it once, on the merge with `develop`, and
     nothing is pushed to `develop` without it passing. The baseline before the change reuses a
     full pass on the same commit or tree (also one an earlier story recorded), and runs the suite
@@ -5114,6 +5117,26 @@ flowchart LR
   absolute path), count too when they run a test goal: `test`, `check`, `build`, `verify`,
   `integrationTest`, `connectedCheck`, `install`, or a task such as `:app:test`. A Gradle run in a
   slot gets a low-priority Gradle daemon. Other goals, such as `./gradlew assemble`, run unchanged.
+  **Quick tests before the merge.** Before `test_develop` has run in the run, a full run an agent
+  starts (for example `npm test`, `pytest`, `./gradlew test` or `go test ./...`) runs the quick
+  command `quick_test_cmd` instead, in the project folder, with no wait for a test slot. The gate
+  prints one `test gate:` line naming the quick command and saying that the full suite runs once on
+  the merged `develop` (`test_develop`). The exit code of the quick command is the agent's exit code.
+  A quick command that exits 126 or 127 falls back to the full run. The full run stays as it was,
+  with one `test gate:` line giving the reason, when:
+  - no `quick_test_cmd` is set;
+  - the step is `fix_develop`, `resolve_back` or `fix_back`, or `test_develop` has already run in this
+    run (the full suite runs there);
+  - the run is a hotfix (its full suite runs on `main`);
+  - the setting `agent_quick_tests` is `no` for the repository (the default is `yes`, a flow
+    variable set per repository in the watcher's `vars`);
+  - the call selects tests or does more than run the whole suite: a name or pattern filter, a
+    single file or package, an option that changes what runs (such as `--prefix`, `--filter` or
+    `-Dtest`), or a runner command the gate does not recognise.
+  A quick command in a package-manager form the gate cannot check keeps the full run. Write
+  `yarn run test:quick` or `npm run test:quick` (the script must exist in `package.json`). Narrow
+  runs, other commands and runs inside a test slot are unchanged. A flow without a `test_develop` step
+  prints nothing.
   An agent waits at most 5 minutes for a slot (`FACTORY_AGENT_TEST_WAIT_SEC`). A full test run that
   gets no slot in that time does not start: the command exits with code 75 and tells the agent to run
   single test files instead (for example `npx vitest run tests/foo.test.ts`) or to try again later, so

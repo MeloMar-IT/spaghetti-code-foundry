@@ -170,6 +170,11 @@ describe("the test tiers", () => {
     expect(calls()).toEqual([]);
   });
 
+  it("has the setting that lets agents run the quick tests, on by default", () => {
+    expect(flow.vars?.agent_quick_tests).toBe("yes");
+    expect(flow.var_info?.agent_quick_tests).toMatchObject({ kind: "yes_no", label: expect.any(String), help: expect.stringContaining("quick_test_cmd") });
+  });
+
   describe("the flow check", () => {
     const flowFile = () => {
       mkdirSync(join(work, ".claude-factory", "flows"), { recursive: true });
