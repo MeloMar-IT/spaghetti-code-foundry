@@ -15,6 +15,7 @@ import { listBlocks } from "./flow/blocks.js";
 import { pinBuiltinSkillsAtStart } from "./skills/registry.js";
 import { FACTORY_HOME, listFlows, loadFlow, resolveFlowPath } from "./flow/load.js";
 import { startServer, type ApiContext } from "./server/server.js";
+import { warmUpFromEnv } from "./server/warm-up.js";
 import { previewsOf } from "./server/api-preview.js";
 import { withServicesStopped } from "./services/supervisor.js";
 import { confirmHeldStart, recordSafeRestart, settingsRestartFor, START_HELD_LINE, type SettingsRestart } from "./server/api-restart.js";
@@ -41,7 +42,7 @@ import { stuckRuns } from "./server/stuck-runs.js";
 import { withSignal } from "./release/git.js";
 import { reportDockerApi } from "./test-env-report.js";
 import { configureTelemetry, exitAfterTelemetry } from "./telemetry/telemetry.js";
-import { dropEmptyHomeVars, prepareDataHome, watchDataHome } from "./home.js";
+import { dataHomePending, dropEmptyHomeVars, prepareDataHome, watchDataHome } from "./home.js";
 
 const usage = () => `Spaghetti Code Foundry (scf) — run custom flows of headless Claude Code + shell steps
 ("factory" still works as an alias for "scf".)
@@ -332,6 +333,9 @@ async function main(argv: string[]): Promise<number> {
     return cmd || values.help ? 0 : 1;
   }
 
+  // a warm-up start of the server writes nothing until it gets `go`; the marker is read here, once
+  const warmUp = cmd === "ui" || cmd === "serve" ? warmUpFromEnv() : undefined;
+
   // `scf skills sources …`, `profiles …`, `selections …` (check, evaluate),`scan …`, `assess …`, `compare …`, `overlap …`, `evaluate …`, `promote check …`, `review …`, `gate …` and `connectors` only read, `score …` and `effect …`
   // write only into skill-evaluations/ and skill-effects/, and `release publish …` only into skill-releases/, all through claimHomeWrite: they run without choosing or moving the data folder.
   // `scf components` only reads; `components record` writes only promotions/versions.json, through withAuthLock (claimHomeWrite).
@@ -340,8 +344,14 @@ async function main(argv: string[]): Promise<number> {
   // `scf data inventory` only reads: FACTORY_HOME already names the explicit, new or legacy folder without moving it.
   // `scf data export` only reads too; the selection file it may save goes through claimHomeWrite, and --out is written outside the data folder.
   if (cmd !== "components" && cmd !== "promote" && cmd !== "delivery" && cmd !== "doctor" && !(cmd === "data" && (arg === "inventory" || arg === "export")) &&!(cmd === "skills" && (arg === "review" || arg === "sources" || arg === "profiles" || arg === "selections" || arg === "scan" || arg === "assess" || arg === "compare" || arg === "overlap" || arg === "evaluate" || arg === "promote" || arg === "score" || arg === "effect" || arg === "gate" || arg === "release" || arg === "releases" || arg === "connectors"))) {
-    const moved = prepareDataHome({ checkConfig: (p) => void loadConfig(p) });
-    if (moved.reason === "moved-missing" || moved.reason === "incomplete") throw new Error(moved.message);
+    if (warmUp) {
+      // moving or repairing the data folder writes, and the paths are loaded already: only a normal start does it
+      const pending = dataHomePending();
+      if (pending) throw new Error(`warm-up is not possible: ${pending}. Start the server normally.`);
+    } else {
+      const moved = prepareDataHome({ checkConfig: (p) => void loadConfig(p) });
+      if (moved.reason === "moved-missing" || moved.reason === "incomplete") throw new Error(moved.message);
+    }
   }
 
   switch (cmd) {
@@ -532,14 +542,15 @@ async function main(argv: string[]): Promise<number> {
       const port = Number(values.port ?? 4777);
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("--port must be 1-65535");
       // Run the server as a child that is restarted when a new build is installed.
-      if (process.env.FACTORY_SUPERVISED !== "1" && process.env.FACTORY_NO_SUPERVISE !== "1") {
+      if (!warmUp && process.env.FACTORY_SUPERVISED !== "1" && process.env.FACTORY_NO_SUPERVISE !== "1") {
         return startSupervisor(fileURLToPath(import.meta.url), process.argv.slice(2));
       }
       const stamp = buildStamp(dirname(fileURLToPath(import.meta.url)));
       const supervisor = supervisorFromEnv();
       const installedSupervisor = supervisorCode(dirname(fileURLToPath(import.meta.url)));
       // Before the server listens: the watchers start with it.
-      pinBuiltinSkillsAtStart(loadConfig().skills, (m) => process.stdout.write(m + "\n"));
+      const pinSkills = () => pinBuiltinSkillsAtStart(loadConfig().skills, (m) => process.stdout.write(m + "\n"));
+      if (!warmUp) pinSkills(); // a warm-up start pins after `go`
       const startedAt = new Date().toISOString();
       let logAt: string | undefined; // for the heartbeat
       const log = (m: string) => {
@@ -561,7 +572,7 @@ async function main(argv: string[]): Promise<number> {
         if (ctx.startHeld) log("self-update: the start is not confirmed; runs and watchers stay held");
         return confirmed;
       };
-      const { url, ctx } = await startServer({
+      const started = await startServer({
         repo,
         port,
         dev: values.dev === true,
@@ -570,7 +581,19 @@ async function main(argv: string[]): Promise<number> {
         // the start of a new version is confirmed first: the heavy start-up work waits, so a busy start is not rolled back
         afterListen: (url) => server.then((ctx) => confirm(ctx, url)).then(confirmDone),
         startHeld,
+        ...(warmUp ? { warmUp: true, onStage: warmUp.stage } : {}),
       });
+      const { ctx } = started;
+      let { url } = started;
+      if (warmUp) {
+        warmUp.ready();
+        const go = await warmUp.go();
+        if (!go) {
+          started.close(); // the channel closed first: nothing was written
+          return 0;
+        }
+        url = await started.begin!(go.port, pinSkills);
+      }
       serverStarted(ctx);
       ctx.supervisor = supervisorView(supervisor, installedSupervisor);
       const n = ctx.config().watchers.filter((w) => w.enabled).length;
