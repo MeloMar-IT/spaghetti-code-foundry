@@ -11021,7 +11021,7 @@ kept only when the run is current and the evidence agrees (a run that is out of 
 Foundry's own pages disagree about, is not offered). A proposal changes nothing. An older build refuses
 this key in `config.yaml`, so take it out before you go back.
 
-**Approved actions.** With `help.actions` on, a proposed resume, cancel, restart of a story or go for a story can be carried out through the
+**Approved actions.** With `help.actions` on, a proposed resume, cancel, restart of a story, go for a story or retry of a story with a hint can be carried out through the
 API (the rows of Ask Foundry in the permissions table in section 7). The server first makes a preview: the
 action, the run, what is now, what would change, the effect and whether it can be undone, and who may do
 it. It gives a confirmation that works once, for 5 minutes. Confirming checks again, at that moment: that
@@ -11053,12 +11053,13 @@ is read back in one of these words: the run went on from that step, the resume w
 did not start again from that step and is still as it was. Nothing is changed by picking a step; cancel the
 dialog to change nothing.
 
-**Story actions.** Ask Foundry can also act on a story (a GitHub issue, or a local story), with the actions **Restart the change** and **Give the change the go**. It offers them only for a story you may act on in **Your turn**: the owner of the story's watcher, or an administrator where the role allows it. Another account's story gets the answer "story not found", as for an unknown one.
+**Story actions.** Ask Foundry can also act on a story (a GitHub issue, or a local story), with the actions **Restart the change**, **Give the change the go** and **Retry the change with a hint**. It offers them only for a story you may act on in **Your turn**: the owner of the story's watcher, or an administrator where the role allows it. Another account's story gets the answer "story not found", as for an unknown one.
 
 - **Restart the change** removes the watcher's labels for a failed or needs-information story (by default `Factory_ERROR` and `Factory_needs_info`), so the watcher starts it again. It is refused when the story is closed, or when it has neither label.
 - **Give the change the go** adds the watcher's build label (by default `Factory_go`; `go` on a local story). It is refused for an epic, in the preview and again when you confirm, and for a closed story or one that already has the label.
+- **Retry the change with a hint** posts a hint you write as a comment on the story, then removes the watcher's failed label (by default `Factory_ERROR`), so the watcher starts the story again with the hint. The hint is the text you type in the preview, under **Write a hint**; the model never writes it. The comment is signed with your name, and it has the same text as a hint written on the run's page. The hint may be at most 60,000 characters and may not hold a Foundry marker. It is refused when the story is closed, a pull request, or has no failed label. A hint already on the story is not posted a second time, so a retry after a partial failure only removes the label. The read-back says whether the hint was posted and whether the label came off.
 
-Both work like the other approved actions: the preview names the story, what is now and what changes, and the confirmation works once for 5 minutes. The story's labels, state and kind are checked again at the confirmation; if any of them changed since the preview, the confirmation is refused as stale and nothing changes. The watcher uses its own GitHub sign-in only, never the server's login. The result is read back from the story, in one of these words: done, partly done (some labels changed, the rest did not), nothing changed, the story is gone, or could not be confirmed. Each confirmation is written to the audit log (`help-action`).
+Each action works like the other approved actions: the preview names the story, what is now and what changes, and the confirmation works once for 5 minutes. The story's labels, state and kind are checked again at the confirmation; if any of them changed since the preview, the confirmation is refused as stale and nothing changes. The watcher uses its own GitHub sign-in only, never the server's login. The result is read back from the story, in one of these words: done, partly done (some labels changed, the rest did not), nothing changed, the story is gone, or could not be confirmed. For **Retry the change with a hint** the result also says whether the hint was posted and whether the label was removed. Each confirmation is written to the audit log (`help-action`).
 
 **Reviewing a change in the drawer.** On a card that offers an action, press **Review the change**. The
 server prepares its preview, and a dialog shows six rows, in the server's words: **Action**, **Now**,

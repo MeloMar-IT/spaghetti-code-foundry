@@ -581,7 +581,7 @@ export function planOf(reply, role = "user", done = [], { simple = false } = {})
 // ---- reviewing a change: the preview, the confirmation and what was read back ------------------------
 
 /** The title of each action (ACTIONS in src/help/contract.ts; a test keeps them equal). */
-export const ACTION_TITLES = { "resume-run": "Resume the run", "cancel-run": "Cancel the run", "resume-from-step": "Resume the run from a step", "restart-story": "Restart the change", "go-story": "Give the change the go" };
+export const ACTION_TITLES = { "resume-run": "Resume the run", "cancel-run": "Cancel the run", "resume-from-step": "Resume the run from a step", "restart-story": "Restart the change", "go-story": "Give the change the go", "retry-hint": "Retry the change with a hint" };
 /** What an action is about, in a few words: the run or the story; "" when it names neither. */
 export function aboutLabel(about) {
   if (about?.kind === "run") return str(about.id) ? `run ${str(about.id)}` : "";
@@ -601,6 +601,7 @@ export function previewRows(preview) {
   // the server says "story" in the sentences of a story action; the page says "change"
   const words = (v) => (p.about?.kind === "story" ? plainServerText(said(v)) : said(v));
   const action = title ? (subject ? `${title} (${subject})` : title) : UNSAID;
+  const typed = TEXT_ASKS[p.action];
   return [
     { label: "Action", text: action },
     { label: "Now", text: words(p.now) },
@@ -608,6 +609,8 @@ export function previewRows(preview) {
     { label: "Impact", text: `${LEVEL[p.impactLevel] ?? "Impact"}: ${words(p.impact)}` },
     { label: "Undo", text: `${p.undoable === true ? "Can be undone." : "Cannot be undone."} ${words(p.undo)}` },
     { label: "Who may do this", text: words(p.who) },
+    // the person's own text, as the server echoed it: no word of it is changed
+    ...(typed && typeof p.text === "string" && p.text ? [{ label: typed.row, text: p.text }] : []),
   ];
 }
 export const previewDanger = (p) => p?.impactLevel === "high";
@@ -628,6 +631,23 @@ export const STEP_TEXT = {
   intro: "The run goes on from the step you pick. Nothing has changed yet.",
   confirm: "Show the change",
 };
+/** The words of the dialog that asks for a text, by the action that takes one. `max`: MAX_TEXT of the server. */
+export const TEXT_ASKS = {
+  "retry-hint": {
+    title: "Write a hint",
+    intro: "The hint is posted on the change for the next try. Nothing has changed yet.",
+    label: "Hint",
+    row: "Your hint",
+    confirm: "Show the change",
+    max: 60_000,
+  },
+};
+/** What to ask the person for, when a preview waits for their text. */
+export function textAsk(prep) {
+  if (!prep || prep.token || prep.preview?.needsText !== true) return null;
+  const action = prep.preview.action;
+  return typeof action === "string" && Object.hasOwn(TEXT_ASKS, action) ? TEXT_ASKS[action] : null;
+}
 export const NOT_STORED_NOTE = "The result could not be saved with the conversation. It is shown here until you leave the conversation.";
 
 /** The word and the pill of each result (OUTCOME_RESULTS in src/help/outcome.ts; a test keeps the keys equal). */
