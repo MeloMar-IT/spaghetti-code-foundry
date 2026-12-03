@@ -177,29 +177,29 @@ describe("the test tiers", () => {
         "name: x\nsteps:\n  - {id: a, type: shell, run: 'true', on_success: end}\n  - {id: lost, type: shell, run: 'true'}\n");
     };
 
-    it("lists the warnings of a changed flow, and the tests run and pass", () => {
+    it("lists the warnings of a changed flow, and the tests run and pass", async () => {
       flowFile();
-      const r = step("run_tests", { FACTORY_VAR_QUICK_TEST_CMD: "vitest quick" });
+      const r = await step("run_tests", { quick_test_cmd: "vitest quick" });
       expect(r.status, r.out).toBe(0);
       expect(r.out).toContain("flow check: 1 flow file checked — 1 warning");
       expect(r.out).toContain('nothing reaches step "lost"');
       expect(calls()).toEqual(["quick"]);
     });
 
-    it("runs with static checks empty, ahead of them; and can be turned off", () => {
+    it("runs with static checks empty, ahead of them; and can be turned off", async () => {
       flowFile();
-      const on = step("run_tests");
+      const on = await step("run_tests");
       expect(on.out).toContain("flow check: 1 flow file");
       expect(on.out.indexOf("flow check:")).toBeLessThan(on.out.indexOf("static checks:"));
-      const off = step("run_tests", { FACTORY_VAR_FLOW_CHECK: "no" });
+      const off = await step("run_tests", { flow_check: "no" });
       expect(off.status, off.out).toBe(0);
       expect(off.out).toContain("flow check: off (flow_check is no)");
       expect(off.out).not.toContain("lost");
     });
 
-    it("when it cannot run, the full command runs, not the quick one, and the step does not fail", () => {
+    it("when it cannot run, the full command runs, not the quick one, and the step does not fail", async () => {
       git("update-ref", "-d", "refs/remotes/origin/develop");
-      const r = step("run_tests", { FACTORY_VAR_QUICK_TEST_CMD: "vitest quick" });
+      const r = await step("run_tests", { quick_test_cmd: "vitest quick" });
       expect(r.status, r.out).toBe(0);
       expect(r.out).toContain("flow check: could not run — no origin/develop to compare with; the full test suite runs");
       expect(calls()).toEqual(["run"]);

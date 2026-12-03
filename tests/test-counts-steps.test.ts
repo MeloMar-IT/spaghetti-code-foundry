@@ -44,7 +44,7 @@ describe("the test steps of the flows", () => {
   };
   const repo = () => {
     writeFileSync(join(work, "a.txt"), "a\n");
-    for (const args of [["init", "-q", "-b", "develop"], ["add", "."], ["commit", "-qm", "start"]]) spawnSync("git", args, { cwd: work, env: env({}) });
+    for (const args of [["init", "-q", "-b", "develop"], ["add", "."], ["commit", "-qm", "start"], ["update-ref", "refs/remotes/origin/develop", "HEAD"]]) spawnSync("git", args, { cwd: work, env: env({}) });
   };
 
   it("records the full suite, quick tests, and a quick command that cannot run", () => {
