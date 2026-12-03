@@ -342,7 +342,7 @@ const EXAMPLES: Record<string, Example> = {
   "GET refinement/:id/publish": { path: `refinement/${UNKNOWN}/publish`, user: 404, admin: 404 },
   "DELETE repos/:owner/:name": { path: "repos/nope/nope", user: 404, admin: 404 },
   "GET admin/repos": no("admin/repos", 200),
-  "PUT admin/repos/:id/settings": no(`admin/repos/${UNKNOWN}/settings`, 404, { releaseRecipe: "" }),
+  "PUT admin/repos/:id/settings": no(`admin/repos/${UNKNOWN}/settings`, 404, { releaseRecipe: "", release_tag: "build-{date}.{n}" }),
   "GET admin/credentials": no("admin/credentials", 200),
   "GET admin/components": no("admin/components", 200),
   "GET admin/data/inventory": no("admin/data/inventory", 200),

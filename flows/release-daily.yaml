@@ -249,25 +249,26 @@ steps:
     run: |-
       loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes; [ -n "$FACTORY_LOCAL_REPO_DIR" ] || { echo "the folder of this local project is not known to the Foundry"; exit 1; } ;; esac
       [ "$loc" = yes ] || { echo "this step is only for a local project"; exit 1; }
-      dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"; day=$(date +%Y-%m-%d); rd="{{run.dir}}"
+      dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"; rd="{{run.dir}}"
       sha=$(cat "$rd/final-sha" 2>/dev/null); case "$sha" in ""|*[!0-9a-f]*) echo "the tested commit is not known; the next daily check asks again"; exit 1 ;; esac
-      old=$(cat "$rd/final-tag" 2>/dev/null); case "$old" in release-*) git tag -d "$old" >/dev/null 2>&1 ;; *) old="" ;; esac
+      old=$(cat "$rd/final-tag" 2>/dev/null); case "$old" in ""|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*) old="" ;; *) git update-ref -d "refs/tags/$old" >/dev/null 2>&1 ;; esac
       git reset -q --hard && git clean -qfd
       git fetch -q --force --tags origin || { echo "could not read your folder (git fetch failed)"; exit 1; }
-      pick() { t="release-$day"; i=2; while git rev-parse -q --verify "refs/tags/$t" >/dev/null 2>&1; do t="release-$day-$i"; i=$((i + 1)); done; echo "$t"; }
+      pick() { tag=$(node "$FACTORY_TOOLS/release-tag" next) && [ -n "$tag" ] || { echo "could not choose the name of the tag (see above)"; exit 1; }; }
+      keep() { printf '%s\n' "$tag" > "$rd/final-tag.tmp" && mv -f "$rd/final-tag.tmp" "$rd/final-tag" || { echo "could not keep the name of the tag; resume this run to try again"; exit 1; }; }
       git checkout -q -B "$main" "refs/remotes/origin/$main" || { echo "could not check out $main"; exit 1; }
       if git merge-base --is-ancestor "$sha" "refs/remotes/origin/$main"; then
         mc=$(git rev-list --first-parent --parents "refs/remotes/origin/$main" | awk -v s="$sha" '$3 == s { print $1; exit }')
         [ -n "$mc" ] || mc="$sha"
         tag="$old"
         if [ -n "$tag" ] && git rev-parse -q --verify "refs/tags/$tag" >/dev/null 2>&1 && [ "$(git rev-parse "refs/tags/$tag^{commit}")" != "$mc" ]; then tag=""; fi
-        [ -n "$tag" ] || tag=$(pick)
-        printf '%s\n' "$tag" > "$rd/final-tag"
+        [ -n "$tag" ] || pick
+        keep
         git rev-parse -q --verify "refs/tags/$tag" >/dev/null 2>&1 || git tag -a "$tag" -m "Release $tag" "$mc" || { echo "could not make the tag $tag"; exit 1; }
         echo "$main already holds the tested $dev commit; making sure the tag $tag is in your folder"
       else
-        tag=$(pick)
-        printf '%s\n' "$tag" > "$rd/final-tag"
+        pick
+        keep
         if ! git merge --no-ff --no-edit -m "Release $tag: $dev into $main" "$sha" >/dev/null 2>&1; then
           git merge --abort >/dev/null 2>&1; echo "$dev cannot be merged into $main without a conflict, so nothing was changed. Bring $main into $dev and fix it there; the next daily check asks again."; exit 1
         fi

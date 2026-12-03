@@ -23,6 +23,7 @@ export function settingsBody(values = {}) {
     developBranch: library ? "" : String(values.developBranch ?? "").trim(),
     // not trimmed here: the server tidies the text, and an empty text clears it
     releaseRecipe: library ? "" : String(values.releaseRecipe ?? ""),
+    release_tag: String(values.release_tag ?? "").trim(),
     // a missing value means on
     questions: { decide_technical: values.decideTechnical !== false },
     // only true is stored; a missing value clears it
@@ -90,6 +91,7 @@ export function settingsDialog(repo, { only, title = "Repository settings", curr
       mainBranch: h("input", { name: "mainBranch", class: "mono", value: s.mainBranch ?? "", placeholder: "main", autocomplete: "off" }),
       developBranch: h("input", { name: "developBranch", class: "mono", value: s.developBranch ?? "", placeholder: "develop", autocomplete: "off" }),
       releaseRecipe: h("textarea", { name: "releaseRecipe", rows: 12, class: "mono", spellcheck: "false", placeholder: "builds:\n  - name: …" }),
+      release_tag: h("input", { name: "release_tag", class: "mono", value: s.release_tag ?? "", placeholder: "release-{date}", autocomplete: "off" }),
       decideTechnical: h("input", { type: "checkbox", name: "decideTechnical" }),
       pushRemote: h("input", { type: "checkbox", name: "pushRemote" }),
       servicesNone: h("input", { type: "checkbox", name: "servicesNone" }),
@@ -108,6 +110,7 @@ export function settingsDialog(repo, { only, title = "Repository settings", curr
       testCommand: ["Test command"], docs: ["Docs to update (one path per line)"], protectedBranches: ["Protected branches (one pattern per line)", PATTERN_HINT],
       mainBranch: ["Main branch"], developBranch: ["Develop branch"],
       releaseRecipe: ["Release-build recipe (YAML)", "Used by release-build when the commit has no .factory/release-build.yaml. A file in the repository wins."],
+      release_tag: ["Release tag", "The name of each release tag. {date} is the day (2026-12-02), {n} counts 1, 2, 3. Empty: release-{date}, then -2, -3 on the same day. Names like v1.2.3 are not allowed."],
       decideTechnical: ["Decide technical questions itself", "The Foundry takes its own recommendation on technical questions and says so on the GitHub issue. Off: you are asked every question."],
       pushRemote: ["Also push to the remote", "After each merge into develop, the Foundry pushes develop to your folder's remote with plain git. A failed push is reported; the merge stays."],
       servicesNone: ["Closed to service accounts", "No program with a service token can read or change anything about this repository."],
@@ -121,6 +124,7 @@ export function settingsDialog(repo, { only, title = "Repository settings", curr
       [/^mainBranch/, "mainBranch"],
       [/^developBranch/, "developBranch"],
       [/^releaseRecipe/, "releaseRecipe"],
+      [/^release_tag/, "release_tag"],
       [/^questions/, "decideTechnical"],
       [/^pushRemote/, "pushRemote"],
       [/^services/, "servicesNone"],

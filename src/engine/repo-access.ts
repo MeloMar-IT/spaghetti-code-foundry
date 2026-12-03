@@ -347,11 +347,13 @@ export function sweepSignInDirs(runsDir: string): { removed: number; failed: num
 }
 
 /** The folder of a connected local repository for the tools of a step (`FACTORY_LOCAL_REPO_DIR`); nothing for any other repository. */
-export function localRepoEnv(githubRepo: string | undefined, find: (name: string) => { url: string; settings?: { pushRemote?: boolean } } | undefined = findLocalRepo): Record<string, string> {
+export function localRepoEnv(githubRepo: string | undefined, find: (name: string) => { url: string; settings?: { pushRemote?: boolean; release_tag?: string } } | undefined = findLocalRepo): Record<string, string> {
   if (!githubRepo || !isLocalRepoName(githubRepo)) return {};
   try {
     const rec = find(githubRepo);
-    return rec ? { FACTORY_LOCAL_REPO_DIR: rec.url, ...(rec.settings?.pushRemote === true ? { FACTORY_LOCAL_PUSH: "yes" } : {}) } : {};
+    if (!rec) return {};
+    const { pushRemote, release_tag } = rec.settings ?? {};
+    return { FACTORY_LOCAL_REPO_DIR: rec.url, ...(pushRemote === true ? { FACTORY_LOCAL_PUSH: "yes" } : {}), ...(release_tag ? { FACTORY_RELEASE_TAG: release_tag } : {}) };
   } catch {
     return {};
   }

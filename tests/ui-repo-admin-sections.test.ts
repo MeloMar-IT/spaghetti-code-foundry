@@ -27,7 +27,7 @@ let publishConfirmFail: Answer | undefined; // the confirm call of publish-remot
 const realFetch = globalThis.fetch;
 const ME = "me";
 let n = 1;
-const ON = { questions: { decide_technical: true } };
+const ON = { release_tag: "", questions: { decide_technical: true } };
 const S = { testCommand: "npm test", docs: ["a.md"], protectedBranches: ["release/*"], mainBranch: "main", developBranch: "develop", releaseRecipe: "builds:\n  - name: x" };
 const readyOf = (items = DEFAULT_READY.map(({ id, text }) => ({ id, text })), isDefault = true) => ({ items, isDefault });
 const rec = (over: object = {}) => ({
@@ -147,7 +147,7 @@ const show = async (r: any, opts: object = {}) => {
 describe("the admin view", () => {
   it("draws the sections in order, with Transfer inside the danger section", async () => {
     await show(rec());
-    expect(ids()).toEqual(["overview", "connection", "outcomes", "preview", "safe-points", "branches", "run-settings", "release-recipe", "watchers", "danger"]);
+    expect(ids()).toEqual(["overview", "connection", "outcomes", "preview", "safe-points", "branches", "run-settings", "release-recipe", "release-tag", "watchers", "danger"]);
     expect(button(section("danger"), "Transfer")).toBeDefined();
     expect(button(section("danger"), "Remove")).toBeDefined();
     expect(section("branches").textContent).toContain("develop");
@@ -167,6 +167,24 @@ describe("the admin view", () => {
     press(button(root(), "Save"));
     await settle();
     expect(sent.find((s) => s.method === "PUT")!.body).toEqual({ ...S, ...ON, releaseRecipe: "builds:\n  - name: y" });
+  });
+
+  it("Release tag shows the default or the pattern, Edit saves it and a refusal marks the field", async () => {
+    await show(rec());
+    expect(section("release-tag").textContent).toContain("release-{date} (default)");
+    press(action("release-tag"));
+    await flush();
+    field(root(), "release_tag")!.value = "v{date}.{n}.0";
+    answers = [{ status: 400, error: "release_tag must not make a name like v1.2.3" }];
+    press(button(root(), "Save"));
+    await settle();
+    expect(errText(root())).toContain("release_tag must not");
+    expect(field(root(), "release_tag")!.attrs["aria-invalid"]).toBe("true");
+    field(root(), "release_tag")!.value = "build-{date}.{n}";
+    press(button(root(), "Save"));
+    await settle();
+    expect(sent.at(-1)!.body).toMatchObject({ release_tag: "build-{date}.{n}", testCommand: "npm test" });
+    expect(section("release-tag").textContent).toContain("build-{date}.{n}");
   });
 
   it("is plain for a user: no admin sections and no admin or watcher request", async () => {
@@ -286,7 +304,7 @@ describe("Branches and Run settings", () => {
     field(root(), "decideTechnical")!.checked = false;
     press(button(root(), "Save"));
     await settle();
-    expect(sent.find((s) => s.method === "PUT")!.body).toEqual({ ...S, questions: { decide_technical: false } });
+    expect(sent.find((s) => s.method === "PUT")!.body).toEqual({ ...S, release_tag: "", questions: { decide_technical: false } });
     expect(section("run-settings").textContent).toContain("No — asks every question");
     sent.length = 0;
     press(action("branches"));
@@ -294,7 +312,7 @@ describe("Branches and Run settings", () => {
     field(root(), "mainBranch")!.value = "trunk";
     press(button(root(), "Save"));
     await settle();
-    expect(sent.find((s) => s.method === "PUT")!.body).toEqual({ ...S, mainBranch: "trunk", questions: { decide_technical: false } });
+    expect(sent.find((s) => s.method === "PUT")!.body).toEqual({ ...S, mainBranch: "trunk", release_tag: "", questions: { decide_technical: false } });
   });
 
   it("Run settings has the 'Closed to service accounts' box; saving it sends services none, and a Branches save keeps it (#869)", async () => {
