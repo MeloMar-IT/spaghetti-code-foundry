@@ -253,7 +253,12 @@ case "$1 $2" in
 esac
 # GitHub Actions (src/ci-watch.ts): "api repos/R/actions/runs?branch=B…" answers from $FAKE_GH_ACTION_RUNS (JSON {"branch": [runs]}), else no runs;
 # ".../actions/runs/<id>/jobs" answers $FAKE_GH_ACTION_JOBS (default {"jobs":[]}); ".../actions/jobs/<id>/logs" prints $FAKE_GH_JOB_LOG, else 404.
+# "api repos/R/actions/workflows/<file>/runs?…&per_page=N&page=P" (src/monitor/incident-check.ts) answers page P from $FAKE_GH_WORKFLOW_RUNS
+# (JSON {"<file>": [runs, newest first]}), else no runs.
 case "$1 $2" in
+  "api repos/"*"/actions/workflows/"*"/runs?"*)
+    if [ -z "${FAKE_GH_WORKFLOW_RUNS:-}" ]; then echo '{"total_count":0,"workflow_runs":[]}'; exit 0; fi
+    node -e 'const [p,s]=process.argv[1].split("?");const q=new URLSearchParams(s);const f=p.split("workflows/")[1].split("/")[0];const l=JSON.parse(process.env.FAKE_GH_WORKFLOW_RUNS)[f]||[];const n=+q.get("per_page")||30;const i=((+q.get("page")||1)-1)*n;console.log(JSON.stringify({total_count:l.length,workflow_runs:l.slice(i,i+n)}))' "$2"; exit $? ;;
   "api repos/"*"/actions/runs?"*)
     if [ -z "${FAKE_GH_ACTION_RUNS:-}" ]; then echo '{"total_count":0,"workflow_runs":[]}'; exit 0; fi
     node -e 'const b=new URLSearchParams(process.argv[1].split("?")[1]).get("branch");const l=JSON.parse(process.env.FAKE_GH_ACTION_RUNS)[b]||[];console.log(JSON.stringify({total_count:l.length,workflow_runs:l}))' "$2"; exit $? ;;

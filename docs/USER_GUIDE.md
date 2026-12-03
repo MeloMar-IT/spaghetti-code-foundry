@@ -3967,6 +3967,41 @@ or is wrong with its bug stories, and lists the findings and the mutes (see
 [Mute a detector or a finding](#mute-a-detector-or-a-finding)). The
 [Problems page](#the-problems-page) shows the same with the state of each finding.
 
+#### Incidents the Foundry records
+
+The monitor also notices serious faults in the Foundry and writes each one down as an **incident**, so
+none is forgotten. Each check reads the sources again. An incident is recorded once, when its
+condition holds, and a later check that sees the same fault again does not add a second record. Two
+separate faults of the same kind make two records. The five kinds:
+
+| Kind | Recorded when | Ends when |
+|---|---|---|
+| `self-update` | a self-update is rolled back, or three tries of one update fail | the update is no longer reported as broken |
+| `red-branch` | `develop` or `main` of a watched repository is red for more than 1 hour | the branch is green again |
+| `release` | a run of the release workflows (`publish.yml`, `release-note.yml`) fails | the next successful run of that workflow |
+| `failed-runs` | three runs in a row of one repository fail | a run of that repository succeeds |
+| `watchdog-restart` | the watchdog restarts the server | at once: the record has its end time from the start |
+
+Cancelled, stopped and interrupted runs neither count as failures nor end a streak. A record has a
+kind, the repository (or none for the Foundry itself), the start time, the end time once known, a
+one-sentence summary and links to the evidence: run IDs, GitHub run numbers, log times and the
+monitor finding. The first check after an update reads the past too, so it can record several
+older faults that are still visible in the runs and logs at once. The release workflows are read
+at most every 15 minutes; while one catches up after a long gap, it reads one page per check, and the reads count against the GitHub call budget
+of the monitor. At most 500 records are kept; the oldest ended ones go first.
+
+The records are kept in `monitor-incidents.json` in the data folder and survive a restart. The
+file is written in one step, so a crash leaves the old version. A file that cannot be read is kept
+as `monitor-incidents.json.broken` and is read as empty, so the monitor goes on.
+
+To list them, on the command line:
+
+- `scf incidents list`: newest first, one line per incident with its evidence below it.
+- `scf incidents list --json`: the same records as JSON, with `version` and `incidents`. If the
+  file cannot be read, the output says so and the command exits with code 1.
+
+This part only records incidents. It does not write a postmortem and does not file an issue.
+
 #### Bug stories from the monitor
 
 Set `report_to` (or leave it out to use the Foundry's own connected repository, see

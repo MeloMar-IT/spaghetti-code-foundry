@@ -301,13 +301,14 @@ export class Reporter {
     }
   }
 
-  report(input: Finding[], now: Date, save: (findings: Finding[]) => void): Promise<ReportResult> {
+  /** `used`: calls to GitHub this check has spent already; they count against CALL_BUDGET. */
+  report(input: Finding[], now: Date, save: (findings: Finding[]) => void, used = 0): Promise<ReportResult> {
     const target = this.d.config().report_to;
-    const check = () => this.reportAll(input, now, save);
+    const check = () => this.reportAll(input, now, save, used);
     return target ? withStoryLock(target, check) : check();
   }
 
-  private async reportAll(input: Finding[], now: Date, save: (findings: Finding[]) => void): Promise<ReportResult> {
+  private async reportAll(input: Finding[], now: Date, save: (findings: Finding[]) => void, used: number): Promise<ReportResult> {
     const cfg = this.d.config();
     const target = cfg.report_to;
     if (!target) return { findings: input, actions: [], notes: [], made: 0 };
@@ -466,7 +467,7 @@ export class Reporter {
     }
 
     // 9. Ask GitHub, within a budget of calls.
-    let calls = 0;
+    let calls = used;
     const spend = (n: number) => (calls + n <= CALL_BUDGET ? ((calls += n), true) : false);
     const unresolved = new Set<Finding>();
     /** Owed stories that wait because not every open story could be searched for their marker. */
