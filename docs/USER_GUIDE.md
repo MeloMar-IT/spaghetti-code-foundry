@@ -1270,6 +1270,18 @@ Every release tag the Foundry makes follows one naming scheme, so tags are predi
 
 Examples: `release-{date}` gives `release-2026-12-02`; `rel-{date}-{n}` gives `rel-2026-12-02-1`, `rel-2026-12-02-2`.
 
+#### Tags on merged releases
+
+A schedule watcher of a GitHub repository tags releases by itself. On each check it looks at the merged pull requests from `develop` into `main` that the Foundry opened as release pull requests, and tags their merge commits with names from the scheme above.
+
+- **Which merges.** Each merged release pull request gets one annotated tag on its merge commit, dated the day of the merge in the watcher's time zone. A merge that an earlier check missed, or that was merged before the watcher tagged releases, is tagged on a later check.
+- **First check.** A repository with no release tag gets the current head of `main` tagged once. A second check does not tag it again.
+- **Existing tags stay.** A tag is never moved or deleted. If its name was taken in the meantime, the next free `-N` is used.
+- **Each commit once.** The Foundry writes down a tag before it creates it, under `release-tags/` in the data folder, so a stop halfway does not lead to a second tag.
+- **Time limit.** One check spends at most 2 minutes on tags. The rest waits for the next check.
+- **A refused tag.** If GitHub refuses to create a tag (no rights, a ruleset that blocks tags, or HTTP 401, 403, 404 or 422), the release pull request gets one comment that says the commit has no release tag, and the watcher's activity says so too. The check goes on, and the same commit is not tried again. Create the tag by hand if you need it. Rate limits are retried later and are not treated as a refusal.
+- **Window.** Only the newest 5000 merged pull requests are looked at. The activity says so when there are more.
+
 ### Commits for story changes
 
 When the Foundry writes a story file in a local project, it also makes one git commit for that change, so every change to your stories is in the history:

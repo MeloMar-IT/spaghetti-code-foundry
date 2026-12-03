@@ -554,6 +554,7 @@ export class LocalStore implements StoryStore {
   async changeComments(_pr: number): Promise<Comment[]> { return noChanges(); }
   async commentOnChange(_pr: number, _body: string): Promise<string | undefined> { return noChanges(); }
   async mergedChanges(_limit: number): Promise<MergedChange[]> { return noChanges(); }
+  async mergedBetween(_o: { base: string; head: string; limit: number }): Promise<unknown> { return noChanges(); }
   async checks(_sha: string): Promise<CheckRun[]> { return noChanges(); }
   async reviewComments(_pr: number): Promise<ReviewComment[]> { return noChanges(); }
   async openChanges(_limit: number): Promise<OpenChange[]> { return noChanges(); }

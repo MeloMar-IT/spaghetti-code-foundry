@@ -1,0 +1,333 @@
+import { readdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { ConfigSchema, WatcherSchema } from "../src/config.js";
+import { checkReleaseTags, isRefusal, releaseTagMarker, type ReleaseTagCheck, type ReleaseTagEvent } from "../src/queue/release-tags.js";
+import { Scheduler } from "../src/queue/scheduler.js";
+import { Watcher } from "../src/queue/watcher.js";
+import { markTagCommit, readTagState, releaseTagsDir, tagMark, writeTagState } from "../src/release/tag-claims.js";
+import { claudeBin, fakeGithub } from "./helpers/fake-github.js";
+
+const A = "a".repeat(40), B = "b".repeat(40), C = "c".repeat(40), D = "d".repeat(40);
+const ENV = [
+  "FAKE_GH_MAIN_SHA", "FAKE_GH_MERGED_PRS", "FAKE_GH_TAGS", "FAKE_GH_TAGS_UNLISTED", "FAKE_GH_FAIL_ON", "FAKE_GH_FAIL_TEXT", "FAKE_GH_FAIL_TIMES",
+  "FAKE_GH_COMMENTS_FROM_LOG", "FACTORY_GH_RETRY_MS", "FAKE_GH_HOLD", "FAKE_GH_HOLD_ON", "FAKE_GH_HOLD2", "FAKE_GH_HOLD2_ON",
+];
+
+const pr = (number: number, sha: string, over: Record<string, unknown> = {}) => ({
+  number, headRefName: "develop", isCrossRepository: false, mergedAt: "2026-12-02T23:30:00Z", mergeCommit: { oid: sha },
+  body: "Release\n\n<!-- claude-factory run=r1 release -->", ...over,
+});
+
+describe("release tags", () => {
+  // One fake repository for the file (building it runs git); every test starts from an empty log, no tags and no watcher folders.
+  let gh: ReturnType<typeof fakeGithub>;
+  let events: ReleaseTagEvent[];
+  let given: boolean;
+  const clean = () => { for (const k of ENV) delete process.env[k]; };
+  const reset = () => {
+    for (const f of readdirSync(gh.tmp)) {
+      if (f.startsWith("gh.log") || f === "runs" || f === "hold") rmSync(join(gh.tmp, f), { recursive: true, force: true });
+    }
+    writeFileSync(join(gh.tmp, "gh.log"), "");
+  };
+
+  beforeAll(() => { gh = fakeGithub(); });
+  afterAll(() => { gh.restore(); });
+  beforeEach(() => {
+    clean();
+    reset();
+    rmSync(releaseTagsDir(), { recursive: true, force: true });
+    Object.assign(process.env, { FAKE_GH_MAIN_SHA: A, FAKE_GH_COMMENTS_FROM_LOG: "1", FACTORY_GH_RETRY_MS: "" });
+    events = [];
+    given = false;
+  });
+  afterEach(() => { clean(); });
+
+  const check = (over: Partial<ReleaseTagCheck> = {}) =>
+    checkReleaseTags({
+      repo: "acme/app", branch: "main", develop: "develop", timeZone: "Europe/Berlin", now: () => new Date("2026-12-03T10:00:00Z"),
+      alive: () => { if (given) throw new Error("this check was given up"); }, report: (e) => events.push(e), ...over,
+    });
+  const merged = (...list: unknown[]) => { process.env.FAKE_GH_MERGED_PRS = JSON.stringify(list); };
+  const tags = () => [...gh.ghLog().matchAll(/^--- tag (\S+) [0-9a-f]+$/gm)].map((m) => m[1]!);
+  const objects = () => [...gh.ghLog().matchAll(/^--- tag object (\{.*)$/gm)].map((m) => JSON.parse(m[1]!) as { tag: string; object: string; type: string });
+  const posts = () => gh.ghLog().split("\n").filter((l) => /^gh api .* -X POST/.test(l)).length;
+  const failOn = (on: string, text: string, times?: number) => {
+    rmSync(`${process.env.FAKE_GH_LOG}.fails`, { force: true });
+    Object.assign(process.env, { FAKE_GH_FAIL_ON: on, FAKE_GH_FAIL_TEXT: text });
+    if (times) process.env.FAKE_GH_FAIL_TIMES = String(times);
+    else delete process.env.FAKE_GH_FAIL_TIMES;
+  };
+  const works = () => { delete process.env.FAKE_GH_FAIL_ON; delete process.env.FAKE_GH_FAIL_TIMES; };
+  /** A repository that was looked at before and has nothing left to do. */
+  const started = () => writeTagState("acme/app", { firstAt: "2026-12-01T00:00:00Z", notices: [] });
+
+  it("tags the head of main once in a repository without a release tag", async () => {
+    await check();
+    await check();
+    expect(tags()).toEqual(["release-2026-12-03"]);
+    expect(objects()).toEqual([expect.objectContaining({ object: A, type: "commit", tag: "release-2026-12-03" })]);
+    expect(posts()).toBe(2);
+    expect(events).toEqual([{ kind: "first", sha: A, name: "release-2026-12-03" }]);
+  });
+
+  it("does not tag the head when a release tag exists", async () => {
+    process.env.FAKE_GH_TAGS = JSON.stringify({ "release-2026-11-01": B });
+    await check();
+    await check();
+    expect(posts()).toBe(0);
+  });
+
+  it("the first check also tags older releases, one tag per commit", async () => {
+    merged(pr(1, B, { mergedAt: "2026-11-01T10:00:00Z" }), pr(2, A));
+    await check();
+    expect(objects().map((o) => [o.object, o.tag])).toEqual([[B, "release-2026-11-01"], [A, "release-2026-12-03"]]);
+  });
+
+  it("tags a merged release pull request with the merge day in the watcher's zone, once", async () => {
+    started();
+    merged(pr(7, B));
+    await check();
+    await check();
+    expect(tags()).toEqual(["release-2026-12-03"]);
+    expect(objects()[0]).toMatchObject({ object: B, type: "commit" });
+    expect(gh.comments()).toEqual([]);
+    expect(tagMark("acme/app", B)).toBe("tagged release-2026-12-03");
+  });
+
+  it("tags a missed one later, also after a passing failure", async () => {
+    started();
+    await check();
+    merged(pr(7, B));
+    failOn("git/refs -X POST", "gh: Bad Gateway (HTTP 502)", 1);
+    await expect(check()).rejects.toThrow("cannot create the tag release-2026-12-03 in acme/app");
+    expect(readTagState("acme/app")?.pending).toMatchObject({ sha: B });
+    await check();
+    await check();
+    expect(tags()).toEqual(["release-2026-12-03"]);
+  });
+
+  it("a failed first tag stays to be made, also without a pull request", async () => {
+    failOn("git/refs -X POST", "gh: Bad Gateway (HTTP 502)", 1);
+    await expect(check()).rejects.toThrow("cannot create the tag");
+    expect(readTagState("acme/app")).toMatchObject({ initial: A });
+    process.env.FAKE_GH_MAIN_SHA = B;
+    await check();
+    expect(objects().at(-1)).toMatchObject({ object: A });
+    expect(tags()).toHaveLength(1);
+  });
+
+  it("a stop before the state is written starts over", async () => {
+    failOn("git/ref/heads/main", "boom");
+    await expect(check()).rejects.toThrow("cannot read the newest commit");
+    expect(readTagState("acme/app")).toBeUndefined();
+    works();
+    await check();
+    expect(tags()).toHaveLength(1);
+  });
+
+  it("takes only release pull requests from develop", async () => {
+    started();
+    merged(
+      pr(1, B, { body: "<!-- claude-factory run=x -->" }),
+      pr(2, B, { body: "<!-- claude-factory run=x daily -->" }),
+      pr(3, B, { headRefName: "other" }),
+      pr(4, B, { isCrossRepository: true }),
+      pr(5, C, { body: "<!-- spaghetti-code-foundry run=x release -->" }),
+    );
+    await check();
+    expect(objects().map((o) => o.object)).toEqual([C]);
+  });
+
+  it("finds a release behind more than 50 other pull requests", async () => {
+    started();
+    merged(...Array.from({ length: 60 }, (_, i) => pr(i + 2, D, { body: "x" })), pr(1, B));
+    await check();
+    expect(objects().map((o) => o.object)).toEqual([B]);
+  });
+
+  it("tags the newest ones of a full list and says that older ones are not looked at", async () => {
+    started();
+    merged(pr(3, C), pr(2, D), pr(1, B)); // newest first, as gh lists them
+    await check({ mergedLimit: 2 });
+    expect(events).toContainEqual({ kind: "window_full", limit: 2 });
+    expect(objects().map((o) => o.object)).toEqual([C, D]);
+    expect(tagMark("acme/app", B)).toBeUndefined();
+  });
+
+  it("takes over existing tags, annotated and lightweight", async () => {
+    started();
+    merged(pr(1, B));
+    await check();
+    rmSync(releaseTagsDir(), { recursive: true, force: true });
+    process.env.FAKE_GH_TAGS = JSON.stringify({ "release-2026-10-01": C });
+    merged(pr(1, B), pr(2, C));
+    const before = posts();
+    await check();
+    expect(posts()).toBe(before);
+    expect(tagMark("acme/app", B)).toBe("tagged release-2026-12-03");
+    expect(tagMark("acme/app", C)).toBe("tagged release-2026-10-01");
+  });
+
+  it("uses the next name when one is taken, also meanwhile, and never changes a tag", async () => {
+    started();
+    process.env.FAKE_GH_TAGS = JSON.stringify({ "release-2026-12-03": D });
+    process.env.FAKE_GH_TAGS_UNLISTED = JSON.stringify({ "release-2026-12-03-2": D });
+    merged(pr(1, B), pr(2, C));
+    await check();
+    expect(tags()).toEqual(["release-2026-12-03-3", "release-2026-12-03-4"]);
+    expect(gh.ghLog()).not.toMatch(/DELETE|PATCH/);
+  });
+
+  it("says a refused tag once on the pull request and does not try again", async () => {
+    started();
+    merged(pr(7, B));
+    failOn("git/refs -X POST", "gh: Resource not accessible by integration (HTTP 403)");
+    await check();
+    works();
+    await check();
+    expect(events.map((e) => e.kind)).toEqual(["refused", "noted"]);
+    expect(gh.comments()).toHaveLength(1);
+    expect(gh.comments()[0]).toMatchObject({ issue: 7 });
+    expect(gh.comments()[0]!.body).toContain(releaseTagMarker(B));
+    expect(tags()).toEqual([]);
+  });
+
+  it("a refused first tag without a pull request is only reported", async () => {
+    failOn("git/refs -X POST", "gh: Repository rule violations found (HTTP 422)");
+    await check();
+    await check();
+    expect(events.map((e) => e.kind)).toEqual(["refused"]);
+    expect(gh.comments()).toEqual([]);
+    expect(posts()).toBe(2);
+  });
+
+  it("a note that was interrupted or failed is posted later, and one that is there is not repeated", async () => {
+    started();
+    merged(pr(7, B));
+    failOn("git/refs -X POST", "gh: Not Found (HTTP 404)");
+    const release = gh.hold("pr view");
+    const stopped = expect(check()).rejects.toThrow("given up");
+    await expect.poll(() => gh.ghLog().includes("gh pr view 7"), { timeout: 10_000 }).toBe(true);
+    given = true; // stopped between the refusal and the post
+    release();
+    await stopped;
+    expect(readTagState("acme/app")?.notices).toHaveLength(1);
+    expect(gh.comments()).toEqual([]);
+    given = false;
+    failOn("pr comment", "boom");
+    await check();
+    expect(events.at(-1)).toMatchObject({ kind: "note_failed", pr: 7 });
+    works();
+    await check();
+    expect(gh.comments()).toHaveLength(1);
+    // the answer of the post was lost: the note is still listed
+    writeTagState("acme/app", { firstAt: "x", notices: [{ sha: B, name: "release-2026-12-03", pr: 7, reason: "r" }] });
+    await check();
+    expect(gh.comments()).toHaveLength(1);
+    expect(readTagState("acme/app")?.notices).toEqual([]);
+  });
+
+  it("a refusal is reported even when a later tag fails for a passing reason", async () => {
+    started();
+    merged(pr(1, B, { mergedAt: "2026-11-01T10:00:00Z" }), pr(2, C));
+    failOn("git/refs -X POST", "gh: Forbidden (HTTP 403)", 1);
+    const report = (e: ReleaseTagEvent) => {
+      events.push(e);
+      if (e.kind === "noted") failOn("git/tags -X POST", "gh: Bad Gateway (HTTP 502)");
+    };
+    await expect(check({ report })).rejects.toThrow("cannot create the tag");
+    expect(events.map((e) => e.kind)).toEqual(["refused", "noted"]);
+  });
+
+  it("a rate limit is not a refusal", async () => {
+    started();
+    merged(pr(1, B));
+    failOn("git/refs -X POST", "gh: API rate limit exceeded for installation (HTTP 403)", 1);
+    await expect(check()).rejects.toThrow("rate limit");
+    expect(tagMark("acme/app", B)).toBeUndefined();
+    await check();
+    expect(tags()).toHaveLength(1);
+    expect(isRefusal({ stderr: "You have exceeded a secondary rate limit (HTTP 403)" })).toBe(false);
+  });
+
+  it("remembers a tag made before a stop, and makes a new one when the name points elsewhere", async () => {
+    writeTagState("acme/app", { firstAt: "x", pending: { sha: B, name: "release-2026-12-03", day: "2026-12-03" }, notices: [] });
+    process.env.FAKE_GH_TAGS = JSON.stringify({ "release-2026-12-03": B });
+    await check();
+    expect(events).toEqual([{ kind: "found", sha: B, name: "release-2026-12-03" }]);
+    expect(posts()).toBe(0);
+    writeTagState("acme/app", { firstAt: "x", pending: { sha: C, name: "release-2026-12-03", day: "2026-12-03" }, notices: [] });
+    await check();
+    expect(tags()).toEqual(["release-2026-12-03-2"]);
+    expect(readTagState("acme/app")?.pending).toBeUndefined();
+  });
+
+  it("a check given up during a call creates nothing more, and a second watcher waits its turn", async () => {
+    started();
+    merged(pr(1, B));
+    const release = gh.hold("git/tags -X POST");
+    let firstGiven = false;
+    const stopped = expect(check({ alive: () => { if (firstGiven) throw new Error("this check was given up"); } })).rejects.toThrow("given up");
+    await expect.poll(() => gh.ghLog().includes("git/tags -X POST"), { timeout: 10_000 }).toBe(true);
+    const second = check();
+    firstGiven = true;
+    release();
+    await stopped;
+    await second;
+    expect(tags()).toEqual(["release-2026-12-03"]);
+    expect(gh.ghLog().match(/git\/refs -X POST/g)).toHaveLength(1);
+  });
+
+  it("without time left it does nothing and does not fail", async () => {
+    await check({ budgetMs: 0 });
+    expect(posts()).toBe(0);
+    expect(readTagState("acme/app")).toBeUndefined();
+  });
+
+  it("tags more than ten missed releases in one check", async () => {
+    started();
+    merged(...Array.from({ length: 12 }, (_, i) => pr(i + 1, (i + 1).toString(16).repeat(40))));
+    await check();
+    expect(tags()).toHaveLength(12);
+  });
+
+  it("stops before GitHub on a bad name; the name's case does not matter; a mark is written once", async () => {
+    await expect(check({ repo: "x" })).rejects.toThrow("not a GitHub repository name");
+    expect(gh.ghLog()).toBe("");
+    await check({ repo: "Acme/App" });
+    await check();
+    expect(tags()).toHaveLength(1);
+    expect(markTagCommit("acme/app", A, "again")).toBe(false);
+    expect(() => markTagCommit("acme/app", "nope", "")).toThrow("not a commit id");
+  });
+
+  describe("the watcher", () => {
+    const watcher = () => {
+      const config = ConfigSchema.parse({ protected_branches: [], concurrency: 1 });
+      const scheduler = new Scheduler({ runsDir: join(gh.tmp, "runs"), config: () => config, claudeBin });
+      scheduler.drain();
+      return new Watcher(WatcherSchema.parse({ id: "rel", github_repo: "acme/app", source: "schedule", every: "7d", task: "x", flow: "chore" }), {
+        scheduler, runsDir: join(gh.tmp, "runs"), repo: gh.tmp, log: () => undefined,
+      });
+    };
+
+    it("tags on a tick and says so", async () => {
+      const w = watcher();
+      await w.tick();
+      expect(w.status.lastError).toBeUndefined();
+      expect(tags()).toHaveLength(1);
+      expect(w.status.lastActions.join("\n")).toContain("first release tag release-");
+    });
+
+    it("shows a problem once and the check does not fail", async () => {
+      delete process.env.FAKE_GH_MAIN_SHA;
+      const w = watcher();
+      await w.tick();
+      await w.tick();
+      expect(w.status.lastError).toBeUndefined();
+      expect(w.status.lastActions.filter((a) => a.includes("release tags:"))).toHaveLength(1);
+    });
+  });
+});
