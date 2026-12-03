@@ -21,7 +21,11 @@ const swap = (text, from, to) => {
   return text.replace(from, () => to);
 };
 // How every test step runs the tests: in a test slot, under the silence watchdog (tools/test-env silence).
-const RUN_TESTS = 'node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?';
+// test-slot records the run for the run page: "full" for the whole suite (`$suite`, when the step set it), "below" for less.
+const RUN_TESTS = 'FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?';
+
+// A step that takes an earlier pass records that too (see TEST_RUNS_FILE in src/steps/slot-waits.ts).
+const MARK_REUSED = '[ -z "$FACTORY_TEST_SLOT_WAIT_DIR" ] || { echo reused >> "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs"; } 2>/dev/null || true';
 
 // How each variable of a shipped flow shows in a form (see var_info in docs/FLOW_AUTHORING.md). Shared by name.
 const RUN_SET = { set_by_run: true };
@@ -966,6 +970,7 @@ write("issue-plan", {
     'cmd="$FACTORY_VAR_TEST_CMD"',
     'if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi',
     'if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi',
+    'suite="$cmd"',
     REPORT_DIR,
     'marker="{{run.dir}}/tests.marker"; touch "$marker"',
     'echo "\\$ $cmd"',
@@ -1016,6 +1021,7 @@ write("issue-plan", {
     'cmd="$FACTORY_VAR_TEST_CMD"',
     'if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi',
     'if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi',
+    'suite="$cmd"',
     REPORT_DIR,
     'marker="{{run.dir}}/tests.marker"; touch "$marker"',
     // tested-v2: only runs that check the tests really ran write here (see TESTED_DIR in src/self-update-tests.ts)
@@ -1029,6 +1035,7 @@ write("issue-plan", {
     'echo "\\$ $cmd"',
     'if [ -n "$key" ] && [ -f "$passed_dir/$key" ]; then',
     '  code=0; echo "not run again: this exact code already passed these tests ($(cat "$passed_dir/$key"))"',
+    '  ' + MARK_REUSED,
     '  echo; echo "=== summary ==="; echo "result: PASSED (already tested)" | tee "{{run.dir}}/last-tests.txt"',
     'else',
     '  ' + DOCKER_UP,
@@ -2908,6 +2915,7 @@ write("release-daily", {
         'marker="{{run.dir}}/tests.marker"; touch "$marker"; ok=yes',
         'timed=""; bnote=""; used=0',
         'if [ -n "$hit" ]; then echo "\\$ $cmd"; echo "not run again: this exact code already passed these tests ($hit)"',
+        MARK_REUSED,
         'else',
         CHECK_TESTS,
         // Postponed: test-slot exited 75 and never started the tests (no started file). Nothing is recorded, no CHECKS: line

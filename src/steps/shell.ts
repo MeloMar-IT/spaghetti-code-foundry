@@ -1,4 +1,4 @@
-import { dockerCommand, hookMounts, type LineScan } from "../engine/guards.js";
+import { dockerCommand, hookMounts, type ExtraMount, type LineScan } from "../engine/guards.js";
 import { AnsiStripper, scanSplitter, TailText } from "./output-tail.js";
 import { runProcess, type ProcessMeter, type RunPriority } from "./process.js";
 import { timedOutError, type SlotWaitWatch } from "./slot-waits.js";
@@ -37,6 +37,8 @@ export async function runShell(o: {
   dockerImage?: string;
   /** Names of more variables to pass into the container (their values come from `env`). */
   dockerEnv?: string[];
+  /** More folders the container sees, at the same path. */
+  dockerMounts?: ExtraMount[];
   /** Secrets of this step, hidden for its whole life. */
   pinnedSecrets?: string[];
   /** Makes a check of the complete output (not only its tail), fed line by line as it arrives. */
@@ -66,7 +68,7 @@ export async function runShell(o: {
     // A run that may not push (FACTORY_NO_PUSH) takes the pre-push hook into the container: GIT_CONFIG_* names it, and its folder and the push-log folder are mounted (see hookMounts)
     const hook = env.FACTORY_NO_PUSH ? /^GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+)$/ : /^$^/;
     const names = Object.keys(env).filter((k) => (/^(FACTORY_|SCF_|NO_COLOR$|CI$)/.test(k) || hook.test(k) || extra.has(k)) && env[k] !== undefined);
-    ({ cmd, args } = dockerCommand(o.dockerImage, o.cwd, o.command, names, hookMounts(env)));
+    ({ cmd, args } = dockerCommand(o.dockerImage, o.cwd, o.command, names, [...hookMounts(env), ...(o.dockerMounts ?? [])]));
   }
   // The tail is kept from the text without colour codes, as it arrives: that's where test failures and stack traces usually are.
   const shown = collectShown(o.maxOutput ?? DEFAULT_MAX_OUTPUT, o.scan);

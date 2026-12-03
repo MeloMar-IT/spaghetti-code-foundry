@@ -1722,6 +1722,13 @@ conversation: what it said, each command it ran and the output, and the final re
 label next to the step name shows which agent and model ran it (here Claude on Haiku wrote the
 code, and Codex reviewed it).
 
+Above the timeline, one line counts the test runs of the whole run: **Full test suites: 2 · waited
+18 min for test slots in all**. The first number is how many full test suites ran (a run of the
+complete suite, not a tier below it and not a reused pass); the second is the total time the steps
+waited for a test slot, left out of their time limits. A run that was not recorded from its start,
+was resumed, or has a step whose test runs could not be recorded says **Full test suites: not
+known** and **wait for test slots: not known**. Zero is never shown for an unknown count.
+
 ![Details › Steps: the timeline of a change, with an agent step open](images/run-steps.png)
 
 A user sees the steps only: each step with its result and a plain sentence for a failure, but
@@ -5026,6 +5033,10 @@ flowchart LR
   for a test slot`. If the step still ends on its limit, the message says that it waited, and whether
   the wait counted: `timed out (waited 18 min for a test slot, which did not count)`. A read-only Codex
   session cannot write the record of its wait, so its limit counts every second.
+- **The run page counts the full suites.** Every test run records whether it ran the full suite or a
+  tier below it, and the run page's timeline shows the number of full suites and the total wait
+  for test slots (see **Steps** above). A read-only Codex step cannot write that record, so a run
+  with such a step with the test gate shows "not known" for both numbers.
 - **Tests an agent starts itself count too.** In an agent step, `npm`/`pnpm`/`yarn`/`bun` test
   scripts, `npx vitest` (and jest, mocha, playwright …), `pytest`, `python -m pytest`, `gradle`/`mvn`
   test, check, build or verify, and `go test`/`cargo test` go through the same test slots and run at
