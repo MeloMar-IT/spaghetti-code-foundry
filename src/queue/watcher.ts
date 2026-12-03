@@ -29,6 +29,7 @@ import { checkReleaseBuild, inOrder, mainBranchOf, readMain, releaseCheckEvery }
 import { dockerApiProblem, dockerApiStateFile, fileDockerApiStories } from "../test-env-story.js";
 import { NO_STORY_AUTONOMY, NO_STORY_HOTFIX, checkRed, greenOf, labelNames as issueLabelNames, readBaseStop, readCommits, redBaseFacts, redComment, redFile, redLine, readRed, runBody, writeRed, stoppedOnRed, storyHeld, judgeStops, type BaseGreen, type BaseStop, type RedResult } from "../red-base.js";
 import { hotfixState } from "../engine/guards.js";
+import { CI_NO_STORY_AUTONOMY, ciWatchFile, watchCi } from "../ci-watch.js";
 import { runAutonomyAtStart } from "../governance/run-autonomy.js";
 import { autonomyRefuses } from "../governance/autonomy-rules.js";
 import { freshIssueList, isTrackingEpic } from "./issue-list.js";
@@ -638,6 +639,17 @@ export class Watcher {
       return { branch, hotfix };
     } catch {
       return undefined;
+    }
+  }
+
+  /** The branches whose GitHub CI is read: main, and the develop branch of the flow (gitflow). */
+  private ciBranches(): { main: string; develop?: string } {
+    const main = mainBranchOf(this.cfg);
+    try {
+      const develop = (effectiveVars(loadFlow(this.flowName(), this.d.repo).flow, this.d.repo, this.cfg.vars).develop_branch ?? "").trim();
+      return develop && validBranchName(develop) ? { main, develop } : { main };
+    } catch {
+      return { main }; // unknown flow: no gitflow
     }
   }
 
@@ -1480,6 +1492,25 @@ export class Watcher {
       this.d.log(`[${this.cfg.id}] ! ${dockerApiProblem(e)}`);
     }
     alive();
+    // GitHub CI on develop and main (see src/ci-watch.ts). A failure never fails the check.
+    if (!this.access.local) {
+      try {
+        const ci = await watchCi({
+          repo: this.repo, file: ciWatchFile(this.d.runsDir), ...this.ciBranches(), label: this.cfg.label, store: this.store, alive,
+          noStory: () => autonomyRefuses(runAutonomyAtStart({ githubRepo: this.repo, flow: this.flowName() }).autonomy.level, "push") ? CI_NO_STORY_AUTONOMY : undefined,
+          log: (m) => this.act(m.replace(/^! /, "")),
+        });
+        alive();
+        // A story closed in this check must not start; one made in this check may start now.
+        for (let i = issues.length - 1; i >= 0; i--) if (ci.closed.includes(issues[i]!.number)) issues.splice(i, 1);
+        for (const m of ci.made) {
+          if (!issues.some((i) => i.number === m.number)) issues.push({ number: m.number, title: m.title, labels: [{ name: this.cfg.label }], body: m.body ?? "", createdAt: m.created_at } as Issue);
+        }
+      } catch (e) {
+        alive();
+        this.d.log(`[${this.cfg.id}] ! GitHub CI: ${errorLine((e as Error).message)}`);
+      }
+    }
     const runs = this.latestRuns("issue");
     const redFlow = this.redFlow();
     if (redFlow) {

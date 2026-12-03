@@ -193,6 +193,44 @@ function previewPart(id) {
   return { el };
 }
 
+/** The "GitHub CI" section: what the server last read, all as text. Only github.com story addresses are linked. */
+function ciPart(id) {
+  const el = h("div", {});
+  let loads = 0;
+  const redLine = (r) => {
+    const story = r.story && typeof r.story.url === "string" && r.story.url.startsWith("https://github.com/")
+      ? h("a", { href: r.story.url, target: "_blank", rel: "noopener noreferrer" }, `#${r.story.issue}`)
+      : null;
+    return h("div", { class: "status bad" },
+      `${r.workflow} fails since ${timeAgo(r.since)}`,
+      story ? [" · bug story ", story] : null,
+      r.problem ? h("div", { class: "muted" }, r.problem) : null);
+  };
+  const draw = (v) => {
+    const again = h("button", { type: "button", onClick: reload }, "Read again");
+    if (!v?.watched) {
+      mount(el, h("p", { class: "muted" }, "CI has not been read. The Foundry reads it for GitHub repositories with an enabled issues watcher."), again);
+      return;
+    }
+    mount(el,
+      (v.branches ?? []).map((b) => h("div", { class: "field" },
+        h("strong", {}, b.branch),
+        b.red?.length ? b.red.map(redLine) : h("div", { class: "muted" }, v.readAt ? "No red workflow" : "Not read yet"))),
+      h("p", { class: "muted" }, v.readAt ? `CI last read ${timeAgo(v.readAt)}` : "CI has not been read yet."),
+      v.error ? h("div", { class: "status bad" }, v.error) : null,
+      again);
+  };
+  function reload() {
+    const my = ++loads;
+    mount(el, loadingState("Loading GitHub CI…", { rows: 2 }));
+    Promise.resolve().then(() => api.repoCi(id)).then(
+      (v) => { if (my === loads) draw(v); },
+      (e) => { if (my === loads) mount(el, outcomesNote("GitHub CI", e, reload)); });
+  }
+  reload();
+  return { el };
+}
+
 /** The sections of the view, in order: { id, title, tone?, show(ctx), draw(ctx) }. "danger" stays last; new sections go before it. */
 export const SECTIONS = [
   { id: "overview", title: "Overview", show: () => true, draw: overview },
@@ -200,6 +238,7 @@ export const SECTIONS = [
   { id: "outcomes", title: "Outcomes", show: () => true, draw: outcomes },
   { id: "preview", title: "Preview", show: () => true, draw: (ctx) => ctx.part(`preview:${ctx.repo.id}`, () => previewPart(ctx.repo.id)).el },
   { id: "safe-points", title: SAFE.title, show: () => true, draw: (ctx) => ctx.part(`safe:${ctx.repo.id}`, () => safePointsPart(ctx.repo.id)).el },
+  { id: "github-ci", title: "GitHub CI", show: () => true, draw: (ctx) => ctx.part(`ci:${ctx.repo.id}`, () => ciPart(ctx.repo.id)).el },
   { id: "danger", title: "Dangerous actions", tone: "fail", show: () => true, draw: danger },
 ];
 

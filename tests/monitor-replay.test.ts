@@ -48,9 +48,9 @@ describe("every fault is found within its limit, with the right class", () => {
     });
   }
 
-  it("the classes of the table: dead-chain, self-update and test-leftovers ask, the others fix alone", () => {
+  it("the classes of the table: ci-main-red, dead-chain, self-update and test-leftovers ask, the others fix alone", () => {
     const info = detectorInfo();
-    for (const f of FAULTS) expect(info.find((d) => d.name === f.detector)!.repair, f.id).toBe(["dead-chain", "self-update", "test-leftovers"].includes(f.detector) ? "ask" : "auto");
+    for (const f of FAULTS) expect(info.find((d) => d.name === f.detector)!.repair, f.id).toBe(["ci-main-red", "dead-chain", "self-update", "test-leftovers"].includes(f.detector) ? "ask" : "auto");
   });
 
   it("a detector of the work that has no replay fails this guard", () => {

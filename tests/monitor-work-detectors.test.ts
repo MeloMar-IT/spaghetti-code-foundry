@@ -750,13 +750,14 @@ describe("repair classes", () => {
 
   it("the ask detectors are exactly the five of the rule", () => {
     const info = detectorInfo();
-    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["dead-chain", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
+    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["ci-main-red", "dead-chain", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
     expect(info.find((d) => d.name === "detector-failed")!.repair).toBe("auto");
   });
 
   it("the repair list has unique names, one-sentence descriptions and sources that exist", () => {
-    expect(REPAIRS).toHaveLength(11);
-    expect(new Set(REPAIRS.map((r) => r.name)).size).toBe(11);
+    expect(REPAIRS).toHaveLength(12);
+    expect(new Set(REPAIRS.map((r) => r.name)).size).toBe(12);
+    expect(REPAIRS.find((r) => r.name === "ci-bug-story")).toMatchObject({ repair: "auto", where: "src/ci-watch.ts" });
     expect(REPAIRS.find((r) => r.name === "rerun-detectors")).toMatchObject({ repair: "auto", where: "src/monitor/blind.ts" });
     expect(REPAIRS.find((r) => r.name === "restart-wedged-server")!.repair).toBe("auto");
     const detectors = detectorInfo().map((d) => d.name);
@@ -774,8 +775,8 @@ describe("repair classes", () => {
 describe("descriptions", () => {
   it("every detector has a unique name and a description of two sentences, at most 240 characters", () => {
     const info = detectorInfo();
-    expect(info).toHaveLength(29); // 23 (with the 5 SLO detectors), the self-update, memory, repair-failed and test-leftovers detectors, the skill source check and monitor-blind
-    expect(new Set(info.map((d) => d.name)).size).toBe(29);
+    expect(info).toHaveLength(30); // 23 (with the 5 SLO detectors), the self-update, memory, repair-failed, test-leftovers and ci-main-red detectors, the skill source check and monitor-blind
+    expect(new Set(info.map((d) => d.name)).size).toBe(30);
     expect(info.find((d) => d.name === "monitor-blind")!.repair).toBe("auto");
     expect(info.map((d) => d.name)).toContain("skill-source-check");
     expect(info.map((d) => d.name)).toContain("detector-failed");

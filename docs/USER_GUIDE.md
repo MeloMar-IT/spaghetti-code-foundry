@@ -3797,6 +3797,26 @@ When the server starts after the update, every watcher in `config.yaml` except t
 
 The watchers are kept in `repo-watchers.json` in the data folder.
 
+### GitHub CI on develop and main
+
+For every repository with an enabled **issues** watcher on GitHub, the Foundry reads the newest finished GitHub Actions runs of the `develop` and `main` branches. Local projects are not read. You need no setting for this.
+
+- **How often.** At most once every 15 minutes per repository, however many watchers it has. The read runs at the next watcher check after that wait. A quiet repository costs two requests per read, one per branch. A new red workflow costs two more (its failed job and the job's log).
+- **What counts.** Runs of pull requests, and runs that were cancelled, skipped or neutral, are left out. Runs are grouped by workflow.
+- **Red.** A workflow is red on a branch when its two newest counted runs both failed, timed out or did not start. One red run is not enough.
+- **One bug story.** For each red workflow the Foundry makes one issue in the repository, titled `GitHub CI fails: <workflow> on <branch>`. It names the failing job and step and ends with the last 40 lines of the job's log (at most 4,000 characters). A third red check makes no second story. The story carries the watcher's build label, so it is built like any other story, and it starts at once when the watcher has a free slot.
+- **A story is made once.** Before the Foundry creates a story, it looks for the story's hidden marker among the repository's issues. A crash in the middle does not leave a second story behind.
+- **Closed when green.** When the newest counted run of that workflow is green on every branch the story names, the Foundry adds one comment and closes the story as completed. If you close the story while the workflow is still red, no new story is made; once it is green, the Foundry forgets the entry.
+- **A red `main` asks you.** While `main` is red for a workflow, **Your turn** shows one item, "Fix the GitHub CI workflow that fails on the main branch". There is one such item per repository and workflow, and it goes away when `main` is green again.
+- **Repair log.** Making and closing a story each write one `ci-bug-story` line, listed under **Automatic repairs** in the daily digest.
+- **The page.** The repository's page has a **GitHub CI** section: each watched branch with its red workflows, the open story with a link, and when CI was last read. It shows the stored state only, so opening the page does not call GitHub. Only the repository's owner or an admin can read it (`GET /api/repos/:id/ci`, listed in the API table of chapter 7).
+- **Text from GitHub is untrusted.** The log is cleaned and secrets are removed. Where the Foundry cannot be sure of that, the story is made without a log. Words that would add a hidden marker or a "depends on" or "blocked by" line to the story are broken up.
+- **Autonomy.** When the flow's autonomy level does not let a story be pushed, no story is made. The page shows the reason instead.
+- **Failures.** A failed read is written to the server log, and the watcher's check goes on as before. Every GitHub call has a time limit.
+- **Known limit.** When a red workflow is deleted, its story stays open until someone closes it by hand, and the `main` item stays until the workflow reports green.
+
+The state is kept in `ci-watch.json` in the data folder.
+
 ### The monitor: the Foundry checks itself
 
 The monitor is a watcher that looks at the Foundry itself and writes down what is wrong, so you
@@ -6392,6 +6412,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/repos/:id/epics` | yes | yes | summary | the epics of your repository with counts, growth, the expected finish and what holds each up, from what the watchers saved (no call to GitHub); saves the day's forecast (an admin: any repository) |
 | `GET /api/repos/:id/epics/:issue` | yes | yes | summary | one epic of your repository: its stories in build order, chains and critical path, the series per day, the pace, the median story time and the forecast per day (an admin: any repository) |
 | `POST /api/repos/:id/safe-points/restore` | yes | yes | admin | Restore a safe point of your repository (an admin: any repository): { commit, dryRun: true } answers the titles of the changes that would be taken back, what a restore does not undo and a single-use confirmation valid for 10 minutes, and changes nothing; { commit, confirm } opens one normal change (an issue with the build label, made with the owner's own GitHub sign-in) that takes the code back to that commit with new revert commits, with tests and review; nothing is pushed directly; 409 when the confirmation is used up or does not fit, the shown points changed, the commit is not a safe point or the project has no enabled issues watcher; writes one audit line |
+| `GET /api/repos/:id/ci` | yes | yes | summary | the GitHub CI of your repository as the Foundry last read it: each watched branch with its red workflows, their bug story and when CI was last read; from the stored state, no call to GitHub (an admin: any repository) |
 | `GET /api/repos/:id/safe-points` | yes | yes | summary | the safe points of your repository: the last 10 commits of its develop branch (gitflow) or main branch that a successful run or a release left green, newest first, with the time, the change titles and who started them; read from the run records, no call to GitHub, changes nothing (an admin: any repository) |
 | `POST /api/repos/:id/preview` | yes | yes | admin | start the develop version, or the version of a run that waits for your check (`version`, `runId`), of your repository (an admin: any repository) in a folder of its own; replaces a running one; answers 202 |
 | `GET /api/repos/:id/preview` | yes | yes | log | the state, URL, reason, version and redacted output of the preview of your repository (an admin: any repository) |
@@ -10066,6 +10087,7 @@ agreed by turning on Hotfixes, the daily release or automatic demotion.
 | `skill-source-check` | asks you first | a scheduled check of a skill source ended with PROBLEM. It is dormant until that check is switched on |
 | `repair-failed` | asks you first | an automatic repair failed twice in a row for the same thing (major) |
 | `detector-failed` | fixes alone | a detector crashed, so its problem is not checked (the monitor needs a fix) |
+| `ci-main-red` | asks you first | a GitHub CI workflow failed twice in a row on `main` of a watched repository (major) |
 
 The automatic repairs the Foundry does today:
 
@@ -10082,6 +10104,7 @@ The automatic repairs the Foundry does today:
 | `memory-restart` | fixes alone | when the server's memory stays above its limit, it restarts at the next safe moment |
 | `hotfix-merge` | fixes alone | with Hotfixes on, a bug story is merged into `main` and then into `develop`. Any other merge to `main` asks you first |
 | `rerun-detectors` | fixes alone | when a measure stands still and no detector reports it, the monitor logs the state of every detector and runs them again |
+| `ci-bug-story` | fixes alone | a GitHub CI workflow that is red twice in a row on `develop` or `main` of a watched repository gets one bug story, closed again when it is green (see [GitHub CI on develop and main](#github-ci-on-develop-and-main)) |
 
 Each automatic repair writes one line to `monitor-repairs.jsonl` in the data folder when it runs: what
 it did, where, and the result (`done` or `failed`). The text is cleaned before it is written, so
