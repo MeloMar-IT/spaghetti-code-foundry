@@ -98,6 +98,13 @@ describe("pure functions", () => {
     expect(ui.settingsBody()).toEqual({ testCommand: "", docs: [], protectedBranches: [], mainBranch: "", developBranch: "", releaseRecipe: "", questions: { decide_technical: true } });
   });
 
+  it("settingsBody sends bot_prs only for close and keep (#1100)", () => {
+    expect(ui.settingsBody({ botPrs: "close" }).bot_prs).toBe("close");
+    expect(ui.settingsBody({ botPrs: "keep" }).bot_prs).toBe("keep");
+    expect("bot_prs" in ui.settingsBody({ botPrs: "ask" })).toBe(false);
+    expect("bot_prs" in ui.settingsBody()).toBe(false);
+  });
+
   it("settingsBody sends services none only when the box is ticked (#869)", () => {
     expect(ui.settingsBody({ servicesNone: true }).services).toBe("none");
     expect("services" in ui.settingsBody({ servicesNone: false })).toBe(false);

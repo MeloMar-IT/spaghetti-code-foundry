@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isLocalRepoName } from "../auth/local-name.js";
+import { botPrAsks, botPrsResolved } from "../bot-prs.js";
 import { ciWatchFile, mainReds } from "../ci-watch.js";
 import type { Config, WatcherConfig } from "../config.js";
 import { selfBuild, selfContains } from "../engine/guards.js";
@@ -203,9 +204,14 @@ export class WatcherManager {
       needsYou: this.o.needsYou,
       // Only repositories that are still watched: an old red state of another one would stay forever.
       ciWatch: () => {
-        const watched = new Set(this.o.config().watchers.filter((w) => w.enabled && w.source === "issues").map((w) => w.github_repo.toLowerCase()));
+        const watched = this.watchedRepos();
         return mainReds(ciWatchFile(this.o.runsDir)).filter((r) => watched.has(r.repo.toLowerCase()));
       },
+      botPrs: () => {
+        const watched = this.watchedRepos();
+        return botPrAsks(ciWatchFile(this.o.runsDir)).filter((r) => watched.has(r.repo.toLowerCase()));
+      },
+      botPrsResolved: () => botPrsResolved(ciWatchFile(this.o.runsDir)),
       thresholds: () => this.o.config().monitor,
       autoDemote: () => this.o.config().governance.auto_demote,
       serverLog: this.o.serverLog,
@@ -219,6 +225,11 @@ export class WatcherManager {
     this.monitor = { monitor, key: key!, identity };
     monitor.start();
     this.o.log(`[${cfg.id}] monitoring the Foundry every ${cfg.every}`);
+  }
+
+  /** The repositories with an enabled issues watcher, in lower case. */
+  private watchedRepos(): Set<string> {
+    return new Set(this.o.config().watchers.filter((w) => w.enabled && w.source === "issues").map((w) => w.github_repo.toLowerCase()));
   }
 
   private repoIdentity(repoId: string): RepoGhIdentity {

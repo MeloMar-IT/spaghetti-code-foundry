@@ -297,6 +297,27 @@ describe("Branches and Run settings", () => {
     expect(sent.find((s) => s.method === "PUT")!.body).toEqual({ ...S, mainBranch: "trunk", questions: { decide_technical: false } });
   });
 
+  it("Run settings has the Bot pull requests choice; Close is sent and kept by a Branches save (#1100)", async () => {
+    const r = rec();
+    await show(r);
+    expect(section("run-settings").textContent).toContain("Bot pull requests");
+    press(action("run-settings"));
+    await flush();
+    expect(field(root(), "botPrs")!.value).toBe("ask");
+    field(root(), "botPrs")!.value = "close";
+    press(button(root(), "Save"));
+    await settle();
+    expect(sent.find((s) => s.method === "PUT")!.body).toEqual({ ...S, ...ON, bot_prs: "close" });
+    expect(section("run-settings").textContent).toContain("Close");
+    sent.length = 0;
+    press(action("branches"));
+    await flush();
+    field(root(), "mainBranch")!.value = "trunk";
+    press(button(root(), "Save"));
+    await settle();
+    expect(sent.find((s) => s.method === "PUT")!.body).toEqual({ ...S, ...ON, mainBranch: "trunk", bot_prs: "close" });
+  });
+
   it("Run settings has the 'Closed to service accounts' box; saving it sends services none, and a Branches save keeps it (#869)", async () => {
     const r = rec();
     await show(r);

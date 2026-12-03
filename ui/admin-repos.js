@@ -29,6 +29,8 @@ export function settingsBody(values = {}) {
     ...(values.pushRemote === true ? { pushRemote: true } : {}),
     // only "none" is stored (closed to service accounts); a missing value clears it
     ...(values.servicesNone === true ? { services: "none" } : {}),
+    // "ask" is the default and is not stored
+    ...(values.botPrs === "close" || values.botPrs === "keep" ? { bot_prs: values.botPrs } : {}),
   };
 }
 
@@ -68,7 +70,7 @@ function sendFrom({ button, err, send, done, close, state, mark }) {
 }
 
 const formShape = (s = {}) => ({
-  ...s, docs: (s.docs ?? []).join("\n"), protectedBranches: (s.protectedBranches ?? []).join("\n"), decideTechnical: s.questions?.decide_technical !== false, pushRemote: s.pushRemote === true, servicesNone: s.services === "none",
+  ...s, docs: (s.docs ?? []).join("\n"), protectedBranches: (s.protectedBranches ?? []).join("\n"), decideTechnical: s.questions?.decide_technical !== false, pushRemote: s.pushRemote === true, servicesNone: s.services === "none", botPrs: s.bot_prs ?? "ask",
 });
 const CHECKS = new Set(["decideTechnical", "pushRemote", "servicesNone"]);
 
@@ -93,7 +95,9 @@ export function settingsDialog(repo, { only, title = "Repository settings", curr
       decideTechnical: h("input", { type: "checkbox", name: "decideTechnical" }),
       pushRemote: h("input", { type: "checkbox", name: "pushRemote" }),
       servicesNone: h("input", { type: "checkbox", name: "servicesNone" }),
+      botPrs: h("select", { name: "botPrs" }, h("option", { value: "ask" }, "Ask me once (default)"), h("option", { value: "close" }, "Close them"), h("option", { value: "keep" }, "Keep them")),
     };
+    all.botPrs.value = s.bot_prs ?? "ask";
     all.servicesNone.checked = s.services === "none";
     // the push setting is only for a local repository that has a git remote
     if (!(repo.method === "local" && repo.hasRemote === true)) delete all.pushRemote;
@@ -111,6 +115,7 @@ export function settingsDialog(repo, { only, title = "Repository settings", curr
       decideTechnical: ["Decide technical questions itself", "The Foundry takes its own recommendation on technical questions and says so on the GitHub issue. Off: you are asked every question."],
       pushRemote: ["Also push to the remote", "After each merge into develop, the Foundry pushes develop to your folder's remote with plain git. A failed push is reported; the merge stays."],
       servicesNone: ["Closed to service accounts", "No program with a service token can read or change anything about this repository."],
+      botPrs: ["Bot pull requests", "Open pull requests of dependency-update bots (Dependabot, Renovate and the like) on GitHub. Close them also deletes their branches."],
     };
     const err = h("p", { class: "status bad flush", role: "alert" });
     const pairs = [
@@ -124,6 +129,7 @@ export function settingsDialog(repo, { only, title = "Repository settings", curr
       [/^questions/, "decideTechnical"],
       [/^pushRemote/, "pushRemote"],
       [/^services/, "servicesNone"],
+      [/^bot_prs/, "botPrs"],
     ];
     const mark = (m) => showError(err, m, { fields: Object.values(els), field: els[fieldFor(m, pairs)] });
     const typed = () => Object.fromEntries(Object.entries(els).map(([k, el]) => [k, CHECKS.has(k) ? el.checked === true : el.value]));

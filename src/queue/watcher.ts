@@ -29,6 +29,7 @@ import { checkReleaseBuild, inOrder, mainBranchOf, readMain, releaseCheckEvery }
 import { dockerApiProblem, dockerApiStateFile, fileDockerApiStories } from "../test-env-story.js";
 import { NO_STORY_AUTONOMY, NO_STORY_HOTFIX, checkRed, greenOf, labelNames as issueLabelNames, readBaseStop, readCommits, redBaseFacts, redComment, redFile, redLine, readRed, runBody, writeRed, stoppedOnRed, storyHeld, judgeStops, type BaseGreen, type BaseStop, type RedResult } from "../red-base.js";
 import { hotfixState } from "../engine/guards.js";
+import { botPrsSettingOf, watchBotPrs } from "../bot-prs.js";
 import { CI_NO_STORY_AUTONOMY, ciWatchFile, watchCi } from "../ci-watch.js";
 import { runAutonomyAtStart } from "../governance/run-autonomy.js";
 import { autonomyRefuses } from "../governance/autonomy-rules.js";
@@ -1531,6 +1532,14 @@ export class Watcher {
       } catch (e) {
         alive();
         this.d.log(`[${this.cfg.id}] ! GitHub CI: ${errorLine((e as Error).message)}`);
+      }
+      // Pull requests of dependency-update bots (see src/bot-prs.ts). A failure never fails the check.
+      try {
+        await watchBotPrs({ repo: this.repo, file: ciWatchFile(this.d.runsDir), setting: botPrsSettingOf(this.cfg), alive, log: (m) => this.act(m.replace(/^! /, "")) });
+        alive();
+      } catch (e) {
+        alive();
+        this.d.log(`[${this.cfg.id}] ! Bot pull requests: ${errorLine((e as Error).message)}`);
       }
     }
     const runs = this.latestRuns("issue");

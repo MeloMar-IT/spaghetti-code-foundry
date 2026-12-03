@@ -55,6 +55,9 @@ export interface MonitorDeps {
   reporter?: Pick<Reporter, "report"> & Partial<Pick<Reporter, "storyNow">>;
   /** GitHub CI workflows that are red on main (see ci-watch.ts). */
   ciWatch?: () => DetectorInput["ciWatch"];
+  /** Open bot pull requests to ask about, and the fingerprints that are known to be over (see bot-prs.ts). */
+  botPrs?: () => DetectorInput["botPrs"];
+  botPrsResolved?: () => string[];
   /** For tests. */
   file?: string;
   detectors?: DetectorLike[];
@@ -369,6 +372,7 @@ export class Monitor {
       update, memory, repairs: readRepairSubjects(), measures: sloIn.measures, evidence: sloIn.evidence, testTimes, selfTests: (this.d.selfTests ?? loadSelfTests)(),
       testRuns: testRunsOf(briefs.filter((b) => !isStoryRun(b, stories))),
       ciWatch: this.d.ciWatch?.(),
+      botPrs: this.d.botPrs?.(),
     };
     // The monitor checks itself (blind.ts): a measure that stands still while no detector speaks is a finding of its own.
     const detectors = this.d.detectors ?? ALL_DETECTORS;
@@ -383,6 +387,7 @@ export class Monitor {
     const resolved = new Set([
       ...[...freedNow.keys()].map((r) => `orphan-lock|area|${r}`),
       ...repairedSubjects(repairs).map((s) => `${REPAIR_FAILED}|${s}`),
+      ...(this.d.botPrsResolved?.() ?? []),
     ]);
     const merged = mergeFindings(stored.findings, found, start, resolved);
     let findings = merged.findings;

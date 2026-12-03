@@ -202,6 +202,19 @@ export const ciStoryClosed = (r: CiStory): RepairInput => ({
   repair: "ci-bug-story", what: `bug story #${r.issue} closed: GitHub CI workflow ${r.name} is green again`, where: r.repo, result: "done", key: `ci-green|${r.repo}|${r.issue}`, subject: ciSubject(r),
 });
 
+/** The note comes before the title, so the cut of a long line keeps it. */
+export const botPrClosed = (r: { repo: string; number: number; title: string; unconfirmed?: boolean }): RepairInput => {
+  const repo = r.repo.toLowerCase();
+  return {
+    repair: "close-bot-pr",
+    what: `bot pull request #${r.number} closed${r.unconfirmed ? " (check that its branch was deleted)" : ""}: ${r.title}`,
+    where: r.repo,
+    result: "done",
+    key: `bot-pr|${repo}|${r.number}`,
+    subject: `bot-prs|${repo}`,
+  };
+};
+
 export const bugStoryFixFailed =(r: { detector: string; fingerprint: string; repo?: string; issue: number; count: number; at?: string }): RepairInput => ({
   repair: "bug-story",
   what: `the fix of bug story #${r.issue} for ${r.detector} failed (${r.count} ${r.count === 1 ? "time" : "times"})`,
