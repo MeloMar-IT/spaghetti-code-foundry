@@ -46,6 +46,14 @@ describe("warmUpFromEnv", () => {
     }
   });
 
+  it("takes a valid port to listen on until go, and removes the variables", () => {
+    for (const [value, port] of [["1", 1], ["65535", 65535], ["0", undefined], ["65536", undefined], ["80x", undefined], ["", undefined]] as const) {
+      const env: NodeJS.ProcessEnv = { FACTORY_WARM_UP: "1", FACTORY_WARM_UP_PORT: value, SCF_WARM_UP_PORT: value };
+      expect(warmUpFromEnv({ env, proc: new FakeProcess() as WarmUpProcess })!.port, value).toBe(port);
+      expect(env).toEqual({});
+    }
+  });
+
   it("says so and starts normally without a channel", () => {
     const logs: string[] = [];
     const proc = new FakeProcess();

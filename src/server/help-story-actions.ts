@@ -9,13 +9,13 @@ import { HelpError, addOutcome } from "../help/store.js";
 import type { Asker } from "../help/turn.js";
 import { isTrackingEpic } from "../queue/issue-list.js";
 import { labelNames } from "../queue/watcher.js";
-import { CLOSED_MESSAGE, gateRun } from "../run-gate.js";
 import type { LocalStore, LocalStoryFacts } from "../stories/local-store.js";
 import { isLocalRepoName, storeFor } from "../stories/store.js";
 import { ActionRefused, ConfirmBody, OUTCOME_WORDS, PrepareBody, asAsker, auditOf, bad, checkRole, checkSwitches, confirmAction, defOf, prepareAction, refusalOf, replyAction, type ActionDeps, type Preview, type StoryDetail } from "./help-actions.js";
 import { currentAccount } from "./help-context.js";
 import { confirmFileStory, prepareFileStory } from "./help-file-story.js";
-import { checkHint, claimStory, decideHint, hintPreviewOf, hintRefusal, hintWords, writeHint, type HintWrite } from "./help-story-hint.js";
+import { answerPreviewOf, answerRefusal, answerVersion, answerWords, checkAnswer, checkRecommendation, readQuestion, type OpenQuestion } from "./help-story-answer.js";
+import { checkGate, checkHint, claimStory,decideHint, hintPreviewOf, hintRefusal, hintWords, writeHint, type HintWrite } from "./help-story-hint.js";
 import { HttpError } from "./http.js";
 import { authorize, findRule } from "./permissions.js";
 import type { ApiContext } from "./server.js";
@@ -37,7 +37,7 @@ const LABEL_MAX = 50;
 
 export const STORY_WHO = "Only someone who may act on this story in Your turn: the owner of its watcher, or an administrator.";
 
-type StoryAction = "restart-story" | "go-story" | "retry-hint";
+type StoryAction = "restart-story" | "go-story" | "retry-hint" | "answer-question";
 
 export interface StoryFacts {
   state: "open" | "closed";
@@ -162,6 +162,7 @@ async function readForAction(about: StoryAbout, session: GhSession | undefined):
 export function storyNames(action: StoryAction, cfg: WatcherConfig): StoryNames {
   if (action === "go-story") return { add: isLocalRepoName(cfg.github_repo) ? "go" : cfg.label, remove: [] };
   const names = labelNames(cfg);
+  if (action === "answer-question") return { remove: [names.needsInfo] };
   return { remove: action === "retry-hint" ? [names.failed] : [names.failed, names.needsInfo] };
 }
 
@@ -175,6 +176,7 @@ const has = (f: StoryFacts, label: string): boolean => f.labels.some((l) => l.to
 /** Why the action does not fit the story, in fixed words; undefined when it fits. */
 export function storyRefusal(action: StoryAction, names: StoryNames, f: StoryFacts): string | undefined {
   if (action === "retry-hint") return hintRefusal(f, names.remove[0]!);
+  if (action === "answer-question") return answerRefusal(f, names.remove[0]!);
   if (f.pull) return "this is a pull request, not a story";
   if (action === "go-story" && f.epic) return "this is an epic: an epic is not built; give its stories the go";
   if (f.state === "closed") return "the story is closed";
@@ -187,6 +189,7 @@ const quoted = (labels: readonly string[]): string => labels.map((l) => `"${l.re
 
 export function storyPreviewOf(def: ActionDef, names: StoryNames, about: StoryAbout, f: StoryFacts, text?: string): Preview {
   if (def.id === "retry-hint") return hintPreviewOf(def, about, f, quoted(names.remove), STORY_WHO, text);
+  if (def.id === "answer-question") return answerPreviewOf(def, about, f, quoted(names.remove), STORY_WHO, text);
   const go = def.id === "go-story";
   const labels = go ? [names.add!] : names.remove.filter((l) => has(f, l));
   const word = labels.length === 1 ? "label" : "labels";
@@ -228,21 +231,39 @@ export async function prepareStoryAction(ctx: ApiContext, user: User, conversati
   checkRole(def, fresh);
   const action = def.id as StoryAction;
   const hint = action === "retry-hint";
-  if (!hint && text !== undefined) throw bad();
+  const answer = action === "answer-question";
+  if (!hint && !answer && text !== undefined) throw bad();
   const cfg = storyWatcherFor(ctx, fresh, about);
-  const facts = await readForAction(about, await signIn(ctx, cfg, fresh.role === "admin"));
-  // again: the read took a while
+  const session = await signIn(ctx, cfg, fresh.role === "admin");
+  const facts = await readForAction(about, session);
+  let question: OpenQuestion | undefined;
+  if (answer) {
+    // the story first: without the label there is no question to read
+    const early = storyRefusal(action, storyNames(action, cfg), facts);
+    if (early) throw new ActionRefused("not-applies", 409, early);
+    question = await readQuestion(ctx, cfg, about, session);
+    if (question.answered) throw new ActionRefused("not-applies", 409, "the question was answered already");
+  }
+  // again: the reads took a while
   const now = checkSwitches(ctx, asAsker(user), deps);
   const watcher = storyWatcherFor(ctx, now, about);
   const names = storyNames(action, watcher);
   const no = storyRefusal(action, names, facts);
   if (no) throw new ActionRefused("not-applies", 409, no);
-  const preview = storyPreviewOf(def, names, about, facts, text);
+  let preview = storyPreviewOf(def, names, about, facts, text);
+  let version = storyVersion(watcher, facts);
   if (hint) {
     if (text === undefined) return { preview };
     checkHint(text, now.name);
   }
-  const { token, expiresAt } = grants.issue({ owner: user.id, conversation, message, index, action, about: { ...about }, version: storyVersion(watcher, facts), ...(text === undefined ? {} : { textDigest: textDigest(text) }) });
+  if (question) {
+    if (text === undefined) return { preview };
+    const comment = checkAnswer(text, now.name);
+    checkRecommendation(question, comment);
+    preview = answerPreviewOf(def, about, facts, quoted(names.remove), STORY_WHO, text, comment);
+    version = answerVersion(version, question.digest, comment);
+  }
+  const { token, expiresAt } = grants.issue({ owner: user.id, conversation, message, index, action, about: { ...about }, version, ...(text === undefined ? {} : { textDigest: textDigest(text) }) });
   return { token, expiresAt: new Date(expiresAt).toISOString(), preview };
 }
 
@@ -265,7 +286,12 @@ export async function confirmStoryAction(ctx: ApiContext, user: User, conversati
     const def = defOf(grant.action);
     checkRole(def, fresh);
     const cfg = storyWatcherFor(ctx, fresh, about);
-    if (storyVersion(cfg, facts) !== grant.version) throw new ActionRefused("stale", 409, "The story changed since the preview. Ask for a new preview.");
+    if (question) {
+      // the comment is composed again: a renamed account would sign another one
+      if (answerVersion(storyVersion(cfg, facts), question.digest, checkAnswer(typed, fresh.name)) !== grant.version) {
+        throw new ActionRefused("stale", 409, "The story, its question or your name changed since the preview. Ask for a new preview.");
+      }
+    } else if (storyVersion(cfg, facts) !== grant.version) throw new ActionRefused("stale", 409, "The story changed since the preview. Ask for a new preview.");
     const names = storyNames(def.id as StoryAction, cfg);
     const no = storyRefusal(def.id as StoryAction, names, facts);
     if (no) throw new ActionRefused("not-applies", 409, no);
@@ -278,7 +304,11 @@ export async function confirmStoryAction(ctx: ApiContext, user: User, conversati
   let session: GhSession | undefined;
   let cfg: WatcherConfig;
   let names: StoryNames;
-  let hintBody = "";
+  /** The comment a hint or an answer posts. */
+  let comment = "";
+  /** Of `answer-question` only: the open question read now, and the text typed. */
+  let question: OpenQuestion | undefined;
+  let typed: string | undefined;
   let release: (() => void) | undefined;
 
   /** The write of the actions that only change labels, and the read after it. */
@@ -339,14 +369,27 @@ export async function confirmStoryAction(ctx: ApiContext, user: User, conversati
     const admin = account.role === "admin";
     const watcher = storyWatcherFor(ctx, account, about);
     session = await signIn(ctx, watcher, admin);
-    if (peeked.action === "retry-hint") {
-      hintBody = checkHint(text, account.name);
-      // claimed before the gate and the read, so a second confirm cannot act on facts from before this one's writes
+    const hint = peeked.action === "retry-hint";
+    const answer = peeked.action === "answer-question";
+    if (hint || answer) {
+      comment = hint ? checkHint(text, account.name) : checkAnswer(text, account.name);
+      typed = text;
+      // claimed before the gate and the reads, so a second confirm cannot act on facts from before this one's writes
       release = claimStory(ctx, about);
       if (!release) throw new ActionRefused("not-applies", 409, "this change is being changed right now — look again in a moment");
-      await checkGate(ctx, watcher, about, session, deps);
+      if (hint) await checkGate(ctx, watcher, about, session, deps);
     }
     before = await readForAction(about, session);
+    if (answer) {
+      try {
+        question = await readQuestion(ctx, watcher, about, session);
+      } catch (e) {
+        // it waited at the preview, so that changed since
+        if (e instanceof ActionRefused && e.code === "not-applies") throw new ActionRefused("stale", 409, `Things changed since the preview: ${e.message}. Ask for a new preview.`);
+        throw e;
+      }
+      if (question.answered) throw new ActionRefused("stale", 409, "The question was answered since the preview. Nothing was posted.");
+    }
     // ---- from here to the write there is no await ----
     const taken = grants.take(token, bind);
     if (!taken.ok) throw usedToken();
@@ -354,6 +397,7 @@ export async function confirmStoryAction(ctx: ApiContext, user: User, conversati
     const proposed = replyAction(user.id, conversation, message, index);
     if (proposed.id !== grant.action || !sameAbout(proposed.about, grant.about)) throw wrongToken();
     ({ cfg, names } = check(grant, about, before));
+    if (question) checkRecommendation(question, comment);
   } catch (e) {
     release?.();
     return refuse(e);
@@ -366,16 +410,23 @@ export async function confirmStoryAction(ctx: ApiContext, user: User, conversati
     let result: OutcomeResult;
     let seen: Seen;
     let said: { words: string; recovery: string };
-    if (action === "retry-hint") {
+    /** The audit detail, without the result. */
+    let audited = `${action}; story ${subjectOf(about)}`;
+    if (action === "retry-hint" || action === "answer-question") {
+      if (question) {
+        audited += `; comment ${textDigest(comment)}; question ${question.digest}`;
+        // public text in someone's name: no post without a record of the approval
+        if (!auditLine("ok", `${audited}; approved`)) return refuse(new ActionRefused("error", 503, "the approval could not be written to the audit log, so nothing was posted"));
+      }
       let written: HintWrite;
       try {
-        written = await writeHint({ session, about, failed: names.remove[0]!, body: hintBody, check: (s) => void check(grant, about, factsOf(about.issue, s)), read: () => readStory(about), diag: ctx.diagLog });
+        written = await writeHint({ session, about, failed: names.remove[0]!, body: comment, action,check: (s) => void check(grant, about, factsOf(about.issue, s)), read: () => readStory(about), diag: ctx.diagLog });
       } catch (e) {
         return refuse(e);
       }
       result = decideHint(written, names.remove[0]!);
       seen = seenOf(written.read);
-      said = hintWords(result, written, story, quoted(names.remove));
+      said = (question ? answerWords : hintWords)(result, written, story, quoted(names.remove));
     } else {
       const { locked, after } = await changeLabels(action);
       if (locked) return refuse(locked);
@@ -394,31 +445,12 @@ export async function confirmStoryAction(ctx: ApiContext, user: User, conversati
       stored = false;
       ctx.diagLog?.("help: an outcome could not be stored");
     }
-    if (!auditLine("ok", `${action}; story ${subjectOf(about)}; ${result}`)) stored = false;
+    if (!auditLine("ok", `${audited}; ${result}`)) stored = false;
     if (result === "done" || result === "partly") ctx.watchers.kickRepo(cfg.github_repo, KICK_MS);
     return { outcome, stored };
   } finally {
     release?.();
   }
-}
-
-/** The check of Your turn before a retry: a closed issue is not retried (see run-gate.ts). */
-async function checkGate(ctx: ApiContext, cfg: WatcherConfig, about: StoryAbout, session: GhSession | undefined, deps: ActionDeps): Promise<void> {
-  const { repo, issue } = about;
-  if (isLocalRepoName(repo)) {
-    let state;
-    try {
-      state = await storeFor(repo).state(issue, { timeoutMs: GH_TIMEOUT_MS });
-    } catch {
-      throw new ActionRefused("error", 502, "could not read the story");
-    }
-    if (state === "closed") throw new ActionRefused("gate", 409, CLOSED_MESSAGE);
-  }
-  const runId = ctx.watchers.tracked().find((t) => t.watcher.id === cfg.id)?.issues?.find((i) => i.issue === issue)?.runId;
-  const found = runId ? ctx.scheduler.get(runId) : undefined;
-  const run = { flow: "", source: undefined, owner: undefined, ...found, vars: { ...found?.vars, github_repo: repo, issue: String(issue) } };
-  const gate = await withGhEnv(session, () => (deps.gate ?? gateRun)(run, ctx.config(), { timeoutMs: GH_TIMEOUT_MS }));
-  if (!gate.ok) throw new ActionRefused("gate", 409, gate.message);
 }
 
 // ---- run or story ----------------------------------------------------------------------------------

@@ -5765,6 +5765,8 @@ To try a blocked commit again, run `scf update retry` (or `scf update retry <com
 
 **The supervisor's own code.** When an update also changes the supervisor's files, the server restarts once more when its active runs are done (no new runs start meanwhile). The new supervisor then takes over in the same process: the supervisor keeps its process id, and the server runs on as before. If the new supervisor does not get ready within 30 seconds, or it stops, the running supervisor carries on with the old code, and the log says so. The log shows the supervisor's version (commit and code) at start and after each update, next to the server's version; `GET /api/health` shows the same as `supervisor`. An install made before this change runs the old supervisor until you stop and start the Foundry once.
 
+**A side-by-side start.** When the installed build supports it, a new version starts next to the running server and the old server keeps serving on its port until the new one is ready. The new version starts on a free port in a read-only warm-up mode. When it is ready, the old server stops at a safe moment (no push, merge or release step runs and the updater is not installing), and the new one takes over the port and starts its work. Runs that were waiting go on as after a normal restart. If the new version does not get ready (it exits, stops making progress, or takes longer than 10 minutes), it is stopped, the old server keeps serving on its port, and the attempt counts as a failed start: it is tried again when the machine is calm, and a second failed start waits for a newer commit, as described above. A build without warm-up support, or a supervisor that does not answer within 5 seconds, uses the stop-and-start restart as before.
+
 When the health line says "Self-update is stopped", the checkout needs a person: run `git status`, `npm ci`, `npm run build`, then delete `self-update.json` in the data folder. Going back does not undo changes the bad version made in the data folder.
 
 ---
@@ -10449,7 +10451,9 @@ its detectors table and lists the automatic repairs above it.
 The rule, in two sentences: the Foundry fixes a problem alone when the fix can be undone and touches
 only its own work. It asks you first for governance, security, secrets, force pushes, deleting data,
 merging or releasing to `main`, spending limits and turning a check off, except where you already
-agreed by turning on Hotfixes, the daily release or automatic demotion.
+agreed by turning on Hotfixes, the daily release or automatic demotion. One exception to the secrets
+rule and to rewriting commits: a push that the secret scan blocks only because of values shaped like
+secrets in test files is repaired alone, once per run (see `test-values-faked` in the table below).
 
 | Detector | Class | What it finds |
 |---|---|---|
@@ -10505,6 +10509,19 @@ The automatic repairs the Foundry does today:
 | `retry-load-sensitive-test` | fixes alone | in a self-update, a failed test file runs again on its own, and a load-sensitive one does not fail the update |
 | `unread-dependency` | fixes alone | a dependency on an issue of another repository that cannot be read, but is known to be closed, counts as done |
 | `ci-bug-story` | fixes alone | a GitHub CI workflow that is red twice in a row on `develop` or `main` of a watched repository gets one bug story, closed again when it is green (see [GitHub CI on develop and main](#github-ci-on-develop-and-main)) |
+| `test-values-faked` | fixes alone | the push secret scan blocked a run's push, and every hit is a secret-shaped value in a test file of a commit not pushed yet: the values are replaced by fake ones and the push is tried again, once per run (see below) |
+
+**Test values after a blocked push.** Coding agents are told to use only `https://example.invalid/...`
+or clearly fake placeholders in tests. When an agent still writes a secret-shaped value into a test, the
+push is blocked and the run would wait for you. The Foundry then repairs it alone, only when all of these hold:
+the blocked push has only hits in test files (a path under `test/`, `tests/`, `__tests__/`, `spec/` or
+`specs/`, or a name with `.test.` or `.spec.`); the commits that hold them are not on the remote; and it is the
+first such repair of the run. It replaces each value with a fake placeholder, rewrites only those unpushed
+commits (never a force push of commits already on the remote), checks the result, and pushes again. The
+digest gets one line for it. The Foundry never prints the value. A hit outside a test file, or a second block
+after the repair, stops the run with the sentence "The secret scan blocked the push", and a notice asks you
+to remove the values or allow a false positive. This is the one exception to the rule that secrets are
+`ask`: it is only for test files and only for commits that are not pushed.
 
 Each automatic repair writes one line to `monitor-repairs.jsonl` in the data folder when it runs: what
 it did, where, and the result (`done` or `failed`). The text is cleaned before it is written, so
@@ -11296,6 +11313,7 @@ dialog to change nothing.
 - **Restart the change** removes the watcher's labels for a failed or needs-information story (by default `Factory_ERROR` and `Factory_needs_info`), so the watcher starts it again. It is refused when the story is closed, or when it has neither label.
 - **Give the change the go** adds the watcher's build label (by default `Factory_go`; `go` on a local story). It is refused for an epic, in the preview and again when you confirm, and for a closed story or one that already has the label.
 - **Retry the change with a hint** posts a hint you write as a comment on the story, then removes the watcher's failed label (by default `Factory_ERROR`), so the watcher starts the story again with the hint. The hint is the text you type in the preview, under **Write a hint**; the model never writes it. The comment is signed with your name, and it has the same text as a hint written on the run's page. The hint may be at most 60,000 characters and may not hold a Foundry marker. It is refused when the story is closed, a pull request, or has no failed label. A hint already on the story is not posted a second time, so a retry after a partial failure only removes the label. The read-back says whether the hint was posted and whether the label came off.
+- **Answer the question of the change** answers the question the Foundry asked on the story, then removes the watcher's needs-information label, so the watcher starts the story again with your answer. You type the answer in the preview under **Write your answer**; the model never writes it. The preview shows the repository, the change and the exact comment, signed with your name, and nothing is posted until you press **Run it**. The press is your approval, and it is written to the audit log before the post. It is refused when the story is closed, a pull request, or has no needs-information label. If the question changed or was answered since the preview, the press is refused as stale and nothing is posted. An answer that only says to go with the recommendation is refused when the question needs files on the branch.
 
 Each action works like the other approved actions: the preview names the story, what is now and what changes, and the confirmation works once for 5 minutes. The story's labels, state and kind are checked again at the confirmation; if any of them changed since the preview, the confirmation is refused as stale and nothing changes. The watcher uses its own GitHub sign-in only, never the server's login. The result is read back from the story, in one of these words: done, partly done (some labels changed, the rest did not), nothing changed, the story is gone, or could not be confirmed. For **Retry the change with a hint** the result also says whether the hint was posted and whether the label was removed. Each confirmation is written to the audit log (`help-action`).
 

@@ -439,6 +439,8 @@ function agentRules() {
 }
 const AGENT_RULES = agentRules();
 const RUN_HINT = "You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}";
+// The push scan stops a run on values shaped like secrets, also in tests: no coder prompt asks for them.
+const FIXTURE_RULE = "Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.";
 // Lessons from this repository's own test suite (#979, #981, #982, #985, #923), for fix agents in every repository.
 const TEST_RULES = [
   "Rules for tests (for every test runner):",
@@ -458,6 +460,7 @@ const TEST_RULES = [
   "- Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):",
   "  each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in",
   "  the file that starts with `test-budget:` and gives the reason.",
+  `- ${FIXTURE_RULE}`,
 ].join("\n");
 
 // ── Label-driven pipeline: issue-plan → issue-code-daily → daily-pr ──
@@ -1348,6 +1351,7 @@ write("issue-plan", {
         FOLLOW_PLAN,
         "Follow the repository's CLAUDE.md conventions.",
         "- Add or update tests for everything you change.",
+        `- ${FIXTURE_RULE}`,
         "- Do not add new dependencies. Do not change: {{vars.forbidden_paths}}",
         "- Do not write documentation yet; that is a separate step.",
         "- Do not commit.",
@@ -1374,7 +1378,7 @@ write("issue-plan", {
       resume: "implement",
       jump_only: true,
       max_visits: 2,
-      prompt: "Your changes broke a rule of this factory. Fix that (restore removed/disabled tests, revert changes in forbidden paths, or make the missing change):\n\n{{steps.guard.output}}",
+      prompt: "Your changes broke a rule of this factory. Fix that (restore removed/disabled tests, revert changes in forbidden paths, or make the missing change):\n\n{{steps.guard.output}}\n\n" + FIXTURE_RULE,
       on_success: "guard",
     },
     ...tests("run_tests", "fix_tests"),
@@ -1433,6 +1437,7 @@ write("issue-plan", {
         "This issue is meant to fix tests that failed before the change. Some of them do not pass yet, or a test that",
         "passed before the change does not pass (or did not run) now (below). Fix the code so they pass. Never delete,",
         "disable, rename or weaken tests to make them pass; change a test only if the test itself is wrong, and say so.",
+        FIXTURE_RULE,
         RUN_HINT,
         "",
         "{{steps.fixed_tests.output}}",
@@ -2201,7 +2206,24 @@ write("issue-plan", {
       'fi',
       LOCAL_YES,
       'if [ "$loc" = yes ]; then echo "kept $b in the run\'s folder (a local project has no remote for it)"',
-      'else git push -q -u origin HEAD && echo "pushed $b" || exit 1; fi',
+      'else',
+      '  push() { out=$(git push -q -u origin HEAD 2>&1); code=$?; [ -z "$out" ] || printf \'%s\\n\' "$out"; return "$code"; }',
+      '  # The line the scan itself prints, at the start of a line: the lines of a server start with "remote:".',
+      '  scanned() { printf \'%s\\n\' "$out" | grep -q "^secret-scan: [0-9][0-9]* possible secret(s)"; }',
+      '  stop() { echo "PUSH_SCAN_STOP: the secret scan blocked the push $1. Remove the values from the commits, or allow a false positive, then resume the run."; exit 1; }',
+      '  if ! push; then',
+      '    { [ -n "$FACTORY_SECRET_SCAN" ] && scanned; } || exit 1',
+      '    # Values only in test files of commits not pushed yet are replaced by fake ones, once per run (never a force push).',
+      '    "$FACTORY_SECRET_SCAN" --fix-tests "{{run.dir}}/push-scan-fix.json" 2>&1; fix=$?',
+      '    case "$fix" in',
+      '      0) if ! push; then scanned && stop "again after the test values were replaced"; exit 1; fi ;;',
+      '      3) exit 1 ;;',
+      '      4) stop "again after the test values were replaced" ;;',
+      '      *) stop "and the Foundry may not fix this alone" ;;',
+      '    esac',
+      '  fi',
+      '  echo "pushed $b"',
+      'fi',
       '[ -f "{{run.dir}}/hotfix" ] && echo "HOTFIX: yes"; exit 0',
     ].join("\n"),
     // A hotfix goes on to main; a feature (no HOTFIX line) to develop.
@@ -2432,6 +2454,7 @@ write("issue-plan", {
       "(develop itself is not changed; other runs may merge into it meanwhile). Fix the failing tests — in your code or",
       "where it meets the work that landed on develop. Never weaken or delete tests. Do not commit: the Foundry commits",
       "the fix on the feature branch, then merges it with the newest develop and tests again.",
+      FIXTURE_RULE,
       "",
       TEST_RULES,
       "",
@@ -2480,6 +2503,7 @@ write("issue-plan", {
     prompt: [
       "Your change is merged into develop (not pushed yet), and the tests now fail. Fix that — in your code or",
       "where it meets the work that landed on develop meanwhile. Never weaken or delete tests. Do not commit.",
+      FIXTURE_RULE,
       "",
       TEST_RULES,
       "",
