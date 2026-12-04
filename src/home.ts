@@ -444,6 +444,24 @@ function defaultCopy(from: string, tmp: string) {
 
 // ---- process side ---------------------------------------------------------------------------
 
+/**
+ * Why a start that may not write must refuse: the data folder still needs a move or a repair, which prepareDataHome()
+ * does. Only reads. Undefined: skipping prepareDataHome() loses nothing.
+ */
+export function dataHomePending(): string | undefined {
+  if (explicitHome(process.env)) return undefined;
+  const { oldHome, newHome, note, lock } = homePaths();
+  if (lockHolder(lock) !== undefined) return `another scf process holds ${lock}`;
+  if (!pathExists(newHome)) {
+    if (!existsSync(oldHome)) return undefined;
+    return existsSync(note) ? `the data folder was moved to ${newHome}, but that folder is missing` : `the data folder ${oldHome} is not moved to ${newHome} yet`;
+  }
+  const marker = readMarker(newHome);
+  if (!marker || marker.from !== oldHome || !existsSync(oldHome)) return undefined;
+  if (marker.state === "repairing") return `the move of the data folder to ${newHome} is not finished`;
+  return existsSync(note) ? undefined : `the move of the data folder to ${newHome} still has to write ${note}`;
+}
+
 let last: MigrateResult | undefined;
 
 export function setFactoryHome(dir: string): void {

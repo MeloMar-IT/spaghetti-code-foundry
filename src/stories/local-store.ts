@@ -64,6 +64,9 @@ const reasonOf = (reason: unknown): "completed" | "not_planned" => {
   return reason === "completed" ? "completed" : "not_planned";
 };
 
+export interface LocalStoryFacts { state: StoryState; labels: string[]; body: string; kind: FileStory["kind"] }
+const factsOf = (s: FileStory): LocalStoryFacts => ({ state: plain(s.state), labels: shownLabels(s), body: s.body, kind: s.kind });
+
 /** Stories kept as files in `<dir>/.scf/stories/`. It has no cache: every call reads the files again. */
 export class LocalStore implements StoryStore {
   private readonly lock: Omit<StoryLockOptions, "waitMs">;
@@ -161,6 +164,12 @@ export class LocalStore implements StoryStore {
     const n = num(issue);
     const e = this.all().find((x) => x.n === n);
     return e && toRest(e);
+  }
+  /** What a change of a story depends on. Undefined when there is none; rejects for a broken file (`get` shows an open one without labels). */
+  async storyOf(issue: number): Promise<LocalStoryFacts | undefined> {
+    const n = num(issue);
+    const entries = this.all();
+    return entries.some((x) => x.n === n) ? factsOf(this.need(entries, n).story) : undefined;
   }
   async states(numbers: number[], o?: { before?: () => void }): Promise<Map<number, StoryState>> {
     o?.before?.();
@@ -361,11 +370,13 @@ export class LocalStore implements StoryStore {
     const r = await this.write(issue, "edited", { timeoutMs }, (s) => ({ story: { ...s, title: o.title ?? s.title, body: o.body }, out: undefined }));
     return toRest(r.entry);
   }
-  async setLabels(issue: number, add: string | undefined, remove: string[], timeoutMs?: number, guard?: () => void): Promise<void> {
-    await this.write(issue, "labels", { timeoutMs }, (s) => { guard?.(); return { story: withLabels(s, add, remove), out: undefined }; });
+  /** `guard` runs under the lock, with the story as read there; it throws to change nothing. */
+  async setLabels(issue: number, add: string | undefined, remove: string[], timeoutMs?: number, guard?: (story: LocalStoryFacts) => void): Promise<void> {
+    await this.write(issue, "labels", { timeoutMs }, (s) => { guard?.(factsOf(s)); return { story: withLabels(s, add, remove), out: undefined }; });
   }
-  async comment(issue: number, body: string, timeoutMs?: number): Promise<string | undefined> {
-    const r = await this.write(issue, "comment", { timeoutMs }, (s, now) => this.addComment(s, now, body));
+  /** `guard` as in `setLabels`. */
+  async comment(issue: number, body: string, timeoutMs?: number, guard?: (story: LocalStoryFacts) => void): Promise<string | undefined> {
+    const r = await this.write(issue, "comment", { timeoutMs }, (s, now) => { guard?.(factsOf(s)); return this.addComment(s, now, body); });
     return r.out;
   }
   private addComment(s: FileStory, now: string, body: string): { story: FileStory; out: string } {
@@ -543,6 +554,7 @@ export class LocalStore implements StoryStore {
   async changeComments(_pr: number): Promise<Comment[]> { return noChanges(); }
   async commentOnChange(_pr: number, _body: string): Promise<string | undefined> { return noChanges(); }
   async mergedChanges(_limit: number): Promise<MergedChange[]> { return noChanges(); }
+  async mergedBetween(_o: { base: string; head: string; limit: number }): Promise<unknown> { return noChanges(); }
   async checks(_sha: string): Promise<CheckRun[]> { return noChanges(); }
   async reviewComments(_pr: number): Promise<ReviewComment[]> { return noChanges(); }
   async openChanges(_limit: number): Promise<OpenChange[]> { return noChanges(); }

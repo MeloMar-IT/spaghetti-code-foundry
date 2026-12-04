@@ -4,8 +4,8 @@ import { writeAudit, type ActionAuditEvent } from "../auth/audit.js";
 import type { User } from "../auth/users.js";
 import type { RunSummary } from "../engine/state.js";
 import { isRefinementRun } from "../auth/run-owner.js";
-import { ACTIONS, LIST_MAX, type ActionDef, type About } from "../help/contract.js";
-import { ActionGrants, grantsOf, sameBinding, type Grant, type GrantBinding } from "../help/grants.js";
+import { ACTIONS, LIST_MAX, sameAbout, type ActionDef, type About, type RunAbout } from "../help/contract.js";
+import { ActionGrants, grantsOf, sameBinding, textDigest,type Grant, type GrantBinding } from "../help/grants.js";
 import { OutcomeSchema, type Outcome, type OutcomeResult, type Seen, SEEN } from "../help/outcome.js";
 import type { Impact } from "../help/plan.js";
 import { HelpError, addOutcome, getConversation } from "../help/store.js";
@@ -21,7 +21,7 @@ import type { ApiContext } from "./server.js";
 /** How long the server waits for a run to show the result of an action, in ms. */
 export const READ_BACK_MS = 5000;
 
-export type ActionRefusalCode = "off" | "paused" | "actions-off" | "not-allowed" | "limit" | "bad-request" | "not-found" | "deleted" | "bad-state" | "token" | "stale" | "not-owner" | "not-applies" | "gate" | "error";
+export type ActionRefusalCode = "off" | "paused" | "actions-off" | "not-allowed" | "limit" | "bad-request" | "not-found" | "deleted" | "bad-state" | "token" | "stale" | "not-owner" | "not-applies" | "bad-step" | "gate" | "error";
 
 /** A confirmation or preview that was refused. The message is safe to show; nothing was changed. */
 export class ActionRefused extends Error {
@@ -43,6 +43,8 @@ export interface ActionDeps {
   readBackMs?: number;
   audit?: (by: string, e: ActionAuditEvent) => void;
   now?: () => Date;
+  /** How long a call to GitHub of a filing may take; tests shorten it. */
+  ghTimeoutMs?: number;
 }
 
 const sha = (v: unknown): string => createHash("sha256").update(JSON.stringify(v)).digest("hex");
@@ -74,6 +76,14 @@ export function stateVersion(scheduler: Scheduler, runId: string): string {
   });
 }
 
+const STEP_ID = /^[\w.-]{1,64}$/;
+
+/** The steps a run can go on from again: those in its history that its flow still has, once each, first one first. */
+export function stepsOf(run: RunSummary): string[] {
+  const inFlow = new Set((run.flowDef?.steps ?? []).map((s) => s.id));
+  return [...new Set((run.history ?? []).map((h) => h.id))].filter((id) => STEP_ID.test(id) && inFlow.has(id));
+}
+
 /** Whether the action would still make sense for the run now. */
 export function applies(action: string, run: RunSummary | undefined, scheduler: Scheduler): boolean {
   if (!run) return false;
@@ -82,6 +92,10 @@ export function applies(action: string, run: RunSummary | undefined, scheduler: 
   if (action === "resume-run") {
     // A run without its flow is allowed: the runner refuses it while it runs, and that result is read back as start-failed.
     return !isRefinementRun(run.source) && !active && !queued && ["failed", "stopped", "cancelled"].includes(run.status) && !!run.state?.next;
+  }
+  if (action === "resume-from-step") {
+    // not a waiting run: going to another step would skip the approval of a person
+    return !isRefinementRun(run.source) && !active && !queued && ["failed", "stopped", "cancelled", "succeeded"].includes(run.status) && stepsOf(run).length > 0;
   }
   if (action === "cancel-run") return queued || active || run.status === "waiting" || run.status === "stopped";
   return false;
@@ -95,7 +109,6 @@ const STATUS_WORDS: Record<string, string> = {
   cancelled: "was cancelled",
   succeeded: "succeeded",
 };
-const STEP_ID = /^[\w.-]{1,64}$/;
 
 export interface Preview {
   action: string;
@@ -108,12 +121,22 @@ export interface Preview {
   undo: string;
   undoable: boolean;
   who: string;
+  /** The steps the asker can pick; only in a preview that waits for the pick (no token). */
+  steps?: string[];
+  /** The step the asker picked. */
+  step?: string;
+  /** The asker has to type a text first; only in a preview without a token. */
+  needsText?: boolean;
+  /** The text the asker typed. */
+  text?: string;
+  /** The story a filing would create: exactly what is sent. */
+  filed?: { repo: string; title: string; body: string };
 }
 
 export const WHO = "Only the owner of the run. An administrator too can do this only for their own runs.";
 
-/** What the action would do, in the server's own words. Only the status, the step id and the run id are put in. */
-export function previewOf(def: ActionDef, run: RunSummary, scheduler: Scheduler): Preview {
+/** What the action would do, in the server's own words. Only the status, a step id and the run id are put in. */
+export function previewOf(def: ActionDef, run: RunSummary, scheduler: Scheduler, step?: string): Preview {
   const queued = scheduler.isQueued(run.runId);
   const active = scheduler.isActive(run.runId);
   const resume = def.id === "resume-run";
@@ -125,29 +148,57 @@ export function previewOf(def: ActionDef, run: RunSummary, scheduler: Scheduler)
   ]
     .filter(Boolean)
     .join(" ");
-  const changes = resume
-    ? `The run is put in the queue and goes on from step "${typeof next === "string" && STEP_ID.test(next) ? next : "where it stopped"}" when a slot is free.`
-    : queued
-      ? "The job that waits in the queue is taken out."
-      : active
-        ? "The run is stopped and marked as cancelled."
-        : "The run is marked as cancelled.";
-  const undo = resume ? "You can cancel the run on its page." : "Ask Foundry cannot undo this. A cancelled run can be resumed on its page later.";
-  return { action: def.id, title: def.title, about: { kind: "run", id: run.runId }, now, changes, impact: def.effect, impactLevel: def.impact, undo, undoable: def.undoable, who: WHO };
+  const fromStep = def.id === "resume-from-step";
+  const changes = fromStep
+    ? step === undefined
+      ? "Pick the step the run goes on from. Nothing changes until you confirm."
+      : `The run is put in the queue and goes on from step "${step}" when a slot is free. That step and the ones after it run again.`
+    : resume
+      ? `The run is put in the queue and goes on from step "${typeof next === "string" && STEP_ID.test(next) ? next : "where it stopped"}" when a slot is free.`
+      : queued
+        ? "The job that waits in the queue is taken out."
+        : active
+          ? "The run is stopped and marked as cancelled."
+          : "The run is marked as cancelled.";
+  const undo = fromStep
+    ? "You can cancel the run on its page. What the steps did again is not taken back."
+    : resume
+      ? "You can cancel the run on its page."
+      : "Ask Foundry cannot undo this. A cancelled run can be resumed on its page later.";
+  return { action: def.id, title: def.title, about: { kind: "run", id: run.runId }, now, changes, impact: def.effect, impactLevel: def.impact, undo, undoable: def.undoable, who: WHO, ...(step === undefined ? {} : { step }) };
 }
 
-type Was = "pending" | "active" | "other";
-interface Words {
-  words: (seen: Seen, was?: Was) => string;
+export type Was = "pending" | "active" | "other";
+export interface Words {
+  /** `detail` is the story and the changed labels of a story action, in the server's own words. */
+  words: (seen: Seen, was?: Was, step?: string, detail?: StoryDetail) => string;
   recovery: string;
 }
+export interface StoryDetail {
+  story: string;
+  changed: string;
+  left: string;
+}
+
+const STORY_RECOVERY = "Open the story and check its labels.";
+function storyWords(done: (d: StoryDetail) => string, recovery: string): Partial<Record<OutcomeResult, Words>> {
+  const w = (words: (d: StoryDetail) => string, next: string): Words => ({ words: (_seen, _was, _step, d) => words(d!), recovery: next });
+  return {
+    done: w(done, recovery),
+    partly: w((d) => `Only part of the change was made to ${d.story}. Changed: ${d.changed}. Still to change: ${d.left}.`, STORY_RECOVERY),
+    "not-done": w((d) => `Nothing was changed on ${d.story}. Still to change: ${d.left}.`, STORY_RECOVERY),
+    missing: w((d) => `Ask Foundry did not find ${d.story} any more. It cannot confirm what the action did.`, "Check the stories of the repository."),
+    unconfirmed: w((d) => `Ask Foundry could not confirm what happened to ${d.story}.`, "Open the story and check its labels before you try again."),
+  };
+}
+
 const MISSING: Words = { words: () => "The run is gone. Ask Foundry cannot confirm what the action did.", recovery: "Open Runs to see your runs." };
 const UNCONFIRMED: Words = { words: () => "Ask Foundry could not confirm what happened to the run.", recovery: "Open the run and check its state before you try again." };
 const SEE_STATE = "Open the run to see its state.";
 const RESUME_LATER = "Open the run. You can resume it there if you still want the work.";
 
 /** What a person reads for every outcome, in the server's fixed words. */
-export const OUTCOME_WORDS: Record<"resume-run" | "cancel-run", Partial<Record<OutcomeResult, Words>>> = {
+export const OUTCOME_WORDS: Record<"resume-run" | "cancel-run" | "resume-from-step" | "restart-story" | "go-story",Partial<Record<OutcomeResult, Words>>> = {
   "resume-run": {
     done: { words: () => "The run was resumed. The server read it back: it goes on from where it stopped.", recovery: "Open the run to follow it. You can cancel it there." },
     queued: { words: () => "The resume waits in the queue. The run starts when a slot is free.", recovery: "Open the run to follow it. You can cancel the waiting job there." },
@@ -164,6 +215,15 @@ export const OUTCOME_WORDS: Record<"resume-run" | "cancel-run", Partial<Record<O
     missing: MISSING,
     unconfirmed: UNCONFIRMED,
   },
+  "restart-story": storyWords((d) => `Removed from ${d.story}: ${d.changed}. The server read it back.`, "The watcher starts it again when a slot is free. The labels can be added again on the story."),
+  "go-story": storyWords((d) => `Added to ${d.story}: ${d.changed}. The server read it back.`, "The watcher builds it when a slot is free. You can remove the label; work that has started is not taken back."),
+  "resume-from-step": {
+    done: { words: (_seen, _was, step) => `The run was resumed. The server read it back: it goes on from step "${step}".`, recovery: "Open the run to follow it. You can cancel it there." },
+    queued: { words: (_seen, _was, step) => `The resume from step "${step}" waits in the queue. The run starts when a slot is free.`, recovery: "Open the run to follow it. You can cancel the waiting job there." },
+    "start-failed": { words: (_seen, _was, step) => `The run did not start again from step "${step}". It is still as it was.`, recovery: "Open the run: its log says why." },
+    missing: MISSING,
+    unconfirmed: UNCONFIRMED,
+  },
 };
 
 // ---- the checks ------------------------------------------------------------------------------------
@@ -171,10 +231,10 @@ export const OUTCOME_WORDS: Record<"resume-run" | "cancel-run", Partial<Record<O
 const ID_SHAPE = /^[A-Za-z0-9_-]{1,64}$/;
 const targetOf = (id: string | undefined) => (id !== undefined && ID_SHAPE.test(id) ? `conversation ${id}` : "conversation");
 
-const asAsker = (user: User): Asker => ({ id: user.id, role: user.role === "admin" ? "admin" : "user" });
+export const asAsker = (user: User): Asker => ({ id: user.id, role: user.role === "admin" ? "admin" : "user" });
 
 /** The settings and the account, checked now. Returns the account as it is now. */
-function checkSwitches(ctx: ApiContext, asker: Asker, deps: ActionDeps): User {
+export function checkSwitches(ctx: ApiContext, asker: Asker, deps: ActionDeps): User {
   const help = ctx.config().help;
   if (!help.enabled) throw new ActionRefused("off", 503, REFUSAL_WORDS.off);
   if (help.paused === true) throw new ActionRefused("paused", 503, REFUSAL_WORDS.paused);
@@ -193,14 +253,14 @@ function checkSwitches(ctx: ApiContext, asker: Asker, deps: ActionDeps): User {
 }
 
 /** A store error as a refusal with a fixed code. */
-function refusalOf(e: HelpError): ActionRefused {
+export function refusalOf(e: HelpError): ActionRefused {
   if (e.code === "not-found") return new ActionRefused("not-found", 404, e.message);
   if (e.code === "deleted") return new ActionRefused("deleted", 410, e.message);
   return new ActionRefused("bad-state", 409, e.message);
 }
 
 /** The proposed action at `index` of a finished reply of the owner. A deleted conversation is refused (the store gives its empty record). */
-function replyAction(owner: string, conversation: string, message: string, index: number) {
+export function replyAction(owner: string, conversation: string, message: string, index: number) {
   let c;
   try {
     c = getConversation(owner, conversation);
@@ -228,37 +288,57 @@ function mayAct(ctx: ApiContext, fresh: User, verb: "resume" | "cancel", runId: 
   if (ctx.scheduler.ownerOf(runId) !== fresh.id) throw new ActionRefused("not-owner", 404, "run not found");
 }
 
-const verbOf = (action: string): "resume" | "cancel" => (action === "resume-run" ? "resume" : "cancel");
-const defOf = (id: string): ActionDef => {
+const verbOf = (action: string): "resume" | "cancel" => (action === "cancel-run" ? "cancel" : "resume");
+export const defOf = (id: string): ActionDef => {
   const def = ACTIONS.find((a) => a.id === id);
   if (!def) throw new ActionRefused("not-found", 404, "no such action in this answer");
   return def;
 };
 
 const INDEX = z.number().int().min(0).max(LIST_MAX.actions - 1);
-const PrepareBody = z.object({ message: z.uuid(), index: INDEX }).strict();
-const ConfirmBody = z.object({ token: z.string().regex(/^[A-Za-z0-9_-]{43}$/), message: z.uuid(), index: INDEX }).strict();
+const STEP = z.string().regex(STEP_ID).optional();
+/** A text the asker typed; the action that takes it checks it. */
+const TEXT = z.string().optional();
+export const PrepareBody = z.object({ message: z.uuid(), index: INDEX, step: STEP, text: TEXT }).strict();
+export const ConfirmBody = z.object({ token: z.string().regex(/^[A-Za-z0-9_-]{43}$/), message: z.uuid(), index: INDEX, step: STEP, text: TEXT }).strict();
 const CancelBody = z.object({ token: z.string().min(1).max(200) });
-const bad = () => new ActionRefused("bad-request", 400, "send the answer, the number of the action and its token");
+export const bad = () => new ActionRefused("bad-request", 400, "send the answer, the number of the action and its token");
+
+/** The action is for the roles of its definition, asked of the account as it is now. */
+export function checkRole(def: ActionDef, fresh: User): void {
+  if (!def.roles.includes(asAsker(fresh).role)) throw new ActionRefused("not-allowed", 403, REFUSAL_WORDS["not-allowed"]);
+}
+
+const badStep = () => new ActionRefused("bad-step", 400, "pick one of the steps this run has done");
 
 // ---- preview and drop ------------------------------------------------------------------------------
 
-/** Describes an action in the server's words and gives a token that works once. Nothing changes except an in-memory grant. */
-export function prepareAction(ctx: ApiContext, user: User, conversation: string, body: unknown, deps: ActionDeps): { token: string; expiresAt: string; preview: Preview } {
+/**
+ * Describes an action in the server's words and gives a token that works once. Nothing changes except an in-memory
+ * grant. An action that takes a step, asked without one, gives the steps to pick from and no token.
+ */
+export function prepareAction(ctx: ApiContext, user: User, conversation: string, body: unknown, deps: ActionDeps): { token?: string; expiresAt?: string; preview: Preview } {
   const grants = deps.grants ?? grantsOf(ctx);
   const fresh = checkSwitches(ctx, asAsker(user), deps);
   const parsed = PrepareBody.safeParse(body);
   if (!parsed.success) throw bad();
-  const { message, index } = parsed.data;
+  const { message, index, step } = parsed.data;
+  if (parsed.data.text !== undefined) throw bad(); // no run action takes a text
   const proposed = replyAction(user.id, conversation, message, index);
   const def = defOf(proposed.id);
+  if (proposed.about.kind !== "run" || def.about !== "run") throw new ActionRefused("not-found", 404, "no such action in this answer");
   const runId = proposed.about.id;
+  checkRole(def, fresh);
+  const takesStep = def.id === "resume-from-step";
+  if (!takesStep && step !== undefined) throw bad();
   mayAct(ctx, fresh, verbOf(def.id), runId);
   const run = readRun(ctx.scheduler, runId);
   if (!run || !applies(def.id, run, ctx.scheduler)) throw new ActionRefused("not-applies", 409, "this action does not fit the run any more; ask again");
-  const preview = previewOf(def, run, ctx.scheduler);
+  if (takesStep && step === undefined) return { preview: { ...previewOf(def, run, ctx.scheduler), steps: stepsOf(run) } };
+  if (step !== undefined && !stepsOf(run).includes(step)) throw badStep();
+  const preview = previewOf(def, run, ctx.scheduler, step);
   const version = stateVersion(ctx.scheduler, runId);
-  const { token, expiresAt } = grants.issue({ owner: user.id, conversation, message, index, action: def.id, about: { ...proposed.about }, version });
+  const { token, expiresAt } = grants.issue({ owner: user.id, conversation, message, index, action: def.id, about: { ...proposed.about }, version, ...(step === undefined ? {} : { step }) });
   return { token, expiresAt: new Date(expiresAt).toISOString(), preview };
 }
 
@@ -333,14 +413,9 @@ const seenOf = (r: { ok: boolean; run?: RunSummary }): Seen => (!r.ok ? "unknown
 
 // ---- confirm ---------------------------------------------------------------------------------------
 
-/**
- * Carries out a previewed action. Everything up to the gate may be refused (and is audited once); from `take` to the
- * executor there is no `await`, so two confirms cannot both pass. After the executor, nothing is refused: the
- * answer is the outcome, read back from the run.
- */
-export async function confirmAction(ctx: ApiContext, user: User, conversation: string, readBody: () => Promise<unknown>, deps: ActionDeps): Promise<{ outcome: Outcome; stored: boolean }> {
-  const grants = deps.grants ?? grantsOf(ctx);
-  const auditLine = (result: "ok" | "failed", detail: string): boolean => {
+/** Writes the one audit line of a confirmation; false when it could not be written. */
+export function auditOf(ctx: ApiContext, user: User, conversation: string, deps: ActionDeps): (result: "ok" | "failed", detail: string) => boolean {
+  return (result, detail) => {
     const e: ActionAuditEvent = { action: "help-action", result, target: targetOf(conversation), detail };
     try {
       (deps.audit ?? ((by, ev) => writeAudit(by, ev, 0)))(user.id, e);
@@ -350,6 +425,16 @@ export async function confirmAction(ctx: ApiContext, user: User, conversation: s
       return false;
     }
   };
+}
+
+/**
+ * Carries out a previewed action. Everything up to the gate may be refused (and is audited once); from `take` to the
+ * executor there is no `await`, so two confirms cannot both pass. After the executor, nothing is refused: the
+ * answer is the outcome, read back from the run.
+ */
+export async function confirmAction(ctx: ApiContext, user: User, conversation: string, readBody: () => Promise<unknown>, deps: ActionDeps): Promise<{ outcome: Outcome; stored: boolean }> {
+  const grants = deps.grants ?? grantsOf(ctx);
+  const auditLine = auditOf(ctx, user, conversation, deps);
   let known: { action: string; runId: string } | undefined;
   let fresh: User;
   let grant: Grant;
@@ -364,21 +449,23 @@ export async function confirmAction(ctx: ApiContext, user: User, conversation: s
     }
     const parsed = ConfirmBody.safeParse(raw);
     if (!parsed.success) throw bad();
-    const { token, message, index } = parsed.data;
-    const bind: GrantBinding = { owner: user.id, conversation, message, index };
+    const { token, message, index, step, text } = parsed.data;
+    // a run action takes no text: one makes the token not fit
+    const bind: GrantBinding = { owner: user.id, conversation, message, index, ...(step === undefined ? {} : { step }), ...(text === undefined ? {} : { textDigest: textDigest(text) }) };
     const peeked = grants.peek(token);
     if (!peeked) throw new ActionRefused("token", 409, "this confirmation does not work: it was used, has expired or was dropped; ask for a new preview");
     if (!sameBinding(peeked, bind)) {
       grants.take(token, bind); // burns it
       throw new ActionRefused("token", 409, "this confirmation does not fit this action; ask for a new preview");
     }
+    if (peeked.about.kind !== "run") throw new ActionRefused("token", 409, "this confirmation does not fit this action; ask for a new preview");
     known = { action: peeked.action, runId: peeked.about.id };
     const runId = peeked.about.id;
-    if (peeked.action === "resume-run") {
+    if (verbOf(peeked.action) === "resume") {
       try {
-        await checkResume(ctx, user, runId, "resume", {}, deps.gate ?? gateRun);
+        await checkResume(ctx, user, runId, "resume", peeked.step === undefined ? {} : { from: peeked.step }, deps.gate ?? gateRun);
       } catch (e) {
-        if (e instanceof HttpError) throw new ActionRefused(e.status === 404 ? "not-found" : "gate", e.status, e.message);
+        if (e instanceof HttpError) throw new ActionRefused(e.status === 404 ? "not-found" : e.status === 403 ? "not-allowed" : "gate", e.status, e.message);
         throw e;
       }
     }
@@ -387,11 +474,15 @@ export async function confirmAction(ctx: ApiContext, user: User, conversation: s
     if (!taken.ok) throw new ActionRefused("token", 409, "this confirmation does not work: it was used, has expired or was dropped; ask for a new preview");
     grant = taken.grant;
     const proposed = replyAction(user.id, conversation, message, index);
-    if (proposed.id !== grant.action || proposed.about.id !== grant.about.id || proposed.about.kind !== grant.about.kind) throw new ActionRefused("token", 409, "this confirmation does not fit this action; ask for a new preview");
+    if (proposed.id !== grant.action || !sameAbout(proposed.about, grant.about)) throw new ActionRefused("token", 409, "this confirmation does not fit this action; ask for a new preview");
     if (stateVersion(ctx.scheduler, runId) !== grant.version) throw new ActionRefused("stale", 409, "The run changed since the preview. Ask for a new preview.");
     fresh = checkSwitches(ctx, asAsker(user), deps);
+    checkRole(defOf(grant.action), fresh);
     mayAct(ctx, fresh, verbOf(grant.action), runId);
-    if (!applies(grant.action, readRun(ctx.scheduler, runId), ctx.scheduler)) throw new ActionRefused("not-applies", 409, "this action does not fit the run any more; ask again");
+    const current = readRun(ctx.scheduler, runId);
+    if (!current || !applies(grant.action, current, ctx.scheduler)) throw new ActionRefused("not-applies", 409, "this action does not fit the run any more; ask again");
+    // the state version does not hash the flow: the step is looked up again
+    if (grant.action === "resume-from-step" && (grant.step === undefined || !stepsOf(current).includes(grant.step))) throw badStep();
   } catch (e) {
     const refused = e instanceof ActionRefused ? e : e instanceof HelpError ? refusalOf(e) : undefined;
     auditLine("failed", `${known ? `${known.action}; run ${known.runId}; ` : ""}refused: ${refused?.code ?? "error"}`);
@@ -399,7 +490,7 @@ export async function confirmAction(ctx: ApiContext, user: User, conversation: s
   }
 
   const def = defOf(grant.action);
-  const runId = grant.about.id;
+  const runId = (grant.about as RunAbout).id;
   const s = ctx.scheduler;
   const ms = deps.readBackMs ?? READ_BACK_MS;
   const facts: { waited: boolean; returned?: boolean; was: Was; before: number } = {
@@ -409,11 +500,11 @@ export async function confirmAction(ctx: ApiContext, user: User, conversation: s
   };
   // One error boundary: whatever the executor and the read-back throw, the token is used up and the result follows the state.
   try {
-    if (def.id === "resume-run") {
+    if (verbOf(def.id) === "resume") {
       const w = watchRun(s, runId, ms, (r) => (r.resumes ?? 0) > facts.before);
       try {
         const run = s.get(runId)!;
-        startResume(ctx, fresh, runId, run, "resume", { source: "ui help resume" });
+        startResume(ctx, fresh, runId, run, "resume", { from: grant.step, source: "ui help resume" });
         if (!s.isQueued(runId) && (readRun(s, runId)?.resumes ?? 0) <= facts.before) facts.waited = (await w.until(true)).waited;
       } finally {
         w.close();
@@ -432,11 +523,11 @@ export async function confirmAction(ctx: ApiContext, user: User, conversation: s
   }
 
   const now = readNow(s, runId);
-  const result = decide(def.id, facts, now, s, runId);
+  const result = decide(def.id, facts, now, s, runId, grant.step);
   const seen = seenOf(now);
-  const table = OUTCOME_WORDS[def.id as "resume-run" | "cancel-run"];
+  const table = OUTCOME_WORDS[def.id as keyof typeof OUTCOME_WORDS];
   const w = table[result] ?? UNCONFIRMED;
-  const outcome: Outcome = OutcomeSchema.parse({ action: def.id, about: { ...grant.about }, result, words: w.words(seen, facts.was), recovery: w.recovery, seen, at: (deps.now ?? (() => new Date()))().toISOString() });
+  const outcome: Outcome = OutcomeSchema.parse({ action: def.id, about: { ...grant.about }, result, words: w.words(seen, facts.was, grant.step), recovery: w.recovery, seen, at: (deps.now ?? (() => new Date()))().toISOString() });
   let stored = true;
   try {
     addOutcome(user.id, conversation, grant.message, outcome);
@@ -449,11 +540,12 @@ export async function confirmAction(ctx: ApiContext, user: User, conversation: s
 }
 
 /** The result, decided from the fresh state only. */
-function decide(action: string, f: { waited: boolean; returned?: boolean; was: Was; before: number }, now: { ok: boolean; run?: RunSummary }, s: Scheduler, runId: string): OutcomeResult {
+function decide(action: string, f: { waited: boolean; returned?: boolean; was: Was; before: number }, now: { ok: boolean; run?: RunSummary }, s: Scheduler, runId: string, step?: string): OutcomeResult {
   if (!now.ok) return "unconfirmed";
-  if (action === "resume-run") {
+  if (verbOf(action) === "resume") {
     if (!now.run) return "missing";
-    if ((now.run.resumes ?? 0) > f.before) return "done";
+    // a resume from a step is done only when the newest resume went on from that step
+    if ((now.run.resumes ?? 0) > f.before) return step === undefined || now.run.resumeLog?.at(-1)?.from === step ? "done" : "unconfirmed";
     if (s.isQueued(runId)) return "queued";
     return f.waited ? "start-failed" : "unconfirmed";
   }

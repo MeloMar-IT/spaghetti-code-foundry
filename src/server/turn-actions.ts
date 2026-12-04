@@ -1,5 +1,6 @@
 import { auditAction, type EventAction } from "../auth/audit.js";
 import type { User } from "../auth/users.js";
+import type { WatcherConfig } from "../config.js";
 import { canWrite, commentsAfter, ghActsAsApp, ghLogin, isBot, mayWrite, repoPermission, withGhEnv } from "../github.js";
 import { createHash } from "node:crypto";
 import { isLocalRepoName, isStoryRepoName, storeFor } from "../stories/store.js";
@@ -12,14 +13,13 @@ import { commentDigest, composeComment, findComment, parseProposal, parseQuestio
 import type { TurnAct, TurnItem } from "../your-turn.js";
 import { HttpError, readJson, send, str } from "./http.js";
 import type { ApiContext, Route } from "./server.js";
+import { MAX_TEXT, RetryPostError, badText, claimRetry, hintOnStory, retryWrites, signerOf, type RetryResult } from "./story-retry.js";
 import { markActed, turnFor, wasActed, yourTurn } from "./your-turn.js";
 
 /** Every call to GitHub from these routes gives up after this long. */
 const GH_TIMEOUT_MS = 15_000;
 /** The watcher checks this soon after an action. */
 const KICK_MS = 1000;
-/** GitHub's comment limit is 65 536 characters; the text also travels in a command line. */
-const MAX_TEXT = 60_000;
 const ACTIONS: readonly TurnAct[] = ["defaults", "answer", "approve", "reject", "retry", "retry_hint"];
 const AUDIT_ACTION: Record<TurnAct, EventAction> = {
   defaults: "turn-answer",
@@ -69,7 +69,12 @@ export const opaqueKey = (key: string) => "m-" + createHash("sha256").update(key
  */
 export function mayActOn(ctx: ApiContext, item: Pick<TurnItem, "watcher">, user: Pick<User, "id">, admin: boolean): boolean {
   if (admin) return true;
-  const cfg = ctx.watchers.tracked().find((t) => t.watcher.id === item.watcher)?.watcher;
+  return ownsWatcher(ctx, ctx.watchers.tracked().find((t) => t.watcher.id === item.watcher)?.watcher, user, false);
+}
+
+/** The same rule for a watcher's settings (also for one that does not run now). */
+export function ownsWatcher(ctx: ApiContext, cfg: WatcherConfig | undefined, user: Pick<User, "id">, admin: boolean): boolean {
+  if (admin) return true;
   if (!cfg || cfg.repoId === undefined || !cfg.ownerId || cfg.ownerId !== user.id) return false;
   if (isLocalRepoName(cfg.github_repo)) return true;
   try {
@@ -187,7 +192,7 @@ export function readAct(body: Record<string, unknown>): ActRequest {
     });
   }
   const all = [text, ...answers.map((a) => a.text)];
-  if (all.some((t) => t.length > MAX_TEXT || isBot({ body: t }))) throw new HttpError(400, `the text is too long or holds a Foundry marker`);
+  if (all.some(badText)) throw new HttpError(400, `the text is too long or holds a Foundry marker`);
   if ((action === "reject" || action === "retry_hint") && !text.trim()) throw new HttpError(400, action === "reject" ? "say what to change" : "write the hint");
   if (action === "answer" && !answers.length) throw new HttpError(400, "write at least one answer");
   if (body.digest !== undefined && typeof body.digest !== "string") throw new HttpError(400, `"digest" must be a string`);
@@ -202,7 +207,7 @@ export async function turnAct(ctx: ApiContext, user: Pick<User, "id" | "name">, 
   if (!item.acts.includes(req.action)) throw new HttpError(409, "that is not possible for this item");
   if (wasActed(ctx, item.key, item.stamp, now)) throw new HttpError(409, "this is done already — it is continuing");
   if (req.stamp !== undefined && req.stamp !== item.stamp) throw new HttpError(409, "this item changed meanwhile — look at it again");
-  const name = (user.name ?? "").replace(/\s+/g, " ").trim() || "a Foundry user";
+  const name = signerOf(user.name);
   if (isBot({ body: name })) throw new HttpError(400, "the account name holds a Foundry marker");
   const { repo, issue } = target(item);
   const local = isLocalRepoName(repo);
@@ -216,6 +221,9 @@ export async function turnAct(ctx: ApiContext, user: Pick<User, "id" | "name">, 
 
   const g = guardsOf(ctx);
   if (g.busy.has(item.key)) throw new HttpError(409, "this is already being done — look again in a moment");
+  // A retry_hint holds the story for Ask Foundry too: one retry of a story at a time, whichever entry point it comes from.
+  const releaseRetry = req.action === "retry_hint" ? claimRetry(ctx, repo, issue) : undefined;
+  if (req.action === "retry_hint" && !releaseRetry) throw new HttpError(409, "this is already being done — look again in a moment");
   g.busy.add(item.key);
   /** The action is applied: "Done — continuing", the log and audit lines, and the watcher's check. */
   const finish = () => {
@@ -290,40 +298,53 @@ export async function turnAct(ctx: ApiContext, user: Pick<User, "id" | "name">, 
           throw unreachable("could not check the write access on GitHub", e);
         }
       }
-      const hintedBefore = g.hinted.get(item.key)?.since === item.stamp;
-      if (body && !(req.action === "retry_hint" && hintedBefore)) {
+      const unposted = (e: unknown) => unreachable(local ? "could not post on the story" : "could not post on the issue", e);
+      if (req.action === "retry" || req.action === "retry_hint") {
+        // a retry has no comment (`body` is empty); only a retry_hint is remembered, so it is not posted twice
+        const mark = () => {
+          if (req.action === "retry_hint") g.hinted.set(item.key, { since: item.stamp, at: now.toISOString() });
+        };
+        // The story's own comments decide too, so a hint posted through Ask Foundry is not posted again here (and the reverse).
+        let posted = g.hinted.get(item.key)?.since === item.stamp;
+        if (req.action === "retry_hint" && !posted) {
+          try {
+            posted = await hintOnStory(repo, issue, body);
+          } catch {
+            throw new HttpError(502, "could not read the comments of the story");
+          }
+        }
+        let done: RetryResult;
+        try {
+          done = await retryWrites({ repo, issue, failed: labelNames(tracked.watcher).failed, body, posted, onPosted: mark, timeoutMs: GH_TIMEOUT_MS });
+        } catch (e) {
+          throw e instanceof RetryPostError ? unposted(e.cause) : e;
+        }
+        // The hint is saved on the story but not committed: it is remembered and the failed label is still to be removed.
+        if (done.uncommitted) throw new HttpError(502, "saved on the story, but the change could not be committed — press Retry again; the hint is not posted twice");
+        if (done.labelError) {
+          const first = done.labelError.message.split("\n")[0];
+          throw g.hinted.get(item.key)?.since === item.stamp
+            ? new HttpError(502, `the hint was posted, but the label could not be removed: ${first} — press Retry again; the hint is not posted twice`)
+            : unreachable("could not remove the failed label", done.labelError);
+        }
+      } else if (body) {
         try {
           await storeFor(repo).comment(issue, body, GH_TIMEOUT_MS);
         } catch (e) {
           if (local && e instanceof StoryCommitError) {
             // The comment is saved on the story (the watcher reads the file), so the action counts as done: the audit line,
-            // "Done — continuing" and the kick are recorded, and a repeat is refused as done. Only a retry_hint stays open:
-            // its hint is remembered and the failed label is still to be removed.
-            if (req.action === "retry_hint") {
-              g.hinted.set(item.key, { since: item.stamp, at: now.toISOString() });
-              throw new HttpError(502, "saved on the story, but the change could not be committed — press Retry again; the hint is not posted twice");
-            }
+            // "Done — continuing" and the kick are recorded, and a repeat is refused as done.
             finish();
             throw new HttpError(502, "saved on the story, but the change could not be committed; the watcher takes it from the story");
           }
-          throw unreachable(local ? "could not post on the story" : "could not post on the issue", e);
-        }
-        if (req.action === "retry_hint") g.hinted.set(item.key, { since: item.stamp, at: now.toISOString() });
-      }
-      if (req.action === "retry" || req.action === "retry_hint") {
-        try {
-          await storeFor(repo).setLabels(issue,undefined, [labelNames(tracked.watcher).failed], GH_TIMEOUT_MS);
-        } catch (e) {
-          const first = (e as Error).message.split("\n")[0];
-          throw g.hinted.get(item.key)?.since === item.stamp
-            ? new HttpError(502, `the hint was posted, but the label could not be removed: ${first} — press Retry again; the hint is not posted twice`)
-            : unreachable("could not remove the failed label", e);
+          throw unposted(e);
         }
       }
     });
     finish();
   } finally {
     g.busy.delete(item.key);
+    releaseRetry?.();
   }
 }
 

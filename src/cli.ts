@@ -12,9 +12,12 @@ import { effectiveRepoWatchers, listRepoWatchers } from "./repos/watchers.js";
 import { FORCE_HINT, gateRun } from "./run-gate.js";
 import { looksLikeGithubRepo, runTarget } from "./run-target.js";
 import { listBlocks } from "./flow/blocks.js";
+import { checkFlow } from "./flow/check.js";
 import { pinBuiltinSkillsAtStart } from "./skills/registry.js";
-import { FACTORY_HOME, listFlows, loadFlow, resolveFlowPath } from "./flow/load.js";
+import { FACTORY_HOME, listFlows, loadFlow, parseFlow, resolveFlowPath } from "./flow/load.js";
 import { startServer, type ApiContext } from "./server/server.js";
+import { warmUpFromEnv } from "./server/warm-up.js";
+import { startProgress } from "./start-progress.js";
 import { previewsOf } from "./server/api-preview.js";
 import { withServicesStopped } from "./services/supervisor.js";
 import { confirmHeldStart, recordSafeRestart, settingsRestartFor, START_HELD_LINE, type SettingsRestart } from "./server/api-restart.js";
@@ -41,7 +44,7 @@ import { stuckRuns } from "./server/stuck-runs.js";
 import { withSignal } from "./release/git.js";
 import { reportDockerApi } from "./test-env-report.js";
 import { configureTelemetry, exitAfterTelemetry } from "./telemetry/telemetry.js";
-import { dropEmptyHomeVars, prepareDataHome, watchDataHome } from "./home.js";
+import { dataHomePending, dropEmptyHomeVars, prepareDataHome, watchDataHome } from "./home.js";
 
 const usage = () => `Spaghetti Code Foundry (scf) — run custom flows of headless Claude Code + shell steps
 ("factory" still works as an alias for "scf".)
@@ -95,6 +98,8 @@ Usage:
   scf skills releases check [<file>]          Check the release requests (default: skill-releases.yaml)
   scf skills discover [<export-file> [<file>]]   Propose skill sources from a saved Skills.sh export (never approves)
   scf validate <flow|file.yaml>                 Check a flow definition
+  scf test-step <flow> <step-id> [--var k=v] [--out step=file] [--fake-bin dir] [--expect-exit n] [--expect-file p] [--expect-run-file p]
+                                                 Run one shell step alone and check it (--help: all options)
   scf flow-guide                                 Print the flow-writing guide for AI assistants
                                                  (give it to any LLM, then ask it for a flow)
   scf new <name> [--from <flow>] [--global]      Create your own flow (copies a template)
@@ -112,6 +117,7 @@ Usage:
   scf credential rotate-key | check              Re-encrypt stored credentials; check the macOS Keychain
   scf auth set-token | status | clear-token      Keep the Claude token in the macOS Keychain (set-token takes no option)
   scf monitor off|on|status                      Stop or allow the monitor's bug stories; print the state
+  scf incidents list [--json]                    List the incidents the Foundry recorded by itself
   scf metrics preview [--day YYYY-MM-DD]         Print the numbers-only shared metrics report of a day (default yesterday); nothing is sent
   scf metrics send [--day YYYY-MM-DD]            Send the shared metrics report of one ended day (default yesterday) to the receiver now
   scf components [kind]                          Print the version, SHA-256 and governance of each flow, policy pack, tool profile, model route set and context selector
@@ -127,11 +133,13 @@ Usage:
   scf delivery public-key                        Print the configured signing key as an allowed_signers line
   scf doctor [--simple] [--need node] [--json]   Check what this computer needs; plain words with --simple
   scf update retry [<commit>]                    Try a failed self-update again (clears the failed mark of that commit)
+  scf update mark-bad <commit>                   Mark a commit bad, so that stable installs skip it
   scf data inventory [--json]                    List what the data folder holds: kind, size, dates; and what the catalogue does not know
-  scf data export [--selection f] [--save f] [--out f] [--json]
+  scf data export [--selection f] [--save f] [--out f] [--wait minutes] [--json]
                                                  Choose what a move or backup takes along; shows count and size of each
                                                  choice and saves it as a selection file; with --out, writes a checked
-                                                 bundle (a tar file; secrets are left out)
+                                                 bundle (a tar file; secrets are left out). A running server is
+                                                 drained first: runs get --wait minutes (10), then are resumed later
   scf service install|uninstall|status        Keep \`scf serve\` running as a macOS login agent
   scf login | logout | whoami                    Sign the command line in to a running Foundry
   scf <area> <action> … [--json]                 Everything the web interface can do, as commands. Areas: runs, turn,
@@ -249,6 +257,11 @@ async function main(argv: string[]): Promise<number> {
     const code = await remoteCommand(argv, { io: terminalIo() });
     if (code !== undefined) return code;
   }
+  // Takes its own options, which the table below would refuse.
+  if (argv[0] === "test-step") {
+    const { testStepCommand } = await import("./flow/step-harness-cli.js");
+    return testStepCommand(argv.slice(1), { out: (s) => void process.stdout.write(s + "\n"), err: (s) => void process.stderr.write(s + "\n") });
+  }
   // `auth set-token` takes nothing: refused before anything is parsed, read or asked, also for an unknown option or --help.
   if (argv[0] === "auth" && argv[1] === "set-token" && argv.length > 2) throw new Error((await import("./auth/ai-token-cli.js")).AUTH_USAGE);
   const { values, positionals } = parseArgs({
@@ -315,6 +328,7 @@ async function main(argv: string[]): Promise<number> {
       selection: { type: "string" },
       save: { type: "string" },
       out: { type: "string" },
+      wait: { type: "string" },
       simple: { type: "boolean" },
       need: { type: "string", multiple: true },
       day: { type: "string" },
@@ -332,6 +346,9 @@ async function main(argv: string[]): Promise<number> {
     return cmd || values.help ? 0 : 1;
   }
 
+  // a warm-up start of the server writes nothing until it gets `go`; the marker is read here, once
+  const warmUp = cmd === "ui" || cmd === "serve" ? warmUpFromEnv() : undefined;
+
   // `scf skills sources …`, `profiles …`, `selections …` (check, evaluate),`scan …`, `assess …`, `compare …`, `overlap …`, `evaluate …`, `promote check …`, `review …`, `gate …` and `connectors` only read, `score …` and `effect …`
   // write only into skill-evaluations/ and skill-effects/, and `release publish …` only into skill-releases/, all through claimHomeWrite: they run without choosing or moving the data folder.
   // `scf components` only reads; `components record` writes only promotions/versions.json, through withAuthLock (claimHomeWrite).
@@ -340,8 +357,14 @@ async function main(argv: string[]): Promise<number> {
   // `scf data inventory` only reads: FACTORY_HOME already names the explicit, new or legacy folder without moving it.
   // `scf data export` only reads too; the selection file it may save goes through claimHomeWrite, and --out is written outside the data folder.
   if (cmd !== "components" && cmd !== "promote" && cmd !== "delivery" && cmd !== "doctor" && !(cmd === "data" && (arg === "inventory" || arg === "export")) &&!(cmd === "skills" && (arg === "review" || arg === "sources" || arg === "profiles" || arg === "selections" || arg === "scan" || arg === "assess" || arg === "compare" || arg === "overlap" || arg === "evaluate" || arg === "promote" || arg === "score" || arg === "effect" || arg === "gate" || arg === "release" || arg === "releases" || arg === "connectors"))) {
-    const moved = prepareDataHome({ checkConfig: (p) => void loadConfig(p) });
-    if (moved.reason === "moved-missing" || moved.reason === "incomplete") throw new Error(moved.message);
+    if (warmUp) {
+      // moving or repairing the data folder writes, and the paths are loaded already: only a normal start does it
+      const pending = dataHomePending();
+      if (pending) throw new Error(`warm-up is not possible: ${pending}. Start the server normally.`);
+    } else {
+      const moved = prepareDataHome({ checkConfig: (p) => void loadConfig(p) });
+      if (moved.reason === "moved-missing" || moved.reason === "incomplete") throw new Error(moved.message);
+    }
   }
 
   switch (cmd) {
@@ -349,10 +372,18 @@ async function main(argv: string[]): Promise<number> {
       if (arg === "export" && positionals.length === 2) {
         const { exportCommand } = await import("./data/export-cli.js");
         const { terminalIo } = await import("./auth/cli.js");
-        return exportCommand({
-          home: FACTORY_HOME, json: values.json, selection: values.selection, save: values.save, out: values.out,
+        let waitMinutes: number | undefined;
+        if (values.wait !== undefined) {
+          if (values.out === undefined) throw new Error("--wait needs --out");
+          waitMinutes = Number(values.wait);
+          if (!values.wait.trim() || !(waitMinutes >= 0 && waitMinutes <= 1440)) throw new Error("--wait must be minutes from 0 to 1440");
+        }
+        const options = {
+          home: FACTORY_HOME, json: values.json, selection: values.selection, save: values.save, out: values.out, waitMinutes,
           runsDir: resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs")), io: terminalIo(),
-        });
+        };
+        // only with --out: without it nothing is held or written
+        return values.out === undefined ? exportCommand(options) : withSignal((signal) => exportCommand({ ...options, signal }));
       }
       const { dataCommand } = await import("./data/inventory.js");
       return dataCommand(positionals.slice(1), { json: values.json, home: FACTORY_HOME }, (line) => void process.stdout.write(line + "\n"));
@@ -425,6 +456,12 @@ async function main(argv: string[]): Promise<number> {
       for (const f of listFlows(repo)) {
         const desc = f.error ? `INVALID — ${f.error.split("\n")[1]?.trim() ?? f.error}` : (f.description ?? "");
         process.stdout.write(`${f.name.padEnd(18)} ${desc}\n${"".padEnd(18)} ${f.path}\n`);
+        if (f.error) continue;
+        try {
+          for (const w of checkFlow(parseFlow(readFileSync(f.path, "utf8"), f.path))) process.stdout.write(`${"".padEnd(18)} ⚠ ${w.message}\n`);
+        } catch {
+          // the file changed since it was listed: no warnings to show
+        }
       }
       return 0;
     }
@@ -465,6 +502,7 @@ async function main(argv: string[]): Promise<number> {
       if (!arg) throw new Error("usage: scf validate <flow>");
       const { flow, path } = loadFlow(arg, repo);
       process.stdout.write(`✔ ${path}\n  ${flow.name}: ${flow.steps.map((s) => s.id).join(" → ")}\n`);
+      for (const w of checkFlow(flow)) process.stdout.write(`  ⚠ ${w.message}\n`);
       return 0;
     }
 
@@ -481,7 +519,7 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case "watch": {
-      if (values.source === "monitor") throw new Error("the monitor only runs inside the server: add a watcher with source monitor on the Watchers page");
+      if (values.source === "monitor") throw new Error("the monitor only runs inside the server (it runs there by default; monitor.enabled turns it off)");
       const vars = parseVars(values.var);
       const { github_repo, ...rest } = vars;
       if (!github_repo || github_repo === "owner/repo") throw new Error("set the GitHub repo: --var github_repo=owner/repo");
@@ -532,14 +570,19 @@ async function main(argv: string[]): Promise<number> {
       const port = Number(values.port ?? 4777);
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("--port must be 1-65535");
       // Run the server as a child that is restarted when a new build is installed.
-      if (process.env.FACTORY_SUPERVISED !== "1" && process.env.FACTORY_NO_SUPERVISE !== "1") {
+      if (!warmUp && process.env.FACTORY_SUPERVISED !== "1" && process.env.FACTORY_NO_SUPERVISE !== "1") {
         return startSupervisor(fileURLToPath(import.meta.url), process.argv.slice(2));
       }
       const stamp = buildStamp(dirname(fileURLToPath(import.meta.url)));
       const supervisor = supervisorFromEnv();
       const installedSupervisor = supervisorCode(dirname(fileURLToPath(import.meta.url)));
+      // tells a guarding supervisor how far the start is
+      const progress = startProgress();
+      progress.stage("boot");
       // Before the server listens: the watchers start with it.
-      pinBuiltinSkillsAtStart(loadConfig().skills, (m) => process.stdout.write(m + "\n"));
+      const pinSkills = () => pinBuiltinSkillsAtStart(loadConfig().skills, (m) => process.stdout.write(m + "\n"));
+      progress.stage("skills");
+      if (!warmUp) pinSkills(); // a warm-up start pins after `go`
       const startedAt = new Date().toISOString();
       let logAt: string | undefined; // for the heartbeat
       const log = (m: string) => {
@@ -555,13 +598,15 @@ async function main(argv: string[]): Promise<number> {
       const confirmation = new Promise<boolean>((r) => (confirmDone = r));
       let serverStarted: (ctx: ApiContext) => void = () => {};
       const server = new Promise<ApiContext>((r) => (serverStarted = r));
+      void confirmation.finally(() => progress.done());
       const confirm = async (ctx: ApiContext, url: string): Promise<boolean> => {
+        progress.stage("confirm");
         if (!guarded) return confirmStart(url, { stamp, log });
         const confirmed = await confirmHeldStart(ctx, url, { stamp, log });
         if (ctx.startHeld) log("self-update: the start is not confirmed; runs and watchers stay held");
         return confirmed;
       };
-      const { url, ctx } = await startServer({
+      const started = await startServer({
         repo,
         port,
         dev: values.dev === true,
@@ -570,7 +615,20 @@ async function main(argv: string[]): Promise<number> {
         // the start of a new version is confirmed first: the heavy start-up work waits, so a busy start is not rolled back
         afterListen: (url) => server.then((ctx) => confirm(ctx, url)).then(confirmDone),
         startHeld,
+        ...(warmUp ? { warmUp: true, onStage: warmUp.stage } : {}),
+        onStartStage: (s) => progress.stage(s),
       });
+      const { ctx } = started;
+      let { url } = started;
+      if (warmUp) {
+        warmUp.ready();
+        const go = await warmUp.go();
+        if (!go) {
+          started.close(); // the channel closed first: nothing was written
+          return 0;
+        }
+        url = await started.begin!(go.port, pinSkills);
+      }
       serverStarted(ctx);
       ctx.supervisor = supervisorView(supervisor, installedSupervisor);
       const n = ctx.config().watchers.filter((w) => w.enabled).length;
@@ -602,6 +660,10 @@ async function main(argv: string[]): Promise<number> {
         testSlots: () => configuredTestSlots(ctx.config().watchers),
         busyChanged: () => void gate.publish(),
         projectTestCmds: () => watcherTestCmds(ctx.config().watchers, ctx.config().self_update.repo),
+        monitorOkAt: () => {
+          const ok = ctx.watchers.statuses().find((w) => w.source === "monitor")?.status?.lastOk;
+          return ok ? new Date(ok) : undefined;
+        },
       });
       // before a push, merge or release step (or the updater) starts, the watchdog can see it
       const gate = createRestartGate({ dir: dataDir(), uncuttable: () => uncuttableRuns(ctx.scheduler), updating: () => updater.busy(), log: ctx.opts.log ?? log });
@@ -809,6 +871,11 @@ async function main(argv: string[]): Promise<number> {
       return monitorCommand(positionals.slice(1), (line) => void process.stdout.write(line + "\n"));
     }
 
+    case "incidents": {
+      const { incidentsCommand } = await import("./monitor/incident-check.js");
+      return incidentsCommand(positionals.slice(1), { json: values.json }, (line) => void process.stdout.write(line + "\n"));
+    }
+
     case "metrics": {
       const { metricsCommand } = await import("./metrics-share/cli.js");
       return metricsCommand(
@@ -830,8 +897,13 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case "update": {
-      const { updateCommand } = await import("./self-update-cli.js");
-      return updateCommand(positionals.slice(1), {}, (line) => void process.stdout.write(line + "\n"));
+      const { markBadCommand, updateCommand } = await import("./self-update-cli.js");
+      const out = (line: string) => void process.stdout.write(line + "\n");
+      if (positionals[1] === "mark-bad") {
+        const { ghChannel } = await import("./self-update-channel.js");
+        return markBadCommand(positionals.slice(2), { repo: () => loadConfig().self_update.repo, gh: ghChannel() }, out);
+      }
+      return updateCommand(positionals.slice(1), {}, out);
     }
 
     case "doctor": {

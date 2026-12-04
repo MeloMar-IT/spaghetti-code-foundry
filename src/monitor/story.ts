@@ -19,6 +19,8 @@ export interface StoryOptions {
   builtinSteps: BuiltinSteps;
   /** Cleaned names of failing tests; undefined when they could not be cleaned with certainty. */
   tests?: string[];
+  /** Cleaned "file (N s)" lines of the slowest test files; undefined when they could not be cleaned with certainty. */
+  slowest?: string[];
 }
 
 interface Template {
@@ -97,6 +99,14 @@ const TEMPLATES: Record<string, Template> = {
     reproduce: ["Run the server under the supervisor with a low `server.memory_limit_mb`.", "Wait for a few memory samples: the server asks for a restart.", "With the usual limit, watch which work makes the memory grow and not come down again."],
     where: ["`src/memory-watch.ts` (the memory samples and the limit)", "`src/safe-restart.ts` (the restart at a safe moment)", "what the server keeps in memory for as long as it runs (caches, lists, timers, listeners)"],
   },
+  "ci-main-red": {
+    title: "GitHub CI fails on the main branch",
+    happened: "A GitHub CI workflow failed twice in a row on the main branch of a watched repository.",
+    effect: "What is released from main may be broken, and later changes are hard to judge while the checks are red.",
+    expected: "The GitHub CI workflows of the main branch pass.",
+    reproduce: ["Open the GitHub Actions page of the repository named on the Problems page.", "Look at the newest runs of the workflow on the main branch.", "Run the failing step on the same commit."],
+    where: ["the workflow files of the repository under `.github/workflows/`", "the code or tests that the failing step runs"],
+  },
   "develop-red": {
     title: "The tests fail after merges into develop, story after story",
     happened: "The tests on the merge with develop failed for several different stories in a row, with no passing test run between them. The merges are tested before they are pushed. So this does not show that develop alone fails, or that the same tests failed each time. The cause may be on develop, in the test environment or in the stories.",
@@ -121,6 +131,22 @@ const TEMPLATES: Record<string, Template> = {
     expected: "When such a measure stands still, a detector says why, or the monitor reports that it is blind.",
     reproduce: ["Look at the measure named in the evidence on the Problems page.", "Run the detectors on the state of the Foundry at that time and compare what each one found.", "Find why none of them reports the standstill, and make the one that should do it speak."],
     where: ["`src/monitor/blind.ts` (the measures and the second run)", "`src/monitor/work-detectors.ts` (the detectors that cover a measure)"],
+  },
+  "test-suite-slow": {
+    title: "A full test run of the Foundry is much slower than usual",
+    happened: "A full run of the Foundry's own tests took more than twice as long as the usual (median) run of the same command before it.",
+    effect: "Stories, release checks and self-updates wait longer, and a run may reach its time limit.",
+    expected: "A full test run takes about as long as before.",
+    reproduce: ["Check out the commit named in the evidence.", "Run `npm ci`, then `npm run build`, then `npm test`.", "Compare the time of the run and of the test files in the evidence with the usual time."],
+    where: ["The slowest test files named in the evidence, and the code they cover.", "`vitest.config.ts` (workers and time limits)"],
+  },
+  "load-sensitive-test": {
+    title: "A test of the Foundry fails when the machine is busy",
+    happened: "A test file failed in a full run of the Foundry's own tests and passed when it ran on its own.",
+    effect: "A full run fails although the code may be right. A self-update accepts such a file after it passes alone, so a real defect that only shows under load can get through.",
+    expected: "The tests pass in a full run, also on a busy machine.",
+    reproduce: ["Check out the commit named in the evidence.", "Run `npm ci`, then `npm run build`, then `npm test` while the machine is busy: the tests named in the evidence fail.", "Run the test file alone with `npm test -- <file>`: it passes."],
+    where: ["The tests named in the evidence, and the code they cover.", "Look for a shared port, a fixed wait, a tight time limit or state shared between tests.", "`src/self-tests.ts` (how a test is found to be load-sensitive)"],
   },
   "detector-failed": {
     title: "A detector of the monitor crashes",
@@ -221,11 +247,16 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
   const slowFile = f.detector === "slow-test-file";
   const test = slowFile ? safeTestFile(ev.testFile) : undefined;
   if (test) evidence.unshift(`Test file: \`${test.file}\``);
+  const rawSlow = Array.isArray(ev.slowest) ? ev.slowest.length : 0;
+  const slowText = !rawSlow ? ""
+    : o.slowest === undefined || !o.slowest.length ? "The slowest test files are left out: they could not be cleaned with certainty."
+    : `Slowest test files:\n\n${fenced(o.slowest)}${rawSlow > o.slowest.length ? `\n\n${rawSlow - o.slowest.length} more file${rawSlow - o.slowest.length === 1 ? " is" : "s are"} left out.` : ""}`;
   const evidenceText = [
     evidence.length ? list(evidence) : "No numbers were recorded.",
     slowFile ? testFileEvidence(test) : "",
     memoryText,
     testsText,
+    slowText,
     o.lines === undefined ? "The log lines are left out: they could not be cleaned with certainty." : o.lines.length ? fenced(o.lines) : "",
   ].filter(Boolean).join("\n\n");
 

@@ -120,7 +120,9 @@ export function reviewDialog({ title, intro, rows, danger, note, confirm }) {
     cancelBtn = h("button", { type: "button", onClick: () => close(false) }, "Cancel");
     return h("div", { class: "stack" },
       h("p", {}, intro),
-      rows.map((r) => h("p", {}, h("strong", {}, `${r.label}: `), r.text)),
+      rows.map((r) => (r.pre
+        ? h("div", { class: "plan" }, h("strong", {}, `${r.label}:`), h("pre", { class: "pre-wrap" }, r.text))
+        : h("p", {}, h("strong", {}, `${r.label}: `), r.text))),
       h("span", { class: `pill ${danger ? "sem-danger" : "sem-warning"}` }, danger ? "High impact" : "Reversible"),
       h("p", { class: "muted" }, note),
       h("div", { class: "row" }, h("span", { class: "spacer" }), cancelBtn,
@@ -130,12 +132,50 @@ export function reviewDialog({ title, intro, rows, danger, note, confirm }) {
   return done.then((answer) => answer === true);
 }
 
+/** The dialog that asks for a step. Resolves with the picked one, or null on Cancel, Escape, the cross or the backdrop. */
+export function stepDialog({ title, intro, steps, confirm }) {
+  let select;
+  const done = modal(title, (close) => {
+    select = h("select", { "aria-label": "Step" },
+      h("option", { value: "" }, "Pick a step"),
+      steps.map((s) => h("option", { value: s }, s)));
+    select.value = "";
+    return h("div", { class: "stack" },
+      h("p", {}, intro),
+      select,
+      h("div", { class: "row" }, h("span", { class: "spacer" }),
+        h("button", { type: "button", onClick: () => close(null) }, "Cancel"),
+        h("button", { type: "button", class: "primary", onClick: () => { if (select.value) close(select.value); } }, confirm)));
+  });
+  select.focus();
+  return done.then((step) => step || null);
+}
+
+/** The dialog that asks for a text. Resolves with it, or null on Cancel, Escape, the cross or the backdrop. */
+export function textDialog({ title, intro, label, confirm, max }) {
+  let box;
+  const done = modal(title, (close) => {
+    box = h("textarea", { "aria-label": label, rows: "6", maxlength: String(max) });
+    box.value = "";
+    return h("div", { class: "stack" },
+      h("p", {}, intro),
+      box,
+      h("div", { class: "row" }, h("span", { class: "spacer" }),
+        h("button", { type: "button", onClick: () => close(null) }, "Cancel"),
+        h("button", { type: "button", class: "primary", onClick: () => { if (box.value.trim()) close(box.value); } }, confirm)));
+  });
+  box.focus();
+  return done.then((text) => (typeof text === "string" && text ? text : null));
+}
+
 /** What the server read back after a confirmed change: a word, its words and what to do next. All text. */
 export function outcomeNodes(outcomes) {
   return h("div", { class: "ask-cards", "aria-label": "What the change did" }, outcomes.map((o) =>
-    h("div", { class: "ask-card ask-card-outcome", role: "group", "aria-label": `${o.title}: ${o.word}` },
+    h("div", { class: "ask-card ask-card-outcome", role: "group", "aria-label": `${o.title}${o.story ? ` (${o.story})` : ""}: ${o.word}` },
       h("div", { class: "ask-card-head" }, h("strong", {}, o.title), h("span", { class: `pill ${o.pill}` }, o.word)),
+      o.story ? h("p", { class: "ask-card-note muted" }, o.story) : null,
       h("p", { class: "ask-card-text" }, o.words),
+      o.link ? h("a", { href: o.link.href, target: "_blank", rel: "noopener noreferrer" }, o.link.title) : null,
       o.recovery ? h("p", { class: "ask-card-note muted" }, o.recovery) : null,
       o.at ? h("p", { class: "muted" }, `Read back ${timeAgo(o.at)}`) : null)));
 }

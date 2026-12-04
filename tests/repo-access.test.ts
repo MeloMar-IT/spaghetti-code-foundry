@@ -50,6 +50,9 @@ describe("repo-access scan helpers", () => {
       "mvn -q package -DskipTests",
       "python3 -m pytest -q",
       "make test",
+      'sh -c "$FACTORY_VAR_STATIC_CHECK_CMD"',
+      '"$FACTORY_TOOLS/detect-commands" check',
+      "npm run typecheck",
     ]) expect(runsTestsOrBuild(run), run).toBe(true);
     for (const run of ["gh pr comment 1", "git push -q origin HEAD", 'echo "tested"']) expect(runsTestsOrBuild(run), run).toBe(false);
   });

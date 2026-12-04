@@ -150,6 +150,13 @@ A run is **not** checked against `var_info`. Values from `--var`, from `.claude-
 **Targets:** `next` = the following step (skipping `jump_only` steps) · `end` = the run succeeds ·
 `fail` = the run fails · `stop` = the run stops as *stopped* (waits for a human; they can resume it).
 
+**Warnings.** `scf validate` and the flow editor also warn about things that still run but are
+probably wrong: a step nothing reaches, a loop with no `max_visits` on any of its steps (and no
+`defaults.max_visits`), a `{{vars.<name>}}` or `$FACTORY_VAR_<NAME>` that is not declared in `vars`
+and is not set by the run (such as `github_repo` or `issue`), and a `jump_only` step that nothing
+points at. A broken target is an error instead. A warning never stops the flow from loading, saving
+or running, so fix it when it is a mistake and leave it when it is on purpose.
+
 ## Step types
 
 ### `claude` — an agent step
@@ -209,7 +216,7 @@ A run is **not** checked against `var_info`. Values from `--var`, from `.claude-
   only through the image gate, workspace paths only) and `project_scripts` (the build and test scripts of the
   repository's `package.json`). Each value at most once; the list is not empty. It is refused on a reviewer step
   and on a read-only step (`dontAsk` or `plan`), because only a step that can write may use it. With a declared
-  tool profile the sets add nothing. A refused command that the step needs stops the run once, as needs you; see
+  tool profile the sets add nothing. A refused command that blocked the step stops the run once, as needs you; see
   "What agent steps may run" in the user guide.
 - `resume: <id>` continues that step's conversation: the agent already knows the code, so fix
   and follow-up steps are cheaper and better. Only resume steps of the **same agent**.
@@ -262,6 +269,9 @@ The output is stdout + stderr (long output is trimmed to the end).
 - A failed sign-in ends the run: `on_failure` is not followed. A refusal on stderr fails the step
   even if the script goes on, so a call you tolerate on purpose must send its error output to
   `/dev/null`.
+- To test one shell step alone, run `scf test-step <flow> <step-id>` (with `--var`, `--out`, `--fake-bin`,
+  `--expect-exit`, `--expect-file`, `--expect-run-file`). It refuses a step that is not a shell step. The
+  step sees the same `FACTORY_*` variables as in a run, so read untrusted values from them there too.
 
 ### `approval` — wait for a human
 

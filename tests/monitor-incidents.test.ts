@@ -1,0 +1,304 @@
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { ciReds, planCi, writeCi, type CiRun } from "../src/ci-watch.js";
+import { ConfigSchema, WatcherSchema } from "../src/config.js";
+import type { RunBrief } from "../src/engine/state.js";
+import type { Finding } from "../src/monitor/findings.js";
+import { checkIncidents, incidentsCommand, releaseDue, type IncidentCheck, type ReleaseReader } from "../src/monitor/incident-check.js";
+import { detectIncidents, loadIncidents, MAX_INCIDENTS, mergeIncidents, readIncidents, saveIncidents, type Incident, type IncidentInput } from "../src/monitor/incidents.js";
+import { Monitor } from "../src/monitor/monitor.js";
+import { recordRepair, wedgedServerRestart, type RepairEntry } from "../src/monitor/repair-log.js";
+import { liveReds } from "../src/red-base.js";
+
+const NOW = new Date("2026-06-10T12:00:00.000Z");
+const MIN = 60_000;
+const ago = (min: number) => new Date(NOW.getTime() - min * MIN).toISOString();
+const SHA = "a".repeat(40);
+const tmp = (name = "monitor-incidents.json") => join(mkdtempSync(join(tmpdir(), "inc-")), name);
+
+const run = (name: string, status: "failed" | "succeeded" | "cancelled" | "stopped", minutes: number, over: Partial<RunBrief> = {}): RunBrief =>
+  ({ runId: name, dirName: name, flow: "f", status, startedAt: ago(minutes), finishedAt: ago(minutes), runDir: `/x/${name}`, updatedAt: ago(minutes), githubRepo: "acme/app", ...over });
+const failed = (...names: [string, number][]) => names.map(([n, m]) => run(n, "failed", m));
+const input = (over: Partial<IncidentInput> = {}): IncidentInput => ({ now: NOW, briefs: [], findings: [], baseReds: [], ciReds: [], repairs: [], ...over });
+const step = (cur: Incident[], over: Partial<IncidentInput> = {}) => mergeIncidents(cur, detectIncidents(input(over)), over.now ?? NOW);
+const one = (over: Partial<IncidentInput>) => step([], over).incidents;
+
+const update = (state: object) => ({ broken: false, state }) as IncidentInput["update"];
+const rolledBack = update({ failed: { commit: SHA, stage: "start", back: "b".repeat(40), at: ago(5) } });
+const red = (minutes: number) => [{ repo: "acme/app", branch: "develop", commit: SHA, since: ago(minutes) }];
+const ciRun = (id: number, conclusion: string, minutes: number): CiRun => ({ id, workflow: 7, name: "Publish", path: "", event: "push", conclusion, at: ago(minutes) });
+const release = (runs: CiRun[]): IncidentInput["release"] =>
+  ({ repo: "acme/foundry", workflows: [{ file: "publish.yml", runs, ok: runs.filter((r) => r.conclusion === "success").map((r) => ({ id: r.id, at: r.at })) }] });
+const watchdog = (minutes: number, result: "done" | "failed" = "done"): RepairEntry =>
+  ({ at: ago(minutes), repair: "restart-wedged-server", class: "auto", what: "w", where: "this server", result, key: "k" });
+const finding = (over: Partial<Finding>): Finding => ({ detector: "develop-red", fingerprint: "develop-red|acme/app", repo: "acme/app", gone: false, firstSeen: ago(120), ...over }) as Finding;
+
+describe("incident kinds", () => {
+  it("self-update: a rollback or three tries, not two", () => {
+    expect(one({ update: rolledBack })).toMatchObject([{ kind: "self-update", evidence: { trigger: "rollback" } }]);
+    for (const stage of ["test", "install"]) expect(one({ update: update({ failed: { commit: SHA, stage, tries: 3, at: ago(5) } }) })).toMatchObject([{ evidence: { trigger: "tries" } }]);
+    expect(one({ update: update({ retry: { commit: SHA, tries: 2, at: ago(5) } }) })).toEqual([]);
+    const first = one({ update: rolledBack });
+    expect(step(first, { update: { broken: true, state: {} } }).incidents[0]!.end).toBeUndefined();
+    expect(step(first, { update: update({}) }).incidents[0]!.end).toBe(NOW.toISOString());
+    const two = step(first, { update: update({ failed: { commit: "c".repeat(40), stage: "test", tries: 3, at: ago(1) } }) }).incidents;
+    expect(two).toHaveLength(2);
+    expect(two[0]!.end).toBeDefined();
+  });
+
+  it("red-branch: more than an hour, from any source, once", () => {
+    expect(one({ baseReds: red(61) })).toMatchObject([{ kind: "red-branch", evidence: { commit: SHA } }]);
+    expect(one({ baseReds: red(59) })).toEqual([]);
+    expect(one({ ciReds: [{ repo: "acme/app", workflow: 7, name: "B", branch: "main", since: ago(120), runId: 9 }] })).toMatchObject([{ evidence: { workflowRuns: [9] } }]);
+    const both = one({ baseReds: [{ ...red(70)[0]!, branch: "dev" }], findings: [finding({ repo: "Acme/App" })], developBranch: () => "dev" });
+    expect(both).toHaveLength(1);
+    expect(both).toMatchObject([{ start: ago(120), evidence: { findings: ["develop-red|acme/app"], commit: SHA } }]);
+    const first = one({ baseReds: red(90) });
+    // the streak began again 10 minutes ago: the old one is over, and the new one is too short to record
+    const kept = step(first, { baseReds: red(10) }).incidents;
+    expect(kept).toHaveLength(1);
+    expect(kept[0]!.end).toBe(NOW.toISOString());
+    expect(step(first, { baseReds: undefined }).incidents[0]!.end).toBeUndefined();
+    expect(step(first).incidents[0]!.end).toBeDefined();
+  });
+
+  it("red-branch: a recovery between checks ends the first record; a new streak is its own record", () => {
+    const branch = { repo: "acme/app", branch: "develop", commit: SHA };
+    const first = one({ baseReds: [{ ...branch, since: ago(200) }] });
+    // the branch went green and red again: the new streak started 30 minutes ago
+    const second = step(first, { baseReds: [{ ...branch, since: ago(30) }] });
+    expect(second.incidents).toHaveLength(1);
+    expect(second.incidents[0]!.end).toBe(NOW.toISOString());
+    // an hour later the new streak is red for more than an hour: a second record
+    const later = new Date(NOW.getTime() + 60 * MIN);
+    const third = step(second.incidents, { now: later, baseReds: [{ ...branch, since: ago(30) }] });
+    expect(third.incidents).toHaveLength(2);
+    expect(third.incidents.filter((i) => !i.end)).toMatchObject([{ start: ago(30) }]);
+  });
+
+  it("release: one incident per failed execution, ended by the next success", () => {
+    expect(one({ release: release([ciRun(1, "failure", 60)]) })).toMatchObject([{ kind: "release", evidence: { workflowRuns: [1] } }]);
+    expect(one({ release: release([ciRun(2, "success", 30), ciRun(1, "failure", 60)]) })).toMatchObject([{ end: ago(30) }]);
+    expect(one({ release: release([ciRun(1, "success", 60)]) })).toEqual([]);
+    const two = one({ release: release([ciRun(2, "failure", 30), ciRun(1, "failure", 60)]) });
+    expect(two).toHaveLength(2);
+    expect(step(two, { release: release([ciRun(3, "success", 5)]) }).incidents.map((i) => i.end)).toEqual([ago(5), ago(5)]);
+  });
+
+  it("failed-runs: three in a row, reset by a success of the same repository", () => {
+    const three = failed(["a", 50], ["b", 40], ["c", 30]);
+    expect(one({ briefs: three, stepOf: () => "build" })).toMatchObject([{ kind: "failed-runs", repo: "acme/app", evidence: { runs: ["a", "b", "c"], steps: ["build"] } }]);
+    expect(one({ briefs: three.slice(0, 2) })).toEqual([]);
+    expect(one({ briefs: [...failed(["a", 50], ["b", 40], ["d", 10]), run("ok", "succeeded", 20)] })).toEqual([]);
+    expect(one({ briefs: [...three, run("ok", "succeeded", 20, { source: "monitor story" })] })).toMatchObject([{ end: ago(20) }]);
+    expect(one({ briefs: [...three, run("ok", "succeeded", 25), ...failed(["d", 20], ["e", 15], ["f", 10])] })).toHaveLength(2);
+    expect(one({ briefs: [...failed(["a", 50], ["b", 40]), run("c", "failed", 30, { githubRepo: "acme/other" }), run("d", "failed", 20, { githubRepo: "acme/other" })] })).toEqual([]);
+    expect(one({ briefs: [...three.slice(0, 2), run("x", "cancelled", 35), run("y", "stopped", 33), run("c", "failed", 30)] })).toHaveLength(1);
+    expect(one({ briefs: three.map((b) => ({ ...b, githubRepo: "owner/repo" })) })).toEqual([]);
+  });
+
+  it("failed-runs: old runs that leave never join two faults", () => {
+    const first = one({ briefs: failed(["a", 90], ["b", 80], ["c", 70]) });
+    const closed = step(first, { briefs: [run("ok", "succeeded", 60)] }).incidents;
+    expect(closed).toMatchObject([{ end: ago(60) }]);
+    const next = step(closed, { briefs: failed(["d", 30], ["e", 20], ["f", 10]) }).incidents;
+    expect(next).toHaveLength(2);
+    expect(next[1]!.end).toBeUndefined();
+    // the oldest run of an open streak leaves: still one record
+    const four = one({ briefs: failed(["a", 50], ["b", 40], ["c", 30], ["d", 20]) });
+    expect(step(four, { briefs: failed(["b", 40], ["c", 30], ["d", 20]) }).incidents).toHaveLength(1);
+  });
+
+  it("watchdog-restart: each done restart", () => {
+    expect(one({ repairs: [watchdog(5)] })).toMatchObject([{ kind: "watchdog-restart", end: NOW.toISOString(), evidence: { times: [ago(5)] } }]);
+    expect(one({ repairs: [watchdog(5, "failed")] })).toEqual([]);
+    expect(one({ repairs: [watchdog(3000), watchdog(5)] })).toHaveLength(2);
+  });
+
+  it("records the same input once", () => {
+    const over = { update: rolledBack, baseReds: red(90), release: release([ciRun(1, "failure", 60)]), briefs: failed(["a", 50], ["b", 40], ["c", 30]), repairs: [watchdog(5)] };
+    const first = step([], over);
+    expect(first.incidents).toHaveLength(5);
+    const second = step(first.incidents, over);
+    expect(second.incidents).toEqual(first.incidents);
+    expect(second.fresh).toEqual([]);
+    expect(second.ended).toEqual([]);
+  });
+
+  it("keeps the limit, never drops an open record and never records a dropped one again", () => {
+    const over = { repairs: Array.from({ length: MAX_INCIDENTS + 1 }, (_, i) => watchdog(i + 1)), baseReds: red(5000) };
+    const r = step([], over);
+    expect(r.incidents).toHaveLength(MAX_INCIDENTS);
+    expect(r.incidents.some((i) => i.kind === "red-branch")).toBe(true);
+    expect(mergeIncidents(r.incidents, detectIncidents(input(over)), NOW, r.droppedBefore).fresh).toEqual([]);
+  });
+});
+
+describe("red sources", () => {
+  it("tracks one failed run of a branch from its time, and keeps it", () => {
+    const plan = (cur: Parameters<typeof planCi>[0], runs: CiRun[]) => planCi(cur, { repo: "acme/app", main: "main", reads: new Map([["main", runs]]), now: NOW.toISOString() }).next;
+    const first = plan(undefined, [ciRun(1, "failure", 90)]);
+    const file = tmp("ci-watch.json");
+    writeCi(file, "acme/app", first);
+    expect(ciReds(file)).toMatchObject([{ branch: "main", since: ago(90), runId: 1 }]);
+    const second = plan(first, [ciRun(2, "failure", 10), ciRun(1, "failure", 90)]);
+    writeCi(file, "acme/app", second);
+    expect(ciReds(file)).toMatchObject([{ since: ago(90), runId: 2 }]);
+    expect(plan(second, [ciRun(3, "success", 1)]).failing).toBeUndefined();
+  });
+
+  it("an unreadable state is not an empty one", () => {
+    const file = tmp("state.json");
+    writeFileSync(file, "{broken");
+    expect(() => liveReds(file)).toThrow();
+    expect(() => ciReds(file)).toThrow();
+  });
+});
+
+const check = (file: string, over: Partial<IncidentCheck> = {}, sources: IncidentCheck["sources"] = {}): IncidentCheck =>
+  ({ now: NOW, briefs: [], load: () => undefined, findings: [], sources: { file, repairsFile: `${file}.repairs`, ...sources }, log: () => {}, act: () => {}, ...over });
+const rawRun = (id: number, conclusion = "success") => ({ id, workflow_id: 7, name: "P", event: "push", conclusion, created_at: new Date(Date.UTC(2026, 0, 1, 0, id)).toISOString() });
+const releaseRepo = () => "acme/foundry";
+
+describe("incident file and check", () => {
+  it("reads a missing or damaged file as empty and keeps the damaged one", () => {
+    const file = tmp();
+    expect(loadIncidents(file)).toMatchObject({ broken: false, file: { incidents: [] } });
+    writeFileSync(file, "{broken");
+    expect(loadIncidents(file)).toMatchObject({ broken: true, file: { incidents: [] } });
+    expect(existsSync(`${file}.broken`)).toBe(true);
+    const good = one({ repairs: [watchdog(5)] });
+    saveIncidents({ version: 1, incidents: [...good, { id: 1 } as unknown as Incident] }, file);
+    expect(readIncidents(file).file.incidents).toEqual(good);
+    expect(Object.values(JSON.parse(readFileSync(file, "utf8")) as object).find(Array.isArray)).toHaveLength(2);
+  });
+
+  it("reads the release workflows when due, each on its own, and catches up across checks", async () => {
+    const file = tmp();
+    const calls: string[] = [];
+    let list = [rawRun(1)];
+    let broken = false;
+    const reader: ReleaseReader = {
+      runs: async (_repo, workflow, page) => {
+        calls.push(`${workflow}:${page}`);
+        if (workflow === "release-note.yml" && broken) throw new Error("boom");
+        const source = workflow === "publish.yml" ? list : [];
+        return { workflow_runs: source.slice((page - 1) * 30, page * 30) };
+      },
+    };
+    const lines: string[] = [];
+    const at = (min: number) => checkIncidents(check(file, { now: new Date(NOW.getTime() + min * MIN), log: (l) => lines.push(l) }, { reader, releaseRepo }));
+    expect(await at(0)).toBe(2);
+    expect(await at(5)).toBe(0);
+    broken = true;
+    expect(await at(15)).toBe(2);
+    expect(lines.filter((l) => l.includes("boom"))).toHaveLength(1);
+    broken = false;
+    // a backlog of 330 runs after downtime (11 pages); the oldest run failed
+    list = Array.from({ length: 330 }, (_, i) => rawRun(331 - i, i === 329 ? "failure" : "success"));
+    let checks = 0;
+    for (; checks < 15; checks++) {
+      // each check reads one page of the backlog, so it makes at most two calls
+      expect(await at(30 + checks)).toBeLessThanOrEqual(2);
+      if (!readIncidents(file).file.release?.workflows["publish.yml"]?.page) break;
+    }
+    expect(checks).toBeLessThan(14);
+    expect(readIncidents(file).file.incidents).toMatchObject([{ kind: "release", evidence: { workflowRuns: [2] } }]);
+    expect(calls.filter((c) => c.startsWith("publish.yml")).length).toBeGreaterThan(11);
+  });
+
+  it("decides when a release read is due", () => {
+    expect(releaseDue({ readAt: ago(5) }, NOW)).toBe(false);
+    expect(releaseDue({ readAt: ago(20) }, NOW)).toBe(true);
+    expect(releaseDue({ readAt: ago(5), page: 2 }, NOW)).toBe(true);
+  });
+
+  it("gives up a read that never answers; no repository, no read", async () => {
+    const file = tmp();
+    const lines: string[] = [];
+    let called = 0;
+    const reader: ReleaseReader = { runs: () => (called++, new Promise(() => {})) };
+    await checkIncidents(check(file, {}, { reader }));
+    expect(called).toBe(0);
+    await checkIncidents(check(file, { log: (l) => lines.push(l) }, { reader, releaseRepo, limitMs: 5 }));
+    expect(lines.filter((l) => l.includes("timed out"))).toHaveLength(2);
+    expect(readIncidents(file).file.release!.workflows["publish.yml"]!.readAt).toBe(NOW.toISOString());
+  });
+
+  it("overlapping checks do not erase each other's records", async () => {
+    const file = tmp();
+    let answer!: () => void;
+    const wait = new Promise<void>((r) => (answer = r));
+    const reader: ReleaseReader = { runs: async () => (await wait, { workflow_runs: [] }) };
+    const first = checkIncidents(check(file, { briefs: failed(["a", 50], ["b", 40], ["c", 30]) }, { reader, releaseRepo }));
+    const second = checkIncidents(check(file, { update: rolledBack }));
+    answer();
+    await Promise.all([first, second]);
+    expect(readIncidents(file).file.incidents.map((i) => i.kind).sort()).toEqual(["failed-runs", "self-update"]);
+  });
+
+  it("lists the incidents, newest first", () => {
+    const file = tmp();
+    const out: string[] = [];
+    const cmd = (args: string[], json?: boolean) => incidentsCommand(args, { file, json }, (l) => out.push(l));
+    expect(cmd(["list"])).toBe(0);
+    expect(out).toEqual(["no incidents recorded"]);
+    saveIncidents({ version: 1, incidents: one({ repairs: [watchdog(500)], briefs: failed(["a", 50], ["b", 40], ["c", 30]) }) }, file);
+    out.length = 0;
+    cmd(["list"]);
+    expect(out[0]).toMatch(/failed-runs {2}acme\/app .* open$/);
+    expect(out.join("\n")).toContain("watchdog-restart  the Foundry");
+    out.length = 0;
+    cmd(["list"], true);
+    expect(JSON.parse(out[0]!)).toMatchObject({ version: 1, incidents: [{ kind: "failed-runs" }, { kind: "watchdog-restart" }] });
+    expect(() => cmd(["nope"])).toThrow("usage");
+    writeFileSync(file, "{broken");
+    expect(cmd(["list"])).toBe(1);
+  });
+
+  it("a monitor check with a damaged incident file ends without an error", async () => {
+    const file = tmp();
+    writeFileSync(file, "{broken");
+    const scheduler = { briefs: () => [], get: () => undefined, queue: () => ({ active: [], pending: [] }) } as unknown as ConstructorParameters<typeof Monitor>[1]["scheduler"];
+    const m = new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "5m" }), {
+      scheduler, watchers: () => [], thresholds: () => ConfigSchema.parse({}).monitor, log: () => {}, file: join(file, "..", "findings.json"), detectors: [], incidents: { file },
+    });
+    await m.tick(true);
+    expect(m.status.lastError).toBeUndefined();
+    expect(existsSync(`${file}.broken`)).toBe(true);
+  });
+
+  it("a structurally damaged file keeps the good parts; the monitor check and the list still work", async () => {
+    const file = tmp();
+    const repairs = tmp("monitor-repairs.jsonl");
+    recordRepair(wedgedServerRestart({ at: ago(5) }, "done"), { now: new Date(NOW.getTime() - 5 * MIN), file: repairs });
+    const damaged = {
+      version: 1,
+      incidents: [
+        { id: "abc", kind: "release", subject: "acme/foundry|publish.yml", key: "k", summary: "failed", start: ago(60), seenAt: ago(60), evidence: { runs: "nope", workflowRuns: [1.5, 2], times: [ago(60), "bad"] } },
+        { id: "bad", kind: "red-branch", subject: "s" },
+      ],
+      release: { repo: "acme/foundry", workflows: { "publish.yml": { readAt: ago(1), ok: {}, page: "x" } } },
+    };
+    writeFileSync(file, JSON.stringify(damaged));
+    const scheduler = { briefs: () => [], get: () => undefined, queue: () => ({ active: [], pending: [] }) } as unknown as ConstructorParameters<typeof Monitor>[1]["scheduler"];
+    const lines: string[] = [];
+    const m = new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "5m" }), {
+      scheduler, watchers: () => [], thresholds: () => ConfigSchema.parse({}).monitor, log: (l) => lines.push(l), file: join(file, "..", "findings.json"), detectors: [],
+      // the reader answers without GitHub: the release workflow read is faked
+      incidents: { file, repairsFile: repairs, releaseRepo: () => "acme/foundry", reader: { runs: async () => ({ workflow_runs: [] }) } },
+    });
+    await m.tick(true);
+    expect(m.status.lastError).toBeUndefined();
+    expect(lines.filter((l) => l.includes("! incidents"))).toEqual([]);
+    const stored = readIncidents(file);
+    expect(stored.broken).toBe(false);
+    expect(stored.file.incidents.map((i) => i.kind).sort()).toEqual(["release", "watchdog-restart"]);
+    expect(stored.file.incidents.find((i) => i.kind === "release")!.evidence).toEqual({ workflowRuns: [2], times: [ago(60)] });
+    const out: string[] = [];
+    expect(incidentsCommand(["list"], { file }, (l) => out.push(l))).toBe(0);
+    expect(out.join("\n")).toContain("watchdog-restart");
+  });
+});

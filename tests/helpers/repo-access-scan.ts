@@ -6,11 +6,11 @@ import { parse as parseYaml } from "yaml";
 export const GH_RE = /(?<![\w$./-])gh(?:[ \t]|\\\r?\n)+[a-z]/;
 /** git with a subcommand that talks to the remote. */
 export const GIT_REMOTE_RE = /\bgit\b[^\n;|&]*?[ \t](?:clone|fetch|pull|push|ls-remote)\b/;
-const VARIABLE_RE = /(?:FACTORY|SCF)_VAR_(?:TEST|BUILD|LINT)_CMD\b|\{\{\s*vars\.(?:test|build|lint)_cmd\s*\}\}|(?:FACTORY|SCF)_TOOLS\}?\/detect-commands\b/;
+const VARIABLE_RE = /(?:FACTORY|SCF)_VAR_(?:TEST|BUILD|LINT|STATIC_CHECK|QUICK_TEST|SLOW_TEST)_CMD\b|\{\{\s*vars\.(?:test|build|lint|static_check|quick_test|slow_test)_cmd\s*\}\}|(?:FACTORY|SCF)_TOOLS\}?\/detect-commands\b/;
 // The commands tools/detect-commands prints for each kind of project.
 const COMMAND_RE = new RegExp(
   [
-    String.raw`\b(?:npm|pnpm|yarn|bun)[ \t]+(?:ci|install|test|run[ \t]+(?:build|lint|test))\b`,
+    String.raw`\b(?:npm|pnpm|yarn|bun)[ \t]+(?:ci|install|test|run[ \t]+(?:build|lint|test|typecheck))\b`,
     String.raw`\bgo[ \t]+(?:test|build|vet)\b`,
     String.raw`\bcargo[ \t]+(?:test|build|clippy)\b`,
     String.raw`\bpytest\b|\bpython3?[ \t]+-m[ \t]+pytest\b|\bruff[ \t]+check\b`,

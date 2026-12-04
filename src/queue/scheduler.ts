@@ -231,13 +231,7 @@ export class Scheduler {
   private runIndex?: RunIndex;
 
   constructor(private o: SchedulerOptions) {
-    if (o.queueFile && existsSync(o.queueFile)) {
-      try {
-        this.pending = JSON.parse(readFileSync(o.queueFile, "utf8")) as QueuedJob[];
-      } catch {
-        this.pending = [];
-      }
-    }
+    this.readQueue();
     if (o.held) {
       this.holding = true;
       const release = () => {
@@ -255,6 +249,33 @@ export class Scheduler {
 
   /** Set until `held` settles. */
   private holding = false;
+
+  /** The jobs of the queue file; no file means none. Throws when the file cannot be read or is not a list of jobs. */
+  private queueFromFile(): QueuedJob[] {
+    const file = this.o.queueFile;
+    if (!file || !existsSync(file)) return [];
+    const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
+    if (!Array.isArray(parsed)) throw new Error("the queue file is not a list of jobs");
+    return parsed as QueuedJob[];
+  }
+
+  /** At start: an unreadable queue file counts as empty. */
+  private readQueue(): void {
+    try {
+      this.pending = this.queueFromFile();
+    } catch {
+      this.pending = [];
+    }
+  }
+
+  /**
+   * Reads the queue file again: another server may have changed it. Only while still held, so no job is replayed or lost.
+   * Fails closed: when the file cannot be read, the jobs in memory stay as they are and this throws.
+   */
+  reload(): void {
+    if (!this.holding) throw new Error("the queue can only be read again while it is held");
+    this.pending = this.queueFromFile();
+  }
 
   /** A run id that no queued, active or saved run uses. */
   private freeId(): string {

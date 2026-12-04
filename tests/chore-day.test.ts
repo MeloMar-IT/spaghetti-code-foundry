@@ -48,7 +48,7 @@ describe("daily schedule chore", () => {
     lastRun({ chore_day: yesterday });
     await tickChore();
     expect(queued()).toHaveLength(1);
-    expect(queued()[0]).toMatchObject({ vars: { chore_watcher: "rel", chore_day: today } });
+    expect(queued()[0]).toMatchObject({ vars: { chore_watcher: "rel", chore_day: today, chore_timezone: "UTC" } });
   });
 
   it("does not queue a second chore for the same day", async () => {
