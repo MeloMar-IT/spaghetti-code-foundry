@@ -165,7 +165,7 @@ export function reviewerStepProblem(
 }
 
 /** The named command sets a step may ask for with `allow_commands` (see src/agents/command-allow.ts). */
-export const ALLOW_COMMAND_SETS = ["images", "project_scripts"] as const;
+export const ALLOW_COMMAND_SETS = ["images", "project_scripts", "read_only"] as const;
 export type AllowCommandSet = (typeof ALLOW_COMMAND_SETS)[number];
 
 export const ClaudeStepSchema = z
@@ -183,7 +183,7 @@ export const ClaudeStepSchema = z
     system_prompt: z.string().optional(),
     permission_mode: z.enum(PERMISSION_MODES).optional(),
     allowed_tools: z.array(z.string()).optional(),
-    /** Extra commands the step may run: images (image tools on workspace paths) and project_scripts (the repository's build and test scripts). Write steps only. */
+    /** Extra commands the step may run: images (image tools on workspace paths), project_scripts (the repository's build and test scripts) and read_only (read-only git and gh checks). Write steps only. */
     allow_commands: z
       .array(z.enum(ALLOW_COMMAND_SETS))
       .min(1)

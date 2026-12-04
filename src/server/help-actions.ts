@@ -131,6 +131,8 @@ export interface Preview {
   text?: string;
   /** The story a filing would create: exactly what is sent. */
   filed?: { repo: string; title: string; body: string };
+  /** The comment an answer would post, and where: exactly what is sent. */
+  posted?: { repo: string; issue: number; body: string };
 }
 
 export const WHO = "Only the owner of the run. An administrator too can do this only for their own runs.";

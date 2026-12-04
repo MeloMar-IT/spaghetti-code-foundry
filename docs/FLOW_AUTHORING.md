@@ -174,7 +174,7 @@ or running, so fix it when it is a mistake and leave it when it is on purpose.
   system_prompt: You are a careful senior engineer.   # optional, appended to the agent's system prompt
   permission_mode: acceptEdits      # optional: acceptEdits | auto | bypassPermissions | default | dontAsk | plan
   allowed_tools: [Read, Edit, Write, Glob, Grep, "Bash(npm test*)"]   # optional
-  allow_commands: [images, project_scripts]   # optional; extra commands for a step that can write
+  allow_commands: [images, project_scripts, read_only]   # optional; extra commands for a step that can write
   resume: plan                      # optional: continue the session of an earlier claude step (by id)
   max_budget_usd: 3                 # optional: stop this step at this cost
   sandbox: true                     # optional: agent's shell commands may only write inside the workspace
@@ -214,7 +214,10 @@ or running, so fix it when it is a mistake and leave it when it is on purpose.
 - **`allow_commands`** (optional, claude steps): a list of named command sets the step may run on top of its
   tools. The values are `images` (magick, sips, cwebp, dwebp, pngquant, qlmanage -t: only the installed ones,
   only through the image gate, workspace paths only) and `project_scripts` (the build and test scripts of the
-  repository's `package.json`). Each value at most once; the list is not empty. It is refused on a reviewer step
+  repository's `package.json`) and `read_only` (read-only `git` and `gh` checks: `git log`, `show`, `diff`, `status`,
+  `rev-parse`, `ls-remote origin`, `branch -r`; `gh run list`, `run view`, `pr view`, `issue view`, `api` GET only;
+  `git log`/`show`/`diff` refuse `--output` and `--ext-diff`; a gate refusal is logged and the run goes on unless the
+  step's marker says it blocked the work). Each value at most once; the list is not empty. It is refused on a reviewer step
   and on a read-only step (`dontAsk` or `plan`), because only a step that can write may use it. With a declared
   tool profile the sets add nothing. A refused command that blocked the step stops the run once, as needs you; see
   "What agent steps may run" in the user guide.

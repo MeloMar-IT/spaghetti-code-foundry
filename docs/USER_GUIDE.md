@@ -536,7 +536,7 @@ When a run finishes, its branch stays in your repository. Review it, merge it, o
 ### What agent steps may run
 
 An agent step (Claude Code or Codex) may run only the commands its tools allow. A step in a code flow can also ask for
-one of two named sets of extra commands in its flow file, with `allow_commands` (see
+one of three named sets of extra commands in its flow file, with `allow_commands` (see
 [Flow authoring](FLOW_AUTHORING.md)). Only steps that can write may ask for them; a reviewer or read-only step may not.
 
 - **`images`**: the image tools `magick`, `sips`, `cwebp`, `dwebp`, `pngquant` and `qlmanage -t`. Only the tools that
@@ -548,6 +548,13 @@ one of two named sets of extra commands in its flow file, with `allow_commands` 
   and the like), run with `npm run` and `npm test`; pnpm and yarn too when the repository has their lock file. Other
   scripts, such as `lint` or `deploy`, are not allowed. The conflict and fix steps use this set to make generated files
   again.
+- **`read_only`**: read-only checks of `git` and `gh`. `git` allows `log`, `show`, `diff`, `status` and `rev-parse`,
+  `ls-remote origin` (and its `--heads`/`--tags` forms) and `branch -r`. `git log`, `show` and `diff` refuse `--output`
+  and `--ext-diff`; `diff` also refuses `--no-index` and paths outside the workspace. `gh` allows `run list`, `run view`,
+  `pr view`, `issue view` and `api`; `api` is GET only, with no GraphQL, no `--hostname` and no full URL. Write commands
+  and `--web` are refused, and so are unknown options. Ordinary `git` calls such as `add` and `commit` still work. The
+  set adds nothing when the step declares its own tool profile. A step has no GitHub sign-in, so a `gh` check may still
+  fail; a `gh` call that needs sign-in is refused or fails, and the step goes on without it.
 
 The gate is defence in depth, not a sandbox. The operating-system sandbox and Claude's permission rules remain the
 real limit.
@@ -5737,6 +5744,8 @@ A new server that reports its start-up progress is not judged by a fixed time. I
 To try a blocked commit again, run `scf update retry` (or `scf update retry <commit>`, with at least 7 characters of it). It clears the failed mark of that commit only, and the next check builds, tests and installs it (within 5 minutes). Nothing is changed when the failed update is another commit, when an install is not finished, or when the checkout cannot go back. A retry needs the supervisor that guards a second start, so after upgrading, stop and start the Foundry once (see above); until then the update waits for that restart. If you switch the setting off while an update waits, the server restarts on the unchanged version when the runs are done.
 
 **The supervisor's own code.** When an update also changes the supervisor's files, the server restarts once more when its active runs are done (no new runs start meanwhile). The new supervisor then takes over in the same process: the supervisor keeps its process id, and the server runs on as before. If the new supervisor does not get ready within 30 seconds, or it stops, the running supervisor carries on with the old code, and the log says so. The log shows the supervisor's version (commit and code) at start and after each update, next to the server's version; `GET /api/health` shows the same as `supervisor`. An install made before this change runs the old supervisor until you stop and start the Foundry once.
+
+**A side-by-side start.** When the installed build supports it, a new version starts next to the running server and the old server keeps serving on its port until the new one is ready. The new version starts on a free port in a read-only warm-up mode. When it is ready, the old server stops at a safe moment (no push, merge or release step runs and the updater is not installing), and the new one takes over the port and starts its work. Runs that were waiting go on as after a normal restart. If the new version does not get ready (it exits, stops making progress, or takes longer than 10 minutes), it is stopped, the old server keeps serving on its port, and the attempt counts as a failed start: it is tried again when the machine is calm, and a second failed start waits for a newer commit, as described above. A build without warm-up support, or a supervisor that does not answer within 5 seconds, uses the stop-and-start restart as before.
 
 When the health line says "Self-update is stopped", the checkout needs a person: run `git status`, `npm ci`, `npm run build`, then delete `self-update.json` in the data folder. Going back does not undo changes the bad version made in the data folder.
 
@@ -11284,6 +11293,7 @@ dialog to change nothing.
 - **Restart the change** removes the watcher's labels for a failed or needs-information story (by default `Factory_ERROR` and `Factory_needs_info`), so the watcher starts it again. It is refused when the story is closed, or when it has neither label.
 - **Give the change the go** adds the watcher's build label (by default `Factory_go`; `go` on a local story). It is refused for an epic, in the preview and again when you confirm, and for a closed story or one that already has the label.
 - **Retry the change with a hint** posts a hint you write as a comment on the story, then removes the watcher's failed label (by default `Factory_ERROR`), so the watcher starts the story again with the hint. The hint is the text you type in the preview, under **Write a hint**; the model never writes it. The comment is signed with your name, and it has the same text as a hint written on the run's page. The hint may be at most 60,000 characters and may not hold a Foundry marker. It is refused when the story is closed, a pull request, or has no failed label. A hint already on the story is not posted a second time, so a retry after a partial failure only removes the label. The read-back says whether the hint was posted and whether the label came off.
+- **Answer the question of the change** answers the question the Foundry asked on the story, then removes the watcher's needs-information label, so the watcher starts the story again with your answer. You type the answer in the preview under **Write your answer**; the model never writes it. The preview shows the repository, the change and the exact comment, signed with your name, and nothing is posted until you press **Run it**. The press is your approval, and it is written to the audit log before the post. It is refused when the story is closed, a pull request, or has no needs-information label. If the question changed or was answered since the preview, the press is refused as stale and nothing is posted. An answer that only says to go with the recommendation is refused when the question needs files on the branch.
 
 Each action works like the other approved actions: the preview names the story, what is now and what changes, and the confirmation works once for 5 minutes. The story's labels, state and kind are checked again at the confirmation; if any of them changed since the preview, the confirmation is refused as stale and nothing changes. The watcher uses its own GitHub sign-in only, never the server's login. The result is read back from the story, in one of these words: done, partly done (some labels changed, the rest did not), nothing changed, the story is gone, or could not be confirmed. For **Retry the change with a hint** the result also says whether the hint was posted and whether the label was removed. Each confirmation is written to the audit log (`help-action`).
 

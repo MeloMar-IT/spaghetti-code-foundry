@@ -678,8 +678,9 @@ describe("actions in the prompt", () => {
   it("lists the action ids and the binding rule with actions on, for both roles", () => {
     for (const role of ["user", "admin"] as const) {
       const p = turnPrompt({ ...input, role }, [], [], undefined, { actions: true });
-      expect(p).toContain(role === "admin" ? '"id": one of ["resume-run","cancel-run","resume-from-step","restart-story","go-story","retry-hint","file-story"]' : '"id": one of ["resume-run","cancel-run","restart-story","go-story","retry-hint","file-story"]');
+      expect(p).toContain(role === "admin" ? '"id": one of ["resume-run","cancel-run","resume-from-step","restart-story","go-story","retry-hint","answer-question","file-story"]' : '"id": one of ["resume-run","cancel-run","restart-story","go-story","retry-hint","answer-question","file-story"]');
       expect(p).toContain("For `retry-hint` never write the hint");
+      expect(p).toContain("For `answer-question` never write the answer");
       expect(p).toContain("a request to draft a story and file it is not this: answer it with the draft and the `file-story` action");
       expect(p).toContain('"draft": for `file-story` only');
       expect(p.includes("resume-from-step"), role).toBe(role === "admin");

@@ -244,6 +244,26 @@ describe("a local project, as its owner", () => {
   });
 });
 
+describe("an answer while Ask Foundry holds the story", () => {
+  it("is refused for answer and defaults, and goes through after", async () => {
+    const ctx = localCtx();
+    const key = keyOf(name, 5, "questions");
+    const { digest } = await turnDetail(ctx, owner, false, key, NOW);
+    const answer = { key, action: "answer", stamp: SINCE, digest, answers: [{ n: 1, text: "(a)" }] };
+    const release = claimRetry(ctx, name, 5);
+    try {
+      for (const body of [answer, { key, action: "defaults", stamp: SINCE, digest }]) {
+        await expect(turnAct(ctx, owner, false, readAct(body), NOW)).rejects.toMatchObject({ status: 409, message: "this is already being done — look again in a moment" });
+      }
+      expect(await bodies(5)).toHaveLength(1);
+    } finally {
+      release?.();
+    }
+    await turnAct(ctx, owner, false, readAct(answer), NOW);
+    expect(await bodies(5)).toHaveLength(2);
+  });
+});
+
 describe("an owner_action question", () => {
   const ctx = () => stub([{ id: "loc", repo: name, repoId, ownerId: OWNER, holds: [hold(rec(name, "owner_action", 7, "r7"))] }]);
   const OK = () => keyOf(name, 7, "owner_action", "r7");

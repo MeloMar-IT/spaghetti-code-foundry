@@ -4,10 +4,12 @@ import type { Engine, StepResult } from "../engine/execute.js";
 import { TOOLS_DIR } from "../engine/guards.js";
 import { ALLOW_COMMAND_SETS, type AllowCommandSet, type ClaudeStep } from "../flow/schema.js";
 import { MAX_REFUSALS, MAX_REFUSAL_CHARS, SESSION_DENY_RULES, type CommandRefusal } from "../steps/claude.js";
+import { ghGateScript, gitGateScript, quote, readOnlyGhRules, readOnlyGitRules } from "./read-only-set.js";
 
 // `allow_commands` on a claude step: named sets of commands the step may run on top of its tools.
 //   images           magick, sips, cwebp, dwebp, pngquant and qlmanage -t, only the ones installed, only through tools/image-gate.mjs
 //   project_scripts  the repository's own build and test scripts (the names in the root package.json)
+//   read_only        read-only git and gh checks; git and gh get a gate on the PATH (see read-only-set.ts)
 // A step that was blocked by a refused command (named by its REFUSED_COMMAND line, or an image tool on Claude) stops the run (see refusedCommandStop).
 
 export { ALLOW_COMMAND_SETS };
@@ -82,9 +84,7 @@ export function projectScriptRules(workdir: string): string[] {
   return [...new Set(rules)].slice(0, MAX_SCRIPT_RULES);
 }
 
-const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
-
-/** Writes one wrapper per tool into `dir` (made before), then makes the folder read-only. The paths are fixed in the files. */
+/** Writes one wrapper per tool into `dir` (made before). The paths are fixed in the files; the caller makes the folder read-only. */
 export function writeImageBin(dir: string, o: { root: string; log: string; tools: readonly { name: ImageTool; path: string }[]; node?: string; gate?: string }): void {
   for (const t of o.tools) {
     const file = join(dir, t.name);
@@ -92,7 +92,6 @@ export function writeImageBin(dir: string, o: { root: string; log: string; tools
     writeFileSync(file, `#!/bin/sh\nexec ${quote(o.node ?? process.execPath)} ${quote(o.gate ?? IMAGE_GATE)} ${quote(o.root)} ${quote(o.log)} ${quote(t.name)} ${quote(t.path)} "$@"\n`);
     chmodSync(file, 0o555);
   }
-  chmodSync(dir, 0o555);
 }
 
 export interface StepCommands {
@@ -132,10 +131,10 @@ export function stepCommands(
   let binDir: string | undefined;
   let logDir: string | undefined;
   let refusalLog: string | undefined;
-  let line: string | undefined;
-  if (sets.includes("images")) {
-    const tools = installedImageTools(o.path, [join(o.runDir, IMAGE_BIN_DIR)]);
-    if (tools.length) {
+  const lines: string[] = [];
+  /** The wrapper and log folders of this try, made once, for the first set that needs a wrapper. */
+  const ensureFolders = (): { bin: string; log: string } => {
+    if (!binDir || !refusalLog) {
       const stamp = `${step.id.replace(/[^A-Za-z0-9_-]/g, "_")}-${o.attempt}-`;
       mkdirSync(join(o.runDir, IMAGE_BIN_DIR), { recursive: true });
       mkdirSync(join(o.runDir, IMAGE_LOG_DIR), { recursive: true });
@@ -143,20 +142,46 @@ export function stepCommands(
       logDir = mkdtempSync(join(o.runDir, IMAGE_LOG_DIR, stamp));
       refusalLog = join(logDir, "refused.log");
       writeFileSync(refusalLog, "");
-      writeImageBin(binDir, { root: realpathSync(o.workdir), log: refusalLog, tools });
+    }
+    return { bin: binDir, log: refusalLog };
+  };
+  const skip = [join(o.runDir, IMAGE_BIN_DIR)];
+  if (sets.includes("images")) {
+    const tools = installedImageTools(o.path, skip);
+    if (tools.length) {
+      const dirs = ensureFolders();
+      writeImageBin(dirs.bin, { root: realpathSync(o.workdir), log: dirs.log, tools });
       rules.push(...imageToolRules(tools.map((t) => t.name)));
-      line = `    · image tools: ${tools.map((t) => t.name).join(", ")}`;
+      lines.push(`    · image tools: ${tools.map((t) => t.name).join(", ")}`);
     } else {
-      line = "    · image tools: none installed";
+      lines.push("    · image tools: none installed");
     }
   }
   if (sets.includes("project_scripts")) rules.push(...projectScriptRules(o.workdir));
+  if (sets.includes("read_only")) {
+    const git = findOnPath("git", o.path, skip);
+    const gh = findOnPath("gh", o.path, skip);
+    const wrapper = (name: string, text: (log: string) => string) => {
+      const dirs = ensureFolders();
+      const file = join(dirs.bin, name);
+      writeFileSync(file, text(dirs.log));
+      chmodSync(file, 0o555);
+    };
+    rules.push(...readOnlyGitRules());
+    if (git) wrapper("git", (log) => gitGateScript({ real: git, log, root: realpathSync(o.workdir) }));
+    if (gh) {
+      rules.push(...readOnlyGhRules());
+      wrapper("gh", (log) => ghGateScript({ real: gh, log }));
+    }
+    lines.push(`    · read-only checks: ${[git ? "git" : "git not found", gh ? "gh" : "gh not installed"].join(", ")}`);
+  }
+  if (binDir) chmodSync(binDir, 0o555);
   return {
     rules,
     binDir,
     logDir,
     refusalLog,
-    log: line,
+    log: lines.length ? lines.join("\n") : undefined,
     cleanup() {
       if (binDir) removeDir(binDir);
       if (logDir) removeDir(logDir);
@@ -174,7 +199,7 @@ function clean(s: string, max: number): string {
 const MAX_REFUSAL_LOG_BYTES = 64 * 1024;
 
 /**
- * The refusals the image gate wrote (cleaned, no repeats, at most MAX_REFUSALS), in full.
+ * The refusals the command gates (image tools, git, gh) wrote (cleaned, no repeats, at most MAX_REFUSALS), in full.
  * The agent can write this file, so it is opened without following a symlink, must be a regular file, and only its start is read.
  */
 export function readGateRefusals(logPath: string | undefined): CommandRefusal[] {

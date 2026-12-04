@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
@@ -62,6 +63,49 @@ steps:
 ${lines(prompt)}
 ${extra}${more}`;
 const start = (yaml: string) => runFlow(parseFlow(yaml), { task: "t", repo, runsDir, claudeBin, config: cfg() });
+
+describe("allow_commands: read_only", () => {
+  const readOnly = "    allow_commands: [read_only]\n";
+  const SECRET = "fake-test-value";
+  // Only the integration case below needs a real repository and a bare origin; the refusal cases need neither.
+  const gitRepo = () => {
+    const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.test", ...args], { cwd: repo, stdio: "ignore" });
+    git("init", "-q", "-b", "main");
+    git("add", ".");
+    git("commit", "-q", "-m", "first commit");
+    git("init", "-q", "--bare", join(tmp, "origin.git"));
+    git("remote", "add", "origin", join(tmp, "origin.git"));
+  };
+  beforeEach(() => {
+    writeFileSync(join(repo, "target.txt"), "keep me\n");
+    writeFileSync(join(tools, "gh"), `#!/bin/sh\necho "$1 $2" >> '${join(tmp, "gh-calls")}'\n`);
+    chmodSync(join(tools, "gh"), 0o755);
+  });
+
+  it("runs read-only git and gh checks without a denial", async () => {
+    gitRepo();
+    const s = await start(flow("RUN git log -1 --format=%s > log.txt\nRUN git ls-remote origin\nRUN gh run list", readOnly));
+    expect(s.status).toBe("succeeded");
+    expect(s.history[0]!.denied).toBeUndefined();
+    expect(readFileSync(join(repo, "log.txt"), "utf8")).toBe("first commit\n");
+    expect(readFileSync(join(tmp, "gh-calls"), "utf8")).toBe("run list\n");
+  });
+
+  it("records gate refusals without secrets and goes on without the marker", async () => {
+    const s = await start(flow(`RUN git log --output=target.txt\nRUN gh api -X POST x\nRUN gh api -H "Authorization: ${SECRET}" x`, readOnly));
+    expect(s.status).toBe("succeeded");
+    expect(s.history[0]!.denied).toEqual(["Bash: git log --output=target.txt", "Bash: gh api -X POST x", "Bash: gh api -H Authorization: *** x"]);
+    expect(JSON.stringify(s.history[0]!.denied)).not.toContain(SECRET);
+    expect(readFileSync(join(repo, "target.txt"), "utf8")).toBe("keep me\n");
+    expect(existsSync(join(tmp, "gh-calls"))).toBe(false);
+  });
+
+  it("stops on a gate refusal with the marker", async () => {
+    const s = await start(flow("RUN git log --output=x\nSAY REFUSED_COMMAND: git log --output=x", readOnly));
+    expect(s.status).toBe("stopped");
+    expect(s.reason).toContain("git log --output=x");
+  });
+});
 
 describe("allow_commands: images", () => {
   const images = "    allow_commands: [images]\n";

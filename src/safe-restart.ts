@@ -54,6 +54,10 @@ export interface SafeRestartOptions {
   drain: () => void;
   /** Something else must not be cut (the self-updater installs): wait. */
   busy?: () => boolean;
+  /** A side-by-side start is open: wait. These checks count for nothing. */
+  blocked?: () => boolean;
+  /** No restart is taken at all: nothing is drained, and the server goes on working. */
+  refused?: () => boolean;
   /** Another restart exits by itself once no run is active (a self-update installs first). */
   handOff?: () => boolean;
   /** How many checks the other restart gets before this one exits itself (default 60). */
@@ -103,7 +107,7 @@ export class SafeRestart {
 
   request(reason: string): "started" | "waiting" | "unsupervised" {
     if (!this.available()) return "unsupervised";
-    if (this.state) return "waiting";
+    if (this.state || this.o.refused?.()) return "waiting";
     this.state = { since: new Date().toISOString(), reason };
     this.o.drain();
     this.o.log(`health: restart asked for (${reason}) — no new runs start; restarting once no push, merge or release step runs`);
@@ -167,7 +171,7 @@ export class SafeRestart {
 
   private async check(): Promise<void> {
     const s = this.o.scheduler;
-    if (this.o.busy?.() || this.held()) return;
+    if (this.o.blocked?.() || this.o.busy?.() || this.held()) return;
     const held = uncuttableRuns(s);
     if (held.length) {
       const shown = held.slice(0, 5).map((r) => `${r.runId} (${r.step})`).join(", ") + (held.length > 5 ? `, and ${held.length - 5} more` : "");
@@ -187,7 +191,7 @@ export class SafeRestart {
     // a resume that could not be saved would be lost with the process: wait until it is saved
     if (!s.retryResumes()) return this.say("resume-unsaved", "health: a resume could not be saved; trying again");
     // looked at again after the wait, with nothing awaited from here to the exit
-    if (!this.state || this.o.busy?.() || this.held() || s.queue().active.length > 0) return;
+    if (!this.state || this.o.blocked?.() || this.o.busy?.() || this.held() || s.queue().active.length > 0) return;
     if (this.o.handOff?.()) {
       // bounded: the other restart may never get to its exit (its journal cannot be written, its check keeps failing)
       if (++this.handedOff <= (this.o.handOffChecks ?? 60)) return this.say("hand-off", "health: the runs are stopped; the self-update installs its version and restarts");
