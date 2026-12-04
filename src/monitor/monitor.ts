@@ -14,6 +14,7 @@ import { appendLiveLog } from "../engine/state.js";
 import { allLockRoots } from "../engine/running.js";
 import { detectAll, repairBlind } from "./blind.js";
 import { checkIncidents, type IncidentSources } from "./incident-check.js";
+import { checkPostmortems } from "./postmortem-check.js";
 import { ownerRepo, type ActiveRun, type AreaLock, type DetectorLike, type DetectorInput, type LogLine, type WaitingUnlisted } from "./detectors.js";
 import { loadUpdateState, type UpdateState } from "../self-update-state.js";
 import { loadMemoryRecord, markMemoryHanded, type MemoryRecord } from "../memory-watch.js";
@@ -470,6 +471,13 @@ export class Monitor {
       this.noted = new Set(r.notes);
       this.status.notes = r.notes.length ? r.notes : undefined;
       filed = r.made ?? 0;
+    }
+    // A wished check makes its one story and nothing else.
+    if (!wish) {
+      await checkPostmortems({
+        now: start, load: (dir) => this.d.scheduler.get(dir), findings, target: config.report_to, sources: this.d.incidents ?? {},
+        log: (l) => this.d.log(`[${this.cfg.id}] ${l}`), act: (m) => this.act(m),
+      });
     }
     if (memory && !memory.handed) this.handOverMemory(memory, file, start);
     // One line per check in the server log (not in the card's recent activity), so it can be seen that the monitor ran.

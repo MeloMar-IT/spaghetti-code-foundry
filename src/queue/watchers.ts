@@ -9,7 +9,7 @@ import { flowDir, parseFlow } from "../flow/load.js";
 import { readRateLimit, type RateReading } from "../github.js";
 import { dropIssueStates, storedIssueRepos } from "../issue-states.js";
 import { dropIssueList, storedIssueListRepos } from "./issue-list.js";
-import { withRepoSignIn } from "../monitor/builtin.js";
+import { signInWith, withRepoSignIn } from "../monitor/builtin.js";
 import { collectNames } from "../monitor/clean.js";
 import type { DetectorInput, LogLine } from "../monitor/detectors.js";
 import { describeEntry, loadGuard, storiesVerdict, writeLog } from "../monitor/guard.js";
@@ -213,6 +213,8 @@ export class WatcherManager {
         ciReds: () => ofWatched(ciReds(ciWatchFile(this.o.runsDir))),
         developBranch: (repo) => readCi(ciWatchFile(this.o.runsDir), repo)?.develop ?? redBranchOf(redFile(this.o.runsDir), repo),
         releaseRepo: () => this.o.config().self_update.repo,
+        names: (t) => collectNames(t, this.o.config()),
+        ...(identity ? { signIn: signInWith(identity) } : {}),
       },
       thresholds: () => this.o.config().monitor,
       autoDemote: () => this.o.config().governance.auto_demote,
