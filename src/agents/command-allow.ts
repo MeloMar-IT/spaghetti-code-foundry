@@ -1,13 +1,14 @@
 import { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, delimiter, join, resolve } from "node:path";
-import type { Engine, Scope, StepResult } from "../engine/execute.js";
+import type { Engine, StepResult } from "../engine/execute.js";
 import { TOOLS_DIR } from "../engine/guards.js";
 import { ALLOW_COMMAND_SETS, type AllowCommandSet, type ClaudeStep } from "../flow/schema.js";
+import { MAX_REFUSALS, MAX_REFUSAL_CHARS, SESSION_DENY_RULES, type CommandRefusal } from "../steps/claude.js";
 
 // `allow_commands` on a claude step: named sets of commands the step may run on top of its tools.
 //   images           magick, sips, cwebp, dwebp, pngquant and qlmanage -t, only the ones installed, only through tools/image-gate.mjs
 //   project_scripts  the repository's own build and test scripts (the names in the root package.json)
-// A step that still needs a refused command stops the run once (see refusedCommandStop).
+// A step that was blocked by a refused command (named by its REFUSED_COMMAND line, or an image tool on Claude) stops the run (see refusedCommandStop).
 
 export { ALLOW_COMMAND_SETS };
 export type { AllowCommandSet };
@@ -170,13 +171,13 @@ function clean(s: string, max: number): string {
 }
 
 /** The most the refusal log is read for (the agent can write it, so it is never read whole). */
-const MAX_REFUSAL_LOG_BYTES = 8192;
+const MAX_REFUSAL_LOG_BYTES = 64 * 1024;
 
 /**
- * The refusals the image gate wrote (at most 5, cleaned), as `Bash: <command>` like the permission denials.
+ * The refusals the image gate wrote (cleaned, no repeats, at most MAX_REFUSALS), in full.
  * The agent can write this file, so it is opened without following a symlink, must be a regular file, and only its start is read.
  */
-export function readGateRefusals(logPath: string | undefined): string[] {
+export function readGateRefusals(logPath: string | undefined): CommandRefusal[] {
   if (!logPath) return [];
   let fd: number | undefined;
   try {
@@ -188,8 +189,8 @@ export function readGateRefusals(logPath: string | undefined): string[] {
     const parts = buf.subarray(0, n).toString("utf8").split("\n");
     // a file longer than the read ends in a cut line: that one is left out
     if (st.size > n) parts.pop();
-    const lines = parts.map((l) => clean(l, 80)).filter(Boolean);
-    return [...new Set(lines)].slice(0, 5).map((l) => `Bash: ${l}`);
+    const lines = parts.map((l) => clean(l, MAX_REFUSAL_CHARS)).filter(Boolean);
+    return [...new Set(lines)].slice(0, MAX_REFUSALS).map((command) => ({ tool: "Bash", command, source: "gate" as const }));
   } catch {
     return [];
   } finally {
@@ -197,48 +198,164 @@ export function readGateRefusals(logPath: string | undefined): string[] {
   }
 }
 
-/** The program of a `Bash: <command>` denial (leading VAR=x words skipped), or undefined for another tool. */
-export function deniedProgram(denial: string): string | undefined {
-  const m = /^Bash: (.*)$/.exec(denial);
-  if (!m) return undefined;
-  const word = m[1]!.trim().split(/\s+/).find((w) => !/^[A-Za-z_][A-Za-z0-9_]*=/.test(w));
-  return word ? basename(word) : undefined;
+/** The `Bash: <command>` display entries of refusals (cut at 80 characters, no repeats, at most 5), like the permission denials. */
+export function gateDenied(refusals: readonly CommandRefusal[]): string[] {
+  return [...new Set(refusals.map((r) => `Bash: ${clean(r.command, 80)}`))].slice(0, 5);
+}
+
+/** Programs Claude's rules never excuse: `gh` and the image tools have their own gates. */
+export const GATED_PROGRAMS: readonly string[] = ["gh", ...IMAGE_TOOLS];
+
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+/** `VAR=value ` words at the start of a command (a value may be quoted). */
+const LEADING_ASSIGNMENTS = /^\s*(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|[^\s'"]*)\s+)+/;
+
+/**
+ * The simple commands of a compound command: split at `&&`, `||`, `;`, `|`, `&` and newlines that are not inside
+ * quotes or after a backslash. Parts are trimmed; empty ones are dropped.
+ */
+export function commandParts(command: string): string[] {
+  const parts: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | undefined;
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i]!;
+    if (quote) {
+      cur += c;
+      if (c === "\\" && quote === '"' && i + 1 < command.length) cur += command[++i];
+      else if (c === quote) quote = undefined;
+      continue;
+    }
+    if (c === "\\" && i + 1 < command.length) {
+      cur += c + command[++i];
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+      cur += c;
+      continue;
+    }
+    if (c === ";" || c === "|" || c === "&" || c === "\n") {
+      parts.push(cur);
+      cur = "";
+      continue;
+    }
+    cur += c;
+  }
+  parts.push(cur);
+  return parts.map((p) => p.trim()).filter(Boolean);
+}
+
+/** The program of one simple command: leading `VAR=x` words, `(`, `{` and quotes skipped; the name without its folder. */
+export function commandProgram(command: string): string | undefined {
+  const rest = command.replace(LEADING_ASSIGNMENTS, "").replace(/^[\s({]+/, "");
+  if (ASSIGNMENT.test(rest) && !/\s/.test(rest)) return undefined;
+  const word = rest.split(/\s+/)[0]?.replace(/^['"]+|['"]+$/g, "");
+  return word ? basename(word) || undefined : undefined;
+}
+
+/** Does one permission rule (`Bash`, `Bash(*)`, `Bash(exact)`, `Bash(prefix *)`, `Bash(prefix:*)`, `Bash(a*b)`) allow `command`? Only Bash rules count. */
+export function ruleAllows(rule: string, command: string): boolean {
+  if (rule === "Bash") return true;
+  const m = /^Bash\(([\s\S]*)\)$/.exec(rule);
+  if (!m) return false;
+  let p = m[1]!;
+  if (p === "*" || p === "") return p === "*";
+  if (p.endsWith(":*")) p = `${p.slice(0, -2)} *`;
+  if (!p.includes("*")) return command === p;
+  if (p.endsWith(" *") && command === p.slice(0, -2)) return true;
+  const re = new RegExp(`^${p.split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`, "s");
+  return re.test(command);
+}
+
+/** Shell operators and substitutions: a command with one of these is never judged by its rule. */
+const SHELL_SYNTAX = /[;&|<>()`$\n]/;
+
+/**
+ * Was this refusal one the session's rules should have allowed (Claude refuses `VAR=value <command>` even when
+ * `<command>` is allowed)? Only then it is not a real block. `allowRules` are the rules the session was given.
+ */
+export function excusedRefusal(r: CommandRefusal, allowRules: readonly string[] | undefined): boolean {
+  if (r.source !== "claude" || r.tool !== "Bash" || !allowRules?.length) return false;
+  if (r.command.length >= MAX_REFUSAL_CHARS || SHELL_SYNTAX.test(r.command)) return false;
+  const lead = LEADING_ASSIGNMENTS.exec(r.command);
+  if (!lead) return false;
+  const rest = r.command.slice(lead[0].length).trim();
+  const program = commandProgram(rest);
+  if (!rest || !program || GATED_PROGRAMS.includes(program)) return false;
+  if (SESSION_DENY_RULES.some((d) => ruleAllows(d, rest) || ruleAllows(d, r.command))) return false;
+  return allowRules.some((rule) => ruleAllows(rule, rest));
+}
+
+/** The Bash refusal a marker names: the same command first (spaces kept, so quoted spaces differ), then one with a part of the same program. */
+function matchingRefusal(bash: readonly CommandRefusal[], named: string): string | undefined {
+  const exact = bash.find((r) => r.command.trim() === named);
+  if (exact) return exact.command;
+  const program = commandProgram(commandParts(named)[0] ?? "");
+  if (!program) return undefined;
+  return bash.find((r) => commandParts(r.command).some((p) => commandProgram(p) === program))?.command;
 }
 
 /** The command named by the last marker line of an answer, or undefined when that line names none. */
 function markedCommand(output: string): string | undefined {
   const last = [...output.matchAll(MARKER)].at(-1)?.[1];
   if (last === undefined) return undefined;
-  const named = clean(last.replace(/`/g, ""), 120);
+  // control characters become spaces, but runs of spaces are kept: quoted spaces are part of the command
+  // eslint-disable-next-line no-control-regex
+  const named = last.replace(/`/g, "").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, MAX_REFUSAL_CHARS);
   return NO_REFUSAL.test(named.replace(/[. ]+$/, "")) ? undefined : named;
 }
 
-/** The command a step needs and was refused, or undefined. */
-export function refusedCommand(o: { output: string; denied?: string[]; earlierDenied?: string[] }): string | undefined {
+/**
+ * The command a step needs and was refused, or undefined.
+ * Claude: the marker counts only with a real refusal of the same command or program that was not excused; without a marker only an
+ * image-tool refusal counts. Codex: the marker alone counts.
+ */
+export function refusedCommand(o: { output: string; refusals?: readonly CommandRefusal[]; agent: "claude" | "codex"; allowRules?: readonly string[] }): string | undefined {
+  const bash = (o.refusals ?? []).filter((r) => r.tool === "Bash" && !excusedRefusal(r, o.allowRules));
   const named = markedCommand(o.output);
-  if (named) return named;
-  const denied = o.denied ?? [];
-  const image = denied.find((d) => (IMAGE_TOOLS as readonly string[]).includes(deniedProgram(d) ?? ""));
-  if (image) return clean(image.replace(/^Bash: /, ""), 120);
-  const earlier = new Set((o.earlierDenied ?? []).map(deniedProgram).filter(Boolean));
-  const again = denied.find((d) => earlier.has(deniedProgram(d)));
-  return again ? clean(again.replace(/^Bash: /, ""), 120) : undefined;
+  if (named) {
+    const found = matchingRefusal(bash, named);
+    if (found) return found;
+    if (o.agent === "codex") return named;
+  }
+  if (o.agent !== "claude") return undefined;
+  return bash.find((r) => commandParts(r.command).some((p) => GATED_IMAGE.has(commandProgram(p) ?? "")))?.command;
+}
+
+const GATED_IMAGE = new Set<string>(IMAGE_TOOLS);
+
+/** Longest command in a stop reason. */
+export const REASON_COMMAND_MAX = 200;
+
+/** `command` cleaned and cut at a space so that no word is cut: `<words> …`, else `<program> …`, else `a long command`. */
+export function cutCommand(command: string, max = REASON_COMMAND_MAX): string {
+  const c = clean(command, MAX_REFUSAL_CHARS);
+  if (c.length <= max) return c;
+  const words = c.split(" ");
+  let out = "";
+  for (const w of words) {
+    const next = out ? `${out} ${w}` : w;
+    if (next.length + 2 > max) break;
+    out = next;
+  }
+  if (out) return `${out} …`;
+  const program = commandProgram(c);
+  return program && program.length + 2 <= max ? `${program} …` : "a long command";
 }
 
 export function refusedCommandReason(stepId: string, command: string): string {
-  return `step "${stepId}" needs a command that is not allowed: ${clean(command, 120)}. Install the tool or allow the command in the flow, then resume the run.`;
+  return `step "${stepId}" is blocked by a refused command: ${cutCommand(command)}. Allow it in the flow or install the tool, then resume the run.`;
 }
 
 /**
- * A step with `allow_commands` that still needed a refused command does not count as done, even when it answered "ok".
+ * A step with `allow_commands` that was really blocked by a refused command does not count as done, even when it answered "ok".
  * Returns the result unchanged, or a failed result with `refusedCommand` set (the loop stops the run there).
  */
-export function refusedCommandStop(step: ClaudeStep, scope: Pick<Scope, "prefix">, engine: Pick<Engine, "summary" | "log" | "signal">, res: StepResult): StepResult {
+export function refusedCommandStop(step: ClaudeStep, engine: Pick<Engine, "log" | "signal">, res: StepResult, agent: "claude" | "codex"): StepResult {
   if (!step.allow_commands?.length || res.limited || res.held || engine.signal?.aborted) return res;
   if (/timed out/i.test(res.error ?? "")) return res;
-  const id = scope.prefix + step.id;
-  const earlier = [...(engine.summary.history ?? [])].reverse().find((h) => h.id === id);
-  const command = refusedCommand({ output: res.output, denied: res.denied, earlierDenied: earlier?.denied });
+  const command = refusedCommand({ output: res.output, refusals: res.refusals, agent, allowRules: res.allowRules });
   if (!command) return res;
   const reason = refusedCommandReason(step.id, command);
   engine.log(`    ! ${reason}`);

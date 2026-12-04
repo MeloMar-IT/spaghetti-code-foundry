@@ -121,4 +121,11 @@ describe("the gate program", () => {
     expect(readFileSync(log, "utf8")).toBe("magick /etc/hosts out.png\n");
     expect(existsSync(mark)).toBe(false);
   });
+
+  it("logs the whole refused line, not the first 80 characters", () => {
+    const log = join(tmp, "refused.log");
+    const arg = `/etc/${"d".repeat(200)}`;
+    spawnSync(process.execPath, [GATE, root, log, "magick", join(tmp, "magick"), arg, "out.png"], { cwd: root, encoding: "utf8" });
+    expect(readFileSync(log, "utf8")).toBe(`magick ${arg} out.png\n`);
+  });
 });

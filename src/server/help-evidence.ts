@@ -44,7 +44,9 @@ export function sourceOf(s: Snapshot, about = false, story?: StoryAbout): Source
   const link = subjectPage(s.kind, s.id);
   const old = s.stale.length > 0;
   const run = about && s.kind === "run" && !old ? aboutOf({ kind: "run", id: s.id }) : undefined;
-  const bound = [...(run ? [run] : []), ...(story && !old ? [story] : [])];
+  // a repository the asker may see is what a new story is filed in: its `owner/name` (a local path is no such name)
+  const repo = s.kind === "repository" && !old ? aboutOf({ kind: "repo", repo: String(s.fields.name ?? "") }) : undefined;
+  const bound = [...(run ? [run] : []), ...(story && !old ? [story] : []), ...(repo ? [repo] : [])];
   const lines = [
     `Observed by the server at ${s.observedAt}. These are facts as recorded, not conclusions.`,
     ...Object.entries(s.fields).map(([k, v]) => `${k}: ${String(v)}`),

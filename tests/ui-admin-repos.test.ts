@@ -91,11 +91,13 @@ describe("pure functions", () => {
       mainBranch: "main",
       developBranch: "",
       releaseRecipe: "",
+      release_tag: "",
       questions: { decide_technical: true },
     });
     expect(ui.settingsBody({ decideTechnical: false }).questions).toEqual({ decide_technical: false });
     expect(ui.settingsBody({ releaseRecipe: "builds:\n  - x\n" }).releaseRecipe).toBe("builds:\n  - x\n");
-    expect(ui.settingsBody()).toEqual({ testCommand: "", docs: [], protectedBranches: [], mainBranch: "", developBranch: "", releaseRecipe: "", questions: { decide_technical: true } });
+    expect(ui.settingsBody()).toEqual({ testCommand: "", docs: [], protectedBranches: [], mainBranch: "", developBranch: "", releaseRecipe: "", release_tag: "", questions: { decide_technical: true } });
+    expect(ui.settingsBody({ release_tag: " x-{date} " }).release_tag).toBe("x-{date}");
   });
 
   it("settingsBody sends bot_prs only for close and keep (#1100)", () => {
@@ -337,7 +339,7 @@ describe("settings dialog", () => {
     press(button(root(), "Save"));
     await flush();
     await flush();
-    expect(sent).toEqual([{ method: "PUT", url: `/api/admin/repos/${r.id}/settings`, body: { ...S, docs: ["x.md"], questions: { decide_technical: true } } }]);
+    expect(sent).toEqual([{ method: "PUT", url: `/api/admin/repos/${r.id}/settings`, body: { ...S, docs: ["x.md"], release_tag: "", questions: { decide_technical: true } } }]);
     expect(toastText()).toBe("Settings saved");
     expect(root().children).toHaveLength(0);
     expect(await closed).toEqual({});
@@ -399,7 +401,7 @@ describe("settings dialog", () => {
       await flush();
       await flush();
       expect(current).toHaveBeenCalledTimes(1);
-      expect(sent).toEqual([{ method: "PUT", url: `/api/admin/repos/${r.id}/settings`, body: { testCommand: "make test", docs: ["fresh.md"], protectedBranches: ["release/*"], mainBranch: "main2", developBranch: "develop", releaseRecipe: "", questions: { decide_technical: true } } }]);
+      expect(sent).toEqual([{ method: "PUT", url: `/api/admin/repos/${r.id}/settings`, body: { testCommand: "make test", docs: ["fresh.md"], protectedBranches: ["release/*"], mainBranch: "main2", developBranch: "develop", releaseRecipe: "", release_tag: "", questions: { decide_technical: true } } }]);
     });
 
     it("sends services none back unchanged from a dialog that does not draw it", async () => {
@@ -419,7 +421,7 @@ describe("settings dialog", () => {
       press(button(root(), "Save"));
       await flush();
       await flush();
-      expect(sent[0]!.body).toEqual({ ...S, testCommand: "pnpm test", questions: { decide_technical: true } });
+      expect(sent[0]!.body).toEqual({ ...S, testCommand: "pnpm test", release_tag: "", questions: { decide_technical: true } });
     });
 
     it("shows the sentence of a failed current() and sends nothing", async () => {

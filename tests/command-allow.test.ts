@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
-  IMAGE_TOOLS, deniedProgram, findOnPath, imageToolRules, installedImageTools, projectScriptRules, readGateRefusals, refusedCommand, refusedCommandReason, refusedCommandStop, stepCommands,
+  IMAGE_TOOLS, commandParts, commandProgram, cutCommand, deniedProgram, excusedRefusal, findOnPath, gateDenied, imageToolRules, installedImageTools, projectScriptRules, readGateRefusals, refusedCommand, refusedCommandReason, refusedCommandStop, ruleAllows, stepCommands,
 } from "../src/agents/command-allow.js";
 import { mergeRules, writable } from "../src/agents/run.js";
 import { loadFlow, parseFlow } from "../src/flow/load.js";
@@ -153,16 +153,84 @@ describe("refusals", () => {
     const log = join(tmp, "log");
     expect(readGateRefusals(log)).toEqual([]);
     expect(readGateRefusals(undefined)).toEqual([]);
-    writeFileSync(log, ["magick a b", "magick a b", "cwebp\t\u0001x", "", "1", "2", "3", "4"].join("\n"));
+    const long = `magick ${"a".repeat(200)}`;
+    writeFileSync(log, ["magick a b", "magick a b", "cwebp\t\u0001x", "", "1", "2", "3", "4", long].join("\n"));
     const got = readGateRefusals(log);
-    expect(got).toHaveLength(5);
-    expect(got[0]).toBe("Bash: magick a b");
-    expect(got[1]).toBe("Bash: cwebp x");
+    expect(got).toHaveLength(7);
+    expect(got[0]).toEqual({ tool: "Bash", command: "magick a b", source: "gate" });
+    expect(got[1]).toMatchObject({ command: "cwebp x" });
+    expect(got[6]!.command).toBe(long);
+    rmSync(log);
+    writeFileSync(log, Array.from({ length: 300 }, (_, i) => `magick ${i}`).join("\n"));
+    expect(readGateRefusals(log)).toHaveLength(200);
   });
 
-  it("names the program of a Bash denial", () => {
-    expect(deniedProgram("Bash: FOO=1 /usr/bin/curl x")).toBe("curl");
-    expect(deniedProgram("Edit: a.txt")).toBeUndefined();
+  it("shows at most 5 refusals, cut at 80 characters", () => {
+    const refusals = [...Array.from({ length: 7 }, (_, i) => `magick ${i} ${"x".repeat(100)}`), "magick 0 " + "x".repeat(100)].map((command) => ({ tool: "Bash", command, source: "gate" as const }));
+    const shown = gateDenied(refusals);
+    expect(shown).toHaveLength(5);
+    for (const s of shown) expect(s.length).toBeLessThanOrEqual(86);
+  });
+
+  it("splits a command into its parts, but not inside quotes", () => {
+    expect(commandParts("cd x && FOO=1 /usr/bin/npx y | awk z")).toEqual(["cd x", "FOO=1 /usr/bin/npx y", "awk z"]);
+    expect(commandParts(`awk 'BEGIN { print "; npx foo" }'`)).toEqual([`awk 'BEGIN { print "; npx foo" }'`]);
+    expect(commandParts('echo "a | magick b" \\; ls')).toEqual(['echo "a | magick b" \\; ls']);
+    expect(commandParts("a\nb")).toEqual(["a", "b"]);
+  });
+
+  it("names the program of a command", () => {
+    expect(commandProgram("FOO=1 /usr/bin/curl x")).toBe("curl");
+    expect(commandProgram("(magick a b)")).toBe("magick");
+    expect(commandProgram("FOO='a b' npx x")).toBe("npx");
+    expect(commandProgram("FOO=1")).toBeUndefined();
+  });
+
+  it("matches permission rules", () => {
+    expect(ruleAllows("Bash", "anything")).toBe(true);
+    expect(ruleAllows("Bash(*)", "anything")).toBe(true);
+    expect(ruleAllows("Bash(npx foo)", "npx foo")).toBe(true);
+    expect(ruleAllows("Bash(npx foo)", "npx foo x")).toBe(false);
+    expect(ruleAllows("Bash(npx *)", "npx foo x")).toBe(true);
+    expect(ruleAllows("Bash(npx *)", "npx")).toBe(true);
+    expect(ruleAllows("Bash(npx *)", "npxx foo")).toBe(false);
+    expect(ruleAllows("Bash(npx:*)", "npx foo")).toBe(true);
+    expect(ruleAllows("Bash(git push*)", "git push origin")).toBe(true);
+    expect(ruleAllows("Bash(npm run * build)", "npm run x build")).toBe(true);
+    expect(ruleAllows("Read", "npx foo")).toBe(false);
+    expect(ruleAllows("Edit(*)", "npx foo")).toBe(false);
+  });
+
+  const claude = (command: string, tool = "Bash") => ({ tool, command, source: "claude" as const });
+  const gate = (command: string) => ({ tool: "Bash", command, source: "gate" as const });
+  const rules = ["Bash(npx *)"];
+
+  it("excuses only a Claude refusal of VAR=value plus an allowed command", () => {
+    expect(excusedRefusal(claude("FOO=1 npx x"), rules)).toBe(true);
+    expect(excusedRefusal(gate("FOO=1 npx x"), rules)).toBe(false);
+    expect(excusedRefusal(claude("npx x"), rules)).toBe(false);
+    expect(excusedRefusal(claude("FOO=1 npx x"), undefined)).toBe(false);
+    expect(excusedRefusal(claude("FOO=1 npx x"), ["Bash(npm *)"])).toBe(false);
+    for (const c of ["FOO=1 npx x; rm y", "FOO=$(id) npx x", "FOO=1 npx x\nrm y", "FOO=1 npx x | sh", "FOO=1 npx `id`"]) expect(excusedRefusal(claude(c), rules)).toBe(false);
+    expect(excusedRefusal(claude("FOO=1 gh pr list"), ["Bash(gh *)"])).toBe(false);
+    expect(excusedRefusal(claude("FOO=1 magick a b"), ["Bash(magick *)"])).toBe(false);
+    expect(excusedRefusal(claude("FOO=1 git push"), ["Bash"])).toBe(false);
+    expect(excusedRefusal(claude(`FOO=1 npx ${"x".repeat(4000)}`.slice(0, 4000)), rules)).toBe(false);
+    expect(excusedRefusal(claude("FOO=1 npx x", "Edit"), rules)).toBe(false);
+  });
+
+  it("cuts a command in a reason at spaces only", () => {
+    expect(cutCommand("npx foo --flag")).toBe("npx foo --flag");
+    const long = `npx ${Array.from({ length: 60 }, (_, i) => `--option-${i}`).join(" ")}`;
+    const cut = cutCommand(long);
+    expect(cut.length).toBeLessThanOrEqual(200);
+    expect(cut.endsWith(" …")).toBe(true);
+    const words = cut.slice(0, -2).split(" ");
+    for (const w of words) expect(long.split(" ")).toContain(w);
+    expect(cutCommand(`/usr/local/bin/${"p".repeat(300)} a`)).toBe("a long command");
+    expect(cutCommand(`/usr/local/bin/${"p".repeat(300)}/npx a`)).toBe("npx …");
+    expect(cutCommand("x".repeat(500))).toBe("a long command");
+    expect(cutCommand("npx\u0001\tfoo")).toBe("npx foo");
   });
 
   it("does not follow a symlink for the log, and reads only its start", () => {
@@ -174,87 +242,140 @@ describe("refusals", () => {
     rmSync(log);
     writeFileSync(log, "magick a b\n".repeat(20_000));
     const got = readGateRefusals(log);
-    expect(got).toEqual(["Bash: magick a b"]);
+    expect(got).toEqual([gate("magick a b")]);
     rmSync(log);
     mkdirSync(log);
     expect(readGateRefusals(log)).toEqual([]);
   });
 
+  it("drops the cut last line of a log longer than 64 KiB", () => {
+    const log = join(tmp, "log");
+    writeFileSync(log, `magick first\n${"x".repeat(70_000)}`);
+    expect(readGateRefusals(log)).toEqual([gate("magick first")]);
+  });
+
+  const marked = (output: string, extra: Partial<Parameters<typeof refusedCommand>[0]> = {}) => refusedCommand({ output, agent: "claude", ...extra });
+
   it("finds the marker only at the start of a line", () => {
-    expect(refusedCommand({ output: "done\nREFUSED_COMMAND: magick a.jpg a.png\n" })).toBe("magick a.jpg a.png");
-    expect(refusedCommand({ output: "REFUSED_COMMAND: `cwebp a b`" })).toBe("cwebp a b");
-    expect(refusedCommand({ output: "end your answer with the line `REFUSED_COMMAND: x`" })).toBeUndefined();
-    expect(refusedCommand({ output: "REFUSED_COMMAND: <the command>" })).toBeUndefined();
-    expect(refusedCommand({ output: `REFUSED_COMMAND: ${"x".repeat(300)}` })).toHaveLength(120);
+    const r = [gate("magick a.jpg a.png"), gate("cwebp a b")];
+    expect(marked("done\nREFUSED_COMMAND: magick a.jpg a.png\n", { refusals: r })).toBe("magick a.jpg a.png");
+    expect(marked("REFUSED_COMMAND: `cwebp a b`", { refusals: r })).toBe("cwebp a b");
+    expect(marked("end your answer with the line `REFUSED_COMMAND: x`", { refusals: [claude("curl x")] })).toBeUndefined();
+    expect(marked("REFUSED_COMMAND: <the command>", { refusals: [claude("curl x")] })).toBeUndefined();
+    expect(refusedCommand({ output: `REFUSED_COMMAND: ${"x".repeat(300)}`, agent: "codex" })).toHaveLength(300);
   });
 
   it.each(["", "   ", "none", "NONE", "`none`.", "`none.`", "none .", "n/a", "N/A.", "-", "Nothing.", "none\r\n"])("reads the marker value %j as no refusal", (value) => {
-    expect(refusedCommand({ output: `done\nREFUSED_COMMAND: ${value}` })).toBeUndefined();
+    expect(refusedCommand({ output: `done\nREFUSED_COMMAND: ${value}`, agent: "codex" })).toBeUndefined();
+    expect(marked(`done\nREFUSED_COMMAND: ${value}`, { refusals: [claude("curl x")] })).toBeUndefined();
   });
 
   it("does not take a command that only looks like \"none\" for no refusal", () => {
-    expect(refusedCommand({ output: "REFUSED_COMMAND: magick" })).toBe("magick");
-    expect(refusedCommand({ output: "REFUSED_COMMAND: none-tool x" })).toBe("none-tool x");
-    expect(refusedCommand({ output: "REFUSED_COMMAND: nothing-to-do.sh" })).toBe("nothing-to-do.sh");
+    expect(refusedCommand({ output: "REFUSED_COMMAND: magick", agent: "codex" })).toBe("magick");
+    expect(refusedCommand({ output: "REFUSED_COMMAND: none-tool x", agent: "codex" })).toBe("none-tool x");
+    expect(refusedCommand({ output: "REFUSED_COMMAND: nothing-to-do.sh", agent: "codex" })).toBe("nothing-to-do.sh");
   });
 
   it("reads only the last marker line", () => {
-    expect(refusedCommand({ output: "Example:\nREFUSED_COMMAND: magick a b\nAll done.\nREFUSED_COMMAND: none" })).toBeUndefined();
-    expect(refusedCommand({ output: "REFUSED_COMMAND: none\r\nREFUSED_COMMAND: magick a b\r\n" })).toBe("magick a b");
-    // the same answer gives the same result when it is read again
-    expect(refusedCommand({ output: "REFUSED_COMMAND: none\nREFUSED_COMMAND: magick a b" })).toBe("magick a b");
+    const r = [gate("magick a b")];
+    expect(marked("Example:\nREFUSED_COMMAND: magick a b\nAll done.\nREFUSED_COMMAND: none")).toBeUndefined();
+    expect(marked("REFUSED_COMMAND: none\r\nREFUSED_COMMAND: magick a b\r\n", { refusals: r })).toBe("magick a b");
+    expect(marked("REFUSED_COMMAND: none\nREFUSED_COMMAND: magick a b", { refusals: r })).toBe("magick a b");
   });
 
-  it("still looks at the denials when the marker names nothing", () => {
-    expect(refusedCommand({ output: "REFUSED_COMMAND: none", denied: ["Bash: magick x y"] })).toBe("magick x y");
-    expect(refusedCommand({ output: "REFUSED_COMMAND: none", denied: ["Bash: curl x"], earlierDenied: ["Bash: curl y"] })).toBe("curl x");
+  it("still stops on an image refusal when the marker names nothing", () => {
+    expect(marked("REFUSED_COMMAND: none", { refusals: [gate("magick x y")] })).toBe("magick x y");
+    expect(marked("REFUSED_COMMAND: none", { refusals: [claude("curl x")] })).toBeUndefined();
   });
 
-  it("finds an image-tool denial, and a program refused on the earlier visit", () => {
-    expect(refusedCommand({ output: "ok", denied: ["Bash: magick /etc/hosts out.png"] })).toBe("magick /etc/hosts out.png");
-    expect(refusedCommand({ output: "ok", denied: ["Bash: curl x"] })).toBeUndefined();
-    expect(refusedCommand({ output: "ok", denied: ["Bash: curl x"], earlierDenied: ["Bash: A=1 curl y"] })).toBe("curl x");
-    expect(refusedCommand({ output: "ok", denied: ["Bash: curl x"], earlierDenied: ["Bash: wget y", "Edit: curl"] })).toBeUndefined();
-    expect(refusedCommand({ output: "ok", denied: ["Edit: magick"] })).toBeUndefined();
+  it("Claude: stops on an image-tool refusal without a marker, and on nothing else", () => {
+    expect(marked("ok", { refusals: [gate("magick /etc/hosts out.png")] })).toBe("magick /etc/hosts out.png");
+    expect(marked("ok", { refusals: [claude("cd a && magick b c")] })).toBe("cd a && magick b c");
+    expect(marked("ok", { refusals: [claude("curl x")] })).toBeUndefined();
+    expect(marked("ok", { refusals: [claude("curl x"), claude("curl y")] })).toBeUndefined();
+    expect(marked("ok", { refusals: [claude("magick", "Edit")] })).toBeUndefined();
+    // a quoted word is not a program
+    expect(marked("ok", { refusals: [claude(`awk 'BEGIN { print "; magick x" }'`)] })).toBeUndefined();
+  });
+
+  it("Claude: a marker stops only with a real refusal of the same program", () => {
+    expect(marked("REFUSED_COMMAND: npx foo", { refusals: [claude("awk x")] })).toBeUndefined();
+    expect(marked("REFUSED_COMMAND: npx foo", { refusals: [] })).toBeUndefined();
+    expect(marked("REFUSED_COMMAND: npx foo", { refusals: [claude("cd a && npx bar")] })).toBe("cd a && npx bar");
+    expect(marked("REFUSED_COMMAND: npx foo", { refusals: [claude(`awk 'BEGIN { print "; npx foo" }'`)] })).toBeUndefined();
+    expect(marked("REFUSED_COMMAND: npx foo", { refusals: [claude("npx", "Edit"), claude("npx foo", "Read")] })).toBeUndefined();
+  });
+
+  it("Claude: an exact match keeps quoted spaces, so two refusals that differ only in them are told apart", () => {
+    const refusals = [claude('npx tool "a  b"'), claude('npx tool "a b"')];
+    expect(marked('REFUSED_COMMAND: npx tool "a b"', { refusals })).toBe('npx tool "a b"');
+    expect(marked('REFUSED_COMMAND: npx tool "a  b"', { refusals })).toBe('npx tool "a  b"');
+    expect(marked('REFUSED_COMMAND: `npx tool "a b"`', { refusals })).toBe('npx tool "a b"');
+  });
+
+  it("Claude: prefers the same command, and tells long commands apart", () => {
+    expect(marked("REFUSED_COMMAND: npx b", { refusals: [claude("npx a"), claude("npx b")] })).toBe("npx b");
+    const prefix = `npx ${"p".repeat(90)}`;
+    const six = Array.from({ length: 6 }, (_, i) => claude(`${prefix} ${i}`));
+    expect(marked(`REFUSED_COMMAND: ${prefix} 5`, { refusals: six })).toBe(`${prefix} 5`);
+  });
+
+  it("Claude: a refusal of VAR=value plus an allowed command is excused, a gate refusal is not", () => {
+    const o = { refusals: [claude("FOO=1 npx foo")], allowRules: rules };
+    expect(marked("REFUSED_COMMAND: npx foo", o)).toBeUndefined();
+    expect(marked("REFUSED_COMMAND: npx foo", { ...o, allowRules: undefined })).toBe("FOO=1 npx foo");
+    expect(marked("REFUSED_COMMAND: npx foo", { refusals: [gate("FOO=1 npx foo")], allowRules: rules })).toBe("FOO=1 npx foo");
+  });
+
+  it("Codex: the marker alone stops, nothing else does", () => {
+    expect(refusedCommand({ output: "REFUSED_COMMAND: npx foo", agent: "codex" })).toBe("npx foo");
+    expect(refusedCommand({ output: "REFUSED_COMMAND: npx foo", agent: "codex", refusals: [claude("npx foo --x")] })).toBe("npx foo --x");
+    expect(refusedCommand({ output: "ok", agent: "codex", refusals: [gate("magick a b")] })).toBeUndefined();
   });
 
   it("explains in plain words", () => {
-    expect(refusedCommandReason("implement", "magick a b")).toBe('step "implement" needs a command that is not allowed: magick a b. Install the tool or allow the command in the flow, then resume the run.');
+    expect(refusedCommandReason("implement", "magick a b")).toBe('step "implement" is blocked by a refused command: magick a b. Allow it in the flow or install the tool, then resume the run.');
   });
 
   const step = (allow = true) => ({ id: "s", type: "claude", prompt: "x", ...(allow ? { allow_commands: ["images"] } : {}) }) as unknown as ClaudeStep;
-  const engine = (history: { id: string; denied?: string[] }[] = []) => ({ summary: { history } as never, log: () => {} });
+  const engine = () => ({ log: () => {} });
   const ok = { ok: true, output: "done" };
 
-  it("turns an ok answer with a marker or an image refusal into a stop", () => {
-    const marked = refusedCommandStop(step(), { prefix: "" }, engine(), { ...ok, output: "REFUSED_COMMAND: cwebp a" });
-    expect(marked).toMatchObject({ ok: false, refusedCommand: "cwebp a" });
-    expect(marked.error).toContain("cwebp a");
-    expect(refusedCommandStop(step(), { prefix: "" }, engine(), { ...ok, denied: ["Bash: magick /etc/hosts o"] }).refusedCommand).toBe("magick /etc/hosts o");
+  it("turns an ok answer with a real refusal into a stop", () => {
+    const res = refusedCommandStop(step(), engine(), { ...ok, output: "REFUSED_COMMAND: cwebp a", refusals: [gate("cwebp a")] }, "claude");
+    expect(res).toMatchObject({ ok: false, refusedCommand: "cwebp a" });
+    expect(res.error).toContain("cwebp a");
+    expect(refusedCommandStop(step(), engine(), { ...ok, refusals: [gate("magick /etc/hosts o")] }, "claude").refusedCommand).toBe("magick /etc/hosts o");
+    expect(refusedCommandStop(step(), engine(), { ...ok, output: "REFUSED_COMMAND: cwebp a" }, "codex").refusedCommand).toBe("cwebp a");
+  });
+
+  it("uses the rules the session was given", () => {
+    const res = { ...ok, output: "REFUSED_COMMAND: npx foo", refusals: [claude("FOO=1 npx foo")] };
+    expect(refusedCommandStop(step(), engine(), { ...res, allowRules: rules }, "claude")).toEqual({ ...res, allowRules: rules });
+    expect(refusedCommandStop(step(), engine(), res, "claude").refusedCommand).toBe("FOO=1 npx foo");
   });
 
   it("does not stop a finished step that says nothing was refused", () => {
     for (const marker of ["REFUSED_COMMAND: none", "REFUSED_COMMAND:", "REFUSED_COMMAND: `none`."]) {
       const res = { ...ok, output: `done\n${marker}` };
-      expect(refusedCommandStop(step(), { prefix: "" }, engine(), res)).toBe(res);
+      expect(refusedCommandStop(step(), engine(), res, "codex")).toBe(res);
     }
-    expect(refusedCommandStop(step(), { prefix: "" }, engine(), { ...ok, output: "REFUSED_COMMAND: magick" })).toMatchObject({ ok: false, refusedCommand: "magick" });
+    expect(refusedCommandStop(step(), engine(), { ...ok, output: "REFUSED_COMMAND: magick" }, "codex")).toMatchObject({ ok: false, refusedCommand: "magick" });
   });
 
-  it("uses the latest earlier record of the same step, scoped by prefix", () => {
-    const history = [{ id: "sub/s", denied: ["Bash: curl a"] }];
-    expect(refusedCommandStop(step(), { prefix: "sub/" }, engine(history), { ...ok, denied: ["Bash: curl b"] }).refusedCommand).toBe("curl b");
-    expect(refusedCommandStop(step(), { prefix: "" }, engine(history), { ...ok, denied: ["Bash: curl b"] }).refusedCommand).toBeUndefined();
+  it("does not stop on a program refused again without a marker", () => {
+    const res = { ...ok, refusals: [claude("curl b")] };
+    expect(refusedCommandStop(step(), engine(), res, "claude")).toBe(res);
   });
 
   it("leaves other results alone", () => {
-    const res = { ...ok, output: "REFUSED_COMMAND: x" };
-    expect(refusedCommandStop(step(false), { prefix: "" }, engine(), res)).toBe(res);
+    const res = { ...ok, output: "REFUSED_COMMAND: x", refusals: [gate("x")] };
+    expect(refusedCommandStop(step(false), engine(), res, "claude")).toBe(res);
     for (const r of [{ ...res, limited: true }, { ...res, held: "abc" }, { ...res, error: "timed out after 5s" }]) {
-      expect(refusedCommandStop(step(), { prefix: "" }, engine(), r)).toBe(r);
+      expect(refusedCommandStop(step(), engine(), r, "claude")).toBe(r);
     }
     const aborted = { ...engine(), signal: AbortSignal.abort() };
-    expect(refusedCommandStop(step(), { prefix: "" }, aborted, res)).toBe(res);
+    expect(refusedCommandStop(step(), aborted, res, "claude")).toBe(res);
   });
 });
 

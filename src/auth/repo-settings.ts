@@ -1,13 +1,14 @@
 import { z } from "zod";
+import { MAX_RELEASE_TAG_PATTERN, releaseTagProblem } from "../release/tag-name.js";
 import { githubNameOf, RepoError } from "./repo-url.js";
 
 /**
  * Per-repository settings an admin sets. They are stored and shown, and runs do not use them yet. The exceptions are
- * `pushRemote` (a local repository only: the engine passes it to steps as `$FACTORY_LOCAL_PUSH`), `questions` (the engine passes `questions.decide_technical` to every step as `$FACTORY_DECIDE_TECHNICAL`) and
+ * `pushRemote` (a local repository only: the engine passes it to steps as `$FACTORY_LOCAL_PUSH`), `release_tag` (a local repository only for now: `$FACTORY_RELEASE_TAG`, read by `tools/release-tag`), `questions` (the engine passes `questions.decide_technical` to every step as `$FACTORY_DECIDE_TECHNICAL`) and
  * `releaseRecipe`: `tools/release-build` reads it through `findReleaseRecipe` in `src/release/recipe.ts` when the commit has
  * no `.factory/release-build.yaml`. `kind: "skill-library"` marks a repository the skill-write flow may publish to: `skillLibraryFor`
  * decides it for a run (src/engine/runner.ts), and it allows the second push to a protected branch (see guards.ts). `services: "none"` closes the
- * repository to every service account (#869): `checkServiceRepos` in src/server/service-requests.ts refuses their requests about it. `bot_prs` is read by the GitHub watch at check time (src/bot-prs.ts).Nothing under `auth/` may import `release/recipe.ts` (it imports `auth/repos.ts`: a cycle).
+ * repository to every service account (#869): `checkServiceRepos` in src/server/service-requests.ts refuses their requests about it. `bot_prs` is read by the GitHub watch at check time (src/bot-prs.ts). Nothing under `auth/` may import `release/recipe.ts` (it imports `auth/repos.ts`: a cycle).
  */
 export const MAX_BRANCH = 200;
 export const MAX_RECIPE_TEXT = 16_384;
@@ -50,6 +51,7 @@ export const RepoSettingsSchema = z
     mainBranch: z.string().refine(validBranchName),
     developBranch: z.string().refine(validBranchName),
     releaseRecipe: z.string().min(1).max(MAX_RECIPE_TEXT).refine((t) => t.trim() !== "" && !RECIPE_CONTROL.test(t)),
+    release_tag: z.string().min(1).max(MAX_RELEASE_TAG_PATTERN).refine((p) => releaseTagProblem(p) === undefined),
     questions: z.object({ decide_technical: z.boolean() }).strict(),
     kind: z.literal("skill-library"),
     pushRemote: z.literal(true),
@@ -63,7 +65,7 @@ export const RepoSettingsSchema = z
 export type RepoSettings = z.infer<typeof RepoSettingsSchema>;
 
 const bad = (message: string) => new RepoError("bad-settings", message);
-const KEYS = ["testCommand", "docs", "protectedBranches", "mainBranch", "developBranch", "releaseRecipe", "questions", "kind", "pushRemote", "services", "bot_prs"];
+const KEYS = ["testCommand", "docs", "protectedBranches", "mainBranch", "developBranch", "releaseRecipe", "release_tag", "questions", "kind", "pushRemote", "services", "bot_prs"];
 const PATTERN_HELP = '"*" matches any text, "?" one character';
 const shown = (t: string) => JSON.stringify(t.replace(CONTROL_G, "?").slice(0, 80));
 const CONTROL_G = /[\u0000-\u001f\u007f-\u009f]/g;
@@ -119,6 +121,13 @@ export function checkRepoSettings(input: unknown): RepoSettings {
     if (RECIPE_CONTROL.test(t)) throw bad("releaseRecipe may not hold control characters (tabs and line breaks are fine)");
     if (t.length > MAX_RECIPE_TEXT) throw bad(`releaseRecipe must be at most ${MAX_RECIPE_TEXT} characters`);
     if (t.trim()) out.releaseRecipe = t;
+  }
+  if (o.release_tag !== undefined && o.release_tag !== null) {
+    if (typeof o.release_tag !== "string") throw bad("release_tag must be text");
+    const t = o.release_tag.trim();
+    const problem = t ? releaseTagProblem(t) : undefined;
+    if (problem) throw bad(`release_tag ${problem}`);
+    if (t) out.release_tag = t;
   }
   const q = o.questions;
   if (q !== undefined && q !== null) {

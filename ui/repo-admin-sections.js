@@ -80,7 +80,7 @@ function runSettings(ctx) {
           { label: "Bot pull requests", value: s.bot_prs === "close" ? "Close" : s.bot_prs === "keep" ? "Keep" : "Ask" },
         ] }),
         readOnly ? null : h("div", { class: "row" },
-          h("button", { "data-action": "run-settings", onClick: editSettings(ctx, "run-settings", ["kind", "testCommand", "docs", "decideTechnical", "servicesNone", "botPrs",...(pushable ? ["pushRemote"] : [])], "Run settings") }, "Edit")),
+          h("button", { "data-action": "run-settings", onClick: editSettings(ctx, "run-settings", ["kind", "testCommand", "docs", "decideTechnical", "servicesNone", "botPrs", ...(pushable ? ["pushRemote"] : [])], "Run settings") }, "Edit")),
       ]
       : unavailable("The settings"),
     h("div", { class: "field mt-6" },
@@ -104,6 +104,18 @@ function releaseRecipe(ctx) {
     h("small", {}, "A .factory/release-build.yaml in the built commit wins over this."),
     readOnly ? null : h("div", { class: "row" },
       h("button", { "data-action": "release-recipe", onClick: editSettings(ctx, "release-recipe", ["releaseRecipe"], "Release recipe") }, "Edit")),
+  ];
+}
+
+function releaseTag(ctx) {
+  const { repo, readOnly } = ctx;
+  const s = repo.settings;
+  if (!s) return unavailable("The settings");
+  return [
+    h("p", { class: "mono" }, s.release_tag || "release-{date} (default)"),
+    h("small", {}, "The name of each release tag. A taken name is never moved: the next number is used."),
+    readOnly ? null : h("div", { class: "row" },
+      h("button", { "data-action": "release-tag", onClick: editSettings(ctx, "release-tag", ["release_tag"], "Release tag") }, "Edit")),
   ];
 }
 
@@ -166,6 +178,7 @@ export function adminSections(base) {
     { id: "branches", title: "Branches", show, draw: branches },
     { id: "run-settings", title: "Run settings", show, draw: runSettings },
     { id: "release-recipe", title: "Release recipe", show, draw: releaseRecipe },
+    { id: "release-tag", title: "Release tag", show, draw: releaseTag },
     { id: "watchers", title: "Watchers", show, draw: watchers },
   ];
   return base.flatMap((s, i) => (i === at ? [...added, { ...s, draw: (ctx) => [s.draw(ctx), transfer(ctx)] }] : [s]));

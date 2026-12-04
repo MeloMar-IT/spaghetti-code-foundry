@@ -932,7 +932,8 @@ export class Watcher {
     const { flow } = loadFlow(this.flowName(), this.d.repo);
     const runId = this.queue({
       kind: "run", flow, repo: this.d.repo, task: this.cfg.task ?? "",
-      vars: { ...this.cfg.vars, github_repo: this.repo, chore_watcher: this.cfg.id, ...(choreDay ? { chore_day: choreDay } : {}) },
+      // chore_timezone: the day in a release tag is the watcher's day (tools/release-tag)
+      vars: { ...this.cfg.vars, github_repo: this.repo, chore_watcher: this.cfg.id, ...(choreDay ? { chore_day: choreDay } : {}), ...(this.cfg.timezone ? { chore_timezone: this.cfg.timezone } : {}) },
     }, { lockKey, source: `watcher ${this.cfg.id} schedule` });
     this.act(`scheduled chore → run ${runId}`);
   }

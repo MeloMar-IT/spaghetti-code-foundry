@@ -552,17 +552,27 @@ one of two named sets of extra commands in its flow file, with `allow_commands` 
 The gate is defence in depth, not a sandbox. The operating-system sandbox and Claude's permission rules remain the
 real limit.
 
-**A refused command stops the run.** When a step needs a command it may not run, the run stops once, as needs you, and
-the reason names the command, for example `needs a command that is not allowed: magick photo.jpg photo.png`. The step is
-not retried by its `on_failure` branch. The agent is asked to end its answer with the line `REFUSED_COMMAND: <the command>`
-when it cannot finish a part of the issue without it, and to leave the line out when nothing was refused. Only the last
-such line counts. A value of `none`, `n/a`, `-`, `nothing` or an empty value means nothing was refused and does not stop
-the run. A refused image-tool call stops the run even when the agent does not write that line. A stop from a sub-flow stops the parent run too.
+**A refused command stops the run only when it blocked the work.** The agent is asked to end its answer with the line
+`REFUSED_COMMAND: <the command>` when it cannot finish a part of the issue without that command, and to leave the line
+out when nothing was refused. Only the last such line counts. A value of `none`, `n/a`, `-`, `nothing` or an empty value
+means nothing was refused.
+
+- **Claude Code:** the line stops the run only when that command, or the same program, really was refused. A refused
+  image-tool call stops the run even without the line.
+- **Codex:** the line alone stops the run.
+- A refusal the agent worked around does not stop the run, also when it happens again in a later visit. It stays listed
+  as blocked on the step.
+- Claude Code refuses `NAME=value command` even when `command` is allowed. Such a refusal of an allowed command does
+  not count. Commands with `;`, `|`, `&&`, `$` and the like, `gh` and the image tools are always counted.
+
+A run that stops waits as needs you, and the reason names the command, for example
+`step "implement" is blocked by a refused command: magick photo.jpg photo.png. Allow it in the flow or install the tool, then resume the run.`
+A long command is shortened at a space. The step is not retried by its `on_failure` branch, and a stop from a sub-flow
+stops the parent run too.
 
 To go on, first fix the cause: install the tool, or, in a custom flow, add the set the step needs to `allow_commands`
 and save the flow. Then **Retry from the failing step** on the run's page, or `scf resume <run>`. The step runs again
-from its first visit. A refused command that is not an image tool stops the run only when the same program is refused
-again on a later visit of the step (for example a fix loop).
+from its first visit. A run keeps the copy of the flow it started with, so a change to a flow file reaches new runs only.
 
 **Check the image tools.** `scf doctor` lists `magick`, `sips`, `cwebp`, `dwebp`, `pngquant` and `qlmanage` as installed
 or missing (`sips` and `qlmanage` only on macOS). On macOS install the missing ones with
@@ -1234,7 +1244,7 @@ When a story is set to `go`, the gitflow flow (`issue-gitflow`) does this:
 3. **Merge into develop.** After the tests and the review pass, the feature is merged into `develop` in your folder. The Foundry never pushes into a branch that is checked out in your folder. It moves `develop` only when `develop` has not moved since the run cloned it; if it has, the run merges again with the newer `develop`. If `develop` is the branch you have checked out, the files are updated only when your folder is clean.
 4. **Paused by your work.** If `develop` is checked out with uncommitted changes, or with files the update would replace, the run waits without holding a slot, and it merges again by itself when the way is clear. Commit, stash or move the changes, or switch branch. Your uncommitted work is never overwritten.
 5. **Release.** A feature does not touch `main`. A local project has no release pull request. The daily release check (`release-daily`, 17:00) runs the tests and the build on `develop`. When they pass, it waits under **Needs you** (Simple: **What you need to do**) with **Make this version final**. The card lists the finished stories in plain words.
-   - **Make this version final** merges the tested `develop` into `main` in your folder (no fast-forward), adds the tag `release-<date>` (`-2`, `-3` when the name is taken), and closes the stories that went in. Each story gets a comment with the tag.
+   - **Make this version final** merges the tested `develop` into `main` in your folder (no fast-forward), adds the tag named by the release tag scheme (see "Release tag names" below), and closes the stories that went in. Each story gets a comment with the tag.
    - If the project has a release recipe (`.factory/release-build.yaml`), the release files are kept in `<data folder>/releases/<name>/<tag>/`. No GitHub release is made.
    - **Not yet** keeps everything on `develop`. A reason is optional; it is posted on each story. The next daily check asks again.
    - If the checks fail, nothing is asked. A run that stopped midway finishes the tag, the story closing or the release files when you resume it; it never merges twice.
@@ -1245,6 +1255,17 @@ A hotfix label does not apply to a local project: the story is built as a featur
 The report of a finished story names the commit (its short hash) and says that it is in `develop` in your folder.
 
 **Also push to the remote** (a setting, off by default). It is shown only when your folder has a git remote. When it is on, the Foundry runs a plain `git push` of `develop` from your folder after each merge. No GitHub API is used. Nothing is pushed until you press **Yes, publish** (#796): the step shows the remote and its address (without any sign-in), the develop and main branches and the tags that go along, and it says that the push goes on by itself after each merge until you turn it off. **Cancel** leaves everything local and the setting off. The server checks the confirmation itself: the setting cannot be turned on by a plain settings change (409), and a confirmation is single-use, expires after 10 minutes and is refused when the remotes or the branch names changed since the check. Turning it off needs no confirmation. If the push fails, the report says why, with any sign-in removed from the text, and the merge in your folder stays.
+
+### Release tag names
+
+Every release tag the Foundry makes follows one naming scheme, so tags are predictable and never match a version pattern that starts your own package publishing.
+
+- **Default.** `release-{date}`, where `{date}` is the day in the watcher's time zone (`YYYY-MM-DD`): `release-2026-12-02`. A second release on the same day gets `release-2026-12-02-2`, then `-3`, and so on.
+- **A taken name is never reused, moved or deleted.** The next free `-N` is picked, so an old tag stays where it is.
+- **`release_tag` setting** (per repository, a local project for now; **Settings → Release tag**). The pattern may use `{date}` and `{n}` (each at most once). With `{n}`, the number is put where you write it; without it, the second and later names get `-2`, `-3`. Without the setting, the default applies.
+- **Refused on save:** a pattern longer than 60 characters, control characters, any other `{…}` text, a name that is not a valid git tag name, `HEAD`, and any name that starts with `v` followed by a version (`v1.2.3`-like, which the glob `v*.*.*` matches).
+
+Examples: `release-{date}` gives `release-2026-12-02`; `rel-{date}-{n}` gives `rel-2026-12-02-1`, `rel-2026-12-02-2`.
 
 ### Commits for story changes
 
@@ -1721,6 +1742,13 @@ and End to move between the tabs.
 conversation: what it said, each command it ran and the output, and the final result. The
 label next to the step name shows which agent and model ran it (here Claude on Haiku wrote the
 code, and Codex reviewed it).
+
+Above the timeline, one line counts the test runs of the whole run: **Full test suites: 2 · waited
+18 min for test slots in all**. The first number is how many full test suites ran (a run of the
+complete suite, not a tier below it and not a reused pass); the second is the total time the steps
+waited for a test slot, left out of their time limits. A run that was not recorded from its start,
+was resumed, or has a step whose test runs could not be recorded says **Full test suites: not
+known** and **wait for test slots: not known**. Zero is never shown for an unknown count.
 
 ![Details › Steps: the timeline of a change, with an agent step open](images/run-steps.png)
 
@@ -4961,6 +4989,16 @@ flowchart LR
     `mvn verify -DskipTests` or `ruff`. Empty or `off` turns them off. When no command is found, the
     log says so in one line and the story goes on. Checks that already fail on the untouched code
     are switched off for that story, and the log says why.
+  - **Flow check** (`flow_check`, default `yes`): when a story changes flow files, the static
+    check of #1058 runs on them after each agent change, before the static checks, and lists the
+    warnings in one short block (at most 15 rows; the rest is named by a count). Flow files are
+    `.claude-factory/flows/*.yaml`, and in the Foundry's own repository also `flows/` and `blocks/`,
+    which are generated into a temporary folder first. Warnings never stop a story. A file that
+    cannot be checked (a link, a file over 1 MB, or one that is not a valid flow) is named as not
+    checked, and the full suite runs. When the check cannot run at all, the full suite runs and the
+    log says why in one line. `no` turns it off, and so does `flow_check: no` in
+    `.claude-factory/config.yaml`. The check does not depend on the test runner. `issue-code-daily`
+    says in one line that it has no flow check.
   - **Quick tests** (`quick_test_cmd`): the tests inside a story, in every fix loop, in the
     re-tests of fixed tests and before the merge (`pretest_tests`). For example only the tests the
     change touches (`npx vitest run --changed --passWithNoTests`). Empty or `off` uses the full
@@ -5040,6 +5078,10 @@ flowchart LR
   for a test slot`. If the step still ends on its limit, the message says that it waited, and whether
   the wait counted: `timed out (waited 18 min for a test slot, which did not count)`. A read-only Codex
   session cannot write the record of its wait, so its limit counts every second.
+- **The run page counts the full suites.** Every test run records whether it ran the full suite or a
+  tier below it, and the run page's timeline shows the number of full suites and the total wait
+  for test slots (see **Steps** above). A read-only Codex step cannot write that record, so a run
+  with such a step with the test gate shows "not known" for both numbers.
 - **Tests an agent starts itself count too.** In an agent step, `npm`/`pnpm`/`yarn`/`bun` test
   scripts, `npx vitest` (and jest, mocha, playwright …), `pytest`, `python -m pytest`, `gradle`/`mvn`
   test, check, build or verify, and `go test`/`cargo test` go through the same test slots and run at
@@ -6548,7 +6590,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `DELETE /api/repos/:id` | yes | yes | admin | remove your repository and its stored token or key |
 | `DELETE /api/repos/:owner/:name` | yes | yes | admin | remove a GitHub repository by name (old form) |
 | `GET /api/admin/repos` | yes | no | admin | the repositories of all accounts, with their settings and autonomy level |
-| `PUT /api/admin/repos/:id/settings` | yes | no | secret | set the test command, docs, protected branches, branch names, release-build recipe (`releaseRecipe`, YAML text up to 16384 characters, checked like `.factory/release-build.yaml`) and the decide-technical-questions switch (`questions: { decide_technical: boolean }`, on unless `false`) of a repository; writes an audit line. It cannot turn `pushRemote` on (409): that is the owner's Yes, publish (`POST repos/:id/publish-remote`); keeping it on and turning it off work |
+| `PUT /api/admin/repos/:id/settings` | yes | no | secret | set the test command, docs, protected branches, branch names, release-build recipe (`releaseRecipe`, YAML text up to 16384 characters, checked like `.factory/release-build.yaml`), the release tag pattern (`release_tag`, e.g. `release-{date}`; `{date}` and `{n}`; no v1.2.3-like names) and the decide-technical-questions switch (`questions: { decide_technical: boolean }`, on unless `false`) of a repository; writes an audit line. It cannot turn `pushRemote` on (409): that is the owner's Yes, publish (`POST repos/:id/publish-remote`); keeping it on and turning it off work |
 | `GET /api/admin/repos/:id/budget` | yes | no | admin | the daily spending cap of a repository, the Simple default, the cap in effect and today's spend |
 | `PUT /api/admin/repos/:id/budget` | yes | no | admin | set (a number above 0) or clear (null) the daily spending cap of a repository; writes an audit line |
 | `PUT /api/admin/repos/:id/workspace` | yes | no | admin | set the workspace of a repository (`workspace`: an id from `workspaces` in config.yaml or from a plugin; `null` or `default` puts it back in the default workspace); writes an audit line |
@@ -6634,6 +6676,58 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/help/export` | yes | yes | inbox | all your Ask Foundry conversations with their messages, as one JSON document to keep (also the archived ones; not the deleted ones); only your own, for an admin too; writes an audit line without any text of a conversation |
 | `GET /api/help/usage` | yes | no | admin | Ask Foundry for administrators: whether it is on, the provider and model that answer (or why none can), the limits, the rollout stage (off, paused, administrators, pilot, everyone), what runs and waits now, turns, failures, cost and tokens per account and day, and the quality numbers (daily counts of answers, failures, limits, sources, votes and latency buckets, with no account); no question and no answer |
 
+
+### Risky paths and chain tests
+
+A repository can mark its risky areas in `.claude-factory/config.yaml`. An area names the folders or
+files it covers and the test files (chain tests) that must really run when a change touches it:
+
+```yaml
+risky_paths:
+  - name: queue
+    paths: [src/queue/]
+    chain_tests: [tests/repo-watchers-run.test.ts]
+```
+
+- `name` is lowercase letters, digits and `-` (40 characters at most), and unique.
+- `paths` are repository paths (a prefix may end in `/`). `chain_tests` are test files. An area has at
+  most 50 paths and 20 chain tests; a file has at most 30 areas.
+- A value that is unsafe (for example `..` or an absolute path), a duplicate name and an unknown field
+  are refused. The error names the field, never the value.
+- Without `risky_paths`, there are no risky areas: the check says `RISKY: none` and runs no test.
+
+The check is `tools/risky-check.mjs`. Run it in the top folder of the repository:
+`node tools/risky-check.mjs <run-dir> <slots-dir> <test-cmd>`. No flow calls it yet.
+
+**Which areas are required.** The areas are the union of the config at the story's base (the merge
+base with the develop, main or default branch), at `HEAD` and in the working tree. Removing an area or
+a chain test, even in an earlier commit of the story branch, does not remove it. An invalid config at
+the base or at `HEAD` fails the check; an invalid working-tree config does not pass it.
+
+**Which files changed.** Every file since the base counts: committed, staged, unstaged and untracked
+files. Renames are shown as a delete and an add, so moving a file out of a risky path counts.
+
+**What counts as proof.** A chain test passes only when a report written by this run names it, with at
+least one passed case and no failed case. An exit code of 0 alone, a file that exists, zero tests, all
+tests skipped, or a file the runner left out does not count. There is no "covered by the full suite".
+Vitest, Jest, pytest, Maven, Gradle and Go are handled. Go runs with `-count=1`, so a cached result
+cannot count. A runner that cannot give this proof ends with `RISKY: cannot-check`.
+
+**Time.** One deadline covers all the test-slot waits and test runs: `FACTORY_RISKY_CHECK_SEC`
+(seconds, 1 to 7200, default 3000). When no slot is free or the deadline ends, the check says
+`cannot-check`. This is not a failed test, so it does not start a code-fix round.
+
+**Report.** The check writes `risky-check.json` in the run folder after each result, so an interrupted
+run keeps the finished results. A rerun starts clean. If the report cannot be written and read back,
+the check does not print `RISKY: ok`.
+
+The last line of the output is one of these, with the exit code in brackets:
+
+- `RISKY: none` (0): no risky area is touched.
+- `RISKY: ok` (0): every required chain test has proof.
+- `RISKY: missing` (1): a required chain test has no proof from this run.
+- `RISKY: cannot-check` (3): the check could not give proof, for example no slot, the deadline ended,
+  or the runner cannot report it.
 
 ### Automatic skills
 
@@ -11017,7 +11111,7 @@ kept only when the run is current and the evidence agrees (a run that is out of 
 Foundry's own pages disagree about, is not offered). A proposal changes nothing. An older build refuses
 this key in `config.yaml`, so take it out before you go back.
 
-**Approved actions.** With `help.actions` on, a proposed resume, cancel, restart of a story or go for a story can be carried out through the
+**Approved actions.** With `help.actions` on, a proposed resume, cancel, restart of a story, go for a story or retry of a story with a hint can be carried out through the
 API (the rows of Ask Foundry in the permissions table in section 7). The server first makes a preview: the
 action, the run, what is now, what would change, the effect and whether it can be undone, and who may do
 it. It gives a confirmation that works once, for 5 minutes. Confirming checks again, at that moment: that
@@ -11049,12 +11143,22 @@ is read back in one of these words: the run went on from that step, the resume w
 did not start again from that step and is still as it was. Nothing is changed by picking a step; cancel the
 dialog to change nothing.
 
-**Story actions.** Ask Foundry can also act on a story (a GitHub issue, or a local story), with the actions **Restart the change** and **Give the change the go**. It offers them only for a story you may act on in **Your turn**: the owner of the story's watcher, or an administrator where the role allows it. Another account's story gets the answer "story not found", as for an unknown one.
+**Story actions.** Ask Foundry can also act on a story (a GitHub issue, or a local story), with the actions **Restart the change**, **Give the change the go** and **Retry the change with a hint**. It offers them only for a story you may act on in **Your turn**: the owner of the story's watcher, or an administrator where the role allows it. Another account's story gets the answer "story not found", as for an unknown one.
 
 - **Restart the change** removes the watcher's labels for a failed or needs-information story (by default `Factory_ERROR` and `Factory_needs_info`), so the watcher starts it again. It is refused when the story is closed, or when it has neither label.
 - **Give the change the go** adds the watcher's build label (by default `Factory_go`; `go` on a local story). It is refused for an epic, in the preview and again when you confirm, and for a closed story or one that already has the label.
+- **Retry the change with a hint** posts a hint you write as a comment on the story, then removes the watcher's failed label (by default `Factory_ERROR`), so the watcher starts the story again with the hint. The hint is the text you type in the preview, under **Write a hint**; the model never writes it. The comment is signed with your name, and it has the same text as a hint written on the run's page. The hint may be at most 60,000 characters and may not hold a Foundry marker. It is refused when the story is closed, a pull request, or has no failed label. A hint already on the story is not posted a second time, so a retry after a partial failure only removes the label. The read-back says whether the hint was posted and whether the label came off.
 
-Both work like the other approved actions: the preview names the story, what is now and what changes, and the confirmation works once for 5 minutes. The story's labels, state and kind are checked again at the confirmation; if any of them changed since the preview, the confirmation is refused as stale and nothing changes. The watcher uses its own GitHub sign-in only, never the server's login. The result is read back from the story, in one of these words: done, partly done (some labels changed, the rest did not), nothing changed, the story is gone, or could not be confirmed. Each confirmation is written to the audit log (`help-action`).
+Each action works like the other approved actions: the preview names the story, what is now and what changes, and the confirmation works once for 5 minutes. The story's labels, state and kind are checked again at the confirmation; if any of them changed since the preview, the confirmation is refused as stale and nothing changes. The watcher uses its own GitHub sign-in only, never the server's login. The result is read back from the story, in one of these words: done, partly done (some labels changed, the rest did not), nothing changed, the story is gone, or could not be confirmed. For **Retry the change with a hint** the result also says whether the hint was posted and whether the label was removed. Each confirmation is written to the audit log (`help-action`).
+
+**Filing a draft as a new story.** When an answer holds a draft (a title and a text you could use), Ask Foundry can file it as a new story with **File the draft as a new change**. It is offered only for a repository you may act on in **Your turn**, the same rule as the story actions; another account's repository gets "repository not found".
+
+- **You see it all first.** The review dialog shows the repository, then the title and the text exactly as they would be filed, in full. The server builds that text from the stored draft: secrets are removed, the markers of the Foundry are removed, and the title and the text are cut to their length limits. Nothing is created before you press **File it**. **Cancel** or Escape creates nothing.
+- **The story has no labels.** It is created without any label, so the watcher does not build it. Give it the go yourself with **Give the change the go** or by hand when you want it built. The text ends with the line "Drafted with Ask Foundry and filed after approval."
+- **Once only.** A draft is filed at most once. Pressing **File it** twice, or pressing it again after a failure, does not create a second story; the second press is refused as "this draft was filed already". The draft is marked as filed before the story is created, so a stop of the server in the middle does not file it again either.
+- **The watcher's own sign-in.** The story is created with the watcher's GitHub sign-in only, never the server's login. If the watcher is switched off, or more than one watcher looks after the repository, nothing is filed.
+- **If the draft or the repository changed.** A change since the preview (the watcher, its sign-in or the draft's text) is refused as stale, and nothing is created.
+- **The result.** When the story exists and was read back, the words say "The new story owner/name#N was filed" and give its link on GitHub (a local project gives the file under `.scf/stories`). To take it back, open the link and close the issue, or set the state to closed in the file. If the story was created but the server could not read it back, or did not find it, the words say so and give its address or file. If the server could not confirm whether a story was created at all, it says so and tells you to check the repository's stories. Such a draft is never filed a second time from Ask Foundry.
 
 **Reviewing a change in the drawer.** On a card that offers an action, press **Review the change**. The
 server prepares its preview, and a dialog shows six rows, in the server's words: **Action**, **Now**,

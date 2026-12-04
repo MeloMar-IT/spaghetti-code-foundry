@@ -167,7 +167,7 @@ function main() {
   const [root, log, tool, real, ...args] = process.argv.slice(2);
   const why = checkImageArgs(tool, args, process.cwd(), root);
   if (why) {
-    const line = `${tool} ${args.join(" ")}`.replace(/\s+/g, " ").slice(0, 80);
+    const line = `${tool} ${args.join(" ")}`.replace(/\s+/g, " ").slice(0, 4000);
     try {
       appendFileSync(log, `${line}\n`);
     } catch {

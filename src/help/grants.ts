@@ -14,7 +14,11 @@ export interface GrantBinding {
   index: number;
   /** The step the asker picked, for an action that takes one. */
   step?: string;
+  /** The sha256 of the text the asker typed, for an action that takes one (`textDigest`); the text is not kept. */
+  textDigest?: string;
 }
+
+export const textDigest = (text: string): string => createHash("sha256").update(text).digest("hex");
 
 export interface Grant extends GrantBinding {
   action: string;
@@ -26,10 +30,10 @@ export interface Grant extends GrantBinding {
 
 export type TakeResult = { ok: true; grant: Grant } | { ok: false; reason: "unknown" | "expired" | "mismatch" };
 
-/** The same action of the same reply, whatever step was picked. */
+/** The same action of the same reply, whatever step was picked or text typed. */
 const sameAction = (g: GrantBinding, b: GrantBinding): boolean => g.owner === b.owner && g.conversation === b.conversation && g.message === b.message && g.index === b.index;
 
-export const sameBinding = (g: GrantBinding, b: GrantBinding): boolean => sameAction(g, b) && g.step === b.step;
+export const sameBinding = (g: GrantBinding, b: GrantBinding): boolean => sameAction(g, b) && g.step === b.step && g.textDigest === b.textDigest;
 
 const hashOf = (token: string): string => createHash("sha256").update(token).digest("hex");
 

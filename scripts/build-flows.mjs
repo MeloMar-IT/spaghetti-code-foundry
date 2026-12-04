@@ -21,7 +21,11 @@ const swap = (text, from, to) => {
   return text.replace(from, () => to);
 };
 // How every test step runs the tests: in a test slot, under the silence watchdog (tools/test-env silence).
-const RUN_TESTS = 'node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?';
+// test-slot records the run for the run page: "full" for the whole suite (`$suite`, when the step set it), "below" for less.
+const RUN_TESTS = 'FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?';
+
+// A step that takes an earlier pass records that too (see TEST_RUNS_FILE in src/steps/slot-waits.ts).
+const MARK_REUSED = '[ -z "$FACTORY_TEST_SLOT_WAIT_DIR" ] || { echo reused >> "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs"; } 2>/dev/null || true';
 
 // How each variable of a shipped flow shows in a form (see var_info in docs/FLOW_AUTHORING.md). Shared by name.
 const RUN_SET = { set_by_run: true };
@@ -39,6 +43,7 @@ const VAR_INFO = {
   quick_test_cmd: { label: "Quick test command", help: "A faster command for the tests inside a story. Empty or off: the full test command. The full tests then normally run once, on the merge with develop; also before the change when this code was not tested yet, and when the quick tests cannot be used.", kind: "text" },
   static_check_cmd: { label: "Static check command", help: "Type check, lint or schema checks that run after every agent change, before the tests. auto: found from the project files (lint or typecheck script, go vet, cargo clippy, Gradle check, Maven verify, ruff). Empty or off: no static checks.", kind: "text" },
   build_cmd: { label: "Build command", help: "The command that builds the project. Empty: no build.", kind: "text" },
+  flow_check: { label: "Flow check", help: "When a story changes flow files (.claude-factory/flows, or flows/ and blocks/ of the Foundry itself), these flows are checked after each agent change and the warnings are listed. Warnings never stop a story. If the check cannot run, the full tests run. no = off.", kind: "yes_no" },
   test_silence_minutes: { label: "Test silence limit (minutes)", help: "A test run with no output for this long is stopped and run once more; a second silence fails the step. 0 = off.", kind: "number", min: 0, max: 720 },
   test_slots: { label: "Parallel test runs", help: "How many test runs may run at the same time on this machine.", kind: "number", min: 0 },
   verify_timeout_min: { label: "Check time limit (minutes)", help: "How long the full tests and build of the daily check may work, in minutes. The wait for a test slot does not count. At the limit they are stopped and the pull request stays a draft. 1 to 720.", kind: "number", min: 1, max: 720 },
@@ -966,6 +971,7 @@ write("issue-plan", {
     'cmd="$FACTORY_VAR_TEST_CMD"',
     'if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi',
     'if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi',
+    'suite="$cmd"',
     REPORT_DIR,
     'marker="{{run.dir}}/tests.marker"; touch "$marker"',
     'echo "\\$ $cmd"',
@@ -1016,6 +1022,7 @@ write("issue-plan", {
     'cmd="$FACTORY_VAR_TEST_CMD"',
     'if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi',
     'if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi',
+    'suite="$cmd"',
     REPORT_DIR,
     'marker="{{run.dir}}/tests.marker"; touch "$marker"',
     // tested-v2: only runs that check the tests really ran write here (see TESTED_DIR in src/self-update-tests.ts)
@@ -1029,6 +1036,7 @@ write("issue-plan", {
     'echo "\\$ $cmd"',
     'if [ -n "$key" ] && [ -f "$passed_dir/$key" ]; then',
     '  code=0; echo "not run again: this exact code already passed these tests ($(cat "$passed_dir/$key"))"',
+    '  ' + MARK_REUSED,
     '  echo; echo "=== summary ==="; echo "result: PASSED (already tested)" | tee "{{run.dir}}/last-tests.txt"',
     'else',
     '  ' + DOCKER_UP,
@@ -1053,6 +1061,10 @@ write("issue-plan", {
     "  " + RUN_TESTS,
     "  " + RUN_TESTS + "\n  " + quickFallback(['  [ -n "$key" ] && key=$(printf \'%s\\n%s\\n\' "$tree" "$all_cmd" | shasum | cut -c1-40)']).split("\n").join("\n  "),
   );
+  // The flow check of T0 (tools/flow-check): warnings only. It never fails a step; when it cannot run, flow_unchecked
+  // is set and the step runs the full suite, not the quick tests.
+  const FLOW_CHECK = 'flow_unchecked=""; node "$FACTORY_TOOLS/flow-check" 2>&1 || { rc=$?; flow_unchecked=1; [ "$rc" -eq 3 ] || echo "flow check: could not run (exit $rc) — the full test suite runs"; }';
+  const NO_FLOW_CHECK = 'echo "flow check: not run — this flow has no T0 static checks"';
   // ── Static checks (T0, issue-gitflow only): type check, lint or schema checks after every agent change ──
   // They never stop a story on their own: already failing before the change, or not runnable, they are skipped.
   const STATIC_PICK = [
@@ -1783,6 +1795,8 @@ write("issue-plan", {
     ]),
   };
   delete dailyForceSplit.resume;
+  // Its own copy of run_tests (the step objects are shared): it says once that this flow has no flow check.
+  const dailySteps = s.map((x) => (x.id === "run_tests" ? { ...x, run: swap(x.run, ADD_NEW, ADD_NEW + "\n" + NO_FLOW_CHECK) } : x));
   write("issue-code-daily", {
     title: "Code a planned issue on today's branch (label-driven)",
     lines: [
@@ -1811,7 +1825,7 @@ write("issue-plan", {
     },
     // A rejected split stops the run and keeps the unfinished work: the daily flow has no planner to plan again,
     // and pull_ticket → daily_branch would reset the folder and code the issue straight away.
-    steps: [...s, dailyForceSplit, planPhase("risk_gate").find((x) => x.id === "send_back"), ...splitSteps.map((x) => (x.id === "approve_split" ? { ...x, on_failure: "stop" } : x))],
+    steps: [...dailySteps, dailyForceSplit, planPhase("risk_gate").find((x) => x.id === "send_back"), ...splitSteps.map((x) => (x.id === "approve_split" ? { ...x, on_failure: "stop" } : x))],
   });
 
   // A local project (github_repo "local:…"): the run clones the owner's folder, keeps feature branches in its own workspace, and
@@ -2732,7 +2746,11 @@ write("issue-plan", {
   const STATIC_NOTE = "A failed static check (type check, lint) counts as a failing test: fix what it reports.";
   const FIX_TESTS = "The tests fail. Fix the code so they pass.";
   for (const [i, x] of gitflowSteps.entries()) {
-    if (["run_tests", "run_tests_1", "run_tests_2", "fixed_tests"].includes(x.id)) gitflowSteps[i] = { ...x, run: swap(x.run, ADD_NEW, ADD_NEW + "\n" + staticGate()) };
+    if (["run_tests", "run_tests_1", "run_tests_2", "fixed_tests"].includes(x.id)) {
+      const run = swap(x.run, ADD_NEW, [ADD_NEW, FLOW_CHECK, staticGate()].join("\n"));
+      const pick = ['if [ -n "$flow_unchecked" ]; then all_cmd="$cmd"; q=""', "else", QUICK_PICK, "fi"].join("\n");
+      gitflowSteps[i] = { ...x, run: swap(run, QUICK_PICK, pick) };
+    }
     else if (["baseline_tests", "baseline_main"].includes(x.id)) gitflowSteps[i] = { ...x, run: swap(x.run, '\nexit "$code"', "\n" + STATIC_PROBE + '\nexit "$code"') };
     else if (["fix_tests", "fix_tests_1", "fix_tests_2"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: swap(x.prompt, FIX_TESTS, FIX_TESTS + " " + STATIC_NOTE) };
     else if (["fix_fixed_tests", "fix_develop", "fix_back"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: x.prompt + "\n\n" + STATIC_NOTE };
@@ -2766,7 +2784,7 @@ write("issue-plan", {
       forbidden_paths: "", docs_required: "", union_merge_files: "", agent_env: "",
       risk_threshold: "75", review_plan_label: "Factory_review_plan", auto_split_max_risk: "50", split_family_gate: "ask", trigger_label: "",
       max_files: "15", max_code_lines: "800", delete_merged_branches: "yes", close_when_merged: "yes",
-      revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", static_check_cmd: "auto", quick_test_cmd: "", test_slots: "2", test_silence_minutes: "20",
+      revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", static_check_cmd: "auto", flow_check: "yes", quick_test_cmd: "", test_slots: "2", test_silence_minutes: "20",
       hotfix_labels: "bug", hotfix_prefix: "hotfix/",
       test_rules: "yes", test_file_budget_sec: "20", propose_testing_doc: "yes",
     },
@@ -2908,6 +2926,7 @@ write("release-daily", {
         'marker="{{run.dir}}/tests.marker"; touch "$marker"; ok=yes',
         'timed=""; bnote=""; used=0',
         'if [ -n "$hit" ]; then echo "\\$ $cmd"; echo "not run again: this exact code already passed these tests ($hit)"',
+        MARK_REUSED,
         'else',
         CHECK_TESTS,
         // Postponed: test-slot exited 75 and never started the tests (no started file). Nothing is recorded, no CHECKS: line
@@ -3048,13 +3067,15 @@ write("release-daily", {
       run: [
         'loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes; [ -n "$FACTORY_LOCAL_REPO_DIR" ] || { echo "the folder of this local project is not known to the Foundry"; exit 1; } ;; esac',
         '[ "$loc" = yes ] || { echo "this step is only for a local project"; exit 1; }',
-        'dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"; day=$(date +%Y-%m-%d); rd="{{run.dir}}"',
+        'dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"; rd="{{run.dir}}"',
         'sha=$(cat "$rd/final-sha" 2>/dev/null); case "$sha" in ""|*[!0-9a-f]*) echo "the tested commit is not known; the next daily check asks again"; exit 1 ;; esac',
         // The tag name of an earlier visit is kept in final-tag and never cleared. Its local copy goes first; the fetch brings back the owner's tags.
-        'old=$(cat "$rd/final-tag" 2>/dev/null); case "$old" in release-*) git tag -d "$old" >/dev/null 2>&1 ;; *) old="" ;; esac',
+        'old=$(cat "$rd/final-tag" 2>/dev/null); case "$old" in ""|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*) old="" ;; *) git update-ref -d "refs/tags/$old" >/dev/null 2>&1 ;; esac',
         'git reset -q --hard && git clean -qfd',
         'git fetch -q --force --tags origin || { echo "could not read your folder (git fetch failed)"; exit 1; }',
-        'pick() { t="release-$day"; i=2; while git rev-parse -q --verify "refs/tags/$t" >/dev/null 2>&1; do t="release-$day-$i"; i=$((i + 1)); done; echo "$t"; }',
+        // The name follows the repository's release_tag scheme. It is kept (whole or not at all) before anything is changed.
+        'pick() { tag=$(node "$FACTORY_TOOLS/release-tag" next) && [ -n "$tag" ] || { echo "could not choose the name of the tag (see above)"; exit 1; }; }',
+        'keep() { printf \'%s\\n\' "$tag" > "$rd/final-tag.tmp" && mv -f "$rd/final-tag.tmp" "$rd/final-tag" || { echo "could not keep the name of the tag; resume this run to try again"; exit 1; }; }',
         'git checkout -q -B "$main" "refs/remotes/origin/$main" || { echo "could not check out $main"; exit 1; }',
         'if git merge-base --is-ancestor "$sha" "refs/remotes/origin/$main"; then',
         // main already holds the tested commit (an earlier visit, or a run that stopped after main moved): never merge twice, finish the tag.
@@ -3062,13 +3083,13 @@ write("release-daily", {
         '  [ -n "$mc" ] || mc="$sha"',
         '  tag="$old"',
         '  if [ -n "$tag" ] && git rev-parse -q --verify "refs/tags/$tag" >/dev/null 2>&1 && [ "$(git rev-parse "refs/tags/$tag^{commit}")" != "$mc" ]; then tag=""; fi',
-        '  [ -n "$tag" ] || tag=$(pick)',
-        '  printf \'%s\\n\' "$tag" > "$rd/final-tag"',
+        '  [ -n "$tag" ] || pick',
+        '  keep',
         '  git rev-parse -q --verify "refs/tags/$tag" >/dev/null 2>&1 || git tag -a "$tag" -m "Release $tag" "$mc" || { echo "could not make the tag $tag"; exit 1; }',
         '  echo "$main already holds the tested $dev commit; making sure the tag $tag is in your folder"',
         'else',
-        '  tag=$(pick)',
-        '  printf \'%s\\n\' "$tag" > "$rd/final-tag"',
+        '  pick',
+        '  keep',
         '  if ! git merge --no-ff --no-edit -m "Release $tag: $dev into $main" "$sha" >/dev/null 2>&1; then',
         '    git merge --abort >/dev/null 2>&1; echo "$dev cannot be merged into $main without a conflict, so nothing was changed. Bring $main into $dev and fix it there; the next daily check asks again."; exit 1',
         '  fi',
