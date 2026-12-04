@@ -125,6 +125,8 @@ steps:
       - Bash(git diff*)
     prompt: |
       Implement the work described below. Keep changes focused and add or update tests.
+      Test data never uses values shaped like secrets (webhooks, tokens, keys): use only
+      `https://example.invalid/...` or clearly fake placeholders.
 
       Ticket:
       {{steps.pull_ticket.output}}
@@ -186,6 +188,8 @@ steps:
       - Bash(git diff*)
     prompt: |
       The tests failed. Fix the code so they pass (change tests only if they are wrong).
+      Test data never uses values shaped like secrets (webhooks, tokens, keys): use only
+      `https://example.invalid/...` or clearly fake placeholders.
 
       Test output (tail):
       {{steps.run_tests.output}}

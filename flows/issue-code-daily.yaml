@@ -183,6 +183,7 @@ steps:
       line of that comment is for the owner, not a step of the plan.
       Follow the repository's CLAUDE.md conventions.
       - Add or update tests for everything you change.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
       - Do not add new dependencies. Do not change: {{vars.forbidden_paths}}
       - Do not write documentation yet; that is a separate step.
       - Do not commit.
@@ -228,6 +229,8 @@ steps:
       Your changes broke a rule of this factory. Fix that (restore removed/disabled tests, revert changes in forbidden paths, or make the missing change):
 
       {{steps.guard.output}}
+
+      Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
     on_success: guard
@@ -293,6 +296,7 @@ steps:
       - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
       - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
       - A test that checks timing uses a generous limit or a fake clock.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       {{steps.run_tests.output}}
 
@@ -340,6 +344,7 @@ steps:
       - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
       - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
       - A test that checks timing uses a generous limit or a fake clock.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       {{steps.review_1.output}}
 
@@ -406,6 +411,7 @@ steps:
       - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
       - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
       - A test that checks timing uses a generous limit or a fake clock.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       {{steps.run_tests_1.output}}
 
@@ -453,6 +459,7 @@ steps:
       - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
       - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
       - A test that checks timing uses a generous limit or a fake clock.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       {{steps.review_2.output}}
 
@@ -519,6 +526,7 @@ steps:
       - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
       - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
       - A test that checks timing uses a generous limit or a fake clock.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       {{steps.run_tests_2.output}}
 
@@ -628,6 +636,7 @@ steps:
       This issue is meant to fix tests that failed before the change. Some of them do not pass yet, or a test that
       passed before the change does not pass (or did not run) now (below). Fix the code so they pass. Never delete,
       disable, rename or weaken tests to make them pass; change a test only if the test itself is wrong, and say so.
+      Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
       You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
 
       {{steps.fixed_tests.output}}

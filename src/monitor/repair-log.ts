@@ -282,3 +282,30 @@ export function hotfixMergeRepair(r: { hotfix: string | undefined; stepId: strin
     subject: `hotfix|${r.vars.github_repo || HERE}|${r.vars.issue || r.runId}`,
   };
 }
+
+/**
+ * The entry for a `push_feature` step of a run that replaced test values (tools/secret-scan `--fix-tests`), read from the
+ * state file it left in the run folder. The rewrite is the repair, so it is logged as done even when the push that follows
+ * fails for another reason (the history was changed locally). A push the scan still stops is failed. Only counts are taken
+ * from the file. After a stop, a later success is the owner's work: no second line. One key per run: one line per result.
+ */
+export function testValuesRepair(r: { stepId: string; ok: boolean; output: string; history: { id: string; ok: boolean; output?: string }[]; runDir: string; runId: string; vars: Record<string, string> }): RepairInput | undefined {
+  if (r.stepId !== "push_feature") return undefined;
+  const stopped = (o: string | undefined) => /^PUSH_SCAN_STOP:/m.test(o ?? "");
+  if (r.ok && r.history.some((h) => h.id === r.stepId && !h.ok && stopped(h.output))) return undefined;
+  let state: { values?: unknown; files?: unknown };
+  try {
+    state = JSON.parse(readFileSync(join(r.runDir, "push-scan-fix.json"), "utf8")) as typeof state;
+  } catch {
+    return undefined;
+  }
+  const { values, files } = state ?? {};
+  if (typeof values !== "number" || typeof files !== "number") return undefined;
+  const issue = r.vars.issue ? ` of #${r.vars.issue}` : "";
+  const base = { repair: "test-values-faked" as const, where: r.vars.github_repo || HERE, key: `test-values|${r.runId}`, subject: `test-values|${r.runId}` };
+  if (r.ok || !stopped(r.output)) {
+    const done = `fake values put in ${files} test file(s)${issue} after the push scan blocked it (${values} value(s))`;
+    return { ...base, what: r.ok ? done : `${done}; the push did not finish, the run goes on from there`, result: "done" };
+  }
+  return { ...base, what: `the push${issue} is still blocked by the scan after fake values were put in test files`, result: "failed" };
+}
