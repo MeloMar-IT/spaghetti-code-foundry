@@ -20,6 +20,7 @@ import { DEPLOY_KEY_NO_GH, KEY_NOT_READY, KEY_REFUSED_RUN, APP_REFUSED_RUN, APP_
 import { IDENTITY_VARS, heldWorkspace, isolationEnv, stepIsolation } from "./isolation.js";
 import { proxyEnv, shellHosts, sshProxyOption, startEgress, type Egress } from "./egress.js";
 import { appTokenAccess, ghConfigDir, ghStandInCalled, prepareKeyStep, removeGhConfigDir, removeSignInDir, repoTokenEnv, stepRepoAccess, wantsRepoAccess } from "./repo-access.js";
+import { claimRiskyReport, finishRiskyStep, removeRiskyReport, riskyStepRecord } from "./risky-step.js";
 import { raiseCommand } from "../governance/run-autonomy.js";
 import { AUTONOMY_DENIED, AUTONOMY_POLICY, autonomyOfRun, autonomyRefusal, autonomyRefuses, type AutonomyAction } from "../governance/autonomy.js";
 import { lockRoot } from "./running.js";
@@ -80,6 +81,8 @@ export interface LoopResult {
 }
 
 export interface Engine {
+  /** The log file of the risky check attempt that owns the report now (#1128). */
+  riskyAttempt?: string;
   summary: RunSummary;
   /** The runs folder the run was started from: the anchor of the workspace folders (#824). */
   runsDir?: string;
@@ -224,6 +227,9 @@ export function outputLabel(step: Step, scope: Scope, res: StepResult): StepReco
 
 /** Store a finished step in history and in the scope's template context. */
 export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepResult, startedAt: Date, logFile: string, visit: number, meter?: ProcessMeter, paths?: string[]): StepRecord {
+  // only the attempt that cleared the report may read it: a refused or denied one never does
+  const risky = engine.riskyAttempt === logFile ? riskyStepRecord(engine.summary.runDir, res.output ?? "") : undefined;
+  if (risky?.failure) res = { ...res, ok: false, error: res.ok || !res.error ? risky.failure : `${res.error}; ${risky.failure}` };
   const { oversize: _oversize, refusedCommand: _refused, refusals: _refusals, allowRules: _allowRules, ...stored } = res;
   // What test-slot reported about processes the tests left behind, over every try of this visit.
   const reports = slotWaitDirOf(engine.summary.runDir, logFile);
@@ -243,6 +249,7 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
     logFile,
     ...stored,
     ...(leftovers ? { leftovers } : {}),
+    ...(risky ? { reliability: risky.reliability } : {}),
     ...(testRuns ? { testRuns } : {}),
     ...(testRunsMissing ? { testRunsMissing: true as const } : {}),
     ...(engine.accessFailed && !res.ok ? { accessFailed: true } : {}),
@@ -281,6 +288,7 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
   else delete engine.summary.planPoints;
   engine.save();
   if (leftovers) removeLeftovers(reports); // saved in the record now
+  if (risky) removeRiskyReport(engine.summary.runDir); // after the save: the record holds what the report said
   if (testRuns || testRunsMissing) removeTestRuns(reports);
   const identity = stepIdentity(step, scope.prefix, visit);
   let daily: number | undefined;
@@ -333,6 +341,7 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
     engine.save();
   }
   engine.evidence?.stepEnded(rec);
+  if (risky) finishRiskyStep(engine); // the note goes only once the end event is written
   if (!scope.prefix) deliveryAfterStep(engine);
   const pushed = logged.filter((p) => !p.refused); // nothing was pushed for a refused line
   engine.policy?.pushes(identity, pushed);
@@ -460,6 +469,9 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
         const stopped = autonomyStop(engine, stepIdentity(step, scope.prefix, scope.visits[step.id] ?? 1), "repo-access");
         if (stopped) return stopped;
       }
+      // a risky check owns the one report of the run from here until its record is saved (#1128)
+      const unclaimed = claimRiskyReport(engine, scope, step, logFile);
+      if (unclaimed) return { ok: false, output: "", error: unclaimed };
       // a team's run (#785) is always held by the OS sandbox: the Docker image is not used there
       const held = heldWorkspace(engine.summary.workspace);
       const configured = shellImage(scope, engine);
