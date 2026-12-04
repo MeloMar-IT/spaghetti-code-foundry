@@ -36,6 +36,17 @@ export interface HistoryCut {
   files: { kept: number; dropped: number };
 }
 
+/** How the Foundry was drained for the export (#1098). The resume of a `stopped` run is scheduled for after the export, not confirmed. */
+export interface ManifestDrain {
+  /** A running server held new runs. */
+  server: boolean;
+  at: string;
+  drained: boolean;
+  waitMinutes?: number;
+  finished: string[];
+  stopped: string[];
+}
+
 export interface Manifest {
   format: 1;
   createdAt: string;
@@ -49,6 +60,7 @@ export interface Manifest {
   leftOut: LeftOut[];
   /** Absent in a bundle written before #1096. */
   history?: Record<HistoryType, HistoryCut>;
+  drain?: ManifestDrain;
 }
 
 const GROUPS: readonly TakenGroup[] = ["essential", "state", "history", "rebuildable"];
@@ -61,6 +73,7 @@ export function buildManifest(i: {
   files: (ManifestFile & { id: string; schema: number; group: TakenGroup })[];
   leftOut: LeftOut[];
   history?: Manifest["history"];
+  drain?: ManifestDrain;
 }): Manifest {
   const groups = Object.fromEntries(GROUPS.map((g) => [g, { count: 0, bytes: 0 }])) as Manifest["groups"];
   const items = new Map<string, Manifest["items"][number]>();
@@ -84,6 +97,7 @@ export function buildManifest(i: {
     encrypted: false,
     leftOut: i.leftOut,
     ...(i.history ? { history: i.history } : {}),
+    ...(i.drain ? { drain: i.drain } : {}),
   };
 }
 
@@ -106,6 +120,11 @@ export function parseManifest(value: unknown): Manifest {
   for (const key of ["items", "leftOut"]) if (!Array.isArray(value[key])) throw new Error(`"${key}" must be a list`);
   if (!isObject(value.foundry) || !isObject(value.source) || !isObject(value.groups)) throw new Error('"foundry", "source" and "groups" must be objects');
   if (value.history !== undefined && !isObject(value.history)) throw new Error('"history" must be an object');
+  const d = value.drain;
+  const ids = (v: unknown) => Array.isArray(v) && v.every((x) => typeof x === "string");
+  if (d !== undefined && !(isObject(d) && typeof d.server === "boolean" && typeof d.drained === "boolean" && typeof d.at === "string" && ids(d.finished) && ids(d.stopped))) {
+    throw new Error('"drain" is not valid');
+  }
   return { ...(value as unknown as Manifest), selection: parseSelection(value.selection) };
 }
 
@@ -123,7 +142,7 @@ const MAX_PROBLEMS = 20;
 export const printable = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f]/g, "?");
 
 /** Reads the bundle back and compares every member with the manifest in it. Never throws. */
-export async function checkBundle(file: string): Promise<CheckResult> {
+export async function checkBundle(file: string, signal?: AbortSignal): Promise<CheckResult> {
   const problems: string[] = [];
   const found = new Map<string, { size: number; sha256: string }>();
   let manifestBytes: Buffer | undefined;
@@ -131,7 +150,7 @@ export async function checkBundle(file: string): Promise<CheckResult> {
   let n = 0;
   const add = (p: string) => void problems.push(p);
   try {
-    const stream = createReadStream(file);
+    const stream = createReadStream(file, { signal });
     try {
       for await (const m of readTar(stream, { keep: (x) => x.path === MANIFEST_NAME, keepBytes: KEEP_BYTES })) {
         n++;

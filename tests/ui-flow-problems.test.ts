@@ -43,6 +43,21 @@ describe("locate", () => {
   });
 });
 
+describe("warningsOf", () => {
+  const warnings = [{ path: ["steps", 1, "prompt"], message: "w" }];
+
+  it("is empty for an invalid flow or an answer without warnings", () => {
+    expect(fp.warningsOf({ ok: false, warnings }, TEXT, YAML)).toEqual([]);
+    expect(fp.warningsOf({ ok: true }, TEXT, YAML)).toEqual([]);
+  });
+
+  it("places a warning and renders it in a warnings box", () => {
+    const found = fp.warningsOf({ ok: true, warnings }, TEXT, YAML);
+    expect(found[0]).toMatchObject({ stepIndex: 1, stepId: "b", field: "prompt", line: 11 });
+    expect(fp.renderProblems(found, { kind: "warnings" }).getAttribute("class")).toBe("warnings");
+  });
+});
+
 describe("lineOf and offsetOf", () => {
   it("finds nested, list and missing paths", () => {
     expect(fp.lineOf(TEXT, ["defaults", "model"], YAML)).toMatchObject({ line: 3 });

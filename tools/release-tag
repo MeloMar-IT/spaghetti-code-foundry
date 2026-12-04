@@ -1,0 +1,36 @@
+#!/usr/bin/env node
+// The name of the next release tag, for the clone in the current folder (the rules are in src/release/tag-name.ts).
+//   release-tag next    print the first free name
+// $FACTORY_RELEASE_TAG is the repository's release_tag pattern (empty: release-{date}). The day is today in
+// $FACTORY_VAR_CHORE_TIMEZONE (the watcher's time zone), else $FACTORY_VAR_TIMEZONE, else this machine's zone.
+import { execFileSync, spawnSync } from "node:child_process";
+
+const fail = (msg, code = 1) => {
+  console.error(`release-tag: ${msg}`);
+  process.exit(code);
+};
+if (process.argv[2] !== "next" || process.argv.length > 3) fail("usage: release-tag next", 2);
+
+try {
+  const { DEFAULT_RELEASE_TAG, dayIn, nextTagName, releaseTagProblem } = await import(new URL("../dist/release/tag-name.js", import.meta.url).href);
+  const pattern = process.env.FACTORY_RELEASE_TAG || DEFAULT_RELEASE_TAG;
+  const problem = releaseTagProblem(pattern);
+  if (problem) fail(`the release_tag setting is not usable: it ${problem}`);
+  const day = dayIn(process.env.FACTORY_VAR_CHORE_TIMEZONE || process.env.FACTORY_VAR_TIMEZONE || undefined);
+  const git = { encoding: "utf8", timeout: 60_000, maxBuffer: 1 << 26 };
+  const listed = execFileSync("git", ["for-each-ref", "--format=%(refname:strip=2)", "refs/tags"], { ...git, stdio: ["ignore", "pipe", "pipe"] });
+  const taken = new Set(listed.split("\n").filter(Boolean));
+  for (;;) {
+    const name = nextTagName({ pattern, day, existing: taken });
+    // Ask git too: on a file system that ignores case, "Release-x" also takes "release-x".
+    const r = spawnSync("git", ["rev-parse", "-q", "--verify", `refs/tags/${name}`], git);
+    if (r.status === 1) {
+      console.log(name);
+      break;
+    }
+    if (r.status !== 0) fail(`could not look up the tag ${name}: ${r.error?.message ?? r.stderr.trim()}`);
+    taken.add(name);
+  }
+} catch (e) {
+  fail(e instanceof Error ? e.message : String(e));
+}

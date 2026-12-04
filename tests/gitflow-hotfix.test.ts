@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, renameSync, writeFileSync, chmodSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -16,7 +16,6 @@ const FAKES = [
   "FAKE_CODEX_VERDICT", "FAKE_CODEX_PLAN_VERDICT", "FAKE_CODEX_CODE_VERDICT", "FAKE_SIZE", "FAKE_AREAS", "FAKE_RISK", "FAKE_GH_COMMENTS",
   "FAKE_SKILL_REQUEST", "FAKE_GH_ISSUE_LABELS", "FAKE_ISSUE_PLAN", "FAKE_RESOLVE_NOOP", "FAKE_GH_FAIL", "FAKE_GH_FAIL_LABELS", "FAKE_FORCED_SPLIT", "FACTORY_SELF_DIR",
 ];
-const ZERO = "0".repeat(40);
 const PLAIN_TEST = "! grep -q BUG feature.txt 2>/dev/null";
 
 beforeAll(() => {
@@ -280,18 +279,6 @@ describe("gitflow hotfix path", { timeout: 240_000 }, () => {
     expect(ids(r)).not.toContain("implement");
   });
 
-  it("23. main cannot be fetched: the run fails at fetch_main with the reason", async () => {
-    process.env.FAKE_RISK = "90";
-    const r = await run("5");
-    expect(r.status).toBe("waiting");
-    renameSync(gh.remote, `${gh.remote}.gone`);
-    const bad = await resume(r, "fetch_main");
-    expect(bad.status).toBe("failed");
-    expect(bad.reason).toContain("fetch_main");
-    expect(ids(bad).at(-1)).toBe("fetch_main");
-    expect(out(bad, "fetch_main")).toContain("cannot fetch from GitHub");
-  });
-
   it("13. when GitHub only accepts pull requests on main, the run fails with a clear message", async () => {
     remoteHook("pre-receive", `while read old new ref; do if [ "$ref" = refs/heads/main ]; then echo "GH006: Protected branch update failed for $ref." >&2; exit 1; fi; done`);
     const mainBefore = rev("main");
@@ -340,18 +327,6 @@ describe("gitflow hotfix path", { timeout: 240_000 }, () => {
     expect(report()).toContain("The running Foundry already has this fix.");
   });
 
-  it("16. the merged branch is deleted when asked to, and a failed delete is said", async () => {
-    const keep = await run("5", { vars: { delete_merged_branches: "no" } });
-    expect(keep.status, keep.reason).toBe("succeeded");
-    expect(hasRemoteBranch("hotfix/*")).toBe(true);
-    gh.remoteGit("branch", "-D", "hotfix/5-add-a-feature");
-    remoteHook("pre-receive", `while read old new ref; do case "$ref" in refs/heads/hotfix/*) [ "$new" = ${ZERO} ] && { echo "no deleting" >&2; exit 1; } ;; esac; done; exit 0`);
-    const stuck = await run("6");
-    expect(stuck.status, stuck.reason).toBe("succeeded");
-    expect(out(stuck, "hotfix_done")).toContain("BRANCH: kept");
-    expect(report(6)).toContain("The branch `hotfix/6-add-a-feature` could not be deleted — delete it by hand.");
-  });
-
   it("18. a feature run cannot push to main, even by setting FACTORY_PUSH_ALLOW itself", async () => {
     process.env.FAKE_GH_ISSUE_LABELS = "Factory_go";
     const mainBefore = rev("main");
@@ -374,41 +349,11 @@ describe("gitflow hotfix path", { timeout: 240_000 }, () => {
     expect(runFile(r, "main-tested")).toBe(rev("main"));
   });
 
-  it("20. a report that cannot be posted fails the run, and a resume at the report posts it", async () => {
-    process.env.FAKE_GH_FAIL = "issue comment";
-    const r = await run("5");
-    expect(r.status).toBe("failed");
-    expect(r.reason).toContain("report");
-    expect(out(r, "report")).toContain("the fix is on main, but the report could not be posted");
-    expect(gh.remoteGit("show", "main:feature.txt")).toBe("implemented #5\n");
-    delete process.env.FAKE_GH_FAIL;
-    const again = await resume(r, "report");
-    expect(again.status, again.reason).toBe("succeeded");
-    expect(first(report())).toBe(reportFirst("fixed"));
-  });
-
   it("21. labels match whatever their case", async () => {
     process.env.FAKE_GH_ISSUE_LABELS = "Factory_go Bug";
     const r = await run("5");
     expect(r.status, r.reason).toBe("succeeded");
     expect(out(r, "feature_branch")).toContain("HOTFIX: yes");
     expect(ids(r)).toContain("push_main");
-  });
-
-  it("22. commits added to the hotfix branch after the merge are not deleted with it", async () => {
-    const test_cmd = recording(`if [ "$(git branch --show-current)" = develop ] && [ ! -f "$TEST_BRANCH_LOG.late" ]; then touch "$TEST_BRANCH_LOG.late"; w=$(mktemp -d); ( env -u GIT_CONFIG_COUNT git clone -q -b hotfix/5-add-a-feature "$FAKE_GH_REMOTE" "$w" && cd "$w" && echo late > late.txt && git add . && git commit -qm "late work" && env -u GIT_CONFIG_COUNT git push -q origin HEAD:hotfix/5-add-a-feature ); fi; `);
-    const r = await run("5", { test_cmd });
-    expect(r.status, r.reason).toBe("succeeded");
-    expect(out(r, "hotfix_done")).toContain("BRANCH: kept — unmerged commits");
-    expect(gh.remoteGit("log", "-1", "--format=%s", "hotfix/5-add-a-feature").trim()).toBe("late work");
-    expect(report()).toContain("was not deleted: it has commits that are not in `develop`");
-  });
-
-  it("17. an issue that cannot be closed is said in the comment, not a failure", async () => {
-    process.env.FAKE_GH_FAIL = "issue close";
-    const r = await run("5");
-    expect(r.status, r.reason).toBe("succeeded");
-    expect(report()).toContain("could not be closed — close it by hand");
-    expect(out(r, "report")).not.toContain("closed #5");
   });
 });

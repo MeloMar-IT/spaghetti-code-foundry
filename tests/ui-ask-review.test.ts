@@ -260,6 +260,69 @@ describe("the real review dialog", () => {
   });
 });
 
+describe("retrying with a hint in the drawer", () => {
+  const hinted = (over: any = {}) => preview({ action: "retry-hint", title: "Retry the change with a hint", about: { kind: "story", repo: "acme/app", issue: 12 }, ...over });
+  const twoPrepares = () => vi.fn(async (_id: string, body: any) => (body.text ? { token: "t7", preview: hinted({ text: body.text }) } : { preview: hinted({ needsText: true }) }));
+
+  it("asks for the hint, then sends the same text with the second prepare and the confirm", async () => {
+    const textPicker = vi.fn(async () => "<b>try</b>");
+    const { d, api, review } = await shown({ api: { prepareHelpAction: twoPrepares() }, deps: { textPicker } });
+    expect(await d.reviewAction("a1", 0)).toBe(true);
+    expect((textPicker.mock.calls[0] as any[])[0].title).toBe("Write a hint");
+    expect(api.prepareHelpAction).toHaveBeenLastCalledWith("c1", { message: "a1", index: 0, text: "<b>try</b>" });
+    expect(((review.mock.calls[0] as any[])[0]).rows.at(-1)).toEqual({ label: "Your hint", text: "<b>try</b>" });
+    expect(api.confirmHelpAction).toHaveBeenCalledWith("c1", { token: "t7", message: "a1", index: 0, text: "<b>try</b>" });
+  });
+
+  it("changes nothing when the hint dialog is cancelled", async () => {
+    const { d, api, review } = await shown({ api: { prepareHelpAction: twoPrepares() }, deps: { textPicker: vi.fn(async () => null) } });
+    expect(await d.reviewAction("a1", 0)).toBe(false);
+    expect(api.prepareHelpAction).toHaveBeenCalledTimes(1);
+    expect(api.confirmHelpAction).not.toHaveBeenCalled();
+    expect(review).not.toHaveBeenCalled();
+    expect(d.ui.status.textContent).toBe("Nothing was changed.");
+  });
+
+  it("has a text dialog that goes on only with a text", async () => {
+    const view: any = await import("../ui/ask-view.js" as string);
+    const button = (label: string) => walk(modalRoot()).find((e) => e.tag === "button" && e.textContent === label) as any;
+    const asks = model.TEXT_ASKS["retry-hint"];
+    let typed: unknown = "open";
+    const done = view.textDialog(asks).then((v: unknown) => (typed = v));
+    button("Show the change").click();
+    await Promise.resolve();
+    expect(typed).toBe("open");
+    (walk(modalRoot()).find((e) => e.tag === "textarea") as any).value = "Do it so.";
+    button("Show the change").click();
+    await done;
+    expect(typed).toBe("Do it so.");
+    const cancelled = view.textDialog(asks);
+    button("Cancel").click();
+    expect(await cancelled).toBeNull();
+  });
+});
+
+describe("answering a question in the drawer", () => {
+  const posted = { repo: "acme/app", issue: 12, body: "Use B.\n\n— Ann, via Spaghetti Code Foundry" };
+  const answered = (over: any = {}) => preview({ action: "answer-question", title: "Answer the question of the change", about: { kind: "story", repo: "acme/app", issue: 12 }, ...over });
+  const twoPrepares = () => vi.fn(async (_id: string, body: any) => (body.text ? { token: "t8", preview: answered({ text: body.text, posted }) } : { preview: answered({ needsText: true }) }));
+
+  it("shows the comment, then confirms with the same text", async () => {
+    const { d, api, review } = await shown({ api: { prepareHelpAction: twoPrepares() }, deps: { textPicker: vi.fn(async () => "Use B.") } });
+    expect(await d.reviewAction("a1", 0)).toBe(true);
+    expect((review.mock.calls[0] as any[])[0].rows.at(-1)).toEqual({ label: "Comment", text: posted.body, pre: true });
+    expect(api.confirmHelpAction).toHaveBeenCalledWith("c1", { token: "t8", message: "a1", index: 0, text: "Use B." });
+  });
+
+  it("never confirms when the review is cancelled", async () => {
+    const { d, api, review } = await shown({ api: { prepareHelpAction: twoPrepares() }, deps: { textPicker: vi.fn(async () => "Use B.") } });
+    review.mockResolvedValue(false);
+    expect(await d.reviewAction("a1", 0)).toBe(false);
+    expect(api.confirmHelpAction).not.toHaveBeenCalled();
+    expect(api.cancelHelpAction).toHaveBeenCalled();
+  });
+});
+
 describe("resuming from a step in the drawer", () => {
   const pick = () => preview({ action: "resume-from-step", title: "Resume the run from a step", steps: ["plan", "build", "bad step", 7] });
   const twoPrepares = () => vi.fn(async (_id: string, body: any) => (body.step ? { token: "t9", preview: preview({ step: body.step }) } : { preview: pick() }));

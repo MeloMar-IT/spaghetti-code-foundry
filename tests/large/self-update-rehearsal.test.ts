@@ -32,7 +32,9 @@ async function updated(s: Sandbox, commit: string): Promise<void> {
   await s.until("health to show the new commit", 30_000, async () => ((await s.healthCommit()) === commit ? true : undefined));
   const out = s.output();
   expect(out).toContain(`installed ${sha7(commit)}; restarting`);
-  expect(out).toContain("restarting with the new version…");
+  // the new version starts next to the running server and takes over from it
+  expect(out).toContain("starting the new version next to the running server");
+  expect(out).toContain("the new version is ready; the running server stops at a safe moment");
   expect(s.head()).toBe(commit);
   expect(s.record().pending).toBeUndefined();
   expect(s.record().updated?.to).toBe(commit);
@@ -79,9 +81,12 @@ describe.skipIf(process.platform === "win32")("update rehearsal", () => {
     const hang = 'if (process.env.FACTORY_SUPERVISED === "1") await new Promise(() => setInterval(() => {}, 1000));\n';
     const at = cli.startsWith("#!") ? cli.indexOf("\n") + 1 : 0;
     s.publish({ "src/cli.ts": cli.slice(0, at) + hang + cli.slice(at) });
-    await s.until("the supervisor to go back", 150_000, () => (s.output().includes("restarting with the previous version…") ? true : undefined));
+    // the old server never stopped: it stays once the checkout is put back
+    await s.until("the supervisor to go back", 150_000, () => (s.output().includes("the new version did not get ready; this server keeps running") ? true : undefined));
     await s.until("health to show the old commit", 60_000, async () => ((await s.healthCommit()) === old ? true : undefined));
+    expect(s.output()).toContain("the new version did not get ready: it said nothing in time");
     expect(s.output()).toContain("the server did not answer in time; going back to");
+    expect(s.head()).toBe(old);
     // only the supervisor builds the old commit in the install, with the replaced build step
     expect(s.builds()).toContain(`${old} ${s.install}`);
   }, 300_000);

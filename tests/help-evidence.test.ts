@@ -22,7 +22,8 @@ const FIX = {
   runFailed: snap("run", "run-8", "a run of the flow deliver", { flow: "deliver", status: "failed", failedStep: "tests", failedWhy: "exit 1" }),
   runRunning: snap("run", "run-9", "a run of the flow deliver", { flow: "deliver", status: "running", nextWho: "You", nextStatus: "coding" }),
   repoOld: snap("repository", "11111111-1111-4111-8111-111111111111", "the repository acme/app", { name: "acme/app", signIn: "github-token", connectionOk: false, connectionCheckedAt: "2026-01-01T00:00:00.000Z" }, { stale: ["connectionOk", "connectionCheckedAt"] }),
-  queue: snap("queue", "queue", "your part of the queue", { waiting: 2, working: 0, aheadOfFirst: 3 }),
+  repoNew: snap("repository", "33333333-3333-4333-8333-333333333333", "the repository acme/app", { name: "acme/app", signIn: "github-token", connectionOk: true, connectionCheckedAt: AT }),
+  queue: snap("queue", "queue","your part of the queue", { waiting: 2, working: 0, aheadOfFirst: 3 }),
   queuedRun8: snap("queue", "run-8", "a queued run", { ahead: 1 }),
   finding: snap("problem", "0123456789abcdef", "a finding of the monitor", { detector: "restart-loop", summary: "The server restarted five times.", gone: true, lastSeen: "2026-02-01T00:00:00.000Z" }, { stale: ["lastSeen"] }),
   boardIssue: snap("issue", "acme/app#12", "issue #12 on the board", { issue: 12, run: "run-9", status: "waiting for you — questions" }),
@@ -45,10 +46,19 @@ describe("a snapshot as a source", () => {
     expect(sourceOf(FIX.queue).uncertain).toBeUndefined();
   });
 
+  it("a current repository binds a new story to its owner/name, with no story needed; a stale one or a local path does not", () => {
+    const repo = { kind: "repo", repo: "acme/app" };
+    expect(sourceOf(FIX.repoNew).about).toEqual(repo);
+    expect(sourceOf(FIX.repoOld).about).toBeUndefined();
+    expect(sourceOf(snap("repository", "22222222-2222-4222-8222-222222222222", "the repository x", { name: "/Users/x/my-app" })).about).toBeUndefined();
+    const turn = prepareTurn({ owner: "u", role: "user", question: "file it", history: [] }, [sourceOf(FIX.repoNew)]);
+    expect(turn.targets[sourceOf(FIX.repoNew).id]).toEqual(repo);
+  });
+
   it("every source fits the contract and the limits of a turn", () => {
     const big = snap("run", "run-big", "a run", Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`f${i}`, "x".repeat(90)])));
     for (const s of [...Object.values(FIX), big]) {
-      const { excerpt, uncertain: _u, subject, ...e } = sourceOf(s);
+      const { excerpt, uncertain: _u, subject, about: _a, ...e } = sourceOf(s);
       expect(subject).toEqual({ kind: s.kind, id: s.id });
       expect(EvidenceSchema.safeParse(e).success, s.id).toBe(true);
       expect(excerpt!.length).toBeLessThanOrEqual(STATE_EXCERPT_MAX);
@@ -129,7 +139,7 @@ describe("an action bound through a turn", () => {
       const on = await ask(true);
       expect(on.reply.actions).toEqual([{ id: "resume-run", title: "Resume the run", impact: ACTIONS[0]!.effect, source: source.id, about: { kind: "run", id: "run-7" } }]);
       expect(on.prompt).not.toContain('"actions": [],');
-      expect(on.prompt).toContain('"id": one of ["resume-run","cancel-run","restart-story","go-story"]');
+      expect(on.prompt).toContain('"id": one of ["resume-run","cancel-run","restart-story","go-story","retry-hint","answer-question","file-story"]');
     });
   });
 });

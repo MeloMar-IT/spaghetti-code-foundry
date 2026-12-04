@@ -1,11 +1,11 @@
-import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parse } from "yaml";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readIssueFiles } from "../src/context/issue-files.js";
-import { render } from "../src/engine/template.js";
+import { parseFlow } from "../src/flow/load.js";
+import { runShellStepAlone } from "../src/flow/step-harness.js";
 
 const FLOWS = ["issue-gitflow", "issue-plan", "issue-code-daily"];
 const L1 = 'node "$FACTORY_TOOLS/story" view > "{{run.dir}}/issue.json" 2>/dev/null || rm -f "{{run.dir}}/issue.json"';
@@ -39,12 +39,15 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-function runScript(extra: Record<string, string> = {}) {
-  const rendered = render(pullTicketScript("issue-gitflow"), { run: { dir: runDir } });
-  return spawnSync("sh", ["-c", rendered], {
-    encoding: "utf8",
-    env: { PATH: `${bin}:${process.env.PATH}`, FACTORY_TOOLS: resolve("tools"), FAKE_GH_LOG: log, FACTORY_VAR_ISSUE: "12", FACTORY_VAR_GITHUB_REPO: "owner/repo", ...extra },
+/** The step alone, through the step harness; `gh` are the settings of the fake gh for this call. */
+async function runScript(gh: Record<string, string> = {}) {
+  for (const [k, v] of Object.entries({ FAKE_GH_LOG: log, ...gh })) vi.stubEnv(k, v);
+  const r = await runShellStepAlone({
+    flow: parseFlow(readFileSync(resolve("flows/issue-gitflow.yaml"), "utf8")), stepId: "pull_ticket", workspace: dir, runDir,
+    fakeTools: bin, vars: { issue: "12", github_repo: "owner/repo" },
   });
+  vi.unstubAllEnvs();
+  return { status: r.exitCode, stdout: r.output.replace(r.stderr, ""), stderr: r.stderr };
 }
 
 describe("pull_ticket saves the issue files", () => {
@@ -66,9 +69,9 @@ describe("pull_ticket saves the issue files", () => {
     if (flow === "issue-code-daily") expect(body).toBeGreaterThan(i + 2);
   });
 
-  it("saves both files when gh answers, and readIssueFiles reads them", () => {
-    const none = runScript();
-    const r = runScript({ FAKE_GH_ISSUE_JSON: JSON.stringify(ISSUE), FAKE_GH_ISSUE_COMMENTS_JSONL: `${comment(1)}\n${comment(2)}\n` });
+  it("saves both files when gh answers, and readIssueFiles reads them", async () => {
+    const none = await runScript();
+    const r = await runScript({ FAKE_GH_ISSUE_JSON: JSON.stringify(ISSUE), FAKE_GH_ISSUE_COMMENTS_JSONL: `${comment(1)}\n${comment(2)}\n` });
     expect(r.status).toBe(0);
     expect(r.stdout).toBe(none.stdout);
     const read = readIssueFiles(runDir, 12, "2026-10-26T00:00:00Z");
@@ -83,10 +86,10 @@ describe("pull_ticket saves the issue files", () => {
     expect(calls).toContain("gh api --paginate repos/owner/repo/issues/12/comments?per_page=100");
   });
 
-  it("saves the Foundry comment ids, and readIssueFiles marks them", () => {
-    const none = runScript();
+  it("saves the Foundry comment ids, and readIssueFiles marks them", async () => {
+    const none = await runScript();
     const vars = { FAKE_GH_ISSUE_JSON: JSON.stringify(ISSUE), FAKE_GH_ISSUE_COMMENTS_JSONL: `${comment(1)}\n${comment(2)}\n` };
-    const r = runScript({ ...vars, FAKE_GH_FOUNDRY_COMMENTS_JSON: "[2]" });
+    const r = await runScript({ ...vars, FAKE_GH_FOUNDRY_COMMENTS_JSON: "[2]" });
     expect(r.status).toBe(0);
     expect(r.stdout).toBe(none.stdout);
     expect(readFileSync(join(runDir, "issue-foundry-comments.json"), "utf8")).toBe("[2]");
@@ -96,14 +99,14 @@ describe("pull_ticket saves the issue files", () => {
     expect(read.ok.issue.comments![1]).toHaveProperty("foundry", true);
   });
 
-  it("a failed call removes an old Foundry list", () => {
+  it("a failed call removes an old Foundry list", async () => {
     writeFileSync(join(runDir, "issue-foundry-comments.json"), "[1]");
-    expect(runScript().status).toBe(0);
+    expect((await runScript()).status).toBe(0);
     expect(existsSync(join(runDir, "issue-foundry-comments.json"))).toBe(false);
   });
 
-  it("without the variables: exit 0, same stdout, no files", () => {
-    const r = runScript();
+  it("without the variables: exit 0, same stdout, no files", async () => {
+    const r = await runScript();
     expect(r.status).toBe(0);
     expect(r.stdout.startsWith("# #12: Add a feature")).toBe(true);
     expect(r.stderr).not.toContain("404");
@@ -113,8 +116,8 @@ describe("pull_ticket saves the issue files", () => {
     expect(readIssueFiles(runDir, 12, "2026-10-26T00:00:00Z")).toEqual({ failed: "issue-unreadable" });
   });
 
-  it("an empty comments answer gives a 0-byte file", () => {
-    const r = runScript({ FAKE_GH_ISSUE_JSON: JSON.stringify(ISSUE), FAKE_GH_ISSUE_COMMENTS_JSONL: "" });
+  it("an empty comments answer gives a 0-byte file", async () => {
+    const r = await runScript({ FAKE_GH_ISSUE_JSON: JSON.stringify(ISSUE), FAKE_GH_ISSUE_COMMENTS_JSONL: "" });
     expect(r.status).toBe(0);
     expect(statSync(join(runDir, "issue-comments.jsonl")).size).toBe(0);
     const read = readIssueFiles(runDir, 12, "2026-10-26T00:00:00Z");
@@ -122,10 +125,10 @@ describe("pull_ticket saves the issue files", () => {
     if ("ok" in read) expect(read.ok.issue.comments).toHaveLength(0);
   });
 
-  it("a failed fetch removes an old file", () => {
+  it("a failed fetch removes an old file", async () => {
     writeFileSync(join(runDir, "issue.json"), "{}");
     writeFileSync(join(runDir, "issue-comments.jsonl"), "{}\n");
-    expect(runScript().status).toBe(0);
+    expect((await runScript()).status).toBe(0);
     expect(existsSync(join(runDir, "issue.json"))).toBe(false);
     expect(existsSync(join(runDir, "issue-comments.jsonl"))).toBe(false);
   });

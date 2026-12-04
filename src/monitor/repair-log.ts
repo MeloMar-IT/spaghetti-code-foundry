@@ -191,7 +191,18 @@ export const bugStoryMade =(r: { detector: string; repo: string; issue: number }
   repair: "bug-story", what: `bug story #${r.issue} made for ${r.detector}`, where: r.repo, result: "done", key: `bug-story|${r.repo}|${r.issue}`,
 });
 
-export const bugStoryFixFailed = (r: { detector: string; fingerprint: string; repo?: string; issue: number; count: number; at?: string }): RepairInput => ({
+interface CiStory { repo: string; workflow: number; name: string; issue: number }
+const ciSubject = (r: CiStory) => `ci|${r.repo}|${r.workflow}`;
+
+export const ciStoryMade = (r: CiStory): RepairInput => ({
+  repair: "ci-bug-story", what: `bug story #${r.issue} made for the red GitHub CI workflow ${r.name}`, where: r.repo, result: "done", key: `ci-story|${r.repo}|${r.issue}`, subject: ciSubject(r),
+});
+
+export const ciStoryClosed = (r: CiStory): RepairInput => ({
+  repair: "ci-bug-story", what: `bug story #${r.issue} closed: GitHub CI workflow ${r.name} is green again`, where: r.repo, result: "done", key: `ci-green|${r.repo}|${r.issue}`, subject: ciSubject(r),
+});
+
+export const bugStoryFixFailed =(r: { detector: string; fingerprint: string; repo?: string; issue: number; count: number; at?: string }): RepairInput => ({
   repair: "bug-story",
   what: `the fix of bug story #${r.issue} for ${r.detector} failed (${r.count} ${r.count === 1 ? "time" : "times"})`,
   where: r.repo ?? HERE,
@@ -296,4 +307,31 @@ export function hotfixMergeRepair(r: { hotfix: string | undefined; stepId: strin
     key: `hotfix|${r.runId}|${r.stepId}|${r.visit}|${r.at}`,
     subject: `hotfix|${r.vars.github_repo || HERE}|${r.vars.issue || r.runId}`,
   };
+}
+
+/**
+ * The entry for a `push_feature` step of a run that replaced test values (tools/secret-scan `--fix-tests`), read from the
+ * state file it left in the run folder. The rewrite is the repair, so it is logged as done even when the push that follows
+ * fails for another reason (the history was changed locally). A push the scan still stops is failed. Only counts are taken
+ * from the file. After a stop, a later success is the owner's work: no second line. One key per run: one line per result.
+ */
+export function testValuesRepair(r: { stepId: string; ok: boolean; output: string; history: { id: string; ok: boolean; output?: string }[]; runDir: string; runId: string; vars: Record<string, string> }): RepairInput | undefined {
+  if (r.stepId !== "push_feature") return undefined;
+  const stopped = (o: string | undefined) => /^PUSH_SCAN_STOP:/m.test(o ?? "");
+  if (r.ok && r.history.some((h) => h.id === r.stepId && !h.ok && stopped(h.output))) return undefined;
+  let state: { values?: unknown; files?: unknown };
+  try {
+    state = JSON.parse(readFileSync(join(r.runDir, "push-scan-fix.json"), "utf8")) as typeof state;
+  } catch {
+    return undefined;
+  }
+  const { values, files } = state ?? {};
+  if (typeof values !== "number" || typeof files !== "number") return undefined;
+  const issue = r.vars.issue ? ` of #${r.vars.issue}` : "";
+  const base = { repair: "test-values-faked" as const, where: r.vars.github_repo || HERE, key: `test-values|${r.runId}`, subject: `test-values|${r.runId}` };
+  if (r.ok || !stopped(r.output)) {
+    const done = `fake values put in ${files} test file(s)${issue} after the push scan blocked it (${values} value(s))`;
+    return { ...base, what: r.ok ? done : `${done}; the push did not finish, the run goes on from there`, result: "done" };
+  }
+  return { ...base, what: `the push${issue} is still blocked by the scan after fake values were put in test files`, result: "failed" };
 }

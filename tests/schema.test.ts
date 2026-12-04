@@ -67,7 +67,7 @@ describe("{{context.index}}", () => {
 describe("flow schema", () => {
   it("parses the built-in flows", () => {
     const shipped = readdirSync("flows").filter((f) => f.endsWith(".yaml")).map((f) => f.replace(/\.yaml$/, ""));
-    expect(shipped.sort()).toEqual(["daily-pr", "deps-weekly", "epic-questions", "issue-code-daily", "issue-gitflow", "issue-plan", "refine-brief", "refine-round", "release-build", "release-daily", "repo-review", "skill-write"]);
+    expect(shipped.sort()).toEqual(["daily-pr", "deps-weekly", "epic-questions", "issue-code-daily", "issue-gitflow", "issue-plan", "nightly-slow-tests", "refine-brief", "refine-round", "release-build", "release-daily", "repo-review", "skill-write"]);
     for (const f of shipped) {
       const flow = parseFlow(readFileSync(`flows/${f}.yaml`, "utf8"), f);
       expect(flow.name).toBe(f);
@@ -189,7 +189,7 @@ describe("var_info", () => {
   it("describes every variable of the shipped flows", () => {
     const issueGitflow = [
       "risk_threshold", "auto_split_max_risk", "revise_above_risk", "review_twice_above_risk", "max_files", "max_code_lines", "test_cmd",
-      "static_check_cmd", "quick_test_cmd", "test_slots", "test_silence_minutes", "reuse_test_results", "develop_branch", "main_branch", "feature_prefix", "hotfix_prefix", "hotfix_labels",
+      "static_check_cmd", "flow_check", "quick_test_cmd", "test_slots", "test_silence_minutes", "reuse_test_results", "develop_branch", "main_branch", "feature_prefix", "hotfix_prefix", "hotfix_labels",
       "forbidden_paths", "docs_required", "union_merge_files", "agent_env", "review_plan_label", "trigger_label", "delete_merged_branches", "close_when_merged",
     ];
     for (const f of readdirSync("flows").filter((n) => n.endsWith(".yaml"))) {
@@ -213,6 +213,8 @@ describe("var_info", () => {
     expect(gitflow.agent_env).toMatchObject({ kind: "list", separator: "line" });
     expect(gitflow.review_twice_above_risk?.kind).toBe("text");
     expect(gitflow.test_cmd?.kind).toBe("text");
+    expect(gitflow.flow_check).toMatchObject({ label: "Flow check", kind: "yes_no" });
+    expect(parseFlow(readFileSync("flows/issue-gitflow.yaml", "utf8")).vars.flow_check).toBe("yes");
     expect(gitflow.risk_threshold).toMatchObject({ kind: "number", min: 0, max: 100 });
   });
 });

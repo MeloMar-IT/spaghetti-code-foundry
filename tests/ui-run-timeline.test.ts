@@ -15,7 +15,7 @@ const T = (n: number) => new Date(Date.UTC(2026, 0, 1, 0, 0, n)).toISOString();
 const rec = (id: string, i: number, over: any = {}) => ({ id, type: "shell", visit: 1, ok: true, durationMs: 1000, startedAt: T(i), output: `out ${id}`, ...over });
 const run = (over: any = {}) => ({ status: "succeeded", startedAt: T(0), finishedAt: T(100), history: [], flowDef: { steps: [{ id: "a", type: "shell", description: "Build the thing" }] }, ...over });
 const keys = (s: any) => mod.milestones(s).map((m: any) => m.key);
-const entries = (t: any) => (t.el.children[1] as FakeElement).children as FakeElement[];
+const entries = (t: any) => (t.el.children[2] as FakeElement).children as FakeElement[];
 const details = (t: any) => entries(t).filter((e) => e.tag === "details");
 
 describe("milestones", () => {
@@ -105,6 +105,21 @@ describe("milestones", () => {
   });
 });
 
+describe("refusedNote", () => {
+  it("is empty when nothing was refused", () => {
+    for (const s of [undefined, {}, { denied: [] }, { denied: ["", "  "] }, { denied: "Bash: curl x" }, { denied: [1, null] }]) {
+      expect(mod.refusedNote(s)).toBe("");
+    }
+  });
+
+  it("lists each command once, and says a successful step went on", () => {
+    const denied = ["Bash: curl x", "Bash: curl x", "Bash: magick a b"];
+    const list = "Refused commands:\n- Bash: curl x\n- Bash: magick a b";
+    expect(mod.refusedNote({ ok: true, denied })).toBe(`${list}\nThe run went on without them.`);
+    expect(mod.refusedNote({ ok: false, denied })).toBe(list);
+  });
+});
+
 describe("createTimeline", () => {
   let a: any;
   beforeEach(() => {
@@ -179,6 +194,39 @@ describe("createTimeline", () => {
     expect((FakeElement.prototype as any).scrollIntoView).toHaveBeenCalled();
   });
 
+  it("an opened admin step lists its refused commands before the details", async () => {
+    const t = mod.createTimeline({ runId: "r1", admin: true, a });
+    t.update(run({ history: [rec("a", 1, { type: "claude", agent: "claude", error: "bad", denied: ["Bash: curl x", "Bash: curl x"] })] }));
+    expect(t.el.textContent).not.toContain("Refused");
+    t.open(0);
+    await flush();
+    const node = details(t)[0]!;
+    expect(node.textContent.split("Bash: curl x")).toHaveLength(2);
+    const body = (node.children[1] as FakeElement).children as FakeElement[];
+    expect("data-refused" in body[0]!.attrs).toBe(true);
+    expect(body[1]!.tag).toBe("pre");
+    expect(body[1]!.textContent).toContain("Details");
+  });
+
+  it("a step without refused commands has no note", async () => {
+    const t = mod.createTimeline({ runId: "r1", admin: true, a });
+    t.update(run({ history: [rec("a", 1)] }));
+    t.open(0);
+    await flush();
+    expect(t.el.textContent).not.toContain("Refused");
+    expect(t.el.all("p").filter((p: FakeElement) => "data-refused" in p.attrs)).toHaveLength(0);
+  });
+
+  it("a user never sees refused commands", async () => {
+    const t = mod.createTimeline({ runId: "r1", admin: false, a });
+    t.update(run({ history: [rec("a", 1, { type: "claude", denied: ["Bash: curl x"] })] }));
+    t.open(0);
+    await flush();
+    expect(t.el.textContent).not.toContain("Refused");
+    expect(t.el.textContent).not.toContain("curl");
+    expect(t.el.all("details")).toHaveLength(0);
+  });
+
   it("open(index) before the entry exists is applied by the update that brings it", async () => {
     const t = mod.createTimeline({ runId: "r1", admin: true, a });
     t.update(run({ status: "running", finishedAt: undefined, history: [] }));
@@ -213,6 +261,27 @@ describe("createTimeline", () => {
       const plain = mod.createTimeline({ runId: "r1", admin, a });
       plain.update(run({ history: [rec("a", 1)] }));
       expect(plain.el.textContent).not.toContain("for a test slot");
+    }
+  });
+
+  it("says how many full suites the run ran and how long it waited, or that this is not known", () => {
+    expect(mod.testsText(undefined)).toBe("Full test suites: not known · wait for test slots: not known");
+    expect(mod.testsText({ fullSuites: 0, slotWaitMs: 0 })).toBe("Full test suites: 0 · no wait for test slots");
+    expect(mod.testsText({ fullSuites: 1, slotWaitMs: 40_000 })).toBe("Full test suites: 1 · waited 40 s for test slots in all");
+    expect(mod.testsText({ fullSuites: 2, slotWaitMs: 18 * 60_000 })).toBe("Full test suites: 2 · waited 18 min for test slots in all");
+    for (const admin of [true, false]) {
+      const t = mod.createTimeline({ runId: "r1", admin, a });
+      const note = t.el.children[1] as FakeElement & { hidden: boolean };
+      t.update(run());
+      expect(note.hidden).toBe(true);
+      const history = [rec("a", 1)];
+      t.update(run({ history, tests: { fullSuites: 1, slotWaitMs: 0 } }));
+      const step = entries(t)[1];
+      expect(note.hidden).toBe(false);
+      expect(note.textContent).toBe("Full test suites: 1 · no wait for test slots");
+      t.update(run({ history, tests: { fullSuites: 2, slotWaitMs: 0 } }));
+      expect(note.textContent).toContain("Full test suites: 2");
+      expect(entries(t)[1]).toBe(step);
     }
   });
 

@@ -1,10 +1,10 @@
-import { mkdirSync } from "node:fs";
+import { accessSync, constants, mkdirSync, statSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { isTimedOut, SIGN_IN_REASON } from "../errors.js";
 import { noteSignInError } from "../auth/ai-sign-in.js";
 import type { StepRecord } from "../engine/state.js";
 import { readOnlyStep, reviewerStepProblem, type ClaudeStep, type Flow } from "../flow/schema.js";
-import { resolveClaudeBinAsync, runClaude } from "../steps/claude.js";
+import { MAX_REFUSALS, resolveClaudeBinAsync, runClaude } from "../steps/claude.js";
 import { resolveCodexBin, runCodex, type CodexSandbox } from "../steps/codex.js";
 import type { ProcessMeter } from "../steps/process.js";
 import { TRACK_FILE_NAME, uncheckedLeftoversLine, type SlotWaitWatch } from "../steps/slot-waits.js";
@@ -25,7 +25,7 @@ import { runSandbox, sandboxHomeEnv, sandboxProfile, stepSandboxPaths, workspace
 import { modelHosts, proxyEnv, startEgress, type Egress } from "../engine/egress.js";
 import { shortEnv, shortEnvRun } from "../engine/short-env.js";
 import { addAiToken } from "../auth/ai-token.js";
-import { type StepCommands, readGateRefusals, refusedCommandStop, stepCommands } from "./command-allow.js";
+import { type StepCommands, gateDenied, readGateRefusals, refusedCommandStop, stepCommands } from "./command-allow.js";
 import { applyRepoRequests, repoRequestsEnv } from "../engine/repo-requests.js";
 import { TOOLS_DIR, botIdentityEnv } from "../engine/guards.js";
 import { stepContextIndex } from "../engine/context-index.js";
@@ -35,6 +35,7 @@ import { boundAgentPrompt, boundEnv, classifyBound, stepTypesOf, UntrustedRefusa
 import { GuardError } from "../help/guard.js";
 import { CODEX_PUSH_BLOCKED_LINE, codexHomeId, codexIsolationLine, codexIsolationMode, codexLoginReturnLine, codexResumeRefusal, personalCodexDir, prepareCleanCodex, type CleanCodex, type CodexIsolation } from "./codex-home.js";
 import { discoverJavaHome, javaStandIn } from "./java-gate.js";
+import { quickTestEnv, stepQuickTests, type AgentQuickTests } from "./quick-tests.js";
 import { agentHomeEnv, agentKeyNames, codexKeyEnv, dropLoginVars, missingAgentKey, noAgentKey } from "./boxed.js";
 import { BUILTIN_PROVIDERS, claudeProviderEnv, fallbackTargets, formatSpec, isAuthError, isSignInError, isLimitError, isQuotaError, isTransientError, LOCAL_KINDS, providerKeyVars, resolveTarget, stepRoute, type Target } from "./targets.js";
 import { stepOverride, type Override } from "../analyst/overrides.js";
@@ -128,11 +129,17 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
     // Test runs the agent starts itself go through the machine's test slots, at low priority (tools/agent-bin). A boxed step cannot write the slots folder, except a team's step: its profile opens the slots.
     let slotWaits: SlotWaitWatch | undefined;
     if (!boxed || held) {
+      // without the `security` wrapper no agent starts; no other try can change that
+      const guard = keychainGuardProblem();
+      if (guard) {
+        engine.log(`    ! ${guard}`);
+        return { ok: false, output: guard, error: guard, final: true };
+      }
       // allow_commands: image wrappers first on the PATH (they are made for this try only), and extra permission rules
       commands = stepCommands(step, { runDir: engine.summary.runDir, workdir: engine.summary.workdir!, path: env.PATH ?? process.env.PATH, declaredProfile: engine.toolProfile !== undefined, attempt: scope.visits[step.id] ?? 1 });
       if (commands.log) engine.log(commands.log);
       // the Java stand-in of a team's run is made by the server in a folder the step only reads
-      env = { ...env, ...testGateEnv(env.PATH ?? process.env.PATH, engine.summary.runDir, env.JAVA_HOME, held ? workspaceJavaDir(engine.summary.workspace!) : undefined) };
+      env = { ...env, ...testGateEnv(env.PATH ?? process.env.PATH, engine.summary.runDir, env.JAVA_HOME, held ? workspaceJavaDir(engine.summary.workspace!) : undefined, stepQuickTests(scope, step.id, engine.summary.runDir, engine.summary.workdir!)) };
       if (commands.binDir) env.PATH = [commands.binDir, ...(env.PATH ?? "").split(delimiter).filter((p) => p && p !== commands!.binDir)].join(delimiter);
       // The waits for a slot are recorded in a folder of this try, so the time limit can leave them out. A read-only Codex session cannot write it.
       slotWaits = slotWaitsRecordable(t.agent, gate.mapping.codexSandbox) ? slotWaitsFor(engine, logFile) : undefined;
@@ -143,6 +150,8 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
       } else {
         const why = slotWaitsRecordable(t.agent, gate.mapping.codexSandbox) ? "the folder for the report could not be made" : "a read-only Codex session cannot write the report";
         engine.log(`    · ${uncheckedLeftoversLine(why)}`);
+        // the gate still runs this session's tests, but nothing records them
+        (engine.unrecordedTests ??= new Set()).add(logFile);
       }
     } else {
       engine.log(`    · ${uncheckedLeftoversLine("a step held by the sandbox profile has no test gate")}`);
@@ -201,8 +210,9 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
     // what the image gate refused in this try counts as denied (it is a refusal like a permission denial)
     const refused = readGateRefusals(commands?.refusalLog);
     if (!refused.length) return ran;
-    for (const d of refused) engine.log(`    ⚠ blocked: ${d}`);
-    return { ...ran, denied: [...new Set([...refused, ...(ran.denied ?? [])])].slice(0, 5) };
+    const shown = gateDenied(refused);
+    for (const d of shown) engine.log(`    ⚠ blocked: ${d}`);
+    return { ...ran, denied: [...new Set([...shown, ...(ran.denied ?? [])])].slice(0, 5), refusals: [...refused, ...(ran.refusals ?? [])].slice(0, MAX_REFUSALS) };
   } finally {
     commands?.cleanup();
     if (egress) {
@@ -484,6 +494,7 @@ async function runWith(t: Target, step: ClaudeStep, scope: Scope, engine: Engine
   const limit = evaluationLimits();
   const stepId = stepIdentity(step, scope.prefix, scope.visits[step.id] ?? 1);
   const repository = repositoryOf(scope.ctx.vars);
+  const allowRules = mergeRules(step.allowed_tools ?? d.allowed_tools, o.extraAllowed);
   const r = await runClaude({
     ...common,
     env,
@@ -493,7 +504,7 @@ async function runWith(t: Target, step: ClaudeStep, scope: Scope, engine: Engine
     claudeBin: bin ?? engine.claudeBin,
     model: t.model,
     permissionMode: step.permission_mode ?? d.permission_mode ?? DEFAULT_PERMISSION_MODE,
-    allowedTools: mergeRules(step.allowed_tools ?? d.allowed_tools, o.extraAllowed),
+    allowedTools: allowRules,
     maxBudgetUsd: caps.length ? Math.max(0.01, Math.min(...caps)) : undefined,
     sandbox: sandboxed,
     writableDirs: writable(env, sandboxed ? o.slotWaits : undefined, o.extraWritable),
@@ -516,6 +527,8 @@ async function runWith(t: Target, step: ClaudeStep, scope: Scope, engine: Engine
     sessionId: r.sessionId,
     ...(r.sessionLost ? { lostSession: true } : {}),
     ...(r.denied ? { denied: r.denied } : {}),
+    ...(r.refusals ? { refusals: r.refusals } : {}),
+    ...(allowRules ? { allowRules } : {}),
     // Claude Code prices unknown local models as if they were Claude — they cost nothing.
     costUsd: local ? 0 : r.costUsd,
     agent: t.label,
@@ -704,7 +717,7 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
     seen(r);
     // A step that still needs a refused command stops here, before any repository request (commit, push, pull request) is applied.
     if (r.ok || final) {
-      const stop = refusedCommandStop(step, scope, engine, { ...r, ...tries() });
+      const stop = refusedCommandStop(step, engine, { ...r, ...tries() }, target.agent);
       if (stop.refusedCommand) return stop;
     }
     if (r.ok || engine.signal?.aborted || final) return await applyRepoRequests({ engine, scope, step, identity, logFile, profile: resolved.session.profile }, { ...r, ...tries() });
@@ -749,7 +762,7 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
       return { ...r, ...tries(), limited: true, error };
     }
     // Still unavailable after the retries: pause the run like a limit (it is tried again later).
-    if (!isLimitError(r.error, r.output) && !isTransientError(r.error, r.output)) return refusedCommandStop(step, scope, engine, { ...r, ...tries() });
+    if (!isLimitError(r.error, r.output) && !isTransientError(r.error, r.output)) return refusedCommandStop(step, engine, { ...r, ...tries() }, target.agent);
     const next = fallbacks.find((t) => !tried.has(t.label));
     // No model left to try: the loop pauses the run until the limit resets.
     if (!next) return { ...r, ...tries(), limited: true, ...(isTransientError(r.error, r.output) && !isQuotaError(r.error, r.output) ? { unreachable: true } : {}), error: `usage limit reached: ${r.output.trim().split("\n")[0] || r.error}` };
@@ -762,14 +775,29 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
   }
 }
 
+/** Why the `security` wrapper of tools/agent-bin cannot guard the Keychain, or undefined when it can. Changes nothing. */
+export function keychainGuardProblem(bin: string = join(TOOLS_DIR, "agent-bin")): string | undefined {
+  const file = join(bin, "security");
+  try {
+    if (statSync(file).isFile()) {
+      accessSync(file, constants.X_OK);
+      return undefined;
+    }
+  } catch {
+    // missing or not executable
+  }
+  return `the Keychain guard ${file} is missing or not executable: reinstall the Foundry or run npm run build`;
+}
+
 /**
  * The environment of the test gate of agent steps: tools/agent-bin first on the PATH and the machine's slots folder
  * (next to `runs/`, where the test steps of a flow take theirs). The gate sends test commands through tools/test-slot.
+ * `quick` says whether the gate may run the quick tests instead of a full run (see quick-tests.ts).
  */
-export function testGateEnv(path: string | undefined, runDir: string, javaHome?: string, standInDir?: string): Record<string, string> {
+export function testGateEnv(path: string | undefined, runDir: string, javaHome?: string, standInDir?: string, quick?: AgentQuickTests): Record<string, string> {
   const bin = join(TOOLS_DIR, "agent-bin");
   const rest = (path ?? "").split(delimiter).filter((p) => p && p !== bin);
-  const env: Record<string, string> = { PATH: [bin, ...rest].join(delimiter), FACTORY_TEST_SLOTS_DIR: join(runDir, "..", "..", "test-slots") };
+  const env: Record<string, string> = { PATH: [bin, ...rest].join(delimiter), FACTORY_TEST_SLOTS_DIR: join(runDir, "..", "..", "test-slots"), ...quickTestEnv(quick) };
   // A wrapper started by its path (./gradlew, ./mvnw) ends in $JAVA_HOME/bin/java: JAVA_HOME becomes a stand-in JDK whose
   // java goes through the gate (the JDK the wrapper would find itself, when JAVA_HOME is not set). Without one: the PATH only.
   const home = javaHome || discoverJavaHome(path);

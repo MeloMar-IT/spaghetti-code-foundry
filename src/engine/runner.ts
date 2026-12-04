@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, delimiter, join } from "node:path";
 import { stepAfterPaths } from "./step-facts.js";
+import { clearRiskyAttempt, hasRiskyEnd, recoverRiskyStep, removeRiskyReport } from "./risky-step.js";
 import { gitflowRefusal, upgradeGitflowSteps } from "./gitflow-upgrade.js";
 import { listAllRepos } from "../auth/repos.js";
 import { decideTechnicalFor, skillLibraryFor, type RepoSettings } from "../auth/repo-settings.js";
@@ -63,6 +64,7 @@ import { baseFacts, loadRunPacks, repositoryFact, runPolicy, type LoadedPack, ty
 import { issueLimitStop } from "./issue-limit.js";
 import { askPluginChecks, hasPluginChecks, type CheckPoint, type PluginCheckInput } from "../plugins/checks.js";
 import type { ProcessMeter } from "../steps/process.js";
+import { unrecordedTestRuns } from "../steps/slot-waits.js";
 import { actorOf, runRecorder, stepIdentity, SYSTEM_ACTOR, type RunRecorder } from "../evidence/record.js";
 import { snapshotToolProfile } from "../tool-profile/session.js";
 import { configureTelemetry } from "../telemetry/telemetry.js";
@@ -231,6 +233,7 @@ export async function runFlow(flow: Flow, opts: RunOptions): Promise<RunSummary>
     runId,
     autonomy: autonomy.autonomy,
     pathsTracked: true,
+    testRecording: 1,
     flow: flow.name,
     flowDef: flow,
     task: opts.task,
@@ -407,6 +410,9 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   upgradeGitflowSteps(summary.flowDef);
   const refusal = gitflowRefusal(summary.flowDef);
   if (refusal) throw new Error(refusal);
+  // Records of step visits that the history does not name (a parallel sibling that finished or a step cut short by the stop)
+  // are not recovered: the run's test counts are then not known, rather than too low.
+  if (summary.testRecording === 1 && unrecordedTestRuns(summary.runDir, (summary.history ?? []).map((h) => h.logFile ?? ""))) summary.testCountsUnknown = true;
   const from = opts.from ?? summary.state.next;
   if (!from) throw new Error("nothing to resume");
   if (!summary.flowDef.steps.some((s) => s.id === from)) throw new Error(`unknown step "${from}"`);
@@ -434,6 +440,14 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   const evidence = runRecorder(summary);
   evidence.queued(opts.queuedAt);
   evidence.resumed(from, opts.actor ?? SYSTEM_ACTOR);
+  // a risky check that the end of its process cut off: its record and its end event are finished before any step runs (#1128)
+  const pending = recoverRiskyStep(summary);
+  if (pending) {
+    if (pending.fresh) saveResumedRun(summary);
+    removeRiskyReport(summary.runDir); // the record already holds what the report said
+    if (!hasRiskyEnd(summary.runDir, pending.rec)) evidence.stepEnded(pending.rec);
+  }
+  clearRiskyAttempt(summary.runDir);
   const resumeLog = liveLog(summary, opts);
   const gone = opts.driver?.tookOver;
   if (gone) resumeLog(`! took over the run of process ${gone.pid} (since ${gone.startedAt}): that process is gone`);

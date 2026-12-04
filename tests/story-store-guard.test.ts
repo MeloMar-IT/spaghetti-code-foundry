@@ -134,7 +134,7 @@ describe("the queue uses the store", () => {
   const QUEUE_FILES = [
     "src/queue/watcher.ts", "src/queue/status-comment.ts", "src/queue/issue-list.ts", "src/queue/waits-for.ts", "src/queue/overrule.ts",
     "src/run-gate.ts", "src/turn-actions.ts", "src/queue/waiting-issues.ts", "src/queue/owner-action.ts", "src/queue/watchers.ts",
-    "src/queue/scheduler.ts", "src/queue/release-trigger.ts",
+    "src/queue/scheduler.ts", "src/queue/release-trigger.ts", "src/queue/release-tags.ts",
   ];
 
   it("finds the imports it checks", () => {

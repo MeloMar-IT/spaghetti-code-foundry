@@ -30,7 +30,7 @@ const isNumber = (v) => typeof v === "number" && Number.isFinite(v);
 const round = (n) => Math.round(n * 1000) / 1000;
 
 /** A path below the working folder becomes relative, with "/"; anything else is kept. */
-function fileName(name, root) {
+export function fileName(name, root) {
   let out = String(name);
   if (isAbsolute(out)) {
     const bases = [resolve(root)];
@@ -132,7 +132,7 @@ export function fromJson(report, root = ".") {
 }
 
 const unxml = (s) => s.replace(/&(lt|gt|quot|apos|amp);/g, (_, e) => ({ lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" })[e]);
-const attr = (s, name) => {
+export const attr = (s, name) => {
   const m = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`).exec(s);
   return m ? unxml(m[1] ?? m[2] ?? "") : undefined;
 };
@@ -154,7 +154,7 @@ function withoutRawText(xml) {
 }
 
 /** The suites of one JUnit report, each with its own test cases (a nested suite keeps its cases itself). */
-function suitesOf(xml) {
+export function suitesOf(xml) {
   const tag = /<(\/?)(testsuite|testcase|failure|error|skipped)(?=[\s/>])((?:[^<>"']|"[^"]*"|'[^']*'){0,4096})>/g;
   const suites = [];
   const open = [];
@@ -190,7 +190,7 @@ function suitesOf(xml) {
 }
 
 /** The Python file of a pytest class name ("tests.test_a.TestX" → tests/test_a.py), when it exists. */
-function pythonFile(dotted, root) {
+export function pythonFile(dotted, root) {
   const parts = String(dotted ?? "").split(".");
   if (!parts.every((p) => /^[\w-]+$/.test(p))) return undefined;
   for (let n = Math.min(parts.length, 20); n > 0; n--) {

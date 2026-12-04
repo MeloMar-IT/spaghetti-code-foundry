@@ -78,27 +78,42 @@ export function offsetOf(text, line, col) {
 /** The problems of a validate answer, each with the place it points at. [] when the flow is valid. */
 export function problemsOf(result, yamlText, YAML) {
   if (!result || result.ok) return [];
-  let doc = null;
-  let lc = null;
-  let js = null;
-  try {
-    lc = new YAML.LineCounter();
-    doc = YAML.parseDocument(yamlText, { lineCounter: lc });
-    js = doc.toJS();
-  } catch { /* the text does not parse; fall through */ }
-  const blank = { stepIndex: null, stepId: null, field: null, section: null, line: null, col: null };
-  if (Array.isArray(result.issues) && result.issues.length) {
-    return result.issues.map((i) => {
-      const loc = locate(i.path);
-      const id = loc.stepIndex != null ? js?.steps?.[loc.stepIndex]?.id : null;
-      const at = lineOf(yamlText, i.path, YAML);
-      return { message: i.message, path: i.path, ...blank, ...loc, stepId: typeof id === "string" ? id : null, line: at?.line ?? null, col: at?.col ?? null };
-    });
-  }
+  if (Array.isArray(result.issues) && result.issues.length) return placed(result.issues, yamlText, YAML);
+  const { doc } = parsed(yamlText, YAML);
   const message = String(result.error ?? "").replace(/^<flow>: /, "");
   // Only an explicit `issues: []` from the server means a syntax error; anything else (network error, old server) stays plain.
   const syntax = Array.isArray(result.issues) && doc?.errors?.length ? doc.errors[0].linePos?.[0] : null;
-  return [{ message, path: [], ...blank, line: syntax?.line ?? null, col: syntax?.col ?? null }];
+  return [{ message, path: [], ...BLANK, line: syntax?.line ?? null, col: syntax?.col ?? null }];
+}
+
+/** The warnings of a validate answer for a valid flow, each with the place it points at. */
+export function warningsOf(result, yamlText, YAML) {
+  if (!result?.ok || !Array.isArray(result.warnings) || !result.warnings.length) return [];
+  return placed(result.warnings, yamlText, YAML);
+}
+
+const BLANK = { stepIndex: null, stepId: null, field: null, section: null, line: null, col: null };
+
+/** The YAML document and its value; nulls when the text does not parse. */
+function parsed(yamlText, YAML) {
+  let doc = null;
+  let js = null;
+  try {
+    doc = YAML.parseDocument(yamlText, { lineCounter: new YAML.LineCounter() });
+    js = doc.toJS();
+  } catch { /* the text does not parse */ }
+  return { doc, js };
+}
+
+/** Each `{ path, message }` with the place it points at. */
+function placed(list, yamlText, YAML) {
+  const { js } = parsed(yamlText, YAML);
+  return list.map((i) => {
+    const loc = locate(i.path);
+    const id = loc.stepIndex != null ? js?.steps?.[loc.stepIndex]?.id : null;
+    const at = lineOf(yamlText, i.path, YAML);
+    return { message: i.message, path: i.path, ...BLANK, ...loc, stepId: typeof id === "string" ? id : null, line: at?.line ?? null, col: at?.col ?? null };
+  });
 }
 
 /** True when a click on the problem can go somewhere in this mode ("visual" or "yaml"). */
@@ -107,9 +122,9 @@ export function hasPlace(p, mode) {
 }
 
 /** One row per problem: a button when it has a place, plain text otherwise. */
-export function renderProblems(problems, { onOpen, mode = "visual" } = {}) {
+export function renderProblems(problems, { onOpen, mode = "visual", kind = "errors" } = {}) {
   if (!problems?.length) return null;
-  return h("div", { class: "errors" },
+  return h("div", { class: kind },
     h("ul", { class: "problem-list" },
       problems.map((p) => {
         const label = p.path.length ? `${p.path.join(".")}: ${p.message}` : p.message;

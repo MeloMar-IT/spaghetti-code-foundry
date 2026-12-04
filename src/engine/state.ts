@@ -6,8 +6,9 @@ import { DEFAULT_WORKSPACE, validWorkspaceId } from "../workspaces/list.js";
 import type { RunPlanCheck, RunSkillCarry } from "./plan-carry.js";
 import type { CheckMark, PersonCheck } from "./plan-checks.js";
 import type { Flow, Step } from "../flow/schema.js";
-import type { Leftovers } from "../steps/slot-waits.js";
+import type { Leftovers, TestRuns } from "../steps/slot-waits.js";
 import type { RunAutonomy } from "../governance/autonomy.js";
+import type { StepReliability } from "../evidence/schema.js";
 import type { PromotionRecord } from "../promotion/gate.js";
 import type { AppliedChoice } from "../skills/choices.js";
 import type { CanonicalSelectionRecord } from "../skills/run-canonical.js";
@@ -32,6 +33,8 @@ export interface StepRecord {
   /** The Codex folder of this session: "run" or "personal:<12 hex>", never a path. Codex steps only. */
   codexHome?: string;
   costUsd?: number;
+  /** What a top-level risky_check step proved (#1128). Absent on older runs and other steps. */
+  reliability?: StepReliability;
   /** Agent step target, e.g. "codex:openai:gpt-5". */
   agent?: string;
   /** The effort the agent step ran with, when one was set (by the flow or by the analyst). Absent on older runs. */
@@ -47,6 +50,10 @@ export interface StepRecord {
   slotWaitMs?: number;
   /** What the test runs of the step left running (see tools/test-slot). Absent on older runs and on steps whose tests were not checked. */
   leftovers?: Leftovers;
+  /** The test runs recorded for this visit, over all its tries (`{}`: none). Absent on older runs and on steps that record none. */
+  testRuns?: TestRuns;
+  /** Test runs of this step could not be recorded: the test counts of the run are not known. */
+  testRunsMissing?: true;
   /** The agent hit a usage/rate limit and no fallback model could take over. */
   limited?: boolean;
   /** The AI service could not be reached at all (the limit flag is set so the run pauses). */
@@ -124,6 +131,10 @@ export interface ReferenceRecord {
 
 export interface RunSummary {
   runId: string;
+  /** Set on runs whose test runs are recorded from their start; without it the test counts are not known (older runs). */
+  testRecording?: 1;
+  /** Set when a restart found test run records no history names (see unrecordedTestRuns): the test counts are not known. */
+  testCountsUnknown?: true;
   /** The workspace (#816). Absent: "default" (also older runs). */
   workspace?: string;
   flow: string;

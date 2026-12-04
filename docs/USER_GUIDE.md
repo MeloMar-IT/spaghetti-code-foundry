@@ -536,7 +536,7 @@ When a run finishes, its branch stays in your repository. Review it, merge it, o
 ### What agent steps may run
 
 An agent step (Claude Code or Codex) may run only the commands its tools allow. A step in a code flow can also ask for
-one of two named sets of extra commands in its flow file, with `allow_commands` (see
+one of three named sets of extra commands in its flow file, with `allow_commands` (see
 [Flow authoring](FLOW_AUTHORING.md)). Only steps that can write may ask for them; a reviewer or read-only step may not.
 
 - **`images`**: the image tools `magick`, `sips`, `cwebp`, `dwebp`, `pngquant` and `qlmanage -t`. Only the tools that
@@ -548,21 +548,54 @@ one of two named sets of extra commands in its flow file, with `allow_commands` 
   and the like), run with `npm run` and `npm test`; pnpm and yarn too when the repository has their lock file. Other
   scripts, such as `lint` or `deploy`, are not allowed. The conflict and fix steps use this set to make generated files
   again.
+- **`read_only`**: read-only checks of `git` and `gh`. `git` allows `log`, `show`, `diff`, `status` and `rev-parse`,
+  `ls-remote origin` (and its `--heads`/`--tags` forms) and `branch -r`. `git log`, `show` and `diff` refuse `--output`
+  and `--ext-diff`; `diff` also refuses `--no-index` and paths outside the workspace. `gh` allows `run list`, `run view`,
+  `pr view`, `issue view` and `api`; `api` is GET only, with no GraphQL, no `--hostname` and no full URL. Write commands
+  and `--web` are refused, and so are unknown options. Ordinary `git` calls such as `add` and `commit` still work. The
+  set adds nothing when the step declares its own tool profile. A step has no GitHub sign-in, so a `gh` check may still
+  fail; a `gh` call that needs sign-in is refused or fails, and the step goes on without it.
 
 The gate is defence in depth, not a sandbox. The operating-system sandbox and Claude's permission rules remain the
 real limit.
 
-**A refused command stops the run.** When a step needs a command it may not run, the run stops once, as needs you, and
-the reason names the command, for example `needs a command that is not allowed: magick photo.jpg photo.png`. The step is
-not retried by its `on_failure` branch. The agent is asked to end its answer with the line `REFUSED_COMMAND: <the command>`
-when it cannot finish a part of the issue without it, and to leave the line out when nothing was refused. Only the last
-such line counts. A value of `none`, `n/a`, `-`, `nothing` or an empty value means nothing was refused and does not stop
-the run. A refused image-tool call stops the run even when the agent does not write that line. A stop from a sub-flow stops the parent run too.
+**A refused command stops the run only when it blocked the work.** The agent is asked to end its answer with the line
+`REFUSED_COMMAND: <the command>` when it cannot finish a part of the issue without that command, and to leave the line
+out after a workaround or when nothing was refused. A refused check, such as a look at a log, does not need the line:
+the agent goes on without it. Only the last such line counts. A value of `none`, `n/a`, `-`, `nothing` or an empty value
+means nothing was refused.
+
+- **Claude Code:** the line stops the run only when that command, or the same program, really was refused. A refused
+  image-tool call stops the run even without the line.
+- **Codex:** the line alone stops the run.
+- A refusal the agent worked around does not stop the run, also when it happens again in a later visit. It stays listed
+  as blocked on the step.
+- An admin sees each refused command once when the step is opened on the run page, above **Details**. A successful
+  step there says that the run went on. A user's view shows no refusals.
+- Claude Code refuses `NAME=value command` even when `command` is allowed. Such a refusal of an allowed command does
+  not count. Commands with `;`, `|`, `&&`, `$` and the like, `gh` and the image tools are always counted.
+
+A run that stops waits as needs you, and the reason names the command, for example
+`step "implement" is blocked by a refused command: magick photo.jpg photo.png. Allow it in the flow or install the tool, then resume the run.`
+A long command is shortened at a space. The step is not retried by its `on_failure` branch, and a stop from a sub-flow
+stops the parent run too.
 
 To go on, first fix the cause: install the tool, or, in a custom flow, add the set the step needs to `allow_commands`
 and save the flow. Then **Retry from the failing step** on the run's page, or `scf resume <run>`. The step runs again
-from its first visit. A refused command that is not an image tool stops the run only when the same program is refused
-again on a later visit of the step (for example a fix loop).
+from its first visit. A run keeps the copy of the flow it started with, so a change to a flow file reaches new runs only.
+
+**Keychain.** Agent steps may not read or delete Keychain items. Claude steps are denied `security dump-keychain`,
+`find-generic-password`, `find-internet-password` and `delete-*` by name, also when a flow allows `Bash(security *)`.
+A `security` wrapper first on the PATH of unboxed and team steps refuses the same commands, also after options such as
+`-q`, and refuses interactive mode (`-i`, `-p`). Other `security` commands, such as `list-keychains`, still run. Boxed
+steps keep the sandbox's Keychain rule. The Foundry's own sign-in does not use the agent's PATH and is not affected.
+A refused call prints a message that names a fake Keychain and exits with code 1.
+
+- **Limit:** a Codex step without the OS sandbox can bypass the wrapper, for example with `/usr/bin/security` or a
+  changed PATH. A login shell may also move `/usr/bin` ahead of the wrapper. Do not rely on the wrapper alone there.
+- **Sign-in change:** an unboxed Claude step that relied only on Claude's own Keychain login may fail to sign in. Fix it
+  with `scf auth set-token` (see chapter 7, "Claude token in the Keychain") or a token variable.
+- **Test Keychain code:** put a fake `security` first on the PATH in your test, not the real Keychain.
 
 **Check the image tools.** `scf doctor` lists `magick`, `sips`, `cwebp`, `dwebp`, `pngquant` and `qlmanage` as installed
 or missing (`sips` and `qlmanage` only on macOS). On macOS install the missing ones with
@@ -838,6 +871,31 @@ Text from the agents is redacted before it is filed: a token-like string is remo
 
 **What it never writes.** The review writes only issues and labels. It does not push, open pull requests or change the repository.
 
+### Run the slow tests nightly
+
+The large and slow tests (`slow_test_cmd`, see **Test tiers** in the story section) also run every night on `develop`, with the flow `nightly-slow-tests`. They never run in a story. The run clones `develop`; the clone has no way back to the remote, so the run pushes nothing. Its result shows on the run page like the result of any other run: green when the tests pass, failed when they fail or run out of time, and ended when there is nothing to run or no test slot comes free.
+
+Start it by hand, or let a schedule watcher start it each night:
+
+```bash
+scf run nightly-slow-tests --var github_repo=owner/name --var slow_test_cmd="npm run test:slow"
+```
+
+```yaml
+watchers:
+  - id: webshop-slow-tests
+    source: schedule
+    flow: nightly-slow-tests       # runs slow_test_cmd on develop; pushes nothing
+    github_repo: acme/webshop
+    at: "02:00"
+    timezone: Europe/Berlin
+    task: Nightly slow tests
+    vars:
+      slow_test_cmd: npm run test:slow
+```
+
+Variables: `develop_branch` (default `develop`; the run fails when that branch does not exist), `slow_test_cmd` (empty: nothing runs) and `verify_timeout_min` (the time limit, 1 to 720, default `360`). The wait for a test slot does not count against the limit.
+
 ### Check dependencies weekly
 
 `deps-weekly` lists the dependencies of a repository that have a newer version, and the ones with a known vulnerability, and files them as stories on the repository, so each update is built and tested on `develop` before it reaches `main`. It uses no agent. It writes only issues and labels: it opens no pull request and changes nothing in the repository.
@@ -976,7 +1034,7 @@ You can ask Claude Code or Codex to make a change while you watch. The same chan
 **To make it quicker:**
 
 - **Find where the time goes.** A change's page shows how long each step took and how long it waited for a test slot. The run folder's `test-times.json` lists the test files, slowest first.
-- **Make the tests faster.** The watcher's `quick_test_cmd` can run only the tests a change touches inside a story; the full suite runs once, on the merge with `develop` (see **Test tiers** in the story section). Keep **reuse of test results** (`reuse_test_results`) on, so that code which already passed is not tested again.
+- **Make the tests faster.** The watcher's `quick_test_cmd` can run only the tests a change touches inside a story, and the full test runs an agent starts before the merge use it too (`agent_quick_tests`); the full suite runs once, on the merge with `develop` (see **Test tiers** in the story section). Keep **reuse of test results** (`reuse_test_results`) on, so that code which already passed is not tested again.
 - **Write the story so that nothing needs asking:** what you want, how you can tell it works, and your choices where there is more than one.
 - **Look at Needs you** on Today, so a question or approval does not sit unanswered.
 - **Leave the second review off** (`review_twice_above_risk`, off by default) unless you want it.
@@ -1234,7 +1292,7 @@ When a story is set to `go`, the gitflow flow (`issue-gitflow`) does this:
 3. **Merge into develop.** After the tests and the review pass, the feature is merged into `develop` in your folder. The Foundry never pushes into a branch that is checked out in your folder. It moves `develop` only when `develop` has not moved since the run cloned it; if it has, the run merges again with the newer `develop`. If `develop` is the branch you have checked out, the files are updated only when your folder is clean.
 4. **Paused by your work.** If `develop` is checked out with uncommitted changes, or with files the update would replace, the run waits without holding a slot, and it merges again by itself when the way is clear. Commit, stash or move the changes, or switch branch. Your uncommitted work is never overwritten.
 5. **Release.** A feature does not touch `main`. A local project has no release pull request. The daily release check (`release-daily`, 17:00) runs the tests and the build on `develop`. When they pass, it waits under **Needs you** (Simple: **What you need to do**) with **Make this version final**. The card lists the finished stories in plain words.
-   - **Make this version final** merges the tested `develop` into `main` in your folder (no fast-forward), adds the tag `release-<date>` (`-2`, `-3` when the name is taken), and closes the stories that went in. Each story gets a comment with the tag.
+   - **Make this version final** merges the tested `develop` into `main` in your folder (no fast-forward), adds the tag named by the release tag scheme (see "Release tag names" below), and closes the stories that went in. Each story gets a comment with the tag.
    - If the project has a release recipe (`.factory/release-build.yaml`), the release files are kept in `<data folder>/releases/<name>/<tag>/`. No GitHub release is made.
    - **Not yet** keeps everything on `develop`. A reason is optional; it is posted on each story. The next daily check asks again.
    - If the checks fail, nothing is asked. A run that stopped midway finishes the tag, the story closing or the release files when you resume it; it never merges twice.
@@ -1245,6 +1303,29 @@ A hotfix label does not apply to a local project: the story is built as a featur
 The report of a finished story names the commit (its short hash) and says that it is in `develop` in your folder.
 
 **Also push to the remote** (a setting, off by default). It is shown only when your folder has a git remote. When it is on, the Foundry runs a plain `git push` of `develop` from your folder after each merge. No GitHub API is used. Nothing is pushed until you press **Yes, publish** (#796): the step shows the remote and its address (without any sign-in), the develop and main branches and the tags that go along, and it says that the push goes on by itself after each merge until you turn it off. **Cancel** leaves everything local and the setting off. The server checks the confirmation itself: the setting cannot be turned on by a plain settings change (409), and a confirmation is single-use, expires after 10 minutes and is refused when the remotes or the branch names changed since the check. Turning it off needs no confirmation. If the push fails, the report says why, with any sign-in removed from the text, and the merge in your folder stays.
+
+### Release tag names
+
+Every release tag the Foundry makes follows one naming scheme, so tags are predictable and never match a version pattern that starts your own package publishing.
+
+- **Default.** `release-{date}`, where `{date}` is the day in the watcher's time zone (`YYYY-MM-DD`): `release-2026-12-02`. A second release on the same day gets `release-2026-12-02-2`, then `-3`, and so on.
+- **A taken name is never reused, moved or deleted.** The next free `-N` is picked, so an old tag stays where it is.
+- **`release_tag` setting** (per repository, a local project for now; **Settings → Release tag**). The pattern may use `{date}` and `{n}` (each at most once). With `{n}`, the number is put where you write it; without it, the second and later names get `-2`, `-3`. Without the setting, the default applies.
+- **Refused on save:** a pattern longer than 60 characters, control characters, any other `{…}` text, a name that is not a valid git tag name, `HEAD`, and any name that starts with `v` followed by a version (`v1.2.3`-like, which the glob `v*.*.*` matches).
+
+Examples: `release-{date}` gives `release-2026-12-02`; `rel-{date}-{n}` gives `rel-2026-12-02-1`, `rel-2026-12-02-2`.
+
+#### Tags on merged releases
+
+A schedule watcher of a GitHub repository tags releases by itself. On each check it looks at the merged pull requests from `develop` into `main` that the Foundry opened as release pull requests, and tags their merge commits with names from the scheme above.
+
+- **Which merges.** Each merged release pull request gets one annotated tag on its merge commit, dated the day of the merge in the watcher's time zone. A merge that an earlier check missed, or that was merged before the watcher tagged releases, is tagged on a later check.
+- **First check.** A repository with no release tag gets the current head of `main` tagged once. A second check does not tag it again.
+- **Existing tags stay.** A tag is never moved or deleted. If its name was taken in the meantime, the next free `-N` is used.
+- **Each commit once.** The Foundry writes down a tag before it creates it, under `release-tags/` in the data folder, so a stop halfway does not lead to a second tag.
+- **Time limit.** One check spends at most 2 minutes on tags. The rest waits for the next check.
+- **A refused tag.** If GitHub refuses to create a tag (no rights, a ruleset that blocks tags, or HTTP 401, 403, 404 or 422), the release pull request gets one comment that says the commit has no release tag, and the watcher's activity says so too. The check goes on, and the same commit is not tried again. Create the tag by hand if you need it. Rate limits are retried later and are not treated as a refusal.
+- **Window.** Only the newest 5000 merged pull requests are looked at. The activity says so when there are more.
 
 ### Commits for story changes
 
@@ -1721,6 +1802,13 @@ and End to move between the tabs.
 conversation: what it said, each command it ran and the output, and the final result. The
 label next to the step name shows which agent and model ran it (here Claude on Haiku wrote the
 code, and Codex reviewed it).
+
+Above the timeline, one line counts the test runs of the whole run: **Full test suites: 2 · waited
+18 min for test slots in all**. The first number is how many full test suites ran (a run of the
+complete suite, not a tier below it and not a reused pass); the second is the total time the steps
+waited for a test slot, left out of their time limits. A run that was not recorded from its start,
+was resumed, or has a step whose test runs could not be recorded says **Full test suites: not
+known** and **wait for test slots: not known**. Zero is never shown for an unknown count.
 
 ![Details › Steps: the timeline of a change, with an agent step open](images/run-steps.png)
 
@@ -3472,6 +3560,10 @@ group that holds it.
   the YAML tab, the cursor goes to the line. A YAML syntax error links to its line and column. A
   problem without a place is plain text. If you have edited the text since the check, rows do
   nothing until you check again.
+- **Warnings** — a valid flow can still show warnings (a step nothing reaches, a loop with no
+  `max_visits`, an undeclared `{{vars.…}}` or `$FACTORY_VAR_…`, a `jump_only` step nothing points
+  at). They are listed in their own box under the problems and do not stop Save or Run. The same
+  warnings are printed by `scf flows` and `scf validate` (see [Flow authoring](FLOW_AUTHORING.md), "Warnings").
 
 ### Let any AI write a flow
 
@@ -3490,8 +3582,9 @@ scf flow-guide > flow-guide.md        # or copy docs/FLOW_AUTHORING.md
    3 fix rounds, Codex reviews once, then push the branch and open a PR."*
 2. Save the YAML it answers with as `<repo>/.claude-factory/flows/<name>.yaml` (or in
    `~/.spaghetti-code-foundry/flows/`).
-3. Check it: `scf validate <name>` — it names the field and step for anything that is wrong;
-   paste that back to the assistant to fix it. Then open it in the editor to see the graph.
+3. Check it: `scf validate <name>` — it names the field and step for anything that is wrong, and
+   prints warnings for things that still run but look wrong (an unreachable step, a loop with no
+   `max_visits`, an undeclared variable); paste that back to the assistant to fix it. Then open it in the editor to see the graph.
 
 **✨ Draft flow with Claude** in the editor uses the same guide, so both ways produce the same
 kind of flow. The examples in the guide are checked by the test suite, so they always match the
@@ -3583,6 +3676,19 @@ variables instead: `$FACTORY_TASK`, `$FACTORY_OUT_<STEP_ID>`, `$FACTORY_VAR_<NAM
 
 An agent step can **continue the session** of an earlier agent step ("Continue session of"), so
 it remembers the conversation.
+
+### Test one shell step alone
+
+To check the logic of one shell step without a full run, use `scf test-step`:
+
+```
+scf test-step <flow> <step-id> [--var key=value] [--out step=file] [--fake-bin <dir>] \
+  [--expect-exit <n>] [--expect-file <path>] [--expect-run-file <path>]
+```
+
+The command runs the step in a new empty workspace and run folder (or the ones you give with `--workspace` and `--run-dir`). It fills in the step's `run` template as a real run does and gives the step the same `FACTORY_*` variables. `--var` overrides a flow variable, `--out` gives the output of an earlier step from a file, and `--fake-bin` puts a folder of fake tools first on `PATH`, so the step uses your fakes instead of the real tools. It prints the step's output, then one line per check, and exits 0 only when every check passes. A step that is not a shell step, or an id the flow does not have, is refused with a message. Run `scf test-step --help` for all options. The temporary folders are removed at the end unless you pass `--keep`.
+
+The step does not get a push grant, repository access, the sandbox or Docker, learnings, `fail_if` or `routes`. Your own shell environment still applies, so do not run it with credentials you would not want the step to see.
 
 ### Variables
 
@@ -3799,6 +3905,26 @@ When the server starts after the update, every watcher in `config.yaml` except t
 
 The watchers are kept in `repo-watchers.json` in the data folder.
 
+### GitHub CI on develop and main
+
+For every repository with an enabled **issues** watcher on GitHub, the Foundry reads the newest finished GitHub Actions runs of the `develop` and `main` branches. Local projects are not read. You need no setting for this.
+
+- **How often.** At most once every 15 minutes per repository, however many watchers it has. The read runs at the next watcher check after that wait. A quiet repository costs two requests per read, one per branch. A new red workflow costs two more (its failed job and the job's log).
+- **What counts.** Runs of pull requests, and runs that were cancelled, skipped or neutral, are left out. Runs are grouped by workflow.
+- **Red.** A workflow is red on a branch when its two newest counted runs both failed, timed out or did not start. One red run is not enough.
+- **One bug story.** For each red workflow the Foundry makes one issue in the repository, titled `GitHub CI fails: <workflow> on <branch>`. It names the failing job and step and ends with the last 40 lines of the job's log (at most 4,000 characters). A third red check makes no second story. The story carries the watcher's build label, so it is built like any other story, and it starts at once when the watcher has a free slot.
+- **A story is made once.** Before the Foundry creates a story, it looks for the story's hidden marker among the repository's issues. A crash in the middle does not leave a second story behind.
+- **Closed when green.** When the newest counted run of that workflow is green on every branch the story names, the Foundry adds one comment and closes the story as completed. If you close the story while the workflow is still red, no new story is made; once it is green, the Foundry forgets the entry.
+- **A red `main` asks you.** While `main` is red for a workflow, **Your turn** shows one item, "Fix the GitHub CI workflow that fails on the main branch". There is one such item per repository and workflow, and it goes away when `main` is green again.
+- **Repair log.** Making and closing a story each write one `ci-bug-story` line, listed under **Automatic repairs** in the daily digest.
+- **The page.** The repository's page has a **GitHub CI** section: each watched branch with its red workflows, the open story with a link, and when CI was last read. It shows the stored state only, so opening the page does not call GitHub. Only the repository's owner or an admin can read it (`GET /api/repos/:id/ci`, listed in the API table of chapter 7).
+- **Text from GitHub is untrusted.** The log is cleaned and secrets are removed. Where the Foundry cannot be sure of that, the story is made without a log. Words that would add a hidden marker or a "depends on" or "blocked by" line to the story are broken up.
+- **Autonomy.** When the flow's autonomy level does not let a story be pushed, no story is made. The page shows the reason instead.
+- **Failures.** A failed read is written to the server log, and the watcher's check goes on as before. Every GitHub call has a time limit.
+- **Known limit.** When a red workflow is deleted, its story stays open until someone closes it by hand, and the `main` item stays until the workflow reports green.
+
+The state is kept in `ci-watch.json` in the data folder.
+
 ### The monitor: the Foundry checks itself
 
 The monitor is a watcher that looks at the Foundry itself and writes down what is wrong, so you
@@ -3928,6 +4054,41 @@ own check fails, the health line says so. The monitor's card on the Watchers pag
 or is wrong with its bug stories, and lists the findings and the mutes (see
 [Mute a detector or a finding](#mute-a-detector-or-a-finding)). The
 [Problems page](#the-problems-page) shows the same with the state of each finding.
+
+#### Incidents the Foundry records
+
+The monitor also notices serious faults in the Foundry and writes each one down as an **incident**, so
+none is forgotten. Each check reads the sources again. An incident is recorded once, when its
+condition holds, and a later check that sees the same fault again does not add a second record. Two
+separate faults of the same kind make two records. The five kinds:
+
+| Kind | Recorded when | Ends when |
+|---|---|---|
+| `self-update` | a self-update is rolled back, or three tries of one update fail | the update is no longer reported as broken |
+| `red-branch` | `develop` or `main` of a watched repository is red for more than 1 hour | the branch is green again |
+| `release` | a run of the release workflows (`publish.yml`, `release-note.yml`) fails | the next successful run of that workflow |
+| `failed-runs` | three runs in a row of one repository fail | a run of that repository succeeds |
+| `watchdog-restart` | the watchdog restarts the server | at once: the record has its end time from the start |
+
+Cancelled, stopped and interrupted runs neither count as failures nor end a streak. A record has a
+kind, the repository (or none for the Foundry itself), the start time, the end time once known, a
+one-sentence summary and links to the evidence: run IDs, GitHub run numbers, log times and the
+monitor finding. The first check after an update reads the past too, so it can record several
+older faults that are still visible in the runs and logs at once. The release workflows are read
+at most every 15 minutes; while one catches up after a long gap, it reads one page per check, and the reads count against the GitHub call budget
+of the monitor. At most 500 records are kept; the oldest ended ones go first.
+
+The records are kept in `monitor-incidents.json` in the data folder and survive a restart. The
+file is written in one step, so a crash leaves the old version. A file that cannot be read is kept
+as `monitor-incidents.json.broken` and is read as empty, so the monitor goes on.
+
+To list them, on the command line:
+
+- `scf incidents list`: newest first, one line per incident with its evidence below it.
+- `scf incidents list --json`: the same records as JSON, with `version` and `incidents`. If the
+  file cannot be read, the output says so and the command exits with code 1.
+
+This part only records incidents. It does not write a postmortem and does not file an issue.
 
 #### Bug stories from the monitor
 
@@ -4909,15 +5070,34 @@ flowchart LR
     `mvn verify -DskipTests` or `ruff`. Empty or `off` turns them off. When no command is found, the
     log says so in one line and the story goes on. Checks that already fail on the untouched code
     are switched off for that story, and the log says why.
+  - **Flow check** (`flow_check`, default `yes`): when a story changes flow files, the static
+    check of #1058 runs on them after each agent change, before the static checks, and lists the
+    warnings in one short block (at most 15 rows; the rest is named by a count). Flow files are
+    `.claude-factory/flows/*.yaml`, and in the Foundry's own repository also `flows/` and `blocks/`,
+    which are generated into a temporary folder first. Warnings never stop a story. A file that
+    cannot be checked (a link, a file over 1 MB, or one that is not a valid flow) is named as not
+    checked, and the full suite runs. When the check cannot run at all, the full suite runs and the
+    log says why in one line. `no` turns it off, and so does `flow_check: no` in
+    `.claude-factory/config.yaml`. The check does not depend on the test runner. `issue-code-daily`
+    says in one line that it has no flow check.
   - **Quick tests** (`quick_test_cmd`): the tests inside a story, in every fix loop, in the
     re-tests of fixed tests and before the merge (`pretest_tests`). For example only the tests the
     change touches (`npx vitest run --changed --passWithNoTests`). Empty or `off` uses the full
     `test_cmd`. When the quick command cannot run, the full suite runs instead, and the log says so.
+    Before the merge with `develop` (`test_develop` not yet run in the run), a full test run that an
+    agent starts itself is swapped for the quick command too (see **Tests an agent starts itself**
+    below).
   - **The full suite** (`test_cmd`): `test_develop` runs it once, on the merge with `develop`, and
     nothing is pushed to `develop` without it passing. The baseline before the change reuses a
     full pass on the same commit or tree (also one an earlier story recorded), and runs the suite
     only when there is none. A repository without a quick or static command keeps the steps it had
     before; each affected step says so in one line.
+  - **Slow tests** (`slow_test_cmd`, T4): large and slow tests, such as end-to-end or load tests. They
+    never run in a story. They run in the daily release check, after the full suite and the build
+    check, and in the nightly run ([Run the slow tests nightly](#run-the-slow-tests-nightly)). Empty
+    (the default) or `off` means none. `auto` finds no command from the project files: it uses only
+    a `slow_test_cmd` pinned in `.claude-factory/config.yaml`. A failure blocks the release like a
+    failed test.
 - **The merge is tested ahead of its turn.** A finished story tests its merge with `develop` before
   it takes its turn at `develop` (steps `pretest_merge` and `pretest_tests`), with the quick tests,
   so several stories test side by side. `test_develop` then runs the full suite on that merge. If
@@ -4988,6 +5168,10 @@ flowchart LR
   for a test slot`. If the step still ends on its limit, the message says that it waited, and whether
   the wait counted: `timed out (waited 18 min for a test slot, which did not count)`. A read-only Codex
   session cannot write the record of its wait, so its limit counts every second.
+- **The run page counts the full suites.** Every test run records whether it ran the full suite or a
+  tier below it, and the run page's timeline shows the number of full suites and the total wait
+  for test slots (see **Steps** above). A read-only Codex step cannot write that record, so a run
+  with such a step with the test gate shows "not known" for both numbers.
 - **Tests an agent starts itself count too.** In an agent step, `npm`/`pnpm`/`yarn`/`bun` test
   scripts, `npx vitest` (and jest, mocha, playwright …), `pytest`, `python -m pytest`, `gradle`/`mvn`
   test, check, build or verify, and `go test`/`cargo test` go through the same test slots and run at
@@ -4996,6 +5180,26 @@ flowchart LR
   absolute path), count too when they run a test goal: `test`, `check`, `build`, `verify`,
   `integrationTest`, `connectedCheck`, `install`, or a task such as `:app:test`. A Gradle run in a
   slot gets a low-priority Gradle daemon. Other goals, such as `./gradlew assemble`, run unchanged.
+  **Quick tests before the merge.** Before `test_develop` has run in the run, a full run an agent
+  starts (for example `npm test`, `pytest`, `./gradlew test` or `go test ./...`) runs the quick
+  command `quick_test_cmd` instead, in the project folder, with no wait for a test slot. The gate
+  prints one `test gate:` line naming the quick command and saying that the full suite runs once on
+  the merged `develop` (`test_develop`). The exit code of the quick command is the agent's exit code.
+  A quick command that exits 126 or 127 falls back to the full run. The full run stays as it was,
+  with one `test gate:` line giving the reason, when:
+  - no `quick_test_cmd` is set;
+  - the step is `fix_develop`, `resolve_back` or `fix_back`, or `test_develop` has already run in this
+    run (the full suite runs there);
+  - the run is a hotfix (its full suite runs on `main`);
+  - the setting `agent_quick_tests` is `no` for the repository (the default is `yes`, a flow
+    variable set per repository in the watcher's `vars`);
+  - the call selects tests or does more than run the whole suite: a name or pattern filter, a
+    single file or package, an option that changes what runs (such as `--prefix`, `--filter` or
+    `-Dtest`), or a runner command the gate does not recognise.
+  A quick command in a package-manager form the gate cannot check keeps the full run. Write
+  `yarn run test:quick` or `npm run test:quick` (the script must exist in `package.json`). Narrow
+  runs, other commands and runs inside a test slot are unchanged. A flow without a `test_develop` step
+  prints nothing.
   An agent waits at most 5 minutes for a slot (`FACTORY_AGENT_TEST_WAIT_SEC`). A full test run that
   gets no slot in that time does not start: the command exits with code 75 and tells the agent to run
   single test files instead (for example `npx vitest run tests/foo.test.ts`) or to try again later, so
@@ -5008,6 +5212,7 @@ flowchart LR
   fresh session with only what they need, instead of continuing the whole coding conversation. If
   the tests fail after a resolved conflict, the coding session takes over.
 - Every day at **17:00** (`release-daily`) the Foundry runs the full tests and build on `develop`
+  (then the slow tests, when `slow_test_cmd` is set; without it the checks are the same as before and the log says so in one line)
   and opens (or updates) **one pull request `develop` → `main`** that lists and closes the day's
   issues — a draft while the checks fail. A red run opens a new pull request as a draft from the start; for an existing one it switches the pull request to a draft. If that switch fails, the run says `checks failed — could not mark PR #<n> as a draft` instead of hiding it. **You merge it once a day.** When the tests pass on a clean
   checkout, the run also records that pass in the data folder, so that [self-update](#self-update) can skip its own test run on the same code.
@@ -5534,11 +5739,13 @@ While it builds and tests, the watchdog and the other restarts run as usual, and
 
 **Skipped tests.** When the daily release check (`release-daily`) already passed the same tests on the same code, self-update does not run them again. The log then says `self-update: <sha> is not tested again: the release check passed these tests on this code (run <id>, <time>)`; install and build still run. It skips only when all of these hold: the release check recorded a green run on the same tree in the data folder (`tested-v2/`), the record has exactly the form the check writes, and the record's test command is accepted. A command is accepted when it is the updater's own test step (`npm test`, or `npm ci && npm test` when `node_modules` was missing), or the project's configured test command (the watcher's `test_cmd`, or `test_cmd` in `.claude-factory/config.yaml` of the code) as long as it runs the updater's step exactly once and joins it only with an install or a build (`npm ci`, `npm install`, `npm run build`, at most 4 parts). A trivial command (`true`, `exit 0`, an empty command) is refused, and so is a command that runs only part of the suite. Records in the older `tested/` folder are not read, so those tests run again once. Every other case runs the tests as usual: a story's older record, another tree, no detected command, an unreadable record, or a record made with another command. The log says which reason applies ("no record for this tree", "record made with another command: …"). Only the release check's record counts. The release check and self-update use the same folder: the server gives every step `FACTORY_TESTED_DIR`, so a run in another workspace or with `--runs-dir` writes where self-update reads. Anything that can write `tested/` in the data folder can make self-update skip its tests, so keep that folder as private as the rest of the Foundry.
 
-A new server gets time to start before the supervisor judges it: 3 minutes on a quiet machine, and longer when the machine is busy (30 seconds more for each unit of load per core above 1, at most 10 minutes). The server answers the health check before its start-up work. It asks itself `/api/ready` every 5 seconds (for up to 10 minutes), and one answer confirms the start, so one missed answer does not undo the update. The start-up work (status comments, issue lists, services) waits for this, at most 60 seconds. A new version starts with its runs and watchers held: no queued or resumed run starts and no watcher starts until the start is confirmed, however long that takes. If the new server stops or does not confirm in its time, the supervisor puts the previous version back and reports it (the monitor finding is critical). A record that cannot be read is not treated as healthy: the supervisor keeps watching, logs `self-update: the record could not be read`, and gives the start at least 30 seconds more once the record can be read again. A confirm and a rollback cannot both happen: the first one to take the claim for the install wins. A commit whose start failed once is installed again when the machine is calm (the load governor's rule, shown in the health line as "it did not start in time on a busy machine"). Only a second failed start blocks the commit; the health line then says so and waits for a newer commit on `main`. An install that was cut off is finished or undone at the next start.
+A new server that reports its start-up progress is not judged by a fixed time. It reports each start-up stage and a heartbeat every 5 seconds until the start is over, so a slow but healthy start is not rolled back: the supervisor waits while the progress keeps coming. It stops the new version when no progress has come for 90 seconds (the log names the stage it reached, for example "stopped making progress at stage 'index'"), or when the start has taken 10 minutes in all; a progress message after those 10 minutes does not save the start. A server that reports no progress is judged as before: 3 minutes on a quiet machine, and longer when the machine is busy (30 seconds more for each unit of load per core above 1, at most 10 minutes). The server answers the health check before its start-up work. It asks itself `/api/ready` every 5 seconds (for up to 10 minutes), and one answer confirms the start, so one missed answer does not undo the update. The start-up work (status comments, issue lists, services) waits for this, at most 60 seconds. A new version starts with its runs and watchers held: no queued or resumed run starts and no watcher starts until the start is confirmed, however long that takes. If the new server stops or does not confirm in its time, the supervisor puts the previous version back and reports it (the monitor finding is critical). A record that cannot be read is not treated as healthy: the supervisor keeps watching, logs `self-update: the record could not be read`, and gives the start at least 30 seconds more once the record can be read again. A confirm and a rollback cannot both happen: the first one to take the claim for the install wins. A commit whose start failed once is installed again when the machine is calm (the load governor's rule, shown in the health line as "it did not start in time on a busy machine"). Only a second failed start blocks the commit; the health line then says so and waits for a newer commit on `main`. An install that was cut off is finished or undone at the next start.
 
 To try a blocked commit again, run `scf update retry` (or `scf update retry <commit>`, with at least 7 characters of it). It clears the failed mark of that commit only, and the next check builds, tests and installs it (within 5 minutes). Nothing is changed when the failed update is another commit, when an install is not finished, or when the checkout cannot go back. A retry needs the supervisor that guards a second start, so after upgrading, stop and start the Foundry once (see above); until then the update waits for that restart. If you switch the setting off while an update waits, the server restarts on the unchanged version when the runs are done.
 
 **The supervisor's own code.** When an update also changes the supervisor's files, the server restarts once more when its active runs are done (no new runs start meanwhile). The new supervisor then takes over in the same process: the supervisor keeps its process id, and the server runs on as before. If the new supervisor does not get ready within 30 seconds, or it stops, the running supervisor carries on with the old code, and the log says so. The log shows the supervisor's version (commit and code) at start and after each update, next to the server's version; `GET /api/health` shows the same as `supervisor`. An install made before this change runs the old supervisor until you stop and start the Foundry once.
+
+**A side-by-side start.** When the installed build supports it, a new version starts next to the running server and the old server keeps serving on its port until the new one is ready. The new version starts on a free port in a read-only warm-up mode. When it is ready, the old server stops at a safe moment (no push, merge or release step runs and the updater is not installing), and the new one takes over the port and starts its work. Runs that were waiting go on as after a normal restart. If the new version does not get ready (it exits, stops making progress, or takes longer than 10 minutes), it is stopped, the old server keeps serving on its port, and the attempt counts as a failed start: it is tried again when the machine is calm, and a second failed start waits for a newer commit, as described above. A build without warm-up support, or a supervisor that does not answer within 5 seconds, uses the stop-and-start restart as before.
 
 When the health line says "Self-update is stopped", the checkout needs a person: run `git status`, `npm ci`, `npm run build`, then delete `self-update.json` in the data folder. Going back does not undo changes the bad version made in the data folder.
 
@@ -6305,7 +6512,8 @@ you edit a flow file by hand, raise the number yourself.
 **Trust.** Roles limit the API and the pages. They do not fully limit what a run can do. The
 server's GitHub login is not put into a user's run. On macOS, every step of a user's run, shell and
 agent, is held by a sandbox profile: it cannot read your Mac account's files, the Keychain or the
-agent login, and it writes only in its own run folder. Agent steps sign in by a token variable you
+agent login, and it writes only in its own run folder. Agent steps may not read or delete Keychain items with
+`security` (see "What agent steps may run"; Codex without the OS sandbox is a limit there). Agent steps sign in by a token variable you
 set for the server: `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` for
 Claude, or a Claude token stored once in the Keychain with `scf auth set-token` (used only when none of
 the three variables is set); `OPENAI_API_KEY` or `CODEX_API_KEY` for Codex; the provider's `api_key_env`
@@ -6395,7 +6603,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/blocks` | yes | no | admin | list blocks |
 | `PUT /api/blocks/:id` | yes | no | admin | save a block |
 | `DELETE /api/blocks/:id` | yes | no | admin | delete a block |
-| `POST /api/validate` | yes | no | admin | check a flow; answers `{ ok, flow }` or `{ ok: false, error, issues }` (`issues` is `[{ path, message }]`, empty for a YAML syntax error) |
+| `POST /api/validate` | yes | no | admin | check a flow; answers `{ ok, flow, warnings }` (`warnings` is `[{ path, message }]`: things that still run but look wrong) or `{ ok: false, error, issues }` (`issues` is `[{ path, message }]`, empty for a YAML syntax error) |
 | `POST /api/generate` | yes | no | admin | write a flow with AI |
 | `GET /api/queue` | yes | yes | summary | the queue (a user sees their own queued runs and how many are ahead) |
 | `GET /api/runs` | yes | yes | summary | list runs that are not archived (a user sees their own); `?archived=1` lists the archived ones; `q`, `repo`, `flow`, `status` and `since` narrow the list before the 200-run cap |
@@ -6487,6 +6695,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/repos/:id/epics` | yes | yes | summary | the epics of your repository with counts, growth, the expected finish and what holds each up, from what the watchers saved (no call to GitHub); saves the day's forecast (an admin: any repository) |
 | `GET /api/repos/:id/epics/:issue` | yes | yes | summary | one epic of your repository: its stories in build order, chains and critical path, the series per day, the pace, the median story time and the forecast per day (an admin: any repository) |
 | `POST /api/repos/:id/safe-points/restore` | yes | yes | admin | Restore a safe point of your repository (an admin: any repository): { commit, dryRun: true } answers the titles of the changes that would be taken back, what a restore does not undo and a single-use confirmation valid for 10 minutes, and changes nothing; { commit, confirm } opens one normal change (an issue with the build label, made with the owner's own GitHub sign-in) that takes the code back to that commit with new revert commits, with tests and review; nothing is pushed directly; 409 when the confirmation is used up or does not fit, the shown points changed, the commit is not a safe point or the project has no enabled issues watcher; writes one audit line |
+| `GET /api/repos/:id/ci` | yes | yes | summary | the GitHub CI of your repository as the Foundry last read it: each watched branch with its red workflows, their bug story and when CI was last read; from the stored state, no call to GitHub (an admin: any repository) |
 | `GET /api/repos/:id/safe-points` | yes | yes | summary | the safe points of your repository: the last 10 commits of its develop branch (gitflow) or main branch that a successful run or a release left green, newest first, with the time, the change titles and who started them; read from the run records, no call to GitHub, changes nothing (an admin: any repository) |
 | `POST /api/repos/:id/preview` | yes | yes | admin | start the develop version, or the version of a run that waits for your check (`version`, `runId`), of your repository (an admin: any repository) in a folder of its own; replaces a running one; answers 202 |
 | `GET /api/repos/:id/preview` | yes | yes | log | the state, URL, reason, version and redacted output of the preview of your repository (an admin: any repository) |
@@ -6494,7 +6703,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `DELETE /api/repos/:id` | yes | yes | admin | remove your repository and its stored token or key |
 | `DELETE /api/repos/:owner/:name` | yes | yes | admin | remove a GitHub repository by name (old form) |
 | `GET /api/admin/repos` | yes | no | admin | the repositories of all accounts, with their settings and autonomy level |
-| `PUT /api/admin/repos/:id/settings` | yes | no | secret | set the test command, docs, protected branches, branch names, release-build recipe (`releaseRecipe`, YAML text up to 16384 characters, checked like `.factory/release-build.yaml`) and the decide-technical-questions switch (`questions: { decide_technical: boolean }`, on unless `false`) of a repository; writes an audit line. It cannot turn `pushRemote` on (409): that is the owner's Yes, publish (`POST repos/:id/publish-remote`); keeping it on and turning it off work |
+| `PUT /api/admin/repos/:id/settings` | yes | no | secret | set the test command, docs, protected branches, branch names, release-build recipe (`releaseRecipe`, YAML text up to 16384 characters, checked like `.factory/release-build.yaml`), the release tag pattern (`release_tag`, e.g. `release-{date}`; `{date}` and `{n}`; no v1.2.3-like names) and the decide-technical-questions switch (`questions: { decide_technical: boolean }`, on unless `false`) of a repository; writes an audit line. It cannot turn `pushRemote` on (409): that is the owner's Yes, publish (`POST repos/:id/publish-remote`); keeping it on and turning it off work |
 | `GET /api/admin/repos/:id/budget` | yes | no | admin | the daily spending cap of a repository, the Simple default, the cap in effect and today's spend |
 | `PUT /api/admin/repos/:id/budget` | yes | no | admin | set (a number above 0) or clear (null) the daily spending cap of a repository; writes an audit line |
 | `PUT /api/admin/repos/:id/workspace` | yes | no | admin | set the workspace of a repository (`workspace`: an id from `workspaces` in config.yaml or from a plugin; `null` or `default` puts it back in the default workspace); writes an audit line |
@@ -6511,6 +6720,9 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/admin/data/inventory` | yes | no | admin | every item of the data folder from the catalogue with its count, size and dates, and the paths the catalogue does not know or could not read, relative to the data folder; never file contents |
 | `GET /api/admin/data/selection` | yes | no | admin | the saved choice of what a move or backup takes along (or the defaults), and the count and size of every option; no paths and no file contents |
 | `PUT /api/admin/data/selection` | yes | no | admin | save the choice of what a move or backup takes along (`{ selection }`; unknown keys are refused with 400); nothing is exported |
+| `GET /api/admin/data/export-hold` | yes | no | secret | the export hold that drains the Foundry for `scf data export --out`, or null; run ids only |
+| `POST /api/admin/data/export-hold` | yes | no | secret | start an export hold (`{ waitMinutes }`, 0 to 1440) or renew it (`{ id }`): no new run starts, and runs still active after the wait are stopped and resumed later; ends by itself after 10 minutes without renewal; 409 while a restart or a held start waits or another export holds; audited |
+| `POST /api/admin/data/export-release` | yes | no | secret | end the export hold (`{ id }`): work starts again; audited |
 | `GET /api/changes` | yes | yes | inbox | your change requests on one repository (`repo` is required): each has a plain `state` (`thinking`, `questions`, `cards`, `planned` or `stuck`), no costs, models, run ids or labels; a published card has `issue`, the number of its GitHub issue (an unpublished card has none); only your own |
 | `POST /api/changes` | yes | yes | inbox | ask for a change in plain words, `{ repo, text, pictures? }` (text at most 10,000 characters; `pictures` is a list of at most 5 base64 strings, each a PNG, JPEG or WebP of at most 5 MB, found by its content, else 400; this route takes a body of up to 36 MiB, every other route 1 MB, else 413; 403 `not-yours` for a project that is not yours); the architect reads the pictures too; the architect then reads the code, asks its questions and writes the cards by itself (202, `thinking`) |
 | `GET /api/changes/:id` | yes | yes | inbox | one change request of yours, in its plain state: the open `questions` with their options, or the `cards` (title, what was understood, criteria in plain words; a published card also has `issue`, the number of its GitHub issue); only the owner (an admin who is not the owner: 403) |
@@ -6577,6 +6789,77 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/help/export` | yes | yes | inbox | all your Ask Foundry conversations with their messages, as one JSON document to keep (also the archived ones; not the deleted ones); only your own, for an admin too; writes an audit line without any text of a conversation |
 | `GET /api/help/usage` | yes | no | admin | Ask Foundry for administrators: whether it is on, the provider and model that answer (or why none can), the limits, the rollout stage (off, paused, administrators, pilot, everyone), what runs and waits now, turns, failures, cost and tokens per account and day, and the quality numbers (daily counts of answers, failures, limits, sources, votes and latency buckets, with no account); no question and no answer |
 
+
+### Risky paths and chain tests
+
+A repository can mark its risky areas in `.claude-factory/config.yaml`. An area names the folders or
+files it covers and the test files (chain tests) that must really run when a change touches it:
+
+```yaml
+risky_paths:
+  - name: queue
+    paths: [src/queue/]
+    chain_tests: [tests/repo-watchers-run.test.ts]
+```
+
+- `name` is lowercase letters, digits and `-` (40 characters at most), and unique.
+- `paths` are repository paths (a prefix may end in `/`). `chain_tests` are test files. An area has at
+  most 50 paths and 20 chain tests; a file has at most 30 areas.
+- A value that is unsafe (for example `..` or an absolute path), a duplicate name and an unknown field
+  are refused. The error names the field, never the value.
+- Without `risky_paths`, there are no risky areas: the check says `RISKY: none` and runs no test.
+
+The check is `tools/risky-check.mjs`. Run it in the top folder of the repository:
+`node tools/risky-check.mjs <run-dir> <slots-dir> <test-cmd>`. A flow runs it as a top-level shell step
+named `risky_check` (or `risky_check_*`).
+
+**Which areas are required.** The areas are the union of the config at the story's base (the merge
+base with the develop, main or default branch), at `HEAD` and in the working tree. Removing an area or
+a chain test, even in an earlier commit of the story branch, does not remove it. An invalid config at
+the base or at `HEAD` fails the check; an invalid working-tree config does not pass it.
+
+**Which files changed.** Every file since the base counts: committed, staged, unstaged and untracked
+files. Renames are shown as a delete and an add, so moving a file out of a risky path counts.
+
+**What counts as proof.** A chain test passes only when a report written by this run names it, with at
+least one passed case and no failed case. An exit code of 0 alone, a file that exists, zero tests, all
+tests skipped, or a file the runner left out does not count. There is no "covered by the full suite".
+Vitest, Jest, pytest, Maven, Gradle and Go are handled. Go runs with `-count=1`, so a cached result
+cannot count. A runner that cannot give this proof ends with `RISKY: cannot-check`.
+
+**Time.** One deadline covers all the test-slot waits and test runs: `FACTORY_RISKY_CHECK_SEC`
+(seconds, 1 to 7200, default 3000). When no slot is free or the deadline ends, the check says
+`cannot-check`. This is not a failed test, so it does not start a code-fix round.
+
+**Report.** The check writes `risky-check.json` in the run folder after each result, so an interrupted
+run keeps the finished results. A rerun starts clean. If the report cannot be written and read back,
+the check does not print `RISKY: ok`.
+
+**What the run records.** The step's end event in `evidence.jsonl` (`step.completed` or `step.failed`)
+carries `reliability`, and so does the step's entry in `run.json` history:
+
+- `verdict`: the last `RISKY:` word (`none`, `ok`, `missing`, `cannot-check`), or `incomplete` when there is none.
+- `report`: whether a readable report was found.
+- `areas`: each required area's name and the path prefixes that matched.
+- `tests`: each chain test with the areas it covers and its result (`passed`, `failed`, `not-run`,
+  `no-slot`, `timeout` or `no-proof`).
+
+Changed-file names, notes and test output are never recorded there. The output of the step itself is still
+in its log. Partial results are kept when a step fails or is interrupted. A step that prints
+`RISKY: ok` or `RISKY: missing` without a readable report is recorded as failed. The report file is
+removed once the record is saved, so a rerun or a resumed run cannot pick up an old one. A risky check
+step cannot run in parallel with another one: the second fails with "another risky check is running".
+If the process stops during a risky check, the next start records that step as failed, with the partial
+results, before it runs the step again. Evidence events written by this version are version 13; versions
+1 to 12 still read, and newer versions are refused.
+
+The last line of the output is one of these, with the exit code in brackets:
+
+- `RISKY: none` (0): no risky area is touched.
+- `RISKY: ok` (0): every required chain test has proof.
+- `RISKY: missing` (1): a required chain test has no proof from this run.
+- `RISKY: cannot-check` (3): the check could not give proof, for example no slot, the deadline ended,
+  or the runner cannot report it.
 
 ### Automatic skills
 
@@ -9322,13 +9605,13 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf service install \| uninstall \| status` | Run `scf serve` in the background (macOS) |
 | `scf doctor [--simple] [--need node] [--json]` | Check what this computer needs (git, Claude Code and Codex with their sign-ins, and with `--need node` Node.js) and print how to fix each problem; `--simple` prints plain words only. Exits 0 only when everything needed is ready ([Setup check](#setup-check)) |
 | `scf data inventory [--json]` | List what the data folder holds: each kind of item with its kind, scope, sensitivity, count, size and oldest and newest date, the total, and the paths the catalogue does not know. Read only; it never moves an old data folder. `--json` prints the whole result. The same as `GET /api/admin/data/inventory` (admins) |
-| `scf data export [--selection f] [--save f] [--out f] [--json]` | Choose what a move or backup takes along, and see the count and size of each choice; saves the choice as `data-selection.json` (or to `--save`). With `--out`, writes one checked bundle (a tar file; secrets are left out) ([Choose what a move or backup takes along](#choose-what-a-move-or-backup-takes-along), [Write the export bundle](#write-the-export-bundle)) |
+| `scf data export [--selection f] [--save f] [--out f] [--wait minutes] [--json]` | Choose what a move or backup takes along, and see the count and size of each choice; saves the choice as `data-selection.json` (or to `--save`). With `--out`, drains a running Foundry (see `--wait`, default 10 minutes), writes one checked bundle (a tar file; secrets are left out) ([Choose what a move or backup takes along](#choose-what-a-move-or-backup-takes-along), [Write the export bundle](#write-the-export-bundle)) |
 | `scf run <flow> --task "…" [--var k=v] [--repo dir\|owner/name] [--ref ref]` | Run a flow. `--repo owner/name` is for flows that clone the repository themselves (`release-build`); `--ref` sets the variable `ref` |
 | `scf resume <run-id> [--from <step>] [--force]` | Continue a run. Refused when its issue is closed on GitHub; `--force` continues anyway |
 | `scf approve <run-id> [--note "…"] [--force]` / `scf reject …` | Decide on a waiting run. Refused for a closed issue, like resume |
 | `scf metrics preview [--day YYYY-MM-DD]` | Print the numbers-only shared metrics report of one UTC day (default yesterday) as JSON. It covers only the runs of accounts that are not service accounts. Nothing is sent; a note on stderr says so |
 | `scf metrics send [--day YYYY-MM-DD]` | Send the shared metrics report of one ended UTC day (default yesterday) to the receiver now (admins; for testing). Refused when nobody shares, for today or a later day, a day over 7 days old, or a day already accepted ([Shared metrics](#shared-metrics)) |
-| `scf flows` / `scf blocks` | List flows / library blocks |
+| `scf flows` / `scf blocks` | List flows (each with its warnings, if any) / library blocks |
 | `scf components [kind]` / `scf components record [kind]` | Print the version, SHA-256 and governance status (owner, risk, lifecycle, review) of each flow, policy pack, tool profile, model route set and context selector; `record` gives new hashes their version in `promotions/versions.json`. Exits 1 when a component is a problem ([Versions of the components](#versions-of-the-components)) |
 | `scf autonomy status [--json]` | Print the autonomy level of each repository and flow and its promotion gate, check by check; read-only; needs a running, signed-in server (admin) ([Promotion gate](#promotion-gate)) |
 | `scf autonomy promote <repos\|flows> <id> <to> --reason "…"` | Ask for one level more when the gate passes; prints the token the owner needs ([Change a level](#change-a-level)) |
@@ -9360,7 +9643,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf skills gate <source-id> [<suite-file>]` | Print `PASSED`, `FAILED` (with reason codes, including the effect codes), `DECISION` or `PROBLEM` per staged skill from its newest evaluation record and its newest effect record; offline and read-only; exits 1 when a skill fails or a `PROBLEM` is printed ([Score and gate an import](#score-and-gate-an-import)) |
 | `scf skills effect <source-id> <skill-id> [<suite-file>]` or `scf skills effect <id@version> [<suite-file>]` | Run the skill's sample tasks with and without the skill in the macOS sandbox and store the verdict (`helps`, `no-measurable-effect` or `harms`) under `skill-effects/`; prints `RUN`, `SKIPPED`, `EFFECT`, `STORED` lines; exits 1 on a `PROBLEM` or an interrupt ([Measure the effect of a skill](#measure-the-effect-of-a-skill)) |
 | `scf release-build init --repo <owner/name> [--write]` | Print a suggested `.factory/release-build.yaml` from the build files of a repository; `--write` opens a pull request that adds it, on the branch `release-build-recipe` ([Suggest a recipe](#suggest-a-recipe)) |
-| `scf validate <flow or file>` | Check a flow |
+| `scf validate <flow or file>` | Check a flow without running it; prints its warnings too and exits 0 when there are only warnings |
 | `scf flow-guide` | Print the flow-writing guide for AI assistants ([Let any AI write a flow](#let-any-ai-write-a-flow)) |
 | `scf watch [flow] --var github_repo=o/r [--source …] [--once]` | Run one watcher from the terminal |
 | `scf plugins` (or `scf plugins list`) | List the plugins loaded at server start, with version, module and what each registered; needs a running, signed-in server (admin) ([Plugins](#plugins)) |
@@ -9443,6 +9726,8 @@ scf data export --out bundle.tar --json   # one JSON document: the manifest summ
 - **Secrets are left out.** A secret item is never written in plain text, because bundles are not encrypted yet. The command lists each one, and the manifest's `leftOut` gives it the reason `secret-not-encrypted`. Set these up again on the new computer.
 - **Check.** After writing, the bundle is read back. Every member must be in the manifest with the same size and SHA-256, and every manifest file must be in the bundle. A mismatch fails the export with a message that names the problems.
 - **Safe writing.** The file is first written as `<file>.<pid>.tmp` and renamed to `<file>` only when the check passes. On any failure the temporary file is removed and the command exits with code 1. The bundle cannot be written into the data folder, and `--out` cannot be a folder.
+- **Drain.** If a Foundry server runs on the data folder, the export first holds it. No new run starts, and the watchers and the monitor stop. Runs that are still active get `--wait <minutes>` (default 10) to finish; the command prints each run that finished. Runs still active after that are stopped, and their resume is saved so they go on after the export. The command prints each stopped run. The stop is not confirmed until the run resumes. Then the bundle is written and checked, and the hold is released, so the Foundry starts again. The release also happens when the export fails or is cancelled with Ctrl-C. A hold is a 10-minute lease that the command renews, so if the command crashes, the hold ends by itself. If a restart is waiting to drain the Foundry, or a held start is waiting, the export is refused (409) until that ends. If the server is running but you are not signed in, the export fails: sign in with `scf login`, or stop the server. Without a running server, the drain check above is used. The manifest's `drain` record names the server, the time, and the runs that finished and were stopped.
+- **Admin routes.** `POST /api/admin/data/export-hold` (`{ waitMinutes }` to start, `{ id }` to renew), `GET /api/admin/data/export-hold` and `POST /api/admin/data/export-release` (`{ id }`). They are for admins only and are audited.
 
 The bundle is not an import yet: restoring it on another computer comes in a later version.
 
@@ -9460,6 +9745,7 @@ Both names work; if both are set, `SCF_…` wins.
 | `SCF_NO_SUPERVISE` | `FACTORY_NO_SUPERVISE` | Set to `1` to not restart the server on a new build |
 | `SCF_NO_NOTIFY` | `FACTORY_NO_NOTIFY` | Set to `1` to turn notifications off |
 | `SCF_NO_FAILURE_MODEL` | `FACTORY_NO_FAILURE_MODEL` | Set to `1` to skip the model call that writes the reason of a failed run |
+| `SCF_LOCK_DIR` | `FACTORY_LOCK_DIR` | Where lock files are kept |
 
 Self-update settings for tests and rehearsals. Only the `FACTORY_SELF_UPDATE_…` names are read; they are not in `config.yaml` or the API. Read when the server starts; unset, the normal values apply.
 
@@ -9471,7 +9757,6 @@ Self-update settings for tests and rehearsals. Only the `FACTORY_SELF_UPDATE_…
 | `FACTORY_SELF_UPDATE_ORIGIN` | A local origin URL that counts as `self_update.repo` |
 
 A value that is not valid is not used, and the log says so with one line.
-| `SCF_LOCK_DIR` | `FACTORY_LOCK_DIR` | Where lock files are kept |
 
 Flows are looked up in `<repo>/.claude-factory/flows/`, then `~/.spaghetti-code-foundry/flows/`, then the
 built-in ones.
@@ -10157,7 +10442,9 @@ its detectors table and lists the automatic repairs above it.
 The rule, in two sentences: the Foundry fixes a problem alone when the fix can be undone and touches
 only its own work. It asks you first for governance, security, secrets, force pushes, deleting data,
 merging or releasing to `main`, spending limits and turning a check off, except where you already
-agreed by turning on Hotfixes, the daily release or automatic demotion.
+agreed by turning on Hotfixes, the daily release or automatic demotion. One exception to the secrets
+rule and to rewriting commits: a push that the secret scan blocks only because of values shaped like
+secrets in test files is repaired alone, once per run (see `test-values-faked` in the table below).
 
 | Detector | Class | What it finds |
 |---|---|---|
@@ -10193,6 +10480,7 @@ agreed by turning on Hotfixes, the daily release or automatic demotion.
 | `test-suite-slow` | fixes alone | a full run of the Foundry's own tests took more than twice the median of the runs before it (major) |
 | `load-sensitive-test` | fixes alone | a test file of the Foundry failed in a full run and passed on its own (major) |
 | `detector-failed` | fixes alone | a detector crashed, so its problem is not checked (the monitor needs a fix) |
+| `ci-main-red` | asks you first | a GitHub CI workflow failed twice in a row on `main` of a watched repository (major) |
 
 The automatic repairs the Foundry does today:
 
@@ -10211,6 +10499,20 @@ The automatic repairs the Foundry does today:
 | `rerun-detectors` | fixes alone | when a measure stands still and no detector reports it, the monitor logs the state of every detector and runs them again |
 | `retry-load-sensitive-test` | fixes alone | in a self-update, a failed test file runs again on its own, and a load-sensitive one does not fail the update |
 | `unread-dependency` | fixes alone | a dependency on an issue of another repository that cannot be read, but is known to be closed, counts as done |
+| `ci-bug-story` | fixes alone | a GitHub CI workflow that is red twice in a row on `develop` or `main` of a watched repository gets one bug story, closed again when it is green (see [GitHub CI on develop and main](#github-ci-on-develop-and-main)) |
+| `test-values-faked` | fixes alone | the push secret scan blocked a run's push, and every hit is a secret-shaped value in a test file of a commit not pushed yet: the values are replaced by fake ones and the push is tried again, once per run (see below) |
+
+**Test values after a blocked push.** Coding agents are told to use only `https://example.invalid/...`
+or clearly fake placeholders in tests. When an agent still writes a secret-shaped value into a test, the
+push is blocked and the run would wait for you. The Foundry then repairs it alone, only when all of these hold:
+the blocked push has only hits in test files (a path under `test/`, `tests/`, `__tests__/`, `spec/` or
+`specs/`, or a name with `.test.` or `.spec.`); the commits that hold them are not on the remote; and it is the
+first such repair of the run. It replaces each value with a fake placeholder, rewrites only those unpushed
+commits (never a force push of commits already on the remote), checks the result, and pushes again. The
+digest gets one line for it. The Foundry never prints the value. A hit outside a test file, or a second block
+after the repair, stops the run with the sentence "The secret scan blocked the push", and a notice asks you
+to remove the values or allow a false positive. This is the one exception to the rule that secrets are
+`ask`: it is only for test files and only for commits that are not pushed.
 
 Each automatic repair writes one line to `monitor-repairs.jsonl` in the data folder when it runs: what
 it did, where, and the result (`done` or `failed`). The text is cleaned before it is written, so
@@ -10965,7 +11267,7 @@ kept only when the run is current and the evidence agrees (a run that is out of 
 Foundry's own pages disagree about, is not offered). A proposal changes nothing. An older build refuses
 this key in `config.yaml`, so take it out before you go back.
 
-**Approved actions.** With `help.actions` on, a proposed resume, cancel, restart of a story or go for a story can be carried out through the
+**Approved actions.** With `help.actions` on, a proposed resume, cancel, restart of a story, go for a story or retry of a story with a hint can be carried out through the
 API (the rows of Ask Foundry in the permissions table in section 7). The server first makes a preview: the
 action, the run, what is now, what would change, the effect and whether it can be undone, and who may do
 it. It gives a confirmation that works once, for 5 minutes. Confirming checks again, at that moment: that
@@ -10997,12 +11299,23 @@ is read back in one of these words: the run went on from that step, the resume w
 did not start again from that step and is still as it was. Nothing is changed by picking a step; cancel the
 dialog to change nothing.
 
-**Story actions.** Ask Foundry can also act on a story (a GitHub issue, or a local story), with the actions **Restart the change** and **Give the change the go**. It offers them only for a story you may act on in **Your turn**: the owner of the story's watcher, or an administrator where the role allows it. Another account's story gets the answer "story not found", as for an unknown one.
+**Story actions.** Ask Foundry can also act on a story (a GitHub issue, or a local story), with the actions **Restart the change**, **Give the change the go** and **Retry the change with a hint**. It offers them only for a story you may act on in **Your turn**: the owner of the story's watcher, or an administrator where the role allows it. Another account's story gets the answer "story not found", as for an unknown one.
 
 - **Restart the change** removes the watcher's labels for a failed or needs-information story (by default `Factory_ERROR` and `Factory_needs_info`), so the watcher starts it again. It is refused when the story is closed, or when it has neither label.
 - **Give the change the go** adds the watcher's build label (by default `Factory_go`; `go` on a local story). It is refused for an epic, in the preview and again when you confirm, and for a closed story or one that already has the label.
+- **Retry the change with a hint** posts a hint you write as a comment on the story, then removes the watcher's failed label (by default `Factory_ERROR`), so the watcher starts the story again with the hint. The hint is the text you type in the preview, under **Write a hint**; the model never writes it. The comment is signed with your name, and it has the same text as a hint written on the run's page. The hint may be at most 60,000 characters and may not hold a Foundry marker. It is refused when the story is closed, a pull request, or has no failed label. A hint already on the story is not posted a second time, so a retry after a partial failure only removes the label. The read-back says whether the hint was posted and whether the label came off.
+- **Answer the question of the change** answers the question the Foundry asked on the story, then removes the watcher's needs-information label, so the watcher starts the story again with your answer. You type the answer in the preview under **Write your answer**; the model never writes it. The preview shows the repository, the change and the exact comment, signed with your name, and nothing is posted until you press **Run it**. The press is your approval, and it is written to the audit log before the post. It is refused when the story is closed, a pull request, or has no needs-information label. If the question changed or was answered since the preview, the press is refused as stale and nothing is posted. An answer that only says to go with the recommendation is refused when the question needs files on the branch.
 
-Both work like the other approved actions: the preview names the story, what is now and what changes, and the confirmation works once for 5 minutes. The story's labels, state and kind are checked again at the confirmation; if any of them changed since the preview, the confirmation is refused as stale and nothing changes. The watcher uses its own GitHub sign-in only, never the server's login. The result is read back from the story, in one of these words: done, partly done (some labels changed, the rest did not), nothing changed, the story is gone, or could not be confirmed. Each confirmation is written to the audit log (`help-action`).
+Each action works like the other approved actions: the preview names the story, what is now and what changes, and the confirmation works once for 5 minutes. The story's labels, state and kind are checked again at the confirmation; if any of them changed since the preview, the confirmation is refused as stale and nothing changes. The watcher uses its own GitHub sign-in only, never the server's login. The result is read back from the story, in one of these words: done, partly done (some labels changed, the rest did not), nothing changed, the story is gone, or could not be confirmed. For **Retry the change with a hint** the result also says whether the hint was posted and whether the label was removed. Each confirmation is written to the audit log (`help-action`).
+
+**Filing a draft as a new story.** When an answer holds a draft (a title and a text you could use), Ask Foundry can file it as a new story with **File the draft as a new change**. It is offered only for a repository you may act on in **Your turn**, the same rule as the story actions; another account's repository gets "repository not found".
+
+- **You see it all first.** The review dialog shows the repository, then the title and the text exactly as they would be filed, in full. The server builds that text from the stored draft: secrets are removed, the markers of the Foundry are removed, and the title and the text are cut to their length limits. Nothing is created before you press **File it**. **Cancel** or Escape creates nothing.
+- **The story has no labels.** It is created without any label, so the watcher does not build it. Give it the go yourself with **Give the change the go** or by hand when you want it built. The text ends with the line "Drafted with Ask Foundry and filed after approval."
+- **Once only.** A draft is filed at most once. Pressing **File it** twice, or pressing it again after a failure, does not create a second story; the second press is refused as "this draft was filed already". The draft is marked as filed before the story is created, so a stop of the server in the middle does not file it again either.
+- **The watcher's own sign-in.** The story is created with the watcher's GitHub sign-in only, never the server's login. If the watcher is switched off, or more than one watcher looks after the repository, nothing is filed.
+- **If the draft or the repository changed.** A change since the preview (the watcher, its sign-in or the draft's text) is refused as stale, and nothing is created.
+- **The result.** When the story exists and was read back, the words say "The new story owner/name#N was filed" and give its link on GitHub (a local project gives the file under `.scf/stories`). To take it back, open the link and close the issue, or set the state to closed in the file. If the story was created but the server could not read it back, or did not find it, the words say so and give its address or file. If the server could not confirm whether a story was created at all, it says so and tells you to check the repository's stories. Such a draft is never filed a second time from Ask Foundry.
 
 **Reviewing a change in the drawer.** On a card that offers an action, press **Review the change**. The
 server prepares its preview, and a dialog shows six rows, in the server's words: **Action**, **Now**,

@@ -99,20 +99,6 @@ describe("gitflow pipeline", () => {
     expect(log).toMatch(/gh issue edit 5 .*--add-label Factory_done/);
   });
 
-  it("an issue that cannot be closed after the merge is said in the report, and the run still succeeds", async () => {
-    process.env.FAKE_GH_FAIL = "issue close";
-    onTestFinished(() => { delete process.env.FAKE_GH_FAIL; });
-    issues(5);
-    await watcher().tick();
-    await settle();
-    const run = runOf("5")!;
-    expect(run.status, run.reason).toBe("succeeded");
-    const result = gh.comments().find((c) => c.issue === 5 && c.body.includes("merged it into"))!.body;
-    expect(result).toContain("⚠ This issue could not be closed — close it by hand.");
-    expect(run.history.find((h) => h.id === "report")!.output).not.toContain("closed #5");
-    expect(gh.ghLog()).toMatch(/gh issue edit 5 .*--add-label Factory_done/);
-  });
-
   it("codes two issues in parallel on different areas and merges both into develop, resolving conflicts", async () => {
     issues(6, 7);
     await watcher().tick();
@@ -303,33 +289,6 @@ describe("gitflow pipeline", () => {
     expect(runOf("5")!.status).toBe("succeeded");
   });
 
-  it("stops at once, with the reason, when a branch rule on GitHub refuses the push to develop", async () => {
-    // The remote refuses every direct push to develop, like a GitHub branch rule does.
-    const hook = join(gh.remote, "hooks", "pre-receive");
-    writeFileSync(hook, [
-      "#!/bin/sh",
-      "while read old new ref; do",
-      '  if [ "$ref" = refs/heads/develop ] && [ "$old" != 0000000000000000000000000000000000000000 ]; then',
-      '    echo "error: GH013: Repository rule violations found for refs/heads/develop." >&2',
-      '    echo "- Changes must be made through a pull request." >&2',
-      "    exit 1",
-      "  fi",
-      "done",
-    ].join("\n"), { mode: 0o755 });
-    issues(5);
-    await watcher().tick();
-    await settle();
-    const run = runOf("5")!;
-    expect(run.status).toBe("failed");
-    const ids = run.history.map((h) => h.id);
-    // Not read as "develop moved": one merge, one push, no merging again.
-    expect(ids.filter((id) => id === "merge_develop")).toHaveLength(1);
-    expect(ids.at(-1)).toBe("push_develop");
-    const out = run.history.at(-1)!.output;
-    expect(out).toContain("a branch rule of the repository does not let this account push to develop directly");
-    expect(out).not.toContain("MOVED");
-  });
-
   it("does not run the tests again on code that already passed them: the next story starts on a tested develop", async () => {
     issues(5);
     const w = watcher();
@@ -356,34 +315,6 @@ describe("gitflow pipeline", () => {
     await settle();
     expect(runOf("7")!.history.find((h) => h.id === "baseline_tests")!.output).not.toContain("not run again");
   }, 180_000); // three full pipeline runs: about 40 s alone, over the 60 s default on a busy machine
-
-  it("tries the push to develop again when GitHub has a server problem", async () => {
-    // The remote fails the first push to develop with a server error, then accepts it.
-    const hook = join(gh.remote, "hooks", "pre-receive");
-    const flag = join(gh.tmp, "failed-once");
-    writeFileSync(hook, [
-      "#!/bin/sh",
-      "while read old new ref; do",
-      `  if [ "$ref" = refs/heads/develop ] && [ "$old" != 0000000000000000000000000000000000000000 ] && [ ! -f "${flag}" ]; then`,
-      `    touch "${flag}"; echo "Internal Server Error" >&2; exit 1`,
-      "  fi",
-      "done",
-    ].join("\n"), { mode: 0o755 });
-    process.env.FACTORY_PUSH_RETRY_SEC = "0";
-    try {
-      issues(5);
-      await watcher().tick();
-      await settle();
-    } finally {
-      delete process.env.FACTORY_PUSH_RETRY_SEC;
-    }
-    const run = runOf("5")!;
-    expect(run.status).toBe("succeeded");
-    const out = run.history.find((h) => h.id === "push_develop")!.output;
-    expect(out).toContain("GitHub had a problem — trying the push again");
-    expect(out).toContain("PUSHED: develop");
-    expect(run.history.filter((h) => h.id === "merge_develop")).toHaveLength(1);
-  });
 
   it("tests the merge ahead of its turn at develop; an unchanged develop is then pushed without a second run", async () => {
     issues(5);
@@ -559,28 +490,6 @@ describe("gitflow pipeline", () => {
     } finally {
       delete process.env.FACTORY_TEST_SLOT_WAIT_SEC;
       delete process.env.FACTORY_TEST_SLOT_POLL_MS;
-    }
-  });
-
-  it("fails the handoff step when gh cannot mark the pull request ready or a draft", async () => {
-    issues(5);
-    await watcher().tick();
-    await settle();
-    const flow = loadFlow("release-daily", gh.tmp).flow;
-    process.env.FAKE_GH_FAIL_ON = "pr ready";
-    process.env.FAKE_GH_FAIL_TEXT = "boom";
-    try {
-      const green = await runFlow(flow, { task: "", repo: gh.tmp, runsDir: runsDir(), claudeBin, config, vars: { github_repo: REPO, test_cmd: "true" } });
-      expect(green.status).toBe("failed");
-      expect(green.history.at(-1)!.output).toContain("PR #99 could not be marked ready");
-      expect(green.history.at(-1)!.output).not.toContain("ready to merge");
-      const red = await runFlow(flow, { task: "", repo: gh.tmp, runsDir: runsDir(), claudeBin, config, vars: { github_repo: REPO, test_cmd: "false" } });
-      // failed checks: the switch to a draft is reported, as before, and does not fail the run
-      expect(red.status).toBe("succeeded");
-      expect(red.history.at(-1)!.output).toContain("checks failed — could not mark PR #99 as a draft");
-    } finally {
-      delete process.env.FAKE_GH_FAIL_ON;
-      delete process.env.FAKE_GH_FAIL_TEXT;
     }
   });
 

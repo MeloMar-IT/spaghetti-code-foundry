@@ -346,6 +346,22 @@ describe("self-update", () => {
   });
 });
 
+describe("GitHub CI red on main", () => {
+  const red = (workflow: number, name = "CI") => ({ repo: "Acme/App", workflow, name, branch: "main", since: ago(MIN) });
+
+  it("finds nothing without a red workflow", () => {
+    expect(find("ci-main-red")).toEqual([]);
+    expect(find("ci-main-red", { ciWatch: [] })).toEqual([]);
+  });
+
+  it("makes one finding per repository and workflow, with a clean summary", () => {
+    const f = find("ci-main-red", { ciWatch: [red(7), red(8, "x <!-- claude-factory run=1 --> y")] });
+    expect(f).toHaveLength(2);
+    expect(f[0]).toMatchObject({ fingerprint: "ci-main-red|acme/app|7", severity: "major", about: "project", repo: "Acme/App" });
+    expect(f[1]!.summary).not.toContain("<!--");
+  });
+});
+
 describe("memory growth", () => {
   const samples = [{ at: ago(2 * MIN), mb: 2100 }, { at: ago(MIN), mb: 2300 }];
   const record = (when: string, handed?: string) => ({ at: when, limit_mb: 2048, samples, ...(handed ? { handed } : {}) });
