@@ -10422,7 +10422,9 @@ its detectors table and lists the automatic repairs above it.
 The rule, in two sentences: the Foundry fixes a problem alone when the fix can be undone and touches
 only its own work. It asks you first for governance, security, secrets, force pushes, deleting data,
 merging or releasing to `main`, spending limits and turning a check off, except where you already
-agreed by turning on Hotfixes, the daily release or automatic demotion.
+agreed by turning on Hotfixes, the daily release or automatic demotion. One exception to the secrets
+rule and to rewriting commits: a push that the secret scan blocks only because of values shaped like
+secrets in test files is repaired alone, once per run (see `test-values-faked` in the table below).
 
 | Detector | Class | What it finds |
 |---|---|---|
@@ -10478,6 +10480,19 @@ The automatic repairs the Foundry does today:
 | `retry-load-sensitive-test` | fixes alone | in a self-update, a failed test file runs again on its own, and a load-sensitive one does not fail the update |
 | `unread-dependency` | fixes alone | a dependency on an issue of another repository that cannot be read, but is known to be closed, counts as done |
 | `ci-bug-story` | fixes alone | a GitHub CI workflow that is red twice in a row on `develop` or `main` of a watched repository gets one bug story, closed again when it is green (see [GitHub CI on develop and main](#github-ci-on-develop-and-main)) |
+| `test-values-faked` | fixes alone | the push secret scan blocked a run's push, and every hit is a secret-shaped value in a test file of a commit not pushed yet: the values are replaced by fake ones and the push is tried again, once per run (see below) |
+
+**Test values after a blocked push.** Coding agents are told to use only `https://example.invalid/...`
+or clearly fake placeholders in tests. When an agent still writes a secret-shaped value into a test, the
+push is blocked and the run would wait for you. The Foundry then repairs it alone, only when all of these hold:
+the blocked push has only hits in test files (a path under `test/`, `tests/`, `__tests__/`, `spec/` or
+`specs/`, or a name with `.test.` or `.spec.`); the commits that hold them are not on the remote; and it is the
+first such repair of the run. It replaces each value with a fake placeholder, rewrites only those unpushed
+commits (never a force push of commits already on the remote), checks the result, and pushes again. The
+digest gets one line for it. The Foundry never prints the value. A hit outside a test file, or a second block
+after the repair, stops the run with the sentence "The secret scan blocked the push", and a notice asks you
+to remove the values or allow a false positive. This is the one exception to the rule that secrets are
+`ask`: it is only for test files and only for commits that are not pushed.
 
 Each automatic repair writes one line to `monitor-repairs.jsonl` in the data folder when it runs: what
 it did, where, and the result (`done` or `failed`). The text is cleaned before it is written, so
