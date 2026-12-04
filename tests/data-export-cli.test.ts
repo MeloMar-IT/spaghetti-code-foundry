@@ -31,20 +31,26 @@ function put(rel: string, text: string, base = home) {
 const saved = () => join(home, "data-selection.json");
 
 /** Runs the command. `answer` gets each question; by default it presses Enter. A thrown error cancels, as Ctrl-C does. */
-async function run(over: Partial<ExportOptions> = {}, answer: (question: string, n: number) => string = () => "", isTTY = true) {
+async function run(
+  over: Partial<ExportOptions> = {},
+  answer: (question: string, n: number) => string = () => "",
+  isTTY = true,
+  secret: { typed?: string[]; line?: string } = {},
+) {
   const out: string[] = [];
   const err: string[] = [];
   const asked: string[] = [];
+  const hidden: string[] = [];
   const io: UserIo = {
     isTTY,
     ask: async (q) => (asked.push(q), answer(q, asked.length)),
-    askHidden: async () => "",
-    readStdinLine: async () => undefined,
+    askHidden: async (q) => (hidden.push(q), secret.typed?.[hidden.length - 1] ?? ""),
+    readStdinLine: async () => secret.line,
     out: (l) => void out.push(l),
     err: (l) => void err.push(l),
   };
   const code = await exportCommand({ home, io, ...over });
-  return { code, out: out.join("\n"), err: err.join("\n"), asked };
+  return { code, out: out.join("\n"), err: err.join("\n"), asked, hidden };
 }
 
 describe("scf data export on a terminal", () => {
@@ -325,6 +331,79 @@ describe("--out with a running server (#1098)", () => {
     expect(serverOfHome(home, { alive: () => false })).toBeUndefined();
     put("heartbeat.json", JSON.stringify({ version: 2 }));
     expect(serverOfHome(home)).toEqual({});
+  });
+});
+
+describe("scf data export --encrypt", () => {
+  const PASS = "correct horse battery";
+  const out = () => join(root, "b.scf");
+  const sel = () => {
+    put("f.json", '{"version":1}', root);
+    return join(root, "f.json");
+  };
+  const nothingWritten = () => {
+    expect(readdirSync(root).filter((n) => n !== "home" && n !== "f.json")).toEqual([]);
+    expect(existsSync(saved())).toBe(false);
+  };
+
+  it("asks twice on a terminal and keeps the passphrase out of everything", async () => {
+    const r = await run({ out: out(), encrypt: true }, undefined, true, { typed: [PASS, PASS] });
+    expect(r.code, r.err).toBe(0);
+    expect(r.hidden).toEqual(["Passphrase for the bundle: ", "Repeat the passphrase: "]);
+    expect(r.out).toContain("Encrypted with your passphrase");
+    expect(r.out).not.toContain("Left out, because");
+    expect(r.out + r.err).not.toContain(PASS);
+    expect(readFileSync(out()).includes(PASS)).toBe(false);
+    expect(readFileSync(saved(), "utf8")).not.toContain(PASS);
+  });
+
+  it("reads one line with --passphrase-stdin, and prints one JSON document", async () => {
+    const r = await run({ selection: sel(), out: out(), encrypt: true, passphraseStdin: true, json: true }, undefined, false, { line: PASS });
+    expect(r).toMatchObject({ code: 0, hidden: [] });
+    expect((JSON.parse(r.out) as { bundle: { manifest: { encrypted: boolean } } }).bundle.manifest.encrypted).toBe(true);
+    expect(r.out + r.err).not.toContain(PASS);
+  });
+
+  it("writes nothing when the two passphrases differ", async () => {
+    const r = await run({ selection: sel(), out: out(), save: saved(), encrypt: true }, undefined, true, { typed: [PASS, `${PASS}!`] });
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("the two passphrases are not the same");
+    expect(r.out + r.err).not.toContain(PASS);
+    nothingWritten();
+  });
+
+  it("writes nothing without a terminal, or with a missing, empty or short line", async () => {
+    const noTty = await run({ selection: sel(), out: out(), save: saved(), encrypt: true }, undefined, false);
+    expect(noTty).toMatchObject({ code: 1, hidden: [] });
+    expect(noTty.err).toContain("--passphrase-stdin");
+    for (const [line, message] of [[undefined, "no passphrase on standard input"], ["", "12 to 1024"], ["elevenchars", "12 to 1024"]] as const) {
+      const r = await run({ selection: sel(), out: out(), save: saved(), encrypt: true, passphraseStdin: true }, undefined, false, { line });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain(message);
+    }
+    nothingWritten();
+    put("b.scf", "old", root);
+    await run({ selection: sel(), out: out(), encrypt: true, passphraseStdin: true }, undefined, false, { line: "short" });
+    expect(readFileSync(out(), "utf8")).toBe("old");
+  });
+
+  it("refuses --encrypt without --out and --passphrase-stdin without --encrypt", async () => {
+    expect((await run({ selection: sel(), encrypt: true })).err).toContain("--encrypt needs --out");
+    const r = await run({ selection: sel(), out: out(), passphraseStdin: true });
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("--passphrase-stdin needs --encrypt");
+    nothingWritten();
+  });
+
+  it("works as a real command, and fails there without a terminal or the stdin option", () => {
+    const env: NodeJS.ProcessEnv = { ...process.env, FACTORY_HOME: home };
+    const scf = (flags: string[], input: string) =>
+      spawnSync(process.execPath, [resolve("dist/cli.js"), "data", "export", "--selection", sel(), "--out", out(), "--encrypt", ...flags], { env, encoding: "utf8", cwd: root, input });
+    expect(scf([], "").status).toBe(1);
+    expect(existsSync(out())).toBe(false);
+    const ok = scf(["--passphrase-stdin"], `${PASS}\n`);
+    expect(ok.status, ok.stderr).toBe(0);
+    expect(readFileSync(out()).subarray(0, 8).toString()).toBe("SCFCRYPT");
   });
 });
 

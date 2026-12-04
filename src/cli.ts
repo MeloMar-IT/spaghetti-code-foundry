@@ -136,11 +136,11 @@ Usage:
   scf update retry [<commit>]                    Try a failed self-update again (clears the failed mark of that commit)
   scf update mark-bad <commit>                   Mark a commit bad, so that stable installs skip it
   scf data inventory [--json]                    List what the data folder holds: kind, size, dates; and what the catalogue does not know
-  scf data export [--selection f] [--save f] [--out f] [--wait minutes] [--json]
+  scf data export [--selection f] [--save f] [--out f [--encrypt [--passphrase-stdin]]] [--wait minutes] [--json]
                                                  Choose what a move or backup takes along; shows count and size of each
                                                  choice and saves it as a selection file; with --out, writes a checked
-                                                 bundle (a tar file; secrets are left out). A running server is
-                                                 drained first: runs get --wait minutes (10), then are resumed later
+                                                 bundle (a tar file; secrets are left out unless --encrypt). A running
+                                                 server is drained first: runs get --wait minutes (10), then are resumed later
   scf service install|uninstall|status        Keep \`scf serve\` running as a macOS login agent
   scf login | logout | whoami                    Sign the command line in to a running Foundry
   scf <area> <action> … [--json]                 Everything the web interface can do, as commands. Areas: runs, turn,
@@ -330,6 +330,8 @@ async function main(argv: string[]): Promise<number> {
       save: { type: "string" },
       out: { type: "string" },
       wait: { type: "string" },
+      encrypt: { type: "boolean" },
+      "passphrase-stdin": { type: "boolean" },
       simple: { type: "boolean" },
       need: { type: "string", multiple: true },
       day: { type: "string" },
@@ -381,6 +383,7 @@ async function main(argv: string[]): Promise<number> {
         }
         const options = {
           home: FACTORY_HOME, json: values.json, selection: values.selection, save: values.save, out: values.out, waitMinutes,
+          encrypt: values.encrypt, passphraseStdin: values["passphrase-stdin"],
           runsDir: resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs")), io: terminalIo(),
         };
         // only with --out: without it nothing is held or written
