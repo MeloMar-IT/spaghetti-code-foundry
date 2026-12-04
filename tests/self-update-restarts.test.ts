@@ -7,11 +7,11 @@ import { restartOnGrowth } from "../src/memory-watch.js";
 import { createRestartGate, readGuard } from "../src/restart-gate.js";
 import { otherRestartIdle, SafeRestart, UPDATE_HOLD_MS, type SafeRestartOptions, type StepScheduler } from "../src/safe-restart.js";
 import { UPDATE_LOOK_MS, type SelfUpdater } from "../src/self-update.js";
-import { saveUpdateState } from "../src/self-update-state.js";
+import { rollBack, saveUpdateState } from "../src/self-update-state.js";
 import { SettingsRestart } from "../src/server/api-restart.js";
 import { buildStamp, RESTART_CODE, restartForNewSupervisor, restartOnNewBuild } from "../src/supervise.js";
 import { waitForFile } from "./helpers/gate-wait.js";
-import { fixture, removeFixtures, sha7, updater, V1, type Fx } from "./helpers/self-update.js";
+import { fixture, removeFixtures, sha7, STEPS, updater, V1, type Fx } from "./helpers/self-update.js";
 
 // Each restart path of src/cli.ts, connected to a real updater in the same way: idle = the queue is empty and the updater is not busy.
 vi.setConfig({ testTimeout: 60_000 });
@@ -340,6 +340,74 @@ describe("self-update: a health or memory restart installs the tested update", (
     await t.u.tick(true);
     expect(f.state().pending?.phase).toBe("installed");
     expect([...t.exits, ...exits]).toEqual([RESTART_CODE]);
+  });
+});
+
+describe("self-update: a side-by-side start (#1112)", () => {
+  it("asks for the restart instead of exiting, and after a failed start installs once more, then blocks", async () => {
+    const f = fixture();
+    const v1 = f.head();
+    const v2 = f.publish({ "app.txt": "v2\n" });
+    let asked = 0;
+    // what the handover does when it opens
+    const t = updater(f, { startRetry: true, restart: () => { asked++; t.u.stop(); } });
+    const fail = () => rollBack({ why: "timeout", pending: f.state().pending!, log: () => {}, dir: f.install, file: f.file, steps: STEPS });
+    const install = async () => {
+      t.idle = false;
+      await t.u.tick(true);
+      t.idle = true;
+      await t.u.tick(true);
+    };
+    await install();
+    expect([asked, t.exits.length, t.before]).toEqual([1, 0, 0]);
+    expect(await fail()).toBe(true);
+
+    t.u.reopen();
+    await install();
+    expect(asked).toBe(2);
+    expect(t.drained).toBe(2);
+    expect(await fail()).toBe(true);
+    expect(f.state().failed).toMatchObject({ commit: v2, startTries: 2 });
+
+    t.u.reopen();
+    await install();
+    expect(asked).toBe(2);
+    expect(f.head()).toBe(v1);
+    expect(t.exits).toEqual([]);
+  });
+
+  it("restartOnNewBuild waits while held, and counts the build on disk as its own after a stay", () => {
+    vi.useFakeTimers();
+    try {
+      const f = fixture();
+      const dist = join(f.root, "server-dist");
+      mkdirSync(dist);
+      const file = join(dist, "cli.js");
+      writeFileSync(file, "1\n");
+      const build = (at: number) => utimesSync(file, new Date(at), new Date(at));
+      build(1_000_000);
+      let held = false;
+      let stays = 0;
+      let asked = 0;
+      stops.push(restartOnNewBuild({
+        distDir: dist, idle: () => true, beforeExit: () => { throw new Error("not called"); }, log: () => {}, everyMs: 10,
+        restart: () => { asked++; held = true; }, paused: () => held, stays: () => stays,
+      }));
+      build(2_000_000);
+      vi.advanceTimersByTime(100);
+      expect(asked).toBe(1);
+      // the checkout is put back and built again, and the server stays
+      build(3_000_000);
+      stays = 1;
+      held = false;
+      vi.advanceTimersByTime(100);
+      expect(asked).toBe(1);
+      build(4_000_000);
+      vi.advanceTimersByTime(100);
+      expect(asked).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
