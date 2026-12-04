@@ -8,11 +8,14 @@ import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync }
 import { join } from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
+import { RELIABILITY_RESULTS } from "../evidence/schema.js";
 import { cleanEnv, SAFE_OPTIONS } from "./diff.js";
 
 export const RISKY_CONFIG_PATH = ".claude-factory/config.yaml";
 export const RISKY_REPORT_FILE = "risky-check.json";
 export const RISKY_LIMITS = { areas: 30, paths: 50, tests: 20, name: 40, path: 200, notes: 10, listed: 20, text: 300 } as const;
+/** The prefixes one area can have: the union of the three configs that are read. */
+const MAX_UNION_PATHS = 3 * RISKY_LIMITS.paths;
 export const RISKY_CONFIG_MAX_BYTES = 1024 * 1024;
 export const RISKY_REPORT_MAX_BYTES = 4 * 1024 * 1024;
 /** All the tests one valid config can name; a union of configs may not name more. */
@@ -35,7 +38,7 @@ export class RiskyConfigError extends Error {
 
 const NOT_SAFE = "is not a safe path";
 /** A path inside the repository, with "/" between its parts; a prefix may end in "/". */
-function safePath(path: string, prefix: boolean): boolean {
+export function safePath(path: string, prefix: boolean): boolean {
   if (!/^[A-Za-z0-9_./@+-]+$/.test(path)) return false;
   const body = prefix && path.endsWith("/") ? path.slice(0, -1) : path;
   return body.split("/").every((part) => part !== "" && part !== "." && part !== "..");
@@ -101,12 +104,18 @@ export function mergeAreas(...lists: RiskyArea[][]): RiskyArea[] {
 export interface TouchedArea {
   name: string;
   changed: string[];
+  /** The path prefixes of the area that match a changed file. */
+  paths: string[];
 }
 
 /** The areas that a changed file belongs to. A path is a prefix of the file name. */
 export function touchedAreas(areas: RiskyArea[], changed: readonly string[]): TouchedArea[] {
   return areas
-    .map((a) => ({ name: a.name, changed: changed.filter((f) => a.paths.some((p) => f.startsWith(p))) }))
+    .map((a) => ({
+      name: a.name,
+      changed: changed.filter((f) => a.paths.some((p) => f.startsWith(p))),
+      paths: a.paths.filter((p) => changed.some((f) => f.startsWith(p))),
+    }))
     .filter((a) => a.changed.length > 0);
 }
 
@@ -276,7 +285,7 @@ export function planRiskyCheck(cwd: string, env: NodeJS.ProcessEnv = process.env
 
 // ── the report ──
 
-const RESULTS = ["pending", "passed", "failed", "not-run", "no-slot", "timeout", "no-proof"] as const;
+const RESULTS = RELIABILITY_RESULTS;
 const STATUSES = ["running", "none", "ok", "missing", "cannot-check"] as const;
 export type RiskyTestResult = (typeof RESULTS)[number];
 export type RiskyStatus = Exclude<(typeof STATUSES)[number], "running">;
@@ -290,7 +299,17 @@ const ReportSchema = z.strictObject({
   head: z.string().max(64).optional(),
   notes: z.array(short).max(RISKY_LIMITS.notes),
   blocked: z.boolean(),
-  areas: z.array(z.strictObject({ name: areaName, changed: z.array(short).max(RISKY_LIMITS.listed), more: z.number().int().min(0) })).max(RISKY_LIMITS.areas),
+  areas: z
+    .array(
+      z.strictObject({
+        name: areaName,
+        // absent in a report of an older tool
+        paths: z.array(z.string().max(RISKY_LIMITS.path)).max(MAX_UNION_PATHS).optional(),
+        changed: z.array(short).max(RISKY_LIMITS.listed),
+        more: z.number().int().min(0),
+      }),
+    )
+    .max(RISKY_LIMITS.areas),
   tests: z
     .array(z.strictObject({ file: z.string().max(RISKY_LIMITS.path), areas: z.array(areaName).max(RISKY_LIMITS.areas), result: z.enum(RESULTS), detail: short }))
     .max(MAX_REQUIRED),
@@ -309,6 +328,7 @@ export function newRiskyReport(plan: RiskyPlan): RiskyReport {
     blocked: plan.blocked,
     areas: plan.touched.map((a) => ({
       name: a.name,
+      paths: a.paths,
       changed: a.changed.slice(0, RISKY_LIMITS.listed).map(cut),
       more: Math.max(0, a.changed.length - RISKY_LIMITS.listed),
     })),

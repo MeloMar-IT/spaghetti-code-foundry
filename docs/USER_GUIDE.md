@@ -6755,7 +6755,8 @@ risky_paths:
 - Without `risky_paths`, there are no risky areas: the check says `RISKY: none` and runs no test.
 
 The check is `tools/risky-check.mjs`. Run it in the top folder of the repository:
-`node tools/risky-check.mjs <run-dir> <slots-dir> <test-cmd>`. No flow calls it yet.
+`node tools/risky-check.mjs <run-dir> <slots-dir> <test-cmd>`. A flow runs it as a top-level shell step
+named `risky_check` (or `risky_check_*`).
 
 **Which areas are required.** The areas are the union of the config at the story's base (the merge
 base with the develop, main or default branch), at `HEAD` and in the working tree. Removing an area or
@@ -6778,6 +6779,24 @@ cannot count. A runner that cannot give this proof ends with `RISKY: cannot-chec
 **Report.** The check writes `risky-check.json` in the run folder after each result, so an interrupted
 run keeps the finished results. A rerun starts clean. If the report cannot be written and read back,
 the check does not print `RISKY: ok`.
+
+**What the run records.** The step's end event in `evidence.jsonl` (`step.completed` or `step.failed`)
+carries `reliability`, and so does the step's entry in `run.json` history:
+
+- `verdict`: the last `RISKY:` word (`none`, `ok`, `missing`, `cannot-check`), or `incomplete` when there is none.
+- `report`: whether a readable report was found.
+- `areas`: each required area's name and the path prefixes that matched.
+- `tests`: each chain test with the areas it covers and its result (`passed`, `failed`, `not-run`,
+  `no-slot`, `timeout` or `no-proof`).
+
+Changed-file names, notes and test output are never recorded there. The output of the step itself is still
+in its log. Partial results are kept when a step fails or is interrupted. A step that prints
+`RISKY: ok` or `RISKY: missing` without a readable report is recorded as failed. The report file is
+removed once the record is saved, so a rerun or a resumed run cannot pick up an old one. A risky check
+step cannot run in parallel with another one: the second fails with "another risky check is running".
+If the process stops during a risky check, the next start records that step as failed, with the partial
+results, before it runs the step again. Evidence events written by this version are version 13; versions
+1 to 12 still read, and newer versions are refused.
 
 The last line of the output is one of these, with the exit code in brackets:
 

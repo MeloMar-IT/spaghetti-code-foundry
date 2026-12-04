@@ -96,8 +96,25 @@ describe("merging and matching", () => {
     expect(merged[0]).toEqual({ name: "a", paths: ["src/a", "x/"], chain_tests: ["t1", "t3"] });
     expect(touchedAreas(merged, ["docs/y"])).toEqual([]);
     const touched = touchedAreas([a, b], ["src/a-cli.ts", "lib/z", "src/b"]);
-    expect(touched).toEqual([{ name: "a", changed: ["src/a-cli.ts"] }, { name: "b", changed: ["lib/z"] }]);
+    expect(touched).toEqual([{ name: "a", changed: ["src/a-cli.ts"], paths: ["src/a"] }, { name: "b", changed: ["lib/z"], paths: ["lib/"] }]);
     expect(requiredTests([a, b], touched)).toEqual([{ file: "t1", areas: ["a", "b"] }, { file: "t2", areas: ["b"] }]);
+  });
+});
+
+describe("the prefixes in a report", () => {
+  it("keeps every matched prefix of the three configs, more than one config allows", () => {
+    const list = (head: string) => [{ name: "a", paths: Array.from({ length: RISKY_LIMITS.paths }, (_, i) => `${head}${i}/`), chain_tests: ["t"] }];
+    const areas = mergeAreas(list("base"), list("head"), list("work"));
+    const touched = touchedAreas(areas, areas[0]!.paths.map((p) => `${p}f`));
+    const dir = temp();
+    writeRiskyReport(dir, newRiskyReport({ status: "check", notes: [], blocked: false, touched, tests: [] }));
+    expect(readRiskyReport(dir)!.areas[0]!.paths).toHaveLength(3 * RISKY_LIMITS.paths);
+  });
+
+  it("still reads a report of an older tool, without paths", () => {
+    const dir = temp();
+    writeFileSync(join(dir, "risky-check.json"), JSON.stringify({ version: 1, status: "ok", notes: [], blocked: false, areas: [{ name: "a", changed: ["x"], more: 0 }], tests: [] }));
+    expect(readRiskyReport(dir)?.areas).toEqual([{ name: "a", changed: ["x"], more: 0 }]);
   });
 });
 
@@ -192,7 +209,7 @@ describe("the report", () => {
     const report = newRiskyReport({
       status: "check", base: "a".repeat(64), head: "b".repeat(64), blocked: false,
       notes: Array<string>(RISKY_LIMITS.notes).fill(control),
-      touched: names.map((name) => ({ name, changed: Array<string>(RISKY_LIMITS.listed + 5).fill(control) })),
+      touched: names.map((name) => ({ name, changed: Array<string>(RISKY_LIMITS.listed + 5).fill(control), paths: Array<string>(3 * RISKY_LIMITS.paths).fill("p".repeat(RISKY_LIMITS.path)) })),
       tests: Array.from({ length: RISKY_LIMITS.areas * RISKY_LIMITS.tests }, (_, i) => ({ file: long(RISKY_LIMITS.path, `t${i}/`), areas: names })),
     });
     for (const t of report.tests) t.detail = control;
