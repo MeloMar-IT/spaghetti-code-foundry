@@ -134,7 +134,7 @@ var_info:
     kind: yes_no
   quick_test_cmd:
     label: Quick test command
-    help: "A faster command for the checks between steps. Empty: use the test command."
+    help: "A faster command for the tests inside a story. Empty or off: the full test command. The full tests then normally run once, on the merge with develop; also before the change when this code was not tested yet, and when the quick tests cannot be used."
     kind: text
 steps:
   - id: pull_ticket

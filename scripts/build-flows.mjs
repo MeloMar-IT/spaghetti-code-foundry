@@ -4103,7 +4103,7 @@ write("nightly-slow-tests", {
   description: "Runs the large and slow tests (slow_test_cmd) on the develop branch; pushes nothing",
   workspace: "empty",
   defaults: { timeout_sec: 3600 },
-  vars: { github_repo: "owner/repo", develop_branch: "develop", slow_test_cmd: "", verify_timeout_min: "360" },
+  vars: { github_repo: "owner/repo", develop_branch: "develop", slow_test_cmd: "", verify_timeout_min: "360", test_slots: "2" },
   var_info: {
     verify_timeout_min: { label: "Time limit (minutes)", help: "How long the slow tests may work. The wait for a test slot does not count. 1 to 720.", kind: "number", min: 1, max: 720 },
   },

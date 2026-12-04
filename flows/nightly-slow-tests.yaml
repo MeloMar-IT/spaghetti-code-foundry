@@ -16,6 +16,7 @@ vars:
   develop_branch: develop
   slow_test_cmd: ""
   verify_timeout_min: "360"
+  test_slots: "2"
 var_info:
   github_repo:
     set_by_run: true
@@ -33,6 +34,11 @@ var_info:
     kind: number
     min: 1
     max: 720
+  test_slots:
+    label: Parallel test runs
+    help: How many test runs may run at the same time on this machine.
+    kind: number
+    min: 0
 steps:
   - id: clone
     type: shell
