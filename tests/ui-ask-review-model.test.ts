@@ -122,6 +122,21 @@ describe("reviewing a change: the model", () => {
     expect(rows[6]).toEqual({ label: "Your hint", text: "Read the story first." });
   });
 
+  it("asks for an answer and shows the exact comment with Run it", () => {
+    const about = { kind: "story", repo: "acme/app", issue: 12 };
+    const preview = { action: "answer-question", about, text: "Use B." };
+    expect(m.textAsk({ preview: { ...preview, needsText: true } })).toMatchObject({ title: "Write your answer", row: "Your answer", confirm: "Show the comment", max: 60_000 });
+    const body = "Use B.\n\n— Ann, via Spaghetti Code Foundry";
+    expect(m.previewRows({ ...preview, posted: { repo: "acme/app", issue: 12, body } }).slice(-3)).toEqual([
+      { label: "Repository", text: "acme/app" },
+      { label: "Change", text: "acme/app#12" },
+      { label: "Comment", text: body, pre: true },
+    ]);
+    expect(m.previewRows(preview).slice(-3).map((r: any) => r.text)).toEqual(Array(3).fill("The server did not say."));
+    expect(m.reviewTextFor(preview)).toMatchObject({ confirm: "Run it", note: expect.stringContaining("Nothing is posted until you press Run it.") });
+    expect(m.reviewTextFor({ action: "retry-hint" })).toBe(m.REVIEW_TEXT);
+  });
+
   it("names the story of a story action: card, preview, outcome and 404", () => {
     const about = { kind: "story", repo: "acme/app", issue: 12 };
     expect(cards(reply({ actions: [act({ id: "go-story", title: "Give the change the go", about })] }))[0]).toMatchObject({ act: 0, note: m.ACT_NOTE });

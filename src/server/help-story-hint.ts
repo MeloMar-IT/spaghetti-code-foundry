@@ -1,10 +1,12 @@
+import type { WatcherConfig } from "../config.js";
 import { isBot, withGhEnv, type GhSession } from "../github.js";
 import type { ActionDef, StoryAbout } from "../help/contract.js";
 import type { OutcomeResult } from "../help/outcome.js";
+import { CLOSED_MESSAGE, gateRun } from "../run-gate.js";
 import type { LocalStoryFacts } from "../stories/local-store.js";
-import { storeFor } from "../stories/store.js";
+import { isLocalRepoName, storeFor } from "../stories/store.js";
 import { composeComment } from "../turn-actions.js";
-import { ActionRefused, type Preview } from "./help-actions.js";
+import { ActionRefused, type ActionDeps, type Preview } from "./help-actions.js";
 import type { StoryFacts } from "./help-story-actions.js";
 import type { ApiContext } from "./server.js";
 import { MAX_TEXT, RetryPostError, badText, claimRetry, hintOnStory, retryWrites, signerOf } from "./story-retry.js";
@@ -62,6 +64,25 @@ export function claimStory(ctx: ApiContext, about: StoryAbout): (() => void) | u
   return claimRetry(ctx, about.repo, about.issue);
 }
 
+/** The check of Your turn before a retry: a closed issue is not retried (see run-gate.ts). */
+export async function checkGate(ctx: ApiContext, cfg: WatcherConfig, about: StoryAbout, session: GhSession | undefined, deps: ActionDeps): Promise<void> {
+  const { repo, issue } = about;
+  if (isLocalRepoName(repo)) {
+    let state;
+    try {
+      state = await storeFor(repo).state(issue, { timeoutMs: GH_TIMEOUT_MS });
+    } catch {
+      throw new ActionRefused("error", 502, "could not read the story");
+    }
+    if (state === "closed") throw new ActionRefused("gate", 409, CLOSED_MESSAGE);
+  }
+  const runId = ctx.watchers.tracked().find((t) => t.watcher.id === cfg.id)?.issues?.find((i) => i.issue === issue)?.runId;
+  const found = runId ? ctx.scheduler.get(runId) : undefined;
+  const run = { flow: "", source: undefined, owner: undefined, ...found, vars: { ...found?.vars, github_repo: repo, issue: String(issue) } };
+  const gate = await withGhEnv(session, () => (deps.gate ?? gateRun)(run, ctx.config(), { timeoutMs: GH_TIMEOUT_MS }));
+  if (!gate.ok) throw new ActionRefused("gate", 409, gate.message);
+}
+
 export interface HintWrite {
   /** "unknown": the post failed and the story could not tell whether it landed. */
   post: "posted" | "before" | "not-posted" | "unknown";
@@ -78,8 +99,11 @@ export async function writeHint(o: {
   check: (story: LocalStoryFacts) => void;
   read: () => Promise<StoryFacts | undefined>;
   diag?: (m: string) => void;
+  /** The action named in the diagnostic lines. */
+  action?: "retry-hint" | "answer-question";
 }): Promise<HintWrite> {
   const { repo, issue } = o.about;
+  const unclean = `help: action ${o.action ?? "retry-hint"} did not end cleanly`;
   return withGhEnv(o.session, async () => {
     let there: boolean;
     try {
@@ -103,11 +127,11 @@ export async function writeHint(o: {
     try {
       const done = await retryWrites({ repo, issue, failed: o.failed, body: o.body, posted: there, onPosted: () => void (saved = true), guard, timeoutMs: GH_TIMEOUT_MS });
       post = done.comment === "before" ? "before" : "posted";
-      if (done.uncommitted || done.labelError) o.diag?.("help: action retry-hint did not end cleanly");
+      if (done.uncommitted || done.labelError) o.diag?.(unclean);
     } catch (e) {
       if (!(e instanceof RetryPostError)) throw e;
       if (locked) throw locked;
-      o.diag?.("help: action retry-hint did not end cleanly");
+      o.diag?.(unclean);
       // a post can fail after the comment was saved: the story says what happened
       try {
         post = (await hintOnStory(repo, issue, o.body)) ? "posted" : "not-posted";
