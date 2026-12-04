@@ -155,8 +155,11 @@ export interface CommandRefusal {
 }
 export const MAX_REFUSALS = 200;
 export const MAX_REFUSAL_CHARS = 4000;
-/** Rules Claude always gets as denied. */
-export const SESSION_DENY_RULES = ["Bash(git push*)"] as const;
+/** The `security` subcommands that read or delete Keychain items (`delete-` is every delete). The wrapper in tools/agent-bin refuses the same ones. */
+export const KEYCHAIN_SUBCOMMANDS = ["dump-keychain", "find-generic-password", "find-internet-password", "delete-"] as const;
+export const KEYCHAIN_DENY_RULES: readonly string[] = ["security", "/usr/bin/security"].flatMap((bin) => KEYCHAIN_SUBCOMMANDS.map((s) => `Bash(${bin} ${s}*)`));
+/** Rules Claude always gets as denied. `Bash(git push*)` stays the first one. */
+export const SESSION_DENY_RULES: readonly string[] = ["Bash(git push*)", ...KEYCHAIN_DENY_RULES];
 
 export interface ClaudeRunResult {
   ok: boolean;
@@ -279,7 +282,7 @@ export function buildClaudeArgs(o: ClaudeRunOptions): string[] {
   if (o.resumeSessionId) args.push("--resume", o.resumeSessionId);
   for (const dir of o.writableDirs ?? []) args.push("--add-dir", dir);
   if (o.maxBudgetUsd) args.push("--max-budget-usd", String(o.maxBudgetUsd));
-  // Pushing is a flow decision (shell steps + protected-branch hook), never Claude's.
+  // Pushing is a flow decision (shell steps + protected-branch hook), never Claude's. Nor is reading or deleting Keychain items.
   args.push("--disallowedTools", ...SESSION_DENY_RULES);
   const strict = o.isolated || Boolean(o.tools);
   if (o.noMcp || strict) args.push("--strict-mcp-config");

@@ -5,7 +5,7 @@ import type { User } from "../auth/users.js";
 import type { RunSummary } from "../engine/state.js";
 import { isRefinementRun } from "../auth/run-owner.js";
 import { ACTIONS, LIST_MAX, sameAbout, type ActionDef, type About, type RunAbout } from "../help/contract.js";
-import { ActionGrants, grantsOf, sameBinding, type Grant, type GrantBinding } from "../help/grants.js";
+import { ActionGrants, grantsOf, sameBinding, textDigest,type Grant, type GrantBinding } from "../help/grants.js";
 import { OutcomeSchema, type Outcome, type OutcomeResult, type Seen, SEEN } from "../help/outcome.js";
 import type { Impact } from "../help/plan.js";
 import { HelpError, addOutcome, getConversation } from "../help/store.js";
@@ -43,6 +43,8 @@ export interface ActionDeps {
   readBackMs?: number;
   audit?: (by: string, e: ActionAuditEvent) => void;
   now?: () => Date;
+  /** How long a call to GitHub of a filing may take; tests shorten it. */
+  ghTimeoutMs?: number;
 }
 
 const sha = (v: unknown): string => createHash("sha256").update(JSON.stringify(v)).digest("hex");
@@ -123,6 +125,12 @@ export interface Preview {
   steps?: string[];
   /** The step the asker picked. */
   step?: string;
+  /** The asker has to type a text first; only in a preview without a token. */
+  needsText?: boolean;
+  /** The text the asker typed. */
+  text?: string;
+  /** The story a filing would create: exactly what is sent. */
+  filed?: { repo: string; title: string; body: string };
 }
 
 export const WHO = "Only the owner of the run. An administrator too can do this only for their own runs.";
@@ -289,8 +297,10 @@ export const defOf = (id: string): ActionDef => {
 
 const INDEX = z.number().int().min(0).max(LIST_MAX.actions - 1);
 const STEP = z.string().regex(STEP_ID).optional();
-export const PrepareBody = z.object({ message: z.uuid(), index: INDEX, step: STEP }).strict();
-export const ConfirmBody = z.object({ token: z.string().regex(/^[A-Za-z0-9_-]{43}$/), message: z.uuid(), index: INDEX, step: STEP }).strict();
+/** A text the asker typed; the action that takes it checks it. */
+const TEXT = z.string().optional();
+export const PrepareBody = z.object({ message: z.uuid(), index: INDEX, step: STEP, text: TEXT }).strict();
+export const ConfirmBody = z.object({ token: z.string().regex(/^[A-Za-z0-9_-]{43}$/), message: z.uuid(), index: INDEX, step: STEP, text: TEXT }).strict();
 const CancelBody = z.object({ token: z.string().min(1).max(200) });
 export const bad = () => new ActionRefused("bad-request", 400, "send the answer, the number of the action and its token");
 
@@ -313,6 +323,7 @@ export function prepareAction(ctx: ApiContext, user: User, conversation: string,
   const parsed = PrepareBody.safeParse(body);
   if (!parsed.success) throw bad();
   const { message, index, step } = parsed.data;
+  if (parsed.data.text !== undefined) throw bad(); // no run action takes a text
   const proposed = replyAction(user.id, conversation, message, index);
   const def = defOf(proposed.id);
   if (proposed.about.kind !== "run" || def.about !== "run") throw new ActionRefused("not-found", 404, "no such action in this answer");
@@ -438,8 +449,9 @@ export async function confirmAction(ctx: ApiContext, user: User, conversation: s
     }
     const parsed = ConfirmBody.safeParse(raw);
     if (!parsed.success) throw bad();
-    const { token, message, index, step } = parsed.data;
-    const bind: GrantBinding = { owner: user.id, conversation, message, index, ...(step === undefined ? {} : { step }) };
+    const { token, message, index, step, text } = parsed.data;
+    // a run action takes no text: one makes the token not fit
+    const bind: GrantBinding = { owner: user.id, conversation, message, index, ...(step === undefined ? {} : { step }), ...(text === undefined ? {} : { textDigest: textDigest(text) }) };
     const peeked = grants.peek(token);
     if (!peeked) throw new ActionRefused("token", 409, "this confirmation does not work: it was used, has expired or was dropped; ask for a new preview");
     if (!sameBinding(peeked, bind)) {

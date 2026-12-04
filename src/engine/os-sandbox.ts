@@ -7,7 +7,7 @@ import { CONTEXT_ATTEMPT_FILE, CONTEXT_BUNDLE_FILE, CONTEXT_SOURCES_DIR } from "
 import { EVIDENCE_DIFF_FILE, EVIDENCE_EVENTS_FILE, EVIDENCE_INCOMPLETE_FILE, EVIDENCE_MANIFEST_FILE } from "../evidence/version.js";
 import { FACTORY_HOME } from "../flow/load.js";
 import { checkOutbound, evaluationLimits, READ_DENY_REFUSED } from "./eval-limits.js";
-import { TOOLS_DIR as TOOLS } from "./guards.js";
+import { toolDependencyDirs, TOOLS_DIR as TOOLS } from "./guards.js";
 import { heldWorkspace, userAccount } from "./isolation.js";
 import { REFERENCE_DIR, workspaceDir, workspaceFolderIn } from "./state.js";
 
@@ -82,8 +82,8 @@ export interface SandboxPaths {
   runsRoots?: string[];
   runDir: string;
   tools: string;
-  /** The compiled code the tools load (`dist/`, read-only) and the files that tell node how to read it (`package.json`). */
-  compiled?: { dir: string; files: string[] };
+  /** The compiled code the tools load (`dist/`), the files that tell node how to read it (`package.json`) and its dependencies; all read-only. */
+  compiled?: { dir: string; files: string[]; dirs?: string[] };
   hooks: string;
   learnings: string;
   lockDir: string;
@@ -199,13 +199,14 @@ export function sandboxProfile(paths: SandboxPaths, real: Real = realpathSync): 
   const denied = [...new Set([home, data, runs, ...(paths.runsRoots ?? []).map((p) => deepReal(p, real)), ...(temp ? [temp] : []), ...denyRead])];
   const compiledDir = paths.compiled ? deepReal(paths.compiled.dir, real) : undefined;
   const compiledFiles = (paths.compiled?.files ?? []).map((f) => deepReal(f, real));
+  const compiledDeps = (paths.compiled?.dirs ?? []).map((d) => deepReal(d, real));
   const shared = (paths.shared ?? []).map((p) => deepReal(p, real));
   const readOnly = (paths.readOnly ?? []).map((p) => deepReal(p, real));
   const slotRoot = paths.slots ? deepReal(paths.slots.root, real) : undefined;
   const slotOwn = paths.slots && slotRoot ? join(slotRoot, "workspaces", paths.slots.workspace) : undefined;
   const slotFiles = slotRoot ? ["cap", "workers", "pause"].map((f) => join(slotRoot, f)) : [];
   const slotLink = paths.slots?.link ? namedReal(paths.slots.link, real) : undefined;
-  const subpathReads = [runDir, tools, hooks, lockDir, ...(ghDir ? [ghDir] : []), ...(compiledDir ? [compiledDir] : []), ...shared, ...readOnly];
+  const subpathReads = [runDir, tools, hooks, lockDir, ...(ghDir ? [ghDir] : []), ...(compiledDir ? [compiledDir] : []), ...compiledDeps, ...shared, ...readOnly];
   const literalReads = [learnings, join(data, "known_hosts"), ...compiledFiles, ...new Set([agent ? namedReal(agent, real) : undefined, agentReal].filter((p): p is string => Boolean(p)))];
 
   // A process needs the metadata of each folder above an allowed path that lies under a denied folder.
@@ -301,7 +302,7 @@ export function stepSandboxPaths(o: { runDir: string; learnings: string; ghDir?:
     runsRoots: [join(data, "runs"), join(data, "workspaces"), ...(o.runsDir ? [o.runsDir, join(dirname(o.runsDir), "workspaces")] : [])],
     runDir: o.runDir,
     tools: TOOLS,
-    compiled: { dir: join(TOOLS, "../dist"), files: [join(TOOLS, "../package.json")] },
+    compiled: { dir: join(TOOLS, "../dist"), files: [join(TOOLS, "../package.json")], dirs: toolDependencyDirs().map((d) => d.dir) },
     hooks: join(data, "hooks"),
     learnings: o.learnings,
     lockDir: o.lockDir ?? (process.env.SCF_LOCK_DIR || process.env.FACTORY_LOCK_DIR || join(data, "locks")),

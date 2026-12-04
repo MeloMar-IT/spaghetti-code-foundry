@@ -10,7 +10,12 @@ export interface Failure {
   what?: string;
   /** The suggested fix, without the retry. */
   fix?: string;
+  /** The push secret scan stopped the run: a fixed rule, with a fixed sentence. */
+  scanStop?: true;
 }
+
+/** The sentence for a push the secret scan blocked, for admins and users. */
+export const SCAN_STOP_WHY = "The secret scan blocked the push: remove the values from the commits, or allow a false positive, then resume the run";
 
 /**
  * Only the tool and the program of a blocked command: the agent wrote the rest, and it may hold a
@@ -141,6 +146,10 @@ function evidence(h: StepRecord[]): Failure | undefined {
   const rec = h[idx]!;
   // A composite record that could not be traced to one child holds several outputs: that is doubt.
   if (rec.type === "flow" || rec.type === "parallel") return undefined;
+  // Only the push step's own line: an agent or a test may quote it.
+  if (rec.type === "shell" && rec.id.split("/").at(-1) === "push_feature" && /^PUSH_SCAN_STOP:/m.test(rec.output ?? "")) {
+    return { cause: "code", scanStop: true };
+  }
   // The run's autonomy level did not allow the step: a limit that was set, not a fault.
   if (/^autonomy \S+ does not allow /.test(rec.error ?? "")) return { cause: "limit" };
   if (rec.denied?.length) {
@@ -234,7 +243,7 @@ export function classifyFailure(run: Pick<RunSummary, "status" | "reason" | "his
   const f = rulesFailure(run);
   const note = run.failureNote;
   // A model's reading may turn a code failure into an environment one; it never changes the other causes, nor what a fixed rule says.
-  if (run.status === "failed" && f.cause === "code" && note?.kind === "environment" && !isBaselineStop(run.history) && !matchesRule(run.reason) && !settledByRule(run)) {
+  if (run.status === "failed" && f.cause === "code" && !f.scanStop && note?.kind === "environment" && !isBaselineStop(run.history) && !matchesRule(run.reason) && !settledByRule(run)) {
     return { cause: "factory", what: note.why, fix: f.fix ?? "fix what the reason says, then retry" };
   }
   return f;
@@ -376,6 +385,8 @@ export interface FailureSummary {
   baseline?: true;
   /** A step ran past its own time limit. `what` names it, without the description of the step. */
   timedOut?: { what: string };
+  /** The push secret scan stopped the run: `why` is the fixed sentence and is used as it is. */
+  scanStop?: true;
 }
 
 export interface SummaryOptions {
@@ -463,7 +474,8 @@ export function failureSummary(run: SummaryRun, o: SummaryOptions = {}): Failure
       break;
     }
     default:
-      if (timed) why = sentence(slow ? timedOutWhy(slow) : e.why);
+      if (f.scanStop) why = SCAN_STOP_WHY;
+      else if (timed) why = sentence(slow ? timedOutWhy(slow) : e.why);
       else if (isBaselineStop(h)) why = sentence(baselineWhy(h[failedIndex(h)]!.output ?? ""));
       // Where a fixed rule matches, its sentence stays and the model's is only the detail.
       else if (note?.kind === "code") { why = ruled ? `${sentence(e.why)}: ${clean(note.why)}` : sentence(note.why); byModel = true; }
@@ -475,5 +487,5 @@ export function failureSummary(run: SummaryRun, o: SummaryOptions = {}): Failure
   }
   // A fix that changes the flow counts only for a new run: resuming keeps the used-up total.
   const options = optionsFor({ ...o, canResume: o.canResume !== false && !e.startOver, timedOut: timed });
-  return { cause: f.cause, kind: timed ? "The step took too long" : KIND_TEXT[f.cause], what, why: why.replace(/[.!?]+$/, "") + ".", tried: triedText(run, user), options, ...(byModel ? { byModel } : {}), ...(timed ? { timedOut: { what: plainWhat } } : {}), ...(isBaselineStop(h) && !timed ? { baseline: true as const } : {}) };
+  return { cause: f.cause, kind: timed ? "The step took too long" : KIND_TEXT[f.cause], what, why: why.replace(/[.!?]+$/, "") + ".", tried: triedText(run, user), options, ...(byModel ? { byModel } : {}), ...(timed ? { timedOut: { what: plainWhat } } : {}), ...(isBaselineStop(h) && !timed ? { baseline: true as const } : {}), ...(f.scanStop ? { scanStop: true as const } : {}) };
 }

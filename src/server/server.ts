@@ -42,11 +42,13 @@ import { monitorRoutes } from "./api-monitor.js";
 import { flowRoutes } from "./api-flows.js";
 import { runRoutes } from "./api-runs.js";
 import { HttpError, isGalleryPath, send, serveStatic } from "./http.js";
+import { STARTING, untilReady, type WarmUpStage } from "./warm-up.js";
 import { areaWait, forgetHistory, nextRoutes, type RestartState } from "./next.js";
 import { governorRoutes } from "./api-governor.js";
 import { healthRoutes } from "./health.js";
 import type { UpdateView } from "../self-update.js";
 import type { SupervisorView } from "../supervise.js";
+import type { StartStage } from "../start-progress.js";
 import { boardRoutes } from "./board.js";
 import { searchRoutes } from "./search.js";
 import { TurnNotifier } from "./notifier.js";
@@ -166,6 +168,17 @@ export interface ServerOptions {
   afterListen?: (url: string) => unknown;
   /** The longest the start-up work waits for `afterListen`, in ms (default 60000). */
   afterListenMaxMs?: number;
+  /**
+   * Start read-only: load, build the run index and listen, but write nothing and start no work or timers until `begin()`.
+   * The API answers only /api/ready until then.
+   */
+  warmUp?: boolean;
+  /** The stages of a warm-up start, as they are reached. */
+  onStage?: (stage: WarmUpStage) => void;
+  /** Test hook: the probe of the AI sign-in. */
+  signInProbe?: NonNullable<Parameters<typeof probeAiSignIn>[0]>["probe"];
+  /** Called at each start-up stage, so a supervisor can see that the start goes on. */
+  onStartStage?: (stage: StartStage) => void;
 }
 
 export interface ApiContext {
@@ -225,7 +238,15 @@ function logMonitorStart(config: Config, log: (msg: string) => void) {
   if (mon) log(`[${mon.id}] config.yaml names no monitor, so the built-in monitor checks the Foundry every ${mon.every}; bug stories go to ${config.monitor.report_to ?? "no repository (findings are only shown)"} (monitor.enabled: false turns it off)`);
 }
 
-type StartedServer = { url: string; port: number; close: () => void; ctx: ApiContext; notifier?: TurnNotifier };
+type StartedServer = {
+  url: string;
+  port: number;
+  close: () => void;
+  ctx: ApiContext;
+  notifier?: TurnNotifier;
+  /** Only with `warmUp`: moves to `port`, reads fresh state, does the skipped start-up work. Once; resolves to the URL. */
+  begin?: (port: number, beforeWork?: () => void) => Promise<string>;
+};
 
 /** Folders a plugin may not read: the runs folders and the workspace folders, of the runs folder and of the data folder (#824). */
 export function pluginBlockedDirs(runsDir: string, home: string, repo: string): string[] {
@@ -254,6 +275,11 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     sink(text);
   };
   const opts: ServerOptions = { ...given, log };
+  // set from a warm-up start until begin() has read fresh state: nothing is written and no work or timer starts
+  let warming = !!opts.warmUp;
+  const stage = (s: WarmUpStage) => {
+    if (warming) opts.onStage?.(s);
+  };
   // loadConfig(), then the values of the provider key variables are hidden; a key too short to hide is named once
   const shortKeys = new Set<string>();
   const readConfig = (): Config => {
@@ -268,6 +294,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     return c;
   };
   let config = readConfig();
+  stage("config");
   log(aiTokenStartLine(log));
   // The effective config: config.yaml plus the runnable stored watchers (refreshed in every sync()).
   let effective: Config = config;
@@ -295,6 +322,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   const listen = config.server.listen;
   // Plugins load once, in order, before the queue and the watchers exist. A failure stops the start.
   let plugins: PluginRegistry;
+  opts.onStartStage?.("plugins");
   try {
     plugins = await loadPlugins(config.plugins, {
       blockedDirs: pluginBlockedDirs(opts.runsDir, process.env.FACTORY_HOME ?? FACTORY_HOME, opts.repo),
@@ -306,6 +334,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     throw e;
   }
   loaded.plugins = plugins;
+  stage("plugins");
   // Before the queue and the watchers start: a non-local address needs accounts, or an identity provider (it registers above).
   const problem = listenProblem(listen, () => hasIdentityProvider() || hasAdmin());
   if (problem) {
@@ -320,27 +349,42 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       log(`! busy mode: ${(e as Error).message}`);
     }
   };
-  renewBusy(config.governor.busy_runs);
-  // a deploy key that a crash left in a run folder is removed now, not only when the run is resumed
-  const swept = { removed: 0, failed: 0 };
-  for (const dir of allRunsDirs(opts.runsDir)) {
-    const part = sweepSignInDirs(dir);
-    swept.removed += part.removed;
-    swept.failed += part.failed;
-  }
-  if (swept.removed > 0) log(`${swept.removed} leftover sign-in folder(s) of interrupted runs removed`);
-  if (swept.failed > 0) log(`! ${swept.failed} leftover sign-in folder(s) could not be removed; delete the folder "sign-in" in those run folders`);
-  // a crash leaves markers and code-area locks of runs that no longer run: free them before anything can wait for them
-  const startSweep = sweepStaleRunning(opts.runsDir, () => false, { atStart: true });
+  let startSweep: StaleSweep = { markers: [], locks: [] };
+  /** What a start writes before the queue exists. */
+  const writeBeforeQueue = () => {
+    renewBusy(config.governor.busy_runs);
+    // a deploy key that a crash left in a run folder is removed now, not only when the run is resumed
+    const swept = { removed: 0, failed: 0 };
+    opts.onStartStage?.("sweep");
+    for (const dir of allRunsDirs(opts.runsDir)) {
+      const part = sweepSignInDirs(dir);
+      swept.removed += part.removed;
+      swept.failed += part.failed;
+    }
+    if (swept.removed > 0) log(`${swept.removed} leftover sign-in folder(s) of interrupted runs removed`);
+    if (swept.failed > 0) log(`! ${swept.failed} leftover sign-in folder(s) could not be removed; delete the folder "sign-in" in those run folders`);
+    // a crash leaves markers and code-area locks of runs that no longer run: free them before anything can wait for them
+    startSweep = sweepStaleRunning(opts.runsDir, () => false, { atStart: true });
+  };
+  if (!warming) writeBeforeQueue();
   let gapSweep: SkillGapSweeper | undefined;
   // The run index is built in the background and refreshed every few seconds. Tests set FACTORY_RUN_INDEX_SYNC=1: every read looks at the files.
   // Before the queue exists: restored jobs must not start before a missing AI sign-in is known. The probe has a time limit and never throws.
-  await probeAiSignIn({ claudeBin: opts.claudeBin });
+  const probeSignIn = () => probeAiSignIn({ claudeBin: opts.claudeBin, probe: opts.signInProbe });
+  if (!warming) {
+    opts.onStartStage?.("sign-in");
+    await probeSignIn(); // a warm-up start asks in begin()
+  }
+  opts.onStartStage?.("index");
   const runIndex = new RunIndex(opts.runsDir, { live: process.env.FACTORY_RUN_INDEX_SYNC !== "1" });
   loaded.runIndex = runIndex;
-  runIndex.start();
+  if (!warming) runIndex.start();
+  else {
+    await untilReady(runIndex); // complete, or the start fails; the refresh timer starts in begin()
+    stage("index");
+  }
   // With `afterListen`, the queue and the watchers are held until the start is confirmed (see startWork below).
-  let holding = !!opts.afterListen;
+  let holding = !!opts.afterListen || warming;
   let endHold: (() => void) | undefined;
   const held = holding ? new Promise<void>((r) => (endHold = r)) : undefined;
   const scheduler = new Scheduler({
@@ -400,7 +444,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       const what = e instanceof StoreError ? `${basename(e.file)} ${e.kind}` : "unexpected error";
       if (failure !== what) sink(`repo-watchers: ${what}`);
       failure = what;
-      if (!retryTimer) {
+      if (!retryTimer && !warming) {
         retryTimer = setTimeout(() => {
           retryTimer = undefined;
           syncStored();
@@ -412,9 +456,10 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   };
   /** Brings the watchers in line with the stores. On a server without watchers, or while it waits to restart for a new data folder: only the lists. */
   const syncStored = () => {
-    if (opts.watchers === false || ctx.restart?.why === "data_folder") return void refreshStored();
+    if (warming || opts.watchers === false || ctx.restart?.why === "data_folder") return void refreshStored();
     watchers.sync();
   };
+  opts.onStartStage?.("watchers");
   const watchers = new WatcherManager({ scheduler, runsDir: opts.runsDir, repo: opts.repo, config: () => effective, areaWait, log, serverLog: ring.lines, restart: () => ctx.restart, hold: () => !!ctx.startHeld,
     // Read on every monitor check; files only. It must never throw into the monitor, not even before ctx exists.
     needsYou: () => { try { return listedIssues(turnFor(ctx).all); } catch { return undefined; } },
@@ -436,37 +481,48 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     plugins,
     ...(opts.startHeld ? { startHeld: { since: new Date().toISOString() } } : {}),
   };
-  // a stored watcher without a repository is removed before the lists are built
-  try {
-    for (const w of removeOrphanWatchers(() => listAllRepos().map((r) => r.id))) {
-      log(`repo-watchers: removed leftover watcher "${w.id}" (its repository is gone)`);
+  let sweep: () => void = () => {};
+  let refinementSweep: () => void = () => {};
+  let helpSweep: () => void = () => {};
+  let auditSweep: () => void = () => {};
+  let stopProjectSweep: () => void = () => {};
+  let stopSignInSweep: () => void = () => {};
+  /** What a start writes and starts once the queue and the watchers exist. */
+  const writeAfterQueue = () => {
+    // a stored watcher without a repository is removed before the lists are built
+    try {
+      for (const w of removeOrphanWatchers(() => listAllRepos().map((r) => r.id))) {
+        log(`repo-watchers: removed leftover watcher "${w.id}" (its repository is gone)`);
+      }
+    } catch (e) {
+      log(`! repo-watchers: leftover watchers could not be removed: ${e instanceof StoreError ? `${basename(e.file)} ${e.kind}` : "unexpected error"}`);
     }
-  } catch (e) {
-    log(`! repo-watchers: leftover watchers could not be removed: ${e instanceof StoreError ? `${basename(e.file)} ${e.kind}` : "unexpected error"}`);
-  }
-  // Existing watchers of config.yaml move to their repositories (the store first, the file second) before they are read.
-  if (moveConfigWatchers({ log }).changed) config = readConfig();
-  refreshStored();
-  if (opts.watchers !== false) logMonitorStart(effective, log);
+    // Existing watchers of config.yaml move to their repositories (the store first, the file second) before they are read.
+    if (moveConfigWatchers({ log }).changed) config = readConfig();
+    refreshStored();
+    if (opts.watchers !== false) logMonitorStart(effective, log);
 
-  // Before the first pump and before adopt(): jobs of blocked accounts never start, and a stop-work request made while
-  // the server was down does not reach a run that is adopted later.
-  const sweep = accountSweeper(scheduler, log, { changed: syncStored, stamp: repoWatchersMtime });
-  sweep();
-  const refinementSweep = refinementSweeper(log);
-  refinementSweep();
-  // Ask Foundry: a reply that a stopped server left unfinished is marked as interrupted, and the retention policy is applied.
-  // Stopped runs of a project at its daily cap go on by themselves the next day (#792): at start, then every few minutes.
-  const stopProjectSweep = startProjectBudgetSweep({ scheduler, runsDir: opts.runsDir, log: sink }, opts.projectBudgetSweepMs);
-  // Runs that stopped for the AI sign-in and that no issues watcher handles go on by themselves once it is set.
-  const stopSignInSweep = startSignInSweep(
-    { scheduler, runsDir: opts.runsDir, watchers: () => ctx.config().watchers, log: sink, reprobe: () => probeAiSignIn({ claudeBin: opts.claudeBin }) },
-    opts.signInSweepMs,
-  );
-  const helpSweep = helpSweeper(log, () => ctx.config().help.keep_days);
-  helpSweep();
-  const auditSweep = auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog);
-  auditSweep();
+    // Before the first pump and before adopt(): jobs of blocked accounts never start, and a stop-work request made while
+    // the server was down does not reach a run that is adopted later.
+    sweep = accountSweeper(scheduler, log, { changed: syncStored, stamp: repoWatchersMtime });
+    sweep();
+    refinementSweep = refinementSweeper(log);
+    refinementSweep();
+    // Ask Foundry: a reply that a stopped server left unfinished is marked as interrupted, and the retention policy is applied.
+    // Stopped runs of a project at its daily cap go on by themselves the next day (#792): at start, then every few minutes.
+    stopProjectSweep = startProjectBudgetSweep({ scheduler, runsDir: opts.runsDir, log: sink }, opts.projectBudgetSweepMs);
+    // Runs that stopped for the AI sign-in and that no issues watcher handles go on by themselves once it is set.
+    stopSignInSweep = startSignInSweep(
+      { scheduler, runsDir: opts.runsDir, watchers: () => ctx.config().watchers, log: sink, reprobe: probeSignIn },
+      opts.signInSweepMs,
+    );
+    helpSweep = helpSweeper(log, () => ctx.config().help.keep_days);
+    helpSweep();
+    auditSweep = auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog);
+    auditSweep();
+  };
+  if (!warming) writeAfterQueue();
+  else refreshStored(); // only reads
   // Scheduled skill-source checks (skills.update_check): no folder means off; a Settings change applies at the next tick.
   const skillSweep = skillUpdateSweeper({
     config: () => {
@@ -503,6 +559,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   async function api(req: IncomingMessage, res: ServerResponse, path: string) {
     const method = req.method ?? "GET";
     const seg = path.split("/").filter(Boolean).slice(1); // drop "api"
+    // before any sign-in or audit: nothing is looked up or written while warming up
+    if (warming) return warmingAnswer(req, res, method, seg);
     // A service token (#866) is recognised before anything else, also before the public sign-in routes. Every such request
     // gets one audit line: for a read the `ok` line before the handler runs, for a change the line with the status when the
     // response is done (after the same check before the handler), or a `failed` line here when it is refused before that.
@@ -515,6 +573,12 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       auditRefused(ctx, call, e);
       throw e;
     }
+  }
+
+  /** While warming up: /api/ready (as authRoutes answers it) and nothing else. */
+  async function warmingAnswer(req: IncomingMessage, res: ServerResponse, method: string, seg: string[]) {
+    if (method === "GET" && seg.length === 1 && seg[0] === "ready" && (await authRoutes(ctx, req, res, seg, method))) return;
+    throw new HttpError(503, STARTING, { "retry-after": "5" });
   }
 
   async function apiRequest(req: IncomingMessage, res: ServerResponse, method: string, seg: string[], call?: ServiceCall) {
@@ -573,7 +637,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     if (acc.https) res.setHeader("strict-transport-security", HSTS);
     if (acc.refusal) {
       // a service request refused by the network guard is audited too (#866); the answer stays the guard's own
-      auditNetworkRefusal(ctx, req, acc.refusal);
+      if (!warming) auditNetworkRefusal(ctx, req, acc.refusal);
       return void res.writeHead(403).end(acc.refusal);
     }
     let path: string;
@@ -593,6 +657,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       });
       return;
     }
+    if (path.startsWith(PLUGIN_PATH) && warming) return void send(res, 503, { error: STARTING });
     if (path.startsWith(PLUGIN_PATH)) return void servePluginFile(ctx, req, res, path);
     if (path.startsWith("/vendor/yaml/")) return serveStatic(res, YAML_BROWSER_DIR, path.slice("/vendor/yaml/".length));
     // The gallery is a development aid: without `dev` every path under /gallery answers 404.
@@ -600,12 +665,20 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     serveStatic(res, UI_DIR, path === "/gallery" || path === "/gallery/" ? "gallery/index.html" : path === "/" ? "index.html" : path === "/user" || path === "/user/" ? "user/index.html" : path.slice(1));
   });
 
-  await new Promise<void>((ok, fail) => {
-    server.once("error", fail);
-    server.listen(opts.port, listen, () => ok());
-  });
-  // started with port 0, the system picked the port: the cookie name, the host check and the URL use the real one
-  opts.port = (server.address() as AddressInfo).port;
+  const listenOn = async (port: number) => {
+    await new Promise<void>((ok, fail) => {
+      server.once("error", fail);
+      server.listen(port, listen, () => {
+        server.off("error", fail);
+        ok();
+      });
+    });
+    // started with port 0, the system picked the port: the cookie name, the host check and the URL use the real one
+    opts.port = (server.address() as AddressInfo).port;
+  };
+  opts.onStartStage?.("listen");
+  await listenOn(opts.port);
+  stage("listening");
   // Runs of older versions have no owner. The first admin takes them: now, and again later, since the admin may be
   // made with `scf user create --admin` while we run, and runs that were live are skipped until they end.
   const adopt = () => {
@@ -632,138 +705,205 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     settle({ ownPidDead: true });
     tidyReleases();
   };
-  const adoptTimer = setInterval(adopt, opts.adoptEveryMs ?? 60_000);
-  adoptTimer.unref();
-  const sweepTimer = setInterval(sweep, opts.accountSweepMs ?? ACCOUNT_SWEEP_MS);
-  sweepTimer.unref();
-  const refinementTimer = setInterval(refinementSweep, opts.refinementSweepMs ?? REFINEMENT_SWEEP_MS);
-  refinementTimer.unref();
-  const helpTimer = setInterval(helpSweep, HELP_SWEEP_MS);
-  helpTimer.unref();
-  const auditTimer = setInterval(auditSweep, opts.auditSweepMs ?? AUDIT_SWEEP_MS);
-  auditTimer.unref();
-  const skillTimer = setInterval(() => void skillSweep.tick(), opts.skillUpdateTickMs ?? SKILL_UPDATE_TICK_MS);
-  skillTimer.unref();
-  const gapTimer = setInterval(() => void gapSweep?.tick(), GAP_TICK_MS);
-  gapTimer.unref();
-  const breakGlassTick = breakGlassWatch(log);
-  breakGlassTick();
-  const breakGlassTimer = setInterval(breakGlassTick, BREAK_GLASS_WATCH_MS);
-  breakGlassTimer.unref();
-  // Managed services (#867): after the server listens and the watchers are in place; config.yaml as it was at start
-  // always made, so services added to config.yaml later can start (#941); an empty supervisor creates no files
-  const supervisor = new ServiceSupervisor({
-    services: ctx.started?.services ?? config.services,
-    home: process.env.FACTORY_HOME ?? FACTORY_HOME,
-    runsDir: opts.runsDir,
-    url: localUrl(listen, opts.port),
-    log,
-    checkScope: (scope) => {
-      try {
-        checkServiceScope(scope);
-        return undefined;
-      } catch {
-        return "the scope is not valid";
-      }
-    },
-  });
-  ctx.services = supervisor;
-  const servicesWatch = watchServiceConfig({
-    read: () => readConfigText(),
-    parse: (t) => parseConfigTextStrict(t).services,
-    initial: ctx.started?.services ?? config.services,
-    apply: (l) => void supervisor.update(l),
-    log,
-    everyMs: opts.servicesWatchMs,
-  });
-  // What the sweeps freed goes to the log and the monitor's activity; the monitor closes the orphan-lock finding at its next check.
-  const reportFreed = (s: StaleSweep, atStart = false) => {
-    for (const id of s.markers) {
-      const m = `freed the running marker of run ${id} (it is not running)`;
-      log(m);
-      watchers.monitorAct(m);
-    }
-    for (const l of s.locks) {
-      const m = `freed the code-area lock of run ${l.runId} in ${l.repo} (${l.areas.map((a) => cleanLine(a).slice(0, 120)).join(", ")})`;
-      log(m);
-      watchers.monitorAct(m);
-    }
-    // saved before the watchers look again: they must not find a dead run that still says running
-    settle({ ids: s.markers, ownPidDead: atStart });
-    if (s.locks.length) watchers.locksFreed([...new Set(s.locks.map((l) => l.repo))]);
-  };
-  /** The heavy start-up work: with `afterListen` it waits, so the start is confirmed on a server that is not busy yet. */
-  const startWork = () => {
-    if (closed) return;
-    holding = false;
-    endHold?.(); // the queue starts
-    if (runIndex.ready) firstLook();
-    else void runIndex.build().then(firstLook);
-    if (opts.watchers !== false) watchers.sync();
-    supervisor.start();
-    servicesWatch.start();
-    reportFreed(startSweep, true);
-  };
-  const hook = opts.afterListen;
-  if (!hook) startWork();
-  else {
-    let limit: NodeJS.Timeout | undefined;
-    const waited = new Promise<void>((r) => {
-      limit = setTimeout(r, opts.afterListenMaxMs ?? 60_000);
-      limit.unref();
-    });
-    const confirmed = Promise.resolve().then(() => hook(localUrl(listen, opts.port))).catch(() => {});
-    void Promise.race([confirmed, waited]).then(() => {
-      clearTimeout(limit);
-      try {
-        startWork();
-      } catch (e) {
-        log(`! the start-up work failed: ${(e as Error).message}`);
-      }
-    });
-  }
-  const busyTimer = setInterval(() => renewBusy(ctx.config().governor.busy_runs), BUSY_RENEW_MS);
-  busyTimer.unref();
-  const staleTimer = setInterval(() => {
-    reportFreed(sweepStaleRunning(opts.runsDir, (id) => scheduler.isActive(id)));
-    if (scheduler.runIndexReady()) settle();
-  }, RUNNING_SWEEP_MS);
-  staleTimer.unref();
-  const notices = new NoticeLog({ log });
-  ctx.notices = notices;
-  notices.start();
+  let adoptTimer: NodeJS.Timeout | undefined;
+  let sweepTimer: NodeJS.Timeout | undefined;
+  let refinementTimer: NodeJS.Timeout | undefined;
+  let helpTimer: NodeJS.Timeout | undefined;
+  let auditTimer: NodeJS.Timeout | undefined;
+  let skillTimer: NodeJS.Timeout | undefined;
+  let gapTimer: NodeJS.Timeout | undefined;
+  let breakGlassTimer: NodeJS.Timeout | undefined;
+  let busyTimer: NodeJS.Timeout | undefined;
+  let staleTimer: NodeJS.Timeout | undefined;
+  let servicesWatch: ReturnType<typeof watchServiceConfig> | undefined;
+  let notices: NoticeLog | undefined;
   let notifier: TurnNotifier | undefined;
-  if (process.env.FACTORY_NO_NOTIFY !== "1") {
-    notifier = new TurnNotifier(ctx, { baseUrl: localUrl(listen, opts.port), log, record: (n) => notices.record(n) });
-    notifier.start();
-  }
-  // Shared metrics (#889): the daily report goes to the receiver while sharing is active; a stop sends one delete.
   let metrics: MetricsPusher | undefined;
-  if (process.env.FACTORY_NO_METRICS_PUSH !== "1") {
-    metrics = metricsPusher({
-      config: () => ctx.config().metrics_sharing,
-      accounts: () => sharingAccounts(true),
-      build: (day, accounts, install) => buildShareReport(day, accounts, { ...defaultShareDeps(opts.runsDir), install }),
-      version: foundryVersion(),
+  let clarity: ClarityRecorder | undefined;
+  let feed: FeedRecorder | undefined;
+  /** Everything after listen: the timers, the services, the start-up work and the recorders. */
+  const live = () => {
+    adoptTimer = setInterval(adopt, opts.adoptEveryMs ?? 60_000);
+    adoptTimer.unref();
+    sweepTimer = setInterval(sweep, opts.accountSweepMs ?? ACCOUNT_SWEEP_MS);
+    sweepTimer.unref();
+    refinementTimer = setInterval(refinementSweep, opts.refinementSweepMs ?? REFINEMENT_SWEEP_MS);
+    refinementTimer.unref();
+    helpTimer = setInterval(helpSweep, HELP_SWEEP_MS);
+    helpTimer.unref();
+    auditTimer = setInterval(auditSweep, opts.auditSweepMs ?? AUDIT_SWEEP_MS);
+    auditTimer.unref();
+    skillTimer = setInterval(() => void skillSweep.tick(), opts.skillUpdateTickMs ?? SKILL_UPDATE_TICK_MS);
+    skillTimer.unref();
+    gapTimer = setInterval(() => void gapSweep?.tick(), GAP_TICK_MS);
+    gapTimer.unref();
+    const breakGlassTick = breakGlassWatch(log);
+    breakGlassTick();
+    breakGlassTimer = setInterval(breakGlassTick, BREAK_GLASS_WATCH_MS);
+    breakGlassTimer.unref();
+    // Managed services (#867): after the server listens and the watchers are in place; config.yaml as it was at start
+    // always made, so services added to config.yaml later can start (#941); an empty supervisor creates no files
+    const supervisor = new ServiceSupervisor({
+      services: ctx.started?.services ?? config.services,
+      home: process.env.FACTORY_HOME ?? FACTORY_HOME,
+      runsDir: opts.runsDir,
+      url: localUrl(listen, opts.port),
       log,
+      checkScope: (scope) => {
+        try {
+          checkServiceScope(scope);
+          return undefined;
+        } catch {
+          return "the scope is not valid";
+        }
+      },
     });
-    metrics.start(opts.metricsTickMs);
-  }
-  const clarity = new ClarityRecorder(ctx, { log });
-  clarity.start();
-  const feed = new FeedRecorder(ctx, { tickMs: opts.feedTickMs, log });
-  ctx.feed = feed;
-  feed.start();
-  return {
+    ctx.services = supervisor;
+    servicesWatch = watchServiceConfig({
+      read: () => readConfigText(),
+      parse: (t) => parseConfigTextStrict(t).services,
+      initial: ctx.started?.services ?? config.services,
+      apply: (l) => void supervisor.update(l),
+      log,
+      everyMs: opts.servicesWatchMs,
+    });
+    // What the sweeps freed goes to the log and the monitor's activity; the monitor closes the orphan-lock finding at its next check.
+    const reportFreed = (s: StaleSweep, atStart = false) => {
+      for (const id of s.markers) {
+        const m = `freed the running marker of run ${id} (it is not running)`;
+        log(m);
+        watchers.monitorAct(m);
+      }
+      for (const l of s.locks) {
+        const m = `freed the code-area lock of run ${l.runId} in ${l.repo} (${l.areas.map((a) => cleanLine(a).slice(0, 120)).join(", ")})`;
+        log(m);
+        watchers.monitorAct(m);
+      }
+      // saved before the watchers look again: they must not find a dead run that still says running
+      settle({ ids: s.markers, ownPidDead: atStart });
+      if (s.locks.length) watchers.locksFreed([...new Set(s.locks.map((l) => l.repo))]);
+    };
+    /** The heavy start-up work: with `afterListen` it waits, so the start is confirmed on a server that is not busy yet. */
+    const startWork = () => {
+      if (closed) return;
+      holding = false;
+      endHold?.(); // the queue starts
+      if (runIndex.ready) firstLook();
+      else void runIndex.build().then(firstLook);
+      if (opts.watchers !== false) watchers.sync();
+      supervisor.start();
+      servicesWatch?.start();
+      reportFreed(startSweep, true);
+    };
+    const hook = opts.afterListen;
+    if (!hook) startWork();
+    else {
+      let limit: NodeJS.Timeout | undefined;
+      const waited = new Promise<void>((r) => {
+        limit = setTimeout(r, opts.afterListenMaxMs ?? 60_000);
+        limit.unref();
+      });
+      const confirmed = Promise.resolve().then(() => hook(localUrl(listen, opts.port))).catch(() => {});
+      void Promise.race([confirmed, waited]).then(() => {
+        clearTimeout(limit);
+        try {
+          startWork();
+        } catch (e) {
+          log(`! the start-up work failed: ${(e as Error).message}`);
+        }
+      });
+    }
+    busyTimer = setInterval(() => renewBusy(ctx.config().governor.busy_runs), BUSY_RENEW_MS);
+    busyTimer.unref();
+    staleTimer = setInterval(() => {
+      reportFreed(sweepStaleRunning(opts.runsDir, (id) => scheduler.isActive(id)));
+      if (scheduler.runIndexReady()) settle();
+    }, RUNNING_SWEEP_MS);
+    staleTimer.unref();
+    const record = new NoticeLog({ log });
+    notices = record;
+    ctx.notices = record;
+    record.start();
+    if (process.env.FACTORY_NO_NOTIFY !== "1") {
+      notifier = new TurnNotifier(ctx, { baseUrl: localUrl(listen, opts.port), log, record: (n) => record.record(n) });
+      notifier.start();
+    }
+    // Shared metrics (#889): the daily report goes to the receiver while sharing is active; a stop sends one delete.
+    if (process.env.FACTORY_NO_METRICS_PUSH !== "1") {
+      metrics = metricsPusher({
+        config: () => ctx.config().metrics_sharing,
+        accounts: () => sharingAccounts(true),
+        build: (day, accounts, install) => buildShareReport(day, accounts, { ...defaultShareDeps(opts.runsDir), install }),
+        version: foundryVersion(),
+        log,
+      });
+      metrics.start(opts.metricsTickMs);
+    }
+    clarity = new ClarityRecorder(ctx, { log });
+    clarity.start();
+    feed = new FeedRecorder(ctx, { tickMs: opts.feedTickMs, log });
+    ctx.feed = feed;
+    feed.start();
+  };
+
+  let began = false;
+  const begin = async (port: number, beforeWork?: () => void): Promise<string> => {
+    if (began) throw new Error("the server has already begun");
+    began = true;
+    const stillOpen = () => {
+      if (closed) throw new Error("the server is closed");
+    };
+    stillOpen();
+    // the warm-up listener goes first; `warming` stays set, so the new one answers only /api/ready for now
+    await new Promise<void>((r) => {
+      server.close(() => r());
+      server.closeAllConnections();
+    });
+    stillOpen();
+    await listenOn(port);
+    await probeSignIn(); // before any job can start
+    try {
+      // the reads come first: when one fails, nothing is written and the new listener is closed
+      await untilReady(runIndex);
+      ctx.reloadConfig();
+      scheduler.reload();
+    } catch (e) {
+      result.close();
+      throw e;
+    }
+    stillOpen();
+    ctx.started = config;
+    runIndex.start();
+    // no await from here on: no request is handled between reading the state and the start of the work
+    beforeWork?.();
+    writeBeforeQueue();
+    writeAfterQueue();
+    warming = false;
+    live();
+    result.url = localUrl(listen, opts.port);
+    result.port = opts.port;
+    result.notifier = notifier;
+    return result.url;
+  };
+
+  const result: StartedServer = {
     url: localUrl(listen, opts.port),
     port: opts.port,
     ctx,
-    notifier,
     close: () => {
       closed = true;
+      // still warming: nothing was started, and nothing may be written
+      if (warming) {
+        scheduler.close();
+        runIndex.stop();
+        plugins.dispose?.();
+        server.close();
+        server.closeAllConnections();
+        return;
+      }
       ctx.exportHold?.stop();
-      clarity.stop();
-      feed.stop();
+      clarity?.stop();
+      feed?.stop();
       clearInterval(adoptTimer);
       clearInterval(sweepTimer);
       clearInterval(refinementTimer);
@@ -772,7 +912,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       clearInterval(helpTimer);
       helpTurnsOf(ctx).stopAll();
       void previewsOf(ctx).stopAll();
-      servicesWatch.stop();
+      servicesWatch?.stop();
       void ctx.services?.stop();
       clearInterval(auditTimer);
       clearInterval(skillTimer);
@@ -787,7 +927,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       scheduler.close();
       runIndex.stop();
       notifier?.stop();
-      notices.stop();
+      notices?.stop();
       watchers.stopAll();
       stopSignIns();
       void closeTelemetry();
@@ -797,4 +937,10 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       server.close();
     },
   };
+  if (warming) result.begin = begin;
+  else {
+    live();
+    result.notifier = notifier;
+  }
+  return result;
 }

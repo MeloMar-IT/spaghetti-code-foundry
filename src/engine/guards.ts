@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isLocalRepoName } from "../auth/local-name.js";
@@ -399,8 +400,24 @@ export async function identityEnv(config: Config): Promise<Record<string, string
 export const TOOLS_DIR = join(dirname(fileURLToPath(import.meta.url)), "../../tools");
 
 /**
+ * The installed folders of the runtime dependencies that the compiled code of the tools loads (tools/flow-check).
+ * Resolved as node does it, so a hoisted install works; one that is not found is left out.
+ */
+export function toolDependencyDirs(): { name: string; dir: string }[] {
+  const require = createRequire(import.meta.url);
+  return ["yaml", "zod"].flatMap((name) => {
+    try {
+      return [{ name, dir: dirname(require.resolve(`${name}/package.json`)) }];
+    } catch {
+      return [];
+    }
+  });
+}
+
+/**
  * The compiled code the tools load (tools/story imports ../dist/…, and node reads ../package.json for the module type).
- * In the container the tools sit at /factory-tools, so the same relative layout is /dist and /package.json.
+ * In the container the tools sit at /factory-tools, so the same relative layout is /dist, /package.json and
+ * /node_modules/<name>.
  * A file that is not there is not mounted: Docker would create an empty folder on the host in its place.
  */
 export function toolsMounts(): string[] {
@@ -409,6 +426,7 @@ export function toolsMounts(): string[] {
     [TOOLS_DIR, "/factory-tools"],
     [join(root, "dist"), "/dist"],
     [join(root, "package.json"), "/package.json"],
+    ...toolDependencyDirs().map(({ name, dir }): [string, string] => [dir, `/node_modules/${name}`]),
   ];
   return pairs.filter(([host], i) => i === 0 || existsSync(host)).flatMap(([host, target]) => ["-v", `${host}:${target}:ro`]);
 }

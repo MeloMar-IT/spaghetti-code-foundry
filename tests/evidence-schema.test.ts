@@ -190,7 +190,7 @@ describe("evidence events", () => {
   it("names the events that end a run, and the file names", () => {
     expect(TERMINAL_EVENT_TYPES).toEqual(["run.cancelled", "run.failed", "run.completed"]);
     expect([EVIDENCE_EVENTS_FILE, EVIDENCE_MANIFEST_FILE]).toEqual(["evidence.jsonl", "evidence.json"]);
-    expect([EVIDENCE_EVENT_VERSION, RUN_EVIDENCE_VERSION]).toEqual([12, 1]);
+    expect([EVIDENCE_EVENT_VERSION, RUN_EVIDENCE_VERSION]).toEqual([13, 1]);
     expect(STEP_TYPES).toEqual(["claude", "shell", "approval", "parallel", "flow"]);
   });
 
@@ -205,6 +205,23 @@ describe("evidence events", () => {
       { stopped: 1, programs: ["sleep"], command: "sleep 60" },
     ]) expect(with_(bad), JSON.stringify(bad)).toBe(false);
     expect(parseEvidenceEvent({ ...EVENTS["step.failed"], version: 11 })).toEqual(EVENTS["step.failed"]);
+  });
+
+  it("takes reliability on a step's end: names, prefixes and test results only", () => {
+    const area = { name: "core", paths: ["src/"] };
+    const good = { verdict: "ok", report: true, areas: [area], tests: [{ file: "a.test.js", areas: ["core"], result: "passed" }] };
+    const with_ = (change: Record<string, unknown>) => EvidenceEventSchema.safeParse({ ...EVENTS["step.failed"], reliability: { ...good, ...change } }).success;
+    expect(with_({})).toBe(true);
+    expect(with_({ areas: [{ ...area, paths: Array(150).fill("a") }] })).toBe(true);
+    for (const bad of [
+      { verdict: "running" },
+      { areas: [{ ...area, paths: ["a b"] }] },
+      { areas: [{ ...area, changed: ["src/a"] }] },
+      { areas: Array(31).fill(area) },
+      { areas: [{ ...area, paths: Array(151).fill("a") }] },
+      { tests: [{ file: "a", areas: [], result: "skipped" }] },
+    ]) expect(with_(bad), JSON.stringify(bad).slice(0, 80)).toBe(false);
+    expect(parseEvidenceEvent({ ...EVENTS["step.failed"], version: 12 })).toEqual(EVENTS["step.failed"]);
   });
 
   it("refuses a field it does not know, at every level, and names it without its value", () => {
@@ -375,9 +392,9 @@ describe("the run manifest", () => {
 
 describe("versions and migration", () => {
   it("refuses a version it does not support, in one clear sentence", () => {
-    const e = problems(() => parseEvidenceEvent({ ...EVENTS["run.queued"], version: 13 }));
+    const e = problems(() => parseEvidenceEvent({ ...EVENTS["run.queued"], version: 14 }));
     expect([e.kind, e.code]).toEqual(["event", "unsupported-version"]);
-    expect(e.message).toBe("evidence event: version 13 is not supported; this Foundry reads versions 1 to 12. It was written by a newer Foundry: update to read it");
+    expect(e.message).toBe("evidence event: version 14 is not supported; this Foundry reads versions 1 to 13. It was written by a newer Foundry: update to read it");
     expect(problems(() => upgradeEvidence({ version: 9 }, "manifest", 3, {})).message).toContain("this Foundry reads versions 1 to 3");
   });
 
@@ -410,10 +427,10 @@ describe("versions and migration", () => {
   });
 
   it("checks a migrated record against the current schema", () => {
-    // A version 12 record is current, so the step table is only used for lower versions.
+    // A version 13 record is current, so the step table is only used for lower versions.
     const typed: EvidenceEvent = parseEvidenceEvent(EVENTS["run.queued"], { 1: () => ({ version: 2 }) });
-    expect(typed.version).toBe(12);
-    // version 1, 2, 6, 7 and 8 lines of an older Foundry read as version 12 (the real migrations only set the version)
+    expect(typed.version).toBe(13);
+    // version 1, 2, 6, 7 and 8 lines of an older Foundry read as version 13 (the real migrations only set the version)
     expect(parseEvidenceEvent({ ...EVENTS["run.queued"], version: 8 })).toEqual(EVENTS["run.queued"]);
     expect(parseEvidenceEvent({ ...EVENTS["run.queued"], version: 7 })).toEqual(EVENTS["run.queued"]);
     expect(parseEvidenceEvent({ ...EVENTS["run.queued"], version: 6 })).toEqual(EVENTS["run.queued"]);

@@ -1,12 +1,13 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync,mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync,mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { testGateEnv } from "../src/agents/run.js";
+import { keychainGuardProblem, testGateEnv } from "../src/agents/run.js";
 import { TOOLS_DIR } from "../src/engine/guards.js";
+import { KEYCHAIN_SUBCOMMANDS } from "../src/steps/claude.js";
 // @ts-expect-error a plain ES module of the tools folder, without types
-import { gatedArgs, isNarrowTestRun, isTestCommand }from "../tools/agent-bin/_gate.mjs";
+import { gatedArgs, isNarrowTestRun, isTestCommand, KEYCHAIN_NEVER, keychainRefusal } from "../tools/agent-bin/_gate.mjs";
 
 const BIN = resolve("tools/agent-bin");
 
@@ -27,6 +28,7 @@ const run = (f: ReturnType<typeof fakes>, cmd: string, args: string[], extra: Re
   spawnSync(join(BIN, cmd), args, {
     env: { ...process.env, PATH: [BIN, f.bin, process.env.PATH].join(delimiter), FACTORY_TEST_SLOTS_DIR: f.slots, FACTORY_TEST_SLOT_POLL_MS: "50", FACTORY_IN_TEST_SLOT: "", ...extra },
     encoding: "utf8",
+    timeout: 20_000,
   });
 
 describe("isTestCommand", () => {
@@ -240,5 +242,78 @@ describe("testGateEnv", () => {
     expect(env.PATH).toBe([gate, "/usr/bin", "/bin"].join(delimiter));
     expect(env.FACTORY_TEST_SLOTS_DIR).toBe(join("/data", "test-slots"));
     expect(testGateEnv(undefined, "/d/runs/x").PATH).toBe(gate);
+  });
+});
+
+// No test here reaches a real Keychain: a fake `security` is before /usr/bin on the PATH, or only `node` is there.
+describe("the Keychain guard", () => {
+  it.each([
+    "dump-keychain", "find-generic-password -s x -w", "find-internet-password -s h", "delete-generic-password", "delete-certificate",
+    "-q dump-keychain", "-qv find-generic-password", "-- dump-keychain", "-i", "-qi", "-p x>", "-z list-keychains", "", "dump", "find-g",
+    "DELETE-generic-password", "find-generic-password -a u -w -s Claude Code-credentials",
+  ])("refuses `security %s`", (line) => {
+    expect(keychainRefusal(line ? line.split(" ") : [])).toEqual(expect.any(String));
+  });
+
+  it.each(["list-keychains", "-h", "dump-trust-settings", "find-certificate -a", "-q list-keychains"])("allows `security %s`", (line) => {
+    expect(keychainRefusal(line.split(" "))).toBeUndefined();
+  });
+
+  it("refuses every subcommand Claude denies", () => {
+    expect(KEYCHAIN_NEVER).toEqual([...KEYCHAIN_SUBCOMMANDS]);
+    for (const s of KEYCHAIN_SUBCOMMANDS) expect(keychainRefusal([s === "delete-" ? "delete-generic-password" : s]), s).toEqual(expect.any(String));
+  });
+
+  const onPath = (f: ReturnType<typeof fakes>) => {
+    const path = [BIN, f.bin, process.env.PATH].join(delimiter);
+    expect(path.split(delimiter).slice(0, 2)).toEqual([BIN, f.bin]);
+  };
+
+  it("exits 1 with a message and never calls `security`", () => {
+    const f = fakes(["security"]);
+    onPath(f);
+    const r = run(f, "security", ["-q", "find-generic-password", "-s", "x"]);
+    expect(r.error).toBeUndefined();
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("refused in an agent step");
+    expect(r.stderr).toContain("fake Keychain");
+    expect(existsSync(f.log)).toBe(false);
+  });
+
+  it("passes another subcommand to the next `security` on the PATH", () => {
+    const f = fakes(["security"]);
+    onPath(f);
+    const r = run(f, "security", ["list-keychains"]);
+    expect(r.error).toBeUndefined();
+    expect(r.status).toBe(7);
+    expect(readFileSync(f.log, "utf8")).toContain("security list-keychains");
+  });
+
+  it("refuses even when there is no `security` to call", () => {
+    const d = mkdtempSync(join(tmpdir(), "gate-node-"));
+    const empty = join(d, "empty");
+    const node = join(d, "node");
+    mkdirSync(empty);
+    mkdirSync(node);
+    symlinkSync(process.execPath, join(node, "node"));
+    const r = spawnSync(join(BIN, "security"), ["dump-keychain"], { env: { PATH: [BIN, empty, node].join(delimiter) }, encoding: "utf8", timeout: 20_000 });
+    expect(r.error).toBeUndefined();
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("refused in an agent step");
+  });
+
+  it("is executable as committed", () => {
+    expect(statSync(join(BIN, "security")).mode & 0o111).toBe(0o111);
+  });
+
+  it("reports a missing or non-executable wrapper", () => {
+    const d = mkdtempSync(join(tmpdir(), "gate-guard-"));
+    expect(keychainGuardProblem(d)).toContain(join(d, "security"));
+    writeFileSync(join(d, "security"), "#!/bin/sh\n");
+    chmodSync(join(d, "security"), 0o644);
+    expect(keychainGuardProblem(d)).toContain("missing or not executable");
+    chmodSync(join(d, "security"), 0o755);
+    expect(keychainGuardProblem(d)).toBeUndefined();
+    expect(keychainGuardProblem(BIN)).toBeUndefined();
   });
 });

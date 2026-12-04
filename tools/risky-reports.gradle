@@ -1,0 +1,11 @@
+// Init script for tools/risky-check.mjs: every test task writes JUnit XML into -Dfactory.reportDir and runs again.
+def dir = System.getProperty("factory.reportDir")
+if (dir) {
+  gradle.taskGraph.whenReady { graph ->
+    graph.allTasks.findAll { it instanceof Test }.each { t ->
+      t.reports.junitXml.required.set(true)
+      t.reports.junitXml.outputLocation.set(new File(dir, t.path.replace(":", "_")))
+      t.outputs.upToDateWhen { false }
+    }
+  }
+}

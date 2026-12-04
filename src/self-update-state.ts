@@ -585,7 +585,7 @@ export async function confirmStart(url: string, o: ConfirmOptions): Promise<bool
 }
 
 /** What the supervisor uses to guard the start of a new version. */
-export function startGuard(log: (m: string) => void, o: { dir?: string; file?: string; steps?: UpdateStep[] } & Pick<StartGuard, "healthMs" | "pollMs" | "graceMs" | "load" | "loadStepMs" | "maxHealthMs"> = {}): StartGuard {
+export function startGuard(log: (m: string) => void, o: { dir?: string; file?: string; steps?: UpdateStep[] } & Pick<StartGuard, "healthMs" | "pollMs" | "graceMs" | "load" | "loadStepMs" | "maxHealthMs" | "stallMs"> = {}): StartGuard {
   let warned = false;
   return {
     pending: () => {
@@ -606,6 +606,7 @@ export function startGuard(log: (m: string) => void, o: { dir?: string; file?: s
     ...(o.load ? { load: o.load } : {}),
     ...(o.loadStepMs !== undefined ? { loadStepMs: o.loadStepMs } : {}),
     ...(o.maxHealthMs !== undefined ? { maxHealthMs: o.maxHealthMs } : {}),
+    ...(o.stallMs !== undefined ? { stallMs: o.stallMs } : {}),
   };
 }
 
