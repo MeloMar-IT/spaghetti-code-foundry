@@ -346,6 +346,8 @@ const EXAMPLES: Record<string, Example> = {
   "GET admin/credentials": no("admin/credentials", 200),
   "GET admin/components": no("admin/components", 200),
   "GET admin/data/inventory": no("admin/data/inventory", 200),
+  "GET admin/data/selection": no("admin/data/selection", 200),
+  "PUT admin/data/selection": no("admin/data/selection", 400, { selection: { version: 2 } }),
   "PUT admin/repos/:id/ready": no(`admin/repos/${UNKNOWN}/ready`, 404, {}),
   "GET admin/repos/:id/budget": no(`admin/repos/${UNKNOWN}/budget`, 404),
   "PUT admin/repos/:id/budget": no(`admin/repos/${UNKNOWN}/budget`, 404, { dailyBudgetUsd: 5 }),

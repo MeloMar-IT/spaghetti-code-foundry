@@ -120,6 +120,26 @@ describe("the time of each history item", () => {
   });
 });
 
+describe("the history entries (only when asked for)", () => {
+  it("gives one entry per matched history entry, without the bytes of items of their own", async () => {
+    const startedAt = "2025-03-04T05:06:07.000Z";
+    const record = JSON.stringify({ runId: "r1", startedAt });
+    put("runs/r1/run.json", record);
+    put("runs/r1/evidence/a", "1234");
+    put("runs/r1/workspace/deep/file.bin", "1234567");
+    put("runs/r1/logs/step.log", "12", "2026-01-02T00:00:00Z");
+    put("usage/usage-2026-10.jsonl", "{}\n");
+    put("usage/usage-2026-11.jsonl", "{}\n");
+    const i = await dataInventory(root, undefined, { entries: true });
+    expect(i.entries!.filter((e) => e.id === "runs/*")).toEqual([{ id: "runs/*", bytes: record.length + 4, oldest: startedAt, newest: startedAt }]);
+    expect(i.entries!.filter((e) => e.id === "runs/*/logs").map((e) => e.bytes)).toEqual([2]);
+    expect(i.entries!.filter((e) => e.id === "usage/usage-*.jsonl")).toHaveLength(2);
+    const plain = await dataInventory(root);
+    expect(plain).not.toHaveProperty("entries");
+    expect({ ...i, entries: undefined }).toEqual({ ...plain, entries: undefined });
+  });
+});
+
 describe("parts that cannot be read", () => {
   it("skips an entry that vanishes during the walk", async () => {
     put("queue.json");

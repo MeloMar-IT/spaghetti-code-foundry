@@ -6351,6 +6351,8 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/admin/credentials` | yes | no | secret | the stored credentials of all accounts, without any secret |
 | `GET /api/admin/components` | yes | no | admin | the kind, id, version, owner, risk, lifecycle, approved version, last review, evaluation suite and status of each component, and the read problems as fixed text; no paths |
 | `GET /api/admin/data/inventory` | yes | no | admin | every item of the data folder from the catalogue with its count, size and dates, and the paths the catalogue does not know or could not read, relative to the data folder; never file contents |
+| `GET /api/admin/data/selection` | yes | no | admin | the saved choice of what a move or backup takes along (or the defaults), and the count and size of every option; no paths and no file contents |
+| `PUT /api/admin/data/selection` | yes | no | admin | save the choice of what a move or backup takes along (`{ selection }`; unknown keys are refused with 400); nothing is exported |
 | `GET /api/changes` | yes | yes | inbox | your change requests on one repository (`repo` is required): each has a plain `state` (`thinking`, `questions`, `cards`, `planned` or `stuck`), no costs, models, run ids or labels; a published card has `issue`, the number of its GitHub issue (an unpublished card has none); only your own |
 | `POST /api/changes` | yes | yes | inbox | ask for a change in plain words, `{ repo, text, pictures? }` (text at most 10,000 characters; `pictures` is a list of at most 5 base64 strings, each a PNG, JPEG or WebP of at most 5 MB, found by its content, else 400; this route takes a body of up to 36 MiB, every other route 1 MB, else 413; 403 `not-yours` for a project that is not yours); the architect reads the pictures too; the architect then reads the code, asks its questions and writes the cards by itself (202, `thinking`) |
 | `GET /api/changes/:id` | yes | yes | inbox | one change request of yours, in its plain state: the open `questions` with their options, or the `cards` (title, what was understood, criteria in plain words; a published card also has `issue`, the number of its GitHub issue); only the owner (an admin who is not the owner: 403) |
@@ -9152,6 +9154,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf service install \| uninstall \| status` | Run `scf serve` in the background (macOS) |
 | `scf doctor [--simple] [--need node] [--json]` | Check what this computer needs (git, Claude Code and Codex with their sign-ins, and with `--need node` Node.js) and print how to fix each problem; `--simple` prints plain words only. Exits 0 only when everything needed is ready ([Setup check](#setup-check)) |
 | `scf data inventory [--json]` | List what the data folder holds: each kind of item with its kind, scope, sensitivity, count, size and oldest and newest date, the total, and the paths the catalogue does not know. Read only; it never moves an old data folder. `--json` prints the whole result. The same as `GET /api/admin/data/inventory` (admins) |
+| `scf data export [--selection f] [--save f] [--json]` | Choose what a move or backup takes along, and see the count and size of each choice; saves the choice as `data-selection.json` (or to `--save`). Nothing is exported yet ([Choose what a move or backup takes along](#choose-what-a-move-or-backup-takes-along)) |
 | `scf doctor keychain [--delete]` | Count the credential key items in the macOS Keychain and how many `credentials.json` uses; `--delete` removes the unused ones for good (keys of another data folder included). Prints no key values ([Setup check](#setup-check)) |
 | `scf run <flow> --task "…" [--var k=v] [--repo dir\|owner/name] [--ref ref]` | Run a flow. `--repo owner/name` is for flows that clone the repository themselves (`release-build`); `--ref` sets the variable `ref` |
 | `scf resume <run-id> [--from <step>] [--force]` | Continue a run. Refused when its issue is closed on GitHub; `--force` continues anyway |
@@ -9227,6 +9230,29 @@ Records are only touched when the runs folder is the default one in the data fol
 The password is asked twice on a terminal, or read from the first line of stdin; it is never an
 option or an environment variable. A password has 12 to 200 characters and must not be a common
 one; `scf user create` and `scf user password` refuse others and change nothing. No command needs a signed-in session; only the web UI does.
+
+### Choose what a move or backup takes along
+
+`scf data export` lets you choose what a move or backup of the data folder takes along, and shows the count and size of each choice before anything is written. It uses the same catalogue as `scf data inventory`. The same choice is on the admin **Settings** page, in the card **Move or back up** (admins; read-only when the page is read-only, with no save button).
+
+- **Always:** the essentials (settings, users, repositories, watchers, autonomy, refinements, skills lock, policy, and the saved choice itself).
+- **State** (queue, notices, Your turn): taken only when the Foundry is drained, that is when no job is queued and no run is running. When the check cannot read every place, the state is left out and the command says why. It is empty or small after a drain.
+- **History**, one choice per type: `none`, the last `7`, `30` or `90` days, or `all`. Defaults: run records and evidence 90 days, audit log all, usage and costs all, telemetry none, daily digests 30 days, monitor findings 30 days.
+- **Run workspaces and caches:** not taken by default, because they are rebuilt. If you take them, the command warns you.
+- **Never taken:** sign-ins, Keychain items, the login agent (LaunchAgent) and the command-line session. They are listed under **Set up again on the new computer**: sign in to the agents, add the Keychain items again, run `scf service install`, and run `scf login`.
+
+The choice is saved as `data-selection.json` in the data folder. It is a plain file of at most 64 KB; a key it does not know is refused. A saved file that cannot be read is shown with a note, and the defaults are used.
+
+```bash
+scf data export                          # asks on a terminal, then asks whether to save
+scf data export --save choice.json       # without a terminal: shows the plan, saves to this file
+scf data export --selection choice.json  # uses this choice and asks nothing
+scf data export --json                   # one JSON document on standard output; asks nothing
+```
+
+Press Enter to keep the default that is shown. Cancelling the questions (for example with Ctrl+C) exits with code 1, prints `Cancelled.` on standard error and saves nothing. Use a saved file with `--selection` to repeat the same choice, for example in a scheduled backup.
+
+Nothing is exported yet. Writing the export itself comes in a later version; the command only shows the plan and saves the choice.
 
 ### Environment variables
 
