@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { accessSync, constants, mkdirSync, statSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { isTimedOut, SIGN_IN_REASON } from "../errors.js";
 import { noteSignInError } from "../auth/ai-sign-in.js";
@@ -128,6 +128,12 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
     // Test runs the agent starts itself go through the machine's test slots, at low priority (tools/agent-bin). A boxed step cannot write the slots folder, except a team's step: its profile opens the slots.
     let slotWaits: SlotWaitWatch | undefined;
     if (!boxed || held) {
+      // without the `security` wrapper no agent starts; no other try can change that
+      const guard = keychainGuardProblem();
+      if (guard) {
+        engine.log(`    ! ${guard}`);
+        return { ok: false, output: guard, error: guard, final: true };
+      }
       // allow_commands: image wrappers first on the PATH (they are made for this try only), and extra permission rules
       commands = stepCommands(step, { runDir: engine.summary.runDir, workdir: engine.summary.workdir!, path: env.PATH ?? process.env.PATH, declaredProfile: engine.toolProfile !== undefined, attempt: scope.visits[step.id] ?? 1 });
       if (commands.log) engine.log(commands.log);
@@ -766,6 +772,20 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
     fallbackFrom = target.label;
     target = next;
   }
+}
+
+/** Why the `security` wrapper of tools/agent-bin cannot guard the Keychain, or undefined when it can. Changes nothing. */
+export function keychainGuardProblem(bin: string = join(TOOLS_DIR, "agent-bin")): string | undefined {
+  const file = join(bin, "security");
+  try {
+    if (statSync(file).isFile()) {
+      accessSync(file, constants.X_OK);
+      return undefined;
+    }
+  } catch {
+    // missing or not executable
+  }
+  return `the Keychain guard ${file} is missing or not executable: reinstall the Foundry or run npm run build`;
 }
 
 /**
