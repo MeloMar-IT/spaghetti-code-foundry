@@ -116,7 +116,7 @@ describe("user guide", () => {
 
 describe("label words", () => {
   it("are short, say Foundry and use no banned word", () => {
-    expect(Object.keys(LABEL_WORDS)).toHaveLength(8);
+    expect(Object.keys(LABEL_WORDS)).toHaveLength(9);
     for (const t of Object.values(LABEL_WORDS)) {
       expect(t.length, t).toBeLessThanOrEqual(100);
       expect(t).toContain("Foundry");

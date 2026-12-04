@@ -148,7 +148,7 @@ const sameStepFailing: Detector = {
   },
 };
 
-const LABEL_WORDS: Record<string, string> = { working: "working", done: "done", needsInfo: "needs-info", waiting: "waiting-approval", failed: "failed" };
+const LABEL_WORDS: Record<string, string> = { working: "working", done: "done", needsInfo: "needs-info", waiting: "waiting-approval", failed: "failed", queued: "waiting for its turn" };
 
 /** An issue's status label did not fit its newest run for several checks in a row. */
 const labelMismatch: Detector = {

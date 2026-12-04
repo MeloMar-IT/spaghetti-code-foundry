@@ -117,7 +117,8 @@ describe("a watcher of a local repository", () => {
     const pending = scheduler!.queue().pending;
     expect(pending.map((p) => p.issue)).toEqual(["1"]);
     expect(pending[0]!.githubRepo).toBe(name);
-    await until(() => parsed(1).labels.includes("factory:working"), "the working label");
+    await until(() => parsed(1).labels.includes("factory:waiting"), "the queued label"); // the run waits for its turn
+    expect(parsed(1).labels).not.toContain("factory:working");
     expect(parsed(1).state).toBe("go");
     expect(parsed(2)).toMatchObject({ state: "open", labels: [] });
     expect(ghIdentity).not.toHaveBeenCalled();

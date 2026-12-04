@@ -132,7 +132,10 @@ describe("watcher", () => {
     expect(log).toContain("gh label create factory:waiting-approval --repo acme/app");
     expect(log).toMatch(/gh issue edit 5 .*--add-label factory:working/);
     expect(log).toMatch(/gh issue edit 5 .*--add-label factory:done/);
-    expect(log).not.toMatch(/issue edit (3|9) /);
+    expect(log).not.toMatch(/issue edit 3 /);
+    // the held issue 9 waits for its turn: the queued label, never working
+    expect(log).toMatch(/issue edit 9 .*--add-label factory:waiting/);
+    expect(log).not.toMatch(/issue edit 9 .*--add-label factory:working/);
     expect(runFor("5").status).toBe("succeeded");
   });
 
@@ -869,7 +872,7 @@ describe("watcher", () => {
       saveRun(s);
     };
 
-    it("holds a new issue: no run, no label, and no amount in the hold", async () => {
+    it("holds a new issue: no run, only the queued label, and no amount in the hold", async () => {
       await spend();
       const { sch, w } = owned(0.01);
       issues([9]);
@@ -878,7 +881,9 @@ describe("watcher", () => {
       expect(w.status.holds![0]!.reason).not.toContain("$");
       expect(sch.queue().pending).toHaveLength(0);
       expect(sch.list().filter((s) => s.vars.issue === "9")).toHaveLength(0);
-      expect(gh.ghLog()).not.toMatch(/issue edit 9 /);
+      // held issues wait for their turn: the queued label, never the working one (no run is started)
+      expect(gh.ghLog()).toMatch(/issue edit 9 .*--add-label factory:waiting/);
+      expect(gh.ghLog()).not.toMatch(/issue edit 9 .*--add-label factory:working/);
     });
 
     it("starts the issue when cost limits are off", async () => {
@@ -890,9 +895,9 @@ describe("watcher", () => {
       expect(sch.list().filter((s) => s.vars.issue === "9")).toHaveLength(1);
     });
 
-    it("keeps the working label of a run stopped by the budget, shows the hold, and resumes when the cap is raised", async () => {
+    it("keeps the queued label of a run stopped by the budget, shows the hold, and resumes when the cap is raised", async () => {
       await spend({ status: "stopped", reason: USER_BUDGET_REASON, finishedAt: new Date().toISOString() });
-      issues([8, "factory:working"]);
+      issues([8, "factory:waiting"]);
       const capped = owned(0.01);
       const before = gh.ghLog().length;
       await capped.w.tick();

@@ -76,7 +76,7 @@ describe("owner_action questions", () => {
     plant(); issues(); comments(owner(), said("Done, it is committed."));
     await watcher().tick();
     expect(submit).toHaveBeenCalledWith(expect.objectContaining({ kind: "resume" }), expect.anything());
-    expect(log()).toContain(`--add-label ${WORKING}`);
+    expect(log()).toContain("--add-label factory:waiting"); // the job waits for its turn
     expect(log()).not.toContain("auto-defaults");
   });
 

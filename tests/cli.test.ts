@@ -96,6 +96,7 @@ describe("names that stay", () => {
       "factory:needs-info",
       "factory:waiting-approval",
       "factory:failed",
+      "factory:waiting",
     ]);
     expect(WatcherSchema.parse({ id: "w", github_repo: "o/r" }).label).toBe("claude-factory");
     expect(flowDir("repo", "/r")).toBe("/r/.claude-factory/flows");
