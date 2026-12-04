@@ -577,6 +577,19 @@ To go on, first fix the cause: install the tool, or, in a custom flow, add the s
 and save the flow. Then **Retry from the failing step** on the run's page, or `scf resume <run>`. The step runs again
 from its first visit. A run keeps the copy of the flow it started with, so a change to a flow file reaches new runs only.
 
+**Keychain.** Agent steps may not read or delete Keychain items. Claude steps are denied `security dump-keychain`,
+`find-generic-password`, `find-internet-password` and `delete-*` by name, also when a flow allows `Bash(security *)`.
+A `security` wrapper first on the PATH of unboxed and team steps refuses the same commands, also after options such as
+`-q`, and refuses interactive mode (`-i`, `-p`). Other `security` commands, such as `list-keychains`, still run. Boxed
+steps keep the sandbox's Keychain rule. The Foundry's own sign-in does not use the agent's PATH and is not affected.
+A refused call prints a message that names a fake Keychain and exits with code 1.
+
+- **Limit:** a Codex step without the OS sandbox can bypass the wrapper, for example with `/usr/bin/security` or a
+  changed PATH. A login shell may also move `/usr/bin` ahead of the wrapper. Do not rely on the wrapper alone there.
+- **Sign-in change:** an unboxed Claude step that relied only on Claude's own Keychain login may fail to sign in. Fix it
+  with `scf auth set-token` (see chapter 7, "Claude token in the Keychain") or a token variable.
+- **Test Keychain code:** put a fake `security` first on the PATH in your test, not the real Keychain.
+
 **Check the image tools.** `scf doctor` lists `magick`, `sips`, `cwebp`, `dwebp`, `pngquant` and `qlmanage` as installed
 or missing (`sips` and `qlmanage` only on macOS). On macOS install the missing ones with
 `brew install imagemagick webp pngquant`. A missing tool never makes the check fail.
@@ -6458,7 +6471,8 @@ you edit a flow file by hand, raise the number yourself.
 **Trust.** Roles limit the API and the pages. They do not fully limit what a run can do. The
 server's GitHub login is not put into a user's run. On macOS, every step of a user's run, shell and
 agent, is held by a sandbox profile: it cannot read your Mac account's files, the Keychain or the
-agent login, and it writes only in its own run folder. Agent steps sign in by a token variable you
+agent login, and it writes only in its own run folder. Agent steps may not read or delete Keychain items with
+`security` (see "What agent steps may run"; Codex without the OS sandbox is a limit there). Agent steps sign in by a token variable you
 set for the server: `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` for
 Claude, or a Claude token stored once in the Keychain with `scf auth set-token` (used only when none of
 the three variables is set); `OPENAI_API_KEY` or `CODEX_API_KEY` for Codex; the provider's `api_key_env`

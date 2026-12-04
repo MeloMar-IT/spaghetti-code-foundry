@@ -93,7 +93,7 @@ const ALLOW_COMMAND_STEPS = new Set(["implement", "fix_guard", "fix_tests", "fix
 // The allow_commands sets of those steps. The block "What the coding agents may run" names the same sets.
 const CODE_STEP_SETS = ["images", "project_scripts"];
 const ALLOW_COMMAND_FLOWS =new Set(["issue-gitflow", "issue-code-daily"]);
-const REFUSED_HINT = "If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.";
+const REFUSED_HINT = "If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.";
 
 function write(name, header, flow) {
   if (ALLOW_COMMAND_FLOWS.has(name)) {

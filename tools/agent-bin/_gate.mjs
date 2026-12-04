@@ -10,6 +10,8 @@
 // `java` with the Gradle or Maven main class. The agent's JAVA_HOME points to a stand-in JDK (src/agents/java-gate.ts)
 // whose bin/java calls this gate with `--real <real java>`, started by its real path. A `java` found on the PATH is not
 // redirected: it keeps the PATH's own resolution.
+// `security` is wrapped too: the subcommands that read or delete Keychain items, and interactive mode, are refused (see
+// keychainRefusal). Every other subcommand runs unchanged. A call by an absolute path never reaches this gate.
 // A Gradle test run gets -Dorg.gradle.priority=low (also inside a slot), so it never lands in a normal-priority daemon.
 // Test tiers: before test_develop, a full run that clearly asks for the whole suite and nothing else runs the quick tests
 // instead, in `narrow` mode (no slot); the rules are in _quick.mjs. The gate prints one `test gate:` line, also when it
@@ -224,6 +226,29 @@ export function isNarrowTestRun(name, args) {
   return !unclear && selectors.length >= 1 && selectors.length <= NARROW_MAX_FILES && selectors.every(isTestFile);
 }
 
+/** The `security` subcommands agent steps may not run; KEYCHAIN_SUBCOMMANDS of src/steps/claude.ts (a test checks it). */
+export const KEYCHAIN_NEVER = ["dump-keychain", "find-generic-password", "find-internet-password", "delete-"];
+
+/**
+ * Why `security args` is refused, or undefined when it may run. Strict on purpose: global options before the subcommand
+ * are walked, an unknown one is refused, and so is an abbreviation or another case of a refused subcommand.
+ */
+export function keychainRefusal(args) {
+  let help = false;
+  let i = 0;
+  for (; i < args.length && args[i].startsWith("-"); i++) {
+    const a = args[i];
+    if (a === "--") { i++; break; }
+    if (/^-[hlqv]+$/.test(a)) { help ||= a.includes("h"); continue; }
+    if (a.startsWith("-p") || /^-[^-]*i/.test(a)) return "interactive mode";
+    return `unknown option ${a.slice(0, 40)}`;
+  }
+  if (i >= args.length) return help ? undefined : "interactive mode";
+  const word = args[i].toLowerCase();
+  const refused = word.startsWith("delete-") || (word !== "" && KEYCHAIN_NEVER.some((n) => n.startsWith(word)));
+  return refused ? "reads or deletes Keychain items" : undefined;
+}
+
 /** The command `name` on the PATH, leaving out this folder. */
 function realCommand(name) {
   let me;
@@ -275,6 +300,14 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   let standInJava;
   if (rest[0] === "--real") { standInJava = rest[1]; rest = rest.slice(2); }
   const [name, ...args] = rest;
+  // before the real command is looked up: a refusal does not depend on what is on the PATH
+  if (name === "security") {
+    const why = keychainRefusal(args);
+    if (why) {
+      console.error(`security ${args.join(" ").replace(/\s+/g, " ").slice(0, 200)}: refused in an agent step (${why}): agent steps may not read or delete Keychain items. To test code that uses the Keychain, put a fake \`security\` first on the PATH (a fake Keychain).`);
+      process.exit(1);
+    }
+  }
   const real = name ? (name === "java" ? realJava(standInJava) : realCommand(name)) : undefined;
   if (!real) {
     console.error(`${name ?? "_gate"}: command not found`);
