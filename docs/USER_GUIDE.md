@@ -552,17 +552,27 @@ one of two named sets of extra commands in its flow file, with `allow_commands` 
 The gate is defence in depth, not a sandbox. The operating-system sandbox and Claude's permission rules remain the
 real limit.
 
-**A refused command stops the run.** When a step needs a command it may not run, the run stops once, as needs you, and
-the reason names the command, for example `needs a command that is not allowed: magick photo.jpg photo.png`. The step is
-not retried by its `on_failure` branch. The agent is asked to end its answer with the line `REFUSED_COMMAND: <the command>`
-when it cannot finish a part of the issue without it, and to leave the line out when nothing was refused. Only the last
-such line counts. A value of `none`, `n/a`, `-`, `nothing` or an empty value means nothing was refused and does not stop
-the run. A refused image-tool call stops the run even when the agent does not write that line. A stop from a sub-flow stops the parent run too.
+**A refused command stops the run only when it blocked the work.** The agent is asked to end its answer with the line
+`REFUSED_COMMAND: <the command>` when it cannot finish a part of the issue without that command, and to leave the line
+out when nothing was refused. Only the last such line counts. A value of `none`, `n/a`, `-`, `nothing` or an empty value
+means nothing was refused.
+
+- **Claude Code:** the line stops the run only when that command, or the same program, really was refused. A refused
+  image-tool call stops the run even without the line.
+- **Codex:** the line alone stops the run.
+- A refusal the agent worked around does not stop the run, also when it happens again in a later visit. It stays listed
+  as blocked on the step.
+- Claude Code refuses `NAME=value command` even when `command` is allowed. Such a refusal of an allowed command does
+  not count. Commands with `;`, `|`, `&&`, `$` and the like, `gh` and the image tools are always counted.
+
+A run that stops waits as needs you, and the reason names the command, for example
+`step "implement" is blocked by a refused command: magick photo.jpg photo.png. Allow it in the flow or install the tool, then resume the run.`
+A long command is shortened at a space. The step is not retried by its `on_failure` branch, and a stop from a sub-flow
+stops the parent run too.
 
 To go on, first fix the cause: install the tool, or, in a custom flow, add the set the step needs to `allow_commands`
 and save the flow. Then **Retry from the failing step** on the run's page, or `scf resume <run>`. The step runs again
-from its first visit. A refused command that is not an image tool stops the run only when the same program is refused
-again on a later visit of the step (for example a fix loop).
+from its first visit. A run keeps the copy of the flow it started with, so a change to a flow file reaches new runs only.
 
 **Check the image tools.** `scf doctor` lists `magick`, `sips`, `cwebp`, `dwebp`, `pngquant` and `qlmanage` as installed
 or missing (`sips` and `qlmanage` only on macOS). On macOS install the missing ones with
@@ -1746,6 +1756,13 @@ and End to move between the tabs.
 conversation: what it said, each command it ran and the output, and the final result. The
 label next to the step name shows which agent and model ran it (here Claude on Haiku wrote the
 code, and Codex reviewed it).
+
+Above the timeline, one line counts the test runs of the whole run: **Full test suites: 2 · waited
+18 min for test slots in all**. The first number is how many full test suites ran (a run of the
+complete suite, not a tier below it and not a reused pass); the second is the total time the steps
+waited for a test slot, left out of their time limits. A run that was not recorded from its start,
+was resumed, or has a step whose test runs could not be recorded says **Full test suites: not
+known** and **wait for test slots: not known**. Zero is never shown for an unknown count.
 
 ![Details › Steps: the timeline of a change, with an agent step open](images/run-steps.png)
 
@@ -5057,6 +5074,10 @@ flowchart LR
   for a test slot`. If the step still ends on its limit, the message says that it waited, and whether
   the wait counted: `timed out (waited 18 min for a test slot, which did not count)`. A read-only Codex
   session cannot write the record of its wait, so its limit counts every second.
+- **The run page counts the full suites.** Every test run records whether it ran the full suite or a
+  tier below it, and the run page's timeline shows the number of full suites and the total wait
+  for test slots (see **Steps** above). A read-only Codex step cannot write that record, so a run
+  with such a step with the test gate shows "not known" for both numbers.
 - **Tests an agent starts itself count too.** In an agent step, `npm`/`pnpm`/`yarn`/`bun` test
   scripts, `npx vitest` (and jest, mocha, playwright …), `pytest`, `python -m pytest`, `gradle`/`mvn`
   test, check, build or verify, and `go test`/`cargo test` go through the same test slots and run at
@@ -6582,6 +6603,9 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/admin/data/inventory` | yes | no | admin | every item of the data folder from the catalogue with its count, size and dates, and the paths the catalogue does not know or could not read, relative to the data folder; never file contents |
 | `GET /api/admin/data/selection` | yes | no | admin | the saved choice of what a move or backup takes along (or the defaults), and the count and size of every option; no paths and no file contents |
 | `PUT /api/admin/data/selection` | yes | no | admin | save the choice of what a move or backup takes along (`{ selection }`; unknown keys are refused with 400); nothing is exported |
+| `GET /api/admin/data/export-hold` | yes | no | secret | the export hold that drains the Foundry for `scf data export --out`, or null; run ids only |
+| `POST /api/admin/data/export-hold` | yes | no | secret | start an export hold (`{ waitMinutes }`, 0 to 1440) or renew it (`{ id }`): no new run starts, and runs still active after the wait are stopped and resumed later; ends by itself after 10 minutes without renewal; 409 while a restart or a held start waits or another export holds; audited |
+| `POST /api/admin/data/export-release` | yes | no | secret | end the export hold (`{ id }`): work starts again; audited |
 | `GET /api/changes` | yes | yes | inbox | your change requests on one repository (`repo` is required): each has a plain `state` (`thinking`, `questions`, `cards`, `planned` or `stuck`), no costs, models, run ids or labels; a published card has `issue`, the number of its GitHub issue (an unpublished card has none); only your own |
 | `POST /api/changes` | yes | yes | inbox | ask for a change in plain words, `{ repo, text, pictures? }` (text at most 10,000 characters; `pictures` is a list of at most 5 base64 strings, each a PNG, JPEG or WebP of at most 5 MB, found by its content, else 400; this route takes a body of up to 36 MiB, every other route 1 MB, else 413; 403 `not-yours` for a project that is not yours); the architect reads the pictures too; the architect then reads the code, asks its questions and writes the cards by itself (202, `thinking`) |
 | `GET /api/changes/:id` | yes | yes | inbox | one change request of yours, in its plain state: the open `questions` with their options, or the `cards` (title, what was understood, criteria in plain words; a published card also has `issue`, the number of its GitHub issue); only the owner (an admin who is not the owner: 403) |
@@ -9393,7 +9417,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf service install \| uninstall \| status` | Run `scf serve` in the background (macOS) |
 | `scf doctor [--simple] [--need node] [--json]` | Check what this computer needs (git, Claude Code and Codex with their sign-ins, and with `--need node` Node.js) and print how to fix each problem; `--simple` prints plain words only. Exits 0 only when everything needed is ready ([Setup check](#setup-check)) |
 | `scf data inventory [--json]` | List what the data folder holds: each kind of item with its kind, scope, sensitivity, count, size and oldest and newest date, the total, and the paths the catalogue does not know. Read only; it never moves an old data folder. `--json` prints the whole result. The same as `GET /api/admin/data/inventory` (admins) |
-| `scf data export [--selection f] [--save f] [--out f] [--json]` | Choose what a move or backup takes along, and see the count and size of each choice; saves the choice as `data-selection.json` (or to `--save`). With `--out`, writes one checked bundle (a tar file; secrets are left out) ([Choose what a move or backup takes along](#choose-what-a-move-or-backup-takes-along), [Write the export bundle](#write-the-export-bundle)) |
+| `scf data export [--selection f] [--save f] [--out f] [--wait minutes] [--json]` | Choose what a move or backup takes along, and see the count and size of each choice; saves the choice as `data-selection.json` (or to `--save`). With `--out`, drains a running Foundry (see `--wait`, default 10 minutes), writes one checked bundle (a tar file; secrets are left out) ([Choose what a move or backup takes along](#choose-what-a-move-or-backup-takes-along), [Write the export bundle](#write-the-export-bundle)) |
 | `scf run <flow> --task "…" [--var k=v] [--repo dir\|owner/name] [--ref ref]` | Run a flow. `--repo owner/name` is for flows that clone the repository themselves (`release-build`); `--ref` sets the variable `ref` |
 | `scf resume <run-id> [--from <step>] [--force]` | Continue a run. Refused when its issue is closed on GitHub; `--force` continues anyway |
 | `scf approve <run-id> [--note "…"] [--force]` / `scf reject …` | Decide on a waiting run. Refused for a closed issue, like resume |
@@ -9514,6 +9538,8 @@ scf data export --out bundle.tar --json   # one JSON document: the manifest summ
 - **Secrets are left out.** A secret item is never written in plain text, because bundles are not encrypted yet. The command lists each one, and the manifest's `leftOut` gives it the reason `secret-not-encrypted`. Set these up again on the new computer.
 - **Check.** After writing, the bundle is read back. Every member must be in the manifest with the same size and SHA-256, and every manifest file must be in the bundle. A mismatch fails the export with a message that names the problems.
 - **Safe writing.** The file is first written as `<file>.<pid>.tmp` and renamed to `<file>` only when the check passes. On any failure the temporary file is removed and the command exits with code 1. The bundle cannot be written into the data folder, and `--out` cannot be a folder.
+- **Drain.** If a Foundry server runs on the data folder, the export first holds it. No new run starts, and the watchers and the monitor stop. Runs that are still active get `--wait <minutes>` (default 10) to finish; the command prints each run that finished. Runs still active after that are stopped, and their resume is saved so they go on after the export. The command prints each stopped run. The stop is not confirmed until the run resumes. Then the bundle is written and checked, and the hold is released, so the Foundry starts again. The release also happens when the export fails or is cancelled with Ctrl-C. A hold is a 10-minute lease that the command renews, so if the command crashes, the hold ends by itself. If a restart is waiting to drain the Foundry, or a held start is waiting, the export is refused (409) until that ends. If the server is running but you are not signed in, the export fails: sign in with `scf login`, or stop the server. Without a running server, the drain check above is used. The manifest's `drain` record names the server, the time, and the runs that finished and were stopped.
+- **Admin routes.** `POST /api/admin/data/export-hold` (`{ waitMinutes }` to start, `{ id }` to renew), `GET /api/admin/data/export-hold` and `POST /api/admin/data/export-release` (`{ id }`). They are for admins only and are audited.
 
 The bundle is not an import yet: restoring it on another computer comes in a later version.
 

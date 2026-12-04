@@ -105,6 +105,7 @@ export function settingsRestartFor(ctx: ApiContext, o: Pick<SettingsRestartOptio
       if (ctx.restart?.why !== "settings") return;
       ctx.restart = undefined;
       if (ctx.startHeld) return; // the new version's start is not confirmed: nothing starts yet
+      if (ctx.exportHold?.active()) return; // an export holds the runs (#1098): its release starts work again
       ctx.scheduler.resume();
       if (ctx.opts.watchers !== false) ctx.watchers.sync();
     },
@@ -129,6 +130,7 @@ export function releaseStartHold(ctx: ApiContext): boolean {
   if (!ctx.startHeld) return false;
   ctx.startHeld = undefined;
   if (ctx.restart) return true;
+  if (ctx.exportHold?.active()) return true; // the export's release starts work again
   ctx.scheduler.resume();
   if (ctx.opts.watchers !== false) ctx.watchers.sync();
   return true;

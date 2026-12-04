@@ -224,6 +224,9 @@ export const RULES: Rule[] = [
   r("GET", "admin/data/inventory", "no", "every item of the data folder from the catalogue with its count, size and dates, and the paths the catalogue does not know or could not read, relative to the data folder; never file contents"),
   r("GET", "admin/data/selection", "no", "the saved choice of what a move or backup takes along (or the defaults), and the count and size of every option; no paths and no file contents"),
   r("PUT", "admin/data/selection", "no", "save the choice of what a move or backup takes along (`{ selection }`; unknown keys are refused with 400); nothing is exported"),
+  r("GET", "admin/data/export-hold", "no", "the export hold that drains the Foundry for `scf data export --out`, or null; run ids only"),
+  r("POST", "admin/data/export-hold", "no", "start an export hold (`{ waitMinutes }`, 0 to 1440) or renew it (`{ id }`): no new run starts, and runs still active after the wait are stopped and resumed later; ends by itself after 10 minutes without renewal; 409 while a restart or a held start waits or another export holds; audited"),
+  r("POST", "admin/data/export-release", "no", "end the export hold (`{ id }`): work starts again; audited"),
   r("GET", "changes", "yes", "your change requests on one repository (`repo` is required): each has a plain `state` (`thinking`, `questions`, `cards`, `planned` or `stuck`), no costs, models, run ids or labels; a published card has `issue`, the number of its GitHub issue (an unpublished card has none); only your own"),
   r("POST", "changes", "yes", "ask for a change in plain words, `{ repo, text, pictures? }` (text at most 10,000 characters; `pictures` is a list of at most 5 base64 strings, each a PNG, JPEG or WebP of at most 5 MB, found by its content, else 400; this route takes a body of up to 36 MiB, every other route 1 MB, else 413; 403 `not-yours` for a project that is not yours); the architect reads the pictures too; the architect then reads the code, asks its questions and writes the cards by itself (202, `thinking`)"),
   r("GET", "changes/:id", "yes", "one change request of yours, in its plain state: the open `questions` with their options, or the `cards` (title, what was understood, criteria in plain words; a published card also has `issue`, the number of its GitHub issue); only the owner (an admin who is not the owner: 403)"),
@@ -303,7 +306,7 @@ export const ruleKey = (rule: Rule) => `${rule.method} ${rule.path}`;
 export const NEVER_GRANTED: readonly string[] = [
   "credentials", "admin/credentials", "users", "service-accounts", "admin/view-as", "password", "account",
   "config", "settings", "restart", "onboarding/agents", "admin/repos/:id/settings", "repos/:id/publish-remote",
-  "autonomy", "self-update", "plugins", "audit/export",
+  "autonomy", "self-update", "plugins", "audit/export", "admin/data/export-hold", "admin/data/export-release",
 ];
 
 /** True when no scope may hold a rule with this path. */

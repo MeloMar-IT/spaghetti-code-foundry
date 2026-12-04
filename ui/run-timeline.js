@@ -96,10 +96,18 @@ export function milestones(s) {
 /** The mark of a finished step: the glyph for the eye, a word for screen readers. */
 const stepMark = (ok) => h("span", { class: `pill ${ok ? "ok" : "fail"}` }, glyph(ok ? "✔" : "✘"), h("span", { class: "sr-only" }, ok ? "Succeeded" : "Failed"));
 
+const waitTime = (ms) => (ms < 60000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60000)} min`);
+
 /** "waited 18 min for a test slot" for a step that waited (ms); "" when it did not. */
 export function waitedText(ms) {
   if (!(ms > 0)) return "";
-  return `waited ${ms < 60000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60000)} min`} for a test slot`;
+  return `waited ${waitTime(ms)} for a test slot`;
+}
+
+/** The test numbers of a whole run (`s.tests`); without them they are not known, never 0. */
+export function testsText(t) {
+  if (!t) return "Full test suites: not known · wait for test slots: not known";
+  return `Full test suites: ${t.fullSuites} · ${t.slotWaitMs > 0 ? `waited ${waitTime(t.slotWaitMs)} for test slots in all` : "no wait for test slots"}`;
 }
 
 function entry(runId, s, i, { label, depth = 0, admin = true, a = api } = {}) {
@@ -161,7 +169,8 @@ const sigOf = (m, rec) => JSON.stringify([m.kind, m.label, m.text, m.at, m.ok, m
 export function createTimeline({ runId, admin = false, a = api } = {}) {
   const emptyNote = h("p", { class: "muted" });
   const list = h("div", { class: "timeline" });
-  const el = h("div", {}, emptyNote, list);
+  const testsNote = h("p", { class: "muted", "data-tests": "" });
+  const el = h("div", {}, emptyNote, testsNote, list);
   const entries = new Map(); // key -> { el, sig, open? }
   let lastSigs = "";
   let failedShown = null;
@@ -180,6 +189,9 @@ export function createTimeline({ runId, admin = false, a = api } = {}) {
     const text = noStepsText(s);
     if (emptyNote.textContent !== text) emptyNote.textContent = text;
     if (emptyNote.hidden !== hist.length > 0) emptyNote.hidden = hist.length > 0;
+    const tests = testsText(s?.tests);
+    if (testsNote.textContent !== tests) testsNote.textContent = tests;
+    if (testsNote.hidden !== (hist.length === 0)) testsNote.hidden = hist.length === 0;
     const want = milestones(s).map((m) => {
       const rec = m.index !== undefined ? hist[m.index] : null;
       return { m, rec, sig: sigOf(m, rec) };

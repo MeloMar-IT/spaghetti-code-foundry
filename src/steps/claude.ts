@@ -147,6 +147,17 @@ export interface ClaudeRunOptions {
   onTool?: (name: string, durationMs?: number) => void;
 }
 
+/** One refused tool call, in full (not cut for display). `gate` is a refusal of the image gate. */
+export interface CommandRefusal {
+  tool: string;
+  command: string;
+  source: "claude" | "gate";
+}
+export const MAX_REFUSALS = 200;
+export const MAX_REFUSAL_CHARS = 4000;
+/** Rules Claude always gets as denied. */
+export const SESSION_DENY_RULES = ["Bash(git push*)"] as const;
+
 export interface ClaudeRunResult {
   ok: boolean;
   output: string;
@@ -160,6 +171,8 @@ export interface ClaudeRunResult {
   error?: string;
   /** Tool calls Claude Code refused (at most 5), without intentional `git push`. */
   denied?: string[];
+  /** The refused tool calls in full (for the decision whether a refusal stopped the work). Never stored. */
+  refusals?: CommandRefusal[];
   /** Tool calls of the session and the time they took (whole ms). Absent when the program did not start. */
   tools?: ToolTimes;
   /** The largest input of one model turn (input + cache read + cache creation tokens). Absent without `usage` lines. */
@@ -267,7 +280,7 @@ export function buildClaudeArgs(o: ClaudeRunOptions): string[] {
   for (const dir of o.writableDirs ?? []) args.push("--add-dir", dir);
   if (o.maxBudgetUsd) args.push("--max-budget-usd", String(o.maxBudgetUsd));
   // Pushing is a flow decision (shell steps + protected-branch hook), never Claude's.
-  args.push("--disallowedTools", "Bash(git push*)");
+  args.push("--disallowedTools", ...SESSION_DENY_RULES);
   const strict = o.isolated || Boolean(o.tools);
   if (o.noMcp || strict) args.push("--strict-mcp-config");
   if (strict) args.push("--setting-sources", "project,local", "--disable-slash-commands");
@@ -296,6 +309,25 @@ const GIT_PUSH = /(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*(?:\S*\/)?git(?:\s+-\S+(?:\s+[
 /** `git push` is always refused on purpose (see buildClaudeArgs); it is not a finding. */
 function isPush(tool: string, input: Record<string, unknown> = {}): boolean {
   return tool === "Bash" && typeof input.command === "string" && GIT_PUSH.test(input.command);
+}
+
+/** The refused calls in full: control characters (not newlines) cleaned, each at most MAX_REFUSAL_CHARS, no repeats, at most MAX_REFUSALS. */
+function refusalsOf(denials: Array<{ tool_name?: string; tool_input?: Record<string, unknown> }>): CommandRefusal[] {
+  const seen = new Set<string>();
+  const out: CommandRefusal[] = [];
+  for (const d of denials) {
+    const input = d.tool_input ?? {};
+    const hint = input.command ?? input.file_path ?? input.pattern ?? input.description;
+    // eslint-disable-next-line no-control-regex
+    const command = typeof hint === "string" ? hint.replace(/[\u0000-\u0009\u000b-\u001f\u007f]+/g, " ").trim().slice(0, MAX_REFUSAL_CHARS) : "";
+    if (!command) continue;
+    const key = `${d.tool_name}\u0000${command}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ tool: d.tool_name!, command, source: "claude" });
+    if (out.length >= MAX_REFUSALS) break;
+  }
+  return out;
 }
 
 const NO_CONVERSATION = /\bno conversation found\b/i;
@@ -373,14 +405,13 @@ export async function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
     };
   }
   const ok = !final.is_error && final.subtype === "success" && res.exitCode === 0;
-  const denied = [...new Set(
-    (Array.isArray(final.permission_denials) ? final.permission_denials : [])
-      .filter((d) => d && typeof d.tool_name === "string" && d.tool_name && !isPush(d.tool_name, d.tool_input))
-      .map((d) => describeToolUse(d.tool_name!, d.tool_input)),
-  )].slice(0, 5);
+  const kept = (Array.isArray(final.permission_denials) ? final.permission_denials : []).filter((d) => d && typeof d.tool_name === "string" && d.tool_name && !isPush(d.tool_name, d.tool_input));
+  const denied = [...new Set(kept.map((d) => describeToolUse(d.tool_name!, d.tool_input)))].slice(0, 5);
+  const refusals = refusalsOf(kept);
   return {
     ...measured,
     denied: denied.length ? denied : undefined,
+    ...(refusals.length ? { refusals } : {}),
     ok,
     output: final.result ?? "",
     sessionId: final.session_id,

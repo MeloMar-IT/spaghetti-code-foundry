@@ -32,6 +32,7 @@ import { resolveCodexBin } from "../steps/codex.js";
 import { componentsView, listGoverned } from "../promotion/governed.js";
 import { sharedInventory } from "../data/inventory.js";
 import { selectionView, saveSelection } from "./data-selection.js";
+import { exportHoldRoute } from "./data-export-hold.js";
 import type { Route } from "./server.js";
 
 /** The settings in this text of the file; undefined when it cannot be read (the running ones are used then). */
@@ -321,6 +322,9 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
     const home = process.env.FACTORY_HOME ?? FACTORY_HOME;
     if (method === "GET") return send(res, 200, await selectionView(home, opts.runsDir)), true;
     return send(res, 200, saveSelection(home, (await readJson(req)).selection)), true;
+  }
+  if (seg[0] === "admin" && seg[1] === "data" && (seg[2] === "export-hold" || seg[2] === "export-release") && seg.length === 3) {
+    return exportHoldRoute(ctx, req, res, seg, method, user);
   }
   return false;
 };
