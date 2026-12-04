@@ -239,6 +239,15 @@ export const memoryRestartRepair = (r: { at: string; limitMb: number }): RepairI
   repair: "memory-restart", what: `server restarted because its memory stayed above ${r.limitMb} MB`, where: HERE, result: "done", key: `memory|${r.at}`,
 });
 
+/** A self-update ran failed test files alone and marked these as load-sensitive; `passed`: the tests then counted as passed. */
+export const loadSensitiveRetry = (r: { commit: string; files: string[]; at: string }, passed: boolean): RepairInput => ({
+  repair: "retry-load-sensitive-test",
+  what: `self-update to ${r.commit.slice(0, 7)}: the tests ${passed ? "count as passed" : "still failed"}; passed alone (load-sensitive): ${r.files.join(", ")}`,
+  where: HERE,
+  result: passed ? "done" : "failed",
+  key: `load-test|${r.commit}|${r.at}`,
+});
+
 export const wedgedServerRestart = (r: { at: string }, result: RepairResult): RepairInput => ({
   repair: "restart-wedged-server",
   what: result === "done" ? "the watchdog restarted the stalled server" : "the watchdog could not restart the stalled server",

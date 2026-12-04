@@ -5,12 +5,14 @@ import { stepVisits } from "../estimate.js";
 import { failedIndex } from "../failure.js";
 import type { RunSummary } from "../engine/state.js";
 import { parseInterval } from "../queue/watcher.js";
+import { bugStoryLive } from "../queue/wait-reason.js";
 import { deadChains } from "./chains.js";
 import { ownLane } from "../queue/lanes.js";
 import { DETECTORS, failure, HOUR, iso, latest, ownerRepo, plural, uniq, when, type Detector, type DetectorInput } from "./detectors.js";
 import type { FindingInput } from "./findings.js";
 import type { MeasureOwner } from "./measures.js";
 import { repairFailed } from "./repair-state.js";
+import { SELF_TEST_DETECTORS } from "./self-test-detectors.js";
 import { SLO_DETECTORS } from "./slo-detectors.js";
 import { SKILL_SOURCE_DETECTOR } from "./skill-source-findings.js";
 import { heavyTestFiles, SHARE_DAYS, SHARE_PERCENT } from "./test-times.js";
@@ -215,6 +217,60 @@ const waitingUnlisted: Detector = {
           counts: { issues: n, minutes: Math.max(...kept.map(mins)) },
           lines: kept.slice(0, 5).map((i) => `#${i.issue}: ${i.label}, not under Needs you for ${mins(i)} minutes`),
           times: latest(kept.map((i) => num(i.since))),
+          watchers: [cfg.id],
+          ...(repo ? { repos: [repo] } : {}),
+        },
+        about: "foundry",
+        ...(repo ? { repo } : {}),
+      });
+    }
+    return out;
+  },
+};
+
+/**
+ * A watcher holds issues back for no reason that is known now: it stored "held, reason unknown", or "a bug story goes first"
+ * while no bug story of its repository is queued or running. A stored `bug_first` is made new at every check, so it counts only
+ * when the last check is older than the grace; a `held_unknown` counts when it was first seen longer ago than the grace.
+ */
+const heldUnknown: Detector = {
+  name: "held-unknown",
+  repair: "auto",
+  description: "A watcher holds a story back, but no known reason holds: no bug story is queued or running in its repository, and no lock, limit, cap or restart holds it. Nothing tells the story to go on.",
+  run({ now, asleep, restart, watchers, queue, wokeAt }) {
+    if (asleep || restart) return [];
+    const t = now.getTime();
+    const out: FindingInput[] = [];
+    for (const { cfg, status } of watchers) {
+      if (!cfg.enabled || status.lastError || !status.lastOk) continue;
+      let grace: number;
+      try {
+        grace = 2 * parseInterval(cfg.every);
+      } catch {
+        continue;
+      }
+      const repo = cfg.github_repo;
+      const kept: { issue: number; since: number }[] = [];
+      for (const h of status.holds ?? []) {
+        if (h.issue === undefined) continue;
+        if (h.next.kind !== "held_unknown" && h.next.kind !== "bug_first") continue;
+        if (bugStoryLive(queue, h.next.repo || repo)) continue;
+        const since = h.next.kind === "held_unknown" ? num(h.seen) : num(status.lastOk);
+        if (t - Math.max(since, num(wokeAt)) > grace) kept.push({ issue: h.issue, since });
+      }
+      if (!kept.length) continue;
+      kept.sort((a, b) => a.issue - b.issue);
+      const n = kept.length;
+      const mins = (i: { since: number }) => Math.round((t - i.since) / MIN);
+      out.push({
+        detector: "held-unknown",
+        fingerprint: `held-unknown|${cfg.id}`,
+        severity: "major",
+        summary: `${plural(n, "issue")} of ${repo || cfg.id} ${n === 1 ? "is" : "are"} held back for no known reason.`,
+        evidence: {
+          counts: { issues: n, minutes: Math.max(...kept.map(mins)) },
+          lines: kept.slice(0, 5).map((i) => `#${i.issue}: held, reason unknown for ${mins(i)} minutes`),
+          times: latest(kept.map((i) => i.since)),
           watchers: [cfg.id],
           ...(repo ? { repos: [repo] } : {}),
         },
@@ -572,9 +628,9 @@ const testLeftovers: Detector = {
   },
 };
 
-export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, labelMismatch, waitingUnlisted, deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep, slowTestFile, testLeftovers];
+export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, labelMismatch, waitingUnlisted, heldUnknown, deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep, slowTestFile, testLeftovers];
 
-export const ALL_DETECTORS: Detector[] = [...DETECTORS, ...WORK_DETECTORS, ...SLO_DETECTORS, repairFailed];
+export const ALL_DETECTORS: Detector[] = [...DETECTORS, ...WORK_DETECTORS, ...SLO_DETECTORS, repairFailed, ...SELF_TEST_DETECTORS];
 
 export interface DetectorInfo { name: string; description: string; repair: RepairClass; ask?: string; slo?: { owner: MeasureOwner; threshold: string; window: string; action: string } }
 

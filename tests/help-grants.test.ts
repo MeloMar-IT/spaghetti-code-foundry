@@ -50,6 +50,18 @@ describe("action grants", () => {
     expect(g.size).toBe(1);
   });
 
+  it("binds the picked step, and keeps one token per reply action", () => {
+    const g = new ActionGrants();
+    const a = g.issue(grant({ step: "a" }));
+    const b = g.issue(grant({ step: "b" }));
+    expect(g.peek(a.token)).toBeUndefined();
+    expect(g.size).toBe(1);
+    expect(g.take(b.token, bind({ step: "a" }))).toEqual({ ok: false, reason: "mismatch" });
+    expect(g.take(b.token, bind({ step: "b" }))).toEqual({ ok: false, reason: "unknown" });
+    expect(g.take(g.issue(grant({ step: "b" })).token, bind())).toEqual({ ok: false, reason: "mismatch" });
+    expect(g.take(g.issue(grant({ step: "b" })).token, bind({ step: "b" })).ok).toBe(true);
+  });
+
   it("peek does not burn; take burns on success and on a mismatch", () => {
     const g = new ActionGrants();
     const a = g.issue(grant());

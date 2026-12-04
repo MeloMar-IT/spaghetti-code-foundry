@@ -5,8 +5,9 @@
  * (see crypt.ts).
  */
 import { createReadStream } from "node:fs";
+import type { HistoryType } from "./catalogue.js";
 import { CIPHER, CryptError, decryptStream, KDF } from "./crypt.js";
-import { parseSelection, type Selection } from "./selection.js";
+import { parseSelection, type Keep, type Selection } from "./selection.js";
 import { KEEP_BYTES, readTar, TarError } from "./tar.js";
 
 export const MANIFEST_NAME = "manifest.json";
@@ -23,7 +24,18 @@ export interface ManifestFile {
 export interface LeftOut {
   id: string;
   path: string;
-  reason: "secret-not-encrypted";
+  reason: "secret-not-encrypted" | "out-of-range";
+}
+
+/**
+ * How one history type was cut (#1096). `cut` is null for `all` and `none`. A record is a line of a log, an entry of a
+ * document, a digest or a run folder; `records` is null for `none` (nothing is read).
+ */
+export interface HistoryCut {
+  keep: Keep;
+  cut: string | null;
+  records: { kept: number; dropped: number } | null;
+  files: { kept: number; dropped: number };
 }
 
 export interface Manifest {
@@ -39,6 +51,8 @@ export interface Manifest {
   /** Only when `encrypted` is true. */
   encryption?: { cipher: typeof CIPHER; kdf: typeof KDF };
   leftOut: LeftOut[];
+  /** Absent in a bundle written before #1096. */
+  history?: Record<HistoryType, HistoryCut>;
 }
 
 const GROUPS: readonly TakenGroup[] = ["essential", "state", "history", "rebuildable"];
@@ -50,6 +64,7 @@ export function buildManifest(i: {
   selection: Selection;
   files: (ManifestFile & { id: string; schema: number; group: TakenGroup })[];
   leftOut: LeftOut[];
+  history?: Manifest["history"];
   encrypted?: boolean;
 }): Manifest {
   const groups = Object.fromEntries(GROUPS.map((g) => [g, { count: 0, bytes: 0 }])) as Manifest["groups"];
@@ -74,6 +89,7 @@ export function buildManifest(i: {
     encrypted: i.encrypted ?? false,
     ...(i.encrypted ? { encryption: { cipher: CIPHER, kdf: KDF } } : {}),
     leftOut: i.leftOut,
+    ...(i.history ? { history: i.history } : {}),
   };
 }
 
@@ -99,6 +115,7 @@ export function parseManifest(value: unknown): Manifest {
   }
   for (const key of ["items", "leftOut"]) if (!Array.isArray(value[key])) throw new Error(`"${key}" must be a list`);
   if (!isObject(value.foundry) || !isObject(value.source) || !isObject(value.groups)) throw new Error('"foundry", "source" and "groups" must be objects');
+  if (value.history !== undefined && !isObject(value.history)) throw new Error('"history" must be an object');
   return { ...(value as unknown as Manifest), selection: parseSelection(value.selection) };
 }
 

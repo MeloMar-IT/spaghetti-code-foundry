@@ -3,6 +3,8 @@ import type { RunSummary, StepRecord } from "../../src/engine/state.js";
 import { buildHistory } from "../../src/estimate.js";
 import type { ActiveRun, DetectorInput, IssueListInput } from "../../src/monitor/detectors.js";
 import type { BlindOptions } from "../../src/monitor/blind.js";
+import { nextStep } from "../../src/next-step.js";
+import { toHold } from "../../src/queue/watcher.js";
 
 // One fixture per fault of the Foundry's work. `at(t)` is the state the monitor sees `t` minutes after the fault began;
 // before it (t < 0) the Foundry is healthy. The fixtures are the shapes the code stores (runs, queue, watcher status, issue
@@ -108,6 +110,8 @@ export const FAULTS: Fault[] = [
     at: (t) => ({ watchers: [{ cfg: cfg(), status: { id: "w", lastActions: [], lastTick: at(t).toISOString() }, issues: [{ issue: 12, title: "t", ...(t < 0 ? {} : { labelOff: { checks: Math.floor(t / CHECK_EVERY) + 1, label: "failed", run: "succeeded" } }) }] }] }) },
   { id: "a waiting issue is not under Needs you", detector: "waiting-unlisted", fingerprint: "waiting-unlisted|w", limitMinutes: 15,
     at: (t) => ({ watchers: [{ cfg: cfg(), status: { id: "w", lastActions: [], lastOk: at(t).toISOString() } }], unlisted: t < 0 ? [] : [{ watcher: "w", repo: "acme/app", issue: 12, label: "needs-info" as const, since: T0.toISOString() }] }) },
+  { id: "a story is held back for no known reason", detector: "held-unknown", fingerprint: "held-unknown|w", limitMinutes: 15,
+    at: (t) => ({ watchers: [{ cfg: cfg(), status: { id: "w", lastActions: [], lastOk: at(t).toISOString(), holds: t < 0 ? [] : [{ ...toHold(nextStep("held_unknown", { repo: "acme/app", issue: 12, title: "t" }, { watched: true })), seen: T0.toISOString() }] } }] }) },
   { id: "a chain waits for an issue closed as not planned", detector: "dead-chain", fingerprint: "dead-chain|acme/app#7", limitMinutes: 5,
     at: (t) => ({ issueLists: [list(t < 0 ? [issue(1, [7]), issue(7)] : [issue(1, [7]), issue(7, [], { labels: [], state: "closed", stateReason: "not_planned" })])] }) },
   // ── the Foundry itself ──
