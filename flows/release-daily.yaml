@@ -6,6 +6,7 @@
 # clone → develop ahead of main? ─┬─ no → end
 #                                 └─ full tests (skipped when this exact code already passed them: reuse_test_results) + build on develop (limit verify_timeout_min, 180 min; the slot wait does not count)
 #                                    (the tests never run without a test slot: none after 90 min → postponed to the next daily run → end)
+#                                    → slow tests (T4, slow_test_cmd) when set and all passed, within the same time limit; a failure blocks the release
 #                                    → open / update the PR develop → main
 #                                    (lists and closes the merged issues; draft while red or not finished in time) → comment the checks
 #                                    → handoff (check the contract, then ready or draft)
@@ -22,6 +23,7 @@ vars:
   github_repo: owner/repo
   test_cmd: auto
   build_cmd: ""
+  slow_test_cmd: ""
   develop_branch: develop
   main_branch: main
   verify_timeout_min: "180"
@@ -37,6 +39,10 @@ var_info:
   build_cmd:
     label: Build command
     help: "The command that builds the project. Empty: no build."
+    kind: text
+  slow_test_cmd:
+    label: Slow test command
+    help: "Large and slow tests (T4) that run in the daily release check after the full tests, and in the nightly slow-tests run. They never run in stories. Empty or off: none. auto: only a slow_test_cmd pinned in .claude-factory/config.yaml."
     kind: text
   develop_branch:
     label: Develop branch
@@ -83,7 +89,7 @@ steps:
   - id: verify
     type: shell
     description: Full tests and build on develop
-    timeout_sec: 68400
+    timeout_sec: 90000
     run: |-
       export FACTORY_TEST_SLOT_WAIT_SEC="${FACTORY_TEST_SLOT_WAIT_SEC:-5400}"
       export FACTORY_TEST_SLOT_STRICT=1
@@ -99,6 +105,12 @@ steps:
       case "$w" in ""|*[!0-9]*) ;; *) if [ "${#w}" -gt 9 ] || [ "$w" -gt 21600 ]; then export FACTORY_TEST_SLOT_WAIT_SEC=21600; echo "the wait for a test slot is capped at 21600 s"; fi ;; esac
       track="{{run.dir}}/check.procs"; : > "$track"
       fmt() { if [ "$1" -lt 60 ]; then printf '%d s' "$1"; elif [ "$1" -lt 3600 ]; then printf '%d min' $(($1 / 60)); else printf '%d h %d min' $(($1 / 3600)) $(($1 % 3600 / 60)); fi; }
+      slow="$FACTORY_VAR_SLOW_TEST_CMD"; slowoff=""
+      case "$slow" in
+        ""|off|no|none) slow=""; slowoff="slow_test_cmd is empty or off" ;;
+        auto) slow=$("$FACTORY_TOOLS/detect-commands" slow); [ -n "$slow" ] || slowoff="slow_test_cmd is auto and .claude-factory/config.yaml pins none" ;;
+      esac
+      [ -n "$slow" ] || echo "slow tests (T4): off ($slowoff) — the release checks are the same as before"
       tree=""; if t=$(git rev-parse "HEAD^{tree}") && st=$(git status --porcelain) && [ -z "$st" ]; then tree="$t"; fi
       sha0=""; if [ -n "$tree" ]; then sha0=$(git rev-parse HEAD 2>/dev/null) || sha0=""; fi
       local_dir="{{run.dir}}/../../tested-v2"; rel_dir="${FACTORY_TESTED_DIR:-$local_dir}"
@@ -115,7 +127,7 @@ steps:
         done; fi
       fi
       marker="{{run.dir}}/tests.marker"; touch "$marker"; ok=yes
-      timed=""; bnote=""; used=0
+      timed=""; bnote=""; used=0; t0=$(date +%s)
       if [ -n "$hit" ]; then echo "\$ $cmd"; echo "not run again: this exact code already passed these tests ($hit)"
       [ -z "$FACTORY_TEST_SLOT_WAIT_DIR" ] || { echo reused >> "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs"; } 2>/dev/null || true
       else
@@ -156,10 +168,41 @@ steps:
           { mkdir -p "$rel_dir" && printf '%s, tree %s\n' "$by" "$tree" > "$part" && { [ ! -L "$dest" ] || rm -f "$dest"; } && [ ! -d "$dest" ] && mv -f "$part" "$dest"; } 2>/dev/null || rm -f "$part" 2>/dev/null || true
         fi
       fi
-      { echo "### Checks on $FACTORY_VAR_DEVELOP_BRANCH"; echo '```'; echo "\$ $cmd"; if [ -n "$hit" ]; then echo "not run again: this exact code already passed these tests ($hit)"; else "$FACTORY_TOOLS/test-summary" "$marker"; fi
+      [ -n "$hit" ] || "$FACTORY_TOOLS/test-summary" "$marker" > "{{run.dir}}/tests.summary"
+      snote=""
+      if [ -z "$slow" ]; then :
+      elif [ "$ok" != yes ] || [ -n "$timed" ]; then snote="not run (the checks before it did not pass)"
+      else
+        left=$((limit - ($(date +%s) - t0)))
+        if [ "$left" -le 0 ]; then snote="not run (no time left)"; ok=no; timed=slow
+        else
+          sstarted="{{run.dir}}/slow.started"; slog="{{run.dir}}/slow-tests.log"; rm -f "$sstarted"; : > "$slog"; touch "{{run.dir}}/slow.marker"; senv=""
+          if envout=$(FACTORY_ENV_STOP_FILE= node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$slow"); then
+            [ -z "$envout" ] || printf '%s\n' "$envout"
+            FACTORY_TEST_SLOT_LIMIT_SEC="$left" FACTORY_TEST_SLOT_STARTED_FILE="$sstarted" FACTORY_TEST_SLOT_TRACK_FILE="$track" "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$slow" > "$slog" 2>&1; scode=$?
+            last=$(tail -n 1 "$slog")
+            if [ "$scode" -eq 75 ] && [ ! -s "$sstarted" ] && printf '%s\n' "$last" | grep -q "^test-slot: .* — not running$"; then
+              n=$(printf '%s\n' "$last" | sed -n 's/.*no free .*slot after \([0-9][0-9]*\) s.*/\1/p')
+              echo "waited $(fmt "${n:-0}") for a test slot"
+              why=$(printf '%s\n' "$last" | sed -e 's/^test-slot: //' -e 's/ and FACTORY_TEST_SLOT_STRICT is set//' -e 's/ — not running$//')
+              echo "POSTPONED: the slow tests did not start — $why. Nothing is changed; the next check tries again."
+              exit 0
+            fi
+            envout=$(FACTORY_ENV_STOP_FILE= node "$FACTORY_TOOLS/test-env" check "{{run.dir}}/slow.marker" "{{run.dir}}" slow-tests.log) || senv=$(printf '%s\n' "$envout" | tail -n 1)
+          else scode=1; senv=$(printf '%s\n' "$envout" | tail -n 1); fi
+          if [ "$scode" -eq 124 ] && tail -n 1 "$slog" | grep -q "^test-slot: stopped after "; then snote="stopped at the time limit"; ok=no; timed=slow
+          elif [ "$scode" -ne 0 ]; then snote="FAILED (exit $scode)"; ok=no
+          elif [ -n "$senv" ]; then snote="FAILED"; ok=no
+          else snote=ok; fi
+          [ -z "$senv" ] || snote="$snote — $senv"
+          [ "$snote" = ok ] || tail -n 30 "$slog" | sed 's/^/  | /'
+        fi
+      fi
+      { echo "### Checks on $FACTORY_VAR_DEVELOP_BRANCH"; echo '```'; echo "\$ $cmd"; if [ -n "$hit" ]; then echo "not run again: this exact code already passed these tests ($hit)"; else cat "{{run.dir}}/tests.summary"; fi
         [ -n "$envnote" ] && printf '%s\n' "$envnote"
         [ -n "$FACTORY_VAR_BUILD_CMD" ] && echo "\$ $FACTORY_VAR_BUILD_CMD → ${bnote:-$(grep -q "BUILD SUCCESSFUL" "{{run.dir}}/build.log" 2>/dev/null && echo ok || tail -1 "{{run.dir}}/build.log")}"
-        echo '```'; if [ -n "$timed" ]; then if [ "$timed" = tests ]; then what="the tests"; else what="the build"; fi; echo "⏱ **Checks did not finish in time** — the time limit of $(fmt "$limit") (verify_timeout_min) ran out before $what finished, so they were stopped. The wait for a test slot does not count. Marked as draft; see the run log."; elif [ "$ok" != yes ]; then echo "⚠ **Checks failed** — marked as draft until they pass. See the run log for details."; fi; } > "{{run.dir}}/checks.md"
+        [ -n "$slow" ] && echo "\$ $slow → $snote (slow tests, T4)"
+        echo '```'; if [ -n "$timed" ]; then case "$timed" in tests) what="the tests" ;; slow) what="the slow tests" ;; *) what="the build" ;; esac; echo "⏱ **Checks did not finish in time** — the time limit of $(fmt "$limit") (verify_timeout_min) ran out before $what finished, so they were stopped. The wait for a test slot does not count. Marked as draft; see the run log."; elif [ "$ok" != yes ]; then echo "⚠ **Checks failed** — marked as draft until they pass. See the run log for details."; fi; } > "{{run.dir}}/checks.md"
       cat "{{run.dir}}/checks.md"
       if [ "$ok" = yes ] && [ -z "$timed" ] && [ -n "$sha0" ] && { [ -n "$hit" ] || [ "$record" = yes ]; } && now=$(git rev-parse HEAD 2>/dev/null) && [ "$now" = "$sha0" ]; then echo "TESTED: $sha0"; fi
       echo "CHECKS: $ok"
