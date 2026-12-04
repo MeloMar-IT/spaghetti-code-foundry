@@ -83,6 +83,7 @@ vars:
   static_check_cmd: auto
   flow_check: yes
   quick_test_cmd: ""
+  agent_quick_tests: yes
   test_slots: "2"
   test_silence_minutes: "20"
   hotfix_labels: bug
@@ -198,6 +199,10 @@ var_info:
     label: Quick test command
     help: "A faster command for the tests inside a story. Empty or off: the full test command. The full tests then normally run once, on the merge with develop; also before the change when this code was not tested yet, and when the quick tests cannot be used."
     kind: text
+  agent_quick_tests:
+    label: Agents run the quick tests
+    help: "When an agent starts the full tests during a story, before the merge with develop, the quick tests (quick_test_cmd) run instead, without waiting for a test slot. The full tests still run once on the merge with develop. No: an agent's full test run waits for a test slot as before."
+    kind: yes_no
   test_slots:
     label: Parallel test runs
     help: How many test runs may run at the same time on this machine.
@@ -1186,6 +1191,7 @@ steps:
 
       Follow the repository's CLAUDE.md conventions.
       - Add or update tests for everything you change.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
       - Do not add new dependencies. Do not change: {{vars.forbidden_paths}}
       - Do not write documentation yet; that is a separate step.
       - Do not commit.
@@ -1208,13 +1214,14 @@ steps:
       - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
         each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
         the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       Things learned from earlier runs in this repo:
       {{learnings}}
 
       Finish with a short summary of what you changed (files and why).
 
-      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.
     allow_commands:
       - images
       - project_scripts
@@ -1251,7 +1258,9 @@ steps:
 
       {{steps.guard.output}}
 
-      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
+      Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
+
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.
     on_success: guard
     allow_commands:
       - images
@@ -1357,10 +1366,11 @@ steps:
       - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
         each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
         the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       {{steps.run_tests.output}}
 
-      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.
     on_success: run_tests
     allow_commands:
       - images
@@ -1415,6 +1425,7 @@ steps:
       - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
         each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
         the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       Time of each new or changed test file, run alone (the time budget):
       {{steps.test_budget_1.output}}
@@ -1453,10 +1464,11 @@ steps:
       - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
         each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
         the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       {{steps.review_1.output}}
 
-      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.
     allow_commands:
       - images
       - project_scripts
@@ -1561,10 +1573,11 @@ steps:
       - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
         each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
         the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       {{steps.run_tests_1.output}}
 
-      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.
     on_success: run_tests_1
     allow_commands:
       - images
@@ -1632,6 +1645,7 @@ steps:
       - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
         each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
         the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       Time of each new or changed test file, run alone (the time budget):
       {{steps.test_budget_2.output}}
@@ -1670,10 +1684,11 @@ steps:
       - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
         each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
         the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       {{steps.review_2.output}}
 
-      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.
     allow_commands:
       - images
       - project_scripts
@@ -1778,10 +1793,11 @@ steps:
       - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
         each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
         the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       {{steps.run_tests_2.output}}
 
-      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.
     on_success: run_tests_2
     allow_commands:
       - images
@@ -1939,13 +1955,14 @@ steps:
       This issue is meant to fix tests that failed before the change. Some of them do not pass yet, or a test that
       passed before the change does not pass (or did not run) now (below). Fix the code so they pass. Never delete,
       disable, rename or weaken tests to make them pass; change a test only if the test itself is wrong, and say so.
+      Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
       You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
 
       {{steps.fixed_tests.output}}
 
       A failed static check (type check, lint) counts as a failing test: fix what it reports.
 
-      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.
     on_success: final_guard
     allow_commands:
       - images
@@ -1971,7 +1988,24 @@ steps:
       fi
       loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes ;; esac
       if [ "$loc" = yes ]; then echo "kept $b in the run's folder (a local project has no remote for it)"
-      else git push -q -u origin HEAD && echo "pushed $b" || exit 1; fi
+      else
+        push() { out=$(git push -q -u origin HEAD 2>&1); code=$?; [ -z "$out" ] || printf '%s\n' "$out"; return "$code"; }
+        # The line the scan itself prints, at the start of a line: the lines of a server start with "remote:".
+        scanned() { printf '%s\n' "$out" | grep -q "^secret-scan: [0-9][0-9]* possible secret(s)"; }
+        stop() { echo "PUSH_SCAN_STOP: the secret scan blocked the push $1. Remove the values from the commits, or allow a false positive, then resume the run."; exit 1; }
+        if ! push; then
+          { [ -n "$FACTORY_SECRET_SCAN" ] && scanned; } || exit 1
+          # Values only in test files of commits not pushed yet are replaced by fake ones, once per run (never a force push).
+          "$FACTORY_SECRET_SCAN" --fix-tests "{{run.dir}}/push-scan-fix.json" 2>&1; fix=$?
+          case "$fix" in
+            0) if ! push; then scanned && stop "again after the test values were replaced"; exit 1; fi ;;
+            3) exit 1 ;;
+            4) stop "again after the test values were replaced" ;;
+            *) stop "and the Foundry may not fix this alone" ;;
+          esac
+        fi
+        echo "pushed $b"
+      fi
       [ -f "{{run.dir}}/hotfix" ] && echo "HOTFIX: yes"; exit 0
     routes:
       - if: "^HOTFIX: yes\\s*$"
@@ -2110,7 +2144,7 @@ steps:
       Change files with the Edit and Write tools, not with a script or sed. To run one test file, use `npm test -- <file>`.
       Finish with one line per file saying how you resolved it.
 
-      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.
     allowed_tools:
       - Read
       - Edit
@@ -2293,6 +2327,7 @@ steps:
       (develop itself is not changed; other runs may merge into it meanwhile). Fix the failing tests — in your code or
       where it meets the work that landed on develop. Never weaken or delete tests. Do not commit: the Foundry commits
       the fix on the feature branch, then merges it with the newest develop and tests again.
+      Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       Rules for tests (for every test runner):
       Setting test_rules is `{{vars.test_rules}}`: when it is `no`, ignore every rule below except the time budget.
@@ -2311,6 +2346,7 @@ steps:
       - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
         each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
         the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       {{steps.red_develop.output}}
 
@@ -2319,7 +2355,7 @@ steps:
 
       A failed static check (type check, lint) counts as a failing test: fix what it reports.
 
-      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.
     on_success: commit_develop_fix
     allow_commands:
       - images
@@ -2557,7 +2593,7 @@ steps:
       Change files with the Edit and Write tools, not with a script or sed. To run one test file, use `npm test -- <file>`.
       Finish with one line per file saying how you resolved it.
 
-      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.
     allowed_tools:
       - Read
       - Edit
@@ -2678,6 +2714,7 @@ steps:
     prompt: |-
       Your change is merged into develop (not pushed yet), and the tests now fail. Fix that — in your code or
       where it meets the work that landed on develop meanwhile. Never weaken or delete tests. Do not commit.
+      Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       Rules for tests (for every test runner):
       Setting test_rules is `{{vars.test_rules}}`: when it is `no`, ignore every rule below except the time budget.
@@ -2696,6 +2733,7 @@ steps:
       - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
         each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
         the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       {{steps.red_back.output}}
 
@@ -2704,7 +2742,7 @@ steps:
 
       A failed static check (type check, lint) counts as a failing test: fix what it reports.
 
-      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.
     on_success: commit_back_fix
     allow_commands:
       - images

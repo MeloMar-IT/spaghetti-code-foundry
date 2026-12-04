@@ -53,6 +53,8 @@ steps:
     allowed_tools: [Read, Edit, Write, Glob, Grep, "Bash(npm *)", "Bash(npx *)", "Bash(git diff*)"]
     prompt: |
       The tests failed. Fix the code so they pass (change tests only if they are wrong).
+      Test data never uses values shaped like secrets (webhooks, tokens, keys): use only
+      `https://example.invalid/...` or clearly fake placeholders.
 
       Test output (tail):
       {{steps.run_tests.output}}

@@ -58,7 +58,9 @@ export interface UpdaterOptions {
   /** Called once, when a tested update waits: no new runs start. */
   drain: () => void;
   beforeExit: () => void;
-  log: (m: string) => void;
+  /** Restarts after an install, in place of `beforeExit` and the exit (a side-by-side start, #1112). */
+  restart?: () => void;
+  log:(m: string) => void;
   /** Called at every change of `busy()` (the install); when it turns true, before the first step of the install. */
   busyChanged?: () => void;
   /** The active runs that are stuck; `all`: every active run is stuck. */
@@ -185,6 +187,16 @@ export class SelfUpdater {
       void this.tick();
     }, this.o.everyMs ?? 15_000);
     this.timer.unref();
+  }
+
+  /** The server goes on after a restart that did not happen: forgets the drain and starts the checks again. */
+  reopen(): void {
+    this.drained = false;
+    this.busySince = undefined;
+    this.restartFor = undefined;
+    this.look = undefined;
+    clearInterval(this.timer);
+    this.start();
   }
 
   /** Judges the running version for its update note (at most once a minute). Synchronous; never throws. */
@@ -935,6 +947,7 @@ export class SelfUpdater {
   /** Ends a drain without an update (nothing to install, or only a commit that is not tested yet): the server restarts so that its
    *  watchers start again. */
   private leave() {
+    if (this.stopped) return; // a stopped updater restarts nothing
     this.say("self-update: nothing to install; restarting to start the watchers again");
     this.o.beforeExit();
     (this.o.exit ?? process.exit)(RESTART_CODE);
@@ -990,6 +1003,7 @@ export class SelfUpdater {
       this.setWorking(false);
     }
     if (this.stopped) return;
+    if (this.o.restart) return this.o.restart();
     this.o.beforeExit();
     (this.o.exit ?? process.exit)(RESTART_CODE);
   }

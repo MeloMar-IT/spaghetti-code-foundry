@@ -8,6 +8,7 @@ import type { CheckMark, PersonCheck } from "./plan-checks.js";
 import type { Flow, Step } from "../flow/schema.js";
 import type { Leftovers, TestRuns } from "../steps/slot-waits.js";
 import type { RunAutonomy } from "../governance/autonomy.js";
+import type { StepReliability } from "../evidence/schema.js";
 import type { PromotionRecord } from "../promotion/gate.js";
 import type { AppliedChoice } from "../skills/choices.js";
 import type { CanonicalSelectionRecord } from "../skills/run-canonical.js";
@@ -32,6 +33,8 @@ export interface StepRecord {
   /** The Codex folder of this session: "run" or "personal:<12 hex>", never a path. Codex steps only. */
   codexHome?: string;
   costUsd?: number;
+  /** What a top-level risky_check step proved (#1128). Absent on older runs and other steps. */
+  reliability?: StepReliability;
   /** Agent step target, e.g. "codex:openai:gpt-5". */
   agent?: string;
   /** The effort the agent step ran with, when one was set (by the flow or by the analyst). Absent on older runs. */

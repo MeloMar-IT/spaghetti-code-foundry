@@ -302,6 +302,27 @@ describe("retrying with a hint in the drawer", () => {
   });
 });
 
+describe("answering a question in the drawer", () => {
+  const posted = { repo: "acme/app", issue: 12, body: "Use B.\n\n— Ann, via Spaghetti Code Foundry" };
+  const answered = (over: any = {}) => preview({ action: "answer-question", title: "Answer the question of the change", about: { kind: "story", repo: "acme/app", issue: 12 }, ...over });
+  const twoPrepares = () => vi.fn(async (_id: string, body: any) => (body.text ? { token: "t8", preview: answered({ text: body.text, posted }) } : { preview: answered({ needsText: true }) }));
+
+  it("shows the comment, then confirms with the same text", async () => {
+    const { d, api, review } = await shown({ api: { prepareHelpAction: twoPrepares() }, deps: { textPicker: vi.fn(async () => "Use B.") } });
+    expect(await d.reviewAction("a1", 0)).toBe(true);
+    expect((review.mock.calls[0] as any[])[0].rows.at(-1)).toEqual({ label: "Comment", text: posted.body, pre: true });
+    expect(api.confirmHelpAction).toHaveBeenCalledWith("c1", { token: "t8", message: "a1", index: 0, text: "Use B." });
+  });
+
+  it("never confirms when the review is cancelled", async () => {
+    const { d, api, review } = await shown({ api: { prepareHelpAction: twoPrepares() }, deps: { textPicker: vi.fn(async () => "Use B.") } });
+    review.mockResolvedValue(false);
+    expect(await d.reviewAction("a1", 0)).toBe(false);
+    expect(api.confirmHelpAction).not.toHaveBeenCalled();
+    expect(api.cancelHelpAction).toHaveBeenCalled();
+  });
+});
+
 describe("resuming from a step in the drawer", () => {
   const pick = () => preview({ action: "resume-from-step", title: "Resume the run from a step", steps: ["plan", "build", "bad step", 7] });
   const twoPrepares = () => vi.fn(async (_id: string, body: any) => (body.step ? { token: "t9", preview: preview({ step: body.step }) } : { preview: pick() }));

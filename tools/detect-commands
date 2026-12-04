@@ -1,14 +1,16 @@
 #!/bin/sh
 # Print the command to test / lint / build / statically check the repo in the current directory.
-# Usage: detect-commands test|lint|build|check     (prints nothing if unknown)
+# Usage: detect-commands test|lint|build|check|slow     (prints nothing if unknown)
 # check: type check and lint without running tests; pinned as static_check_cmd (off prints nothing).
+# slow: large and slow tests; only a pinned slow_test_cmd, never found from the project files.
 # A repo can pin commands in .claude-factory/config.yaml:  vars: { test_cmd: "make check" }
 kind="${1:-test}"
-key="${kind}_cmd"; [ "$kind" = check ] && key=static_check_cmd
+key="${kind}_cmd"; [ "$kind" = check ] && key=static_check_cmd; [ "$kind" = slow ] && key=slow_test_cmd
 
 pinned=$(sed -n "s/^[[:space:]]*${key}:[[:space:]]*//p" .claude-factory/config.yaml 2>/dev/null | head -1 | sed 's/^["'"'"']//; s/["'"'"']$//')
-if [ "$kind" = check ]; then case "$pinned" in off|no|none) exit 0 ;; esac; fi
+case "$kind" in check|slow) case "$pinned" in off|no|none) exit 0 ;; esac ;; esac
 [ -n "$pinned" ] && [ "$pinned" != auto ] && { echo "$pinned"; exit 0; }
+[ "$kind" = slow ] && exit 0
 
 has_script() { grep -Eq "\"$1\"[[:space:]]*:" package.json 2>/dev/null && ! grep -Eq "\"$1\"[[:space:]]*:[[:space:]]*\"echo \\\\\"Error: no test specified" package.json; }
 

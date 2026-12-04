@@ -1,11 +1,24 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema, type Config } from "../src/config.js";
 import { resumeRun, runFlow } from "../src/engine/runner.js";
+import { liveLogFile } from "../src/engine/state.js";
 import { parseFlow } from "../src/flow/load.js";
+
+// Only for the tests of the Keychain guard: run.ts looks for the wrapper in this folder when it is set.
+const toolsDir = vi.hoisted(() => ({ override: undefined as string | undefined }));
+vi.mock("../src/engine/guards.js", async (original) => {
+  const real = await original<typeof import("../src/engine/guards.js")>();
+  return {
+    ...real,
+    get TOOLS_DIR() {
+      return toolsDir.override ?? real.TOOLS_DIR;
+    },
+  };
+});
 
 // Steps with allow_commands, run by the fake claude (RUN <command>) with fake image tools on the PATH. No time is waited for.
 
@@ -29,10 +42,13 @@ beforeEach(() => {
   };
   fake("magick", 'cp "$1" "$2"');
   fake("cwebp", 'cp "$1" "$3"');
+  // a fake Keychain: no test reaches the real `security`
+  fake("security", `echo "$*" >> "${join(tmp, "security.log")}"`);
   writeFileSync(join(repo, "photo.jpg"), "jpeg");
   vi.stubEnv("PATH", `${tools}${delimiter}${process.env.PATH}`);
 });
 afterEach(() => {
+  toolsDir.override = undefined;
   vi.unstubAllEnvs();
   rmSync(tmp, { recursive: true, force: true });
 });
@@ -211,5 +227,55 @@ steps:
     expect(s.status).toBe("stopped");
     expect(s.reason).toContain("magick a b");
     expect(s.history.some((h) => h.id === "never")).toBe(false);
+  });
+});
+
+describe("Keychain commands", () => {
+  const named = ["security dump-keychain", "security find-generic-password -s x", "security find-internet-password -s h", "security delete-generic-password -s x"];
+  const all = [...named, "security -q find-generic-password -s x", "security -i", "security list-keychains"];
+  const prompt = all.map((c) => `RUN ${c}`).join("\n");
+  const securityLog = () => join(tmp, "security.log");
+
+  it("are refused even when the flow allows `security`", async () => {
+    const s = await start(flow(prompt, '    allowed_tools: [Read, "Bash(security *)"]\n'));
+    expect(s.status, s.reason).toBe("succeeded");
+    expect(s.history[0]!.denied).toEqual(named.map((c) => `Bash: ${c}`));
+    expect(readFileSync(securityLog(), "utf8")).toBe("list-keychains\n");
+  });
+
+  it("do not run in a step that allows nothing", async () => {
+    const s = await start(flow(prompt));
+    // the step keeps at most five refusals
+    expect(s.history[0]!.denied).toEqual(all.slice(0, 5).map((c) => `Bash: ${c}`));
+    expect(existsSync(securityLog())).toBe(false);
+  });
+
+  it.each(["issue-gitflow", "issue-code-daily"])("%s tells its code steps to use a fake Keychain", (name) => {
+    const f = parseFlow(readFileSync(resolve(`flows/${name}.yaml`), "utf8"));
+    const code = f.steps.flatMap((x) => (x.type === "claude" && x.allow_commands ? [x] : []));
+    expect(code.length).toBeGreaterThan(0);
+    for (const x of code) {
+      expect(x.prompt, x.id).toContain("fake Keychain");
+      expect(x.prompt, x.id).toContain("always refused");
+    }
+  });
+
+  it.each(["missing", "0644"])("a step does not start when the guard is %s", async (kind) => {
+    const dir = join(tmp, "broken-tools");
+    mkdirSync(join(dir, "agent-bin"), { recursive: true });
+    if (kind === "0644") writeFileSync(join(dir, "agent-bin", "security"), "#!/bin/sh\n", { mode: 0o644 });
+    toolsDir.override = dir;
+    // "signed in": the fake then records the arguments of every start
+    const argsFile = join(tmp, "claude-args");
+    vi.stubEnv("FAKE_CLAUDE_AUTH_FILE", join(repo, "photo.jpg"));
+    vi.stubEnv("FAKE_CLAUDE_ARGS_FILE", argsFile);
+    const s = await start(flow("WRITE started.txt x"));
+    const guard = `the Keychain guard ${join(dir, "agent-bin", "security")} is missing or not executable`;
+    expect(s.status).toBe("failed");
+    expect(s.history).toHaveLength(1);
+    expect(s.history[0]!.error).toContain(guard);
+    expect(existsSync(argsFile)).toBe(false);
+    expect(existsSync(join(repo, "started.txt"))).toBe(false);
+    expect(readFileSync(liveLogFile(s.runDir), "utf8").split(`! ${guard}`)).toHaveLength(2);
   });
 });

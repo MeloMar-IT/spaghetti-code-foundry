@@ -141,6 +141,8 @@ export interface StoryStore {
   changeComments(pr: number, timeoutMs?: number): Promise<Comment[]>;
   commentOnChange(pr: number, body: string, timeoutMs?: number): Promise<string | undefined>;
   mergedChanges(limit: number, timeoutMs?: number): Promise<MergedChange[]>;
+  /** The merged pull requests of branch `head` into `base`, as gh lists them: the caller checks the fields. */
+  mergedBetween(o: { base: string; head: string; limit: number }, timeoutMs?: number): Promise<unknown>;
   checks(sha: string, timeoutMs?: number): Promise<CheckRun[]>;
   reviewComments(pr: number, timeoutMs?: number): Promise<ReviewComment[]>;
   openChanges(limit: number, timeoutMs?: number): Promise<OpenChange[]>;

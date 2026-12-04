@@ -1,6 +1,9 @@
 // The warm-up start: `scf ui` started with FACTORY_WARM_UP=1 and a message channel. The server listens read-only and does
 // its work only after `go`. This module holds the messages. It imports nothing from the server.
 
+/** The supervisor reads this line in the built file, as text, before it starts a build next to a running one (#1112). */
+export const WARM_UP_VERSION = 1;
+
 export type WarmUpStage = "config" | "plugins" | "index" | "listening";
 export type WarmUpMessage = { type: "stage"; stage: WarmUpStage } | { type: "ready" };
 
@@ -13,6 +16,8 @@ export interface WarmUpProcess {
 }
 
 export interface WarmUp {
+  /** Where to listen until `go`: a free port the supervisor picked. */
+  port?: number;
   stage(stage: WarmUpStage): void;
   ready(): void;
   /** Resolves with the port of `go`, or undefined when the channel closed first. */
@@ -62,6 +67,10 @@ export function warmUpFromEnv(o: { env?: NodeJS.ProcessEnv; proc?: WarmUpProcess
   const marker = env.FACTORY_WARM_UP;
   delete env.FACTORY_WARM_UP;
   delete env.SCF_WARM_UP;
+  const raw = env.FACTORY_WARM_UP_PORT ?? "";
+  delete env.FACTORY_WARM_UP_PORT;
+  delete env.SCF_WARM_UP_PORT;
+  const listen = /^\d{1,5}$/.test(raw) && Number(raw) >= 1 && Number(raw) <= 65535 ? Number(raw) : undefined;
   if (marker !== "1") return undefined;
   if (!proc.send || !proc.connected) {
     (o.log ?? ((m: string) => void process.stdout.write(m + "\n")))(WARM_UP_NO_CHANNEL);
@@ -90,5 +99,5 @@ export function warmUpFromEnv(o: { env?: NodeJS.ProcessEnv; proc?: WarmUpProcess
       // the channel is gone: `disconnect` says so
     }
   };
-  return { stage: (stage) => send({ type: "stage", stage }), ready: () => send({ type: "ready" }), go: () => result };
+  return { ...(listen !== undefined ? { port: listen } : {}), stage: (stage) => send({ type: "stage", stage }), ready: () => send({ type: "ready" }), go: () => result };
 }

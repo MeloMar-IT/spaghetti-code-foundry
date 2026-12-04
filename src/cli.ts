@@ -17,10 +17,12 @@ import { pinBuiltinSkillsAtStart } from "./skills/registry.js";
 import { FACTORY_HOME, listFlows, loadFlow, parseFlow, resolveFlowPath } from "./flow/load.js";
 import { startServer, type ApiContext } from "./server/server.js";
 import { warmUpFromEnv } from "./server/warm-up.js";
+import { startProgress } from "./start-progress.js";
 import { previewsOf } from "./server/api-preview.js";
 import { withServicesStopped } from "./services/supervisor.js";
 import { confirmHeldStart, recordSafeRestart, settingsRestartFor, START_HELD_LINE, type SettingsRestart } from "./server/api-restart.js";
-import { otherRestartIdle, restartIdle, safeRestartFor, uncuttableRuns, type SafeRestart } from "./safe-restart.js";
+import { otherRestartIdle, restartIdle, safeRestartFor, uncuttableRuns, watcherResumes, type SafeRestart } from "./safe-restart.js";
+import { createRestartHandover, pinLazyModules } from "./restart-handover.js";
 import { DrainLimit } from "./drain-limit.js";
 import { memoryRestartGapMs, MemoryWatch, restartOnGrowth } from "./memory-watch.js";
 import { createRestartGate } from "./restart-gate.js";
@@ -575,8 +577,12 @@ async function main(argv: string[]): Promise<number> {
       const stamp = buildStamp(dirname(fileURLToPath(import.meta.url)));
       const supervisor = supervisorFromEnv();
       const installedSupervisor = supervisorCode(dirname(fileURLToPath(import.meta.url)));
+      // tells a guarding supervisor how far the start is
+      const progress = startProgress();
+      progress.stage("boot");
       // Before the server listens: the watchers start with it.
       const pinSkills = () => pinBuiltinSkillsAtStart(loadConfig().skills, (m) => process.stdout.write(m + "\n"));
+      progress.stage("skills");
       if (!warmUp) pinSkills(); // a warm-up start pins after `go`
       const startedAt = new Date().toISOString();
       let logAt: string | undefined; // for the heartbeat
@@ -593,7 +599,9 @@ async function main(argv: string[]): Promise<number> {
       const confirmation = new Promise<boolean>((r) => (confirmDone = r));
       let serverStarted: (ctx: ApiContext) => void = () => {};
       const server = new Promise<ApiContext>((r) => (serverStarted = r));
+      void confirmation.finally(() => progress.done());
       const confirm = async (ctx: ApiContext, url: string): Promise<boolean> => {
+        progress.stage("confirm");
         if (!guarded) return confirmStart(url, { stamp, log });
         const confirmed = await confirmHeldStart(ctx, url, { stamp, log });
         if (ctx.startHeld) log("self-update: the start is not confirmed; runs and watchers stay held");
@@ -601,7 +609,8 @@ async function main(argv: string[]): Promise<number> {
       };
       const started = await startServer({
         repo,
-        port,
+        // a warm-up start listens next to the running server until `go` gives it the normal port
+        port: warmUp?.port ?? port,
         dev: values.dev === true,
         runsDir: resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs")),
         log,
@@ -609,6 +618,7 @@ async function main(argv: string[]): Promise<number> {
         afterListen: (url) => server.then((ctx) => confirm(ctx, url)).then(confirmDone),
         startHeld,
         ...(warmUp ? { warmUp: true, onStage: warmUp.stage } : {}),
+        onStartStage: (s) => progress.stage(s),
       });
       const { ctx } = started;
       let { url } = started;
@@ -642,6 +652,7 @@ async function main(argv: string[]): Promise<number> {
         idle: queueIdle,
         drain,
         beforeExit: () => beforeExit(),
+        restart: () => handover.restart(),
         log: ctx.opts.log ?? log,
         stuck: () => {
           const s = stuckRuns(ctx.scheduler);
@@ -673,15 +684,39 @@ async function main(argv: string[]): Promise<number> {
       // a step of the updater runs in its own process group: it must not outlive the server
       // (the groups of shell steps are killed by the exit hook in steps/process.ts)
       for (const [sig, code] of [["SIGTERM", 143], ["SIGINT", 130]] as const) process.on(sig, () => { updater.stop(); void Promise.all([previewsOf(ctx).stopAll(), ctx.services?.stop()]).finally(() => exitAfterTelemetry(code)); });
+      // a restart for a new version: the supervisor starts it next to this server first (#1112)
+      const handover = createRestartHandover({
+        port,
+        scheduler: ctx.scheduler,
+        watcherResumes: (source) => ctx.opts.watchers !== false && watcherResumes(source, ctx.config().watchers),
+        updaterBusy: () => updater.busy(),
+        onOpen: () => {
+          ctx.restart ??= { why: "new_version", since: new Date().toISOString() };
+          ctx.scheduler.drain();
+          updater.stop();
+        },
+        onStay: (updates) => {
+          safeRestart.stop();
+          memoryGrowth = undefined;
+          if (ctx.restart?.why === "new_version" || ctx.restart?.why === "health") ctx.restart = undefined;
+          if (!ctx.restart && !ctx.startHeld && !ctx.exportHold?.active()) ctx.scheduler.resume();
+          if (updates) updater.reopen();
+        },
+        beforeExit: () => beforeExit(),
+        log: ctx.opts.log ?? log,
+      });
       // other restarts wait while the updater installs (not while it builds and tests), and while a health restart waits:
       // that one may wait for build and tests, or hand over to the updater. The updater's own idle is queueIdle alone.
-      const idle = otherRestartIdle(queueIdle, () => updater.busy(), () => !!ctx.safeRestart?.waiting());
+      const idle = otherRestartIdle(queueIdle, () => updater.busy() || handover.held(), () =>!!ctx.safeRestart?.waiting());
       restartOnNewBuild({
         distDir: dirname(fileURLToPath(import.meta.url)),
         idle,
         drain,
         beforeExit,
         log,
+        restart: () => handover.restart(),
+        paused: () => handover.held(),
+        stays: () => handover.stays(),
       });
       watchDataHome({ idle, beforeExit, log, busy: () => {
         // takes over a wait for a changed setting: it can no longer be cancelled, and this restart applies the settings too
@@ -693,7 +728,7 @@ async function main(argv: string[]): Promise<number> {
       const settingsRestart: SettingsRestart = settingsRestartFor(ctx, { idle, beforeExit: () => { settingsRestart.stop(); beforeExit(); }, log });
       ctx.settingsRestart = settingsRestart;
       // waits only for push, merge and release steps and for the updater (this restart also installs a tested update); the health checks ask for it
-      const safeRestart: SafeRestart = safeRestartFor(ctx, { busy: () => updater.busy(), handOff: () => updater.waitsToInstall(), hold: () => updater.holdsRestart(), onRequest: (r) => updater.restartDue(r), beforeExit: () => { safeRestart.stop(); settingsRestart.stop(); beforeExit(); }, log });
+      const safeRestart: SafeRestart = safeRestartFor(ctx, { busy: () => updater.busy(), blocked: () => handover.held(), refused: () => handover.broken(), handOff: () => updater.waitsToInstall(), hold: () => updater.holdsRestart(), onRequest: (r) => updater.restartDue(r), beforeExit: () => { safeRestart.stop(); settingsRestart.stop(); beforeExit(); }, log });
       ctx.safeRestart = safeRestart;
       // a restart that waits too long for the runs switches to the safe restart (#963)
       new DrainLimit({ restart: () => ctx.restart, limitMinutes: () => ctx.config().restarts.drain_limit_minutes, safeRestart, log }).start();
@@ -727,6 +762,8 @@ async function main(argv: string[]): Promise<number> {
         // after an update that changed the supervisor too: one more restart, so that it can start its new code
         if (confirmed) restartForNewSupervisor({ supervisor, installed: installedSupervisor, idle, drain, beforeExit, log });
       });
+      // before anything can rebuild dist/: this server never loads changed code
+      await pinLazyModules(log);
       updater.start();
       return new Promise<number>(() => {}); // run until killed
     }
