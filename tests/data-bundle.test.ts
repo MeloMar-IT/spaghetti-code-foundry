@@ -3,13 +3,31 @@ import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BundleError, writeBundle, type BundleOptions } from "../src/data/bundle.js";
 import { CATALOGUE } from "../src/data/catalogue.js";
+import { CHUNK, DECRYPT_FAILED, decryptStream, encryptStream } from "../src/data/crypt.js";
 import { buildManifest, checkBundle, DATA_PREFIX, MANIFEST_NAME, parseManifest, type Manifest } from "../src/data/manifest.js";
 import { DEFAULT_SELECTION, type Selection } from "../src/data/selection.js";
 import { readTar, writeTar, type TarEntry } from "../src/data/tar.js";
 import { createReadStream } from "node:fs";
+
+// a pass-through that records when a decryption generator has finished or was closed
+const decryption = vi.hoisted(() => ({ opened: 0, closed: 0 }));
+vi.mock("../src/data/crypt.js", async (original) => {
+  const real = await original<typeof import("../src/data/crypt.js")>();
+  return {
+    ...real,
+    async *decryptStream(...args: Parameters<typeof real.decryptStream>) {
+      decryption.opened++;
+      try {
+        yield* real.decryptStream(...args);
+      } finally {
+        decryption.closed++;
+      }
+    },
+  };
+});
 
 const NOW = Date.parse("2026-06-01T00:00:00Z");
 const ago = (days: number) => new Date(NOW - days * 86_400_000).toISOString();
@@ -229,5 +247,74 @@ describe("checkBundle", () => {
     expect(r.ok).toBe(false);
     expect(r.problems[0]).toMatch(/^the bundle cannot be read/);
     expect((await checkBundle(join(root, "none.tar"))).problems[0]).toBe("the bundle cannot be read: ENOENT");
+  });
+});
+
+const PASS = "a long test passphrase";
+const KDF = { logN: 14, r: 8, p: 1 };
+
+async function collect(parts: AsyncIterable<Buffer>): Promise<Buffer> {
+  const all: Buffer[] = [];
+  for await (const p of parts) all.push(p);
+  return Buffer.concat(all);
+}
+async function* one(b: Buffer) {
+  yield b;
+}
+
+describe("an encrypted bundle", () => {
+  const encrypted = (clear: Buffer) => collect(encryptStream(one(clear), PASS, { kdf: KDF }));
+  const problemsOf = async (bytes: Buffer) => {
+    writeFileSync(out, bytes);
+    decryption.opened = decryption.closed = 0;
+    const r = await checkBundle(out, { passphrase: PASS });
+    expect([decryption.opened, decryption.closed]).toEqual([1, 1]);
+    return r.problems;
+  };
+
+  it("takes the secrets, hides them, and is checked with the passphrase only", async () => {
+    const r = await writeBundle(options({ passphrase: PASS }));
+    expect(r.check.ok).toBe(true);
+    const bytes = readFileSync(out);
+    expect(bytes.subarray(0, 8).toString()).toBe("SCFCRYPT");
+    expect(bytes.includes("token: secret")).toBe(false);
+    expect(bytes.includes(PASS)).toBe(false);
+    const list = [];
+    for await (const m of readTar(decryptStream(createReadStream(out), PASS), { keep: (x) => x.path === MANIFEST_NAME })) list.push(m);
+    expect(list.map((m) => m.path)).toEqual(expect.arrayContaining(["data/config.yaml", "data/users.json"]));
+    const m = parseManifest(JSON.parse(list[0]!.content!.toString()));
+    expect(m).toMatchObject({ encrypted: true, encryption: { cipher: "aes-256-gcm", kdf: "scrypt" }, leftOut: [] });
+
+    expect((await checkBundle(out, { passphrase: "another passphrase" })).problems).toEqual([DECRYPT_FAILED]);
+    expect((await checkBundle(out)).ok).toBe(false);
+    await writeBundle(options());
+    expect((await checkBundle(out, { passphrase: PASS })).problems).toEqual([DECRYPT_FAILED]);
+  });
+
+  it("authenticates what comes after the tar end marker, and closes the decryption on every path", async () => {
+    await writeBundle(options({ passphrase: PASS }));
+    const tar = await collect(decryptStream(createReadStream(out), PASS));
+    const longer = Buffer.concat([tar, Buffer.alloc(2 * CHUNK + 100)]);
+    const good = await encrypted(longer);
+    expect(await problemsOf(good)).toEqual([]);
+    const flipped = Buffer.from(good);
+    flipped[flipped.length - 20]! ^= 1;
+    expect(await problemsOf(flipped)).toEqual([DECRYPT_FAILED]);
+    const lastChunk = (longer.length % CHUNK) + 16;
+    expect(await problemsOf(good.subarray(0, good.length - lastChunk))).toEqual([DECRYPT_FAILED]);
+    expect(await problemsOf(good.subarray(0, good.length - 1))).toEqual([DECRYPT_FAILED]);
+    // an authentic file that holds a damaged tar, with chunks still unread
+    expect((await problemsOf(await encrypted(Buffer.alloc(3 * CHUNK, 1))))[0]).toMatch(/^the bundle cannot be read/);
+  });
+});
+
+describe("parseManifest and encryption", () => {
+  it("wants the encryption names exactly when the bundle is encrypted", () => {
+    const m = buildManifest({ createdAt: ago(0), foundry: FOUNDRY, source: { host: "h", dataFolder: "/x" }, selection: DEFAULT_SELECTION as Selection, files: [], leftOut: [] });
+    const encryption = { cipher: "aes-256-gcm", kdf: "scrypt" };
+    expect(m).not.toHaveProperty("encryption");
+    expect(parseManifest({ ...m, encrypted: true, encryption }).encrypted).toBe(true);
+    expect(() => parseManifest({ ...m, encrypted: true })).toThrow(/encryption/);
+    expect(() => parseManifest({ ...m, encryption })).toThrow(/encryption/);
   });
 });
