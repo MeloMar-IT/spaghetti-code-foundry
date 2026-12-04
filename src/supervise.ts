@@ -1,7 +1,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { handoverRequest, sideBySide, stopWarm, tell, warmUpSupported } from "./supervise-side-by-side.js";
 
 /** Exit code a server uses to ask its supervisor for a restart (a new build is installed). */
 export const RESTART_CODE = 75;
@@ -14,7 +15,7 @@ export const RENEW_CODE = 76;
  * `flow/load.js` is left out on purpose: it pulls in much of the server, so almost every update would count.
  */
 export const SUPERVISOR_FILES: readonly string[] = [
-  "supervisor-start.js", "supervise.js", "self-update-state.js", "self-update-claim.js", "self-update-tests.js", "steps/proc-tree.js", "steps/slot-waits.js",
+  "supervisor-start.js", "supervise.js", "supervise-side-by-side.js","self-update-state.js", "self-update-claim.js", "self-update-tests.js", "steps/proc-tree.js", "steps/slot-waits.js",
   "home-migrate.js", "auth/repo-url.js", "ops/load.js",
 ];
 
@@ -97,8 +98,12 @@ export interface StartGuard {
   pollMs?: number;
   /** Asked before the server is stopped for a timeout. False: the server is confirming this install, so it goes on. */
   claimTimeout?: (p: PendingUpdate) => boolean;
-  /** Called before each start, while no server runs. */
+  /** Called before each start, while no server runs (also before a warm-up start takes over). */
   reset?: () => void;
+  /** Does the installed build support a side-by-side start? Default: read from `server/warm-up.js` next to the server. */
+  warmUp?: () => boolean;
+  /** How long the old server has to say it cancelled its stop (default 10 000). */
+  cancelMs?: number;
   /** The least time left to confirm after an unreadable record can be read again (default 30 000). */
   graceMs?: number;
 }
@@ -117,7 +122,14 @@ export interface SelfRestart {
   readyMs?: number;
 }
 
-type Exit = { code: number | null; signal: NodeJS.Signals | null };
+export type Exit = { code: number | null; signal: NodeJS.Signals | null };
+
+/** The environment of a child: warm-up variables this process got are not passed on. */
+function childEnv(extra: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const k of ["FACTORY_WARM_UP", "FACTORY_WARM_UP_PORT", "SCF_WARM_UP", "SCF_WARM_UP_PORT"]) delete env[k];
+  return { ...env, ...extra };
+}
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -258,6 +270,91 @@ export async function supervise(cliPath: string, args: string[], log: (m: string
 
   let restarted = false;
   let said = false;
+  const serverEnv = (): NodeJS.ProcessEnv => ({
+    // FACTORY_START_RETRY: this supervisor also guards a second start of a commit, so the server may try a failed update again
+    FACTORY_SUPERVISED: "1", ...(guard ? { FACTORY_START_GUARD: "1", FACTORY_START_RETRY: "1" } : {}),
+    FACTORY_SUPERVISOR_CODE: loaded ?? "", FACTORY_SUPERVISOR_COMMIT: loadedCommit ?? "", FACTORY_SUPERVISOR_RENEW: canRenew ? "1" : "0",
+  });
+  /** A new version that is ready and waits for `go`, after the server it replaces has exited. */
+  let warm: { child: ChildProcess; exit: Promise<Exit>; port: number } | undefined;
+
+  /** May the new version start next to the running server? Anything that cannot be read means no. */
+  const mayWarmUp = (p: PendingUpdate | "unknown" | undefined): p is PendingUpdate | undefined => {
+    if (stopping || p === "unknown" || p?.phase === "apply" || (p && tried.has(keyOf(p)))) return false;
+    try {
+      return !renewNow() && (guard!.warmUp?.() ?? warmUpSupported(dirname(cliPath)));
+    } catch {
+      return false;
+    }
+  };
+
+  /**
+   * Answers the handover requests of a running server until it ends. "exited": handle its exit as usual. "warm": a new
+   * version waits to take over. "back": a failed start was put back and the old server is gone.
+   */
+  const serveHandovers = async (c: ChildProcess, exit: Promise<Exit>, asked: () => Promise<number>): Promise<"exited" | "warm" | "back"> => {
+    let gone = false;
+    void exit.then(() => (gone = true));
+    for (;;) {
+      const port = await Promise.race([asked(), exit.then(() => undefined)]);
+      if (port === undefined || gone) return "exited";
+      const p = readPending();
+      if (port === 0 || !mayWarmUp(p)) {
+        tell(c, { type: "restart" });
+        continue;
+      }
+      log("self-update: starting the new version next to the running server");
+      const base = guard!.healthMs ?? HEALTH_MS;
+      const result = await sideBySide({
+        old: c,
+        oldExit: exit,
+        spawnWarm: (free) => spawn(process.execPath, [cliPath, ...args], {
+          stdio: ["inherit", "inherit", "inherit", "ipc"],
+          env: childEnv({ ...serverEnv(), FACTORY_WARM_UP: "1", FACTORY_WARM_UP_PORT: String(free), FACTORY_NO_OPEN: "1" }),
+        }),
+        progress: progressOf,
+        allowedMs: () => {
+          try {
+            return guard!.load ? healthWaitMs(guard!.load(), { baseMs: base, stepMs: guard!.loadStepMs, maxMs: guard!.maxHealthMs }) : base;
+          } catch {
+            return base;
+          }
+        },
+        stallMs: guard!.stallMs ?? STALL_MS,
+        maxMs: guard!.maxHealthMs ?? MAX_HEALTH_MS,
+        pollMs: guard!.pollMs,
+        cancelMs: guard!.cancelMs,
+        onStop: (stop) => (stopWait = stop),
+        log,
+      });
+      stopWait = undefined;
+      if (result.kind === "taken") {
+        warm = { child: result.child, exit: result.exit, port };
+        return "warm";
+      }
+      if (result.kind === "stopped" || result.kind === "old-ended") return "exited";
+      if (result.kind === "no-start") {
+        log("self-update: the new version could not be started next to the running server");
+        tell(c, { type: "restart" });
+        continue;
+      }
+      const how = { exit: "it ended", silent: "it said nothing in time", stall: "it stopped making progress", limit: "it took too long" }[result.detail];
+      log(`self-update: the new version did not get ready: ${how} (stage '${result.stage}')`);
+      if (!result.oldGone && !result.cancelled) {
+        // the running server did not confirm that its stop is off: it may still stop, so the checkout is kept as it is
+        log("self-update: the running server did not confirm the cancel in time; the checkout is kept as it is, and nothing more is installed (see the Health view)");
+        tell(c, { type: "stay", updates: false });
+        continue;
+      }
+      // nothing to put back, or put back and written down
+      const updates = p ? (await goBack(result.why, p)) && readPending() === undefined : true;
+      if (stopping) return "exited";
+      if (!updates) log("self-update: the recovery is incomplete (see the Health view)");
+      if (gone) return "back";
+      tell(c, { type: "stay", updates });
+    }
+  };
+
   for (;;) {
     let watch: PendingUpdate | undefined;
     let unknownAtStart = false;
@@ -268,6 +365,11 @@ export async function supervise(cliPath: string, args: string[], log: (m: string
         // a leftover claim counts for one install only
       }
       const p = readPending();
+      // a cut-off install: nothing that waits may run from it
+      if (warm && p !== "unknown" && p?.phase === "apply") {
+        await stopWarm(warm.child, warm.exit);
+        warm = undefined;
+      }
       if (p === "unknown") unknownAtStart = true;
       else if (p && !tried.has(keyOf(p))) {
         if (p.phase === "apply") {
@@ -276,21 +378,56 @@ export async function supervise(cliPath: string, args: string[], log: (m: string
         }
         else watch = p;
       }
-      if (stopping) return 130;
+      if (stopping) {
+        if (warm) await stopWarm(warm.child, warm.exit);
+        return 130;
+      }
     }
     if (!said) logVersions();
     said = true;
-    const c = spawn(process.execPath, [cliPath, ...args], {
-      // a guarded server reports its start-up progress over the message channel
-      stdio: guard ? ["inherit", "inherit", "inherit", "ipc"] : "inherit",
-      // FACTORY_START_RETRY: this supervisor also guards a second start of a commit, so the server may try a failed update again
-      env: {
-        ...process.env, FACTORY_SUPERVISED: "1", ...(guard ? { FACTORY_START_GUARD: "1", FACTORY_START_RETRY: "1" } : {}), ...(restarted ? { FACTORY_NO_OPEN: "1" } : {}),
-        FACTORY_SUPERVISOR_CODE: loaded ?? "", FACTORY_SUPERVISOR_COMMIT: loadedCommit ?? "", FACTORY_SUPERVISOR_RENEW: canRenew ? "1" : "0",
-      },
+    // the handover requests of this server; 0 is a request that cannot be used
+    let request: number | undefined;
+    let wake: ((port: number) => void) | undefined;
+    const onRequest = (m: unknown) => {
+      if (typeof m !== "object" || m === null || !("type" in m) || m.type !== "handover") return;
+      const port = handoverRequest(m) ?? 0;
+      if (wake) wake(port);
+      else request = port;
+      wake = undefined;
+    };
+    const asked = () => new Promise<number>((r) => {
+      if (request === undefined) wake = r;
+      else r(request);
+      request = undefined;
     });
+    let server: { child: ChildProcess; exit: Promise<Exit> } | undefined;
+    if (warm) {
+      const next = warm;
+      warm = undefined;
+      child = next.child; // SIGTERM reaches it
+      next.child.on("message", onRequest);
+      const sent = await new Promise<boolean>((done) => {
+        if (!next.child.connected) return done(false);
+        next.child.send({ type: "go", port: next.port }, (e) => done(!e));
+      });
+      if (sent) server = next;
+      else {
+        log("self-update: the new version could not take over; starting it normally");
+        await stopWarm(next.child, next.exit);
+        if (stopping) return 130;
+      }
+    }
+    if (!server) {
+      const fresh = spawn(process.execPath, [cliPath, ...args], {
+        // a guarded server reports its start-up progress over the message channel
+        stdio: guard ? ["inherit", "inherit", "inherit", "ipc"] : "inherit",
+        env: childEnv({ ...serverEnv(), ...(restarted ? { FACTORY_NO_OPEN: "1" } : {}) }),
+      });
+      if (guard) fresh.on("message", onRequest);
+      server = { child: fresh, exit: new Promise<Exit>((r) => fresh.once("exit", (code, signal) => r({ code, signal }))) };
+    }
+    const { child: c, exit } = server;
     child = c;
-    const exit = new Promise<Exit>((r) => c.once("exit", (code, signal) => r({ code, signal })));
     let verdict: "exit" | "timeout" | "healthy" = "healthy";
     if (watch || unknownAtStart) {
       // decided in memory, with the values read before the start: a record that is cleared right after cannot change it
@@ -383,6 +520,17 @@ export async function supervise(cliPath: string, args: string[], log: (m: string
       } else if (!stopping && watch && lastProgress !== undefined) log(`the new version ended during its start at stage '${stage}'`);
     }
     if (verdict === "timeout" && !stopping) await stopChild(c, exit);
+    if (guard && verdict === "healthy" && !stopping) {
+      const handed = await serveHandovers(c, exit, asked);
+      if (handed !== "exited") {
+        if (handed === "back") {
+          log("restarting with the previous version…");
+          logVersions();
+        }
+        restarted = true;
+        continue;
+      }
+    }
     const { code, signal } = await exit;
     if (stopping) return code ?? (signal ? 130 : 0);
     if (watch && verdict !== "healthy") {
@@ -421,11 +569,25 @@ export function restartOnNewBuild(o: {
   beforeExit: () => void;
   log: (m: string) => void;
   everyMs?: number;
+  /** Restarts in place of `beforeExit` and the exit; the checks go on, because the server may stay. */
+  restart?: () => void;
+  /** True while nothing is looked at (a side-by-side start). */
+  paused?: () => boolean;
+  /** Changes when the server stayed after a failed side-by-side start: the build on disk then counts as its own. */
+  stays?: () => number;
 }) {
-  const started = buildStamp(o.distDir);
+  let started = buildStamp(o.distDir);
   let last = started;
   let told = false;
+  let stays = o.stays?.();
   const timer = setInterval(() => {
+    if (o.stays && o.stays() !== stays) {
+      stays = o.stays();
+      started = last = buildStamp(o.distDir);
+      told = false;
+      return;
+    }
+    if (o.paused?.()) return;
     const now = buildStamp(o.distDir);
     const stable = now === last;
     last = now;
@@ -438,8 +600,9 @@ export function restartOnNewBuild(o: {
       told = true;
       return;
     }
-    clearInterval(timer);
     o.log("a new version is installed — restarting");
+    if (o.restart) return o.restart();
+    clearInterval(timer);
     o.beforeExit();
     process.exit(RESTART_CODE);
   }, o.everyMs ?? 15_000);
