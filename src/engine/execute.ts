@@ -1,4 +1,4 @@
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Config } from "../config.js";
 import { stepFinishedEvent } from "../usage/events.js";
@@ -12,7 +12,7 @@ import { runAgentStep } from "../agents/run.js";
 import type { Target } from "../agents/targets.js";
 import type { ProcessMeter } from "../steps/process.js";
 import { runShell } from "../steps/shell.js";
-import { hotfixMergeRepair, recordRepair } from "../monitor/repair-log.js";
+import { developLoopRepair, hotfixMergeRepair, recordRepair, repairRecorded } from "../monitor/repair-log.js";
 import { isRefinementRun } from "../auth/run-owner.js";
 import { KEY_UNREADABLE } from "../auth/repos.js";
 import { DEPLOY_KEY_NO_GH, KEY_NOT_READY, KEY_REFUSED_RUN, APP_REFUSED_RUN, APP_TOKEN_EXPIRED, SIGN_IN_NOT_REMOVED, TOKEN_REFUSED_REASON, TOKEN_REFUSED_RUN, grantPush, keyRefusedScan, pushAllowEnv, stepMaxOutput, tokenRefusedScan } from "./guards.js";
@@ -252,6 +252,19 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
     }
     const merge = hotfixMergeRepair({ hotfix: engine.hotfix, stepId: step.id, ok: res.ok, output: res.output ?? "", runId: engine.summary.runId, visit, at: rec.startedAt, vars: scope.ctx.vars });
     if (merge) recordRepair(merge);
+    const loop = developLoopRepair({ stepId: step.id, ok: res.ok, output: res.output ?? "", runId: engine.summary.runId, visit, at: rec.startedAt, vars: scope.ctx.vars });
+    if (loop) {
+      recordRepair(loop);
+      // wait_quiet_develop repeats its stop until it sees that the stop was recorded. Only a stop that is in the repair log
+      // (written now, or before) is acknowledged: a stop that could not be recorded stays pending, and the next run repeats it.
+      if (loop.result === "failed" && repairRecorded(loop)) {
+        try {
+          writeFileSync(join(engine.summary.runDir, "develop-stop-recorded"), "");
+        } catch (e) {
+          engine.log(`  could not note that the stop was recorded: ${(e as Error).message}`);
+        }
+      }
+    }
   }
   const outputs = readRunOutputs(engine.summary.runDir, engine.log);
   if (outputs) engine.summary.outputs = { ...engine.summary.outputs, ...outputs };

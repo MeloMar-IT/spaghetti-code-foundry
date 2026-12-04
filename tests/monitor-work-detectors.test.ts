@@ -755,8 +755,9 @@ describe("repair classes", () => {
   });
 
   it("the repair list has unique names, one-sentence descriptions and sources that exist", () => {
-    expect(REPAIRS).toHaveLength(11);
-    expect(new Set(REPAIRS.map((r) => r.name)).size).toBe(11);
+    expect(REPAIRS).toHaveLength(12);
+    expect(new Set(REPAIRS.map((r) => r.name)).size).toBe(12);
+    expect(REPAIRS.find((r) => r.name === "develop-kept-moving")).toMatchObject({ repair: "ask", where: "scripts/build-flows.mjs" });
     expect(REPAIRS.find((r) => r.name === "rerun-detectors")).toMatchObject({ repair: "auto", where: "src/monitor/blind.ts" });
     expect(REPAIRS.find((r) => r.name === "restart-wedged-server")!.repair).toBe("auto");
     const detectors = detectorInfo().map((d) => d.name);
