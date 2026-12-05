@@ -680,7 +680,11 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       const startOver = (!factory && e.startOver) || d.canResume === false || !!d.retired;
       const timed = factory ? undefined : d.failure?.timedOut;
       const timedOut = !factory && (!!timed || !!e.timedOut);
-      if (factory && d.forUser) {
+      const scanStop = !!d.failure?.scanStop;
+      if (scanStop) {
+        // The fixed sentence, for admins and users: no step output, hint or model text.
+        why = d.failure!.why.replace(/[.!?]+$/, "");
+      } else if (factory && d.forUser) {
         why = "The Foundry failed, not the code";
       } else if (factory) {
         const what = clean(d.what) || clean(d.reason);

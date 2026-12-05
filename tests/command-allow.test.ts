@@ -388,9 +388,9 @@ describe("the shipped flows", () => {
       const claude = flow.steps.filter((s): s is ClaudeStep => s.type === "claude");
       for (const s of claude) {
         if (WITH.includes(s.id)) {
-          expect(s.allow_commands, s.id).toEqual(["images", "project_scripts"]);
+          expect(s.allow_commands, s.id).toEqual(["images", "project_scripts", "read_only"]);
           expect(s.prompt.split(MARKER).length - 1, s.id).toBe(1);
-          for (const part of ["only when a refusal keeps you from finishing", "Leave this line out when you found a workaround", "only a check", "go on without it", "never write `REFUSED_COMMAND: none`"]) {
+          for (const part of ["Read-only checks are allowed", "only when a refusal keeps you from finishing", "Leave this line out when you found a workaround", "only a check", "go on without it", "never write `REFUSED_COMMAND: none`"]) {
             expect(s.prompt, s.id).toContain(part);
           }
         } else if (/^review_|^docs$/.test(s.id)) {

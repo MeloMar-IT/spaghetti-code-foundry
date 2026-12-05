@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -129,6 +130,30 @@ describe("scf user delete", () => {
     const r = scf(["user", "delete", "ann@example.com"]);
     expect(r.code).toBe(1);
     expect(r.out).toContain("an old credential key");
+  });
+});
+
+describe("scf doctor keychain", () => {
+  it("counts the key items, and --delete keeps only the one in use", () => {
+    makeUser("root@example.com", true);
+    const u = findUserByEmail("root@example.com")!;
+    const secret = fakeToken("Dr3");
+    const a = addCredential({ userId: u.id, type: "token", name: "a", secret });
+    const live = Object.keys(kc.items());
+    const stray = () => [`claude-factory-credential-key\0${randomUUID()}`, "ab".repeat(32)];
+    writeFileSync(kc.file, JSON.stringify({ ...kc.items(), ...Object.fromEntries([stray(), stray()]) }));
+    const keys = Object.values(kc.items());
+    outputs.length = 0;
+
+    const shown = scf(["doctor", "keychain"]);
+    expect(shown.code).toBe(0);
+    expect(shown.out).toContain(`data folder: ${home}\n`);
+    expect(shown.out).toContain("unused: 2\n");
+    expect(scf(["doctor", "keychain", "--delete"]).code).toBe(0);
+    expect(Object.keys(kc.items())).toEqual(live);
+    expect(readSecret(u.id, a.id)).toBe(secret);
+    for (const k of keys) expect(outputs.join("\n")).not.toContain(k);
+    expect(scf(["doctor", "--delete"]).err).toContain("--delete only goes with scf doctor keychain");
   });
 });
 

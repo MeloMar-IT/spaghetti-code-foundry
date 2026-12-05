@@ -13,7 +13,7 @@ import { runAgentStep } from "../agents/run.js";
 import type { Target } from "../agents/targets.js";
 import type { ProcessMeter } from "../steps/process.js";
 import { runShell } from "../steps/shell.js";
-import { developLoopRepair, hotfixMergeRepair, recordRepair, repairRecorded } from "../monitor/repair-log.js";
+import { developLoopRepair, hotfixMergeRepair, recordRepair, repairRecorded, testValuesRepair } from "../monitor/repair-log.js";
 import { isRefinementRun } from "../auth/run-owner.js";
 import { KEY_UNREADABLE } from "../auth/repos.js";
 import { DEPLOY_KEY_NO_GH, KEY_NOT_READY, KEY_REFUSED_RUN, APP_REFUSED_RUN, APP_TOKEN_EXPIRED, SIGN_IN_NOT_REMOVED, TOKEN_REFUSED_REASON, TOKEN_REFUSED_RUN, grantPush, keyRefusedScan, pushAllowEnv, stepMaxOutput, tokenRefusedScan } from "./guards.js";
@@ -278,6 +278,8 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
     }
     const merge = hotfixMergeRepair({ hotfix: engine.hotfix, stepId: step.id, ok: res.ok, output: res.output ?? "", runId: engine.summary.runId, visit, at: rec.startedAt, vars: scope.ctx.vars });
     if (merge) recordRepair(merge);
+    const faked = testValuesRepair({ stepId: step.id, ok: res.ok, output: res.output ?? "", history: engine.summary.history.slice(0, historyIndex), runDir: engine.summary.runDir, runId: engine.summary.runId, vars: scope.ctx.vars });
+    if (faked) recordRepair(faked);
     const loop = developLoopRepair({ stepId: step.id, ok: res.ok, output: res.output ?? "", runId: engine.summary.runId, visit, at: rec.startedAt, vars: scope.ctx.vars });
     if (loop) {
       recordRepair(loop);

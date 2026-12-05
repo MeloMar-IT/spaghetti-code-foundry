@@ -93,9 +93,9 @@ const RETIRED = new Set(["chore", "ci-fix", "github-auto", "github-issue", "gith
 // and that say so when a refused command stops them (the engine then stops the run once and names the command).
 const ALLOW_COMMAND_STEPS = new Set(["implement", "fix_guard", "fix_tests", "fix_tests_1", "fix_tests_2", "fix_fixed_tests", "address_review_1", "address_review_2", "resolve_conflicts", "resolve_back", "fix_develop", "fix_back"]);
 // The allow_commands sets of those steps. The block "What the coding agents may run" names the same sets.
-const CODE_STEP_SETS = ["images", "project_scripts"];
+const CODE_STEP_SETS = ["images", "project_scripts", "read_only"];
 const ALLOW_COMMAND_FLOWS =new Set(["issue-gitflow", "issue-code-daily"]);
-const REFUSED_HINT = "If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.";
+const REFUSED_HINT = "Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.";
 
 function write(name, header, flow) {
   if (ALLOW_COMMAND_FLOWS.has(name)) {
@@ -404,6 +404,7 @@ const READ_ONLY_CHECKS = ["git status", "git diff", "git log", "git show", "ls",
 const ALLOW_COMMAND_SET_WORDS = {
   images: "the installed image tools magick, sips, cwebp, dwebp, pngquant and qlmanage -t, inside the checkout only",
   project_scripts: "the repository's own build and test scripts: the build and test scripts of the root package.json, with npm, pnpm or yarn",
+  read_only: "read-only git and gh checks: git log, show, diff, status and rev-parse, git ls-remote origin, git branch -r, and gh run list, run view, pr view, issue view and api (GET only, only when gh is installed, and with no GitHub sign-in)",
 };
 // Refused for every agent step (buildClaudeArgs in src/steps/claude.ts passes these as --disallowedTools).
 const ALWAYS_BLOCKED = ["Bash(git push*)"];
@@ -439,6 +440,8 @@ function agentRules() {
 }
 const AGENT_RULES = agentRules();
 const RUN_HINT = "You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}";
+// The push scan stops a run on values shaped like secrets, also in tests: no coder prompt asks for them.
+const FIXTURE_RULE = "Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.";
 // Lessons from this repository's own test suite (#979, #981, #982, #985, #923), for fix agents in every repository.
 const TEST_RULES = [
   "Rules for tests (for every test runner):",
@@ -458,6 +461,7 @@ const TEST_RULES = [
   "- Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):",
   "  each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in",
   "  the file that starts with `test-budget:` and gives the reason.",
+  `- ${FIXTURE_RULE}`,
 ].join("\n");
 
 // ── Label-driven pipeline: issue-plan → issue-code-daily → daily-pr ──
@@ -1348,6 +1352,7 @@ write("issue-plan", {
         FOLLOW_PLAN,
         "Follow the repository's CLAUDE.md conventions.",
         "- Add or update tests for everything you change.",
+        `- ${FIXTURE_RULE}`,
         "- Do not add new dependencies. Do not change: {{vars.forbidden_paths}}",
         "- Do not write documentation yet; that is a separate step.",
         "- Do not commit.",
@@ -1374,7 +1379,7 @@ write("issue-plan", {
       resume: "implement",
       jump_only: true,
       max_visits: 2,
-      prompt: "Your changes broke a rule of this factory. Fix that (restore removed/disabled tests, revert changes in forbidden paths, or make the missing change):\n\n{{steps.guard.output}}",
+      prompt: "Your changes broke a rule of this factory. Fix that (restore removed/disabled tests, revert changes in forbidden paths, or make the missing change):\n\n{{steps.guard.output}}\n\n" + FIXTURE_RULE,
       on_success: "guard",
     },
     ...tests("run_tests", "fix_tests"),
@@ -1433,6 +1438,7 @@ write("issue-plan", {
         "This issue is meant to fix tests that failed before the change. Some of them do not pass yet, or a test that",
         "passed before the change does not pass (or did not run) now (below). Fix the code so they pass. Never delete,",
         "disable, rename or weaken tests to make them pass; change a test only if the test itself is wrong, and say so.",
+        FIXTURE_RULE,
         RUN_HINT,
         "",
         "{{steps.fixed_tests.output}}",
@@ -2201,7 +2207,24 @@ write("issue-plan", {
       'fi',
       LOCAL_YES,
       'if [ "$loc" = yes ]; then echo "kept $b in the run\'s folder (a local project has no remote for it)"',
-      'else git push -q -u origin HEAD && echo "pushed $b" || exit 1; fi',
+      'else',
+      '  push() { out=$(git push -q -u origin HEAD 2>&1); code=$?; [ -z "$out" ] || printf \'%s\\n\' "$out"; return "$code"; }',
+      '  # The line the scan itself prints, at the start of a line: the lines of a server start with "remote:".',
+      '  scanned() { printf \'%s\\n\' "$out" | grep -q "^secret-scan: [0-9][0-9]* possible secret(s)"; }',
+      '  stop() { echo "PUSH_SCAN_STOP: the secret scan blocked the push $1. Remove the values from the commits, or allow a false positive, then resume the run."; exit 1; }',
+      '  if ! push; then',
+      '    { [ -n "$FACTORY_SECRET_SCAN" ] && scanned; } || exit 1',
+      '    # Values only in test files of commits not pushed yet are replaced by fake ones, once per run (never a force push).',
+      '    "$FACTORY_SECRET_SCAN" --fix-tests "{{run.dir}}/push-scan-fix.json" 2>&1; fix=$?',
+      '    case "$fix" in',
+      '      0) if ! push; then scanned && stop "again after the test values were replaced"; exit 1; fi ;;',
+      '      3) exit 1 ;;',
+      '      4) stop "again after the test values were replaced" ;;',
+      '      *) stop "and the Foundry may not fix this alone" ;;',
+      '    esac',
+      '  fi',
+      '  echo "pushed $b"',
+      'fi',
       '[ -f "{{run.dir}}/hotfix" ] && echo "HOTFIX: yes"; exit 0',
     ].join("\n"),
     // A hotfix goes on to main; a feature (no HOTFIX line) to develop.
@@ -2432,6 +2455,7 @@ write("issue-plan", {
       "(develop itself is not changed; other runs may merge into it meanwhile). Fix the failing tests — in your code or",
       "where it meets the work that landed on develop. Never weaken or delete tests. Do not commit: the Foundry commits",
       "the fix on the feature branch, then merges it with the newest develop and tests again.",
+      FIXTURE_RULE,
       "",
       TEST_RULES,
       "",
@@ -2480,6 +2504,7 @@ write("issue-plan", {
     prompt: [
       "Your change is merged into develop (not pushed yet), and the tests now fail. Fix that — in your code or",
       "where it meets the work that landed on develop meanwhile. Never weaken or delete tests. Do not commit.",
+      FIXTURE_RULE,
       "",
       TEST_RULES,
       "",

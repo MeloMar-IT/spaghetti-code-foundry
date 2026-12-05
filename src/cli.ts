@@ -21,7 +21,8 @@ import { startProgress } from "./start-progress.js";
 import { previewsOf } from "./server/api-preview.js";
 import { withServicesStopped } from "./services/supervisor.js";
 import { confirmHeldStart, recordSafeRestart, settingsRestartFor, START_HELD_LINE, type SettingsRestart } from "./server/api-restart.js";
-import { otherRestartIdle, restartIdle, safeRestartFor, uncuttableRuns, type SafeRestart } from "./safe-restart.js";
+import { otherRestartIdle, restartIdle, safeRestartFor, uncuttableRuns, watcherResumes, type SafeRestart } from "./safe-restart.js";
+import { createRestartHandover, pinLazyModules } from "./restart-handover.js";
 import { DrainLimit } from "./drain-limit.js";
 import { memoryRestartGapMs, MemoryWatch, restartOnGrowth } from "./memory-watch.js";
 import { createRestartGate } from "./restart-gate.js";
@@ -39,6 +40,7 @@ import { buildStamp, restartForNewSupervisor, restartOnNewBuild, supervisorCode,
 import { startSupervisor } from "./supervisor-start.js";
 import { confirmStart, startAwaitsConfirm } from "./self-update-state.js";
 import { SelfUpdater } from "./self-update.js";
+import { envSummary, selfUpdateEnv, updaterEnvOptions } from "./self-update-env.js";
 import { configuredTestSlots, watcherTestCmds } from "./self-update-tests.js";
 import { stuckRuns } from "./server/stuck-runs.js";
 import { withSignal } from "./release/git.js";
@@ -132,14 +134,15 @@ Usage:
   scf delivery verify <run-id> [--json] [--public-key f]   Check the delivery contracts of a run against the trusted key (offline)
   scf delivery public-key                        Print the configured signing key as an allowed_signers line
   scf doctor [--simple] [--need node] [--json]   Check what this computer needs; plain words with --simple
+  scf doctor keychain [--delete]                 Count the credential key items; --delete removes the unused ones for good
   scf update retry [<commit>]                    Try a failed self-update again (clears the failed mark of that commit)
   scf update mark-bad <commit>                   Mark a commit bad, so that stable installs skip it
   scf data inventory [--json]                    List what the data folder holds: kind, size, dates; and what the catalogue does not know
-  scf data export [--selection f] [--save f] [--out f] [--wait minutes] [--json]
+  scf data export [--selection f] [--save f] [--out f [--encrypt [--passphrase-stdin]]] [--wait minutes] [--json]
                                                  Choose what a move or backup takes along; shows count and size of each
                                                  choice and saves it as a selection file; with --out, writes a checked
-                                                 bundle (a tar file; secrets are left out). A running server is
-                                                 drained first: runs get --wait minutes (10), then are resumed later
+                                                 bundle (a tar file; secrets are left out unless --encrypt). A running
+                                                 server is drained first: runs get --wait minutes (10), then are resumed later
   scf service install|uninstall|status        Keep \`scf serve\` running as a macOS login agent
   scf login | logout | whoami                    Sign the command line in to a running Foundry
   scf <area> <action> … [--json]                 Everything the web interface can do, as commands. Areas: runs, turn,
@@ -329,9 +332,12 @@ async function main(argv: string[]): Promise<number> {
       save: { type: "string" },
       out: { type: "string" },
       wait: { type: "string" },
+      encrypt: { type: "boolean" },
+      "passphrase-stdin": { type: "boolean" },
       simple: { type: "boolean" },
       need: { type: "string", multiple: true },
       day: { type: "string" },
+      delete: { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -356,7 +362,7 @@ async function main(argv: string[]): Promise<number> {
   // `scf delivery verify` and `public-key` only read: no migration, no config load before the command, no path in a message.
   // `scf data inventory` only reads: FACTORY_HOME already names the explicit, new or legacy folder without moving it.
   // `scf data export` only reads too; the selection file it may save goes through claimHomeWrite, and --out is written outside the data folder.
-  if (cmd !== "components" && cmd !== "promote" && cmd !== "delivery" && cmd !== "doctor" && !(cmd === "data" && (arg === "inventory" || arg === "export")) &&!(cmd === "skills" && (arg === "review" || arg === "sources" || arg === "profiles" || arg === "selections" || arg === "scan" || arg === "assess" || arg === "compare" || arg === "overlap" || arg === "evaluate" || arg === "promote" || arg === "score" || arg === "effect" || arg === "gate" || arg === "release" || arg === "releases" || arg === "connectors"))) {
+  if (cmd !== "components" && cmd !== "promote" && cmd !== "delivery" && (cmd !== "doctor" || arg === "keychain") && !(cmd === "data" && (arg === "inventory" || arg === "export")) && !(cmd === "skills" && (arg === "review" || arg === "sources" || arg === "profiles" || arg === "selections" || arg === "scan" || arg === "assess" || arg === "compare" || arg === "overlap" || arg === "evaluate" || arg === "promote" || arg === "score" || arg === "effect" || arg === "gate" || arg === "release" || arg === "releases" || arg === "connectors"))) {
     if (warmUp) {
       // moving or repairing the data folder writes, and the paths are loaded already: only a normal start does it
       const pending = dataHomePending();
@@ -380,6 +386,7 @@ async function main(argv: string[]): Promise<number> {
         }
         const options = {
           home: FACTORY_HOME, json: values.json, selection: values.selection, save: values.save, out: values.out, waitMinutes,
+          encrypt: values.encrypt, passphraseStdin: values["passphrase-stdin"],
           runsDir: resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs")), io: terminalIo(),
         };
         // only with --out: without it nothing is held or written
@@ -608,7 +615,8 @@ async function main(argv: string[]): Promise<number> {
       };
       const started = await startServer({
         repo,
-        port,
+        // a warm-up start listens next to the running server until `go` gives it the normal port
+        port: warmUp?.port ?? port,
         dev: values.dev === true,
         runsDir: resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs")),
         log,
@@ -645,11 +653,18 @@ async function main(argv: string[]): Promise<number> {
         ctx.scheduler.drain();
         // the watchers keep running (holds stay fresh, Retry works); nothing they queue starts before the restart
       };
+      // for tests and rehearsals: only the environment of the person who starts the server can set these
+      const suEnv = selfUpdateEnv();
+      for (const problem of suEnv.problems) log(`self-update: ${problem}`);
+      const suSummary = envSummary(suEnv);
+      if (suSummary) log(`self-update: ${suSummary}`);
       const updater = new SelfUpdater({
+        ...updaterEnvOptions(suEnv, () => ctx.config().self_update.repo),
         config: () => ctx.config().self_update,
         idle: queueIdle,
         drain,
         beforeExit: () => beforeExit(),
+        restart: () => handover.restart(),
         log: ctx.opts.log ?? log,
         stuck: () => {
           const s = stuckRuns(ctx.scheduler);
@@ -681,15 +696,39 @@ async function main(argv: string[]): Promise<number> {
       // a step of the updater runs in its own process group: it must not outlive the server
       // (the groups of shell steps are killed by the exit hook in steps/process.ts)
       for (const [sig, code] of [["SIGTERM", 143], ["SIGINT", 130]] as const) process.on(sig, () => { updater.stop(); void Promise.all([previewsOf(ctx).stopAll(), ctx.services?.stop()]).finally(() => exitAfterTelemetry(code)); });
+      // a restart for a new version: the supervisor starts it next to this server first (#1112)
+      const handover = createRestartHandover({
+        port,
+        scheduler: ctx.scheduler,
+        watcherResumes: (source) => ctx.opts.watchers !== false && watcherResumes(source, ctx.config().watchers),
+        updaterBusy: () => updater.busy(),
+        onOpen: () => {
+          ctx.restart ??= { why: "new_version", since: new Date().toISOString() };
+          ctx.scheduler.drain();
+          updater.stop();
+        },
+        onStay: (updates) => {
+          safeRestart.stop();
+          memoryGrowth = undefined;
+          if (ctx.restart?.why === "new_version" || ctx.restart?.why === "health") ctx.restart = undefined;
+          if (!ctx.restart && !ctx.startHeld && !ctx.exportHold?.active()) ctx.scheduler.resume();
+          if (updates) updater.reopen();
+        },
+        beforeExit: () => beforeExit(),
+        log: ctx.opts.log ?? log,
+      });
       // other restarts wait while the updater installs (not while it builds and tests), and while a health restart waits:
       // that one may wait for build and tests, or hand over to the updater. The updater's own idle is queueIdle alone.
-      const idle = otherRestartIdle(queueIdle, () => updater.busy(), () => !!ctx.safeRestart?.waiting());
+      const idle = otherRestartIdle(queueIdle, () => updater.busy() || handover.held(), () =>!!ctx.safeRestart?.waiting());
       restartOnNewBuild({
         distDir: dirname(fileURLToPath(import.meta.url)),
         idle,
         drain,
         beforeExit,
         log,
+        restart: () => handover.restart(),
+        paused: () => handover.held(),
+        stays: () => handover.stays(),
       });
       watchDataHome({ idle, beforeExit, log, busy: () => {
         // takes over a wait for a changed setting: it can no longer be cancelled, and this restart applies the settings too
@@ -701,7 +740,7 @@ async function main(argv: string[]): Promise<number> {
       const settingsRestart: SettingsRestart = settingsRestartFor(ctx, { idle, beforeExit: () => { settingsRestart.stop(); beforeExit(); }, log });
       ctx.settingsRestart = settingsRestart;
       // waits only for push, merge and release steps and for the updater (this restart also installs a tested update); the health checks ask for it
-      const safeRestart: SafeRestart = safeRestartFor(ctx, { busy: () => updater.busy(), handOff: () => updater.waitsToInstall(), hold: () => updater.holdsRestart(), onRequest: (r) => updater.restartDue(r), beforeExit: () => { safeRestart.stop(); settingsRestart.stop(); beforeExit(); }, log });
+      const safeRestart: SafeRestart = safeRestartFor(ctx, { busy: () => updater.busy(), blocked: () => handover.held(), refused: () => handover.broken(), handOff: () => updater.waitsToInstall(), hold: () => updater.holdsRestart(), onRequest: (r) => updater.restartDue(r), beforeExit: () => { safeRestart.stop(); settingsRestart.stop(); beforeExit(); }, log });
       ctx.safeRestart = safeRestart;
       // a restart that waits too long for the runs switches to the safe restart (#963)
       new DrainLimit({ restart: () => ctx.restart, limitMinutes: () => ctx.config().restarts.drain_limit_minutes, safeRestart, log }).start();
@@ -735,6 +774,8 @@ async function main(argv: string[]): Promise<number> {
         // after an update that changed the supervisor too: one more restart, so that it can start its new code
         if (confirmed) restartForNewSupervisor({ supervisor, installed: installedSupervisor, idle, drain, beforeExit, log });
       });
+      // before anything can rebuild dist/: this server never loads changed code
+      await pinLazyModules(log);
       updater.start();
       return new Promise<number>(() => {}); // run until killed
     }
@@ -907,6 +948,11 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case "doctor": {
+      if (arg === "keychain") {
+        const { keychainDoctorCommand } = await import("./credentials/doctor.js");
+        return keychainDoctorCommand(positionals.slice(2), { delete: values.delete }, (s) => void process.stdout.write(s + "\n"), (s) => void process.stderr.write(s + "\n"));
+      }
+      if (values.delete) throw new Error("--delete only goes with scf doctor keychain");
       const { doctorCommand } = await import("./setup-check.js");
       return doctorCommand({ simple: values.simple, json: values.json, need: values.need }, { out: (s) => void process.stdout.write(s + "\n"), err: (s) => void process.stderr.write(s + "\n") });
     }
