@@ -38,8 +38,48 @@ const freePort = () =>
 const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const rowKey = (r: ProcRow) => `${r.pid} ${r.start}`;
 
+/** A file of the release commit: its text is put into dist/cli.js by the sandbox's build step (no hook in the shipped server). */
+export const START_FILE = ".rehearsal-start";
+export const START_MARK = "// rehearsal start code";
+export const SLOW_BEGIN = "rehearsal: slow start";
+export const SLOW_OVER = "rehearsal: slow start over";
+
+/** Start code for a new server that never answers; the timer keeps it alive. */
+export const NEVER_ANSWERS = `${START_MARK}\nif (process.env.FACTORY_SUPERVISED === "1") await new Promise(() => setInterval(() => {}, 1000));\n`;
+
+/** Start code for a new server that is slow for `ms` but sends progress every 2 s. */
+export function slowStart(ms: number): string {
+  if (!Number.isInteger(ms) || ms < 1000 || ms > 600_000) throw new Error("rehearsal: the slow start must be a whole number from 1000 to 600000 ms");
+  return `${START_MARK}
+if (process.env.FACTORY_SUPERVISED === "1") {
+  process.stdout.write("${SLOW_BEGIN}, ${ms} ms with progress\\n");
+  const beat = setInterval(() => {
+    if (process.send && process.connected) process.send({ type: "beat" }, undefined, undefined, () => {});
+  }, 2000);
+  await new Promise((r) => setTimeout(r, ${ms}));
+  clearInterval(beat);
+  process.stdout.write("${SLOW_OVER}\\n");
+}
+`;
+}
+
+/** Run by the build step after `npm run build`: puts the release's start code after the shebang of dist/cli.js. */
+const INSERT_SCRIPT = `import { existsSync, readFileSync, writeFileSync } from "node:fs";
+const code = ${JSON.stringify(START_FILE)};
+const mark = ${JSON.stringify(START_MARK)};
+if (existsSync(code) && existsSync("dist/cli.js")) {
+  const cli = readFileSync("dist/cli.js", "utf8");
+  if (!cli.includes(mark)) {
+    const at = cli.startsWith("#!") ? cli.indexOf("\\n") + 1 : 0;
+    writeFileSync("dist/cli.js", cli.slice(0, at) + readFileSync(code, "utf8") + "\\n" + cli.slice(at));
+  }
+}
+`;
+
 export interface SandboxOptions {
   healthMs: number;
+  /** The longest wait for a new version that reports progress (FACTORY_SELF_UPDATE_MAX_HEALTH_MS). */
+  maxHealthMs?: number;
   /** Over the sandbox's environment (for the test of the check itself). */
   env?: NodeJS.ProcessEnv;
   /** Called with the root as soon as it exists. */
@@ -55,7 +95,11 @@ export function sandbox(o: SandboxOptions) {
     throw e;
   }
 }
-export type Sandbox = ReturnType<typeof sandbox>;
+export interface HealthBody {
+  version?: { commit?: string };
+  update?: { waiting?: boolean; commit?: string; text?: string };
+}
+export type Sandbox =ReturnType<typeof sandbox>;
 
 function build(root: string, o: SandboxOptions) {
   o.onRoot?.(root);
@@ -67,6 +111,8 @@ function build(root: string, o: SandboxOptions) {
   const work = join(root, "work");
   const marker = join(root, "tests-ran");
   const builds = join(root, "builds");
+  const insertScript = join(root, "insert-start.mjs");
+  writeFileSync(insertScript, INSERT_SCRIPT);
   // the test command must be plain text, or no release record can ever match it
   if (!/^[A-Za-z0-9_./+-]+$/.test(root)) throw new Error("rehearsal: the temporary folder has a name the test command cannot hold");
   const testArgs = ["dist/cli.js", marker];
@@ -74,7 +120,7 @@ function build(root: string, o: SandboxOptions) {
   const steps = {
     // reuses the repository's modules, so nothing is downloaded
     install: { cmd: "ln", args: ["-sfn", join(REPO, "node_modules"), "node_modules"], timeoutMs: MIN },
-    build: { cmd: "sh", args: ["-c", 'npm run build && echo "$(git rev-parse HEAD) $(pwd -P)" >> "$1"', "sh", builds], timeoutMs: 3 * MIN },
+    build: { cmd: "sh", args: ["-c", 'npm run build && node "$2" && echo "$(git rev-parse HEAD) $(pwd -P)" >> "$1"', "sh", builds, insertScript], timeoutMs: 3 * MIN },
     test: { cmd: "cp", args: testArgs, timeoutMs: MIN },
   };
 
@@ -97,6 +143,7 @@ function build(root: string, o: SandboxOptions) {
     GIT_COMMITTER_EMAIL: "t@example.com",
     FACTORY_SELF_UPDATE_CHECK_MS: "1000",
     FACTORY_SELF_UPDATE_HEALTH_MS: String(o.healthMs),
+    ...(o.maxHealthMs !== undefined ? { FACTORY_SELF_UPDATE_MAX_HEALTH_MS: String(o.maxHealthMs) } : {}),
     FACTORY_SELF_UPDATE_STEPS: JSON.stringify(steps),
     FACTORY_SELF_UPDATE_ORIGIN: origin,
     ...o.env,
@@ -174,12 +221,15 @@ function build(root: string, o: SandboxOptions) {
   }
 
   /** The running commit as GET /api/health says it. */
-  async function healthCommit(): Promise<string | undefined> {
+  async function health(): Promise<HealthBody | undefined> {
     if (!cookie) await signIn();
     const res = await request("/api/health", { headers: { cookie } });
     if (res.status === 401) cookie = "";
     if (res.status !== 200) return undefined;
-    return ((await res.json()) as { version?: { commit?: string } }).version?.commit;
+    return (await res.json()) as HealthBody;
+  }
+  async function healthCommit(): Promise<string | undefined> {
+    return (await health())?.version?.commit;
   }
 
   async function createAdmin(): Promise<void> {
@@ -200,9 +250,15 @@ function build(root: string, o: SandboxOptions) {
     builds: () => (existsSync(builds) ? readFileSync(builds, "utf8").split("\n").filter(Boolean) : []),
     output: () => output,
     head: () => git(install, "rev-parse", "HEAD"),
-    record: () => JSON.parse(readFileSync(join(data, "self-update.json"), "utf8")) as { pending?: unknown; updated?: { to: string } },
+    record: () =>
+      JSON.parse(readFileSync(join(data, "self-update.json"), "utf8")) as {
+        pending?: unknown;
+        updated?: { to: string };
+        failed?: { commit: string; stage: string; back?: string; backOk?: boolean; startTries?: number };
+      },
     read: (file: string) => readFileSync(join(seed, file), "utf8"),
     until,
+    health,
     healthCommit,
 
     /** Commits `change` in the seed and pushes it to main. `recorded`: the release record of its tree is written first. */
