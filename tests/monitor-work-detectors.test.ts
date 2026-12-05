@@ -828,8 +828,8 @@ describe("repair classes", () => {
   });
 
   it("the repair list has unique names, one-sentence descriptions and sources that exist", () => {
-    expect(REPAIRS).toHaveLength(15);
-    expect(new Set(REPAIRS.map((r) => r.name)).size).toBe(15);
+    expect(REPAIRS).toHaveLength(16);
+    expect(new Set(REPAIRS.map((r) => r.name)).size).toBe(16);
     expect(REPAIRS.find((r) => r.name === "unread-dependency")).toMatchObject({ repair: "auto", where: "src/queue/cross-deps.ts" });
     expect(REPAIRS.find((r) => r.name === "ci-bug-story")).toMatchObject({ repair: "auto", where: "src/ci-watch.ts" });
     expect(REPAIRS.find((r) => r.name === "develop-kept-moving")).toMatchObject({ repair: "ask", where: "scripts/build-flows.mjs" });
