@@ -9780,6 +9780,17 @@ Both names work; if both are set, `SCF_…` wins.
 | `SCF_NO_FAILURE_MODEL` | `FACTORY_NO_FAILURE_MODEL` | Set to `1` to skip the model call that writes the reason of a failed run |
 | `SCF_LOCK_DIR` | `FACTORY_LOCK_DIR` | Where lock files are kept |
 
+Self-update settings for tests and rehearsals. Only the `FACTORY_SELF_UPDATE_…` names are read; they are not in `config.yaml` or the API. Read when the server starts; unset, the normal values apply.
+
+| Variable | What it does |
+|---|---|
+| `FACTORY_SELF_UPDATE_CHECK_MS` | How often [self-update](#self-update) looks for a new commit, in milliseconds (1000 to 86400000) |
+| `FACTORY_SELF_UPDATE_HEALTH_MS` | How long the supervisor waits for a new version to confirm its start, in milliseconds (5000 to 600000) |
+| `FACTORY_SELF_UPDATE_STEPS` | JSON that replaces the `install`, `build` or `test` step, each with `cmd`, optional `args` and `timeoutMs` (1000 to 7200000) |
+| `FACTORY_SELF_UPDATE_ORIGIN` | A local origin URL that counts as `self_update.repo` |
+
+A value that is not valid is not used, and the log says so with one line.
+
 Flows are looked up in `<repo>/.claude-factory/flows/`, then `~/.spaghetti-code-foundry/flows/`, then the
 built-in ones.
 
