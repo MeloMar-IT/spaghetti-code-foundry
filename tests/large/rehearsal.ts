@@ -6,7 +6,10 @@ import { appendFileSync, chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mk
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve, sep } from "node:path";
+import { localRepoName } from "../../src/auth/local-name.js";
+import { addRepo } from "../../src/auth/repos.js";
 import { createUser } from "../../src/auth/users.js";
+import { loadFindings, type Finding } from "../../src/monitor/findings.js";
 import { TESTED_DIR, testedKey } from "../../src/self-update-tests.js";
 import { descendants, processTable, signalRows, type ProcRow } from "../../src/steps/proc-tree.js";
 
@@ -17,7 +20,7 @@ const EMAIL = "admin@example.com";
 
 /** Throws unless the environment of every child of the rehearsal stays inside `root`. */
 export function assertSandboxed(env: NodeJS.ProcessEnv, root: string): void {
-  for (const name of ["HOME", "FACTORY_HOME", "FACTORY_LOCK_DIR", "FACTORY_GH_BIN"]) {
+  for (const name of ["HOME", "FACTORY_HOME", "FACTORY_LOCK_DIR", "FACTORY_GH_BIN", "FACTORY_CLAUDE_BIN"]) {
     const value = env[name];
     if (!value || !resolve(value).startsWith(root + sep)) throw new Error(`rehearsal: ${name} is not inside the sandbox`);
   }
@@ -38,12 +41,27 @@ const freePort = () =>
 const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const rowKey = (r: ProcRow) => `${r.pid} ${r.start}`;
 
+export interface RunView {
+  status: string;
+  reason?: string;
+  resumes?: number;
+  resumeLog?: { at: string; from: string }[];
+}
+
 export interface SandboxOptions {
   healthMs: number;
   /** Over the sandbox's environment (for the test of the check itself). */
   env?: NodeJS.ProcessEnv;
   /** Called with the root as soon as it exists. */
   onRoot?: (root: string) => void;
+  /** `claude` and `gh` in bin/ run the fakes of tests/fixtures/ (else they refuse every call). */
+  fakes?: boolean;
+  /** The test step of an update fails on every try. */
+  failingTests?: boolean;
+  /** A local project to file the self-update's bug story in (FACTORY_SELF_UPDATE_STORY_TO); never GitHub. */
+  storyStore?: boolean;
+  /** More YAML for config.yaml. */
+  config?: string;
 }
 
 export function sandbox(o: SandboxOptions) {
@@ -75,8 +93,12 @@ function build(root: string, o: SandboxOptions) {
     // reuses the repository's modules, so nothing is downloaded
     install: { cmd: "ln", args: ["-sfn", join(REPO, "node_modules"), "node_modules"], timeoutMs: MIN },
     build: { cmd: "sh", args: ["-c", 'npm run build && echo "$(git rev-parse HEAD) $(pwd -P)" >> "$1"', "sh", builds], timeoutMs: 3 * MIN },
-    test: { cmd: "cp", args: testArgs, timeoutMs: MIN },
+    test: o.failingTests
+      ? { cmd: "sh", args: ["-c", 'echo "rehearsal: the tests fail on purpose" >&2; exit 1'], timeoutMs: MIN }
+      : { cmd: "cp", args: testArgs, timeoutMs: MIN },
   };
+  const project = join(root, "project");
+  const storiesDir = join(root, "stories");
 
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const k of ["SCF_HOME", "SCF_LOCK_DIR", "SCF_GH_BIN", "FACTORY_SUPERVISED", "SCF_SUPERVISED", "FACTORY_NO_SUPERVISE", "SCF_NO_SUPERVISE"]) delete env[k];
@@ -85,6 +107,9 @@ function build(root: string, o: SandboxOptions) {
     FACTORY_HOME: data,
     FACTORY_LOCK_DIR: join(data, "locks"),
     FACTORY_GH_BIN: join(bin, "gh"),
+    FACTORY_CLAUDE_BIN: join(bin, "claude"),
+    FAKE_GH_LOG: join(root, "gh.log"),
+    FACTORY_SELF_UPDATE_RETRY_MS: "2000",
     PATH: `${bin}${delimiter}${process.env.PATH ?? ""}`,
     FACTORY_NO_OPEN: "1",
     NPM_CONFIG_UPDATE_NOTIFIER: "false",
@@ -114,7 +139,22 @@ function build(root: string, o: SandboxOptions) {
     writeFileSync(join(bin, name), "#!/bin/sh\necho 'not available in the rehearsal' >&2\nexit 1\n");
     chmodSync(join(bin, name), 0o755);
   }
-  writeFileSync(join(data, "config.yaml"), "self_update:\n  enabled: true\n  repo: acme/foundry\n  channel: early\n");
+  if (o.fakes) {
+    // the fixtures of the test suite, through small wrappers inside the sandbox
+    writeFileSync(join(bin, "claude"), `#!/bin/sh\nexec "${process.execPath}" "${join(REPO, "tests/fixtures/fake-claude.mjs")}" "$@"\n`);
+    writeFileSync(join(bin, "gh"), `#!/bin/sh\nexec "${join(REPO, "tests/fixtures/fake-gh.sh")}" "$@"\n`);
+    for (const name of ["claude", "gh"]) chmodSync(join(bin, name), 0o755);
+  }
+  writeFileSync(join(data, "config.yaml"), `self_update:\n  enabled: true\n  repo: acme/foundry\n  channel: early\n${o.config ?? ""}`);
+  // small git repositories: the folder a run works in, and the local story store
+  for (const dir of o.storyStore ? [project, storiesDir] : [project]) {
+    mkdirSync(dir, { recursive: true });
+    git(dir, "init", "-q", "-b", "main");
+    writeFileSync(join(dir, "README.md"), "rehearsal\n");
+    git(dir, "add", "-A");
+    git(dir, "commit", "-q", "-m", "init");
+  }
+  let storyName = "";
 
   // the seed holds the current working tree: tracked files and new files that are not ignored
   const files = run(REPO, "git", ["-c", `safe.directory=${REPO}`, "ls-files", "-z", "--cached", "--others", "--exclude-standard"])
@@ -144,6 +184,7 @@ function build(root: string, o: SandboxOptions) {
   let output = "";
   let base = "";
   let cookie = "";
+  let csrf = "";
   let killGroup = () => {};
   const teardown = new AbortController();
   const request = (path: string, init: RequestInit = {}) =>
@@ -171,6 +212,23 @@ function build(root: string, o: SandboxOptions) {
     const res = await request("/api/session", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email: EMAIL, password: PASSWORD }) });
     if (res.status !== 200) throw new Error(`sign-in failed with ${res.status}`);
     cookie = res.headers.getSetCookie()[0]!.split(";")[0]!;
+    csrf = ((await res.json()) as { csrfToken?: string }).csrfToken ?? "";
+  }
+
+  /** An authenticated request. A post carries the CSRF token and the origin; a 401 (the session went with a restart) signs in again once. */
+  async function api(path: string, init: RequestInit = {}): Promise<Response> {
+    const send = async () => {
+      if (!cookie) await signIn();
+      const post = (init.method ?? "GET") !== "GET";
+      const headers = { ...(init.headers as Record<string, string> | undefined), cookie, ...(post ? { "x-csrf-token": csrf, origin: base, "content-type": "application/json" } : {}) };
+      return request(path, { ...init, headers });
+    };
+    let res = await send();
+    if (res.status === 401) {
+      cookie = "";
+      res = await send();
+    }
+    return res;
   }
 
   /** The running commit as GET /api/health says it. */
@@ -182,12 +240,16 @@ function build(root: string, o: SandboxOptions) {
     return ((await res.json()) as { version?: { commit?: string } }).version?.commit;
   }
 
-  async function createAdmin(): Promise<void> {
+  async function prepareData(): Promise<void> {
     const before = { FACTORY_HOME: process.env.FACTORY_HOME, FACTORY_LOCK_DIR: process.env.FACTORY_LOCK_DIR };
     process.env.FACTORY_HOME = data;
     process.env.FACTORY_LOCK_DIR = join(data, "locks");
     try {
-      await createUser({ name: "Rehearsal Admin", email: EMAIL, password: PASSWORD, role: "admin" });
+      const admin = await createUser({ name: "Rehearsal Admin", email: EMAIL, password: PASSWORD, role: "admin" });
+      if (o.storyStore && !storyName) {
+        storyName = localRepoName(addRepo(admin.id, { url: storiesDir, method: "local" }));
+        env.FACTORY_SELF_UPDATE_STORY_TO = storyName;
+      }
     } finally {
       Object.assign(process.env, before);
     }
@@ -200,7 +262,34 @@ function build(root: string, o: SandboxOptions) {
     builds: () => (existsSync(builds) ? readFileSync(builds, "utf8").split("\n").filter(Boolean) : []),
     output: () => output,
     head: () => git(install, "rev-parse", "HEAD"),
-    record: () => JSON.parse(readFileSync(join(data, "self-update.json"), "utf8")) as { pending?: unknown; updated?: { to: string } },
+    record: () =>
+      JSON.parse(readFileSync(join(data, "self-update.json"), "utf8")) as {
+        pending?: unknown;
+        updated?: { to: string };
+        failed?: { stage: string; tries?: number; commit: string };
+        reports?: { commit: string; story?: { repo: string; issue: number } }[];
+      },
+    project,
+    storiesDir,
+    /** The local project that gets the bug story (with `storyStore`). */
+    storyRepo: () => storyName,
+    /** The lines the fake gh logged. */
+    ghCalls: () => (existsSync(join(root, "gh.log")) ? readFileSync(join(root, "gh.log"), "utf8").split("\n").filter(Boolean) : []),
+    /** What the monitor found, as it saved it. */
+    findings: (): Finding[] => loadFindings(join(data, "monitor-findings.json")).findings,
+    api,
+    /** Starts a flow as an admin (POST /api/runs) in the project folder; gives the run id. */
+    async startRun(yaml: string, task: string): Promise<string> {
+      const res = await api("/api/runs", { method: "POST", body: JSON.stringify({ yaml, task, repo: project }) });
+      if (res.status !== 201) throw new Error(`rehearsal: starting the run gave ${res.status}: ${await res.text()}`);
+      return ((await res.json()) as { runId: string }).runId;
+    },
+    /** The run as GET /api/runs/:id shows it. */
+    async run(id: string): Promise<RunView> {
+      const res = await api(`/api/runs/${id}`);
+      if (res.status !== 200) throw new Error(`rehearsal: the run gave ${res.status}`);
+      return (await res.json()) as RunView;
+    },
     read: (file: string) => readFileSync(join(seed, file), "utf8"),
     until,
     healthCommit,
@@ -222,7 +311,7 @@ function build(root: string, o: SandboxOptions) {
     /** Starts `serve` as a person does (its supervisor included) and waits until health shows the installed commit. */
     async start(): Promise<void> {
       assertSandboxed(env, root);
-      await createAdmin();
+      await prepareData();
       const port = await freePort();
       base = `http://127.0.0.1:${port}`;
       // a process group of its own, so everything can be stopped

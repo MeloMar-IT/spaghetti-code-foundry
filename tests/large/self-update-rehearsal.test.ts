@@ -1,9 +1,14 @@
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { sandbox, type Sandbox } from "./rehearsal.js";
+import { isRestartStop } from "../../src/errors.js";
+import { RESTART_INTERRUPTED } from "../../src/engine/running.js";
+import { LocalStore } from "../../src/stories/local-store.js";
+import { sandbox, type Sandbox, type SandboxOptions } from "./rehearsal.js";
 
+// test-budget: each case builds a real install (about 1 to 3 minutes each) in its own sandbox, so this file cannot pass in 20 s.
+// Each case needs its own checkout and data folder, since a case changes origin, install and data. Shared setup would make the cases depend on each other.
 // The real Foundry under its real supervisor updates itself in a throw-away setup. Run with `npm run test:large`.
 const sha7 = (s: string) => s.slice(0, 7);
 
@@ -19,8 +24,8 @@ afterEach(async () => {
   }
 });
 
-async function started(healthMs: number): Promise<Sandbox> {
-  const s = sandbox({ healthMs });
+async function started(healthMs: number, more: Omit<SandboxOptions, "healthMs"> = {}): Promise<Sandbox> {
+  const s = sandbox({ healthMs, ...more });
   current = s;
   await s.start();
   return s;
@@ -55,6 +60,91 @@ describe.skipIf(process.platform === "win32")("update rehearsal", () => {
     expect(madeOrigin).toBe(false);
     expect(existsSync(root)).toBe(false);
   });
+
+  it("refuses a sandbox whose claude is outside it, before it runs anything", () => {
+    let root = "";
+    let madeOrigin = true;
+    expect(() => {
+      try {
+        sandbox({ healthMs: 5000, env: { FACTORY_CLAUDE_BIN: "/usr/bin/true" }, onRoot: (r) => (root = r) });
+      } finally {
+        madeOrigin = existsSync(join(root, "origin.git"));
+      }
+    }).toThrow("FACTORY_CLAUDE_BIN is not inside the sandbox");
+    expect(madeOrigin).toBe(false);
+  });
+
+  // Each of the three tries installs and builds again (up to 3 minutes for the build), and waits 2 s before the next one.
+  const THREE_TRIES_MS = 3 * 180_000 + 3 * 2_000 + 60_000;
+  it("files a bug story in a local story store when the update's tests fail three times", async () => {
+    const s = await started(90_000, {
+      fakes: true,
+      failingTests: true,
+      storyStore: true,
+      config: "watchers:\n  - id: monitor\n    source: monitor\n    every: 15s\n",
+    });
+    const old = s.head();
+    const commit = s.publish({ "rehearsal.txt": "tests fail\n" });
+    const failed = await s.until("three failed tries", THREE_TRIES_MS, () => (s.record().failed?.tries === 3 ? s.record().failed : undefined));
+    expect(failed.stage).toBe("test");
+    expect(failed.commit).toBe(commit);
+    for (const n of [1, 2, 3]) expect(s.output()).toContain(`(try ${n} of 3)`);
+
+    const report = await s.until("the bug story in the record", 60_000, () => s.record().reports?.find((r) => r.commit === commit)?.story);
+    expect(report.repo).toBe(s.storyRepo());
+    expect(s.output()).toContain(`bug story #${report.issue} filed for the failed tests of ${sha7(commit)} (${s.storyRepo()})`);
+    const story = await new LocalStore(s.storiesDir, s.storyRepo(), { branch: "scf/stories" }).get(report.issue);
+    expect(story?.state).toBe("open");
+    expect(`${story?.title}\n${story?.body}`).toContain(sha7(commit));
+
+    const fingerprint = `self-update|test|${commit}`;
+    await s.until("the monitor finding", 60_000, () => (s.findings().some((f) => f.fingerprint === fingerprint) ? true : undefined));
+    // GitHub is never asked to file or label anything
+    expect(s.ghCalls().filter((l) => /^gh (issue|label) /.test(l))).toEqual([]);
+    expect(s.head()).toBe(old);
+  }, THREE_TRIES_MS + 120_000);
+
+  it("stops an active run for the update; it goes on after the restart and finishes", async () => {
+    const s = await started(90_000, { fakes: true, config: "restarts:\n  drain_limit_minutes: 1\n" });
+    const gate = join(s.root, "gate");
+    const atWait = join(s.root, "at-wait");
+    const flow = [
+      "name: rehearsal-run",
+      "workspace: inplace",
+      "steps:",
+      "  - id: ask",
+      "    type: claude",
+      "    prompt: SAY started",
+      "  - id: wait",
+      "    type: shell",
+      "    timeout_sec: 900",
+      `    run: 'touch ${atWait}; while [ ! -e ${gate} ]; do sleep 1; done'`,
+      "",
+    ].join("\n");
+    const id = await s.startRun(flow, "rehearsal");
+    await s.until("the run to wait at its shell step", 120_000, async () => ((await s.run(id)).status === "running" && existsSync(atWait) ? true : undefined));
+
+    const commit = s.publish({ "rehearsal.txt": "a run is active\n" }, { recorded: true });
+    await s.until("the update to drain", 120_000, () => (s.output().includes("is tested; no new runs start") ? true : undefined));
+    // the drain limit asks for a safe restart, which stops the run and hands off to the updater
+    const stopped = await s.until("the run to be stopped for the update", 180_000, async () => {
+      const r = await s.run(id);
+      return r.status === "cancelled" ? r : undefined;
+    });
+    expect(stopped.reason).toBe(RESTART_INTERRUPTED);
+    expect(isRestartStop(stopped.reason)).toBe(true);
+    await updated(s, commit);
+    expect(s.output()).toContain("waited longer than 1 minute");
+    expect(s.output()).toContain("health: the runs are stopped; the self-update installs its version and restarts");
+
+    writeFileSync(gate, "open\n");
+    const done = await s.until("the run to finish", 120_000, async () => {
+      const r = await s.run(id);
+      return r.status === "succeeded" ? r : undefined;
+    });
+    expect(done.resumes).toBe(1);
+    expect(done.resumeLog?.[0]?.from).toBe("wait");
+  }, 480_000);
 
   it("installs a release with a release record without testing it again", async () => {
     const s = await started(90_000);
