@@ -137,7 +137,7 @@ describe("gitflow pipeline", () => {
     expect(runOf("6")!.history.find((h) => h.id === "feature_branch")!.output).toContain("brought develop up to date with main");
     expect(gh.remoteGit("show", "develop:hotfix.txt")).toBe("fix\n");
     expect(gh.remoteGit("log", "--format=%s", "develop")).toMatch(/Merge #6:[\s\S]*Merge main into develop/);
-  });
+  }, 180_000); // two full pipeline runs: about 40 s alone, over the 60 s default on a busy machine
 
   it("does not wait for a busy develop to bring it up to date with main: it starts the branch and a later run merges main", async () => {
     issues(5);
