@@ -2158,6 +2158,7 @@ steps:
       - Bash(git show*)
       - Bash(npm run flows)
     on_success: finish_merge
+    on_no_result: check_merge
     allow_commands:
       - images
       - project_scripts
@@ -2172,6 +2173,51 @@ steps:
       git commit -q --no-edit && echo "merge committed after resolving conflicts" && : > "{{run.dir}}/static-due"
     on_success: test_develop
     on_failure: resolve_conflicts
+  - id: check_merge
+    type: shell
+    jump_only: true
+    max_visits: 3
+    description: "The conflict agent ended without a result: check the work tree itself (no unmerged paths, no conflict markers, the merge committed)"
+    run: |-
+      dev="$FACTORY_VAR_DEVELOP_BRANCH"; d="{{run.dir}}"
+      f=$(cat "$d/feature-branch" 2>/dev/null); m="refs/heads/$f"
+      stop() { echo "$1"; echo "Resolve what is left in the run's workspace (git add each file), then resume this run: it checks again."; echo "MERGE_LEFT: $2"; exit 1; }
+      git rev-parse -q --verify "$m^{commit}" >/dev/null || stop "the branch to merge ($m) is not known" "no merge to check"
+      on=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
+      [ "$on" = "$dev" ] || stop "the workspace is on ${on:-no branch}, not on $dev" "not on $dev"
+      left=$(git diff --name-only --diff-filter=U) || stop "cannot read the unmerged files" "git failed"
+      git diff --quiet; unstaged=$?
+      pending=no; git rev-parse -q --verify MERGE_HEAD >/dev/null && pending=yes
+      if [ "$pending" = yes ]; then
+        [ "$(git rev-parse MERGE_HEAD)" = "$(git rev-parse "$m^{commit}")" ] || stop "the merge in progress is not the merge of $m" "another merge is pending"
+      else
+        before=$(cat "$d/develop-before" 2>/dev/null)
+        { [ -n "$before" ] && git rev-parse -q --verify "$before^{commit}" >/dev/null; } || stop "no merge is pending, and the commit before the merge is not recorded" "no merge to check"
+      fi
+      # git grep reads the blobs themselves (the index, or the commits), so no diff rendering can hide a marker: textconv,
+      # an external driver and the -diff attribute do not apply. -a: text even where .gitattributes says binary.
+      # Only a file that gains a marker counts: a marker already in the base is not this merge.
+      pat="^(<<<<<<< |>>>>>>> )"
+      if [ "$pending" = yes ]; then now=$(git grep -a -l -E --cached "$pat" 2>/dev/null); s=$?; old=$(git grep -a -l -E "$pat" HEAD 2>/dev/null); o=$?
+      else now=$(git grep -a -l -E "$pat" HEAD 2>/dev/null); s=$?; old=$(git grep -a -l -E "$pat" "$before" 2>/dev/null); o=$?; now=$(printf '%s\n' "$now" | sed 's/^[^:]*://'); fi
+      old=$(printf '%s\n' "$old" | sed 's/^[^:]*://')
+      [ "$s" -le 1 ] && [ "$o" -le 1 ] || stop "cannot scan the merge result for conflict markers" "scan failed"
+      markers=$(printf "%s\n" "$now" | while IFS= read -r f; do [ -n "$f" ] && ! printf "%s\n" "$old" | grep -qxF -- "$f" && echo "$f"; done)
+      if [ -n "$left" ] || [ -n "$markers" ] || [ "$unstaged" -ne 0 ]; then
+        [ -z "$left" ] || { echo "still unresolved:"; echo "$left"; }
+        [ -z "$markers" ] || { echo "conflict markers left in:"; echo "$markers"; }
+        [ "$unstaged" -eq 0 ] || { echo "changed but not staged:"; git diff --name-only | head -20; }
+        stop "the merge is not finished" "files with conflicts or markers"
+      fi
+      [ "$pending" = yes ] || git merge-base --is-ancestor "$m" HEAD || stop "no merge is pending, and $m is not in $dev" "no merge to check"
+      # Every successful path schedules the static checks, and the note is written before the commit: a cut-off here is repeated.
+      : > "{{run.dir}}/static-due" || stop "cannot note that the static checks are due" "state not written"
+      if [ "$pending" = yes ]; then
+        git commit -q --no-edit || stop "the merge could not be committed" "merge not committed"
+        echo "merge committed after the conflict agent ended without a result"
+      fi
+      echo "MERGE_CHECKED: no conflicts or conflict markers are left and the merge is committed; the tests decide"
+    on_success: test_develop
   - id: test_develop
     type: shell
     timeout_sec: 7200
@@ -2597,7 +2643,7 @@ steps:
       [ "$FACTORY_HOTFIX" = on ] || { echo "hotfixes to $FACTORY_VAR_MAIN_BRANCH are not allowed for this run (the setting is off, or the flow is a changed copy) — nothing was pushed"; exit 1; }
       dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"
       behind() { echo "$1" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: $1"; exit 0; }
-      rm -f "{{run.dir}}/develop-behind" "{{run.dir}}/back-red" "{{run.dir}}/back-unresolved"
+      rm -f "{{run.dir}}/develop-behind" "{{run.dir}}/back-red" "{{run.dir}}/back-unresolved" "{{run.dir}}/back-tested"
       "$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 7000 >/dev/null || behind "$dev stayed locked too long"
       git merge --abort >/dev/null 2>&1 || true
       git fetch -q origin || behind "cannot fetch from GitHub"
@@ -2650,6 +2696,7 @@ steps:
       - Bash(git show*)
       - Bash(npm run flows)
     on_success: finish_back
+    on_no_result: check_merge_back
     allow_commands:
       - images
       - project_scripts
@@ -2669,12 +2716,64 @@ steps:
         goto: hotfix_done
     on_success: test_back
     on_failure: resolve_back
+  - id: check_merge_back
+    type: shell
+    jump_only: true
+    max_visits: 3
+    description: "Hotfix: the conflict agent ended without a result: check the work tree itself (no unmerged paths, no conflict markers, the merge committed)"
+    run: |-
+      dev="$FACTORY_VAR_DEVELOP_BRANCH"; d="{{run.dir}}"
+      m="origin/$FACTORY_VAR_MAIN_BRANCH"
+      stop() { echo "$1"; echo "Resolve what is left in the run's workspace (git add each file), then resume this run: it checks again."; echo "MERGE_LEFT: $2"; exit 1; }
+      git rev-parse -q --verify "$m^{commit}" >/dev/null || stop "the branch to merge ($m) is not known" "no merge to check"
+      on=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
+      [ "$on" = "$dev" ] || stop "the workspace is on ${on:-no branch}, not on $dev" "not on $dev"
+      left=$(git diff --name-only --diff-filter=U) || stop "cannot read the unmerged files" "git failed"
+      git diff --quiet; unstaged=$?
+      pending=no; git rev-parse -q --verify MERGE_HEAD >/dev/null && pending=yes
+      if [ "$pending" = yes ]; then
+        [ "$(git rev-parse MERGE_HEAD)" = "$(git rev-parse "$m^{commit}")" ] || stop "the merge in progress is not the merge of $m" "another merge is pending"
+      else
+        before=$(cat "$d/develop-before" 2>/dev/null)
+        { [ -n "$before" ] && git rev-parse -q --verify "$before^{commit}" >/dev/null; } || stop "no merge is pending, and the commit before the merge is not recorded" "no merge to check"
+      fi
+      # git grep reads the blobs themselves (the index, or the commits), so no diff rendering can hide a marker: textconv,
+      # an external driver and the -diff attribute do not apply. -a: text even where .gitattributes says binary.
+      # Only a file that gains a marker counts: a marker already in the base is not this merge.
+      pat="^(<<<<<<< |>>>>>>> )"
+      if [ "$pending" = yes ]; then now=$(git grep -a -l -E --cached "$pat" 2>/dev/null); s=$?; old=$(git grep -a -l -E "$pat" HEAD 2>/dev/null); o=$?
+      else now=$(git grep -a -l -E "$pat" HEAD 2>/dev/null); s=$?; old=$(git grep -a -l -E "$pat" "$before" 2>/dev/null); o=$?; now=$(printf '%s\n' "$now" | sed 's/^[^:]*://'); fi
+      old=$(printf '%s\n' "$old" | sed 's/^[^:]*://')
+      [ "$s" -le 1 ] && [ "$o" -le 1 ] || stop "cannot scan the merge result for conflict markers" "scan failed"
+      markers=$(printf "%s\n" "$now" | while IFS= read -r f; do [ -n "$f" ] && ! printf "%s\n" "$old" | grep -qxF -- "$f" && echo "$f"; done)
+      if [ -n "$left" ] || [ -n "$markers" ] || [ "$unstaged" -ne 0 ]; then
+        [ -z "$left" ] || { echo "still unresolved:"; echo "$left"; }
+        [ -z "$markers" ] || { echo "conflict markers left in:"; echo "$markers"; }
+        [ "$unstaged" -eq 0 ] || { echo "changed but not staged:"; git diff --name-only | head -20; }
+        stop "the merge is not finished" "files with conflicts or markers"
+      fi
+      [ "$pending" = yes ] || git merge-base --is-ancestor "$m" HEAD || stop "no merge is pending, and $m is not in $dev" "no merge to check"
+      # Every successful path schedules the static checks, and the note is written before the commit: a cut-off here is repeated.
+      : > "{{run.dir}}/static-due" || stop "cannot note that the static checks are due" "state not written"
+      if [ "$pending" = yes ]; then
+        git commit -q --no-edit || stop "the merge could not be committed" "merge not committed"
+        echo "merge committed after the conflict agent ended without a result"
+      fi
+      echo "MERGE_CHECKED: no conflicts or conflict markers are left and the merge is committed; the tests decide"
+    on_success: test_back
   - id: test_back
     type: shell
     jump_only: true
     timeout_sec: 3600
     description: "Hotfix: develop with main merged in must pass the tests before it is pushed"
     run: |-
+      dev="$FACTORY_VAR_DEVELOP_BRANCH"; rm -f "{{run.dir}}/back-tested"
+      # Only a clean commit on develop is tested: push_back pushes exactly the commit that passed here.
+      untested() { echo "$1 — nothing is tested or pushed; $dev stays without the fix."; echo "$1" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: $1"; exit 0; }
+      on=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
+      [ "$on" = "$dev" ] || untested "the workspace is on ${on:-no branch}, not on $dev"
+      [ -z "$(git status --porcelain --untracked-files=no)" ] || untested "$dev has changes that are not committed, so the tests would not test a commit"
+      btested=$(git rev-parse HEAD)
       if [ -f "{{run.dir}}/static-due" ]; then
       if [ -f "{{run.dir}}/static-check-off" ]; then echo "static checks: off for this story — $(cat "{{run.dir}}/static-check-off")"
       else
@@ -2732,7 +2831,12 @@ steps:
       node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true
       node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
+      # Recorded only when the tests passed on exactly this commit: HEAD did not move and no tracked file changed meanwhile.
+      if [ "$code" -eq 0 ] && [ "$(git rev-parse HEAD)" = "$btested" ] && [ -z "$(git status --porcelain --untracked-files=no)" ]; then printf '%s\n' "$btested" > "{{run.dir}}/back-tested"; fi
       exit "$code"
+    routes:
+      - if: "^DEVELOP_BEHIND:"
+        goto: hotfix_done
     on_success: push_back
     on_failure: red_back
   - id: red_back
@@ -2806,7 +2910,13 @@ steps:
     run: |-
       dev="$FACTORY_VAR_DEVELOP_BRANCH"
       behind() { echo "$1" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: $1"; exit 0; }
-      out=$(git push origin "$dev" 2>&1); code=$?; printf '%s\n' "$out"
+      # Only the commit that test_back passed is pushed (it is recorded in back-tested); anything else is refused.
+      tested=$(cat "{{run.dir}}/back-tested" 2>/dev/null); on=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
+      [ "$on" = "$dev" ] || behind "the workspace is on ${on:-no branch}, not on $dev, so nothing was pushed"
+      [ -n "$tested" ] || behind "$dev was not tested after main was merged in, so nothing was pushed"
+      [ "$tested" = "$(git rev-parse HEAD)" ] || behind "$dev is not the commit the tests passed on, so nothing was pushed"
+      [ -z "$(git status --porcelain --untracked-files=no)" ] || behind "$dev has changes that are not committed, so it is not the tested commit; nothing was pushed"
+      out=$(git push origin "$tested:refs/heads/$dev" 2>&1); code=$?; printf '%s\n' "$out"
       if [ "$code" -eq 0 ]; then echo "PUSHED: $dev $(git rev-parse --short HEAD)"; exit 0; fi
       # GitHub refused the push because of a branch rule: that is not "the branch moved", and merging again cannot help.
       if printf '%s\n' "$out" | grep -qE "GH013|GH006|rule violations|through a pull request|protected branch"; then echo "GitHub refused the push: a branch rule of the repository does not let this account push to $dev directly. Let it bypass the rule (Settings → Rules), then retry this step."; exit 1; fi

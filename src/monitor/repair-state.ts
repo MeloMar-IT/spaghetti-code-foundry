@@ -54,19 +54,25 @@ export interface Counted extends RepairFailure {
 export const repairStateFile = (dir = process.env.FACTORY_HOME ?? FACTORY_HOME): string => join(dir, "monitor-repair-state.json");
 
 const isTime = (x: unknown): x is string => typeof x === "string" && !Number.isNaN(Date.parse(x));
-const isFailure = (x: unknown): x is RepairFailure => {
+const failureShape = (x: unknown, repairOk: (r: unknown) => boolean): x is RepairFailure => {
   const f = x as RepairFailure | null;
-  return !!f && isTime(f.at) && isRepairName(f.repair) && typeof f.what === "string" && typeof f.where === "string";
+  return !!f && isTime(f.at) && repairOk(f.repair) && typeof f.what === "string" && typeof f.where === "string";
 };
-const isSubject = (x: unknown): x is RepairSubject => {
+const subjectShape = (x: unknown, repairOk: (r: unknown) => boolean): x is RepairSubject => {
   const s = x as RepairSubject | null;
   return !!s && typeof s.subject === "string" && /^[0-9a-f]{16}$/.test(s.subject) && Number.isInteger(s.fails) && s.fails >= 0
-    && Array.isArray(s.failures) && s.failures.every(isFailure) && (s.done === undefined || isTime(s.done)) && isTime(s.updated)
+    && Array.isArray(s.failures) && s.failures.every((f) => failureShape(f, repairOk)) && (s.done === undefined || isTime(s.done)) && isTime(s.updated)
     && Array.isArray(s.keys) && s.keys.every((k) => typeof k === "string");
 };
+const isSubject = (x: unknown): x is RepairSubject => subjectShape(x, isRepairName);
+/**
+ * A subject that only a newer version can read (it has a repair name this version does not know). This version does not
+ * use it, but it keeps it as it is when it writes the file: an older process running beside a newer one must not delete it.
+ */
+const isNewerSubject = (x: unknown): x is { subject: string } => !isSubject(x) && subjectShape(x, (r) => typeof r === "string");
 
 /** "missing" and "broken" (not understood) can be written over; "unreadable" is left alone. */
-function load(file: string): { subjects: RepairSubject[] } | "missing" | "broken" | "unreadable" {
+function load(file: string): { subjects: RepairSubject[]; newer: { subject: string }[] } | "missing" | "broken" | "unreadable" {
   let text: string;
   try {
     text = readFileSync(file, "utf8");
@@ -75,7 +81,8 @@ function load(file: string): { subjects: RepairSubject[] } | "missing" | "broken
   }
   try {
     const d = JSON.parse(text) as { subjects?: unknown };
-    return Array.isArray(d.subjects) ? { subjects: d.subjects.filter(isSubject) } : "broken";
+    if (!Array.isArray(d.subjects)) return "broken";
+    return { subjects: d.subjects.filter(isSubject), newer: d.subjects.filter(isNewerSubject) };
   } catch {
     return "broken";
   }
@@ -144,11 +151,15 @@ function mutate(file: string, onError: ((msg: string) => void) | undefined, chan
       const d = load(file);
       if (d === "unreadable") return failed();
       if (d === "broken") renameSync(file, `${file}.broken`);
-      const next = change(typeof d === "string" ? [] : d.subjects);
+      const loaded = typeof d === "string" ? { subjects: [], newer: [] } : d;
+      const next = change(loaded.subjects);
       if (next) {
+        // The newer entries go back as they were, unless this version now holds the same subject.
+        const mine = new Set(next.map((s) => s.subject));
+        const kept = loaded.newer.filter((s) => !mine.has(s.subject));
         const tmp = `${file}.${randomBytes(4).toString("hex")}.tmp`;
         try {
-          writeFileSync(tmp, JSON.stringify({ version: 1, subjects: capped(next) }), { mode: 0o600 });
+          writeFileSync(tmp, JSON.stringify({ version: 1, subjects: [...capped(next), ...kept] }), { mode: 0o600 });
           renameSync(tmp, file);
         } finally {
           rmSync(tmp, { force: true });

@@ -84,6 +84,12 @@ describe("flow schema", () => {
     expect(() => parseFlow(minimal("  - {id: a, type: shell, run: x, on_failure: nope}"))).toThrow(/unknown step "nope"/);
   });
 
+  it("checks on_no_result of a claude step, and refuses it on a shell step", () => {
+    expect(() => parseFlow(minimal("  - {id: a, type: claude, prompt: x, on_no_result: nope}"))).toThrow(/unknown step "nope"/);
+    expect(() => parseFlow(minimal("  - {id: a, type: claude, prompt: x, on_no_result: b}\n  - {id: b, type: shell, run: x, jump_only: true}"))).not.toThrow();
+    expect(() => parseFlow(minimal("  - {id: a, type: shell, run: x, on_no_result: a}"))).toThrow();
+  });
+
   it("rejects duplicate ids and reserved ids", () => {
     expect(() => parseFlow(minimal("  - {id: a, type: shell, run: x}\n  - {id: a, type: shell, run: y}"))).toThrow(/duplicate/);
     expect(() => parseFlow(minimal("  - {id: end, type: shell, run: x}"))).toThrow(/reserved/);
