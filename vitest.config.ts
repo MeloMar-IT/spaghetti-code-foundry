@@ -37,8 +37,21 @@ export default defineConfig({
   resolve: { alias: { "/vendor/yaml/index.js": "yaml" } },
   test: {
     ...reportOptions(),
-    include: ["tests/**/*.test.ts"],
-    setupFiles: ["tests/setup.ts", "tests/setup-keychain.ts"],
+    // tests/index-scale.test.ts measures CPU time: it runs alone, after every other file (#1019). Both orders must be
+    // set and not 0 (vitest runs an order-0 group last when it has one worker).
+    projects: [
+      {
+        extends: true,
+        test: {
+          name: "main",
+          include: ["tests/**/*.test.ts"],
+          exclude: [...configDefaults.exclude, "tests/index-scale.test.ts"],
+          sequence: { groupOrder: 1 },
+        },
+      },
+      { extends: true, test: { name: "alone", include: ["tests/index-scale.test.ts"], sequence: { groupOrder: 2 } } },
+    ],
+    setupFiles: ["tests/setup.ts", "tests/setup-keychain.ts", "tests/setup-data-catalogue.ts"],
     sequence: { setupFiles: "list" }, // setup-keychain.ts reads what setup.ts sets
     // Fails the run when a process the tests started is still alive at the end.
     globalSetup: ["tests/global-setup.ts"],
@@ -53,6 +66,6 @@ export default defineConfig({
     maxWorkers: Number(process.env.SCF_TEST_WORKERS) || Math.max(4, Math.floor(availableParallelism() / 2)),
     // `vitest run --changed` (the quick tests inside a story) picks the tests that import a changed file. A change
     // to one of these is read by many tests without being imported, so it runs all of them.
-    forceRerunTriggers: ["**/package.json/**", "**/vitest.config.*/**", "**/flows/**", "**/blocks/**", "**/tools/**", "**/scripts/**", "**/tests/fixtures/**", "**/tests/helpers/**", "**/tests/setup.ts", "**/tests/setup-keychain.ts", "**/tests/global-setup.ts"],
+    forceRerunTriggers: ["**/package.json/**", "**/vitest.config.*/**", "**/flows/**", "**/blocks/**", "**/tools/**", "**/scripts/**", "**/tests/fixtures/**", "**/tests/helpers/**", "**/tests/setup.ts", "**/tests/setup-keychain.ts", "**/tests/setup-data-catalogue.ts", "**/tests/data-catalogue-fixtures.ts", "**/tests/global-setup.ts"],
   },
 });

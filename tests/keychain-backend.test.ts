@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { KEYCHAIN_SERVICE, KeyError, addKey, deleteKey, findKey, setKeychainBackendForTests, setKeychainSpawnObserverForTests } from "../src/credentials/keychain.js";
 import { addCredential, checkKeychain, readSecret, removeCredential } from "../src/credentials/store.js";
-import { fakeKeychain, fakeKeychainTool, fakeToken, type FakeKeychain } from "./helpers/keychain.js";
+import { useDefaultKeychain } from "./helpers/default-keychain.js";
+import { fakeKeychain, fakeKeychainTool,fakeToken, type FakeKeychain } from "./helpers/keychain.js";
 import { recordSpawn, takeToolSpawns, unexpectedSpawns } from "./helpers/keychain-spawns.js";
 
 const OWNER = "11111111-1111-4111-8111-111111111111";
@@ -145,7 +146,7 @@ describe("the in-process fake Keychain", () => {
     try {
       expect(findKey(ID)).toBeUndefined();
     } finally {
-      delete process.env.SCF_SECURITY_BIN;
+      useDefaultKeychain();
     }
     expect(existsSync(marker)).toBe(true);
     expect(takeToolSpawns()).toEqual([bin]);

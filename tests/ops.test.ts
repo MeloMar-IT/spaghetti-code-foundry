@@ -382,6 +382,23 @@ describe("unreliable tests", () => {
     expect(parsePassed(log() + "\n ✓ tests/b.test.ts (2 tests) 3ms\n ❯ tests/c.test.ts (4 tests | 1 failed) 9ms")).toEqual(["tests/a.test.ts > suite > passes late", "tests/a.test.ts > suite > fine", "tests/b.test.ts"]);
   });
 
+  it("reads the same tests when vitest prints a project label", () => {
+    const plain = parseTestLog(log(), "r1", "acme/app#1");
+    for (const label of ["|main| ", "main  "]) {
+      // Only before the file on a result line; the stack line (❯) stays as it is.
+      const labelled = log().replace(/((?:✓|×|FAIL)(?:\s|\x1b\[39m)+)(?=tests\/)/g, `$1${label}`);
+      expect(labelled.split(label)).toHaveLength(6);
+      expect(parseTestLog(labelled, "r1", "acme/app#1")).toEqual(plain);
+      expect(parsePassed(labelled)).toEqual(parsePassed(log()));
+      expect(parseTestLog(` FAIL  ${label}tests/a.test.ts > port\nError: listen EADDRINUSE`, "r1", "acme/app#1").map((h) => [h.test, h.cause])).toEqual([
+        ["tests/a.test.ts > port", "a network port was already in use"],
+      ]);
+    }
+    for (const line of [" ✓ |alone| tests/b.test.ts (2 tests) 3ms", " ✓  alone  tests/b.test.ts (2 tests) 3ms"]) {
+      expect(parsePassed(line)).toEqual(["tests/b.test.ts"]);
+    }
+  });
+
   it("gives a cause only to the test whose own error block shows it", () => {
     const text = [
       " FAIL  tests/a.test.ts > suite > port",

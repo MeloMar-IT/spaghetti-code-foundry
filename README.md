@@ -27,8 +27,8 @@ issue that gets a label, a task you type, a red CI build, or a schedule.
 - **One web UI, three views.** A sidebar with Today, Changes, Ideas, Releases and Help, and
   **+ New change** to describe a change in your own words. **Simple** shows your projects in
   plain words, **Advanced** adds the runs, ideas, releases and repositories, and **Admin** adds
-  the board, flows and administration. **Ask Foundry** (when an admin switches it on) explains how it all works. Five looks
-  (Calm, Midnight, Friendly, Editorial, Bento), light or dark.
+  the board, flows and administration. **Ask Foundry** (when an admin switches it on) explains how it all works. Ten layouts
+  (**Hearth** by default) and five looks (Calm, Midnight, Friendly, Editorial, Bento), light or dark.
 - **Several stories at once.** Runs lock the parts of the code they change, so stories in
   different areas are built in parallel without merge conflicts.
 - **Gitflow.** Each story on its own feature branch, merged into `develop` when it is done;

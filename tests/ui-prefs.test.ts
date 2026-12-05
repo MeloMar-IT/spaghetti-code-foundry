@@ -32,9 +32,13 @@ const mem = (initial?: unknown) => {
 const bad = { getItem: () => { throw new Error("x"); }, setItem: () => { throw new Error("x"); } };
 const saved = (s: any) => JSON.parse(s.data);
 const DEF = { theme: "system", density: "comfortable", look: "calm" };
-const DARK = { theme: "dark", density: "compact", look: "calm" };
+// the looks belong to the interface without a layout, so records that test them choose "current"
+const CUR = { layout: "current" };
+const DARK = { theme: "dark", density: "compact", look: "calm", ...CUR };
 const MID = { ...DARK, look: "midnight" };
 const CALM = { "data-look": "calm" };
+/** What a person without a saved layout gets. */
+const HEARTH = { "data-look": "layout", "data-layout": "hearth" };
 const root = () => new FakeElement("html");
 
 describe("cleanPrefs", () => {
@@ -153,25 +157,30 @@ describe("applyPrefs", () => {
     ["system", "light", "dark"].flatMap((theme) => ["comfortable", "compact"].map((density) => [theme, density])),
   )("sets %s and %s", (theme, density) => {
     const r = root();
-    prefs.applyPrefs({ theme, density }, r);
+    prefs.applyPrefs({ theme, density, ...CUR }, r);
     expect(r.attrs).toEqual({ "data-theme": theme, "data-density": density, ...CALM });
   });
   it.each(["calm", "midnight", "friendly", "editorial", "bento"])("sets the look %s", (look) => {
     const r = root();
-    prefs.applyPrefs({ look }, r);
+    prefs.applyPrefs({ look, ...CUR }, r);
     expect(r.attrs["data-look"]).toBe(look);
   });
   it("uses the defaults for garbage, and never removes an attribute", () => {
     const r = root();
     const remove = vi.spyOn(r, "removeAttribute");
     prefs.applyPrefs(MID, r);
-    prefs.applyPrefs(prefs.DEFAULTS, r);
+    prefs.applyPrefs({ ...prefs.DEFAULTS, ...CUR }, r);
     expect(r.attrs).toEqual({ "data-theme": "system", "data-density": "comfortable", ...CALM });
-    prefs.applyPrefs("junk", r);
-    expect(r.attrs).toEqual({ "data-theme": "system", "data-density": "comfortable", ...CALM });
-    prefs.applyPrefs({ look: "neon" }, r);
+    prefs.applyPrefs({ look: "neon", ...CUR }, r);
     expect(r.attrs["data-look"]).toBe("calm");
     expect(remove).not.toHaveBeenCalled();
+  });
+  it("gives Hearth for no record and for garbage", () => {
+    for (const x of [prefs.DEFAULTS, "junk", { look: "neon" }, { layout: "nope" }]) {
+      const r = root();
+      prefs.applyPrefs(x, r);
+      expect(r.attrs).toEqual({ "data-theme": "system", "data-density": "comfortable", ...HEARTH });
+    }
   });
   it("defaults to document.documentElement", () => {
     prefs.applyPrefs(DARK);
@@ -188,7 +197,7 @@ describe("initPrefs", () => {
     expect(saved(store)).toEqual({ v: 1, last: DARK, accounts: { u1: DARK } });
   });
   it("rewrites last when only the look differs", () => {
-    const store = mem({ v: 1, last: DEF, accounts: { u1: { ...DEF, look: "editorial" } } });
+    const store = mem({ v: 1, last: DEF, accounts: { u1: { ...DEF, ...CUR, look: "editorial" } } });
     const r = root();
     prefs.initPrefs({ id: "u1" }, { store, root: r, target: null });
     expect(r.attrs["data-look"]).toBe("editorial");
@@ -204,7 +213,7 @@ describe("initPrefs", () => {
   it("does not throw with bad storage or no user", () => {
     const r = root();
     expect(() => prefs.initPrefs({ id: "u1" }, { store: bad, root: r })).not.toThrow();
-    expect(r.attrs).toEqual({ "data-theme": "system", "data-density": "comfortable", ...CALM });
+    expect(r.attrs).toEqual({ "data-theme": "system", "data-density": "comfortable", ...HEARTH });
     expect(() => prefs.initPrefs(undefined, { store: mem(), root: r })).not.toThrow();
   });
   it("does not write when last already matches", () => {
@@ -237,12 +246,12 @@ describe("watchPrefs (other tabs)", () => {
     };
   };
   it("applies a change from another tab for this account only, without a reload", () => {
-    const store = mem({ v: 1, last: DEF, accounts: { u1: DEF, u2: DEF } });
+    const store = mem({ v: 1, last: DEF, accounts: { u1: { ...DEF, ...CUR }, u2: DEF } });
     const r = root();
     const t = target();
     prefs.initPrefs({ id: "u1" }, { store, root: r, target: t });
     expect(r.attrs["data-look"]).toBe("calm");
-    store.data = JSON.stringify({ v: 1, last: MID, accounts: { u1: DEF, u2: MID } });
+    store.data = JSON.stringify({ v: 1, last: MID, accounts: { u1: { ...DEF, ...CUR }, u2: MID } });
     t.fns[0]({ key: KEY });
     expect(r.attrs["data-look"]).toBe("calm");
     store.data = JSON.stringify({ v: 1, last: MID, accounts: { u1: MID, u2: DEF } });
@@ -250,7 +259,7 @@ describe("watchPrefs (other tabs)", () => {
     expect(r.attrs).toEqual({ "data-theme": "dark", "data-density": "compact", "data-look": "midnight" });
   });
   it("ignores other keys, and a new watcher replaces the old one", () => {
-    const store = mem({ v: 1, last: DEF, accounts: {} });
+    const store = mem({ v: 1, last: { ...DEF, ...CUR }, accounts: {} });
     const r = root();
     const t = target();
     prefs.initPrefs({ id: "u1" }, { store, root: r, target: t });
@@ -310,17 +319,17 @@ describe("the Appearance dialog", () => {
     expect(marks(groups()[0]!)).toEqual(["false", "false", "true"]);
     expect(marks(groups()[1]!)).toEqual(["true", "false"]);
     buttons(groups()[1]!)[1]!.click();
-    expect(saved(store).accounts.u1).toEqual(DARK);
+    expect(saved(store).accounts.u1).toEqual({ theme: "dark", density: "compact", look: "calm" });
     expect(modalRoot().children.length).toBeGreaterThan(0);
   });
   it("starts on a stored look, and a click on a look applies and saves it", () => {
-    const store = mem({ v: 1, last: DEF, accounts: { u1: { ...DEF, look: "bento" } } });
+    const store = mem({ v: 1, last: DEF, accounts: { u1: { ...DEF, ...CUR, look: "bento" } } });
     const r = root();
     void prefs.appearanceDialog({ id: "u1" }, { store, root: r });
     expect(marks(groups()[2]!)).toEqual(["false", "false", "false", "false", "true"]);
     buttons(groups()[2]!)[2]!.click();
     expect(r.attrs["data-look"]).toBe("friendly");
-    expect(saved(store).accounts.u1).toEqual({ ...DEF, look: "friendly" });
+    expect(saved(store).accounts.u1).toEqual({ ...DEF, ...CUR, look: "friendly" });
     expect(saved(store).last.look).toBe("friendly");
     expect(marks(groups()[2]!)).toEqual(["false", "false", "true", "false", "false"]);
     expect(marks(groups()[0]!)).toEqual(["true", "false", "false"]);
@@ -329,13 +338,14 @@ describe("the Appearance dialog", () => {
     const store = mem();
     const r = root();
     void prefs.appearanceDialog({ id: "u1" }, { store, root: r });
-    prefs.writePrefs("u1", { ...DEF, look: "midnight" }, store);
+    prefs.writePrefs("u1", { ...DEF, ...CUR, look: "midnight" }, store);
     buttons(groups()[1]!)[1]!.click();
-    expect(saved(store).accounts.u1).toEqual({ ...DEF, density: "compact", look: "midnight" });
+    expect(saved(store).accounts.u1).toEqual({ ...DEF, ...CUR, density: "compact", look: "midnight" });
     expect(r.attrs["data-look"]).toBe("midnight");
   });
   it("keeps unsaved choices on screen when reads work but writes throw", () => {
-    const store = mem({ v: 1, last: DEF, accounts: { u1: DEF } });
+    const kept = { ...DEF, ...CUR };
+    const store = mem({ v: 1, last: kept, accounts: { u1: kept } });
     store.setItem = vi.fn(() => { throw new Error("quota"); });
     const r = root();
     void prefs.appearanceDialog({ id: "u1" }, { store, root: r });
@@ -344,13 +354,14 @@ describe("the Appearance dialog", () => {
     expect(r.attrs).toEqual({ "data-theme": "system", "data-density": "compact", "data-look": "midnight" });
     expect(marks(groups()[2]!)).toEqual(["false", "true", "false", "false", "false"]);
     expect(marks(groups()[1]!)).toEqual(["false", "true"]);
-    expect(saved(store).accounts.u1).toEqual(DEF);
+    expect(saved(store).accounts.u1).toEqual(kept);
   });
   it("applies a look when storage throws", () => {
     const r = root();
     void prefs.appearanceDialog({ id: "u1" }, { store: bad, root: r });
     buttons(groups()[2]!)[1]!.click();
-    expect(r.attrs["data-look"]).toBe("midnight");
+    // with no storage the layout is the default one, so the saved look waits behind it
+    expect(r.attrs["data-layout"]).toBe("hearth");
     expect(marks(groups()[2]!)).toEqual(["false", "true", "false", "false", "false"]);
   });
   it("works when storage throws", () => {
@@ -414,27 +425,27 @@ describe("ui/prefs-boot.js", () => {
     return r.attrs;
   };
 
-  it("sets only the calm look for empty or broken storage", () => {
-    for (const raw of [null, "{nope", "[]", "null", { v: 1 }, { v: 2, last: DARK }]) expect(boot(raw)).toEqual(CALM);
-    expect(boot(null, { throws: true })).toEqual(CALM);
-    expect(boot(null, { none: true })).toEqual(CALM);
+  it("sets Hearth for empty or broken storage", () => {
+    for (const raw of [null, "{nope", "[]", "null", { v: 1 }, { v: 2, last: DARK }]) expect(boot(raw)).toEqual(HEARTH);
+    expect(boot(null, { throws: true })).toEqual(HEARTH);
+    expect(boot(null, { none: true })).toEqual(HEARTH);
   });
   it("sets each known look, and calm for an unknown one", () => {
-    for (const look of prefs.LOOKS) expect(boot({ v: 1, last: { look } })).toEqual({ "data-look": look });
-    for (const look of ["neon", "Calm", 1, null]) expect(boot({ v: 1, last: { look } })).toEqual(CALM);
+    for (const look of prefs.LOOKS) expect(boot({ v: 1, last: { look, ...CUR } })).toEqual({ "data-look": look });
+    for (const look of ["neon", "Calm", 1, null]) expect(boot({ v: 1, last: { look, ...CUR } })).toEqual(CALM);
   });
   it("never throws without a document", () => {
     expect(() => vm.runInNewContext(src, {})).not.toThrow();
   });
   it("sets the attributes from last", () => {
     expect(boot({ v: 1, last: DARK })).toEqual({ "data-theme": "dark", "data-density": "compact", ...CALM });
-    expect(boot({ v: 1, last: { theme: "dark", density: "compact" } })).toEqual({ "data-theme": "dark", "data-density": "compact", ...CALM });
-    expect(boot({ v: 1, last: { theme: "light", density: "comfortable" } })).toEqual({ "data-theme": "light", ...CALM });
-    expect(boot({ v: 1, last: { theme: "system", density: "compact" } })).toEqual({ "data-density": "compact", ...CALM });
+    expect(boot({ v: 1, last: { theme: "dark", density: "compact", ...CUR } })).toEqual({ "data-theme": "dark", "data-density": "compact", ...CALM });
+    expect(boot({ v: 1, last: { theme: "light", density: "comfortable", ...CUR } })).toEqual({ "data-theme": "light", ...CALM });
+    expect(boot({ v: 1, last: { theme: "system", density: "compact", ...CUR } })).toEqual({ "data-density": "compact", ...CALM });
   });
   it("ignores unknown values and accounts", () => {
-    expect(boot({ v: 1, last: { theme: "blue", density: "tiny" } })).toEqual(CALM);
-    expect(boot({ v: 1, accounts: { u1: DARK } })).toEqual(CALM);
+    expect(boot({ v: 1, last: { theme: "blue", density: "tiny" } })).toEqual(HEARTH);
+    expect(boot({ v: 1, accounts: { u1: DARK } })).toEqual(HEARTH);
   });
   it("has no import or export, and uses the same key as prefs.js", () => {
     expect(/^\s*(import|export)\b/m.test(src)).toBe(false);

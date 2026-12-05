@@ -65,7 +65,7 @@ function blockers(hb: Heartbeat, guard: Guard | undefined): { key: string; text:
   const out = guard.items.map((r) => ({ key: `uncut|${r.runId}:${r.step}`, text: `run ${r.runId} is in step ${r.step}` }));
   const more = guard.count - guard.items.length;
   if (more > 0) out.push({ key: out.at(-1)?.key ?? "uncut|unknown:unknown", text: `${more} more run(s) are in a step that must not be cut` });
-  if (guard.updating) out.push({ key: "update", text: "the self-update runs" });
+  if (guard.updating) out.push({ key: "update", text: "the self-update installs a new version" });
   return out;
 }
 
@@ -113,14 +113,16 @@ export function parentOf(pid: number): number | undefined {
 }
 
 /**
- * Is the heartbeat from the server that launchd runs? Under launchd the agent is the supervisor and the server is its child,
- * so both must fit now: this also rejects a server of a terminal and a heartbeat left by an earlier child.
+ * Is the heartbeat from the server that launchd runs? Under launchd the agent is the supervisor and the server is its child.
+ * After the supervisor started its new code, the active supervisor is a child of the agent, and the server is its child.
+ * The whole chain must fit now: this also rejects a server of a terminal and a heartbeat left by an earlier child.
  */
 export function isServerAgent(hb: Heartbeat, agent: number | undefined, parent: (pid: number) => number | undefined): boolean {
   if (agent === undefined) return false;
   if (hb.supervisorPid === undefined) return agent === hb.pid;
   try {
-    return agent === hb.supervisorPid && parent(hb.pid) === hb.supervisorPid;
+    if (parent(hb.pid) !== hb.supervisorPid) return false;
+    return hb.supervisorPid === agent || parent(hb.supervisorPid) === agent;
   } catch {
     return false;
   }

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { chmodSync, lstatSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, constants, copyFileSync, lstatSync,renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { effectiveLifecycle, lifecycleReasonProblem, type EffectiveLifecycle } from "./lifecycle.js";
@@ -152,6 +152,27 @@ export function writeRunSkillLock(runDir: string, lock: RunSkillLock): { lockDig
     throw e;
   }
   return { lockDigest: sha256Of(text) };
+}
+
+/**
+ * Copies the lock in force to the next free `skill-lock.<n>.json` (n = 1, 2, …), mode 0600, before the lock of a new plan
+ * replaces it. An existing copy is never overwritten. Returns the name of the copy; throws when none can be made.
+ */
+export function archiveRunSkillLock(runDir: string): string {
+  for (let n = 1; n <= 1000; n++) {
+    const name = `skill-lock.${n}.json`;
+    const copy = join(runDir, name);
+    try {
+      copyFileSync(join(runDir, RUN_SKILL_LOCK_FILE), copy, constants.COPYFILE_EXCL);
+    } catch (e) {
+      // a taken number is skipped; anything else in its place (a folder, a link) is a failure
+      if ((e as NodeJS.ErrnoException).code === "EEXIST" && lstatSync(copy).isFile()) continue;
+      throw e;
+    }
+    chmodSync(copy, 0o600);
+    return name;
+  }
+  throw new Error("too many earlier skill locks");
 }
 
 export type RunSkillLockRead = { ok: true; lock: RunSkillLock; lockDigest: string } | { ok: false; reason: "missing" | "unreadable" | "invalid" };

@@ -1,7 +1,7 @@
 import type { MonitorConfig } from "../config.js";
 import type { RepairClass } from "./repairs.js";
 import { cleanLine } from "../errors.js";
-import { slowVisits } from "../estimate.js";
+import { stepVisits } from "../estimate.js";
 import { failedIndex } from "../failure.js";
 import type { RunSummary } from "../engine/state.js";
 import { parseInterval } from "../queue/watcher.js";
@@ -9,8 +9,10 @@ import { deadChains } from "./chains.js";
 import { DETECTORS, failure, HOUR, iso, latest, ownerRepo, plural, uniq, when, type Detector } from "./detectors.js";
 import type { FindingInput } from "./findings.js";
 import type { MeasureOwner } from "./measures.js";
+import { repairFailed } from "./repair-state.js";
 import { SLO_DETECTORS } from "./slo-detectors.js";
 import { SKILL_SOURCE_DETECTOR } from "./skill-source-findings.js";
+import { heavyTestFiles, SHARE_DAYS, SHARE_PERCENT } from "./test-times.js";
 
 // Detectors of the slower and quieter problems: work that stands still, steps that keep failing, labels that lie.
 // Plain data in, findings out. They never call an AI or GitHub, and no evidence holds a run id.
@@ -329,15 +331,18 @@ const restartOverdue: Detector = {
   },
 };
 
-/** The tests after a merge into develop failed several times in a row. */
+/**
+ * The tests after a merge into develop failed for several different stories in a row. `test_develop` tests a merge that is
+ * not pushed yet, so one story that fails again and again says nothing about develop. A story is its issue, or its run.
+ */
 const developRed: Detector = {
   name: "develop-red",
   repair: "auto",
-  description: "The tests after a merge into the develop branch failed several times in a row. Every new story starts from a broken branch until it is fixed.",
+  description: "The tests after a merge into the develop branch failed for several different stories in a row. The cause may be on develop or in the test environment, and those stories cannot merge while their tests fail.",
   run({ now, config, runs }) {
     const { failures, within_hours } = config.develop_red;
     const from = now.getTime() - within_hours * HOUR;
-    const byRepo = new Map<string, { at: number; ok: boolean; run: string }[]>();
+    const byRepo = new Map<string, { at: number; ok: boolean; story: string; flow: string }[]>();
     for (const run of runs) {
       if (run.status === "cancelled") continue;
       for (const r of Array.isArray(run.history) ? run.history : []) {
@@ -345,7 +350,8 @@ const developRed: Detector = {
         const at = num(r.startedAt) + (Number.isFinite(r.durationMs) ? r.durationMs : 0);
         if (!at || at < from || at > now.getTime()) continue;
         const list = byRepo.get(repoOf(run)) ?? [];
-        list.push({ at, ok: r.ok, run: run.runId });
+        const story = run.vars?.issue ? `issue:${run.vars.issue}` : `run:${run.runId}`;
+        list.push({ at, ok: r.ok, story, flow: run.flow });
         byRepo.set(repoOf(run), list);
       }
     }
@@ -354,13 +360,14 @@ const developRed: Detector = {
       list.sort((a, b) => b.at - a.at);
       const streak = list.findIndex((x) => x.ok);
       const red = list.slice(0, streak < 0 ? list.length : streak);
-      if (red.length < failures) continue;
+      const stories = new Set(red.map((x) => x.story)).size;
+      if (stories < failures) continue;
       out.push({
         detector: "develop-red",
         fingerprint: `develop-red|${repo}`,
         severity: "critical",
-        summary: `The tests after a merge into develop failed ${red.length} times in a row${repo ? ` in ${repo}` : ""}.`,
-        evidence: { counts: { failures_in_a_row: red.length, stories: new Set(red.map((x) => x.run)).size }, times: latest(red.map((x) => x.at)), steps: ["test_develop"], ...(repo ? { repos: [repo] } : {}) },
+        summary: `The tests after a merge into develop failed for ${stories === 1 ? "1 story" : `${stories} different stories in a row`}${repo ? ` in ${repo}` : ""}.`,
+        evidence: { counts: { failures_in_a_row: red.length, stories }, times: latest(red.map((x) => x.at)), steps: ["test_develop"], flows: uniq(red.map((x) => x.flow)).sort(), ...(repo ? { repos: [repo] } : {}) },
         about: "project",
         ...(repo ? { repo } : {}),
       });
@@ -369,36 +376,74 @@ const developRed: Detector = {
   },
 };
 
-/** A step took much longer than usual, several times. */
+/** The usual times a visit needs before the slow-step check judges it: fewer say too little about how often a step is slow. */
+export const SLOW_STEP_MIN_SAMPLES = 10;
+/** Room for rounding in a sum of shares: ten times 0.3 gives 2.9999999999999996. */
+const ROUNDING = 1e-9;
+
+/** A step took much longer than usual, clearly more often than its usual times show. */
 const slowStep: Detector = {
   name: "slow-step",
   repair: "auto",
-  description: "A step took much longer than its usual time, several times in a day. Something may have slowed down, such as a tool, the network or the machine.",
+  description: "A step took much longer than its usual time, more often than it usually does and several times in a day, not counting waits for a test slot. Something may have slowed down, such as a tool, the network or the machine.",
   run({ now, config, runs, history }) {
     if (!history?.size) return [];
     const { factor, times, within_hours } = config.slow_step;
     const from = now.getTime() - within_hours * HOUR;
-    const groups = new Map<string, { flow: string; step: string; repo: string; ends: number[]; slowest: number; usual: number }>();
+    const groups = new Map<string, { flow: string; step: string; repo: string; visits: number; expected: number; ends: number[]; slowest: number; usual: number }>();
     for (const run of runs) {
-      for (const v of slowVisits(run, history, factor)) {
+      for (const v of stepVisits(run, history, factor, SLOW_STEP_MIN_SAMPLES)) {
         if (v.endedAt < from || v.endedAt > now.getTime()) continue;
         const key = `${repoOf(run)}|${run.flow}|${v.id}`;
-        const g = groups.get(key) ?? { flow: run.flow, step: v.id, repo: repoOf(run), ends: [], slowest: 0, usual: v.usualMs };
+        const g = groups.get(key) ?? { flow: run.flow, step: v.id, repo: repoOf(run), visits: 0, expected: 0, ends: [], slowest: 0, usual: Infinity };
+        groups.set(key, g);
+        g.visits += 1;
+        g.expected += v.usualSlowShare;
+        if (!v.slow) continue;
         g.ends.push(v.endedAt);
         g.slowest = Math.max(g.slowest, v.durationMs);
         g.usual = Math.min(g.usual, v.usualMs);
-        groups.set(key, g);
       }
     }
-    return [...groups].filter(([, g]) => g.ends.length >= times).map(([key, g]) => ({
-      detector: "slow-step",
-      fingerprint: `slow-step|${key}`,
-      severity: "minor" as const,
-      summary: `Step ${g.step} of flow ${g.flow} took more than ${factor} times its usual time, ${g.ends.length} times in ${within_hours} hours.`,
-      evidence: { counts: { slow_visits: g.ends.length, slowest_minutes: Math.round(g.slowest / MIN), usual_minutes: Math.round(g.usual / MIN) }, times: latest(g.ends), steps: [g.step], flows: [g.flow], ...(g.repo ? { repos: [g.repo] } : {}) },
-      about: "foundry" as const,
-      ...(g.repo ? { repo: g.repo } : {}),
-    }));
+    // At least `times` more slow visits than expected, and more than twice the expected number.
+    const tooOften = [...groups].filter(([, g]) => g.ends.length - g.expected >= times - ROUNDING && g.ends.length - 2 * g.expected > ROUNDING);
+    return tooOften.map(([key, g]) => {
+      const percent = Math.round((100 * g.expected) / g.visits);
+      return {
+        detector: "slow-step",
+        fingerprint: `slow-step|${key}`,
+        severity: "minor" as const,
+        summary: `Step ${g.step} of flow ${g.flow} took more than ${factor} times its usual time, ${g.ends.length} of ${g.visits} times in ${within_hours} hours (usually ${percent}% of its visits).`,
+        evidence: { counts: { slow_visits: g.ends.length, visits: g.visits, usual_slow_percent: percent, usual_minutes: Math.round(g.usual / MIN), slowest_minutes: Math.round(g.slowest / MIN) }, times: latest(g.ends), steps: [g.step], flows: [g.flow], ...(g.repo ? { repos: [g.repo] } : {}) },
+        about: "foundry" as const,
+        ...(g.repo ? { repo: g.repo } : {}),
+      };
+    });
+  },
+};
+
+/** A test file of the repository the bug stories go to takes a large share of its suite, day after day. */
+const slowTestFile: Detector = {
+  name: "slow-test-file",
+  repair: "auto",
+  description: `One test file took more than ${SHARE_PERCENT}% of the test suite's time on each of the last ${SHARE_DAYS} days. Every story runs the suite, so speeding up that file speeds up every story.`,
+  run({ now, config, testTimes }) {
+    const target = config.report_to;
+    if (!target || !testTimes) return [];
+    const repo = target.toLowerCase();
+    // Every file is returned: the story limits of the reporter decide how many stories are made at once.
+    return heavyTestFiles(testTimes.filter((s) => s.repo.toLowerCase() === repo), { now: now.getTime() }).map(({ file, days }) => {
+      const last = days.at(-1)!;
+      return {
+        detector: "slow-test-file",
+        fingerprint: `slow-test-file|${repo}|${file}`,
+        severity: "major" as const,
+        summary: `Test file ${file} took ${days.map((d) => `${d.percent}%`).join(", ")} of the test suite's time on the last ${days.length} days.`,
+        evidence: { counts: { lowest_share_percent: Math.min(...days.map((d) => d.percent)), file_seconds: last.seconds, suite_seconds: last.suiteSeconds, days: days.length }, testFile: { file, days }, repos: [target] },
+        about: "foundry" as const,
+        repo: target,
+      };
+    });
   },
 };
 
@@ -412,6 +457,7 @@ function chainLine(c: number[]): string {
 const deadChain: Detector = {
   name: "dead-chain",
   repair: "ask",
+  ask: "Build, label or close the issue the chain waits for, or take it out of the waiting stories' dependencies.",
   description: "Open stories with the trigger label wait, directly or through other issues, for an issue that will never be built. The whole chain stands still until someone builds, labels or closes that issue.",
   run({ issueLists }) {
     const out: FindingInput[] = [];
@@ -434,17 +480,26 @@ const deadChain: Detector = {
   },
 };
 
-export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, labelMismatch, waitingUnlisted, deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep];
+export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, labelMismatch, waitingUnlisted, deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep, slowTestFile];
 
-export const ALL_DETECTORS: Detector[] = [...DETECTORS, ...WORK_DETECTORS, ...SLO_DETECTORS];
+export const ALL_DETECTORS: Detector[] = [...DETECTORS, ...WORK_DETECTORS, ...SLO_DETECTORS, repairFailed];
 
-export interface DetectorInfo { name: string; description: string; repair: RepairClass; slo?: { owner: MeasureOwner; threshold: string; window: string; action: string } }
+export interface DetectorInfo { name: string; description: string; repair: RepairClass; ask?: string; slo?: { owner: MeasureOwner; threshold: string; window: string; action: string } }
 
 /** Name and description of every finding the monitor can make, for the app. With `config`, a detector with an SLO also gives its owner, threshold, window and next action as texts. */
 export function detectorInfo(config?: MonitorConfig): DetectorInfo[] {
   return [
-    ...ALL_DETECTORS.map(({ name, description, repair, slo }): DetectorInfo => ({ name, description, repair, ...(slo && config ? { slo: { owner: slo.owner, threshold: slo.threshold(config), window: slo.window(config), action: slo.action } } : {}) })),
-    { name: SKILL_SOURCE_DETECTOR, repair: "ask", description: "A scheduled check of a skill source of the catalogue ended with PROBLEM. Check the reported problem before continuing with the source update." },
+    ...ALL_DETECTORS.map(({ name, description, repair, ask, slo }): DetectorInfo => ({ name, description, repair, ...(ask ? { ask } : {}), ...(slo && config ? { slo: { owner: slo.owner, threshold: slo.threshold(config), window: slo.window(config), action: slo.action } } : {}) })),
+    { name: SKILL_SOURCE_DETECTOR, repair: "ask", ask: "Fix the problem the skill source check reported, then continue the source update.", description: "A scheduled check of a skill source of the catalogue ended with PROBLEM. Check the reported problem before continuing with the source update." },
     { name: "detector-failed", repair: "auto", description: "A detector of the monitor crashed, so the problems it looks for are not checked. The monitor itself needs a fix." },
   ];
 }
+
+let infoByName: Map<string, DetectorInfo> | undefined;
+const infoOf = (name: string): DetectorInfo | undefined => (infoByName ??= new Map(detectorInfo().map((d) => [d.name, d]))).get(name);
+
+/** Does the Foundry ask the owner first about this detector's findings? False for an unknown name. */
+export const isAskDetector = (name: string): boolean => infoOf(name)?.repair === "ask";
+
+/** The change a bug story would make, for a detector that asks first. */
+export const askText = (name: string): string | undefined => infoOf(name)?.ask;

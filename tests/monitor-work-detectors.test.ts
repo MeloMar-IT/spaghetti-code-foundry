@@ -341,34 +341,57 @@ describe("develop is red", () => {
   const visit = (ok: boolean, minutesAgo: number, over: Partial<StepRecord> = {}) => rec({ id: "test_develop", ok, startedAt: ago(minutesAgo * MIN), durationMs: 1000, ...over });
   const story = (history: StepRecord[], over: Partial<RunSummary> = {}) => run({ history, ...over });
 
-  it("finds two failed visits in one run, and one failure each in two stories in a row", () => {
-    const f = find("develop-red", { runs: [story([visit(false, 60), visit(false, 30)])] });
-    expect(f).toHaveLength(1);
-    expect(f[0]).toMatchObject({ severity: "critical", about: "project", repo: "acme/app", fingerprint: "develop-red|acme/app", evidence: { counts: { failures_in_a_row: 2, stories: 1 }, steps: ["test_develop"] } });
-    expect(f[0]!.evidence.lines).toBeUndefined();
-    const two = find("develop-red", { runs: [story([visit(false, 60)]), story([visit(false, 30)])] });
-    expect(two[0]!.evidence.counts).toMatchObject({ failures_in_a_row: 2, stories: 2 });
-    expect(JSON.stringify(two)).not.toMatch(/20261001-/);
+  /** One story per time, each with one failed visit that many minutes ago. */
+  const reds = (...minutesAgo: number[]) => minutesAgo.map((m) => story([visit(false, m)]));
+
+  it("is not found for one story that fails again and again", () => {
+    expect(find("develop-red", { runs: [story([visit(false, 60), visit(false, 30)])] })).toEqual([]);
+    expect(find("develop-red", { runs: [story([visit(false, 90), visit(false, 60), visit(false, 30)])] })).toEqual([]);
   });
 
-  it("is not found for fail then pass, fail pass fail, or one failure", () => {
-    expect(find("develop-red", { runs: [story([visit(false, 60), visit(true, 30)])] })).toEqual([]);
-    expect(find("develop-red", { runs: [story([visit(false, 90), visit(true, 60), visit(false, 30)])] })).toEqual([]);
-    expect(find("develop-red", { runs: [story([visit(false, 30)])] })).toEqual([]);
-    expect(find("develop-red", { runs: [story([visit(false, 90), visit(false, 60), visit(true, 30)])] })).toEqual([]);
+  it("finds one failure each in two stories in a row", () => {
+    const f = find("develop-red", { runs: reds(60, 30) });
+    expect(f).toHaveLength(1);
+    expect(f[0]).toMatchObject({ severity: "critical", about: "project", repo: "acme/app", fingerprint: "develop-red|acme/app", summary: "The tests after a merge into develop failed for 2 different stories in a row in acme/app.", evidence: { counts: { failures_in_a_row: 2, stories: 2 }, steps: ["test_develop"], flows: ["issue-gitflow"] } });
+    expect(f[0]!.evidence.lines).toBeUndefined();
+    expect(JSON.stringify(f)).not.toMatch(/20261001-/);
+  });
+
+  it("counts repeat visits as failures, and lists each flow once, sorted", () => {
+    const f = find("develop-red", { runs: [story([visit(false, 90), visit(false, 60)], { flow: "z-flow" }), ...reds(45, 30)] });
+    expect(f[0]!.evidence).toMatchObject({ counts: { failures_in_a_row: 4, stories: 3 }, flows: ["issue-gitflow", "z-flow"] });
+  });
+
+  it("counts two runs of one issue as one story, and each run without an issue as its own", () => {
+    const twice = (vars: Record<string, string>) => [story([visit(false, 60)], { vars }), story([visit(false, 30)], { vars })];
+    expect(find("develop-red", { runs: twice({ github_repo: "acme/app", issue: "7" }) })).toEqual([]);
+    const f = find("develop-red", { runs: twice({ github_repo: "acme/app" }) });
+    expect(f[0]!.evidence.counts).toMatchObject({ stories: 2 });
+  });
+
+  it("is not found when a pass breaks the streak, or for one failure", () => {
+    expect(find("develop-red", { runs: [...reds(60), story([visit(true, 30)])] })).toEqual([]);
+    expect(find("develop-red", { runs: [...reds(90, 30), story([visit(true, 60)])] })).toEqual([]);
+    expect(find("develop-red", { runs: [...reds(90, 60), story([visit(true, 30)])] })).toEqual([]);
+    expect(find("develop-red", { runs: reds(30) })).toEqual([]);
   });
 
   it("ignores cancelled runs, keeps repositories apart and ignores records before the look-back", () => {
-    expect(find("develop-red", { runs: [story([visit(false, 60), visit(false, 30)], { status: "cancelled" })] })).toEqual([]);
-    expect(find("develop-red", { runs: [story([visit(false, 60)]), story([visit(false, 30)], { vars: { github_repo: "acme/other", issue: "1" } })] })).toEqual([]);
-    expect(find("develop-red", { runs: [story([visit(false, 26 * 60), visit(false, 25 * 60), visit(false, 30)])] })).toEqual([]);
-    expect(find("develop-red", { runs: [story([visit(false, 26 * 60), visit(false, 25 * 60), visit(false, 30)])], config: withConfig({ develop_red: { within_hours: 48 } }) })).toHaveLength(1);
+    expect(find("develop-red", { runs: reds(60, 30).map((r) => ({ ...r, status: "cancelled" as const })) })).toEqual([]);
+    expect(find("develop-red", { runs: [...reds(60), story([visit(false, 30)], { vars: { github_repo: "acme/other", issue: "1" } })] })).toEqual([]);
+    const old = reds(26 * 60, 25 * 60, 30);
+    expect(find("develop-red", { runs: old })).toEqual([]);
+    expect(find("develop-red", { runs: old, config: withConfig({ develop_red: { within_hours: 48 } }) })).toHaveLength(1);
   });
 
-  it("uses the number of failures from the config", () => {
-    const runs = [story([visit(false, 90), visit(false, 60), visit(false, 30)])];
-    expect(find("develop-red", { runs, config: withConfig({ develop_red: { failures: 3 } }) })).toHaveLength(1);
-    expect(find("develop-red", { runs, config: withConfig({ develop_red: { failures: 4 } }) })).toEqual([]);
+  it("uses the number of stories from the config", () => {
+    const three = withConfig({ develop_red: { failures: 3 } });
+    expect(find("develop-red", { runs: reds(90, 60, 30), config: three })).toHaveLength(1);
+    expect(find("develop-red", { runs: reds(90, 60, 30), config: withConfig({ develop_red: { failures: 4 } }) })).toEqual([]);
+    expect(find("develop-red", { runs: reds(60, 30), config: three })).toEqual([]);
+    const one = find("develop-red", { runs: reds(30), config: withConfig({ develop_red: { failures: 1 } }) });
+    expect(one).toHaveLength(1);
+    expect(one[0]!.summary).toContain("failed for 1 story in");
   });
 });
 
@@ -376,14 +399,26 @@ describe("slow step", () => {
   const flow = flowDef([{ id: "a", type: "shell", run: "x" }, { id: "b", type: "shell", run: "x" }]);
   const done = (b: number, over: Partial<RunSummary> = {}) =>
     run({ status: "succeeded", flowDef: flow, history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "b", durationMs: b * MIN, startedAt: ago(40 * MIN) })], ...over });
-  const history = buildHistory([10, 10, 12, 15, 20].map((b) => done(b)));
+  const history = buildHistory([10, 10, 12, 15, 20, 10, 10, 12, 15, 20].map((b) => done(b)));
   const slow = (endedMinAgo: number) => done(60, { history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "b", durationMs: 60 * MIN, startedAt: ago(endedMinAgo * MIN + 60 * MIN) })] });
 
   it("finds three slow visits, not two", () => {
     expect(find("slow-step", { runs: [slow(10), slow(20)], history })).toEqual([]);
     const f = find("slow-step", { runs: [slow(10), slow(20), slow(30)], history });
     expect(f).toHaveLength(1);
-    expect(f[0]).toMatchObject({ severity: "minor", fingerprint: "slow-step|acme/app|issue-gitflow|b", about: "foundry", evidence: { counts: { slow_visits: 3, slowest_minutes: 60, usual_minutes: 12 }, steps: ["b"] } });
+    expect(f[0]).toMatchObject({ severity: "minor", fingerprint: "slow-step|acme/app|issue-gitflow|b", about: "foundry", evidence: { counts: { slow_visits: 3, visits: 3, usual_slow_percent: 0, slowest_minutes: 60, usual_minutes: 12 }, steps: ["b"] } });
+  });
+
+  it("does not report time spent waiting for a test slot", () => {
+    // Made-up examples with the reported numbers: how the 103 minutes split into waiting and working is assumed.
+    const usual = buildHistory(Array.from({ length: 10 }, () => done(5))); // the check needs 10 usual times
+    const long = (waited: number) =>
+      [10, 20, 30].map((end) =>
+        done(103, { history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "b", durationMs: 103 * MIN, slotWaitMs: waited * MIN, startedAt: ago((end + 103) * MIN) })] }));
+    expect(find("slow-step", { runs: long(90), history: usual })).toEqual([]);
+    const f = find("slow-step", { runs: long(43), history: usual });
+    expect(f).toHaveLength(1);
+    expect(f[0]!.evidence.counts).toEqual({ slow_visits: 3, visits: 3, usual_slow_percent: 0, slowest_minutes: 60, usual_minutes: 5 });
   });
 
   it("does not count a visit outside the window, and needs a history", () => {
@@ -396,6 +431,46 @@ describe("slow step", () => {
     const runs = [slow(10), slow(20), slow(30)];
     expect(find("slow-step", { runs, history, config: withConfig({ slow_step: { times: 4 } }) })).toEqual([]);
     expect(find("slow-step", { runs, history, config: withConfig({ slow_step: { factor: 6 } }) })).toEqual([]);
+  });
+
+  it("needs 10 usual times", () => {
+    const short = buildHistory([10, 10, 12, 15, 20, 10, 10, 12, 15].map((b) => done(b)));
+    expect(find("slow-step", { runs: [slow(10), slow(20), slow(30)], history: short })).toEqual([]);
+  });
+
+  /** A visit of b that took `minutes` and ended `endedMinAgo` ago. */
+  const took = (minutes: number, endedMinAgo = 10) => done(minutes, { history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "b", durationMs: minutes * MIN, startedAt: ago((endedMinAgo + minutes) * MIN) })] });
+  /** Usual times of b: `quick` times 2 minutes and `long` times 15 minutes. */
+  const varied = (quick: number, long: number) => buildHistory([...Array<number>(quick).fill(2), ...Array<number>(long).fill(15)].map((b) => done(b)));
+  /** The slow-step findings for `quick` visits of 2 minutes and `long` visits of 15 minutes. */
+  const judge = (usual: ReturnType<typeof varied>, quick: number, long: number) =>
+    find("slow-step", { runs: [...Array.from({ length: quick }, () => took(2)), ...Array.from({ length: long }, () => took(15))], history: usual });
+
+  // Modelled on the report about address_review_1; the real run times were not available.
+  it("a step that is often slow is not reported (address_review_1)", () => {
+    expect(judge(varied(7, 3), 6, 4)).toEqual([]);
+  });
+
+  it("reports a step that is often slow only when it is slow clearly more often", () => {
+    const usual = varied(7, 3);
+    const f = judge(usual, 2, 8);
+    expect(f).toHaveLength(1);
+    expect(f[0]!.evidence.counts).toEqual({ slow_visits: 8, visits: 10, usual_slow_percent: 30, usual_minutes: 2, slowest_minutes: 15 });
+    expect(f[0]!.summary).toContain("8 of 10 times in 24 hours (usually 30% of its visits)");
+    expect(judge(usual, 3, 7)).toHaveLength(1);
+    expect(judge(usual, 4, 6)).toEqual([]); // exactly twice the expected number, although the sum of shares is just under 3
+  });
+
+  it("reports an excess of exactly `times`, also when the sum of shares is rounded up", () => {
+    const f = judge(varied(9, 1), 15, 5);
+    expect(f).toHaveLength(1);
+    expect(f[0]!.evidence.counts).toMatchObject({ slow_visits: 5, visits: 20, usual_slow_percent: 10 });
+  });
+
+  it("does not count visits outside the window", () => {
+    const old = [...Array.from({ length: 5 }, () => took(2, 25 * 60)), took(60, 25 * 60)];
+    const f = find("slow-step", { runs: [slow(10), slow(20), slow(30), ...old], history });
+    expect(f[0]!.evidence.counts).toMatchObject({ slow_visits: 3, visits: 3 });
   });
 });
 
@@ -551,9 +626,9 @@ describe("repair classes", () => {
     expect(invalidRepairClasses([{ name: "a", repair: "auto" }, { name: "b" }, { name: "c", repair: "maybe" }])).toEqual(["b", "c"]);
   });
 
-  it("the ask detectors are exactly the four of the rule", () => {
+  it("the ask detectors are exactly the five of the rule", () => {
     const info = detectorInfo();
-    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["dead-chain", "repeated-tool-denial", "self-update", "skill-source-check"]);
+    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["dead-chain", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check"]);
     expect(info.find((d) => d.name === "detector-failed")!.repair).toBe("auto");
   });
 
@@ -576,8 +651,8 @@ describe("repair classes", () => {
 describe("descriptions", () => {
   it("every detector has a unique name and a description of two sentences, at most 240 characters", () => {
     const info = detectorInfo();
-    expect(info).toHaveLength(24); // 21 (with the 5 SLO detectors), the self-update and memory detectors and the skill source check
-    expect(new Set(info.map((d) => d.name)).size).toBe(24);
+    expect(info).toHaveLength(26); // 22 (with the 5 SLO detectors), the self-update, memory and repair-failed detectors and the skill source check
+    expect(new Set(info.map((d) => d.name)).size).toBe(26);
     expect(info.map((d) => d.name)).toContain("skill-source-check");
     expect(info.map((d) => d.name)).toContain("detector-failed");
     for (const d of info) {

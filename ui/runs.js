@@ -8,10 +8,14 @@ import { STEP_TYPES } from "./step-types.js";
 import { splitHash } from "./ia.js";
 // This module and ./run-header.js import each other: neither uses the other at the top level, only inside functions.
 import { createRunHeader } from "./run-header.js";
+import { createLayoutChange } from "./layout-change.js";
+import { portfolio } from "./layout-portfolio.js";
+import { currentLayout } from "./layout-shell.js";
 import { approveLabel } from "./run-checks.js";
 import { createLog, diffView } from "./run-output.js";
 import { evidenceRecordSection } from "./run-evidence.js";
 import { contextSourcesSection } from "./run-sources.js";
+import { testTimesSection } from "./run-test-times.js";
 import { skillsCard } from "./run-skills.js";
 import { dialogOpen, keepScroll, poller } from "./live.js";
 import { adminRunActions } from "./run-dialogs.js";
@@ -134,6 +138,7 @@ export async function askRuns(ask, f, names) {
  * `ask(title, text, yes, no)` is the yes/no question of "Archive N runs".
  */
 export async function renderRunsList(main, { admin = true, query = {}, filter: start, go = defaultGo, alive = () => true, views = pageViews("runs"), ask = confirmDialog, store } = {}) {
+  const atlas = currentLayout() === "atlas" ? portfolio() : null;
   let closed = false;
   let density = readDensity(store);
   let gen = 0; // every request takes a number; the answer or failure of an older one is dropped
@@ -280,7 +285,7 @@ export async function renderRunsList(main, { admin = true, query = {}, filter: s
     const found = secs.length > 0;
 
     // The page is built once; each part changes only when its own content does, so the list keeps its nodes and the focus.
-    if (page.parentNode !== main) mount(main, page);
+    if (page.parentNode !== main) mount(main, atlas, page);
     if (bar) {
       const values = (key) => (data.values?.ok && Array.isArray(data.values.value?.[key]) ? data.values.value[key] : []);
       bar.setValues({ repos: values("repos"), flows: values("flows"), owners });
@@ -452,9 +457,9 @@ const stepOfHash = (hash) => new URLSearchParams(splitHash(hash).query).get("ste
 
 /**
  * Live run page. Returns a cleanup function that closes the event stream. `step`: a history index to open under
- * Details › Steps; without it an administrator's page reads it from the address.
+ * Details › Steps; without it an administrator's page reads it from the address. `tab`: the tab the address names.
  */
-export function renderRunDetail(main, runId, { admin = true, onName = null, step = null } = {}) {
+export function renderRunDetail(main, runId, { admin = true, onName = null, step = null, tab } = {}) {
   const wanted = String(step ?? (admin ? stepOfHash(globalThis.location?.hash) : null) ?? "");
   let asked = /^\d{1,4}$/.test(wanted) ? Number(wanted) : null; // opened once, with the first summary that has it
   const log = createLog();
@@ -477,7 +482,7 @@ export function renderRunDetail(main, runId, { admin = true, onName = null, step
 
   const timeline = createTimeline({ runId, admin });
   // The reader's tab is never moved by an update; a failed run opens on Details › Steps once (see showFailedOnce).
-  const evidence = evidencePanel({ record: evidenceRecordSection({ load: () => api.evidence(runId), admin, runId }), sources: contextSourcesSection({ load: () => api.context(runId), admin, runId }) });
+  const evidence = evidencePanel({ record: evidenceRecordSection({ load: () => api.evidence(runId), admin, runId }), sources: contextSourcesSection({ load: () => api.context(runId), admin, runId }), tests: testTimesSection({ load: () => api.runTestTimes(runId) }) });
   const tabs = createTabs([
     { id: "progress", label: "Progress", aliases: ["overview"], ...progressPanel({ admin, request: createRequestBox({ a: api, runId }) }) },
     { id: "diff", label: "What changed", aliases: ["changes"], ...changesPanel({ view: diffView, loading: "Computing diff…", load: () => api.diff(runId) }) },
@@ -486,6 +491,8 @@ export function renderRunDetail(main, runId, { admin = true, onName = null, step
       ...detailsPanel({ steps: { el: timeline.el, update: (s) => timeline.update(s) }, evidence, skills: (s) => skillsCard(s.skillView, { admin, repo: s.vars?.github_repo, heading: false }), log }),
     },
   ], { initial: "overview" });
+  // A tab named in the address counts as the reader's choice: a failed run then stays on it.
+  if (tab) tabs.show(tab, { byUser: true });
   const tabsBox = tabs.el;
 
   const header = createRunHeader({ admin, actions: (s) => actions(s, run), onMark: async (cid, mark, rev) => { const r = await api.markCheck(runId, cid, mark, rev); load(); return r; }, onSendBack: async (note) => { await api.rejectRun(runId, note); load(); }, onAddCheck: async (t, e, rev) => { const r = await api.addCheck(runId, t, e, rev); load(); return r; }, onFailedStep: (i) => { tabs.show("steps", { byUser: true }); timeline.open(i); }, onTitle: onName, backLabel: "Back to Runs" });
@@ -499,7 +506,10 @@ export function renderRunDetail(main, runId, { admin = true, onName = null, step
     onLost: () => load(),
     onReopen: () => log.clear(),
   });
-  mount(main, detailPage({ head, sections: [stream.el, alertEl, status.el, tabsBox] }));
+  const layout = currentLayout();
+  const picture = layout && !tab && !step ? createLayoutChange(layout, { parts: header.parts, showDetails: () => tabs.show("details", { byUser: true }) }) : null;
+  const detail = detailPage({ head, sections: [stream.el, alertEl, status.el, tabsBox] });
+  mount(main, picture ? h("div", {}, picture.el, detail) : detail);
 
   const showState = (error) => {
     const key = `${runLoadKind(error)}|${error?.message ?? ""}`;
@@ -579,6 +589,7 @@ export function renderRunDetail(main, runId, { admin = true, onName = null, step
     const prev = summary;
     summary = s;
     header.update(s, { names });
+    picture?.update(s);
     showFailedOnce(tabs, s, prev);
     tabs.update(s, prev);
     if (asked !== null && s.history?.[asked]) {

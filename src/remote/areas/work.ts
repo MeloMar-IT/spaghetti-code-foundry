@@ -74,6 +74,16 @@ function showContext(d: unknown): string {
   return blocks([head, obj(x.problem).reason, sources.length > 0 && table(sources, cols("label", "class", "fresh")), omitted.length > 0 && table(omitted, cols("label", "status", "next"))]);
 }
 
+function showTestTimes(d: unknown): string {
+  const x = obj(d);
+  const t = obj(x.total);
+  const what = x.state === "available" ? `${t.files} files, ${t.tests} tests, ${t.time} s, ${t.result}` : undefined;
+  const head = `${what ? "test times" : x.state === "absent" ? "no test times" : "test times cannot be read"} · run ${x.runId}${what ? ` · ${what}` : ""}`;
+  // a name comes from a report of the tests: the server has turned its control characters into spaces
+  const rows = list(x.slowest).map((f) => ({ file: f.file, tests: f.tests, time: `${f.time} s`, result: f.result }));
+  return blocks([head, obj(x.problem).reason, rows.length > 0 && table(rows, [{ key: "file", max: 100 }, ...cols("tests", "time", "result")])]);
+}
+
 function showTranscript(d: unknown): string {
   const x = obj(d);
   const lines = list(x.events).map((e) => {
@@ -191,6 +201,7 @@ export const WORK: Cmd[] = [
   { area: "runs", action: "diff", method: "GET", path: "runs/:id/diff", args: ["id"], show: showDiff },
   { area: "runs", action: "evidence", method: "GET", path: "runs/:id/evidence", args: ["id"], show: showEvidence, help: "the evidence of a run: whether it still verifies, and the files it names with their hashes" },
   { area: "runs", action: "context", method: "GET", path: "runs/:id/context", args: ["id"], show: showContext, help: "the context sources of a run, and the ones left out with what to do about each" },
+  { area: "runs", action: "test-times", method: "GET", path: "runs/:id/test-times", args: ["id"], show: showTestTimes, help: "the slowest test files of the run's last test step, with the suite total" },
   { area: "runs", action: "issue-limit", method: "GET", path: "runs/:id/issue-limit", args: ["id"], help: "the spending limit of the run's issue: what it, its split parts and retries cost, and the limit in effect (admin only)",
     show: (d) => fields(obj(d), ["issue", "root", "spentUsd", "defaultUsd", "overrideUsd", "limitUsd", "enforced"]) },
   { area: "runs", action: "set-issue-limit", method: "PUT", path: "runs/:id/issue-limit", args: ["id"], help: "raise, set or clear (--limit null) the spending limit of the run's issue and its split parts (admin only)",

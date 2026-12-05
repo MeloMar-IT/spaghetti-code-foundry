@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { accessSync, constants, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { AGENT_STDERR_KEEP, scanSplitter } from "./output-tail.js";
 import { runProcess, type ProcessMeter, type RunPriority } from "./process.js";
 import { timedOutError, type SlotWaitWatch } from "./slot-waits.js";
 
@@ -313,6 +314,9 @@ export async function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
   // The last session id any event carried: a session that ran out of time has no result event, but can be continued.
   let sessionId: string | undefined;
   const meter = streamMeter({ onTool: o.onTool });
+  // Only the end of stderr is kept, so "no conversation found" is looked for while it arrives.
+  let lostInStderr = false;
+  const stderrCheck = scanSplitter((l) => void (lostInStderr ||= noConversation(l)));
 
   const spawned = await runProcess(bin, buildClaudeArgs(o), {
     cwd: o.cwd,
@@ -326,6 +330,10 @@ export async function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
     timeoutMs: o.timeoutMs,
     signal: o.signal,
     logFile: o.logFile,
+    keep: { stdout: 0, stderr: AGENT_STDERR_KEEP },
+    onText: (stream, text) => {
+      if (stream === "stderr") stderrCheck.write(text);
+    },
     onLine: (line) => {
       let ev: StreamEvent;
       try {
@@ -350,6 +358,7 @@ export async function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
     return { ok: false, output: "", error: msg };
   }
   const res = spawned.res;
+  stderrCheck.end();
   const measured = { ...meter.end(), ...(res.slotWait ? { slotWaitMs: res.slotWait.waitedMs } : {}) };
 
   if (res.aborted) return { ok: false, output: final?.result ?? "", error: "cancelled", ...measured };
@@ -360,7 +369,7 @@ export async function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
       ok: false,
       output: "",
       error: `claude exited with code ${res.exitCode} and no result. ${res.stderr.trim().slice(-500)}`,
-      ...(o.resumeSessionId && noConversation(res.stderr) ? { sessionLost: true } : {}),
+      ...(o.resumeSessionId && lostInStderr ? { sessionLost: true } : {}),
     };
   }
   const ok = !final.is_error && final.subtype === "success" && res.exitCode === 0;
@@ -382,6 +391,6 @@ export async function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
     cachedTokens: final.usage ? (final.usage.cache_read_input_tokens ?? 0) : undefined,
     // An API error comes back as is_error with subtype "success": show its message, not "success".
     error: ok ? undefined : final.subtype && final.subtype !== "success" ? `claude result: ${final.subtype}` : (final.result || "claude reported an error").slice(0, 300),
-    ...(!ok && o.resumeSessionId && noConversation(res.stderr, final) ? { sessionLost: true } : {}),
+    ...(!ok && o.resumeSessionId && (lostInStderr || noConversation("", final)) ? { sessionLost: true } : {}),
   };
 }

@@ -16,6 +16,8 @@ import { realpathSync } from "node:fs";
 
 const MAX_LISTED = 20;
 const MESSAGE_CHARS = 300;
+// A vitest project label before the file: `|main| `, or `main  ` once colours are removed (only before a test file).
+const PROJECT_LABEL = /^(?:\|[^|\s]+\|\s+|[\w-]+\s{2,}(?=\S+\.(?:test|spec)\.\w+))/;
 
 // Only for what is printed.
 function tidy(text) {
@@ -89,7 +91,7 @@ function dedupe(list) {
 
 const ERROR_LINE = /(Error|Exception)\b.*:|^\s*(expected|Expected|assert)\b/;
 
-/** The failing tests a test log names: vitest, jest, pytest, go, gradle and maven lines. */
+/** The failing tests a test log names: vitest (without its project label), jest, pytest, go, gradle and maven lines. */
 export function fromLog(text) {
   const lines = String(text).replace(/\u001b\[[0-9;]*[A-Za-z]/g, "").split("\n");
   const out = [];
@@ -101,7 +103,7 @@ export function fromLog(text) {
     const l = lines[i];
     let m;
     if ((m = /^\s*FAIL\s+(.+?)\s*$/.exec(l))) {
-      const name = m[1].replace(/\s*\[[^\]]*\]\s*$/, "");
+      const name = m[1].replace(PROJECT_LABEL, "").replace(/\s*\[[^\]]*\]\s*$/, "");
       let message = "";
       for (let j = i + 1; j < Math.min(lines.length, i + 9); j++) if (ERROR_LINE.test(lines[j])) { message = lines[j].trim(); break; }
       out.push({ test: tidy(name), message: tidy(message) });

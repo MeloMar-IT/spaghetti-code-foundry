@@ -6,6 +6,7 @@
 //       <run-dir>/test-report.json (vitest or jest JSON), all JUnit XML reports in the working folder (merged), or
 //       the newest vitest or jest JSON report in the working folder.
 //
+// A test-times.json of an earlier test run is removed first.
 // Without a report nothing is written or printed. A report that cannot be read prints one "test-times:" line.
 // Exit 0 always (the times never change a step's result); exit 2 on bad usage.
 import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -308,6 +309,8 @@ export function keep(marker, runDir, root = ".") {
   const target = join(runDir, "test-times.json");
   let tmp;
   try {
+    // The times of an earlier test run go first: without a usable report of this one there are none.
+    rmSync(target, { force: true });
     const found = findReport(marker, runDir, root);
     if (!found) return { written: false };
     const entries = entriesOf(found, root);

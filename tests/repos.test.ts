@@ -8,6 +8,7 @@ import { jsonFiles } from "../src/home-migrate.js";
 import { createUser, deleteUser, hashPassword } from "../src/auth/users.js";
 import { PUBLIC_KEY_RE, KeygenError } from "../src/credentials/ssh-keygen.js";
 import { addCredential, addCredentialLocked, credentialsPath, listCredentials, readSecret, removeCredential } from "../src/credentials/store.js";
+import { useDefaultKeychain } from "./helpers/default-keychain.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
 import { fakeKeygen, type FakeKeygen } from "./helpers/ssh-keygen.js";
 
@@ -387,7 +388,7 @@ describe("failures at every write", () => {
     try {
       expect(code(() => add(ANN, "acme/app", { method: "github-token", token: TOKEN }))).toBeInstanceOf(RepoHalfSaved);
     } finally {
-      delete process.env.SCF_SECURITY_BIN;
+      useDefaultKeychain();
       clearTmp();
       rmSync(dir, { recursive: true, force: true });
     }

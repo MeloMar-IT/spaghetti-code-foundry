@@ -7,7 +7,7 @@ import { redactText } from "./credentials/redact.js";
 import type { FailureNote, RunSummary } from "./engine/state.js";
 import { spentToday, spentTodayBy } from "./engine/state.js";
 import { tokenVarNames } from "./engine/isolation.js";
-import { classifyFailure, failedIndex, hideFolders, isBaselineStop, safeSentence } from "./failure.js";
+import { classifyFailure, failedIndex, hideFolders, isBaselineStop, safeSentence, settledByRule } from "./failure.js";
 import { runClaude } from "./steps/claude.js";
 
 /** The most a failure summary may cost, and the least that is worth a call. */
@@ -34,6 +34,7 @@ export function explainPrompt(run: RunSummary): string {
     "Answer with exactly two lines and nothing else:",
     "KIND: code        (the code or its tests are wrong) or  KIND: environment  (a tool, a login, the network, a setting or the machine is wrong)",
     "WHY: one plain sentence, at most 25 words, e.g. the agent could not run Gradle because Java is not installed.",
+    'A wait for a test slot that the reason marks "which did not count" is not part of the step\'s time and is never the cause.',
     "",
     `Reason: ${run.reason ?? "(none)"}`,
     `Failing step: ${rec?.id ?? "(unknown)"}`,
@@ -84,7 +85,7 @@ export interface Explained {
 
 /**
  * Asks a small model for the cause of a failed run in one sentence. Returns undefined when no call is made (switched off,
- * not a failed run, rules already know, Codex, no budget left). The model has no tools, no MCP servers and no GitHub tokens
+ * not a failed run, rules already know (a step that ran out of time too), Codex, no budget left). The model has no tools, no MCP servers and no GitHub tokens
  * and runs in an empty folder; its answer is only used as one sanitised line. Never throws.
  */
 export async function explainFailure(i: ExplainInput): Promise<Explained | undefined> {
@@ -92,6 +93,7 @@ export async function explainFailure(i: ExplainInput): Promise<Explained | undef
   if (process.env.FACTORY_NO_FAILURE_MODEL || process.env.SCF_NO_FAILURE_MODEL) return undefined;
   if (!config.failure_summary.enabled || run.status !== "failed" || i.signal?.aborted) return undefined;
   if (classifyFailure({ ...run, failureNote: undefined }).cause !== "code") return undefined;
+  if (settledByRule(run)) return undefined;
   // The tests failed before any change: the facts are known and the summary is fixed text (see failureSummary).
   if (isBaselineStop(run.history)) return undefined;
   let target: Target;

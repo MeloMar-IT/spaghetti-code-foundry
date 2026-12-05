@@ -194,7 +194,8 @@ const dir=q.get("direction")==="desc"?-1:1;l=l.slice().sort((x,y)=>dir*(((x&&x.n
       exit 0 ;;
     esac
     if [ -n "$FAKE_GH_BUG_ISSUES" ]; then printf '%s\n' "$FAKE_GH_BUG_ISSUES"
-    elif [ -f "$FAKE_GH_LOG.issues.json" ]; then node -e 'console.log(JSON.stringify(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).reverse()))' "$FAKE_GH_LOG.issues.json"
+    # Like the paged form, this one keeps only the issues that carry every label of labels=a,b, and gives at most per_page of them.
+    elif [ -f "$FAKE_GH_LOG.issues.json" ]; then node -e 'const q=new URLSearchParams(process.argv[2].slice(process.argv[2].indexOf("?")+1));const w=q.get("labels")?q.get("labels").split(","):[];console.log(JSON.stringify(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).reverse().filter(x=>w.every(n=>(x&&Array.isArray(x.labels)?x.labels:[]).some(y=>(typeof y==="string"?y:y&&y.name)===n))).slice(0,Number(q.get("per_page")||30))))' "$FAKE_GH_LOG.issues.json" "$2"
     else echo '[]'; fi
     exit 0 ;;
   # Changes the title and text of an issue of $FAKE_GH_LOG.issues.json from the JSON on stdin (404 when it is not there). $FAKE_GH_FAIL_API=update fails it.

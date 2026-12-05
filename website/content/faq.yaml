@@ -45,11 +45,19 @@
     Yes. An admin adds accounts; users see only their own work. Workspaces keep teams apart on one shared Mac: each
     team sees only its own repositories and runs, every step of its runs is sandboxed, and each workspace can have
     its own limits. See [users and roles](/how-to/users-and-roles/) and [workspaces](/guide/#workspaces).
+- q: Why is it slower than asking Claude Code or Codex myself?
+  a: |
+    It does more for each change, and it waits. The default flow plans before it codes, runs your tests at several
+    points, has Codex review the code, and merges only a version that passed. It also waits for your answers and
+    approvals, for a free test slot, for other changes to the same code, and for usage and spending limits. A direct
+    session can be quicker because you decide what to skip, and you answer at once. The Foundry is for work you do
+    not want to watch. See [why a change takes longer, and how to make it quicker](/guide/#why-a-change-takes-longer-than-asking-an-assistant-yourself).
 - q: Can I change how it looks?
   a: |
-    Yes. **Appearance** in the account menu offers five looks (Calm, Midnight, Friendly, Editorial and Bento), light
-    or dark, and a compact density. Each person picks their own. In the Simple view the look also picks the layout of
-    Today: cards, a list or tiles.
+    Yes. **Appearance** offers ten layouts, light or dark, and a compact density. **Hearth** is the default; the
+    others are Launchpad, Storyboard, Workbench, Studio, Fieldnotes, Signal, Playroom, Concierge and Atlas.
+    **Current** is the interface without a layout. There are also five looks (Calm, Midnight, Friendly, Editorial and
+    Bento): choose **My look** to use yours inside a layout. Each person picks their own.
 - q: Can I write my own pipelines?
   a: |
     Yes. Flows are YAML files you edit visually or as text, with a block library of reusable steps. Any AI assistant
