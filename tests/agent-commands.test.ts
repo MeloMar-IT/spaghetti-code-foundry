@@ -1,10 +1,24 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema, type Config } from "../src/config.js";
 import { resumeRun, runFlow } from "../src/engine/runner.js";
+import { liveLogFile } from "../src/engine/state.js";
 import { parseFlow } from "../src/flow/load.js";
+
+// Only for the tests of the Keychain guard: run.ts looks for the wrapper in this folder when it is set.
+const toolsDir = vi.hoisted(() => ({ override: undefined as string | undefined }));
+vi.mock("../src/engine/guards.js", async (original) => {
+  const real = await original<typeof import("../src/engine/guards.js")>();
+  return {
+    ...real,
+    get TOOLS_DIR() {
+      return toolsDir.override ?? real.TOOLS_DIR;
+    },
+  };
+});
 
 // Steps with allow_commands, run by the fake claude (RUN <command>) with fake image tools on the PATH. No time is waited for.
 
@@ -28,10 +42,13 @@ beforeEach(() => {
   };
   fake("magick", 'cp "$1" "$2"');
   fake("cwebp", 'cp "$1" "$3"');
+  // a fake Keychain: no test reaches the real `security`
+  fake("security", `echo "$*" >> "${join(tmp, "security.log")}"`);
   writeFileSync(join(repo, "photo.jpg"), "jpeg");
   vi.stubEnv("PATH", `${tools}${delimiter}${process.env.PATH}`);
 });
 afterEach(() => {
+  toolsDir.override = undefined;
   vi.unstubAllEnvs();
   rmSync(tmp, { recursive: true, force: true });
 });
@@ -46,6 +63,49 @@ steps:
 ${lines(prompt)}
 ${extra}${more}`;
 const start = (yaml: string) => runFlow(parseFlow(yaml), { task: "t", repo, runsDir, claudeBin, config: cfg() });
+
+describe("allow_commands: read_only", () => {
+  const readOnly = "    allow_commands: [read_only]\n";
+  const SECRET = "fake-test-value";
+  // Only the integration case below needs a real repository and a bare origin; the refusal cases need neither.
+  const gitRepo = () => {
+    const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.test", ...args], { cwd: repo, stdio: "ignore" });
+    git("init", "-q", "-b", "main");
+    git("add", ".");
+    git("commit", "-q", "-m", "first commit");
+    git("init", "-q", "--bare", join(tmp, "origin.git"));
+    git("remote", "add", "origin", join(tmp, "origin.git"));
+  };
+  beforeEach(() => {
+    writeFileSync(join(repo, "target.txt"), "keep me\n");
+    writeFileSync(join(tools, "gh"), `#!/bin/sh\necho "$1 $2" >> '${join(tmp, "gh-calls")}'\n`);
+    chmodSync(join(tools, "gh"), 0o755);
+  });
+
+  it("runs read-only git and gh checks without a denial", async () => {
+    gitRepo();
+    const s = await start(flow("RUN git log -1 --format=%s > log.txt\nRUN git ls-remote origin\nRUN gh run list", readOnly));
+    expect(s.status).toBe("succeeded");
+    expect(s.history[0]!.denied).toBeUndefined();
+    expect(readFileSync(join(repo, "log.txt"), "utf8")).toBe("first commit\n");
+    expect(readFileSync(join(tmp, "gh-calls"), "utf8")).toBe("run list\n");
+  });
+
+  it("records gate refusals without secrets and goes on without the marker", async () => {
+    const s = await start(flow(`RUN git log --output=target.txt\nRUN gh api -X POST x\nRUN gh api -H "Authorization: ${SECRET}" x`, readOnly));
+    expect(s.status).toBe("succeeded");
+    expect(s.history[0]!.denied).toEqual(["Bash: git log --output=target.txt", "Bash: gh api -X POST x", "Bash: gh api -H Authorization: *** x"]);
+    expect(JSON.stringify(s.history[0]!.denied)).not.toContain(SECRET);
+    expect(readFileSync(join(repo, "target.txt"), "utf8")).toBe("keep me\n");
+    expect(existsSync(join(tmp, "gh-calls"))).toBe(false);
+  });
+
+  it("stops on a gate refusal with the marker", async () => {
+    const s = await start(flow("RUN git log --output=x\nSAY REFUSED_COMMAND: git log --output=x", readOnly));
+    expect(s.status).toBe("stopped");
+    expect(s.reason).toContain("git log --output=x");
+  });
+});
 
 describe("allow_commands: images", () => {
   const images = "    allow_commands: [images]\n";
@@ -167,5 +227,55 @@ steps:
     expect(s.status).toBe("stopped");
     expect(s.reason).toContain("magick a b");
     expect(s.history.some((h) => h.id === "never")).toBe(false);
+  });
+});
+
+describe("Keychain commands", () => {
+  const named = ["security dump-keychain", "security find-generic-password -s x", "security find-internet-password -s h", "security delete-generic-password -s x"];
+  const all = [...named, "security -q find-generic-password -s x", "security -i", "security list-keychains"];
+  const prompt = all.map((c) => `RUN ${c}`).join("\n");
+  const securityLog = () => join(tmp, "security.log");
+
+  it("are refused even when the flow allows `security`", async () => {
+    const s = await start(flow(prompt, '    allowed_tools: [Read, "Bash(security *)"]\n'));
+    expect(s.status, s.reason).toBe("succeeded");
+    expect(s.history[0]!.denied).toEqual(named.map((c) => `Bash: ${c}`));
+    expect(readFileSync(securityLog(), "utf8")).toBe("list-keychains\n");
+  });
+
+  it("do not run in a step that allows nothing", async () => {
+    const s = await start(flow(prompt));
+    // the step keeps at most five refusals
+    expect(s.history[0]!.denied).toEqual(all.slice(0, 5).map((c) => `Bash: ${c}`));
+    expect(existsSync(securityLog())).toBe(false);
+  });
+
+  it.each(["issue-gitflow", "issue-code-daily"])("%s tells its code steps to use a fake Keychain", (name) => {
+    const f = parseFlow(readFileSync(resolve(`flows/${name}.yaml`), "utf8"));
+    const code = f.steps.flatMap((x) => (x.type === "claude" && x.allow_commands ? [x] : []));
+    expect(code.length).toBeGreaterThan(0);
+    for (const x of code) {
+      expect(x.prompt, x.id).toContain("fake Keychain");
+      expect(x.prompt, x.id).toContain("always refused");
+    }
+  });
+
+  it.each(["missing", "0644"])("a step does not start when the guard is %s", async (kind) => {
+    const dir = join(tmp, "broken-tools");
+    mkdirSync(join(dir, "agent-bin"), { recursive: true });
+    if (kind === "0644") writeFileSync(join(dir, "agent-bin", "security"), "#!/bin/sh\n", { mode: 0o644 });
+    toolsDir.override = dir;
+    // "signed in": the fake then records the arguments of every start
+    const argsFile = join(tmp, "claude-args");
+    vi.stubEnv("FAKE_CLAUDE_AUTH_FILE", join(repo, "photo.jpg"));
+    vi.stubEnv("FAKE_CLAUDE_ARGS_FILE", argsFile);
+    const s = await start(flow("WRITE started.txt x"));
+    const guard = `the Keychain guard ${join(dir, "agent-bin", "security")} is missing or not executable`;
+    expect(s.status).toBe("failed");
+    expect(s.history).toHaveLength(1);
+    expect(s.history[0]!.error).toContain(guard);
+    expect(existsSync(argsFile)).toBe(false);
+    expect(existsSync(join(repo, "started.txt"))).toBe(false);
+    expect(readFileSync(liveLogFile(s.runDir), "utf8").split(`! ${guard}`)).toHaveLength(2);
   });
 });

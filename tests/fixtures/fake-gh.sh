@@ -100,6 +100,31 @@ case "$all" in "api repos/"*"/issues/comments/"*)
   esac
   echo '{}'; exit 0 ;;
 esac
+# Release tags (queue/release-tags.ts). Tags made here are kept in $FAKE_GH_LOG.tags.json ([{name, sha, commit}]); $FAKE_GH_TAGS (JSON {name: commit})
+# are lightweight tags that exist already; $FAKE_GH_TAGS_UNLISTED (the same) exist too but the listing does not show them (made meanwhile).
+# "pr list … --json number,body,headRefName,isCrossRepository,mergedAt,mergeCommit" answers $FAKE_GH_MERGED_PRS, honouring --head, --base (an entry
+# without baseRefName has "main") and --limit. "api --paginate …/git/matching-refs/tags/<prefix>" prints "<ref> <type> <sha>" lines;
+# "api …/git/tags -X POST" logs "--- tag object <json>"; "api …/git/refs -X POST" logs "--- tag <name> <tag sha>" or fails with
+# "Reference already exists"; "api …/git/ref/tags/<name>" and "api …/git/tags/<sha>" answer from the same tags.
+TAGS_JS='const fs=require("fs"),crypto=require("crypto"),e=process.env;const [what,...a]=process.argv.slice(1);const f=e.FAKE_GH_LOG+".tags.json",objs=e.FAKE_GH_LOG+".tagobjects.json";
+const read=(p,d)=>fs.existsSync(p)?JSON.parse(fs.readFileSync(p,"utf8")):d;const env=(n)=>Object.entries(JSON.parse(e[n]||"{}")).map(([name,commit])=>({name,sha:commit,commit,type:"commit"}));
+const made=read(f,[]).map(t=>({...t,type:"tag"}));const die=(m)=>{console.error(m);process.exit(1)};const nf=()=>die("gh: Not Found (HTTP 404)");const body=()=>JSON.parse(fs.readFileSync(0,"utf8"));
+const opt=(n)=>{const i=a.indexOf(n);return i<0?undefined:a[i+1]};
+if(what==="prs"){const l=JSON.parse(e.FAKE_GH_MERGED_PRS||"[]").filter(p=>p.headRefName===opt("--head")&&(p.baseRefName||"main")===opt("--base"));console.log(JSON.stringify(l.slice(0,Number(opt("--limit")||30))))}
+if(what==="list"){const prefix=decodeURIComponent(a[0]);for(const t of [...env("FAKE_GH_TAGS"),...made])if(t.name.startsWith(prefix))console.log("refs/tags/"+t.name+" "+t.type+" "+t.sha)}
+if(what==="object"){const j=body();fs.appendFileSync(e.FAKE_GH_LOG,"--- tag object "+JSON.stringify(j)+"\n");const sha=crypto.createHash("sha1").update(j.tag+j.object).digest("hex");const m=read(objs,{});m[sha]=j.object;fs.writeFileSync(objs,JSON.stringify(m));console.log(JSON.stringify({sha}))}
+if(what==="ref"){const j=body();const name=j.ref.replace("refs/tags/","");if([...env("FAKE_GH_TAGS"),...env("FAKE_GH_TAGS_UNLISTED"),...made].some(t=>t.name===name))die("gh: Reference already exists (HTTP 422)");
+ const l=read(f,[]);l.push({name,sha:j.sha,commit:read(objs,{})[j.sha]});fs.writeFileSync(f,JSON.stringify(l));fs.appendFileSync(e.FAKE_GH_LOG,"--- tag "+name+" "+j.sha+"\n");console.log(JSON.stringify({ref:j.ref,object:{sha:j.sha,type:"tag"}}))}
+if(what==="get"){const t=[...env("FAKE_GH_TAGS"),...env("FAKE_GH_TAGS_UNLISTED"),...made].find(x=>x.name===a[0]);if(!t)nf();console.log(JSON.stringify({ref:"refs/tags/"+t.name,object:{sha:t.sha,type:t.type}}))}
+if(what==="tag"){const t=made.find(x=>x.sha===a[0]);if(!t)nf();console.log(JSON.stringify({sha:t.sha,tag:t.name,object:{sha:t.commit,type:"commit"}}))}'
+case "$all" in
+  "pr list "*"--json number,body,headRefName,isCrossRepository,mergedAt,mergeCommit") node -e "$TAGS_JS" prs "$@"; exit $? ;;
+  "api --paginate repos/"*"/git/matching-refs/tags/"*) p=${3#*/git/matching-refs/tags/}; node -e "$TAGS_JS" list "$p"; exit $? ;;
+  "api repos/"*"/git/tags -X POST --input -") node -e "$TAGS_JS" object; exit $? ;;
+  "api repos/"*"/git/refs -X POST --input -") node -e "$TAGS_JS" ref; exit $? ;;
+  "api repos/"*"/git/ref/tags/"*) node -e "$TAGS_JS" get "${2#*/git/ref/tags/}"; exit $? ;;
+  "api repos/"*"/git/tags/"*) node -e "$TAGS_JS" tag "${2#*/git/tags/}"; exit $? ;;
+esac
 # The look-ups of Ask Foundry (their own field lists and paths; nothing else is changed by these):
 # $FAKE_GH_LOOKUP_PULLS (JSON {"owner/name#n": <a pr list entry>}): "api repos/R/pulls/n --method GET" answers that pull request, and a
 #   "pr list --head B" finds it by its branch too, although it is not in $FAKE_GH_LOOKUP_PRS (the newest 100 of the list).
@@ -257,7 +282,12 @@ case "$1 $2" in
 esac
 # GitHub Actions (src/ci-watch.ts): "api repos/R/actions/runs?branch=B…" answers from $FAKE_GH_ACTION_RUNS (JSON {"branch": [runs]}), else no runs;
 # ".../actions/runs/<id>/jobs" answers $FAKE_GH_ACTION_JOBS (default {"jobs":[]}); ".../actions/jobs/<id>/logs" prints $FAKE_GH_JOB_LOG, else 404.
+# "api repos/R/actions/workflows/<file>/runs?…&per_page=N&page=P" (src/monitor/incident-check.ts) answers page P from $FAKE_GH_WORKFLOW_RUNS
+# (JSON {"<file>": [runs, newest first]}), else no runs.
 case "$1 $2" in
+  "api repos/"*"/actions/workflows/"*"/runs?"*)
+    if [ -z "${FAKE_GH_WORKFLOW_RUNS:-}" ]; then echo '{"total_count":0,"workflow_runs":[]}'; exit 0; fi
+    node -e 'const [p,s]=process.argv[1].split("?");const q=new URLSearchParams(s);const f=p.split("workflows/")[1].split("/")[0];const l=JSON.parse(process.env.FAKE_GH_WORKFLOW_RUNS)[f]||[];const n=+q.get("per_page")||30;const i=((+q.get("page")||1)-1)*n;console.log(JSON.stringify({total_count:l.length,workflow_runs:l.slice(i,i+n)}))' "$2"; exit $? ;;
   "api repos/"*"/actions/runs?"*)
     if [ -z "${FAKE_GH_ACTION_RUNS:-}" ]; then echo '{"total_count":0,"workflow_runs":[]}'; exit 0; fi
     node -e 'const b=new URLSearchParams(process.argv[1].split("?")[1]).get("branch");const l=JSON.parse(process.env.FAKE_GH_ACTION_RUNS)[b]||[];console.log(JSON.stringify({total_count:l.length,workflow_runs:l}))' "$2"; exit $? ;;

@@ -5,10 +5,10 @@ export const isRepairClass = (x: unknown): x is RepairClass => x === "auto" || x
 
 /** The rule in two sentences, for the app and the user guide. */
 export const REPAIR_RULE =
-  "The Foundry fixes a problem alone when the fix can be undone and touches only its own work. It asks you first for governance, security, secrets, force pushes, deleting data, merging or releasing to main, spending limits and turning a check off, except where you already agreed by turning on Hotfixes, the daily release or automatic demotion.";
+  "The Foundry fixes a problem alone when the fix can be undone and touches only its own work. It asks you first for governance, security, secrets, force pushes, deleting data, merging or releasing to main, spending limits and turning a check off, except where you already agreed by turning on Hotfixes, the daily release or automatic demotion. One exception to secrets and to rewriting commits: values shaped like secrets, only in test files of commits that are not pushed yet, are replaced by fake ones, once per run.";
 
 /** The names of the automatic repairs; each one writes a line to the repair log (repair-log.ts). */
-export const REPAIR_NAMES = ["retry-after-time-limit", "bug-story", "lower-autonomy", "start-service", "restart-wedged-server", "safe-restart", "correct-labels", "completed-dependency", "memory-restart", "hotfix-merge", "rerun-detectors", "retry-load-sensitive-test", "unread-dependency", "ci-bug-story", "close-bot-pr"] as const;
+export const REPAIR_NAMES = ["retry-after-time-limit", "bug-story", "lower-autonomy", "start-service", "restart-wedged-server", "safe-restart", "correct-labels", "completed-dependency", "memory-restart", "hotfix-merge", "rerun-detectors", "retry-load-sensitive-test", "unread-dependency", "ci-bug-story", "test-values-faked", "close-bot-pr"] as const;
 export type RepairName = (typeof REPAIR_NAMES)[number];
 
 export interface Repair { name: RepairName; repair: RepairClass; description: string; where: string }
@@ -29,6 +29,7 @@ export const REPAIRS: readonly Repair[] = [
   { name: "retry-load-sensitive-test", repair: "auto", where: "src/self-tests.ts", description: "In a self-update, a failed test file runs again on its own, and a load-sensitive one does not fail the update." },
   { name: "unread-dependency", repair: "auto", where: "src/queue/cross-deps.ts", description: "A dependency on an issue of another repository that cannot be read, but is known to be closed, counts as done." },
   { name: "ci-bug-story", repair: "auto", where: "src/ci-watch.ts", description: "A GitHub CI workflow that fails twice in a row on develop or main gets one bug story, closed again when it is green." },
+  { name: "test-values-faked", repair: "auto", where: "tools/secret-scan", description: "When the push scan blocks a run only for values in test files of commits not pushed yet, they are replaced by fake ones and pushed again, once per run." },
   { name: "close-bot-pr", repair: "auto", where: "src/bot-prs.ts", description: "A pull request of a dependency-update bot is closed and its branch deleted, in a repository set to close them." },
 ];
 

@@ -2,7 +2,8 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isLocalRepoName } from "../auth/local-name.js";
 import { botPrAsks, botPrsResolved } from "../bot-prs.js";
-import { ciWatchFile, mainReds } from "../ci-watch.js";
+import { ciReds, ciWatchFile, mainReds, readCi } from "../ci-watch.js";
+import { liveReds, redBranchOf, redFile } from "../red-base.js";
 import type { Config, WatcherConfig } from "../config.js";
 import { selfBuild, selfContains } from "../engine/guards.js";
 import { flowDir, parseFlow } from "../flow/load.js";
@@ -197,20 +198,24 @@ export class WatcherManager {
     // Bug stories to a connected repository are written with that repository's own sign-in, not the host's.
     const identity = cfg.reportRepoId ? this.repoIdentity(cfg.reportRepoId) : undefined;
     const reporter = this.makeReporter(cfg.id, (m) => monitor.act(m));
+    // Only repositories that are still watched: an old red state of another one would stay forever.
+    const ofWatched = <T extends { repo: string }>(list: T[]): T[] => {
+      const names = this.watchedRepos();
+      return list.filter((r) => names.has(r.repo.toLowerCase()));
+    };
     const monitor = new Monitor(cfg, {
       scheduler: this.o.scheduler,
       watchers: () => this.tracked().map(({ watcher, status, issues }) => ({ cfg: watcher, status, issues })),
       restart: this.o.restart,
       needsYou: this.o.needsYou,
-      // Only repositories that are still watched: an old red state of another one would stay forever.
-      ciWatch: () => {
-        const watched = this.watchedRepos();
-        return mainReds(ciWatchFile(this.o.runsDir)).filter((r) => watched.has(r.repo.toLowerCase()));
+      ciWatch: () => ofWatched(mainReds(ciWatchFile(this.o.runsDir))),
+      incidents: {
+        baseReds: () => ofWatched(liveReds(redFile(this.o.runsDir))),
+        ciReds: () => ofWatched(ciReds(ciWatchFile(this.o.runsDir))),
+        developBranch: (repo) => readCi(ciWatchFile(this.o.runsDir), repo)?.develop ?? redBranchOf(redFile(this.o.runsDir), repo),
+        releaseRepo: () => this.o.config().self_update.repo,
       },
-      botPrs: () => {
-        const watched = this.watchedRepos();
-        return botPrAsks(ciWatchFile(this.o.runsDir)).filter((r) => watched.has(r.repo.toLowerCase()));
-      },
+      botPrs: () => ofWatched(botPrAsks(ciWatchFile(this.o.runsDir))),
       botPrsResolved: () => botPrsResolved(ciWatchFile(this.o.runsDir)),
       thresholds: () => this.o.config().monitor,
       autoDemote: () => this.o.config().governance.auto_demote,

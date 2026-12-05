@@ -1,7 +1,7 @@
 import { auditAction, type EventAction } from "../auth/audit.js";
 import type { User } from "../auth/users.js";
 import type { WatcherConfig } from "../config.js";
-import { canWrite, commentsAfter, ghActsAsApp, ghLogin, isBot, mayWrite, repoPermission, withGhEnv } from "../github.js";
+import { canWrite, commentsAfter, ghActsAsApp, ghLogin, isBot, mayWrite, repoPermission, withGhEnv, type Comment } from "../github.js";
 import { createHash } from "node:crypto";
 import { isLocalRepoName, isStoryRepoName, storeFor } from "../stories/store.js";
 import { StoryCommitError } from "../stories/local-store.js";
@@ -124,8 +124,22 @@ async function asRepo<T>(ctx: ApiContext, watcherId: string | undefined, fn: () 
   return withGhEnv(session, fn);
 }
 
+/** The comments that answer the question comment `c`. Answers that cannot help an owner_action (idleAnswers) do not count: the watcher does not count them either. */
+export function answersSince(kind: string, c: Comment, list: Comment[]): Comment[] {
+  const idle = kind === "owner_action" ? idleAnswers(list) : [];
+  return commentsAfter(list, (x) => x === c).filter((x) => !idle.includes(x));
+}
+
+/** Why an answer cannot do an owner_action: it only takes the recommendation while files are needed. */
+export function recommendationRefusal(kind: string, question: string, answer: string): string | undefined {
+  if (kind !== "owner_action" || !takesRecommendationOnly(answer)) return undefined;
+  const files = filesToCheck({ actions: ownerActions(question), questions: countQuestions(question) });
+  if (!files.length) return undefined;
+  return `going with the recommendation cannot do this: put ${files.map((f) => `\`${f}\``).join(", ")} on the branch (commit it), and it goes on by itself`;
+}
+
 /** Reads the issue and finds the Foundry's comment. Only comments by the account the Foundry posts as count: the marker alone can be copied by anyone. */
-async function foundryComment(repo: string, issue: number, kind: string, runId?: string) {
+export async function foundryComment(repo: string, issue: number, kind: string, runId?: string) {
   let comments;
   if (isLocalRepoName(repo)) {
     let list;
@@ -221,9 +235,10 @@ export async function turnAct(ctx: ApiContext, user: Pick<User, "id" | "name">, 
 
   const g = guardsOf(ctx);
   if (g.busy.has(item.key)) throw new HttpError(409, "this is already being done — look again in a moment");
-  // A retry_hint holds the story for Ask Foundry too: one retry of a story at a time, whichever entry point it comes from.
-  const releaseRetry = req.action === "retry_hint" ? claimRetry(ctx, repo, issue) : undefined;
-  if (req.action === "retry_hint" && !releaseRetry) throw new HttpError(409, "this is already being done — look again in a moment");
+  // A retry_hint or an answer holds the story for Ask Foundry too: one of these per story at a time, whichever entry point it comes from.
+  const claims = req.action === "retry_hint" || req.action === "answer" || req.action === "defaults";
+  const releaseStory = claims ? claimRetry(ctx, repo, issue) : undefined;
+  if (claims && !releaseStory) throw new HttpError(409, "this is already being done — look again in a moment");
   g.busy.add(item.key);
   /** The action is applied: "Done — continuing", the log and audit lines, and the watcher's check. */
   const finish = () => {
@@ -260,15 +275,9 @@ export async function turnAct(ctx: ApiContext, user: Pick<User, "id" | "name">, 
         const { c, list } = await foundryComment(repo, issue, item.next.kind, item.next.runId);
         const approval = item.next.kind === "approve_plan" || item.next.kind === "approve_split" || item.next.kind === "approval";
         if (req.digest !== commentDigest(c)) throw new HttpError(409, "the comment on the issue changed since you opened it — look at it again");
-        // Answers that cannot help an owner_action (idleAnswers) leave the question open: the watcher does not count them either.
-        const idle = item.next.kind === "owner_action" ? idleAnswers(list) : [];
-        let later = commentsAfter(list, (x) => x === c).filter((x) => !idle.includes(x));
-        if (item.next.kind === "owner_action" && req.action === "answer" && takesRecommendationOnly(body)) {
-          const files = filesToCheck({ actions: ownerActions(c.body), questions: countQuestions(c.body) });
-          if (files.length) {
-            throw new HttpError(409, `going with the recommendation cannot do this: put ${files.map((f) => `\`${f}\``).join(", ")} on the branch (commit it), and it goes on by itself`);
-          }
-        }
+        let later = answersSince(item.next.kind, c, list);
+        const idleOnly = req.action === "answer" ? recommendationRefusal(item.next.kind, c.body, body) : undefined;
+        if (idleOnly) throw new HttpError(409, idleOnly);
         if (approval && !local) {
           // Like the watcher: a /approve or /reject only counts from someone with write access (the app's own comment: gh says it is its own).
           later = later.filter((x) => /^\s*\/(approve|reject)\b/im.test(x.body));
@@ -344,7 +353,7 @@ export async function turnAct(ctx: ApiContext, user: Pick<User, "id" | "name">, 
     finish();
   } finally {
     g.busy.delete(item.key);
-    releaseRetry?.();
+    releaseStory?.();
   }
 }
 

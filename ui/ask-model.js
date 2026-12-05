@@ -581,7 +581,7 @@ export function planOf(reply, role = "user", done = [], { simple = false } = {})
 // ---- reviewing a change: the preview, the confirmation and what was read back ------------------------
 
 /** The title of each action (ACTIONS in src/help/contract.ts; a test keeps them equal). */
-export const ACTION_TITLES = { "resume-run": "Resume the run", "cancel-run": "Cancel the run", "resume-from-step": "Resume the run from a step", "restart-story": "Restart the change", "go-story": "Give the change the go", "retry-hint": "Retry the change with a hint", "file-story": "File the draft as a new change" };
+export const ACTION_TITLES = { "resume-run": "Resume the run", "cancel-run": "Cancel the run", "resume-from-step": "Resume the run from a step", "restart-story": "Restart the change", "go-story": "Give the change the go", "retry-hint": "Retry the change with a hint", "answer-question": "Answer the question of the change", "file-story": "File the draft as a new change" };
 /** What an action is about, in a few words: the run, the story or the repository; "" when it names none. */
 export function aboutLabel(about) {
   if (about?.kind === "run") return str(about.id) ? `run ${str(about.id)}` : "";
@@ -613,6 +613,14 @@ export function previewRows(preview) {
         { label: "Text", text: said(p.filed?.body), pre: true },
       ]
     : [];
+  // the comment exactly as it is sent
+  const posted = p.action === "answer-question"
+    ? [
+        { label: "Repository", text: said(p.posted?.repo) },
+        { label: "Change", text: p.posted?.repo && p.posted?.issue ? `${p.posted.repo}#${p.posted.issue}` : UNSAID },
+        { label: "Comment", text: said(p.posted?.body), pre: true },
+      ]
+    : [];
   return [
     { label: "Action", text: action },
     { label: "Now", text: words(p.now) },
@@ -623,6 +631,7 @@ export function previewRows(preview) {
     // the person's own text, as the server echoed it: no word of it is changed
     ...(typed && typeof p.text === "string" && p.text ? [{ label: typed.row, text: p.text }] : []),
     ...filed,
+    ...posted,
   ];
 }
 export const previewDanger = (p) => p?.impactLevel === "high";
@@ -633,8 +642,12 @@ export const REVIEW_TEXT = {
   note: "You can confirm this once, within 5 minutes. The server checks everything again when you confirm.",
   confirm: "Confirm the change",
 };
-/** The words of the dialog for this preview: a filing is confirmed with "File it". */
-export const reviewTextFor = (preview) => (preview?.action === "file-story" ? { ...REVIEW_TEXT, confirm: "File it" } : REVIEW_TEXT);
+/** The words of the dialog for this preview: a filing is confirmed with "File it", an answer with "Run it". */
+export const reviewTextFor = (preview) => {
+  if (preview?.action === "file-story") return { ...REVIEW_TEXT, confirm: "File it" };
+  if (preview?.action !== "answer-question") return REVIEW_TEXT;
+  return { ...REVIEW_TEXT, confirm: "Run it", note: "Nothing is posted until you press Run it. You can press it once, within 5 minutes. The server checks everything again first." };
+};
 /** The page of a filed story on GitHub; null for a local project and for a name that is not plainly `owner/name`. */
 function filedLink(about) {
   const repo = str(about?.repo);
@@ -659,6 +672,14 @@ export const TEXT_ASKS = {
     label: "Hint",
     row: "Your hint",
     confirm: "Show the change",
+    max: 60_000,
+  },
+  "answer-question": {
+    title: "Write your answer",
+    intro: "Your answer is posted on the change as a comment signed with your name. Nothing has changed yet.",
+    label: "Answer",
+    row: "Your answer",
+    confirm: "Show the comment",
     max: 60_000,
   },
 };

@@ -67,6 +67,7 @@ describe("the Ask Foundry contract", () => {
       ["restart-story", "reversible", true, ["admin", "user"]],
       ["go-story", "reversible", true, ["admin", "user"]],
       ["retry-hint", "reversible", true, ["admin", "user"]],
+      ["answer-question", "reversible", true, ["admin", "user"]],
       ["file-story", "reversible", true, ["admin", "user"]],
     ]);
     expect(actionAllowed("admin", "resume-from-step")).toBe(true);
@@ -253,6 +254,7 @@ describe("what a normal user never sees", () => {
       { id: "restart-story", title: "Restart the change" },
       { id: "go-story", title: "Give the change the go" },
       { id: "retry-hint", title: "Retry the change with a hint" },
+      { id: "answer-question", title: "Answer the question of the change" },
       { id: "file-story", title: "File the draft as a new change" },
     ]);
     expect(contractFor("admin").pages.length).toBe(NAV_PAGES.length);
@@ -435,7 +437,11 @@ describe("binding an action", () => {
     const kept = check([act({ id: "retry-hint", text: "MODEL", hint: "MODEL" })], { targets: { S1: story } }).reply.actions;
     expect(kept).toHaveLength(1);
     expect(JSON.stringify(kept)).not.toContain("MODEL");
-    for (const id of ["restart-story", "go-story", "retry-hint"]) {
+    // nor the answer
+    const answered = check([act({ id: "answer-question", text: "MODEL", answer: "MODEL" })], { targets: { S1: story } }).reply.actions;
+    expect(answered).toHaveLength(1);
+    expect(JSON.stringify(answered)).not.toContain("MODEL");
+    for (const id of ["restart-story", "go-story", "retry-hint", "answer-question"]) {
       const of = (targets: Record<string, unknown>, over: Record<string, unknown> = {}) => check([act({ id })], { targets, ...over }).reply.actions;
       expect(of({ S1: story })).toMatchObject([{ id, about: story }]);
       expect(of({ S1: [run, story] })).toMatchObject([{ id, about: story }]);

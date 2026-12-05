@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, delimiter, join } from "node:path";
 import { stepAfterPaths } from "./step-facts.js";
+import { clearRiskyAttempt, hasRiskyEnd, recoverRiskyStep, removeRiskyReport } from "./risky-step.js";
 import { gitflowRefusal, upgradeGitflowSteps } from "./gitflow-upgrade.js";
 import { listAllRepos } from "../auth/repos.js";
 import { decideTechnicalFor, skillLibraryFor, type RepoSettings } from "../auth/repo-settings.js";
@@ -439,6 +440,14 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   const evidence = runRecorder(summary);
   evidence.queued(opts.queuedAt);
   evidence.resumed(from, opts.actor ?? SYSTEM_ACTOR);
+  // a risky check that the end of its process cut off: its record and its end event are finished before any step runs (#1128)
+  const pending = recoverRiskyStep(summary);
+  if (pending) {
+    if (pending.fresh) saveResumedRun(summary);
+    removeRiskyReport(summary.runDir); // the record already holds what the report said
+    if (!hasRiskyEnd(summary.runDir, pending.rec)) evidence.stepEnded(pending.rec);
+  }
+  clearRiskyAttempt(summary.runDir);
   const resumeLog = liveLog(summary, opts);
   const gone = opts.driver?.tookOver;
   if (gone) resumeLog(`! took over the run of process ${gone.pid} (since ${gone.startedAt}): that process is gone`);

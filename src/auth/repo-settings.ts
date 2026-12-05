@@ -4,7 +4,7 @@ import { githubNameOf, RepoError } from "./repo-url.js";
 
 /**
  * Per-repository settings an admin sets. They are stored and shown, and runs do not use them yet. The exceptions are
- * `pushRemote` (a local repository only: the engine passes it to steps as `$FACTORY_LOCAL_PUSH`), `release_tag` (a local repository only for now: `$FACTORY_RELEASE_TAG`, read by `tools/release-tag`), `questions` (the engine passes `questions.decide_technical` to every step as `$FACTORY_DECIDE_TECHNICAL`) and
+ * `pushRemote` (a local repository only: the engine passes it to steps as `$FACTORY_LOCAL_PUSH`), `release_tag` (a local repository: `$FACTORY_RELEASE_TAG`, read by `tools/release-tag`; a GitHub repository: the tags of its schedule watchers, see queue/release-tags.ts), `questions` (the engine passes `questions.decide_technical` to every step as `$FACTORY_DECIDE_TECHNICAL`) and
  * `releaseRecipe`: `tools/release-build` reads it through `findReleaseRecipe` in `src/release/recipe.ts` when the commit has
  * no `.factory/release-build.yaml`. `kind: "skill-library"` marks a repository the skill-write flow may publish to: `skillLibraryFor`
  * decides it for a run (src/engine/runner.ts), and it allows the second push to a protected branch (see guards.ts). `services: "none"` closes the

@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { accessSync, constants, mkdirSync, statSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { isTimedOut, SIGN_IN_REASON } from "../errors.js";
 import { noteSignInError } from "../auth/ai-sign-in.js";
@@ -35,6 +35,7 @@ import { boundAgentPrompt, boundEnv, classifyBound, stepTypesOf, UntrustedRefusa
 import { GuardError } from "../help/guard.js";
 import { CODEX_PUSH_BLOCKED_LINE, codexHomeId, codexIsolationLine, codexIsolationMode, codexLoginReturnLine, codexResumeRefusal, personalCodexDir, prepareCleanCodex, type CleanCodex, type CodexIsolation } from "./codex-home.js";
 import { discoverJavaHome, javaStandIn } from "./java-gate.js";
+import { quickTestEnv, stepQuickTests, type AgentQuickTests } from "./quick-tests.js";
 import { agentHomeEnv, agentKeyNames, codexKeyEnv, dropLoginVars, missingAgentKey, noAgentKey } from "./boxed.js";
 import { BUILTIN_PROVIDERS, claudeProviderEnv, fallbackTargets, formatSpec, isAuthError, isSignInError, isLimitError, isQuotaError, isTransientError, LOCAL_KINDS, providerKeyVars, resolveTarget, stepRoute, type Target } from "./targets.js";
 import { stepOverride, type Override } from "../analyst/overrides.js";
@@ -128,11 +129,17 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
     // Test runs the agent starts itself go through the machine's test slots, at low priority (tools/agent-bin). A boxed step cannot write the slots folder, except a team's step: its profile opens the slots.
     let slotWaits: SlotWaitWatch | undefined;
     if (!boxed || held) {
+      // without the `security` wrapper no agent starts; no other try can change that
+      const guard = keychainGuardProblem();
+      if (guard) {
+        engine.log(`    ! ${guard}`);
+        return { ok: false, output: guard, error: guard, final: true };
+      }
       // allow_commands: image wrappers first on the PATH (they are made for this try only), and extra permission rules
       commands = stepCommands(step, { runDir: engine.summary.runDir, workdir: engine.summary.workdir!, path: env.PATH ?? process.env.PATH, declaredProfile: engine.toolProfile !== undefined, attempt: scope.visits[step.id] ?? 1 });
       if (commands.log) engine.log(commands.log);
       // the Java stand-in of a team's run is made by the server in a folder the step only reads
-      env = { ...env, ...testGateEnv(env.PATH ?? process.env.PATH, engine.summary.runDir, env.JAVA_HOME, held ? workspaceJavaDir(engine.summary.workspace!) : undefined) };
+      env = { ...env, ...testGateEnv(env.PATH ?? process.env.PATH, engine.summary.runDir, env.JAVA_HOME, held ? workspaceJavaDir(engine.summary.workspace!) : undefined, stepQuickTests(scope, step.id, engine.summary.runDir, engine.summary.workdir!)) };
       if (commands.binDir) env.PATH = [commands.binDir, ...(env.PATH ?? "").split(delimiter).filter((p) => p && p !== commands!.binDir)].join(delimiter);
       // The waits for a slot are recorded in a folder of this try, so the time limit can leave them out. A read-only Codex session cannot write it.
       slotWaits = slotWaitsRecordable(t.agent, gate.mapping.codexSandbox) ? slotWaitsFor(engine, logFile) : undefined;
@@ -768,14 +775,29 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
   }
 }
 
+/** Why the `security` wrapper of tools/agent-bin cannot guard the Keychain, or undefined when it can. Changes nothing. */
+export function keychainGuardProblem(bin: string = join(TOOLS_DIR, "agent-bin")): string | undefined {
+  const file = join(bin, "security");
+  try {
+    if (statSync(file).isFile()) {
+      accessSync(file, constants.X_OK);
+      return undefined;
+    }
+  } catch {
+    // missing or not executable
+  }
+  return `the Keychain guard ${file} is missing or not executable: reinstall the Foundry or run npm run build`;
+}
+
 /**
  * The environment of the test gate of agent steps: tools/agent-bin first on the PATH and the machine's slots folder
  * (next to `runs/`, where the test steps of a flow take theirs). The gate sends test commands through tools/test-slot.
+ * `quick` says whether the gate may run the quick tests instead of a full run (see quick-tests.ts).
  */
-export function testGateEnv(path: string | undefined, runDir: string, javaHome?: string, standInDir?: string): Record<string, string> {
+export function testGateEnv(path: string | undefined, runDir: string, javaHome?: string, standInDir?: string, quick?: AgentQuickTests): Record<string, string> {
   const bin = join(TOOLS_DIR, "agent-bin");
   const rest = (path ?? "").split(delimiter).filter((p) => p && p !== bin);
-  const env: Record<string, string> = { PATH: [bin, ...rest].join(delimiter), FACTORY_TEST_SLOTS_DIR: join(runDir, "..", "..", "test-slots") };
+  const env: Record<string, string> = { PATH: [bin, ...rest].join(delimiter), FACTORY_TEST_SLOTS_DIR: join(runDir, "..", "..", "test-slots"), ...quickTestEnv(quick) };
   // A wrapper started by its path (./gradlew, ./mvnw) ends in $JAVA_HOME/bin/java: JAVA_HOME becomes a stand-in JDK whose
   // java goes through the gate (the JDK the wrapper would find itself, when JAVA_HOME is not set). Without one: the PATH only.
   const home = javaHome || discoverJavaHome(path);

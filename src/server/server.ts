@@ -48,6 +48,7 @@ import { governorRoutes } from "./api-governor.js";
 import { healthRoutes } from "./health.js";
 import type { UpdateView } from "../self-update.js";
 import type { SupervisorView } from "../supervise.js";
+import type { StartStage } from "../start-progress.js";
 import { boardRoutes } from "./board.js";
 import { searchRoutes } from "./search.js";
 import { TurnNotifier } from "./notifier.js";
@@ -176,6 +177,8 @@ export interface ServerOptions {
   onStage?: (stage: WarmUpStage) => void;
   /** Test hook: the probe of the AI sign-in. */
   signInProbe?: NonNullable<Parameters<typeof probeAiSignIn>[0]>["probe"];
+  /** Called at each start-up stage, so a supervisor can see that the start goes on. */
+  onStartStage?: (stage: StartStage) => void;
 }
 
 export interface ApiContext {
@@ -319,6 +322,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   const listen = config.server.listen;
   // Plugins load once, in order, before the queue and the watchers exist. A failure stops the start.
   let plugins: PluginRegistry;
+  opts.onStartStage?.("plugins");
   try {
     plugins = await loadPlugins(config.plugins, {
       blockedDirs: pluginBlockedDirs(opts.runsDir, process.env.FACTORY_HOME ?? FACTORY_HOME, opts.repo),
@@ -351,6 +355,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     renewBusy(config.governor.busy_runs);
     // a deploy key that a crash left in a run folder is removed now, not only when the run is resumed
     const swept = { removed: 0, failed: 0 };
+    opts.onStartStage?.("sweep");
     for (const dir of allRunsDirs(opts.runsDir)) {
       const part = sweepSignInDirs(dir);
       swept.removed += part.removed;
@@ -366,7 +371,11 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   // The run index is built in the background and refreshed every few seconds. Tests set FACTORY_RUN_INDEX_SYNC=1: every read looks at the files.
   // Before the queue exists: restored jobs must not start before a missing AI sign-in is known. The probe has a time limit and never throws.
   const probeSignIn = () => probeAiSignIn({ claudeBin: opts.claudeBin, probe: opts.signInProbe });
-  if (!warming) await probeSignIn(); // a warm-up start asks in begin()
+  if (!warming) {
+    opts.onStartStage?.("sign-in");
+    await probeSignIn(); // a warm-up start asks in begin()
+  }
+  opts.onStartStage?.("index");
   const runIndex = new RunIndex(opts.runsDir, { live: process.env.FACTORY_RUN_INDEX_SYNC !== "1" });
   loaded.runIndex = runIndex;
   if (!warming) runIndex.start();
@@ -450,6 +459,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     if (warming || opts.watchers === false || ctx.restart?.why === "data_folder") return void refreshStored();
     watchers.sync();
   };
+  opts.onStartStage?.("watchers");
   const watchers = new WatcherManager({ scheduler, runsDir: opts.runsDir, repo: opts.repo, config: () => effective, areaWait, log, serverLog: ring.lines, restart: () => ctx.restart, hold: () => !!ctx.startHeld,
     // Read on every monitor check; files only. It must never throw into the monitor, not even before ctx exists.
     needsYou: () => { try { return listedIssues(turnFor(ctx).all); } catch { return undefined; } },
@@ -666,6 +676,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     // started with port 0, the system picked the port: the cookie name, the host check and the URL use the real one
     opts.port = (server.address() as AddressInfo).port;
   };
+  opts.onStartStage?.("listen");
   await listenOn(opts.port);
   stage("listening");
   // Runs of older versions have no owner. The first admin takes them: now, and again later, since the admin may be

@@ -10,6 +10,8 @@ steps:
       Write or extend automated tests that cover the current changes (see `git diff`)
       and the task below. Use the project's existing test framework and conventions.
       Cover edge cases. Do not change production code.
+      Test data never uses values shaped like secrets (webhooks, tokens, keys): use only
+      `https://example.invalid/...` or clearly fake placeholders.
 
       Task: {{task}}
       {{steps.pull_ticket.output}}

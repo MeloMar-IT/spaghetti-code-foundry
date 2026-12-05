@@ -1,5 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { getRepo } from "../auth/repos.js";
 import { watcherOwner } from "../auth/run-owner.js";
 import type { WatcherConfig } from "../config.js";
 import { isTimeLimitNote, retryComment, retryNoteMarker } from "../engine/auto-retry.js";
@@ -25,7 +26,8 @@ import { RELEASE_BUILD_FLOW, RELEASE_BUILD_SUBMISSION_VAR, RELEASE_BUILD_VAR } f
 import { effectiveVars } from "../engine/runner.js";
 import { closedDependencies, DEPS_MARK, dependencies, foundryDependsOn, openDependencies, type DoneRule } from "./deps.js";
 import { dependencyCountedDone, labelCorrected, recordRepair, unreadDependencyCountedDone } from "../monitor/repair-log.js";
-import { checkReleaseBuild, inOrder, mainBranchOf, readMain, releaseCheckEvery } from "./release-trigger.js";
+import { checkReleaseTags, releaseTagOf, type ReleaseTagEvent } from "./release-tags.js";
+import { checkReleaseBuild,inOrder, mainBranchOf, readMain, releaseCheckEvery } from "./release-trigger.js";
 import { dockerApiProblem, dockerApiStateFile, fileDockerApiStories } from "../test-env-story.js";
 import { NO_STORY_AUTONOMY, NO_STORY_HOTFIX, checkRed, greenOf, labelNames as issueLabelNames, readBaseStop, readCommits, redBaseFacts, redComment, redFile, redLine, readRed, runBody, writeRed, stoppedOnRed, storyHeld, judgeStops, type BaseGreen, type BaseStop, type RedResult } from "../red-base.js";
 import { hotfixState } from "../engine/guards.js";
@@ -353,6 +355,8 @@ export class Watcher {
   /** /overrule: comment keys whose ack or note is being posted right now (a given-up check may still be posting). */
   private overruleInFlight = new Set<string>();
   private kickAgain = false;
+  /** The last problem of the release tags, so the same one is said once. */
+  private tagProblem?: string;
   private setupDone = false;
   private stopped = false;
   /** Stopped for good (changed or removed): a check that is still running starts nothing more. */
@@ -872,7 +876,57 @@ export class Watcher {
 
   private async tickSchedule(token: number) {
     await this.tickChore();
+    if (!this.access.local) await this.tickReleaseTags(token);
     if (this.cfg.release_build) await this.tickReleaseBuild(token);
+  }
+
+  /** The branch release pull requests come from: the flow's develop_branch, else the repository's setting, else "develop". */
+  private releaseSourceBranch(): string {
+    try {
+      const fromFlow = (effectiveVars(loadFlow(this.flowName(), this.d.repo).flow, this.d.repo, this.cfg.vars).develop_branch ?? "").trim();
+      const setting = this.cfg.repoId === undefined ? undefined : getRepo(this.cfg.repoId)?.settings?.developBranch;
+      const branch = fromFlow || setting || "develop";
+      return validBranchName(branch) ? branch : "develop";
+    } catch {
+      return "develop";
+    }
+  }
+
+  /** Tags merged release pull requests (see queue/release-tags.ts). A problem is shown once and never fails the check. */
+  private async tickReleaseTags(token: number) {
+    const alive = () => {
+      if (token !== this.tickToken || this.retired) throw new Error("this check was given up");
+    };
+    const main = mainBranchOf(this.cfg);
+    let problem: string | undefined;
+    const tell = (msg: string) => {
+      problem = msg;
+      if (msg !== this.tagProblem) this.act(`release tags: ${msg}`);
+    };
+    const report = (e: ReleaseTagEvent) => {
+      if (e.kind === "window_full") {
+        tell(`only the newest ${e.limit} merged release pull requests are checked; older ones are not tagged`);
+        return;
+      }
+      const sha = e.sha.slice(0, 7);
+      const pr = e.pr ? ` (pull request #${e.pr})` : "";
+      if (e.kind === "first") this.act(`first release tag ${e.name} → ${sha} on ${main}`);
+      else if (e.kind === "tagged") this.act(`release tag ${e.name} → ${sha}${pr}`);
+      else if (e.kind === "found") this.act(`release tag ${e.name} on ${sha} was made before a stop; remembered`);
+      else if (e.kind === "refused") this.act(`could not add the release tag ${e.name} to ${sha}${pr}: ${e.reason}`);
+      else if (e.kind === "noted") this.act(`said on pull request #${e.pr} that ${sha} has no release tag`);
+      else if (e.kind === "note_failed") tell(`could not say on pull request #${e.pr} that ${sha} has no release tag: ${e.error}`);
+    };
+    try {
+      await checkReleaseTags({
+        repo: this.repo, branch: main, develop: this.releaseSourceBranch(), pattern: releaseTagOf(this.cfg),
+        timeZone: this.cfg.timezone, alive, report,
+      });
+    } catch (e) {
+      if (token !== this.tickToken || this.retired) return;
+      tell((e as Error).message);
+    }
+    this.tagProblem = problem;
   }
 
   /** Looks at the main branch; a new commit with a release-build recipe gets one queued release-build run (see queue/release-trigger.ts). */
