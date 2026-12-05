@@ -1,6 +1,7 @@
 // Self-update settings that only the person starting the server can give, through the environment (for tests and rehearsals).
 // They are never read from config.yaml or the API, and with none set nothing changes. The supervisor imports this file too.
 import { z } from "zod";
+import { isLocalRepoName } from "./auth/local-name.js";
 import { tryParseRepoUrl } from "./auth/repo-url.js";
 import { DEFAULT_STEPS, type UpdateStep } from "./self-update-state.js";
 import { HEALTH_MS } from "./supervise.js";
@@ -12,6 +13,8 @@ const HEALTH = "FACTORY_SELF_UPDATE_HEALTH_MS";
 const MAX = "FACTORY_SELF_UPDATE_MAX_HEALTH_MS";
 const STEPS = "FACTORY_SELF_UPDATE_STEPS";
 const ORIGIN = "FACTORY_SELF_UPDATE_ORIGIN";
+const RETRY = "FACTORY_SELF_UPDATE_RETRY_MS";
+const STORY_TO = "FACTORY_SELF_UPDATE_STORY_TO";
 
 export interface SelfUpdateEnv {
   /** How often the self-update looks. */
@@ -24,6 +27,10 @@ export interface SelfUpdateEnv {
   steps?: UpdateStep[];
   /** An origin URL that counts as `self_update.repo`. */
   origin?: string;
+  /** How long to wait before another try of a failed update. */
+  retryMs?: number;
+  /** A local project (`local:…`) that gets the bug story of an update whose tests failed. */
+  storyTo?: string;
   /** One line for each setting that is not used. */
   problems: string[];
 }
@@ -76,8 +83,19 @@ function origin(env: NodeJS.ProcessEnv, problems: string[]): string | undefined 
   return undefined;
 }
 
+/** Only a local project name: a GitHub name is refused, so a rehearsal can never file a story on GitHub. */
+function storyTo(env: NodeJS.ProcessEnv, problems: string[]): string | undefined {
+  const text = env[STORY_TO];
+  if (!text) return undefined;
+  if (isLocalRepoName(text)) return text;
+  problems.push(`${STORY_TO} is not used: it must be the name of a local project (local:…)`);
+  return undefined;
+}
+
 export function selfUpdateEnv(env: NodeJS.ProcessEnv = process.env): SelfUpdateEnv {
   const problems: string[] = [];
+  const retryMs = number(env, RETRY, 1000, 86_400_000, problems);
+  const story = storyTo(env, problems);
   const checkMs = number(env, CHECK, 1000, 86_400_000, problems);
   const healthMs = number(env, HEALTH, 5000, 600_000, problems);
   let maxHealthMs = number(env, MAX, 5000, 600_000, problems);
@@ -94,14 +112,17 @@ export function selfUpdateEnv(env: NodeJS.ProcessEnv = process.env): SelfUpdateE
     ...(maxHealthMs !== undefined ? { maxHealthMs } : {}),
     ...(replaced ? { steps: replaced } : {}),
     ...(url !== undefined ? { origin: url } : {}),
+    ...(retryMs !== undefined ? { retryMs } : {}),
+    ...(story !== undefined ? { storyTo: story } : {}),
     problems,
   };
 }
 
 /** For `new SelfUpdater`. `repo`: the configured `self_update.repo`, which the mapped origin stands for. */
-export function updaterEnvOptions(e: SelfUpdateEnv, repo: () => string | undefined): Pick<UpdaterOptions, "checkEveryMs" | "everyMs" | "steps" | "originRepo"> {
+export function updaterEnvOptions(e: SelfUpdateEnv, repo: () => string | undefined): Pick<UpdaterOptions, "checkEveryMs" | "everyMs" | "steps" | "originRepo" | "retryWaitMs"> {
   const mapped = e.origin;
   return {
+    ...(e.retryMs !== undefined ? { retryWaitMs: e.retryMs } : {}),
     ...(e.checkMs !== undefined ? { checkEveryMs: e.checkMs, everyMs: Math.min(15_000, e.checkMs) } : {}),
     ...(e.steps ? { steps: e.steps } : {}),
     ...(mapped !== undefined ? { originRepo: (url: string) => (url === mapped ? repo() : tryParseRepoUrl(url)?.github) } : {}),
@@ -122,7 +143,7 @@ export function guardEnvOptions(e: SelfUpdateEnv): { healthMs?: number; maxHealt
 
 /** One line that names what is set (never a command or an address); undefined when nothing is. */
 export function envSummary(e: SelfUpdateEnv): string | undefined {
-  const all = [[CHECK, e.checkMs], [HEALTH, e.healthMs], [MAX, e.maxHealthMs], [STEPS, e.steps], [ORIGIN, e.origin]] as const;
+  const all = [[CHECK, e.checkMs], [HEALTH, e.healthMs], [MAX, e.maxHealthMs], [STEPS, e.steps], [ORIGIN, e.origin], [RETRY, e.retryMs], [STORY_TO, e.storyTo]] as const;
   const set = all.filter(([, v]) => v !== undefined).map(([name]) => name);
   return set.length ? `settings from the environment: ${set.join(", ")}` : undefined;
 }

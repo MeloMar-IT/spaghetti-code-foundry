@@ -16,7 +16,7 @@ export const RENEW_CODE = 76;
  */
 export const SUPERVISOR_FILES: readonly string[] = [
   "supervisor-start.js", "supervise.js", "supervise-side-by-side.js", "self-update-state.js", "self-update-claim.js", "self-update-tests.js", "steps/proc-tree.js", "steps/slot-waits.js",
-  "home-migrate.js", "auth/repo-url.js", "ops/load.js", "self-update-env.js",
+  "home-migrate.js", "auth/repo-url.js", "ops/load.js", "self-update-env.js", "auth/local-name.js",
 ];
 
 /** The version of the supervisor's code in `distDir`: a hash over the contents of SUPERVISOR_FILES (a build changes mtimes, not this). */

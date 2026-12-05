@@ -9801,6 +9801,8 @@ Self-update settings for tests and rehearsals. Only the `FACTORY_SELF_UPDATE_…
 | `FACTORY_SELF_UPDATE_MAX_HEALTH_MS` | The longest wait for a new version that reports progress while it starts, in milliseconds (5000 to 600000, default: the health wait). Must not be below the health wait |
 | `FACTORY_SELF_UPDATE_STEPS` | JSON that replaces the `install`, `build` or `test` step, each with `cmd`, optional `args` and `timeoutMs` (1000 to 7200000) |
 | `FACTORY_SELF_UPDATE_ORIGIN` | A local origin URL that counts as `self_update.repo` |
+| `FACTORY_SELF_UPDATE_RETRY_MS` | How long to wait before the next try of a failed update, in milliseconds (1000 to 86400000) |
+| `FACTORY_SELF_UPDATE_STORY_TO` | A local project (`local:…`) that gets the bug story of an update whose tests failed three times. A GitHub name is refused, so the story never goes to GitHub |
 
 A value that is not valid is not used, and the log says so with one line.
 

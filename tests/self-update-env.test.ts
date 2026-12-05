@@ -7,6 +7,8 @@ const HEALTH = "FACTORY_SELF_UPDATE_HEALTH_MS";
 const MAX = "FACTORY_SELF_UPDATE_MAX_HEALTH_MS";
 const STEPS = "FACTORY_SELF_UPDATE_STEPS";
 const ORIGIN = "FACTORY_SELF_UPDATE_ORIGIN";
+const RETRY = "FACTORY_SELF_UPDATE_RETRY_MS";
+const STORY_TO = "FACTORY_SELF_UPDATE_STORY_TO";
 const repo = () => "acme/foundry";
 
 describe("self-update settings from the environment", () => {
@@ -111,6 +113,38 @@ describe("self-update settings from the environment", () => {
       expect(refused.origin).toBeUndefined();
       expect(refused.problems).toHaveLength(1);
     }
+  });
+
+  it("reads the retry wait and passes it on; a bad value is not used", () => {
+    const e = selfUpdateEnv({ [RETRY]: "2000" });
+    expect(e.retryMs).toBe(2000);
+    expect(updaterEnvOptions(e, repo)).toEqual({ retryWaitMs: 2000 });
+    expect(updaterEnvOptions(selfUpdateEnv({}), repo)).not.toHaveProperty("retryWaitMs");
+    for (const value of ["999", "abc", "86400001"]) {
+      const bad = selfUpdateEnv({ [RETRY]: value });
+      expect(bad.retryMs, value).toBeUndefined();
+      expect(bad.problems, value).toHaveLength(1);
+      expect(bad.problems[0]).toContain(`${RETRY} is not used`);
+      expect(updaterEnvOptions(bad, repo)).toEqual({});
+    }
+  });
+
+  it("takes only a local project name for the bug story", () => {
+    expect(selfUpdateEnv({ [STORY_TO]: "local:app-0123abcd" })).toEqual({ storyTo: "local:app-0123abcd", problems: [] });
+    for (const value of ["acme/foundry", "local:Bad"]) {
+      const e = selfUpdateEnv({ [STORY_TO]: value });
+      expect(e.storyTo, value).toBeUndefined();
+      expect(e.problems).toEqual([`${STORY_TO} is not used: it must be the name of a local project (local:…)`]);
+    }
+    expect(selfUpdateEnv({ [STORY_TO]: "" })).toEqual({ problems: [] });
+  });
+
+  it("names the new settings without their values", () => {
+    const e = selfUpdateEnv({ [RETRY]: "2468", [STORY_TO]: "local:app-0123abcd" });
+    const line = envSummary(e)!;
+    expect(line).toBe(`settings from the environment: ${RETRY}, ${STORY_TO}`);
+    expect(line).not.toContain("2468");
+    expect(line).not.toContain("app-0123abcd");
   });
 
   it("names what is set, never a command or an address", () => {
