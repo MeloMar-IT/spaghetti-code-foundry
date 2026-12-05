@@ -5071,6 +5071,18 @@ flowchart LR
   marked done. These environment settings change the times:
   `FACTORY_DEVELOP_SETTLE_SEC` (default `120`), `FACTORY_DEVELOP_QUIET_MAX_SEC` (default `1800`, at most
   `2100`) and `FACTORY_DEVELOP_QUIET_POLL_SEC` (default `15`).
+- **The conflict agent ends without a result.** The agent that resolves a merge conflict
+  (`resolve_conflicts`, or `resolve_back` in a hotfix) may finish its files and still end with no
+  result event, or run out of time. The run then does not stop at once: a check step looks at the
+  work tree (`check_merge`, or `check_merge_back` in a hotfix). It goes on only when all of these
+  hold: no file is still unmerged; no file holds a conflict marker in the merge result (a marker that
+  was already in the base does not count); no tracked file is changed but not staged; and the merge is
+  committed (a pending merge is committed by the check). The merge is never aborted. Then the run goes
+  to the tests (`test_develop`, or `test_back`), and the tests must pass before anything is pushed. The
+  digest gets one line, `conflict-tree-clean` (fixes alone). If a condition fails, the run stops, lists
+  the files left, and one **Needs you** item asks you to resolve them (`conflict-tree-left`, asks you
+  first). Resolve them in the run's workspace (`git add` each file), then resume the run: it checks
+  again. Any other failure of the conflict step (for example a refused command) stops the run as before.
 - **Several issues are coded at the same time** when they change different parts of the code:
   each plan names its code areas (`AREAS:`), and a run waits only while another run holds an
   overlapping area — without holding a slot: it steps aside and continues as soon as that run is
@@ -5260,7 +5272,8 @@ flowchart LR
     tests again. The issue is closed as soon as the fix is on `main`; it does not wait for the
     release. No pull request, no tag.
   - Then `main` goes into `develop` (conflicts are resolved by an agent and tested, like for a
-    feature), so the release has no conflicts from hotfixes. The merged `hotfix/…` branch is
+    feature), so the release has no conflicts from hotfixes. Its tests must pass before `develop` is
+    pushed, and only the commit that passed is pushed. The merged `hotfix/…` branch is
     deleted (`delete_merged_branches: no` keeps it; a branch that got new commits after the
     merge is kept).
   - A hotfix is never split by itself, and a plan above the risk threshold still waits for you.
@@ -10534,6 +10547,8 @@ The automatic repairs the Foundry does today:
 | `ci-bug-story` | fixes alone | a GitHub CI workflow that is red twice in a row on `develop` or `main` of a watched repository gets one bug story, closed again when it is green (see [GitHub CI on develop and main](#github-ci-on-develop-and-main)) |
 | `test-values-faked` | fixes alone | the push secret scan blocked a run's push, and every hit is a secret-shaped value in a test file of a commit not pushed yet: the values are replaced by fake ones and the push is tried again, once per run (see below) |
 | `develop-kept-moving` | asks you first | when `develop` moved three times before a gitflow run could push it, the run waits for a quiet moment and tries once more; if `develop` moves again, the run stops and asks you (see "`develop` keeps moving" under Branches: gitflow) |
+| `conflict-tree-clean` | fixes alone | a gitflow run's conflict agent ended without a result, but the work tree is clean (nothing unmerged, no conflict markers, the merge committed): the run goes on to the tests (see "The conflict agent ends without a result" under Branches: gitflow) |
+| `conflict-tree-left` | asks you first | a gitflow run's conflict agent ended without a result and conflicts or conflict markers are left: the run stops, lists the files and asks you to resolve them |
 
 **Test values after a blocked push.** Coding agents are told to use only `https://example.invalid/...`
 or clearly fake placeholders in tests. When an agent still writes a secret-shaped value into a test, the

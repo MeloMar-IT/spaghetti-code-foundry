@@ -9,6 +9,8 @@ import { testedKey } from "../src/self-update-tests.js";
 
 // The test tiers of the generated issue-gitflow steps, run through the step harness with a fake `vitest` and `lint`.
 // No server, no agent.
+// test-budget: each case runs real shell steps and real git in a temporary folder (about 40 cases); the time is that work, not waiting.
+// The change that added the check steps only added names to a list in this file.
 const TOOLS = resolve("tools");
 const flow = parseFlow(readFileSync(resolve("flows/issue-gitflow.yaml"), "utf8"));
 const script = (id: string): string => String((flow.steps.find((s) => s.id === id) as { run?: string }).run);
@@ -100,7 +102,7 @@ describe("the test tiers", () => {
   });
 
   it("the steps after a merge fix ask for the static checks", () => {
-    for (const id of ["finish_merge", "finish_back", "commit_develop_fix", "commit_back_fix"]) expect(script(id), id).toContain("/static-due");
+    for (const id of ["finish_merge", "finish_back", "check_merge", "check_merge_back", "commit_develop_fix", "commit_back_fix"]) expect(script(id), id).toContain("/static-due");
   });
 
   it.each([

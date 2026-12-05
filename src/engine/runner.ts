@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, delimiter, join } from "node:path";
+import { endedWithoutResult } from "../errors.js";
 import { stepAfterPaths } from "./step-facts.js";
 import { clearRiskyAttempt, hasRiskyEnd, recoverRiskyStep, removeRiskyReport } from "./risky-step.js";
 import { gitflowRefusal, upgradeGitflowSteps } from "./gitflow-upgrade.js";
@@ -1041,7 +1042,9 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     const retryStep = top && res.ok && !routed && step.id === "claim_areas" && summary.retryStep && indexOf.has(summary.retryStep) ? summary.retryStep : undefined;
     if (retryStep) summary.retryStep = undefined;
     // a step that could not sign in, or whose test environment could not be used, ends the run: `on_failure` is not followed
-    const target = res.ok ? (routed ?? retryStep ?? step.on_success ?? "next") : engine.accessFailed || res.envFailed ? "fail" : (step.on_failure ?? "fail");
+    // an agent that ended without a result (no result event, or out of time) may have its own jump (`on_no_result`); other failures follow on_failure
+    const noResultTo = !res.ok && step.type === "claude" && endedWithoutResult(res.error) ? step.on_no_result : undefined;
+    const target = res.ok ? (routed ?? retryStep ?? step.on_success ?? "next") : engine.accessFailed || res.envFailed ? "fail" : (noResultTo ?? step.on_failure ?? "fail");
     if (skillStop && target === "end") {
       // the gate ends the flow: stop at the gate itself, so a resume runs it again and checks the skills again
       setNext(step.id);

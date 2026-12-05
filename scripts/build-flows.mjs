@@ -2062,7 +2062,7 @@ write("issue-plan", {
       HOT_ONLY,
       'dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"',
       'behind() { echo "$1" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: $1"; exit 0; }',
-      'rm -f "{{run.dir}}/develop-behind" "{{run.dir}}/back-red" "{{run.dir}}/back-unresolved"',
+      'rm -f "{{run.dir}}/develop-behind" "{{run.dir}}/back-red" "{{run.dir}}/back-unresolved" "{{run.dir}}/back-tested"',
       '"$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 7000 >/dev/null || behind "$dev stayed locked too long"',
       'git merge --abort >/dev/null 2>&1 || true',
       'git fetch -q origin || behind "cannot fetch from GitHub"',
@@ -2081,6 +2081,9 @@ write("issue-plan", {
     ],
     on_success: "test_back",
   };
+  // The unmerged-path check and the marker scan of finish_merge / finish_back (the text of both steps must not change).
+  const UNMERGED = 'left=$(git diff --name-only --diff-filter=U)';
+  const MARKER_SCAN = 'markers=""; for f in $(git diff --cached --name-only); do [ -f "$f" ] && grep -qE "^(<<<<<<< |>>>>>>> )" "$f" && markers="$markers $f"; done';
   const finishBack = {
     id: "finish_back",
     type: "shell",
@@ -2089,8 +2092,8 @@ write("issue-plan", {
       // The first failure goes back to the agent; the second gives up: develop stays without the fix.
       'fail() { echo "$1"; n=$(($(cat "{{run.dir}}/back-unresolved" 2>/dev/null || echo 0) + 1)); echo "$n" > "{{run.dir}}/back-unresolved"; [ "$n" -le 1 ] && exit 1',
       '  git merge --abort >/dev/null 2>&1; echo "the conflicts could not be resolved" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: the conflicts could not be resolved"; exit 0; }',
-      'left=$(git diff --name-only --diff-filter=U); [ -z "$left" ] || fail "still unresolved: $left"',
-      'markers=""; for f in $(git diff --cached --name-only); do [ -f "$f" ] && grep -qE "^(<<<<<<< |>>>>>>> )" "$f" && markers="$markers $f"; done',
+      UNMERGED + '; [ -z "$left" ] || fail "still unresolved: $left"',
+      MARKER_SCAN,
       '[ -z "$markers" ] || fail "conflict markers left in:$markers"',
       'if git commit -q --no-edit; then ' + SET_STATIC_DUE + '; echo "merge committed after resolving conflicts"; else fail "the merge could not be committed"; fi',
     ].join("\n"),
@@ -2104,7 +2107,22 @@ write("issue-plan", {
     jump_only: true,
     timeout_sec: 3600,
     description: "Hotfix: develop with main merged in must pass the tests before it is pushed",
-    run: STATIC_DUE + "\n" + withFailedFirst(testsRunRetry),
+    run: [
+      'dev="$FACTORY_VAR_DEVELOP_BRANCH"; rm -f "{{run.dir}}/back-tested"',
+      '# Only a clean commit on develop is tested: push_back pushes exactly the commit that passed here.',
+      'untested() { echo "$1 — nothing is tested or pushed; $dev stays without the fix."; echo "$1" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: $1"; exit 0; }',
+      'on=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)',
+      '[ "$on" = "$dev" ] || untested "the workspace is on ${on:-no branch}, not on $dev"',
+      '[ -z "$(git status --porcelain --untracked-files=no)" ] || untested "$dev has changes that are not committed, so the tests would not test a commit"',
+      'btested=$(git rev-parse HEAD)',
+      STATIC_DUE,
+      swap(withFailedFirst(testsRunRetry), '\nexit "$code"',
+        '\n# Recorded only when the tests passed on exactly this commit: HEAD did not move and no tracked file changed meanwhile.' +
+        '\nif [ "$code" -eq 0 ] && [ "$(git rev-parse HEAD)" = "$btested" ] && [ -z "$(git status --porcelain --untracked-files=no)" ]; then printf \'%s\\n\' "$btested" > "{{run.dir}}/back-tested"; fi' +
+        '\nexit "$code"'),
+    ].join("\n"),
+    // The guard cannot use on_failure (red_back counts a red test): it prints DEVELOP_BEHIND and exits 0.
+    routes: [{ if: "^DEVELOP_BEHIND:", goto: "hotfix_done" }],
     on_success: "push_back",
     on_failure: "red_back",
   };
@@ -2132,7 +2150,13 @@ write("issue-plan", {
     run: [
       'dev="$FACTORY_VAR_DEVELOP_BRANCH"',
       'behind() { echo "$1" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: $1"; exit 0; }',
-      'out=$(git push origin "$dev" 2>&1); code=$?; printf \'%s\\n\' "$out"',
+      '# Only the commit that test_back passed is pushed (it is recorded in back-tested); anything else is refused.',
+      'tested=$(cat "{{run.dir}}/back-tested" 2>/dev/null); on=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)',
+      '[ "$on" = "$dev" ] || behind "the workspace is on ${on:-no branch}, not on $dev, so nothing was pushed"',
+      '[ -n "$tested" ] || behind "$dev was not tested after main was merged in, so nothing was pushed"',
+      '[ "$tested" = "$(git rev-parse HEAD)" ] || behind "$dev is not the commit the tests passed on, so nothing was pushed"',
+      '[ -z "$(git status --porcelain --untracked-files=no)" ] || behind "$dev has changes that are not committed, so it is not the tested commit; nothing was pushed"',
+      'out=$(git push origin "$tested:refs/heads/$dev" 2>&1); code=$?; printf \'%s\\n\' "$out"',
       'if [ "$code" -eq 0 ]; then echo "PUSHED: $dev $(git rev-parse --short HEAD)"; exit 0; fi',
       '# GitHub refused the push because of a branch rule: that is not "the branch moved", and merging again cannot help.',
       'if printf \'%s\\n\' "$out" | grep -qE "GH013|GH006|rule violations|through a pull request|protected branch"; then echo "GitHub refused the push: a branch rule of the repository does not let this account push to $dev directly. Let it bypass the rule (Settings → Rules), then retry this step."; exit 1; fi',
@@ -2290,20 +2314,87 @@ write("issue-plan", {
     // `npm run flows` makes flows/ again from blocks/ (it is not a build or test script, so project_scripts does not cover it).
     allowed_tools: ["Read", "Edit", "Write", "Glob", "Grep", "Bash(git status*)", "Bash(git diff*)", "Bash(git add*)", "Bash(git log*)", "Bash(git show*)", "Bash(npm run flows)"],
     on_success: "finish_merge",
+    // An agent that ends without a result (no result event, or out of time) may have finished the work: the work tree decides.
+    on_no_result: "check_merge",
   };
   const finishMerge = {
     id: "finish_merge",
     type: "shell",
     jump_only: true,
     run: [
-      'left=$(git diff --name-only --diff-filter=U); [ -z "$left" ] || { echo "still unresolved:"; echo "$left"; exit 1; }',
-      'markers=""; for f in $(git diff --cached --name-only); do [ -f "$f" ] && grep -qE "^(<<<<<<< |>>>>>>> )" "$f" && markers="$markers $f"; done',
+      UNMERGED + '; [ -z "$left" ] || { echo "still unresolved:"; echo "$left"; exit 1; }',
+      MARKER_SCAN,
       '[ -z "$markers" ] || { echo "conflict markers left in:$markers"; exit 1; }',
       'git commit -q --no-edit && echo "merge committed after resolving conflicts" && ' + SET_STATIC_DUE,
     ].join("\n"),
     on_success: "test_develop",
     on_failure: "resolve_conflicts",
   };
+  // The conflict agent ended without a result (no result event, or out of time; on_no_result): look at the work tree itself.
+  // It passes only when nothing is unmerged, nothing is changed but not staged, the merge result (what is committed: the index
+  // of a pending merge, or the commits since develop-before) holds no conflict marker, and the merge is committed (a pending
+  // merge is committed here). Files are read from git's own output, never split by spaces. The merge is never aborted.
+  const checkTree = (id, mergedRef, next, description) => ({
+    id,
+    type: "shell",
+    jump_only: true,
+    max_visits: 3,
+    description,
+    run: [
+      'dev="$FACTORY_VAR_DEVELOP_BRANCH"; d="{{run.dir}}"',
+      mergedRef,
+      'stop() { echo "$1"; echo "Resolve what is left in the run\'s workspace (git add each file), then resume this run: it checks again."; echo "MERGE_LEFT: $2"; exit 1; }',
+      'git rev-parse -q --verify "$m^{commit}" >/dev/null || stop "the branch to merge ($m) is not known" "no merge to check"',
+      'on=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)',
+      '[ "$on" = "$dev" ] || stop "the workspace is on ${on:-no branch}, not on $dev" "not on $dev"',
+      UNMERGED + ' || stop "cannot read the unmerged files" "git failed"',
+      'git diff --quiet; unstaged=$?',
+      'pending=no; git rev-parse -q --verify MERGE_HEAD >/dev/null && pending=yes',
+      'if [ "$pending" = yes ]; then',
+      '  [ "$(git rev-parse MERGE_HEAD)" = "$(git rev-parse "$m^{commit}")" ] || stop "the merge in progress is not the merge of $m" "another merge is pending"',
+      'else',
+      '  before=$(cat "$d/develop-before" 2>/dev/null)',
+      '  { [ -n "$before" ] && git rev-parse -q --verify "$before^{commit}" >/dev/null; } || stop "no merge is pending, and the commit before the merge is not recorded" "no merge to check"',
+      'fi',
+      '# git grep reads the blobs themselves (the index, or the commits), so no diff rendering can hide a marker: textconv,',
+      '# an external driver and the -diff attribute do not apply. -a: text even where .gitattributes says binary.',
+      '# Only a file that gains a marker counts: a marker already in the base is not this merge.',
+      'pat="^(<<<<<<< |>>>>>>> )"',
+      'if [ "$pending" = yes ]; then now=$(git grep -a -l -E --cached "$pat" 2>/dev/null); s=$?; old=$(git grep -a -l -E "$pat" HEAD 2>/dev/null); o=$?',
+      // A tree search prints "<tree>:<path>": the tree name has no colon, so the first one ends it.
+      'else now=$(git grep -a -l -E "$pat" HEAD 2>/dev/null); s=$?; old=$(git grep -a -l -E "$pat" "$before" 2>/dev/null); o=$?; now=$(printf \'%s\\n\' "$now" | sed \'s/^[^:]*://\'); fi',
+      'old=$(printf \'%s\\n\' "$old" | sed \'s/^[^:]*://\')',
+      '[ "$s" -le 1 ] && [ "$o" -le 1 ] || stop "cannot scan the merge result for conflict markers" "scan failed"',
+      'markers=$(printf "%s\\n" "$now" | while IFS= read -r f; do [ -n "$f" ] && ! printf "%s\\n" "$old" | grep -qxF -- "$f" && echo "$f"; done)',
+      'if [ -n "$left" ] || [ -n "$markers" ] || [ "$unstaged" -ne 0 ]; then',
+      '  [ -z "$left" ] || { echo "still unresolved:"; echo "$left"; }',
+      '  [ -z "$markers" ] || { echo "conflict markers left in:"; echo "$markers"; }',
+      '  [ "$unstaged" -eq 0 ] || { echo "changed but not staged:"; git diff --name-only | head -20; }',
+      '  stop "the merge is not finished" "files with conflicts or markers"',
+      'fi',
+      '[ "$pending" = yes ] || git merge-base --is-ancestor "$m" HEAD || stop "no merge is pending, and $m is not in $dev" "no merge to check"',
+      '# Every successful path schedules the static checks, and the note is written before the commit: a cut-off here is repeated.',
+      SET_STATIC_DUE + ' || stop "cannot note that the static checks are due" "state not written"',
+      'if [ "$pending" = yes ]; then',
+      '  git commit -q --no-edit || stop "the merge could not be committed" "merge not committed"',
+      '  echo "merge committed after the conflict agent ended without a result"',
+      'fi',
+      'echo "MERGE_CHECKED: no conflicts or conflict markers are left and the merge is committed; the tests decide"',
+    ].join("\n"),
+    on_success: next,
+  });
+  const checkMerge = checkTree(
+    "check_merge",
+    'f=$(cat "$d/feature-branch" 2>/dev/null); m="refs/heads/$f"',
+    "test_develop",
+    "The conflict agent ended without a result: check the work tree itself (no unmerged paths, no conflict markers, the merge committed)",
+  );
+  const checkMergeBack = checkTree(
+    "check_merge_back",
+    'm="origin/$FACTORY_VAR_MAIN_BRANCH"',
+    "test_back",
+    "Hotfix: the conflict agent ended without a result: check the work tree itself (no unmerged paths, no conflict markers, the merge committed)",
+  );
   // The full tests run on the merge result BEFORE the run takes its turn at develop, so several stories
   // test side by side and the turn itself is short: if develop did not move meanwhile, merge_develop gives
   // exactly this code, test_develop finds it "already tested", and it is pushed at once. If develop moved,
@@ -2489,7 +2580,7 @@ write("issue-plan", {
   };
   // The hotfix path's copies of the develop merge steps (same prompts, wired to merge_back / test_back).
   const resolveBack = structuredClone(resolveConflicts);
-  Object.assign(resolveBack, { id: "resolve_back", on_success: "finish_back" });
+  Object.assign(resolveBack, { id: "resolve_back", on_success: "finish_back", on_no_result: "check_merge_back" });
   resolveBack.prompt = swap(resolveBack.prompt, "{{steps.merge_develop.output}}", "{{steps.merge_back.output}}");
   resolveBack.prompt = swap(resolveBack.prompt, "The merge has conflicts", "This was a hotfix: it is already on main, and main is now merged into develop. The merge has conflicts");
   // The hotfix path keeps the develop lock through its fixes: the fix is already on main, and what fails is main merged
@@ -2793,6 +2884,7 @@ write("issue-plan", {
     mergeDevelop,
     resolveConflicts,
     finishMerge,
+    checkMerge,
     testDevelop,
     redDevelop,
     fixDevelop,
@@ -2801,7 +2893,7 @@ write("issue-plan", {
     waitLocalTree,
     waitQuietDevelop,
     mergeMain, testMain, redMain, pushMain,
-    mergeBack, resolveBack, finishBack, testBack, redBack, fixBack, commitBackFix, pushBack, hotfixDone,
+    mergeBack, resolveBack, finishBack, checkMergeBack, testBack, redBack, fixBack, commitBackFix, pushBack, hotfixDone,
     gitflowReport,
     byId("baseline_failed"),
   ];
