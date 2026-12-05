@@ -286,6 +286,21 @@ The same check runs in a terminal: `scf doctor --simple` prints the items with t
 versions, and `--json` prints the report. `--need node` adds Node.js. The command exits with 0 only when everything
 needed is ready, so it can be used in a script. It does not need the data folder to be set up.
 
+**Clean up the credential key items (`scf doctor keychain`).** This command checks the macOS Keychain items of the
+credential key (service `claude-factory-credential-key`) against the data folder's `credentials.json`. It prints the
+data folder, whether `credentials.json` was found, the number of key items, how many are in use (the current key and
+the retired keys listed in the file), how many are unused, and how many are "other" (accounts that are not UUIDs).
+It never prints a key value. Without `--delete` it only counts and exits 0 when `credentials.json` was found. With
+`--delete` it first shows the count, then removes only the unused items, in batches of 200. Each batch re-reads
+`credentials.json` under the auth lock, so a key that comes into use meanwhile is kept. Other items are never removed.
+It stops after 10 failures in a row, and exits 1 when an unused item is left or the run stopped. `--delete` is refused
+(exit 1, nothing removed) when `credentials.json` is missing, unreadable or invalid.
+
+**Warning:** `--delete` removes the other items for good. The keys of another data folder on the same Mac are lost too,
+and the credentials that use them can no longer be read. Run `scf doctor keychain` without `--delete` first and check
+that the count looks right. The listing is read from `security dump-keychain`, so a Keychain that is locked or a very
+large one can take a while or stop the command with an error.
+
 **Sign in from the Foundry (API).** Two admin-only routes help with the same two steps. `POST /api/onboarding/sign-in`
 with `{ "tool": "claude" }` or `{ "tool": "codex" }` starts the tool's own sign-in (`claude auth login` or
 `codex login`). The sign-in window opens on the computer that runs the Foundry, not in your browser. The Foundry asks
@@ -5045,6 +5060,17 @@ flowchart LR
   still red after 2 fixes, or 2 test runs that did not finish, stops with the reason, and its work
   stays on the feature branch. The hotfix path (`main` into `develop`) keeps its turn through its
   fixes, because the fix is already on `main` and there is no feature branch to carry it.
+- **`develop` keeps moving.** Each time the run finds `develop` moved before its push, it merges
+  again at once. The count is kept in the run folder (`develop-moves`), so a resume keeps it. After
+  the 3rd move, the run gives up its turn at `develop`, waits for a quiet moment, and tries merge,
+  test and push once more. The quiet moment means: no other run holds or waits for `develop`, and
+  `develop` on the remote stays on the same commit for a settle time (default 120 seconds). The wait
+  has a cap (default 30 minutes). If `develop` moves again on that last try, the run stops, the work
+  is kept on its feature branch, and one item **Needs you** says "develop kept moving". Resume the
+  run when `develop` is quiet, and it gets one more wait and try. When the work lands, the item is
+  marked done. These environment settings change the times:
+  `FACTORY_DEVELOP_SETTLE_SEC` (default `120`), `FACTORY_DEVELOP_QUIET_MAX_SEC` (default `1800`, at most
+  `2100`) and `FACTORY_DEVELOP_QUIET_POLL_SEC` (default `15`).
 - **Several issues are coded at the same time** when they change different parts of the code:
   each plan names its code areas (`AREAS:`), and a run waits only while another run holds an
   overlapping area — without holding a slot: it steps aside and continues as soon as that run is
@@ -9605,7 +9631,8 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf service install \| uninstall \| status` | Run `scf serve` in the background (macOS) |
 | `scf doctor [--simple] [--need node] [--json]` | Check what this computer needs (git, Claude Code and Codex with their sign-ins, and with `--need node` Node.js) and print how to fix each problem; `--simple` prints plain words only. Exits 0 only when everything needed is ready ([Setup check](#setup-check)) |
 | `scf data inventory [--json]` | List what the data folder holds: each kind of item with its kind, scope, sensitivity, count, size and oldest and newest date, the total, and the paths the catalogue does not know. Read only; it never moves an old data folder. `--json` prints the whole result. The same as `GET /api/admin/data/inventory` (admins) |
-| `scf data export [--selection f] [--save f] [--out f] [--wait minutes] [--json]` | Choose what a move or backup takes along, and see the count and size of each choice; saves the choice as `data-selection.json` (or to `--save`). With `--out`, drains a running Foundry (see `--wait`, default 10 minutes), writes one checked bundle (a tar file; secrets are left out) ([Choose what a move or backup takes along](#choose-what-a-move-or-backup-takes-along), [Write the export bundle](#write-the-export-bundle)) |
+| `scf data export [--selection f] [--save f] [--out f [--encrypt [--passphrase-stdin]]] [--wait minutes] [--json]` | Choose what a move or backup takes along, and see the count and size of each choice; saves the choice as `data-selection.json` (or to `--save`). With `--out`, drains a running Foundry (see `--wait`, default 10 minutes), writes one checked bundle (a tar file; secrets are left out unless `--encrypt`, which asks for a passphrase) ([Choose what a move or backup takes along](#choose-what-a-move-or-backup-takes-along), [Write the export bundle](#write-the-export-bundle)) |
+| `scf doctor keychain [--delete]` | Count the credential key items in the macOS Keychain and how many `credentials.json` uses; `--delete` removes the unused ones for good (keys of another data folder included). Prints no key values ([Setup check](#setup-check)) |
 | `scf run <flow> --task "…" [--var k=v] [--repo dir\|owner/name] [--ref ref]` | Run a flow. `--repo owner/name` is for flows that clone the repository themselves (`release-build`); `--ref` sets the variable `ref` |
 | `scf resume <run-id> [--from <step>] [--force]` | Continue a run. Refused when its issue is closed on GitHub; `--force` continues anyway |
 | `scf approve <run-id> [--note "…"] [--force]` / `scf reject …` | Decide on a waiting run. Refused for a closed issue, like resume |
@@ -9711,6 +9738,7 @@ Without `--out` the command only shows the plan and saves the choice; nothing el
 ```bash
 scf data export --selection choice.json --out ~/Desktop/foundry-2026-12-02.tar
 scf data export --out bundle.tar --json   # one JSON document: the manifest summary and the check result
+scf data export --out bundle.tar --encrypt   # asks for the passphrase twice
 ```
 
 - **Contents.** `manifest.json` is the first member. Every file follows as `data/<path>`, where the path is relative to the data folder. The bundle holds the essentials, state only when the Foundry is drained, run workspaces and caches when you chose them, and history cut by its time, as described in **History cut** below. Items that are never taken, unknown paths and symbolic links are not written.
@@ -9722,9 +9750,10 @@ scf data export --out bundle.tar --json   # one JSON document: the manifest summ
   - A file that is cut to nothing is left out, except when the choice is `all`.
   - A log line larger than 8 MiB, or a document (findings, run record, queue) larger than 64 MiB, cannot be cut exactly, so the export fails with a message. With `all` nothing is cut, and such files are copied as they are.
   - Items that are never taken, unknown paths and symbolic links are not written.
-- **Manifest.** It records the format (`1`), the Foundry version and commit, the source host name and data folder, the selection, and per item its catalogue id, schema version, count and size. It has one record per file (path, size and SHA-256), `encrypted: false`, and `leftOut`. Its `history` gives, per history type, the choice, the cut time, and the counts of records and files kept and dropped (a run folder or a digest counts as one record). A manifest from before this part has no `history`.
-- **Secrets are left out.** A secret item is never written in plain text, because bundles are not encrypted yet. The command lists each one, and the manifest's `leftOut` gives it the reason `secret-not-encrypted`. Set these up again on the new computer.
-- **Check.** After writing, the bundle is read back. Every member must be in the manifest with the same size and SHA-256, and every manifest file must be in the bundle. A mismatch fails the export with a message that names the problems.
+- **Manifest.** It records the format (`1`), the Foundry version and commit, the source host name and data folder, the selection, and per item its catalogue id, schema version, count and size. It has one record per file (path, size and SHA-256), `encrypted` (`false`, or `true` with `encryption: { cipher: "aes-256-gcm", kdf: "scrypt" }`), and `leftOut`. Its `history` gives, per history type, the choice, the cut time, and the counts of records and files kept and dropped (a run folder or a digest counts as one record). A manifest from an older version has no `history`.
+- **Encryption.** `--encrypt` encrypts the whole tar with a passphrase you choose. On a terminal the passphrase is asked twice, and the two must match. With `--passphrase-stdin`, the first line of standard input is the passphrase. It must be 12 to 1024 characters. It is never stored, logged or shown in an error. The file starts with a short clear header (the format, the scrypt settings and a salt), then AES-256-GCM chunks of 64 KiB, each checked on its own, so a cut, reordered or changed part is detected. `--encrypt` needs `--out`. Without a terminal it needs `--passphrase-stdin`, and otherwise it fails before anything is written. Keep the passphrase safe: without it the bundle cannot be read.
+- **Secrets.** Without `--encrypt`, a secret item is never written in plain text. The command lists each one, and the manifest's `leftOut` gives it the reason `secret-not-encrypted`. Set these up again on the new computer. With `--encrypt` the secrets are included, because the whole bundle is encrypted.
+- **Check.** After writing, the bundle is read back (and decrypted, when encrypted). Every member must be in the manifest with the same size and SHA-256, and every manifest file must be in the bundle. A mismatch fails the export with a message that names the problems. A wrong passphrase or a changed byte gives "the bundle cannot be decrypted (wrong passphrase, or the file was changed)".
 - **Safe writing.** The file is first written as `<file>.<pid>.tmp` and renamed to `<file>` only when the check passes. On any failure the temporary file is removed and the command exits with code 1. The bundle cannot be written into the data folder, and `--out` cannot be a folder.
 - **Drain.** If a Foundry server runs on the data folder, the export first holds it. No new run starts, and the watchers and the monitor stop. Runs that are still active get `--wait <minutes>` (default 10) to finish; the command prints each run that finished. Runs still active after that are stopped, and their resume is saved so they go on after the export. The command prints each stopped run. The stop is not confirmed until the run resumes. Then the bundle is written and checked, and the hold is released, so the Foundry starts again. The release also happens when the export fails or is cancelled with Ctrl-C. A hold is a 10-minute lease that the command renews, so if the command crashes, the hold ends by itself. If a restart is waiting to drain the Foundry, or a held start is waiting, the export is refused (409) until that ends. If the server is running but you are not signed in, the export fails: sign in with `scf login`, or stop the server. Without a running server, the drain check above is used. The manifest's `drain` record names the server, the time, and the runs that finished and were stopped.
 - **Admin routes.** `POST /api/admin/data/export-hold` (`{ waitMinutes }` to start, `{ id }` to renew), `GET /api/admin/data/export-hold` and `POST /api/admin/data/export-release` (`{ id }`). They are for admins only and are audited.
@@ -9746,6 +9775,21 @@ Both names work; if both are set, `SCF_…` wins.
 | `SCF_NO_NOTIFY` | `FACTORY_NO_NOTIFY` | Set to `1` to turn notifications off |
 | `SCF_NO_FAILURE_MODEL` | `FACTORY_NO_FAILURE_MODEL` | Set to `1` to skip the model call that writes the reason of a failed run |
 | `SCF_LOCK_DIR` | `FACTORY_LOCK_DIR` | Where lock files are kept |
+| `FACTORY_DEVELOP_SETTLE_SEC` | — | Seconds `develop` must stay on one commit before a run that waited for it tries again (default `120`) |
+| `FACTORY_DEVELOP_QUIET_MAX_SEC` | — | The longest wait for a quiet moment in seconds (default `1800`, at most `2100`) |
+| `FACTORY_DEVELOP_QUIET_POLL_SEC` | — | Seconds between two checks while waiting for a quiet moment (default `15`) |
+
+Self-update settings for tests and rehearsals. Only the `FACTORY_SELF_UPDATE_…` names are read; they are not in `config.yaml` or the API. Read when the server starts; unset, the normal values apply.
+
+| Variable | What it does |
+|---|---|
+| `FACTORY_SELF_UPDATE_CHECK_MS` | How often [self-update](#self-update) looks for a new commit, in milliseconds (1000 to 86400000) |
+| `FACTORY_SELF_UPDATE_HEALTH_MS` | How long the supervisor waits for a new version to confirm its start, in milliseconds (5000 to 600000). The wait is fixed: no extra time is added on a busy machine |
+| `FACTORY_SELF_UPDATE_MAX_HEALTH_MS` | The longest wait for a new version that reports progress while it starts, in milliseconds (5000 to 600000, default: the health wait). Must not be below the health wait |
+| `FACTORY_SELF_UPDATE_STEPS` | JSON that replaces the `install`, `build` or `test` step, each with `cmd`, optional `args` and `timeoutMs` (1000 to 7200000) |
+| `FACTORY_SELF_UPDATE_ORIGIN` | A local origin URL that counts as `self_update.repo` |
+
+A value that is not valid is not used, and the log says so with one line.
 
 Flows are looked up in `<repo>/.claude-factory/flows/`, then `~/.spaghetti-code-foundry/flows/`, then the
 built-in ones.
@@ -10490,6 +10534,7 @@ The automatic repairs the Foundry does today:
 | `unread-dependency` | fixes alone | a dependency on an issue of another repository that cannot be read, but is known to be closed, counts as done |
 | `ci-bug-story` | fixes alone | a GitHub CI workflow that is red twice in a row on `develop` or `main` of a watched repository gets one bug story, closed again when it is green (see [GitHub CI on develop and main](#github-ci-on-develop-and-main)) |
 | `test-values-faked` | fixes alone | the push secret scan blocked a run's push, and every hit is a secret-shaped value in a test file of a commit not pushed yet: the values are replaced by fake ones and the push is tried again, once per run (see below) |
+| `develop-kept-moving` | asks you first | when `develop` moved three times before a gitflow run could push it, the run waits for a quiet moment and tries once more; if `develop` moves again, the run stops and asks you (see "`develop` keeps moving" under Branches: gitflow) |
 
 **Test values after a blocked push.** Coding agents are told to use only `https://example.invalid/...`
 or clearly fake placeholders in tests. When an agent still writes a secret-shaped value into a test, the
@@ -10584,6 +10629,9 @@ What "off" stops:
   remove the label and build the story as a feature.
 - **`develop` is behind after a hotfix.** The fix is on `main`, but `develop` could not take it.
   Merge `main` into `develop` by hand and resolve the conflicts.
+- **`develop` kept moving.** A gitflow run's work is kept on its feature branch (`feature/<issue>-…`),
+  not lost. Check that `develop` is quiet, then resume the run: it waits for a quiet moment and tries
+  once more. The item is marked done when the work lands.
 
 ### The incidents that are replayed in tests
 
