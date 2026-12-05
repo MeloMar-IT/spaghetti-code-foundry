@@ -9770,7 +9770,8 @@ Self-update settings for tests and rehearsals. Only the `FACTORY_SELF_UPDATE_…
 | Variable | What it does |
 |---|---|
 | `FACTORY_SELF_UPDATE_CHECK_MS` | How often [self-update](#self-update) looks for a new commit, in milliseconds (1000 to 86400000) |
-| `FACTORY_SELF_UPDATE_HEALTH_MS` | How long the supervisor waits for a new version to confirm its start, in milliseconds (5000 to 600000) |
+| `FACTORY_SELF_UPDATE_HEALTH_MS` | How long the supervisor waits for a new version to confirm its start, in milliseconds (5000 to 600000). The wait is fixed: no extra time is added on a busy machine |
+| `FACTORY_SELF_UPDATE_MAX_HEALTH_MS` | The longest wait for a new version that reports progress while it starts, in milliseconds (5000 to 600000, default: the health wait). Must not be below the health wait |
 | `FACTORY_SELF_UPDATE_STEPS` | JSON that replaces the `install`, `build` or `test` step, each with `cmd`, optional `args` and `timeoutMs` (1000 to 7200000) |
 | `FACTORY_SELF_UPDATE_ORIGIN` | A local origin URL that counts as `self_update.repo` |
 
