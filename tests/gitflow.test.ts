@@ -32,6 +32,9 @@ const TODAY_IDS = [
   "pretest_merge", "pretest_tests", "merge_develop", "test_develop", "push_develop", "report",
 ];
 
+// test-budget: this file runs the whole story and release pipeline end to end with the fake gh and claude (about 9 s per run,
+// 60 s or more alone). It was over the 20 s budget before the update rehearsal case; the case adds three runs. Splitting it
+// would not make the runs shorter, so it keeps its one file.
 describe("gitflow pipeline", () => {
   let gh: ReturnType<typeof fakeGithub>;
   let scheduler: Scheduler;
@@ -500,6 +503,7 @@ describe("gitflow pipeline", () => {
     const flow = loadFlow("release-daily", gh.tmp).flow;
     const r = await runFlow(flow, { task: "", repo: gh.tmp, runsDir: runsDir(), claudeBin, config, vars: { github_repo: REPO, test_cmd: "true", reuse_test_results: "no" } });
     expect(r.status).toBe("succeeded");
+    expect(r.history.find((h) => h.id === "rehearsal")!.output).toContain("update rehearsal: off");
     expect(r.history.at(-1)!.id).toBe("handoff");
     expect(r.history.at(-1)!.output).toContain("HANDOFF: skipped (");
     expect(r.history.at(-1)!.output).toMatch(/checks passed — PR #99 \(Release \d{4}-\d\d-\d\d: #5\) is ready to merge/);
@@ -553,6 +557,37 @@ describe("gitflow pipeline", () => {
     expect(reused).toContain("not run again");
     expect(reused).toContain("CHECKS: yes");
   }, 180_000); // a pipeline run and four release runs: about 35 s alone, over the 60 s default on a busy machine
+
+  it("the update rehearsal runs before the release pull request; a failing one stops the release and drafts the open one", async () => {
+    issues(5);
+    await watcher().tick();
+    await settle();
+    const flow = loadFlow("release-daily", gh.tmp).flow;
+    const vars = { github_repo: REPO, test_cmd: "true" };
+    const ok = await runFlow(flow, { task: "", repo: gh.tmp, runsDir: runsDir(), claudeBin, config, vars: { ...vars, rehearsal_cmd: "exit 0" } });
+    expect(ok.status).toBe("succeeded");
+    const ids = ok.history.map((h) => h.id);
+    expect(ids.indexOf("verify")).toBeLessThan(ids.indexOf("rehearsal"));
+    expect(ids.indexOf("rehearsal")).toBeLessThan(ids.indexOf("release_pr"));
+    expect(ok.history.find((h) => h.id === "rehearsal")!.output).toContain("REHEARSAL: passed");
+    expect(ok.history.at(-1)!.output).toContain("is ready to merge");
+    const bad = await runFlow(flow, {
+      task: "",
+      repo: gh.tmp,
+      runsDir: runsDir(),
+      claudeBin,
+      config,
+      vars: { ...vars, rehearsal_cmd: "echo ' FAIL  tests/large/self-update-rehearsal.test.ts > update rehearsal > files a bug story'; exit 1" },
+    });
+    expect(bad.status).toBe("failed");
+    const badIds = bad.history.map((h) => h.id);
+    expect(badIds).not.toContain("release_pr");
+    expect(badIds).not.toContain("handoff");
+    expect(bad.history.find((h) => h.id === "rehearsal")!.output).toContain("update rehearsal > files a bug story");
+    expect(bad.history.find((h) => h.id === "rehearsal_failed")!.output).toContain("#99 is now a draft");
+    expect(gh.ghLog()).toMatch(/gh pr ready 99 --repo acme\/app --undo/);
+    expect(gh.ghLog().match(/gh pr create/g)).toHaveLength(1);
+  }, 120_000);
 
   it("creates the release pull request as a draft when the checks fail", async () => {
     issues(5);

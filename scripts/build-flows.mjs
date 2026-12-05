@@ -44,6 +44,7 @@ const VAR_INFO = {
   agent_quick_tests: { label: "Agents run the quick tests", help: "When an agent starts the full tests during a story, before the merge with develop, the quick tests (quick_test_cmd) run instead, without waiting for a test slot. The full tests still run once on the merge with develop. No: an agent's full test run waits for a test slot as before.", kind: "yes_no" },
   static_check_cmd: { label: "Static check command", help: "Type check, lint or schema checks that run after every agent change, before the tests. auto: found from the project files (lint or typecheck script, go vet, cargo clippy, Gradle check, Maven verify, ruff). Empty or off: no static checks.", kind: "text" },
   slow_test_cmd: { label: "Slow test command", help: "Large and slow tests (T4) that run in the daily release check after the full tests, and in the nightly slow-tests run. They never run in stories. Empty or off: none. auto: only a slow_test_cmd pinned in .claude-factory/config.yaml.", kind: "text" },
+  rehearsal_cmd: { label: "Update rehearsal command", help: "Runs after the full tests pass, before the release pull request, e.g. npm ci && npm run test:large. Takes a test slot, has the check time limit. A failure stops the release: no pull request is opened or made ready; an open one becomes a draft. Empty or off: none.", kind: "text" },
   build_cmd: { label: "Build command", help: "The command that builds the project. Empty: no build.", kind: "text" },
   flow_check: { label: "Flow check", help: "When a story changes flow files (.claude-factory/flows, or flows/ and blocks/ of the Foundry itself), these flows are checked after each agent change and the warnings are listed. Warnings never stop a story. If the check cannot run, the full tests run. no = off.", kind: "yes_no" },
   test_silence_minutes: { label: "Test silence limit (minutes)", help: "A test run with no output for this long is stopped and run once more; a second silence fails the step. 0 = off.", kind: "number", min: 0, max: 720 },
@@ -3058,6 +3059,12 @@ const CHECK_SLOW_LINE = '  [ -n "$slow" ] && echo "\\$ $slow → $snote (slow te
 const RB_LOCK =
   '"$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @release-build --wait-sec 3000 >/dev/null || { echo "another release-build run of this repository holds the lock — resume this run when it is done"; exit 1; }\n';
 
+// The number of the open pull request develop → main (empty when none). Needs dev and main.
+const OPEN_RELEASE_PR = [
+  'pr=$(node "$FACTORY_TOOLS/story" pr-list --head "$dev" --base "$main" \\',
+  '  | node -e \'let d="";process.stdin.on("data",(c)=>(d+=c)).on("end",()=>{const p=JSON.parse(d||"[]").find((x)=>x.headRefName===process.argv[1]&&x.state==="OPEN");process.stdout.write(p?String(p.number):"")})\' "$dev")',
+].join("\n");
+
 // ── release-daily: develop → main once a day (gitflow) ──
 write("release-daily", {
   title: "Daily release pull request develop → main (gitflow)",
@@ -3069,6 +3076,7 @@ write("release-daily", {
     "                                └─ full tests (skipped when this exact code already passed them: reuse_test_results) + build on develop (limit verify_timeout_min, 180 min; the slot wait does not count)",
     "                                   (the tests never run without a test slot: none after 90 min → postponed to the next daily run → end)",
     "                                   → slow tests (T4, slow_test_cmd) when set and all passed, within the same time limit; a failure blocks the release",
+    "                                   → update rehearsal (rehearsal_cmd) when set and the checks passed; a failure stops the release (no pull request; an open one becomes a draft)",
     "                                   → open / update the PR develop → main",
     "                                   (lists and closes the merged issues; draft while red or not finished in time) → comment the checks",
     "                                   → handoff (check the contract, then ready or draft)",
@@ -3080,7 +3088,7 @@ write("release-daily", {
   description: "Once a day: full tests and build on develop, then one pull request develop → main that closes the merged issues",
   workspace: "empty",
   defaults: { timeout_sec: 3600 },
-  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2" },
+  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", rehearsal_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2" },
   steps: [
     clone,
     {
@@ -3185,6 +3193,63 @@ write("release-daily", {
       routes: [{ if: "^POSTPONED:", goto: "end" }],
     },
     {
+      id: "rehearsal",
+      type: "shell",
+      description: "The update rehearsal (rehearsal_cmd) after green checks; a failure stops the release",
+      timeout_sec: 68400, // 6 h slot wait + 12 h largest limit + 1 h
+      routes: [
+        { if: "^POSTPONED:", goto: "end" },
+        { if: "^REHEARSAL: failed\\s*$", goto: "rehearsal_failed" },
+      ],
+      // The command comes only from $FACTORY_VAR_REHEARSAL_CMD and is never printed. The log is read only through
+      // failing-tests.mjs, which prefixes every line, so no line of it can route.
+      run: [
+        'r="$FACTORY_VAR_REHEARSAL_CMD"',
+        'case "$r" in ""|off|no|none) echo "update rehearsal: off (rehearsal_cmd is empty) — the release goes on as before"; exit 0 ;; esac',
+        'if printf \'%s\\n\' "$FACTORY_OUT_VERIFY" | grep -q "^CHECKS: no"; then echo "update rehearsal: not run (the checks failed, so the pull request is a draft anyway)"; exit 0; fi',
+        'export FACTORY_TEST_SLOT_WAIT_SEC="${FACTORY_TEST_SLOT_WAIT_SEC:-5400}"',
+        'export FACTORY_TEST_SLOT_STRICT=1',
+        'case "$FACTORY_VAR_TEST_SLOTS" in ""|*[!0-9]*|*[1-9]*) ;; *) export FACTORY_VAR_TEST_SLOTS=2; echo "test_slots 0: the update rehearsal still takes a test slot — using 2" ;; esac',
+        CHECK_LIMIT,
+        'd="{{run.dir}}/rehearsal"; mkdir -p "$d"; rm -f "$d/tests.started"; : > "$d/tests.log"; touch "$d/tests.marker"',
+        'FACTORY_TEST_SLOT_LIMIT_SEC="$limit" FACTORY_TEST_SLOT_STARTED_FILE="$d/tests.started" FACTORY_TEST_SLOT_TRACK_FILE="$track" "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$r" > "$d/tests.log" 2>&1; code=$?',
+        'last=$(tail -n 1 "$d/tests.log")',
+        'if [ "$code" -eq 75 ] && [ ! -s "$d/tests.started" ] && printf \'%s\\n\' "$last" | grep -q "^test-slot: .* — not running$"; then',
+        '  n=$(printf \'%s\\n\' "$last" | sed -n \'s/.*no free .*slot after \\([0-9][0-9]*\\) s.*/\\1/p\')',
+        '  echo "waited $(fmt "${n:-0}") for a test slot"',
+        '  why=$(printf \'%s\\n\' "$last" | sed -e \'s/^test-slot: //\' -e \'s/ and FACTORY_TEST_SLOT_STRICT is set//\' -e \'s/ — not running$//\')',
+        '  echo "POSTPONED: the update rehearsal did not start — $why. No pull request is changed; the next daily check tries again."',
+        '  exit 0',
+        'fi',
+        'if [ -s "$d/tests.started" ]; then n=$(sed -n \'s/^test-slot: got a slot after \\([0-9][0-9]*\\) s$/\\1/p\' "$d/tests.log" | head -n 1); echo "waited $(fmt "${n:-0}") for a test slot"; fi',
+        'if [ "$code" -eq 0 ]; then echo "update rehearsal: passed"; echo "REHEARSAL: passed"; exit 0; fi',
+        'flag=""',
+        'if [ "$code" -eq 124 ] && tail -n 1 "$d/tests.log" | grep -q "^test-slot: stopped after "; then echo "update rehearsal: stopped at the time limit of $(fmt "$limit") (verify_timeout_min)"; flag=--unfinished; else echo "update rehearsal: FAILED (exit $code)"; fi',
+        'node "$FACTORY_TOOLS/failing-tests.mjs" summary "$d/tests.marker" "$d" $flag || true',
+        'echo "REHEARSAL: failed"',
+      ].join("\n"),
+    },
+    {
+      id: "rehearsal_failed",
+      type: "shell",
+      repo_access: true,
+      jump_only: true,
+      timeout_sec: 1800,
+      description: "The update rehearsal failed: stop the release, and make an open release pull request a draft",
+      run: [
+        'dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"',
+        'printf \'%s\\n\' "$FACTORY_OUT_REHEARSAL" | grep \'^| \' || true',
+        'case "$FACTORY_VAR_GITHUB_REPO" in local:*) ;; *)',
+        OPEN_RELEASE_PR,
+        '  if [ -n "$pr" ]; then',
+        '    if node "$FACTORY_TOOLS/story" pr-ready "$pr" --undo >/dev/null 2>&1; then echo "the open release pull request #$pr is now a draft"; else echo "could not mark the open release pull request #$pr as a draft"; fi',
+        '  fi ;;',
+        'esac',
+        'echo "The update rehearsal failed, so the release stopped: no pull request was opened or made ready. Fix it on $dev; the next daily check runs it again."',
+        'exit 1',
+      ].join("\n"),
+    },
+    {
       id: "release_pr",
       type: "shell",
       repo_access: true,
@@ -3201,8 +3266,7 @@ write("release-daily", {
         'title="Release $day: $(for n in $nums; do printf \'#%s \' "$n"; done | sed \'s/ $//; s/ /, /g\')"',
         'if printf \'%s\\n\' "$FACTORY_OUT_VERIFY" | grep -q "^CHECKS: no"; then ok=no; first="$FACTORY_FIRST_DRAFT"; else ok=yes; first="$FACTORY_FIRST_MERGE_RELEASE"; fi',
         'created=""; draft=""; if [ "$ok" = no ]; then draft=--draft; fi',
-        'pr=$(node "$FACTORY_TOOLS/story" pr-list --head "$dev" --base "$main" \\',
-        '  | node -e \'let d="";process.stdin.on("data",(c)=>(d+=c)).on("end",()=>{const p=JSON.parse(d||"[]").find((x)=>x.headRefName===process.argv[1]&&x.state==="OPEN");process.stdout.write(p?String(p.number):"")})\' "$dev")',
+        OPEN_RELEASE_PR,
         'if [ -n "$pr" ]; then node "$FACTORY_TOOLS/story" pr-edit "$pr" --title "$title" <"{{run.dir}}/pr.md" >/dev/null',
         'else pr=$(node "$FACTORY_TOOLS/story" pr-open --base "$main" --head "$dev" --title "$title" $draft <"{{run.dir}}/pr.md" | tail -1); pr=${pr##*/}; created=yes; fi',
         'case "$pr" in \'\'|*[!0-9]*) ;; *) node "$FACTORY_TOOLS/pr-output" "{{run.dir}}" "https://github.com/$FACTORY_VAR_GITHUB_REPO/pull/$pr" || true;; esac',
