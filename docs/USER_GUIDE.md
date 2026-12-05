@@ -5060,6 +5060,17 @@ flowchart LR
   still red after 2 fixes, or 2 test runs that did not finish, stops with the reason, and its work
   stays on the feature branch. The hotfix path (`main` into `develop`) keeps its turn through its
   fixes, because the fix is already on `main` and there is no feature branch to carry it.
+- **`develop` keeps moving.** Each time the run finds `develop` moved before its push, it merges
+  again at once. The count is kept in the run folder (`develop-moves`), so a resume keeps it. After
+  the 3rd move, the run gives up its turn at `develop`, waits for a quiet moment, and tries merge,
+  test and push once more. The quiet moment means: no other run holds or waits for `develop`, and
+  `develop` on the remote stays on the same commit for a settle time (default 120 seconds). The wait
+  has a cap (default 30 minutes). If `develop` moves again on that last try, the run stops, the work
+  is kept on its feature branch, and one item **Needs you** says "develop kept moving". Resume the
+  run when `develop` is quiet, and it gets one more wait and try. When the work lands, the item is
+  marked done. These environment settings change the times:
+  `FACTORY_DEVELOP_SETTLE_SEC` (default `120`), `FACTORY_DEVELOP_QUIET_MAX_SEC` (default `1800`, at most
+  `2100`) and `FACTORY_DEVELOP_QUIET_POLL_SEC` (default `15`).
 - **Several issues are coded at the same time** when they change different parts of the code:
   each plan names its code areas (`AREAS:`), and a run waits only while another run holds an
   overlapping area — without holding a slot: it steps aside and continues as soon as that run is
@@ -9764,6 +9775,9 @@ Both names work; if both are set, `SCF_…` wins.
 | `SCF_NO_NOTIFY` | `FACTORY_NO_NOTIFY` | Set to `1` to turn notifications off |
 | `SCF_NO_FAILURE_MODEL` | `FACTORY_NO_FAILURE_MODEL` | Set to `1` to skip the model call that writes the reason of a failed run |
 | `SCF_LOCK_DIR` | `FACTORY_LOCK_DIR` | Where lock files are kept |
+| `FACTORY_DEVELOP_SETTLE_SEC` | — | Seconds `develop` must stay on one commit before a run that waited for it tries again (default `120`) |
+| `FACTORY_DEVELOP_QUIET_MAX_SEC` | — | The longest wait for a quiet moment in seconds (default `1800`, at most `2100`) |
+| `FACTORY_DEVELOP_QUIET_POLL_SEC` | — | Seconds between two checks while waiting for a quiet moment (default `15`) |
 
 Self-update settings for tests and rehearsals. Only the `FACTORY_SELF_UPDATE_…` names are read; they are not in `config.yaml` or the API. Read when the server starts; unset, the normal values apply.
 
@@ -10519,6 +10533,7 @@ The automatic repairs the Foundry does today:
 | `unread-dependency` | fixes alone | a dependency on an issue of another repository that cannot be read, but is known to be closed, counts as done |
 | `ci-bug-story` | fixes alone | a GitHub CI workflow that is red twice in a row on `develop` or `main` of a watched repository gets one bug story, closed again when it is green (see [GitHub CI on develop and main](#github-ci-on-develop-and-main)) |
 | `test-values-faked` | fixes alone | the push secret scan blocked a run's push, and every hit is a secret-shaped value in a test file of a commit not pushed yet: the values are replaced by fake ones and the push is tried again, once per run (see below) |
+| `develop-kept-moving` | asks you first | when `develop` moved three times before a gitflow run could push it, the run waits for a quiet moment and tries once more; if `develop` moves again, the run stops and asks you (see "`develop` keeps moving" under Branches: gitflow) |
 
 **Test values after a blocked push.** Coding agents are told to use only `https://example.invalid/...`
 or clearly fake placeholders in tests. When an agent still writes a secret-shaped value into a test, the
@@ -10613,6 +10628,9 @@ What "off" stops:
   remove the label and build the story as a feature.
 - **`develop` is behind after a hotfix.** The fix is on `main`, but `develop` could not take it.
   Merge `main` into `develop` by hand and resolve the conflicts.
+- **`develop` kept moving.** A gitflow run's work is kept on its feature branch (`feature/<issue>-…`),
+  not lost. Check that `develop` is quiet, then resume the run: it waits for a quiet moment and tries
+  once more. The item is marked done when the work lands.
 
 ### The incidents that are replayed in tests
 

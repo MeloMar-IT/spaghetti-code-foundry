@@ -2522,11 +2522,13 @@ write("issue-plan", {
     run: SET_STATIC_DUE + '\ngit add -A; if git diff --cached --quiet; then echo "the fix changed nothing — testing again"; else git commit -q -m "Fix #$FACTORY_VAR_ISSUE after merging main into develop" && git log --oneline -1; fi',
     on_success: "test_back",
   };
+  // After a stop (see wait_quiet_develop), landing the work says so.
+  const LANDED = 'grep -qs "^stopped=yes" "{{run.dir}}/develop-moves" && echo "DEVELOP_LANDED: after $dev kept moving"';
   const pushDevelop = {
     id: "push_develop",
     type: "shell",
     repo_access: true,
-    description: "Push develop; if it moved meanwhile, merge again",
+    description: "Push develop; if it moved meanwhile, merge again (after 3 moves, wait for a quiet moment first)",
     run: [
       'dev="$FACTORY_VAR_DEVELOP_BRANCH"',
       '# Only the commit that test_develop passed is pushed (it is recorded in develop-tested); anything else is refused.',
@@ -2548,6 +2550,7 @@ write("issue-plan", {
       '    0) "$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" >/dev/null; echo "COMMIT: $tested"; rm -f "{{run.dir}}/remote-push"',
       '       # "Also push to the remote": plain git push of develop from the owner\'s folder; a failure is reported, the merge stays.',
       '       if [ "$FACTORY_LOCAL_PUSH" = yes ]; then node "$FACTORY_TOOLS/local-branch" push "$dev" --sha "$tested" 2>&1 | head -1 > "{{run.dir}}/remote-push"; cat "{{run.dir}}/remote-push"; fi',
+      '       ' + LANDED,
       '       exit 0 ;;',
       '    3) echo "$dev in your folder moved meanwhile — merging again"; echo "MOVED"; exit 0 ;;',
       '    4) echo "LOCAL_BUSY"; exit 0 ;;',
@@ -2571,6 +2574,7 @@ write("issue-plan", {
       '  if [ "$FACTORY_VAR_DELETE_MERGED_BRANCHES" != no ] && [ -n "$f" ] && git merge-base --is-ancestor "$f" "$tested" 2>/dev/null; then',
       '    git push -q origin --delete "$f" 2>/dev/null && echo "deleted the merged branch $f"',
       '  fi',
+      '  ' + LANDED,
       '  exit 0',
       'fi',
       'printf \'%s\\n\' "$out"',
@@ -2580,7 +2584,54 @@ write("issue-plan", {
       'echo "pushing $dev failed (see above)"; exit 1',
     ].join("\n"),
     // Only a develop that moved meanwhile means "merge again"; any other push error stops the run.
-    routes: [{ if: "^MOVED\\s*$", goto: "merge_develop" }, { if: "^LOCAL_BUSY\\s*$", goto: "wait_local_tree" }],
+    routes: [{ if: "^MOVED\\s*$", goto: "wait_quiet_develop" }, { if: "^LOCAL_BUSY\\s*$", goto: "wait_local_tree" }],
+  };
+  // develop keeps moving: count each tested commit that could not be pushed (develop-moves, kept by a resume). After the
+  // 3rd move, give up develop, wait for a quiet moment and try once more; a further move stops the run. That stop stays
+  // "pending" until the engine has recorded it (it writes develop-stop-recorded), so an interruption cannot skip it.
+  const waitQuietDevelop = {
+    id: "wait_quiet_develop",
+    type: "shell",
+    repo_access: true,
+    jump_only: true,
+    max_visits: 12,
+    timeout_sec: 2400,
+    description: "develop moved: merge again; after 3 moves give up develop and wait for a quiet moment; after one more, stop and ask",
+    run: [
+      'dev="$FACTORY_VAR_DEVELOP_BRANCH"; d="{{run.dir}}"; st="$d/develop-moves"; ack="$d/develop-stop-recorded"; f=$(cat "$d/feature-branch" 2>/dev/null)',
+      'val() { sed -n "s/^$1=//p" "$st" 2>/dev/null | head -1; }',
+      'save() { printf \'key=%s\\nmoves=%s\\ngranted=%s\\nstopped=%s\\npending=%s\\n\' "$key" "$n" "$granted" "$stopped" "$pending" > "$st.tmp" && mv -f "$st.tmp" "$st" || { echo "cannot write $st"; exit 1; }; }',
+      'giveup() { "$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" @develop >/dev/null 2>&1 || { echo "could not give up develop (the area-lock release failed); $dev was not changed"; exit 1; }; }',
+      'key=$(cat "$d/develop-tested" 2>/dev/null); key=${key:-none}',
+      'n=$(val moves); n=${n:-0}; granted=$(val granted); stopped=$(val stopped); pending=$(val pending)',
+      'if [ "$key" != "$(val key)" ]; then n=$((n + 1)); granted=""; pending=""; save; fi',
+      '# A stop that was recorded is complete: running the step again is a person who resumes, and gets one more try.',
+      'if [ "$pending" = yes ] && [ -f "$ack" ]; then pending=""; granted="$key"; save; rm -f "$ack"; fi',
+      'if [ "$pending" != yes ] && [ "$granted" != "$key" ]; then',
+      '  if [ "$n" -lt 3 ]; then echo "$dev moved meanwhile ($n of 3) — merging again"; exit 0; fi',
+      '  if [ "$n" -eq 3 ]; then granted="$key"; else rm -f "$ack"; pending=yes; stopped=yes; fi',
+      '  save',
+      'fi',
+      'if [ "$pending" != yes ]; then',
+      '  giveup; echo "$dev moved $n times: gave up $dev for now"',
+      '  node "$FACTORY_TOOLS/quiet-wait.mjs" "$dev" || exit 1',
+      '  exit 0',
+      'fi',
+      '# The last try failed too. The tested merge (conflict resolutions included) is kept: a merge of develop into the feature branch.',
+      'case "$f" in "$FACTORY_VAR_FEATURE_PREFIX"?*) ;; *) giveup; echo "no feature branch is recorded for this run, so the merge result cannot be kept; $dev was not changed"; exit 1 ;; esac',
+      'if [ "$(git rev-parse --abbrev-ref HEAD)" = "$dev" ] && [ "$(git rev-parse HEAD)" = "$key" ]; then',
+      '  before=$(cat "$d/develop-before" 2>/dev/null); tip=$(git rev-parse -q --verify "refs/heads/$f")',
+      '  [ -n "$before" ] && [ -n "$tip" ] || { giveup; echo "cannot carry the merge to $f: the commits are missing"; exit 1; }',
+      '  c=$(git commit-tree "HEAD^{tree}" -p "$tip" -p "$before" -m "Merge $dev into $f") && git checkout -q -f -B "$f" "$c" || { giveup; echo "cannot move the merge result onto $f (see above)"; exit 1; }',
+      'fi',
+      LOCAL_YES,
+      'if [ "$loc" != yes ]; then git push -q origin "$f" || { giveup; echo "the merge result could not be pushed to $f (see above); $dev was not changed. Resume this run to try again."; exit 1; }; fi',
+      'giveup',
+      'echo "$dev moved again on the last try ($n times in all), also after a quiet moment. $dev was not changed, and the work is kept on $f. Resume this run when $dev is quiet: it waits for a quiet moment and tries once more."',
+      'echo "DEVELOP_KEPT_MOVING: $f"',
+      'exit 1',
+    ].join("\n"),
+    on_success: "merge_develop",
   };
   // The owner's develop is checked out with uncommitted work (or files the update would replace): stop without holding a slot.
   // A watcher resumes the run (a name that starts with wait_ counts as paused) and it takes its turn at develop again.
@@ -2748,6 +2799,7 @@ write("issue-plan", {
     commitDevelopFix,
     pushDevelop,
     waitLocalTree,
+    waitQuietDevelop,
     mergeMain, testMain, redMain, pushMain,
     mergeBack, resolveBack, finishBack, testBack, redBack, fixBack, commitBackFix, pushBack, hotfixDone,
     gitflowReport,
@@ -2796,7 +2848,7 @@ write("issue-plan", {
       "  → lock the plan's code areas (runs on other areas code at the same time)",
       "  → Sonnet codes → tests ⟲ fix → 2 × Codex review → docs → commit → push the feature branch",
       "  → merge into develop (one at a time; changelog merges keep both sides; conflicts → agent resolves)",
-      "  → tests on the merged develop ⟲ (red: develop is freed, fixed on the feature branch, merged again) → push develop → report on the issue",
+      "  → tests on the merged develop ⟲ (red: develop is freed, fixed on the feature branch, merged again) → push develop ⟲ (moved 3 times: wait for a quiet moment, try once more, then stop and ask) → report on the issue",
       "develop goes to main once a day: see release-daily.",
     ],
   }, {
