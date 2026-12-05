@@ -3,11 +3,13 @@
 import { z } from "zod";
 import { tryParseRepoUrl } from "./auth/repo-url.js";
 import { DEFAULT_STEPS, type UpdateStep } from "./self-update-state.js";
+import { HEALTH_MS } from "./supervise.js";
 import type { UpdaterOptions } from "./self-update.js";
 
 /** The SCF_ names are mirrored to these before they are read. */
 const CHECK = "FACTORY_SELF_UPDATE_CHECK_MS";
 const HEALTH = "FACTORY_SELF_UPDATE_HEALTH_MS";
+const MAX = "FACTORY_SELF_UPDATE_MAX_HEALTH_MS";
 const STEPS = "FACTORY_SELF_UPDATE_STEPS";
 const ORIGIN = "FACTORY_SELF_UPDATE_ORIGIN";
 
@@ -16,6 +18,8 @@ export interface SelfUpdateEnv {
   checkMs?: number;
   /** How long the supervisor waits for a new version to confirm its start. */
   healthMs?: number;
+  /** The longest wait for a new version that reports progress. */
+  maxHealthMs?: number;
   /** All steps, with the replaced ones in place. */
   steps?: UpdateStep[];
   /** An origin URL that counts as `self_update.repo`. */
@@ -76,11 +80,18 @@ export function selfUpdateEnv(env: NodeJS.ProcessEnv = process.env): SelfUpdateE
   const problems: string[] = [];
   const checkMs = number(env, CHECK, 1000, 86_400_000, problems);
   const healthMs = number(env, HEALTH, 5000, 600_000, problems);
+  let maxHealthMs = number(env, MAX, 5000, 600_000, problems);
+  const silentMs = healthMs ?? HEALTH_MS;
+  if (maxHealthMs !== undefined && maxHealthMs < silentMs) {
+    problems.push(`${MAX} is not used: it must not be below the health wait (${silentMs})`);
+    maxHealthMs = undefined;
+  }
   const replaced = steps(env, problems);
   const url = origin(env, problems);
   return {
     ...(checkMs !== undefined ? { checkMs } : {}),
     ...(healthMs !== undefined ? { healthMs } : {}),
+    ...(maxHealthMs !== undefined ? { maxHealthMs } : {}),
     ...(replaced ? { steps: replaced } : {}),
     ...(url !== undefined ? { origin: url } : {}),
     problems,
@@ -98,19 +109,20 @@ export function updaterEnvOptions(e: SelfUpdateEnv, repo: () => string | undefin
 }
 
 /**
- * For the supervisor's `startGuard`. A health wait that the starter sets is fixed: the load stretch (up to 600 s) is capped at
- * the same value, so a busy machine cannot make a rehearsal wait longer than the starter asked for.
+ * For the supervisor's `startGuard`. A health wait that the starter sets is fixed (no load stretch), so a busy machine cannot
+ * make a rehearsal wait longer than asked. The longest wait for a new version that reports progress is the maximum when set,
+ * else the same value.
  */
-export function guardEnvOptions(e: SelfUpdateEnv): { healthMs?: number; maxHealthMs?: number; steps?: UpdateStep[] } {
+export function guardEnvOptions(e: SelfUpdateEnv): { healthMs?: number; maxHealthMs?: number; loadStepMs?: number; steps?: UpdateStep[] } {
   return {
-    ...(e.healthMs !== undefined ? { healthMs: e.healthMs, maxHealthMs: e.healthMs } : {}),
+    ...(e.healthMs !== undefined ? { healthMs: e.healthMs, loadStepMs: 0, maxHealthMs: e.maxHealthMs ?? e.healthMs } : e.maxHealthMs !== undefined ? { maxHealthMs: e.maxHealthMs } : {}),
     ...(e.steps ? { steps: e.steps } : {}),
   };
 }
 
 /** One line that names what is set (never a command or an address); undefined when nothing is. */
 export function envSummary(e: SelfUpdateEnv): string | undefined {
-  const all = [[CHECK, e.checkMs], [HEALTH, e.healthMs], [STEPS, e.steps], [ORIGIN, e.origin]] as const;
+  const all = [[CHECK, e.checkMs], [HEALTH, e.healthMs], [MAX, e.maxHealthMs], [STEPS, e.steps], [ORIGIN, e.origin]] as const;
   const set = all.filter(([, v]) => v !== undefined).map(([name]) => name);
   return set.length ? `settings from the environment: ${set.join(", ")}` : undefined;
 }

@@ -1,8 +1,8 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { sandbox, type Sandbox } from "./rehearsal.js";
+import { NEVER_ANSWERS, SLOW_BEGIN, SLOW_OVER, START_FILE, START_MARK, sandbox, slowStart, type Sandbox } from "./rehearsal.js";
 
 // The real Foundry under its real supervisor updates itself in a throw-away setup. Run with `npm run test:large`.
 const sha7 = (s: string) => s.slice(0, 7);
@@ -19,16 +19,16 @@ afterEach(async () => {
   }
 });
 
-async function started(healthMs: number): Promise<Sandbox> {
-  const s = sandbox({ healthMs });
+async function started(healthMs: number, o: { maxHealthMs?: number } = {}): Promise<Sandbox> {
+  const s = sandbox({ healthMs, ...o });
   current = s;
   await s.start();
   return s;
 }
 
 /** Waits until the new version is installed, confirmed and shown by health. */
-async function updated(s: Sandbox, commit: string): Promise<void> {
-  await s.until("the confirmed start", 240_000, () => (s.output().includes(`now running ${sha7(commit)}`) ? true : undefined));
+async function updated(s: Sandbox, commit: string, ms = 240_000): Promise<void> {
+  await s.until("the confirmed start", ms, () => (s.output().includes(`now running ${sha7(commit)}`) ? true : undefined));
   await s.until("health to show the new commit", 30_000, async () => ((await s.healthCommit()) === commit ? true : undefined));
   const out = s.output();
   expect(out).toContain(`installed ${sha7(commit)}; restarting`);
@@ -73,21 +73,46 @@ describe.skipIf(process.platform === "win32")("update rehearsal", () => {
     expect(existsSync(s.marker)).toBe(true);
   }, 300_000);
 
-  it("puts the previous version back when a new one never answers (the supervisor gets the settings)", async () => {
+  it("builds the start code only from its own arguments", () => {
+    for (const bad of [0, 1.5, 600_001]) expect(() => slowStart(bad)).toThrow("slow start");
+    for (const code of [slowStart(60_000), NEVER_ANSWERS]) {
+      expect(code).toContain(START_MARK);
+      expect(code).toContain("FACTORY_SUPERVISED");
+    }
+  });
+
+  it("keeps a new version that starts slowly but reports progress (#1010)", async () => {
+    const s = await started(20_000, { maxHealthMs: 180_000 });
+    // the slow start is far longer than the silent wait: only the progress keeps the new version
+    const commit = s.publish({ [START_FILE]: slowStart(60_000) }, { recorded: true });
+    await updated(s, commit, 360_000);
+    const out = s.output();
+    const begin = out.indexOf(SLOW_BEGIN);
+    expect(begin).toBeGreaterThanOrEqual(0);
+    expect(out.indexOf(SLOW_OVER)).toBeGreaterThan(begin);
+    expect(out.indexOf("the new version is ready")).toBeGreaterThan(out.indexOf(SLOW_OVER));
+    expect(out).not.toContain("did not get ready");
+    expect(out).not.toContain("going back to");
+    expect(s.record().failed).toBeUndefined();
+  }, 480_000);
+
+  it("puts the previous version back when a new one never answers, and records the failure (#1010)", async () => {
     const s = await started(10_000);
     const old = s.head();
-    const cli = s.read("src/cli.ts");
-    // the new server never gets to serve; the timer keeps it alive
-    const hang = 'if (process.env.FACTORY_SUPERVISED === "1") await new Promise(() => setInterval(() => {}, 1000));\n';
-    const at = cli.startsWith("#!") ? cli.indexOf("\n") + 1 : 0;
-    s.publish({ "src/cli.ts": cli.slice(0, at) + hang + cli.slice(at) });
+    const bad = s.publish({ [START_FILE]: NEVER_ANSWERS });
     // the old server never stopped: it stays once the checkout is put back
-    await s.until("the supervisor to go back", 150_000, () => (s.output().includes("the new version did not get ready; this server keeps running") ? true : undefined));
-    await s.until("health to show the old commit", 60_000, async () => ((await s.healthCommit()) === old ? true : undefined));
-    expect(s.output()).toContain("the new version did not get ready: it said nothing in time");
+    await s.until("the supervisor to go back", 240_000, () => (s.output().includes("the new version did not get ready; this server keeps running") ? true : undefined));
+    await s.until("the settled failure", 420_000, async () => {
+      const h = await s.health();
+      const r = s.record();
+      const ok = h?.version?.commit === old && h.update?.commit === bad && /did not start/.test(h.update.text ?? "") && !r.pending && r.failed?.commit === bad && s.head() === old;
+      return ok ? true : undefined;
+    });
+    expect(s.record().failed).toMatchObject({ commit: bad, stage: "start", back: old, backOk: true });
+    expect(s.output()).toContain("it said nothing in time");
     expect(s.output()).toContain("the server did not answer in time; going back to");
-    expect(s.head()).toBe(old);
     // only the supervisor builds the old commit in the install, with the replaced build step
     expect(s.builds()).toContain(`${old} ${s.install}`);
-  }, 300_000);
+    expect(readFileSync(join(s.install, "dist", "cli.js"), "utf8")).not.toContain(START_MARK);
+  }, 570_000);
 });
