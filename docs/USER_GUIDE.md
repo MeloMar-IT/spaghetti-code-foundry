@@ -6913,6 +6913,25 @@ The last line of the output is one of these, with the exit code in brackets:
 - `RISKY: cannot-check` (3): the check could not give proof, for example no slot, the deadline ended,
   or the runner cannot report it.
 
+**In the story flows.** `issue-gitflow` and `issue-code-daily` run the check as the step `risky_check`, after
+the code reviews and before `docs`. Where it goes next:
+
+- `RISKY: none` goes on to `docs`.
+- `RISKY: ok` goes to `reliability_review`: a read-only Codex review that holds the checks of the reliability
+  skill (`skills/reliability-checklist/REVIEW.md`). Only `VERDICT: APPROVE` with no `[high]` or `[medium]`
+  finding passes, and then the story goes on to `docs`.
+- `RISKY: missing`, or a blocking finding, starts a fix round: `fix_chain` (a chain test has no proof) or
+  `address_reliability` (the review found problems). After it the full tests and static checks run
+  (`run_tests_3`, `fix_tests_3`), and then `risky_check` runs again. A fix never goes straight back to the check.
+- `RISKY: cannot-check`, no test slot, a tool error, or a failed review fails the run. The run page shows
+  the step and its reason.
+
+A story gets at most two fix rounds, chain rounds and review rounds together. A third one fails the run
+with `risky_round exceeded max_visits (2)`. The coder is told never to remove an area, a path or a chain
+test, and never to disable, skip, rename or weaken a chain test; the check reads the config at the story's
+base too, so removing one does not help. The check uses the default deadline unless the flow sets
+`FACTORY_RISKY_CHECK_SEC`. Fixes after `docs` and while merging are not covered yet.
+
 ### Automatic skills
 
 Skills are on by default. For the shipped flows nobody has to set anything up: the Foundry picks the skills, checks them, locks them and loads them. It never installs, downloads or grants anything. This part gives the whole picture and links to the sections below for the detail.
