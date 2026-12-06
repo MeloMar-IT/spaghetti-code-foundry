@@ -12,7 +12,7 @@
 #   → lock the plan's code areas (runs on other areas code at the same time)
 #   → Sonnet codes → tests ⟲ fix → 2 × Codex review → docs → commit → push the feature branch
 #   → merge into develop (one at a time; changelog merges keep both sides; conflicts → agent resolves)
-#   → tests on the merged develop ⟲ (red: develop is freed, fixed on the feature branch, merged again) → push develop → report on the issue
+#   → tests on the merged develop ⟲ (red: develop is freed, fixed on the feature branch, merged again) → push develop ⟲ (moved 3 times: wait for a quiet moment, try once more, then stop and ask) → report on the issue
 # develop goes to main once a day: see release-daily.
 # ────────────────────────────────────────────────────────────────────────
 name: issue-gitflow
@@ -48,6 +48,8 @@ defaults:
     - Bash(git diff*)
     - Bash(git log*)
     - Bash(git show*)
+    - Bash(git reset -q -- *)
+    - Bash(git reset HEAD -- *)
     - Bash(ls*)
     - Bash(find *)
     - Bash(grep *)
@@ -81,7 +83,9 @@ vars:
   review_twice_above_risk: off
   reuse_test_results: yes
   static_check_cmd: auto
+  flow_check: yes
   quick_test_cmd: ""
+  agent_quick_tests: yes
   test_slots: "2"
   test_silence_minutes: "20"
   test_sizes: yes
@@ -191,10 +195,18 @@ var_info:
     label: Static check command
     help: "Type check, lint or schema checks that run after every agent change, before the tests. auto: found from the project files (lint or typecheck script, go vet, cargo clippy, Gradle check, Maven verify, ruff). Empty or off: no static checks."
     kind: text
+  flow_check:
+    label: Flow check
+    help: When a story changes flow files (.claude-factory/flows, or flows/ and blocks/ of the Foundry itself), these flows are checked after each agent change and the warnings are listed. Warnings never stop a story. If the check cannot run, the full tests run. no = off.
+    kind: yes_no
   quick_test_cmd:
     label: Quick test command
     help: "A faster command for the tests inside a story. Empty or off: the full test command. The full tests then normally run once, on the merge with develop; also before the change when this code was not tested yet, and when the quick tests cannot be used."
     kind: text
+  agent_quick_tests:
+    label: Agents run the quick tests
+    help: "When an agent starts the full tests during a story, before the merge with develop, the quick tests (quick_test_cmd) run instead, without waiting for a test slot. The full tests still run once on the merge with develop. No: an agent's full test run waits for a test slot as before."
+    kind: yes_no
   test_slots:
     label: Parallel test runs
     help: How many test runs may run at the same time on this machine.
@@ -250,6 +262,7 @@ steps:
       node "$FACTORY_TOOLS/story" foundry-comments > "{{run.dir}}/issue-foundry-comments.json" 2>/dev/null || rm -f "{{run.dir}}/issue-foundry-comments.json"
       node "$FACTORY_TOOLS/story" body > "{{run.dir}}/issue-body.md" 2>/dev/null || rm -f "{{run.dir}}/issue-body.md"
       node "$FACTORY_TOOLS/story" text
+    max_visits: 5
   - id: feature_branch
     type: shell
     repo_access: true
@@ -339,6 +352,7 @@ steps:
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
+      suite="$cmd"
       export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
       passed_dir="{{run.dir}}/../../tested-v2"; key=""; tree=""
@@ -349,11 +363,12 @@ steps:
       echo "\$ $cmd"
       if [ -n "$key" ] && [ -f "$passed_dir/$key" ]; then
         code=0; echo "not run again: this exact code already passed these tests ($(cat "$passed_dir/$key"))"
+        [ -z "$FACTORY_TEST_SLOT_WAIT_DIR" ] || { echo reused >> "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs"; } 2>/dev/null || true
         echo; echo "=== summary ==="; echo "result: PASSED (already tested)" | tee "{{run.dir}}/last-tests.txt"
       else
         node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
-        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
-        if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
+        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
         tail -150 "{{run.dir}}/tests.log"
         echo; echo "=== summary ==="
         { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
@@ -403,12 +418,13 @@ steps:
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
+      suite="$cmd"
       export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
       echo "\$ $cmd"
       node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
-      node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
-      if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
+      FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
       { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
@@ -498,9 +514,9 @@ steps:
       === What the coding agents may run ===
       The steps that write the code may use only this (from their permission rules):
       - Tools: `Read`, `Edit`, `Write`, `Glob`, `Grep`
-      - Build and test tools: `./gradlew`, `gradle`, `./mvnw`, `mvn`, `npm`, `npx`, `yarn`, `pnpm`, `pytest`, `python3 -m pytest`, `python -m pytest`, `go test`, `go build`, `go vet`, `cargo`, `make`
+      - Build and test tools: `./gradlew`, `gradle`, `./mvnw`, `mvn`, `npm`, `npx`, `yarn`, `pnpm`, `pytest`, `python3 -m pytest`, `python -m pytest`, `go test`, `go build`, `go vet`, `cargo`, `make`, `git reset -q --`, `git reset HEAD --`
       - Read-only checks: `git status`, `git diff`, `git log`, `git show`, `ls`, `find`, `grep`, `cat`, `head`, `tail`, `wc`
-      - Command sets of the code steps: `images` (the installed image tools magick, sips, cwebp, dwebp, pngquant and qlmanage -t, inside the checkout only); `project_scripts` (the repository's own build and test scripts: the build and test scripts of the root package.json, with npm, pnpm or yarn)
+      - Command sets of the code steps: `images` (the installed image tools magick, sips, cwebp, dwebp, pngquant and qlmanage -t, inside the checkout only); `project_scripts` (the repository's own build and test scripts: the build and test scripts of the root package.json, with npm, pnpm or yarn); `read_only` (read-only git and gh checks: git log, show, diff, status and rev-parse, git ls-remote origin, git branch -r, and gh run list, run view, pr view, issue view and api (GET only, only when gh is installed, and with no GitHub sign-in))
       They may never do this:
       - never make CPU or memory load (busy loops, stress tools, many processes at once)
       - never start long-running background processes (servers, watchers, daemons) that outlive a command
@@ -731,9 +747,9 @@ steps:
       === What the coding agents may run ===
       The steps that write the code may use only this (from their permission rules):
       - Tools: `Read`, `Edit`, `Write`, `Glob`, `Grep`
-      - Build and test tools: `./gradlew`, `gradle`, `./mvnw`, `mvn`, `npm`, `npx`, `yarn`, `pnpm`, `pytest`, `python3 -m pytest`, `python -m pytest`, `go test`, `go build`, `go vet`, `cargo`, `make`
+      - Build and test tools: `./gradlew`, `gradle`, `./mvnw`, `mvn`, `npm`, `npx`, `yarn`, `pnpm`, `pytest`, `python3 -m pytest`, `python -m pytest`, `go test`, `go build`, `go vet`, `cargo`, `make`, `git reset -q --`, `git reset HEAD --`
       - Read-only checks: `git status`, `git diff`, `git log`, `git show`, `ls`, `find`, `grep`, `cat`, `head`, `tail`, `wc`
-      - Command sets of the code steps: `images` (the installed image tools magick, sips, cwebp, dwebp, pngquant and qlmanage -t, inside the checkout only); `project_scripts` (the repository's own build and test scripts: the build and test scripts of the root package.json, with npm, pnpm or yarn)
+      - Command sets of the code steps: `images` (the installed image tools magick, sips, cwebp, dwebp, pngquant and qlmanage -t, inside the checkout only); `project_scripts` (the repository's own build and test scripts: the build and test scripts of the root package.json, with npm, pnpm or yarn); `read_only` (read-only git and gh checks: git log, show, diff, status and rev-parse, git ls-remote origin, git branch -r, and gh run list, run view, pr view, issue view and api (GET only, only when gh is installed, and with no GitHub sign-in))
       They may never do this:
       - never make CPU or memory load (busy loops, stress tools, many processes at once)
       - never start long-running background processes (servers, watchers, daemons) that outlive a command
@@ -1017,9 +1033,9 @@ steps:
       === What the coding agents may run ===
       The steps that write the code may use only this (from their permission rules):
       - Tools: `Read`, `Edit`, `Write`, `Glob`, `Grep`
-      - Build and test tools: `./gradlew`, `gradle`, `./mvnw`, `mvn`, `npm`, `npx`, `yarn`, `pnpm`, `pytest`, `python3 -m pytest`, `python -m pytest`, `go test`, `go build`, `go vet`, `cargo`, `make`
+      - Build and test tools: `./gradlew`, `gradle`, `./mvnw`, `mvn`, `npm`, `npx`, `yarn`, `pnpm`, `pytest`, `python3 -m pytest`, `python -m pytest`, `go test`, `go build`, `go vet`, `cargo`, `make`, `git reset -q --`, `git reset HEAD --`
       - Read-only checks: `git status`, `git diff`, `git log`, `git show`, `ls`, `find`, `grep`, `cat`, `head`, `tail`, `wc`
-      - Command sets of the code steps: `images` (the installed image tools magick, sips, cwebp, dwebp, pngquant and qlmanage -t, inside the checkout only); `project_scripts` (the repository's own build and test scripts: the build and test scripts of the root package.json, with npm, pnpm or yarn)
+      - Command sets of the code steps: `images` (the installed image tools magick, sips, cwebp, dwebp, pngquant and qlmanage -t, inside the checkout only); `project_scripts` (the repository's own build and test scripts: the build and test scripts of the root package.json, with npm, pnpm or yarn); `read_only` (read-only git and gh checks: git log, show, diff, status and rev-parse, git ls-remote origin, git branch -r, and gh run list, run view, pr view, issue view and api (GET only, only when gh is installed, and with no GitHub sign-in))
       They may never do this:
       - never make CPU or memory load (busy loops, stress tools, many processes at once)
       - never start long-running background processes (servers, watchers, daemons) that outlive a command
@@ -1068,6 +1084,7 @@ steps:
         goto: send_back
     on_success: risk_gate
     on_failure: risk_gate
+    max_visits: 5
   - id: risk_gate
     type: shell
     repo_access: true
@@ -1187,6 +1204,7 @@ steps:
 
       Follow the repository's CLAUDE.md conventions.
       - Add or update tests for everything you change.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
       - Do not add new dependencies. Do not change: {{vars.forbidden_paths}}
       - Do not write documentation yet; that is a separate step.
       - Do not commit.
@@ -1209,16 +1227,18 @@ steps:
       - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
         each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
         the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       Things learned from earlier runs in this repo:
       {{learnings}}
 
       Finish with a short summary of what you changed (files and why).
 
-      If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.
     allow_commands:
       - images
       - project_scripts
+      - read_only
   - id: guard
     type: shell
     description: No forbidden paths, no disabled or deleted tests, something changed
@@ -1251,19 +1271,21 @@ steps:
 
       {{steps.guard.output}}
 
-      If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
+      Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
-      If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.
     on_success: guard
     allow_commands:
       - images
       - project_scripts
+      - read_only
   - id: run_tests
     type: shell
     timeout_sec: 7200
     run: |-
       rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json"
       git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers
+      flow_unchecked=""; node "$FACTORY_TOOLS/flow-check" 2>&1 || { rc=$?; flow_unchecked=1; [ "$rc" -eq 3 ] || echo "flow check: could not run (exit $rc) — the full test suite runs"; }
       if [ -f "{{run.dir}}/static-check-off" ]; then echo "static checks: off for this story — $(cat "{{run.dir}}/static-check-off")"
       else
       sc="$FACTORY_VAR_STATIC_CHECK_CMD"
@@ -1284,8 +1306,11 @@ steps:
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
+      suite="$cmd"
       export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
+      if [ -n "$flow_unchecked" ]; then all_cmd="$cmd"; q=""
+      else
       all_cmd="$cmd"; q="$FACTORY_VAR_QUICK_TEST_CMD"
       case "$q" in
         ""|off|no|none) q=""; echo "quick tests: none set (quick_test_cmd) — the full suite runs" ;;
@@ -1293,13 +1318,14 @@ steps:
         *) cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):" ;;
       esac
       if [ -n "$q" ] && [ -f package.json ]; then s=$(printf '%s\n' "$q" | sed -nE 's/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\2/p'); if [ -n "$s" ] && ! grep -Fq "\"$s\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi
+      fi
       echo "\$ $cmd"
       node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
       first=""; [ -s "{{run.dir}}/failed-tests.txt" ] && first=$(node "$FACTORY_TOOLS/failed-first.mjs" command "{{run.dir}}" "$cmd")
       if [ -n "$first" ]; then
         full="$cmd"; cmd="$first"
         echo "first the tests that failed last time (the whole suite runs when they pass):"; echo "\$ $cmd"
-        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
         cmd="$full"
         if [ "$code" -ne 0 ] && node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code"; then
           tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
@@ -1312,11 +1338,11 @@ steps:
         if [ "$code" -eq 0 ]; then echo "they pass now — running the whole suite"; else tail -20 "{{run.dir}}/tests.log"; echo "the first run named no failing test — running the whole suite"; fi
         touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
       fi
-      node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       if { [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; } && [ -n "$q" ] && [ "$cmd" = "$q" ]; then
         echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"; touch "$marker"
         node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
-        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       fi
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
@@ -1353,16 +1379,16 @@ steps:
       - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
         each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
         the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       {{steps.run_tests.output}}
 
-      If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
-
-      If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.
     on_success: run_tests
     allow_commands:
       - images
       - project_scripts
+      - read_only
   - id: test_budget_1
     type: shell
     timeout_sec: 3600
@@ -1412,6 +1438,7 @@ steps:
       - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
         each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
         the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       Time of each new or changed test file, run alone (the time budget):
       {{steps.test_budget_1.output}}
@@ -1450,21 +1477,22 @@ steps:
       - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
         each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
         the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       {{steps.review_1.output}}
 
-      If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
-
-      If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.
     allow_commands:
       - images
       - project_scripts
+      - read_only
   - id: run_tests_1
     type: shell
     timeout_sec: 7200
     run: |-
       rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json"
       git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers
+      flow_unchecked=""; node "$FACTORY_TOOLS/flow-check" 2>&1 || { rc=$?; flow_unchecked=1; [ "$rc" -eq 3 ] || echo "flow check: could not run (exit $rc) — the full test suite runs"; }
       if [ -f "{{run.dir}}/static-check-off" ]; then echo "static checks: off for this story — $(cat "{{run.dir}}/static-check-off")"
       else
       sc="$FACTORY_VAR_STATIC_CHECK_CMD"
@@ -1485,8 +1513,11 @@ steps:
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
+      suite="$cmd"
       export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
+      if [ -n "$flow_unchecked" ]; then all_cmd="$cmd"; q=""
+      else
       all_cmd="$cmd"; q="$FACTORY_VAR_QUICK_TEST_CMD"
       case "$q" in
         ""|off|no|none) q=""; echo "quick tests: none set (quick_test_cmd) — the full suite runs" ;;
@@ -1494,13 +1525,14 @@ steps:
         *) cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):" ;;
       esac
       if [ -n "$q" ] && [ -f package.json ]; then s=$(printf '%s\n' "$q" | sed -nE 's/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\2/p'); if [ -n "$s" ] && ! grep -Fq "\"$s\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi
+      fi
       echo "\$ $cmd"
       node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
       first=""; [ -s "{{run.dir}}/failed-tests.txt" ] && first=$(node "$FACTORY_TOOLS/failed-first.mjs" command "{{run.dir}}" "$cmd")
       if [ -n "$first" ]; then
         full="$cmd"; cmd="$first"
         echo "first the tests that failed last time (the whole suite runs when they pass):"; echo "\$ $cmd"
-        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
         cmd="$full"
         if [ "$code" -ne 0 ] && node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code"; then
           tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
@@ -1513,11 +1545,11 @@ steps:
         if [ "$code" -eq 0 ]; then echo "they pass now — running the whole suite"; else tail -20 "{{run.dir}}/tests.log"; echo "the first run named no failing test — running the whole suite"; fi
         touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
       fi
-      node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       if { [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; } && [ -n "$q" ] && [ "$cmd" = "$q" ]; then
         echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"; touch "$marker"
         node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
-        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       fi
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
@@ -1554,16 +1586,16 @@ steps:
       - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
         each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
         the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       {{steps.run_tests_1.output}}
 
-      If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
-
-      If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.
     on_success: run_tests_1
     allow_commands:
       - images
       - project_scripts
+      - read_only
   - id: review_gate
     type: shell
     description: One review per change; a second round only when review_twice_above_risk is set (then after a [high] finding or for riskier stories)
@@ -1626,6 +1658,7 @@ steps:
       - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
         each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
         the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       Time of each new or changed test file, run alone (the time budget):
       {{steps.test_budget_2.output}}
@@ -1664,21 +1697,22 @@ steps:
       - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
         each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
         the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       {{steps.review_2.output}}
 
-      If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
-
-      If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.
     allow_commands:
       - images
       - project_scripts
+      - read_only
   - id: run_tests_2
     type: shell
     timeout_sec: 7200
     run: |-
       rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json"
       git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers
+      flow_unchecked=""; node "$FACTORY_TOOLS/flow-check" 2>&1 || { rc=$?; flow_unchecked=1; [ "$rc" -eq 3 ] || echo "flow check: could not run (exit $rc) — the full test suite runs"; }
       if [ -f "{{run.dir}}/static-check-off" ]; then echo "static checks: off for this story — $(cat "{{run.dir}}/static-check-off")"
       else
       sc="$FACTORY_VAR_STATIC_CHECK_CMD"
@@ -1699,8 +1733,11 @@ steps:
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
+      suite="$cmd"
       export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
+      if [ -n "$flow_unchecked" ]; then all_cmd="$cmd"; q=""
+      else
       all_cmd="$cmd"; q="$FACTORY_VAR_QUICK_TEST_CMD"
       case "$q" in
         ""|off|no|none) q=""; echo "quick tests: none set (quick_test_cmd) — the full suite runs" ;;
@@ -1708,13 +1745,14 @@ steps:
         *) cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):" ;;
       esac
       if [ -n "$q" ] && [ -f package.json ]; then s=$(printf '%s\n' "$q" | sed -nE 's/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\2/p'); if [ -n "$s" ] && ! grep -Fq "\"$s\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi
+      fi
       echo "\$ $cmd"
       node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
       first=""; [ -s "{{run.dir}}/failed-tests.txt" ] && first=$(node "$FACTORY_TOOLS/failed-first.mjs" command "{{run.dir}}" "$cmd")
       if [ -n "$first" ]; then
         full="$cmd"; cmd="$first"
         echo "first the tests that failed last time (the whole suite runs when they pass):"; echo "\$ $cmd"
-        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
         cmd="$full"
         if [ "$code" -ne 0 ] && node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code"; then
           tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
@@ -1727,11 +1765,11 @@ steps:
         if [ "$code" -eq 0 ]; then echo "they pass now — running the whole suite"; else tail -20 "{{run.dir}}/tests.log"; echo "the first run named no failing test — running the whole suite"; fi
         touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
       fi
-      node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       if { [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; } && [ -n "$q" ] && [ "$cmd" = "$q" ]; then
         echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"; touch "$marker"
         node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
-        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       fi
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
@@ -1768,16 +1806,16 @@ steps:
       - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
         each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
         the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       {{steps.run_tests_2.output}}
 
-      If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
-
-      If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.
     on_success: run_tests_2
     allow_commands:
       - images
       - project_scripts
+      - read_only
   - id: docs
     type: claude
     prompt: |-
@@ -1833,6 +1871,7 @@ steps:
       [ -f "{{run.dir}}/baseline-red.json" ] || { echo "nothing to check: the tests passed before the change"; exit 0; }
       rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json"
       git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers
+      flow_unchecked=""; node "$FACTORY_TOOLS/flow-check" 2>&1 || { rc=$?; flow_unchecked=1; [ "$rc" -eq 3 ] || echo "flow check: could not run (exit $rc) — the full test suite runs"; }
       if [ -f "{{run.dir}}/static-check-off" ]; then echo "static checks: off for this story — $(cat "{{run.dir}}/static-check-off")"
       else
       sc="$FACTORY_VAR_STATIC_CHECK_CMD"
@@ -1853,9 +1892,12 @@ steps:
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
+      suite="$cmd"
       export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
       node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"
+      if [ -n "$flow_unchecked" ]; then all_cmd="$cmd"; q=""
+      else
       all_cmd="$cmd"; q="$FACTORY_VAR_QUICK_TEST_CMD"
       case "$q" in
         ""|off|no|none) q=""; echo "quick tests: none set (quick_test_cmd) — the full suite runs" ;;
@@ -1863,6 +1905,7 @@ steps:
         *) cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):" ;;
       esac
       if [ -n "$q" ] && [ -f package.json ]; then s=$(printf '%s\n' "$q" | sed -nE 's/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\2/p'); if [ -n "$s" ] && ! grep -Fq "\"$s\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi
+      fi
       if [ -n "$q" ] && grep -q '"build":true' "{{run.dir}}/baseline-red.json"; then echo "the full suite runs here, not quick_test_cmd: no test was named before the change, so a quick run cannot be compared"; cmd="$all_cmd"; q=""; fi
       echo "\$ $cmd"
       node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
@@ -1870,7 +1913,7 @@ steps:
       if [ -n "$first" ]; then
         full="$cmd"; cmd="$first"
         echo "first the tests that failed last time (the whole suite runs when they pass):"; echo "\$ $cmd"
-        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
         cmd="$full"
         if [ "$code" -ne 0 ] && node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code"; then
           tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
@@ -1883,13 +1926,13 @@ steps:
         if [ "$code" -eq 0 ]; then echo "they pass now — running the whole suite"; else tail -20 "{{run.dir}}/tests.log"; echo "the first run named no failing test — running the whole suite"; fi
         touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
       fi
-      node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       if { [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; } && [ -n "$q" ] && [ "$cmd" = "$q" ]; then
         echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"; touch "$marker"
         node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
-        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       fi
-      if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
+      if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
       { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
@@ -1902,8 +1945,8 @@ steps:
         echo "the quick tests do not show every test this check needs — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"
         touch "$marker"; node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"
         node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
-        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
-        if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
+        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
         tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
         { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
         node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true
@@ -1925,19 +1968,19 @@ steps:
       This issue is meant to fix tests that failed before the change. Some of them do not pass yet, or a test that
       passed before the change does not pass (or did not run) now (below). Fix the code so they pass. Never delete,
       disable, rename or weaken tests to make them pass; change a test only if the test itself is wrong, and say so.
+      Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
       You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
 
       {{steps.fixed_tests.output}}
 
-      If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
-
       A failed static check (type check, lint) counts as a failing test: fix what it reports.
 
-      If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.
     on_success: final_guard
     allow_commands:
       - images
       - project_scripts
+      - read_only
   - id: commit
     type: shell
     repo_access: true
@@ -1958,7 +2001,24 @@ steps:
       fi
       loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes ;; esac
       if [ "$loc" = yes ]; then echo "kept $b in the run's folder (a local project has no remote for it)"
-      else git push -q -u origin HEAD && echo "pushed $b" || exit 1; fi
+      else
+        push() { out=$(git push -q -u origin HEAD 2>&1); code=$?; [ -z "$out" ] || printf '%s\n' "$out"; return "$code"; }
+        # The line the scan itself prints, at the start of a line: the lines of a server start with "remote:".
+        scanned() { printf '%s\n' "$out" | grep -q "^secret-scan: [0-9][0-9]* possible secret(s)"; }
+        stop() { echo "PUSH_SCAN_STOP: the secret scan blocked the push $1. Remove the values from the commits, or allow a false positive, then resume the run."; exit 1; }
+        if ! push; then
+          { [ -n "$FACTORY_SECRET_SCAN" ] && scanned; } || exit 1
+          # Values only in test files of commits not pushed yet are replaced by fake ones, once per run (never a force push).
+          "$FACTORY_SECRET_SCAN" --fix-tests "{{run.dir}}/push-scan-fix.json" 2>&1; fix=$?
+          case "$fix" in
+            0) if ! push; then scanned && stop "again after the test values were replaced"; exit 1; fi ;;
+            3) exit 1 ;;
+            4) stop "again after the test values were replaced" ;;
+            *) stop "and the Foundry may not fix this alone" ;;
+          esac
+        fi
+        echo "pushed $b"
+      fi
       [ -f "{{run.dir}}/hotfix" ] && echo "HOTFIX: yes"; exit 0
     routes:
       - if: "^HOTFIX: yes\\s*$"
@@ -1999,6 +2059,7 @@ steps:
         cmd="$FACTORY_VAR_TEST_CMD"
         if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
         if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
+        suite="$cmd"
         export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
         all_cmd="$cmd"; q="$FACTORY_VAR_QUICK_TEST_CMD"
         case "$q" in
@@ -2016,17 +2077,18 @@ steps:
         echo "\$ $cmd"
         if [ -n "$key" ] && [ -f "$passed_dir/$key" ]; then
           code=0; echo "not run again: this exact code already passed these tests ($(cat "$passed_dir/$key"))"
+          [ -z "$FACTORY_TEST_SLOT_WAIT_DIR" ] || { echo reused >> "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs"; } 2>/dev/null || true
           echo; echo "=== summary ==="; echo "result: PASSED (already tested)" | tee "{{run.dir}}/last-tests.txt"
         else
           node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
-          node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+          FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
           if { [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; } && [ -n "$q" ] && [ "$cmd" = "$q" ]; then
             echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"; touch "$marker"
             [ -n "$key" ] && key=$(printf '%s\n%s\n' "$tree" "$all_cmd" | shasum | cut -c1-40)
             node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
-            node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+            FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
           fi
-          if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
+          if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
           tail -150 "{{run.dir}}/tests.log"
           echo; echo "=== summary ==="
           { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
@@ -2095,7 +2157,7 @@ steps:
       Change files with the Edit and Write tools, not with a script or sed. To run one test file, use `npm test -- <file>`.
       Finish with one line per file saying how you resolved it.
 
-      If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.
     allowed_tools:
       - Read
       - Edit
@@ -2108,10 +2170,13 @@ steps:
       - Bash(git log*)
       - Bash(git show*)
       - Bash(npm run flows)
+      - Bash(npm ci)
     on_success: finish_merge
+    on_no_result: check_merge
     allow_commands:
       - images
       - project_scripts
+      - read_only
   - id: finish_merge
     type: shell
     jump_only: true
@@ -2122,6 +2187,51 @@ steps:
       git commit -q --no-edit && echo "merge committed after resolving conflicts" && : > "{{run.dir}}/static-due"
     on_success: test_develop
     on_failure: resolve_conflicts
+  - id: check_merge
+    type: shell
+    jump_only: true
+    max_visits: 3
+    description: "The conflict agent ended without a result: check the work tree itself (no unmerged paths, no conflict markers, the merge committed)"
+    run: |-
+      dev="$FACTORY_VAR_DEVELOP_BRANCH"; d="{{run.dir}}"
+      f=$(cat "$d/feature-branch" 2>/dev/null); m="refs/heads/$f"
+      stop() { echo "$1"; echo "Resolve what is left in the run's workspace (git add each file), then resume this run: it checks again."; echo "MERGE_LEFT: $2"; exit 1; }
+      git rev-parse -q --verify "$m^{commit}" >/dev/null || stop "the branch to merge ($m) is not known" "no merge to check"
+      on=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
+      [ "$on" = "$dev" ] || stop "the workspace is on ${on:-no branch}, not on $dev" "not on $dev"
+      left=$(git diff --name-only --diff-filter=U) || stop "cannot read the unmerged files" "git failed"
+      git diff --quiet; unstaged=$?
+      pending=no; git rev-parse -q --verify MERGE_HEAD >/dev/null && pending=yes
+      if [ "$pending" = yes ]; then
+        [ "$(git rev-parse MERGE_HEAD)" = "$(git rev-parse "$m^{commit}")" ] || stop "the merge in progress is not the merge of $m" "another merge is pending"
+      else
+        before=$(cat "$d/develop-before" 2>/dev/null)
+        { [ -n "$before" ] && git rev-parse -q --verify "$before^{commit}" >/dev/null; } || stop "no merge is pending, and the commit before the merge is not recorded" "no merge to check"
+      fi
+      # git grep reads the blobs themselves (the index, or the commits), so no diff rendering can hide a marker: textconv,
+      # an external driver and the -diff attribute do not apply. -a: text even where .gitattributes says binary.
+      # Only a file that gains a marker counts: a marker already in the base is not this merge.
+      pat="^(<<<<<<< |>>>>>>> )"
+      if [ "$pending" = yes ]; then now=$(git grep -a -l -E --cached "$pat" 2>/dev/null); s=$?; old=$(git grep -a -l -E "$pat" HEAD 2>/dev/null); o=$?
+      else now=$(git grep -a -l -E "$pat" HEAD 2>/dev/null); s=$?; old=$(git grep -a -l -E "$pat" "$before" 2>/dev/null); o=$?; now=$(printf '%s\n' "$now" | sed 's/^[^:]*://'); fi
+      old=$(printf '%s\n' "$old" | sed 's/^[^:]*://')
+      [ "$s" -le 1 ] && [ "$o" -le 1 ] || stop "cannot scan the merge result for conflict markers" "scan failed"
+      markers=$(printf "%s\n" "$now" | while IFS= read -r f; do [ -n "$f" ] && ! printf "%s\n" "$old" | grep -qxF -- "$f" && echo "$f"; done)
+      if [ -n "$left" ] || [ -n "$markers" ] || [ "$unstaged" -ne 0 ]; then
+        [ -z "$left" ] || { echo "still unresolved:"; echo "$left"; }
+        [ -z "$markers" ] || { echo "conflict markers left in:"; echo "$markers"; }
+        [ "$unstaged" -eq 0 ] || { echo "changed but not staged:"; git diff --name-only | head -20; }
+        stop "the merge is not finished" "files with conflicts or markers"
+      fi
+      [ "$pending" = yes ] || git merge-base --is-ancestor "$m" HEAD || stop "no merge is pending, and $m is not in $dev" "no merge to check"
+      # Every successful path schedules the static checks, and the note is written before the commit: a cut-off here is repeated.
+      : > "{{run.dir}}/static-due" || stop "cannot note that the static checks are due" "state not written"
+      if [ "$pending" = yes ]; then
+        git commit -q --no-edit || stop "the merge could not be committed" "merge not committed"
+        echo "merge committed after the conflict agent ended without a result"
+      fi
+      echo "MERGE_CHECKED: no conflicts or conflict markers are left and the merge is committed; the tests decide"
+    on_success: test_develop
   - id: test_develop
     type: shell
     timeout_sec: 7200
@@ -2164,6 +2274,7 @@ steps:
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
+      suite="$cmd"
       export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
       node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"
@@ -2175,6 +2286,7 @@ steps:
       echo "\$ $cmd"
       if [ -n "$key" ] && [ -f "$passed_dir/$key" ]; then
         code=0; rm -f "{{run.dir}}/failed-tests.txt"; echo "not run again: this exact code already passed these tests ($(cat "$passed_dir/$key"))"
+        [ -z "$FACTORY_TEST_SLOT_WAIT_DIR" ] || { echo reused >> "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs"; } 2>/dev/null || true
         echo; echo "=== summary ==="; echo "result: PASSED (already tested)" | tee "{{run.dir}}/last-tests.txt"
       else
         node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
@@ -2182,7 +2294,7 @@ steps:
         if [ -n "$first" ]; then
           full="$cmd"; cmd="$first"
           echo "first the tests that failed last time (the whole suite runs when they pass):"; echo "\$ $cmd"
-          node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+          FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
           cmd="$full"
           if [ "$code" -ne 0 ] && node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code"; then
             tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
@@ -2195,8 +2307,8 @@ steps:
           if [ "$code" -eq 0 ]; then echo "they pass now — running the whole suite"; else tail -20 "{{run.dir}}/tests.log"; echo "the first run named no failing test — running the whole suite"; fi
           touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
         fi
-        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
-        if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
+        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
         tail -150 "{{run.dir}}/tests.log"
         echo; echo "=== summary ==="
         { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
@@ -2275,6 +2387,7 @@ steps:
       (develop itself is not changed; other runs may merge into it meanwhile). Fix the failing tests — in your code or
       where it meets the work that landed on develop. Never weaken or delete tests. Do not commit: the Foundry commits
       the fix on the feature branch, then merges it with the newest develop and tests again.
+      Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       Rules for tests (for every test runner):
       Setting test_rules is `{{vars.test_rules}}`: when it is `no`, ignore every rule below except the time budget.
@@ -2293,6 +2406,7 @@ steps:
       - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
         each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
         the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       {{steps.red_develop.output}}
 
@@ -2301,11 +2415,12 @@ steps:
 
       A failed static check (type check, lint) counts as a failing test: fix what it reports.
 
-      If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.
     on_success: commit_develop_fix
     allow_commands:
       - images
       - project_scripts
+      - read_only
   - id: commit_develop_fix
     type: shell
     repo_access: true
@@ -2325,7 +2440,7 @@ steps:
   - id: push_develop
     type: shell
     repo_access: true
-    description: Push develop; if it moved meanwhile, merge again
+    description: Push develop; if it moved meanwhile, merge again (after 3 moves, wait for a quiet moment first)
     run: |-
       dev="$FACTORY_VAR_DEVELOP_BRANCH"
       # Only the commit that test_develop passed is pushed (it is recorded in develop-tested); anything else is refused.
@@ -2347,6 +2462,7 @@ steps:
           0) "$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" >/dev/null; echo "COMMIT: $tested"; rm -f "{{run.dir}}/remote-push"
              # "Also push to the remote": plain git push of develop from the owner's folder; a failure is reported, the merge stays.
              if [ "$FACTORY_LOCAL_PUSH" = yes ]; then node "$FACTORY_TOOLS/local-branch" push "$dev" --sha "$tested" 2>&1 | head -1 > "{{run.dir}}/remote-push"; cat "{{run.dir}}/remote-push"; fi
+             grep -qs "^stopped=yes" "{{run.dir}}/develop-moves" && echo "DEVELOP_LANDED: after $dev kept moving"
              exit 0 ;;
           3) echo "$dev in your folder moved meanwhile — merging again"; echo "MOVED"; exit 0 ;;
           4) echo "LOCAL_BUSY"; exit 0 ;;
@@ -2370,6 +2486,7 @@ steps:
         if [ "$FACTORY_VAR_DELETE_MERGED_BRANCHES" != no ] && [ -n "$f" ] && git merge-base --is-ancestor "$f" "$tested" 2>/dev/null; then
           git push -q origin --delete "$f" 2>/dev/null && echo "deleted the merged branch $f"
         fi
+        grep -qs "^stopped=yes" "{{run.dir}}/develop-moves" && echo "DEVELOP_LANDED: after $dev kept moving"
         exit 0
       fi
       printf '%s\n' "$out"
@@ -2379,7 +2496,7 @@ steps:
       echo "pushing $dev failed (see above)"; exit 1
     routes:
       - if: ^MOVED\s*$
-        goto: merge_develop
+        goto: wait_quiet_develop
       - if: ^LOCAL_BUSY\s*$
         goto: wait_local_tree
     on_success: report
@@ -2391,6 +2508,47 @@ steps:
     max_visits: 1000
     run: "\"$FACTORY_TOOLS/area-lock\" release \"$FACTORY_RUN_ID\" @develop >/dev/null 2>&1; printf '%s\\n' \"$FACTORY_OUT_PUSH_DEVELOP\" | grep \"^PAUSED:\" | tail -1"
     on_success: stop
+  - id: wait_quiet_develop
+    type: shell
+    repo_access: true
+    jump_only: true
+    max_visits: 12
+    timeout_sec: 2400
+    description: "develop moved: merge again; after 3 moves give up develop and wait for a quiet moment; after one more, stop and ask"
+    run: |-
+      dev="$FACTORY_VAR_DEVELOP_BRANCH"; d="{{run.dir}}"; st="$d/develop-moves"; ack="$d/develop-stop-recorded"; f=$(cat "$d/feature-branch" 2>/dev/null)
+      val() { sed -n "s/^$1=//p" "$st" 2>/dev/null | head -1; }
+      save() { printf 'key=%s\nmoves=%s\ngranted=%s\nstopped=%s\npending=%s\n' "$key" "$n" "$granted" "$stopped" "$pending" > "$st.tmp" && mv -f "$st.tmp" "$st" || { echo "cannot write $st"; exit 1; }; }
+      giveup() { "$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" @develop >/dev/null 2>&1 || { echo "could not give up develop (the area-lock release failed); $dev was not changed"; exit 1; }; }
+      key=$(cat "$d/develop-tested" 2>/dev/null); key=${key:-none}
+      n=$(val moves); n=${n:-0}; granted=$(val granted); stopped=$(val stopped); pending=$(val pending)
+      if [ "$key" != "$(val key)" ]; then n=$((n + 1)); granted=""; pending=""; save; fi
+      # A stop that was recorded is complete: running the step again is a person who resumes, and gets one more try.
+      if [ "$pending" = yes ] && [ -f "$ack" ]; then pending=""; granted="$key"; save; rm -f "$ack"; fi
+      if [ "$pending" != yes ] && [ "$granted" != "$key" ]; then
+        if [ "$n" -lt 3 ]; then echo "$dev moved meanwhile ($n of 3) — merging again"; exit 0; fi
+        if [ "$n" -eq 3 ]; then granted="$key"; else rm -f "$ack"; pending=yes; stopped=yes; fi
+        save
+      fi
+      if [ "$pending" != yes ]; then
+        giveup; echo "$dev moved $n times: gave up $dev for now"
+        node "$FACTORY_TOOLS/quiet-wait.mjs" "$dev" || exit 1
+        exit 0
+      fi
+      # The last try failed too. The tested merge (conflict resolutions included) is kept: a merge of develop into the feature branch.
+      case "$f" in "$FACTORY_VAR_FEATURE_PREFIX"?*) ;; *) giveup; echo "no feature branch is recorded for this run, so the merge result cannot be kept; $dev was not changed"; exit 1 ;; esac
+      if [ "$(git rev-parse --abbrev-ref HEAD)" = "$dev" ] && [ "$(git rev-parse HEAD)" = "$key" ]; then
+        before=$(cat "$d/develop-before" 2>/dev/null); tip=$(git rev-parse -q --verify "refs/heads/$f")
+        [ -n "$before" ] && [ -n "$tip" ] || { giveup; echo "cannot carry the merge to $f: the commits are missing"; exit 1; }
+        c=$(git commit-tree "HEAD^{tree}" -p "$tip" -p "$before" -m "Merge $dev into $f") && git checkout -q -f -B "$f" "$c" || { giveup; echo "cannot move the merge result onto $f (see above)"; exit 1; }
+      fi
+      loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes ;; esac
+      if [ "$loc" != yes ]; then git push -q origin "$f" || { giveup; echo "the merge result could not be pushed to $f (see above); $dev was not changed. Resume this run to try again."; exit 1; }; fi
+      giveup
+      echo "$dev moved again on the last try ($n times in all), also after a quiet moment. $dev was not changed, and the work is kept on $f. Resume this run when $dev is quiet: it waits for a quiet moment and tries once more."
+      echo "DEVELOP_KEPT_MOVING: $f"
+      exit 1
+    on_success: merge_develop
   - id: merge_main
     type: shell
     repo_access: true
@@ -2432,13 +2590,14 @@ steps:
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
+      suite="$cmd"
       export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
       node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"
       echo "\$ $cmd"
       node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
-      node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
-      if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
+      FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
       { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
@@ -2498,7 +2657,7 @@ steps:
       [ "$FACTORY_HOTFIX" = on ] || { echo "hotfixes to $FACTORY_VAR_MAIN_BRANCH are not allowed for this run (the setting is off, or the flow is a changed copy) — nothing was pushed"; exit 1; }
       dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"
       behind() { echo "$1" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: $1"; exit 0; }
-      rm -f "{{run.dir}}/develop-behind" "{{run.dir}}/back-red" "{{run.dir}}/back-unresolved"
+      rm -f "{{run.dir}}/develop-behind" "{{run.dir}}/back-red" "{{run.dir}}/back-unresolved" "{{run.dir}}/back-tested"
       "$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 7000 >/dev/null || behind "$dev stayed locked too long"
       git merge --abort >/dev/null 2>&1 || true
       git fetch -q origin || behind "cannot fetch from GitHub"
@@ -2537,7 +2696,7 @@ steps:
       Change files with the Edit and Write tools, not with a script or sed. To run one test file, use `npm test -- <file>`.
       Finish with one line per file saying how you resolved it.
 
-      If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.
     allowed_tools:
       - Read
       - Edit
@@ -2550,10 +2709,13 @@ steps:
       - Bash(git log*)
       - Bash(git show*)
       - Bash(npm run flows)
+      - Bash(npm ci)
     on_success: finish_back
+    on_no_result: check_merge_back
     allow_commands:
       - images
       - project_scripts
+      - read_only
   - id: finish_back
     type: shell
     jump_only: true
@@ -2569,12 +2731,64 @@ steps:
         goto: hotfix_done
     on_success: test_back
     on_failure: resolve_back
+  - id: check_merge_back
+    type: shell
+    jump_only: true
+    max_visits: 3
+    description: "Hotfix: the conflict agent ended without a result: check the work tree itself (no unmerged paths, no conflict markers, the merge committed)"
+    run: |-
+      dev="$FACTORY_VAR_DEVELOP_BRANCH"; d="{{run.dir}}"
+      m="origin/$FACTORY_VAR_MAIN_BRANCH"
+      stop() { echo "$1"; echo "Resolve what is left in the run's workspace (git add each file), then resume this run: it checks again."; echo "MERGE_LEFT: $2"; exit 1; }
+      git rev-parse -q --verify "$m^{commit}" >/dev/null || stop "the branch to merge ($m) is not known" "no merge to check"
+      on=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
+      [ "$on" = "$dev" ] || stop "the workspace is on ${on:-no branch}, not on $dev" "not on $dev"
+      left=$(git diff --name-only --diff-filter=U) || stop "cannot read the unmerged files" "git failed"
+      git diff --quiet; unstaged=$?
+      pending=no; git rev-parse -q --verify MERGE_HEAD >/dev/null && pending=yes
+      if [ "$pending" = yes ]; then
+        [ "$(git rev-parse MERGE_HEAD)" = "$(git rev-parse "$m^{commit}")" ] || stop "the merge in progress is not the merge of $m" "another merge is pending"
+      else
+        before=$(cat "$d/develop-before" 2>/dev/null)
+        { [ -n "$before" ] && git rev-parse -q --verify "$before^{commit}" >/dev/null; } || stop "no merge is pending, and the commit before the merge is not recorded" "no merge to check"
+      fi
+      # git grep reads the blobs themselves (the index, or the commits), so no diff rendering can hide a marker: textconv,
+      # an external driver and the -diff attribute do not apply. -a: text even where .gitattributes says binary.
+      # Only a file that gains a marker counts: a marker already in the base is not this merge.
+      pat="^(<<<<<<< |>>>>>>> )"
+      if [ "$pending" = yes ]; then now=$(git grep -a -l -E --cached "$pat" 2>/dev/null); s=$?; old=$(git grep -a -l -E "$pat" HEAD 2>/dev/null); o=$?
+      else now=$(git grep -a -l -E "$pat" HEAD 2>/dev/null); s=$?; old=$(git grep -a -l -E "$pat" "$before" 2>/dev/null); o=$?; now=$(printf '%s\n' "$now" | sed 's/^[^:]*://'); fi
+      old=$(printf '%s\n' "$old" | sed 's/^[^:]*://')
+      [ "$s" -le 1 ] && [ "$o" -le 1 ] || stop "cannot scan the merge result for conflict markers" "scan failed"
+      markers=$(printf "%s\n" "$now" | while IFS= read -r f; do [ -n "$f" ] && ! printf "%s\n" "$old" | grep -qxF -- "$f" && echo "$f"; done)
+      if [ -n "$left" ] || [ -n "$markers" ] || [ "$unstaged" -ne 0 ]; then
+        [ -z "$left" ] || { echo "still unresolved:"; echo "$left"; }
+        [ -z "$markers" ] || { echo "conflict markers left in:"; echo "$markers"; }
+        [ "$unstaged" -eq 0 ] || { echo "changed but not staged:"; git diff --name-only | head -20; }
+        stop "the merge is not finished" "files with conflicts or markers"
+      fi
+      [ "$pending" = yes ] || git merge-base --is-ancestor "$m" HEAD || stop "no merge is pending, and $m is not in $dev" "no merge to check"
+      # Every successful path schedules the static checks, and the note is written before the commit: a cut-off here is repeated.
+      : > "{{run.dir}}/static-due" || stop "cannot note that the static checks are due" "state not written"
+      if [ "$pending" = yes ]; then
+        git commit -q --no-edit || stop "the merge could not be committed" "merge not committed"
+        echo "merge committed after the conflict agent ended without a result"
+      fi
+      echo "MERGE_CHECKED: no conflicts or conflict markers are left and the merge is committed; the tests decide"
+    on_success: test_back
   - id: test_back
     type: shell
     jump_only: true
     timeout_sec: 3600
     description: "Hotfix: develop with main merged in must pass the tests before it is pushed"
     run: |-
+      dev="$FACTORY_VAR_DEVELOP_BRANCH"; rm -f "{{run.dir}}/back-tested"
+      # Only a clean commit on develop is tested: push_back pushes exactly the commit that passed here.
+      untested() { echo "$1 — nothing is tested or pushed; $dev stays without the fix."; echo "$1" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: $1"; exit 0; }
+      on=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
+      [ "$on" = "$dev" ] || untested "the workspace is on ${on:-no branch}, not on $dev"
+      [ -z "$(git status --porcelain --untracked-files=no)" ] || untested "$dev has changes that are not committed, so the tests would not test a commit"
+      btested=$(git rev-parse HEAD)
       if [ -f "{{run.dir}}/static-due" ]; then
       if [ -f "{{run.dir}}/static-check-off" ]; then echo "static checks: off for this story — $(cat "{{run.dir}}/static-check-off")"
       else
@@ -2602,6 +2816,7 @@ steps:
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
+      suite="$cmd"
       export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
       echo "\$ $cmd"
@@ -2610,7 +2825,7 @@ steps:
       if [ -n "$first" ]; then
         full="$cmd"; cmd="$first"
         echo "first the tests that failed last time (the whole suite runs when they pass):"; echo "\$ $cmd"
-        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
         cmd="$full"
         if [ "$code" -ne 0 ] && node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code"; then
           tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
@@ -2623,15 +2838,20 @@ steps:
         if [ "$code" -eq 0 ]; then echo "they pass now — running the whole suite"; else tail -20 "{{run.dir}}/tests.log"; echo "the first run named no failing test — running the whole suite"; fi
         touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
       fi
-      node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
-      if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
+      FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
       { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
       node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true
       node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
+      # Recorded only when the tests passed on exactly this commit: HEAD did not move and no tracked file changed meanwhile.
+      if [ "$code" -eq 0 ] && [ "$(git rev-parse HEAD)" = "$btested" ] && [ -z "$(git status --porcelain --untracked-files=no)" ]; then printf '%s\n' "$btested" > "{{run.dir}}/back-tested"; fi
       exit "$code"
+    routes:
+      - if: "^DEVELOP_BEHIND:"
+        goto: hotfix_done
     on_success: push_back
     on_failure: red_back
   - id: red_back
@@ -2656,6 +2876,7 @@ steps:
     prompt: |-
       Your change is merged into develop (not pushed yet), and the tests now fail. Fix that — in your code or
       where it meets the work that landed on develop meanwhile. Never weaken or delete tests. Do not commit.
+      Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       Rules for tests (for every test runner):
       Setting test_rules is `{{vars.test_rules}}`: when it is `no`, ignore every rule below except the time budget.
@@ -2674,6 +2895,7 @@ steps:
       - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
         each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
         the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       {{steps.red_back.output}}
 
@@ -2682,11 +2904,12 @@ steps:
 
       A failed static check (type check, lint) counts as a failing test: fix what it reports.
 
-      If a command you need is refused and you cannot finish a part of the issue without it (for example a picture you cannot make), do not leave that part out: end your answer with the line `REFUSED_COMMAND: <the command>`. Write this line only when a command was refused; otherwise leave it out, and never write `REFUSED_COMMAND: none`.
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.
     on_success: commit_back_fix
     allow_commands:
       - images
       - project_scripts
+      - read_only
   - id: commit_back_fix
     type: shell
     jump_only: true
@@ -2702,7 +2925,13 @@ steps:
     run: |-
       dev="$FACTORY_VAR_DEVELOP_BRANCH"
       behind() { echo "$1" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: $1"; exit 0; }
-      out=$(git push origin "$dev" 2>&1); code=$?; printf '%s\n' "$out"
+      # Only the commit that test_back passed is pushed (it is recorded in back-tested); anything else is refused.
+      tested=$(cat "{{run.dir}}/back-tested" 2>/dev/null); on=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
+      [ "$on" = "$dev" ] || behind "the workspace is on ${on:-no branch}, not on $dev, so nothing was pushed"
+      [ -n "$tested" ] || behind "$dev was not tested after main was merged in, so nothing was pushed"
+      [ "$tested" = "$(git rev-parse HEAD)" ] || behind "$dev is not the commit the tests passed on, so nothing was pushed"
+      [ -z "$(git status --porcelain --untracked-files=no)" ] || behind "$dev has changes that are not committed, so it is not the tested commit; nothing was pushed"
+      out=$(git push origin "$tested:refs/heads/$dev" 2>&1); code=$?; printf '%s\n' "$out"
       if [ "$code" -eq 0 ]; then echo "PUSHED: $dev $(git rev-parse --short HEAD)"; exit 0; fi
       # GitHub refused the push because of a branch rule: that is not "the branch moved", and merging again cannot help.
       if printf '%s\n' "$out" | grep -qE "GH013|GH006|rule violations|through a pull request|protected branch"; then echo "GitHub refused the push: a branch rule of the repository does not let this account push to $dev directly. Let it bypass the rule (Settings → Rules), then retry this step."; exit 1; fi

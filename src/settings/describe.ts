@@ -204,6 +204,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "help.investigate.max_rounds": G("Most look-ups per question", "After this many look-ups one last model call has to answer."),
   "help.investigate.max_seconds": G("Most time per question (seconds)", "When this time is used up, no more look-ups are made and one last model call has to answer."),
   "help.investigate.max_cost_usd": G("Most cost per question ($)", "When this is used up, one last model call has to answer; the daily budgets apply to every call, and without cost limits or for a model without a price this is not applied."),
+  "monitor.wait_hours": M("Long wait (hours)", "A story that waited longer than this without starting is reported, with what it waits for."),
   "monitor.restart_loop.resumes": M("Resumes before a restart loop", "The same run resumed more than this many times within the time below is reported."),
   "monitor.restart_loop.within_minutes": M("Restart loop window (minutes)", "The time in which the resumes of one run are counted."),
   "monitor.watcher_error.checks": M("Failed checks of a watcher", "A watcher whose check failed more than this many checks in a row is reported."),

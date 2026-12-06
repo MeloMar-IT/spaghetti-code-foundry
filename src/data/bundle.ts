@@ -1,7 +1,8 @@
 /**
  * Writes the export bundle (#1095): one tar file with `manifest.json` first, then the selected files as `data/<path>`.
  * The file is written as `<out>.<pid>.tmp`, read back and compared with its manifest, and only then renamed to `<out>`.
- * Secrets are never written (no encryption yet): they are listed in the manifest as left out. Links, folders, unknown
+ * With a passphrase (#1097) the whole tar is encrypted (see crypt.ts) and secrets are included; without one they are
+ * never written, only listed in the manifest as left out. Links, folders, unknown
  * paths and items of this computer are never members. The files are read twice (hash, then write) and a file that
  * changes in between fails the export; every open checks that the folders above the file are still the real ones.
  *
@@ -16,9 +17,10 @@ import { dirname, join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { matchItem, type CatalogueItem, type HistoryType } from "./catalogue.js";
+import { encryptStream } from "./crypt.js";
 import { cutDocument, CutError, cutKindOf, cutLines, cutTimeOf, dayNameInRange, DOCUMENT_BYTES, runFolderOf, type CutCount } from "./cut.js";
 import { dataInventory, timeInRecord, type InventoryFile } from "./inventory.js";
-import { buildManifest, checkBundle, DATA_PREFIX, MANIFEST_NAME, type CheckResult, type HistoryCut, type LeftOut, type Manifest, type TakenGroup } from "./manifest.js";
+import { buildManifest, checkBundle, DATA_PREFIX, MANIFEST_NAME, type CheckResult, type HistoryCut, type LeftOut, type Manifest, type ManifestDrain, type TakenGroup } from "./manifest.js";
 import { groupOf, HISTORY_TYPES, type Selection } from "./selection.js";
 import { writeTar, type TarEntry } from "./tar.js";
 
@@ -35,8 +37,16 @@ export interface BundleOptions {
   /** The selection asks for state and the Foundry is drained (`selectedSize(...).stateIncluded`). */
   stateIncluded: boolean;
   now: number;
+  /** Encrypt the bundle with this passphrase, and take secrets along. The caller checks its length. */
+  passphrase?: string;
   foundry?: Manifest["foundry"];
   host?: string;
+  /** Recorded in the manifest (#1098). */
+  drain?: ManifestDrain;
+  /** Cancels the export: nothing is left behind and an existing `out` stays. */
+  signal?: AbortSignal;
+  /** Runs after the check, right before the bundle gets its name; a failure fails the export. */
+  beforeRename?: () => Promise<void>;
   /** For tests: runs between the steps. */
   hook?: (stage: "collected" | "hashed" | "written", tmp: string) => void | Promise<void>;
 }
@@ -48,7 +58,7 @@ export interface BundleResult {
   check: CheckResult;
 }
 
-/** The items whose files the selection takes (secrets are among them: they are left out later). History is cut by time later. */
+/** The items whose files the selection takes (secrets are among them: without a passphrase they are left out later). History is cut by time later. */
 export function takenItem(s: Selection, stateIncluded: boolean): (item: CatalogueItem) => boolean {
   return (item) => {
     switch (groupOf(item)) {
@@ -268,26 +278,35 @@ export async function writeBundle(o: BundleOptions): Promise<BundleResult> {
     return await write(o, out, tmp, () => void (owned = true));
   } catch (e) {
     if (owned) rmSync(tmp, { force: true });
+    // whatever the abort made fail, it is reported as the cancel it is
+    if (o.signal?.aborted) throw new BundleError("cancelled");
     throw e;
   }
+}
+
+function checkCancel(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new BundleError("cancelled");
 }
 
 async function write(o: BundleOptions, out: string, tmp: string, own: () => void): Promise<BundleResult> {
   const taken = takenItem(o.selection, o.stateIncluded);
   const realHome = await realpath(o.home);
+  const { passphrase } = o;
+  const withSecrets = passphrase !== undefined;
+  const writable = (i: Pick<CatalogueItem, "sensitivity">) => withSecrets || i.sensitivity !== "secret";
   // history that is not taken is listed too: to count it, and to know which runs are left out
-  const listed = (i: CatalogueItem) => (taken(i) || groupOf(i) === "history") && i.sensitivity !== "secret";
+  const listed = (i: CatalogueItem) => (taken(i) || groupOf(i) === "history") && writable(i);
   const inv = await dataInventory(o.home, undefined, { entries: true, files: listed });
 
   const byId = new Map(inv.items.map((i) => [i.id, i]));
   const unread = (inv.fileErrors ?? []).filter((e) => {
     if (e.stray) return false;
     const item = e.id ? byId.get(e.id) : (matchItem(e.path, "file") ?? matchItem(e.path, "dir"));
-    return !item || (taken(item) && item.sensitivity !== "secret");
+    return !item || (taken(item) && writable(item));
   });
   if (unread.length) throw new BundleError("some parts of the data folder could not be read", unread.slice(0, MAX_LISTED).map((e) => `${e.path}: ${e.code}`));
 
-  const leftOut: LeftOut[] = inv.items.filter((i) => taken(i) && i.sensitivity === "secret" && i.count > 0).map((i) => ({ id: i.id, path: i.path, reason: "secret-not-encrypted" }));
+  const leftOut: LeftOut[] = inv.items.filter((i) => taken(i) && !writable(i) && i.count > 0).map((i) => ({ id: i.id, path: i.path, reason: "secret-not-encrypted" }));
 
   // ASSUMED: "in range" is a time at or after `now - days`; the manifest stays format 1, `history` is an addition
   const history = Object.fromEntries(
@@ -314,6 +333,7 @@ async function write(o: BundleOptions, out: string, tmp: string, own: () => void
   const groupOfFile = new Map<string, { id: string; schema: number; group: TakenGroup }>();
   for (const f of inv.files ?? []) {
     if (f.type !== "file") continue;
+    checkCancel(o.signal);
     const item = byId.get(f.id)!;
     const group = groupOf(item);
     const kind = group === "history" ? cutKindOf(item) : undefined;
@@ -384,6 +404,8 @@ async function write(o: BundleOptions, out: string, tmp: string, own: () => void
     files: sources.map((s) => ({ path: s.path, size: s.size, sha256: s.sha256, ...groupOfFile.get(s.path)! })),
     leftOut,
     history,
+    drain: o.drain,
+    encrypted: withSecrets,
   });
   const manifestBytes = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
 
@@ -396,21 +418,34 @@ async function write(o: BundleOptions, out: string, tmp: string, own: () => void
   own();
   async function* entries(): AsyncGenerator<TarEntry> {
     yield { path: MANIFEST_NAME, type: "file", size: manifestBytes.length, content: manifestBytes, mtime: Math.floor(o.now / 1000) };
-    for (const s of sources) yield { path: DATA_PREFIX + s.path, type: "file", size: s.size, mtime: Math.floor(s.mtimeMs / 1000), mode: s.mode, content: () => fileBytes(realHome, s) };
+    for (const s of sources) {
+      checkCancel(o.signal);
+      yield { path: DATA_PREFIX + s.path, type: "file", size: s.size, mtime: Math.floor(s.mtimeMs / 1000), mode: s.mode, content: () => fileBytes(realHome, s) };
+    }
   }
   try {
-    await pipeline(Readable.from(writeTar(entries())), handle.createWriteStream());
+    const tar = writeTar(entries());
+    await pipeline(Readable.from(passphrase === undefined ? tar : encryptStream(tar, passphrase)), handle.createWriteStream(), { signal: o.signal });
   } finally {
     await handle.close();
   }
   await o.hook?.("written", tmp);
 
-  const check = await checkBundle(tmp);
+  checkCancel(o.signal);
+  const check = await checkBundle(tmp, { passphrase, signal: o.signal });
+  checkCancel(o.signal);
   const problems = [...check.problems];
   if (check.manifestSha256 !== createHash("sha256").update(manifestBytes).digest("hex")) problems.push("manifest.json is not what was written");
   if (problems.length) throw new BundleError("the check of the bundle failed", problems);
   await checkLeftOut(realHome, runs, emptied);
   const bytes = statSync(tmp).size;
+  try {
+    await o.beforeRename?.();
+  } catch (e) {
+    throw new BundleError((e as Error).message);
+  }
+  // no await between this check and the rename
+  checkCancel(o.signal);
   renameSync(tmp, out);
   return { file: out, bytes, manifest, check };
 }

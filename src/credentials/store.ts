@@ -365,6 +365,13 @@ export function moveCredentialLocked(fromUserId: string, toUserId: string, id: s
   return "moved";
 }
 
+/** The key ids the file uses, and whether it exists. Only reads the file. Throws StoreError. */
+export function keyIdsInUse(): { exists: boolean; keyId: string | null; retiredKeyIds: string[] } {
+  const missing: CredFile = { ...EMPTY };
+  const file = readJsonFile(credentialsPath(), FileSchema, missing);
+  return { exists: file !== missing, keyId: file.keyId, retiredKeyIds: file.retiredKeyIds };
+}
+
 /** How many old keys are still in the Keychain, after their removal failed. Only reads the file. */
 export const oldKeysLeft = (): number => read().retiredKeyIds.length;
 

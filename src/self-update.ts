@@ -12,8 +12,9 @@ import {
   COUNT_EVERY_MS, ChannelResolver, NoteChecker, candidates, channelFileFor, ghChannel, isMarkedBad, loadChannelRecord, monitorFresh, observeFiles, publishVerdicts,
   type Channel, type ChannelGh,
 } from "./self-update-channel.js";
+import { UpdateStatusTracker, compareMain, type UpdateStatus } from "./self-update-status.js";
 import {
-  SELF_UPDATE_SLOT_WAIT_SEC, TESTED_DIR, detectTestCmd, failingTests, hung, lastAttempt, releaseRecord, slotPostponed, slotStep, updaterCmds,
+  SELF_UPDATE_SLOT_WAIT_SEC, TESTED_DIR, countTestFiles, detectTestCmd, failingTests, hung, lastAttempt, releaseRecord, slotPostponed, slotStep, testProgress, updaterCmds,
 } from "./self-update-tests.js";
 import {
   addReport, branchOf, DEFAULT_STEPS, foundryDir, git, headOf, isClean, killSteps, loadUpdateState, readVersion, rollBack, runStep, short, START_TRIES, TEST_TRIES, updateFile, updateState,
@@ -49,6 +50,8 @@ export interface StuckRun {
 export interface UpdateView {
   version?: { commit: string; date: string };
   update?: { waiting: boolean; commit?: string; text: string };
+  /** The same state in fields: commits, times, counts and fixed words only. */
+  status?: UpdateStatus;
 }
 
 export interface UpdaterOptions {
@@ -58,7 +61,9 @@ export interface UpdaterOptions {
   /** Called once, when a tested update waits: no new runs start. */
   drain: () => void;
   beforeExit: () => void;
-  log: (m: string) => void;
+  /** Restarts after an install, in place of `beforeExit` and the exit (a side-by-side start, #1112). */
+  restart?: () => void;
+  log:(m: string) => void;
   /** Called at every change of `busy()` (the install); when it turns true, before the first step of the install. */
   busyChanged?: () => void;
   /** The active runs that are stuck; `all`: every active run is stuck. */
@@ -154,6 +159,9 @@ export class SelfUpdater {
   private look?: { commit: string; since: number };
   /** Why the last postponed tests did not start, and how long they waited. */
   private postponed = { cause: "no test slot came free", waitedMs: 0 };
+  private tracker: UpdateStatusTracker;
+  /** The commit of main the last check saw, and the checkout's head then. */
+  private seen?: { main: string; head: string };
 
   private channelGh: ChannelGh;
   private channels: ChannelResolver;
@@ -166,6 +174,7 @@ export class SelfUpdater {
   private publishedAt?: number;
 
   constructor(private o: UpdaterOptions) {
+    this.tracker = new UpdateStatusTracker(() => this.now());
     this.dir = o.dir ?? foundryDir();
     this.file = o.file ?? updateFile();
     this.steps = o.steps ?? DEFAULT_STEPS;
@@ -185,6 +194,16 @@ export class SelfUpdater {
       void this.tick();
     }, this.o.everyMs ?? 15_000);
     this.timer.unref();
+  }
+
+  /** The server goes on after a restart that did not happen: forgets the drain and starts the checks again. */
+  reopen(): void {
+    this.drained = false;
+    this.busySince = undefined;
+    this.restartFor = undefined;
+    this.look = undefined;
+    clearInterval(this.timer);
+    this.start();
   }
 
   /** Judges the running version for its update note (at most once a minute). Synchronous; never throws. */
@@ -270,7 +289,8 @@ export class SelfUpdater {
   }
 
   view(): UpdateView {
-    return { ...(this.version ? { version: this.version } : {}), ...(this.update ? { update: this.update } : {}) };
+    const status = this.tracker.view(loadUpdateState(this.file).state.updated);
+    return { ...(this.version ? { version: this.version } : {}), ...(this.update ? { update: this.update } : {}), status };
   }
 
   /** One round. Never throws; one at a time. `force`: check now, not only every few minutes. */
@@ -327,6 +347,7 @@ export class SelfUpdater {
     if (!cfg.enabled || !cfg.repo) {
       this.look = undefined;
       this.update = undefined;
+      this.tracker.off();
       // switched off while it waited to restart: finish the drain on the unchanged version once the active runs are done
       if (this.drained && (await this.runsDone())) this.leave();
       return;
@@ -349,6 +370,9 @@ export class SelfUpdater {
       // whatever it found: the health restart had its one look. When the update is ready, the drain below holds on to it.
       this.look = undefined;
     }
+    // for the status only, against the running commit: the checkout may have moved since the start
+    const seen = this.seen;
+    this.tracker.main(seen && this.version ? await compareMain(this.dir, this.version.commit, seen.main, seen.head) : undefined);
     if (this.stopped) return;
     if (!this.o.config().enabled) return this.set(undefined); // switched off while it looked: the next round cleans up
     if (res.kind === "none") this.set(undefined);
@@ -363,6 +387,7 @@ export class SelfUpdater {
       if (this.restartFor !== undefined) return this.block("restart_wait", res.commit);
       this.set({ waiting: true, commit: res.commit, text: this.text("building", res.commit) });
       this.lastLogged = `building|${res.commit}`;
+      this.tracker.stage({ kind: "building", commit: res.commit });
       this.say(`self-update: building and testing ${short(res.commit)}${res.try > 1 ? ` (try ${res.try} of ${TEST_TRIES})` : ""}`);
       let out: Awaited<ReturnType<SelfUpdater["stage"]>>;
       this.staging = res.commit;
@@ -500,6 +525,8 @@ export class SelfUpdater {
   private waitForRuns(commit: string) {
     this.set({ waiting: true, commit, text: this.text("runs", commit) + this.stuckText });
     this.runsCommit = commit;
+    const tested = loadUpdateState(this.file).state.tested;
+    this.tracker.stage({ kind: "tested", commit, ...(tested?.commit === commit ? { since: tested.at } : {}) });
   }
 
   private stuckNow(): { runs: StuckRun[]; all: boolean } {
@@ -549,6 +576,7 @@ export class SelfUpdater {
   private set(u: UpdateView["update"]) {
     this.update = u;
     if (!u) {
+      this.tracker.stage(undefined);
       this.lastLogged = "";
       this.runsCommit = undefined;
     }
@@ -562,6 +590,21 @@ export class SelfUpdater {
     const key = `${reason}|${commit ?? ""}`;
     if (key !== this.lastLogged) this.say(`self-update: ${text}`);
     this.lastLogged = key;
+    this.noteBlocked(reason, commit, state);
+  }
+
+  /** The blocked update for the status. Built field by field: the record's failure holds output lines and test names. */
+  private noteBlocked(reason: UpdateReason, commit: string | undefined, state: UpdateState) {
+    if (reason === "building" || reason === "runs") return;
+    if (reason === "retry_wait") {
+      const r = state.retry;
+      const nextAt = new Date(this.now() + (r ? this.waitLeft(r.at) : 0)).toISOString();
+      if (commit) this.tracker.stage({ kind: "retry", commit, tries: r?.tries ?? 1, of: TEST_TRIES, nextAt });
+      return;
+    }
+    const f = reason === "failed_before" || reason === "needs_repair" ? state.failed : undefined;
+    const failed = f ? { commit: f.commit, stage: f.stage, ...(f.tries !== undefined ? { tries: f.tries } : {}), ...(f.back ? { back: f.back } : {}) } : undefined;
+    this.tracker.stage({ kind: "blocked", reason, ...(commit ? { commit } : {}), ...(failed ? { failed } : {}) });
   }
 
   private startRetry(): boolean {
@@ -629,6 +672,7 @@ export class SelfUpdater {
   /** The whole check, in order. Nothing is fetched before the checkout is known to be on main, clean and at the right origin.
    *  A tested commit that the fetched main still contains is ready, even when main has moved on. */
   private async check(repo: string): Promise<Check> {
+    this.seen = undefined;
     const { state, broken } = loadUpdateState(this.file);
     const blocked = (reason: UpdateReason, commit?: string): Check => ({ kind: "blocked", reason, ...(commit ? { commit } : {}) });
     if (broken) return blocked("broken_state");
@@ -648,6 +692,7 @@ export class SelfUpdater {
     }
     const head = await headOf(this.dir);
     if (!head) return blocked("not_git");
+    this.seen = { main: tip, head };
     if (tip === head) return { kind: "none" };
     if ((await branchOf(this.dir)) !== "main") return blocked("not_main", tip);
     if (!(await isClean(this.dir))) return blocked("local_changes", tip);
@@ -664,9 +709,11 @@ export class SelfUpdater {
     const got = fetched.ok ? await git(this.dir, ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/main^{commit}"]) : undefined;
     if (!got?.ok || !/^[0-9a-f]{40}$/.test(got.out)) {
       this.say(`self-update: main could not be fetched (${this.safe(fetched.out).slice(0, 200)})`);
+      this.seen = undefined;
       return blocked("unreachable");
     }
     let commit = got.out; // what was fetched is what is tested and installed (main may have moved since ls-remote)
+    this.seen = { main: commit, head };
     if (commit === head) return { kind: "none" };
     if (!stable && unguarded(commit)) return blocked("needs_restart", commit);
     if (!stable && final(commit)) return blocked("failed_before", commit);
@@ -833,7 +880,7 @@ export class SelfUpdater {
               slots: this.testSlots(), waitSec: SELF_UPDATE_SLOT_WAIT_SEC, ...this.o.slot,
             })
           : step;
-        const r = await runStep(run, this.stageDir());
+        const r = await runStep(run, this.stageDir(), name === "test" ? { onOutput: this.progress(this.stageDir()) } : {});
         if (r.killed || this.stopped) return "stopped";
         if (run !== step) {
           if (slotPostponed(r)) return this.postpone(commit, r.output, r.waitedMs ?? 0);
@@ -899,6 +946,17 @@ export class SelfUpdater {
     return d.outcome;
   }
 
+  /** Watches the test step's output and puts the count of finished test files into the status. Never throws. */
+  private progress(dir: string): (piece: string) => void {
+    const total = countTestFiles(dir);
+    const parser = testProgress();
+    return (piece) => {
+      parser.push(piece);
+      const done = parser.done();
+      this.tracker.tests(done ? { done, ...(total !== undefined ? { total } : {}) } : undefined);
+    };
+  }
+
   /** What the skip check needs, read before the install: the tree of `commit`, the test command the release check detects in a
    *  fresh clone of it, and the configured test commands. Any failure gives a doubt, never a part of the facts. Never throws. */
   private async known(commit: string): Promise<Known> {
@@ -935,7 +993,9 @@ export class SelfUpdater {
   /** Ends a drain without an update (nothing to install, or only a commit that is not tested yet): the server restarts so that its
    *  watchers start again. */
   private leave() {
+    if (this.stopped) return; // a stopped updater restarts nothing
     this.say("self-update: nothing to install; restarting to start the watchers again");
+    this.tracker.stage({ kind: "restarting" });
     this.o.beforeExit();
     (this.o.exit ?? process.exit)(RESTART_CODE);
   }
@@ -966,6 +1026,7 @@ export class SelfUpdater {
       if (changed) return this.block(changed, commit);
       if (this.stopped) return;
       if (!updateState((s) => { s.pending = { from, to: commit, phase: "apply" }; }, this.file)) return;
+      this.tracker.stage({ kind: "restarting", commit });
       const pending = { from, to: commit, phase: "apply" as const };
       const back = async (lines?: string[]) => {
         await rollBack({ why: "apply", pending, log: (m) => this.say(`self-update: ${m}`), lines, dir: this.dir, file: this.file, steps: this.steps });
@@ -990,6 +1051,7 @@ export class SelfUpdater {
       this.setWorking(false);
     }
     if (this.stopped) return;
+    if (this.o.restart) return this.o.restart();
     this.o.beforeExit();
     (this.o.exit ?? process.exit)(RESTART_CODE);
   }

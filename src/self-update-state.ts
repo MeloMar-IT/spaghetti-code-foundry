@@ -180,6 +180,12 @@ export function readVersion(dir: string): { commit: string; date: string } | und
   }
 }
 
+/** The commit date of `commit`; undefined when the commit is not here. */
+export const commitDate = async (dir: string, commit: string): Promise<string | undefined> => {
+  const r = await git(dir, ["log", "-1", "--format=%cI", commit, "--"]);
+  return r.ok && r.out ? r.out : undefined;
+};
+
 // ---- steps ----
 
 export interface UpdateStep {
@@ -260,8 +266,8 @@ export interface StepResult {
   waitedMs?: number;
 }
 
-/** Runs a step in its own process group. Never throws. `output` is the tail of stdout and stderr. */
-export function runStep(step: UpdateStep, cwd: string): Promise<StepResult> {
+/** Runs a step in its own process group. Never throws. `output` is the tail of stdout and stderr. `onOutput` watches stdout only. */
+export function runStep(step: UpdateStep, cwd: string, o: { onOutput?: (text: string) => void } = {}): Promise<StepResult> {
   return new Promise((done) => {
     const mark = killed;
     const spawnedAt = Date.now();
@@ -282,6 +288,13 @@ export function runStep(step: UpdateStep, cwd: string): Promise<StepResult> {
     }
     running.add(child);
     const take = (b: Buffer) => { output = (output + b.toString()).slice(-20_000); };
+    const watch = (text: string) => {
+      try {
+        o.onOutput?.(text);
+      } catch {
+        // a watcher that fails must not change the step
+      }
+    };
     const own = step.timeoutMs ?? 10 * MIN;
     const finder = step.startMark ? markFinder(step.startMark) : undefined;
     // The time limit counts working time: the time test-slot paused the step is left out (its pause records in the run's folder).
@@ -305,7 +318,10 @@ export function runStep(step: UpdateStep, cwd: string): Promise<StepResult> {
     if (finder) {
       child.stdout?.on("data", (b: Buffer) => {
         const text = finder.push(b.toString());
-        if (text) output = (output + text).slice(-20_000);
+        if (text) {
+          output = (output + text).slice(-20_000);
+          watch(text);
+        }
         if (markedAt === undefined && finder.found()) {
           markedAt = Date.now();
           clearTimeout(timer);
@@ -313,7 +329,10 @@ export function runStep(step: UpdateStep, cwd: string): Promise<StepResult> {
         }
       });
     } else {
-      child.stdout?.on("data", take);
+      child.stdout?.on("data", (b: Buffer) => {
+        take(b);
+        if (o.onOutput) watch(b.toString());
+      });
     }
     child.stderr?.on("data", take);
     const end = (ok: boolean, extra = "", code?: number | null) => {
@@ -585,7 +604,7 @@ export async function confirmStart(url: string, o: ConfirmOptions): Promise<bool
 }
 
 /** What the supervisor uses to guard the start of a new version. */
-export function startGuard(log: (m: string) => void, o: { dir?: string; file?: string; steps?: UpdateStep[] } & Pick<StartGuard, "healthMs" | "pollMs" | "graceMs" | "load" | "loadStepMs" | "maxHealthMs"> = {}): StartGuard {
+export function startGuard(log: (m: string) => void, o: { dir?: string; file?: string; steps?: UpdateStep[] } & Pick<StartGuard, "healthMs" | "pollMs" | "graceMs" | "load" | "loadStepMs" | "maxHealthMs" | "stallMs"> = {}): StartGuard {
   let warned = false;
   return {
     pending: () => {
@@ -606,6 +625,7 @@ export function startGuard(log: (m: string) => void, o: { dir?: string; file?: s
     ...(o.load ? { load: o.load } : {}),
     ...(o.loadStepMs !== undefined ? { loadStepMs: o.loadStepMs } : {}),
     ...(o.maxHealthMs !== undefined ? { maxHealthMs: o.maxHealthMs } : {}),
+    ...(o.stallMs !== undefined ? { stallMs: o.stallMs } : {}),
   };
 }
 

@@ -1,18 +1,22 @@
 /**
  * `scf data export` (#1040): choose what a move or backup takes along, see the count and size of every option, and save
  * the choice as a selection file. With `--out` (#1095) it also writes the bundle: one checked tar file (see bundle.ts).
- * Without `--out` it writes nothing else.
+ * With `--encrypt` (#1097) the bundle is encrypted with a passphrase. Without `--out` it writes nothing else.
  */
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import type { UserIo } from "../auth/cli.js";
 import { claimHomeWrite } from "../home.js";
 import { table } from "../remote/render.js";
+import { loadSession, sessionFile } from "../remote/session.js";
+import { EXPORT_WAIT_DEFAULT_MINUTES } from "../server/data-export-hold.js";
 import { BundleError, writeBundle } from "./bundle.js";
 import { CATALOGUE } from "./catalogue.js";
+import { checkPassphrase } from "./crypt.js";
 import { drainState } from "./drain.js";
+import { holdForExport, serverOfHome, sessionHoldClient, type HeldExport, type HoldClient } from "./export-hold-client.js";
 import { dataInventory, sizeText } from "./inventory.js";
-import { manifestSummary, printable, type Manifest } from "./manifest.js";
+import { manifestSummary, printable, type Manifest, type ManifestDrain } from "./manifest.js";
 import {
   DEFAULT_SELECTION, drainText, HISTORY_LABELS, HISTORY_TYPES, KEEPS, readSelection, SELECTION_FILE, SelectionError, selectedSize, writeSelection, dataChoices,
   type DataChoices, type Keep, type Selection, type Sizes,
@@ -27,12 +31,24 @@ export interface ExportOptions {
   selection?: string;
   /** Save the choice in this file. */
   save?: string;
-  /** Write a checked tar bundle to this file (secrets left out). */
+  /** Write a checked tar bundle to this file (secrets left out unless `encrypt`). */
   out?: string;
+  /** Encrypt the bundle with a passphrase, and take secrets along. */
+  encrypt?: boolean;
+  /** Read the passphrase from the first line of standard input. */
+  passphraseStdin?: boolean;
   /** The runs folder of the server (`--runs-dir`); default `<home>/runs`. */
   runsDir?: string;
   io: UserIo;
   now?: number;
+  /** How long running runs get before they are stopped (with `out`; default 10). */
+  waitMinutes?: number;
+  /** Ctrl-C: cancels the export (with `out`). */
+  signal?: AbortSignal;
+  pollMs?: number;
+  renewMs?: number;
+  /** The server of the data folder; null: none. Default: looked up from its heartbeat and the saved sign-in. */
+  server?: { pid?: number; client?: HoldClient } | null;
 }
 
 const KEEP_NAMES: Record<Keep, string> = { none: "none", "7d": "7 days", "30d": "30 days", "90d": "90 days", all: "all" };
@@ -116,6 +132,13 @@ function bundleReport(m: Manifest): string[] {
   return lines;
 }
 
+function findServer(home: string): ExportOptions["server"] {
+  const found = serverOfHome(home);
+  if (!found) return null;
+  const session = loadSession(sessionFile(home));
+  return { ...found, ...(session ? { client: sessionHoldClient(session) } : {}) };
+}
+
 /** Why `--out` cannot be used; undefined when it can. */
 function checkDestination(out: string, home: string): string | undefined {
   const file = resolve(out);
@@ -138,6 +161,20 @@ function checkDestination(out: string, home: string): string | undefined {
   }
   if (parent === root || parent.startsWith(root + sep)) return "the bundle cannot be written into the data folder";
   return undefined;
+}
+
+/** The passphrase of the bundle: one line of standard input, or typed twice. No error message holds it. */
+async function askPassphrase(io: UserIo, fromStdin: boolean): Promise<string> {
+  if (fromStdin) {
+    const line = await io.readStdinLine();
+    if (line === undefined) throw new Error("no passphrase on standard input: give it as the first line");
+    checkPassphrase(line);
+    return line;
+  }
+  const first = await io.askHidden("Passphrase for the bundle: ");
+  checkPassphrase(first);
+  if ((await io.askHidden("Repeat the passphrase: ")) !== first) throw new Error("the two passphrases are not the same");
+  return first;
 }
 
 export async function exportCommand(o: ExportOptions): Promise<number> {
@@ -175,16 +212,19 @@ export async function exportCommand(o: ExportOptions): Promise<number> {
   }
 
   /** A failed export: one JSON document with --json, and always a note. */
-  const failOut = (error: string, problems: string[] = []): number => {
+  const failOut = (error: string, problems: string[] = [], drain?: ManifestDrain): number => {
     note(`The export failed: ${error}`);
     for (const p of problems.slice(0, 20)) note(`  ${p}`);
-    if (o.json) io.out(JSON.stringify({ selection, choices, selected: selectedSize(choices, selection), bundle: { exported: false, error, problems: problems.slice(0, 20) } }, null, 2));
+    if (o.json) io.out(JSON.stringify({ selection, choices, selected: selectedSize(choices, selection), ...(drain ? { drain } : {}), bundle: { exported: false, error, problems: problems.slice(0, 20) } }, null, 2));
     return 1;
   };
+  if (o.passphraseStdin && !o.encrypt) return failOut("--passphrase-stdin needs --encrypt");
+  if (o.encrypt && !o.out) return failOut("--encrypt needs --out");
   if (o.out !== undefined) {
     const refused = checkDestination(o.out, o.home);
     if (refused) return failOut(refused);
   }
+  if (o.encrypt && !o.passphraseStdin && !io.isTTY) return failOut("--encrypt needs a terminal to ask for the passphrase, or --passphrase-stdin");
 
   // with --json, standard output holds exactly one JSON document: nothing is asked and notes go to standard error
   const interactive = !o.json && !given && io.isTTY;
@@ -198,6 +238,18 @@ export async function exportCommand(o: ExportOptions): Promise<number> {
     if ((e as Error).message !== "cancelled") throw e;
     note("Cancelled.");
     return 1;
+  }
+
+  // asked before anything is written, the selection file included
+  let passphrase: string | undefined;
+  if (o.encrypt) {
+    try {
+      passphrase = await askPassphrase(io, o.passphraseStdin === true);
+    } catch (e) {
+      if ((e as Error).message !== "cancelled") return failOut((e as Error).message);
+      note("Cancelled.");
+      return 1;
+    }
   }
 
   if (save) {
@@ -218,22 +270,51 @@ export async function exportCommand(o: ExportOptions): Promise<number> {
     return 0;
   }
 
-  // the Foundry may have started work during the questions: whether state is taken is decided again, right before writing
-  const before = selectedSize(choices, selection).stateIncluded;
-  choices = dataChoices(inventory, { now, drain: await drainState(o.home, { runsDir: o.runsDir }) });
-  const selected = selectedSize(choices, selection);
-  if (selected.stateIncluded !== before) note(`The Foundry is no longer drained: state is left out of the bundle.`);
+  // a running server is drained first (#1098): it holds new runs until the bundle is written
+  const server = o.server === undefined ? findServer(o.home) : o.server;
+  const say = o.json ? note : io.out;
+  let held: HeldExport | undefined;
+  if (server) {
+    if (!server.client) return failOut("a Foundry server runs on this data folder: sign in with `scf login`, or stop the server");
+    try {
+      held = await holdForExport({
+        client: server.client, pid: server.pid, waitMinutes: o.waitMinutes ?? EXPORT_WAIT_DEFAULT_MINUTES,
+        say, signal: o.signal, pollMs: o.pollMs, renewMs: o.renewMs,
+      });
+    } catch (e) {
+      return failOut((e as Error).message);
+    }
+  }
+
+  let record: ManifestDrain | undefined;
   try {
-    const result = await writeBundle({ home: o.home, out: o.out, selection, stateIncluded: selected.stateIncluded, now });
+    // the Foundry may have started work during the questions: whether state is taken is decided again, right before writing
+    const before = selectedSize(choices, selection).stateIncluded;
+    const found = await drainState(o.home, { runsDir: o.runsDir });
+    // during a hold queued jobs are held, not running: only running and unreadable runs count
+    const state = held ? { ...found, drained: !found.unknown && found.running === 0 } : found;
+    choices = dataChoices(inventory, { now, drain: state });
+    const selected = selectedSize(choices, selection);
+    if (before && !selected.stateIncluded) note(`The Foundry is no longer drained: state is left out of the bundle.`);
+    if (held && !before && selected.stateIncluded) say("The Foundry is drained for the export: state is taken along.");
+    record = held?.drain() ?? { server: false, at: new Date(now).toISOString(), drained: state.drained, finished: [], stopped: [] };
+    const result = await writeBundle({ home: o.home, out: o.out, selection, stateIncluded: selected.stateIncluded, now, drain: record, passphrase, signal: o.signal, beforeRename: held?.confirm });
     const m = result.manifest;
-    if (o.json) io.out(JSON.stringify({ selection, choices, selected, bundle: { file: result.file, bytes: result.bytes, manifest: manifestSummary(m), check: result.check } }, null, 2));
+    if (o.json) io.out(JSON.stringify({ selection, choices, selected, drain: record, bundle: { file: result.file, bytes: result.bytes, manifest: manifestSummary(m), check: result.check } }, null, 2));
     else {
       io.out(`\nWrote ${result.file}: ${m.files.length} files, ${sizeText(result.bytes)}.`);
       io.out("Checked: every file in the bundle matches the manifest.");
+      if (m.encrypted) io.out("Encrypted with your passphrase (AES-256-GCM, key from scrypt). Keep the passphrase safe: without it the bundle cannot be read.");
       for (const line of bundleReport(m)) io.out(line);
     }
     return 0;
   } catch (e) {
-    return failOut(e instanceof BundleError ? e.message : `${(e as NodeJS.ErrnoException).code ?? (e as Error).message}`, e instanceof BundleError ? e.problems : []);
+    return failOut(e instanceof BundleError ? e.message : `${(e as NodeJS.ErrnoException).code ?? (e as Error).message}`, e instanceof BundleError ? e.problems : [], record);
+  } finally {
+    if (held) {
+      const warning = await held.release();
+      if (warning) note(warning);
+      else say("Runs start again.");
+    }
   }
 }

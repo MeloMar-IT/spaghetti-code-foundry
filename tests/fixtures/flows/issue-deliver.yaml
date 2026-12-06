@@ -48,6 +48,8 @@ defaults:
     - Bash(git diff*)
     - Bash(git log*)
     - Bash(git show*)
+    - Bash(git reset -q -- *)
+    - Bash(git reset HEAD -- *)
     - Bash(ls*)
     - Bash(find *)
     - Bash(grep *)
@@ -106,6 +108,7 @@ steps:
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
+      suite="$cmd"
       export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
       passed_dir="{{run.dir}}/../../tested-v2"; key=""; tree=""
@@ -116,11 +119,12 @@ steps:
       echo "\$ $cmd"
       if [ -n "$key" ] && [ -f "$passed_dir/$key" ]; then
         code=0; echo "not run again: this exact code already passed these tests ($(cat "$passed_dir/$key"))"
+        [ -z "$FACTORY_TEST_SLOT_WAIT_DIR" ] || { echo reused >> "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs"; } 2>/dev/null || true
         echo; echo "=== summary ==="; echo "result: PASSED (already tested)" | tee "{{run.dir}}/last-tests.txt"
       else
         node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
-        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
-        if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
+        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
         tail -150 "{{run.dir}}/tests.log"
         echo; echo "=== summary ==="
         { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
@@ -175,9 +179,9 @@ steps:
       === What the coding agents may run ===
       The steps that write the code may use only this (from their permission rules):
       - Tools: `Read`, `Edit`, `Write`, `Glob`, `Grep`
-      - Build and test tools: `./gradlew`, `gradle`, `./mvnw`, `mvn`, `npm`, `npx`, `yarn`, `pnpm`, `pytest`, `python3 -m pytest`, `python -m pytest`, `go test`, `go build`, `go vet`, `cargo`, `make`
+      - Build and test tools: `./gradlew`, `gradle`, `./mvnw`, `mvn`, `npm`, `npx`, `yarn`, `pnpm`, `pytest`, `python3 -m pytest`, `python -m pytest`, `go test`, `go build`, `go vet`, `cargo`, `make`, `git reset -q --`, `git reset HEAD --`
       - Read-only checks: `git status`, `git diff`, `git log`, `git show`, `ls`, `find`, `grep`, `cat`, `head`, `tail`, `wc`
-      - Command sets of the code steps: `images` (the installed image tools magick, sips, cwebp, dwebp, pngquant and qlmanage -t, inside the checkout only); `project_scripts` (the repository's own build and test scripts: the build and test scripts of the root package.json, with npm, pnpm or yarn)
+      - Command sets of the code steps: `images` (the installed image tools magick, sips, cwebp, dwebp, pngquant and qlmanage -t, inside the checkout only); `project_scripts` (the repository's own build and test scripts: the build and test scripts of the root package.json, with npm, pnpm or yarn); `read_only` (read-only git and gh checks: git log, show, diff, status and rev-parse, git ls-remote origin, git branch -r, and gh run list, run view, pr view, issue view and api (GET only, only when gh is installed, and with no GitHub sign-in))
       They may never do this:
       - never make CPU or memory load (busy loops, stress tools, many processes at once)
       - never start long-running background processes (servers, watchers, daemons) that outlive a command
@@ -379,9 +383,9 @@ steps:
       === What the coding agents may run ===
       The steps that write the code may use only this (from their permission rules):
       - Tools: `Read`, `Edit`, `Write`, `Glob`, `Grep`
-      - Build and test tools: `./gradlew`, `gradle`, `./mvnw`, `mvn`, `npm`, `npx`, `yarn`, `pnpm`, `pytest`, `python3 -m pytest`, `python -m pytest`, `go test`, `go build`, `go vet`, `cargo`, `make`
+      - Build and test tools: `./gradlew`, `gradle`, `./mvnw`, `mvn`, `npm`, `npx`, `yarn`, `pnpm`, `pytest`, `python3 -m pytest`, `python -m pytest`, `go test`, `go build`, `go vet`, `cargo`, `make`, `git reset -q --`, `git reset HEAD --`
       - Read-only checks: `git status`, `git diff`, `git log`, `git show`, `ls`, `find`, `grep`, `cat`, `head`, `tail`, `wc`
-      - Command sets of the code steps: `images` (the installed image tools magick, sips, cwebp, dwebp, pngquant and qlmanage -t, inside the checkout only); `project_scripts` (the repository's own build and test scripts: the build and test scripts of the root package.json, with npm, pnpm or yarn)
+      - Command sets of the code steps: `images` (the installed image tools magick, sips, cwebp, dwebp, pngquant and qlmanage -t, inside the checkout only); `project_scripts` (the repository's own build and test scripts: the build and test scripts of the root package.json, with npm, pnpm or yarn); `read_only` (read-only git and gh checks: git log, show, diff, status and rev-parse, git ls-remote origin, git branch -r, and gh run list, run view, pr view, issue view and api (GET only, only when gh is installed, and with no GitHub sign-in))
       They may never do this:
       - never make CPU or memory load (busy loops, stress tools, many processes at once)
       - never start long-running background processes (servers, watchers, daemons) that outlive a command
@@ -647,6 +651,7 @@ steps:
 
       Follow the repository's CLAUDE.md conventions.
       - Add or update tests for everything you change.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
       - Do not add new dependencies. Do not change: {{vars.forbidden_paths}}
       - Do not write documentation yet; that is a separate step.
       - Do not commit.
@@ -669,6 +674,7 @@ steps:
       - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
         each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
         the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       Things learned from earlier runs in this repo:
       {{learnings}}
@@ -705,6 +711,8 @@ steps:
       Your changes broke a rule of this factory. Fix that (restore removed/disabled tests, revert changes in forbidden paths, or make the missing change):
 
       {{steps.guard.output}}
+
+      Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
     on_success: guard
   - id: run_tests
     type: shell
@@ -715,6 +723,7 @@ steps:
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
+      suite="$cmd"
       export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
       all_cmd="$cmd"; q="$FACTORY_VAR_QUICK_TEST_CMD"
@@ -730,7 +739,7 @@ steps:
       if [ -n "$first" ]; then
         full="$cmd"; cmd="$first"
         echo "first the tests that failed last time (the whole suite runs when they pass):"; echo "\$ $cmd"
-        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
         cmd="$full"
         if [ "$code" -ne 0 ] && node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code"; then
           tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
@@ -743,11 +752,11 @@ steps:
         if [ "$code" -eq 0 ]; then echo "they pass now — running the whole suite"; else tail -20 "{{run.dir}}/tests.log"; echo "the first run named no failing test — running the whole suite"; fi
         touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
       fi
-      node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       if { [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; } && [ -n "$q" ] && [ "$cmd" = "$q" ]; then
         echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"; touch "$marker"
         node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
-        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       fi
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
@@ -784,6 +793,7 @@ steps:
       - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
         each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
         the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       {{steps.run_tests.output}}
     on_success: run_tests
@@ -834,6 +844,7 @@ steps:
       - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
         each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
         the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       Time of each new or changed test file, run alone (the time budget):
       {{steps.test_budget_1.output}}
@@ -872,6 +883,7 @@ steps:
       - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
         each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
         the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       {{steps.review_1.output}}
   - id: run_tests_1
@@ -883,6 +895,7 @@ steps:
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
+      suite="$cmd"
       export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
       all_cmd="$cmd"; q="$FACTORY_VAR_QUICK_TEST_CMD"
@@ -898,7 +911,7 @@ steps:
       if [ -n "$first" ]; then
         full="$cmd"; cmd="$first"
         echo "first the tests that failed last time (the whole suite runs when they pass):"; echo "\$ $cmd"
-        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
         cmd="$full"
         if [ "$code" -ne 0 ] && node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code"; then
           tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
@@ -911,11 +924,11 @@ steps:
         if [ "$code" -eq 0 ]; then echo "they pass now — running the whole suite"; else tail -20 "{{run.dir}}/tests.log"; echo "the first run named no failing test — running the whole suite"; fi
         touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
       fi
-      node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       if { [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; } && [ -n "$q" ] && [ "$cmd" = "$q" ]; then
         echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"; touch "$marker"
         node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
-        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       fi
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
@@ -952,6 +965,7 @@ steps:
       - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
         each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
         the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       {{steps.run_tests_1.output}}
     on_success: run_tests_1
@@ -1002,6 +1016,7 @@ steps:
       - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
         each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
         the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       Time of each new or changed test file, run alone (the time budget):
       {{steps.test_budget_2.output}}
@@ -1040,6 +1055,7 @@ steps:
       - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
         each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
         the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       {{steps.review_2.output}}
   - id: run_tests_2
@@ -1051,6 +1067,7 @@ steps:
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
+      suite="$cmd"
       export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
       all_cmd="$cmd"; q="$FACTORY_VAR_QUICK_TEST_CMD"
@@ -1066,7 +1083,7 @@ steps:
       if [ -n "$first" ]; then
         full="$cmd"; cmd="$first"
         echo "first the tests that failed last time (the whole suite runs when they pass):"; echo "\$ $cmd"
-        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
         cmd="$full"
         if [ "$code" -ne 0 ] && node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code"; then
           tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
@@ -1079,11 +1096,11 @@ steps:
         if [ "$code" -eq 0 ]; then echo "they pass now — running the whole suite"; else tail -20 "{{run.dir}}/tests.log"; echo "the first run named no failing test — running the whole suite"; fi
         touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
       fi
-      node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       if { [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; } && [ -n "$q" ] && [ "$cmd" = "$q" ]; then
         echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"; touch "$marker"
         node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
-        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       fi
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
@@ -1120,6 +1137,7 @@ steps:
       - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
         each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
         the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
       {{steps.run_tests_2.output}}
     on_success: run_tests_2
@@ -1181,6 +1199,7 @@ steps:
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
+      suite="$cmd"
       export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
       node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"
@@ -1198,7 +1217,7 @@ steps:
       if [ -n "$first" ]; then
         full="$cmd"; cmd="$first"
         echo "first the tests that failed last time (the whole suite runs when they pass):"; echo "\$ $cmd"
-        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
         cmd="$full"
         if [ "$code" -ne 0 ] && node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code"; then
           tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
@@ -1211,13 +1230,13 @@ steps:
         if [ "$code" -eq 0 ]; then echo "they pass now — running the whole suite"; else tail -20 "{{run.dir}}/tests.log"; echo "the first run named no failing test — running the whole suite"; fi
         touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
       fi
-      node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       if { [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; } && [ -n "$q" ] && [ "$cmd" = "$q" ]; then
         echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"; touch "$marker"
         node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
-        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       fi
-      if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
+      if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
       { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
@@ -1230,8 +1249,8 @@ steps:
         echo "the quick tests do not show every test this check needs — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"
         touch "$marker"; node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"
         node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
-        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
-        if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
+        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
         tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
         { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
         node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true
@@ -1253,6 +1272,7 @@ steps:
       This issue is meant to fix tests that failed before the change. Some of them do not pass yet, or a test that
       passed before the change does not pass (or did not run) now (below). Fix the code so they pass. Never delete,
       disable, rename or weaken tests to make them pass; change a test only if the test itself is wrong, and say so.
+      Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
       You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
 
       {{steps.fixed_tests.output}}

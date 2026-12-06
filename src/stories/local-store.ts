@@ -374,8 +374,9 @@ export class LocalStore implements StoryStore {
   async setLabels(issue: number, add: string | undefined, remove: string[], timeoutMs?: number, guard?: (story: LocalStoryFacts) => void): Promise<void> {
     await this.write(issue, "labels", { timeoutMs }, (s) => { guard?.(factsOf(s)); return { story: withLabels(s, add, remove), out: undefined }; });
   }
-  async comment(issue: number, body: string, timeoutMs?: number): Promise<string | undefined> {
-    const r = await this.write(issue, "comment", { timeoutMs }, (s, now) => this.addComment(s, now, body));
+  /** `guard` as in `setLabels`. */
+  async comment(issue: number, body: string, timeoutMs?: number, guard?: (story: LocalStoryFacts) => void): Promise<string | undefined> {
+    const r = await this.write(issue, "comment", { timeoutMs }, (s, now) => { guard?.(factsOf(s)); return this.addComment(s, now, body); });
     return r.out;
   }
   private addComment(s: FileStory, now: string, body: string): { story: FileStory; out: string } {
@@ -553,6 +554,7 @@ export class LocalStore implements StoryStore {
   async changeComments(_pr: number): Promise<Comment[]> { return noChanges(); }
   async commentOnChange(_pr: number, _body: string): Promise<string | undefined> { return noChanges(); }
   async mergedChanges(_limit: number): Promise<MergedChange[]> { return noChanges(); }
+  async mergedBetween(_o: { base: string; head: string; limit: number }): Promise<unknown> { return noChanges(); }
   async checks(_sha: string): Promise<CheckRun[]> { return noChanges(); }
   async reviewComments(_pr: number): Promise<ReviewComment[]> { return noChanges(); }
   async openChanges(_limit: number): Promise<OpenChange[]> { return noChanges(); }

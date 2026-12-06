@@ -313,8 +313,22 @@ describe("health(): version and update", () => {
     expect(h.update).toEqual(view.update);
   });
 
+  it("names every run a tested update waits for, also more than ten", () => {
+    const active = Array.from({ length: 12 }, (_, i) => `run-${i}`);
+    const status = { checkedAt: ago(MIN), stage: { kind: "tested" as const, commit: "b".repeat(40), since: ago(MIN) } };
+    const h = health(ctxOf({ active, selfUpdate: { view: () => ({ status }) } }), NOW);
+    expect(h.selfUpdate).toEqual({ ...status, stage: { ...status.stage, runs: active } });
+    expect(status.stage).not.toHaveProperty("runs"); // a copy: the updater's own status is not changed
+  });
+
+  it("gives no runs to another stage", () => {
+    const status = { stage: { kind: "building" as const, commit: "b".repeat(40), since: ago(MIN) } };
+    expect(health(ctxOf({ active: ["a"], selfUpdate: { view: () => ({ status }) } }), NOW).selfUpdate).toEqual(status);
+  });
+
   it("leaves both out when the server has no updater", () => {
     const h = health(ctxOf(), NOW);
+    expect("selfUpdate" in h).toBe(false);
     expect("version" in h).toBe(false);
     expect("update" in h).toBe(false);
   });

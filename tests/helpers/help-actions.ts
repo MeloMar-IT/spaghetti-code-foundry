@@ -164,7 +164,7 @@ export function plantConversation(owner: string, runId: string, action: "resume-
 }
 
 /** A finished reply that proposes one action about a story. */
-export function plantStoryConversation(owner: string, action: "restart-story" | "go-story", repo: string, issue: number): { conversation: string; message: string } {
+export function plantStoryConversation(owner: string, action: "restart-story" | "go-story" | "retry-hint" | "answer-question", repo: string, issue: number): { conversation: string; message: string } {
   const def = ACTIONS.find((a) => a.id === action)!;
   const turn = addQuestion(owner, { question: "What can I do about this story?" });
   const reply: Reply = {
@@ -177,6 +177,25 @@ export function plantStoryConversation(owner: string, action: "restart-story" | 
     links: [],
     drafts: [],
     actions: [{ id: def.id, title: def.title, impact: def.effect, source: "state-x", about: { kind: "story", repo, issue } }],
+  };
+  finishTurn(turn.conversation.id, { message: turn.reply.id, tries: 1 }, reply);
+  return { conversation: turn.conversation.id, message: turn.reply.id };
+}
+
+/** A finished reply with one draft and the proposal to file it in a repository. */
+export function plantDraftConversation(owner: string, repo: string, draft: { title: string; text: string }): { conversation: string; message: string } {
+  const def = ACTIONS.find((a) => a.id === "file-story")!;
+  const turn = addQuestion(owner, { question: "Draft a story for this and file it." });
+  const reply: Reply = {
+    type: "status",
+    summary: "SUMMARY-TEXT-OF-THE-MODEL",
+    explanation: "",
+    certainty: "confirmed",
+    evidence: [],
+    recommendations: [],
+    links: [],
+    drafts: [draft],
+    actions: [{ id: def.id, title: def.title, impact: def.effect, source: "state-x", about: { kind: "repo", repo }, draft: 0 }],
   };
   finishTurn(turn.conversation.id, { message: turn.reply.id, tries: 1 }, reply);
   return { conversation: turn.conversation.id, message: turn.reply.id };

@@ -13,6 +13,7 @@ import { markAutoDemotions, runAutoDemotions } from "../governance/auto-demote.j
 import { appendLiveLog } from "../engine/state.js";
 import { allLockRoots } from "../engine/running.js";
 import { detectAll, repairBlind } from "./blind.js";
+import { checkIncidents, type IncidentSources } from "./incident-check.js";
 import { ownerRepo, type ActiveRun, type AreaLock, type DetectorLike, type DetectorInput, type LogLine, type WaitingUnlisted } from "./detectors.js";
 import { loadUpdateState, type UpdateState } from "../self-update-state.js";
 import { loadMemoryRecord, markMemoryHanded, type MemoryRecord } from "../memory-watch.js";
@@ -53,6 +54,10 @@ export interface MonitorDeps {
   needsYou?: () => readonly { repo: string; issue: number }[] | undefined;
   /** Writes bug stories for findings that last (only when `report_to` is set). */
   reporter?: Pick<Reporter, "report"> & Partial<Pick<Reporter, "storyNow">>;
+  /** GitHub CI workflows that are red on main (see ci-watch.ts). */
+  ciWatch?: () => DetectorInput["ciWatch"];
+  /** Sources of the incident record (incident-check.ts) that only the server knows. */
+  incidents?: IncidentSources;
   /** For tests. */
   file?: string;
   detectors?: DetectorLike[];
@@ -361,18 +366,19 @@ export class Monitor {
     const queueNow = () => noStories(this.d.scheduler.queue());
     const input: DetectorInput = {
       now: start, asleep, config, runs: seen.runs, watchers: seen.watchers, log: this.d.serverLog?.() ?? [], rate: this.d.rateLimit?.(),
-      queue: noStories(queue), monitorId: this.cfg.id,
+      queue: noStories(queue), liveQueue: queue, monitorId: this.cfg.id,
       ...(this.wokeAt ? { wokeAt: this.wokeAt } : {}),
       active: seen.active, areaLocks: this.areaLocks(start, activeIds, seen.locks), unlisted: this.waitingUnlisted(start, briefs, seen.watchers, stories), issueLists: this.issueLists(briefs, seen.watchers, stories), lastStart: this.d.scheduler.lastStart?.(), restart: this.d.restart?.(), history,
       update, memory, repairs: readRepairSubjects(), measures: sloIn.measures, evidence: sloIn.evidence, testTimes, selfTests: (this.d.selfTests ?? loadSelfTests)(),
       testRuns: testRunsOf(briefs.filter((b) => !isStoryRun(b, stories))),
+      ciWatch: this.d.ciWatch?.(),
     };
     // The monitor checks itself (blind.ts): a measure that stands still while no detector speaks is a finding of its own.
     const detectors = this.d.detectors ?? ALL_DETECTORS;
     const blindOpts = { everyMs: every, startedAt: this.status.startedAt, logKnown: !!this.d.serverLog };
     const found = repairBlind(detectAll(detectors, input, blindOpts), {
       detectors, input, blind: blindOpts, now: start,
-      again: () => ({ ...input, now: this.now(), queue: queueNow(), lastStart: this.d.scheduler.lastStart?.(), restart: this.d.restart?.() }),
+      again: () => ({ ...input, now: this.now(), queue: queueNow(), liveQueue: this.d.scheduler.queue(), lastStart: this.d.scheduler.lastStart?.(), restart: this.d.restart?.() }),
       log: (l) => this.d.log(`[${this.cfg.id}] ${l}`),
     });
     // Read again: the repair above may have written lines that end or start a repair-failed finding.
@@ -412,6 +418,10 @@ export class Monitor {
     // Acknowledged only once saved (a failed check keeps them). A notice that came in during the check has a newer number and stays.
     for (const [r, n] of freedNow) if (this.freed.get(r) === n) this.freed.delete(r);
     this.applyAutoDemotions(findings, allActive, file, autoDemote);
+    const githubCalls = await checkIncidents({
+      now: start, briefs, load: (dir) => this.d.scheduler.get(dir), update, findings, sources: this.d.incidents ?? {},
+      log: (l) => this.d.log(`[${this.cfg.id}] ${l}`), act: (m) => this.act(m),
+    });
     for (const x of failed) {
       writeLog({ event: "fix-failed", detector: x.finding.detector, fingerprint: x.finding.fingerprint, repo: x.repo, issue: x.issue, count: x.count }, { now: start, onError: guard?.onLogError });
       this.act(describeEntry({ event: "fix-failed", detector: x.finding.detector, issue: x.issue, count: x.count }));
@@ -454,7 +464,7 @@ export class Monitor {
       wish.result = await this.makeWished(findings, wish, start, file);
       if (wish.result.ok && wish.result.made) filed = 1;
     } else if (this.d.reporter) {
-      const r = await this.d.reporter.report(findings, start, (f) => saveFindings(keepEarlier(findings, f), file));
+      const r = await this.d.reporter.report(findings, start, (f) => saveFindings(keepEarlier(findings, f), file), githubCalls);
       for (const a of r.actions) this.act(a);
       for (const n of r.notes) if (!this.noted.has(n)) this.d.log(`[${this.cfg.id}] ${n}`);
       this.noted = new Set(r.notes);

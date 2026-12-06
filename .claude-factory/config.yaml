@@ -1,0 +1,23 @@
+# Settings of this repository. risky_paths is read by tools/risky-check.mjs (schema: src/engine/risky-paths.ts).
+risky_paths:
+  - name: self-update
+    paths: [src/self-update, src/self-tests.ts, src/safe-restart.ts, src/restart-gate.ts]
+    chain_tests: [tests/self-update.test.ts]
+  - name: supervisor
+    paths: [src/supervise.ts, src/supervisor-start.ts, src/services/]
+    chain_tests: [tests/self-update.test.ts, tests/services-supervisor.test.ts]
+  - name: release-flow
+    paths: [src/release/, tools/release-build, tools/release-upload, flows/release-, scripts/build-flows.mjs]
+    chain_tests: [tests/release-build-flow.test.ts]
+  - name: monitor
+    paths: [src/monitor/]
+    chain_tests: [tests/monitor.test.ts]
+  - name: test-slots
+    paths: [tools/test-slot]
+    chain_tests: [tests/test-slot.test.ts, tests/slot-wait-flow.test.ts]
+  - name: sign-in
+    paths: [src/auth/, src/credentials/, src/server/api-auth.ts, src/server/api-credentials.ts, src/server/server.ts, src/server/repo-sign-in.ts, src/server/sign-in-]
+    chain_tests: [tests/server-sign-in.test.ts, tests/credentials-api.test.ts]
+  - name: queue
+    paths: [src/queue/]
+    chain_tests: [tests/repo-watchers-run.test.ts]

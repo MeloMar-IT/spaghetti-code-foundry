@@ -106,6 +106,18 @@ function releaseRecipe(ctx) {
   ];
 }
 
+function releaseTag(ctx) {
+  const { repo, readOnly } = ctx;
+  const s = repo.settings;
+  if (!s) return unavailable("The settings");
+  return [
+    h("p", { class: "mono" }, s.release_tag || "release-{date} (default)"),
+    h("small", {}, "The name of each release tag. A taken name is never moved: the next number is used."),
+    readOnly ? null : h("div", { class: "row" },
+      h("button", { "data-action": "release-tag", onClick: editSettings(ctx, "release-tag", ["release_tag"], "Release tag") }, "Edit")),
+  ];
+}
+
 function watchers(ctx) {
   const { repo, readOnly, extra } = ctx;
   if (repo.watcherProblem) return h("p", { class: "status bad" }, repo.watcherProblem);
@@ -165,6 +177,7 @@ export function adminSections(base) {
     { id: "branches", title: "Branches", show, draw: branches },
     { id: "run-settings", title: "Run settings", show, draw: runSettings },
     { id: "release-recipe", title: "Release recipe", show, draw: releaseRecipe },
+    { id: "release-tag", title: "Release tag", show, draw: releaseTag },
     { id: "watchers", title: "Watchers", show, draw: watchers },
   ];
   return base.flatMap((s, i) => (i === at ? [...added, { ...s, draw: (ctx) => [s.draw(ctx), transfer(ctx)] }] : [s]));

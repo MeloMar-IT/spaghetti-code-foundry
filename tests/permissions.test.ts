@@ -268,6 +268,7 @@ const EXAMPLES: Record<string, Example> = {
   "GET repos/:id/ready": { path: `repos/${UNKNOWN}/ready`, user: 404, admin: 404 },
   "GET repos/:id/epics": { path: `repos/${UNKNOWN}/epics`, user: 404, admin: 404 },
   "GET repos/:id/epics/:issue": { path: `repos/${UNKNOWN}/epics/1`, user: 404, admin: 404 },
+  "GET repos/:id/ci": { path: `repos/${UNKNOWN}/ci`, user: 404, admin: 404 },
   "GET repos/:id/safe-points": { path: `repos/${UNKNOWN}/safe-points`, user: 404, admin: 404 },
   "POST repos/:id/safe-points/restore": { path: `repos/${UNKNOWN}/safe-points/restore`, body: { commit: "a".repeat(40), dryRun: true }, user: 404, admin: 404 },
   "POST repos/:id/preview": { path: `repos/${UNKNOWN}/preview`, body: { version: "develop" }, user: 404, admin: 404 },
@@ -342,12 +343,15 @@ const EXAMPLES: Record<string, Example> = {
   "GET refinement/:id/publish": { path: `refinement/${UNKNOWN}/publish`, user: 404, admin: 404 },
   "DELETE repos/:owner/:name": { path: "repos/nope/nope", user: 404, admin: 404 },
   "GET admin/repos": no("admin/repos", 200),
-  "PUT admin/repos/:id/settings": no(`admin/repos/${UNKNOWN}/settings`, 404, { releaseRecipe: "" }),
+  "PUT admin/repos/:id/settings": no(`admin/repos/${UNKNOWN}/settings`, 404, { releaseRecipe: "", release_tag: "build-{date}.{n}" }),
   "GET admin/credentials": no("admin/credentials", 200),
   "GET admin/components": no("admin/components", 200),
   "GET admin/data/inventory": no("admin/data/inventory", 200),
   "GET admin/data/selection": no("admin/data/selection", 200),
   "PUT admin/data/selection": no("admin/data/selection", 400, { selection: { version: 2 } }),
+  "GET admin/data/export-hold": no("admin/data/export-hold", 200),
+  "POST admin/data/export-hold": no("admin/data/export-hold", 400, { waitMinutes: -1 }),
+  "POST admin/data/export-release": no("admin/data/export-release", 400, {}),
   "PUT admin/repos/:id/ready": no(`admin/repos/${UNKNOWN}/ready`, 404, {}),
   "GET admin/repos/:id/budget": no(`admin/repos/${UNKNOWN}/budget`, 404),
   "PUT admin/repos/:id/budget": no(`admin/repos/${UNKNOWN}/budget`, 404, { dailyBudgetUsd: 5 }),
@@ -408,6 +412,7 @@ describe("the table", () => {
     expect(findRule("GET", ["repos", "a", "ready"])?.path).toBe("repos/:id/ready");
     expect(findRule("GET", ["repos", "a", "epics"])?.path).toBe("repos/:id/epics");
     expect(findRule("GET", ["repos", "a", "epics", "1"])?.path).toBe("repos/:id/epics/:issue");
+    expect(findRule("GET", ["repos", "a", "ci"])?.path).toBe("repos/:id/ci");
     expect(findRule("GET", ["repos", "a", "safe-points"])?.path).toBe("repos/:id/safe-points");
     expect(findRule("POST", ["repos", "a", "safe-points", "restore"])?.path).toBe("repos/:id/safe-points/restore");
     expect(findRule("PUT", ["admin", "repos", "a", "ready"])?.path).toBe("admin/repos/:id/ready");

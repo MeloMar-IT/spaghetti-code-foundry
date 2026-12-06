@@ -81,6 +81,15 @@ function alreadyWritten(file: string, key: string, result: RepairResult): boolea
 export const subjectHash = (s: string): string => hash(s);
 const hash = (s: string): string => createHash("sha256").update(s).digest("hex").slice(0, 16);
 
+/** True when this occurrence is in the log now, written earlier or just now. Never throws. */
+export function repairRecorded(r: RepairInput, o: RepairOptions = {}): boolean {
+  try {
+    return alreadyWritten(o.file ?? repairFile(), hash(r.key), r.result);
+  } catch {
+    return false;
+  }
+}
+
 /** Writes one line. False when nothing was written (unknown name, repeated report, or the file cannot be written). Never throws. */
 export function recordRepair(r: RepairInput, o: RepairOptions = {}): boolean {
   try {
@@ -191,7 +200,18 @@ export const bugStoryMade =(r: { detector: string; repo: string; issue: number }
   repair: "bug-story", what: `bug story #${r.issue} made for ${r.detector}`, where: r.repo, result: "done", key: `bug-story|${r.repo}|${r.issue}`,
 });
 
-export const bugStoryFixFailed = (r: { detector: string; fingerprint: string; repo?: string; issue: number; count: number; at?: string }): RepairInput => ({
+interface CiStory { repo: string; workflow: number; name: string; issue: number }
+const ciSubject = (r: CiStory) => `ci|${r.repo}|${r.workflow}`;
+
+export const ciStoryMade = (r: CiStory): RepairInput => ({
+  repair: "ci-bug-story", what: `bug story #${r.issue} made for the red GitHub CI workflow ${r.name}`, where: r.repo, result: "done", key: `ci-story|${r.repo}|${r.issue}`, subject: ciSubject(r),
+});
+
+export const ciStoryClosed = (r: CiStory): RepairInput => ({
+  repair: "ci-bug-story", what: `bug story #${r.issue} closed: GitHub CI workflow ${r.name} is green again`, where: r.repo, result: "done", key: `ci-green|${r.repo}|${r.issue}`, subject: ciSubject(r),
+});
+
+export const bugStoryFixFailed =(r: { detector: string; fingerprint: string; repo?: string; issue: number; count: number; at?: string }): RepairInput => ({
   repair: "bug-story",
   what: `the fix of bug story #${r.issue} for ${r.detector} failed (${r.count} ${r.count === 1 ? "time" : "times"})`,
   where: r.repo ?? HERE,
@@ -272,6 +292,12 @@ export const dependencyCountedDone = (r: { repo: string; issue: number; dependen
   key: `dependency|${r.repo}|${r.issue}|${r.dependency.toLowerCase()}`,
 });
 
+/** A dependency that could not be read but was closed when last seen. One story and dependency is one occurrence. */
+export const unreadDependencyCountedDone = (r: { repo: string; issue: number; dependency: string; seen: string }): RepairInput => ({
+  repair: "unread-dependency", what: `dependency ${r.dependency} of #${r.issue} could not be read; counted as done because it was closed when last seen (${r.seen.slice(0, 10)})`,
+  where: r.repo, result: "done", key: `unread-dependency|${r.repo}|${r.issue}|${r.dependency.toLowerCase()}`,
+});
+
 /**
  * The entry for a finished step of a hotfix run, or undefined when the step merged nothing and failed nothing:
  * `push_main` that pushed is done; a failed `push_main`, `merge_main` or `red_main` is a merge that could not land.
@@ -289,5 +315,74 @@ export function hotfixMergeRepair(r: { hotfix: string | undefined; stepId: strin
     result: pushed ? "done" : "failed",
     key: `hotfix|${r.runId}|${r.stepId}|${r.visit}|${r.at}`,
     subject: `hotfix|${r.vars.github_repo || HERE}|${r.vars.issue || r.runId}`,
+  };
+}
+
+/**
+ * The entry for a `push_feature` step of a run that replaced test values (tools/secret-scan `--fix-tests`), read from the
+ * state file it left in the run folder. The rewrite is the repair, so it is logged as done even when the push that follows
+ * fails for another reason (the history was changed locally). A push the scan still stops is failed. Only counts are taken
+ * from the file. After a stop, a later success is the owner's work: no second line. One key per run: one line per result.
+ */
+export function testValuesRepair(r: { stepId: string; ok: boolean; output: string; history: { id: string; ok: boolean; output?: string }[]; runDir: string; runId: string; vars: Record<string, string> }): RepairInput | undefined {
+  if (r.stepId !== "push_feature") return undefined;
+  const stopped = (o: string | undefined) => /^PUSH_SCAN_STOP:/m.test(o ?? "");
+  if (r.ok && r.history.some((h) => h.id === r.stepId && !h.ok && stopped(h.output))) return undefined;
+  let state: { values?: unknown; files?: unknown };
+  try {
+    state = JSON.parse(readFileSync(join(r.runDir, "push-scan-fix.json"), "utf8")) as typeof state;
+  } catch {
+    return undefined;
+  }
+  const { values, files } = state ?? {};
+  if (typeof values !== "number" || typeof files !== "number") return undefined;
+  const issue = r.vars.issue ? ` of #${r.vars.issue}` : "";
+  const base = { repair: "test-values-faked" as const, where: r.vars.github_repo || HERE, key: `test-values|${r.runId}`, subject: `test-values|${r.runId}` };
+  if (r.ok || !stopped(r.output)) {
+    const done = `fake values put in ${files} test file(s)${issue} after the push scan blocked it (${values} value(s))`;
+    return { ...base, what: r.ok ? done : `${done}; the push did not finish, the run goes on from there`, result: "done" };
+  }
+  return { ...base, what: `the push${issue} is still blocked by the scan after fake values were put in test files`, result: "failed" };
+}
+
+/**
+ * The entry for the check after a conflict agent that ended without a result (`check_merge`, `check_merge_back`): a pass
+ * (MERGE_CHECKED) is done, a stop with files left (MERGE_LEFT) is failed. The text holds no file names.
+ */
+export function conflictTreeRepair(r: { stepId: string; ok: boolean; output: string; runId: string; visit: number; at: string; vars: Record<string, string> }): RepairInput | undefined {
+  if (r.stepId !== "check_merge" && r.stepId !== "check_merge_back") return undefined;
+  const clean = r.ok && /^MERGE_CHECKED:/m.test(r.output);
+  const left = !r.ok && /^MERGE_LEFT:/m.test(r.output);
+  if (!clean && !left) return undefined;
+  const issue = r.vars.issue ? ` (#${r.vars.issue})` : "";
+  return {
+    repair: clean ? "conflict-tree-clean" : "conflict-tree-left",
+    what: clean
+      ? `the conflict agent ended without a result; the merge${issue} was clean, is committed and goes to the tests`
+      : `the conflict agent ended without a result and conflicts are left${issue}; the run stopped`,
+    where: r.vars.github_repo || HERE,
+    result: clean ? "done" : "failed",
+    key: `conflict-tree|${r.runId}|${r.stepId}|${r.visit}|${r.at}`,
+    subject: `conflict-tree|${r.vars.github_repo || HERE}|${r.vars.issue || r.runId}`,
+  };
+}
+
+/**
+ * The entry for a gitflow run that lost the race for develop: a `wait_quiet_develop` that stopped the run is failed; a
+ * later `push_develop` that landed the work is done (it prints DEVELOP_LANDED only after such a stop).
+ */
+export function developLoopRepair(r: { stepId: string; ok: boolean; output: string; runId: string; visit: number; at: string; vars: Record<string, string> }): RepairInput | undefined {
+  const stopped = r.stepId === "wait_quiet_develop" && !r.ok && /^DEVELOP_KEPT_MOVING:/m.test(r.output);
+  const landed = r.stepId === "push_develop" && r.ok && /^DEVELOP_LANDED:/m.test(r.output);
+  if (!stopped && !landed) return undefined;
+  const dev = r.vars.develop_branch || "develop";
+  const issue = r.vars.issue ? ` (#${r.vars.issue})` : "";
+  return {
+    repair: "develop-kept-moving",
+    what: stopped ? `${dev} kept moving; the work is kept on the feature branch${issue}` : `${dev} is quiet again: the work${issue} landed after it kept moving`,
+    where: r.vars.github_repo || HERE,
+    result: stopped ? "failed" : "done",
+    key: `develop-moving|${r.runId}|${r.stepId}|${r.visit}|${r.at}`,
+    subject: `develop-moving|${r.vars.github_repo || HERE}|${r.vars.issue || r.runId}`,
   };
 }

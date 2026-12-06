@@ -381,7 +381,7 @@ describe("release trigger", () => {
       const w = watcher({ release_build: false });
       process.env.FAKE_GH_MAIN_SHA = A;
       await w.tick();
-      expect(calls(/git\/ref/)).toBe(0);
+      expect(calls(/contents\//)).toBe(0); // the release tags may still read main
       expect(builds()).toHaveLength(0);
     });
 

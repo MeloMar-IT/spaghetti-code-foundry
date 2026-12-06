@@ -1,10 +1,12 @@
 /**
  * The manifest of an export bundle (#1095), and the read-back check. The bundle is a tar file: `manifest.json` is the
  * first member, every data file follows as `data/<path>` (the path is relative to the data folder). `format: 1` and the
- * `data/` prefix are a contract with the import that comes later.
+ * `data/` prefix are a contract with the import that comes later. With a passphrase the whole tar is encrypted
+ * (see crypt.ts).
  */
 import { createReadStream } from "node:fs";
 import type { HistoryType } from "./catalogue.js";
+import { CIPHER, CryptError, decryptStream, KDF } from "./crypt.js";
 import { parseSelection, type Keep, type Selection } from "./selection.js";
 import { KEEP_BYTES, readTar, TarError } from "./tar.js";
 
@@ -36,6 +38,17 @@ export interface HistoryCut {
   files: { kept: number; dropped: number };
 }
 
+/** How the Foundry was drained for the export (#1098). The resume of a `stopped` run is scheduled for after the export, not confirmed. */
+export interface ManifestDrain {
+  /** A running server held new runs. */
+  server: boolean;
+  at: string;
+  drained: boolean;
+  waitMinutes?: number;
+  finished: string[];
+  stopped: string[];
+}
+
 export interface Manifest {
   format: 1;
   createdAt: string;
@@ -45,10 +58,13 @@ export interface Manifest {
   items: { id: string; schema: number; group: TakenGroup; count: number; bytes: number }[];
   groups: Record<TakenGroup, { count: number; bytes: number }>;
   files: ManifestFile[];
-  encrypted: false;
+  encrypted: boolean;
+  /** Only when `encrypted` is true. */
+  encryption?: { cipher: typeof CIPHER; kdf: typeof KDF };
   leftOut: LeftOut[];
   /** Absent in a bundle written before #1096. */
   history?: Record<HistoryType, HistoryCut>;
+  drain?: ManifestDrain;
 }
 
 const GROUPS: readonly TakenGroup[] = ["essential", "state", "history", "rebuildable"];
@@ -61,6 +77,8 @@ export function buildManifest(i: {
   files: (ManifestFile & { id: string; schema: number; group: TakenGroup })[];
   leftOut: LeftOut[];
   history?: Manifest["history"];
+  drain?: ManifestDrain;
+  encrypted?: boolean;
 }): Manifest {
   const groups = Object.fromEntries(GROUPS.map((g) => [g, { count: 0, bytes: 0 }])) as Manifest["groups"];
   const items = new Map<string, Manifest["items"][number]>();
@@ -81,9 +99,11 @@ export function buildManifest(i: {
     items: [...items.values()].sort((a, b) => (a.id < b.id ? -1 : 1)),
     groups,
     files: i.files.map((f) => ({ path: f.path, size: f.size, sha256: f.sha256 })),
-    encrypted: false,
+    encrypted: i.encrypted ?? false,
+    ...(i.encrypted ? { encryption: { cipher: CIPHER, kdf: KDF } } : {}),
     leftOut: i.leftOut,
     ...(i.history ? { history: i.history } : {}),
+    ...(i.drain ? { drain: i.drain } : {}),
   };
 }
 
@@ -93,7 +113,11 @@ const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "obj
 export function parseManifest(value: unknown): Manifest {
   if (!isObject(value)) throw new Error("it is not a JSON object");
   if (value.format !== 1) throw new Error('"format" must be 1');
-  if (value.encrypted !== false) throw new Error('"encrypted" must be false');
+  if (typeof value.encrypted !== "boolean") throw new Error('"encrypted" must be true or false');
+  const e = value.encryption;
+  if (value.encrypted) {
+    if (!isObject(e) || Object.keys(e).length !== 2 || e.cipher !== CIPHER || e.kdf !== KDF) throw new Error(`"encryption" must name ${CIPHER} and ${KDF}`);
+  } else if (e !== undefined) throw new Error('"encryption" is only for an encrypted bundle');
   if (!Array.isArray(value.files)) throw new Error('"files" must be a list');
   const seen = new Set<string>();
   for (const f of value.files) {
@@ -106,6 +130,11 @@ export function parseManifest(value: unknown): Manifest {
   for (const key of ["items", "leftOut"]) if (!Array.isArray(value[key])) throw new Error(`"${key}" must be a list`);
   if (!isObject(value.foundry) || !isObject(value.source) || !isObject(value.groups)) throw new Error('"foundry", "source" and "groups" must be objects');
   if (value.history !== undefined && !isObject(value.history)) throw new Error('"history" must be an object');
+  const d = value.drain;
+  const ids = (v: unknown) => Array.isArray(v) && v.every((x) => typeof x === "string");
+  if (d !== undefined && !(isObject(d) && typeof d.server === "boolean" && typeof d.drained === "boolean" && typeof d.at === "string" && ids(d.finished) && ids(d.stopped))) {
+    throw new Error('"drain" is not valid');
+  }
   return { ...(value as unknown as Manifest), selection: parseSelection(value.selection) };
 }
 
@@ -122,8 +151,11 @@ const MAX_PROBLEMS = 20;
 /** A path from a bundle may hold control characters: none of them reaches a message. */
 export const printable = (s: string) => s.replace(/[\u0000-\u001f\u007f-\u009f]/g, "?");
 
-/** Reads the bundle back and compares every member with the manifest in it. Never throws. */
-export async function checkBundle(file: string): Promise<CheckResult> {
+/**
+ * Reads the bundle back and compares every member with the manifest in it. With a passphrase the bundle is decrypted,
+ * up to its authenticated end. Never throws.
+ */
+export async function checkBundle(file: string, o: { passphrase?: string; signal?: AbortSignal } = {}): Promise<CheckResult> {
   const problems: string[] = [];
   const found = new Map<string, { size: number; sha256: string }>();
   let manifestBytes: Buffer | undefined;
@@ -131,9 +163,10 @@ export async function checkBundle(file: string): Promise<CheckResult> {
   let n = 0;
   const add = (p: string) => void problems.push(p);
   try {
-    const stream = createReadStream(file);
+    const stream = createReadStream(file, { signal: o.signal });
+    const plain = o.passphrase === undefined ? undefined : decryptStream(stream, o.passphrase);
     try {
-      for await (const m of readTar(stream, { keep: (x) => x.path === MANIFEST_NAME, keepBytes: KEEP_BYTES })) {
+      for await (const m of readTar(plain ?? stream, { keep: (x) => x.path === MANIFEST_NAME, keepBytes: KEEP_BYTES })) {
         n++;
         const name = printable(m.path);
         if (m.path === MANIFEST_NAME) {
@@ -147,10 +180,15 @@ export async function checkBundle(file: string): Promise<CheckResult> {
         else if (found.has(m.path)) add(`${name}: twice in the bundle`);
         else found.set(m.path, { size: m.size, sha256: m.sha256 });
       }
+      // readTar stops at the tar end marker: the chunks after it must be authenticated too
+      if (plain) for await (const _ of plain);
     } finally {
+      // closing must not hide the first error
+      await plain?.return(undefined).catch(() => {});
       stream.destroy();
     }
   } catch (e) {
+    if (e instanceof CryptError) return result([e.message], 0, 0);
     add(`the bundle cannot be read: ${e instanceof TarError ? e.message : (e as NodeJS.ErrnoException).code ?? "error"}`);
     return result(problems, 0, 0);
   }
@@ -165,6 +203,7 @@ export async function checkBundle(file: string): Promise<CheckResult> {
     add(`manifest.json is not valid: ${(e as Error).message}`);
     return result(problems, 0, 0, manifestSha256);
   }
+  if (manifest.encrypted !== (o.passphrase !== undefined)) add(`manifest.json says the bundle is ${manifest.encrypted ? "" : "not "}encrypted`);
   const listed = new Set<string>();
   let bytes = 0;
   for (const f of manifest.files) {

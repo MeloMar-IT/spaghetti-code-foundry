@@ -7,6 +7,7 @@ import { createUser } from "../src/auth/users.js";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import type { GhSession } from "../src/github.js";
 import { repoGhIdentity, type RepoGhIdentity } from "../src/queue/gh-identity.js";
+import { saveIssueList } from "../src/queue/issue-list.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { Watcher } from "../src/queue/watcher.js";
 import { needsUser } from "../src/your-turn.js";
@@ -193,6 +194,48 @@ describe("a story that depends on an issue of another repository (#880)", () => 
     expect(hold(w)).toBeUndefined();
     expect(submit).toHaveBeenCalledOnce();
     w.stop();
+  });
+
+  /** The stored issue list of acme/app2 with issue #3, and a watcher of Ann's that watches that repository. */
+  const knows = (state: "open" | "closed") => {
+    saveIssueList("acme/app2", [{ number: 3, title: "app2", state, ...(state === "closed" ? { stateReason: "completed" } : {}), labels: [], createdAt: "2026-01-01T00:00:00Z", dependsOn: [] }], new Date("2026-12-01T10:00:00Z"), false);
+    const peer = WatcherSchema.parse({ id: "p", github_repo: "acme/app2", owner: "ann@example.com" });
+    return () => [{ watcher: peer, status: { id: "p", lastActions: [] }, issues: [] }];
+  };
+  const withPeers = (peers?: () => ReturnType<ReturnType<typeof knows>>) =>
+    new Watcher(WatcherSchema.parse({ id: "w", github_repo: "acme/app", owner: "ann@example.com", vars: {}, flow: oldFlowFor({}), status_comment: true }), {
+      scheduler, runsDir: join(gh.tmp, "runs"), repo: gh.tmp, log: (m) => { logged.push(m); }, peers,
+    });
+
+  it("starts a story whose only open dependency is a closed issue that cannot be read, and says why (#967)", async () => {
+    story("- acme/app2#3", [T]);
+    app2();
+    const w = withPeers(knows("closed"));
+    await w.tick();
+    expect(w.status.lastError).toBeUndefined();
+    expect(hold(w)).toBeUndefined();
+    expect(submit).toHaveBeenCalledOnce();
+    const body = gh.statusComments()[0].body;
+    expect(body).toContain("**Note:**");
+    expect(body).toContain("acme/app2#3 could not be read, so it counts as done");
+    expect(repairsSince(0).filter((e) => e.repair === "unread-dependency")).toHaveLength(1);
+    expect(acts(w)).toContain("acme/app2#3 could not be read; counted as done");
+    w.stop();
+  });
+
+  it("still holds when it is not known to be closed, or no watcher of the account watches the repository (#967)", async () => {
+    story("- acme/app2#3", [T]);
+    app2();
+    knows("closed");
+    const alone = withPeers();
+    await alone.tick();
+    expect(hold(alone)?.next.who).toBe("You");
+    const open = withPeers(knows("open"));
+    await open.tick();
+    expect(hold(open)?.next.who).toBe("You");
+    expect(submit).not.toHaveBeenCalled();
+    open.stop();
+    alone.stop();
   });
 
   it("says in the status comment which issue could not be read and why", async () => {

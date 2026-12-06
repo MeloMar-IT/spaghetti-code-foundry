@@ -1,0 +1,175 @@
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { parseFlow } from "../src/flow/load.js";
+import { runShellStepAlone } from "../src/flow/step-harness.js";
+import { fakeGithub } from "./helpers/fake-github.js";
+
+// Shell steps of issue-gitflow (and the handoff of release-daily) alone, through the step harness: a local bare remote
+// and the fake gh, no flow run.
+const flowOf = (name: string) => parseFlow(readFileSync(resolve(`flows/${name}.yaml`), "utf8"));
+const gitflow = flowOf("issue-gitflow");
+const BRANCH = "hotfix/5-x";
+
+let gh: ReturnType<typeof fakeGithub>;
+let work: string, runDir: string;
+
+const git = (...a: string[]) => execFileSync("git", a, { cwd: work, encoding: "utf8", stdio: "pipe" }).trim();
+const commit = (file: string) => {
+  writeFileSync(join(work, file), `${file}\n`);
+  git("add", file);
+  git("commit", "-qm", file);
+  return git("rev-parse", "HEAD");
+};
+const runFile = (name: string, text: string) => writeFileSync(join(runDir, name), `${text}\n`);
+const step = (stepId: string, o: { vars?: Record<string, string>; outputs?: Array<[string, string]> } = {}) =>
+  runShellStepAlone({
+    flow: gitflow, stepId, workspace: work, runDir, runId: "r1", lockDir: join(gh.tmp, "locks"), outputs: o.outputs,
+    vars: { github_repo: "acme/app", issue: "5", ...o.vars },
+  });
+
+beforeEach(() => {
+  gh = fakeGithub();
+  work = join(gh.tmp, "work");
+  runDir = join(gh.tmp, "runs", "r1");
+  mkdirSync(runDir, { recursive: true });
+  execFileSync("git", ["clone", "-q", gh.remote, work], { stdio: "pipe" });
+  git("config", "user.name", "t");
+  git("config", "user.email", "t@t");
+});
+afterEach(() => gh.restore()); // also clears FAKE_GH_FAIL
+
+describe("fetch_main", () => {
+  it("fails with the reason when main cannot be fetched", async () => {
+    renameSync(gh.remote, `${gh.remote}.gone`);
+    const r = await step("fetch_main");
+    renameSync(`${gh.remote}.gone`, gh.remote);
+    expect(r.exitCode).toBe(1);
+    expect(r.output).toContain("cannot fetch from GitHub");
+  });
+});
+
+/** A hotfix that is on main and merged into develop; the branch is still on the remote. */
+function mergedHotfix(): { before: string; sha: string } {
+  const before = git("rev-parse", "HEAD");
+  git("checkout", "-q", "-b", BRANCH);
+  const sha = commit("fix.txt");
+  git("push", "-q", "origin", BRANCH, `${sha}:refs/heads/main`, `${sha}:refs/heads/develop`);
+  runFile("hotfix-branch", BRANCH);
+  runFile("main-sha", sha);
+  runFile("main-before", before);
+  runFile("last-tests.txt", "result: PASSED");
+  return { before, sha };
+}
+const hotfixBranch = () => gh.remoteGit("branch", "--list", BRANCH).trim();
+
+describe("hotfix_done", () => {
+  beforeEach(() => void mergedHotfix());
+
+  it("keeps the merged branch when asked to", async () => {
+    const r = await step("hotfix_done", { vars: { delete_merged_branches: "no" } });
+    expect(r.exitCode, r.output).toBe(0);
+    expect(r.output).toContain("DEVELOP: merged");
+    expect(hotfixBranch()).not.toBe("");
+  });
+
+  it("deletes the merged branch", async () => {
+    const r = await step("hotfix_done");
+    expect(r.exitCode, r.output).toBe(0);
+    expect(r.output).toContain(`deleted the merged branch ${BRANCH}`);
+    expect(hotfixBranch()).toBe("");
+  });
+
+  it("says a delete that failed, and does not fail", async () => {
+    const hook = join(gh.remote, "hooks", "pre-receive");
+    writeFileSync(hook, `#!/bin/sh\nwhile read old new ref; do case "$ref" in refs/heads/hotfix/*) [ "$new" = ${"0".repeat(40)} ] && { echo "no deleting" >&2; exit 1; } ;; esac; done; exit 0\n`);
+    chmodSync(hook, 0o755);
+    const r = await step("hotfix_done");
+    expect(r.exitCode, r.output).toBe(0);
+    expect(r.output).toContain(`BRANCH: kept — ${BRANCH} could not be deleted`);
+    expect(hotfixBranch()).not.toBe("");
+  });
+
+  it("does not delete commits added to the branch after the merge", async () => {
+    commit("late.txt");
+    git("push", "-q", "origin", BRANCH);
+    const r = await step("hotfix_done");
+    expect(r.exitCode, r.output).toBe(0);
+    expect(r.output).toContain(`BRANCH: kept — unmerged commits on ${BRANCH}`);
+    expect(gh.remoteGit("log", "-1", "--format=%s", BRANCH).trim()).toBe("late.txt");
+  });
+});
+
+describe("report of a hotfix", () => {
+  beforeEach(() => void mergedHotfix());
+  const report = (done: string, pushed = "PUSHED: main abc\nclosed #5") =>
+    step("report", { outputs: [["push_main", pushed], ["hotfix_done", done]] });
+  const comment = () => gh.comments().filter((c) => c.issue === 5).at(-1)?.body ?? "";
+
+  it("says that the branch could not be deleted", async () => {
+    const r = await report(`DEVELOP: merged\nBRANCH: kept — ${BRANCH} could not be deleted`);
+    expect(r.exitCode, r.output).toBe(0);
+    expect(comment()).toContain(`The branch \`${BRANCH}\` could not be deleted — delete it by hand.`);
+  });
+
+  it("says that the branch has commits that are not in develop", async () => {
+    const r = await report(`DEVELOP: merged\nBRANCH: kept — unmerged commits on ${BRANCH}`);
+    expect(r.exitCode, r.output).toBe(0);
+    expect(comment()).toContain("was not deleted: it has commits that are not in `develop`");
+  });
+
+  it("says an issue that cannot be closed, and does not fail", async () => {
+    process.env.FAKE_GH_FAIL = "issue close";
+    const r = await report("DEVELOP: merged", "PUSHED: main abc");
+    expect(r.exitCode, r.output).toBe(0);
+    expect(comment()).toContain("could not be closed — close it by hand");
+    expect(r.output).not.toContain("closed #5");
+  });
+
+  it("fails when the report cannot be posted, and posts it when run again", async () => {
+    process.env.FAKE_GH_FAIL = "issue comment";
+    const failed = await report("DEVELOP: merged");
+    expect(failed.exitCode).toBe(1);
+    expect(failed.output).toContain("the fix is on main, but the report could not be posted");
+    delete process.env.FAKE_GH_FAIL;
+    const again = await report("DEVELOP: merged");
+    expect(again.exitCode, again.output).toBe(0);
+    expect(comment()).toContain("### What was done");
+  });
+});
+
+describe("report of a feature", () => {
+  it("says an issue that cannot be closed after the merge, and does not fail", async () => {
+    runFile("feature-branch", "feature/5-x");
+    runFile("develop-before", git("rev-parse", "HEAD"));
+    runFile("last-tests.txt", "result: PASSED");
+    commit("feature.txt");
+    process.env.FAKE_GH_FAIL = "issue close";
+    const r = await step("report");
+    expect(r.exitCode, r.output).toBe(0);
+    const body = gh.comments().find((c) => c.issue === 5 && c.body.includes("merged it into"))?.body;
+    expect(body).toContain("⚠ This issue could not be closed — close it by hand.");
+    expect(r.output).not.toContain("closed #5");
+  });
+});
+
+describe("handoff of release-daily", () => {
+  const handoff = (checks: "yes" | "no") =>
+    runShellStepAlone({
+      flow: flowOf("release-daily"), stepId: "handoff", workspace: work, runDir, runId: "r1",
+      vars: { github_repo: "acme/app" },
+      outputs: [["verify", `CHECKS: ${checks}`], ["release_pr", "PR: 99\nTITLE: Release"]],
+    });
+
+  it("fails when gh cannot mark the pull request ready; a failed switch to a draft is only reported", async () => {
+    process.env.FAKE_GH_FAIL_ON = "pr ready";
+    const green = await handoff("yes");
+    expect(green.exitCode).toBe(1);
+    expect(green.output).toContain("PR #99 could not be marked ready");
+    expect(green.output).not.toContain("ready to merge");
+    const red = await handoff("no");
+    expect(red.exitCode, red.output).toBe(0);
+    expect(red.output).toContain("checks failed — could not mark PR #99 as a draft");
+  });
+});

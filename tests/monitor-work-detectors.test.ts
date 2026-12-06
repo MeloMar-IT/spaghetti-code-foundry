@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { saveRun, testLeftoversOf, type RunBrief, type RunSummary, type StepRecord } from "../src/engine/state.js";
 import { testRunsOf } from "../src/monitor/monitor.js";
+import { withoutStoryRuns } from "../src/monitor/breaker.js";
 import { buildHistory } from "../src/estimate.js";
 import { runDetectors, type ActiveRun, type DetectorInput, type IssueListInput } from "../src/monitor/detectors.js";
 import type { IssueRecord } from "../src/queue/issue-list.js";
@@ -558,6 +559,78 @@ describe("waiting label not under Needs you", () => {
   });
 });
 
+describe("a story that waits too long (long-wait)", () => {
+  const cfg = (over: Record<string, unknown> = {}) => WatcherSchema.parse({ id: "w", github_repo: "acme/app", ...over });
+  const base = (issue: number, repo = "acme/app") => ({ repo, issue, title: "t" });
+  const holdOf = (kind: Parameters<typeof nextStep>[0], waiting: number, over: Parameters<typeof nextStep>[2] = {}, issue = 12) =>
+    ({ ...toHold(nextStep(kind, base(issue), { watched: true, ...over })), seen: ago(MIN), waiting: ago(waiting) });
+  const watcher = (holds: unknown[], over: object = {}, issues?: unknown[]) =>
+    ({ cfg: cfg(), status: { id: "w", lastActions: [], lastOk: ago(MIN), holds, ...over }, ...(issues ? { issues } : {}) }) as never;
+  const go = (holds: unknown[], over: Partial<DetectorInput> = {}) => find("long-wait", { watchers: [watcher(holds)], ...over });
+  const queueOf = (pending: object[]) => ({ pending, active: [], concurrency: 2 }) as never;
+  const job = (over: object = {}) => ({ runId: "q", enqueuedAt: ago(7 * HOUR), githubRepo: "acme/app", issue: "12", ...over });
+  const long = 6 * HOUR + MIN;
+
+  it("reports a story that waited longer than wait_hours, with what it waits for", () => {
+    const hold = holdOf("one_at_a_time", long);
+    const out = go([hold]);
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({ fingerprint: "long-wait|acme/app", severity: "minor", repo: "acme/app", evidence: { counts: { stories: 1, hours: 6 }, watchers: ["w"] } });
+    expect(out[0]!.evidence.lines![0]).toContain(`#12: ${hold.next.status.slice(0, 40)}`);
+    expect(go([holdOf("one_at_a_time", 6 * HOUR - MIN)])).toEqual([]);
+    expect(go([holdOf("one_at_a_time", 7 * HOUR)], { config: withConfig({ wait_hours: 8 }) })).toEqual([]);
+    expect(go([{ ...holdOf("one_at_a_time", 0), waiting: undefined, seen: ago(long) }])).toHaveLength(1);
+  });
+
+  it("ignores waits for a person, limits, releases, epics and chains within the repository", () => {
+    for (const kind of ["questions", "owner_action", "daily_budget", "release", "epic"] as const) expect(go([holdOf(kind, long)])).toEqual([]);
+    expect(go([holdOf("dependency", long, { blockers: [{ issue: 3 }] })])).toEqual([]);
+    expect(go([holdOf("dependency", long, { blockers: [{ issue: 3, repo: "acme/lib" }] })])).toHaveLength(1);
+    expect(go([holdOf("dependency", long, { blockers: [{ issue: 3, repo: "acme/lib", noSignIn: true }] })])).toEqual([]);
+  });
+
+  it("is quiet when asleep, shortly after a wake-up and for a watcher with an error or switched off", () => {
+    const holds = [holdOf("one_at_a_time", long)];
+    expect(go(holds, { asleep: true })).toEqual([]);
+    expect(go(holds, { wokeAt: ago(HOUR) })).toEqual([]);
+    expect(find("long-wait", { watchers: [watcher(holds, { lastError: "x" })] })).toEqual([]);
+    expect(find("long-wait", { watchers: [{ cfg: cfg({ enabled: false }), status: { id: "w", lastActions: [], holds } } as never] })).toEqual([]);
+  });
+
+  it("reports queued jobs, counting the wait before they were queued, once per story", () => {
+    const run = (pending: object[], watchers: DetectorInput["watchers"] = []) => find("long-wait", { queue: queueOf(pending), watchers });
+    expect(run([job()])[0]).toMatchObject({ fingerprint: "long-wait|acme/app", evidence: { counts: { stories: 1, hours: 7 } } });
+    expect(run([job({ limit: "budget" })])).toEqual([]);
+    expect(run([job({ draining: true })])).toEqual([]);
+    expect(run([job({ source: "refinement x" })])).toEqual([]);
+    expect(run([job({ issue: undefined, githubRepo: undefined, runRepo: "acme/app" })])).toEqual([]);
+    expect(run([job({ enqueuedAt: ago(2 * HOUR) })])).toEqual([]);
+    // held for five hours, then queued for two
+    expect(run([job({ enqueuedAt: ago(2 * HOUR) })], [watcher([], {}, [{ issue: 12, title: "t", waiting: ago(7 * HOUR) }])])).toHaveLength(1);
+    expect(run([job()], [watcher([holdOf("starting", long)])])[0]!.evidence.counts).toMatchObject({ stories: 1 });
+  });
+
+  it("gives one finding per repository", () => {
+    const other = { ...holdOf("capped", long), next: nextStep("capped", base(4, "acme/other"), {}), issue: 4 };
+    expect(go([holdOf("capped", long), other]).map((f) => f.fingerprint)).toEqual(["long-wait|acme/app", "long-wait|acme/other"]);
+  });
+
+  it("names the reason that holds now when a bug story finished or started", () => {
+    const bug = { runId: "b", priority: true, githubRepo: "acme/app", enqueuedAt: ago(MIN) };
+    const status = (kind: "bug_first" | "held_unknown") => nextStep(kind, base(12), { watched: true }).status;
+    expect(go([holdOf("bug_first", long)])[0]!.evidence.lines![0]).toContain(status("held_unknown").slice(0, 60));
+    expect(go([holdOf("held_unknown", long)], { liveQueue: queueOf([bug]) })[0]!.evidence.lines![0]).toContain(status("bug_first").slice(0, 60));
+  });
+
+  it("leaves the monitor's own repair stories out, and keeps the others", () => {
+    const watchers = [watcher([holdOf("one_at_a_time", long), holdOf("one_at_a_time", long, {}, 13)])];
+    const seen = withoutStoryRuns({ runs: [], active: [], watchers, locks: [] }, new Set(["acme/app#12"]));
+    const out = find("long-wait", { watchers: seen.watchers });
+    expect(out[0]!.evidence.counts).toMatchObject({ stories: 1 });
+    expect(out[0]!.evidence.lines![0]).toMatch(/^#13:/);
+  });
+});
+
 describe("a story held back for no known reason", () => {
   const cfg = (over: Record<string, unknown> = {}) => WatcherSchema.parse({ id: "w", github_repo: "acme/app", every: "5m", ...over });
   const holdOf = (kind: "held_unknown" | "bug_first", seen: string | undefined, issue = 5) =>
@@ -750,13 +823,18 @@ describe("repair classes", () => {
 
   it("the ask detectors are exactly the five of the rule", () => {
     const info = detectorInfo();
-    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["dead-chain", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
+    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["ci-main-red", "dead-chain", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
     expect(info.find((d) => d.name === "detector-failed")!.repair).toBe("auto");
   });
 
   it("the repair list has unique names, one-sentence descriptions and sources that exist", () => {
-    expect(REPAIRS).toHaveLength(12);
-    expect(new Set(REPAIRS.map((r) => r.name)).size).toBe(12);
+    expect(REPAIRS).toHaveLength(18);
+    expect(new Set(REPAIRS.map((r) => r.name)).size).toBe(18);
+    expect(REPAIRS.find((r) => r.name === "conflict-tree-clean")).toMatchObject({ repair: "auto", where: "scripts/build-flows.mjs" });
+    expect(REPAIRS.find((r) => r.name === "conflict-tree-left")).toMatchObject({ repair: "ask", where: "scripts/build-flows.mjs" });
+    expect(REPAIRS.find((r) => r.name === "unread-dependency")).toMatchObject({ repair: "auto", where: "src/queue/cross-deps.ts" });
+    expect(REPAIRS.find((r) => r.name === "ci-bug-story")).toMatchObject({ repair: "auto", where: "src/ci-watch.ts" });
+    expect(REPAIRS.find((r) => r.name === "develop-kept-moving")).toMatchObject({ repair: "ask", where: "scripts/build-flows.mjs" });
     expect(REPAIRS.find((r) => r.name === "rerun-detectors")).toMatchObject({ repair: "auto", where: "src/monitor/blind.ts" });
     expect(REPAIRS.find((r) => r.name === "restart-wedged-server")!.repair).toBe("auto");
     const detectors = detectorInfo().map((d) => d.name);
@@ -774,8 +852,8 @@ describe("repair classes", () => {
 describe("descriptions", () => {
   it("every detector has a unique name and a description of two sentences, at most 240 characters", () => {
     const info = detectorInfo();
-    expect(info).toHaveLength(31); // 23 (with the 5 SLO detectors), the self-update, memory, repair-failed and test-leftovers detectors, the skill source check, monitor-blind and the 2 about the own tests
-    expect(new Set(info.map((d) => d.name)).size).toBe(31);
+    expect(info).toHaveLength(33); // with the 5 SLO detectors, monitor-blind, the 2 about the own tests and ci-main-red
+    expect(new Set(info.map((d) => d.name)).size).toBe(33);
     expect(info.find((d) => d.name === "monitor-blind")!.repair).toBe("auto");
     expect(info.map((d) => d.name)).toContain("skill-source-check");
     expect(info.map((d) => d.name)).toContain("detector-failed");

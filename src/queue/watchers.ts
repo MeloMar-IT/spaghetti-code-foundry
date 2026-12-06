@@ -1,6 +1,8 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isLocalRepoName } from "../auth/local-name.js";
+import { ciReds, ciWatchFile, mainReds, readCi } from "../ci-watch.js";
+import { liveReds, redBranchOf, redFile } from "../red-base.js";
 import type { Config, WatcherConfig } from "../config.js";
 import { selfBuild, selfContains } from "../engine/guards.js";
 import { flowDir, parseFlow } from "../flow/load.js";
@@ -64,6 +66,9 @@ export class WatcherManager {
   /** Watchers stopped by stopAll() (a drain); read live so a tick still in flight shows up. */
   private drained: Watcher[] = [];
 
+  /** Watchers that were stopped; a check of theirs may still run. */
+  private stopping = new Set<Watcher>();
+
   /** One writer of status comments per repository, shared by its watchers. */
   private boards = new Map<string, StatusComments>();
 
@@ -115,6 +120,7 @@ export class WatcherManager {
       const cfg = wanted.get(id);
       if (!cfg || JSON.stringify(cfg) !== r.key || this.boardKey(cfg) !== r.board) {
         r.watcher.stop(true);
+        this.stopping.add(r.watcher);
         this.board(r.watcher.cfg, r.board).forget(id);
         this.running.delete(id);
         this.o.log(`[${id}] watcher stopped`);
@@ -191,11 +197,23 @@ export class WatcherManager {
     // Bug stories to a connected repository are written with that repository's own sign-in, not the host's.
     const identity = cfg.reportRepoId ? this.repoIdentity(cfg.reportRepoId) : undefined;
     const reporter = this.makeReporter(cfg.id, (m) => monitor.act(m));
+    // Only repositories that are still watched: an old red state of another one would stay forever.
+    const ofWatched = <T extends { repo: string }>(list: T[]): T[] => {
+      const names = new Set(this.o.config().watchers.filter((w) => w.enabled && w.source === "issues").map((w) => w.github_repo.toLowerCase()));
+      return list.filter((r) => names.has(r.repo.toLowerCase()));
+    };
     const monitor = new Monitor(cfg, {
       scheduler: this.o.scheduler,
       watchers: () => this.tracked().map(({ watcher, status, issues }) => ({ cfg: watcher, status, issues })),
       restart: this.o.restart,
       needsYou: this.o.needsYou,
+      ciWatch: () => ofWatched(mainReds(ciWatchFile(this.o.runsDir))),
+      incidents: {
+        baseReds: () => ofWatched(liveReds(redFile(this.o.runsDir))),
+        ciReds: () => ofWatched(ciReds(ciWatchFile(this.o.runsDir))),
+        developBranch: (repo) => readCi(ciWatchFile(this.o.runsDir), repo)?.develop ?? redBranchOf(redFile(this.o.runsDir), repo),
+        releaseRepo: () => this.o.config().self_update.repo,
+      },
       thresholds: () => this.o.config().monitor,
       autoDemote: () => this.o.config().governance.auto_demote,
       serverLog: this.o.serverLog,
@@ -242,10 +260,10 @@ export class WatcherManager {
     });
   }
 
-  /** The bug story of a self-update whose tests failed for good; it needs no monitor. Goes to `report_to`, else to the self-update's repository. */
-  async updateStory(state: UpdateState): Promise<UpdateStoryResult> {
+  /** The bug story of a self-update whose tests failed for good; it needs no monitor. Goes to `storyTo` (a local project; only the starter's environment gives it), else `report_to`, else to the self-update's repository. */
+  async updateStory(state: UpdateState, storyTo?: string): Promise<UpdateStoryResult> {
     const cfg = this.o.config();
-    const target = cfg.monitor.report_to ?? cfg.self_update.repo;
+    const target = (storyTo && isLocalRepoName(storyTo) ? storyTo : undefined) ?? cfg.monitor.report_to ?? cfg.self_update.repo;
     if (!target) return { ok: false, code: "no_target" };
     const reporter = this.makeReporter("self-update", (m) => this.monitorAct(m), target);
     // The own repository as the inferred target: its record's sign-in, as for the monitor.
@@ -278,6 +296,13 @@ export class WatcherManager {
       if (!busy.length) return fn();
       await Promise.allSettled(busy);
     }
+  }
+
+  /** True while a check of a watcher or monitor runs, also of one that was stopped (#1098): it may still write. */
+  checksBusy(): boolean {
+    for (const w of this.stopping) if (!w.busy()) this.stopping.delete(w);
+    const monitors = [...(this.monitor ? [this.monitor.monitor] : []), ...this.retired];
+    return this.stopping.size > 0 || [...this.running.values()].some((r) => r.watcher.busy()) || monitors.some((m) => !!m.busy());
   }
 
   /** Is a monitor running (enabled in the watchers)? */
@@ -379,7 +404,10 @@ export class WatcherManager {
   /** Stops the watchers; the monitor too, unless `keepMonitor` (it watches the drain of a new version). */
   stopAll(keepMonitor = false) {
     this.drained = [...this.running.values()].map((r) => r.watcher);
-    for (const r of this.running.values()) r.watcher.stop();
+    for (const r of this.running.values()) {
+      r.watcher.stop();
+      this.stopping.add(r.watcher);
+    }
     this.running.clear();
     for (const identity of this.identities.values()) identity.dispose();
     this.identities.clear();

@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   ACTIONS,
   AboutSchema,
+  aboutKey,
   ACTION_DROPPED,
   ACTION_RULES,
   ADMIN_ONLY_KEYS,
@@ -65,6 +66,9 @@ describe("the Ask Foundry contract", () => {
       ["resume-from-step", "reversible", true, ["admin"]],
       ["restart-story", "reversible", true, ["admin", "user"]],
       ["go-story", "reversible", true, ["admin", "user"]],
+      ["retry-hint", "reversible", true, ["admin", "user"]],
+      ["answer-question", "reversible", true, ["admin", "user"]],
+      ["file-story", "reversible", true, ["admin", "user"]],
     ]);
     expect(actionAllowed("admin", "resume-from-step")).toBe(true);
     expect(actionAllowed("user", "resume-from-step")).toBe(false);
@@ -249,6 +253,9 @@ describe("what a normal user never sees", () => {
       { id: "cancel-run", title: "Cancel the run" },
       { id: "restart-story", title: "Restart the change" },
       { id: "go-story", title: "Give the change the go" },
+      { id: "retry-hint", title: "Retry the change with a hint" },
+      { id: "answer-question", title: "Answer the question of the change" },
+      { id: "file-story", title: "File the draft as a new change" },
     ]);
     expect(contractFor("admin").pages.length).toBe(NAV_PAGES.length);
   });
@@ -426,7 +433,15 @@ describe("binding an action", () => {
   it("keeps a story action only for a source bound to a story", () => {
     const run = { kind: "run" as const, id: "run-1" };
     const story = { kind: "story" as const, repo: "acme/app", issue: 12 };
-    for (const id of ["restart-story", "go-story"]) {
+    // the model never writes the hint: a text it sends is dropped
+    const kept = check([act({ id: "retry-hint", text: "MODEL", hint: "MODEL" })], { targets: { S1: story } }).reply.actions;
+    expect(kept).toHaveLength(1);
+    expect(JSON.stringify(kept)).not.toContain("MODEL");
+    // nor the answer
+    const answered = check([act({ id: "answer-question", text: "MODEL", answer: "MODEL" })], { targets: { S1: story } }).reply.actions;
+    expect(answered).toHaveLength(1);
+    expect(JSON.stringify(answered)).not.toContain("MODEL");
+    for (const id of ["restart-story", "go-story", "retry-hint", "answer-question"]) {
       const of = (targets: Record<string, unknown>, over: Record<string, unknown> = {}) => check([act({ id })], { targets, ...over }).reply.actions;
       expect(of({ S1: story })).toMatchObject([{ id, about: story }]);
       expect(of({ S1: [run, story] })).toMatchObject([{ id, about: story }]);
@@ -438,12 +453,29 @@ describe("binding an action", () => {
     expect(check([act()], { targets: { S1: story } }).reply.actions).toEqual([]);
   });
 
-  it("keeps both bindings of a source through a turn, and drops an invalid one", () => {
+  it("keeps a filing only with a kept draft, by its new place, once per draft", () => {
+    const repo = { kind: "repo" as const, repo: "acme/app" };
+    const file = (draft?: unknown) => act({ id: "file-story", draft });
+    const of = (actions: unknown[], drafts: unknown[]) => checkReply({ ...base, actions, drafts }, { role: "user", offered: [STATE, DOC], targets: { S1: repo } })!;
+    const drafts = [{ title: "empty", text: "" }, { title: "A", text: "a" }, { title: "B", text: "b" }];
+    expect(of([file(2), file(2), file(1)], drafts).reply.actions.map((a) => [a.id, a.draft, a.about])).toEqual([["file-story", 1, repo], ["file-story", 0, repo]]);
+    for (const bad of [undefined, 0, 3, -1, "1"]) {
+      const c = of([file(bad)], drafts);
+      expect(c.reply.actions, String(bad)).toEqual([]);
+      expect(c.dropped).toContain("action: no draft to file");
+    }
+    // no other action keeps a draft
+    expect(check([act({ draft: 0 })]).reply.actions[0]).not.toHaveProperty("draft");
+    expect(aboutKey(repo)).toBe("repo:acme/app");
+  });
+
+  it("keeps both bindings of a source through a turn, adds the repository of a story and drops an invalid one", () => {
     const run = { kind: "run" as const, id: "run-1" };
     const story = { kind: "story" as const, repo: "acme/app", issue: 12 };
     const input = { owner: "u", role: "user" as const, question: "Why?", history: [] };
     const bound = (about: unknown) => prepareTurn(input, [{ ...STATE, about: about as never }]).targets[STATE.id];
-    expect(bound([run, story])).toEqual([run, story]);
+    expect(bound([run, story])).toEqual([run, story, { kind: "repo", repo: "acme/app" }]);
+    expect(bound([story, { ...story, issue: 13 }])).toEqual([story, { ...story, issue: 13 }, { kind: "repo", repo: "acme/app" }]);
     expect(bound([run, { ...story, issue: -1 }])).toEqual(run);
     expect(bound({ kind: "story" })).toBeUndefined();
   });

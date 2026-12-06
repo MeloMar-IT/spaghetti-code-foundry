@@ -3,7 +3,7 @@ import { confirmDialog, debounce, h, modal, mount, toast } from "./dom.js";
 import { cleanFlow, editable, renderEditor } from "./editor.js";
 import { editorState, overviewStartsOpen, overviewStoreFor } from "./flow-state.js";
 import { renderHeader, renderNavigator } from "./flow-shell.js";
-import { markProblems, openInVisual, openInYaml, problemsOf, renderFlowProblems } from "./flow-problems.js";
+import { markProblems, openInVisual, openInYaml, problemsOf, renderFlowProblems, warningsOf } from "./flow-problems.js";
 import { splitHash } from "./ia.js";
 import { emptyState, errorState, explainError, loadingState, permissionState, staleNote } from "./states.js";
 import { renderGraph } from "./graph.js";
@@ -395,7 +395,7 @@ export function createFlowPage({ main, sidebar, state, api, onNavigate, storage 
     c.problemsFor = yaml;
     if (c.mode === "visual") markProblems(ui.body, c.problems);
     c.checking = false;
-    if (r.ok) mount(ui.errors, null);
+    if (r.ok) drawWarnings(c, yaml, r);
     else drawErrors(c, yaml, lead, r.error, r);
     drawHeader();
     return { r, yaml, c };
@@ -409,6 +409,14 @@ export function createFlowPage({ main, sidebar, state, api, onNavigate, storage 
     const list = r ? renderFlowProblems(c.problems ?? problemsOf(r, yaml, YAML), { mode: c.mode, onOpen: (p) => openProblem(p, yaml) })?.children[0] : null;
     mount(ui.errors, h("div", { class: "errors", role: "alert" }, lead ? h("p", { class: "flush" }, lead) : null, list ?? String(text ?? "").replace(/^<flow>: /, "")));
     if (lead) pointAtErrors();
+  }
+
+  /** The warnings box of a valid flow. It only informs: Save and Run stay possible. */
+  function drawWarnings(c, yaml, r) {
+    const found = warningsOf(r, yaml, YAML);
+    if (!found.length) return mount(ui.errors, null);
+    const list = renderFlowProblems(found, { mode: c.mode, kind: "warnings", onOpen: (p) => openProblem(p, yaml) }).children[0];
+    mount(ui.errors, h("div", { class: "warnings", role: "status" }, h("p", { class: "flush" }, "Warnings (the flow still runs):"), list));
   }
 
   function pointAtErrors() {
