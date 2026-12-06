@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { SelfUpdater, type UpdaterOptions } from "../../src/self-update.js";
+import type { ChannelGh } from "../../src/self-update-channel.js";
 import { loadUpdateState, type UpdateStep } from "../../src/self-update-state.js";
 
 // Local git repositories only: a bare remote, a seed clone that publishes commits, and the install (the checkout the Foundry runs from).
@@ -14,7 +15,9 @@ export const V1: Record<string, string> = {
   "install.sh": "[ -e break-install ] && exit 1\nexit 0\n",
   "build.sh": '[ -e break-build ] && { echo "build broke"; exit 1; }\nmkdir -p dist && cp app.txt dist/app.js\n',
   "test.sh": "exit 0\n",
-  // the updater runs the tests through the running version's test slot tool
+  // the updater runs the tests through the running version's silence watchdog and test slot tool
+  "tools/test-env": readFileSync(resolve("tools/test-env"), "utf8"),
+  "tools/test-silence.mjs": readFileSync(resolve("tools/test-silence.mjs"), "utf8"),
   "tools/test-slot": readFileSync(resolve("tools/test-slot"), "utf8"),
   "tools/detect-commands": readFileSync(resolve("tools/detect-commands"), "utf8"),
 };
@@ -81,6 +84,16 @@ export function fixture() {
 }
 export type Fx = ReturnType<typeof fixture>;
 
+/** No real GitHub: by default the login can push (the early channel) and there are no notes. */
+export const fakeChannelGh = (over: Partial<ChannelGh> = {}): ChannelGh => ({
+  canPush: async () => true,
+  noteNames: async () => [],
+  verifyGood: async () => ({ ok: true }),
+  dispatch: async () => {},
+  resolveCommit: async (_repo, ref) => ref,
+  ...over,
+});
+
 export function updater(f: Fx, over: Partial<UpdaterOptions> = {}) {
   const t = {
     idle: true, drained: 0, exits: [] as number[], logs: [] as string[], before: 0,
@@ -96,7 +109,23 @@ export function updater(f: Fx, over: Partial<UpdaterOptions> = {}) {
     guarded: true,
     exit: (c) => t.exits.push(c),
     slot: { waitSec: 0, pollMs: 50 },
+    // set here, so a test that runs inside a Foundry takes nothing from its environment or its load
+    startRetry: false,
+    calm: () => true,
+    channelGh: fakeChannelGh(),
+    findingsFile: join(f.root, "data", "monitor-findings.json"),
     ...over,
   });
   return Object.assign(t, { u });
+}
+
+/** Publishes v2, tests it while the queue is busy, then installs it. */
+export async function installV2(f: Fx, files: Record<string, string> = { "app.txt": "v2\n" }) {
+  const v2 = f.publish(files);
+  const t = updater(f);
+  t.idle = false;
+  await t.u.tick(true);
+  t.idle = true;
+  await t.u.tick(true);
+  return { v2, t };
 }

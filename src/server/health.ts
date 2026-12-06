@@ -2,7 +2,9 @@ import type { RunSummary } from "../engine/state.js";
 import { AGENTS } from "../flow/schema.js";
 import { briefFailure, FAILURE_SHOWN_MS, LIMIT_SHOWN_MS, nextStep, type NextStep } from "../next-step.js";
 import type { UpdateView } from "../self-update.js";
+import type { UpdateStatus } from "../self-update-status.js";
 import { supersededRuns } from "../stats.js";
+import { monitorAlarm } from "../monitor/builtin.js";
 import { readFindings } from "../monitor/findings.js";
 import { loadGuard } from "../monitor/guard.js";
 import { activeMutes, muteFor } from "../monitor/mutes.js";
@@ -16,6 +18,7 @@ import { FACTORY_HOME } from "../flow/load.js";
 import { changesToday } from "../ops/governor.js";
 import { pluginProblems, readFilePlugins, type PluginProblem } from "../plugins/load.js";
 import type { ServiceView } from "../services/supervisor.js";
+import type { SupervisorView } from "../supervise.js";
 import { send } from "./http.js";
 import { nextFor, watcherProblem } from "./next.js";
 import { lateChores } from "./late-chores.js";
@@ -31,10 +34,14 @@ export interface Health {
   repos: { repo: string; lastOk?: string }[];
   /** The commit and date of the running version (a checkout only). */
   version?: UpdateView["version"];
+  /** The active supervisor, next to the server's version. Absent when the server is not supervised. Not a problem: it does not change `ok`. */
+  supervisor?: SupervisorView;
   /** The findings of the monitor: how many are open and how many are stored. Absent when none is stored. A count only, never a name. */
   monitorFindings?: { open: number; total: number; /** The findings file cannot be read. */ unreadable?: true };
   /** "An update is waiting" or why self-update does nothing. Not a problem: it does not change `ok`. */
   update?: UpdateView["update"];
+  /** What self-update knows and does, in fields (#1009). The `runs` of a tested update are the active runs it waits for. */
+  selfUpdate?: UpdateStatus;
   /** Problems with the skill folders: labels and package folder names, never paths. At most 20 are listed. Absent when there are none. */
   skillProblems?: { source: string; root: string; package?: string; reason: string }[];
   /** How many skill problems are not listed (`scf skills` lists all). */
@@ -152,6 +159,9 @@ export function health(ctx: ApiContext, now = new Date()): Health {
     if (p) problems.push(p);
   }
 
+  const alarm = monitorAlarm({ config: cfg, watchersOn: ctx.opts?.watchers !== false, lastCheck: () => ctx.watchers.monitorLastCheck?.(), startedAt: ctx.watchers.startedAt, now });
+  if (alarm?.long) problems.push(nextStep("monitor_silent", { title: "Monitor" }, { lastCheck: alarm.lastCheck, now, ...(alarm.off ? { monitorOff: alarm.off } : {}) }));
+
   // The status of a watcher: `tracked()` still has it after stopAll(), `statuses()` does not.
   problems.push(...lateChores({
     watchers: ctx.watchers.statuses().map((w) => ({ ...w, status: tracked.find((x) => x.watcher.id === w.id)?.status ?? w.status })),
@@ -206,6 +216,8 @@ export function health(ctx: ApiContext, now = new Date()): Health {
   const serviceProblems = services.filter((x) => x.state === "refused" || x.state === "waiting" || x.problem !== undefined).length;
   const count = list.length + skillAll.length + pluginAll.length + serviceProblems;
   const self = ctx.selfUpdate?.view();
+  const status = self?.status;
+  const selfUpdate = status?.stage?.kind === "tested" ? { ...status, stage: { ...status.stage, runs: q.active.map((a) => a.runId) } } : status;
   const monitorFindings = findingsCount(cfg.monitor.report_to);
   const governorChanges = changesToday(join(process.env.FACTORY_HOME ?? FACTORY_HOME, "governor"), now);
   const pkg = packageVersion();
@@ -222,7 +234,9 @@ export function health(ctx: ApiContext, now = new Date()): Health {
     ...(monitorFindings ? { monitorFindings } : {}),
     ...(governorChanges > 0 ? { governor: { changesToday: governorChanges } } : {}),
     ...(self?.version ? { version: self.version } : {}),
+    ...(ctx.supervisor ? { supervisor: ctx.supervisor } : {}),
     ...(self?.update ? { update: self.update } : {}),
+    ...(selfUpdate ? { selfUpdate } : {}),
     ...(pkg !== undefined ? { package: pkg } : {}),
   };
 }

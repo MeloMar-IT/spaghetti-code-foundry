@@ -83,6 +83,42 @@ describe("byRepoCard", () => {
   });
 });
 
+describe("testTimesCard", () => {
+  const file = (name: string, slower = false) => ({ file: name, median: 2.44, latest: slower ? 125 : 24.4, samples: 4, slower });
+  const repo = (name: string, ...files: unknown[]) => ({ repo: name, reports: 4, files });
+
+  it("shows a visible heading and a table for each repository", () => {
+    const card = ui.testTimesCard({ repos: [repo("acme/app", file("a.test.ts")), repo("bob/tool", file("b.test.ts"))], unreadable: 0 }) as FakeElement;
+    expect(card.all("h3")[0]!.textContent).toBe("Slowest test files (7 days)");
+    expect(card.all("h4").map((x) => x.textContent)).toEqual(["acme/app", "bob/tool"]);
+    expect(card.all("h4").some((x) => (x.attrs.class ?? "").includes("sr-only"))).toBe(false);
+    expect(card.all("table")).toHaveLength(2);
+    expect(card.all("th").map((x) => x.textContent).slice(0, 4)).toEqual(["File", "Median", "Latest", "Runs"]);
+    expect(card.all("tr")[1]!.all("td").map((x) => x.textContent)).toEqual(["a.test.ts", "2.4 s", "24 s", "4"]);
+  });
+
+  it("marks only a file that got slower", () => {
+    const card = ui.testTimesCard({ repos: [repo("acme/app", file("a.test.ts", true), file("b.test.ts"))], unreadable: 0 }) as FakeElement;
+    const rows = card.all("tr").slice(1);
+    expect(rows[0]!.textContent).toContain("got slower");
+    expect(rows[0]!.textContent).toContain("2 min 5 s");
+    expect(rows[1]!.textContent).not.toContain("got slower");
+  });
+
+  it("has an empty state and counts unreadable reports", () => {
+    const text = (unreadable: number) => (ui.testTimesCard({ repos: [], unreadable }) as FakeElement).textContent;
+    expect(text(0)).toContain("No test times in the last 7 days.");
+    expect(text(0)).not.toContain("could not be read");
+    expect((ui.testTimesCard({ repos: [], unreadable: 0 }) as FakeElement).all("table")).toHaveLength(0);
+    expect(text(1)).toContain("1 report could not be read.");
+    expect(text(2)).toContain("2 reports could not be read.");
+  });
+
+  it("writes times in plain words", () => {
+    expect([0, 0.004, 2.44, 9.97, 24.4, 59.7, 125].map((s) => ui.secondsText(s))).toEqual(["0.0 s", "0.004 s", "2.4 s", "10 s", "24 s", "1 min 0 s", "2 min 5 s"]);
+  });
+});
+
 describe("states", () => {
   const realFetch = globalThis.fetch;
   const wait = () => new Promise((r) => setTimeout(r, 10));
@@ -92,12 +128,13 @@ describe("states", () => {
   };
   const info = { spentToday: 1, dailyBudget: 5, costLimits: true };
   const evals = [{ suite: "suite-a", startedAt: "2026-10-01T09:00:00.000Z", summary: [{ variant: "v1", runs: 2, passRate: 1, avgCostUsd: 0.1, avgTokens: 1000, avgMinutes: 2, avgFixLoops: 0 }, { variant: "v2", runs: 4, passRate: 0.5, qualityRate: 1, skills: { runs: 4, selectionRate: 1, contextRate: 0.75, activationRate: 0.5 }, controls: { runs: 4, okRate: 0.5, policyConformanceRate: 1, evidenceCompletenessRate: 0.75 }, avgCostUsd: 0.1, avgTokens: 1000, avgMinutes: 2, avgFixLoops: 0 }] }];
-  const URLS = ["/api/stats", "/api/info", "/api/evals", "/api/watchers", "/api/runs", "/api/clarity", "/api/outcomes"];
+  const URLS = ["/api/stats", "/api/info", "/api/evals", "/api/watchers", "/api/runs", "/api/clarity", "/api/outcomes", "/api/test-times"];
   const NAMES: Record<string, string> = {
     "/api/stats": "the statistics", "/api/info": "today's spending", "/api/evals": "evals", "/api/watchers": "the watchers", "/api/runs": "the runs", "/api/clarity": "your turn in numbers",
-    "/api/outcomes": "the outcomes",
+    "/api/outcomes": "the outcomes", "/api/test-times": "the test times",
   };
   const outcomes = { values: { repos: ["acme/app"], flows: [] }, definitions: OUTCOME_DEFINITIONS, measures: OUTCOME_DEFINITIONS.map((d) => ({ id: d.id, value: null, detail: {}, counted: 0, excluded: 1 })) };
+  const testTimes = { repos: [{ repo: "acme/app", reports: 3, files: [{ file: "tests/slow.test.ts", median: 2, latest: 5, samples: 3, slower: true }] }], reports: 3, unreadable: 0 };
   let hits: string[];
   let held: Promise<void> | undefined;
   const install = (fail: string[]) => {
@@ -111,7 +148,7 @@ describe("states", () => {
       const body: Record<string, unknown> = {
         "/api/stats": stats, "/api/info": info, "/api/evals": evals,
         "/api/watchers": [{ id: "w1", source: "issues", github_repo: "o/a", label: "go", enabled: true, state: { name: "running" }, status: { id: "w1", lastActions: [] } }],
-        "/api/runs": [], "/api/clarity": null, "/api/outcomes": outcomes,
+        "/api/runs": [], "/api/clarity": null, "/api/outcomes": outcomes, "/api/test-times": testTimes,
       };
       return reply(body[path]);
     };
@@ -197,12 +234,24 @@ describe("states", () => {
     expect(values).toEqual(["$1.00", "—", "—", "0"]);
   });
 
-  it("when all seven calls fail, every part is named and each note has Retry", async () => {
+  it("when all eight calls fail, every part is named and each note has Retry", async () => {
     const main = await render(URLS);
     const notes = errors(main);
-    expect(notes).toHaveLength(7);
+    expect(notes).toHaveLength(8);
     for (const url of URLS) expect(notes.some((n) => n.textContent.includes(`Could not load ${NAMES[url]}.`))).toBe(true);
     expect(notes.every((n) => n.all("button").some((b) => b.textContent === "Retry"))).toBe(true);
+  });
+
+  it("shows the test times, and Retry on their note loads them", async () => {
+    const main = await render(["/api/test-times"]);
+    expect(heading(main, "Slowest test files (7 days)")).toBe(false);
+    install([]);
+    errors(main)[0]!.all("button").find((b) => b.textContent === "Retry")!.click();
+    await wait();
+    expect(hits.filter((u) => u === "/api/test-times")).toHaveLength(1);
+    expect(errors(main)).toHaveLength(0);
+    expect(heading(main, "Slowest test files (7 days)")).toBe(true);
+    expect(main.textContent).toContain("tests/slow.test.ts");
   });
 
   it("Retry on a note asks the API again and the note goes", async () => {

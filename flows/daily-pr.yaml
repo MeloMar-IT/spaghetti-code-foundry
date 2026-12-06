@@ -82,7 +82,7 @@ steps:
       if envout=$(FACTORY_ENV_STOP_FILE= node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd"); then
         [ -z "$envout" ] || printf '%s\n' "$envout"
         node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
-        FACTORY_TEST_SLOT_LIMIT_SEC="$limit" FACTORY_TEST_SLOT_STARTED_FILE="$started" FACTORY_TEST_SLOT_TRACK_FILE="$track" node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        FACTORY_TEST_SLOT_LIMIT_SEC="$limit" FACTORY_TEST_SLOT_STARTED_FILE="$started" FACTORY_TEST_SLOT_TRACK_FILE="$track" FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
         if ! envout=$(FACTORY_ENV_STOP_FILE= node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}"); then envnote=$(printf '%s\n' "$envout" | tail -n 1); ok=no; fi
         node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
       else code=1; : > "{{run.dir}}/tests.log"; envnote=$(printf '%s\n' "$envout" | tail -n 1); fi
@@ -102,7 +102,7 @@ steps:
       { echo "### Checks on this branch"; echo '```'; echo "\$ $cmd"; "$FACTORY_TOOLS/test-summary" "$marker"
         [ -n "$envnote" ] && printf '%s\n' "$envnote"
         [ -n "$FACTORY_VAR_BUILD_CMD" ] && echo "\$ $FACTORY_VAR_BUILD_CMD → ${bnote:-$(grep -q "BUILD SUCCESSFUL" "{{run.dir}}/build.log" 2>/dev/null && echo ok || tail -1 "{{run.dir}}/build.log")}"
-        echo '```'; if [ -n "$timed" ]; then if [ "$timed" = tests ]; then what="the tests"; else what="the build"; fi; echo "⏱ **Checks did not finish in time** — the time limit of $(fmt "$limit") (verify_timeout_min) ran out before $what finished, so they were stopped. The wait for a test slot does not count. Marked as draft; see the run log."; elif [ "$ok" != yes ]; then echo "⚠ **Checks failed** — marked as draft until they pass. See the run log for details."; fi; } > "{{run.dir}}/checks.md"
+        echo '```'; if [ -n "$timed" ]; then case "$timed" in tests) what="the tests" ;; slow) what="the slow tests" ;; *) what="the build" ;; esac; echo "⏱ **Checks did not finish in time** — the time limit of $(fmt "$limit") (verify_timeout_min) ran out before $what finished, so they were stopped. The wait for a test slot does not count. Marked as draft; see the run log."; elif [ "$ok" != yes ]; then echo "⚠ **Checks failed** — marked as draft until they pass. See the run log for details."; fi; } > "{{run.dir}}/checks.md"
       cat "{{run.dir}}/checks.md"; echo "CHECKS: $ok"
   - id: report
     type: shell

@@ -61,7 +61,7 @@ export function inOrder<T>(key: string, fn: () => Promise<T>): Promise<T> {
   return run;
 }
 
-const firstLine = (e: unknown): string => {
+export const firstLine = (e: unknown): string => {
   const err = e as { stderr?: Buffer | string; message?: string };
   return ((err.stderr ? String(err.stderr) : "").trim() || err.message || String(e)).split("\n")[0]!;
 };

@@ -28,7 +28,29 @@ export interface Criterion { text: string; done: boolean }
 export const CRITERIA_MAX = 30;
 export const CRITERION_CHARS = 300;
 
+/** How many full test suites a run ran, and how long its steps waited for test slots in all. */
+export interface RunTestCounts { fullSuites: number; slotWaitMs: number }
+
+/**
+ * Pure. Undefined (not known, never 0) for a run that was not recorded from its start (older runs, also when resumed) and
+ * for a run with a step whose test runs could not be recorded.
+ */
+export function testCountsOf(s: Pick<RunSummary, "testRecording" | "testCountsUnknown" | "history">): RunTestCounts | undefined {
+  if (s.testRecording !== 1 || s.testCountsUnknown || (s.history ?? []).some((h) => h?.testRunsMissing)) return undefined;
+  let fullSuites = 0;
+  let slotWaitMs = 0;
+  for (const h of s.history ?? []) {
+    const full: unknown = h?.testRuns?.full;
+    if (Number.isSafeInteger(full) && (full as number) > 0) fullSuites += full as number;
+    const wait: unknown = h?.slotWaitMs;
+    if (typeof wait === "number" && Number.isFinite(wait) && wait > 0) slotWaitMs += wait;
+  }
+  return { fullSuites, slotWaitMs };
+}
+
 export interface UserRun {
+  /** Absent when not known (see testCountsOf). */
+  tests?: RunTestCounts;
   /** The title of the issue the run works on, and its acceptance criteria (plain issue text, capped). */
   issueTitle?: string; criteria?: Criterion[];
   /** Checks a person can try, their marks and the revision of the check set (sent back with a mark); no account ids. */
@@ -156,7 +178,8 @@ export function adminRun<T extends RunSummary>(r: T) {
   const retries = retriesOf(r);
   // The revision the page sends back with a mark (see userRun): a stale administrator page is refused too.
   const rev = Array.isArray(r.checks) && r.checks.length ? { checksRev: checksRevision(r.checks) } : {};
-  return { ...r, ...(refinement ? { refinement } : {}), ...(retries ? { retries } : {}), ...rev };
+  const tests = testCountsOf(r);
+  return { ...r, ...(refinement ? { refinement } : {}), ...(retries ? { retries } : {}), ...(tests ? { tests } : {}), ...rev };
 }
 
 /**
@@ -211,6 +234,7 @@ export function userRun(s: RunSummary & { next?: NextStep; superseded?: boolean;
   for (const [k, spec] of Object.entries(s.flowDef?.publish?.vars ?? {})) if (spec.mode === "fixed" || spec.mode === "input") shown.add(k);
   const vars = Object.fromEntries(Object.entries(s.vars ?? {}).filter(([k]) => shown.has(k)));
   const publish = s.flowDef?.publish;
+  const tests = testCountsOf(s);
   const out: UserRun = {
     runId: s.runId, flow: s.flow, task: userTask(s.flow, s.source, s.task), status: s.status, startedAt: s.startedAt,
     ...(s.finishedAt !== undefined ? { finishedAt: s.finishedAt } : {}),
@@ -218,6 +242,7 @@ export function userRun(s: RunSummary & { next?: NextStep; superseded?: boolean;
     ...(s.resumes !== undefined ? { resumes: s.resumes } : {}),
     ...(retriesOf(s) ? { retries: retriesOf(s) } : {}),
     ...(s.owner !== undefined ? { owner: s.owner } : {}),
+    ...(tests ? { tests } : {}),
     ...(s.superseded ? { superseded: true } : {}),
     ...(typeof s.archivedAt === "string" ? { archivedAt: s.archivedAt } : {}),
     ...(refinementSessionOf(s.source) ? { refinement: refinementSessionOf(s.source) } : {}),

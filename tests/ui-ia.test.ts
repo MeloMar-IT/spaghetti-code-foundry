@@ -165,8 +165,16 @@ describe("resolve for an admin", () => {
     for (const h of ["", "#", "#/", undefined]) expect(r(h), String(h)).toMatchObject({ hash: "#/home", reason: "none", redirected: true });
   });
 
+  it("opens a run on its changes, for both roles", () => {
+    for (const role of ["admin", "user"]) {
+      const to = ia.resolve(role, "#/runs/r1/changes");
+      expect(to).toMatchObject({ redirected: false, arg: "r1", title: "Change", back: "#/runs", dest: "runs" });
+      expect(to.page.id).toBe("run-changes");
+    }
+  });
+
   it("sends an unknown hash to Home", () => {
-    for (const h of ["#/nope", "#/runs/a/b", "#/runs/%E0%A4%A", "#/runs/"]) expect(r(h), h).toMatchObject({ hash: "#/home", reason: "unknown", redirected: true });
+    for (const h of ["#/nope", "#/runs/a/b", "#/runs/a/changes/x", "#/runs/r1/steps", "#/runs//changes","#/runs/%E0%A4%A", "#/runs/"]) expect(r(h), h).toMatchObject({ hash: "#/home", reason: "unknown", redirected: true });
   });
 
   it("knows one account's page under Users", () => {

@@ -281,6 +281,11 @@ The limits are enforced by the scheduler (`src/queue/scheduler.ts`), not by a se
   fixed so two waiters cannot each hold one and wait for the other. The id is checked against
   `^[a-z0-9][a-z0-9-]{0,39}$` before it is used in a path. A workspace limit is never skipped: when the slot does
   not come free, the command is not run and the tool exits 75.
+  A slot folder holds `pid` (the holder's pid only, written through a rename) and `start` (the holder's start time,
+  `ps -o lstart=` in UTC). A slot is taken over when its pid is not a positive whole number, when it has no pid and
+  is older than 30 s, when the holder is gone, or when the pid now has another start time (reused). A slot that cannot
+  be read, or has no or an empty `start` while its holder is alive, stays held. A takeover runs under `slot-N.lock.<n>`
+  (newest generation only, 30 s stale limit), and a holder removes a slot only while its `pid` is still its own (#1029).
 
 ### Workspace folders (#824)
 
@@ -2110,9 +2115,10 @@ Everything is in the data folder (`~/.spaghetti-code-foundry`):
 | `help-stats.json` | The Ask Foundry quality numbers: one row per UTC day of counts and latency buckets, no account or text (`src/help/telemetry.ts`) |
 | `telemetry/` | `events-YYYY-MM-DD.jsonl`, one value-free lifecycle event per line per UTC day (0700 folder, 0600 files); old days are removed after `telemetry.keep_days` (`src/telemetry/`) |
 | `red-base.json` | The red base branch state (`version: 1`): per repository and branch, the failing tests of the red commit, the prior commits, the fix story and a `pending` entry. Written in one synchronous step with a rename, so another repository's entry is kept; a broken file reads as no state (`src/red-base.ts`) |
+| `ci-watch.json` | The GitHub CI state (`version: 1`), keyed by repository: per workflow the red branches, the streak's first run, the branches a story names, the story (or a `pending` create or a `closing` entry), the time of the last read and any problem. Written in one synchronous step with a temporary file and a rename, so another repository's entry is kept; a file that cannot be read stops the check and is never overwritten (`src/ci-watch.ts`) |
 | `issue-states/` | One file per watched repository: open or closed for each issue with an unfinished run |
 | `issue-lists/` | One file per watched repository: the last full issue list read by the watchers (number, title, state, labels, links, dependencies; no issue text), with `readAt` and `cut`. Written atomically; removed when no watcher is left for the repository |
-| `self-update.json` | The self-update record: `pending` (an install not confirmed yet), `tested`, `retry` (a test failure waiting for the next try: commit, tries, time), `failed` (with `tries` and the failing `tests` after the last try), `updated` |
+| `self-update.json` | The self-update record: `pending` (an install not confirmed yet), `tested`, `retry` (a staging failure waiting for the next try: commit, tries, time, and the optional `stage` (`setup`, `install`, `build` or `test`; no `stage` means the tests of older records) and `mixed`), `failed` (with `tries` and the failing `tests` after the last try, the optional `setup` and `mixed` flags), `updated`, `reports` (up to 20 commits given up after three tries with the last one failing in the tests, each kept until its bug story exists, with `mixed`, `errors`, `nextAt` and the `story` once filed) |
 | `flows/` | Your own flows (repository flows live in `<repo>/.claude-factory/flows`) |
 
 A save of `config.yaml` edits the file text in place (`src/config-edit.ts`, `editConfigText` in `src/config.ts`): comments and key order stay, only the changed keys are written, and the result is parsed again before it is written. The settings and watcher reads send `X-Config-Version`, the sha256 of the file text; a `PUT /api/config` with a stale version gets 409.
@@ -2204,11 +2210,48 @@ checks `main` of the named repository, builds and tests the new commit in a git 
 the active runs are done installs that exact commit in place (`git merge --ff-only`, `npm ci` if
 the lock file changed, `npm run build`). It writes a journal first (`self-update.json`, `pending`
 with phase `apply`, then `installed` with the build stamp) and exits with the restart code. The
+supervisor's own code is versioned by `supervisorCode()` (`src/supervise.ts`: a hash over the built
+files in `SUPERVISOR_FILES`). After an update that changed it, the server asks for one more restart
+(`restartForNewSupervisor`), and the running supervisor (`selfRestart()` in `src/self-update-state.ts`
+decides when it may) starts the new one as a child with the `FACTORY_SUPERVISOR_RELAY` marker. The
+child says `ready` over IPC and waits for `go`; the parent then only waits for it, so the pid stays.
+A child that is not ready in 30 seconds, or ends early, is stopped and the parent keeps running (exit
+code 76 asks the original for a further renewal). The startup code is in `src/supervisor-start.ts`,
+so changes to it count as supervisor changes. The
 supervisor guards the first start after an install: it reads the journal, finishes going back
 when an install was cut off, and puts the previous commit back once when the server stops or
 does not confirm in time. The new server confirms with `GET /api/ready` (loopback only) after it
-checked that `HEAD` and its build stamp are those of the install. A failed go-back is a terminal
-state (`failed.backOk = false`) that a person must repair. The monitor reads the same file. The release check (`release-daily` `verify`) writes `tested-v2/<key>` (the folder `TESTED_DIR` in `src/self-update-tests.ts`; the old `tested/` is no longer read), with `key` = `printf '%s\n%s\n' <tree> <cmd> | shasum | cut -c1-40`, as the one line `run <id>, <UTC time>, tree <sha>` only for a green run on a clean tree whose `HEAD^{tree}` did not change; self-update skips its test step only when the staged commit's tree and its own test command (alone or after `npm ci && `) match that exact line form, and runs the tests otherwise.
+checked that `HEAD` and its build stamp are those of the install. `confirmStart` asks every 5 s until
+the probe answers or 600 s (`MAX_HEALTH_MS`, the longest the supervisor waits) have passed; with a
+guarding supervisor it also waits while the record cannot be read. Under that supervisor the server
+holds its work (`holdStart`: no queued run, no watcher) while the record shows the `installed` phase,
+and releases it only when the start is confirmed or nothing is left to confirm (`confirmHeldStart`,
+`releaseStartHold`); the 60 s limit of the `afterListen` wait does not end this hold. The supervisor
+reads an unreadable record as `"unknown"` (`StartGuard.pending`), not as healthy, and keeps watching;
+once it can be read again, at least `GRACE_MS` (30 s) is left. Before the server confirms, and before
+the supervisor stops it for a timeout, each takes the exclusive claim file
+`self-update.json.claim-<to>-<stamp>` (`src/self-update-claim.ts`, `claimStart`); only one wins. A failed go-back is a terminal
+state (`failed.backOk = false`) that a person must repair. The monitor reads the same file.
+
+**Progress while starting (#1111).** Under the guarding supervisor the child gets an IPC channel (`stdio` with `ipc`). The server (`startProgress` in `src/start-progress.ts`, called from `src/cli.ts`) sends `{type:"stage", stage}` at each start-up stage (`boot`, `skills`, `plugins`, `sweep`, `sign-in`, `index`, `watchers`, `listen`, `confirm`; the server calls `onStartStage`), and `{type:"beat"}` every 5 s until the start is over. A beat comes from a timer, so a start that blocks the event loop sends none. `supervise()` reads the messages with `progressOf` (anything else counts for nothing, and the stage is checked by its form, so a newer server works under an older supervisor). It keeps only the time of the last valid message and the last stage name. Once a message has come, the start is judged by two limits, not by `healthMs`: a timeout when no message has come for `StartGuard.stallMs` (`STALL_MS`, 90 s), or when the total wait passes `maxHealthMs` (`MAX_HEALTH_MS`, 600 s). A message after the total limit does not save the start. A server that sends no progress keeps the fixed wait (`healthMs`, stretched by the load as before). The log names the stage the new version reached when it is stopped. `RESTART_CODE` and `RENEW_CODE` are unchanged. The release check (`release-daily` `verify`) writes `tested-v2/<key>` (the folder `TESTED_DIR` in `src/self-update-tests.ts`; the old `tested/` is no longer read), with `key` = `printf '%s\n%s\n' <tree> <cmd> | shasum | cut -c1-40`, as the one line `run <id>, <UTC time>, tree <sha>` only for a green run on a clean tree whose `HEAD^{tree}` did not change; self-update skips its test step only when the staged commit's tree matches that exact line form and the record's command passes `judgeTestCmd` (`src/self-update-tests.ts`): the updater's own step (alone or after `npm ci && `), or the project's configured test command (watcher `test_cmd` or `.claude-factory/config.yaml`) that runs that step once, joined only with an install or a build. `releaseRecord` gives the reason when it runs the tests. The release check also writes the record when it reuses a passed story result (the record names the original run), and every step gets the folder as `FACTORY_TESTED_DIR`.
+
+**Warm-up start (#1110, part 1 of #1014).** `scf ui` or `scf serve` started with `FACTORY_WARM_UP=1`
+and a message channel (`process.send`) first loads its config and plugins, builds the run index and
+listens on its port, writing nothing to the data folder. It starts no runs, scheduler pump, watchers,
+timers, services or heartbeat. While warming, `/api/ready` answers, plugin routes and every other API
+route answer `503` with "the server is starting". Over the channel it sends `{ type: "stage", stage }`
+(`config`, `plugins`, `index`, `listening`) and then `{ type: "ready" }` (`src/server/warm-up.ts`, the
+messages only). `FACTORY_WARM_UP` and its `SCF_` copy are read once in `cli.ts` and removed from the
+environment before any child starts. The writes and timers of a start are grouped in `start()`
+(`src/server/server.ts`) and called in the same order as before. On `{ type: "go", port }` the server
+closes the warm-up listener, reads config, queue and run index again (`scheduler.reload()` only while
+the queue is held), listens on `port` and then does the skipped start-up work (`begin()`). Afterwards it
+is the same as a normal start. A channel that closes before `go` ends the process with exit code 0
+and nothing written. A data folder that still needs a move or repair (`dataHomePending()`, `src/home.ts`)
+makes a warm-up refuse with an error, since only a normal start may move it. Warm-up is off by default;
+the supervisor side that sends `go` is part 2 of #1014.
+
+**Side-by-side start (#1112, part 3 of #1014).** A restart for a new version no longer exits first when a supervisor can start the new version beside the old one. The server (`src/restart-handover.ts`, `createRestartHandover`) drains (no new runs; the updater is stopped and the restart is held) and sends `{ type: "handover" }` over the channel. The supervisor (`src/supervise-side-by-side.ts`, called from `restartOnNewBuild` in `src/supervise.ts`) first reads `WARM_UP_VERSION` from `dist/server/warm-up.js` as text (`warmUpSupported`, never loading new code). Without the marker it does today's stop-and-start. With it, it binds port 0 to pick a free port (`freePort`), starts the new build with `FACTORY_WARM_UP=1` and the same data folder, and judges it with the progress rules of #1111 (`warmUpOverdue`: 5 s allowed before any progress, 90 s of silence, 10 minutes in all). When the new version starts, it tells the old server `{ type: "warming" }`. On `ready` it sends the old server `{ type: "stop" }`. Before it stops a failed new version, it sends the old server `{ type: "cancel" }` and waits up to 10 s for `{ type: "cancelled" }`, so a stop that was already under way is undone first. The old server answers only at a safe moment: `uncuttableRuns` is empty, `updater.busy()` is false, and no other restart holds it (`blocked` in `src/safe-restart.ts`). It then runs `beforeExit` and exits. Only then does the supervisor send `{ type: "go", port }` to the new server, which takes the port and does its normal start-up work. An older supervisor never answers the handover; the server then waits 5 s (`answerMs`) and exits with `RESTART_CODE`, as before. Failure: the new version exits, stalls, or passes its limit before `ready`; it is stopped, the supervisor sends `{ type: "stay" }`, and the old server leaves its drain and keeps serving on its port (`onStay`). The attempt is recorded as a failed start in `self-update.json`, so the calm-machine retry and "second failure blocks" rules of #1010 apply. The checkout is put back without changing files the running server loads lazily: the server loads its lazy modules before the updater starts, so a later `await import(...)` does not read new files. After `ready` only an exit or silence counts as failure; a long push or release step does not fail the update. If a put-back or the failure record cannot be written, the server reports `updates: false`: nothing more is installed until a person restarts the Foundry (`refused` in `src/safe-restart.ts` makes later health restarts wait rather than drain the queue). Tests: `tests/supervise-side-by-side.test.ts` (fake children and a real build of the handover code under `supervise()`), `tests/side-by-side-protocol.test.ts`, `tests/restart-handover.test.ts`.
 
 **The change feed (#868).** `FeedRecorder` (`src/server/feed.ts`) takes a snapshot of what exists every 5 seconds (`feedTickMs`), 20 ms after a run ends (`kick`), and before an answer when the last snapshot is over a second old (`fresh`). A snapshot holds, per object, a fingerprint and its sides (owner, workspace, and for a change request the workspace of its architect run). `diffFeed` (`src/feed.ts`) compares it with the last one and appends one record per added, changed or removed object, with its kind, id, time, and the sides before and after. The record never holds detail. A kind whose source throws keeps its old entries, so a failed read records no false removals. Records are pruned to the last 24 hours and the newest 10,000, never above 20,000; a pruned record moves `floor` up, and a cursor below `floor` gets `reset`.
 
@@ -2384,6 +2427,11 @@ The rule: every setting of `ConfigSchema` has a control in the interface or a re
 - Each test run has its own temporary data folder.
 - Documents are checked too: flow examples in the authoring guide must validate, and the error
   texts in the user guide must match the code.
+- **Large tests (separate).** Slow end-to-end tests in `tests/large/**/*.test.ts` run in their own
+  vitest project `large`. `npm test` does not run them. Run them before a release with
+  `npm run test:large`, which runs only that project. The project exists only when `SCF_TEST_LARGE=1`
+  is set (the script sets it), so a plain `vitest run` does not pick it up. The project has a 10-minute
+  test timeout and inherits the other shared options (setup files, global setup, retry).
 - **Browser tests (separate).** `npm run test:ui` runs Playwright specs (`tests/browser/*.spec.ts`)
   against the real server in a real browser. `npm test` does not run them and passes with no
   browser installed. Install the browser once with `npx playwright install chromium`.

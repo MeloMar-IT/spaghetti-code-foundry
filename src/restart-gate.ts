@@ -18,7 +18,7 @@ export interface Guard {
   /** All runs in a protected step; `items` holds the first 20. */
   count: number;
   items: { runId: string; step: string }[];
-  /** The self-updater builds or installs. */
+  /** The self-updater installs a new version in place. */
   updating: boolean;
 }
 

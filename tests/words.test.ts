@@ -8,8 +8,8 @@ const BANNED = ["hold", "precheck", "area lock", "jump_only"];
 const EXPLAIN = "how risky it is to create the smaller issues without you looking, 0–100";
 
 describe("glossary", () => {
-  it("has 38 distinct kinds", () => {
-    expect(new Set(KINDS).size).toBe(38);
+  it("has 41 distinct kinds", () => {
+    expect(new Set(KINDS).size).toBe(41);
   });
 
   const rows: [NextKind, WordFacts, string][] = [
@@ -49,7 +49,9 @@ describe("glossary", () => {
     ["failed", {}, "failed"],
     ["watcher_error", {}, "watcher error"],
     ["monitor_stopped", {}, "bug stories stopped"],
+    ["monitor_silent", {}, "monitor not running"],
     ["monitor_needs_you", {}, "waiting for you — two fixes did not work"],
+    ["monitor_needs_you", { ask: true }, "waiting for you — approve a change"],
     ["home_changed", {}, "waiting for you — tests changed this computer"],
     ["restart", {}, "restarting soon"],
     ["chore_late", {}, "schedule run late"],
@@ -72,8 +74,13 @@ describe("glossary", () => {
     expect(statusHelp("dependency", { dropped: ["acme/lib#3"] })).toMatch(/^It needs acme\/lib#3, .*not planned.*\. Reopen it/);
   });
 
+  it("says that a run the Foundry stopped for an update or a restart was stopped for it", () => {
+    expect(statusName("cancelled", { restart: true })).toBe("stopped for an update or a restart");
+    expect(statusHelp("cancelled", { restart: true })).toMatch(/^The Foundry stopped the run to install an update or to restart\. A watched issue goes on by itself after the restart/);
+  });
+
   it("has two sentences of help for every kind", () => {
-    for (const facts of [{}, { blockers: [87, 88] }, { blockers: [] }, { releaseAt: "17:00" }, { factory: true }, { user: true }, { perDay: true }, { user: true, perDay: true }, { budget: true }, { user: true, budget: true }, { develop: true }] as WordFacts[]) {
+    for (const facts of [{ restart: true }, {}, { blockers: [87, 88] }, { blockers: [] }, { releaseAt: "17:00" }, { factory: true }, { user: true }, { perDay: true }, { user: true, perDay: true }, { budget: true }, { user: true, budget: true }, { develop: true }] as WordFacts[]) {
       for (const k of KINDS) expect(statusHelp(k, facts), k).toMatch(/^[^.!?]+[.!?] [^.!?]+[.!?]$/);
     }
   });
@@ -153,6 +160,7 @@ const shown = (src: string) => src
   .replace(/class(?:=|: )(?:"[^"]*"|`[^`]*`)/g, "") // class names
   .replace(/\bplaceholder\b/g, "") // the attribute name
   .replace(/thresholds?/gi, "") // the monitor's thresholds: the word merely contains "hold"
+  .replace(/"data-export-hold"/g, "") // the name of an audit action (#1098), as the server writes it
   .replace(/\.(?:holds|holdUps)\b|\.jump_only\b|setKey\(step, "jump_only"|\bhold: (?:isHeld|dialogOpen)\b/g, ""); // ... and the `hold` option name of the poller in ui/live.js // property names and the flow key passed to setKey
 
 describe("words in the app", () => {

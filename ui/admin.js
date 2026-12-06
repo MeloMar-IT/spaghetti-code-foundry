@@ -6,6 +6,7 @@ import { check, field as f, input, lockReadOnly } from "./fields.js";
 import { poller } from "./live.js";
 import { promotionPanel } from "./promotions.js";
 import { componentsPanel } from "./admin-components.js";
+import { dataSelectionPanel } from "./admin-data.js";
 import { pluginsPanel } from "./admin-plugins.js";
 import { pluginSettingCards } from "./plugins.js";
 import { loadingState } from "./states.js";
@@ -119,6 +120,8 @@ export async function renderSettings(main, { readOnly = false } = {}) {
   const sbxImage = input(c.sandbox.docker_image ?? "", { class: "mono", placeholder: "e.g. node:22" });
   const selfUpdate = check(c.self_update?.enabled === true, "Self-update: when main of the Foundry's own repository has new commits, build and test them and restart on the new version without a person");
   const selfRepo = input(c.self_update?.repo ?? "", { class: "mono", placeholder: "owner/name" });
+  const selfChannel = h("select", {}, [["", "Automatic"], ["early", "early"], ["stable", "stable"]].map(([v, l]) => h("option", { value: v }, l)));
+  selfChannel.value = c.self_update?.channel ?? "";
   const net = c.server ?? { listen: "127.0.0.1", allowed_hosts: [], allow_insecure_http: false, memory_limit_mb: 2048 };
   const memIn = input(String(net.memory_limit_mb ?? 2048), { type: "number", min: 0, step: 1 });
   const listenSel = h("select", {}, ["127.0.0.1", "::1", "0.0.0.0", "::"].map((a) => h("option", { value: a }, a)));
@@ -204,7 +207,7 @@ export async function renderSettings(main, { readOnly = false } = {}) {
       protected_branches: protectedB.value.split(",").map((s) => s.trim()).filter(Boolean),
       secret_scan: secrets.el.checked,
       hotfix_to_main: hotfix.el.checked,
-      self_update: { enabled: selfUpdate.el.checked, repo: selfRepo.value.trim() || undefined },
+      self_update: { enabled: selfUpdate.el.checked, repo: selfRepo.value.trim() || undefined, channel: selfChannel.value || undefined },
       notify: notifyFrom({
         macos: macos.el.checked, slack: slack.value, removeSlack: slackRemove.el.checked, command: cmd.value, on: on.filter(([, x]) => x.el.checked).map(([s]) => s),
         successes: successes.el.checked, throttle: throttle.value, quietFrom: quietFrom.value, quietTo: quietTo.value, summaryAt: summaryAt.value,
@@ -332,6 +335,7 @@ export async function renderSettings(main, { readOnly = false } = {}) {
       hinted(hotfix.row, hotfix.el, hint("hotfix_to_main")),
       hinted(selfUpdate.row, selfUpdate.el, hint("self_update.enabled")),
       f("Repository the Foundry may update from", selfRepo, hint("self_update.repo", "Needs one stop and start of the Foundry after upgrading.")),
+      f("Update channel", selfChannel, hint("self_update.channel")),
       hinted(sbxClaude.row, sbxClaude.el, hint("sandbox.claude")),
       hinted(sbxOff.row, sbxOff.el, hint("sandbox.user_runs", "Without the sandbox, a shell step of a user's run can read this Mac account's files.")),
       f("Docker image for sandboxed shell steps", sbxImage, hint("sandbox.docker_image", "Steps marked “Run in Docker” run in this image with only the workspace mounted.")),
@@ -381,6 +385,7 @@ export async function renderSettings(main, { readOnly = false } = {}) {
     ...(sharingCard.card ? [sharingCard.card] : []),
     ...pluginCards.cards,
     componentsPanel(),
+    dataSelectionPanel({ readOnly }),
     pluginsPanel(),
     ...(startup.length ? [startupSection(startup, section)] : []),
     ],

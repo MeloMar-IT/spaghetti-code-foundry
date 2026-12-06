@@ -75,6 +75,8 @@ export interface ResolveOptions {
    * A requested id that needs one of them (also one that is not requested itself) comes just before them. Mandatory ids are ignored.
    */
   later?: readonly string[];
+  /** The requested ids are in order of preference: admit them (and apply the request limit) in that order, not by id. */
+  ranked?: boolean;
 }
 
 function clampLimit(v: number | undefined, def: number, [lo, hi]: readonly [number, number]): number {
@@ -92,7 +94,7 @@ type Fail = { code: (typeof RESOLVE_REJECT_CODES)[number]; via?: string; version
 type Checked = { ok: true; skill: RegisteredSkill; tokens: number; key: string } | ({ ok: false } & Fail);
 
 /** Valid, unique, sorted ids; bad ones are counted. */
-function cleanIds(list: readonly string[] | undefined, max: number): { ids: string[]; invalid: number; dropped: number } {
+function cleanIds(list: readonly string[] | undefined, max: number, keepOrder = false): { ids: string[]; invalid: number; dropped: number } {
   const out = new Set<string>();
   let invalid = 0;
   let dropped = 0;
@@ -101,7 +103,7 @@ function cleanIds(list: readonly string[] | undefined, max: number): { ids: stri
     else if (out.size < max) out.add(raw);
     else if (!out.has(raw)) dropped++;
   }
-  return { ids: [...out].sort(cmp), invalid, dropped };
+  return { ids: keepOrder ? [...out] : [...out].sort(cmp), invalid, dropped };
 }
 
 /** Pure. Never throws for a bad request or policy: every problem is a decision. */
@@ -118,7 +120,7 @@ export function resolveSkills(
   };
   const inc = cleanIds(opts.include, RESOLVE_RANGE.include);
   const exc = cleanIds(opts.exclude, RESOLVE_RANGE.exclude);
-  const req = cleanIds(requested, SKILL_REQUEST_LIMITS.skills);
+  const req = cleanIds(requested, SKILL_REQUEST_LIMITS.skills, opts.ranked);
   const invalid = req.invalid;
   // A policy list that cannot be read in full must not let anything through: the selection is blocked.
   const policyErrors = inc.invalid + inc.dropped + exc.invalid + exc.dropped;

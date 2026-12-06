@@ -1,5 +1,5 @@
 import type { Config, SkillsConfig } from "../config.js";
-import { buildSkillCatalogue, catalogueOptionsFrom, estimateTokens, profileTechnologies, renderSkillCatalogue } from "./catalogue.js";
+import { buildSkillCatalogue, catalogueOptionsFrom, estimateTokens, profileTechnologies, rankCatalogueSkills, renderSkillCatalogue } from "./catalogue.js";
 import { CATALOGUE_SCORING } from "./catalogue-rules.js";
 import type { CanonicalResult } from "./canonical.js";
 import { CHOICE_LIMITS } from "./choice-rules.js";
@@ -159,7 +159,9 @@ export function runSkillCatalogue(i: { workdir?: string; config: Pick<Config, "s
     pool = pool.filter((s) => !dropped.has(s));
     const include = [...new Set(skills.catalogue.include.map((id) => toKept.get(id) ?? id))];
     // Several skills may be requested together: keep only those the resolver admits as one set (conflicts, dependency and count budgets).
-    const together = resolveSkills(reg, pool.map((s) => s.id), later.length ? { ...opts, later } : opts);
+    // The best-ranked skills are admitted first, so one with evidence is not left out for its name.
+    const ranked = rankCatalogueSkills({ skills: pool }, { profile, task: i.task, ...catalogueOptionsFrom(skills), ...(mirrorCount ? { include } : {}) }).map((s) => s.id);
+    const together = resolveSkills(reg, ranked, { ...opts, ranked: true, ...(later.length ? { later } : {}) });
     const admitted = new Set(together.decisions.filter((d) => d.outcome === "selected").map((d) => d.id));
     const cat = buildSkillCatalogue({ skills: pool.filter((s) => admitted.has(s.id)) }, { profile, task: i.task, ...catalogueOptionsFrom(skills), ...(mirrorCount ? { include } : {}) });
     const body = [renderSkillCatalogue(cat)];

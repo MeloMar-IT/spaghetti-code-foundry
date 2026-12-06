@@ -4,8 +4,10 @@ import { withActive } from "./home.js";
 import { keepScroll, liveStates, poller } from "./live.js";
 import { mountSharingAsk } from "./metrics-sharing.js";
 import { changeRepoOf, changesOf } from "./simple-change-model.js";
-import { homeModel, projectsModel } from "./simple-model.js";
+import { homeModel, projectsModel, runPhase } from "./simple-model.js";
 import { currentLook, homeLayout } from "./simple-home.js";
+import { layoutHome } from "./layout-screens.js";
+import { currentLayout } from "./layout-shell.js";
 import { greeting } from "./today.js";
 import { githubSignInKind, moveController } from "./simple-move.js";
 import { openAsk } from "./ask-handoff.js";
@@ -402,7 +404,11 @@ export function renderSimpleHome(main, { a = api, openGuide, alive = () => true,
       // Today first, drawn by the layout of the person's look (work of the person's projects only), then My projects.
       // A counter opens `list` on this page.
       const model = homeModel(runs, pending, repos, projects, { list, safe, mine: mineItems });
-      return [ask, ...homeLayout(model, look(), { focus: "simple-today" }), ...projectsView(projects)];
+      const layout = currentLayout();
+      // the phase of each run, for the layouts that show the five stages
+      const phased = layout ? (runs ?? []).map((r) => ({ ...r, phaseKey: runPhase(r)?.key })) : [];
+      const todayNodes = layout ? [layoutHome(layout, model, { projects, runs: phased, focus: "simple-today" })] : homeLayout(model, look(), { focus: "simple-today" });
+      return [ask, ...todayNodes, ...projectsView(projects)];
     },
   });
   return done.then(

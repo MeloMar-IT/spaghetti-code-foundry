@@ -1,3 +1,7 @@
+import { layoutAdmin } from "./layout-screens.js";
+import { currentLayout } from "./layout-shell.js";
+import { repoActivity } from "./layout-activity.js";
+import { subnavFor } from "./ia.js";
 import { actorText, targetText, timeText } from "./audit.js";
 import { api } from "./api.js";
 import { tile } from "./dashboard.js";
@@ -79,6 +83,17 @@ const spendSub = (s) => (s.enforced === false ? "estimate at API prices · no li
 const table = (caption, heads, rows) => domTable(heads, rows, { caption, class: "compact" });
 
 /** The Overview page of Administration: what needs attention, on one page. `readOnly`: no Cancel run. Returns a cleanup. */
+/** The words of the problems card, from the stored findings. `f` is null when health could not be read. */
+export function problemsSummary(f) {
+  if (!f) return f === null ? { title: "Problems are not known", text: "The health check could not be read. Open Problems to look again." } : { title: "No open problems", text: "No findings are stored." };
+  if (f.unreadable) return { title: "Problems are not known", text: "The findings file cannot be read." };
+  return f.open > 0
+    ? { title: `${f.open} ${f.open === 1 ? "problem needs" : "problems need"} a look`, text: "Each problem shows what was found and what you can do next." }
+    : { title: "No open problems", text: `${f.total} stored findings, none open.` };
+}
+
+export { repoActivity };
+
 export async function renderOperations(main, { readOnly = false } = {}) {
   const mine = ++generation;
   const live = () => mine === generation && onPage();
@@ -90,7 +105,7 @@ export async function renderOperations(main, { readOnly = false } = {}) {
     if (live()) await load();
   };
 
-  const draw = ([health, stats, info, queue, watchers, providers, audit, gov]) => {
+  const draw = ([health, stats, info, queue, watchers, providers, audit, gov, repos, runs]) => {
     const f = ok(health) ? health.value?.monitorFindings : undefined;
     const findingsText = f?.unreadable ? "The findings file cannot be read." : f ? `${f.open} open of ${f.total} stored` : "No findings stored.";
     const q = ok(queue) ? queueSummary(queue.value) : null;
@@ -156,6 +171,38 @@ export async function renderOperations(main, { readOnly = false } = {}) {
         : h("p", { class: "muted" }, "No entries.")
       : notAvailable(audit);
 
+    // A layout shows its own summary first; every card of the current page follows it.
+    const layout = currentLayout();
+    document.body?.classList?.toggle("layout-has-tabs", !!layout);
+    const first = layout ? layoutAdmin(layout, {
+      tiles: [
+        { label: "Needs attention", value: ok(health) && !f?.unreadable ? f?.open ?? 0 : "—", note: "Review in Problems", href: "#/problems" },
+        { label: "Running", value: q ? q.running : "—", note: q ? `${q.waiting} waiting` : na, href: "#/runs" },
+        { label: "Spent today", value: lim.spend ? usd(lim.spend.spentToday) : "—", note: lim.spend ? spendSub(lim.spend) : na, href: "#/dashboard" },
+      ],
+      tabs: subnavFor("admin", "administration"),
+      rows: ok(repos) && ok(runs) ? repoActivity(repos.value, runs.value, timeAgo) : null,
+      problems: problemsSummary(ok(health) ? f : null),
+      controls: [
+        ["Access", "Administrator"],
+        ["Runs at the same time", q ? `${q.running} running of ${q.concurrency ?? "?"}` : na],
+        ["Waiting in the queue", q ? String(q.waiting) : na],
+        ["Watchers", w ? `${w.enabled} of ${w.total} enabled` : na],
+        ["Latest audit entry", ok(audit) && audit.value?.entries?.[0] ? String(audit.value.entries[0].action) : "None"],
+      ],
+    }) : null;
+    if (first) {
+      mount(main, first, h("div", { class: "layout-more dash-grid" },
+        card("Health", "card span-all", healthBody, null),
+        card("Providers", "card", providersBody, link("#/models", "Models")),
+        card("Queue", "card", queueBody, link("#/runs", "Runs")),
+        card("Watchers", "card", watchersBody, link("#/watchers", "Watchers")),
+        card("Limits", "card", limitsBody, h("p", {}, link("#/settings", "Settings"), " · ", link("#/users", "Users"))),
+        card("Load governor", "card span-all", ok(gov) ? governorBody(gov.value) : notAvailable(gov), link("#/settings", "Settings")),
+        card("Recent audit", "card span-all", auditBody, link("#/audit", "Audit"))));
+      return;
+    }
+
     mount(main, overviewPage({ head: head(), summary: tiles, sections: h("div", { class: "dash-grid" },
       card("Health", "card span-all", healthBody, null),
       card("Problems", "card", ok(health) ? h("p", {}, findingsText) : notAvailable(health), link("#/problems", "Problems")),
@@ -168,7 +215,9 @@ export async function renderOperations(main, { readOnly = false } = {}) {
   };
 
   const load = async () => {
-    const results = await Promise.allSettled([api.health(), api.stats(), api.info(), api.queue(), api.watchers(), api.providers(), api.audit(), api.governor()]);
+    const results = await Promise.allSettled([api.health(), api.stats(), api.info(), api.queue(), api.watchers(), api.providers(), api.audit(), api.governor(),
+      // read only for a layout that shows repositories and their last run
+      ...(currentLayout() ? [api.allRepos(), api.runs()] : [])]);
     if (!live()) return;
     draw(results);
   };
@@ -176,6 +225,7 @@ export async function renderOperations(main, { readOnly = false } = {}) {
   mount(main, head(), loadingState("Loading the overview", { rows: 6, shape: "cards" }));
   await load();
   return () => {
+    document.body?.classList?.remove("layout-has-tabs");
     if (generation === mine) generation++;
   };
 }

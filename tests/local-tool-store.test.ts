@@ -113,6 +113,10 @@ describe("localRepoEnv", () => {
     expect(localRepoEnv(NAME, on)).toEqual({ FACTORY_LOCAL_REPO_DIR: "/work/shop", FACTORY_LOCAL_PUSH: "yes" });
     expect(localRepoEnv(NAME, () => ({ url: "/work/shop", settings: {} }))).toEqual({ FACTORY_LOCAL_REPO_DIR: "/work/shop" });
   });
+
+  it("adds FACTORY_RELEASE_TAG only when the repository has a release_tag", () => {
+    expect(localRepoEnv(NAME, () => ({ url: "/work/shop", settings: { release_tag: "r-{date}" } }))).toEqual({ FACTORY_LOCAL_REPO_DIR: "/work/shop", FACTORY_RELEASE_TAG: "r-{date}" });
+  });
 });
 
 describe("repoPermission for a local repository", () => {

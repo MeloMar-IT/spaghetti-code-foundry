@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { accessSync, constants, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { AGENT_STDERR_KEEP, scanSplitter } from "./output-tail.js";
 import { runProcess, type ProcessMeter, type RunPriority } from "./process.js";
 import { timedOutError, type SlotWaitWatch } from "./slot-waits.js";
 
@@ -146,6 +147,20 @@ export interface ClaudeRunOptions {
   onTool?: (name: string, durationMs?: number) => void;
 }
 
+/** One refused tool call, in full (not cut for display). `gate` is a refusal of the image gate. */
+export interface CommandRefusal {
+  tool: string;
+  command: string;
+  source: "claude" | "gate";
+}
+export const MAX_REFUSALS = 200;
+export const MAX_REFUSAL_CHARS = 4000;
+/** The `security` subcommands that read or delete Keychain items (`delete-` is every delete). The wrapper in tools/agent-bin refuses the same ones. */
+export const KEYCHAIN_SUBCOMMANDS = ["dump-keychain", "find-generic-password", "find-internet-password", "delete-"] as const;
+export const KEYCHAIN_DENY_RULES: readonly string[] = ["security", "/usr/bin/security"].flatMap((bin) => KEYCHAIN_SUBCOMMANDS.map((s) => `Bash(${bin} ${s}*)`));
+/** Rules Claude always gets as denied. `Bash(git push*)` stays the first one. */
+export const SESSION_DENY_RULES: readonly string[] = ["Bash(git push*)", ...KEYCHAIN_DENY_RULES];
+
 export interface ClaudeRunResult {
   ok: boolean;
   output: string;
@@ -159,6 +174,8 @@ export interface ClaudeRunResult {
   error?: string;
   /** Tool calls Claude Code refused (at most 5), without intentional `git push`. */
   denied?: string[];
+  /** The refused tool calls in full (for the decision whether a refusal stopped the work). Never stored. */
+  refusals?: CommandRefusal[];
   /** Tool calls of the session and the time they took (whole ms). Absent when the program did not start. */
   tools?: ToolTimes;
   /** The largest input of one model turn (input + cache read + cache creation tokens). Absent without `usage` lines. */
@@ -265,8 +282,8 @@ export function buildClaudeArgs(o: ClaudeRunOptions): string[] {
   if (o.resumeSessionId) args.push("--resume", o.resumeSessionId);
   for (const dir of o.writableDirs ?? []) args.push("--add-dir", dir);
   if (o.maxBudgetUsd) args.push("--max-budget-usd", String(o.maxBudgetUsd));
-  // Pushing is a flow decision (shell steps + protected-branch hook), never Claude's.
-  args.push("--disallowedTools", "Bash(git push*)");
+  // Pushing is a flow decision (shell steps + protected-branch hook), never Claude's. Nor is reading or deleting Keychain items.
+  args.push("--disallowedTools", ...SESSION_DENY_RULES);
   const strict = o.isolated || Boolean(o.tools);
   if (o.noMcp || strict) args.push("--strict-mcp-config");
   if (strict) args.push("--setting-sources", "project,local", "--disable-slash-commands");
@@ -297,6 +314,25 @@ function isPush(tool: string, input: Record<string, unknown> = {}): boolean {
   return tool === "Bash" && typeof input.command === "string" && GIT_PUSH.test(input.command);
 }
 
+/** The refused calls in full: control characters (not newlines) cleaned, each at most MAX_REFUSAL_CHARS, no repeats, at most MAX_REFUSALS. */
+function refusalsOf(denials: Array<{ tool_name?: string; tool_input?: Record<string, unknown> }>): CommandRefusal[] {
+  const seen = new Set<string>();
+  const out: CommandRefusal[] = [];
+  for (const d of denials) {
+    const input = d.tool_input ?? {};
+    const hint = input.command ?? input.file_path ?? input.pattern ?? input.description;
+    // eslint-disable-next-line no-control-regex
+    const command = typeof hint === "string" ? hint.replace(/[\u0000-\u0009\u000b-\u001f\u007f]+/g, " ").trim().slice(0, MAX_REFUSAL_CHARS) : "";
+    if (!command) continue;
+    const key = `${d.tool_name}\u0000${command}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ tool: d.tool_name!, command, source: "claude" });
+    if (out.length >= MAX_REFUSALS) break;
+  }
+  return out;
+}
+
 const NO_CONVERSATION = /\bno conversation found\b/i;
 
 /** Did Claude answer that the session of `--resume` is not there? In stderr, or in the result event. */
@@ -313,6 +349,9 @@ export async function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
   // The last session id any event carried: a session that ran out of time has no result event, but can be continued.
   let sessionId: string | undefined;
   const meter = streamMeter({ onTool: o.onTool });
+  // Only the end of stderr is kept, so "no conversation found" is looked for while it arrives.
+  let lostInStderr = false;
+  const stderrCheck = scanSplitter((l) => void (lostInStderr ||= noConversation(l)));
 
   const spawned = await runProcess(bin, buildClaudeArgs(o), {
     cwd: o.cwd,
@@ -326,6 +365,10 @@ export async function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
     timeoutMs: o.timeoutMs,
     signal: o.signal,
     logFile: o.logFile,
+    keep: { stdout: 0, stderr: AGENT_STDERR_KEEP },
+    onText: (stream, text) => {
+      if (stream === "stderr") stderrCheck.write(text);
+    },
     onLine: (line) => {
       let ev: StreamEvent;
       try {
@@ -350,6 +393,7 @@ export async function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
     return { ok: false, output: "", error: msg };
   }
   const res = spawned.res;
+  stderrCheck.end();
   const measured = { ...meter.end(), ...(res.slotWait ? { slotWaitMs: res.slotWait.waitedMs } : {}) };
 
   if (res.aborted) return { ok: false, output: final?.result ?? "", error: "cancelled", ...measured };
@@ -360,18 +404,17 @@ export async function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
       ok: false,
       output: "",
       error: `claude exited with code ${res.exitCode} and no result. ${res.stderr.trim().slice(-500)}`,
-      ...(o.resumeSessionId && noConversation(res.stderr) ? { sessionLost: true } : {}),
+      ...(o.resumeSessionId && lostInStderr ? { sessionLost: true } : {}),
     };
   }
   const ok = !final.is_error && final.subtype === "success" && res.exitCode === 0;
-  const denied = [...new Set(
-    (Array.isArray(final.permission_denials) ? final.permission_denials : [])
-      .filter((d) => d && typeof d.tool_name === "string" && d.tool_name && !isPush(d.tool_name, d.tool_input))
-      .map((d) => describeToolUse(d.tool_name!, d.tool_input)),
-  )].slice(0, 5);
+  const kept = (Array.isArray(final.permission_denials) ? final.permission_denials : []).filter((d) => d && typeof d.tool_name === "string" && d.tool_name && !isPush(d.tool_name, d.tool_input));
+  const denied = [...new Set(kept.map((d) => describeToolUse(d.tool_name!, d.tool_input)))].slice(0, 5);
+  const refusals = refusalsOf(kept);
   return {
     ...measured,
     denied: denied.length ? denied : undefined,
+    ...(refusals.length ? { refusals } : {}),
     ok,
     output: final.result ?? "",
     sessionId: final.session_id,
@@ -382,6 +425,6 @@ export async function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
     cachedTokens: final.usage ? (final.usage.cache_read_input_tokens ?? 0) : undefined,
     // An API error comes back as is_error with subtype "success": show its message, not "success".
     error: ok ? undefined : final.subtype && final.subtype !== "success" ? `claude result: ${final.subtype}` : (final.result || "claude reported an error").slice(0, 300),
-    ...(!ok && o.resumeSessionId && noConversation(res.stderr, final) ? { sessionLost: true } : {}),
+    ...(!ok && o.resumeSessionId && (lostInStderr || noConversation("", final)) ? { sessionLost: true } : {}),
   };
 }

@@ -1,7 +1,7 @@
 import { isLocalRepoName } from "./auth/local-name.js";
 import { validGithubName } from "./auth/repo-url.js";
 import type { WatcherConfig } from "./config.js";
-import { explainError, isSignInStop, NO_AI_SIGN_IN, SIGN_IN_STEPS } from "./errors.js";
+import { explainError, isRestartStop, isSignInStop, matchesRule, NO_AI_SIGN_IN, RESTART_STOP_WHAT, SIGN_IN_STEPS } from "./errors.js";
 import { isIssueLimitStop, isProjectBudgetStop, isStoppedCancel, isTimeLimitStop, isUserBudgetStop, type RunSummary } from "./engine/state.js";
 import { classifyFailure, failureSummary, type FailureCause, type FailureSummary } from "./failure.js";
 import { parseWaitsFor } from "./queue/waits-for.js";
@@ -11,9 +11,9 @@ import { statusHelp, statusName } from "./words.js";
 export type NextKind =
   | "questions" | "planner_questions" | "approve_plan" | "approve_split" | "approval"
   | "dependency" | "one_at_a_time" | "area_lock" | "usage_limit" | "daily_budget" | "release"
-  | "failed" | "restart" | "watcher_error" | "monitor_stopped" | "monitor_needs_you" | "watcher_stale" | "closed_elsewhere"
+  | "failed" | "restart" | "watcher_error" | "monitor_stopped" | "monitor_needs_you" | "monitor_silent" | "watcher_stale" | "closed_elsewhere"
   | "running" | "queued" | "checking" | "starting" | "interrupted" | "cancelled" | "stopped" | "done"
-  | "red_base" | "superseded" | "bug_first" | "issue_closed" | "user_limit" | "project_limit" | "parked" | "epic" | "owner_action" | "chore_late" | "sign_in" | "home_changed";
+  | "red_base" | "superseded" | "bug_first" | "issue_closed" | "user_limit" | "project_limit" | "parked" | "epic" | "owner_action" | "chore_late" | "sign_in" | "capped" | "held_unknown" | "home_changed";
 
 /** Which limit holds a queued job; `sign_in`: the Foundry has no AI sign-in. */
 export type QueueLimit = "concurrent" | "per_day" | "budget" | "project" | "workspace" | "workspace_budget" | "install_budget" | "sign_in";
@@ -65,6 +65,9 @@ export interface NextStep {
   /** `monitor_needs_you`: the finding's evidence as plain lines, and its bug stories. `home_changed`: the changes. Never in `text`. */
   evidence?: string[];
   stories?: { issue: number; url?: string }[];
+  /** `monitor_needs_you`: the exact change a bug story would make, and the one action the item offers. Never in `text`. */
+  change?: string;
+  monitor?: MonitorAct;
   /** The last check of the issue on GitHub failed and nothing is stored. */
   issueUnchecked?: true;
   /** The flow of the run is gone: it cannot be resumed. */
@@ -83,6 +86,13 @@ export interface NextStep {
   final?: true;
   /** `usage_limit`: it waits for the AI sign-in. Your turn shows all of these as one item. */
   signIn?: true;
+}
+
+/** The one action of a monitor item, on a finding (named by its hash). `noTarget`: no repository is set, so it cannot be approved. */
+export interface MonitorAct {
+  finding: string;
+  act: "approve" | "try_again";
+  noTarget?: true;
 }
 
 /** The approval step of the daily release of a local project, and the title its record gets. */
@@ -171,6 +181,8 @@ export interface NextData {
   choreAt?: string;
   choreName?: "release" | "schedule run";
   choreWait?: ChoreWait;
+  /** `restart`: a queued job waits because the server drains before a restart. */
+  drain?: boolean;
   /** `user_limit`: which per-user limit holds the job. */
   userLimit?: QueueLimit;
   /** `sign_in`: how many runs wait for the sign-in. */
@@ -208,6 +220,8 @@ export interface NextData {
   ended?: boolean;
   /** `watcher_stale`: ISO time of the last finished check. */
   lastCheck?: string;
+  /** monitor_silent: why the monitor is off by choice; absent when it is on but silent. */
+  monitorOff?: "setting" | "watcher";
   /** `restart`: runs the server still waits for (without it the text is the one issue records use). */
   runsLeft?: number;
   /** `usage_limit`: the agent whose limit it is, e.g. "codex". */
@@ -226,6 +240,8 @@ export interface NextData {
   /** `monitor_needs_you`: the evidence lines and the bug stories of the finding. `home_changed`: the changes. */
   evidence?: string[];
   stories?: { issue: number; url?: string }[];
+  change?: string;
+  monitor?: MonitorAct;
   /** `home_changed`: one bounded sentence that names the repository and what changed, and the last run with changes. */
   homeSummary?: string;
   lastRun?: string;
@@ -325,7 +341,8 @@ function blockerClause(b: BlockerInfo): string {
     case "dependency": return "which waits for another story";
     case "red_base": return "which waits for the base branch";
     case "running": return "which is being worked on";
-    case "queued": case "one_at_a_time": case "starting": case "checking": return "which is queued";
+    case "queued": case "one_at_a_time": case "starting": case "checking": case "capped": return "which is queued";
+    case "held_unknown": return "which is held, reason unknown";
     case "area_lock": return "which waits for a code area";
     case "bug_first": return "which waits for a bug story";
     case "usage_limit": case "daily_budget": case "user_limit": case "project_limit": case "sign_in": return "which is paused by a limit";
@@ -384,6 +401,9 @@ function chain(bs: BlockerInfo[] | undefined, depth = 0): string {
 }
 
 const sentence = (why: string, say: string) => `${why} — ${say}.`;
+
+/** A `cancelled` run that the Foundry itself stopped for an update or a restart, and that goes on. */
+const restartStopped = (kind: NextKind, d: NextData): boolean => kind === "cancelled" && !d.ended && !d.retired && isRestartStop(d.reason);
 
 /**
  * The record for one reason. Pure: the caller passes in everything it knows.
@@ -661,17 +681,26 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       const factory = d.cause === "factory";
       limit = !!e.limit;
       const startOver = (!factory && e.startOver) || d.canResume === false || !!d.retired;
-      if (factory && d.forUser) {
+      const timed = factory ? undefined : d.failure?.timedOut;
+      const timedOut = !factory && (!!timed || !!e.timedOut);
+      const scanStop = !!d.failure?.scanStop;
+      if (scanStop) {
+        // The fixed sentence, for admins and users: no step output, hint or model text.
+        why = d.failure!.why.replace(/[.!?]+$/, "");
+      } else if (factory && d.forUser) {
         why = "The Foundry failed, not the code";
       } else if (factory) {
         const what = clean(d.what) || clean(d.reason);
         why = `The Foundry failed, not the code${what ? `: ${what}` : ""}`;
       } else {
         // A baseline stop has its own sentence (the failing tests); a model's sentence follows the step's name.
-        why = d.failure?.baseline ? d.failure.why.replace(/[.!?]+$/, "")
-          : d.failure?.byModel ? `${e.what}: ${d.failure.why.replace(/[.!?]+$/, "")}` : `${e.what}: ${e.why}`;
+        // A time-out has its own sentence too: the step that timed out and how long it worked.
+        const told = d.failure?.why.replace(/[.!?]+$/, "") ?? "";
+        why = timed ? `${timed.what}: ${lowerFirst(told)}`
+          : d.failure?.baseline ? told
+          : d.failure?.byModel ? `${e.what}: ${matchesRule(d.reason) ? lowerFirst(told) : told}` : `${e.what}: ${e.why}`;
         // A blocked command is only a hint for a code failure.
-        const hint = d.forUser || d.failure?.baseline ? "" : [clean(d.what), clean(d.fix)].filter(Boolean).join(", ");
+        const hint = d.forUser || d.failure?.baseline || timedOut ? "" : [clean(d.what), clean(d.fix)].filter(Boolean).join(", ");
         if (hint) why += ` (${hint})`;
       }
       let retry: string;
@@ -687,11 +716,20 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       // A retired run cannot be resumed: a fix that says "resume" would contradict "start a new run".
       const todo = factory ? (d.forUser ? "ask the administrator" : d.retired ? "" : clean(d.fix)) : lowerFirst(e.todo);
       say = todo ? `${todo}, ${retry}` : retry.replace(/^then /, "");
+      if (timedOut && !startOver) {
+        say = "resume the run on its page; it continues at the step that timed out";
+        w = runWhere ?? w;
+      }
       action = upperFirst(say);
       break;
     }
     case "restart": {
       who = "Foundry";
+      if (d.drain) {
+        why = "The server finishes its runs before it restarts";
+        say = "nothing to do, it starts after the restart";
+        break;
+      }
       if (d.restartWhy === "health") {
         const safely = "it restarts once no push, merge or release step runs";
         if (d.runsLeft !== undefined) {
@@ -736,9 +774,12 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
     }
     case "monitor_needs_you": {
       who = "Something is wrong";
-      why = `The monitor gave up after two bug stories: ${clean(d.reason) || "a problem it cannot fix"}`;
-      action = "Press Try again or mute the finding on the Watchers page";
-      say = "press Try again or mute the finding on the Watchers page";
+      const asked = d.monitor?.act === "approve";
+      why = `${asked ? "The monitor asks you first" : "The monitor gave up after two bug stories"}: ${clean(d.reason) || "a problem it cannot fix"}`;
+      if (!asked) action = "Press Try again or mute the finding on the Watchers page";
+      else if (d.monitor?.noTarget) action = "Set monitor.report_to on the Watchers page so the Foundry can make the bug story";
+      else action = "Press Approve to make the bug story, or mute the finding on the Watchers page";
+      say = lowerFirst(action);
       w = WATCHERS;
       break;
     }
@@ -749,6 +790,21 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       say = lowerFirst(action);
       // not base.runId: the item stays when that run is archived
       w = d.lastRun ? { label: "Run page", url: RUN_PAGE(d.lastRun) } : RUNS;
+      break;
+    }
+    case "monitor_silent": {
+      who = "Something is wrong";
+      const stopped = "so self-repair, SLO checks and CI watching do not run";
+      if (d.monitorOff === "setting") {
+        why = `The monitor is turned off (monitor.enabled), ${stopped}`;
+        action = "Turn the monitor on again on the Problems page";
+        w = { label: "Problems page", url: "#/problems" };
+      } else {
+        why = d.monitorOff ? `The monitor watcher is disabled, ${stopped}` : `The monitor has not finished a check since ${hhmm(d.lastCheck, d)}`;
+        action = d.monitorOff ? "Enable the monitor on the Watchers page" : "Press Check now on the monitor's page under Watchers, or restart the server";
+        w = WATCHERS;
+      }
+      say = lowerFirst(action);
       break;
     }
     case "watcher_stale": {
@@ -808,6 +864,15 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
     case "running":
       why = "It is being worked on"; say = "nothing to do, it continues by itself";
       break;
+    case "capped":
+      who = "Foundry";
+      why = "Fewer runs may work at the same time for now"; say = "nothing to do, it starts when the cap is lifted or a run ends";
+      break;
+    case "held_unknown":
+      who = "Something is wrong";
+      why = "Held, reason unknown"; say = "look at the queue on the Runs page"; action = "Look at the queue on the Runs page";
+      w = RUNS;
+      break;
     case "queued":
       why = "It is in the queue"; say = "nothing to do, it starts when a slot is free";
       break;
@@ -825,13 +890,16 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       else if (d.watched) say = "nothing to do, it resumes at the next check";
       else { who = "You"; action = "Resume the run on its page"; say = "resume the run on its page"; w = runWhere ?? where; }
       break;
-    case "cancelled":
+    case "cancelled": {
       why = "The run was cancelled";
+      const restarted = restartStopped(kind, d);
+      if (restarted) why = RESTART_STOP_WHAT;
       if (d.ended) { why = "The run was cancelled while it was stopped"; action = "Nothing — it was cancelled"; say = "nothing to do"; }
       else if (d.retired) { who = "You"; action = "Start a new run if you want it"; say = "start a new run if you want it"; w = runWhere ?? where; }
-      else if (d.watched) say = "nothing to do, it resumes at the next check";
+      else if (d.watched) say = restarted ? "nothing to do, it goes on after the restart" : "nothing to do, it resumes at the next check";
       else { who = "You"; action = "Resume the run on its page if you want it"; say = "resume the run on its page if you want it"; w = runWhere ?? where; }
       break;
+    }
     case "stopped":
       who = "You"; why = "The run stopped and needs attention";
       if (isIssueLimitStop(d.reason) && !d.retired) {
@@ -871,7 +939,7 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       break;
   }
 
-  const facts = { releaseAt: kind === "release" && !d.pr ? d.releaseAt : undefined, blockers: (d.blockers ?? []).map((b) => (b.repo ? refOf(b) : b.issue)), dropped: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.notPlanned).map(refOf) : undefined, unread: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.noSignIn).map(refOf) : undefined, factory: kind === "failed" && d.cause === "factory", user: d.forUser, redProblem: kind === "red_base" && !issue, ended: kind === "cancelled" && !!d.ended, limit, perDay: kind === "user_limit" && d.userLimit === "per_day", budget: kind === "user_limit" && (d.userLimit === "budget" || d.userLimit === "workspace_budget" || d.userLimit === "install_budget"), month: kind === "user_limit" && d.userLimit === "install_budget", workspace: kind === "user_limit" && /^workspace/.test(d.userLimit ?? ""),signIn, signedOut: kind === "usage_limit" && !d.unreachable && /signed out/.test(d.reason ?? ""), unreachable: kind === "usage_limit" && d.unreachable, develop: kind === "area_lock" && d.areaWait?.areas === "@develop" };
+  const facts = { ask: kind === "monitor_needs_you" && d.monitor?.act === "approve", releaseAt: kind === "release" && !d.pr ? d.releaseAt : undefined, blockers: (d.blockers ?? []).map((b) => (b.repo ? refOf(b) : b.issue)), dropped: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.notPlanned).map(refOf) : undefined, unread: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.noSignIn).map(refOf) : undefined, factory: kind === "failed" && d.cause === "factory", user: d.forUser, redProblem: kind === "red_base" && !issue, ended: kind === "cancelled" && !!d.ended, limit, perDay: kind === "user_limit" && d.userLimit === "per_day", budget: kind === "user_limit" && (d.userLimit === "budget" || d.userLimit === "workspace_budget" || d.userLimit === "install_budget"), month: kind === "user_limit" && d.userLimit === "install_budget", workspace: kind === "user_limit" && /^workspace/.test(d.userLimit ?? ""),signIn, signedOut: kind === "usage_limit" && !d.unreachable && /signed out/.test(d.reason ?? ""), unreachable: kind === "usage_limit" && d.unreachable, develop: kind === "area_lock" && d.areaWait?.areas === "@develop", restart: restartStopped(kind, d) };
   return {
     kind, status: statusName(kind, facts), help: statusHelp(kind, facts), who, why, action, where: w, until,
     repo: base.repo ?? "", user: "", issue, title: base.title ?? "", runId: base.runId,
@@ -889,6 +957,8 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
     ...(kind === "failed" && d.failure ? { failure: d.failure } : {}),
     ...((kind === "monitor_needs_you" || kind === "home_changed") && d.evidence?.length ? { evidence: d.evidence } : {}),
     ...(kind === "monitor_needs_you" && d.stories?.length ? { stories: d.stories } : {}),
+    ...(kind === "monitor_needs_you" && d.change ? { change: d.change } : {}),
+    ...(kind === "monitor_needs_you" && d.monitor ? { monitor: d.monitor } : {}),
   };
 }
 
@@ -991,9 +1061,21 @@ function stoppedStep(reason: string | undefined): string | undefined {
   return m?.[2];
 }
 
+/** What the scheduler knows about a queued job (from Scheduler.queue()). */
+export interface QueuedFacts { waitingFor?: string; behindPriority?: boolean; limit?: QueueLimit; capped?: boolean; draining?: boolean }
+
+/** Why a queued job waits: the drain, the run it waits for, a limit, a helper's cap, a bug story ahead, else a free slot. */
+export function queuedNext(q: QueuedFacts): { kind: NextKind; data: NextData } {
+  if (q.draining) return { kind: "restart", data: { drain: true } };
+  if (q.waitingFor) return { kind: "one_at_a_time", data: { blockingRun: q.waitingFor } };
+  if (q.limit) return { kind: "user_limit", data: { userLimit: q.limit } };
+  if (q.capped) return { kind: "capped", data: {} };
+  return { kind: q.behindPriority ? "bug_first" : "queued", data: {} };
+}
+
 export interface RunNextOptions extends NextData {
   /** Pending-job info from Scheduler.queue(). */
-  queued?: { waitingFor?: string; behindPriority?: boolean; limit?: QueueLimit };
+  queued?: QueuedFacts;
   title?: string;
 }
 
@@ -1009,7 +1091,7 @@ export function runNextStep(run: RunSummary, o: RunNextOptions = {}): NextStep {
   const make = (k: NextKind, extra: NextData = {}) => nextStep(k, base, { ...d, ...extra });
   const reason = run.reason ?? "";
 
-  if (o.queued) return o.queued.waitingFor ? make("one_at_a_time", { blockingRun: o.queued.waitingFor }) : o.queued.limit ? make("user_limit", { userLimit: o.queued.limit }) : make(o.queued.behindPriority ? "bug_first" : "queued");
+  if (o.queued) { const qn = queuedNext(o.queued); return make(qn.kind, qn.data); }
   if (o.superseded && run.status !== "running" && run.status !== "succeeded") return make("superseded");
   if (o.issueClosed && issue !== undefined && run.status !== "running" && run.status !== "succeeded" && !runClosedIssue(run, run.status === "failed")) return make("issue_closed", { issueUrl: o.issueUrl ?? gh });
   switch (run.status) {

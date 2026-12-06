@@ -5,6 +5,9 @@
 # 
 # clone → develop ahead of main? ─┬─ no → end
 #                                 └─ full tests (skipped when this exact code already passed them: reuse_test_results) + build on develop (limit verify_timeout_min, 180 min; the slot wait does not count)
+#                                    (the tests never run without a test slot: none after 90 min → postponed to the next daily run → end)
+#                                    → slow tests (T4, slow_test_cmd) when set and all passed, within the same time limit; a failure blocks the release
+#                                    → update rehearsal (rehearsal_cmd) when set and the checks passed; a failure stops the release (no pull request; an open one becomes a draft)
 #                                    → open / update the PR develop → main
 #                                    (lists and closes the merged issues; draft while red or not finished in time) → comment the checks
 #                                    → handoff (check the contract, then ready or draft)
@@ -21,10 +24,13 @@ vars:
   github_repo: owner/repo
   test_cmd: auto
   build_cmd: ""
+  slow_test_cmd: ""
+  rehearsal_cmd: ""
   develop_branch: develop
   main_branch: main
   verify_timeout_min: "180"
   reuse_test_results: yes
+  test_slots: "2"
 var_info:
   github_repo:
     set_by_run: true
@@ -35,6 +41,14 @@ var_info:
   build_cmd:
     label: Build command
     help: "The command that builds the project. Empty: no build."
+    kind: text
+  slow_test_cmd:
+    label: Slow test command
+    help: "Large and slow tests (T4) that run in the daily release check after the full tests, and in the nightly slow-tests run. They never run in stories. Empty or off: none. auto: only a slow_test_cmd pinned in .claude-factory/config.yaml."
+    kind: text
+  rehearsal_cmd:
+    label: Update rehearsal command
+    help: "Runs after the full tests pass, before the release pull request, e.g. npm ci && npm run test:large. Takes a test slot, has the check time limit. A failure stops the release: no pull request is opened or made ready; an open one becomes a draft. Empty or off: none."
     kind: text
   develop_branch:
     label: Develop branch
@@ -54,6 +68,11 @@ var_info:
     label: Reuse test results
     help: Skip a test run when the same code was already tested.
     kind: yes_no
+  test_slots:
+    label: Parallel test runs
+    help: How many test runs may run at the same time on this machine.
+    kind: number
+    min: 0
 steps:
   - id: clone
     type: shell
@@ -76,9 +95,11 @@ steps:
   - id: verify
     type: shell
     description: Full tests and build on develop
-    timeout_sec: 68400
+    timeout_sec: 90000
     run: |-
-      export FACTORY_TEST_SLOT_WAIT_SEC="${FACTORY_TEST_SLOT_WAIT_SEC:-300}"
+      export FACTORY_TEST_SLOT_WAIT_SEC="${FACTORY_TEST_SLOT_WAIT_SEC:-5400}"
+      export FACTORY_TEST_SLOT_STRICT=1
+      case "$FACTORY_VAR_TEST_SLOTS" in ""|*[!0-9]*|*[1-9]*) ;; *) export FACTORY_VAR_TEST_SLOTS=2; echo "test_slots 0: the release tests still take a test slot — using 2" ;; esac
       cmd="$FACTORY_VAR_TEST_CMD"; if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       whole() { case "$1" in ""|0*|*[!0-9]*) return 1 ;; esac; [ "${#1}" -le 6 ] && [ "$1" -le "$2" ]; }
       mins=180; v="$FACTORY_VAR_VERIFY_TIMEOUT_MIN"
@@ -90,25 +111,37 @@ steps:
       case "$w" in ""|*[!0-9]*) ;; *) if [ "${#w}" -gt 9 ] || [ "$w" -gt 21600 ]; then export FACTORY_TEST_SLOT_WAIT_SEC=21600; echo "the wait for a test slot is capped at 21600 s"; fi ;; esac
       track="{{run.dir}}/check.procs"; : > "$track"
       fmt() { if [ "$1" -lt 60 ]; then printf '%d s' "$1"; elif [ "$1" -lt 3600 ]; then printf '%d min' $(($1 / 60)); else printf '%d h %d min' $(($1 / 3600)) $(($1 % 3600 / 60)); fi; }
+      slow="$FACTORY_VAR_SLOW_TEST_CMD"; slowoff=""
+      case "$slow" in
+        ""|off|no|none) slow=""; slowoff="slow_test_cmd is empty or off" ;;
+        auto) slow=$("$FACTORY_TOOLS/detect-commands" slow); [ -n "$slow" ] || slowoff="slow_test_cmd is auto and .claude-factory/config.yaml pins none" ;;
+      esac
+      [ -n "$slow" ] || echo "slow tests (T4): off ($slowoff) — the release checks are the same as before"
       tree=""; if t=$(git rev-parse "HEAD^{tree}") && st=$(git status --porcelain) && [ -z "$st" ]; then tree="$t"; fi
       sha0=""; if [ -n "$tree" ]; then sha0=$(git rev-parse HEAD 2>/dev/null) || sha0=""; fi
-      hit=""; if [ "$FACTORY_VAR_REUSE_TEST_RESULTS" != no ] && [ -n "$tree" ] && [ -n "$cmd" ]; then
-        key=$(printf '%s\n%s\n' "$tree" "$cmd" | shasum | cut -c1-40); f="{{run.dir}}/../../tested-v2/$key"
-        if [ "${#key}" -eq 40 ] && [ -f "$f" ] && [ ! -L "$f" ]; then
-          line=$(head -c 200 "$f" 2>/dev/null | head -1)
-          hit=$(printf '%s\n' "$line" | sed -nE 's/^(run [A-Za-z0-9_-]{1,64}, [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z)(, tree [0-9a-f]{40})?$/\1/p')
-          case "$line" in *", tree "*) [ "$line" = "$hit, tree $tree" ] || hit="" ;; esac
-        fi
+      local_dir="{{run.dir}}/../../tested-v2"; rel_dir="${FACTORY_TESTED_DIR:-$local_dir}"
+      hit=""; promote=""; if [ "$FACTORY_VAR_REUSE_TEST_RESULTS" != no ] && [ -n "$tree" ] && [ -n "$cmd" ]; then
+        key=$(printf '%s\n%s\n' "$tree" "$cmd" | shasum | cut -c1-40)
+        if [ "${#key}" -eq 40 ]; then for f in "$rel_dir/$key" "$local_dir/$key"; do
+          [ -z "$hit" ] && [ -f "$f" ] && [ ! -L "$f" ] || continue
+          size=$(wc -c < "$f") && [ "$size" -le 200 ] || continue
+          count=$(awk 'END{print NR}' "$f") && [ "$count" -eq 1 ] || continue
+          line=$(cat "$f" 2>/dev/null) && printf '%s\n' "$line" | cmp -s - "$f" || continue
+          found=$(printf '%s\n' "$line" | sed -nE 's/^(run [A-Za-z0-9_-]{1,64}, [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z)(, (tree|checked) [0-9a-f]{40})?$/\1/p')
+          [ -n "$found" ] || continue
+          case "$line" in "$found") hit="$found" ;; "$found, tree $tree"|"$found, checked $tree") hit="$found"; promote=yes ;; esac
+        done; fi
       fi
       marker="{{run.dir}}/tests.marker"; touch "$marker"; ok=yes
-      timed=""; bnote=""; used=0
+      timed=""; bnote=""; used=0; t0=$(date +%s)
       if [ -n "$hit" ]; then echo "\$ $cmd"; echo "not run again: this exact code already passed these tests ($hit)"
+      [ -z "$FACTORY_TEST_SLOT_WAIT_DIR" ] || { echo reused >> "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs"; } 2>/dev/null || true
       else
       started="{{run.dir}}/tests.started"; rm -f "$started"; before=$(date +%s); timed=""; bnote=""; envnote=""
       if envout=$(FACTORY_ENV_STOP_FILE= node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd"); then
         [ -z "$envout" ] || printf '%s\n' "$envout"
         node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
-        FACTORY_TEST_SLOT_LIMIT_SEC="$limit" FACTORY_TEST_SLOT_STARTED_FILE="$started" FACTORY_TEST_SLOT_TRACK_FILE="$track" node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        FACTORY_TEST_SLOT_LIMIT_SEC="$limit" FACTORY_TEST_SLOT_STARTED_FILE="$started" FACTORY_TEST_SLOT_TRACK_FILE="$track" FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
         if ! envout=$(FACTORY_ENV_STOP_FILE= node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}"); then envnote=$(printf '%s\n' "$envout" | tail -n 1); ok=no; fi
         node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
       else code=1; : > "{{run.dir}}/tests.log"; envnote=$(printf '%s\n' "$envout" | tail -n 1); fi
@@ -117,8 +150,17 @@ steps:
       if [ "$code" -eq 124 ] && tail -n 1 "{{run.dir}}/tests.log" | grep -q "^test-slot: stopped after "; then timed=tests; fi
       t0=$(head -n 1 "$started" 2>/dev/null); case "$t0" in ""|*[!0-9]*) t0=$before ;; esac
       used=$(($(date +%s) - t0)); [ "$used" -ge 0 ] || used=0
+        last=$(tail -n 1 "{{run.dir}}/tests.log")
+        if [ "$code" -eq 75 ] && [ ! -s "$started" ] && printf '%s\n' "$last" | grep -q "^test-slot: .* — not running$"; then
+          n=$(printf '%s\n' "$last" | sed -n 's/.*no free .*slot after \([0-9][0-9]*\) s.*/\1/p')
+          echo "waited $(fmt "${n:-0}") for a test slot"
+          why=$(printf '%s\n' "$last" | sed -e 's/^test-slot: //' -e 's/ and FACTORY_TEST_SLOT_STRICT is set//' -e 's/ — not running$//')
+          echo "POSTPONED: the checks did not start — $why. No pull request is changed and nothing is recorded; the next daily check tries again."
+          exit 0
+        fi
+        if [ -s "$started" ]; then n=$(sed -n 's/^test-slot: got a slot after \([0-9][0-9]*\) s$/\1/p' "{{run.dir}}/tests.log" | head -n 1); echo "waited $(fmt "${n:-0}") for a test slot"; fi
       fi
-      record=no; if [ "$ok" = yes ] && [ -z "$hit" ] && [ -n "$tree" ] && [ -n "$cmd" ] && st=$(git status --porcelain) && [ -z "$st" ] && after_tree=$(git rev-parse "HEAD^{tree}") && [ "$after_tree" = "$tree" ]; then record=yes; fi
+      record=no; if [ "$ok" = yes ] && { [ -z "$hit" ] || [ "$promote" = yes ]; } && [ -n "$tree" ] && [ -n "$cmd" ] && st=$(git status --porcelain) && [ -z "$st" ] && after_tree=$(git rev-parse "HEAD^{tree}") && [ "$after_tree" = "$tree" ]; then record=yes; fi
       if [ -n "$FACTORY_VAR_BUILD_CMD" ]; then
         left=$((limit - used))
         if [ -n "$timed" ] || [ "$left" -le 0 ]; then bnote="not run (no time left)"; ok=no; [ -n "$timed" ] || timed=build
@@ -129,15 +171,112 @@ steps:
       fi
       if [ "$record" = yes ] && [ -z "$timed" ]; then
         key=$(printf '%s\n%s\n' "$tree" "$cmd" | shasum | cut -c1-40)
-        if [ "${#key}" -eq 40 ]; then { mkdir -p "{{run.dir}}/../../tested-v2" && printf 'run %s, %s, tree %s\n' "$FACTORY_RUN_ID" "$(date -u +%Y-%m-%dT%H:%MZ)" "$tree" > "{{run.dir}}/../../tested-v2/$key"; } 2>/dev/null || true; fi
+        by="$hit"; [ -n "$by" ] || by="run $FACTORY_RUN_ID, $(date -u +%Y-%m-%dT%H:%MZ)"
+        if [ "${#key}" -eq 40 ]; then dest="$rel_dir/$key"; part="$rel_dir/.tmp-$key-$$"
+          { mkdir -p "$rel_dir" && printf '%s, tree %s\n' "$by" "$tree" > "$part" && { [ ! -L "$dest" ] || rm -f "$dest"; } && [ ! -d "$dest" ] && mv -f "$part" "$dest"; } 2>/dev/null || rm -f "$part" 2>/dev/null || true
+        fi
       fi
-      { echo "### Checks on $FACTORY_VAR_DEVELOP_BRANCH"; echo '```'; echo "\$ $cmd"; if [ -n "$hit" ]; then echo "not run again: this exact code already passed these tests ($hit)"; else "$FACTORY_TOOLS/test-summary" "$marker"; fi
+      [ -n "$hit" ] || "$FACTORY_TOOLS/test-summary" "$marker" > "{{run.dir}}/tests.summary"
+      snote=""
+      if [ -z "$slow" ]; then :
+      elif [ "$ok" != yes ] || [ -n "$timed" ]; then snote="not run (the checks before it did not pass)"
+      else
+        left=$((limit - ($(date +%s) - t0)))
+        if [ "$left" -le 0 ]; then snote="not run (no time left)"; ok=no; timed=slow
+        else
+          sstarted="{{run.dir}}/slow.started"; slog="{{run.dir}}/slow-tests.log"; rm -f "$sstarted"; : > "$slog"; touch "{{run.dir}}/slow.marker"; senv=""
+          if envout=$(FACTORY_ENV_STOP_FILE= node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$slow"); then
+            [ -z "$envout" ] || printf '%s\n' "$envout"
+            FACTORY_TEST_SLOT_LIMIT_SEC="$left" FACTORY_TEST_SLOT_STARTED_FILE="$sstarted" FACTORY_TEST_SLOT_TRACK_FILE="$track" "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$slow" > "$slog" 2>&1; scode=$?
+            last=$(tail -n 1 "$slog")
+            if [ "$scode" -eq 75 ] && [ ! -s "$sstarted" ] && printf '%s\n' "$last" | grep -q "^test-slot: .* — not running$"; then
+              n=$(printf '%s\n' "$last" | sed -n 's/.*no free .*slot after \([0-9][0-9]*\) s.*/\1/p')
+              echo "waited $(fmt "${n:-0}") for a test slot"
+              why=$(printf '%s\n' "$last" | sed -e 's/^test-slot: //' -e 's/ and FACTORY_TEST_SLOT_STRICT is set//' -e 's/ — not running$//')
+              echo "POSTPONED: the slow tests did not start — $why. Nothing is changed; the next check tries again."
+              exit 0
+            fi
+            envout=$(FACTORY_ENV_STOP_FILE= node "$FACTORY_TOOLS/test-env" check "{{run.dir}}/slow.marker" "{{run.dir}}" slow-tests.log) || senv=$(printf '%s\n' "$envout" | tail -n 1)
+          else scode=1; senv=$(printf '%s\n' "$envout" | tail -n 1); fi
+          if [ "$scode" -eq 124 ] && tail -n 1 "$slog" | grep -q "^test-slot: stopped after "; then snote="stopped at the time limit"; ok=no; timed=slow
+          elif [ "$scode" -ne 0 ]; then snote="FAILED (exit $scode)"; ok=no
+          elif [ -n "$senv" ]; then snote="FAILED"; ok=no
+          else snote=ok; fi
+          [ -z "$senv" ] || snote="$snote — $senv"
+          [ "$snote" = ok ] || tail -n 30 "$slog" | sed 's/^/  | /'
+        fi
+      fi
+      { echo "### Checks on $FACTORY_VAR_DEVELOP_BRANCH"; echo '```'; echo "\$ $cmd"; if [ -n "$hit" ]; then echo "not run again: this exact code already passed these tests ($hit)"; else cat "{{run.dir}}/tests.summary"; fi
         [ -n "$envnote" ] && printf '%s\n' "$envnote"
         [ -n "$FACTORY_VAR_BUILD_CMD" ] && echo "\$ $FACTORY_VAR_BUILD_CMD → ${bnote:-$(grep -q "BUILD SUCCESSFUL" "{{run.dir}}/build.log" 2>/dev/null && echo ok || tail -1 "{{run.dir}}/build.log")}"
-        echo '```'; if [ -n "$timed" ]; then if [ "$timed" = tests ]; then what="the tests"; else what="the build"; fi; echo "⏱ **Checks did not finish in time** — the time limit of $(fmt "$limit") (verify_timeout_min) ran out before $what finished, so they were stopped. The wait for a test slot does not count. Marked as draft; see the run log."; elif [ "$ok" != yes ]; then echo "⚠ **Checks failed** — marked as draft until they pass. See the run log for details."; fi; } > "{{run.dir}}/checks.md"
+        [ -n "$slow" ] && echo "\$ $slow → $snote (slow tests, T4)"
+        echo '```'; if [ -n "$timed" ]; then case "$timed" in tests) what="the tests" ;; slow) what="the slow tests" ;; *) what="the build" ;; esac; echo "⏱ **Checks did not finish in time** — the time limit of $(fmt "$limit") (verify_timeout_min) ran out before $what finished, so they were stopped. The wait for a test slot does not count. Marked as draft; see the run log."; elif [ "$ok" != yes ]; then echo "⚠ **Checks failed** — marked as draft until they pass. See the run log for details."; fi; } > "{{run.dir}}/checks.md"
       cat "{{run.dir}}/checks.md"
       if [ "$ok" = yes ] && [ -z "$timed" ] && [ -n "$sha0" ] && { [ -n "$hit" ] || [ "$record" = yes ]; } && now=$(git rev-parse HEAD 2>/dev/null) && [ "$now" = "$sha0" ]; then echo "TESTED: $sha0"; fi
       echo "CHECKS: $ok"
+    routes:
+      - if: "^POSTPONED:"
+        goto: end
+  - id: rehearsal
+    type: shell
+    description: The update rehearsal (rehearsal_cmd) after green checks; a failure stops the release
+    timeout_sec: 68400
+    routes:
+      - if: "^POSTPONED:"
+        goto: end
+      - if: "^REHEARSAL: failed\\s*$"
+        goto: rehearsal_failed
+    run: |-
+      r="$FACTORY_VAR_REHEARSAL_CMD"
+      case "$r" in ""|off|no|none) echo "update rehearsal: off (rehearsal_cmd is empty) — the release goes on as before"; exit 0 ;; esac
+      if printf '%s\n' "$FACTORY_OUT_VERIFY" | grep -q "^CHECKS: no"; then echo "update rehearsal: not run (the checks failed, so the pull request is a draft anyway)"; exit 0; fi
+      export FACTORY_TEST_SLOT_WAIT_SEC="${FACTORY_TEST_SLOT_WAIT_SEC:-5400}"
+      export FACTORY_TEST_SLOT_STRICT=1
+      case "$FACTORY_VAR_TEST_SLOTS" in ""|*[!0-9]*|*[1-9]*) ;; *) export FACTORY_VAR_TEST_SLOTS=2; echo "test_slots 0: the update rehearsal still takes a test slot — using 2" ;; esac
+      whole() { case "$1" in ""|0*|*[!0-9]*) return 1 ;; esac; [ "${#1}" -le 6 ] && [ "$1" -le "$2" ]; }
+      mins=180; v="$FACTORY_VAR_VERIFY_TIMEOUT_MIN"
+      if [ -n "$v" ]; then if whole "$v" 720; then mins=$v; else printf 'verify_timeout_min "%s" is not a whole number from 1 to 720 — using 180\n' "$v"; fi; fi
+      limit=$((mins * 60))
+      v="$FACTORY_CHECK_LIMIT_SEC"
+      if [ -n "$v" ]; then if whole "$v" 43200; then limit=$v; else printf 'FACTORY_CHECK_LIMIT_SEC "%s" is not a whole number from 1 to 43200 — ignored\n' "$v"; fi; fi
+      w="$FACTORY_TEST_SLOT_WAIT_SEC"
+      case "$w" in ""|*[!0-9]*) ;; *) if [ "${#w}" -gt 9 ] || [ "$w" -gt 21600 ]; then export FACTORY_TEST_SLOT_WAIT_SEC=21600; echo "the wait for a test slot is capped at 21600 s"; fi ;; esac
+      track="{{run.dir}}/check.procs"; : > "$track"
+      fmt() { if [ "$1" -lt 60 ]; then printf '%d s' "$1"; elif [ "$1" -lt 3600 ]; then printf '%d min' $(($1 / 60)); else printf '%d h %d min' $(($1 / 3600)) $(($1 % 3600 / 60)); fi; }
+      d="{{run.dir}}/rehearsal"; mkdir -p "$d"; rm -f "$d/tests.started"; : > "$d/tests.log"; touch "$d/tests.marker"
+      FACTORY_TEST_SLOT_LIMIT_SEC="$limit" FACTORY_TEST_SLOT_STARTED_FILE="$d/tests.started" FACTORY_TEST_SLOT_TRACK_FILE="$track" "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$r" > "$d/tests.log" 2>&1; code=$?
+      last=$(tail -n 1 "$d/tests.log")
+      if [ "$code" -eq 75 ] && [ ! -s "$d/tests.started" ] && printf '%s\n' "$last" | grep -q "^test-slot: .* — not running$"; then
+        n=$(printf '%s\n' "$last" | sed -n 's/.*no free .*slot after \([0-9][0-9]*\) s.*/\1/p')
+        echo "waited $(fmt "${n:-0}") for a test slot"
+        why=$(printf '%s\n' "$last" | sed -e 's/^test-slot: //' -e 's/ and FACTORY_TEST_SLOT_STRICT is set//' -e 's/ — not running$//')
+        echo "POSTPONED: the update rehearsal did not start — $why. No pull request is changed; the next daily check tries again."
+        exit 0
+      fi
+      if [ -s "$d/tests.started" ]; then n=$(sed -n 's/^test-slot: got a slot after \([0-9][0-9]*\) s$/\1/p' "$d/tests.log" | head -n 1); echo "waited $(fmt "${n:-0}") for a test slot"; fi
+      if [ "$code" -eq 0 ]; then echo "update rehearsal: passed"; echo "REHEARSAL: passed"; exit 0; fi
+      flag=""
+      if [ "$code" -eq 124 ] && tail -n 1 "$d/tests.log" | grep -q "^test-slot: stopped after "; then echo "update rehearsal: stopped at the time limit of $(fmt "$limit") (verify_timeout_min)"; flag=--unfinished; else echo "update rehearsal: FAILED (exit $code)"; fi
+      node "$FACTORY_TOOLS/failing-tests.mjs" summary "$d/tests.marker" "$d" $flag || true
+      echo "REHEARSAL: failed"
+  - id: rehearsal_failed
+    type: shell
+    repo_access: true
+    jump_only: true
+    timeout_sec: 1800
+    description: "The update rehearsal failed: stop the release, and make an open release pull request a draft"
+    run: |-
+      dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"
+      printf '%s\n' "$FACTORY_OUT_REHEARSAL" | grep '^| ' || true
+      case "$FACTORY_VAR_GITHUB_REPO" in local:*) ;; *)
+      pr=$(node "$FACTORY_TOOLS/story" pr-list --head "$dev" --base "$main" \
+        | node -e 'let d="";process.stdin.on("data",(c)=>(d+=c)).on("end",()=>{const p=JSON.parse(d||"[]").find((x)=>x.headRefName===process.argv[1]&&x.state==="OPEN");process.stdout.write(p?String(p.number):"")})' "$dev")
+        if [ -n "$pr" ]; then
+          if node "$FACTORY_TOOLS/story" pr-ready "$pr" --undo >/dev/null 2>&1; then echo "the open release pull request #$pr is now a draft"; else echo "could not mark the open release pull request #$pr as a draft"; fi
+        fi ;;
+      esac
+      echo "The update rehearsal failed, so the release stopped: no pull request was opened or made ready. Fix it on $dev; the next daily check runs it again."
+      exit 1
   - id: release_pr
     type: shell
     repo_access: true
@@ -228,25 +367,26 @@ steps:
     run: |-
       loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes; [ -n "$FACTORY_LOCAL_REPO_DIR" ] || { echo "the folder of this local project is not known to the Foundry"; exit 1; } ;; esac
       [ "$loc" = yes ] || { echo "this step is only for a local project"; exit 1; }
-      dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"; day=$(date +%Y-%m-%d); rd="{{run.dir}}"
+      dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"; rd="{{run.dir}}"
       sha=$(cat "$rd/final-sha" 2>/dev/null); case "$sha" in ""|*[!0-9a-f]*) echo "the tested commit is not known; the next daily check asks again"; exit 1 ;; esac
-      old=$(cat "$rd/final-tag" 2>/dev/null); case "$old" in release-*) git tag -d "$old" >/dev/null 2>&1 ;; *) old="" ;; esac
+      old=$(cat "$rd/final-tag" 2>/dev/null); case "$old" in ""|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*) old="" ;; *) git update-ref -d "refs/tags/$old" >/dev/null 2>&1 ;; esac
       git reset -q --hard && git clean -qfd
       git fetch -q --force --tags origin || { echo "could not read your folder (git fetch failed)"; exit 1; }
-      pick() { t="release-$day"; i=2; while git rev-parse -q --verify "refs/tags/$t" >/dev/null 2>&1; do t="release-$day-$i"; i=$((i + 1)); done; echo "$t"; }
+      pick() { tag=$(node "$FACTORY_TOOLS/release-tag" next) && [ -n "$tag" ] || { echo "could not choose the name of the tag (see above)"; exit 1; }; }
+      keep() { printf '%s\n' "$tag" > "$rd/final-tag.tmp" && mv -f "$rd/final-tag.tmp" "$rd/final-tag" || { echo "could not keep the name of the tag; resume this run to try again"; exit 1; }; }
       git checkout -q -B "$main" "refs/remotes/origin/$main" || { echo "could not check out $main"; exit 1; }
       if git merge-base --is-ancestor "$sha" "refs/remotes/origin/$main"; then
         mc=$(git rev-list --first-parent --parents "refs/remotes/origin/$main" | awk -v s="$sha" '$3 == s { print $1; exit }')
         [ -n "$mc" ] || mc="$sha"
         tag="$old"
         if [ -n "$tag" ] && git rev-parse -q --verify "refs/tags/$tag" >/dev/null 2>&1 && [ "$(git rev-parse "refs/tags/$tag^{commit}")" != "$mc" ]; then tag=""; fi
-        [ -n "$tag" ] || tag=$(pick)
-        printf '%s\n' "$tag" > "$rd/final-tag"
+        [ -n "$tag" ] || pick
+        keep
         git rev-parse -q --verify "refs/tags/$tag" >/dev/null 2>&1 || git tag -a "$tag" -m "Release $tag" "$mc" || { echo "could not make the tag $tag"; exit 1; }
         echo "$main already holds the tested $dev commit; making sure the tag $tag is in your folder"
       else
-        tag=$(pick)
-        printf '%s\n' "$tag" > "$rd/final-tag"
+        pick
+        keep
         if ! git merge --no-ff --no-edit -m "Release $tag: $dev into $main" "$sha" >/dev/null 2>&1; then
           git merge --abort >/dev/null 2>&1; echo "$dev cannot be merged into $main without a conflict, so nothing was changed. Bring $main into $dev and fix it there; the next daily check asks again."; exit 1
         fi

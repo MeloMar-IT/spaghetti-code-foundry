@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { ReadOptions } from "../engine/workspace-read.js";
 import { subjectPage } from "../help/actions.js";
 import { aboutOf } from "../help/contract.js";
 import { GUARD_MAX, GuardError, guardExcerpt, type GuardOptions } from "../help/guard.js";
@@ -8,9 +9,11 @@ import { sinceMs } from "../since-date.js";
 import { runsFor } from "./api-runs.js";
 import { currentAccount, runWithNext } from "./help-context.js";
 import { STATE_EXCERPT_MAX, stateId } from "./help-evidence.js";
+import { storyAboutOf } from "./help-story-actions.js";
 import { githubStatusTool } from "./help-github-status.js";
 import { issuePullsTool, issueTool, type GithubToolOptions } from "./help-github.js";
 import { NOT_FOUND, failingTests, stepLog } from "./help-log-tools.js";
+import { workspaceLook } from "./help-workspace.js";
 import { nextFor, ownRecord } from "./next.js";
 import { authorize, findRule } from "./permissions.js";
 import type { RunFilter } from "./run-filter.js";
@@ -22,7 +25,8 @@ import { runInScope } from "./workspace-scope.js";
  * Carries out the look-ups of Ask Foundry (`help/tools.ts`). It has no rules of its own: each look-up asks the
  * permission table for the `GET` call that reads the same thing, reads through the reader of that call with its owner
  * check, for the account as it is now, and keeps a short list of plain fields in a user's words (also for an
- * administrator: no cost, model, folder or owner). Nothing is written.
+ * administrator: no cost, model, folder or owner). Nothing is written. The look-ups in the workspace of a run are in
+ * `help-workspace.ts`.
  */
 
 export { NOT_FOUND };
@@ -121,7 +125,11 @@ async function showRun(ctx: ApiContext, asker: Asker, id: string, guard: GuardOp
     ...line("nextStatus", next?.status), ...line("nextWho", next?.who), ...line("nextWhy", next?.why),
     ...(steps.length ? ["steps, newest first:", ...steps.map((h) => `- ${v(h.id)} (visit ${h.visit}, step ${h.i}): ${h.ok ? "succeeded" : "failed"}${h.error ? ` · ${v(h.error)}` : ""}`)] : ["steps: none recorded"]),
   ].join("\n");
-  const about = ctx.scheduler.ownerOf(id) === asker.id ? aboutOf({ kind: "run", id }) : undefined;
+  const mine = ctx.scheduler.ownerOf(id) === asker.id ? aboutOf({ kind: "run", id }) : undefined;
+  // the story of the run, only when the guard leaves its repository and number as they are
+  const { github_repo: repo, issue } = run.vars;
+  const story = repo !== undefined && issue !== undefined && v(repo) === repo && v(issue) === issue ? storyAboutOf(ctx, asker, { repo, issue }) : undefined;
+  const about = [...(mine ? [mine] : []), ...(story ? [story] : [])];
   const source: Source = {
     id: stateId("run", id),
     kind: "state",
@@ -130,13 +138,13 @@ async function showRun(ctx: ApiContext, asker: Asker, id: string, guard: GuardOp
     observedAt,
     subject: { kind: "run", id },
     excerpt: text.length > STATE_EXCERPT_MAX ? `${text.slice(0, STATE_EXCERPT_MAX - 2)} …` : text,
-    ...(about ? { about } : {}),
+    ...(about.length ? { about: about.length === 1 ? about[0] : about } : {}),
   };
   return { note: `Read the run: its status is ${v(run.status)}.`, sources: [source] };
 }
 
 /** The look-ups of this server. A `GuardError` goes on to the caller: then nothing more may be sent. */
-export function helpTools(ctx: ApiContext, options: GithubToolOptions = {}): ToolRunner {
+export function helpTools(ctx: ApiContext, options: GithubToolOptions & ReadOptions = {}): ToolRunner {
   const run = (asker: Asker, call: ToolCall, guard: GuardOptions): Promise<ToolResult> => {
     switch (call.tool) {
       case "list_runs":
@@ -153,6 +161,11 @@ export function helpTools(ctx: ApiContext, options: GithubToolOptions = {}): Too
         return issuePullsTool(ctx, asker, call.args, guard, options);
       case "github_status":
         return githubStatusTool(guard, options);
+      case "workspace_status":
+      case "workspace_diff":
+      case "workspace_log":
+      case "read_file":
+        return workspaceLook(ctx, asker, call, guard, options);
     }
   };
   return async (asker, call) => {

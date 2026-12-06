@@ -2,6 +2,8 @@ import type { NextKind } from "./next-step.js";
 
 /** What the glossary fills in from a record. */
 export interface WordFacts {
+  /** `monitor_needs_you`: the finding asks first and waits for an approval. */
+  ask?: boolean;
   /** Label of the schedule watcher's release, e.g. "17:00" (a release without a pull request). */
   releaseAt?: string;
   /** Issue numbers a dependency waits for; "owner/name#12" for an issue of another repository. */
@@ -34,6 +36,8 @@ export interface WordFacts {
   month?: boolean;
   /** `cancelled`: cancelled while stopped, so nothing continues the run. */
   ended?: boolean;
+  /** `cancelled`: the Foundry stopped the run for an update or a restart. */
+  restart?: boolean;
   /** `area_lock`: the run waits for the develop branch (its merge turn), not for a code area. */
   develop?: boolean;
 }
@@ -146,12 +150,16 @@ const GLOSSARY: Record<NextKind, Words> = {
   checking: { status: "checking for questions", help: "The Foundry reads the new issues and looks for questions only you can answer. Nothing to do — an issue without questions starts after the check." },
   starting: { status: "starting soon", help: "Nothing is in the way, it only waits for the watcher's next check. Nothing to do — it starts by itself." },
   bug_first: { status: "waiting — a bug story goes first", help: "A story with a bug label is repaired before other work. Nothing to do — it goes on by itself after that." },
+  capped: { status: "waiting — fewer runs at once for now", help: "A helper lowered the number of runs at the same time for a while, because the machine is busy or a usage limit is near. Nothing to do — it starts by itself when the cap is lifted." },
+  held_unknown: { status: "held, reason unknown", help: "The Foundry keeps it back, but no known reason applies: no bug story, lock, limit, cap or restart. The monitor reports it — look at the queue on the Runs page." },
   queued: { status: "queued", help: "It waits in the queue until a run finishes. Nothing to do — it starts by itself." },
   running: { status: "working", help: "The Foundry is working on it right now. Nothing to do — you can follow it on the run page." },
   interrupted: { status: "interrupted", help: "The run was cut off, for example by a restart of the server. A watched issue, and a chore, CI, pull request, release-build or pre-check run that a watcher started, resumes by itself at the next check; any other run you resume on its page." },
   cancelled: {
-    status: (f) => (f.ended ? "cancelled — nothing to do" : "cancelled"),
-    help: (f) => (f.ended
+    status: (f) => (f.ended ? "cancelled — nothing to do" : f.restart ? "stopped for an update or a restart" : "cancelled"),
+    help: (f) => (f.restart
+      ? "The Foundry stopped the run to install an update or to restart. A watched issue goes on by itself after the restart, any other run you resume on its page if it did not go on."
+      : f.ended
       ? "Someone cancelled the run while it was stopped, so nothing continues it. Nothing to do — resume it on its page if you still want the work."
       : "Someone cancelled the run. A watched issue resumes by itself at the next check, any other run you resume on its page if you still want it."),
   },
@@ -169,7 +177,13 @@ const GLOSSARY: Record<NextKind, Words> = {
   },
   watcher_error: { status: "watcher error", help: "The watcher could not do its check, so its issues do not move. Look at the error on the Watchers page and fix the cause, it then tries again at the next check." },
   monitor_stopped: { status: "bug stories stopped", help: "The monitor stopped making bug stories, because many new problems appeared at once or its fixes kept failing. Look at what went wrong, then switch bug stories on again on the Watchers page." },
-  monitor_needs_you: { status: "waiting for you — two fixes did not work", help: "The monitor made two bug stories for this problem and it is still there, so it makes no third. Press Try again to let it try once more, or mute the finding, on the Watchers page." },
+  monitor_silent: { status: "monitor not running", help: "The monitor is off or has not finished a check for 2 hours. Self-repair, SLO checks and CI watching do not run until it works again." },
+  monitor_needs_you: {
+    status: (f) => (f.ask ? "waiting for you — approve a change" : "waiting for you — two fixes did not work"),
+    help: (f) => f.ask
+      ? "The monitor found a problem it does not fix alone. Read the change it would make, then press Approve to make the bug story, or mute the finding on the Watchers page."
+      : "The monitor made two bug stories for this problem and it is still there, so it makes no third. Press Try again to let it try once more, or mute the finding, on the Watchers page.",
+  },
   home_changed: { status: "waiting for you — tests changed this computer", help: "Tests of this repository changed the home folder or the Keychain in three runs in a row. Make the tests use a temporary home folder and a fake Keychain; a run that changes nothing removes the item." },
   watcher_stale: { status: "watcher silent", help: "The watcher has not finished a check for a long time, so its issues do not move. Press Check now on the Watchers page." },
   closed_elsewhere: { status: "closed on GitHub, run still busy", help: "The issue was closed on GitHub, but its run is still working and nothing was changed. Cancel the run on its page if the work is no longer wanted." },

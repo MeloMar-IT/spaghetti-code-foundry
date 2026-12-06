@@ -368,7 +368,7 @@ function checkContract(text, sigText, key) {
 // same commit. tests/delivery-validate-events.test.ts builds a valid event for every type and enum value and fails if not.
 
 /** The newest event version this script reads. A higher version is refused, so a validator that falls behind stops delivery. */
-const EVIDENCE_EVENT_VERSION = 11;
+const EVIDENCE_EVENT_VERSION = 13;
 const EVENTS_MAX = 256 * 1024 * 1024;
 const ARTIFACT_KINDS = ["log", "transcript", "diff", "flow", "skill-lock", "test-report", "other"];
 const STEP_TYPES = ["claude", "shell", "approval", "parallel", "flow"];
@@ -430,7 +430,9 @@ const DATETIME = new RegExp(`^${DATE_SOURCE}T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5
 // Predicate builders. Each schema is a function (value) => boolean. Lookups of input names use Object.hasOwn, never a bare index.
 const any = () => true;
 const re = (rx) => (v) => typeof v === "string" && rx.test(v);
-const AUTONOMY_LEVELS = ["observe", "plan-only", "guarded-write", "delivery-handoff"];
+const RELIABILITY_VERDICTS = ["none", "ok", "missing", "cannot-check", "incomplete"];
+const RELIABILITY_RESULTS = ["pending", "passed", "failed", "not-run", "no-slot", "timeout", "no-proof"];
+const AUTONOMY_LEVELS =["observe", "plan-only", "guarded-write", "delivery-handoff"];
 const oneOf = (list) => (v) => typeof v === "string" && list.includes(v);
 const int = (min = -Infinity) => (v) => Number.isSafeInteger(v) && v >= min;
 const bool = (v) => typeof v === "boolean";
@@ -492,7 +494,16 @@ const event = (shape) =>
     type: any,
     ...shape,
   });
-const stepEnd = { step, model: opt(model), exitCode: opt(int()), durationMs: int(0), artifacts: arr(artifactRef), test: opt(testResult) };
+const leftovers = obj({ stopped: int(1), programs: arr(re(/^[A-Za-z0-9._+-]{1,64}$/), 10) });
+const riskyName = re(/^[a-z0-9][a-z0-9-]{0,39}$/);
+const riskyPath = re(/^[A-Za-z0-9_./@+-]{1,200}$/);
+const reliability = obj({
+  verdict: oneOf(RELIABILITY_VERDICTS),
+  report: bool,
+  areas: arr(obj({ name: riskyName, paths: arr(riskyPath, 150) }), 30),
+  tests: arr(obj({ file: riskyPath, areas: arr(riskyName, 30), result: oneOf(RELIABILITY_RESULTS) }), 600),
+});
+const stepEnd = { step, model: opt(model), exitCode: opt(int()), durationMs: int(0), artifacts: arr(artifactRef), test: opt(testResult), leftovers: opt(leftovers), reliability: opt(reliability) };
 const EVENT_TYPES = {
   "run.created": event({ flow: flowIdentity, by: actor, localTest: opt((v) => v === true) }),
   "run.autonomy": event({ level: oneOf(AUTONOMY_LEVELS), repository: opt(oneOf(AUTONOMY_LEVELS)), flow: oneOf(AUTONOMY_LEVELS), resumed: opt((v) => v === true) }),
@@ -588,7 +599,7 @@ function eventRules(e) {
 }
 const isEvent = both(union("type", EVENT_TYPES), eventRules);
 
-/** parseEvidenceEvent: the version is read and upgraded (EVENT_MIGRATIONS 1→2→…→11 only set the version), then the schema holds. */
+/** parseEvidenceEvent: the version is read and upgraded (EVENT_MIGRATIONS 1→2→…→13 only set the version), then the schema holds. */
 function readEvent(raw) {
   const v = raw.version;
   if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > EVIDENCE_EVENT_VERSION) return false;

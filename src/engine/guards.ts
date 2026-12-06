@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isLocalRepoName } from "../auth/local-name.js";
@@ -257,6 +258,8 @@ export const SIGN_IN_SENTENCES: readonly string[] = [
   KEY_NOT_READY, APP_UNREACHABLE_RUN, APP_RATE_LIMIT_RUN, APP_FAILED_RUN, APP_TOKEN_EXPIRED, SIGN_IN_NOT_REMOVED, NO_COMMIT_IDENTITY,
 ];
 
+const RATE_LIMITED = /rate limit|abuse detection/i;
+
 /** What git and ssh say when a host does not accept a deploy key (or the key has no access). Narrower than classifyGit: test output must not match. */
 const KEY_REFUSED = /Permission denied \(publickey|ERROR: Permission to .* denied|Repository not found|Write access to repository not granted|key you are authenticating with has been marked as read only/i;
 
@@ -264,7 +267,35 @@ const KEY_REFUSED = /Permission denied \(publickey|ERROR: Permission to .* denie
 export const keyRefused = (output: string): boolean => KEY_REFUSED.test(output);
 
 /** Did a command fail because GitHub refused the token? A rate limit is not a refusal. */
-export const tokenRefused = (output: string): boolean => TOKEN_REFUSED.test(output) && !/rate limit|abuse detection/i.test(output);
+export const tokenRefused = (output: string): boolean => TOKEN_REFUSED.test(output) && !RATE_LIMITED.test(output);
+
+/** A check of output that comes line by line: the same answer as the check of the whole text (no pattern goes over a line end). */
+export interface LineScan {
+  line(l: string): void;
+  found(): boolean;
+}
+
+/** `keyRefused`, line by line. */
+export const keyRefusedScan = (): LineScan => {
+  let refused = false;
+  return {
+    line: (l) => void (refused ||= keyRefused(l)),
+    found: () => refused,
+  };
+};
+
+/** `tokenRefused`, line by line. */
+export const tokenRefusedScan = (): LineScan => {
+  let refused = false;
+  let limited = false;
+  return {
+    line: (l) => {
+      refused ||= TOKEN_REFUSED.test(l);
+      limited ||= RATE_LIMITED.test(l);
+    },
+    found: () => refused && !limited,
+  };
+};
 
 /**
  * Output kept for the last step of the question round (tools/refine-round-check): a full checked `impact` answer is about
@@ -369,8 +400,24 @@ export async function identityEnv(config: Config): Promise<Record<string, string
 export const TOOLS_DIR = join(dirname(fileURLToPath(import.meta.url)), "../../tools");
 
 /**
+ * The installed folders of the runtime dependencies that the compiled code of the tools loads (tools/flow-check).
+ * Resolved as node does it, so a hoisted install works; one that is not found is left out.
+ */
+export function toolDependencyDirs(): { name: string; dir: string }[] {
+  const require = createRequire(import.meta.url);
+  return ["yaml", "zod"].flatMap((name) => {
+    try {
+      return [{ name, dir: dirname(require.resolve(`${name}/package.json`)) }];
+    } catch {
+      return [];
+    }
+  });
+}
+
+/**
  * The compiled code the tools load (tools/story imports ../dist/…, and node reads ../package.json for the module type).
- * In the container the tools sit at /factory-tools, so the same relative layout is /dist and /package.json.
+ * In the container the tools sit at /factory-tools, so the same relative layout is /dist, /package.json and
+ * /node_modules/<name>.
  * A file that is not there is not mounted: Docker would create an empty folder on the host in its place.
  */
 export function toolsMounts(): string[] {
@@ -379,6 +426,7 @@ export function toolsMounts(): string[] {
     [TOOLS_DIR, "/factory-tools"],
     [join(root, "dist"), "/dist"],
     [join(root, "package.json"), "/package.json"],
+    ...toolDependencyDirs().map(({ name, dir }): [string, string] => [dir, `/node_modules/${name}`]),
   ];
   return pairs.filter(([host], i) => i === 0 || existsSync(host)).flatMap(([host, target]) => ["-v", `${host}:${target}:ro`]);
 }

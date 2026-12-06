@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ActionGrants, GRANT_TTL_MS, GRANTS_MAX, GRANTS_PER_OWNER, grantsOf, type GrantBinding } from "../src/help/grants.js";
+import { ActionGrants, GRANT_TTL_MS, GRANTS_MAX, GRANTS_PER_OWNER, grantsOf, textDigest, type GrantBinding } from "../src/help/grants.js";
 
 const bind = (over: Partial<GrantBinding> = {}): GrantBinding => ({ owner: "ann", conversation: "c1", message: "m1", index: 0, ...over });
 const grant = (over: Partial<GrantBinding> = {}) => ({ ...bind(over), action: "cancel-run", about: { kind: "run" as const, id: "r1" }, version: "v1" });
@@ -48,6 +48,27 @@ describe("action grants", () => {
     expect(g.peek(a.token)).toBeUndefined();
     expect(g.peek(b.token)).toBeDefined();
     expect(g.size).toBe(1);
+  });
+
+  it("binds the picked step, and keeps one token per reply action", () => {
+    const g = new ActionGrants();
+    const a = g.issue(grant({ step: "a" }));
+    const b = g.issue(grant({ step: "b" }));
+    expect(g.peek(a.token)).toBeUndefined();
+    expect(g.size).toBe(1);
+    expect(g.take(b.token, bind({ step: "a" }))).toEqual({ ok: false, reason: "mismatch" });
+    expect(g.take(b.token, bind({ step: "b" }))).toEqual({ ok: false, reason: "unknown" });
+    expect(g.take(g.issue(grant({ step: "b" })).token, bind())).toEqual({ ok: false, reason: "mismatch" });
+    expect(g.take(g.issue(grant({ step: "b" })).token, bind({ step: "b" })).ok).toBe(true);
+  });
+
+  it("binds the digest of the asker's text", () => {
+    const g = new ActionGrants();
+    const made = () => g.issue(grant({ textDigest: textDigest("hint") })).token;
+    expect(g.take(made(), bind())).toEqual({ ok: false, reason: "mismatch" });
+    expect(g.take(made(), bind({ textDigest: textDigest("other") }))).toEqual({ ok: false, reason: "mismatch" });
+    expect(g.take(made(), bind({ textDigest: textDigest("hint") })).ok).toBe(true);
+    expect(textDigest("hint")).toMatch(/^[0-9a-f]{64}$/);
   });
 
   it("peek does not burn; take burns on success and on a mismatch", () => {

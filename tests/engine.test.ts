@@ -648,6 +648,13 @@ steps:
   });
 });
 
+describe("the folder of release records", () => {
+  it("is given to shell steps as FACTORY_TESTED_DIR, next to self-update.json", async () => {
+    const s = await start(`name: t\nworkspace: inplace\nsteps:\n  - {id: a, type: shell, run: 'printf %s "$FACTORY_TESTED_DIR"'}\n`);
+    expect(s.history[0]!.output.trim()).toBe(join(process.env.FACTORY_HOME!, "tested-v2"));
+  });
+});
+
 describe("schema", () => {
   it("validates new step types", () => {
     expect(() => parseFlow("name: t\nsteps:\n  - {id: p, type: parallel, steps: [a, nope]}\n  - {id: a, type: shell, run: x}")).toThrow(/unknown step "nope"/);
@@ -716,6 +723,8 @@ steps:
     if (existsSync(resolve("dist/stories/store.js"))) expect(mounts).toContain(`${resolve("dist")}:/dist:ro`);
     if (existsSync(resolve("package.json"))) expect(mounts).toContain(`${resolve("package.json")}:/package.json:ro`);
     expect(mounts).toContain(`${TOOLS_DIR}:/factory-tools:ro`);
+    // dist loads yaml and zod from /node_modules (tools/flow-check).
+    for (const name of ["yaml", "zod"]) expect(mounts.some((m) => m.endsWith(`/node_modules/${name}:/node_modules/${name}:ro`)), name).toBe(true);
   });
 
   it("notify commands get both names", async () => {
@@ -810,12 +819,14 @@ steps:
     expect(p).not.toContain("exit code");
 
     // The longest advice for a watched issue with a long reference still ends whole.
-    const rec = nextStep("failed", {}, { watched: true, failedLabel: "factory:failed", reason: 'step "a" failed: timed out' });
+    const rec = nextStep("failed", {}, { watched: true, failedLabel: "factory:failed", reason: 'step "a" exceeded max_visits (3)' });
     expect(rec.text.endsWith("to continue at the failed step.")).toBe(true);
-    const longRef = { ...s, state: stopAt, task: "t".repeat(400), status: "failed", reason: 'step "a" failed: timed out', vars: { github_repo: "acme/" + "r".repeat(30), issue: "7" } } as typeof s;
-    const lr = await messageFor(longRef);
-    expect(lr.length).toBeLessThanOrEqual(300);
-    expect(lr.endsWith("resume the run on its page.")).toBe(true);
+    for (const [reason, end] of [['step "a" exceeded max_visits (3)', "resume the run on its page."], ['step "a" failed: timed out', "it continues at the step that timed out."]] as const) {
+      const longRef = { ...s, state: stopAt, task: "t".repeat(400), status: "failed", reason, vars: { github_repo: "acme/" + "r".repeat(30), issue: "7" } } as typeof s;
+      const lr = await messageFor(longRef);
+      expect(lr.length).toBeLessThanOrEqual(300);
+      expect(lr.endsWith(end)).toBe(true);
+    }
   });
 
   it("notifyRun does not post to Slack, but still runs the command", async () => {
@@ -873,13 +884,14 @@ describe("the failure note", () => {
     expect(readFileSync(liveLogFile(s.runDir), "utf8")).toContain("✎ why it failed: the tests still fail after the fixes");
   });
 
-  it("is followed by the classification when the model says environment", async () => {
+  it("does not change the kind a fixed rule gives, when the model says environment", async () => {
     process.env.FAKE_EXPLAIN = "KIND: environment\nWHY: Java is not installed";
     const s = await start(FAIL);
-    expect(classifyFailure(s)).toMatchObject({ cause: "factory", what: "Java is not installed" });
+    expect(classifyFailure(s)).toEqual({ cause: "code" });
     const n = runNextStep(s);
-    expect(n.cause).toBe("factory");
-    expect(n.failure).toMatchObject({ byModel: true, why: "Java is not installed." });
+    expect(n.cause).toBe("code");
+    expect(n.why).toBe("The step a failed: its command ended with an error");
+    expect(n.failure?.byModel).toBeUndefined();
   });
 
   it("saves the failed state before the model call, so a crash in it keeps the failure", async () => {

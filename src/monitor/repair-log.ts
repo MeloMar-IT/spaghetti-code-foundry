@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { cleanLine } from "../errors.js";
 import { FACTORY_HOME } from "../flow/load.js";
 import { appendCapped } from "./guard.js";
+import { countRepair, repairStateFile } from "./repair-state.js";
 import { isRepairClass, isRepairName, REPAIRS, type RepairClass, type RepairName } from "./repairs.js";
 
 /**
@@ -20,11 +21,15 @@ export interface RepairInput {
   result: RepairResult;
   /** Names one occurrence of the repair. Only a hash of it is stored. */
   key: string;
+  /** Names the thing being repaired, the same for every occurrence. Only a hash of it is stored. */
+  subject?: string;
 }
 
 export interface RepairEntry extends RepairInput {
   at: string;
   class: RepairClass;
+  /** Set when the repair state could not take this occurrence: the monitor counts it at its next check. */
+  uncounted?: true;
 }
 
 export interface RepairOptions {
@@ -72,12 +77,25 @@ function alreadyWritten(file: string, key: string, result: RepairResult): boolea
   return false;
 }
 
+/** The hash of a repair subject, as the repair log and the repair state store it. */
+export const subjectHash = (s: string): string => hash(s);
+const hash = (s: string): string => createHash("sha256").update(s).digest("hex").slice(0, 16);
+
+/** True when this occurrence is in the log now, written earlier or just now. Never throws. */
+export function repairRecorded(r: RepairInput, o: RepairOptions = {}): boolean {
+  try {
+    return alreadyWritten(o.file ?? repairFile(), hash(r.key), r.result);
+  } catch {
+    return false;
+  }
+}
+
 /** Writes one line. False when nothing was written (unknown name, repeated report, or the file cannot be written). Never throws. */
 export function recordRepair(r: RepairInput, o: RepairOptions = {}): boolean {
   try {
     if (!isRepairName(r.repair) || (r.result !== "done" && r.result !== "failed")) return false;
     const file = o.file ?? repairFile();
-    const key = createHash("sha256").update(r.key).digest("hex").slice(0, 16);
+    const key = hash(r.key);
     const seen = `${file}|${key}|${r.result}`;
     if (written.has(seen) || alreadyWritten(file, key, r.result)) {
       written.add(seen);
@@ -91,8 +109,13 @@ export function recordRepair(r: RepairInput, o: RepairOptions = {}): boolean {
       where: cleanLine(r.where).slice(0, 100),
       result: r.result,
       key,
+      ...(r.subject ? { subject: hash(r.subject) } : {}),
     };
-    const ok = appendCapped(file, JSON.stringify(entry) + "\n", {
+    // Counted in the repair state first. A line the state could not take is flagged, so the monitor counts it at its next check.
+    const counted = entry.subject === undefined
+      || countRepair(repairStateFile(dirname(file)), { at: entry.at, repair: entry.repair, what: entry.what, where: entry.where, result: entry.result, subject: entry.subject, key }, o.onError);
+    const line: RepairEntry = counted ? entry : { ...entry, uncounted: true };
+    const ok = appendCapped(file, JSON.stringify(line) + "\n", {
       older: olderRepairFile(file), lock: join(dirname(file), "monitor-repairs.lock"),
       maxBytes: o.maxBytes ?? MAX_REPAIR_BYTES, label: "the repair log", onError: o.onError,
     });
@@ -115,7 +138,10 @@ function parseEntry(line: string): RepairEntry | undefined {
     const e = JSON.parse(line) as RepairEntry;
     const ok = typeof e.at === "string" && !Number.isNaN(Date.parse(e.at)) && isRepairName(e.repair) && isRepairClass(e.class)
       && typeof e.what === "string" && typeof e.where === "string" && (e.result === "done" || e.result === "failed") && typeof e.key === "string";
-    return ok ? e : undefined;
+    if (!ok) return undefined;
+    // A subject that is not a hash is dropped; the line stays.
+    if (e.subject !== undefined && !(typeof e.subject === "string" && /^[0-9a-f]{16}$/.test(e.subject))) delete e.subject;
+    return e;
   } catch {
     return undefined;
   }
@@ -156,14 +182,36 @@ export function retryRepair(r: { runId: string; repo: string; issue: string; ste
     where: r.repo,
     result: started ? "done" : "failed",
     key: `retry|${r.runId}|${r.attempt}|${r.at}`,
+    subject: `retry|${r.repo}|${r.issue}`,
   };
 }
 
-export const bugStoryMade = (r: { detector: string; repo: string; issue: number }): RepairInput => ({
+/** The detectors were run again because a measure stood still and no detector reported it (blind.ts). `done`: the second run covers it or the measure moved. */
+export const rerunDetectorsRepair = (r: { measure: string; at: string }, result: RepairResult): RepairInput => ({
+  repair: "rerun-detectors",
+  what: result === "done" ? `the monitor ran its detectors again: ${r.measure} is covered or moves again` : `the monitor ran its detectors again: ${r.measure} still stands still and no detector reports it`,
+  where: "src/monitor/blind.ts",
+  result,
+  key: `monitor-blind|${r.measure}|${r.at}`,
+  subject: `monitor-blind|${r.measure}`,
+});
+
+export const bugStoryMade =(r: { detector: string; repo: string; issue: number }): RepairInput => ({
   repair: "bug-story", what: `bug story #${r.issue} made for ${r.detector}`, where: r.repo, result: "done", key: `bug-story|${r.repo}|${r.issue}`,
 });
 
-export const bugStoryFixFailed = (r: { detector: string; fingerprint: string; repo?: string; issue: number; count: number; at?: string }): RepairInput => ({
+interface CiStory { repo: string; workflow: number; name: string; issue: number }
+const ciSubject = (r: CiStory) => `ci|${r.repo}|${r.workflow}`;
+
+export const ciStoryMade = (r: CiStory): RepairInput => ({
+  repair: "ci-bug-story", what: `bug story #${r.issue} made for the red GitHub CI workflow ${r.name}`, where: r.repo, result: "done", key: `ci-story|${r.repo}|${r.issue}`, subject: ciSubject(r),
+});
+
+export const ciStoryClosed = (r: CiStory): RepairInput => ({
+  repair: "ci-bug-story", what: `bug story #${r.issue} closed: GitHub CI workflow ${r.name} is green again`, where: r.repo, result: "done", key: `ci-green|${r.repo}|${r.issue}`, subject: ciSubject(r),
+});
+
+export const bugStoryFixFailed =(r: { detector: string; fingerprint: string; repo?: string; issue: number; count: number; at?: string }): RepairInput => ({
   repair: "bug-story",
   what: `the fix of bug story #${r.issue} for ${r.detector} failed (${r.count} ${r.count === 1 ? "time" : "times"})`,
   where: r.repo ?? HERE,
@@ -175,23 +223,26 @@ interface Demotion { kind: string; id: string; name: string; detector: string; f
 const component = (r: Demotion) => `${r.kind === "flows" ? "flow" : "repository"} ${r.name}`;
 const demotionKey = (r: Demotion) => `autonomy|${r.kind}|${r.id}|${r.fingerprint}|${r.at}`;
 
+const demotionSubject = (r: Demotion) => `autonomy|${r.kind}|${r.id}`;
+
 export const autonomyLowered = (r: Demotion & { from: string; to: string }): RepairInput => ({
-  repair: "lower-autonomy", what: `autonomy of the ${component(r)} lowered from ${r.from} to ${r.to} (finding: ${r.detector})`, where: r.name, result: "done", key: demotionKey(r),
+  repair: "lower-autonomy", what: `autonomy of the ${component(r)} lowered from ${r.from} to ${r.to} (finding: ${r.detector})`, where: r.name, result: "done", key: demotionKey(r), subject: demotionSubject(r),
 });
 
 export const autonomyRefused = (r: Demotion): RepairInput => ({
-  repair: "lower-autonomy", what: `autonomy of the ${component(r)} could not be lowered (finding: ${r.detector})`, where: r.name, result: "failed", key: demotionKey(r),
+  repair: "lower-autonomy", what: `autonomy of the ${component(r)} could not be lowered (finding: ${r.detector})`, where: r.name, result: "failed", key: demotionKey(r), subject: demotionSubject(r),
 });
 
 interface ServiceStart { name: string; restarts: number; at: string }
 const serviceKey = (r: ServiceStart) => `service|${r.name}|${r.restarts}|${r.at}`;
+const serviceSubject = (r: ServiceStart) => `service|${r.name}`;
 
 export const serviceStarted = (r: ServiceStart): RepairInput => ({
-  repair: "start-service", what: `managed service ${r.name} started again after it stopped`, where: HERE, result: "done", key: serviceKey(r),
+  repair: "start-service", what: `managed service ${r.name} started again after it stopped`, where: HERE, result: "done", key: serviceKey(r), subject: serviceSubject(r),
 });
 
 export const serviceNotStarted = (r: ServiceStart): RepairInput => ({
-  repair: "start-service", what: `managed service ${r.name} could not be started again`, where: HERE, result: "failed", key: serviceKey(r),
+  repair: "start-service", what: `managed service ${r.name} could not be started again`, where: HERE, result: "failed", key: serviceKey(r), subject: serviceSubject(r),
 });
 
 export function safeRestartRepair(restart: { why: "new_version" | "data_folder" | "settings" | "health"; since: string } | undefined, at: string): RepairInput {
@@ -208,12 +259,22 @@ export const memoryRestartRepair = (r: { at: string; limitMb: number }): RepairI
   repair: "memory-restart", what: `server restarted because its memory stayed above ${r.limitMb} MB`, where: HERE, result: "done", key: `memory|${r.at}`,
 });
 
+/** A self-update ran failed test files alone and marked these as load-sensitive; `passed`: the tests then counted as passed. */
+export const loadSensitiveRetry = (r: { commit: string; files: string[]; at: string }, passed: boolean): RepairInput => ({
+  repair: "retry-load-sensitive-test",
+  what: `self-update to ${r.commit.slice(0, 7)}: the tests ${passed ? "count as passed" : "still failed"}; passed alone (load-sensitive): ${r.files.join(", ")}`,
+  where: HERE,
+  result: passed ? "done" : "failed",
+  key: `load-test|${r.commit}|${r.at}`,
+});
+
 export const wedgedServerRestart = (r: { at: string }, result: RepairResult): RepairInput => ({
   repair: "restart-wedged-server",
   what: result === "done" ? "the watchdog restarted the stalled server" : "the watchdog could not restart the stalled server",
   where: HERE,
   result,
   key: `wedged|${r.at}`,
+  subject: "wedged",
 });
 
 export const labelCorrected = (r: { repo: string; issue: number; label: string | undefined; runId: string; at: string }, result: RepairResult): RepairInput => ({
@@ -222,12 +283,19 @@ export const labelCorrected = (r: { repo: string; issue: number; label: string |
   where: r.repo,
   result,
   key: `label|${r.repo}|${r.issue}|${r.runId}|${r.label ?? ""}|${r.at}`,
+  subject: `label|${r.repo}|${r.issue}`,
 });
 
 /** `dependency` is "#12" or "owner/name#12". One story and dependency is one occurrence. */
 export const dependencyCountedDone = (r: { repo: string; issue: number; dependency: string }): RepairInput => ({
   repair: "completed-dependency", what: `dependency ${r.dependency} of #${r.issue} is closed and counted as done`, where: r.repo, result: "done",
   key: `dependency|${r.repo}|${r.issue}|${r.dependency.toLowerCase()}`,
+});
+
+/** A dependency that could not be read but was closed when last seen. One story and dependency is one occurrence. */
+export const unreadDependencyCountedDone = (r: { repo: string; issue: number; dependency: string; seen: string }): RepairInput => ({
+  repair: "unread-dependency", what: `dependency ${r.dependency} of #${r.issue} could not be read; counted as done because it was closed when last seen (${r.seen.slice(0, 10)})`,
+  where: r.repo, result: "done", key: `unread-dependency|${r.repo}|${r.issue}|${r.dependency.toLowerCase()}`,
 });
 
 /**
@@ -246,5 +314,75 @@ export function hotfixMergeRepair(r: { hotfix: string | undefined; stepId: strin
     where: r.vars.github_repo || HERE,
     result: pushed ? "done" : "failed",
     key: `hotfix|${r.runId}|${r.stepId}|${r.visit}|${r.at}`,
+    subject: `hotfix|${r.vars.github_repo || HERE}|${r.vars.issue || r.runId}`,
+  };
+}
+
+/**
+ * The entry for a `push_feature` step of a run that replaced test values (tools/secret-scan `--fix-tests`), read from the
+ * state file it left in the run folder. The rewrite is the repair, so it is logged as done even when the push that follows
+ * fails for another reason (the history was changed locally). A push the scan still stops is failed. Only counts are taken
+ * from the file. After a stop, a later success is the owner's work: no second line. One key per run: one line per result.
+ */
+export function testValuesRepair(r: { stepId: string; ok: boolean; output: string; history: { id: string; ok: boolean; output?: string }[]; runDir: string; runId: string; vars: Record<string, string> }): RepairInput | undefined {
+  if (r.stepId !== "push_feature") return undefined;
+  const stopped = (o: string | undefined) => /^PUSH_SCAN_STOP:/m.test(o ?? "");
+  if (r.ok && r.history.some((h) => h.id === r.stepId && !h.ok && stopped(h.output))) return undefined;
+  let state: { values?: unknown; files?: unknown };
+  try {
+    state = JSON.parse(readFileSync(join(r.runDir, "push-scan-fix.json"), "utf8")) as typeof state;
+  } catch {
+    return undefined;
+  }
+  const { values, files } = state ?? {};
+  if (typeof values !== "number" || typeof files !== "number") return undefined;
+  const issue = r.vars.issue ? ` of #${r.vars.issue}` : "";
+  const base = { repair: "test-values-faked" as const, where: r.vars.github_repo || HERE, key: `test-values|${r.runId}`, subject: `test-values|${r.runId}` };
+  if (r.ok || !stopped(r.output)) {
+    const done = `fake values put in ${files} test file(s)${issue} after the push scan blocked it (${values} value(s))`;
+    return { ...base, what: r.ok ? done : `${done}; the push did not finish, the run goes on from there`, result: "done" };
+  }
+  return { ...base, what: `the push${issue} is still blocked by the scan after fake values were put in test files`, result: "failed" };
+}
+
+/**
+ * The entry for the check after a conflict agent that ended without a result (`check_merge`, `check_merge_back`): a pass
+ * (MERGE_CHECKED) is done, a stop with files left (MERGE_LEFT) is failed. The text holds no file names.
+ */
+export function conflictTreeRepair(r: { stepId: string; ok: boolean; output: string; runId: string; visit: number; at: string; vars: Record<string, string> }): RepairInput | undefined {
+  if (r.stepId !== "check_merge" && r.stepId !== "check_merge_back") return undefined;
+  const clean = r.ok && /^MERGE_CHECKED:/m.test(r.output);
+  const left = !r.ok && /^MERGE_LEFT:/m.test(r.output);
+  if (!clean && !left) return undefined;
+  const issue = r.vars.issue ? ` (#${r.vars.issue})` : "";
+  return {
+    repair: clean ? "conflict-tree-clean" : "conflict-tree-left",
+    what: clean
+      ? `the conflict agent ended without a result; the merge${issue} was clean, is committed and goes to the tests`
+      : `the conflict agent ended without a result and conflicts are left${issue}; the run stopped`,
+    where: r.vars.github_repo || HERE,
+    result: clean ? "done" : "failed",
+    key: `conflict-tree|${r.runId}|${r.stepId}|${r.visit}|${r.at}`,
+    subject: `conflict-tree|${r.vars.github_repo || HERE}|${r.vars.issue || r.runId}`,
+  };
+}
+
+/**
+ * The entry for a gitflow run that lost the race for develop: a `wait_quiet_develop` that stopped the run is failed; a
+ * later `push_develop` that landed the work is done (it prints DEVELOP_LANDED only after such a stop).
+ */
+export function developLoopRepair(r: { stepId: string; ok: boolean; output: string; runId: string; visit: number; at: string; vars: Record<string, string> }): RepairInput | undefined {
+  const stopped = r.stepId === "wait_quiet_develop" && !r.ok && /^DEVELOP_KEPT_MOVING:/m.test(r.output);
+  const landed = r.stepId === "push_develop" && r.ok && /^DEVELOP_LANDED:/m.test(r.output);
+  if (!stopped && !landed) return undefined;
+  const dev = r.vars.develop_branch || "develop";
+  const issue = r.vars.issue ? ` (#${r.vars.issue})` : "";
+  return {
+    repair: "develop-kept-moving",
+    what: stopped ? `${dev} kept moving; the work is kept on the feature branch${issue}` : `${dev} is quiet again: the work${issue} landed after it kept moving`,
+    where: r.vars.github_repo || HERE,
+    result: stopped ? "failed" : "done",
+    key: `develop-moving|${r.runId}|${r.stepId}|${r.visit}|${r.at}`,
+    subject: `develop-moving|${r.vars.github_repo || HERE}|${r.vars.issue || r.runId}`,
   };
 }

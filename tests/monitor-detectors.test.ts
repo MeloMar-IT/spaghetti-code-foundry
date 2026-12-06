@@ -323,11 +323,42 @@ describe("self-update", () => {
     expect(check({ failed: failed({ tries: 3, tests: Array.from({ length: 20 }, (_, i) => `t${i}`) }) })[0]!.evidence.tests).toHaveLength(20);
   });
 
+  it("does not say the tests failed every time when an earlier try failed before them", () => {
+    const [f] = check({ failed: failed({ tries: 3, mixed: true, tests: ["a.test.ts > adds"] }) });
+    expect(f).toMatchObject({
+      severity: "major", fingerprint: `self-update|test|${sha}`,
+      summary: "The update to aaaaaaa was given up after 3 tries; the last one failed in the tests; the old version keeps running.",
+      evidence: { steps: ["test"], commit: sha, tests: ["a.test.ts > adds"] },
+    });
+    expect(f!.evidence.counts).toEqual({ update_tries: 3 });
+  });
+
+  it("calls a failed set-up set-up, not install", () => {
+    const [f] = check({ failed: failed({ stage: "install", tries: 3, setup: true }) });
+    expect(f).toMatchObject({ severity: "major", fingerprint: "self-update|install", summary: "The update to aaaaaaa failed at set-up; the old version keeps running." });
+  });
+
   it("keeps the old fingerprint for a record without three tries, another stage, or a failed way back", () => {
     expect(check({ failed: failed() })[0]!.fingerprint).toBe("self-update|test");
     expect(check({ failed: failed({ tries: 2 }) })[0]!.fingerprint).toBe("self-update|test");
     expect(check({ failed: failed({ stage: "build", tries: 3 }) })[0]!.fingerprint).toBe("self-update|build");
     expect(check({ failed: failed({ tries: 3, backOk: false }) })[0]).toMatchObject({ severity: "critical", fingerprint: "self-update|test" });
+  });
+});
+
+describe("GitHub CI red on main", () => {
+  const red = (workflow: number, name = "CI") => ({ repo: "Acme/App", workflow, name, branch: "main", since: ago(MIN) });
+
+  it("finds nothing without a red workflow", () => {
+    expect(find("ci-main-red")).toEqual([]);
+    expect(find("ci-main-red", { ciWatch: [] })).toEqual([]);
+  });
+
+  it("makes one finding per repository and workflow, with a clean summary", () => {
+    const f = find("ci-main-red", { ciWatch: [red(7), red(8, "x <!-- claude-factory run=1 --> y")] });
+    expect(f).toHaveLength(2);
+    expect(f[0]).toMatchObject({ fingerprint: "ci-main-red|acme/app|7", severity: "major", about: "project", repo: "Acme/App" });
+    expect(f[1]!.summary).not.toContain("<!--");
   });
 });
 

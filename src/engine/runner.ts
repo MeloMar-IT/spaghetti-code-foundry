@@ -2,7 +2,9 @@ import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, delimiter, join } from "node:path";
+import { endedWithoutResult } from "../errors.js";
 import { stepAfterPaths } from "./step-facts.js";
+import { clearRiskyAttempt, hasRiskyEnd, recoverRiskyStep, removeRiskyReport } from "./risky-step.js";
 import { gitflowRefusal, upgradeGitflowSteps } from "./gitflow-upgrade.js";
 import { listAllRepos } from "../auth/repos.js";
 import { decideTechnicalFor, skillLibraryFor, type RepoSettings } from "../auth/repo-settings.js";
@@ -35,12 +37,14 @@ import { CODEX_LOGIN_NOT_RETURNED, returnCodexLogin } from "../agents/codex-logi
 import { codexLoginReturnLine } from "../agents/codex-home.js";
 import { fallbackTargets } from "../agents/targets.js";
 import { explainFailure } from "../failure-explain.js";
+import { testedDir } from "../self-update-tests.js";
 import { finalReleaseState, hotfixState, identityEnv, SKILL_WRITE_FLOW, skillPublishState, protectedBranchEnv, selfEnv, SIGN_IN_NOT_REMOVED, TOOLS_DIR } from "./guards.js";
 import { heldWorkspace, stepIsolated, userAccount, workspaceRefused } from "./isolation.js";
 import { readPlainFile, runSandbox } from "./os-sandbox.js";
 import { localRepoEnv, ownerReposEnv, removeSignInDir } from "./repo-access.js";
 import { lockRoot, markRunning, RESTART_INTERRUPT, RESTART_INTERRUPTED, saveResumedRun, sweepRunning, unmarkRunning } from "./running.js";
-import { isStoryRun, markRetryStart, pendingRetry, retryEntry, splitAnswered, timeLimitAction, timeLimitHandover, timeLimitReason, timeLimitsUsed } from "./auto-retry.js";
+import { DRIVER_LOST, takeRunDriver, type RunDriver } from "./run-driver.js";
+import { isStoryRun,markRetryStart, pendingRetry, retryEntry, splitAnswered, timeLimitAction, timeLimitHandover, timeLimitReason, timeLimitsUsed } from "./auto-retry.js";
 import { recordRepair, retryRepair } from "../monitor/repair-log.js";
 import { answerRoom, appendLiveLog, claimRunDir, ensureWorkspaceTestSlots, isStoppedCancel, listRunBriefs, loadRun, RUN_ID_RE, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, workspaceRunsDir, LOCAL_TEST_LINE, PROMOTION_REFUSED, runFile, saveRun, PROJECT_BUDGET_REASON, projectOfVars, spentToday, spentTodayBy, spentTodayByProject, STOPPED_CANCEL_REASON, taskWithAnswers, USER_BUDGET_REASON, TASK_MAX_BYTES, type ProjectRef, type RunStatus, type RunSummary } from "./state.js";
 import { render } from "./template.js";
@@ -62,6 +66,7 @@ import { baseFacts, loadRunPacks, repositoryFact, runPolicy, type LoadedPack, ty
 import { issueLimitStop } from "./issue-limit.js";
 import { askPluginChecks, hasPluginChecks, type CheckPoint, type PluginCheckInput } from "../plugins/checks.js";
 import type { ProcessMeter } from "../steps/process.js";
+import { unrecordedTestRuns } from "../steps/slot-waits.js";
 import { actorOf, runRecorder, stepIdentity, SYSTEM_ACTOR, type RunRecorder } from "../evidence/record.js";
 import { snapshotToolProfile } from "../tool-profile/session.js";
 import { configureTelemetry } from "../telemetry/telemetry.js";
@@ -105,6 +110,8 @@ interface CommonOptions {
   deliverySettings?: () => Config["delivery"];
   /** Evals only (#665): the run is not checked for governance (a new version can be evaluated before it is approved). Set by the Scheduler option for evals; never read from a job or from run.json, and passed on resume too. */
   evalRun?: boolean;
+  /** Internal: the driver lock of this start or resume (run-driver.ts). Set by runFlow and resumeRun, never by a caller. */
+  driver?: RunDriver;
 }
 
 export interface RunOptions extends CommonOptions {
@@ -228,6 +235,7 @@ export async function runFlow(flow: Flow, opts: RunOptions): Promise<RunSummary>
     runId,
     autonomy: autonomy.autonomy,
     pathsTracked: true,
+    testRecording: 1,
     flow: flow.name,
     flowDef: flow,
     task: opts.task,
@@ -255,6 +263,17 @@ export async function runFlow(flow: Flow, opts: RunOptions): Promise<RunSummary>
     mkdirSync(join(runDir, "logs"));
     saveRun(summary);
   });
+  const driver = takeRunDriver(runDir);
+  try {
+    return await startClaimed(flow, { ...opts, driver }, config, summary, autonomy, refused);
+  } finally {
+    driver.release();
+  }
+}
+
+/** The start of a new run, once its folder is claimed and this process drives it. */
+async function startClaimed(flow: Flow, opts: RunOptions, config: Config, summary: RunSummary, autonomy: ReturnType<typeof runAutonomyAtStart>, refused: string | undefined): Promise<RunSummary> {
+  const { runId, runDir } = summary;
   try {
     emitUsage(runStartedEvent(summary));
   } catch {
@@ -363,10 +382,24 @@ async function promotionRefused(summary: RunSummary, opts: RunOptions, config: C
 export async function resumeRun(opts: ResumeOptions): Promise<RunSummary> {
   const config = opts.config ?? loadConfig();
   configureTelemetry(config);
-  const summary = loadRun(opts.runsDir, opts.runId);
-  if (!summary) throw new Error(`run ${opts.runId} not found`);
+  const found = loadRun(opts.runsDir, opts.runId);
+  if (!found) throw new Error(`run ${opts.runId} not found`);
   if (isInRunsArchive(opts.runsDir, opts.runId)) throw new Error(RUN_IN_ARCHIVE);
-  if (!knownWorkspace(validWorkspaceId(summary.workspace) ? summary.workspace : DEFAULT_WORKSPACE)) throw new Error(WORKSPACE_REMOVED);
+  if (!knownWorkspace(validWorkspaceId(found.workspace) ? found.workspace : DEFAULT_WORKSPACE)) throw new Error(WORKSPACE_REMOVED);
+  // before anything is written: only one process drives a run (throws RunHeldError)
+  const driver = takeRunDriver(found.runDir);
+  try {
+    // read again: only now no other driver can change it
+    const summary = loadRun(opts.runsDir, opts.runId);
+    if (!summary) throw new Error(`run ${opts.runId} not found`);
+    return await resumeHeld({ ...opts, driver }, config, summary);
+  } finally {
+    driver.release();
+  }
+}
+
+/** A resume once this process drives the run; `summary` is the run as stored now. */
+async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSummary): Promise<RunSummary> {
   if (!summary.flowDef || !summary.state) throw new Error("this run was created by an older version of Spaghetti Code Foundry and can't be resumed");
   if (opts.decision && summary.status !== "waiting") throw new Error(`run ${opts.runId} is not waiting for approval`);
   if (summary.status === "waiting" && !opts.decision && !opts.from) throw new Error("run is waiting for approval: approve or reject it");
@@ -379,6 +412,9 @@ export async function resumeRun(opts: ResumeOptions): Promise<RunSummary> {
   upgradeGitflowSteps(summary.flowDef);
   const refusal = gitflowRefusal(summary.flowDef);
   if (refusal) throw new Error(refusal);
+  // Records of step visits that the history does not name (a parallel sibling that finished or a step cut short by the stop)
+  // are not recovered: the run's test counts are then not known, rather than too low.
+  if (summary.testRecording === 1 && unrecordedTestRuns(summary.runDir, (summary.history ?? []).map((h) => h.logFile ?? ""))) summary.testCountsUnknown = true;
   const from = opts.from ?? summary.state.next;
   if (!from) throw new Error("nothing to resume");
   if (!summary.flowDef.steps.some((s) => s.id === from)) throw new Error(`unknown step "${from}"`);
@@ -406,7 +442,17 @@ export async function resumeRun(opts: ResumeOptions): Promise<RunSummary> {
   const evidence = runRecorder(summary);
   evidence.queued(opts.queuedAt);
   evidence.resumed(from, opts.actor ?? SYSTEM_ACTOR);
+  // a risky check that the end of its process cut off: its record and its end event are finished before any step runs (#1128)
+  const pending = recoverRiskyStep(summary);
+  if (pending) {
+    if (pending.fresh) saveResumedRun(summary);
+    removeRiskyReport(summary.runDir); // the record already holds what the report said
+    if (!hasRiskyEnd(summary.runDir, pending.rec)) evidence.stepEnded(pending.rec);
+  }
+  clearRiskyAttempt(summary.runDir);
   const resumeLog = liveLog(summary, opts);
+  const gone = opts.driver?.tookOver;
+  if (gone) resumeLog(`! took over the run of process ${gone.pid} (since ${gone.startedAt}): that process is gone`);
   if (autonomy.changed) recordRunAutonomy(autonomy, resumeLog, evidence, { resumed: true, was: autonomy.was });
   else logAutonomyProblems(autonomy.problems, resumeLog);
   summary.state.visits = {}; // fresh loop budget
@@ -418,11 +464,11 @@ export async function resumeRun(opts: ResumeOptions): Promise<RunSummary> {
   return drive(summary, opts, config, { startAt: from, decision });
 }
 
-/** The log of a run: redacted, in the live log and to the caller. */
+/** The log of a run: redacted, in the live log and to the caller. A driver that lost its lock writes no more to the run. */
 function liveLog(summary: RunSummary, opts: CommonOptions): (raw: string) => void {
   return (raw) => {
     const line = redactText(raw);
-    appendLiveLog(summary.runDir, line);
+    if (!opts.driver?.lost()) appendLiveLog(summary.runDir, line);
     opts.log?.(line);
   };
 }
@@ -436,7 +482,9 @@ async function drive(
   early?: { policy: RunPolicy },
 ): Promise<RunSummary> {
   const log = liveLog(summary, opts);
+  const lost = () => opts.driver?.lost() ?? false;
   const evidence = runRecorder(summary);
+  evidence.muted = lost;
   // before anything else of this start, also before the early failure paths below
   // a resume reads the packs once: the policy and the governance check use the same list
   const packs = early ? undefined : loadRunPacks(summary, config);
@@ -469,6 +517,7 @@ async function drive(
     return finish(summary, opts, config, { outcome: "failed", reason: (e as Error).message, next: summary.state.next, lastOutput: "" });
   }
   const save = () => {
+    if (lost()) return;
     saveRun(summary);
     opts.onUpdate?.(summary);
   };
@@ -489,6 +538,7 @@ async function drive(
       FACTORY_BRANCH: summary.branch ?? "",
       FACTORY_LEARNINGS_FILE: lf,
       FACTORY_TOOLS: TOOLS_DIR,
+      FACTORY_TESTED_DIR: testedDir(), // where release-daily records a passed check for the self-update
       ...(validWorkspaceId(summary.workspace) && summary.workspace !== DEFAULT_WORKSPACE ? { FACTORY_LOCK_DIR: lockRoot(summary.workspace), SCF_LOCK_DIR: lockRoot(summary.workspace) } : {}),
       FACTORY_BASE_SHA: summary.baseSha ?? "",
       FACTORY_DECIDE_TECHNICAL: decideTechnicalEnv(summary.vars.github_repo),
@@ -552,6 +602,7 @@ async function drive(
     deliverySettings: opts.deliverySettings ?? (() => config.delivery),
     signal: opts.signal,
     stopBefore: opts.stopBefore,
+    lost,
     ...(dailyCap !== undefined ? { dailyCostUsd: () => spentToday(opts.runsDir) } : {}),
     log,
     save,
@@ -615,6 +666,8 @@ async function drive(
   if (summary.referenceRepos) {
     await prepareReferences(summary, config, { log, policy, signal: opts.signal, hold: referenceHold(sandbox === "on" ? "on" : "off", summary.owner) });
     save();
+    // the marker below would replace the one of the process that drives the run now
+    if (lost()) return finish(summary, opts, config, { outcome: "stopped", reason: DRIVER_LOST, next: summary.state.next, lastOutput: "" });
   }
   sweepRunning(opts.runsDir);
   const marker = markRunning(summary.runId, summary.workspace);
@@ -719,7 +772,18 @@ function emitRunEnd(run: RunSummary): void {
 
 const REFERENCES_NOT_REMOVED = "! the reference copies of this run could not be removed";
 
+/** What a driver that lost its lock returns: the run as it is stored now. It writes nothing. */
+function leftToOther(summary: RunSummary, opts: CommonOptions): RunSummary {
+  opts.log?.(`■ ${DRIVER_LOST}: this process stops and writes nothing more to the run`);
+  try {
+    return loadRun(opts.runsDir, summary.runId) ?? summary;
+  } catch {
+    return summary;
+  }
+}
+
 async function finish(summary: RunSummary, opts: CommonOptions, config: Config, r: LoopResult): Promise<RunSummary> {
+  if (opts.driver?.lost()) return leftToOther(summary, opts);
   if (!removeSignInDir(summary.runDir)) appendLiveLog(summary.runDir, "! the sign-in folder of this run could not be removed");
   if (!removeReferences(summary.runDir)) appendLiveLog(summary.runDir, REFERENCES_NOT_REMOVED);
   const back = codexLoginReturnLine(returnCodexLogin(summary.runDir));
@@ -740,6 +804,7 @@ async function finish(summary: RunSummary, opts: CommonOptions, config: Config, 
   if (r.outcome === "failed") {
     // One short model call for the cause; its note and cost are saved in a second update.
     const ex = await explainFailure({ run: summary, config, runsDir: opts.runsDir, claudeBin: opts.claudeBin, signal: opts.signal, userDailyBudget: opts.userDailyBudget }).catch(() => undefined);
+    if (opts.driver?.lost()) return leftToOther(summary, opts);
     if (ex) {
       summary.totalCostUsd += ex.costUsd;
       if (ex.note) {
@@ -815,7 +880,10 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
 
   // a restart of the server stops the run with the "interrupted" reason, so the watchers resume it
   const stopReason = (fallback: string) => (engine.signal?.reason === RESTART_INTERRUPT ? RESTART_INTERRUPTED : fallback);
+  // a driver that lost its lock records nothing more, also inside a sub-flow; finish() then writes nothing
+  const lostResult = (): LoopResult => ({ outcome: "stopped", reason: DRIVER_LOST, next: summary.state.next, lastOutput });
   while (idx < steps.length) {
+    if (engine.lost?.()) return lostResult();
     const step = steps[idx]!;
     setNext(step.id);
     const here = () => ({ next: summary.state.next, lastOutput });
@@ -838,6 +906,7 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     // The spending limit of the issue and the plugin checks (#786): a stop here is not a failure. Inside a sub-flow the
     // parent loop ends the run too (engine.nestedStop), so `on_failure` is not followed.
     const gate = await engine.stepGate?.(step, scope, (visits[step.id] ?? 0) + 1);
+    if (engine.lost?.()) return lostResult();
     if (gate) {
       engine.log(`■ stopped before "${scope.prefix}${step.id}": ${gate}`);
       if (!top) engine.nestedStop ??= gate;
@@ -924,7 +993,10 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     }
     if (top) summary.stepStartedAt = undefined; // recordStep saves it
     res = { ...res, output: redactText(res.output), ...(res.error === undefined ? {} : { error: redactText(res.error) }) };
-    const rec = recordStep(step, scope, engine, res, startedAt, logFile, visit, meter, await stepAfterPaths(engine));
+    const paths = await stepAfterPaths(engine);
+    // looked at after the last wait before the record: the step may have run for hours
+    if (engine.lost?.()) return lostResult();
+    const rec = recordStep(step, scope, engine, res, startedAt, logFile, visit, meter, paths);
     res = { ...res, ok: rec.ok, error: rec.error, held: rec.held, limited: rec.limited };
     lastOutput = res.output;
     if (res.held && top) {
@@ -974,7 +1046,9 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     const retryStep = top && res.ok && !routed && step.id === "claim_areas" && summary.retryStep && indexOf.has(summary.retryStep) ? summary.retryStep : undefined;
     if (retryStep) summary.retryStep = undefined;
     // a step that could not sign in, or whose test environment could not be used, ends the run: `on_failure` is not followed
-    const target = res.ok ? (routed ?? retryStep ?? step.on_success ?? "next") : engine.accessFailed || res.envFailed ? "fail" : (step.on_failure ?? "fail");
+    // an agent that ended without a result (no result event, or out of time) may have its own jump (`on_no_result`); other failures follow on_failure
+    const noResultTo = !res.ok && step.type === "claude" && endedWithoutResult(res.error) ? step.on_no_result : undefined;
+    const target = res.ok ? (routed ?? retryStep ?? step.on_success ?? "next") : engine.accessFailed || res.envFailed ? "fail" : (noResultTo ?? step.on_failure ?? "fail");
     if (skillStop && target === "end") {
       // the gate ends the flow: stop at the gate itself, so a resume runs it again and checks the skills again
       setNext(step.id);

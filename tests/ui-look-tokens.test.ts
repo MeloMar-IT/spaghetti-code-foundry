@@ -23,10 +23,12 @@ function filesUnder(dir: string, ext: string): string[] {
 
 const cssFiles = filesUnder("ui", ".css").filter((f) => f !== "ui/tokens.css");
 const read = (f: string) => readFileSync(f, "utf8");
+const FONT_FILE = "ui/layouts/fonts.css";
 
 function scan(): string[] {
   const keys: string[] = [];
-  for (const f of cssFiles) for (const l of lookLiterals(read(f))) keys.push(`${f}|${l.selector}|${l.property}`);
+  // fonts.css only declares the fonts; the "no third party" tests check what it may load
+  for (const f of cssFiles.filter((x) => x !== FONT_FILE)) for (const l of lookLiterals(read(f))) keys.push(`${f}|${l.selector}|${l.property}`);
   return keys;
 }
 
@@ -146,10 +148,21 @@ describe("no third party", () => {
   it("has no @font-face, remote url() or remote @import in any ui css file", () => {
     for (const f of filesUnder("ui", ".css")) {
       const text = read(f).replace(/\/\*[\s\S]*?\*\//g, "");
-      expect(text, f).not.toMatch(/@font-face/i);
+      // One exception: the new layouts serve the fonts of their reference mockups from this server (checked below).
+      if (f !== FONT_FILE) expect(text, f).not.toMatch(/@font-face/i);
       expect(text, f).not.toMatch(/url\(\s*["']?\s*(?:https?:|\/\/)/i);
       expect(text, f).not.toMatch(/@import\s+(?:url\(\s*)?["']?\s*(?:https?:|\/\/)/i);
     }
+  });
+
+  it("declares fonts only for files this server serves, each with its licence beside it", () => {
+    const urls = [...read(FONT_FILE).matchAll(/url\(\s*["']?([^"')]+)/g)].map((m) => m[1]!);
+    expect(urls.length).toBeGreaterThan(0);
+    for (const u of urls) {
+      expect(u).toMatch(/^\/layouts\/fonts\/[\w-]+\.ttf$/);
+      expect(statSync(join("ui", u)).isFile(), u).toBe(true);
+    }
+    for (const licence of ["OpenSans-OFL.txt", "NotoSerif-OFL.txt", "DejaVu-LICENSE.txt"]) expect(statSync(join("ui/layouts/fonts", licence)).isFile()).toBe(true);
   });
 
   it("has no url() in a font token", () => {

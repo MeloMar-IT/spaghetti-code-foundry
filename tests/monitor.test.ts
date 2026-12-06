@@ -7,6 +7,8 @@ import { parseFlow } from "../src/flow/load.js";
 import { Monitor, areaLockDir, logRing, readAreaLocks } from "../src/monitor/monitor.js";
 import { loadFindings, saveFindings } from "../src/monitor/findings.js";
 import type { DetectorInput } from "../src/monitor/detectors.js";
+import { recordRepair, repairFile, resetRepairMemory, serviceNotStarted, serviceStarted } from "../src/monitor/repair-log.js";
+import { repairFailed, repairStateFile } from "../src/monitor/repair-state.js";
 import { issueListsDir, saveIssueList } from "../src/queue/issue-list.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { WatcherManager } from "../src/queue/watchers.js";
@@ -51,6 +53,41 @@ describe("monitor", () => {
   const monitor = (over: Partial<ConstructorParameters<typeof Monitor>[1]> = {}, cfg = mcfg()) =>
     new Monitor(cfg, { scheduler, watchers: () => [], thresholds: () => config.monitor, log: (m) => lines.push(m), file, ...over });
 
+  it("finds a repair that failed twice, and closes the finding at the check after it succeeds", async () => {
+    rmSync(repairStateFile(), { force: true });
+    rmSync(repairFile(), { force: true });
+    resetRepairMemory();
+    const m = monitor({ detectors: [repairFailed] });
+    const svc = (restarts: number) => ({ name: "bot", restarts, at: ago(MIN) });
+    recordRepair(serviceNotStarted(svc(1)));
+    recordRepair(serviceNotStarted(svc(2)));
+    await m.tick(true);
+    expect(loadFindings(file).findings).toMatchObject([{ detector: "repair-failed", gone: false }]);
+    recordRepair(serviceStarted(svc(3)));
+    await m.tick(true);
+    expect(loadFindings(file).findings).toMatchObject([{ detector: "repair-failed", gone: true }]);
+    rmSync(repairStateFile(), { force: true });
+    rmSync(repairFile(), { force: true });
+  });
+
+  it("counts a repair that the repair state could not take at the next check", async () => {
+    rmSync(repairStateFile(), { recursive: true, force: true });
+    rmSync(repairFile(), { force: true });
+    resetRepairMemory();
+    const m = monitor({ detectors: [repairFailed] });
+    const svc = (restarts: number) => ({ name: "bot", restarts, at: ago(MIN) });
+    mkdirSync(repairStateFile(), { recursive: true }); // the state cannot be read
+    recordRepair(serviceNotStarted(svc(1)));
+    recordRepair(serviceNotStarted(svc(2)));
+    await m.tick(true);
+    expect(loadFindings(file).findings).toEqual([]);
+    rmSync(repairStateFile(), { recursive: true, force: true });
+    await m.tick(true);
+    expect(loadFindings(file).findings).toMatchObject([{ detector: "repair-failed", gone: false }]);
+    rmSync(repairStateFile(), { force: true });
+    rmSync(repairFile(), { force: true });
+  });
+
   it("makes no finding from a failed or looping run of a bug story, but does for the same runs of another issue", async () => {
     const story = { repo: "acme/app", issue: 12, url: "u", at: ago(60 * MIN), seen: 1 };
     saveFindings([{ detector: "x", fingerprint: "x|1", severity: "major", summary: "s", evidence: {}, about: "foundry", firstSeen: ago(MIN), lastSeen: ago(MIN), count: 1, gone: false, report: story }], file);
@@ -63,6 +100,16 @@ describe("monitor", () => {
     loop({ vars: { github_repo: "acme/app", issue: "13" } });
     await monitor().tick();
     expect(loadFindings(file).findings.length).toBeGreaterThan(1);
+  });
+
+  it("reports 3 leaking runs in a row that lie days apart, outside every look-back", async () => {
+    const day = 24 * 60 * MIN;
+    for (const days of [9, 6, 3]) {
+      const at = ago(days * day);
+      makeRun({ status: "succeeded", reason: undefined, startedAt: at, finishedAt: at, history: [{ id: "run_tests", type: "shell", visit: 1, ok: true, output: "", startedAt: at, durationMs: 1, logFile: "x", leftovers: { stopped: 1, kept: 0, programs: ["sleep"] } }] as never });
+    }
+    await monitor().tick();
+    expect(loadFindings(file).findings.filter((f) => f.detector === "test-leftovers")).toMatchObject([{ fingerprint: "test-leftovers|acme/app", evidence: { counts: { runs_in_a_row: 3, processes: 3 } } }]);
   });
 
   describe("locksFreed", () => {
@@ -490,7 +537,7 @@ describe("monitor", () => {
 
     it("finds a slow step end to end, and builds the usual times once for two checks", async () => {
       const def = flowDef([{ id: "a", type: "shell", run: "x" }]);
-      const base = [0, 1, 2].map(() => makeRun({ status: "succeeded", reason: undefined, flowDef: def, finishedAt: ago(48 * 3600_000), startedAt: ago(49 * 3600_000), history: [step({ durationMs: 10 * MIN })] as never }));
+      const base = Array.from({ length: 10 }, () => makeRun({ status: "succeeded", reason: undefined, flowDef: def, finishedAt: ago(48 * 3600_000), startedAt: ago(49 * 3600_000), history: [step({ durationMs: 10 * MIN })] as never }));
       for (const b of base) old(join(b.runDir, "run.json"), 48 * 3600_000);
       for (let i = 0; i < 3; i++) makeRun({ status: "succeeded", reason: undefined, flowDef: def, finishedAt: ago(3600_000), startedAt: ago(2 * 3600_000), history: [step({ durationMs: 60 * MIN })] as never });
       const calls: string[] = [];
@@ -501,7 +548,24 @@ describe("monitor", () => {
       await m.tick();
       expect(stored()).toContain("slow-step|acme/app|issue-gitflow|a");
       const dirs = base.map((b) => b.runId);
-      expect(calls.filter((c) => dirs.includes(c))).toHaveLength(3);
+      expect(calls.filter((c) => dirs.includes(c))).toHaveLength(10);
+    });
+
+    it("keeps a slow-step finding that is no longer found until 24 hours after it was last seen", async () => {
+      const seen = Date.now();
+      const at = new Date(seen).toISOString();
+      const fp = "slow-step|acme/app|issue-gitflow|address_review_1";
+      saveFindings([{ detector: "slow-step", fingerprint: fp, severity: "minor", summary: "s", evidence: {}, about: "foundry", firstSeen: at, lastSeen: at, count: 5, gone: false }], file);
+      let now = seen;
+      const m = monitor({ now: () => new Date(now) });
+      const checkAt = async (after: number) => {
+        now = seen + after;
+        await m.tick(true);
+        return loadFindings(file).findings.find((f) => f.fingerprint === fp)!;
+      };
+      expect(await checkAt(5 * 60_000)).toMatchObject({ gone: false, lastSeen: at });
+      expect(await checkAt(24 * 3600_000 - 60_000)).toMatchObject({ gone: false, lastSeen: at });
+      expect(await checkAt(24 * 3600_000)).toMatchObject({ gone: true });
     });
 
     it("finds develop is red end to end from run files", async () => {

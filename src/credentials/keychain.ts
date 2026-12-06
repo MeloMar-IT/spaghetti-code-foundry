@@ -1,7 +1,11 @@
 import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
+import { appendFileSync, realpathSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 
 export const KEYCHAIN_SERVICE = "claude-factory-credential-key";
 const TIMEOUT_MS = 10_000;
+const REAL_TOOL = "/usr/bin/security";
 
 export type KeyErrorCode = "missing" | "failed" | "unsupported" | "wrong-key";
 
@@ -16,18 +20,84 @@ export class KeyError extends Error {
   }
 }
 
-/** `SCF_SECURITY_BIN` replaces the macOS tool (for tests). Without it only macOS is supported. */
-function securityBin(): string {
-  const bin = process.env.SCF_SECURITY_BIN;
-  if (bin) return bin;
-  if (process.platform !== "darwin") throw new KeyError("unsupported", "stored credentials need the macOS Keychain; other systems are not supported yet");
-  return "/usr/bin/security";
+const inTestRun = (env: NodeJS.ProcessEnv): boolean => !!env.VITEST || env.NODE_ENV === "test";
+
+/** The path with all links followed, as the system sees it (`.native`: a link is followed before a `..` after it). */
+function canonical(path: string): string {
+  try {
+    return realpathSync.native(path);
+  } catch {
+    return resolve(path);
+  }
 }
 
-interface SecurityResult {
+/** True when `bin` is the real tool, under any name. A name without a folder would be looked up on PATH. */
+function isRealTool(bin: string): boolean {
+  if (!bin.includes("/") || canonical(bin) === canonical(REAL_TOOL)) return true;
+  try {
+    const a = statSync(bin);
+    const b = statSync(REAL_TOOL);
+    return a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    return false;
+  }
+}
+
+/** True only for an existing file that is inside the temp folder after all links are followed. */
+function tempKeychainFile(path: string | undefined): boolean {
+  if (!path || !isAbsolute(path)) return false;
+  try {
+    const real = realpathSync.native(path);
+    if (!statSync(real).isFile()) return false;
+    const rel = relative(realpathSync.native(tmpdir()), real);
+    return rel !== "" && !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`);
+  } catch {
+    return false; // a path that cannot be resolved is refused
+  }
+}
+
+/** Why the tool at `bin` must not be used, or undefined when it may. Only a test run refuses, and only the real tool. */
+export function realKeychainRefusal(bin: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  if (!inTestRun(env) || !isRealTool(bin)) return undefined;
+  if (env.SCF_TEST_REAL_KEYCHAIN === "1" && tempKeychainFile(env.SCF_KEYCHAIN)) return undefined;
+  return "the real Keychain tool is refused in a test run; use fakeKeychain(), or set SCF_TEST_REAL_KEYCHAIN=1 and SCF_KEYCHAIN to a keychain file in the temp folder";
+}
+
+/** Refuses a call. A test run records it (the operation only), so the suite fails even when the error is caught. */
+function refuse(op: string, message: string): never {
+  const file = process.env.SCF_TEST_KEYCHAIN_REFUSALS;
+  if (file && inTestRun(process.env)) {
+    try {
+      appendFileSync(file, JSON.stringify({ pid: process.pid, op }) + "\n");
+    } catch {
+      // the call is refused either way
+    }
+  }
+  throw new KeyError("unsupported", message);
+}
+
+/** `SCF_SECURITY_BIN` replaces the macOS tool (for tests). Without it only macOS is supported. */
+function securityBin(op: string): string {
+  const set = process.env.SCF_SECURITY_BIN;
+  if (!set && process.platform !== "darwin") throw new KeyError("unsupported", "stored credentials need the macOS Keychain; other systems are not supported yet");
+  const bin = set || REAL_TOOL;
+  const refusal = realKeychainRefusal(bin);
+  if (refusal) refuse(op, refusal);
+  return bin;
+}
+
+export interface SecurityResult {
   status: number | null;
   stdout: string;
 }
+
+export interface SecurityOptions {
+  timeoutMs?: number;
+  maxBuffer?: number;
+}
+
+/** The calls that take a keychain file as their last argument. */
+const KEYCHAIN_LAST = new Set(["find-generic-password", "delete-generic-password", "dump-keychain"]);
 
 export interface KeychainTestBackend {
   /** The SCF_SECURITY_BIN path this backend stands in for. */
@@ -40,7 +110,7 @@ let spawnObserver: ((bin: string) => void) | undefined;
 
 /** Test hooks can only be set in a test run; clearing them is always allowed. */
 function testsOnly(value: unknown): void {
-  if (value !== undefined && !process.env.VITEST && process.env.NODE_ENV !== "test") throw new Error("the Keychain test hooks are for tests only");
+  if (value !== undefined && !inTestRun(process.env)) throw new Error("the Keychain test hooks are for tests only");
 }
 
 /** Tests only: answers in this process instead of running the tool at `backend.bin`. */
@@ -57,15 +127,20 @@ export function setKeychainSpawnObserverForTests(observer: ((bin: string) => voi
 
 /**
  * Runs the tool. `detached` gives it no controlling terminal, so a password prompt reads stdin.
- * The arguments never hold the key (it goes through stdin).
+ * The arguments never hold the key (it goes through stdin). `SCF_KEYCHAIN` names the keychain file to
+ * find, delete or dump in; storing is refused while it is set.
  */
-function security(args: string[], input?: string): SecurityResult {
-  const bin = securityBin();
-  if (testBackend?.bin === bin) return testBackend.run(args, input);
+export function security(args: string[], input?: string, opts: SecurityOptions = {}): SecurityResult {
+  const op = args[0] ?? "";
+  const keychain = process.env.SCF_KEYCHAIN;
+  if (keychain && op === "add-generic-password") refuse(op, "SCF_KEYCHAIN cannot be used to store an item: -w must be the last argument");
+  const bin = securityBin(op);
+  const full = keychain && KEYCHAIN_LAST.has(op) ? [...args, keychain] : args;
+  if (testBackend?.bin === bin) return testBackend.run(full, input);
   spawnObserver?.(bin);
   // `detached` is honoured by spawnSync but missing from its type
-  const options = { input, encoding: "utf8", detached: true, timeout: TIMEOUT_MS, stdio: ["pipe", "pipe", "pipe"] } as SpawnSyncOptionsWithStringEncoding;
-  const r = spawnSync(bin, args, options);
+  const options = { input, encoding: "utf8", detached: true, timeout: opts.timeoutMs ?? TIMEOUT_MS, ...(opts.maxBuffer !== undefined && { maxBuffer: opts.maxBuffer }), stdio: ["pipe", "pipe", "pipe"] } as SpawnSyncOptionsWithStringEncoding;
+  const r = spawnSync(bin, full, options);
   if (r.error) throw new KeyError("failed", `the Keychain tool could not run (${(r.error as NodeJS.ErrnoException).code ?? "error"})`);
   return r;
 }
@@ -150,4 +225,28 @@ export function addKey(keyId: string, keyHex: string): void {
 /** Removes an item. An item that is already gone is fine. */
 export function deleteKey(keyId: string): void {
   removeItem(KEYCHAIN_SERVICE, keyId, "the Keychain did not remove the old credential key");
+}
+
+/**
+ * The accounts of the credential key items in the output of `dump-keychain`, in order, one per item.
+ * An account that is not printed as quoted text (`<NULL>`, hex) is returned as it is printed.
+ */
+export function parseKeyItems(dump: string): string[] {
+  const accounts: string[] = [];
+  for (const block of dump.split(/^(?=class: )/m)) {
+    const lines = block.split("\n").map((l) => l.trim());
+    if (lines[0] !== 'class: "genp"' || !lines.includes(`"svce"<blob>="${KEYCHAIN_SERVICE}"`)) continue;
+    const prefix = '"acct"<blob>=';
+    const value = lines.find((l) => l.startsWith(prefix))?.slice(prefix.length) ?? "";
+    accounts.push(/^"(.*)"$/.exec(value)?.[1] ?? value);
+  }
+  return accounts;
+}
+
+/** The accounts of all credential key items. Lists attributes only (no `-d`), so no key is read. */
+export function listKeyItems(): string[] {
+  // a large keychain can take minutes to list and prints a lot
+  const r = security(["dump-keychain"], undefined, { timeoutMs: 600_000, maxBuffer: 512 * 1024 * 1024 });
+  if (r.status !== 0) throw new KeyError("failed", "the Keychain could not be listed (is the login keychain locked?)");
+  return parseKeyItems(r.stdout ?? "");
 }

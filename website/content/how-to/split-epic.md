@@ -50,7 +50,7 @@ If you already agreed to a split in a comment ("split it"), the issues are creat
 
 ![The Epics page: progress and expected finish of each epic](../../docs/images/releases.png)
 
-Open **Releases** in the sidebar. It opens the **Epics** page; choose the repository in the switcher at the top of the sidebar or in the **Repository** select. Each row shows a progress bar, how the epic grew ("Stories: 21 at the start, 95 now (16 were split)"), the expected finish and what holds it up. The bar has the numbers next to it, for example "3 of 10 done; Working 2, Waiting 4". When there is not enough history, the row says **Too early to say**.
+Open **Releases** in the sidebar. It opens the **Epics** page; choose the repository in the switcher in the sidebar or in the **Repository** select. Each row shows a progress bar, how the epic grew ("Stories: 21 at the start, 95 now (16 were split)"), the expected finish and what holds it up. The bar has the numbers next to it, for example "3 of 10 done; Working 2, Waiting 4". When there is not enough history, the row says **Too early to say**.
 
 ![One epic: expected finish, how the forecast moved and the stories in build order](../../docs/images/epic.png)
 

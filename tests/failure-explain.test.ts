@@ -98,7 +98,14 @@ describe("explainFailure", () => {
       rmSync(join(runsDir, "r1"), { recursive: true });
       await none(failed({ reason: "internal error: x" }));
     });
-    it("for a Codex model", async () => none(failed(), cfg({ failure_summary: { model: "codex" } })));
+    it("when a step ran out of time, also the child of a parallel step", async () => {
+      const left = "timed out (waited 15 min for a test slot, which did not count)";
+      const record = (id: string, type: string, error: string) => ({ id, type, visit: 1, ok: false, output: "", error, startedAt: "x", durationMs: 1, logFile: "l" });
+      await none(failed({ reason: `step "s" failed: ${left}`, history: [record("s", "claude", left)] as never }));
+      rmSync(join(runsDir, "r1"), { recursive: true });
+      await none(failed({ reason: 'step "p" failed: failed: a', history: [{ ...record("a", "shell", "timed out"), parent: "p" }, record("p", "parallel", "failed: a")] as never }));
+    });
+    it("for a Codex model",async () => none(failed(), cfg({ failure_summary: { model: "codex" } })));
     it("when the daily budget is used up", async () => {
       const other = join(runsDir, "other");
       mkdirSync(other);
@@ -171,6 +178,7 @@ describe("explainPrompt", () => {
     for (const dir of [run.workdir!, run.runDir, run.repo]) expect(p).not.toContain(dir);
     expect(p).toContain("(folder)");
     expect(p).not.toContain("x".repeat(4001));
+    expect(p).toContain('A wait for a test slot that the reason marks "which did not count" is not part of the step\'s time and is never the cause.');
   });
 
   it("after a resume that got past a failure, a step that ran out of tries is explained by the last check, not the old failure", () => {

@@ -1,7 +1,8 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { delimiter, join, resolve } from "node:path";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { excusedRefusal, ruleAllows } from "../src/agents/command-allow.js";
 import { analystSet, claudeIsolated, codexSandbox, sessionToResume } from "../src/agents/run.js";
 import { isAuthError, isQuotaError, isSignInError, isTransientError, KNOWN_KEY_VARS, needsClaudeSignIn, parseSpec, providerKeyVars, resolveTarget, stepRoute, toTarget } from "../src/agents/targets.js";
 import { aiSignIn, resetAiSignIn } from "../src/auth/ai-sign-in.js";
@@ -14,7 +15,7 @@ import { readTranscript } from "../src/engine/transcript.js";
 import { withModel } from "../src/evals.js";
 import { parseFlow } from "../src/flow/load.js";
 import type { ClaudeStep } from "../src/flow/schema.js";
-import { buildClaudeArgs, FACTORY_AGENT_NOTE } from "../src/steps/claude.js";
+import { buildClaudeArgs, FACTORY_AGENT_NOTE, runClaude, SESSION_DENY_RULES } from "../src/steps/claude.js";
 import { buildCodexArgs, CODEX_AGENT_NOTE, codexExecFlags, resetCodexFlagsCache } from "../src/steps/codex.js";
 
 const claudeBin = resolve("tests/fixtures/fake-claude.mjs");
@@ -47,6 +48,27 @@ describe("model specs", () => {
     expect(() => toTarget({ provider: "nope" }, c)).toThrow(/unknown provider/);
     const withDefault = cfg({ providers: { ollama: { kind: "ollama", default_model: "qwen3-coder" } } });
     expect(toTarget({ provider: "ollama" }, withDefault)).toMatchObject({ model: "qwen3-coder", provider: { base_url: "http://localhost:11434" } });
+  });
+});
+
+describe("Keychain deny rules", () => {
+  it("follow `git push` after --disallowedTools", () => {
+    const args = buildClaudeArgs({ prompt: "x", cwd: ".", logFile: "l" });
+    const at = args.indexOf("--disallowedTools") + 1;
+    expect(args.slice(at, at + 9)).toEqual([
+      "Bash(git push*)",
+      "Bash(security dump-keychain*)", "Bash(security find-generic-password*)", "Bash(security find-internet-password*)", "Bash(security delete-*)",
+      "Bash(/usr/bin/security dump-keychain*)", "Bash(/usr/bin/security find-generic-password*)", "Bash(/usr/bin/security find-internet-password*)", "Bash(/usr/bin/security delete-*)",
+    ]);
+    expect(args.slice(at, at + 9)).toEqual(SESSION_DENY_RULES);
+  });
+
+  // rules and strings only: nothing is run
+  it("match the commands, and a refused one is never excused", () => {
+    expect(ruleAllows("Bash(/usr/bin/security dump-keychain*)", "/usr/bin/security dump-keychain")).toBe(true);
+    expect(ruleAllows("Bash(security delete-*)", "security delete-generic-password -s x")).toBe(true);
+    expect(ruleAllows("Bash(security delete-*)", "security list-keychains")).toBe(false);
+    expect(excusedRefusal({ source: "claude", tool: "Bash", command: "FOO=1 security dump-keychain" }, ["Bash(security *)"])).toBe(false);
   });
 });
 
@@ -214,6 +236,32 @@ describe("running on other agents and providers", () => {
   });
   afterEach(() => rmSync(tmp, { recursive: true, force: true }));
   const start = (yaml: string, config = cfg()) => runFlow(parseFlow(yaml), { task: "t", repo, runsDir, claudeBin, config });
+
+  it("a Codex step with allow_commands stops on the marker alone, and not without it", async () => {
+    const yaml = (say: string) => `
+name: t
+workspace: inplace
+steps:
+  - {id: a, type: claude, agent: codex, model: gpt-5, allow_commands: [images], prompt: "SAY ${say}"}
+`;
+    const stopped = await start(yaml("REFUSED_COMMAND: npx foo"));
+    expect(stopped.status).toBe("stopped");
+    expect(stopped.reason).toBe('step "a" is blocked by a refused command: npx foo. Allow it in the flow or install the tool, then resume the run.');
+    expect((await start(yaml("done"))).status).toBe("succeeded");
+  });
+
+  it("keeps the refused calls in full next to the display list of 5, and leaves out git push", async () => {
+    const long = (c: string) => `npx ${"p".repeat(85)}${c}`;
+    const prompt = ["DENY Bash git push origin", ...Array.from({ length: 5 }, (_, i) => `DENY Bash c${i} x`), `DENY Bash ${long("a")}`, `DENY Bash ${long("b")}`, "DENY Read /x"].join("\n");
+    const r = await runClaude({ prompt, cwd: repo, logFile: join(tmp, "c.log"), claudeBin });
+    expect(r.refusals).toHaveLength(8);
+    expect(r.refusals![5]).toEqual({ tool: "Bash", command: long("a"), source: "claude" });
+    expect(r.refusals![7]).toEqual({ tool: "Read", command: "/x", source: "claude" });
+    expect(r.refusals!.some((x) => x.command.includes("git push"))).toBe(false);
+    expect(r.denied).toHaveLength(5);
+    expect(r.denied!.every((d) => d.length <= 86)).toBe(true);
+    expect(buildClaudeArgs({ prompt: "x" })).toContain("Bash(git push*)");
+  });
 
   it("runs a codex step, resumes its session, and records tokens and a cost from the price table", async () => {
     const s = await start(`
@@ -430,7 +478,7 @@ steps:
 
   it("buildClaudeArgs is unchanged without tools", () => {
     const o = { prompt: "x", cwd: ".", logFile: "l" };
-    expect(buildClaudeArgs(o)).toEqual(["-p", "--output-format", "stream-json", "--verbose", "--disallowedTools", "Bash(git push*)"]);
+    expect(buildClaudeArgs(o)).toEqual(["-p", "--output-format", "stream-json", "--verbose", "--disallowedTools", ...SESSION_DENY_RULES]);
     const args = buildClaudeArgs({ ...o, isolated: true, sandbox: true });
     expect(args[args.indexOf("--settings") + 1]).toBe('{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true}}');
     expect(args.filter((a) => a === "--settings")).toHaveLength(1);
@@ -748,5 +796,39 @@ describe("codexExecFlags", () => {
     resetCodexFlagsCache();
     codexExecFlags("c4", { run, now: t0 + 600_000 });
     expect(calls).toHaveLength(3);
+  });
+});
+
+describe("Keychain commands in a Codex step", () => {
+  let tmp: string;
+  beforeEach(() => {
+    tmp = mkdtempSync(join(tmpdir(), "cx-keychain-"));
+    for (const d of ["repo", "bin", "codex"]) mkdirSync(join(tmp, d));
+    // a fake Keychain: no test reaches the real `security`
+    writeFileSync(join(tmp, "bin", "security"), `#!/bin/sh\necho "$*" >> "${join(tmp, "security.log")}"\n`, { mode: 0o755 });
+    vi.stubEnv("PATH", `${join(tmp, "bin")}${delimiter}${process.env.PATH}`);
+    vi.stubEnv("CODEX_HOME", join(tmp, "codex"));
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it.each([["workspace-write", ""], ["danger-full-access", "permission_mode: bypassPermissions, "]])("are refused by the wrapper (%s)", async (mode, extra) => {
+    const commands = ["security dump-keychain", "security find-generic-password -s x", "security find-internet-password -s h", "security delete-generic-password -s x", "security -q find-generic-password -s x", "security -i", "security list-keychains"];
+    const prompt = commands.map((c) => `RUN ${c}`).join("\n");
+    const flow = parseFlow(`
+name: t
+workspace: inplace
+steps:
+  - {id: a, type: claude, agent: codex, ${extra}prompt: ${JSON.stringify(prompt)}}
+`);
+    const s = await runFlow(flow, { task: "t", repo: join(tmp, "repo"), runsDir: join(tmp, "runs"), claudeBin, config: cfg({ isolate_agents: false }) });
+    expect(s.status, s.reason).toBe("succeeded");
+    const out = s.history[0]!.output;
+    expect(out).toContain(`sandbox_mode="${mode}"`);
+    for (const c of commands.slice(0, -1)) expect(out).toContain(`ran 1 ${c}`);
+    expect(out).toContain("ran 0 security list-keychains");
+    expect(readFileSync(join(tmp, "security.log"), "utf8")).toBe("list-keychains\n");
   });
 });

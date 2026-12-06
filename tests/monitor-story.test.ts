@@ -49,6 +49,24 @@ describe("buildStory", () => {
     expect(shadow).not.toContain("own_step");
   });
 
+  it("has its own text for develop-red, and names the step only for a built-in flow", () => {
+    const build = (flows: string[] | undefined) => buildStory(
+      finding({ detector: "develop-red", fingerprint: "develop-red|x", evidence: { counts: { failures_in_a_row: 2, stories: 2 }, steps: ["test_develop"], flows } }),
+      { lines: [], builtinSteps: { "issue-gitflow": ["test_develop"] } },
+    );
+    const { title, body } = build(["issue-gitflow"]);
+    expect(title).toBe("The tests fail after merges into develop, story after story");
+    expect(body.split("\n")).toContain("- Step: `test_develop`");
+    expect(body).toContain("stories: 2");
+    for (const h of HEADINGS) expect(body).toContain(`## ${h}`);
+    expect(hashIn(body)).toBe(markerHash("develop-red|x"));
+    for (const flows of [undefined, ["my-private-flow"]]) {
+      const lines = build(flows).body.split("\n");
+      expect(lines).toContain("- Step: a step");
+      expect(lines).not.toContain("- Step: `test_develop`");
+    }
+  });
+
   it("leaves out values that are not what they should be", () => {
     const f = finding({
       detector: TOKEN,

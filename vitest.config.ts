@@ -1,6 +1,6 @@
 import { availableParallelism } from "node:os";
 import { join } from "node:path";
-import { configDefaults, defineConfig } from "vitest/config";
+import { configDefaults, defineConfig, type TestProjectInlineConfiguration } from "vitest/config";
 import { JsonReporter, type Reporter, type Vitest } from "vitest/node";
 
 // Vitest's JSON reporter, but the run looks the same with it: it prints no "JSON report written" line, and a report
@@ -32,13 +32,39 @@ export function reportOptions(env: NodeJS.ProcessEnv = process.env): { reporters
   return { reporters: [...(configDefaults.reporters as string[]), new QuietJsonReporter({ outputFile: join(dir, "test-report.json") })] };
 }
 
+// Slow end-to-end tests: their own lane, outside `npm test`.
+export const LARGE_TESTS = "tests/large/**/*.test.ts";
+
+// Every groupOrder must be set and not 0 (vitest runs an order-0 group last when it has one worker). The large lane
+// is gated here because `vitest run` without `--project` runs every project that is defined.
+export function testProjects(env: NodeJS.ProcessEnv = process.env): TestProjectInlineConfiguration[] {
+  const projects: TestProjectInlineConfiguration[] = [
+    {
+      extends: true,
+      test: {
+        name: "main",
+        include: ["tests/**/*.test.ts"],
+        exclude: [...configDefaults.exclude, "tests/index-scale.test.ts", LARGE_TESTS],
+        sequence: { groupOrder: 1 },
+      },
+    },
+    { extends: true, test: { name: "alone", include: ["tests/index-scale.test.ts"], sequence: { groupOrder: 2 } } },
+  ];
+  if (env.SCF_TEST_LARGE === "1") {
+    projects.push({ extends: true, test: { name: "large", include: [LARGE_TESTS], sequence: { groupOrder: 3 }, testTimeout: 600_000 } });
+  }
+  return projects;
+}
+
 export default defineConfig({
   // The browser loads the YAML library from the server (/vendor/yaml); tests use the installed package.
   resolve: { alias: { "/vendor/yaml/index.js": "yaml" } },
   test: {
     ...reportOptions(),
-    include: ["tests/**/*.test.ts"],
-    setupFiles: ["tests/setup.ts", "tests/setup-keychain.ts"],
+    // tests/index-scale.test.ts measures CPU time: it runs alone, after every other file (#1019). The slow lane is
+    // defined only with SCF_TEST_LARGE=1 (`npm run test:large`), so `npm test` and `--changed` runs never see it.
+    projects: testProjects(),
+    setupFiles: ["tests/setup.ts", "tests/setup-keychain.ts", "tests/setup-data-catalogue.ts"],
     sequence: { setupFiles: "list" }, // setup-keychain.ts reads what setup.ts sets
     // Fails the run when a process the tests started is still alive at the end.
     globalSetup: ["tests/global-setup.ts"],
@@ -53,6 +79,6 @@ export default defineConfig({
     maxWorkers: Number(process.env.SCF_TEST_WORKERS) || Math.max(4, Math.floor(availableParallelism() / 2)),
     // `vitest run --changed` (the quick tests inside a story) picks the tests that import a changed file. A change
     // to one of these is read by many tests without being imported, so it runs all of them.
-    forceRerunTriggers: ["**/package.json/**", "**/vitest.config.*/**", "**/flows/**", "**/blocks/**", "**/tools/**", "**/scripts/**", "**/tests/fixtures/**", "**/tests/helpers/**", "**/tests/setup.ts", "**/tests/setup-keychain.ts", "**/tests/global-setup.ts"],
+    forceRerunTriggers: ["**/package.json/**", "**/vitest.config.*/**", "**/flows/**", "**/blocks/**", "**/tools/**", "**/scripts/**", "**/tests/fixtures/**", "**/tests/helpers/**", "**/tests/setup.ts", "**/tests/setup-keychain.ts", "**/tests/setup-data-catalogue.ts", "**/tests/data-catalogue-fixtures.ts", "**/tests/global-setup.ts"],
   },
 });

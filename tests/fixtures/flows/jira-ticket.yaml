@@ -88,6 +88,8 @@ steps:
       - Bash(git diff*)
     prompt: |
       Implement the work described below. Keep changes focused and add or update tests.
+      Test data never uses values shaped like secrets (webhooks, tokens, keys): use only
+      `https://example.invalid/...` or clearly fake placeholders.
 
       Ticket:
       {{steps.pull_ticket.output}}
@@ -104,12 +106,16 @@ steps:
     sandbox: true
     timeout_sec: 3600
     run: |
+      # The times of an earlier test step never stand for this one: removed before anything else can end the step.
+      rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json" "{{run.dir}}/test-activity.json" "{{run.dir}}/test-activity.jsonl"
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "⚠ no test command found (set var test_cmd); skipping tests"; exit 0; fi
       echo "\$ $cmd"
       # Test runners that know this variable write their JSON report here (test-times reads it).
       export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
+      # Node and pytest tests record what each test file did (processes, git, ports); env.sh turns it on, never fails the step.
+      [ ! -f "$FACTORY_TOOLS/test-activity/env.sh" ] || . "$FACTORY_TOOLS/test-activity/env.sh"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
       if command -v node >/dev/null 2>&1 && [ -f "$FACTORY_TOOLS/test-env" ]; then
         # Docker answers when the tests need it; container tests that did not run, or two hangs, are never green.
@@ -117,10 +123,14 @@ steps:
         node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
         # Says what the tests change on this computer (Keychain, home folder); never changes the result.
         node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
-        FACTORY_VAR_TEST_SLOTS=0 FACTORY_TEST_NICE=0 node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        FACTORY_TEST_SLOT_KIND=full FACTORY_VAR_TEST_SLOTS=0 FACTORY_TEST_NICE=0 node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
         cat "{{run.dir}}/tests.log"
         # Keeps the time of each test file in test-times.json; never changes the result.
         node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true
+        # Keeps what each test file did (test-activity.json); never changes the result.
+        FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true
+        # Gives each test file a size (test-sizes.json); never changes the result.
+        node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true
         node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
         node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
         exit "$code"
@@ -128,6 +138,8 @@ steps:
       # Without node (no tools) the output and the reports written after the marker are read here with grep. No watchdog:
       # the step's time limit still stops a hang.
       echo "home-watch: not checked — node or the Foundry tools are not available"
+      # The run page counts this full suite (test-slot records it on the path above).
+      d="$FACTORY_TEST_SLOT_WAIT_DIR"; [ -z "$d" ] || { echo full >> "$d/test-runs" || true > "$d/test-runs.missing"; } 2>/dev/null || true
       sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       tail -n 150 "{{run.dir}}/tests.log"
       if grep -qE "Could not find a valid Docker environment|is too old\. Minimum supported API version" "{{run.dir}}/tests.log"; then echo "not tested: the container tests did not run"; exit 1; fi
@@ -151,6 +163,8 @@ steps:
       - Bash(git diff*)
     prompt: |
       The tests failed. Fix the code so they pass (change tests only if they are wrong).
+      Test data never uses values shaped like secrets (webhooks, tokens, keys): use only
+      `https://example.invalid/...` or clearly fake placeholders.
 
       Test output (tail):
       {{steps.run_tests.output}}

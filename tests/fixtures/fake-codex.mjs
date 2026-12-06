@@ -6,6 +6,7 @@
 // "READ <path>" lists a folder or reads a file and answers "read ok <path> <count>" (never the content); an error is not caught.
 // "CHILD READ <path>" and "CHILD WRITE <path> <text>" do the same in a child `node -e` process; a failing child fails this fake with its stderr.
 // "CODEX_SIGNED_OUT" fails with a 401 answer.
+// "RUN <command>" (a whole line) runs it with /bin/sh -c (at most 10 s), emits a command_execution item and adds "ran <exit> <command>" to the end of the answer.
 // With --help in the args it prints the options of `exec` and exits (before reading stdin); it lists --ignore-rules always
 // and --ignore-user-config unless FAKE_CODEX_NO_IGNORE_CONFIG is set.
 // "SHOWCODEXHOME" (a whole line) puts one line before the answer: codex_home=<path|unset> config=<read|ignored|none> mcp=<names|-> skills=<names|-> instructions=<yes|no> rules=<names|->.
@@ -135,7 +136,26 @@ let answer = `codex ok args=${args.join(" ")}\nPROMPT<<${prompt}>>`;
 let n = 0;
 let codexHomeLine = "";
 const shown = [];
+const ran = [];
 for (const line of prompt.split("\n")) {
+  const rn = line.match(/^RUN (.*)$/);
+  if (rn) {
+    const command = rn[1];
+    let out;
+    let code = 0;
+    try {
+      out = execFileSync("/bin/sh", ["-c", command], { encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "pipe"] });
+    } catch (e) {
+      if (e.code === "ETIMEDOUT" || e.signal) {
+        process.stderr.write(`RUN timed out: ${command}\n`);
+        process.exit(1);
+      }
+      code = e.status;
+      out = String(e.stderr);
+    }
+    ran.push(`ran ${code} ${command}`);
+    emit({ type: "item.completed", item: { id: `item_${n++}`, type: "command_execution", command, aggregated_output: out, exit_code: code, status: "completed" } });
+  }
   const w = line.match(/^WRITE (\S+) (.*)$/);
   if (w) {
     writeFileSync(w[1], w[2]);
@@ -161,6 +181,7 @@ for (const line of prompt.split("\n")) {
   }
   if (shown.length) answer = shown.join("\n");
 }
+if (ran.length) answer = `${answer}\n${ran.join("\n")}`;
 if (codexHomeLine) answer = `${codexHomeLine}\n${answer}`;
 emit({ type: "item.completed", item: { id: `item_${n++}`, type: "command_execution", command: "git status", aggregated_output: "clean\n", exit_code: 0, status: "completed" } });
 // "REFUSED a push" / "REFUSED a pull request": a command the autonomy level refused (guarded-write), as the tools print it, with exit code 1.

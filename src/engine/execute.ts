@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Config } from "../config.js";
 import { stepFinishedEvent } from "../usage/events.js";
@@ -8,22 +8,24 @@ import { FACTORY_HOME } from "../home.js";
 import { loadFlow } from "../flow/load.js";
 import type { Flow, Step } from "../flow/schema.js";
 import { refusedCommandReason } from "../agents/command-allow.js";
+import type { CommandRefusal } from "../steps/claude.js";
 import { runAgentStep } from "../agents/run.js";
 import type { Target } from "../agents/targets.js";
 import type { ProcessMeter } from "../steps/process.js";
 import { runShell } from "../steps/shell.js";
-import { hotfixMergeRepair, recordRepair } from "../monitor/repair-log.js";
+import { conflictTreeRepair, developLoopRepair, hotfixMergeRepair, recordRepair, repairRecorded, testValuesRepair } from "../monitor/repair-log.js";
 import { isRefinementRun } from "../auth/run-owner.js";
 import { KEY_UNREADABLE } from "../auth/repos.js";
-import { DEPLOY_KEY_NO_GH, KEY_NOT_READY, KEY_REFUSED_RUN, APP_REFUSED_RUN, APP_TOKEN_EXPIRED, SIGN_IN_NOT_REMOVED, TOKEN_REFUSED_REASON, TOKEN_REFUSED_RUN, grantPush, keyRefused, pushAllowEnv, stepMaxOutput, tokenRefused } from "./guards.js";
+import { DEPLOY_KEY_NO_GH, KEY_NOT_READY, KEY_REFUSED_RUN, APP_REFUSED_RUN, APP_TOKEN_EXPIRED, SIGN_IN_NOT_REMOVED, TOKEN_REFUSED_REASON, TOKEN_REFUSED_RUN, grantPush, keyRefusedScan, pushAllowEnv, stepMaxOutput, tokenRefusedScan } from "./guards.js";
 import { IDENTITY_VARS, heldWorkspace, isolationEnv, stepIsolation } from "./isolation.js";
 import { proxyEnv, shellHosts, sshProxyOption, startEgress, type Egress } from "./egress.js";
 import { appTokenAccess, ghConfigDir, ghStandInCalled, prepareKeyStep, removeGhConfigDir, removeSignInDir, repoTokenEnv, stepRepoAccess, wantsRepoAccess } from "./repo-access.js";
+import { claimRiskyReport, finishRiskyStep, removeRiskyReport, riskyStepRecord } from "./risky-step.js";
 import { raiseCommand } from "../governance/run-autonomy.js";
 import { AUTONOMY_DENIED, AUTONOMY_POLICY, autonomyOfRun, autonomyRefusal, autonomyRefuses, type AutonomyAction } from "../governance/autonomy.js";
 import { lockRoot } from "./running.js";
 import { ownDir, runSandbox, sandboxHomeEnv, sandboxProfile, stepSandboxPaths, workspaceCacheEnv, workspaceSlotsDir, wrapsStep, type SandboxPaths } from "./os-sandbox.js";
-import { SLOT_WAITS_DIR, slotWaitLimitMs, waitedLine, type SlotWaitWatch } from "../steps/slot-waits.js";
+import { clearForNewTry, readLeftovers, readTestRuns, removeLeftovers, removeTestRuns, SLOT_WAITS_DIR, slotWaitDirOf, slotWaitLimitMs, TRACK_FILE_NAME, uncheckedLeftoversLine, waitedLine, type SlotWaitWatch } from "../steps/slot-waits.js";
 import { isTimedOut } from "../errors.js";
 import { stepContextUncited } from "./context-index.js";
 import { clearEnvStop, envStopFile, readEnvStop } from "./env-stop.js";
@@ -33,6 +35,7 @@ import { readDecidedQuestions } from "./questions.js";
 import { readRunOutputs } from "./run-outputs.js";
 import { shortEnv,shortEnvRun } from "./short-env.js";
 import { shellImage, shellSandboxed, stepAfterPaths } from "./step-facts.js";
+import { DRIVER_LOST } from "./run-driver.js";
 import { redBaseEnv } from "../red-base.js";
 import { closeHomeWatch } from "../test-home.js";
 import type { RunSummary, StepRecord } from "./state.js";
@@ -79,6 +82,8 @@ export interface LoopResult {
 }
 
 export interface Engine {
+  /** The log file of the risky check attempt that owns the report now (#1128). */
+  riskyAttempt?: string;
   summary: RunSummary;
   /** The runs folder the run was started from: the anchor of the workspace folders (#824). */
   runsDir?: string;
@@ -92,6 +97,8 @@ export interface Engine {
   skillPublish?: "on" | "other";
   /** Whether this run may move main in the final_merge step of release-daily (see finalReleaseState); "other" when unset. */
   finalRelease?: "on" | "other";
+  /** Log files of step visits with a try whose test runs could not be recorded. */
+  unrecordedTests?: Set<string>;
   logsDir: string;
   claudeBin?: string;
   codexBin?: string;
@@ -115,6 +122,8 @@ export interface Engine {
   dailyCostUsd?: () => number;
   log: (msg: string) => void;
   save: () => void;
+  /** True once another process holds the driver lock of the run: nothing more is recorded and no agent session starts. */
+  lost?: () => boolean;
   /** Remaining budget in USD for the next claude call (undefined = unlimited). */
   remainingBudget: () => number | undefined;
   runLoop: (scope: Scope, startAt: string | null) => Promise<LoopResult>;
@@ -145,6 +154,10 @@ export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode"
   oversize?: boolean;
   /** A step with `allow_commands` needed a command that was refused (the command): the loop stops the run there. Not stored. */
   refusedCommand?: string;
+  /** The refused tool calls in full, for the decision about `refusedCommand`. Not stored. */
+  refusals?: CommandRefusal[];
+  /** The allow rules the session was given. Not stored. */
+  allowRules?: string[];
 };
 
 /** Position (1-based) of each step's latest record in the run history, for the steps of `scope` (keys without the scope prefix). */
@@ -173,7 +186,12 @@ export function shellStepCost(output: string | undefined): number {
   return usd;
 }
 
-export function stepEnv(scope: Scope, engine: Engine, step?: Pick<Step, "id">, o: { bound?: (env: Record<string, string>) => Record<string, string> } = {}): Record<string, string> {
+/** The part of the engine that stepEnv reads (also given by the step harness, src/flow/step-harness.ts). */
+export type StepEnvEngine = Pick<Engine, "baseEnv" | "config" | "hotfix" | "skillPublish" | "finalRelease" | "runsDir" | "deliverySettings"> & {
+  summary?: { history: Pick<StepRecord, "id" | "parent">[]; runDir: string };
+};
+
+export function stepEnv(scope: Scope, engine: StepEnvEngine, step?: Pick<Step, "id">, o: { bound?: (env: Record<string, string>) => Record<string, string> } = {}): Record<string, string> {
   const hotfix = engine.hotfix ?? "off";
   // Never inherited from the server's own environment: only pushAllowEnv() can set it, for one step.
   // FACTORY_NO_PUSH likewise: only the run's own level (in baseEnv) sets it.
@@ -210,7 +228,18 @@ export function outputLabel(step: Step, scope: Scope, res: StepResult): StepReco
 
 /** Store a finished step in history and in the scope's template context. */
 export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepResult, startedAt: Date, logFile: string, visit: number, meter?: ProcessMeter, paths?: string[]): StepRecord {
-  const { oversize: _oversize, refusedCommand: _refused, ...stored } = res;
+  // only the attempt that cleared the report may read it: a refused or denied one never does
+  const risky = engine.riskyAttempt === logFile ? riskyStepRecord(engine.summary.runDir, res.output ?? "") : undefined;
+  if (risky?.failure) res = { ...res, ok: false, error: res.ok || !res.error ? risky.failure : `${res.error}; ${risky.failure}` };
+  const { oversize: _oversize, refusedCommand: _refused, refusals: _refusals, allowRules: _allowRules, ...stored } = res;
+  // What test-slot reported about processes the tests left behind, over every try of this visit.
+  const reports = slotWaitDirOf(engine.summary.runDir, logFile);
+  const leftovers = readLeftovers(reports);
+  // Only shell and agent steps run commands. A folder that is there and cannot be read is missing evidence, not zero.
+  const runsCommands = step.type === "shell" || step.type === "claude";
+  const unrecorded = engine.unrecordedTests?.delete(logFile) === true;
+  const testRuns = runsCommands ? readTestRuns(reports) : undefined;
+  const testRunsMissing = unrecorded || (runsCommands && !testRuns && existsSync(reports));
   const rec: StepRecord = {
     id: scope.prefix + step.id,
     label: outputLabel(step, scope, res),
@@ -220,6 +249,10 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
     durationMs: Date.now() - startedAt.getTime(),
     logFile,
     ...stored,
+    ...(leftovers ? { leftovers } : {}),
+    ...(risky ? { reliability: risky.reliability } : {}),
+    ...(testRuns ? { testRuns } : {}),
+    ...(testRunsMissing ? { testRunsMissing: true as const } : {}),
     ...(engine.accessFailed && !res.ok ? { accessFailed: true } : {}),
     ...(scope.prefix ? { parent: scope.prefix.slice(0, -1) } : {}),
   };
@@ -246,6 +279,23 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
     }
     const merge = hotfixMergeRepair({ hotfix: engine.hotfix, stepId: step.id, ok: res.ok, output: res.output ?? "", runId: engine.summary.runId, visit, at: rec.startedAt, vars: scope.ctx.vars });
     if (merge) recordRepair(merge);
+    const faked = testValuesRepair({ stepId: step.id, ok: res.ok, output: res.output ?? "", history: engine.summary.history.slice(0, historyIndex), runDir: engine.summary.runDir, runId: engine.summary.runId, vars: scope.ctx.vars });
+    if (faked) recordRepair(faked);
+    const tree = conflictTreeRepair({ stepId: step.id, ok: res.ok, output: res.output ?? "", runId: engine.summary.runId, visit, at: rec.startedAt, vars: scope.ctx.vars });
+    if (tree) recordRepair(tree);
+    const loop = developLoopRepair({ stepId: step.id, ok: res.ok, output: res.output ?? "", runId: engine.summary.runId, visit, at: rec.startedAt, vars: scope.ctx.vars });
+    if (loop) {
+      recordRepair(loop);
+      // wait_quiet_develop repeats its stop until it sees that the stop was recorded. Only a stop that is in the repair log
+      // (written now, or before) is acknowledged: a stop that could not be recorded stays pending, and the next run repeats it.
+      if (loop.result === "failed" && repairRecorded(loop)) {
+        try {
+          writeFileSync(join(engine.summary.runDir, "develop-stop-recorded"), "");
+        } catch (e) {
+          engine.log(`  could not note that the stop was recorded: ${(e as Error).message}`);
+        }
+      }
+    }
   }
   const outputs = readRunOutputs(engine.summary.runDir, engine.log);
   if (outputs) engine.summary.outputs = { ...engine.summary.outputs, ...outputs };
@@ -255,6 +305,9 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
   if (points) engine.summary.planPoints = points;
   else delete engine.summary.planPoints;
   engine.save();
+  if (leftovers) removeLeftovers(reports); // saved in the record now
+  if (risky) removeRiskyReport(engine.summary.runDir); // after the save: the record holds what the report said
+  if (testRuns || testRunsMissing) removeTestRuns(reports);
   const identity = stepIdentity(step, scope.prefix, visit);
   let daily: number | undefined;
   try {
@@ -306,6 +359,7 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
     engine.save();
   }
   engine.evidence?.stepEnded(rec);
+  if (risky) finishRiskyStep(engine); // the note goes only once the end event is written
   if (!scope.prefix) deliveryAfterStep(engine);
   const pushed = logged.filter((p) => !p.refused); // nothing was pushed for a refused line
   engine.policy?.pushes(identity, pushed);
@@ -318,6 +372,8 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
     });
   }
   if (res.slotWaitMs) engine.log(`    · ${waitedLine(res.slotWaitMs)}`);
+  const left = leftovers ? leftovers.stopped - (leftovers.atLimit ?? 0) : 0;
+  if (left > 0) engine.log(`    · the tests left ${left} process(es) behind — stopped (${leftovers!.programs.join(", ")})`);
   // the usage event of the step (once per history record; it never throws into the run)
   try {
     emitUsage(stepFinishedEvent(engine.summary, rec, historyIndex, engine.config));
@@ -355,11 +411,11 @@ export function pushLogFor(engine: Engine, scope: Scope, step: Pick<Step, "id">,
  */
 export function slotWaitsFor(engine: Pick<Engine, "summary">, logFile: string): SlotWaitWatch | undefined {
   const root = join(engine.summary.runDir, SLOT_WAITS_DIR);
-  const dir = join(root, basename(logFile).replace(/\.log$/, ""));
+  const dir = slotWaitDirOf(engine.summary.runDir, logFile);
   try {
     mkdirSync(root, { recursive: true });
     ownDir(root);
-    rmSync(dir, { recursive: true, force: true });
+    clearForNewTry(dir);
     ownDir(dir);
   } catch {
     return undefined;
@@ -431,6 +487,9 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
         const stopped = autonomyStop(engine, stepIdentity(step, scope.prefix, scope.visits[step.id] ?? 1), "repo-access");
         if (stopped) return stopped;
       }
+      // a risky check owns the one report of the run from here until its record is saved (#1128)
+      const unclaimed = claimRiskyReport(engine, scope, step, logFile);
+      if (unclaimed) return { ok: false, output: "", error: unclaimed };
       // a team's run (#785) is always held by the OS sandbox: the Docker image is not used there
       const held = heldWorkspace(engine.summary.workspace);
       const configured = shellImage(scope, engine);
@@ -536,9 +595,19 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
             stepSandboxPaths({ runDir, learnings: env.FACTORY_LEARNINGS_FILE ?? "", ghDir, claudeBin: engine.claudeBin, codexBin: engine.codexBin, userRead: held ? undefined : engine.config.sandbox.user_read, runsDir: engine.runsDir, lockDir: lockRoot(engine.summary.workspace), ...team }),
           );
         }
-        // the waits of test-slot are recorded for the time limit (a container does not see the folder)
-        const slotWaits = step.sandbox && image ? undefined : slotWaitsFor(engine, logFile);
-        if (slotWaits) stepEnvVars.FACTORY_TEST_SLOT_WAIT_DIR = slotWaits.dir;
+        // The step's folder holds its test run records and the waits of test-slot. A container gets it mounted for the records;
+        // its waits still count against the time limit.
+        const contained = Boolean(step.sandbox && image);
+        const stepDir = slotWaitsFor(engine, logFile);
+        const slotWaits = contained ? undefined : stepDir;
+        if (stepDir) stepEnvVars.FACTORY_TEST_SLOT_WAIT_DIR = stepDir.dir;
+        else (engine.unrecordedTests ??= new Set()).add(logFile);
+        if (slotWaits) {
+          // what the tests leave running is stopped when they end; a script's own track file wins
+          stepEnvVars.FACTORY_TEST_SLOT_TRACK_FILE ??= join(slotWaits.dir, TRACK_FILE_NAME);
+        } else if (step.run.includes("test-slot")) {
+          engine.log(`    · ${step.id}: ${uncheckedLeftoversLine(step.sandbox && image ? "the step runs in a Docker container, which ends its processes itself" : "the folder for the report could not be made")}`);
+        }
         r = await runShell({
           slotWaits,
           command: renderTrusted(step.run, ctx, stepTypesOf(scope.flow), SHELL_TEMPLATE_ROOTS),
@@ -552,9 +621,10 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
           signal: engine.signal,
           dockerImage: step.sandbox ? image : undefined,
           dockerEnv,
+          dockerMounts: contained && stepDir ? [{ path: stepDir.dir, writable: true }] : undefined,
           // the token or key of this step stays hidden even if the stored one is changed or removed while it runs
           pinnedSecrets: tokenAccess ? [tokenAccess.token] : keyAccess ? [keyAccess.key] : undefined,
-          scan: tokenAccess ? tokenRefused : keyAccess ? keyRefused : undefined,
+          scan: tokenAccess ? tokenRefusedScan : keyAccess ? keyRefusedScan : undefined,
           maxOutput: stepMaxOutput(step, scope.depth, scope.flow.name),
           ownGroup: Boolean(tokenAccess || keyAccess),
           meter,
@@ -618,6 +688,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
           const lf = newLogFile(engine, scope.prefix + id);
           const identity = stepIdentity(sub, scope.prefix, visit);
           const gate = await engine.stepGate?.(sub, scope, visit);
+          if (engine.lost?.()) return { id, res: { ok: false, output: "", error: DRIVER_LOST } as StepResult };
           if (gate) {
             engine.nestedStop ??= gate;
             scope.visits[id] = visit - 1;
@@ -636,7 +707,9 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
             }
             res = applyChecks(sub, res);
           }
-          const rec = recordStep(sub, scope, engine, res, started, lf, visit, meter, await stepAfterPaths(engine));
+          const paths = await stepAfterPaths(engine);
+          if (engine.lost?.()) return { id, res };
+          const rec = recordStep(sub, scope, engine, res, started, lf, visit, meter, paths);
           res = { ...res, ok: rec.ok, error: rec.error, held: rec.held, limited: rec.limited };
           // a step that still needs a refused command stops the run, not only this branch
           if (res.refusedCommand) engine.nestedStop ??= res.error ?? refusedCommandReason(sub.id, res.refusedCommand);

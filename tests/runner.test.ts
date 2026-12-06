@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { runFlow } from "../src/engine/runner.js";
+import { endedWithoutResult } from "../src/errors.js";
 import { parseFlow } from "../src/flow/load.js";
 
 const claudeBin = resolve("tests/fixtures/fake-claude.mjs");
@@ -420,5 +421,62 @@ describe("Scheduler owner, frozen variables and run ids", () => {
     const same = new Scheduler({ runsDir: join(tmp, "runs2"), config: () => stopped, newId: () => "same" });
     same.submit({ kind: "run", flow: shell(), task: "t", repo, vars: {} });
     expect(() => same.submit({ kind: "run", flow: shell(), task: "t", repo, vars: {} })).toThrow(/free run id/);
+  });
+});
+
+describe("on_no_result", () => {
+  const flow = (prompt: string, extra: string) => `
+name: t
+workspace: inplace
+steps:
+  - id: agent
+    type: claude
+    prompt: "${prompt}"
+    ${extra}
+  - id: after
+    type: shell
+    jump_only: true
+    run: echo after
+    on_success: end
+  - id: other
+    type: shell
+    jump_only: true
+    run: echo other
+    on_success: end
+`;
+  it("a claude step that ends without a result goes to on_no_result", async () => {
+    const s = await run(flow("NO_RESULT", "on_no_result: after"));
+    expect(s.status).toBe("succeeded");
+    expect(s.history.map((h) => [h.id, h.ok])).toEqual([["agent", false], ["after", true]]);
+    expect(s.history[0]!.error).toMatch(/^claude exited with code 1 and no result/);
+  });
+
+  it("any other failure still fails the run at the claude step (no on_failure)", async () => {
+    const s = await run(flow("ERROR", "on_no_result: after"));
+    expect(s.status).toBe("failed");
+    expect(s.history.map((h) => h.id)).toEqual(["agent"]);
+    expect(s.reason).toContain('"agent"');
+  });
+
+  it("an error result follows on_failure, no result follows on_no_result", async () => {
+    const extra = "on_failure: other\n    on_no_result: after";
+    expect((await run(flow("ERROR", extra))).history.map((h) => h.id)).toEqual(["agent", "other"]);
+    expect((await run(flow("NO_RESULT", extra))).history.map((h) => h.id)).toEqual(["agent", "after"]);
+  });
+
+  it("without on_no_result a step that ends without a result follows on_failure as before", async () => {
+    const s = await run(flow("NO_RESULT", "on_failure: other"));
+    expect(s.history.map((h) => h.id)).toEqual(["agent", "other"]);
+  });
+});
+
+describe("endedWithoutResult", () => {
+  it("knows a missing result event and a time-out, and nothing else", () => {
+    expect(endedWithoutResult("claude exited with code 1 and no result. boom")).toBe(true);
+    expect(endedWithoutResult("claude exited with code null and no result.")).toBe(true);
+    expect(endedWithoutResult("timed out after 2400s")).toBe(true);
+    expect(endedWithoutResult("claude CLI not found")).toBe(false);
+    expect(endedWithoutResult("You've hit your limit")).toBe(false);
+    expect(endedWithoutResult(undefined)).toBe(false);
   });
 });

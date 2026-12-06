@@ -376,5 +376,6 @@ export function createRunHeader({ admin = false, onAction = null, actions = null
     setBelow(s, job);
   }
 
-  return { el, update };
+  // `parts`: the elements a layout may move into its own arrangement (ui/layout-change.js)
+  return { el, update, parts: { strip: stripBox, actions: box, checks: checks.el } };
 }

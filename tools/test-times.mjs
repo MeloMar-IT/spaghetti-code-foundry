@@ -6,6 +6,7 @@
 //       <run-dir>/test-report.json (vitest or jest JSON), all JUnit XML reports in the working folder (merged), or
 //       the newest vitest or jest JSON report in the working folder.
 //
+// A test-times.json of an earlier test run is removed first.
 // Without a report nothing is written or printed. A report that cannot be read prints one "test-times:" line.
 // Exit 0 always (the times never change a step's result); exit 2 on bad usage.
 import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -29,7 +30,7 @@ const isNumber = (v) => typeof v === "number" && Number.isFinite(v);
 const round = (n) => Math.round(n * 1000) / 1000;
 
 /** A path below the working folder becomes relative, with "/"; anything else is kept. */
-function fileName(name, root) {
+export function fileName(name, root) {
   let out = String(name);
   if (isAbsolute(out)) {
     const bases = [resolve(root)];
@@ -79,11 +80,14 @@ function modified(path) {
   }
 }
 
-/** The report to read; undefined when no report was written after the marker. */
-export function findReport(marker, runDir, root = ".") {
+/**
+ * The report to read; undefined when no report was written after the marker. `slack` (ms) also counts a report that is a
+ * little older than the marker; 0 takes only reports written after it.
+ */
+export function findReport(marker, runDir, root = ".", slack = 1000) {
   let since = 0;
   try {
-    since = statSync(marker).mtimeMs - 1000;
+    since = statSync(marker).mtimeMs - slack;
   } catch { /* no marker: every report counts */ }
   const own = join(runDir, "test-report.json");
   const ownAt = modified(own);
@@ -128,7 +132,7 @@ export function fromJson(report, root = ".") {
 }
 
 const unxml = (s) => s.replace(/&(lt|gt|quot|apos|amp);/g, (_, e) => ({ lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" })[e]);
-const attr = (s, name) => {
+export const attr = (s, name) => {
   const m = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`).exec(s);
   return m ? unxml(m[1] ?? m[2] ?? "") : undefined;
 };
@@ -150,7 +154,7 @@ function withoutRawText(xml) {
 }
 
 /** The suites of one JUnit report, each with its own test cases (a nested suite keeps its cases itself). */
-function suitesOf(xml) {
+export function suitesOf(xml) {
   const tag = /<(\/?)(testsuite|testcase|failure|error|skipped)(?=[\s/>])((?:[^<>"']|"[^"]*"|'[^']*'){0,4096})>/g;
   const suites = [];
   const open = [];
@@ -186,7 +190,7 @@ function suitesOf(xml) {
 }
 
 /** The Python file of a pytest class name ("tests.test_a.TestX" → tests/test_a.py), when it exists. */
-function pythonFile(dotted, root) {
+export function pythonFile(dotted, root) {
   const parts = String(dotted ?? "").split(".");
   if (!parts.every((p) => /^[\w-]+$/.test(p))) return undefined;
   for (let n = Math.min(parts.length, 20); n > 0; n--) {
@@ -308,6 +312,8 @@ export function keep(marker, runDir, root = ".") {
   const target = join(runDir, "test-times.json");
   let tmp;
   try {
+    // The times of an earlier test run go first: without a usable report of this one there are none.
+    rmSync(target, { force: true });
     const found = findReport(marker, runDir, root);
     if (!found) return { written: false };
     const entries = entriesOf(found, root);

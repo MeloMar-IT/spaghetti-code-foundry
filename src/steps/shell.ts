@@ -1,11 +1,12 @@
-import { dockerCommand, hookMounts } from "../engine/guards.js";
+import { dockerCommand, hookMounts, type ExtraMount, type LineScan } from "../engine/guards.js";
+import { AnsiStripper, scanSplitter, TailText } from "./output-tail.js";
 import { runProcess, type ProcessMeter, type RunPriority } from "./process.js";
 import { timedOutError, type SlotWaitWatch } from "./slot-waits.js";
 
 /** Characters of shell output the engine keeps when a step sets no `max_output`. */
 export const DEFAULT_MAX_OUTPUT = 20_000;
-// eslint-disable-next-line no-control-regex
-const ANSI = /\x1b\[[0-9;?]*[ -\/]*[@-~]/g;
+/** The least characters of each stream kept while a command runs: the tail is cut from the text without colour codes. */
+export const SHELL_TAIL_MIN = 262_144;
 
 /** Colour codes break output matching and are noise in Claude prompts. */
 const NO_COLOR_ENV = { NO_COLOR: "1", FORCE_COLOR: undefined, CLICOLOR_FORCE: undefined };
@@ -36,10 +37,12 @@ export async function runShell(o: {
   dockerImage?: string;
   /** Names of more variables to pass into the container (their values come from `env`). */
   dockerEnv?: string[];
+  /** More folders the container sees, at the same path. */
+  dockerMounts?: ExtraMount[];
   /** Secrets of this step, hidden for its whole life. */
   pinnedSecrets?: string[];
-  /** A check made on the complete output (not only its tail). */
-  scan?: (text: string) => boolean;
+  /** Makes a check of the complete output (not only its tail), fed line by line as it arrives. */
+  scan?: () => LineScan;
   /** Characters of output to keep (default 20,000). */
   maxOutput?: number;
   /** The step holds a credential: its whole process group is killed when it ends. */
@@ -65,9 +68,13 @@ export async function runShell(o: {
     // A run that may not push (FACTORY_NO_PUSH) takes the pre-push hook into the container: GIT_CONFIG_* names it, and its folder and the push-log folder are mounted (see hookMounts)
     const hook = env.FACTORY_NO_PUSH ? /^GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+)$/ : /^$^/;
     const names = Object.keys(env).filter((k) => (/^(FACTORY_|SCF_|NO_COLOR$|CI$)/.test(k) || hook.test(k) || extra.has(k)) && env[k] !== undefined);
-    ({ cmd, args } = dockerCommand(o.dockerImage, o.cwd, o.command, names, hookMounts(env)));
+    ({ cmd, args } = dockerCommand(o.dockerImage, o.cwd, o.command, names, [...hookMounts(env), ...(o.dockerMounts ?? [])]));
   }
+  // The tail is kept from the text without colour codes, as it arrives: that's where test failures and stack traces usually are.
+  const shown = collectShown(o.maxOutput ?? DEFAULT_MAX_OUTPUT, o.scan);
   const res = await runProcess(cmd, args, {
+    keep: { stdout: 0, stderr: 0 },
+    onText: shown.add,
     cwd: o.cwd,
     env,
     timeoutMs: o.timeoutMs,
@@ -83,14 +90,8 @@ export async function runShell(o: {
     slotWaits: o.slotWaits,
   });
   const slot = res.slotWait ? { slotWaitMs: res.slotWait.waitedMs } : {};
-  // Keep the tail: that's where test failures and stack traces usually are.
-  const keep = o.maxOutput ?? DEFAULT_MAX_OUTPUT;
-  const fullOut = (res.stdout + res.stderr).replace(ANSI, "");
-  const fullErr = res.stderr.replace(ANSI, "");
-  const output = fullOut.slice(-keep);
-  const stderr = fullErr.slice(-keep);
-  const truncated = fullOut.length > keep ? { truncated: true } : {};
-  const scanned = o.scan ? { output: o.scan(fullOut), stderr: o.scan(fullErr) } : undefined;
+  const { output, stderr, scanned, truncated: cut } = shown.end();
+  const truncated = cut ? { truncated: true } : {};
   if (res.aborted) return { ok: false, output, stderr, scanned, exitCode: res.exitCode, error: "cancelled", ...truncated, ...slot };
   if (res.timedOut) return { ok: false, output, stderr, scanned, exitCode: res.exitCode, error: timedOutError(res.slotWait), ...truncated, ...slot };
   return {
@@ -102,5 +103,52 @@ export async function runShell(o: {
     error: res.exitCode === 0 ? undefined : `exit code ${res.exitCode}`,
     ...truncated,
     ...slot,
+  };
+}
+
+/**
+ * What the step shows: the output without colour codes, the last `keep` characters of it and of stderr, and the checks
+ * over the whole output and the whole stderr. Everything is done as the text arrives, so the server never holds the raw output.
+ */
+function collectShown(keep: number, make?: () => LineScan) {
+  // more than `keep` is kept per stream, so the last `keep` characters of stdout + stderr are always in the tails
+  const tail = Math.max(2 * keep, SHELL_TAIL_MIN);
+  const all = make?.();
+  const errOnly = make?.();
+  const out = shownPart(tail, all && ((l: string) => all.line(l)));
+  const err = shownPart(tail, all && errOnly && ((l: string) => { all.line(l); errOnly.line(l); }));
+  return {
+    add: (stream: "stdout" | "stderr", text: string) => (stream === "stdout" ? out : err).add(text),
+    end: () => {
+      const o = out.end();
+      const e = err.end();
+      return {
+        output: (o.text + e.text).slice(-keep),
+        stderr: e.text.slice(-keep),
+        truncated: o.total + e.total > keep,
+        scanned: all && errOnly ? { output: all.found(), stderr: errOnly.found() } : undefined,
+      };
+    },
+  };
+}
+
+/** One stream of what the step shows: colour codes removed, the tail kept, and the cleaned lines given to a check. */
+function shownPart(tail: number, check?: (line: string) => void) {
+  const strip = new AnsiStripper();
+  const kept = new TailText(tail);
+  const lines = check ? scanSplitter(check) : undefined;
+  let total = 0;
+  const take = (clean: string) => {
+    total += clean.length;
+    kept.add(clean);
+    lines?.write(clean);
+  };
+  return {
+    add: (text: string) => take(strip.write(text)),
+    end: () => {
+      take(strip.end());
+      lines?.end();
+      return { text: kept.text(), total };
+    },
   };
 }

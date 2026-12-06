@@ -53,9 +53,11 @@ export function withoutStoryRuns(seen: Seen, stories: Set<string>, ids: string[]
     runs: seen.runs.filter((r) => !summaryIsStory(r, stories)),
     active: seen.active.filter((a) => !summaryIsStory(a.run, stories)),
     watchers: seen.watchers.map((w) => {
-      if (!w.issues) return w;
-      const issues = w.issues.filter((i) => !stories.has(key(w.cfg.github_repo, i.issue)));
-      return issues.length === w.issues.length ? w : { ...w, issues };
+      const mine = (issue: number, repo = w.cfg.github_repo) => stories.has(key(repo, issue));
+      const issues = w.issues?.filter((i) => !mine(i.issue));
+      const holds = w.status.holds?.filter((h) => h.issue === undefined || !mine(h.issue, h.next.repo || w.cfg.github_repo));
+      if (issues?.length === w.issues?.length && holds?.length === w.status.holds?.length) return w;
+      return { ...w, ...(issues ? { issues } : {}), ...(holds ? { status: { ...w.status, holds } } : {}) };
     }),
     locks: seen.locks.filter((l) => !gone.has(l.runId)),
   };
@@ -118,7 +120,10 @@ export function decideBreaker(i: BreakerInput): BreakerWhy | undefined {
   const from = i.from ? Date.parse(i.from) : -Infinity;
   const t = i.now.getTime();
   const fresh = i.findings.filter((f) => !f.quietStart && Date.parse(f.firstSeen) > from && Date.parse(f.firstSeen) >= t - i.config.within_minutes * 60_000);
-  if (fresh.length > i.config.new_findings) return { reason: "findings", count: fresh.length, minutes: i.config.within_minutes };
+  // Heavy test files show up together when their third day is reached: that is no sign that something broke, so they count as one.
+  const heavy = fresh.filter((f) => f.detector === "slow-test-file").length;
+  const count = fresh.length - Math.max(0, heavy - 1);
+  if (count > i.config.new_findings) return { reason: "findings", count, minutes: i.config.within_minutes };
   // A cancelled, stopped or interrupted run neither counts nor resets: only runs that really ended well or badly.
   const done = i.storyRuns
     .filter((b) => b.finishedAt && Date.parse(b.finishedAt) > from && (b.status === "succeeded" || failedRun(b)))

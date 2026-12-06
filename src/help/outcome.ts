@@ -1,11 +1,11 @@
 import { z } from "zod";
 import { ACTIONS, AboutSchema } from "./contract.js";
 
-/** What an approved action ended as, read back from the run. */
-export const OUTCOME_RESULTS = ["done", "queued", "start-failed", "missing", "unconfirmed", "dequeued", "stopped", "stopping", "not-done"] as const;
+/** What an approved action ended as, read back from the run or the story. */
+export const OUTCOME_RESULTS = ["done", "queued", "start-failed", "missing", "unconfirmed", "dequeued", "stopped", "stopping", "not-done", "partly"] as const;
 export type OutcomeResult = (typeof OUTCOME_RESULTS)[number];
-/** The status of the run as the server saw it when it read it back. */
-export const SEEN = ["running", "succeeded", "failed", "cancelled", "stopped", "waiting", "missing", "unknown"] as const;
+/** The status of the run (or the state of the story) as the server saw it when it read it back. */
+export const SEEN = ["running", "succeeded", "failed", "cancelled", "stopped", "waiting", "open", "closed", "missing", "unknown"] as const;
 export type Seen = (typeof SEEN)[number];
 /** A reply keeps its newest outcomes only. */
 export const OUTCOMES_KEPT = 10;

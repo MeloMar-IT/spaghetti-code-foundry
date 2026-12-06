@@ -11,6 +11,8 @@ import { userWords } from "../src/server/next.js";
 import type { RunNextOptions } from "../src/next-step.js";
 import { blockerUrl, briefFailure, COMMENT_KINDS, REPORT_KINDS, reportFirst, commentFirst, commentText, firstLine, countQuestions, nextStep, nextStepEnv, releaseAtFor, releaseWatchersFor, runClosedIssue, runNextStep, splitMade, trackingWatcher, type NextKind, type NextStep } from "../src/next-step.js";
 import { needsUser } from "../src/your-turn.js";
+import { RESTART_INTERRUPTED } from "../src/engine/running.js";
+import { failureComment, finishedLine, labelLies } from "../src/queue/watcher.js";
 
 const run = (over: Partial<RunSummary> = {}) =>
   ({
@@ -178,6 +180,9 @@ describe("next-step records, one per kind", () => {
     ["closed_elsewhere", {}, "You", "Cancel the run if the work is no longer wanted", "#/runs/r1"],
     ["chore_late", { choreAt: "17:00", choreName: "release", choreWait: "other_chore", blockingRun: "r0" }, "Foundry", "Nothing — it continues by itself", "#/runs/r0"],
     ["monitor_stopped", { reason: "7 new findings within 60 minutes" }, "Something is wrong", "Switch bug stories on again on the Watchers page", "#/watchers"],
+    ["monitor_silent", { monitorOff: "setting" }, "Something is wrong", "Turn the monitor on again on the Problems page", "#/problems"],
+    ["monitor_silent", { monitorOff: "watcher" }, "Something is wrong", "Enable the monitor on the Watchers page", "#/watchers"],
+    ["monitor_silent", {}, "Something is wrong", "Press Check now on the monitor's page under Watchers, or restart the server", "#/watchers"],
     ["monitor_needs_you", { reason: "Runs of flow x are resumed again and again." }, "Something is wrong", "Press Try again or mute the finding on the Watchers page", "#/watchers"],
     ["watcher_stale", { lastCheck: "2026-10-01T11:20:00Z", timeZone: "UTC" }, "Something is wrong", "Press Check now on the Watchers page", "#/watchers"],
     ["home_changed", { homeSummary: "acme/app: tests changed ~/.x, 3 runs in a row", lastRun: "r9" }, "You", "Make the tests use a temporary home folder and a fake Keychain", "#/runs/r9"],
@@ -210,6 +215,19 @@ describe("next-step records, one per kind", () => {
       expect(line.startsWith("**Nothing needed from you** — ")).toBe(true);
       expect(line.endsWith(".")).toBe(true);
     }
+  });
+
+  it("words a monitor finding that asks first, with the change outside the text", () => {
+    const monitor = { finding: "0123456789abcdef", act: "approve" as const };
+    const n = nextStep("monitor_needs_you", base, { reason: "2 stories wait for #4.", change: "Close the issue.", monitor });
+    expect(n).toMatchObject({ status: "waiting for you — approve a change", change: "Close the issue.", monitor, action: "Press Approve to make the bug story, or mute the finding on the Watchers page" });
+    expect(n.why).toBe("The monitor asks you first: 2 stories wait for #4");
+    expect(n.text).not.toContain("Close the issue");
+    const without = nextStep("monitor_needs_you", base, { reason: "x", monitor: { ...monitor, noTarget: true } });
+    expect(without.action).toBe("Set monitor.report_to on the Watchers page so the Foundry can make the bug story");
+    const again = nextStep("monitor_needs_you", base, { reason: "x", monitor: { ...monitor, act: "try_again" } });
+    expect(again).toMatchObject({ status: "waiting for you — two fixes did not work", action: "Press Try again or mute the finding on the Watchers page" });
+    expect(again.why.startsWith("The monitor gave up after two bug stories")).toBe(true);
   });
 
   it("words the first line for spot checks and odd records", () => {
@@ -368,7 +386,7 @@ describe("next-step records, one per kind", () => {
   });
 
   it("has a kind in the table for every kind", () => {
-    expect(new Set(cases.map((c) => c[0])).size).toBe(32);
+    expect(new Set(cases.map((c) => c[0])).size).toBe(33);
   });
 
   it("words a late schedule run by its reason", () => {
@@ -415,8 +433,12 @@ describe("next-step records, one per kind", () => {
       expect(w.text).not.toContain("resume");
       expect(nextStep("failed", base, { reason }).action.endsWith("then start a new run")).toBe(true);
     }
-    for (const reason of ['step "a" failed: timed out', 'step "a" exceeded max_visits (3)']) {
-      expect(nextStep("failed", base, { ...data, reason }).action).toContain("or resume the run on its page");
+    expect(nextStep("failed", base, { ...data, reason: 'step "a" exceeded max_visits (3)' }).action).toContain("or resume the run on its page");
+    for (const d of [data, {}]) {
+      const t = nextStep("failed", base, { ...d, reason: 'step "a" failed: timed out' });
+      expect(t.why).toBe("The step a took too long: it ran longer than its time limit");
+      expect(t.action).toBe("Resume the run on its page; it continues at the step that timed out");
+      expect(t.where.url).toBe("#/runs/r1");
     }
     const n = nextStep("failed", base, { ...data, reason: 'step "x" failed: exit code 1' });
     expect(n.text).toBe(`${n.why} — ${n.action.charAt(0).toLowerCase()}${n.action.slice(1)}.`);
@@ -713,6 +735,30 @@ describe("runNextStep: a story waiting for another story", () => {
   it("leaves the other wait steps alone", () => {
     expect(stoppedAt("wait_for_merge", []).kind).toBe("release");
     expect(stoppedAt("wait_for_area", []).kind).toBe("area_lock");
+  });
+});
+
+describe("a run the Foundry stopped for an update or a restart", () => {
+  const stopped = run({ status: "cancelled", reason: RESTART_INTERRUPTED, totalCostUsd: 1.5 });
+  const labels = { working: "factory:working", done: "factory:done", needsInfo: "factory:needs-info", waiting: "factory:waiting", failed: "factory:failed" } as Parameters<typeof labelLies>[3];
+
+  it("says so, and that it goes on after the restart when it is watched", () => {
+    const n = runNextStep(stopped, watched);
+    expect(n).toMatchObject({ kind: "cancelled", status: "stopped for an update or a restart", who: "Foundry" });
+    expect(n.text).toBe("The Foundry stopped the run for an update or a restart — nothing to do, it goes on after the restart.");
+    expect(runNextStep(stopped).text).toBe("The Foundry stopped the run for an update or a restart — resume the run on its page if you want it.");
+  });
+
+  it("leaves other cancels as they were", () => {
+    expect(runNextStep(run({ status: "cancelled" }), watched).text).toBe("The run was cancelled — nothing to do, it resumes at the next check.");
+    expect(runNextStep(stopped, { ...watched, retired: true })).toMatchObject({ why: "The run was cancelled", status: "cancelled" });
+  });
+
+  it("keeps the working label, and the watcher's log line says why it ended", () => {
+    expect(labelLies(labels.working, false, stopped, labels)).toBeUndefined();
+    expect(finishedLine(7, stopped, labels.working, "x: y")).toBe("#7 → stopped for an update or a restart; it goes on after the restart · $1.500 · label → factory:working");
+    expect(finishedLine(7, run({ status: "failed", totalCostUsd: 0 }), undefined, "x: y")).toBe("#7 → failed (x: y) · $0.000 · label → none");
+    expect(finishedLine(7, run({ status: "succeeded", totalCostUsd: 0 }), "factory:done")).toBe("#7 → succeeded · $0.000 · label → factory:done");
   });
 });
 
@@ -1294,5 +1340,60 @@ describe("splitMade", () => {
     expect(runNextStep(failedSplit({ ok: false, output: "#826 Part A" }))).toMatchObject({ kind: "failed", splitMade: "some" });
     expect(runNextStep(run({ status: "failed" })).splitMade).toBeUndefined();
     expect(runNextStep(run({ status: "running", history: failedSplit({ ok: false, output: "#1 x" }).history })).splitMade).toBeUndefined();
+  });
+});
+
+describe("a run whose step ran out of time", () => {
+  const LEFT = "timed out (waited 15 min for a test slot, which did not count)";
+  const record = (over: Record<string, unknown>) => ({ id: "resolve_conflicts", type: "claude", visit: 1, ok: false, output: "", startedAt: "x", logFile: "l", ...over });
+  const timedRun = (over: Record<string, unknown> = {}, error = LEFT, minutes = 55, waited = 15) =>
+    run({
+      status: "failed", reason: `step "resolve_conflicts" failed: ${error}`,
+      history: [record({ error, durationMs: minutes * 60_000, slotWaitMs: waited * 60_000 })],
+      state: { next: "resolve_conflicts", steps: {}, visits: {} },
+      failureNote: { kind: "environment", why: "The step timed out waiting 15 minutes for a test slot", by: "m" },
+      ...over,
+    } as never);
+  const RESUME = "Resume the run on its page; it continues at the step that timed out";
+
+  it("says it took too long, and to resume it, watched or not", () => {
+    for (const o of [watched, {}]) {
+      const n = runNextStep(timedRun(), o);
+      expect(n.why).toBe("The step resolve_conflicts took too long: it worked for about 40 min and reached its time limit; it also waited 15 min for a test slot, which was left out");
+      expect(n.cause).toBe("code");
+      expect(n.action).toBe(RESUME);
+      expect(n.where.url).toBe("#/runs/r1");
+      expect(n.text).not.toContain("The Foundry failed");
+      expect(n.text).not.toContain("factory:failed");
+    }
+    expect(runNextStep(timedRun(), { forUser: true }).why).toContain("took too long");
+  });
+
+  it("starts over when there is no step to resume at", () => {
+    const r = timedRun({ state: { next: null, steps: {}, visits: {} } });
+    expect(runNextStep(r).action.endsWith("then start a new run")).toBe(true);
+    expect(runNextStep(r, watched).action.endsWith("then remove the `factory:failed` label to start over")).toBe(true);
+  });
+
+  it("names the child of a parallel step", () => {
+    const history = [record({ id: "a", parent: "p", type: "shell", error: "timed out", durationMs: 5000 }), record({ id: "p", type: "parallel", error: "failed: a", durationMs: 5000 })];
+    const r = timedRun({ reason: 'step "p" failed: failed: a', history });
+    expect(runNextStep(r).why).toBe("The step a took too long: it worked for about 5 s and reached its time limit");
+    expect(failureComment(r, runNextStep(r, watched))).toContain("**What happened:** The step a took too long.");
+  });
+
+  it("still says so when a capped wait counted in part", () => {
+    const capped = "timed out (waited 95 min for a test slot, more than the 90 min that can be left out)";
+    expect(runNextStep(timedRun({}, capped, 125, 95)).why).toContain("more than the 90 min that can be left out, so part of that wait counted");
+  });
+
+  it("puts the advice on the first line of the issue comment", () => {
+    const r = timedRun();
+    const body = failureComment(r, runNextStep(r, watched));
+    expect(body.split("\n")[0]).toBe(`**What you need to do:** ${RESUME}.`);
+    expect(body).toContain("took too long");
+    expect(body).not.toContain("itself failed");
+    expect(body).not.toContain("The Foundry failed");
+    expect(body).not.toContain("A model read");
   });
 });

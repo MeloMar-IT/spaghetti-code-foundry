@@ -1,12 +1,15 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isLocalRepoName } from "../auth/local-name.js";
+import { ciReds, ciWatchFile, mainReds, readCi } from "../ci-watch.js";
+import { liveReds, redBranchOf, redFile } from "../red-base.js";
 import type { Config, WatcherConfig } from "../config.js";
 import { selfBuild, selfContains } from "../engine/guards.js";
 import { flowDir, parseFlow } from "../flow/load.js";
 import { readRateLimit, type RateReading } from "../github.js";
 import { dropIssueStates, storedIssueRepos } from "../issue-states.js";
 import { dropIssueList, storedIssueListRepos } from "./issue-list.js";
+import { withRepoSignIn } from "../monitor/builtin.js";
 import { collectNames } from "../monitor/clean.js";
 import type { DetectorInput, LogLine } from "../monitor/detectors.js";
 import { describeEntry, loadGuard, storiesVerdict, writeLog } from "../monitor/guard.js";
@@ -14,6 +17,8 @@ import { activeMutes } from "../monitor/mutes.js";
 import { Monitor, type MonitorStoryResult } from "../monitor/monitor.js";
 import { buildLabelFor, Reporter } from "../monitor/report.js";
 import type { BuiltinSteps } from "../monitor/story.js";
+import { fileUpdateStory, type UpdateStoryResult } from "../monitor/update-story.js";
+import type { UpdateState } from "../self-update-state.js";
 import type { RunSummary } from "../engine/state.js";
 import { type RepoGhIdentity, repoGhIdentity } from "./gh-identity.js";
 import { skillGapReady } from "../skills/gap-issues.js";
@@ -32,12 +37,16 @@ export interface WatcherManagerOptions {
   serverLog?: () => LogLine[];
   /** Set while the server waits to restart, for the monitor. */
   restart?: () => DetectorInput["restart"];
+  /** True while a new version's start is not confirmed: no watcher starts. */
+  hold?: () => boolean;
   /** The issues Needs you lists, for the monitor. */
   needsYou?: () => readonly { repo: string; issue: number }[] | undefined;
   /** When the server started (the monitor's quiet time counts from here; the Monitor object is made again when its config changes). */
   startedAt?: Date;
   /** Called at the start of every sync(): the server reads the stored watchers again here. */
   beforeSync?: () => void;
+  /** While true, sync() starts nothing (no watcher, no monitor): the server confirms its own start first. */
+  held?: () => boolean;
   /** The GitHub sign-in of a stored repository (tests replace it). */
   ghIdentity?: (repoId: string) => RepoGhIdentity;
 }
@@ -57,11 +66,14 @@ export class WatcherManager {
   /** Watchers stopped by stopAll() (a drain); read live so a tick still in flight shows up. */
   private drained: Watcher[] = [];
 
+  /** Watchers that were stopped; a check of theirs may still run. */
+  private stopping = new Set<Watcher>();
+
   /** One writer of status comments per repository, shared by its watchers. */
   private boards = new Map<string, StatusComments>();
 
   /** The monitor (source "monitor"), when one is enabled; it has no repository and no Watcher. */
-  private monitor?: { monitor: Monitor; key: string };
+  private monitor?: { monitor: Monitor; key: string; identity?: RepoGhIdentity };
   /** Monitors that were stopped or replaced; a check of theirs may still run and write the findings. */
   private retired = new Set<Monitor>();
   /** The monitor that was stopped or replaced last: its last check is still the last one while no other has run. */
@@ -108,6 +120,7 @@ export class WatcherManager {
       const cfg = wanted.get(id);
       if (!cfg || JSON.stringify(cfg) !== r.key || this.boardKey(cfg) !== r.board) {
         r.watcher.stop(true);
+        this.stopping.add(r.watcher);
         this.board(r.watcher.cfg, r.board).forget(id);
         this.running.delete(id);
         this.o.log(`[${id}] watcher stopped`);
@@ -117,10 +130,11 @@ export class WatcherManager {
 
   sync() {
     this.o.beforeSync?.();
+    if (this.o.held?.()) return;
     const wanted = new Map(this.o.config().watchers.filter((w) => w.enabled && w.source !== "monitor").map((w) => [w.id, w]));
-    // While the server waits to restart the running watchers go on (removed or changed ones stop) and no watcher starts;
-    // the monitor follows the saved config. A cancelled wait calls sync() again.
-    if (this.o.restart?.()) {
+    // While the server waits to restart, or holds back a new version's start, the running watchers go on (removed or
+    // changed ones stop) and no watcher starts; the monitor follows the saved config. The end of the wait calls sync() again.
+    if (this.o.restart?.() || this.o.hold?.()) {
       this.stopUnwanted(wanted);
       return this.syncMonitor(this.o.config().watchers.find((w) => w.source === "monitor" && w.enabled));
     }
@@ -175,15 +189,31 @@ export class WatcherManager {
     if (this.monitor && this.monitor.key !== key) {
       this.monitor.monitor.stop();
       this.retire(this.monitor.monitor);
+      this.disposeAfterCheck(this.monitor);
       this.o.log(`[${this.monitor.monitor.cfg.id}] monitor stopped`);
       this.monitor = undefined;
     }
     if (!cfg || this.monitor) return;
+    // Bug stories to a connected repository are written with that repository's own sign-in, not the host's.
+    const identity = cfg.reportRepoId ? this.repoIdentity(cfg.reportRepoId) : undefined;
+    const reporter = this.makeReporter(cfg.id, (m) => monitor.act(m));
+    // Only repositories that are still watched: an old red state of another one would stay forever.
+    const ofWatched = <T extends { repo: string }>(list: T[]): T[] => {
+      const names = new Set(this.o.config().watchers.filter((w) => w.enabled && w.source === "issues").map((w) => w.github_repo.toLowerCase()));
+      return list.filter((r) => names.has(r.repo.toLowerCase()));
+    };
     const monitor = new Monitor(cfg, {
       scheduler: this.o.scheduler,
       watchers: () => this.tracked().map(({ watcher, status, issues }) => ({ cfg: watcher, status, issues })),
       restart: this.o.restart,
       needsYou: this.o.needsYou,
+      ciWatch: () => ofWatched(mainReds(ciWatchFile(this.o.runsDir))),
+      incidents: {
+        baseReds: () => ofWatched(liveReds(redFile(this.o.runsDir))),
+        ciReds: () => ofWatched(ciReds(ciWatchFile(this.o.runsDir))),
+        developBranch: (repo) => readCi(ciWatchFile(this.o.runsDir), repo)?.develop ?? redBranchOf(redFile(this.o.runsDir), repo),
+        releaseRepo: () => this.o.config().self_update.repo,
+      },
       thresholds: () => this.o.config().monitor,
       autoDemote: () => this.o.config().governance.auto_demote,
       serverLog: this.o.serverLog,
@@ -192,25 +222,58 @@ export class WatcherManager {
       log: this.o.log,
       guard: { startedAt: this.o.startedAt, onLogError: (m) => this.o.log(`[${cfg.id}] ${m}`) },
       self: this.self ? { repo: this.self.repo, contains: (c) => selfContains(c) } : undefined,
-      reporter: new Reporter({
-        config: () => this.o.config().monitor,
-        buildLabel: (r) => buildLabelFor(this.o.config().watchers, r),
-        names: (t) => collectNames(t, this.o.config()),
-        builtinSteps: () => this.builtinSteps(),
-        rateLimit: () => this.rate,
-        guard: () => storiesVerdict({ startedAt: this.o.startedAt, cooldownMinutes: this.o.config().monitor.cooldown_minutes }),
-        mutes: (now) => activeMutes(loadGuard(), now),
-        record: (e) => {
-          writeLog(e, { onError: (m) => this.o.log(`[${cfg.id}] ${m}`) });
-          // A made story reaches the activity through the check's actions; only the log gets this line.
-          if (e.event !== "story-made") monitor.act(describeEntry(e));
-        },
-        log: this.o.log,
-      }),
+      reporter: identity ? withRepoSignIn(reporter, identity, (m) => this.o.log(`[${cfg.id}] ${m}`)) : reporter,
     });
-    this.monitor = { monitor, key: key! };
+    this.monitor = { monitor, key: key!, identity };
     monitor.start();
     this.o.log(`[${cfg.id}] monitoring the Foundry every ${cfg.every}`);
+  }
+
+  private repoIdentity(repoId: string): RepoGhIdentity {
+    return this.o.ghIdentity ? this.o.ghIdentity(repoId) : repoGhIdentity(repoId, { config: this.o.config, log: this.o.log });
+  }
+
+  /** A stopped monitor's sign-in goes when its check in flight is done. */
+  private disposeAfterCheck({ monitor, identity }: { monitor: Monitor; identity?: RepoGhIdentity }) {
+    if (!identity) return;
+    const busy = monitor.busy();
+    if (busy) void busy.then(() => identity.dispose());
+    else identity.dispose();
+  }
+
+  /** What writes bug stories, for the monitor and the self-update. `target` replaces `monitor.report_to`. */
+  private makeReporter(id: string, act: (msg: string) => void, target?: string): Reporter {
+    return new Reporter({
+      config: () => ({ ...this.o.config().monitor, ...(target ? { report_to: target } : {}) }),
+      buildLabel: (r) => buildLabelFor(this.o.config().watchers, r),
+      names: (t) => collectNames(t, this.o.config()),
+      builtinSteps: () => this.builtinSteps(),
+      rateLimit: () => this.rate,
+      guard: () => storiesVerdict({ startedAt: this.o.startedAt, cooldownMinutes: this.o.config().monitor.cooldown_minutes }),
+      mutes: (now) => activeMutes(loadGuard(), now),
+      record: (e) => {
+        writeLog(e, { onError: (m) => this.o.log(`[${id}] ${m}`) });
+        // A made story reaches the activity through the check's actions; only the log gets this line.
+        if (e.event !== "story-made") act(describeEntry(e));
+      },
+      log: this.o.log,
+    });
+  }
+
+  /** The bug story of a self-update whose tests failed for good; it needs no monitor. Goes to `storyTo` (a local project; only the starter's environment gives it), else `report_to`, else to the self-update's repository. */
+  async updateStory(state: UpdateState, storyTo?: string): Promise<UpdateStoryResult> {
+    const cfg = this.o.config();
+    const target = (storyTo && isLocalRepoName(storyTo) ? storyTo : undefined) ?? cfg.monitor.report_to ?? cfg.self_update.repo;
+    if (!target) return { ok: false, code: "no_target" };
+    const reporter = this.makeReporter("self-update", (m) => this.monitorAct(m), target);
+    // The own repository as the inferred target: its record's sign-in, as for the monitor.
+    const repoId = target === cfg.monitor.report_to ? cfg.watchers.find((w) => w.reportRepoId)?.reportRepoId : undefined;
+    const identity = repoId ? this.repoIdentity(repoId) : undefined;
+    try {
+      return await fileUpdateStory(state, { reporter: identity ? withRepoSignIn(reporter, identity, this.o.log) : reporter, target });
+    } finally {
+      identity?.dispose();
+    }
   }
 
   /** When the server started, if it told us. */
@@ -233,6 +296,13 @@ export class WatcherManager {
       if (!busy.length) return fn();
       await Promise.allSettled(busy);
     }
+  }
+
+  /** True while a check of a watcher or monitor runs, also of one that was stopped (#1098): it may still write. */
+  checksBusy(): boolean {
+    for (const w of this.stopping) if (!w.busy()) this.stopping.delete(w);
+    const monitors = [...(this.monitor ? [this.monitor.monitor] : []), ...this.retired];
+    return this.stopping.size > 0 || [...this.running.values()].some((r) => r.watcher.busy()) || monitors.some((m) => !!m.busy());
   }
 
   /** Is a monitor running (enabled in the watchers)? */
@@ -334,7 +404,10 @@ export class WatcherManager {
   /** Stops the watchers; the monitor too, unless `keepMonitor` (it watches the drain of a new version). */
   stopAll(keepMonitor = false) {
     this.drained = [...this.running.values()].map((r) => r.watcher);
-    for (const r of this.running.values()) r.watcher.stop();
+    for (const r of this.running.values()) {
+      r.watcher.stop();
+      this.stopping.add(r.watcher);
+    }
     this.running.clear();
     for (const identity of this.identities.values()) identity.dispose();
     this.identities.clear();
@@ -342,6 +415,7 @@ export class WatcherManager {
     if (this.monitor) {
       this.monitor.monitor.stop();
       this.retire(this.monitor.monitor);
+      this.disposeAfterCheck(this.monitor);
     }
     this.monitor = undefined;
   }

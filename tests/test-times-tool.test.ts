@@ -151,6 +151,19 @@ describe("findReport and keep", () => {
   });
 
   it.each([
+    ["no report", undefined],
+    ["an unreadable report", "{"],
+    ["JSON that is not a report", "{}"],
+  ])("a later test run with %s leaves no times of the earlier one", (_name, body) => {
+    put(own(), text("vitest-report.json"));
+    expect(keep(marker, runDir, "/work/repo")).toEqual({ written: true });
+    age(own(), 60);
+    if (body !== undefined) put(own(), body);
+    keep(marker, runDir, work);
+    expect(existsSync(join(runDir, "test-times.json"))).toBe(false);
+  });
+
+  it.each([
     ["broken JSON", "test-report.json", "{"],
     ["other JSON", "test-report.json", "{}"],
     ["broken XML", "junit.xml", "<testsuite"],
@@ -217,6 +230,31 @@ describe("the test steps", () => {
     expect(r.status, r.stdout + r.stderr).toBe(3);
     expect(times().files).toHaveLength(3);
     expect(r.stdout).not.toContain("test-times:");
+    expect(r.stdout).not.toContain("test-sizes:");
+    expect(times()).toMatchObject({ sizes: { medium: { files: 3 } }, files: [{ size: "medium" }, { size: "medium" }, { size: "medium" }] });
+    expect(existsSync(join(runDir, "test-sizes.json"))).toBe(true);
+  });
+
+  // The step removes the old file itself: without Docker, or without node, it can end before the tool runs.
+  it("every test step removes the times of an earlier one before its tests run", () => {
+    const check = 'test ! -e "$FACTORY_TEST_REPORT_DIR/test-times.json" && test ! -e "$FACTORY_TEST_REPORT_DIR/test-sizes.json"';
+    for (const file of ["flows/issue-gitflow.yaml", "blocks/run-tests.yaml"]) {
+      put(join(runDir, "test-times.json"), "old");
+      put(join(runDir, "test-sizes.json"), "old");
+      const r = sh(stepOf(file, "run_tests"), check);
+      expect(r.status, r.stdout + r.stderr).toBe(0);
+      expect(existsSync(join(runDir, "test-times.json"))).toBe(false);
+    }
+  });
+
+  // A step with no test command ends before it runs anything: the times of an earlier step must not survive it.
+  it.each(["flows/issue-gitflow.yaml", "blocks/run-tests.yaml"])("%s leaves no earlier times when it finds no test command", (file) => {
+    put(join(runDir, "test-times.json"), "old");
+    put(join(runDir, "test-sizes.json"), "old");
+    const r = sh(stepOf(file, "run_tests"), "");
+    expect(r.stdout + r.stderr).toMatch(/no test command found/);
+    expect(existsSync(join(runDir, "test-times.json"))).toBe(false);
+    expect(existsSync(join(runDir, "test-sizes.json"))).toBe(false);
   });
 
   it("keeps the times when the tests that failed last time still fail and the step ends early", () => {
