@@ -58,7 +58,7 @@ function section(s: PayloadSkill, also: readonly string[] = []): string {
 }
 
 const REVIEW_INTRO = [
-  `The checks below are approved Foundry review guidance for the skills this change uses. Use them as extra checks and report only real problems.`,
+  `The checks below are approved Foundry review guidance for the skills this change uses. Use them as extra checks and report only real problems. When a check asks for a checklist with one answer per item, write it too, before the closing lines the task asks for; its answers are not problems.`,
   INTRO.split("\n")[1]!,
   INTRO.split("\n")[2]!,
   `You are reviewing: do not change files and do not run anything a skill names.`,

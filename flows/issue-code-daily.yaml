@@ -63,6 +63,9 @@ vars:
   agent_env: ""
   auto_split_max_risk: "50"
   review_plan_label: Factory_review_plan
+  test_rules: yes
+  test_file_budget_sec: "20"
+  propose_testing_doc: yes
 var_info:
   github_repo: &a1
     set_by_run: true
@@ -104,6 +107,20 @@ var_info:
     label: Review-plan label
     help: "An issue with this label always waits for a person to approve its plan. Empty: no such label."
     kind: text
+  test_rules:
+    label: Rules for tests
+    help: The agents that write, review and fix tests follow the Foundry's test rules. The repository's docs/TESTING.md wins where it differs. no = off.
+    kind: yes_no
+  test_file_budget_sec:
+    label: Time budget per test file (seconds)
+    help: "Before each review, every new or changed test file runs alone. A file slower than this gets a review point: make it faster or give a reason. 0 = off."
+    kind: number
+    min: 0
+    max: 3600
+  propose_testing_doc:
+    label: Propose a TESTING.md
+    help: When the repository has no docs/TESTING.md, the story report shows a short template for one. no = off.
+    kind: yes_no
 steps:
   - id: pull_ticket
     type: shell
@@ -149,6 +166,9 @@ steps:
       marker="{{run.dir}}/tests.marker"; touch "$marker"
       passed_dir="{{run.dir}}/../../tested-v2"; key=""; tree=""
       if [ "$FACTORY_VAR_REUSE_TEST_RESULTS" != no ] && st=$(git status --porcelain 2>/dev/null) && [ -z "$st" ] && t=$(git rev-parse "HEAD^{tree}" 2>/dev/null); then tree="$t"; key=$(printf '%s\n%s\n' "$tree" "$cmd" | shasum | cut -c1-40); fi
+      alt=""; bare=$(printf '%s\n' "$cmd" | sed -E '1s/^(npm ci|npm install|pnpm install --frozen-lockfile|yarn install --frozen-lockfile|bun install) && //')
+      [ -n "$key" ] && [ "$bare" != "$cmd" ] && alt=$(printf '%s\n%s\n' "$tree" "$bare" | shasum | cut -c1-40)
+      if [ -n "$alt" ] && [ ! -f "$passed_dir/$key" ] && [ -f "$passed_dir/$alt" ]; then key="$alt"; fi
       echo "\$ $cmd"
       if [ -n "$key" ] && [ -f "$passed_dir/$key" ]; then
         code=0; echo "not run again: this exact code already passed these tests ($(cat "$passed_dir/$key"))"
@@ -187,6 +207,24 @@ steps:
       - Do not write documentation yet; that is a separate step.
       - Do not commit.
       - You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
+
+      Rules for tests (for every test runner):
+      Setting test_rules is `{{vars.test_rules}}`: when it is `no`, ignore every rule below except the time budget.
+      - If the repository has docs/TESTING.md, follow it; where it differs from these rules, it wins.
+      - Test the details in small unit tests (call the function: no server, process or real repository). Keep end-to-end tests few.
+      - Use fakes and a fake clock instead of real processes and fixed waits; wait for the event you expect, never for a fixed time.
+      - Build expensive setup once per file (`beforeAll`, a fixture with module or class scope), not in every test.
+      - In a test helper, don't start a new process for each call when an in-process fake works.
+      - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
+      - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
+      - A test that checks timing uses a generous limit or a fake clock.
+      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
+        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
+        If it passes alone, it is load, not code: say so and don't change the timeout.
+        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
+        each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
+        the file that starts with `test-budget:` and gives the reason.
 
       Things learned from earlier runs in this repo:
       {{learnings}}
@@ -245,7 +283,13 @@ steps:
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
       export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
-      if [ -n "$FACTORY_VAR_QUICK_TEST_CMD" ]; then cmd="$FACTORY_VAR_QUICK_TEST_CMD"; echo "the quick tests of this story (the full tests run on the merge result):"; fi
+      all_cmd="$cmd"; q="$FACTORY_VAR_QUICK_TEST_CMD"
+      case "$q" in
+        ""|off|no|none) q=""; echo "quick tests: none set (quick_test_cmd) — the full suite runs" ;;
+        auto) q=""; echo "quick tests: quick_test_cmd is auto, but no way to pick the quick tests is known yet — the full suite runs" ;;
+        *) cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):" ;;
+      esac
+      if [ -n "$q" ] && [ -f package.json ]; then s=$(printf '%s\n' "$q" | sed -nE 's/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\2/p'); if [ -n "$s" ] && ! grep -Fq "\"$s\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi
       echo "\$ $cmd"
       node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
       first=""; [ -s "{{run.dir}}/failed-tests.txt" ] && first=$(node "$FACTORY_TOOLS/failed-first.mjs" command "{{run.dir}}" "$cmd")
@@ -266,6 +310,11 @@ steps:
         touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
       fi
       node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      if { [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; } && [ -n "$q" ] && [ "$cmd" = "$q" ]; then
+        echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"; touch "$marker"
+        node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
+        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      fi
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
       { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
@@ -285,14 +334,22 @@ steps:
       You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
 
       Rules for tests (for every test runner):
-      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
-        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
-        If it passes alone, it is load, not code: say so and don't change the timeout.
-        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      Setting test_rules is `{{vars.test_rules}}`: when it is `no`, ignore every rule below except the time budget.
+      - If the repository has docs/TESTING.md, follow it; where it differs from these rules, it wins.
+      - Test the details in small unit tests (call the function: no server, process or real repository). Keep end-to-end tests few.
+      - Use fakes and a fake clock instead of real processes and fixed waits; wait for the event you expect, never for a fixed time.
+      - Build expensive setup once per file (`beforeAll`, a fixture with module or class scope), not in every test.
       - In a test helper, don't start a new process for each call when an in-process fake works.
       - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
       - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
       - A test that checks timing uses a generous limit or a fake clock.
+      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
+        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
+        If it passes alone, it is load, not code: say so and don't change the timeout.
+        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
+        each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
+        the file that starts with `test-budget:` and gives the reason.
 
       {{steps.run_tests.output}}
 
@@ -301,6 +358,16 @@ steps:
     allow_commands:
       - images
       - project_scripts
+  - id: test_budget_1
+    type: shell
+    timeout_sec: 3600
+    description: Runs each new or changed test file alone and compares its time with the budget (test_file_budget_sec); never fails
+    run: |-
+      cmd="$FACTORY_VAR_TEST_CMD"
+      if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
+      node "$FACTORY_TOOLS/test-budget.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" || echo "time budget: not checked — the check stopped with an error"
+      exit 0
+    on_failure: review_1
   - id: review_1
     type: claude
     skill_role: reviewer
@@ -315,7 +382,35 @@ steps:
       uncommitted in this repository (run `git status` and `git diff HEAD`). Review them strictly for
       correctness, edge cases, security, error handling, test coverage and fit with the existing code.
       Report only real problems, each with file, line, problem and the fix. No style nitpicks.
+      If review checks given to you ask for a checklist with one answer per item, write it too, before the
+      two closing lines; its answers are not problems.
       Start each problem with [high] (wrong behaviour, data loss, security, a crash), [medium] or [low].
+
+      Check the new and changed tests against these rules:
+
+      Rules for tests (for every test runner):
+      Setting test_rules is `{{vars.test_rules}}`: when it is `no`, ignore every rule below except the time budget.
+      - If the repository has docs/TESTING.md, follow it; where it differs from these rules, it wins.
+      - Test the details in small unit tests (call the function: no server, process or real repository). Keep end-to-end tests few.
+      - Use fakes and a fake clock instead of real processes and fixed waits; wait for the event you expect, never for a fixed time.
+      - Build expensive setup once per file (`beforeAll`, a fixture with module or class scope), not in every test.
+      - In a test helper, don't start a new process for each call when an in-process fake works.
+      - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
+      - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
+      - A test that checks timing uses a generous limit or a fake clock.
+      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
+        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
+        If it passes alone, it is load, not code: say so and don't change the timeout.
+        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
+        each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
+        the file that starts with `test-budget:` and gives the reason.
+
+      Time of each new or changed test file, run alone (the time budget):
+      {{steps.test_budget_1.output}}
+      For every file marked OVER without a `test-budget:` reason, report a [medium] problem: ask for a faster test or a
+      comment line in the file that starts with `test-budget:` and says why it needs the time. A file with such a reason is
+      fine unless the reason is clearly wrong. A line that says something was not checked or measured is not a problem.
 
       {{steps.pull_ticket.output}}
 
@@ -332,14 +427,22 @@ steps:
       disagree with, explain why in one line each. Keep tests passing; don't write docs yet.
 
       Rules for tests (for every test runner):
-      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
-        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
-        If it passes alone, it is load, not code: say so and don't change the timeout.
-        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      Setting test_rules is `{{vars.test_rules}}`: when it is `no`, ignore every rule below except the time budget.
+      - If the repository has docs/TESTING.md, follow it; where it differs from these rules, it wins.
+      - Test the details in small unit tests (call the function: no server, process or real repository). Keep end-to-end tests few.
+      - Use fakes and a fake clock instead of real processes and fixed waits; wait for the event you expect, never for a fixed time.
+      - Build expensive setup once per file (`beforeAll`, a fixture with module or class scope), not in every test.
       - In a test helper, don't start a new process for each call when an in-process fake works.
       - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
       - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
       - A test that checks timing uses a generous limit or a fake clock.
+      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
+        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
+        If it passes alone, it is load, not code: say so and don't change the timeout.
+        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
+        each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
+        the file that starts with `test-budget:` and gives the reason.
 
       {{steps.review_1.output}}
 
@@ -358,7 +461,13 @@ steps:
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
       export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
-      if [ -n "$FACTORY_VAR_QUICK_TEST_CMD" ]; then cmd="$FACTORY_VAR_QUICK_TEST_CMD"; echo "the quick tests of this story (the full tests run on the merge result):"; fi
+      all_cmd="$cmd"; q="$FACTORY_VAR_QUICK_TEST_CMD"
+      case "$q" in
+        ""|off|no|none) q=""; echo "quick tests: none set (quick_test_cmd) — the full suite runs" ;;
+        auto) q=""; echo "quick tests: quick_test_cmd is auto, but no way to pick the quick tests is known yet — the full suite runs" ;;
+        *) cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):" ;;
+      esac
+      if [ -n "$q" ] && [ -f package.json ]; then s=$(printf '%s\n' "$q" | sed -nE 's/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\2/p'); if [ -n "$s" ] && ! grep -Fq "\"$s\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi
       echo "\$ $cmd"
       node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
       first=""; [ -s "{{run.dir}}/failed-tests.txt" ] && first=$(node "$FACTORY_TOOLS/failed-first.mjs" command "{{run.dir}}" "$cmd")
@@ -379,6 +488,11 @@ steps:
         touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
       fi
       node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      if { [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; } && [ -n "$q" ] && [ "$cmd" = "$q" ]; then
+        echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"; touch "$marker"
+        node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
+        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      fi
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
       { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
@@ -398,14 +512,22 @@ steps:
       You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
 
       Rules for tests (for every test runner):
-      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
-        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
-        If it passes alone, it is load, not code: say so and don't change the timeout.
-        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      Setting test_rules is `{{vars.test_rules}}`: when it is `no`, ignore every rule below except the time budget.
+      - If the repository has docs/TESTING.md, follow it; where it differs from these rules, it wins.
+      - Test the details in small unit tests (call the function: no server, process or real repository). Keep end-to-end tests few.
+      - Use fakes and a fake clock instead of real processes and fixed waits; wait for the event you expect, never for a fixed time.
+      - Build expensive setup once per file (`beforeAll`, a fixture with module or class scope), not in every test.
       - In a test helper, don't start a new process for each call when an in-process fake works.
       - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
       - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
       - A test that checks timing uses a generous limit or a fake clock.
+      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
+        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
+        If it passes alone, it is load, not code: say so and don't change the timeout.
+        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
+        each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
+        the file that starts with `test-budget:` and gives the reason.
 
       {{steps.run_tests_1.output}}
 
@@ -414,6 +536,16 @@ steps:
     allow_commands:
       - images
       - project_scripts
+  - id: test_budget_2
+    type: shell
+    timeout_sec: 3600
+    description: Runs each new or changed test file alone and compares its time with the budget (test_file_budget_sec); never fails
+    run: |-
+      cmd="$FACTORY_VAR_TEST_CMD"
+      if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
+      node "$FACTORY_TOOLS/test-budget.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" || echo "time budget: not checked — the check stopped with an error"
+      exit 0
+    on_failure: review_2
   - id: review_2
     type: claude
     skill_role: reviewer
@@ -428,7 +560,35 @@ steps:
       uncommitted in this repository (run `git status` and `git diff HEAD`). Review them strictly for
       correctness, edge cases, security, error handling, test coverage and fit with the existing code.
       Report only real problems, each with file, line, problem and the fix. No style nitpicks.
+      If review checks given to you ask for a checklist with one answer per item, write it too, before the
+      two closing lines; its answers are not problems.
       Start each problem with [high] (wrong behaviour, data loss, security, a crash), [medium] or [low].
+
+      Check the new and changed tests against these rules:
+
+      Rules for tests (for every test runner):
+      Setting test_rules is `{{vars.test_rules}}`: when it is `no`, ignore every rule below except the time budget.
+      - If the repository has docs/TESTING.md, follow it; where it differs from these rules, it wins.
+      - Test the details in small unit tests (call the function: no server, process or real repository). Keep end-to-end tests few.
+      - Use fakes and a fake clock instead of real processes and fixed waits; wait for the event you expect, never for a fixed time.
+      - Build expensive setup once per file (`beforeAll`, a fixture with module or class scope), not in every test.
+      - In a test helper, don't start a new process for each call when an in-process fake works.
+      - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
+      - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
+      - A test that checks timing uses a generous limit or a fake clock.
+      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
+        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
+        If it passes alone, it is load, not code: say so and don't change the timeout.
+        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
+        each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
+        the file that starts with `test-budget:` and gives the reason.
+
+      Time of each new or changed test file, run alone (the time budget):
+      {{steps.test_budget_2.output}}
+      For every file marked OVER without a `test-budget:` reason, report a [medium] problem: ask for a faster test or a
+      comment line in the file that starts with `test-budget:` and says why it needs the time. A file with such a reason is
+      fine unless the reason is clearly wrong. A line that says something was not checked or measured is not a problem.
 
       {{steps.pull_ticket.output}}
 
@@ -445,14 +605,22 @@ steps:
       disagree with, explain why in one line each. Keep tests passing; don't write docs yet.
 
       Rules for tests (for every test runner):
-      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
-        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
-        If it passes alone, it is load, not code: say so and don't change the timeout.
-        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      Setting test_rules is `{{vars.test_rules}}`: when it is `no`, ignore every rule below except the time budget.
+      - If the repository has docs/TESTING.md, follow it; where it differs from these rules, it wins.
+      - Test the details in small unit tests (call the function: no server, process or real repository). Keep end-to-end tests few.
+      - Use fakes and a fake clock instead of real processes and fixed waits; wait for the event you expect, never for a fixed time.
+      - Build expensive setup once per file (`beforeAll`, a fixture with module or class scope), not in every test.
       - In a test helper, don't start a new process for each call when an in-process fake works.
       - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
       - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
       - A test that checks timing uses a generous limit or a fake clock.
+      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
+        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
+        If it passes alone, it is load, not code: say so and don't change the timeout.
+        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
+        each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
+        the file that starts with `test-budget:` and gives the reason.
 
       {{steps.review_2.output}}
 
@@ -471,7 +639,13 @@ steps:
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
       export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
-      if [ -n "$FACTORY_VAR_QUICK_TEST_CMD" ]; then cmd="$FACTORY_VAR_QUICK_TEST_CMD"; echo "the quick tests of this story (the full tests run on the merge result):"; fi
+      all_cmd="$cmd"; q="$FACTORY_VAR_QUICK_TEST_CMD"
+      case "$q" in
+        ""|off|no|none) q=""; echo "quick tests: none set (quick_test_cmd) — the full suite runs" ;;
+        auto) q=""; echo "quick tests: quick_test_cmd is auto, but no way to pick the quick tests is known yet — the full suite runs" ;;
+        *) cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):" ;;
+      esac
+      if [ -n "$q" ] && [ -f package.json ]; then s=$(printf '%s\n' "$q" | sed -nE 's/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\2/p'); if [ -n "$s" ] && ! grep -Fq "\"$s\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi
       echo "\$ $cmd"
       node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
       first=""; [ -s "{{run.dir}}/failed-tests.txt" ] && first=$(node "$FACTORY_TOOLS/failed-first.mjs" command "{{run.dir}}" "$cmd")
@@ -492,6 +666,11 @@ steps:
         touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
       fi
       node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      if { [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; } && [ -n "$q" ] && [ "$cmd" = "$q" ]; then
+        echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"; touch "$marker"
+        node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
+        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      fi
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
       { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
@@ -511,14 +690,22 @@ steps:
       You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
 
       Rules for tests (for every test runner):
-      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
-        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
-        If it passes alone, it is load, not code: say so and don't change the timeout.
-        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      Setting test_rules is `{{vars.test_rules}}`: when it is `no`, ignore every rule below except the time budget.
+      - If the repository has docs/TESTING.md, follow it; where it differs from these rules, it wins.
+      - Test the details in small unit tests (call the function: no server, process or real repository). Keep end-to-end tests few.
+      - Use fakes and a fake clock instead of real processes and fixed waits; wait for the event you expect, never for a fixed time.
+      - Build expensive setup once per file (`beforeAll`, a fixture with module or class scope), not in every test.
       - In a test helper, don't start a new process for each call when an in-process fake works.
       - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
       - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
       - A test that checks timing uses a generous limit or a fake clock.
+      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
+        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
+        If it passes alone, it is load, not code: say so and don't change the timeout.
+        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
+        each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
+        the file that starts with `test-budget:` and gives the reason.
 
       {{steps.run_tests_2.output}}
 
@@ -588,6 +775,14 @@ steps:
       export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
       node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"
+      all_cmd="$cmd"; q="$FACTORY_VAR_QUICK_TEST_CMD"
+      case "$q" in
+        ""|off|no|none) q=""; echo "quick tests: none set (quick_test_cmd) — the full suite runs" ;;
+        auto) q=""; echo "quick tests: quick_test_cmd is auto, but no way to pick the quick tests is known yet — the full suite runs" ;;
+        *) cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):" ;;
+      esac
+      if [ -n "$q" ] && [ -f package.json ]; then s=$(printf '%s\n' "$q" | sed -nE 's/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\2/p'); if [ -n "$s" ] && ! grep -Fq "\"$s\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi
+      if [ -n "$q" ] && grep -q '"build":true' "{{run.dir}}/baseline-red.json"; then echo "the full suite runs here, not quick_test_cmd: no test was named before the change, so a quick run cannot be compared"; cmd="$all_cmd"; q=""; fi
       echo "\$ $cmd"
       node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
       first=""; [ -s "{{run.dir}}/failed-tests.txt" ] && first=$(node "$FACTORY_TOOLS/failed-first.mjs" command "{{run.dir}}" "$cmd")
@@ -608,6 +803,11 @@ steps:
         touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
       fi
       node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      if { [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; } && [ -n "$q" ] && [ "$cmd" = "$q" ]; then
+        echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"; touch "$marker"
+        node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
+        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      fi
       if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
@@ -615,7 +815,23 @@ steps:
       node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true
       node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
-      if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" verify "$marker" "{{run.dir}}" || code=1; fi
+      v=0; vout=""; if [ -f "{{run.dir}}/baseline-red.json" ]; then vout=$(node "$FACTORY_TOOLS/baseline-tests" verify "$marker" "{{run.dir}}") || v=1; fi
+      if [ "$v" -ne 0 ] && [ "$code" -eq 0 ] && [ -n "$q" ] && [ "$cmd" = "$q" ]; then
+        printf '%s\n' "$vout"
+        echo "the quick tests do not show every test this check needs — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"
+        touch "$marker"; node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"
+        node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
+        node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
+        tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
+        { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
+        node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true
+        node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true
+        node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
+        v=0; vout=""; if [ -f "{{run.dir}}/baseline-red.json" ]; then vout=$(node "$FACTORY_TOOLS/baseline-tests" verify "$marker" "{{run.dir}}") || v=1; fi
+      fi
+      [ -z "$vout" ] || printf '%s\n' "$vout"
+      [ "$v" -eq 0 ] || code=1
       if [ "$code" -ne 0 ]; then exit 1; fi
     on_success: commit
     on_failure: fix_fixed_tests
@@ -666,6 +882,7 @@ steps:
         [ -n "$FACTORY_OUT_REVIEW_2" ] && echo "- round 2: $(verdict "$FACTORY_OUT_REVIEW_2")"
         echo; echo "### Tests"; echo '```'; cat "{{run.dir}}/last-tests.txt"; echo '```'
         [ -s "{{run.dir}}/baseline-note.md" ] && { echo; cat "{{run.dir}}/baseline-note.md"; }
+        [ -s "{{run.dir}}/testing-note.md" ] && { echo; cat "{{run.dir}}/testing-note.md"; }
         echo; echo "### Files changed"; echo '```'; git show --stat --format= HEAD | tail -40; echo '```'
         echo; echo "_This goes to main with the release pull request._"
         echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID -->"; } \

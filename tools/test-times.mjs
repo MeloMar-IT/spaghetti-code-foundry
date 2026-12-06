@@ -80,11 +80,14 @@ function modified(path) {
   }
 }
 
-/** The report to read; undefined when no report was written after the marker. */
-export function findReport(marker, runDir, root = ".") {
+/**
+ * The report to read; undefined when no report was written after the marker. `slack` (ms) also counts a report that is a
+ * little older than the marker; 0 takes only reports written after it.
+ */
+export function findReport(marker, runDir, root = ".", slack = 1000) {
   let since = 0;
   try {
-    since = statSync(marker).mtimeMs - 1000;
+    since = statSync(marker).mtimeMs - slack;
   } catch { /* no marker: every report counts */ }
   const own = join(runDir, "test-report.json");
   const ownAt = modified(own);

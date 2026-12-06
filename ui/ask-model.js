@@ -1,3 +1,4 @@
+import { plainServerText } from "./change-words.js";
 import { resolve, splitHash } from "./ia.js";
 import { ASK, HELP, WORDS, plainWords, safeText } from "./simple-words.js";
 
@@ -396,7 +397,7 @@ export function cardsOf(reply, role) {
   for (const d of list(reply?.drafts)) if (str(d?.text)) cards.push({ kind: "draft", effect: "read-only", title: `Draft: ${str(d.title) || "Draft"}`, text: str(d.text), pre: true, note: "This text is not sent, saved or posted. Copy it yourself if you want to use it." });
   list(reply?.actions).forEach((a, index) => {
     if (!str(a?.title)) return;
-    const bound = !reply?.limit && Object.hasOwn(ACTION_TITLES, a.id) && a.about?.kind === "run" && str(a.about.id);
+    const bound = !reply?.limit && Object.hasOwn(ACTION_TITLES, a.id) && aboutLabel(a.about) !== "";
     cards.push({ kind: "action", effect: "changes-state", title: `Suggested change: ${str(a.title)}`, text: str(a.impact),
       ...(bound ? { act: index, note: ACT_NOTE } : { note: "Ask Foundry does not do this. Nothing happens here. If you want it, do it yourself on the page where it belongs." }) });
   });
@@ -580,7 +581,13 @@ export function planOf(reply, role = "user", done = [], { simple = false } = {})
 // ---- reviewing a change: the preview, the confirmation and what was read back ------------------------
 
 /** The title of each action (ACTIONS in src/help/contract.ts; a test keeps them equal). */
-export const ACTION_TITLES = { "resume-run": "Resume the run", "cancel-run": "Cancel the run" };
+export const ACTION_TITLES = { "resume-run": "Resume the run", "cancel-run": "Cancel the run", "resume-from-step": "Resume the run from a step", "restart-story": "Restart the change", "go-story": "Give the change the go" };
+/** What an action is about, in a few words: the run or the story; "" when it names neither. */
+export function aboutLabel(about) {
+  if (about?.kind === "run") return str(about.id) ? `run ${str(about.id)}` : "";
+  if (about?.kind === "story") return str(about.repo) && Number.isInteger(about.issue) ? `change ${str(about.repo)}#${about.issue}` : "";
+  return "";
+}
 export const ACT_NOTE = "Nothing happens until you review the change and confirm it.";
 const UNSAID = "The server did not say.";
 const LEVEL = { high: "High impact", reversible: "Reversible", "read-only": "Read-only" };
@@ -590,15 +597,17 @@ const said = (v) => (typeof v === "string" && v.trim() ? v : UNSAID);
 export function previewRows(preview) {
   const p = preview && typeof preview === "object" ? preview : {};
   const title = str(p.title) || ACTION_TITLES[p.action] || "";
-  const run = str(p.about?.id);
-  const action = title ? (run ? `${title} (run ${run})` : title) : UNSAID;
+  const subject = aboutLabel(p.about);
+  // the server says "story" in the sentences of a story action; the page says "change"
+  const words = (v) => (p.about?.kind === "story" ? plainServerText(said(v)) : said(v));
+  const action = title ? (subject ? `${title} (${subject})` : title) : UNSAID;
   return [
     { label: "Action", text: action },
-    { label: "Now", text: said(p.now) },
-    { label: "What changes", text: said(p.changes) },
-    { label: "Impact", text: `${LEVEL[p.impactLevel] ?? "Impact"}: ${said(p.impact)}` },
-    { label: "Undo", text: `${p.undoable === true ? "Can be undone." : "Cannot be undone."} ${said(p.undo)}` },
-    { label: "Who may do this", text: said(p.who) },
+    { label: "Now", text: words(p.now) },
+    { label: "What changes", text: words(p.changes) },
+    { label: "Impact", text: `${LEVEL[p.impactLevel] ?? "Impact"}: ${words(p.impact)}` },
+    { label: "Undo", text: `${p.undoable === true ? "Can be undone." : "Cannot be undone."} ${words(p.undo)}` },
+    { label: "Who may do this", text: words(p.who) },
   ];
 }
 export const previewDanger = (p) => p?.impactLevel === "high";
@@ -609,6 +618,16 @@ export const REVIEW_TEXT = {
   note: "You can confirm this once, within 5 minutes. The server checks everything again when you confirm.",
   confirm: "Confirm the change",
 };
+/** The steps to pick from, of a preview that came without a token. No cap: a flow may be long. */
+export function stepChoices(prep) {
+  if (!prep || prep.token) return [];
+  return list(prep.preview?.steps).filter((s) => typeof s === "string" && /^[\w.-]{1,64}$/.test(s));
+}
+export const STEP_TEXT = {
+  title: "Pick a step",
+  intro: "The run goes on from the step you pick. Nothing has changed yet.",
+  confirm: "Show the change",
+};
 export const NOT_STORED_NOTE = "The result could not be saved with the conversation. It is shown here until you leave the conversation.";
 
 /** The word and the pill of each result (OUTCOME_RESULTS in src/help/outcome.ts; a test keeps the keys equal). */
@@ -617,6 +636,7 @@ export const RESULT_WORDS = {
   queued: ["Queued", "sem-info"],
   stopping: ["Partly done", "sem-warning"], unconfirmed: ["Partly done", "sem-warning"], missing: ["Partly done", "sem-warning"],
   "start-failed": ["Not done", "sem-danger"], "not-done": ["Not done", "sem-danger"],
+  partly: ["Partly done", "sem-warning"],
 };
 
 /** One outcome the server read back, ready to draw; null when it has no words. An unknown result counts as partly done. */
@@ -624,7 +644,8 @@ export function outcomeOf(o) {
   if (!o || typeof o !== "object" || typeof o.words !== "string") return null;
   const [word, pill] = Object.hasOwn(RESULT_WORDS, o.result) ? RESULT_WORDS[o.result] : ["Partly done", "sem-warning"];
   const action = str(o.action);
-  return { action, title: ACTION_TITLES[action] ?? "A change", run: str(o.about?.id), result: str(o.result), word, pill, words: o.words, recovery: str(o.recovery), at: str(o.at) };
+  const story = o.about?.kind === "story" ? aboutLabel(o.about) : "";
+  return { action, title: ACTION_TITLES[action] ?? "A change", run: str(o.about?.id), ...(story ? { story } : {}), result: str(o.result), word, pill, words: story ? plainServerText(o.words) : o.words, recovery: story ? plainServerText(str(o.recovery)) : str(o.recovery), at: str(o.at) };
 }
 
 /** The stored outcomes of a message and the ones this tab holds, once each, oldest first, the newest 10. */
@@ -633,7 +654,7 @@ export function outcomesFor(message, local = []) {
   const all = [];
   for (const o of [...list(message?.outcomes), ...list(local)]) {
     if (!o || typeof o !== "object") continue;
-    const key = [o.action, o.about?.id, o.result, o.at].join("|");
+    const key = [o.action, aboutLabel(o.about), o.result, o.at].join("|");
     if (seen.has(key)) continue;
     seen.add(key);
     all.push(o);
@@ -647,6 +668,7 @@ export function explainActionError(e) {
   if (e?.preview) return e.message;
   const status = Number(e?.status) || 0;
   if (status === 403) return "You may not do this now. Your permissions were checked again.";
+  if (status === 404 && /^story not found$/i.test(str(e?.message))) return "This change or this answer is not there any more, or you can no longer change it.";
   if (status === 404) return "This run or this answer is not there any more, or you can no longer change it.";
   if (status === 410) return "This conversation was deleted.";
   return explainAskError(e);

@@ -4,6 +4,7 @@ import { aiSignIn } from "../auth/ai-sign-in.js";
 import { dirname, join } from "node:path";
 import type { RunSummary } from "../engine/state.js";
 import { FACTORY_HOME } from "../flow/load.js";
+import { monitorAlarm } from "../monitor/builtin.js";
 import { evidenceLines, readFindings } from "../monitor/findings.js";
 import { asksPerson, waitsForPerson } from "../monitor/fix.js";
 import { breakerNow, breakerWhy, loadGuard } from "../monitor/guard.js";
@@ -190,6 +191,13 @@ export function turnFor(ctx: ApiContext, now = new Date()) {
   const open = mon ? breakerNow() : undefined;
   if (mon && open) {
     sources.push({ key: "monitor|breaker", next: nextStep("monitor_stopped", { title: "Monitor" }, { reason: breakerWhy(open) }), since: open.since, stamp: open.since, dismissable: false, watcher: mon.id });
+  }
+
+  // The monitor is off or silent: one item, told about once per outage. It can be dismissed only when it is off by choice.
+  const alarm = monitorAlarm({ config: cfg, watchersOn: ctx.opts?.watchers !== false, lastCheck: () => ctx.watchers.monitorLastCheck?.(), startedAt: ctx.watchers.startedAt, now });
+  if (alarm) {
+    const next = nextStep("monitor_silent", { title: "Monitor" }, { lastCheck: alarm.lastCheck, now, ...(alarm.off ? { monitorOff: alarm.off } : {}) });
+    sources.push({ key: "monitor|silent", next, since: alarm.since, stamp: `${alarm.off ? "off" : "silent"}|${alarm.since}`, dismissable: !!alarm.off, ...(mon ? { watcher: mon.id } : {}) });
   }
 
   if (mon) sources.push(...monitorFindings(cfg.monitor.report_to, mon.id, now));

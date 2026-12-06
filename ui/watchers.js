@@ -72,7 +72,7 @@ export const monitorEntry = ({ id, every, enabled }) => ({ id, source: "monitor"
 export const describeWatcher = (w) => {
   const flow = w.flow === "default" ? DEFAULT_FLOWS[w.source] ?? "(no flow)" : w.flow;
   return {
-    monitor: "checks the Foundry itself for problems",
+    monitor: w.builtin ? "built in: checks the Foundry itself for problems" : "checks the Foundry itself for problems",
     issues: `GitHub issues labelled “${w.label}” → ${flow}`,
     "pr-feedback": `PR review comments → ${flow}`,
     "ci-failures": `CI failures on ${w.branch ?? "the default branch"} → ${flow}`,
@@ -240,6 +240,14 @@ export async function renderWatcherDetail(main, id, { data, readOnly = false } =
     }
     await reload();
   };
+  // The built-in monitor is not in config.yaml yet: an edit adds it there, and keeps its default repository for bug stories
+  // (monitor.report_to_own).
+  const addBuiltin = (entry) =>
+    saveConfig((c) => {
+      if (c.watchers.some((x) => x.id === entry.id)) throw new Error(`a watcher "${entry.id}" already exists`);
+      c.watchers = [...c.watchers, monitorEntry(entry)];
+      if (!c.monitor?.report_to) c.monitor = { ...c.monitor, report_to_own: true };
+    }, `Watcher ${entry.id} saved`, configVersion(watchers));
   const saveMonitor = (entry) =>
     saveConfig((c) => {
       if (!c.watchers.some((x) => x.id === w.id)) throw new Error(`config.yaml has no watcher "${w.id}" any more — reload first`);
@@ -275,8 +283,8 @@ export async function renderWatcherDetail(main, id, { data, readOnly = false } =
   let del = null;
   if (kind === "file") actions = [w.enabled ? checkNow() : null];
   else if (kind === "monitor") {
-    actions = [w.enabled ? checkNow() : null, edit(() => monitorDialog(w.file ? { ...w, ...w.file } : w, saveMonitor))];
-    del = remove(() => saveConfig((c) => (c.watchers = c.watchers.filter((x) => x.id !== w.id)), "Deleted", configVersion(watchers)));
+    actions = [w.enabled ? checkNow() : null, edit(() => monitorDialog(w.file ? { ...w, ...w.file } : w, w.builtin ? addBuiltin : saveMonitor))];
+    del = w.builtin ? null : remove(() => saveConfig((c) => (c.watchers = c.watchers.filter((x) => x.id !== w.id)), "Deleted", configVersion(watchers)));
   } else {
     // a watcher whose repository is gone can only be deleted: the API refuses to change it
     if (kind === "repo") {
@@ -301,6 +309,7 @@ export async function renderWatcherDetail(main, id, { data, readOnly = false } =
     note,
     w.problem ? h("p", { class: "status bad mt-4 mb-4" }, w.problem) : null,
     kind === "file" ? h("div", { class: "muted text-sm" }, FILE_NOTE) : null,
+    w.builtin ? h("div", { class: "muted text-sm" }, "Built in. Turn it off on the Problems page (monitor.enabled).") : null,
     kind === "gone" ? h("div", { class: "muted text-sm" }, "Its repository is not connected any more.") : null,
     h("div", { class: "muted text-sm" }, watcherSettings(w)),
     optionNotes(w).length ? h("div", { class: "muted text-sm" }, "Options: ", optionNotes(w).join(" · ")) : null,
