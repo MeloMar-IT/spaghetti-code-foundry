@@ -2354,7 +2354,10 @@ $ scf evidence verify 20260131-120000-ab12
   the Evidence section of the **Details** tab shows a **Slowest test files** table below the Context
   sources: up to 10 files, slowest first, with the time, the number of tests and the result
   (**Passed**, **Failed** or **Skipped**). Under the table, a line gives the suite total (tests, files,
-  time and worst result), and says how many of the files are shown. A run without the file shows
+  time and worst result), and says how many of the files are shown. When the files have sizes (see
+  **Size of each test file** under the test steps), a **Time per test size** table follows, with one row
+  each for **Small**, **Medium** and **Large**: the number of files, the number of tests and the time.
+  The table is left out when any file has no valid size. A run without the file shows
   nothing extra. A file that cannot be used shows one sentence and no table. Entries that are not well
   formed are left out. Names are shown as plain text. A user sees the same table for their own runs
   only, with folder paths hidden; an administrator sees the names as they are written. The data is also
@@ -6685,7 +6688,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/runs/:id/diff` | yes | own runs | diff | the changes of a run |
 | `GET /api/runs/:id/evidence` | yes | own runs | summary | the evidence of a run: its manifest, whether it still verifies, and the hashes of the files it names (never their content; a user: without models, policy rules, pack hashes and account ids; `policyDecisions` holds the grouped policy decisions of the run); `state` is `not_available` for a run without a manifest |
 | `GET /api/runs/:id/context` | yes | own runs | summary | the context sources of a run and the ones left out, each with a status and a next action (never source text; a user: no address, id or owners for any entry, and only kind, classification, selection and freshness for confidential and restricted sources); `state` is `absent` for a run without a bundle |
-| `GET /api/runs/:id/test-times` | yes | own runs | summary | the slowest test files (at most 10) of the run's last test step, from test-times.json, with the suite total; badly formed entries are left out and counted in `dropped`; `state` is `absent` for a run without the file |
+| `GET /api/runs/:id/test-times` | yes | own runs | summary | the slowest test files (at most 10) of the run's last test step, from test-times.json, with the suite total and, when the files were sized, `sizes`: files, tests and time per size (small, medium, large); badly formed entries are left out and counted in `dropped`; `state` is `absent` for a run without the file |
 | `GET /api/runs/:id/transcript/:n` | yes | no | log | the transcript of a step |
 | `GET /api/next` | yes | no | summary | what happens next, for all runs |
 | `GET /api/health` | yes | no | admin | server health, with the package version (`package`) |
