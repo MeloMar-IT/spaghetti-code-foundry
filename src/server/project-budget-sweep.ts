@@ -5,7 +5,7 @@ import type { Scheduler } from "../queue/scheduler.js";
 export const PROJECT_BUDGET_SWEEP_MS = 5 * 60_000;
 
 export interface ProjectBudgetSweepDeps {
-  scheduler: Pick<Scheduler, "isActive" | "isQueued" | "submit" | "projectDailyBudget">;
+  scheduler: Pick<Scheduler, "isActive" | "isQueued" | "submit" | "projectDailyBudget"> & Partial<Pick<Scheduler, "heldBy">>;
   runsDir: string;
   log: (msg: string) => void;
   now?: () => Date;
@@ -35,6 +35,8 @@ export function resumeProjectStopped(deps: ProjectBudgetSweepDeps): string[] {
     } catch {
       continue;
     }
+    // a run another process drives is left to it; it must not end the sweep for the others
+    if (deps.scheduler.heldBy?.(b.runId)) continue;
     deps.scheduler.submit({ kind: "resume", runId: b.runId }, { source: "project limit", owner });
     queued.push(b.runId);
   }

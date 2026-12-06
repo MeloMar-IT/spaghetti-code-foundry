@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { dirname, join } from "node:path";
 import { FACTORY_HOME } from "../flow/load.js";
 import { REPAIR_FAILED } from "./repair-state.js";
+import type { ShareDay } from "./test-times.js";
 
 export type Severity = "critical" | "major" | "minor";
 const RANK: Record<Severity, number> = { critical: 0, major: 1, minor: 2 };
@@ -24,6 +25,10 @@ export interface Evidence {
   commit?: string;
   /** Memory samples (at most 12): times and whole MB only. */
   memory?: { at: string; mb: number }[];
+  /** A test file that takes a large share of the suite (slow-test-file): its name and, per local day (oldest first), its share and times. */
+  testFile?: { file: string; days: ShareDay[] };
+  /** The slowest test files of a slow run (at most 10): cleaned before a story shows them. */
+  slowest?: { file: string; seconds: number }[];
 }
 
 /** A memory sample that is safe to show: an ISO time and a whole number of MB. */
@@ -136,6 +141,15 @@ export function evidenceLines(e: Evidence | undefined): string[] {
     const samples = e.memory.filter(isMemorySample).slice(-5).map((m) => `${m.at} ${m.mb}`);
     if (samples.length) out.push(cleanText(`Memory (MB): ${samples.join(", ")}`));
   }
+  const test = e.testFile as { file?: unknown; days?: unknown } | null | undefined;
+  if (test && typeof test.file === "string" && Array.isArray(test.days)) {
+    const days = (test.days as ({ day?: unknown; percent?: unknown } | null)[])
+      .flatMap((d) => (typeof d?.day === "string" && typeof d.percent === "number" && Number.isFinite(d.percent) ? [`${d.percent}% on ${d.day}`] : []))
+      .slice(-7);
+    if (days.length) out.push(cleanText(`Test file: ${test.file}: ${days.join(", ")}`));
+  }
+  const slow =Array.isArray(e.slowest) ? e.slowest.filter((s) => typeof s?.file === "string" && Number.isFinite(s.seconds)).map((s) => `${s.file} (${s.seconds} s)`) : [];
+  out.push(...list("Slowest test files", slow, 5));
   if (Array.isArray(e.lines)) for (const l of e.lines.filter((x): x is string => typeof x === "string").slice(0, 5)) if (cleanText(l)) out.push(cleanText(l));
   return out.slice(0, MAX_EVIDENCE_LINES);
 }

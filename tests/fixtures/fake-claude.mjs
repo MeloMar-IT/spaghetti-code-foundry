@@ -20,7 +20,8 @@
 // For a round whose prompt has the line "The words: simple" it asks one plain question ("Who will use this change?").
 // FAKE_UNDERSTAND replaces only the answer of "understand", FAKE_SIMPLE_ROUND only the answer of a round with "The words: simple"; both win over FAKE_ROUND.
 // For "What is asked of you now: impact" it answers a small draft: the README area, and (as `found`) an overlap with the first issue of issues.md.
-// "RUN <command>" runs the command when an --allowedTools rule allows it (Bash(<p>) or Bash(<p> *)), else adds a Bash permission denial.
+// "NO_RESULT" does the WRITE/RUN work, then ends with exit code 1 and no result event; FAKE_RESOLVE_NO_RESULT=clean|markers does that for the conflict resolver.
+// "RUN <command>" runs the command (at most 10 s) when an --allowedTools rule allows it (Bash(<p>) or Bash(<p> *)) and no --disallowedTools rule matches, else adds a Bash permission denial.
 // "REQUEST <json>" appends the line to $FACTORY_REPO_REQUESTS (a repository request for the broker; nothing when the variable is unset).
 // Probes for the OS sandbox tests: "READ <path>", "CHILD READ <path>", "CHILD WRITE <path> <text>" (see the lines above).
 import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -115,21 +116,31 @@ for (const line of prompt.split("\n")) {
     writeFileSync(w[1], w[2]);
     emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id }] } });
   }
-  // "RUN <command>": runs the command (/bin/sh -c, in the folder, with this PATH) when an --allowedTools rule `Bash(<p>)` or `Bash(<p> *)` allows it; otherwise a Bash permission denial.
+  // "RUN <command>": runs the command (/bin/sh -c, in the folder, with this PATH) when an --allowedTools rule `Bash(<p>)` or `Bash(<p> *)` allows it
+  // and no --disallowedTools rule matches (deny wins); otherwise a Bash permission denial.
   const rn = noTools ? null : line.match(/^RUN (.*)$/);
   if (rn) {
     const cmd = rn[1];
-    const rules = (args.includes("--allowedTools") ? args[args.indexOf("--allowedTools") + 1] : "").split(",");
-    const allowed = rules.some((r) => {
+    const ruleMatches = (r) => {
       const m = /^Bash\((.*)\)$/.exec(r);
       if (!m) return false;
       if (m[1].endsWith("*")) return cmd.startsWith(m[1].slice(0, -1).trimEnd());
       return cmd === m[1];
-    });
-    if (allowed) {
+    };
+    const allow = (args.includes("--allowedTools") ? args[args.indexOf("--allowedTools") + 1] : "").split(",");
+    const from = args.indexOf("--disallowedTools");
+    const after = from < 0 ? [] : args.slice(from + 1);
+    const end = after.findIndex((a) => a.startsWith("--"));
+    const deny = end < 0 ? after : after.slice(0, end);
+    if (allow.some(ruleMatches) && !deny.some(ruleMatches)) {
       try {
-        execFileSync("/bin/sh", ["-c", cmd], { stdio: "ignore" });
-      } catch {
+        execFileSync("/bin/sh", ["-c", cmd], { stdio: "ignore", timeout: 10_000 });
+      } catch (e) {
+        // a time-out is a broken test, not a refusal
+        if (e.code === "ETIMEDOUT" || e.signal) {
+          process.stderr.write(`RUN timed out: ${cmd}\n`);
+          process.exit(1);
+        }
         /* a refused or failing command is the agent's problem, not this fake's */
       }
     } else denials.push({ tool_name: "Bash", tool_use_id: `toolu_${denials.length}`, tool_input: { command: cmd } });
@@ -220,6 +231,7 @@ if (prompt.includes("CLAUDE_GONE") && args.includes("--resume") && String(args[a
 }
 // Canned answers for the built-in blocks, so whole flows can run offline.
 let canned;
+let noResult = false;
 let cost = 0.01;
 if (prompt.includes("You are Ask Foundry, the help assistant")) {
   // A help turn of Ask Foundry. FAKE_HELP replaces the JSON answer; FAKE_HELP=ECHO puts the CLI arguments, the working folder, its content and the token state in the explanation.
@@ -231,7 +243,7 @@ if (prompt.includes("You are Ask Foundry, the help assistant")) {
   cost = 0.003;
 } else if (prompt.includes("Explain why this run of a coding flow failed")) {
   const e = process.env.FAKE_EXPLAIN;
-  canned = e === "ARGS" ? `KIND: code\nWHY: args ${args.filter((a, i) => a !== "--append-system-prompt" && args[i - 1] !== "--append-system-prompt").join(" ")} gh=${["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", ...(process.env.FAKE_EXPLAIN_VARS ?? "").split(",")].filter((n) => n && process.env[n]).join(",")}` : e ?? "KIND: code\nWHY: the tests still fail after the fixes";
+  canned = e === "ARGS" ? `KIND: code\nWHY: args ${args.filter((a, i) => a !== "--append-system-prompt" && args[i - 1] !== "--append-system-prompt" && !/^Bash\(\S*security /.test(a)).join(" ")} gh=${["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", ...(process.env.FAKE_EXPLAIN_VARS ?? "").split(",")].filter((n) => n && process.env[n]).join(",")}` : e ?? "KIND: code\nWHY: the tests still fail after the fixes";
   cost = 0.002;
 } else if (prompt.includes("Write a context brief for the idea below")) {
   // The architect's brief (refine-brief). FAKE_BRIEF replaces it; FAKE_BRIEF=ECHO adds the CLI arguments, the working folder and the prompt.
@@ -372,10 +384,14 @@ else if (prompt.includes("CI failed on this branch")) {
 } else if (prompt.includes("is being merged into the develop branch")) {
   // Resolve by keeping both sides: drop the conflict markers from every conflicted file.
   const files = execFileSync("git", ["diff", "--name-only", "--diff-filter=U"], { encoding: "utf8" }).split("\n").filter(Boolean);
-  for (const f of process.env.FAKE_RESOLVE_NOOP ? [] : files) { // FAKE_RESOLVE_NOOP: the resolver changes nothing
-    writeFileSync(f, readFileSync(f, "utf8").split("\n").filter((l) => !/^(<<<<<<<|=======|>>>>>>>)/.test(l)).join("\n"));
+  // FAKE_RESOLVE_NOOP: the resolver changes nothing. FAKE_RESOLVE_NO_RESULT=clean|markers: it does its work (clean: the markers go; markers:
+  // the files are staged with the markers still in) and then ends without a result event, as an agent that ran out of time does.
+  const markersStay = process.env.FAKE_RESOLVE_NO_RESULT === "markers";
+  for (const f of process.env.FAKE_RESOLVE_NOOP ? [] : files) {
+    if (!markersStay) writeFileSync(f, readFileSync(f, "utf8").split("\n").filter((l) => !/^(<<<<<<<|=======|>>>>>>>)/.test(l)).join("\n"));
     execFileSync("git", ["add", f]);
   }
+  if (process.env.FAKE_RESOLVE_NO_RESULT) noResult = true;
   canned = files.map((f) => `- ${f}: kept both`).join("\n") || "nothing to resolve";
 } else if (prompt.includes("Check each review point in the code")) {
   if (process.env.FAKE_REVISE_COST) cost = Number(process.env.FAKE_REVISE_COST);
@@ -453,6 +469,12 @@ if (canned && prompt.includes('SKILL_REQUEST: {"version":1') && /PLAN_STATUS: RE
 }
 const resumed = args[args.indexOf("--resume") + 1];
 const isError = prompt.includes("ERROR");
+// NO_RESULT: the work is done, then the CLI ends with an exit code and no result event.
+if (prompt.includes("NO_RESULT")) noResult = true;
+if (noResult) {
+  process.stderr.write("fake claude: ended without a result\n");
+  process.exitCode = 1;
+} else {
 emit({
   type: "result",
   subtype: isError ? "error_during_execution" : "success",
@@ -465,3 +487,4 @@ emit({
 });
 // Not process.exit(): a large answer written to a pipe must drain first.
 process.exitCode = isError ? 1 : 0;
+}

@@ -180,6 +180,12 @@ export function readVersion(dir: string): { commit: string; date: string } | und
   }
 }
 
+/** The commit date of `commit`; undefined when the commit is not here. */
+export const commitDate = async (dir: string, commit: string): Promise<string | undefined> => {
+  const r = await git(dir, ["log", "-1", "--format=%cI", commit, "--"]);
+  return r.ok && r.out ? r.out : undefined;
+};
+
 // ---- steps ----
 
 export interface UpdateStep {
@@ -189,6 +195,8 @@ export interface UpdateStep {
   timeoutMs?: number;
   /** Added to the environment of the step, over `stepEnv()`. */
   env?: Record<string, string>;
+  /** Arguments that run one test file: `cmd …alone <file>`. Without them, no failing file is ever run on its own. */
+  alone?: string[];
   /** With `startMark`: how long the step may wait before it prints the mark. */
   waitMs?: number;
   /** A line on stdout that says the real work started: the time limit starts again there, and the line is not kept. */
@@ -209,13 +217,13 @@ function newRunWaitDir(root: string): string | undefined {
   }
 }
 
-/** Removes the slots in `dir` whose holder is `pid` (a killed `test-slot` cannot free its own). Slots of others stay. */
-function freeSlots(dir: string, pid: number): void {
+/** Removes the slots in `dir` held by one of `pids` (a killed `test-slot` cannot free its own). Slots of others stay. */
+function freeSlots(dir: string, pids: number[]): void {
   try {
     for (const name of readdirSync(dir)) {
       if (!/^slot-\d+$/.test(name)) continue;
       try {
-        if (readFileSync(join(dir, name, "pid"), "utf8").trim() === String(pid)) rmSync(join(dir, name), { recursive: true, force: true });
+        if (pids.map(String).includes(readFileSync(join(dir, name, "pid"), "utf8").trim())) rmSync(join(dir, name), { recursive: true, force: true });
       } catch {
         // no pid file: not ours
       }
@@ -228,11 +236,14 @@ const MIN = 60_000;
 export const DEFAULT_STEPS: UpdateStep[] = [
   { name: "install", cmd: "npm", args: ["ci", "--no-audit", "--no-fund"], timeoutMs: 10 * MIN },
   { name: "build", cmd: "npm", args: ["run", "build"], timeoutMs: 10 * MIN },
-  // The whole suite takes about 19 minutes on a quiet machine and up to 31 while stories run their tests: 30 was no longer enough.
-  { name: "test", cmd: "npm", args: ["test"], timeoutMs: 60 * MIN },
+  // The whole suite takes about 19 minutes on a quiet machine and up to 31 while stories run their tests. The silence watchdog
+  // may run it a second time after a hang, so the limit leaves room for two attempts.
+  { name: "test", cmd: "npm", args: ["test"], timeoutMs: 120 * MIN, alone: ["test", "--"] },
 ];
 
 const running = new Set<ChildProcess>();
+/** What ran below a step when it was killed: with the watchdog in between, test-slot is one of these, not the step itself. */
+const killedBelow = new WeakMap<ChildProcess, number[]>();
 let killed = 0;
 
 /** The environment of a step: the Foundry's own settings and tokens stay out, tests run with CI=1. */
@@ -255,8 +266,8 @@ export interface StepResult {
   waitedMs?: number;
 }
 
-/** Runs a step in its own process group. Never throws. `output` is the tail of stdout and stderr. */
-export function runStep(step: UpdateStep, cwd: string): Promise<StepResult> {
+/** Runs a step in its own process group. Never throws. `output` is the tail of stdout and stderr. `onOutput` watches stdout only. */
+export function runStep(step: UpdateStep, cwd: string, o: { onOutput?: (text: string) => void } = {}): Promise<StepResult> {
   return new Promise((done) => {
     const mark = killed;
     const spawnedAt = Date.now();
@@ -277,6 +288,13 @@ export function runStep(step: UpdateStep, cwd: string): Promise<StepResult> {
     }
     running.add(child);
     const take = (b: Buffer) => { output = (output + b.toString()).slice(-20_000); };
+    const watch = (text: string) => {
+      try {
+        o.onOutput?.(text);
+      } catch {
+        // a watcher that fails must not change the step
+      }
+    };
     const own = step.timeoutMs ?? 10 * MIN;
     const finder = step.startMark ? markFinder(step.startMark) : undefined;
     // The time limit counts working time: the time test-slot paused the step is left out (its pause records in the run's folder).
@@ -300,7 +318,10 @@ export function runStep(step: UpdateStep, cwd: string): Promise<StepResult> {
     if (finder) {
       child.stdout?.on("data", (b: Buffer) => {
         const text = finder.push(b.toString());
-        if (text) output = (output + text).slice(-20_000);
+        if (text) {
+          output = (output + text).slice(-20_000);
+          watch(text);
+        }
         if (markedAt === undefined && finder.found()) {
           markedAt = Date.now();
           clearTimeout(timer);
@@ -308,13 +329,16 @@ export function runStep(step: UpdateStep, cwd: string): Promise<StepResult> {
         }
       });
     } else {
-      child.stdout?.on("data", take);
+      child.stdout?.on("data", (b: Buffer) => {
+        take(b);
+        if (o.onOutput) watch(b.toString());
+      });
     }
     child.stderr?.on("data", take);
     const end = (ok: boolean, extra = "", code?: number | null) => {
       const waited = finder ? { started: markedAt !== undefined, waitedMs: (markedAt ?? Date.now()) - spawnedAt } : {};
       if (finder) output = (output + finder.rest()).slice(-20_000);
-      if (step.slotsDir && child.pid) freeSlots(step.slotsDir, child.pid);
+      if (step.slotsDir && child.pid) freeSlots(step.slotsDir, [child.pid, ...(killedBelow.get(child) ?? [])]);
       clearTimeout(timer);
       running.delete(child);
       if (runWaitDir) rmSync(runWaitDir, { recursive: true, force: true });
@@ -348,6 +372,7 @@ function killGroup(c: ChildProcess) {
       // already gone
     }
   }
+  if (below.length) killedBelow.set(c, below.map((r) => r.pid));
   if (table && below.length) signalRows(below, "SIGKILL", table);
 }
 
@@ -579,7 +604,7 @@ export async function confirmStart(url: string, o: ConfirmOptions): Promise<bool
 }
 
 /** What the supervisor uses to guard the start of a new version. */
-export function startGuard(log: (m: string) => void, o: { dir?: string; file?: string; steps?: UpdateStep[] } & Pick<StartGuard, "healthMs" | "pollMs" | "graceMs" | "load" | "loadStepMs" | "maxHealthMs"> = {}): StartGuard {
+export function startGuard(log: (m: string) => void, o: { dir?: string; file?: string; steps?: UpdateStep[] } & Pick<StartGuard, "healthMs" | "pollMs" | "graceMs" | "load" | "loadStepMs" | "maxHealthMs" | "stallMs"> = {}): StartGuard {
   let warned = false;
   return {
     pending: () => {
@@ -600,6 +625,7 @@ export function startGuard(log: (m: string) => void, o: { dir?: string; file?: s
     ...(o.load ? { load: o.load } : {}),
     ...(o.loadStepMs !== undefined ? { loadStepMs: o.loadStepMs } : {}),
     ...(o.maxHealthMs !== undefined ? { maxHealthMs: o.maxHealthMs } : {}),
+    ...(o.stallMs !== undefined ? { stallMs: o.stallMs } : {}),
   };
 }
 

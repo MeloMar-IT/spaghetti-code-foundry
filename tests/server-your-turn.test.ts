@@ -584,6 +584,41 @@ describe("Your turn dismissals", () => {
     });
   });
 
+  describe("a monitor that does not run (#1030)", () => {
+    const monitor = { id: "mon", source: "monitor", every: "1h", enabled: true };
+    const withCheck = (config: ReturnType<typeof cfg>, last: string) => {
+      const ctx = stub({ config, statuses: config.watchers });
+      Object.assign(ctx.watchers, { monitorLastCheck: () => last });
+      return ctx;
+    };
+    beforeEach(() => rmSync(join(process.env.FACTORY_HOME!, "monitor-alarm.json"), { force: true }));
+
+    it("shows one item that cannot be dismissed after 2 hours of silence, none before", () => {
+      expect(items(withCheck(cfg([monitor]), ago(1 / 24)))).toEqual([]);
+      const out = turnFor(withCheck(cfg([monitor]), ago(3 / 24)), NOW).all;
+      expect(out).toMatchObject([{ key: "monitor|silent", dismissable: false, stamp: `silent|${NOW.toISOString()}`, next: { kind: "monitor_silent" } }]);
+    });
+
+    it("shows a dismissable item at once when the monitor is turned off", () => {
+      const config = ConfigSchema.parse({ monitor: { enabled: false } });
+      const out = turnFor(withCheck(config, ago(0)), NOW).all;
+      expect(out).toMatchObject([{ key: "monitor|silent", dismissable: true, stamp: `off|${NOW.toISOString()}` }]);
+    });
+
+    it("is notified once per outage", async () => {
+      const config = ConfigSchema.parse({ monitor: { enabled: false } });
+      const recorded: RaisedNotice[] = [];
+      let last = ago(0);
+      const ctx = withCheck(config, last);
+      Object.assign(ctx.watchers, { monitorLastCheck: () => last });
+      const notifier = new TurnNotifier(ctx, { baseUrl: "http://x", record: (n) => (recorded.push(...n), true) });
+      await notifier.check(NOW);
+      last = new Date(NOW.getTime() + 30_000).toISOString(); // a check that was in flight finishes
+      await notifier.check(new Date(NOW.getTime() + 3_600_000)); // past the throttle
+      expect(recorded.filter((n) => n.kind === "turn")).toHaveLength(1);
+    });
+  });
+
   describe("a finding that needs a person", () => {
     const monitor = { id: "mon", source: "monitor", every: "1h", enabled: true };
     const conf = (report_to: string | undefined = "acme/app") => ConfigSchema.parse({ monitor: report_to ? { report_to } : {} });

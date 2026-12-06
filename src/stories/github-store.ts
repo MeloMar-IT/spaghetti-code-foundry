@@ -382,7 +382,15 @@ export class GitHubStore implements StoryStore {
       timeoutMs,
     );
   }
-  async checks(sha: string, timeoutMs = 30_000): Promise<CheckRun[]> {
+  async mergedBetween(o: { base: string; head: string; limit: number }, timeoutMs?: number): Promise<unknown> {
+    if (!whole(o.limit, 5000)) throw new Error("not a list size");
+    return ghJson<unknown>(
+      ["pr", "list", "--repo", this.repo, "--state", "merged", "--base", o.base, "--head", o.head, "--limit", String(o.limit), "--json", "number,body,headRefName,isCrossRepository,mergedAt,mergeCommit"],
+      undefined,
+      timeoutMs,
+    );
+  }
+  async checks(sha: string,timeoutMs = 30_000): Promise<CheckRun[]> {
     if (!/^[0-9a-f]{7,64}$/i.test(sha)) throw new Error("not a commit");
     const out = await gh(["api", `repos/${this.repo}/commits/${sha}/check-runs?per_page=100`], undefined, timeoutMs);
     const list = (JSON.parse(out) as { check_runs?: unknown } | null)?.check_runs;

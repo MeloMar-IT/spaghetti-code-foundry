@@ -5,7 +5,7 @@ import { FACTORY_HOME } from "../flow/load.js";
 import { acquireLock, releaseLock } from "../home-migrate.js";
 // Types only: detectors.ts imports queue/watcher.ts, which imports the repair log, which imports this file.
 import type { Detector } from "./detectors.js";
-import { isRepairName, type RepairName } from "./repairs.js";
+import { isRepairName, repairClassOf, type RepairName } from "./repairs.js";
 
 /**
  * How often in a row the repair of one thing (its subject) failed, in monitor-repair-state.json. It is kept apart from the
@@ -54,19 +54,25 @@ export interface Counted extends RepairFailure {
 export const repairStateFile = (dir = process.env.FACTORY_HOME ?? FACTORY_HOME): string => join(dir, "monitor-repair-state.json");
 
 const isTime = (x: unknown): x is string => typeof x === "string" && !Number.isNaN(Date.parse(x));
-const isFailure = (x: unknown): x is RepairFailure => {
+const failureShape = (x: unknown, repairOk: (r: unknown) => boolean): x is RepairFailure => {
   const f = x as RepairFailure | null;
-  return !!f && isTime(f.at) && isRepairName(f.repair) && typeof f.what === "string" && typeof f.where === "string";
+  return !!f && isTime(f.at) && repairOk(f.repair) && typeof f.what === "string" && typeof f.where === "string";
 };
-const isSubject = (x: unknown): x is RepairSubject => {
+const subjectShape = (x: unknown, repairOk: (r: unknown) => boolean): x is RepairSubject => {
   const s = x as RepairSubject | null;
   return !!s && typeof s.subject === "string" && /^[0-9a-f]{16}$/.test(s.subject) && Number.isInteger(s.fails) && s.fails >= 0
-    && Array.isArray(s.failures) && s.failures.every(isFailure) && (s.done === undefined || isTime(s.done)) && isTime(s.updated)
+    && Array.isArray(s.failures) && s.failures.every((f) => failureShape(f, repairOk)) && (s.done === undefined || isTime(s.done)) && isTime(s.updated)
     && Array.isArray(s.keys) && s.keys.every((k) => typeof k === "string");
 };
+const isSubject = (x: unknown): x is RepairSubject => subjectShape(x, isRepairName);
+/**
+ * A subject that only a newer version can read (it has a repair name this version does not know). This version does not
+ * use it, but it keeps it as it is when it writes the file: an older process running beside a newer one must not delete it.
+ */
+const isNewerSubject = (x: unknown): x is { subject: string } => !isSubject(x) && subjectShape(x, (r) => typeof r === "string");
 
 /** "missing" and "broken" (not understood) can be written over; "unreadable" is left alone. */
-function load(file: string): { subjects: RepairSubject[] } | "missing" | "broken" | "unreadable" {
+function load(file: string): { subjects: RepairSubject[]; newer: { subject: string }[] } | "missing" | "broken" | "unreadable" {
   let text: string;
   try {
     text = readFileSync(file, "utf8");
@@ -75,7 +81,8 @@ function load(file: string): { subjects: RepairSubject[] } | "missing" | "broken
   }
   try {
     const d = JSON.parse(text) as { subjects?: unknown };
-    return Array.isArray(d.subjects) ? { subjects: d.subjects.filter(isSubject) } : "broken";
+    if (!Array.isArray(d.subjects)) return "broken";
+    return { subjects: d.subjects.filter(isSubject), newer: d.subjects.filter(isNewerSubject) };
   } catch {
     return "broken";
   }
@@ -87,13 +94,16 @@ export function readRepairSubjects(file = repairStateFile()): RepairSubject[] {
   return typeof d === "string" ? [] : d.subjects;
 }
 
+/** How many failures in a row make a finding: one for a repair that asks first, else `min`. */
+const inARow = (s: RepairSubject, min: number): number => (repairClassOf(s.failures.at(-1)?.repair) === "ask" ? 1 : min);
+
 /**
- * Above the limit, the oldest subjects that failed once and have no success go first. Subjects that failed twice, and
+ * Above the limit, the oldest subjects that are not findings (too few failures, no success) go first. Findings, and
  * successes, are never dropped: a success is what ends a finding, so the list may stay above the limit.
  */
 function capped(list: RepairSubject[]): RepairSubject[] {
   if (list.length <= MAX_SUBJECTS) return list;
-  const drop = new Set(list.filter((s) => s.fails === 1 && s.done === undefined)
+  const drop = new Set(list.filter((s) => s.done === undefined && s.fails < inARow(s, 2))
     .sort((a, b) => Date.parse(a.updated) - Date.parse(b.updated))
     .slice(0, list.length - MAX_SUBJECTS));
   return list.filter((s) => !drop.has(s));
@@ -141,11 +151,15 @@ function mutate(file: string, onError: ((msg: string) => void) | undefined, chan
       const d = load(file);
       if (d === "unreadable") return failed();
       if (d === "broken") renameSync(file, `${file}.broken`);
-      const next = change(typeof d === "string" ? [] : d.subjects);
+      const loaded = typeof d === "string" ? { subjects: [], newer: [] } : d;
+      const next = change(loaded.subjects);
       if (next) {
+        // The newer entries go back as they were, unless this version now holds the same subject.
+        const mine = new Set(next.map((s) => s.subject));
+        const kept = loaded.newer.filter((s) => !mine.has(s.subject));
         const tmp = `${file}.${randomBytes(4).toString("hex")}.tmp`;
         try {
-          writeFileSync(tmp, JSON.stringify({ version: 1, subjects: capped(next) }), { mode: 0o600 });
+          writeFileSync(tmp, JSON.stringify({ version: 1, subjects: [...capped(next), ...kept] }), { mode: 0o600 });
           renameSync(tmp, file);
         } finally {
           rmSync(tmp, { force: true });
@@ -201,17 +215,17 @@ export function pruneRepairSubjects(file: string, open: ReadonlySet<string>, onE
 export const openRepairSubjects = (findings: readonly { detector: string; fingerprint: string; gone: boolean }[]): Set<string> =>
   new Set(findings.filter((f) => f.detector === REPAIR_FAILED && !f.gone && f.fingerprint.startsWith(PREFIX)).map((f) => f.fingerprint.slice(PREFIX.length)));
 
-/** The subjects whose newest `min` or more repairs all failed. */
-export const failedInARow = (subjects: RepairSubject[], min = 2): RepairSubject[] => subjects.filter((s) => s.fails >= min && s.failures.length > 0);
+/** The subjects whose newest `min` or more repairs all failed (one is enough for a repair that asks first). */
+export const failedInARow = (subjects: RepairSubject[], min = 2): RepairSubject[] => subjects.filter((s) => s.failures.length > 0 && s.fails >= inARow(s, min));
 
-/** The subjects where a repair succeeded and that have not failed twice since: a finding about them is resolved. */
-export const repairedSubjects = (subjects: RepairSubject[]): string[] => subjects.filter((s) => s.done !== undefined && s.fails < 2).map((s) => s.subject);
+/** The subjects where a repair succeeded and that have not failed enough since to be a finding: theirs is resolved. */
+export const repairedSubjects = (subjects: RepairSubject[]): string[] => subjects.filter((s) => s.done !== undefined && s.fails < inARow(s, 2)).map((s) => s.subject);
 
-/** One finding per thing whose repair failed twice or more in a row; a further failure keeps the same fingerprint. */
+/** One finding per thing whose repair failed often enough in a row; a further failure keeps the same fingerprint. */
 export const repairFailed: Detector = {
   name: REPAIR_FAILED,
   repair: "ask",
-  description: "An automatic repair failed twice in a row for the same thing. The Foundry cannot fix it alone, so it asks you.",
+  description: "An automatic repair failed twice in a row for the same thing, or a repair that asks first failed once. The Foundry cannot fix it alone, so it asks you.",
   ask: "Find why this repair keeps failing and change the Foundry so that it succeeds, or so that it says what a person must do.",
   run({ repairs }) {
     return failedInARow(repairs ?? []).map((s) => {
@@ -221,7 +235,7 @@ export const repairFailed: Detector = {
         detector: REPAIR_FAILED,
         fingerprint: `${REPAIR_FAILED}|${s.subject}`,
         severity: "major" as const,
-        summary: `The repair ${newest.repair} failed ${s.fails} times in a row: ${newest.what} (${newest.where}).`.slice(0, 300),
+        summary: (repairClassOf(newest.repair) === "ask" ? `${newest.what} (${newest.where}).` : `The repair ${newest.repair} failed ${s.fails} times in a row: ${newest.what} (${newest.where}).`).slice(0, 300),
         evidence: {
           counts: { failed_in_a_row: s.fails },
           times: s.failures.map((f) => f.at).reverse(),

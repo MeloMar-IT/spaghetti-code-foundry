@@ -1,12 +1,18 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema } from "../src/config.js";
 import { runFlow } from "../src/engine/runner.js";
+import { parseEvidenceEventLine } from "../src/evidence/parse.js";
 import { parseFlow } from "../src/flow/load.js";
 
+// read when the module is loaded: the retry after a brief outage must not wait minutes here
+vi.hoisted(() => void (process.env.FACTORY_TRANSIENT_RETRY_MS = "10,10"));
+
 const tool = resolve("tools/test-slot");
+/** A test command that leaves a `sleep 60` behind. */
+const LEAVES = "sleep 60 >/dev/null 2>&1 & sleep 0.3";
 let tmp: string;
 let repo: string;
 let runsDir: string;
@@ -22,12 +28,14 @@ beforeEach(() => {
     saved[k] = process.env[k];
     process.env[k] = v;
   }
+  vi.stubEnv("FACTORY_TEST_SLOT_TRACK_FILE", undefined); // the engine must set its own
 });
 afterEach(() => {
   for (const [k, v] of Object.entries(saved)) {
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;
   }
+  vi.unstubAllEnvs();
   rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -57,10 +65,11 @@ describe("the time limit and the wait for a test slot", () => {
     const slots = join(tmp, "slots");
     mkdirSync(join(slots, "slot-1"), { recursive: true });
     writeFileSync(join(slots, "slot-1", "pid"), String(process.pid)); // held by this process
-    const flow = parseFlow(`name: t\nworkspace: empty\nsteps:\n  - { id: tests, type: shell, run: "${tool} ${slots} sh -c 'echo ran'", timeout_sec: 1 }\n`);
+    // the limit also covers the look for processes the tests left behind, after the command: it needs room on a busy machine
+    const flow = parseFlow(`name: t\nworkspace: empty\nsteps:\n  - { id: tests, type: shell, run: "${tool} ${slots} sh -c 'echo ran'", timeout_sec: 3 }\n`);
     const done = runFlow(flow, { task: "t", repo, runsDir, config: config() });
-    // the limit (1 s) has passed while the step is still waiting
-    await until(() => waitFiles().some((f) => f.name.endsWith(".wait") && Date.now() - Number(f.name.split("-")[0]) > 1500));
+    // the limit (3 s) has passed while the step is still waiting
+    await until(() => waitFiles().some((f) => f.name.endsWith(".wait") && Date.now() - Number(f.name.split("-")[0]) > 3500));
     rmSync(join(slots, "slot-1"), { recursive: true });
     const s = await done;
     const rec = s.history[0]!;
@@ -95,5 +104,50 @@ describe("the time limit and the wait for a test slot", () => {
     expect(dir).toContain(join(s.runDir, "slot-waits"));
     expect(existsSync(dir!)).toBe(true);
     expect(s.history[0]!.slotWaitMs).toBeUndefined();
+  });
+});
+
+describe("processes the tests leave behind (#994)", () => {
+  const expected = { stopped: 1, kept: 0, programs: ["sleep"] };
+  const stepEnd = (runDir: string) =>
+    readFileSync(join(runDir, "evidence.jsonl"), "utf8").trim().split("\n").map(parseEvidenceEventLine).find((e) => e.type === "step.completed");
+
+  it("a shell step's tests: the engine sets the track file, and the record and the evidence hold the result", { timeout: 30_000 }, async () => {
+    const flow = parseFlow(`name: t\nworkspace: empty\nsteps:\n  - { id: tests, type: shell, run: "${tool} ${join(tmp, "slots")} sh -c '${LEAVES}'" }\n`);
+    const s = await runFlow(flow, { task: "t", repo, runsDir, config: config() });
+    const rec = s.history[0]!;
+    expect(rec.ok).toBe(true);
+    expect(rec.output).toMatch(/test-slot: stopped a process the tests left behind: sleep 60 \(running \d+ s\)/);
+    expect(rec.leftovers).toMatchObject(expected);
+    expect(readFileSync(join(s.runDir, "live.log"), "utf8")).toContain("the tests left 1 process(es) behind — stopped (sleep)");
+    expect(stepEnd(s.runDir)).toMatchObject({ version: 13, leftovers: { stopped: 1, programs: ["sleep"] } });
+  });
+
+  it("an agent's own test run is tracked, and a retry of the step does not lose what an earlier try stopped", { timeout: 30_000 }, async () => {
+    const bin = join(tmp, "claude-leaves");
+    const mark = join(tmp, "tried");
+    // try 1 runs tests that leave a process behind and ends with a brief outage; try 2 runs clean tests
+    writeFileSync(
+      bin,
+      `#!/usr/bin/env node
+const fs = require("fs"), { execFileSync } = require("child_process");
+process.stdin.resume();
+process.stdin.on("end", () => {
+  const first = !fs.existsSync(${JSON.stringify(mark)});
+  fs.writeFileSync(${JSON.stringify(mark)}, "");
+  const track = process.env.FACTORY_TEST_SLOT_TRACK_FILE || "";
+  execFileSync(${JSON.stringify(tool)}, [${JSON.stringify(join(tmp, "slots"))}, "sh", "-c", first ? ${JSON.stringify(LEAVES)} : "true"], { stdio: "ignore" });
+  console.log(JSON.stringify({ type: "result", subtype: first ? "error_during_execution" : "success", is_error: first, result: first ? "API Error: 529 Overloaded" : "track=" + track, session_id: "s", total_cost_usd: 0 }));
+});
+`,
+    );
+    chmodSync(bin, 0o755);
+    const flow = parseFlow(`name: t\nworkspace: empty\nsteps:\n  - { id: agent, type: claude, prompt: hi }\n`);
+    const s = await runFlow(flow, { task: "t", repo, runsDir, claudeBin: bin, config: config() });
+    const rec = s.history[0]!;
+    expect([s.status, rec.retried]).toEqual(["succeeded", { blips: 1, models: 0 }]);
+    expect(rec.output).toMatch(/^track=.*slot-waits.*tests\.procs$/);
+    expect(rec.leftovers).toMatchObject(expected);
+    expect(stepEnd(s.runDir)).toMatchObject({ leftovers: { stopped: 1, programs: ["sleep"] } });
   });
 });

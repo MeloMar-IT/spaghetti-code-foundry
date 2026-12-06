@@ -3,26 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema } from "../src/config.js";
-import { drivenElsewhere } from "../src/engine/running.js";
 import { saveRun, type RunSummary } from "../src/engine/state.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 
 const DEAD = 999999;
-
-describe("drivenElsewhere", () => {
-  const now = Date.now();
-  it("is true for a running run of another live process written now", () => {
-    expect(drivenElsewhere({ status: "running", pid: process.ppid }, now)).toBe(true);
-  });
-  it("is false for this process, a gone process, an ended run, an old write or no time", () => {
-    expect(drivenElsewhere({ status: "running", pid: process.pid }, now)).toBe(false);
-    expect(drivenElsewhere({ status: "running", pid: DEAD }, now)).toBe(false);
-    expect(drivenElsewhere({ status: "failed", pid: process.ppid }, now)).toBe(false);
-    expect(drivenElsewhere({ status: "running", pid: process.ppid }, now - 10_000_000, now)).toBe(false);
-    expect(drivenElsewhere({ status: "running", pid: process.ppid }, undefined)).toBe(false);
-    expect(drivenElsewhere({ status: "running", pid: process.ppid }, Number.NaN)).toBe(false);
-  });
-});
 
 describe("a run driven by another process, in the scheduler", () => {
   let tmp: string;

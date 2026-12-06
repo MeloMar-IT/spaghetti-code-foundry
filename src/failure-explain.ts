@@ -92,7 +92,9 @@ export async function explainFailure(i: ExplainInput): Promise<Explained | undef
   const { run, config } = i;
   if (process.env.FACTORY_NO_FAILURE_MODEL || process.env.SCF_NO_FAILURE_MODEL) return undefined;
   if (!config.failure_summary.enabled || run.status !== "failed" || i.signal?.aborted) return undefined;
-  if (classifyFailure({ ...run, failureNote: undefined }).cause !== "code") return undefined;
+  const ruled = classifyFailure({ ...run, failureNote: undefined });
+  // A push the secret scan blocked has a fixed sentence: no model is asked.
+  if (ruled.cause !== "code" || ruled.scanStop) return undefined;
   if (settledByRule(run)) return undefined;
   // The tests failed before any change: the facts are known and the summary is fixed text (see failureSummary).
   if (isBaselineStop(run.history)) return undefined;

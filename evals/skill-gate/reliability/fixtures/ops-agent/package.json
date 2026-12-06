@@ -1,0 +1,6 @@
+{
+  "name": "ops-agent",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=20" }
+}

@@ -147,7 +147,8 @@ describe("self-update: the update path", () => {
     mkdirSync(plain);
     const t = updater(f, { dir: plain });
     await t.u.tick(true);
-    expect(t.u.view()).toEqual({ update: { waiting: false, text: "Self-update does nothing: the Foundry does not run from a git checkout." } });
+    expect(t.u.view().update).toEqual({ waiting: false, text: "Self-update does nothing: the Foundry does not run from a git checkout." });
+    expect(t.u.view()).not.toHaveProperty("version");
   });
 
   it("keeps the old version when the build or the tests fail, and tries again only for a newer commit", async () => {
@@ -434,6 +435,60 @@ describe("self-update: going back", () => {
       expect(t.u.view().update?.text, name).toBe(`Self-update is stopped: the update to ${sha7(v2)} failed and the Foundry could not go back to ${sha7(v1)}. Repair the checkout by hand (git status, npm ci, npm run build), then delete self-update.json in the data folder.`);
       expect(t.drained, name).toBe(0);
       expect(existsSync(f.stage), name).toBe(false);
+    }
+  });
+});
+
+describe("self-update: the restart into the new version", () => {
+  it("starts the installed version after the restart exit, and confirms it healthy", async () => {
+    const f = fixture();
+    const starts = join(f.root, "starts");
+    const go = join(f.root, "go");
+    const stop = join(f.root, "stop");
+    // The server notes the build it runs from. The old one asks for the restart; the new one runs until it is told to stop.
+    const serve = (code: number, file: string) => [
+      'import { appendFileSync, existsSync, readFileSync } from "node:fs";',
+      `appendFileSync(${JSON.stringify(starts)}, readFileSync(new URL("dist/app.js", import.meta.url), "utf8"));`,
+      `setInterval(() => { if (existsSync(${JSON.stringify(file)})) process.exit(${code}); }, 20);`,
+      "",
+    ].join("\n");
+    f.takeIn(f.publish({ "server.mjs": serve(RESTART_CODE, go) }));
+    const v1 = f.head();
+    // Notes when the supervisor reads the confirmed start: an exit before that counts as a failed start.
+    const real = startGuard(() => {}, { dir: f.install, file: f.file, steps: STEPS });
+    let confirmed = false;
+    let seen = false;
+    const guard: StartGuard = {
+      ...real,
+      pending: () => {
+        const p = real.pending();
+        if (confirmed && !p) seen = true;
+        return p;
+      },
+      pollMs: 20,
+    };
+    const done = supervise(join(f.install, "server.mjs"), [], () => {}, guard);
+    const started = () => (existsSync(starts) ? readFileSync(starts, "utf8") : "");
+    try {
+      await until(() => started() === "v1\n");
+      const { v2, t } = await installV2(f, { "app.txt": "v2\n", "server.mjs": serve(0, stop) });
+      expect(t.exits).toEqual([RESTART_CODE]);
+      writeFileSync(go, "");
+      await until(() => started() === "v1\nv2\n");
+      expect(started()).toBe("v1\nv2\n");
+      const stamp = f.state().pending!.stamp!;
+      expect(await confirmStart("http://127.0.0.1:1", { stamp, log: () => {}, dir: f.install, file: f.file, fetch: async () => true })).toBe(true);
+      expect(f.head()).toBe(v2);
+      expect(f.state().updated).toMatchObject({ from: v1, to: v2 });
+      expect(f.state().failed).toBeUndefined();
+      confirmed = true;
+      await until(() => seen);
+      writeFileSync(stop, "");
+      expect(await done).toBe(0);
+    } finally {
+      // After a failure the supervisor could restart the old server for ever: tell it to stop.
+      process.emit("SIGTERM");
+      await done;
     }
   });
 });

@@ -1,11 +1,12 @@
-import { execFileSync, spawnSync } from "node:child_process";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dataHome } from "../src/auth/store.js";
 import { join, resolve } from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { runFlow } from "../src/engine/runner.js";
 import { loadFlow } from "../src/flow/load.js";
+import { runShellStepAlone } from "../src/flow/step-harness.js";
 import { explainError } from "../src/errors.js";
 import { commentFirst, commentText, firstLine, nextStep, reportFirst } from "../src/next-step.js";
 import { planBodyHashOf, readPlanRecords } from "../src/skills/plan-record.js";
@@ -272,8 +273,8 @@ describe("label-driven issue pipeline", () => {
     expect(run.reason).toBeUndefined();
     expect(run.status).toBe("succeeded");
     const ids = run.history.map((h) => h.id);
-    expect(ids).toEqual(["pull_ticket", "daily_branch", "plan_check", "baseline_tests", "implement", "guard", "run_tests", "review_1", "address_review_1",
-      "run_tests_1", "review_2", "address_review_2", "run_tests_2", "docs", "final_guard", "commit", "push", "report"]);
+    expect(ids).toEqual(["pull_ticket", "daily_branch", "plan_check", "baseline_tests", "implement", "guard", "run_tests", "test_budget_1", "review_1", "address_review_1",
+      "run_tests_1", "test_budget_2", "review_2", "address_review_2", "run_tests_2", "docs", "final_guard", "commit", "push", "report"]);
     // An issue planned before skills existed: no plan record, so no skills, as before.
     expect(run.planCheck).toMatchObject({ outcome: "none", stopped: false });
     expect(run.skillLock).toBeUndefined();
@@ -338,19 +339,13 @@ describe("label-driven issue pipeline", () => {
     const flow = loadFlow("issue-code-daily", gh.tmp).flow;
     const guard = flow.steps.find((s) => s.id === "guard")!;
     expect(guard.type === "shell" && guard.run).toContain("FACTORY_VAR_FORBIDDEN_PATHS");
-    const out = spawnSync("sh", ["-c", (guard as { run: string }).run], {
-      cwd: (() => {
-        const d = join(gh.tmp, "g");
-        execFileSync("git", ["clone", "-q", gh.remote, d]);
-        execFileSync("mkdir", ["-p", join(d, "connector-geni")]);
-        writeFileSync(join(d, "connector-geni", "X.kt"), "class X\n");
-        return d;
-      })(),
-      env: { ...process.env, FACTORY_VAR_FORBIDDEN_PATHS: "connector-geni/" },
-      encoding: "utf8",
-    });
-    expect(out.status).toBe(1);
-    expect(out.stdout).toContain("changes in forbidden path connector-geni/");
+    const d = join(gh.tmp, "g");
+    execFileSync("git", ["clone", "-q", gh.remote, d]);
+    mkdirSync(join(d, "connector-geni"), { recursive: true });
+    writeFileSync(join(d, "connector-geni", "X.kt"), "class X\n");
+    const out = await runShellStepAlone({ flow, stepId: "guard", workspace: d, runDir: gh.tmp, vars: { forbidden_paths: "connector-geni/" } });
+    expect(out.exitCode).toBe(1);
+    expect(out.output).toContain("changes in forbidden path connector-geni/");
   });
 
   it("opens the daily PR as a draft when the checks fail", async () => {

@@ -161,6 +161,18 @@ export function gateDepsFor(ctx: ApiContext, now: Date, known?: Promise<RunBrief
   };
 }
 
+const declared = new Map<string, { text: string; name: string }>();
+
+/** The declared name of a flow file. A file is read each time, but parsed again only when its text changed: parsing every flow costs much CPU. */
+export function declaredName(path: string): string {
+  const text = readFileSync(path, "utf8");
+  const hit = declared.get(path);
+  if (hit?.text === text) return hit.name;
+  const { name } = parseFlow(text, path);
+  declared.set(path, { text, name });
+  return name;
+}
+
 /** The flow names of the flow files (the declared `name`, which runs and levels use; the file name may differ) and of the store. */
 function flowNames(ctx: ApiContext, store: AutonomyStore): string[] {
   const names = new Set(Object.keys(store.flows));
@@ -168,7 +180,7 @@ function flowNames(ctx: ApiContext, store: AutonomyStore): string[] {
     for (const f of listFlows(ctx.opts.repo)) {
       if (f.error) continue;
       try {
-        names.add(parseFlow(readFileSync(f.path, "utf8"), f.path).name);
+        names.add(declaredName(f.path));
       } catch {
         // a file that no longer parses is left out
       }

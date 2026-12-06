@@ -12,7 +12,7 @@ import { listBlocks } from "../src/flow/blocks.js";
 import { claudeBin, fakeGithub, flowPath } from "./helpers/fake-github.js";
 import { remoteTools, runsTestsOrBuild, scanRepoAccess, scanSteps, usesRepo } from "./helpers/repo-access-scan.js";
 
-const TOOLS = ["create-split", "daily-branch", "decide-questions.mjs", "deps-weekly", "local-branch", "post-questions", "release-upload", "repo-review", "split-family", "story", "waits-for"];
+const TOOLS = ["create-split", "daily-branch", "decide-questions.mjs", "deps-weekly", "local-branch", "post-questions", "quiet-wait.mjs", "release-upload", "repo-review", "secret-scan", "split-family", "story", "waits-for"];
 
 describe("repo-access scan helpers", () => {
   it("usesRepo sees gh, the remote and the remote tools", () => {
@@ -50,6 +50,9 @@ describe("repo-access scan helpers", () => {
       "mvn -q package -DskipTests",
       "python3 -m pytest -q",
       "make test",
+      'sh -c "$FACTORY_VAR_STATIC_CHECK_CMD"',
+      '"$FACTORY_TOOLS/detect-commands" check',
+      "npm run typecheck",
     ]) expect(runsTestsOrBuild(run), run).toBe(true);
     for (const run of ["gh pr comment 1", "git push -q origin HEAD", 'echo "tested"']) expect(runsTestsOrBuild(run), run).toBe(false);
   });

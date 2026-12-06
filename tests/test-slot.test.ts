@@ -439,7 +439,7 @@ describe.concurrent("tools/test-slot time limit", () => {
     }
   });
 
-  it("remembers a detached process across two calls with the track file; the limit of the second call stops it", { timeout: 30_000 }, async () => {
+  it("stops a detached grandchild when the command ends, and the track file does not keep it", { timeout: 30_000 }, async () => {
     const d = dir();
     const w = tmp();
     const track = join(w, "track");
@@ -450,22 +450,37 @@ describe.concurrent("tools/test-slot time limit", () => {
     chmodSync(markPs, 0o755);
     let gc: number | undefined;
     try {
-      // call 1 has no limit; its command stays up until the tracker has noted the grandchild (the track file is written at exit)
+      // the command stays up until the tracker has noted the grandchild
       const first = run(d, ["node", "-e", parent], { FACTORY_TEST_SLOT_TRACK_FILE: track, FACTORY_TEST_SLOT_TRACK_MS: "100", FACTORY_TEST_SLOT_PS: markPs, CHILD: `echo $$ > ${w}/gc; exec sleep 60`, PIDF: join(w, "p"), GO: join(w, "go") });
       gc = await pidOf(join(w, "gc"));
       await pidOf(join(w, "p"));
       for (let i = 0; i < 800 && !existsSync(join(w, "twice")); i++) await new Promise((r) => setTimeout(r, 25));
       expect(existsSync(join(w, "twice"))).toBe(true);
       writeFileSync(join(w, "go"), "");
-      expect((await first).code).toBe(0);
-      expect(readFileSync(track, "utf8")).toMatch(new RegExp(`^${gc} `, "m"));
-      expect(dead(gc)).toBe(false);
-      const second = await run(d, ["sleep", "30"], { FACTORY_TEST_SLOT_LIMIT_SEC: "1", FACTORY_TEST_SLOT_TRACK_FILE: track });
-      expect(second.code).toBe(124);
+      const r = await first;
+      expect(r.code).toBe(0);
+      expect(r.stdout).toMatch(/^test-slot: stopped a process the tests left behind: sleep 60 \(running \d+ s\)$/m);
       expect(dead(gc)).toBe(true);
-      expect(readFileSync(track, "utf8")).not.toMatch(new RegExp(`^${gc} `, "m"));
+      expect(readFileSync(track, "utf8")).toBe("");
     } finally {
       kill(gc);
+    }
+  });
+
+  it("stops what an earlier call remembered in the track file, at the limit too", async () => {
+    const w = tmp();
+    const track = join(w, "track");
+    const old = spawn("sleep", ["60"], { detached: true, stdio: "ignore" });
+    try {
+      const start = spawnSync("ps", ["-o", "lstart=", "-p", String(old.pid)], { env: { ...process.env, LC_ALL: "C" }, encoding: "utf8" }).stdout.trim().replace(/\s+/g, " ");
+      writeFileSync(track, `${old.pid} 1 ${start}\n`);
+      const r = await run(dir(), ["sleep", "30"], { FACTORY_TEST_SLOT_LIMIT_SEC: "1", FACTORY_TEST_SLOT_TRACK_FILE: track });
+      expect(r.code).toBe(124);
+      expect(r.stdout.trim().split("\n").pop()).toMatch(stopLine);
+      await new Promise<void>((done) => (old.exitCode !== null || old.signalCode !== null ? done() : old.on("exit", () => done())));
+      expect(readFileSync(track, "utf8")).not.toMatch(new RegExp(`^${old.pid} `, "m"));
+    } finally {
+      kill(old.pid);
     }
   });
 
@@ -763,5 +778,183 @@ describe("tools/test-slot: workspace slots (#819)", () => {
     const r = spawnSync(tool, [join(blocker, "slots"), "sh", "-c", "echo ran"], { env: ws("team-a", "1", { FACTORY_VAR_TEST_SLOTS: "1" }), encoding: "utf8" });
     expect(r.status).toBe(75);
     expect(r.stdout).not.toContain("ran");
+  });
+});
+
+describe.concurrent("tools/test-slot: what the tests leave behind (#994)", () => {
+  /** Without the outer run's own variables: only what a case sets counts. */
+  const leftEnv = (extra: Record<string, string>) => {
+    const e: Record<string, string | undefined> = env({ FACTORY_VAR_TEST_SLOTS: "0", FACTORY_TEST_NICE: "0", FACTORY_TEST_SLOT_TRACK_MS: "100" });
+    for (const k of ["FACTORY_TEST_SLOT_TRACK_FILE", "FACTORY_TEST_SLOT_WAIT_DIR", "FACTORY_TEST_SLOT_LIMIT_SEC", "FACTORY_TEST_SLOT_PS"]) delete e[k];
+    return { ...e, ...extra } as NodeJS.ProcessEnv;
+  };
+  const setup = () => {
+    const w = mkdtempSync(join(tmpdir(), "left-"));
+    const reports = join(w, "reports");
+    mkdirSync(reports);
+    return { w, reports, tracked: { FACTORY_TEST_SLOT_TRACK_FILE: join(w, "track"), FACTORY_TEST_SLOT_WAIT_DIR: reports } };
+  };
+  const run = (args: string[], extra: Record<string, string>) =>
+    new Promise<{ code: number; stdout: string; ms: number }>((done) => {
+      const t0 = Date.now();
+      let stdout = "";
+      const c = spawn(tool, [dir(), ...args], { env: leftEnv(extra), stdio: ["ignore", "pipe", "ignore"] });
+      c.stdout!.on("data", (b) => (stdout += String(b)));
+      c.on("close", (code) => done({ code: code ?? -1, stdout, ms: Date.now() - t0 }));
+    });
+  const pid = (file: string) => Number(readFileSync(file, "utf8").trim());
+  const isAlive = (p: number) => {
+    try {
+      process.kill(p, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const kill = (file: string) => {
+    try { process.kill(pid(file), "SIGKILL"); } catch { /* gone */ }
+  };
+  const report = (reports: string) => readdirSync(reports).filter((n) => n.endsWith(".leftovers")).map((n) => JSON.parse(readFileSync(join(reports, n), "utf8")));
+  /** Leaves `sleep 60` in the background; its pid goes to <w>/bg. Its output goes nowhere, so it does not hold the pipe. */
+  const leave = (w: string, code = 0) => ["sh", "-c", `echo before; sleep 60 >/dev/null 2>&1 & echo $! > ${w}/bg; sleep 0.3; exit ${code}`];
+
+  it("stops a background process, names it in one line, keeps the exit code and writes the report", async ({ onTestFinished }) => {
+    const s = setup();
+    onTestFinished(() => kill(join(s.w, "bg")));
+    const r = await run(leave(s.w, 3), s.tracked);
+    expect(r.code).toBe(3);
+    expect(r.stdout).toMatch(/^before\ntest-slot: stopped a process the tests left behind: sleep 60 \(running \d+ s\)\n$/);
+    expect(isAlive(pid(join(s.w, "bg")))).toBe(false);
+    expect(report(s.reports)).toEqual([{ version: 1, stopped: [{ program: "sleep", ageSec: expect.any(Number) }], kept: 0 }]);
+  });
+
+  it("finds a process that detached and lost its parent at once, at the default polling interval", async ({ onTestFinished }) => {
+    const s = setup();
+    onTestFinished(() => kill(join(s.w, "gc")));
+    // node, not a program of the system: macOS shows the environment (and so the mark) of such a process only
+    const orphan = `const c=require("child_process").spawn(process.execPath,["-e","setTimeout(()=>{},60000)"],{detached:true,stdio:"ignore"});c.unref();require("fs").writeFileSync(${JSON.stringify(join(s.w, "gc"))},String(c.pid));`;
+    const r = await run([process.execPath, "-e", orphan], { ...s.tracked, FACTORY_TEST_SLOT_TRACK_MS: "2000" });
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain("stopped a process the tests left behind: ");
+    expect(isAlive(pid(join(s.w, "gc")))).toBe(false);
+  });
+
+  it("kills a leftover that ignores SIGTERM after about 5 s", async ({ onTestFinished }) => {
+    const s = setup();
+    const procs = new Watched();
+    onTestFinished(() => procs.kill());
+    const file = join(s.w, "stubborn");
+    procs.file(file);
+    const [, script, tag] = stubbornArgs(file);
+    const r = await run(["sh", "-c", `sh -c "$0" "$1" >/dev/null 2>&1 & while [ ! -s ${file} ]; do sleep 0.05; done; exit 2`, script!, tag!], s.tracked);
+    expect(r.code).toBe(2);
+    expect(r.ms).toBeGreaterThan(5000);
+    expect(r.ms).toBeLessThan(10_000);
+    expect(isAlive(pid(file))).toBe(false);
+  });
+
+  it("never touches a process that is not from the tests", async () => {
+    const s = setup();
+    const own = spawn("sleep", ["30"], { stdio: "ignore", detached: true });
+    try {
+      const r = await run(["true"], s.tracked);
+      expect(r.stdout).not.toContain("stopped a process");
+      expect(isAlive(own.pid!)).toBe(true);
+      expect(report(s.reports)[0]).toMatchObject({ stopped: [], kept: 0 });
+    } finally {
+      own.kill("SIGKILL");
+    }
+  });
+
+  it("stops nothing without a track file", async ({ onTestFinished }) => {
+    const s = setup();
+    onTestFinished(() => kill(join(s.w, "bg")));
+    const r = await run(leave(s.w), { FACTORY_TEST_SLOT_WAIT_DIR: s.reports });
+    expect(r.stdout).toBe("before\n");
+    expect(isAlive(pid(join(s.w, "bg")))).toBe(true);
+    expect(report(s.reports)).toEqual([]);
+  });
+
+  it("does not give the command the track file, and marks it", async () => {
+    const s = setup();
+    const probe = 'console.log(process.env.FACTORY_TEST_SLOT_TRACK_FILE ?? "none", Object.keys(process.env).filter((k) => k.startsWith("FACTORY_TEST_SLOT_TAG_")).length)';
+    const r = await run([process.execPath, "-e", probe], s.tracked);
+    expect(r.stdout).toBe("none 1\n");
+  });
+
+  it("says that the check could not run when ps fails, and keeps the exit code", async ({ onTestFinished }) => {
+    const s = setup();
+    onTestFinished(() => kill(join(s.w, "bg")));
+    const r = await run(leave(s.w, 4), { ...s.tracked, FACTORY_TEST_SLOT_PS: "/nonexistent" });
+    expect(r.code).toBe(4);
+    expect(r.stdout).toContain("test-slot: cannot look for processes the tests left behind (ps did not answer) — none stopped\n");
+    expect(report(s.reports)).toEqual([{ version: 1, stopped: [], kept: 0, unchecked: true }]);
+  });
+
+  /** A ps that works for the detail table; after it, only the first `allowed` plain reads work. */
+  const failingPs = (w: string, allowed: number) => {
+    const file = join(w, "ps");
+    const script = [
+      "#!/bin/sh",
+      `case "$*" in *pgid=*) touch ${w}/seen; exec ps "$@";; *-wwE*) exec ps "$@";; esac`,
+      `if [ -e ${w}/seen ]; then echo x >> ${w}/n; [ "$(wc -l < ${w}/n)" -le ${allowed} ] || exit 1; fi`,
+      'exec ps "$@"',
+    ];
+    writeFileSync(file, `${script.join("\n")}\n`);
+    chmodSync(file, 0o755);
+    return file;
+  };
+
+  it("signals nothing and says so when the table is gone before SIGTERM", async ({ onTestFinished }) => {
+    const s = setup();
+    onTestFinished(() => kill(join(s.w, "bg")));
+    const r = await run(leave(s.w, 5), { ...s.tracked, FACTORY_TEST_SLOT_PS: failingPs(s.w, 0) });
+    expect(r.code).toBe(5);
+    expect(r.stdout).toMatch(/could not finish \(ps did not answer\) — 1 not confirmed stopped/);
+    expect(r.stdout).not.toContain("stopped a process");
+    expect(isAlive(pid(join(s.w, "bg")))).toBe(true);
+    expect(report(s.reports)).toEqual([{ version: 1, stopped: [], kept: 0, unchecked: true }]);
+  });
+
+  it("does not kill and says so when the table is gone before SIGKILL", async ({ onTestFinished }) => {
+    const s = setup();
+    const procs = new Watched();
+    onTestFinished(() => procs.kill());
+    const file = join(s.w, "stubborn");
+    procs.file(file);
+    const [, script, tag] = stubbornArgs(file);
+    const r = await run(["sh", "-c", `sh -c "$0" "$1" >/dev/null 2>&1 & while [ ! -s ${file} ]; do sleep 0.05; done; exit 6`, script!, tag!], { ...s.tracked, FACTORY_TEST_SLOT_PS: failingPs(s.w, 1) });
+    expect(r.code).toBe(6);
+    expect(r.stdout).toMatch(/could not finish \(ps did not answer\) — \d+ not confirmed stopped/);
+    expect(isAlive(pid(file))).toBe(true);
+    expect(report(s.reports)[0]).toMatchObject({ unchecked: true });
+  });
+
+  it("gives a process that shows up while the first stop runs the same 5 s before SIGKILL", { timeout: 30_000 }, async ({ onTestFinished }) => {
+    const s = setup();
+    const procs = new Watched();
+    onTestFinished(() => procs.kill());
+    procs.file(join(s.w, "apid"));
+    procs.file(join(s.w, "bpid"));
+    const b = join(s.w, "b.sh");
+    const a = join(s.w, "a.sh");
+    // a ignores TERM only until it is told to end: then it starts b (which ignores TERM too) and ends. b is found only after a is stopped.
+    writeFileSync(b, `trap "" TERM\necho $$ > ${s.w}/bpid\nwhile :; do sleep 0.1; done\n`);
+    writeFileSync(a, `trap 'sh ${b} >/dev/null 2>&1 & exit 0' TERM\necho $$ > ${s.w}/apid\nwhile :; do sleep 0.1; done\n`);
+    const r = await run(["sh", "-c", `sh ${a} >/dev/null 2>&1 & sleep 0.5`], s.tracked);
+    expect(r.code).toBe(0);
+    expect(r.ms).toBeGreaterThan(4500);
+    expect(isAlive(pid(join(s.w, "bpid")))).toBe(false);
+  });
+
+  it("at the time limit prints and records what it stopped, before the stop line, and exits 124", async ({ onTestFinished }) => {
+    const s = setup();
+    onTestFinished(() => kill(join(s.w, "bg")));
+    const r = await run(["sh", "-c", `sleep 60 >/dev/null 2>&1 & echo $! > ${s.w}/bg; wait`], { ...s.tracked, FACTORY_TEST_SLOT_LIMIT_SEC: "1" });
+    expect(r.code).toBe(124);
+    const lines = r.stdout.trim().split("\n");
+    expect(lines.at(-1)).toMatch(/^test-slot: stopped after \d+ s — the time limit is 1 s$/);
+    expect(lines.slice(0, -1)).toContainEqual(expect.stringMatching(/stopped a process the tests left behind: sleep 60/));
+    expect(report(s.reports)[0]).toMatchObject({ atLimit: true, stopped: [{ program: "sleep" }] });
   });
 });

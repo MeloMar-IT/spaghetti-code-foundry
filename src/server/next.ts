@@ -7,7 +7,8 @@ import { buildHistory, runProgress, runTiming, withWaitLeft, type DurationHistor
 import { answerRoom, isUserBudgetStop, type RunSummary } from "../engine/state.js";
 import { issueRank, issueRecord } from "../issue-record.js";
 import { runIssueState } from "../issue-states.js";
-import { DEVELOP_LOCK_STEPS, nextStep, releaseAtFor, runNextStep, trackingWatcher, type AreaWait, type NextStep } from "../next-step.js";
+import { honestHold } from "../queue/wait-reason.js";
+import { DEVELOP_LOCK_STEPS, nextStep, queuedNext, releaseAtFor, runNextStep, trackingWatcher, type AreaWait, type NextStep } from "../next-step.js";
 import { flowExists, flowRetired } from "../run-gate.js";
 import { needsUser } from "../your-turn.js";
 import { labelNames, parseInterval, type Hold, type WatcherStatus } from "../queue/watcher.js";
@@ -146,7 +147,8 @@ const RETIRED_REPLACES = new Set<NextStep["kind"]>(["failed", "interrupted", "ca
  */
 export function nextFor(ctx: ApiContext, runs?: RunSummary[], forUser = false): (run: RunSummary) => NextStep {
   const cfg = ctx.config();
-  const pending = ctx.scheduler.queue().pending;
+  const liveQueue = ctx.scheduler.queue();
+  const pending = liveQueue.pending;
   const tracked = ctx.watchers.tracked();
   let list = runs;
   const load = () => (list ??= ctx.scheduler.slimRuns(200));
@@ -186,7 +188,7 @@ export function nextFor(ctx: ApiContext, runs?: RunSummary[], forUser = false): 
     const rec = runNextStep(run, {
       budgetUsd,
       issueClosed: state === "closed",
-      queued: queued ? { waitingFor: queued.waitingFor, behindPriority: queued.behindPriority, limit: queued.limit } : undefined,
+      queued: queued ? { waitingFor: queued.waitingFor, behindPriority: queued.behindPriority, limit: queued.limit, capped: queued.capped, draining: queued.draining } : undefined,
       superseded: superseded && !answerHere,
       answerHere,
       watched: !!w,
@@ -211,11 +213,13 @@ export function nextFor(ctx: ApiContext, runs?: RunSummary[], forUser = false): 
     }
     // The watcher's hold for the same run and reason knows more (pull request, question count).
     // A hold of a limit or a failure carries the administrator's wording: a user keeps the record of the run; so does a run that is answered on its page.
-    const hold = rec.kind === "user_limit" || forUser && (rec.kind === "daily_budget" || rec.kind === "usage_limit" || rec.kind === "failed" || (rec.kind === "planner_questions" && answerHere))
+    const found = rec.kind === "user_limit" || forUser && (rec.kind === "daily_budget" || rec.kind === "usage_limit" || rec.kind === "failed" || (rec.kind === "planner_questions" && answerHere))
       ? undefined
       : tracked.flatMap((t) => t.status.holds ?? []).find((h) => h.next.runId === run.runId && (h.next.kind === rec.kind || (h.next.kind === "owner_action" && rec.kind === "planner_questions") ||
         // "A bug story goes first" holds a stopped run that the watcher would resume: only while the run still is stopped.
-        (h.next.kind === "bug_first" && !queued && (run.status === "stopped" || run.status === "cancelled" || rec.kind === "interrupted"))));
+        ((h.next.kind === "bug_first" || h.next.kind === "held_unknown") && !queued && (run.status === "stopped" || run.status === "cancelled" || rec.kind === "interrupted"))));
+    // A hold for a bug story is checked against the queue now (see honestHold).
+    const hold = found && honestHold(found, liveQueue);
     // A retired run keeps its own record (it says "start a new run"), not a hold that says "resume"; any other hold only gets the flag.
     let picked = hold?.next ?? rec;
     // The run's own facts about a failure stay when a watcher hold is shown instead.
@@ -237,7 +241,8 @@ export type PendingJob = Queue["pending"][number];
 /** The record of a queued job that has no run yet. */
 export function jobNext(p: PendingJob, forUser = false, budgetUsd?: number): NextStep {
   const issue = p.issue && /^\d+$/.test(p.issue) ? Number(p.issue) : undefined;
-  return nextStep(p.waitingFor ? "one_at_a_time" : p.limit ? "user_limit" : p.behindPriority ? "bug_first" : "queued", { repo: p.githubRepo ?? p.repo, issue, title: (p.task ?? "").split("\n")[0], runId: p.runId }, { blockingRun: p.waitingFor, userLimit: p.limit, forUser, budgetUsd });
+  const qn = queuedNext(p);
+  return nextStep(qn.kind, { repo: p.githubRepo ?? p.repo, issue, title: (p.task ?? "").split("\n")[0], runId: p.runId }, { blockingRun: p.waitingFor, userLimit: p.limit, forUser, budgetUsd, ...qn.data });
 }
 
 const watcherError = (repo: string, reason: string): NextStep => nextStep("watcher_error", { repo }, { reason });
@@ -427,7 +432,8 @@ export function collectNext(ctx: ApiContext, list: RunSummary[], forUser = false
 
   const server = ctx.restart ? [nextStep("restart", {}, { restartWhy })] : [];
 
-  const holdEntry = (t: (typeof tracked)[number], h: Hold): Entry => {
+  const holdEntry = (t: (typeof tracked)[number], held: Hold): Entry => {
+    const h = honestHold(held, q);
     const by = t.status.pausedBy;
     // A hold about a run is as old as the run's wait; "seen" starts again after a restart.
     const run = h.next.runId ? list.find((r) => r.runId === h.next.runId) : undefined;
@@ -453,7 +459,8 @@ export function collectNext(ctx: ApiContext, list: RunSummary[], forUser = false
       const isLive = !!i.runId && live.has(i.runId);
       const watcherHold = (t.status.holds ?? []).find((h) => h.issue === i.issue);
       // A watcher's hold about a run that has since succeeded is out of date (its reconcile may not have run yet): the run wins.
-      const hold = watcherHold && watcherHold.next.runId && byRun.get(watcherHold.next.runId)?.status === "succeeded" ? undefined : watcherHold;
+      const rawHold = watcherHold && watcherHold.next.runId && byRun.get(watcherHold.next.runId)?.status === "succeeded" ? undefined : watcherHold;
+      const hold = rawHold && honestHold(rawHold, q);
       const data = { watched: true, issueUrl: `https://github.com/${t.watcher.github_repo}/issues/${i.issue}` };
       let e: Entry;
       const queuedJob = i.runId ? q.pending.find((p) => p.runId === i.runId) : undefined;

@@ -3,6 +3,7 @@ import { join, resolve } from "node:path";
 import { auditAction } from "../auth/audit.js";
 import { effectiveVars } from "../engine/runner.js";
 import { blockDir, listBlocks, parseBlock } from "../flow/blocks.js";
+import { checkFlow } from "../flow/check.js";
 import { flowDir, flowFiles, FlowParseError, listFlows, parseFlow, type FlowScope } from "../flow/load.js";
 import { stampVersion, userFlow, type UserFlow } from "../flow/publish.js";
 import type { Flow } from "../flow/schema.js";
@@ -123,11 +124,14 @@ export const flowRoutes: Route = async ({ opts, config, diagLog }, req, res, seg
 
   if (seg[0] === "validate" && method === "POST") {
     const body = await readJson(req);
+    let flow: Flow;
     try {
-      return send(res, 200, { ok: true, flow: parseFlow(str(body, "yaml")) }), true;
+      flow = parseFlow(str(body, "yaml"));
     } catch (e) {
       return send(res, 200, { ok: false, error: (e as Error).message, issues: e instanceof FlowParseError ? e.issues : [] }), true;
     }
+    // outside the try: a fault in the check must never report a valid flow as invalid
+    return send(res, 200, { ok: true, flow, warnings: checkFlow(flow) }), true;
   }
 
   if (seg[0] === "generate" && method === "POST") {

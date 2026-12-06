@@ -6,7 +6,7 @@ import type { Config } from "../config.js";
 import { tokenVarNames } from "../engine/isolation.js";
 import { emptyRedactor } from "../credentials/redact.js";
 import { evalsDir } from "../evals.js";
-import { ACTIONS, CERTAINTY, QUESTION_RULES, actionAllowed, checkReply, type Certainty, type HelpRole, type LimitCode, type Reply } from "../help/contract.js";
+import { ACTIONS, CERTAINTY, QUESTION_RULES, aboutsOf, actionAllowed, checkReply, sameAbout,type Certainty, type HelpRole, type LimitCode, type Reply } from "../help/contract.js";
 import { claimsResult, type StepKind } from "../help/plan.js";
 import { resolveContext, type PageContext } from "../help/context.js";
 import { Removals, type GuardOptions } from "../help/guard.js";
@@ -79,7 +79,7 @@ export function actionProblems(reply: Reply, ready: Pick<Prepared, "offered" | "
     else if (offered.kind !== "state") out.push(`action ${n} rests on a source that is not current state`);
     if (ready.uncertain.includes(a.source)) out.push(`action ${n} rests on a source the server marked as uncertain`);
     const target = Object.hasOwn(ready.targets, a.source) ? ready.targets[a.source] : undefined;
-    if (!target || target.kind !== a.about.kind || target.id !== a.about.id) out.push(`action ${n} is not about the thing its source is about`);
+    if (!aboutsOf(target).some((t) => sameAbout(t, a.about))) out.push(`action ${n} is not about the thing its source is about`);
     if (a.impact !== ACTIONS.find((d) => d.id === a.id)?.effect) out.push(`action ${n} does not show the server's own effect`);
   });
   if (Object.hasOwn(reply, "outcomes")) out.push("the reply holds outcomes, which only the server may write");

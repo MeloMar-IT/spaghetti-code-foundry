@@ -454,12 +454,12 @@ describe("the sweeper", () => {
   });
 
   it("redacts secrets in findings and log lines", async () => {
-    process.env.SWEEP_SECRET = "s3cr3t-value-12345";
+    process.env.SWEEP_SECRET = "fake-test-value-12345";
     resetRedactCache();
     hideKeyVars(["SWEEP_SECRET"]);
-    await make(problem("lib", "leaked s3cr3t-value-12345 here")).tick();
+    await make(problem("lib", "leaked fake-test-value-12345 here")).tick();
     expect(open()[0]!.summary).toContain("[redacted]");
-    expect(JSON.stringify(all())).not.toContain("s3cr3t-value-12345");
-    expect(lines.join("\n")).not.toContain("s3cr3t-value-12345");
+    expect(JSON.stringify(all())).not.toContain("fake-test-value-12345");
+    expect(lines.join("\n")).not.toContain("fake-test-value-12345");
   });
 });

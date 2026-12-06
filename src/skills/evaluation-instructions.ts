@@ -21,10 +21,10 @@ import { shownValue } from "./sources.js";
 const IL = EVALUATION_INSTRUCTIONS_LIMITS;
 const L = EVALUATION_SUITE_LIMITS;
 
-export interface InstructionsScenario { id: string; repo: string; task: string; check: string; policy: ToolsScenario["policy"]; timeout_sec: number }
+export interface InstructionsScenario { id: string; repo: string; task: string; check: string; policy: ToolsScenario["policy"]; timeout_sec: number; role?: "reviewer" }
 export interface InstructionsSuite { mandatory: boolean; repeat: number; scenarios: InstructionsScenario[] }
 
-const KEYS = ["repo", "task", "check", "policy", "timeout_sec"] as const;
+const KEYS = ["repo", "task", "check", "policy", "timeout_sec", "role"] as const;
 
 /** Checks the `instructions` map. Claims the scenario ids in `used`. Returns undefined after reporting a problem. */
 export function parseInstructions(raw: unknown, used: Map<string, string>, add: (where: string, message: string) => void): InstructionsSuite | undefined {
@@ -79,8 +79,12 @@ export function parseInstructions(raw: unknown, used: Map<string, string>, add: 
         else if (v < IL.timeoutMin || v > IL.timeoutMax) sub.add("timeout_sec", `must be between ${IL.timeoutMin} and ${IL.timeoutMax}`);
         else timeout = v;
       }
+      // A reviewer scenario runs the work step as a reviewer: it gets the review checks and may only read.
+      const reviewer = map.role === "reviewer";
+      if (map.role !== undefined && !reviewer) sub.add("role", 'must be "reviewer"');
+      if (reviewer && policy && (policy.shell || policy.network || policy.filesystem !== "read")) sub.add("policy", "must be read-only for a reviewer scenario");
       if (!ok || id === undefined || repo === undefined || task === undefined || check === undefined || policy === undefined) return;
-      scenarios.push({ id, repo, task, check, policy, timeout_sec: timeout });
+      scenarios.push({ id, repo, task, check, policy, timeout_sec: timeout, ...(reviewer ? { role: "reviewer" as const } : {}) });
     });
   }
   if (bad) return undefined;

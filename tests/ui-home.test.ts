@@ -478,6 +478,7 @@ describe("renderHome", () => {
     expect(main.textContent).toContain("task a");
     expect(main.all("h1")[0]!.textContent).toMatch(/^Good /);
     expect(a.runs).toHaveBeenCalledTimes(1);
+    expect(main.all("h2").map((e) => e.textContent)).not.toContain("Version");
     a.runs.mockResolvedValue([run("b", "approval")]);
     await vi.advanceTimersByTimeAsync(30_000);
     expect(main.textContent).toContain("task b");

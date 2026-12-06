@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { isMemorySample, type Finding } from "./findings.js";
+import type { ShareDay } from "./test-times.js";
 
 /** The hidden marker in a bug story: a hash of the fingerprint (the fingerprint itself may name things of this install). */
 export const markerHash = (fingerprint: string): string => createHash("sha256").update(fingerprint).digest("hex").slice(0, 16);
@@ -18,6 +19,8 @@ export interface StoryOptions {
   builtinSteps: BuiltinSteps;
   /** Cleaned names of failing tests; undefined when they could not be cleaned with certainty. */
   tests?: string[];
+  /** Cleaned "file (N s)" lines of the slowest test files; undefined when they could not be cleaned with certainty. */
+  slowest?: string[];
 }
 
 interface Template {
@@ -27,6 +30,8 @@ interface Template {
   expected: string;
   reproduce: string[];
   where: string[];
+  /** The acceptance criteria, when the usual two do not fit. */
+  criteria?: string[];
 }
 
 const TEMPLATES: Record<string, Template> = {
@@ -94,6 +99,14 @@ const TEMPLATES: Record<string, Template> = {
     reproduce: ["Run the server under the supervisor with a low `server.memory_limit_mb`.", "Wait for a few memory samples: the server asks for a restart.", "With the usual limit, watch which work makes the memory grow and not come down again."],
     where: ["`src/memory-watch.ts` (the memory samples and the limit)", "`src/safe-restart.ts` (the restart at a safe moment)", "what the server keeps in memory for as long as it runs (caches, lists, timers, listeners)"],
   },
+  "ci-main-red": {
+    title: "GitHub CI fails on the main branch",
+    happened: "A GitHub CI workflow failed twice in a row on the main branch of a watched repository.",
+    effect: "What is released from main may be broken, and later changes are hard to judge while the checks are red.",
+    expected: "The GitHub CI workflows of the main branch pass.",
+    reproduce: ["Open the GitHub Actions page of the repository named on the Problems page.", "Look at the newest runs of the workflow on the main branch.", "Run the failing step on the same commit."],
+    where: ["the workflow files of the repository under `.github/workflows/`", "the code or tests that the failing step runs"],
+  },
   "develop-red": {
     title: "The tests fail after merges into develop, story after story",
     happened: "The tests on the merge with develop failed for several different stories in a row, with no passing test run between them. The merges are tested before they are pushed. So this does not show that develop alone fails, or that the same tests failed each time. The cause may be on develop, in the test environment or in the stories.",
@@ -101,6 +114,39 @@ const TEMPLATES: Record<string, Template> = {
     expected: "The tests of a merge pass, or fail only for a fault of the story itself.",
     reproduce: ["Look at the failed test runs of the affected stories in the watched repository named on the Problems page, and compare the failing tests.", "Make each affected merge with develop again, without pushing it, and run its tests the way the `test_develop` step does.", "To compare, run the same tests on develop without the story. This shows whether the fault is already there."],
     where: ["`src/monitor/work-detectors.ts` (the `develop-red` detector)", "`scripts/build-flows.mjs` (the `test_develop` and `red_develop` steps)"],
+  },
+  "slow-test-file": {
+    title: "A test file takes more than 10% of the test suite's time",
+    happened: "One test file took more than 10% of the total time of the test suite on each of the last 3 days.",
+    effect: "Every story runs the test suite, so the time of this file slows down every story.",
+    expected: "No single test file takes more than 10% of the time of the test suite.",
+    reproduce: ["Run the tests of the project.", "Look at the slowest test files of that run, or of the last 7 days on the Dashboard.", "The file named in the evidence takes more than 10% of the total."],
+    where: ["the test file named in the evidence", "what that file sets up: servers, child processes, git repositories and fixed waits"],
+    criteria: ["The file takes at most 10% of the test suite's time on the days after the change.", "Every test of the file still runs and passes; none is skipped or deleted to save time."],
+  },
+  "monitor-blind": {
+    title: "The monitor sees nothing while a measure stands still",
+    happened: "A measure that should always move (runs started while work is ready, watcher checks, or lines in the server log) stood still for its limit, and no detector that covers it reported anything. The monitor ran its detectors again and it did not help.",
+    effect: "A broken Foundry may go unseen: work stands still and the monitor stays quiet.",
+    expected: "When such a measure stands still, a detector says why, or the monitor reports that it is blind.",
+    reproduce: ["Look at the measure named in the evidence on the Problems page.", "Run the detectors on the state of the Foundry at that time and compare what each one found.", "Find why none of them reports the standstill, and make the one that should do it speak."],
+    where: ["`src/monitor/blind.ts` (the measures and the second run)", "`src/monitor/work-detectors.ts` (the detectors that cover a measure)"],
+  },
+  "test-suite-slow": {
+    title: "A full test run of the Foundry is much slower than usual",
+    happened: "A full run of the Foundry's own tests took more than twice as long as the usual (median) run of the same command before it.",
+    effect: "Stories, release checks and self-updates wait longer, and a run may reach its time limit.",
+    expected: "A full test run takes about as long as before.",
+    reproduce: ["Check out the commit named in the evidence.", "Run `npm ci`, then `npm run build`, then `npm test`.", "Compare the time of the run and of the test files in the evidence with the usual time."],
+    where: ["The slowest test files named in the evidence, and the code they cover.", "`vitest.config.ts` (workers and time limits)"],
+  },
+  "load-sensitive-test": {
+    title: "A test of the Foundry fails when the machine is busy",
+    happened: "A test file failed in a full run of the Foundry's own tests and passed when it ran on its own.",
+    effect: "A full run fails although the code may be right. A self-update accepts such a file after it passes alone, so a real defect that only shows under load can get through.",
+    expected: "The tests pass in a full run, also on a busy machine.",
+    reproduce: ["Check out the commit named in the evidence.", "Run `npm ci`, then `npm run build`, then `npm test` while the machine is busy: the tests named in the evidence fail.", "Run the test file alone with `npm test -- <file>`: it passes."],
+    where: ["The tests named in the evidence, and the code they cover.", "Look for a shared port, a fixed wait, a tight time limit or state shared between tests.", "`src/self-tests.ts` (how a test is found to be load-sensitive)"],
   },
   "detector-failed": {
     title: "A detector of the monitor crashes",
@@ -139,6 +185,25 @@ const countText = (counts: unknown): string[] => {
   }
   return out;
 };
+
+const amount = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1e9;
+
+const isShareDay = (d: ShareDay | null): d is ShareDay =>
+  !!d && typeof d.day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d.day) && amount(d.percent) && d.percent <= 100 && amount(d.seconds) && amount(d.suiteSeconds) && Number.isInteger(d.reports) && d.reports >= 1;
+
+/** The test file of a finding when its name is a plain relative path, with the day entries that are usable (at most 7). */
+function safeTestFile(v: unknown): { file: string; days: ShareDay[] } | undefined {
+  const t = v as { file?: unknown; days?: unknown } | null | undefined;
+  if (!t || typeof t.file !== "string" || t.file.length > 200 || !/^[\w@+.-]+(?:\/[\w@+.-]+)*$/.test(t.file) || t.file.split("/").includes("..")) return undefined;
+  return { file: t.file, days: (Array.isArray(t.days) ? (t.days as (ShareDay | null)[]) : []).filter(isShareDay).slice(-7) };
+}
+
+/** The part of the evidence that names the test file of a `slow-test-file` finding and its times. */
+function testFileEvidence(test: ReturnType<typeof safeTestFile>): string {
+  if (!test) return "The name of the test file is left out: it is not a plain relative path.";
+  if (!test.days.length) return "";
+  return `Share and time per day:\n\n${fenced(test.days.map((d) => `${d.day}  ${d.percent}%  ${d.seconds} s of ${d.suiteSeconds} s  (${d.reports} report${d.reports === 1 ? "" : "s"})`))}`;
+}
 
 const list = (items: string[]) => items.map((i) => `- ${i}`).join("\n");
 
@@ -179,10 +244,19 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
     : `Failing tests:\n\n${fenced(o.tests)}${rawTests > o.tests.length ? `\n\n${rawTests - o.tests.length} more name${rawTests - o.tests.length === 1 ? " is" : "s are"} left out.` : ""}`;
   const samples = (Array.isArray(ev.memory) ? ev.memory : []).filter(isMemorySample).slice(-12);
   const memoryText = samples.length ? `Memory samples (MB):\n\n${fenced(samples.map((m) => `${m.at}  ${m.mb} MB`))}` : "";
+  const slowFile = f.detector === "slow-test-file";
+  const test = slowFile ? safeTestFile(ev.testFile) : undefined;
+  if (test) evidence.unshift(`Test file: \`${test.file}\``);
+  const rawSlow = Array.isArray(ev.slowest) ? ev.slowest.length : 0;
+  const slowText = !rawSlow ? ""
+    : o.slowest === undefined || !o.slowest.length ? "The slowest test files are left out: they could not be cleaned with certainty."
+    : `Slowest test files:\n\n${fenced(o.slowest)}${rawSlow > o.slowest.length ? `\n\n${rawSlow - o.slowest.length} more file${rawSlow - o.slowest.length === 1 ? " is" : "s are"} left out.` : ""}`;
   const evidenceText = [
     evidence.length ? list(evidence) : "No numbers were recorded.",
+    slowFile ? testFileEvidence(test) : "",
     memoryText,
     testsText,
+    slowText,
     o.lines === undefined ? "The log lines are left out: they could not be cleaned with certainty." : o.lines.length ? fenced(o.lines) : "",
   ].filter(Boolean).join("\n\n");
 
@@ -209,12 +283,12 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
     "## Where to look in the code",
     list(where),
     "## Acceptance criteria",
-    "- [ ] The symptom no longer occurs.\n- [ ] A test covers the situation.",
+    (t.criteria ?? ["The symptom no longer occurs.", "A test covers the situation."]).map((c) => `- [ ] ${c}`).join("\n"),
     "## About this story",
     "The monitor of the Foundry wrote this story from a fixed template. It checked its text and left out names of other repositories, people, folders and keys.",
     markerFor(f.fingerprint),
   ].join("\n\n");
-  return { title: t.title, body };
+  return { title: test ? `Speed up the test file ${test.file}` : t.title, body };
 }
 
 /** The short comment on an open story when the problem is seen again. */
