@@ -595,6 +595,14 @@ A run that stops waits as needs you, and the reason names the command, for examp
 A long command is shortened at a space. The step is not retried by its `on_failure` branch, and a stop from a sub-flow
 stops the parent run too.
 
+When the story itself asks for the refused command, the reason says so (#1088). The Foundry reads the "Done when",
+"Acceptance criteria" and "Tests" lines of the story the run read (`issue-body.md`) and looks for one that asks for
+what the refused command does (for example `stress`, `yes > /dev/null` or `security dump-keychain`). The reason then
+quotes that line, shortened, and says to change the story instead of resuming: for example
+`step "implement" is blocked by a refused command: stress --cpu 8. The story asks for it: "- [ ] with stress --cpu 8 running alongside, the test passes". Change the story instead of resuming the run.`
+A refusal that matches no line keeps the note above. The coding steps are also told that a line ending in
+`— a person checks this` is for a person: they do not try it, and they list it in the answer under "For a person to check".
+
 To go on, first fix the cause: install the tool, or, in a custom flow, add the set the step needs to `allow_commands`
 and save the flow. Then **Retry from the failing step** on the run's page, or `scf resume <run>`. The step runs again
 from its first visit. A run keeps the copy of the flow it started with, so a change to a flow file reaches new runs only.
