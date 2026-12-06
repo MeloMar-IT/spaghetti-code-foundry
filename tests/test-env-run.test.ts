@@ -145,7 +145,8 @@ describe("the generated test steps", () => {
         for (const s of flow.steps) {
           // the steps that run tests under the watchdog: their limit must hold two silent attempts
           const run = s.type === "shell" ? s.run : "";
-          if (!run.includes('test-env" silence')) continue;
+          // test-lanes.mjs starts the watchdog (test-env silence) for every lane; it replaced the direct call (#1054)
+          if (!run.includes('test-env" silence') && !run.includes('test-lanes.mjs"')) continue;
           expect(s.timeout_sec ?? flow.defaults?.timeout_sec ?? 0, `${f} ${s.id}`).toBeGreaterThanOrEqual(3600);
         }
       }
@@ -156,7 +157,8 @@ describe("the generated test steps", () => {
     for (const s of flow.steps) {
       const text = (s as { run?: string }).run ?? "";
       if (!text.includes('sh -c "$cmd"')) continue;
-      expect(text, s.id).toContain('test-env" silence');
+      // the watchdog runs inside test-lanes.mjs (it starts test-env silence for each lane), #1054
+      expect(text, s.id).toContain('test-lanes.mjs"');
       expect(text, s.id).toContain('test-env" check');
       expect(text, s.id).toContain('test-env" docker');
     }
