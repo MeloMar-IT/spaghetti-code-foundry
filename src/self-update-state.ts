@@ -6,6 +6,7 @@ import { z } from "zod";
 import { FACTORY_HOME } from "./flow/load.js";
 import { acquireLock, releaseLock } from "./home-migrate.js";
 import { claimStart, clearClaims, releaseClaim } from "./self-update-claim.js";
+import { scheduleLater } from "./self-update-later.js";
 import { markFinder } from "./self-update-tests.js";
 import { descendants, processTable, signalRows, type ProcRow } from "./steps/proc-tree.js";
 import { readSlotWaits, slotClock, slotWaitLimitMs } from "./steps/slot-waits.js";
@@ -42,7 +43,10 @@ const StateSchema = z.object({
    * A staging step failed; the same commit is tried again after a wait. No `stage`: the tests failed.
    * `mixed`: at least one try of this commit failed before the tests (no key: none did).
    */
-  retry: z.object({ commit: Sha, tries: z.number().int().min(1), at: z.string(), stage: z.enum(RETRY_STAGES).optional(), mixed: z.boolean().optional() }).optional(),
+  retry: z.object({ commit: Sha, tries: z.number().int().min(1), at: z.string(), stage: z.enum(RETRY_STAGES).optional(), mixed: z.boolean().optional(),
+    /** What each try ended in (at most TEST_TRIES): tells a busy machine from a real failure. Absent in older records. */
+    history: z.array(z.object({ stage: z.enum(RETRY_STAGES), tests: z.array(z.string().max(300)).max(20).optional(), timedOut: z.literal(true).optional() })).max(TEST_TRIES).optional(),
+  }).optional(),
   failed: z
     .object({
       commit: Sha, stage: z.enum(STAGES), back: Sha.optional(), backOk: z.boolean().optional(), lines: z.array(z.string().max(300)).max(5).optional(), at: z.string(),
@@ -52,8 +56,13 @@ const StateSchema = z.object({
       // `mixed`: the last try failed in the tests, an earlier one before them. `setup`: the last try failed at set-up (`stage` is then
       // "install", so that an older supervisor can still read the record). No key: not the case.
       mixed: z.boolean().optional(), setup: z.boolean().optional(),
+      /** The failure looked like a busy machine (#1015): it may be tried again by itself, see `later`. */
+      load: z.literal(true).optional(),
     })
     .optional(),
+  /** The automatic second chance of `failed.commit`: when it is tried again, and how often it was. Absent: no automatic retry. */
+  // `trying`: an automatic try was admitted and is not finished; it is checked again (calm, limit) before each try, also after a restart
+  later: z.object({ commit: Sha, since: z.string(), rounds: z.number().int().min(0), nextAt: z.string().optional(), trying: z.literal(true).optional() }).optional(),
   /** `scf update retry` cleared a failed start or apply of this commit: only a supervisor that can guard it again may install it. */
   needsSupervisor: Sha.optional(),
   updated: z.object({ from: Sha, to: Sha, at: z.string() }).optional(),
@@ -455,10 +464,14 @@ export async function rollBack(o: RollBackOptions): Promise<boolean> {
         if (!(startTries !== undefined && startTries < START_TRIES && backOk && s.tested?.commit === to)) s.tested = undefined;
         s.pending = undefined;
         if (s.updated?.to === to) s.updated = undefined;
+        // only a start that ran out of time looks like load; a first failed start leaves the schedule as it is
+        const load = stage === "start" && o.why === "timeout";
+        if (stage !== "start" || (startTries ?? 0) >= START_TRIES) s.later = scheduleLater(s.later, to, load, Date.now());
         s.failed = {
           commit: to,
           stage,
           ...(startTries !== undefined ? { startTries } : {}),
+          ...(load ? { load: true as const } : {}),
           back: from,
           backOk,
           ...(o.lines?.length ? { lines: o.lines.slice(0, 5) } : {}),
@@ -580,6 +593,7 @@ export async function confirmStart(url: string, o: ConfirmOptions): Promise<bool
           }
           s.pending = undefined;
           s.failed = undefined;
+          s.later = undefined;
           s.tested = undefined;
           if (s.needsSupervisor === p.to) s.needsSupervisor = undefined;
           s.updated = { from: p.from, to: p.to, at: new Date().toISOString() };

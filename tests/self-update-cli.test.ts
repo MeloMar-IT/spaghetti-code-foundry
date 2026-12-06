@@ -66,6 +66,13 @@ describe("scf update retry", () => {
     }
   });
 
+  it("keeps the schedule of an automatic retry (#1015)", () => {
+    const later = { commit: A, since: "2026-01-01T00:00:00.000Z", rounds: 1, nextAt: "2026-01-01T03:00:00.000Z" };
+    const r = record({ failed: failed({ stage: "test", load: true }), later });
+    expect(r.run("retry")).toBe(0);
+    expect(r.state()).toEqual({ later });
+  });
+
   it("asks for a new supervisor only after a failed start or apply", () => {
     for (const stage of ["install", "build", "test", "apply", "start"] as const) {
       const r = record({ failed: failed({ stage }), tested: { commit: B, at: "x" } });

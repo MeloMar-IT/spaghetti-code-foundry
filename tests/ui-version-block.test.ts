@@ -115,6 +115,19 @@ describe("the Version block", () => {
     expect(line).toContain(`Self-update cannot update to 9581b4d: ${part}`);
   });
 
+  it("says when a failed update is tried again by itself, and never shows test names (#1015)", () => {
+    const failed = { commit: MAIN, stage: "test", tries: 3, tests: ["secret > test name"] };
+    const wait = (nextAt?: string) => stageTexts({ kind: "blocked", reason: "later_wait", commit: MAIN, ...(nextAt ? { nextAt } : {}), failed })[0]!;
+    expect(wait(todayAt(14, 20))).toMatch(/^Self-update cannot update to 9581b4d yet: its tests failed 3 times\. It looked like a busy machine; the Foundry tries it again at \S.*\.$/);
+    expect(wait(todayAt(14, 20))).not.toContain("again later");
+    expect(wait()).toBe("Self-update cannot update to 9581b4d yet: its tests failed 3 times. It looked like a busy machine; the Foundry tries it again later.");
+    const [calm] = stageTexts({ kind: "blocked", reason: "later_calm", commit: MAIN, failed });
+    expect(calm).toBe("Self-update cannot update to 9581b4d yet: its tests failed 3 times. It looked like a busy machine; it is tried again once the machine is calm.");
+    expect(wait(todayAt(14, 20))).not.toContain("secret");
+    const [start] = stageTexts({ kind: "blocked", reason: "later_wait", commit: MAIN, failed: { commit: MAIN, stage: "start", back: FROM } });
+    expect(start).toContain("it did not start healthy and the Foundry went back to 149719b");
+  });
+
   it("has run links as its only links, all of them, and no button", () => {
     const runs = Array.from({ length: 12 }, (_, i) => `r${i}`);
     const el = ui.versionView(ui.versionModel(checked({ stage: { kind: "tested", commit: MAIN, since: todayAt(1, 0), runs } }))) as FakeElement;

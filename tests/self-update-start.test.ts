@@ -367,9 +367,32 @@ describe("a failed start", () => {
     expect(f.state().tested).toBeUndefined();
     const next = updater(f, { startRetry: true });
     await next.u.tick(true);
-    expect(next.u.view().update?.text).toBe(`An update is waiting (${sha7(v2)}): it did not start healthy twice and the Foundry went back to ${sha7(v1)}. The Foundry waits for a newer commit on main. "scf update retry" tries it again.`);
+    // both starts ran out of time: that looks like a busy machine, so the commit is tried again by itself (#1015)
+    expect(next.u.view().update?.text).toBe(`An update is waiting (${sha7(v2)}): it did not start in time and the Foundry went back to ${sha7(v1)}. It looked like a busy machine, so the Foundry tries it again by itself in about 1 hour.`);
+    expect(f.state().later).toMatchObject({ commit: v2, rounds: 0 });
     expect(next.drained).toBe(0);
     expect(existsSync(f.stage)).toBe(false);
+  });
+
+  it("is final when the second start ended because the server exited", async () => {
+    const f = fixture();
+    const v1 = f.head();
+    const { v2 } = await installV2(f);
+    await failStart(f);
+    const t = updater(f, { startRetry: true, calm: () => true });
+    t.idle = false;
+    await t.u.tick(true);
+    expect(f.state().pending).toBeUndefined();
+    t.idle = true;
+    await t.u.tick(true);
+    expect(f.head()).toBe(v2);
+    expect(await rollBack({ why: "exit", pending: f.state().pending!, log: () => {}, dir: f.install, file: f.file, steps: STEPS })).toBe(true);
+    expect(f.state().failed).toMatchObject({ startTries: 2 });
+    expect(f.state().failed?.load).toBeUndefined();
+    expect(f.state().later).toBeUndefined();
+    const next = updater(f, { startRetry: true });
+    await next.u.tick(true);
+    expect(next.u.view().update?.text).toBe(`An update is waiting (${sha7(v2)}): it did not start healthy twice and the Foundry went back to ${sha7(v1)}. The Foundry waits for a newer commit on main. "scf update retry" tries it again.`);
   });
 
   it("gives the drain up when the machine stays busy for 15 minutes with no active run", async () => {
