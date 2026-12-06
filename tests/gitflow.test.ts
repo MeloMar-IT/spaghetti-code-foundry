@@ -660,6 +660,11 @@ describe("coding agents can run the build", () => {
     const flow = loadFlow("issue-gitflow", process.cwd()).flow;
     expect(flow.defaults.allowed_tools).toEqual(expect.arrayContaining(["Bash(./gradlew *)", "Bash(npm *)", "Bash(pytest*)"]));
     expect(flow.defaults.allowed_tools!.some((t) => /push/.test(t))).toBe(false);
+    // Agents may un-stage files (a review round did), but never reset --hard.
+    expect(flow.defaults.allowed_tools).toContain("Bash(git reset -q -- *)");
+    expect(flow.defaults.allowed_tools!.some((t) => /hard/.test(t))).toBe(false);
+    const resolve = flow.steps.find((s) => s.id === "resolve_conflicts")!;
+    expect(resolve.type === "claude" && resolve.allowed_tools).toContain("Bash(npm ci)");
     const implement = flow.steps.find((s) => s.id === "implement")!;
     expect(implement.type === "claude" && implement.prompt).toContain("You may run the build and the tests yourself");
   });
