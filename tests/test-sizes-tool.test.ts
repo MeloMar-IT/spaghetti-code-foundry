@@ -216,3 +216,73 @@ describe("keepSizes", () => {
     expect(cli().status).toBe(2);
   });
 });
+
+describe("activity", () => {
+  const activity = (files: Record<string, { processes?: number; git?: number; listen?: number }>) =>
+    put(join(runDir, "test-activity.json"), JSON.stringify({ version: 1, files: Object.entries(files).map(([file, a]) => ({ file, processes: 0, git: 0, listen: 0, ...a })) }));
+
+  it("raises a time-based or default size, and never lowers or overrides", () => {
+    run("r1", { "a.test.ts": 0.2, "b.test.ts": 0.2, "c.test.ts": 0.2, "d.test.ts": 0.2, "e.test.ts": 0.2, "f.test.ts": 0.2, "g.test.ts": 30 });
+    put(join(work, "e.test.ts"), "// test-size: small\n");
+    own(...["a", "b", "c", "d", "e", "f", "g", "h"].map((n) => entry(`${n}.test.ts`, 0.2)));
+    activity({
+      "a.test.ts": { processes: 1 },
+      "b.test.ts": { listen: 1 },
+      "c.test.ts": { processes: 25 },
+      "d.test.ts": { git: 1, processes: 1 },
+      "e.test.ts": { listen: 1 },
+      "f.test.ts": { processes: 1 },
+      "g.test.ts": { processes: 1 },
+      "h.test.ts": { processes: 1 },
+    });
+    keep({ FACTORY_VAR_TEST_SIZE_RULES: "f.test.ts small" });
+    expect(sized()).toEqual({
+      "a.test.ts": "medium activity",
+      "b.test.ts": "large activity",
+      "c.test.ts": "large activity",
+      "d.test.ts": "medium activity",
+      "e.test.ts": "small marker",
+      "f.test.ts": "small config",
+      "g.test.ts": "large detected",
+      "h.test.ts": "medium detected",
+    });
+    const a = (read("test-sizes.json").files as { file: string; median?: number; activity?: object }[]).find((f) => f.file === "a.test.ts");
+    expect(a).toMatchObject({ median: 0.2, activity: { processes: 1, git: 0, listen: 0 } });
+    expect(read("test-sizes.json").activity).toEqual({ files: 8 });
+  });
+
+  it("matches the activity through the source file of a Java class name", () => {
+    run("r1", { "com.acme.FooTest": 0.1 });
+    put(join(work, "src/test/java/com/acme/FooTest.java"), "class FooTest {}");
+    own(entry("com.acme.FooTest", 0.1));
+    activity({ "src/test/java/com/acme/FooTest.java": { processes: 1 } });
+    keep();
+    expect(sized()).toEqual({ "com.acme.FooTest": "medium activity" });
+  });
+
+  it("sizes as before without an activity file: same files, no note", () => {
+    run("r1", { "a.test.ts": 0.2 });
+    own(entry("a.test.ts", 0.2));
+    expect(keep()).toEqual({ written: true });
+    expect(sized()).toEqual({ "a.test.ts": "small detected" });
+    expect(read("test-sizes.json").activity).toEqual({ files: 0 });
+  });
+
+  it("notes an unreadable activity file and still sizes by the times", () => {
+    run("r1", { "a.test.ts": 0.2 });
+    own(entry("a.test.ts", 0.2));
+    put(join(runDir, "test-activity.json"), "{nope");
+    const r = keep();
+    expect(r.written).toBe(true);
+    expect(r.note).toMatch(/test activity could not be read/);
+    expect(sized()).toEqual({ "a.test.ts": "small detected" });
+  });
+
+  it("ignores an activity file when test_activity is no", () => {
+    run("r1", { "a.test.ts": 0.2 });
+    own(entry("a.test.ts", 0.2));
+    activity({ "a.test.ts": { listen: 1 } });
+    expect(keep({ FACTORY_VAR_TEST_ACTIVITY: "no" })).toEqual({ written: true });
+    expect(sized()).toEqual({ "a.test.ts": "small detected" });
+  });
+});

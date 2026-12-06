@@ -5,13 +5,15 @@
 //       Sizes every file of <run-dir>/test-times.json, writes <run-dir>/test-sizes.json, and adds `size` per file and a
 //       `sizes` total to test-times.json. The first of these decides a size: a "test-size:" comment in the first lines of
 //       the file, the rules of FACTORY_VAR_TEST_SIZE_RULES, the file's times in earlier runs of the same repository,
-//       else medium.
+//       else medium. What the file did (<run-dir>/test-activity.json, from tools/test-activity.mjs) raises a size that
+//       comes from the times or the default: a process or git to at least medium, a port or many processes to large.
 //
-// FACTORY_VAR_TEST_SIZES=no turns it off. When sizes cannot be worked out, one "test-sizes:" line says why and nothing
+// FACTORY_VAR_TEST_SIZES=no turns it off; FACTORY_VAR_TEST_ACTIVITY=no ignores the activity. When sizes cannot be worked out, one "test-sizes:" line says why and nothing
 // is changed. Exit 0 always (sizes never change a step's result); exit 2 on bad usage.
 import { closeSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readActivity } from "./test-activity.mjs";
 
 export const SIZES = ["small", "medium", "large"];
 /** A median time below this many seconds is small. */
@@ -20,6 +22,8 @@ export const SMALL_BELOW_SEC = 1;
 export const LARGE_FROM_SEC = 10;
 /** How many earlier reports of the repository the median is taken over. */
 export const HISTORY_REPORTS = 10;
+/** A file that started this many processes (git included) is large. */
+export const MANY_PROCESSES = 20;
 
 const HISTORY_RUNS = 5000;
 const HISTORY_RUN_FILES = 500;
@@ -251,8 +255,19 @@ export function detect(file, reports) {
   return { size, median, samples: times.length };
 }
 
-/** The size and its source for each entry: a marker, else the first rule that matches, else the earlier times. */
-export function assignSizes(entries, { root, rules, reports }) {
+/** The lowest size a file's recorded activity allows: a process or git is medium, a port or many processes large. */
+export function activitySize(a) {
+  if (!a) return undefined;
+  if (a.listen > 0 || a.processes >= MANY_PROCESSES) return "large";
+  if (a.processes > 0 || a.git > 0) return "medium";
+  return undefined;
+}
+
+/**
+ * The size and its source for each entry: a marker, else the first rule that matches, else the earlier times. What the
+ * file did (`activity`, by file name) only raises a size that comes from the times or the default, never lowers it.
+ */
+export function assignSizes(entries, { root, rules, reports, activity = new Map() }) {
   let found;
   const folders = () => (found ??= projectFolders(root));
   return entries.map(({ file }) => {
@@ -262,7 +277,12 @@ export function assignSizes(entries, { root, rules, reports }) {
     const rule = rules.find((r) => r.re.test(file) || (source !== undefined && r.re.test(source)));
     if (rule) return { file, size: rule.size, source: "config" };
     const detected = detect(file, reports);
-    return detected ? { file, size: detected.size, source: "detected", median: detected.median, samples: detected.samples } : { file, size: "medium", source: "detected", samples: 0 };
+    const base = detected ? { file, size: detected.size, source: "detected", median: detected.median, samples: detected.samples } : { file, size: "medium", source: "detected", samples: 0 };
+    const seen = activity.get(file) ?? (source !== undefined ? activity.get(source) : undefined);
+    if (!seen) return base;
+    const floor = activitySize(seen);
+    const raised = floor && SIZES.indexOf(floor) > SIZES.indexOf(base.size);
+    return { ...base, ...(raised ? { size: floor, source: "activity" } : {}), activity: { processes: seen.processes, git: seen.git, listen: seen.listen } };
   });
 }
 
@@ -328,7 +348,13 @@ export function keepSizes(runDir, { root = ".", env = process.env, disk = DISK }
     if (bad.length) notes.push(`test_size_rules: ignored the rules that are not "<glob> <size>" (number ${bad.slice(0, 10).join(", ")})`);
     const history = readHistory(runDir, repoKeyOf(env, runDir));
     if (history.error) return { written: false, note: `no sizes: earlier runs could not be read (${history.error})` };
-    const files = assignSizes(times.files, { root, rules, reports: history.reports });
+    let activity = new Map();
+    if (String(env.FACTORY_VAR_TEST_ACTIVITY ?? "").trim().toLowerCase() !== "no") {
+      const read = readActivity(runDir);
+      if (read.files) activity = read.files;
+      else if (read.error) notes.push(`test activity could not be read (${read.error}), so sizes come from the times only`);
+    }
+    const files = assignSizes(times.files, { root, rules, reports: history.reports, activity });
     const sized = times.files.map((f, i) => ({ ...f, size: files[i].size }));
     const sizes = sizeTotals(sized);
     const own = {
@@ -336,6 +362,7 @@ export function keepSizes(runDir, { root = ".", env = process.env, disk = DISK }
       at: new Date().toISOString(),
       limits: { smallBelow: SMALL_BELOW_SEC, largeFrom: LARGE_FROM_SEC },
       history: { reports: history.reports.length, unreadable: history.unreadable },
+      activity: { files: activity.size },
       files,
       sizes,
     };
