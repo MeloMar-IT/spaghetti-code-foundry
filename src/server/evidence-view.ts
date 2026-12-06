@@ -5,6 +5,7 @@ import { readEvidenceChain, splitEvidenceLines } from "../evidence/chain.js";
 import { readRunEvidence } from "../evidence/parse.js";
 import type { RunEvidence } from "../evidence/schema.js";
 import { evidenceIncomplete, readPlainBytes } from "../evidence/stream.js";
+import { tagsOfCommits } from "../release/commit-tag.js";
 import { groupPolicyDecisions, type PolicyDecisionList } from "../policy/explain.js";
 import { verifyRunEvidence, type VerifiedFile, type VerifyResult } from "../evidence/verify.js";
 import { EVIDENCE_EVENTS_FILE, EVIDENCE_MANIFEST_FILE } from "../evidence/version.js";
@@ -32,6 +33,8 @@ export interface RunEvidenceView {
   manifest?: Omit<RunEvidence, "models" | "policies" | "approvals"> & { models?: RunEvidence["models"]; policies?: RunEvidence["policies"]; approvals: { step: unknown; time: string; decision: string; by: { kind: string; id?: string } }[] };
   /** The files the manifest names, the diff last; `state` says what the verifier found for each. */
   artifacts: EvidenceArtifact[];
+  /** The release tag of the commits the manifest names (`git.base`, `git.final`), by commit id; read from the local checkout, never from GitHub. Only commits that have a tag are here. */
+  tags?: Record<string, string>;
   /** Why actions were allowed, warned, denied or sent for approval. Repeated identical decisions are grouped, with their count and times. */
   policyDecisions: PolicyDecisionList;
 }
@@ -86,7 +89,8 @@ export function runEvidenceView(s: Pick<RunSummary, "runId" | "runDir" | "workdi
       const m = read.evidence;
       const found = new Map(v.files.map((f) => [f.path, f.state]));
       const artifacts = [...m.artifacts, ...(m.diff ? [m.diff] : [])].map((a) => ({ ...a, ...(found.has(a.path) ? { state: found.get(a.path)! } : {}) }));
-      return { runId: s.runId, state: "available" as const, verification, manifest: manifestFor(m, admin), artifacts, policyDecisions };
+      const tags = tagsOfCommits(s.workdir || s.repo || s.runDir, [m.git?.base, m.git?.final]);
+      return { runId: s.runId, state: "available" as const, verification, manifest: manifestFor(m, admin), artifacts, ...(Object.keys(tags).length ? { tags } : {}), policyDecisions };
     })();
     // the manifest holds only paths inside the run folder; the folders of this machine are taken out all the same
     return admin ? view : hidePaths(view, s);

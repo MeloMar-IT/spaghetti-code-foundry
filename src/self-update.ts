@@ -16,6 +16,7 @@ import { UpdateStatusTracker, compareMain, type UpdateStatus } from "./self-upda
 import {
   SELF_UPDATE_SLOT_WAIT_SEC, TESTED_DIR, countTestFiles, detectTestCmd, failingTests, hung, lastAttempt, releaseRecord, slotPostponed, slotStep, testProgress, updaterCmds,
 } from "./self-update-tests.js";
+import { versionLabel } from "./release/commit-tag.js";
 import {
   addReport, branchOf, DEFAULT_STEPS, foundryDir, git, headOf, isClean, killSteps, loadUpdateState, readVersion, rollBack, runStep, short, START_TRIES, TEST_TRIES, updateFile, updateState,
   type FailStage, type RetryStage, type UpdateState, type UpdateStep,
@@ -49,7 +50,7 @@ export interface StuckRun {
 }
 
 export interface UpdateView {
-  version?: { commit: string; date: string };
+  version?: { commit: string; date: string; tag?: string };
   update?: { waiting: boolean; commit?: string; text: string };
   /** The same state in fields: commits, times, counts and fixed words only. */
   status?: UpdateStatus;
@@ -136,6 +137,7 @@ export class SelfUpdater {
   private file: string;
   private steps: UpdateStep[];
   private version: UpdateView["version"];
+  private versionSaid = false;
   private timer?: NodeJS.Timeout;
   private inflight?: Promise<void>;
   private working = false;
@@ -189,6 +191,10 @@ export class SelfUpdater {
 
   start(): void {
     this.stopped = false;
+    if (this.version && !this.versionSaid) {
+      this.versionSaid = true;
+      this.say(`self-update: running ${versionLabel(this.version.commit, this.version.tag)}`);
+    }
     this.observe();
     // apart from the round: a build and test can hold a round for a long time
     this.timer = setInterval(() => {
