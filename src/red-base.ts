@@ -256,7 +256,9 @@ export function redBaseEnv(runsDir: string, vars: Record<string, string | undefi
     if (!repo || !branch) return {};
     const s = readRed(redFile(runsDir), repo, branch);
     if (!s || !s.held || s.cleared) return {};
-    const make = (failing: string[]) => JSON.stringify({ branch: s.branch, commit: s.commit, fix: s.fix?.issue, failing });
+    // `problem`: why no fix story was made (the release gate shows it and files none)
+    const problem = s.problem ? safeSentence(redactText(s.problem), 300) : undefined;
+    const make = (failing: string[]) => JSON.stringify({ branch: s.branch, commit: s.commit, fix: s.fix?.issue, failing, ...(problem ? { problem } : {}) });
     let failing = s.failing;
     while (failing.length && make(failing).length > MAX_ENV) failing = failing.slice(0, Math.floor(failing.length / 2));
     return { FACTORY_RED_BASE: make(failing) };
