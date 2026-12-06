@@ -2315,7 +2315,7 @@ write("issue-plan", {
       "Finish with one line per file saying how you resolved it.",
     ].join("\n"),
     // `npm run flows` makes flows/ again from blocks/ (it is not a build or test script, so project_scripts does not cover it).
-    allowed_tools: ["Read", "Edit", "Write", "Glob", "Grep", "Bash(git status*)", "Bash(git diff*)", "Bash(git add*)", "Bash(git log*)", "Bash(git show*)", "Bash(npm run flows)", "Bash(npm ci)"],
+    allowed_tools: ["Read", "Edit", "Write", "Glob", "Grep", "Bash(git status*)", "Bash(git diff*)", "Bash(git add*)", "Bash(git log*)", "Bash(git show*)", "Bash(npm run flows)"],
     on_success: "finish_merge",
     // An agent that ends without a result (no result event, or out of time) may have finished the work: the work tree decides.
     on_no_result: "check_merge",

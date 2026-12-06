@@ -2159,7 +2159,6 @@ steps:
       - Bash(git log*)
       - Bash(git show*)
       - Bash(npm run flows)
-      - Bash(npm ci)
     on_success: finish_merge
     on_no_result: check_merge
     allow_commands:
@@ -2698,7 +2697,6 @@ steps:
       - Bash(git log*)
       - Bash(git show*)
       - Bash(npm run flows)
-      - Bash(npm ci)
     on_success: finish_back
     on_no_result: check_merge_back
     allow_commands:
