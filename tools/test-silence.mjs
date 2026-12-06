@@ -13,7 +13,7 @@
 import { spawn } from "node:child_process";
 import { fstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { constants, tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
 const HUNG = 125;
@@ -267,6 +267,19 @@ async function observe(r, o) {
   }
 }
 
+/**
+ * Removes the test activity lines (tools/test-activity) of an attempt the watchdog stopped, so the run that follows is
+ * counted on its own. Never throws: a file that cannot be removed is counted as it was.
+ */
+export function clearActivity(file) {
+  if (typeof file !== "string" || !isAbsolute(file)) return;
+  try {
+    rmSync(file, { force: true });
+  } catch {
+    /* nothing more to do */
+  }
+}
+
 /** Runs the command under the watchdog and returns the exit code. */
 export async function silence(cmd, args) {
   const minutes = minutesSet();
@@ -296,6 +309,7 @@ export async function silence(cmd, args) {
     if (o.watched) for (const name of AGENT_VARS) delete env[name];
     for (let attempt = 1; ; attempt++) {
       if (o.cancelled) return 128 + constants.signals[o.cancelled];
+      clearActivity(env.FACTORY_TEST_ACTIVITY_FILE);
       const r = await once(cmd, args, env, o);
       if (o.cancelled) return r.code ?? 128 + constants.signals[o.cancelled];
       if (!r.hung) {

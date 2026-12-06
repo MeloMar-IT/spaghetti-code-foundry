@@ -49,6 +49,9 @@ const VAR_INFO = {
   flow_check: { label: "Flow check", help: "When a story changes flow files (.claude-factory/flows, or flows/ and blocks/ of the Foundry itself), these flows are checked after each agent change and the warnings are listed. Warnings never stop a story. If the check cannot run, the full tests run. no = off.", kind: "yes_no" },
   test_silence_minutes: { label: "Test silence limit (minutes)", help: "A test run with no output for this long is stopped and run once more; a second silence fails the step. 0 = off.", kind: "number", min: 0, max: 720 },
   test_slots: { label: "Parallel test runs", help: "How many test runs may run at the same time on this machine.", kind: "number", min: 0 },
+  test_activity: { label: "Test activity", help: "Let Node and pytest tests record which test files start processes, run git or open a port, so those files get a bigger test size.", kind: "yes_no" },
+  test_sizes: { label: "Test sizes", help: "Give each test file a size (small, medium or large) after the tests: from a test-size marker in the file, the test size rules, or its earlier times.", kind: "yes_no" },
+  test_size_rules: { label: "Test size rules", help: "One rule per line: a glob and a size, for example tests/e2e/** large. A marker in the file wins over a rule.", kind: "list", separator: "line" },
   verify_timeout_min: { label: "Check time limit (minutes)", help: "How long the full tests and build of the daily check may work, in minutes. The wait for a test slot does not count. At the limit they are stopped and the pull request stays a draft. 1 to 720.", kind: "number", min: 1, max: 720 },
   reuse_test_results: { label: "Reuse test results", help: "Skip a test run when the same code was already tested.", kind: "yes_no" },
   delete_merged_branches: { label: "Delete merged branches", help: "Delete the feature branch after it is merged.", kind: "yes_no" },
@@ -451,6 +454,7 @@ const TEST_RULES = [
   "Setting test_rules is `{{vars.test_rules}}`: when it is `no`, ignore every rule below except the time budget.",
   "- If the repository has docs/TESTING.md, follow it; where it differs from these rules, it wins.",
   "- Test the details in small unit tests (call the function: no server, process or real repository). Keep end-to-end tests few.",
+  "- A decision made by one step (a gate or a check) is tested by running just that step, with the repository's own helper for it if there is one, not by a whole pipeline run.",
   "- Use fakes and a fake clock instead of real processes and fixed waits; wait for the event you expect, never for a fixed time.",
   "- Build expensive setup once per file (`beforeAll`, a fixture with module or class scope), not in every test.",
   "- In a test helper, don't start a new process for each call when an in-process fake works.",
@@ -967,12 +971,20 @@ write("issue-plan", {
   const DOCKER_UP = 'node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1';
   const REALLY_RAN = 'node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1';
   // The time of each test file goes to <run-dir>/test-times.json (tools/test-times.mjs), read from the report the tests
-  // wrote; a runner that knows FACTORY_TEST_REPORT_DIR writes it there. It never changes the step's result.
+  // wrote; a runner that knows FACTORY_TEST_REPORT_DIR writes it there. Then each file gets a size
+  // (tools/test-sizes.mjs). Neither changes the step's result.
   const REPORT_DIR = 'export FACTORY_TEST_REPORT_DIR="{{run.dir}}"';
   // The times of an earlier test step go first, before the command is even detected: a step that ends early (no test
   // command, no report) must not leave them behind as this step's times.
-  const CLEAR_TIMES = 'rm -f "{{run.dir}}/test-times.json"';
-  const TEST_TIMES = 'node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true';
+  const CLEAR_TIMES = 'rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json" "{{run.dir}}/test-activity.json" "{{run.dir}}/test-activity.jsonl"';
+  // Node and pytest tests record what each test file did (tools/test-activity/): env.sh turns the recorders on. It is
+  // sourced only when it is there (a missing sourced file would end a POSIX shell). The lines of an earlier attempt are
+  // cleared before the tests run again (CLEAR_ACTIVITY), so a retry is not counted twice. tools/test-activity.mjs merges them.
+  const ACTIVITY_ON = '[ ! -f "$FACTORY_TOOLS/test-activity/env.sh" ] || . "$FACTORY_TOOLS/test-activity/env.sh"';
+  const CLEAR_ACTIVITY = '[ -z "$FACTORY_TEST_ACTIVITY_FILE" ] || rm -f "$FACTORY_TEST_ACTIVITY_FILE"';
+  const TEST_ACTIVITY = 'FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; ';
+  const TEST_SIZES = 'node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true';
+  const TEST_TIMES = 'node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; ' + TEST_ACTIVITY + TEST_SIZES;
   const testsRunFull = [
     CLEAR_TIMES,
     ADD_NEW,
@@ -981,6 +993,7 @@ write("issue-plan", {
     'if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi',
     'suite="$cmd"',
     REPORT_DIR,
+    ACTIVITY_ON,
     'marker="{{run.dir}}/tests.marker"; touch "$marker"',
     'echo "\\$ $cmd"',
     DOCKER_UP,
@@ -1008,7 +1021,7 @@ write("issue-plan", {
   // A quick command that cannot run (126: not executable, 127: not found) is replaced by the full command.
   const quickFallback = (extra = []) => [
     'if { [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; } && [ -n "$q" ] && [ "$cmd" = "$q" ]; then',
-    '  echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\\$ $cmd"; touch "$marker"',
+    '  echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\\$ $cmd"; touch "$marker"; ' + CLEAR_ACTIVITY,
     ...extra,
     '  ' + DOCKER_UP,
     '  ' + RUN_TESTS,
@@ -1021,7 +1034,7 @@ write("issue-plan", {
   // tests that failed by chance, which `scf flaky` reads. Without it the second run's clean log is all that is left.
   // Not after a hang (any "test-silence:" line): the watchdog has already run the tests a second time.
   const testsOnceMore =
-    'if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; ' + RUN_TESTS + '; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi';
+    'if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; ' + CLEAR_ACTIVITY + '; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; ' + RUN_TESTS + '; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi';
   const testsRunRetry = swap(testsRunFull, RUN_TESTS, RUN_TESTS + "\n" + testsOnceMore);
   // Also: when this exact code (a clean tree) already passed these tests in another run, they are not run
   // again — the tests before a change run on the develop the previous story just tested.
@@ -1032,6 +1045,7 @@ write("issue-plan", {
     'if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi',
     'suite="$cmd"',
     REPORT_DIR,
+    ACTIVITY_ON,
     'marker="{{run.dir}}/tests.marker"; touch "$marker"',
     // tested-v2: only runs that check the tests really ran write here (see TESTED_DIR in src/self-update-tests.ts)
     'passed_dir="{{run.dir}}/../../tested-v2"; key=""; tree=""',
@@ -2958,6 +2972,7 @@ write("issue-plan", {
       risk_threshold: "75", review_plan_label: "Factory_review_plan", auto_split_max_risk: "50", split_family_gate: "ask", trigger_label: "",
       max_files: "15", max_code_lines: "800", delete_merged_branches: "yes", close_when_merged: "yes",
       revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", static_check_cmd: "auto", flow_check: "yes", quick_test_cmd: "", agent_quick_tests: "yes", test_slots: "2", test_silence_minutes: "20",
+      test_sizes: "yes", test_activity: "yes", test_size_rules: "",
       hotfix_labels: "bug", hotfix_prefix: "hotfix/",
       test_rules: "yes", test_file_budget_sec: "20", propose_testing_doc: "yes",
     },

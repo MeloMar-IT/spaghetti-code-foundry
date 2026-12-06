@@ -1,6 +1,7 @@
 import { redactText } from "./credentials/redact.js";
 import { cleanLine } from "./errors.js";
 import type { ChannelGh } from "./self-update-channel.js";
+import { retryFailed } from "./self-update-later.js";
 import { loadUpdateState, short, updateFile, updateState } from "./self-update-state.js";
 
 export const UPDATE_USAGE = "usage: scf update retry [<commit>] | scf update mark-bad <commit>";
@@ -35,11 +36,7 @@ export function updateCommand(args: string[], o: { file?: string; lockWaitMs?: n
         return refuse(`The failed update is ${short(f.commit)}, not the commit you gave (give at least 7 characters of it); nothing was changed.`);
       }
       const started = f.stage === "start" || f.stage === "apply";
-      s.failed = undefined;
-      if (s.tested?.commit === f.commit) s.tested = undefined;
-      if (s.retry?.commit === f.commit) s.retry = undefined;
-      // the supervisor that runs now may be an older one, which would not guard this commit again
-      if (started) s.needsSupervisor = f.commit;
+      retryFailed(s);
       code = 0;
       text = `The update to ${short(f.commit)} is tried again: self-update builds, tests and installs it at its next check (within 5 minutes).`
         + (started ? " If you did not stop and start the Foundry since this self-update change, do that once; until then the update waits." : "");

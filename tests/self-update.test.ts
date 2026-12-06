@@ -620,7 +620,7 @@ describe("self-update: the record", () => {
     const f = fixture();
     expect(loadUpdateState(f.file)).toEqual({ state: {}, broken: false });
     const sha = "c".repeat(40);
-    writeFileSync(f.file, JSON.stringify({ updated: { from: sha, to: sha, at: "x" }, later: 1 }));
+    writeFileSync(f.file, JSON.stringify({ updated: { from: sha, to: sha, at: "x" }, future: 1 }));
     expect(loadUpdateState(f.file).broken).toBe(false);
     expect(loadUpdateState(f.file).state.updated?.to).toBe(sha);
   });

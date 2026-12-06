@@ -34,6 +34,8 @@ const FAILED = {
   start: (f) => `it did not start healthy and the Foundry went back to ${f.back ? short(f.back) : "the previous version"}`,
 };
 
+const failedWhy = (f) => (f && own(FAILED, f.stage)?.(f)) || "it failed before";
+
 const CANNOT = "Self-update cannot update";
 const BLOCKED = {
   broken_state: () => "Self-update is stopped: its record could not be read. Check the checkout (git status, git log), then delete self-update.json in the data folder.",
@@ -48,8 +50,13 @@ const BLOCKED = {
   slot_wait: () => "The tests of the update did not start: no test slot could be taken. The Foundry tries again at a later check; this is not a failed try.",
   calm_wait: () => "The new version did not start in time on a busy machine; it is installed again once the machine is calm.",
   needs_restart: () => "Stop and start the Foundry once, so that it can try this update again.",
+  later_wait: ({ commit, failed: f, nextAt }) => {
+    const t = timeText(nextAt);
+    return `${CANNOT}${commit ? ` to ${short(commit)}` : ""} yet: ${failedWhy(f)}. It looked like a busy machine; the Foundry tries it again ${t ? `at ${t}` : "later"}.`;
+  },
+  later_calm: ({ commit, failed: f }) => `${CANNOT}${commit ? ` to ${short(commit)}` : ""} yet: ${failedWhy(f)}. It looked like a busy machine; it is tried again once the machine is calm.`,
   failed_before: ({ commit, failed: f }) => {
-    const why = (f && own(FAILED, f.stage)?.(f)) || "it failed before";
+    const why = failedWhy(f);
     const retry = f?.stage === "start" ? ' "scf update retry" tries it again.' : "";
     return `${CANNOT}${commit ? ` to ${short(commit)}` : ""}: ${why}. The Foundry waits for a newer commit on main.${retry}`;
   },

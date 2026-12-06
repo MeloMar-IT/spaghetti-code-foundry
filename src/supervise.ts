@@ -15,7 +15,7 @@ export const RENEW_CODE = 76;
  * `flow/load.js` is left out on purpose: it pulls in much of the server, so almost every update would count.
  */
 export const SUPERVISOR_FILES: readonly string[] = [
-  "supervisor-start.js", "supervise.js", "supervise-side-by-side.js", "self-update-state.js", "self-update-claim.js", "self-update-tests.js", "steps/proc-tree.js", "steps/slot-waits.js",
+  "supervisor-start.js", "supervise.js", "supervise-side-by-side.js", "self-update-state.js", "self-update-claim.js", "self-update-later.js", "self-update-tests.js", "steps/proc-tree.js", "steps/slot-waits.js",
   "home-migrate.js", "auth/repo-url.js", "ops/load.js", "self-update-env.js", "auth/local-name.js",
 ];
 

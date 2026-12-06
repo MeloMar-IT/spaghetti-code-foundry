@@ -7,3 +7,4 @@ dist/
 .idea/
 tests/browser/test-results/
 playwright-report/
+__pycache__/
