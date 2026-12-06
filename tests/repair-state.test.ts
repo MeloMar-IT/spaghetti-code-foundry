@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DetectorInput } from "../src/monitor/detectors.js";
 import { mergeFindings, type Finding } from "../src/monitor/findings.js";
 import { checkFixes } from "../src/monitor/fix.js";
-import { labelCorrected, olderRepairFile, recordRepair, repairsSince, resetRepairMemory, serviceNotStarted, serviceStarted } from "../src/monitor/repair-log.js";
+import { developLoopRepair, labelCorrected, olderRepairFile, recordRepair, repairsSince, resetRepairMemory, serviceNotStarted, serviceStarted } from "../src/monitor/repair-log.js";
 import { countRepair, failedInARow, MAX_SUBJECTS, pruneRepairSubjects, readRepairSubjects, reconcileRepairs, repairedSubjects, repairFailed, repairStateFile } from "../src/monitor/repair-state.js";
 import { askText, detectorInfo, isAskDetector } from "../src/monitor/work-detectors.js";
 
@@ -208,6 +208,28 @@ describe("a state that could not take an occurrence", () => {
   });
 });
 
+describe("a state written by a newer version", () => {
+  // An older process beside a newer one: a record of a repair name this version does not know is kept as it is when it writes.
+  const newer = { subject: "aaaaaaaaaaaaaaaa", fails: 1, failures: [{ at: at(1).toISOString(), repair: "future-repair", what: "w", where: "r" }], updated: at(1).toISOString(), keys: ["k|failed"] };
+  const stored = () => JSON.parse(readFileSync(repairStateFile(dir), "utf8")) as { subjects: { subject: string; done?: string }[] };
+
+  it("keeps the record of an unknown repair when this version counts another thing", () => {
+    writeFileSync(repairStateFile(dir), JSON.stringify({ version: 1, subjects: [newer] }));
+    expect(readRepairSubjects(repairStateFile(dir))).toEqual([]); // not read here: no finding is raised for it
+    expect(countRepair(repairStateFile(dir), { at: at(2).toISOString(), repair: "start-service", what: "w", where: "r", result: "failed", subject: hex(7), key: "k2" })).toBe(true);
+    expect(stored().subjects).toContainEqual(newer);
+    expect(readRepairSubjects(repairStateFile(dir)).map((s) => s.subject)).toEqual([hex(7)]);
+  });
+
+  it("gives way to this version when it holds the same subject", () => {
+    writeFileSync(repairStateFile(dir), JSON.stringify({ version: 1, subjects: [{ ...newer, subject: hex(9) }] }));
+    expect(countRepair(repairStateFile(dir), { at: at(2).toISOString(), repair: "start-service", what: "w", where: "r", result: "done", subject: hex(9), key: "k3" })).toBe(true);
+    const mine = stored().subjects.filter((s) => s.subject === hex(9));
+    expect(mine).toHaveLength(1);
+    expect(mine[0]!.done).toBe(at(2).toISOString());
+  });
+});
+
 describe("detectors that ask first", () => {
   it("each have the change as a sentence, and no other detector has one", () => {
     const info = detectorInfo();
@@ -224,5 +246,35 @@ describe("detectors that ask first", () => {
     expect(isAskDetector("no-such")).toBe(false);
     expect(askText("dead-chain")).toBe(detectorInfo().find((d) => d.name === "dead-chain")!.ask);
     expect(askText("restart-loop")).toBeUndefined();
+  });
+});
+
+describe("a repair that asks first", () => {
+  const record = (stepId: "wait_quiet_develop" | "push_develop", visit: number) => recordRepair(developLoopRepair({
+    stepId, ok: stepId === "push_develop", output: stepId === "push_develop" ? "DEVELOP_LANDED: x" : "DEVELOP_KEPT_MOVING: f",
+    runId: "r1", visit, at: `t${visit}`, vars: { github_repo: "acme/app", issue: "6" },
+  })!, { file, now: at(visit) });
+
+  it("is a finding after one failure, stays one after a second, and a success resolves it", () => {
+    record("wait_quiet_develop", 1);
+    const one = run();
+    expect(one).toHaveLength(1);
+    expect(one[0]!.summary).toBe("develop kept moving; the work is kept on the feature branch (#6) (acme/app).");
+    expect(repairedSubjects(state())).toEqual([]);
+    record("wait_quiet_develop", 2);
+    expect(run().map((f) => f.fingerprint)).toEqual([one[0]!.fingerprint]);
+    record("push_develop", 3);
+    expect(run()).toEqual([]);
+    expect(resolved().has(one[0]!.fingerprint)).toBe(true);
+  });
+
+  it("is not dropped when the state is above its limit", () => {
+    record("wait_quiet_develop", 1);
+    const asked = state()[0]!.subject;
+    const others = Array.from({ length: MAX_SUBJECTS }, (_, i) => ({ subject: hex(i), fails: 1, failures: [], updated: at(2).toISOString(), keys: [] }));
+    writeFileSync(repairStateFile(dir), JSON.stringify({ version: 1, subjects: [...state(), ...others] }));
+    fail(3);
+    expect(state()).toHaveLength(MAX_SUBJECTS);
+    expect(state().map((s) => s.subject)).toContain(asked);
   });
 });

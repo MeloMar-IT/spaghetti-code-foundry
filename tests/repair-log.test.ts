@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { autonomyLowered, bugStoryFixFailed, bugStoryMade, dependencyCountedDone, digestRepairLines, hotfixMergeRepair, labelCorrected, olderRepairFile, recordRepair, repairFile, repairsSince, resetRepairMemory, retryRepair, safeRestartRepair, serviceNotStarted, serviceStarted, unreadDependencyCountedDone, type RepairEntry,type RepairInput } from "../src/monitor/repair-log.js";
+import { autonomyLowered, bugStoryFixFailed, bugStoryMade, conflictTreeRepair, dependencyCountedDone, developLoopRepair, digestRepairLines, hotfixMergeRepair, labelCorrected, olderRepairFile, recordRepair, repairFile, repairRecorded, repairsSince, resetRepairMemory, retryRepair, safeRestartRepair, serviceNotStarted, serviceStarted, unreadDependencyCountedDone, type RepairEntry, type RepairInput } from "../src/monitor/repair-log.js";
 import { isRepairName, REPAIR_NAMES, REPAIRS, type RepairName } from "../src/monitor/repairs.js";
 
 // Unit tests of the repair log: a temporary folder, no server, no child process.
@@ -91,6 +91,20 @@ describe("recordRepair", () => {
     expect(recordRepair(one, { file: join(dir, "plain", "log.jsonl"), onError })).toBe(false);
     expect(onError).toHaveBeenCalledWith(expect.stringContaining("the repair log could not be written"));
   });
+
+  it("says a repair is recorded only once it is in the log, so a stop that could not be written is not acknowledged", () => {
+    writeFileSync(join(dir, "plain"), "x");
+    const blocked = join(dir, "plain", "log.jsonl");
+    expect(recordRepair(one, { file: blocked })).toBe(false);
+    expect(repairRecorded(one, { file: blocked })).toBe(false);
+    // the file can be written later: the same occurrence is then recorded, and stays recorded
+    const file = join(dir, "log.jsonl");
+    expect(repairRecorded(one, { file })).toBe(false);
+    expect(recordRepair(one, { file })).toBe(true);
+    expect(repairRecorded(one, { file })).toBe(true);
+    expect(recordRepair(one, { file })).toBe(false); // already there: recorded, nothing new
+    expect(repairRecorded(one, { file })).toBe(true);
+  });
 });
 
 describe("repairsSince", () => {
@@ -163,5 +177,32 @@ describe("the entry of each repair", () => {
     expect(hotfixMergeRepair({ ...base, hotfix: "off" })).toBeUndefined();
     expect(hotfixMergeRepair({ ...base, hotfix: undefined })).toBeUndefined();
     expect(hotfixMergeRepair({ ...base, stepId: "test_main", ok: false })).toBeUndefined();
+  });
+
+  it("tells a run that stopped because develop kept moving from one that landed afterwards", () => {
+    const base = { stepId: "wait_quiet_develop", ok: false, output: "x\nDEVELOP_KEPT_MOVING: feature/9-x", runId: "r", visit: 4, at: "t", vars: { github_repo: "acme/app", develop_branch: "develop", issue: "9" } };
+    const stopped = developLoopRepair(base)!;
+    expect(stopped).toMatchObject({ repair: "develop-kept-moving", result: "failed", where: "acme/app", what: "develop kept moving; the work is kept on the feature branch (#9)" });
+    const landed = developLoopRepair({ ...base, stepId: "push_develop", ok: true, output: "DEVELOP_LANDED: after develop kept moving", visit: 5 })!;
+    expect(landed).toMatchObject({ result: "done", subject: stopped.subject });
+    expect(landed.key).not.toBe(stopped.key);
+    expect(developLoopRepair({ ...base, ok: true })).toBeUndefined();
+    expect(developLoopRepair({ ...base, output: "could not be pushed" })).toBeUndefined();
+    expect(developLoopRepair({ ...base, stepId: "push_develop", ok: true, output: "PUSHED: develop abc" })).toBeUndefined();
+    expect(developLoopRepair({ ...base, stepId: "red_develop" })).toBeUndefined();
+  });
+
+  it("tells a conflict check that passed from one that left files", () => {
+    const base = { stepId: "check_merge", ok: true, output: "x\nMERGE_CHECKED: ok", runId: "r", visit: 1, at: "t", vars: { github_repo: "acme/app", issue: "9" } };
+    const clean = conflictTreeRepair(base)!;
+    expect(clean).toMatchObject({ repair: "conflict-tree-clean", result: "done", where: "acme/app" });
+    expect(conflictTreeRepair({ ...base, stepId: "check_merge_back" })).toMatchObject({ result: "done" });
+    const left = conflictTreeRepair({ ...base, ok: false, output: "still unresolved:\nfeature.txt\nMERGE_LEFT: files with conflicts or markers" })!;
+    expect(left).toMatchObject({ repair: "conflict-tree-left", result: "failed", subject: clean.subject });
+    expect(left.what).not.toContain("feature.txt");
+    expect(left.key).toBe(clean.key); // one occurrence; the result tells the two apart
+    expect(conflictTreeRepair({ ...base, output: "no marker" })).toBeUndefined();
+    expect(conflictTreeRepair({ ...base, ok: false, output: "MERGE_CHECKED: x" })).toBeUndefined();
+    expect(conflictTreeRepair({ ...base, stepId: "finish_merge" })).toBeUndefined();
   });
 });

@@ -4,7 +4,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { gitflowRefusal, HISTORICAL_GITFLOW_DIGEST, upgradeGitflowSteps } from "../src/engine/gitflow-upgrade.js";
+import { stringify } from "yaml";
+import { gitflowRefusal, HISTORICAL_GITFLOW_DIGEST, PREVIOUS_GITFLOW_DIGEST, upgradeGitflowSteps } from "../src/engine/gitflow-upgrade.js";
 import { parseFlow } from "../src/flow/load.js";
 import type { Flow } from "../src/flow/schema.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
@@ -229,8 +230,9 @@ describe("test_develop and push_develop: only the tested commit is pushed", () =
       expect(remoteDevelop()).toBe(git("rev-parse", "HEAD"));
     });
 
-    it("sends a moved develop back to merge_develop", () => {
-      expect(stepDef("push_develop").routes).toContainEqual({ if: "^MOVED\\s*$", goto: "merge_develop" });
+    it("sends a moved develop back to merge_develop, by way of the quiet wait", () => {
+      expect(stepDef("push_develop").routes).toContainEqual({ if: "^MOVED\\s*$", goto: "wait_quiet_develop" });
+      expect(stepDef("wait_quiet_develop")).toMatchObject({ on_success: "merge_develop" });
     });
   });
 
@@ -258,6 +260,45 @@ describe("test_develop and push_develop: only the tested commit is pushed", () =
       }
       expect(saved.steps.map((s) => s.id)).toEqual(flow.steps.map((s) => s.id));
       expect(gitflowRefusal(saved)).toBeUndefined();
+    });
+
+    // As a flow saved before the quiet wait: no such step, and MOVED goes straight back to merge_develop.
+    const withoutQuietWait = (f: Flow): Flow => {
+      f.steps = f.steps.filter((s) => s.id !== "wait_quiet_develop");
+      (f.steps.find((s) => s.id === "push_develop") as { routes: { goto: string }[] }).routes[0]!.goto = "merge_develop";
+      return f;
+    };
+
+    it("a historical run without wait_quiet_develop gets it together with the step that jumps to it", () => {
+      const saved = withoutQuietWait(withScripts(flow, historical));
+      expect(upgradeGitflowSteps(saved)).toBe(true);
+      expect(saved.steps.find((s) => s.id === "wait_quiet_develop")).toEqual(flow.steps.find((s) => s.id === "wait_quiet_develop"));
+      expect(() => parseFlow(stringify(saved))).not.toThrow();
+    });
+
+    // The shipped flow of the tested-commit check, before the quiet wait (the fixture is that copy, from git HEAD).
+    const previous: string[] = JSON.parse(readFileSync(resolve("tests/fixtures/gitflow-before-quiet-wait.json"), "utf8"));
+
+    it("the fingerprint is the one of the shipped flow before the quiet wait", () => {
+      expect(createHash("sha256").update(JSON.stringify(previous)).digest("hex")).toBe(PREVIOUS_GITFLOW_DIGEST);
+    });
+
+    it("a run saved before the quiet wait gets wait_quiet_develop, and its MOVED route goes there", () => {
+      const saved = withoutQuietWait(withScripts(flow, previous));
+      expect(upgradeGitflowSteps(saved)).toBe(true);
+      expect(saved.steps.find((s) => s.id === "wait_quiet_develop")).toEqual(flow.steps.find((s) => s.id === "wait_quiet_develop"));
+      expect(saved.steps.find((s) => s.id === "push_develop")).toEqual(flow.steps.find((s) => s.id === "push_develop"));
+      // the added step sits behind push_develop; both steps are jump-only with explicit on_success, so the order is free
+      expect([...saved.steps.map((s) => s.id)].sort()).toEqual([...flow.steps.map((s) => s.id)].sort());
+      expect(gitflowRefusal(saved)).toBeUndefined();
+      expect(() => parseFlow(stringify(saved))).not.toThrow();
+    });
+
+    it("the upgraded run pushes its MOVED back through the quiet wait, not to merge_develop", () => {
+      const saved = withoutQuietWait(withScripts(flow, previous));
+      upgradeGitflowSteps(saved);
+      const push = saved.steps.find((s) => s.id === "push_develop") as { routes: { if: string; goto: string }[] };
+      expect(push.routes).toContainEqual({ if: "^MOVED\\s*$", goto: "wait_quiet_develop" });
     });
 
     it("a same-name override that pushes develop unchecked is not rewritten, and is refused", () => {

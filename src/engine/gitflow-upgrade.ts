@@ -4,13 +4,17 @@ import { join } from "node:path";
 import { flowDir, parseFlow } from "../flow/load.js";
 import type { Flow } from "../flow/schema.js";
 
-// A run resumes the flow it was saved with, not the file on disk. A run saved from the shipped issue-gitflow before
-// push_develop pushed only the tested commit would keep the unguarded steps. Such a run is upgraded to the current three steps.
-// Only an exact copy of the shipped flow before this change is upgraded (matched by the digest of its three step scripts).
+// A run resumes the flow it was saved with, not the file on disk. A run saved from an earlier shipped issue-gitflow would
+// keep the old steps: one before push_develop pushed only the tested commit, or one before the quiet wait (MOVED goes back
+// to merge_develop). Such a run is upgraded to the current steps, including the steps they jump to.
+// Only an exact copy of one of these shipped flows is upgraded (matched by the digest of its three step scripts).
 // Any other copy of issue-gitflow (an override with the same name) keeps its steps, and is refused if it pushes develop unchecked.
 const STEPS = ["merge_develop", "test_develop", "push_develop"] as const;
 /** sha256 of the JSON array of the scripts of merge_develop, test_develop and push_develop as shipped before the tested-commit check. */
 export const HISTORICAL_GITFLOW_DIGEST = "f3d808b5b09741c6d63d341459f6f662b4997052da95d3e70f9b9449801eeda9";
+/** The same digest for the shipped flow before the quiet wait (wait_quiet_develop), i.e. with the tested-commit check. */
+export const PREVIOUS_GITFLOW_DIGEST = "962838f732f91955254e0fb703cdfd71a2484804503a6abacbd6358224a0f6a4";
+const SHIPPED_DIGESTS: readonly string[] = [HISTORICAL_GITFLOW_DIGEST, PREVIOUS_GITFLOW_DIGEST];
 const MARKER = "develop-tested";
 
 function scripts(flow: Flow): (string | undefined)[] {
@@ -31,10 +35,10 @@ export function gitflowRefusal(flow: Flow): string | undefined {
     "Start a new run for the issue, or use the shipped issue-gitflow flow.";
 }
 
-/** True when the saved flow is the shipped issue-gitflow from before the tested-commit check, and its steps were replaced (the caller saves the run). */
+/** True when the saved flow is an earlier shipped issue-gitflow, and its steps were replaced (the caller saves the run). */
 export function upgradeGitflowSteps(flow: Flow, builtinDir: string = flowDir("builtin", "")): boolean {
   if (flow.name !== "issue-gitflow") return false;
-  if (digestOf(scripts(flow)) !== HISTORICAL_GITFLOW_DIGEST) return false;
+  if (!SHIPPED_DIGESTS.includes(digestOf(scripts(flow)))) return false;
   let current: Flow;
   try {
     current = parseFlow(readFileSync(join(builtinDir, "issue-gitflow.yaml"), "utf8"));
@@ -43,9 +47,15 @@ export function upgradeGitflowSteps(flow: Flow, builtinDir: string = flowDir("bu
   }
   const fresh = STEPS.map((id) => current.steps.find((s) => s.id === id));
   if (fresh.some((s) => !s)) return false;
-  flow.steps = flow.steps.map((s) => {
+  // The current steps may jump to steps the saved flow does not have yet (wait_quiet_develop): they come along.
+  const have = new Set(flow.steps.map((s) => s.id));
+  const targets = new Set(fresh.flatMap((s) => (s!.type === "shell" ? (s!.routes ?? []).map((r) => r.goto) : [])));
+  const added = current.steps.filter((s) => targets.has(s.id) && !have.has(s.id));
+  flow.steps = flow.steps.flatMap((s) => {
     const i = STEPS.indexOf(s.id as (typeof STEPS)[number]);
-    return i < 0 ? s : structuredClone(fresh[i]!);
+    if (i < 0) return [s];
+    // New targets are jump-only, so their place does not change the order; they go behind push_develop.
+    return [structuredClone(fresh[i]!), ...(s.id === "push_develop" ? structuredClone(added) : [])];
   });
   return true;
 }
