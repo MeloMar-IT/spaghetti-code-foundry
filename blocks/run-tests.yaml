@@ -14,13 +14,15 @@ steps:
     timeout_sec: 3600
     run: |
       # The times of an earlier test step never stand for this one: removed before anything else can end the step.
-      rm -f "{{run.dir}}/test-times.json"
+      rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json" "{{run.dir}}/test-activity.json" "{{run.dir}}/test-activity.jsonl"
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "⚠ no test command found (set var test_cmd); skipping tests"; exit 0; fi
       echo "\$ $cmd"
       # Test runners that know this variable write their JSON report here (test-times reads it).
       export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
+      # Node and pytest tests record what each test file did (processes, git, ports); env.sh turns it on, never fails the step.
+      [ ! -f "$FACTORY_TOOLS/test-activity/env.sh" ] || . "$FACTORY_TOOLS/test-activity/env.sh"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
       if command -v node >/dev/null 2>&1 && [ -f "$FACTORY_TOOLS/test-env" ]; then
         # Docker answers when the tests need it; container tests that did not run, or two hangs, are never green.
@@ -30,6 +32,10 @@ steps:
         cat "{{run.dir}}/tests.log"
         # Keeps the time of each test file in test-times.json; never changes the result.
         node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true
+        # Keeps what each test file did (test-activity.json); never changes the result.
+        FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true
+        # Gives each test file a size (test-sizes.json); never changes the result.
+        node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true
         node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
         exit "$code"
       fi

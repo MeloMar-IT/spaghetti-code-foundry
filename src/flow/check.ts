@@ -56,7 +56,7 @@ function graphOf(flow: Checked): Graph {
     return (RESERVED_TARGETS as readonly string[]).includes(t) ? undefined : indexOf.get(t);
   };
   const out: number[][] = steps.map((s, i) =>
-    [s.on_success ?? "next", s.on_failure ?? "fail", ...(s.routes ?? []).map((r) => r.goto), handoverTarget(flow, s)]
+    [s.on_success ?? "next", s.on_failure ?? "fail", s.type === "claude" ? s.on_no_result : undefined, ...(s.routes ?? []).map((r) => r.goto), handoverTarget(flow, s)]
       .map((t) => (t === undefined ? undefined : target(t, i)))
       .filter((to): to is number => to !== undefined),
   );
@@ -129,7 +129,7 @@ export function checkFlow(flow: Checked): FlowWarning[] {
 
   const pointedAt = new Set<string>();
   for (const s of steps) {
-    const refs = [s.on_success, s.on_failure, ...(s.routes ?? []).map((r) => r.goto), s.resume_from, handoverTarget(flow, s), ...(s.type === "parallel" ? s.steps : [])];
+    const refs = [s.on_success, s.on_failure, s.type === "claude" ? s.on_no_result : undefined, ...(s.routes ?? []).map((r) => r.goto), s.resume_from, handoverTarget(flow, s), ...(s.type === "parallel" ? s.steps : [])];
     for (const t of refs) if (t !== undefined && t !== s.id) pointedAt.add(t);
   }
 

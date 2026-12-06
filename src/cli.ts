@@ -671,7 +671,7 @@ async function main(argv: string[]): Promise<number> {
           return { runs: s.runs, all: s.active > 0 && s.runs.length === s.active };
         },
         interrupt: (ids) => ctx.scheduler.interrupt(ids),
-        fileStory: (s) => ctx.watchers.updateStory(s),
+        fileStory: (s) => ctx.watchers.updateStory(s, suEnv.storyTo),
         testSlots: () => configuredTestSlots(ctx.config().watchers),
         busyChanged: () => void gate.publish(),
         projectTestCmds: () => watcherTestCmds(ctx.config().watchers, ctx.config().self_update.repo),

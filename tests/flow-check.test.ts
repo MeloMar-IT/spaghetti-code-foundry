@@ -46,6 +46,11 @@ describe("checkFlow: reachability", () => {
     expect(check([sh("a", "jump_only: true"), sh("b", "jump_only: true"), "  - {id: p, type: parallel, steps: [a, b]}"])).toEqual([]);
   });
 
+  it("accepts a jump_only step that only on_no_result of an agent step points at", () => {
+    const agent = '  - {id: a, type: claude, prompt: x, on_no_result: b}';
+    expect(check([agent, sh("b", "jump_only: true")])).toEqual([]);
+  });
+
   const handover = (implement: string) => [implement, '  - {id: force_split, type: claude, jump_only: true, prompt: "{{steps.implement.too_big}}"}'];
 
   it("knows the engine's own jump from implement to force_split", () => {
