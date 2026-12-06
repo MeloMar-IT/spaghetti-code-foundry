@@ -10,6 +10,27 @@ import { waitForFile } from "./helpers/gate-wait.js";
 const tool = resolve("tools/test-slot");
 const env = (extra: Record<string, string> = {}) => ({ ...process.env, FACTORY_TEST_SLOT_POLL_MS: "50", ...extra });
 const dir = () => mkdtempSync(join(tmpdir(), "slots-"));
+/** The tool, run without blocking the worker: the cases of a file run at the same time, and spawnSync would stop that. */
+function runTool(args: string[], o: { env: NodeJS.ProcessEnv; cwd?: string; encoding?: string }): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  return new Promise((done, fail) => {
+    const c = spawn(tool, args, { env: o.env, cwd: o.cwd });
+    let stdout = "";
+    let stderr = "";
+    c.stdout.on("data", (b) => (stdout += String(b)));
+    c.stderr.on("data", (b) => (stderr += String(b)));
+    c.on("error", fail);
+    c.on("close", (status) => done({ status, stdout, stderr }));
+  });
+}
+/** Starts `next` once the log has "<name>-start" (the first command is inside its slot), not after a fixed time. */
+async function afterStart<T>(log: string, name: string, next: () => Promise<T>): Promise<T> {
+  const end = Date.now() + 15_000;
+  while (!existsSync(log) || !readFileSync(log, "utf8").includes(`${name}-start`)) {
+    if (Date.now() > end) throw new Error(`${name}-start never reached ${log}`);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  return next();
+}
 /** Slot 1 is held by a live process (this one); with a cap of 1 a second test run has to wait. */
 const held = () => {
   const d = dir();
@@ -18,30 +39,30 @@ const held = () => {
   return d;
 };
 
-describe("tools/test-slot", () => {
-  it("runs the command at low priority and marks it as inside a slot; FACTORY_TEST_NICE=0 keeps the normal priority", () => {
+describe.concurrent("tools/test-slot", () => {
+  it("runs the command at low priority and marks it as inside a slot; FACTORY_TEST_NICE=0 keeps the normal priority", async () => {
     const d = dir();
     const probe = 'echo "nice=$(ps -o nice= -p $$ | tr -d " ") slot=$FACTORY_IN_TEST_SLOT"';
-    const low = spawnSync(tool, [d, "sh", "-c", probe], { env: env({ FACTORY_VAR_TEST_SLOTS: "1" }), encoding: "utf8" });
+    const low = await runTool([d, "sh", "-c", probe], { env: env({ FACTORY_VAR_TEST_SLOTS: "1" }), encoding: "utf8" });
     expect(low.stdout).toMatch(/nice=\d+ slot=1/);
     expect(Number(/nice=(\d+)/.exec(low.stdout)![1])).toBeGreaterThanOrEqual(10); // also when the test run itself already has a low priority (20)
-    const normal = spawnSync(tool, [d, "sh", "-c", probe], { env: env({ FACTORY_VAR_TEST_SLOTS: "1", FACTORY_TEST_NICE: "0" }), encoding: "utf8" });
+    const normal = await runTool([d, "sh", "-c", probe], { env: env({ FACTORY_VAR_TEST_SLOTS: "1", FACTORY_TEST_NICE: "0" }), encoding: "utf8" });
     // normal priority = the priority this test run itself has (it may already run at a low one)
     expect(normal.stdout).toMatch(new RegExp(`nice=${getPriority()} slot=1`));
   });
 
-  it("runs without a slot when the slots folder cannot be made", () => {
+  it("runs without a slot when the slots folder cannot be made", async () => {
     const blocker = join(dir(), "file");
     writeFileSync(blocker, "x");
-    const r = spawnSync(tool, [join(blocker, "slots"), "sh", "-c", "echo ran"], { env: env({ FACTORY_VAR_TEST_SLOTS: "1" }), encoding: "utf8" });
+    const r = await runTool([join(blocker, "slots"), "sh", "-c", "echo ran"], { env: env({ FACTORY_VAR_TEST_SLOTS: "1" }), encoding: "utf8" });
     expect(r.stdout).toContain("running without a slot");
     expect(r.stdout).toContain("ran");
     expect(r.status).toBe(0);
   });
 
-  it("passes the output and the exit code of the command through, and frees its slot", () => {
+  it("passes the output and the exit code of the command through, and frees its slot", async () => {
     const d = dir();
-    const r = spawnSync(tool, [d, "sh", "-c", "echo hello; exit 3"], { env: env({ FACTORY_VAR_TEST_SLOTS: "1" }), encoding: "utf8" });
+    const r = await runTool([d, "sh", "-c", "echo hello; exit 3"], { env: env({ FACTORY_VAR_TEST_SLOTS: "1" }), encoding: "utf8" });
     expect(r.stdout).toContain("hello");
     expect(r.status).toBe(3);
     expect(readdirSync(d)).toEqual([]);
@@ -54,24 +75,24 @@ describe("tools/test-slot", () => {
       const c = spawn(tool, [d, "sh", "-c", `echo ${name}-start >> "${log}"; sleep 0.6; echo ${name}-end >> "${log}"`], { env: env({ FACTORY_VAR_TEST_SLOTS: "1" }) });
       c.on("exit", (code) => done(code ?? 1));
     });
-    const [a, b] = await Promise.all([one("a"), new Promise<number>((r) => setTimeout(() => one("b").then(r), 150))]);
+    const [a, b] = await Promise.all([one("a"), afterStart(log, "a", () => one("b"))]);
     expect([a, b]).toEqual([0, 0]);
     const lines = spawnSync("cat", [log], { encoding: "utf8" }).stdout.trim().split("\n");
     // Never two inside at the same time: each start is followed by its own end.
     expect(lines).toEqual(["a-start", "a-end", "b-start", "b-end"]);
   });
 
-  it("takes over the slot of a holder that is gone, and runs anyway when the wait is over", () => {
+  it("takes over the slot of a holder that is gone, and runs anyway when the wait is over", async () => {
     const d = dir();
     mkdirSync(join(d, "slot-1"));
     writeFileSync(join(d, "slot-1", "pid"), "999999"); // no such process
-    const gone = spawnSync(tool, [d, "sh", "-c", "echo ran"], { env: env({ FACTORY_VAR_TEST_SLOTS: "1" }), encoding: "utf8" });
+    const gone = await runTool([d, "sh", "-c", "echo ran"], { env: env({ FACTORY_VAR_TEST_SLOTS: "1" }), encoding: "utf8" });
     expect(gone.stdout).toContain("ran");
     expect(gone.status).toBe(0);
 
     mkdirSync(join(d, "slot-1"));
     writeFileSync(join(d, "slot-1", "pid"), String(process.pid)); // held by a live process
-    const waited = spawnSync(tool, [d, "sh", "-c", "echo ran"], { env: env({ FACTORY_VAR_TEST_SLOTS: "1", FACTORY_TEST_SLOT_WAIT_SEC: "0" }), encoding: "utf8" });
+    const waited = await runTool([d, "sh", "-c", "echo ran"], { env: env({ FACTORY_VAR_TEST_SLOTS: "1", FACTORY_TEST_SLOT_WAIT_SEC: "0" }), encoding: "utf8" });
     expect(waited.stdout).toContain("running anyway");
     expect(waited.stdout).toContain("ran");
     expect(existsSync(join(d, "slot-1"))).toBe(true); // the other holder keeps its slot
@@ -79,7 +100,7 @@ describe("tools/test-slot", () => {
 
   describe("an agent's own run (FACTORY_TEST_SLOT_AGENT)", () => {
     const go = (d: string, mode: string, extra: Record<string, string> = {}) =>
-      spawnSync(tool, [d, "sh", "-c", 'echo "ran a=${FACTORY_TEST_SLOT_AGENT:-}"'], { env: env({ FACTORY_VAR_TEST_SLOTS: "1", FACTORY_TEST_SLOT_WAIT_SEC: "0", FACTORY_TEST_SLOT_AGENT: mode, ...extra }), encoding: "utf8" });
+      runTool([d, "sh", "-c", 'echo "ran a=${FACTORY_TEST_SLOT_AGENT:-}"'], { env: env({ FACTORY_VAR_TEST_SLOTS: "1", FACTORY_TEST_SLOT_WAIT_SEC: "0", FACTORY_TEST_SLOT_AGENT: mode, ...extra }), encoding: "utf8" });
     const heldWorkspace = () => {
       const d = dir();
       mkdirSync(join(d, "workspaces", "team-a", "slot-1"), { recursive: true });
@@ -88,59 +109,59 @@ describe("tools/test-slot", () => {
     };
     const WS = { FACTORY_WORKSPACE: "team-a", FACTORY_WORKSPACE_TEST_SLOTS: "1" };
 
-    it("full: does not run when no slot comes free in time; the holder keeps its slot", () => {
+    it("full: does not run when no slot comes free in time; the holder keeps its slot", async () => {
       const d = held();
-      const r = go(d, "full");
+      const r = await go(d, "full");
       expect(r.status).toBe(75);
       expect(r.stdout).not.toContain("ran");
       expect(r.stderr).toContain("the full test run did not start");
       expect(readdirSync(d)).toEqual(["slot-1"]);
     });
 
-    it("full: still runs when the slots folder cannot be made, or with a free slot, and does not pass the variable on", () => {
+    it("full: still runs when the slots folder cannot be made, or with a free slot, and does not pass the variable on", async () => {
       const blocker = join(dir(), "file");
       writeFileSync(blocker, "x");
-      const r = go(join(blocker, "slots"), "full");
+      const r = await go(join(blocker, "slots"), "full");
       expect(r.stdout).toContain("running without a slot");
       expect(r.stdout).toContain("ran a=\n");
       expect(r.status).toBe(0);
-      expect(go(dir(), "full").stdout).toBe("ran a=\n");
+      expect((await go(dir(), "full")).stdout).toBe("ran a=\n");
     });
 
-    it("narrow: runs at once and takes no slot, also when the machine or the workspace slot is taken", () => {
+    it("narrow: runs at once and takes no slot, also when the machine or the workspace slot is taken", async () => {
       const d = held();
-      const r = go(d, "narrow", { FACTORY_TEST_SLOT_WAIT_SEC: "30" });
+      const r = await go(d, "narrow", { FACTORY_TEST_SLOT_WAIT_SEC: "30" });
       expect(r.stdout).toBe("ran a=\n");
       expect(r.status).toBe(0);
       expect(readdirSync(d)).toEqual(["slot-1"]);
       const w = heldWorkspace();
-      expect(go(w, "narrow", { ...WS, FACTORY_TEST_SLOT_WAIT_SEC: "30" }).stdout).toBe("ran a=\n");
+      expect((await go(w, "narrow", { ...WS, FACTORY_TEST_SLOT_WAIT_SEC: "30" })).stdout).toBe("ran a=\n");
       expect(readdirSync(w)).toEqual(["workspaces"]);
     });
 
-    it("without a known mode nothing changes: it runs anyway; the workspace limit holds without a mode and in full mode", () => {
-      const r = go(held(), "bogus");
+    it("without a known mode nothing changes: it runs anyway; the workspace limit holds without a mode and in full mode", async () => {
+      const r = await go(held(), "bogus");
       expect(r.stdout).toContain("running anyway");
       expect(r.stdout).toContain("ran");
-      for (const mode of ["", "full"]) expect(go(heldWorkspace(), mode, WS).status).toBe(75);
+      for (const mode of ["", "full"]) expect((await go(heldWorkspace(), mode, WS)).status).toBe(75);
     });
   });
 
-  it("with 0 slots there is no limit and no folder", () => {
+  it("with 0 slots there is no limit and no folder", async () => {
     const d = join(dir(), "none");
-    const r = spawnSync(tool, [d, "sh", "-c", "echo free"], { env: env({ FACTORY_VAR_TEST_SLOTS: "0" }), encoding: "utf8" });
+    const r = await runTool([d, "sh", "-c", "echo free"], { env: env({ FACTORY_VAR_TEST_SLOTS: "0" }), encoding: "utf8" });
     expect(r.stdout).toContain("free");
     expect(existsSync(d)).toBe(false);
   });
 
-  it("ignores a cap file that was not written for 4 minutes: a governor that stopped cannot hold tests to one at a time", () => {
+  it("ignores a cap file that was not written for 4 minutes: a governor that stopped cannot hold tests to one at a time", async () => {
     const d = held();
     writeFileSync(join(d, "cap"), "1");
-    const capped = spawnSync(tool, [d, "sh", "-c", "echo ran"], { env: env({ FACTORY_VAR_TEST_SLOTS: "2", FACTORY_TEST_SLOT_WAIT_SEC: "0" }), encoding: "utf8" });
+    const capped = await runTool([d, "sh", "-c", "echo ran"], { env: env({ FACTORY_VAR_TEST_SLOTS: "2", FACTORY_TEST_SLOT_WAIT_SEC: "0" }), encoding: "utf8" });
     expect(capped.stdout).toContain("running anyway");
     const old = new Date(Date.now() - 5 * 60_000);
     utimesSync(join(d, "cap"), old, old);
-    const free = spawnSync(tool, [d, "sh", "-c", "echo ran"], { env: env({ FACTORY_VAR_TEST_SLOTS: "2", FACTORY_TEST_SLOT_WAIT_SEC: "0" }), encoding: "utf8" });
+    const free = await runTool([d, "sh", "-c", "echo ran"], { env: env({ FACTORY_VAR_TEST_SLOTS: "2", FACTORY_TEST_SLOT_WAIT_SEC: "0" }), encoding: "utf8" });
     expect(free.stdout).toBe("ran\n");
     expect(readdirSync(d).sort()).toEqual(["cap", "slot-1"]); // it took slot 2 and gave it back
   });
@@ -175,9 +196,9 @@ describe("tools/test-slot", () => {
       expect(run.out()).toContain("ran");
     });
 
-    it("no wait leaves no file", () => {
+    it("no wait leaves no file", async () => {
       const waits = dir();
-      const r = spawnSync(tool, [dir(), "sh", "-c", "echo ran"], { env: env({ FACTORY_VAR_TEST_SLOTS: "1", FACTORY_TEST_SLOT_WAIT_DIR: waits }), encoding: "utf8" });
+      const r = await runTool([dir(), "sh", "-c", "echo ran"], { env: env({ FACTORY_VAR_TEST_SLOTS: "1", FACTORY_TEST_SLOT_WAIT_DIR: waits }), encoding: "utf8" });
       expect(r.stdout).toBe("ran\n");
       expect(readdirSync(waits)).toEqual([]);
     });
@@ -207,10 +228,10 @@ describe("tools/test-slot", () => {
   });
 });
 
-describe("tools/test-slot: taking over a stale slot (#1029)", () => {
+describe.concurrent("tools/test-slot: taking over a stale slot (#1029)", () => {
   const OLD_START = "Mon Jan  1 00:00:00 2001";
   const strict = (extra: Record<string, string> = {}) => env({ FACTORY_VAR_TEST_SLOTS: "1", FACTORY_TEST_SLOT_WAIT_SEC: "0", FACTORY_TEST_SLOT_STRICT: "1", ...extra });
-  const go = (d: string, extra: Record<string, string> = {}, args = ["echo", "ran"]) => spawnSync(tool, [d, ...args], { env: strict(extra), encoding: "utf8" });
+  const go = (d: string, extra: Record<string, string> = {}, args = ["echo", "ran"]) => runTool([d, ...args], { env: strict(extra), encoding: "utf8" });
   /** A slots folder whose slot-1 has these files. */
   const slotWith = (files: Record<string, string>) => {
     const d = dir();
@@ -231,94 +252,94 @@ describe("tools/test-slot: taking over a stale slot (#1029)", () => {
     expect(readdirSync(d)).toEqual([]);
   };
 
-  it.each(["", "0", "-5", "1.5", "abc", "\n"])("takes over a slot whose pid is %j", (pid) => {
+  it.each(["", "0", "-5", "1.5", "abc", "\n"])("takes over a slot whose pid is %j", async (pid) => {
     const d = slotWith({ pid });
-    expectTaken(d, go(d));
+    expectTaken(d, await go(d));
   });
 
-  it("leaves a new folder without a pid alone, and takes it over after 30 s", () => {
+  it("leaves a new folder without a pid alone, and takes it over after 30 s", async () => {
     const d = slotWith({});
-    expect(go(d).status).toBe(75);
+    expect((await go(d)).status).toBe(75);
     expect(existsSync(join(d, "slot-1"))).toBe(true);
     age(join(d, "slot-1"));
-    expectTaken(d, go(d));
+    expectTaken(d, await go(d));
   });
 
-  it("keeps an old slot whose pid cannot be read", () => {
+  it("keeps an old slot whose pid cannot be read", async () => {
     const d = slotWith({});
     mkdirSync(join(d, "slot-1", "pid")); // reading it fails (also as root), but not with "no such file"
     age(join(d, "slot-1"));
-    expect(go(d).status).toBe(75);
+    expect((await go(d)).status).toBe(75);
     expect(readdirSync(join(d, "slot-1"))).toEqual(["pid"]);
   });
 
-  it("takes over the slot of a reused pid; the real start time, no start and an empty start keep it", () => {
+  it("takes over the slot of a reused pid; the real start time, no start and an empty start keep it", async () => {
     const reused = slotWith({ pid: String(process.pid), start: OLD_START });
-    expectTaken(reused, go(reused));
+    expectTaken(reused, await go(reused));
     const kept: Record<string, string>[] = [{ start: `${lstart(process.pid)}\n` }, {}, { start: "" }];
     for (const files of kept) {
       const d = slotWith({ pid: String(process.pid), ...files });
-      expect(go(d).status).toBe(75);
+      expect((await go(d)).status).toBe(75);
       expect(readFileSync(join(d, "slot-1", "pid"), "utf8")).toBe(String(process.pid));
     }
   });
 
-  it("records pid and start time, in UTC whatever the TZ, and leaves no temporary file", () => {
+  it("records pid and start time, in UTC whatever the TZ, and leaves no temporary file", async () => {
     const d = dir();
     const probe = 'ls "$0/slot-1"; cat "$0/slot-1/start"; LC_ALL=C TZ=UTC0 ps -o lstart= -p "$(cat "$0/slot-1/pid")"';
-    const lines = go(d, { TZ: "Pacific/Auckland" }, ["sh", "-c", probe, d]).stdout.trim().split("\n").map(oneLine);
+    const lines = (await go(d, { TZ: "Pacific/Auckland" }, ["sh", "-c", probe, d])).stdout.trim().split("\n").map(oneLine);
     expect(lines).toHaveLength(4);
     expect(lines.slice(0, 2)).toEqual(["pid", "start"]);
     expect(lines[2]).toBe(lines[3]);
   });
 
-  it("a holder and a waiter with different time zones agree: the slot stays taken", () => {
+  it("a holder and a waiter with different time zones agree: the slot stays taken", async () => {
     const d = dir();
     // the command of the holder starts the waiter, so the waiter runs while the slot is held
-    const r = go(d, { TZ: "Pacific/Auckland", W: tool }, ["sh", "-c", 'TZ=America/New_York "$W" "$0" echo inside; echo "code=$?"', d]);
+    const r = await go(d, { TZ: "Pacific/Auckland", W: tool }, ["sh", "-c", 'TZ=America/New_York "$W" "$0" echo inside; echo "code=$?"', d]);
     expect(r.stdout).toBe("code=75\n");
   });
 
-  it("without ps a live holder keeps its slot, and a new slot has no start file", () => {
+  it("without ps a live holder keeps its slot, and a new slot has no start file", async () => {
     const none = { FACTORY_TEST_SLOT_PS: "/nonexistent" };
-    expect(go(slotWith({ pid: String(process.pid), start: OLD_START }), none).status).toBe(75);
+    expect((await go(slotWith({ pid: String(process.pid), start: OLD_START }), none)).status).toBe(75);
     const d = dir();
-    expect(go(d, none, ["ls", join(d, "slot-1")]).stdout).toBe("pid\n");
+    expect((await go(d, none, ["ls", join(d, "slot-1")])).stdout).toBe("pid\n");
     expect(readdirSync(d)).toEqual([]);
   });
 
-  it("the same holds for a workspace slot", () => {
+  it("the same holds for a workspace slot", async () => {
     const d = dir();
     const slot = join(d, "workspaces", "team-a", "slot-1");
     mkdirSync(slot, { recursive: true });
     writeFileSync(join(slot, "pid"), "");
-    const r = go(d, { FACTORY_WORKSPACE: "team-a", FACTORY_WORKSPACE_TEST_SLOTS: "1" });
+    const r = await go(d, { FACTORY_WORKSPACE: "team-a", FACTORY_WORKSPACE_TEST_SLOTS: "1" });
     expect(r.stdout).toBe("ran\n");
     expect(readdirSync(join(d, "workspaces", "team-a"))).toEqual([]);
   });
 
-  it("does not take over while another process holds the lock; a lock that was left behind is superseded", () => {
+  it("does not take over while another process holds the lock; a lock that was left behind is superseded", async () => {
     const d = slotWith({ pid: "" });
     mkdirSync(join(d, "slot-1.lock.1"));
-    expect(go(d).status).toBe(75);
+    expect((await go(d)).status).toBe(75);
     expect(readdirSync(d).sort()).toEqual(["slot-1", "slot-1.lock.1"]);
     age(join(d, "slot-1.lock.1"));
-    expectTaken(d, go(d)); // the stale lock is superseded by the next one, which is removed again when done
+    expectTaken(d, await go(d)); // the stale lock is superseded by the next one, which is removed again when done
   });
 
-  it("a stale takeover does not remove a newer lock that another process made", () => {
+  it("a stale takeover does not remove a newer lock that another process made", async () => {
     const d = slotWith({ pid: "" });
     mkdirSync(join(d, "slot-1.lock.1"));
     age(join(d, "slot-1.lock.1"));
     mkdirSync(join(d, "slot-1.lock.2")); // the replacement, made by another waiter: fresh, so it is not touched
-    const r = go(d, { FACTORY_TEST_SLOT_WAIT_SEC: "0" });
+    const r = await go(d, { FACTORY_TEST_SLOT_WAIT_SEC: "0" });
     expect(r.status).toBe(75);
     expect(readdirSync(d).sort()).toEqual(["slot-1", "slot-1.lock.1", "slot-1.lock.2"]); // the newer lock is untouched
   });
 
-  it("does not remove a slot that names another holder by now", () => {
+  it("does not remove a slot that names another holder by now", async () => {
     const d = dir();
-    expect(go(d, {}, ["sh", "-c", 'echo 999999 > "$0/slot-1/pid"', d]).status).toBe(0);
+    expect((await go(d, {}, ["sh", "-c", 'echo 999999 > "$0/slot-1/pid"', d])).status).toBe(0);
     expect(readFileSync(join(d, "slot-1", "pid"), "utf8")).toBe("999999\n");
   });
 
@@ -581,206 +602,8 @@ describe.concurrent("tools/test-slot time limit", () => {
   });
 });
 
-describe("workers from the governor", () => {
-  const probe = 'echo "w=$SCF_TEST_WORKERS g=$GRADLE_OPTS j=$JDK_JAVA_OPTIONS"';
-  const BUSY = "test-slot: the machine is busy — the tests use at most 3 workers\n";
-  const OPT = "-Dorg.gradle.workers.max";
-  /** A slots folder with a `workers` file (of the given age in minutes), a work folder and a home folder; the user's own settings are cleared. */
-  function setup(content: string | null = "3", ageMin = 0) {
-    const d = dir();
-    const cwd = mkdtempSync(join(tmpdir(), "work-"));
-    const home = mkdtempSync(join(tmpdir(), "home-"));
-    if (content !== null) {
-      writeFileSync(join(d, "workers"), content);
-      if (ageMin) utimesSync(join(d, "workers"), new Date(Date.now() - ageMin * 60_000), new Date(Date.now() - ageMin * 60_000));
-    }
-    const go = (extra: Record<string, string> = {}, args: string[] = ["sh", "-c", probe], at = cwd) => {
-      const e: Record<string, string | undefined> = { ...env({ FACTORY_VAR_TEST_SLOTS: "0", HOME: home, GRADLE_USER_HOME: join(home, ".gradle"), ...extra }) };
-      for (const k of ["SCF_TEST_WORKERS", "GRADLE_OPTS", "JAVA_OPTS", "JDK_JAVA_OPTIONS"]) if (!(k in extra)) delete e[k];
-      return spawnSync(tool, [d, ...args], { env: e as NodeJS.ProcessEnv, cwd: at, encoding: "utf8" });
-    };
-    return { d, cwd, home, go };
-  }
-  const props = (folder: string, text: string) => {
-    mkdirSync(folder, { recursive: true });
-    writeFileSync(join(folder, "gradle.properties"), text);
-  };
-
-  it("sets SCF_TEST_WORKERS and the Gradle setting, after what was already in GRADLE_OPTS", () => {
-    const s = setup();
-    expect(s.go().stdout).toBe(`${BUSY}w=3 g=${OPT}=3 j=${OPT}=3\n`);
-    expect(s.go({ GRADLE_OPTS: "-Xmx2g" }).stdout).toBe(`${BUSY}w=3 g=-Xmx2g ${OPT}=3 j=${OPT}=3\n`);
-  });
-
-  it("keeps a lower value of the user and says nothing", () => {
-    const s = setup();
-    expect(s.go({ SCF_TEST_WORKERS: "2", GRADLE_OPTS: `${OPT}=1` }).stdout).toBe(`w=2 g=${OPT}=1 j=\n`);
-    props(s.cwd, "org.gradle.workers.max=2\n");
-    expect(s.go({ SCF_TEST_WORKERS: "3" }).stdout).toBe("w=3 g= j=\n");
-    const t = setup();
-    props(join(t.home, ".gradle"), "org.gradle.workers.max = 1\n");
-    expect(t.go({ SCF_TEST_WORKERS: "1" }).stdout).toBe("w=1 g= j=\n");
-  });
-
-  it("keeps a lower value in JDK_JAVA_OPTIONS, which the JVM reads too", () => {
-    const s = setup();
-    expect(s.go({ SCF_TEST_WORKERS: "1", JDK_JAVA_OPTIONS: `${OPT}=1` }).stdout).toBe(`w=1 g= j=${OPT}=1\n`);
-  });
-
-  it("lowers a higher value of the user", () => {
-    const s = setup();
-    expect(s.go({ SCF_TEST_WORKERS: "8", GRADLE_OPTS: `${OPT}=8` }).stdout).toBe(`${BUSY}w=3 g=${OPT}=8 ${OPT}=3 j=${OPT}=3\n`);
-    props(s.cwd, "org.gradle.workers.max=8\n");
-    expect(s.go({ SCF_TEST_WORKERS: "1" }).stdout).toContain(`g=${OPT}=3`);
-  });
-
-  it("settles conflicting sources by their order: the later -D wins, GRADLE_OPTS comes after JAVA_OPTS", () => {
-    const s = setup();
-    // JAVA_OPTS says 1, but GRADLE_OPTS comes later and says 8: the limit is put after both
-    expect(s.go({ SCF_TEST_WORKERS: "1", JAVA_OPTS: `${OPT}=1`, GRADLE_OPTS: `${OPT}=8` }).stdout).toContain(`g=${OPT}=8 ${OPT}=3`);
-    // repeated -D in one variable: the last one counts
-    expect(s.go({ SCF_TEST_WORKERS: "1", GRADLE_OPTS: `${OPT}=8 ${OPT}=2` }).stdout).toBe(`w=1 g=${OPT}=8 ${OPT}=2 j=\n`);
-    expect(s.go({ SCF_TEST_WORKERS: "1", GRADLE_OPTS: `${OPT}=2 ${OPT}=8` }).stdout).toContain(`${OPT}=8 ${OPT}=3`);
-    // a lower value on the command line (what a wrapper script made of GRADLE_OPTS) is kept
-    expect(s.go({ SCF_TEST_WORKERS: "1" }, ["sh", "-c", probe, "x", `${OPT}=2`]).stdout).toBe("w=1 g= j=\n");
-  });
-
-  it("reads gradle.properties in Java properties syntax: a white space separator, the last duplicate, a continued line", () => {
-    const s = setup();
-    props(s.cwd, "org.gradle.workers.max 1\n");
-    expect(s.go({ SCF_TEST_WORKERS: "1" }).stdout).toBe("w=1 g= j=\n");
-    props(s.cwd, "org.gradle.workers.max=8\n  org.gradle.workers.max:2\n");
-    expect(s.go({ SCF_TEST_WORKERS: "1" }).stdout).toBe("w=1 g= j=\n");
-    props(s.cwd, "org.gradle.workers.max=2\norg.gradle.workers.max=8\n");
-    expect(s.go({ SCF_TEST_WORKERS: "1" }).stdout).toContain(`g=${OPT}=3`);
-    props(s.cwd, "# org.gradle.workers.max=8\norg.gradle.workers.maxx=8\norg.gradle.workers.max=\\\n  2\n");
-    expect(s.go({ SCF_TEST_WORKERS: "1" }).stdout).toBe("w=1 g= j=\n");
-  });
-
-  it("finds the gradle.properties of the build root when run from a subproject", () => {
-    const s = setup();
-    writeFileSync(join(s.cwd, "settings.gradle"), "");
-    props(s.cwd, "org.gradle.workers.max=2\n");
-    const sub = join(s.cwd, "app", "src");
-    mkdirSync(sub, { recursive: true });
-    expect(s.go({ SCF_TEST_WORKERS: "1" }, ["sh", "-c", probe], sub).stdout).toBe("w=1 g= j=\n");
-  });
-
-  it("changes nothing for a file that is old, bad or missing", () => {
-    for (const s of [setup("3", 5), setup("0"), setup("abc"), setup("2.5"), setup(null)]) {
-      expect(s.go().stdout).toBe("w= g= j=\n");
-    }
-  });
-});
-
-describe("tools/test-slot: workspace slots (#819)", () => {
-  const ws = (id: string, n: string, extra: Record<string, string> = {}) => env({ FACTORY_WORKSPACE: id, FACTORY_WORKSPACE_TEST_SLOTS: n, ...extra });
-  /** Runs `name` (start, 0.5 s, end) through test-slot; resolves with the exit code. */
-  const timed = (d: string, log: string, name: string, e: NodeJS.ProcessEnv) =>
-    new Promise<number>((done) => {
-      const c = spawn(tool, [d, "sh", "-c", `echo ${name}-start >> "${log}"; sleep 0.5; echo ${name}-end >> "${log}"`], { env: e });
-      c.on("exit", (code) => done(code ?? 1));
-    });
-  const lines = (log: string) => readFileSync(log, "utf8").trim().split("\n");
-  const logFile = () => join(dir(), "order.txt");
-
-  it("two commands of one workspace with a limit of 1 run one after the other, although the machine has room", async () => {
-    const d = dir();
-    const log = logFile();
-    const e = ws("team-a", "1", { FACTORY_VAR_TEST_SLOTS: "2" });
-    const codes = await Promise.all([timed(d, log, "a", e), new Promise<number>((r) => setTimeout(() => timed(d, log, "b", e).then(r), 150))]);
-    expect(codes).toEqual([0, 0]);
-    expect(lines(log)).toEqual(["a-start", "a-end", "b-start", "b-end"]);
-    expect(readdirSync(join(d, "workspaces", "team-a"))).toEqual([]);
-  });
-
-  it("commands of two workspaces run at the same time", async () => {
-    const d = dir();
-    const log = logFile();
-    const codes = await Promise.all([
-      timed(d, log, "a", ws("team-a", "1", { FACTORY_VAR_TEST_SLOTS: "2" })),
-      timed(d, log, "b", ws("team-b", "1", { FACTORY_VAR_TEST_SLOTS: "2" })),
-    ]);
-    expect(codes).toEqual([0, 0]);
-    expect(lines(log).slice(0, 2).sort()).toEqual(["a-start", "b-start"]);
-  });
-
-  it("the machine total still applies: one machine slot runs two workspaces one after the other", async () => {
-    const d = dir();
-    const log = logFile();
-    const codes = await Promise.all([
-      timed(d, log, "a", ws("team-a", "2", { FACTORY_VAR_TEST_SLOTS: "1" })),
-      new Promise<number>((r) => setTimeout(() => timed(d, log, "b", ws("team-b", "2", { FACTORY_VAR_TEST_SLOTS: "1" })).then(r), 150)),
-    ]);
-    expect(codes).toEqual([0, 0]);
-    expect(lines(log)).toEqual(["a-start", "a-end", "b-start", "b-end"]);
-    expect(readdirSync(d).filter((n) => n.startsWith("slot-"))).toEqual([]);
-  });
-
-  it("an id that is not a workspace id is ignored: no folder is made and the command runs", () => {
-    const d = dir();
-    const r = spawnSync(tool, [d, "sh", "-c", "echo ran"], { env: ws("../x", "1", { FACTORY_VAR_TEST_SLOTS: "1" }), encoding: "utf8" });
-    expect(r.stdout).toBe("ran\n");
-    expect(existsSync(join(d, "workspaces"))).toBe(false);
-    expect(existsSync(join(d, "..", "x"))).toBe(false);
-    const none = spawnSync(tool, [d, "sh", "-c", "echo ran"], { env: ws("team-a", "", { FACTORY_VAR_TEST_SLOTS: "1" }), encoding: "utf8" });
-    expect(none.stdout).toBe("ran\n");
-    expect(existsSync(join(d, "workspaces"))).toBe(false);
-  });
-
-  it("a workspace slot is held when the machine has no slots (FACTORY_VAR_TEST_SLOTS=0), and it is freed at the end", () => {
-    const d = dir();
-    const r = spawnSync(tool, [d, "sh", "-c", `ls "${d}/workspaces/team-a"`], { env: ws("team-a", "1", { FACTORY_VAR_TEST_SLOTS: "0" }), encoding: "utf8" });
-    expect(r.stdout).toContain("slot-1");
-    expect(readdirSync(d)).toEqual(["workspaces"]);
-    expect(readdirSync(join(d, "workspaces", "team-a"))).toEqual([]);
-  });
-
-  it("never runs without the workspace slot: a slot held by a live process ends the wait with exit code 75, with or without STRICT", () => {
-    const d = dir();
-    mkdirSync(join(d, "workspaces", "team-a", "slot-1"), { recursive: true });
-    writeFileSync(join(d, "workspaces", "team-a", "slot-1", "pid"), String(process.pid));
-    for (const extra of [{}, { FACTORY_TEST_SLOT_STRICT: "1" }]) {
-      for (const machine of ["2", "0"]) {
-        const r = spawnSync(tool, [d, "sh", "-c", "echo ran"], { env: ws("team-a", "1", { FACTORY_VAR_TEST_SLOTS: machine, FACTORY_TEST_SLOT_WAIT_SEC: "0", ...extra }), encoding: "utf8" });
-        expect(r.status).toBe(75);
-        expect(r.stdout).not.toContain("ran");
-      }
-    }
-    expect(existsSync(join(d, "workspaces", "team-a", "slot-1"))).toBe(true); // the holder keeps it
-    expect(readdirSync(d).filter((n) => n.startsWith("slot-"))).toEqual([]); // no machine slot is left behind
-  });
-
-  it("a workspace slot that is free but a machine slot held by a live process: exit 75 and the workspace slot is released", () => {
-    const d = dir();
-    mkdirSync(join(d, "slot-1"));
-    writeFileSync(join(d, "slot-1", "pid"), String(process.pid)); // the machine's only slot is held
-    for (const extra of [{}, { FACTORY_TEST_SLOT_STRICT: "1" }]) {
-      const r = spawnSync(tool, [d, "sh", "-c", "echo ran"], { env: ws("team-a", "1", { FACTORY_VAR_TEST_SLOTS: "1", FACTORY_TEST_SLOT_WAIT_SEC: "0", ...extra }), encoding: "utf8" });
-      expect(r.status).toBe(75);
-      expect(r.stdout).not.toContain("ran");
-      expect(readdirSync(join(d, "workspaces", "team-a"))).toEqual([]); // the workspace slot went back
-    }
-    expect(existsSync(join(d, "slot-1"))).toBe(true); // the machine holder keeps its slot
-  });
-
-  it("takes over the workspace slot of a holder that is gone", () => {
-    const d = dir();
-    mkdirSync(join(d, "workspaces", "team-a", "slot-1"), { recursive: true });
-    writeFileSync(join(d, "workspaces", "team-a", "slot-1", "pid"), "999999");
-    const r = spawnSync(tool, [d, "sh", "-c", "echo ran"], { env: ws("team-a", "1", { FACTORY_VAR_TEST_SLOTS: "1" }), encoding: "utf8" });
-    expect(r.stdout).toBe("ran\n");
-  });
-
-  it("does not run when the workspace folder cannot be made", () => {
-    const blocker = join(dir(), "file");
-    writeFileSync(blocker, "x");
-    const r = spawnSync(tool, [join(blocker, "slots"), "sh", "-c", "echo ran"], { env: ws("team-a", "1", { FACTORY_VAR_TEST_SLOTS: "1" }), encoding: "utf8" });
-    expect(r.status).toBe(75);
-    expect(r.stdout).not.toContain("ran");
-  });
-});
-
+// Next to the time limit group on purpose: vitest runs neighbouring concurrent suites together, so the 5 s cases here
+// wait inside the 12 s case of that group instead of after it.
 describe.concurrent("tools/test-slot: what the tests leave behind (#994)", () => {
   /** Without the outer run's own variables: only what a case sets counts. */
   const leftEnv = (extra: Record<string, string>) => {
@@ -956,5 +779,206 @@ describe.concurrent("tools/test-slot: what the tests leave behind (#994)", () =>
     expect(lines.at(-1)).toMatch(/^test-slot: stopped after \d+ s — the time limit is 1 s$/);
     expect(lines.slice(0, -1)).toContainEqual(expect.stringMatching(/stopped a process the tests left behind: sleep 60/));
     expect(report(s.reports)[0]).toMatchObject({ atLimit: true, stopped: [{ program: "sleep" }] });
+  });
+});
+
+
+describe.concurrent("workers from the governor", () => {
+  const probe = 'echo "w=$SCF_TEST_WORKERS g=$GRADLE_OPTS j=$JDK_JAVA_OPTIONS"';
+  const BUSY = "test-slot: the machine is busy — the tests use at most 3 workers\n";
+  const OPT = "-Dorg.gradle.workers.max";
+  /** A slots folder with a `workers` file (of the given age in minutes), a work folder and a home folder; the user's own settings are cleared. */
+  function setup(content: string | null = "3", ageMin = 0) {
+    const d = dir();
+    const cwd = mkdtempSync(join(tmpdir(), "work-"));
+    const home = mkdtempSync(join(tmpdir(), "home-"));
+    if (content !== null) {
+      writeFileSync(join(d, "workers"), content);
+      if (ageMin) utimesSync(join(d, "workers"), new Date(Date.now() - ageMin * 60_000), new Date(Date.now() - ageMin * 60_000));
+    }
+    const go = (extra: Record<string, string> = {}, args: string[] = ["sh", "-c", probe], at = cwd) => {
+      const e: Record<string, string | undefined> = { ...env({ FACTORY_VAR_TEST_SLOTS: "0", HOME: home, GRADLE_USER_HOME: join(home, ".gradle"), ...extra }) };
+      for (const k of ["SCF_TEST_WORKERS", "GRADLE_OPTS", "JAVA_OPTS", "JDK_JAVA_OPTIONS"]) if (!(k in extra)) delete e[k];
+      return runTool([d, ...args], { env: e as NodeJS.ProcessEnv, cwd: at, encoding: "utf8" });
+    };
+    return { d, cwd, home, go };
+  }
+  const props = (folder: string, text: string) => {
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, "gradle.properties"), text);
+  };
+
+  it("sets SCF_TEST_WORKERS and the Gradle setting, after what was already in GRADLE_OPTS", async () => {
+    const s = setup();
+    expect((await s.go()).stdout).toBe(`${BUSY}w=3 g=${OPT}=3 j=${OPT}=3\n`);
+    expect((await s.go({ GRADLE_OPTS: "-Xmx2g" })).stdout).toBe(`${BUSY}w=3 g=-Xmx2g ${OPT}=3 j=${OPT}=3\n`);
+  });
+
+  it("keeps a lower value of the user and says nothing", async () => {
+    const s = setup();
+    expect((await s.go({ SCF_TEST_WORKERS: "2", GRADLE_OPTS: `${OPT}=1` })).stdout).toBe(`w=2 g=${OPT}=1 j=\n`);
+    props(s.cwd, "org.gradle.workers.max=2\n");
+    expect((await s.go({ SCF_TEST_WORKERS: "3" })).stdout).toBe("w=3 g= j=\n");
+    const t = setup();
+    props(join(t.home, ".gradle"), "org.gradle.workers.max = 1\n");
+    expect((await t.go({ SCF_TEST_WORKERS: "1" })).stdout).toBe("w=1 g= j=\n");
+  });
+
+  it("keeps a lower value in JDK_JAVA_OPTIONS, which the JVM reads too", async () => {
+    const s = setup();
+    expect((await s.go({ SCF_TEST_WORKERS: "1", JDK_JAVA_OPTIONS: `${OPT}=1` })).stdout).toBe(`w=1 g= j=${OPT}=1\n`);
+  });
+
+  it("lowers a higher value of the user", async () => {
+    const s = setup();
+    expect((await s.go({ SCF_TEST_WORKERS: "8", GRADLE_OPTS: `${OPT}=8` })).stdout).toBe(`${BUSY}w=3 g=${OPT}=8 ${OPT}=3 j=${OPT}=3\n`);
+    props(s.cwd, "org.gradle.workers.max=8\n");
+    expect((await s.go({ SCF_TEST_WORKERS: "1" })).stdout).toContain(`g=${OPT}=3`);
+  });
+
+  it("settles conflicting sources by their order: the later -D wins, GRADLE_OPTS comes after JAVA_OPTS", async () => {
+    const s = setup();
+    // JAVA_OPTS says 1, but GRADLE_OPTS comes later and says 8: the limit is put after both
+    expect((await s.go({ SCF_TEST_WORKERS: "1", JAVA_OPTS: `${OPT}=1`, GRADLE_OPTS: `${OPT}=8` })).stdout).toContain(`g=${OPT}=8 ${OPT}=3`);
+    // repeated -D in one variable: the last one counts
+    expect((await s.go({ SCF_TEST_WORKERS: "1", GRADLE_OPTS: `${OPT}=8 ${OPT}=2` })).stdout).toBe(`w=1 g=${OPT}=8 ${OPT}=2 j=\n`);
+    expect((await s.go({ SCF_TEST_WORKERS: "1", GRADLE_OPTS: `${OPT}=2 ${OPT}=8` })).stdout).toContain(`${OPT}=8 ${OPT}=3`);
+    // a lower value on the command line (what a wrapper script made of GRADLE_OPTS) is kept
+    expect((await s.go({ SCF_TEST_WORKERS: "1" }, ["sh", "-c", probe, "x", `${OPT}=2`])).stdout).toBe("w=1 g= j=\n");
+  });
+
+  it("reads gradle.properties in Java properties syntax: a white space separator, the last duplicate, a continued line", async () => {
+    const s = setup();
+    props(s.cwd, "org.gradle.workers.max 1\n");
+    expect((await s.go({ SCF_TEST_WORKERS: "1" })).stdout).toBe("w=1 g= j=\n");
+    props(s.cwd, "org.gradle.workers.max=8\n  org.gradle.workers.max:2\n");
+    expect((await s.go({ SCF_TEST_WORKERS: "1" })).stdout).toBe("w=1 g= j=\n");
+    props(s.cwd, "org.gradle.workers.max=2\norg.gradle.workers.max=8\n");
+    expect((await s.go({ SCF_TEST_WORKERS: "1" })).stdout).toContain(`g=${OPT}=3`);
+    props(s.cwd, "# org.gradle.workers.max=8\norg.gradle.workers.maxx=8\norg.gradle.workers.max=\\\n  2\n");
+    expect((await s.go({ SCF_TEST_WORKERS: "1" })).stdout).toBe("w=1 g= j=\n");
+  });
+
+  it("finds the gradle.properties of the build root when run from a subproject", async () => {
+    const s = setup();
+    writeFileSync(join(s.cwd, "settings.gradle"), "");
+    props(s.cwd, "org.gradle.workers.max=2\n");
+    const sub = join(s.cwd, "app", "src");
+    mkdirSync(sub, { recursive: true });
+    expect((await s.go({ SCF_TEST_WORKERS: "1" }, ["sh", "-c", probe], sub)).stdout).toBe("w=1 g= j=\n");
+  });
+
+  it("changes nothing for a file that is old, bad or missing", async () => {
+    for (const s of [setup("3", 5), setup("0"), setup("abc"), setup("2.5"), setup(null)]) {
+      expect((await s.go()).stdout).toBe("w= g= j=\n");
+    }
+  });
+});
+
+describe.concurrent("tools/test-slot: workspace slots (#819)", () => {
+  const ws = (id: string, n: string, extra: Record<string, string> = {}) => env({ FACTORY_WORKSPACE: id, FACTORY_WORKSPACE_TEST_SLOTS: n, ...extra });
+  /** Runs `name` (start, 0.5 s, end) through test-slot; resolves with the exit code. */
+  const timed = (d: string, log: string, name: string, e: NodeJS.ProcessEnv) =>
+    new Promise<number>((done) => {
+      const c = spawn(tool, [d, "sh", "-c", `echo ${name}-start >> "${log}"; sleep 0.5; echo ${name}-end >> "${log}"`], { env: e });
+      c.on("exit", (code) => done(code ?? 1));
+    });
+  const lines = (log: string) => readFileSync(log, "utf8").trim().split("\n");
+  const logFile = () => join(dir(), "order.txt");
+
+  it("two commands of one workspace with a limit of 1 run one after the other, although the machine has room", async () => {
+    const d = dir();
+    const log = logFile();
+    const e = ws("team-a", "1", { FACTORY_VAR_TEST_SLOTS: "2" });
+    const codes = await Promise.all([timed(d, log, "a", e), afterStart(log, "a", () => timed(d, log, "b", e))]);
+    expect(codes).toEqual([0, 0]);
+    expect(lines(log)).toEqual(["a-start", "a-end", "b-start", "b-end"]);
+    expect(readdirSync(join(d, "workspaces", "team-a"))).toEqual([]);
+  });
+
+  it("commands of two workspaces run at the same time", async () => {
+    const d = dir();
+    const log = logFile();
+    const codes = await Promise.all([
+      timed(d, log, "a", ws("team-a", "1", { FACTORY_VAR_TEST_SLOTS: "2" })),
+      timed(d, log, "b", ws("team-b", "1", { FACTORY_VAR_TEST_SLOTS: "2" })),
+    ]);
+    expect(codes).toEqual([0, 0]);
+    expect(lines(log).slice(0, 2).sort()).toEqual(["a-start", "b-start"]);
+  });
+
+  it("the machine total still applies: one machine slot runs two workspaces one after the other", async () => {
+    const d = dir();
+    const log = logFile();
+    const codes = await Promise.all([
+      timed(d, log, "a", ws("team-a", "2", { FACTORY_VAR_TEST_SLOTS: "1" })),
+      afterStart(log, "a", () => timed(d, log, "b", ws("team-b", "2", { FACTORY_VAR_TEST_SLOTS: "1" }))),
+    ]);
+    expect(codes).toEqual([0, 0]);
+    expect(lines(log)).toEqual(["a-start", "a-end", "b-start", "b-end"]);
+    expect(readdirSync(d).filter((n) => n.startsWith("slot-"))).toEqual([]);
+  });
+
+  it("an id that is not a workspace id is ignored: no folder is made and the command runs", async () => {
+    const d = dir();
+    const r = await runTool([d, "sh", "-c", "echo ran"], { env: ws("../x", "1", { FACTORY_VAR_TEST_SLOTS: "1" }), encoding: "utf8" });
+    expect(r.stdout).toBe("ran\n");
+    expect(existsSync(join(d, "workspaces"))).toBe(false);
+    expect(existsSync(join(d, "..", "x"))).toBe(false);
+    const none = await runTool([d, "sh", "-c", "echo ran"], { env: ws("team-a", "", { FACTORY_VAR_TEST_SLOTS: "1" }), encoding: "utf8" });
+    expect(none.stdout).toBe("ran\n");
+    expect(existsSync(join(d, "workspaces"))).toBe(false);
+  });
+
+  it("a workspace slot is held when the machine has no slots (FACTORY_VAR_TEST_SLOTS=0), and it is freed at the end", async () => {
+    const d = dir();
+    const r = await runTool([d, "sh", "-c", `ls "${d}/workspaces/team-a"`], { env: ws("team-a", "1", { FACTORY_VAR_TEST_SLOTS: "0" }), encoding: "utf8" });
+    expect(r.stdout).toContain("slot-1");
+    expect(readdirSync(d)).toEqual(["workspaces"]);
+    expect(readdirSync(join(d, "workspaces", "team-a"))).toEqual([]);
+  });
+
+  it("never runs without the workspace slot: a slot held by a live process ends the wait with exit code 75, with or without STRICT", async () => {
+    const d = dir();
+    mkdirSync(join(d, "workspaces", "team-a", "slot-1"), { recursive: true });
+    writeFileSync(join(d, "workspaces", "team-a", "slot-1", "pid"), String(process.pid));
+    for (const extra of [{}, { FACTORY_TEST_SLOT_STRICT: "1" }]) {
+      for (const machine of ["2", "0"]) {
+        const r = await runTool([d, "sh", "-c", "echo ran"], { env: ws("team-a", "1", { FACTORY_VAR_TEST_SLOTS: machine, FACTORY_TEST_SLOT_WAIT_SEC: "0", ...extra }), encoding: "utf8" });
+        expect(r.status).toBe(75);
+        expect(r.stdout).not.toContain("ran");
+      }
+    }
+    expect(existsSync(join(d, "workspaces", "team-a", "slot-1"))).toBe(true); // the holder keeps it
+    expect(readdirSync(d).filter((n) => n.startsWith("slot-"))).toEqual([]); // no machine slot is left behind
+  });
+
+  it("a workspace slot that is free but a machine slot held by a live process: exit 75 and the workspace slot is released", async () => {
+    const d = dir();
+    mkdirSync(join(d, "slot-1"));
+    writeFileSync(join(d, "slot-1", "pid"), String(process.pid)); // the machine's only slot is held
+    for (const extra of [{}, { FACTORY_TEST_SLOT_STRICT: "1" }]) {
+      const r = await runTool([d, "sh", "-c", "echo ran"], { env: ws("team-a", "1", { FACTORY_VAR_TEST_SLOTS: "1", FACTORY_TEST_SLOT_WAIT_SEC: "0", ...extra }), encoding: "utf8" });
+      expect(r.status).toBe(75);
+      expect(r.stdout).not.toContain("ran");
+      expect(readdirSync(join(d, "workspaces", "team-a"))).toEqual([]); // the workspace slot went back
+    }
+    expect(existsSync(join(d, "slot-1"))).toBe(true); // the machine holder keeps its slot
+  });
+
+  it("takes over the workspace slot of a holder that is gone", async () => {
+    const d = dir();
+    mkdirSync(join(d, "workspaces", "team-a", "slot-1"), { recursive: true });
+    writeFileSync(join(d, "workspaces", "team-a", "slot-1", "pid"), "999999");
+    const r = await runTool([d, "sh", "-c", "echo ran"], { env: ws("team-a", "1", { FACTORY_VAR_TEST_SLOTS: "1" }), encoding: "utf8" });
+    expect(r.stdout).toBe("ran\n");
+  });
+
+  it("does not run when the workspace folder cannot be made", async () => {
+    const blocker = join(dir(), "file");
+    writeFileSync(blocker, "x");
+    const r = await runTool([join(blocker, "slots"), "sh", "-c", "echo ran"], { env: ws("team-a", "1", { FACTORY_VAR_TEST_SLOTS: "1" }), encoding: "utf8" });
+    expect(r.status).toBe(75);
+    expect(r.stdout).not.toContain("ran");
   });
 });
