@@ -3082,6 +3082,29 @@ const OPEN_RELEASE_PR = [
   '  | node -e \'let d="";process.stdin.on("data",(c)=>(d+=c)).on("end",()=>{const p=JSON.parse(d||"[]").find((x)=>x.headRefName===process.argv[1]&&x.state==="OPEN");process.stdout.write(p?String(p.number):"")})\' "$dev")',
 ].join("\n");
 
+// Creates the release pull request (#948). A short GitHub failure (5xx, "Something went wrong while executing your query", a
+// timeout) is tried again after each wait of $FACTORY_VAR_RELEASE_PR_WAITS (seconds, default 2 min then 3 min: three tries in
+// about 5 min). Before every new try it looks for the pull request, because the failed call may have made it. Any other
+// failure stops at once. A failure that lasts says GitHub is the cause. Sets $pr and $created; leaves the step with exit 1 otherwise.
+const RELEASE_PR_CREATE = [
+  '  set -- ${FACTORY_VAR_RELEASE_PR_WAITS:-120 180}; err="{{run.dir}}/pr-open.err"',
+  '  while :; do',
+  '    out=$(node "$FACTORY_TOOLS/story" pr-open --base "$main" --head "$dev" --title "$title" $draft <"{{run.dir}}/pr.md" 2>"$err"); code=$?',
+  '    pr=$(printf \'%s\\n\' "$out" | tail -1); pr=${pr##*/}; created=yes',
+  '    case "$pr" in \'\'|*[!0-9]*) pr="" ;; esac',
+  '    if [ "$code" -eq 0 ] && [ -n "$pr" ]; then break; fi',
+  '    pr=""; created=""; cat "$err" >&2',
+  '    if grep -Eiq "HTTP (40[134]|422)|rate limit" "$err" || ! grep -Eiq "HTTP 5[0-9][0-9]|HTTP 499|Something went wrong while executing your query|Bad Gateway|Service Unavailable|Gateway Timeout|timeout|ECONNRESET|connection reset by peer|ETIMEDOUT|EAI_AGAIN|stream error|unexpected EOF" "$err"; then',
+  '      echo "pull request create failed (not a short GitHub failure, so not tried again)"; exit 1',
+  '    fi',
+  '    if [ "$#" -eq 0 ]; then echo "GitHub is failing: the release pull request could not be created, even after waiting and trying again. This is a GitHub outage, not a fault of the release. Resume the run from release_pr when GitHub works again."; exit 1; fi',
+  '    echo "GitHub failed for a moment — trying again in $1 s"; sleep "$1"; shift',
+  // the failed call may have made the pull request: never make a second one
+  OPEN_RELEASE_PR,
+  '    if [ -n "$pr" ]; then created=yes; echo "the pull request #$pr was created in spite of the failure"; break; fi',
+  '  done',
+].join("\n");
+
 // ── release-daily: develop → main once a day (gitflow) ──
 write("release-daily", {
   title: "Daily release pull request develop → main (gitflow)",
@@ -3285,8 +3308,12 @@ write("release-daily", {
         'created=""; draft=""; if [ "$ok" = no ]; then draft=--draft; fi',
         OPEN_RELEASE_PR,
         'if [ -n "$pr" ]; then node "$FACTORY_TOOLS/story" pr-edit "$pr" --title "$title" <"{{run.dir}}/pr.md" >/dev/null',
-        'else pr=$(node "$FACTORY_TOOLS/story" pr-open --base "$main" --head "$dev" --title "$title" $draft <"{{run.dir}}/pr.md" | tail -1); pr=${pr##*/}; created=yes; fi',
-        'case "$pr" in \'\'|*[!0-9]*) ;; *) node "$FACTORY_TOOLS/pr-output" "{{run.dir}}" "https://github.com/$FACTORY_VAR_GITHUB_REPO/pull/$pr" || true;; esac',
+        'else',
+        RELEASE_PR_CREATE,
+        'fi',
+        // never an empty "PR:" line: the handoff step would fail later with a vague message
+        'case "$pr" in \'\'|*[!0-9]*) echo "the release pull request has no number — nothing was created"; exit 1;; esac',
+        'node "$FACTORY_TOOLS/pr-output" "{{run.dir}}" "https://github.com/$FACTORY_VAR_GITHUB_REPO/pull/$pr" || true',
         '{ echo "$first"; echo',
         '  echo "🤖 **Spaghetti Code Foundry daily release check** — $(date \'+%Y-%m-%d %H:%M\')"; echo; cat "{{run.dir}}/checks.md"; echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID daily -->"; } \\',
         '  | node "$FACTORY_TOOLS/story" pr-comment "$pr" >/dev/null',
