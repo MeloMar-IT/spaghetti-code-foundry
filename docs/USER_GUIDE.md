@@ -9088,6 +9088,40 @@ services:
 
 ---
 
+### Contract suites
+
+A contract suite is a set of test files that can run against a fake tool or against the real one. A repository
+declares them in `.claude-factory/config.yaml`:
+
+```yaml
+contracts:
+  enabled: true                    # default true; false turns the contracts of this repository off
+  paths: ["tests/contracts/**/*.test.ts"]   # the contract test files (globs)
+  switch_env: FOUNDRY_CONTRACT     # default; the variable that picks the side: fake or real
+  tools:                           # each tool name and when it is checked
+    gh: nightly
+    git: release
+```
+
+When the switch variable is not set, the contract files are ordinary tests that use the fakes, and they run in the
+normal test run. Nothing about your test runs changes.
+
+`tools/contracts` (in `$FACTORY_TOOLS`) helps the Foundry run only these files:
+
+- `contracts list` shows the contract files and the tool of each. A file belongs to a tool when the tool's name is a
+  whole word of its path (`gh.contract.test.ts`, `GhCliContractTest.java`).
+- `contracts run --side fake|real [--only gh,git]` runs only the contract files, once for each tool, with the switch
+  set to the side. It supports vitest, jest, pytest, Gradle and Maven, found as `detect-commands` finds them. It prints
+  one line per tool: `match` (the run passed), `differs` (it failed) or `skipped: <why>`.
+
+With another runner, without a `contracts:` section, or with a section that is not valid, the tool prints one line
+that says so and exits 0; it never stops a run. A bad section is ignored. The tool uses the runner's fixed command, so
+extra arguments of a pinned `test_cmd` are dropped; a pinned `poetry run` or `uv run` is skipped. Gradle modules are
+taken from folder names. A run of one tool stops after 30 minutes (`FACTORY_CONTRACTS_TIMEOUT_MIN`, 1 to 240).
+
+In Settings, the card **Contract suites** has one switch, `contracts.enabled`. When it is off, `tools/contracts` runs
+nothing. A repository can still turn its own contracts off with `contracts.enabled: false`.
+
 ## 8. Costs, dashboard and evals
 
 ### What the dollar amounts mean

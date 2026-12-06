@@ -168,17 +168,18 @@ export async function renderSettings(main, { readOnly = false } = {}) {
   const retryCard = generatedSection("Retries", "auto_retry.", c, described, { section, readOnly });
   const watchdogCard = generatedSection("Watchdog", "watchdog.", c, described, { section, readOnly });
   const restartsCard = generatedSection("Restarts", "restarts.", c, described, { section, readOnly });
+  const contractsCard = generatedSection("Contract suites", "contracts.", c, described, { section, readOnly });
   const limitsCard = generatedSection("Spending limits", "limits.", c, described, { section, readOnly });
   const sharingCard = generatedSection("Metrics sharing", "metrics_sharing.", c, described, { section, readOnly });
   // one card per settings section a plugin registered; none without plugins
   const pluginCards = pluginSettingCards(c, s?.plugins, { section, readOnly });
   // the hand-built controls and the current controls of the described cards (those are drawn again when their message changes)
-  const fieldsNow = () => ({ ...fields, ...extra.inputs(), ...askScf.inputs(), ...simpleCard.inputs(), ...deliveryCard.inputs(), ...policyCard.inputs(), ...promotionCard.inputs(), ...governorCard.inputs(), ...gateCard.inputs(), ...retryCard.inputs(), ...watchdogCard.inputs(), ...restartsCard.inputs(), ...limitsCard.inputs(), ...sharingCard.inputs(), ...pluginCards.inputs() });
+  const fieldsNow = () => ({ ...fields, ...extra.inputs(), ...askScf.inputs(), ...simpleCard.inputs(), ...deliveryCard.inputs(), ...policyCard.inputs(), ...promotionCard.inputs(), ...governorCard.inputs(), ...gateCard.inputs(), ...retryCard.inputs(), ...watchdogCard.inputs(), ...restartsCard.inputs(), ...contractsCard.inputs(), ...limitsCard.inputs(), ...sharingCard.inputs(), ...pluginCards.inputs() });
   const QUOTED = new Set(["name", "email", "repo", "command", "pass"]);
   const SETTINGS_PAIRS = Object.keys(fieldsNow()).map((k) => [new RegExp(QUOTED.has(k) ? `"${k}"` : `\\b${k}\\b`), k]);
 
   const save = async () => {
-    const bad = extra.check() ?? askScf.check() ?? simpleCard.check() ?? deliveryCard.check() ?? policyCard.check() ?? promotionCard.check() ?? governorCard.check() ?? gateCard.check() ?? retryCard.check() ?? watchdogCard.check() ?? restartsCard.check() ?? limitsCard.check() ?? sharingCard.check() ?? pluginCards.check();
+    const bad = extra.check() ?? askScf.check() ?? simpleCard.check() ?? deliveryCard.check() ?? policyCard.check() ?? promotionCard.check() ?? governorCard.check() ?? gateCard.check() ?? retryCard.check() ?? watchdogCard.check() ?? restartsCard.check() ?? contractsCard.check() ?? limitsCard.check() ?? sharingCard.check() ?? pluginCards.check();
     if (bad) {
       mount(err);
       saveNote.setAttribute("class", "status bad");
@@ -226,6 +227,7 @@ export async function renderSettings(main, { readOnly = false } = {}) {
       auto_retry: retryCard.values(),
       watchdog: watchdogCard.values(),
       restarts: restartsCard.values(),
+      contracts: contractsCard.values(),
       limits: limitsCard.values(),
       metrics_sharing: sharingCard.values(),
       ...(pluginCards.active ? { plugin_settings: pluginCards.value() } : {}),
@@ -264,6 +266,7 @@ export async function renderSettings(main, { readOnly = false } = {}) {
       retryCard.restore();
       watchdogCard.restore();
       restartsCard.restore();
+      contractsCard.restore();
       limitsCard.restore();
       sharingCard.restore();
       pluginCards.restore();
@@ -295,6 +298,7 @@ export async function renderSettings(main, { readOnly = false } = {}) {
       retryCard.restore();
       watchdogCard.restore();
       restartsCard.restore();
+      contractsCard.restore();
       limitsCard.restore();
       sharingCard.restore();
       pluginCards.restore();
@@ -381,6 +385,7 @@ export async function renderSettings(main, { readOnly = false } = {}) {
     ...(retryCard.card ? [retryCard.card] : []),
     ...(watchdogCard.card ? [watchdogCard.card] : []),
     ...(restartsCard.card ? [restartsCard.card] : []),
+    ...(contractsCard.card ? [contractsCard.card] : []),
     ...(limitsCard.card ? [limitsCard.card] : []),
     ...(sharingCard.card ? [sharingCard.card] : []),
     ...pluginCards.cards,
