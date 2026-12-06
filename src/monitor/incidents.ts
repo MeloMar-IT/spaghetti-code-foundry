@@ -19,6 +19,9 @@ export type IncidentKind = (typeof INCIDENT_KINDS)[number];
 export const FAILED_RUNS_IN_A_ROW = 3;
 export const RED_FOR_MS = 3_600_000;
 export const MAX_INCIDENTS = 500;
+/** Postmortems still waiting for their issue are kept at the limit while there are at most this many (GitHub down, or no target). */
+export const MAX_PENDING_POSTMORTEMS = 100;
+const awaitsIssue = (r: Incident): boolean => !!r.postmortem && r.postmortem.issue === undefined;
 export const MAX_EVIDENCE = 20;
 /** The newest successes of each release workflow that are kept: they end the failures read later. */
 export const MAX_SUCCESSES = 200;
@@ -35,6 +38,44 @@ export interface Incident {
   /** The newest failure of a failed-runs or release incident: a success after it ends the incident. */
   last?: string;
   seenAt: string; summary: string; evidence: IncidentEvidence;
+  /** The written postmortem (postmortem-check.ts). With it, the incident is never written up again. */
+  postmortem?: PostmortemRef;
+  /** When writing the postmortem failed last. */
+  writeTriedAt?: string;
+}
+export interface PostmortemRef {
+  /** The file name in the postmortems folder. */
+  file: string;
+  at: string;
+  /** Set once the issue is filed. */
+  repo?: string;
+  issue?: number;
+  url?: string;
+  /** An issue may have been made in `repo`: it is searched before anything is made. */
+  attempt?: { repo: string; at: string; pages: number };
+  /** When filing the issue was tried last without success. */
+  triedAt?: string;
+  /** The gaps the incident shows, each with its story (gap-stories.ts). */
+  gaps?: GapRef[];
+  /** The file and the issue list every gap with its story. */
+  gapsListed?: true;
+  /** When the work on the gaps failed last. */
+  gapsTriedAt?: string;
+}
+export const GAP_KINDS = ["detector", "chain-test", "retry"] as const;
+export type GapKind = (typeof GAP_KINDS)[number];
+export interface GapRef {
+  kind: GapKind;
+  /** The story, when there is one: filed for this gap, or an open one that already covers it. */
+  repo?: string;
+  issue?: number;
+  url?: string;
+  /** An open story that was there already covers the gap: no story was filed. */
+  covered?: true;
+  /** The story has no build label: the owner decides (Your turn). */
+  held?: true;
+  /** A story may have been made: it is searched for before another is made. */
+  attempt?: true;
 }
 /** How far the runs of one release workflow have been read. */
 export interface WorkflowProgress {
@@ -137,7 +178,56 @@ export function cleanEvidence(v: unknown): IncidentEvidence {
   return out;
 }
 
-const cleanProgress = (v: unknown): WorkflowProgress | undefined => {
+const cleanGaps = (v: unknown): GapRef[] | undefined => {
+  if (!Array.isArray(v)) return undefined;
+  const out = v.flatMap((g): GapRef[] => {
+    if (!isObject(g) || !(GAP_KINDS as readonly unknown[]).includes(g.kind)) return [];
+    const issue = int(g.issue);
+    const repo = text(g.repo);
+    const url = text(g.url);
+    const ok = issue !== undefined && issue > 0 && repo !== undefined;
+    return [{
+      kind: g.kind as GapKind,
+      ...(ok ? { repo, issue } : {}),
+      ...(ok && url !== undefined ? { url } : {}),
+      ...(ok && g.covered === true ? { covered: true as const } : {}),
+      ...(ok && g.held === true ? { held: true as const } : {}),
+      ...(g.attempt === true ? { attempt: true as const } : {}),
+    }];
+  }).slice(0, GAP_KINDS.length);
+  return out.length ? out : undefined;
+};
+
+const cleanPostmortem = (v: unknown): PostmortemRef | undefined => {
+  if (!isObject(v) || typeof v.file !== "string" || !isTime(v.at)) return undefined;
+  const repo = text(v.repo);
+  const issue = int(v.issue);
+  const url = text(v.url);
+  const a = isObject(v.attempt) ? v.attempt : undefined;
+  const pages = int(a?.pages);
+  const attempt = a && typeof a.repo === "string" && isTime(a.at) && pages !== undefined && pages >= 1 ? { repo: a.repo, at: a.at, pages } : undefined;
+  const gaps = cleanGaps(v.gaps);
+  return {
+    file: v.file, at: v.at,
+    ...(repo !== undefined ? { repo } : {}),
+    ...(issue !== undefined && issue > 0 ? { issue } : {}),
+    ...(url !== undefined ? { url } : {}),
+    ...(attempt ? { attempt } : {}),
+    ...(isTime(v.triedAt) ? { triedAt: v.triedAt } : {}),
+    ...(gaps ? { gaps } : {}),
+    ...(v.gapsListed === true ? { gapsListed: true as const } : {}),
+    ...(isTime(v.gapsTriedAt) ? { gapsTriedAt: v.gapsTriedAt } : {}),
+  };
+};
+
+/** A record as stored, with its optional parts checked; a damaged part is dropped. */
+const cleanRecord = (i: Incident): Incident => {
+  const { postmortem, writeTriedAt, ...rest } = i;
+  const ref = cleanPostmortem(postmortem);
+  return { ...rest, evidence: cleanEvidence(i.evidence), ...(ref ? { postmortem: ref } : {}), ...(isTime(writeTriedAt) ? { writeTriedAt } : {}) };
+};
+
+const cleanProgress =(v: unknown): WorkflowProgress | undefined => {
   if (!isObject(v)) return undefined;
   const readAt = isTime(v.readAt) ? v.readAt : undefined;
   const seen = int(v.seen);
@@ -182,7 +272,7 @@ export function readIncidents(file = incidentsFile()): { file: IncidentFile; bro
     const j: unknown = JSON.parse(text);
     if (!isObject(j) || j.version !== 1 || !Array.isArray(j.incidents)) return { file: empty(), broken: true };
     const release = cleanRelease(j.release);
-    const incidents = (j.incidents as unknown[]).filter(isIncident).map((i) => ({ ...i, evidence: cleanEvidence(i.evidence) }));
+    const incidents = (j.incidents as unknown[]).filter(isIncident).map(cleanRecord);
     return {
       file: { version: 1, incidents, ...(release ? { release } : {}), ...(isTime(j.droppedBefore) ? { droppedBefore: j.droppedBefore } : {}) },
       broken: false,
@@ -443,7 +533,11 @@ export function mergeIncidents(cur: Incident[], results: KindResult[], now: Date
   let floor = droppedBefore;
   const over = incidents.length - MAX_INCIDENTS;
   if (over > 0) {
-    const old = incidents.filter((r) => r.end).sort((a, b) => Date.parse(a.last ?? a.start) - Date.parse(b.last ?? b.start)).slice(0, over);
+    // Oldest first, as always: the cutoff only moves forward in time, so a record found later below it is not recorded. A
+    // postmortem that waits for its issue is kept while there are few of them, so its retry is not lost in an outage.
+    const pending = incidents.filter(awaitsIssue).length;
+    const kept = (r: Incident) => awaitsIssue(r) && pending <= MAX_PENDING_POSTMORTEMS;
+    const old = incidents.filter((r) => r.end && !kept(r)).sort((a, b) => Date.parse(a.last ?? a.start) - Date.parse(b.last ?? b.start)).slice(0, over);
     for (const r of old) {
       incidents.splice(incidents.indexOf(r), 1);
       const at = r.last ?? r.start;
@@ -467,5 +561,6 @@ export function incidentLines(i: Incident): string[] {
     `${i.id}  ${i.kind}  ${i.repo ?? "the Foundry"}  ${i.start} → ${i.end ?? "open"}`,
     `    ${i.summary}`,
     ...(parts.length ? [`    ${parts.join("; ")}`] : []),
+    ...(i.postmortem ? [`    postmortem: ${i.postmortem.file} (${i.postmortem.issue !== undefined ? `issue #${i.postmortem.issue}` : "issue pending"})`] : []),
   ];
 }

@@ -4106,7 +4106,65 @@ To list them, on the command line:
 - `scf incidents list --json`: the same records as JSON, with `version` and `incidents`. If the
   file cannot be read, the output says so and the command exits with code 1.
 
-This part only records incidents. It does not write a postmortem and does not file an issue.
+#### Postmortems of incidents
+
+Each incident gets a short, blameless write-up. The monitor's check writes it once the incident is
+an hour old, or ten minutes after the incident ended if that comes first. The file is
+`docs/postmortems/<date>-<kind>-<id>.md` in the data folder, where `<date>` is the day the incident
+started (UTC), `<kind>` its kind from the table above, and `<id>` its ID. Each file has four parts:
+
+- **Timeline:** the times, in UTC and in order, taken from the run records, the logs and the
+  monitor's findings. At most 30 lines; when there are more, the middle is left out and the line says how many.
+- **Impact:** what the kind of fault does, and the facts of the record (repository, branch, commit, failed steps, how long it lasted).
+- **Why it was not found sooner:** the delay of that kind of check, for example that a single failed run is not an incident.
+- **What helped:** how the incident ended, and the automatic repairs that belong to it.
+
+The text is a fixed template filled from the records. No agent writes it, and it names no person as the
+cause. Every value is cleaned first: tokens and secrets are removed, the names of this install and its repositories and the
+home folder are taken out, and a value that cannot be cleaned with certainty is shown as `(left out)`.
+Nothing of the text goes out that the cleaner would not have allowed.
+
+The same write-up is filed as one issue, labelled `postmortem`, in the repository of bug stories:
+`monitor.report_to`, or the Foundry's own connected repository when that is not set (see
+[Bug stories from the monitor](#bug-stories-from-the-monitor)). Each issue has a hidden marker. Before a
+new issue is made, the repository is searched for that marker, so an issue that was already made is
+taken up and nothing is filed twice. If there is no repository, or GitHub cannot be reached, the file
+is still written and the issue is tried again on later checks. An incident that has a postmortem is
+never written up again. The files are listed in the data catalogue.
+
+Each check writes at most three postmortems. The file is written first, so a crash leaves a file that
+the next check finds, not a second one.
+
+#### Stories for the gaps of an incident
+
+Each postmortem is turned into fixes without your asking. Once the postmortem issue is filed, the
+monitor proposes one story for each gap the incident shows. A gap is one of three kinds: a missing
+**detector**, a missing **test of the real chain**, or a missing **retry**. Which of the three an
+incident shows comes from a fixed list per kind of incident, not from an agent. The story text is fixed
+too and holds no value of the record.
+
+- **Already covered:** before a story is made, the open stories with the label `postmortem-gap` are
+  searched for the hidden marker of that gap (one marker for each kind of incident and kind of gap). An
+  open story that has it covers the gap: it is linked and no new story is made. Only stories the Foundry
+  made carry the marker; a story you wrote by hand is not recognised.
+- **New story:** it is filed in the same repository as the postmortem, with the labels `enhancement` and
+  `postmortem-gap`. If the autonomy level of the repository and its flow lets a story push (`delivery-handoff`),
+  it also gets the build label of the repository's issue watcher, and, when `monitor.gap_epic` is set, the
+  line `**Epic:** #<number>`, so it is part of the Reliability epic.
+- **Below that level:** the story still gets the labels above, but no build label and no epic line, and
+  **Your turn** shows it as "waiting for you — a story for a gap". Add the build label yourself to have it
+  built, or raise the autonomy level. The item stays until you press Dismiss.
+- **The list:** the postmortem file gets a `## Gaps` section and the postmortem issue is edited to match.
+  Each gap is listed with its story number.
+
+A marker is saved before a story is made, so a crash or a restart never leads to a duplicate: the next
+check finds the story by its marker and takes it up. If GitHub cannot be reached, the gaps stay pending
+and are tried again at the next check. At most one postmortem gets its stories in each check.
+
+```yaml
+monitor:
+  gap_epic: 1038   # the epic issue in report_to; leave it out for no epic line
+```
 
 #### Bug stories from the monitor
 
