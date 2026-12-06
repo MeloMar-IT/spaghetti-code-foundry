@@ -55,6 +55,13 @@ export function storyLabels(detector: string, buildLabel: string | undefined): L
   return [BUG, ...(buildLabel ? [{ name: buildLabel, color: "c2410c", description: LABEL_WORDS.trigger }] : [])].filter((l, i, all) => all.findIndex((x) => x.name === l.name) === i);
 }
 
+export const GAP_LABEL: Label = { name: "postmortem-gap", color: "5319e7", description: "A story for a gap an incident showed" };
+
+/** The labels of a story for a gap of a postmortem: the build label only when the autonomy level lets the story be built. */
+export function gapStoryLabels(buildLabel: string | undefined, allowed: boolean): Label[] {
+  return [ENHANCEMENT, GAP_LABEL, ...(allowed && buildLabel ? [{ name: buildLabel, color: "c2410c", description: LABEL_WORDS.trigger }] : [])];
+}
+
 /** `complete`: every open story with the label was read. `calls`: how many calls it took. */
 interface Lookup { stories: Map<string, RestIssue>; calls: number; complete: boolean }
 

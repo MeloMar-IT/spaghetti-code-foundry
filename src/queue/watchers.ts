@@ -15,6 +15,8 @@ import type { DetectorInput, LogLine } from "../monitor/detectors.js";
 import { describeEntry, loadGuard, storiesVerdict, writeLog } from "../monitor/guard.js";
 import { activeMutes } from "../monitor/mutes.js";
 import { Monitor, type MonitorStoryResult } from "../monitor/monitor.js";
+import { runAutonomyAtStart } from "../governance/run-autonomy.js";
+import { gapPolicyFor, type GapPolicy } from "../monitor/gap-stories.js";
 import { buildLabelFor, Reporter } from "../monitor/report.js";
 import type { BuiltinSteps } from "../monitor/story.js";
 import { fileUpdateStory, type UpdateStoryResult } from "../monitor/update-story.js";
@@ -214,6 +216,7 @@ export class WatcherManager {
         developBranch: (repo) => readCi(ciWatchFile(this.o.runsDir), repo)?.develop ?? redBranchOf(redFile(this.o.runsDir), repo),
         releaseRepo: () => this.o.config().self_update.repo,
         names: (t) => collectNames(t, this.o.config()),
+        gapPolicy: (t) => this.gapPolicy(t),
         ...(identity ? { signIn: signInWith(identity) } : {}),
       },
       thresholds: () => this.o.config().monitor,
@@ -229,6 +232,14 @@ export class WatcherManager {
     this.monitor = { monitor, key: key!, identity };
     monitor.start();
     this.o.log(`[${cfg.id}] monitoring the Foundry every ${cfg.every}`);
+  }
+
+  /** The build label of the repository, and whether its autonomy level lets a story be built (the level of the watcher's flow). */
+  private gapPolicy(repo: string): GapPolicy {
+    const watchers = this.o.config().watchers;
+    const flow = watchers.find((w) => w.enabled && w.source === "issues" && w.github_repo.toLowerCase() === repo.toLowerCase())?.flow ?? "default";
+    const level = runAutonomyAtStart({ githubRepo: repo, flow }).autonomy.level;
+    return gapPolicyFor(level, buildLabelFor(watchers, repo));
   }
 
   private repoIdentity(repoId: string): RepoGhIdentity {

@@ -241,6 +241,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "monitor.abnormal_output.within_hours": M("Abnormal output window (hours)", "The time in which step visits are counted."),
   "monitor.enabled": M("Monitor on", "Whether the monitor checks the Foundry; off is risky: self-repair, SLO checks and CI watching stop, Your turn tells you at once and Health turns red after 2 hours."),
   "monitor.report_to_own": M("Bug stories to the own repository", "Without a repository for bug stories, write them to the Foundry's own connected repository; set when the built-in monitor is edited."),
+  "monitor.gap_epic": M("Epic for gap stories", "The issue number of the epic that stories for the gaps of a postmortem are part of; without it they have no epic line."),
   "monitor.report_to": M("Repository for bug stories", "The repository where the monitor writes bug stories; without it findings are only shown."),
   "monitor.report_limits.per_day": M("Bug stories per day", "The most new bug stories the monitor writes in one day."),
   "monitor.report_limits.per_check": M("Bug stories per check", "The most new bug stories the monitor writes in one check."),

@@ -11,6 +11,7 @@ import type { UpdateState } from "../self-update-state.js";
 import type { CleanDeps, Names } from "./clean.js";
 import { failure } from "./detectors.js";
 import type { Finding } from "./findings.js";
+import type { GapPolicy } from "./gap-stories.js";
 import { detectIncidents, incidentLines, incidentsFile, loadIncidents, MAX_SUCCESSES, mergeIncidents, readIncidents, saveIncidents, type IncidentFile, type IncidentInput, type WorkflowProgress } from "./incidents.js";
 import { repairsSince } from "./repair-log.js";
 
@@ -53,6 +54,8 @@ export interface IncidentSources {
   limitMs?: number;
   /** The names of this install. Without it no postmortem is written (postmortem-check.ts). */
   names?: (target: string) => Names;
+  /** What the repository of the gap stories allows (gap-stories.ts). Without it no gap story is made. */
+  gapPolicy?: (target: string) => GapPolicy;
   /** Runs the postmortem's GitHub calls with the sign-in bug stories use. */
   signIn?: <T>(fn: () => Promise<T>) => Promise<T>;
   clean?: CleanDeps;

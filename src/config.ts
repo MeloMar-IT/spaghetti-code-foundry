@@ -196,6 +196,8 @@ const MonitorSchema = z
     abnormal_output: z.object({ factor: z.number().min(1.5).max(100).default(5), min_tokens: z.number().int().min(1).max(10_000_000).default(20000), min_samples: z.number().int().min(2).max(1000).default(5), within_hours: z.number().int().min(1).max(720).default(24) }).strict().prefault({}),
     /** The repository (owner/repo) where the monitor writes bug stories. Without it, findings are only shown. */
     report_to: z.string().regex(/^[\w.-]+\/[\w.-]+$/, "owner/repo").optional(),
+    /** The epic (an issue number in `report_to`) that the stories for the gaps of a postmortem are part of. Without it they have no epic line. */
+    gap_epic: z.number().int().min(1).optional(),
     /** At most `per_day` new bug stories a day and `per_check` in one check (at most 3: it bounds the GitHub calls of a check). */
     report_limits: z.object({ per_day: z.number().int().min(1).max(50).default(3), per_check: z.number().int().min(1).max(3).default(1) }).strict().prefault({}),
     /** For this many minutes after the server started no bug story is made and none becomes owed (0: no quiet time). */

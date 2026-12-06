@@ -13,6 +13,7 @@ import { blockedWords, cleanValues, safeWords, type Names } from "./clean.js";
 import { failure, ownerRepo } from "./detectors.js";
 import type { Finding } from "./findings.js";
 import type { IncidentSources } from "./incident-check.js";
+import { fileGaps } from "./gap-stories.js";
 import { incidentsFile, readIncidents, saveIncidents, type Incident, type PostmortemRef } from "./incidents.js";
 import {
   buildPostmortem, isPostmortemFileName, POSTMORTEM_LABEL, postmortemDue, postmortemFileName, postmortemHash,
@@ -38,6 +39,8 @@ export interface PostmortemCheck {
   findings: Finding[];
   /** `monitor.report_to`: where the issue goes. */
   target?: string;
+  /** `monitor.gap_epic`: the epic of the stories for gaps. */
+  epic?: number;
   sources: IncidentSources;
   log: (line: string) => void;
   act: (msg: string) => void;
@@ -264,6 +267,27 @@ async function publish(c: Context, incidents: Incident[]): Promise<void> {
   }
 }
 
+/** At most one postmortem per check gets the stories for its gaps. */
+async function gaps(c: Context, incidents: Incident[]): Promise<void> {
+  const target = c.target;
+  const policy = c.sources.gapPolicy;
+  if (!policy || !target || !validGithubName(target)) return;
+  const i = incidents.filter((x) => x.postmortem?.issue !== undefined && !x.postmortem.gapsListed).sort(fair((x) => x.postmortem!.gapsTriedAt))[0];
+  if (!i) return;
+  const ref = i.postmortem!;
+  const run = () => fileGaps({
+    now: c.now, dir: c.dir, target, epic: c.epic, policy,
+    timeoutMs: c.sources.ghTimeoutMs ?? CALL_TIMEOUT_MS, save: c.save, act: c.act, issueBody: (x, file) => issueBody(c, x, file),
+  }, i);
+  try {
+    await (c.sources.signIn ? c.sources.signIn(run) : run());
+  } catch (e) {
+    c.log(`! postmortems: the gap stories of ${ref.file} are pending: ${errorLine(e)}`);
+    ref.gapsTriedAt = c.now.toISOString();
+    c.save();
+  }
+}
+
 /** Never throws. Runs in the same order as the incident check, so neither writes over the other's record. */
 export async function checkPostmortems(o: PostmortemCheck): Promise<void> {
   const names = o.sources.names;
@@ -276,6 +300,7 @@ export async function checkPostmortems(o: PostmortemCheck): Promise<void> {
       const c: Context = { ...o, names, dir: o.sources.postmortemsDir ?? postmortemsDir(), save: () => saveIncidents(read.file, file) };
       await write(c, read.file.incidents);
       await publish(c, read.file.incidents);
+      await gaps(c, read.file.incidents);
     });
   } catch (e) {
     o.log(`! postmortems: ${errorLine(e)}`);

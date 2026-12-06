@@ -4132,6 +4132,37 @@ never written up again. The files are listed in the data catalogue.
 Each check writes at most three postmortems. The file is written first, so a crash leaves a file that
 the next check finds, not a second one.
 
+#### Stories for the gaps of an incident
+
+Each postmortem is turned into fixes without your asking. Once the postmortem issue is filed, the
+monitor proposes one story for each gap the incident shows. A gap is one of three kinds: a missing
+**detector**, a missing **test of the real chain**, or a missing **retry**. Which of the three an
+incident shows comes from a fixed list per kind of incident, not from an agent. The story text is fixed
+too and holds no value of the record.
+
+- **Already covered:** before a story is made, the open stories with the label `postmortem-gap` are
+  searched for the hidden marker of that gap (one marker for each kind of incident and kind of gap). An
+  open story that has it covers the gap: it is linked and no new story is made. Only stories the Foundry
+  made carry the marker; a story you wrote by hand is not recognised.
+- **New story:** it is filed in the same repository as the postmortem, with the labels `enhancement` and
+  `postmortem-gap`. If the autonomy level of the repository and its flow lets a story push (`delivery-handoff`),
+  it also gets the build label of the repository's issue watcher, and, when `monitor.gap_epic` is set, the
+  line `**Epic:** #<number>`, so it is part of the Reliability epic.
+- **Below that level:** the story still gets the labels above, but no build label and no epic line, and
+  **Your turn** shows it as "waiting for you — a story for a gap". Add the build label yourself to have it
+  built, or raise the autonomy level. The item stays until you press Dismiss.
+- **The list:** the postmortem file gets a `## Gaps` section and the postmortem issue is edited to match.
+  Each gap is listed with its story number.
+
+A marker is saved before a story is made, so a crash or a restart never leads to a duplicate: the next
+check finds the story by its marker and takes it up. If GitHub cannot be reached, the gaps stay pending
+and are tried again at the next check. At most one postmortem gets its stories in each check.
+
+```yaml
+monitor:
+  gap_epic: 1038   # the epic issue in report_to; leave it out for no epic line
+```
+
 #### Bug stories from the monitor
 
 Set `report_to` (or leave it out to use the Foundry's own connected repository, see

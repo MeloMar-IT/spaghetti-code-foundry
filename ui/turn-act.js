@@ -10,7 +10,7 @@ export const FILLER ="Go with the recommendation.";
 /** The one button of a monitor item ("Approve" or "Try again"); `onMonitor(call)` runs the call and reads the page again. */
 export function monitorButtons(item, onMonitor) {
   const m = item.next.monitor;
-  if (!m || (m.act === "approve" && m.noTarget)) return [];
+  if (!m || m.act === "gap" || (m.act === "approve" && m.noTarget)) return [];
   const approve = m.act === "approve";
   const press = (btn) => {
     btn.disabled = true;
