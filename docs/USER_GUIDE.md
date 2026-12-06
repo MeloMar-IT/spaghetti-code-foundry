@@ -1601,6 +1601,8 @@ runs execute at the same time (Settings → Runs at the same time); the rest que
 shows its place (`1 of 4`), a link to what it waits for and, for a bug story, a "goes first" mark.
 An admin sees the running count (`2/3 running`) in the **Queued** heading. **Remove** on a queued
 row takes it out of the queue; it asks first.
+If the queue cannot check one queued job (for example a file it reads is broken), it holds that job
+and starts the others. The server log then says "the queue holds job …: its checks failed" once for that job.
 
 **Search and filters.** A bar above the list helps you find a run. It is on both **Runs** and
 **My runs**; only admins have the **Owner** select.
