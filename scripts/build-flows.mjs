@@ -44,10 +44,14 @@ const VAR_INFO = {
   agent_quick_tests: { label: "Agents run the quick tests", help: "When an agent starts the full tests during a story, before the merge with develop, the quick tests (quick_test_cmd) run instead, without waiting for a test slot. The full tests still run once on the merge with develop. No: an agent's full test run waits for a test slot as before.", kind: "yes_no" },
   static_check_cmd: { label: "Static check command", help: "Type check, lint or schema checks that run after every agent change, before the tests. auto: found from the project files (lint or typecheck script, go vet, cargo clippy, Gradle check, Maven verify, ruff). Empty or off: no static checks.", kind: "text" },
   slow_test_cmd: { label: "Slow test command", help: "Large and slow tests (T4) that run in the daily release check after the full tests, and in the nightly slow-tests run. They never run in stories. Empty or off: none. auto: only a slow_test_cmd pinned in .claude-factory/config.yaml.", kind: "text" },
+  rehearsal_cmd: { label: "Update rehearsal command", help: "Runs after the full tests pass, before the release pull request, e.g. npm ci && npm run test:large. Takes a test slot, has the check time limit. A failure stops the release: no pull request is opened or made ready; an open one becomes a draft. Empty or off: none.", kind: "text" },
   build_cmd: { label: "Build command", help: "The command that builds the project. Empty: no build.", kind: "text" },
   flow_check: { label: "Flow check", help: "When a story changes flow files (.claude-factory/flows, or flows/ and blocks/ of the Foundry itself), these flows are checked after each agent change and the warnings are listed. Warnings never stop a story. If the check cannot run, the full tests run. no = off.", kind: "yes_no" },
   test_silence_minutes: { label: "Test silence limit (minutes)", help: "A test run with no output for this long is stopped and run once more; a second silence fails the step. 0 = off.", kind: "number", min: 0, max: 720 },
   test_slots: { label: "Parallel test runs", help: "How many test runs may run at the same time on this machine.", kind: "number", min: 0 },
+  test_activity: { label: "Test activity", help: "Let Node and pytest tests record which test files start processes, run git or open a port, so those files get a bigger test size.", kind: "yes_no" },
+  test_sizes: { label: "Test sizes", help: "Give each test file a size (small, medium or large) after the tests: from a test-size marker in the file, the test size rules, or its earlier times.", kind: "yes_no" },
+  test_size_rules: { label: "Test size rules", help: "One rule per line: a glob and a size, for example tests/e2e/** large. A marker in the file wins over a rule.", kind: "list", separator: "line" },
   verify_timeout_min: { label: "Check time limit (minutes)", help: "How long the full tests and build of the daily check may work, in minutes. The wait for a test slot does not count. At the limit they are stopped and the pull request stays a draft. 1 to 720.", kind: "number", min: 1, max: 720 },
   reuse_test_results: { label: "Reuse test results", help: "Skip a test run when the same code was already tested.", kind: "yes_no" },
   delete_merged_branches: { label: "Delete merged branches", help: "Delete the feature branch after it is merged.", kind: "yes_no" },
@@ -394,6 +398,8 @@ const CODING_TOOLS = [
   "Bash(pytest*)", "Bash(python3 -m pytest*)", "Bash(python -m pytest*)",
   "Bash(go test*)", "Bash(go build*)", "Bash(go vet*)", "Bash(cargo *)", "Bash(make *)",
   "Bash(git status*)", "Bash(git diff*)", "Bash(git log*)", "Bash(git show*)",
+  // Un-stage files only (never `git reset --hard`): e.g. test output the agent did not mean to add.
+  "Bash(git reset -q -- *)", "Bash(git reset HEAD -- *)",
   "Bash(ls*)", "Bash(find *)", "Bash(grep *)", "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(wc *)",
 ];
 
@@ -448,6 +454,7 @@ const TEST_RULES = [
   "Setting test_rules is `{{vars.test_rules}}`: when it is `no`, ignore every rule below except the time budget.",
   "- If the repository has docs/TESTING.md, follow it; where it differs from these rules, it wins.",
   "- Test the details in small unit tests (call the function: no server, process or real repository). Keep end-to-end tests few.",
+  "- A decision made by one step (a gate or a check) is tested by running just that step, with the repository's own helper for it if there is one, not by a whole pipeline run.",
   "- Use fakes and a fake clock instead of real processes and fixed waits; wait for the event you expect, never for a fixed time.",
   "- Build expensive setup once per file (`beforeAll`, a fixture with module or class scope), not in every test.",
   "- In a test helper, don't start a new process for each call when an in-process fake works.",
@@ -964,12 +971,20 @@ write("issue-plan", {
   const DOCKER_UP = 'node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1';
   const REALLY_RAN = 'node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1';
   // The time of each test file goes to <run-dir>/test-times.json (tools/test-times.mjs), read from the report the tests
-  // wrote; a runner that knows FACTORY_TEST_REPORT_DIR writes it there. It never changes the step's result.
+  // wrote; a runner that knows FACTORY_TEST_REPORT_DIR writes it there. Then each file gets a size
+  // (tools/test-sizes.mjs). Neither changes the step's result.
   const REPORT_DIR = 'export FACTORY_TEST_REPORT_DIR="{{run.dir}}"';
   // The times of an earlier test step go first, before the command is even detected: a step that ends early (no test
   // command, no report) must not leave them behind as this step's times.
-  const CLEAR_TIMES = 'rm -f "{{run.dir}}/test-times.json"';
-  const TEST_TIMES = 'node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true';
+  const CLEAR_TIMES = 'rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json" "{{run.dir}}/test-activity.json" "{{run.dir}}/test-activity.jsonl"';
+  // Node and pytest tests record what each test file did (tools/test-activity/): env.sh turns the recorders on. It is
+  // sourced only when it is there (a missing sourced file would end a POSIX shell). The lines of an earlier attempt are
+  // cleared before the tests run again (CLEAR_ACTIVITY), so a retry is not counted twice. tools/test-activity.mjs merges them.
+  const ACTIVITY_ON = '[ ! -f "$FACTORY_TOOLS/test-activity/env.sh" ] || . "$FACTORY_TOOLS/test-activity/env.sh"';
+  const CLEAR_ACTIVITY = '[ -z "$FACTORY_TEST_ACTIVITY_FILE" ] || rm -f "$FACTORY_TEST_ACTIVITY_FILE"';
+  const TEST_ACTIVITY = 'FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; ';
+  const TEST_SIZES = 'node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true';
+  const TEST_TIMES = 'node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; ' + TEST_ACTIVITY + TEST_SIZES;
   const testsRunFull = [
     CLEAR_TIMES,
     ADD_NEW,
@@ -978,6 +993,7 @@ write("issue-plan", {
     'if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi',
     'suite="$cmd"',
     REPORT_DIR,
+    ACTIVITY_ON,
     'marker="{{run.dir}}/tests.marker"; touch "$marker"',
     'echo "\\$ $cmd"',
     DOCKER_UP,
@@ -1005,7 +1021,7 @@ write("issue-plan", {
   // A quick command that cannot run (126: not executable, 127: not found) is replaced by the full command.
   const quickFallback = (extra = []) => [
     'if { [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; } && [ -n "$q" ] && [ "$cmd" = "$q" ]; then',
-    '  echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\\$ $cmd"; touch "$marker"',
+    '  echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\\$ $cmd"; touch "$marker"; ' + CLEAR_ACTIVITY,
     ...extra,
     '  ' + DOCKER_UP,
     '  ' + RUN_TESTS,
@@ -1018,7 +1034,7 @@ write("issue-plan", {
   // tests that failed by chance, which `scf flaky` reads. Without it the second run's clean log is all that is left.
   // Not after a hang (any "test-silence:" line): the watchdog has already run the tests a second time.
   const testsOnceMore =
-    'if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; ' + RUN_TESTS + '; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi';
+    'if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; ' + CLEAR_ACTIVITY + '; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; ' + RUN_TESTS + '; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi';
   const testsRunRetry = swap(testsRunFull, RUN_TESTS, RUN_TESTS + "\n" + testsOnceMore);
   // Also: when this exact code (a clean tree) already passed these tests in another run, they are not run
   // again — the tests before a change run on the develop the previous story just tested.
@@ -1029,6 +1045,7 @@ write("issue-plan", {
     'if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi',
     'suite="$cmd"',
     REPORT_DIR,
+    ACTIVITY_ON,
     'marker="{{run.dir}}/tests.marker"; touch "$marker"',
     // tested-v2: only runs that check the tests really ran write here (see TESTED_DIR in src/self-update-tests.ts)
     'passed_dir="{{run.dir}}/../../tested-v2"; key=""; tree=""',
@@ -2062,7 +2079,7 @@ write("issue-plan", {
       HOT_ONLY,
       'dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"',
       'behind() { echo "$1" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: $1"; exit 0; }',
-      'rm -f "{{run.dir}}/develop-behind" "{{run.dir}}/back-red" "{{run.dir}}/back-unresolved"',
+      'rm -f "{{run.dir}}/develop-behind" "{{run.dir}}/back-red" "{{run.dir}}/back-unresolved" "{{run.dir}}/back-tested"',
       '"$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 7000 >/dev/null || behind "$dev stayed locked too long"',
       'git merge --abort >/dev/null 2>&1 || true',
       'git fetch -q origin || behind "cannot fetch from GitHub"',
@@ -2081,6 +2098,9 @@ write("issue-plan", {
     ],
     on_success: "test_back",
   };
+  // The unmerged-path check and the marker scan of finish_merge / finish_back (the text of both steps must not change).
+  const UNMERGED = 'left=$(git diff --name-only --diff-filter=U)';
+  const MARKER_SCAN = 'markers=""; for f in $(git diff --cached --name-only); do [ -f "$f" ] && grep -qE "^(<<<<<<< |>>>>>>> )" "$f" && markers="$markers $f"; done';
   const finishBack = {
     id: "finish_back",
     type: "shell",
@@ -2089,8 +2109,8 @@ write("issue-plan", {
       // The first failure goes back to the agent; the second gives up: develop stays without the fix.
       'fail() { echo "$1"; n=$(($(cat "{{run.dir}}/back-unresolved" 2>/dev/null || echo 0) + 1)); echo "$n" > "{{run.dir}}/back-unresolved"; [ "$n" -le 1 ] && exit 1',
       '  git merge --abort >/dev/null 2>&1; echo "the conflicts could not be resolved" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: the conflicts could not be resolved"; exit 0; }',
-      'left=$(git diff --name-only --diff-filter=U); [ -z "$left" ] || fail "still unresolved: $left"',
-      'markers=""; for f in $(git diff --cached --name-only); do [ -f "$f" ] && grep -qE "^(<<<<<<< |>>>>>>> )" "$f" && markers="$markers $f"; done',
+      UNMERGED + '; [ -z "$left" ] || fail "still unresolved: $left"',
+      MARKER_SCAN,
       '[ -z "$markers" ] || fail "conflict markers left in:$markers"',
       'if git commit -q --no-edit; then ' + SET_STATIC_DUE + '; echo "merge committed after resolving conflicts"; else fail "the merge could not be committed"; fi',
     ].join("\n"),
@@ -2104,7 +2124,22 @@ write("issue-plan", {
     jump_only: true,
     timeout_sec: 3600,
     description: "Hotfix: develop with main merged in must pass the tests before it is pushed",
-    run: STATIC_DUE + "\n" + withFailedFirst(testsRunRetry),
+    run: [
+      'dev="$FACTORY_VAR_DEVELOP_BRANCH"; rm -f "{{run.dir}}/back-tested"',
+      '# Only a clean commit on develop is tested: push_back pushes exactly the commit that passed here.',
+      'untested() { echo "$1 — nothing is tested or pushed; $dev stays without the fix."; echo "$1" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: $1"; exit 0; }',
+      'on=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)',
+      '[ "$on" = "$dev" ] || untested "the workspace is on ${on:-no branch}, not on $dev"',
+      '[ -z "$(git status --porcelain --untracked-files=no)" ] || untested "$dev has changes that are not committed, so the tests would not test a commit"',
+      'btested=$(git rev-parse HEAD)',
+      STATIC_DUE,
+      swap(withFailedFirst(testsRunRetry), '\nexit "$code"',
+        '\n# Recorded only when the tests passed on exactly this commit: HEAD did not move and no tracked file changed meanwhile.' +
+        '\nif [ "$code" -eq 0 ] && [ "$(git rev-parse HEAD)" = "$btested" ] && [ -z "$(git status --porcelain --untracked-files=no)" ]; then printf \'%s\\n\' "$btested" > "{{run.dir}}/back-tested"; fi' +
+        '\nexit "$code"'),
+    ].join("\n"),
+    // The guard cannot use on_failure (red_back counts a red test): it prints DEVELOP_BEHIND and exits 0.
+    routes: [{ if: "^DEVELOP_BEHIND:", goto: "hotfix_done" }],
     on_success: "push_back",
     on_failure: "red_back",
   };
@@ -2132,7 +2167,13 @@ write("issue-plan", {
     run: [
       'dev="$FACTORY_VAR_DEVELOP_BRANCH"',
       'behind() { echo "$1" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: $1"; exit 0; }',
-      'out=$(git push origin "$dev" 2>&1); code=$?; printf \'%s\\n\' "$out"',
+      '# Only the commit that test_back passed is pushed (it is recorded in back-tested); anything else is refused.',
+      'tested=$(cat "{{run.dir}}/back-tested" 2>/dev/null); on=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)',
+      '[ "$on" = "$dev" ] || behind "the workspace is on ${on:-no branch}, not on $dev, so nothing was pushed"',
+      '[ -n "$tested" ] || behind "$dev was not tested after main was merged in, so nothing was pushed"',
+      '[ "$tested" = "$(git rev-parse HEAD)" ] || behind "$dev is not the commit the tests passed on, so nothing was pushed"',
+      '[ -z "$(git status --porcelain --untracked-files=no)" ] || behind "$dev has changes that are not committed, so it is not the tested commit; nothing was pushed"',
+      'out=$(git push origin "$tested:refs/heads/$dev" 2>&1); code=$?; printf \'%s\\n\' "$out"',
       'if [ "$code" -eq 0 ]; then echo "PUSHED: $dev $(git rev-parse --short HEAD)"; exit 0; fi',
       '# GitHub refused the push because of a branch rule: that is not "the branch moved", and merging again cannot help.',
       'if printf \'%s\\n\' "$out" | grep -qE "GH013|GH006|rule violations|through a pull request|protected branch"; then echo "GitHub refused the push: a branch rule of the repository does not let this account push to $dev directly. Let it bypass the rule (Settings → Rules), then retry this step."; exit 1; fi',
@@ -2288,22 +2329,89 @@ write("issue-plan", {
       "Finish with one line per file saying how you resolved it.",
     ].join("\n"),
     // `npm run flows` makes flows/ again from blocks/ (it is not a build or test script, so project_scripts does not cover it).
-    allowed_tools: ["Read", "Edit", "Write", "Glob", "Grep", "Bash(git status*)", "Bash(git diff*)", "Bash(git add*)", "Bash(git log*)", "Bash(git show*)", "Bash(npm run flows)"],
+    allowed_tools: ["Read", "Edit", "Write", "Glob", "Grep", "Bash(git status*)", "Bash(git diff*)", "Bash(git add*)", "Bash(git log*)", "Bash(git show*)", "Bash(npm run flows)", "Bash(npm ci)"],
     on_success: "finish_merge",
+    // An agent that ends without a result (no result event, or out of time) may have finished the work: the work tree decides.
+    on_no_result: "check_merge",
   };
   const finishMerge = {
     id: "finish_merge",
     type: "shell",
     jump_only: true,
     run: [
-      'left=$(git diff --name-only --diff-filter=U); [ -z "$left" ] || { echo "still unresolved:"; echo "$left"; exit 1; }',
-      'markers=""; for f in $(git diff --cached --name-only); do [ -f "$f" ] && grep -qE "^(<<<<<<< |>>>>>>> )" "$f" && markers="$markers $f"; done',
+      UNMERGED + '; [ -z "$left" ] || { echo "still unresolved:"; echo "$left"; exit 1; }',
+      MARKER_SCAN,
       '[ -z "$markers" ] || { echo "conflict markers left in:$markers"; exit 1; }',
       'git commit -q --no-edit && echo "merge committed after resolving conflicts" && ' + SET_STATIC_DUE,
     ].join("\n"),
     on_success: "test_develop",
     on_failure: "resolve_conflicts",
   };
+  // The conflict agent ended without a result (no result event, or out of time; on_no_result): look at the work tree itself.
+  // It passes only when nothing is unmerged, nothing is changed but not staged, the merge result (what is committed: the index
+  // of a pending merge, or the commits since develop-before) holds no conflict marker, and the merge is committed (a pending
+  // merge is committed here). Files are read from git's own output, never split by spaces. The merge is never aborted.
+  const checkTree = (id, mergedRef, next, description) => ({
+    id,
+    type: "shell",
+    jump_only: true,
+    max_visits: 3,
+    description,
+    run: [
+      'dev="$FACTORY_VAR_DEVELOP_BRANCH"; d="{{run.dir}}"',
+      mergedRef,
+      'stop() { echo "$1"; echo "Resolve what is left in the run\'s workspace (git add each file), then resume this run: it checks again."; echo "MERGE_LEFT: $2"; exit 1; }',
+      'git rev-parse -q --verify "$m^{commit}" >/dev/null || stop "the branch to merge ($m) is not known" "no merge to check"',
+      'on=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)',
+      '[ "$on" = "$dev" ] || stop "the workspace is on ${on:-no branch}, not on $dev" "not on $dev"',
+      UNMERGED + ' || stop "cannot read the unmerged files" "git failed"',
+      'git diff --quiet; unstaged=$?',
+      'pending=no; git rev-parse -q --verify MERGE_HEAD >/dev/null && pending=yes',
+      'if [ "$pending" = yes ]; then',
+      '  [ "$(git rev-parse MERGE_HEAD)" = "$(git rev-parse "$m^{commit}")" ] || stop "the merge in progress is not the merge of $m" "another merge is pending"',
+      'else',
+      '  before=$(cat "$d/develop-before" 2>/dev/null)',
+      '  { [ -n "$before" ] && git rev-parse -q --verify "$before^{commit}" >/dev/null; } || stop "no merge is pending, and the commit before the merge is not recorded" "no merge to check"',
+      'fi',
+      '# git grep reads the blobs themselves (the index, or the commits), so no diff rendering can hide a marker: textconv,',
+      '# an external driver and the -diff attribute do not apply. -a: text even where .gitattributes says binary.',
+      '# Only a file that gains a marker counts: a marker already in the base is not this merge.',
+      'pat="^(<<<<<<< |>>>>>>> )"',
+      'if [ "$pending" = yes ]; then now=$(git grep -a -l -E --cached "$pat" 2>/dev/null); s=$?; old=$(git grep -a -l -E "$pat" HEAD 2>/dev/null); o=$?',
+      // A tree search prints "<tree>:<path>": the tree name has no colon, so the first one ends it.
+      'else now=$(git grep -a -l -E "$pat" HEAD 2>/dev/null); s=$?; old=$(git grep -a -l -E "$pat" "$before" 2>/dev/null); o=$?; now=$(printf \'%s\\n\' "$now" | sed \'s/^[^:]*://\'); fi',
+      'old=$(printf \'%s\\n\' "$old" | sed \'s/^[^:]*://\')',
+      '[ "$s" -le 1 ] && [ "$o" -le 1 ] || stop "cannot scan the merge result for conflict markers" "scan failed"',
+      'markers=$(printf "%s\\n" "$now" | while IFS= read -r f; do [ -n "$f" ] && ! printf "%s\\n" "$old" | grep -qxF -- "$f" && echo "$f"; done)',
+      'if [ -n "$left" ] || [ -n "$markers" ] || [ "$unstaged" -ne 0 ]; then',
+      '  [ -z "$left" ] || { echo "still unresolved:"; echo "$left"; }',
+      '  [ -z "$markers" ] || { echo "conflict markers left in:"; echo "$markers"; }',
+      '  [ "$unstaged" -eq 0 ] || { echo "changed but not staged:"; git diff --name-only | head -20; }',
+      '  stop "the merge is not finished" "files with conflicts or markers"',
+      'fi',
+      '[ "$pending" = yes ] || git merge-base --is-ancestor "$m" HEAD || stop "no merge is pending, and $m is not in $dev" "no merge to check"',
+      '# Every successful path schedules the static checks, and the note is written before the commit: a cut-off here is repeated.',
+      SET_STATIC_DUE + ' || stop "cannot note that the static checks are due" "state not written"',
+      'if [ "$pending" = yes ]; then',
+      '  git commit -q --no-edit || stop "the merge could not be committed" "merge not committed"',
+      '  echo "merge committed after the conflict agent ended without a result"',
+      'fi',
+      'echo "MERGE_CHECKED: no conflicts or conflict markers are left and the merge is committed; the tests decide"',
+    ].join("\n"),
+    on_success: next,
+  });
+  const checkMerge = checkTree(
+    "check_merge",
+    'f=$(cat "$d/feature-branch" 2>/dev/null); m="refs/heads/$f"',
+    "test_develop",
+    "The conflict agent ended without a result: check the work tree itself (no unmerged paths, no conflict markers, the merge committed)",
+  );
+  const checkMergeBack = checkTree(
+    "check_merge_back",
+    'm="origin/$FACTORY_VAR_MAIN_BRANCH"',
+    "test_back",
+    "Hotfix: the conflict agent ended without a result: check the work tree itself (no unmerged paths, no conflict markers, the merge committed)",
+  );
   // The full tests run on the merge result BEFORE the run takes its turn at develop, so several stories
   // test side by side and the turn itself is short: if develop did not move meanwhile, merge_develop gives
   // exactly this code, test_develop finds it "already tested", and it is pushed at once. If develop moved,
@@ -2489,7 +2597,7 @@ write("issue-plan", {
   };
   // The hotfix path's copies of the develop merge steps (same prompts, wired to merge_back / test_back).
   const resolveBack = structuredClone(resolveConflicts);
-  Object.assign(resolveBack, { id: "resolve_back", on_success: "finish_back" });
+  Object.assign(resolveBack, { id: "resolve_back", on_success: "finish_back", on_no_result: "check_merge_back" });
   resolveBack.prompt = swap(resolveBack.prompt, "{{steps.merge_develop.output}}", "{{steps.merge_back.output}}");
   resolveBack.prompt = swap(resolveBack.prompt, "The merge has conflicts", "This was a hotfix: it is already on main, and main is now merged into develop. The merge has conflicts");
   // The hotfix path keeps the develop lock through its fixes: the fix is already on main, and what fails is main merged
@@ -2793,6 +2901,7 @@ write("issue-plan", {
     mergeDevelop,
     resolveConflicts,
     finishMerge,
+    checkMerge,
     testDevelop,
     redDevelop,
     fixDevelop,
@@ -2801,7 +2910,7 @@ write("issue-plan", {
     waitLocalTree,
     waitQuietDevelop,
     mergeMain, testMain, redMain, pushMain,
-    mergeBack, resolveBack, finishBack, testBack, redBack, fixBack, commitBackFix, pushBack, hotfixDone,
+    mergeBack, resolveBack, finishBack, checkMergeBack, testBack, redBack, fixBack, commitBackFix, pushBack, hotfixDone,
     gitflowReport,
     byId("baseline_failed"),
   ];
@@ -2863,6 +2972,7 @@ write("issue-plan", {
       risk_threshold: "75", review_plan_label: "Factory_review_plan", auto_split_max_risk: "50", split_family_gate: "ask", trigger_label: "",
       max_files: "15", max_code_lines: "800", delete_merged_branches: "yes", close_when_merged: "yes",
       revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", static_check_cmd: "auto", flow_check: "yes", quick_test_cmd: "", agent_quick_tests: "yes", test_slots: "2", test_silence_minutes: "20",
+      test_sizes: "yes", test_activity: "yes", test_size_rules: "",
       hotfix_labels: "bug", hotfix_prefix: "hotfix/",
       test_rules: "yes", test_file_budget_sec: "20", propose_testing_doc: "yes",
     },
@@ -2966,6 +3076,12 @@ const CHECK_SLOW_LINE = '  [ -n "$slow" ] && echo "\\$ $slow → $snote (slow te
 const RB_LOCK =
   '"$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @release-build --wait-sec 3000 >/dev/null || { echo "another release-build run of this repository holds the lock — resume this run when it is done"; exit 1; }\n';
 
+// The number of the open pull request develop → main (empty when none). Needs dev and main.
+const OPEN_RELEASE_PR = [
+  'pr=$(node "$FACTORY_TOOLS/story" pr-list --head "$dev" --base "$main" \\',
+  '  | node -e \'let d="";process.stdin.on("data",(c)=>(d+=c)).on("end",()=>{const p=JSON.parse(d||"[]").find((x)=>x.headRefName===process.argv[1]&&x.state==="OPEN");process.stdout.write(p?String(p.number):"")})\' "$dev")',
+].join("\n");
+
 // ── release-daily: develop → main once a day (gitflow) ──
 write("release-daily", {
   title: "Daily release pull request develop → main (gitflow)",
@@ -2977,6 +3093,7 @@ write("release-daily", {
     "                                └─ full tests (skipped when this exact code already passed them: reuse_test_results) + build on develop (limit verify_timeout_min, 180 min; the slot wait does not count)",
     "                                   (the tests never run without a test slot: none after 90 min → postponed to the next daily run → end)",
     "                                   → slow tests (T4, slow_test_cmd) when set and all passed, within the same time limit; a failure blocks the release",
+    "                                   → update rehearsal (rehearsal_cmd) when set and the checks passed; a failure stops the release (no pull request; an open one becomes a draft)",
     "                                   → open / update the PR develop → main",
     "                                   (lists and closes the merged issues; draft while red or not finished in time) → comment the checks",
     "                                   → handoff (check the contract, then ready or draft)",
@@ -2988,7 +3105,7 @@ write("release-daily", {
   description: "Once a day: full tests and build on develop, then one pull request develop → main that closes the merged issues",
   workspace: "empty",
   defaults: { timeout_sec: 3600 },
-  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2" },
+  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", rehearsal_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2" },
   steps: [
     clone,
     {
@@ -3093,6 +3210,63 @@ write("release-daily", {
       routes: [{ if: "^POSTPONED:", goto: "end" }],
     },
     {
+      id: "rehearsal",
+      type: "shell",
+      description: "The update rehearsal (rehearsal_cmd) after green checks; a failure stops the release",
+      timeout_sec: 68400, // 6 h slot wait + 12 h largest limit + 1 h
+      routes: [
+        { if: "^POSTPONED:", goto: "end" },
+        { if: "^REHEARSAL: failed\\s*$", goto: "rehearsal_failed" },
+      ],
+      // The command comes only from $FACTORY_VAR_REHEARSAL_CMD and is never printed. The log is read only through
+      // failing-tests.mjs, which prefixes every line, so no line of it can route.
+      run: [
+        'r="$FACTORY_VAR_REHEARSAL_CMD"',
+        'case "$r" in ""|off|no|none) echo "update rehearsal: off (rehearsal_cmd is empty) — the release goes on as before"; exit 0 ;; esac',
+        'if printf \'%s\\n\' "$FACTORY_OUT_VERIFY" | grep -q "^CHECKS: no"; then echo "update rehearsal: not run (the checks failed, so the pull request is a draft anyway)"; exit 0; fi',
+        'export FACTORY_TEST_SLOT_WAIT_SEC="${FACTORY_TEST_SLOT_WAIT_SEC:-5400}"',
+        'export FACTORY_TEST_SLOT_STRICT=1',
+        'case "$FACTORY_VAR_TEST_SLOTS" in ""|*[!0-9]*|*[1-9]*) ;; *) export FACTORY_VAR_TEST_SLOTS=2; echo "test_slots 0: the update rehearsal still takes a test slot — using 2" ;; esac',
+        CHECK_LIMIT,
+        'd="{{run.dir}}/rehearsal"; mkdir -p "$d"; rm -f "$d/tests.started"; : > "$d/tests.log"; touch "$d/tests.marker"',
+        'FACTORY_TEST_SLOT_LIMIT_SEC="$limit" FACTORY_TEST_SLOT_STARTED_FILE="$d/tests.started" FACTORY_TEST_SLOT_TRACK_FILE="$track" "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$r" > "$d/tests.log" 2>&1; code=$?',
+        'last=$(tail -n 1 "$d/tests.log")',
+        'if [ "$code" -eq 75 ] && [ ! -s "$d/tests.started" ] && printf \'%s\\n\' "$last" | grep -q "^test-slot: .* — not running$"; then',
+        '  n=$(printf \'%s\\n\' "$last" | sed -n \'s/.*no free .*slot after \\([0-9][0-9]*\\) s.*/\\1/p\')',
+        '  echo "waited $(fmt "${n:-0}") for a test slot"',
+        '  why=$(printf \'%s\\n\' "$last" | sed -e \'s/^test-slot: //\' -e \'s/ and FACTORY_TEST_SLOT_STRICT is set//\' -e \'s/ — not running$//\')',
+        '  echo "POSTPONED: the update rehearsal did not start — $why. No pull request is changed; the next daily check tries again."',
+        '  exit 0',
+        'fi',
+        'if [ -s "$d/tests.started" ]; then n=$(sed -n \'s/^test-slot: got a slot after \\([0-9][0-9]*\\) s$/\\1/p\' "$d/tests.log" | head -n 1); echo "waited $(fmt "${n:-0}") for a test slot"; fi',
+        'if [ "$code" -eq 0 ]; then echo "update rehearsal: passed"; echo "REHEARSAL: passed"; exit 0; fi',
+        'flag=""',
+        'if [ "$code" -eq 124 ] && tail -n 1 "$d/tests.log" | grep -q "^test-slot: stopped after "; then echo "update rehearsal: stopped at the time limit of $(fmt "$limit") (verify_timeout_min)"; flag=--unfinished; else echo "update rehearsal: FAILED (exit $code)"; fi',
+        'node "$FACTORY_TOOLS/failing-tests.mjs" summary "$d/tests.marker" "$d" $flag || true',
+        'echo "REHEARSAL: failed"',
+      ].join("\n"),
+    },
+    {
+      id: "rehearsal_failed",
+      type: "shell",
+      repo_access: true,
+      jump_only: true,
+      timeout_sec: 1800,
+      description: "The update rehearsal failed: stop the release, and make an open release pull request a draft",
+      run: [
+        'dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"',
+        'printf \'%s\\n\' "$FACTORY_OUT_REHEARSAL" | grep \'^| \' || true',
+        'case "$FACTORY_VAR_GITHUB_REPO" in local:*) ;; *)',
+        OPEN_RELEASE_PR,
+        '  if [ -n "$pr" ]; then',
+        '    if node "$FACTORY_TOOLS/story" pr-ready "$pr" --undo >/dev/null 2>&1; then echo "the open release pull request #$pr is now a draft"; else echo "could not mark the open release pull request #$pr as a draft"; fi',
+        '  fi ;;',
+        'esac',
+        'echo "The update rehearsal failed, so the release stopped: no pull request was opened or made ready. Fix it on $dev; the next daily check runs it again."',
+        'exit 1',
+      ].join("\n"),
+    },
+    {
       id: "release_pr",
       type: "shell",
       repo_access: true,
@@ -3109,8 +3283,7 @@ write("release-daily", {
         'title="Release $day: $(for n in $nums; do printf \'#%s \' "$n"; done | sed \'s/ $//; s/ /, /g\')"',
         'if printf \'%s\\n\' "$FACTORY_OUT_VERIFY" | grep -q "^CHECKS: no"; then ok=no; first="$FACTORY_FIRST_DRAFT"; else ok=yes; first="$FACTORY_FIRST_MERGE_RELEASE"; fi',
         'created=""; draft=""; if [ "$ok" = no ]; then draft=--draft; fi',
-        'pr=$(node "$FACTORY_TOOLS/story" pr-list --head "$dev" --base "$main" \\',
-        '  | node -e \'let d="";process.stdin.on("data",(c)=>(d+=c)).on("end",()=>{const p=JSON.parse(d||"[]").find((x)=>x.headRefName===process.argv[1]&&x.state==="OPEN");process.stdout.write(p?String(p.number):"")})\' "$dev")',
+        OPEN_RELEASE_PR,
         'if [ -n "$pr" ]; then node "$FACTORY_TOOLS/story" pr-edit "$pr" --title "$title" <"{{run.dir}}/pr.md" >/dev/null',
         'else pr=$(node "$FACTORY_TOOLS/story" pr-open --base "$main" --head "$dev" --title "$title" $draft <"{{run.dir}}/pr.md" | tail -1); pr=${pr##*/}; created=yes; fi',
         'case "$pr" in \'\'|*[!0-9]*) ;; *) node "$FACTORY_TOOLS/pr-output" "{{run.dir}}" "https://github.com/$FACTORY_VAR_GITHUB_REPO/pull/$pr" || true;; esac',

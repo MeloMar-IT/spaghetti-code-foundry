@@ -268,10 +268,10 @@ export class WatcherManager {
     });
   }
 
-  /** The bug story of a self-update whose tests failed for good; it needs no monitor. Goes to `report_to`, else to the self-update's repository. */
-  async updateStory(state: UpdateState): Promise<UpdateStoryResult> {
+  /** The bug story of a self-update whose tests failed for good; it needs no monitor. Goes to `storyTo` (a local project; only the starter's environment gives it), else `report_to`, else to the self-update's repository. */
+  async updateStory(state: UpdateState, storyTo?: string): Promise<UpdateStoryResult> {
     const cfg = this.o.config();
-    const target = cfg.monitor.report_to ?? cfg.self_update.repo;
+    const target = (storyTo && isLocalRepoName(storyTo) ? storyTo : undefined) ?? cfg.monitor.report_to ?? cfg.self_update.repo;
     if (!target) return { ok: false, code: "no_target" };
     const reporter = this.makeReporter("self-update", (m) => this.monitorAct(m), target);
     // The own repository as the inferred target: its record's sign-in, as for the monitor.

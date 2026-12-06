@@ -359,6 +359,28 @@ export function testValuesRepair(r: { stepId: string; ok: boolean; output: strin
 }
 
 /**
+ * The entry for the check after a conflict agent that ended without a result (`check_merge`, `check_merge_back`): a pass
+ * (MERGE_CHECKED) is done, a stop with files left (MERGE_LEFT) is failed. The text holds no file names.
+ */
+export function conflictTreeRepair(r: { stepId: string; ok: boolean; output: string; runId: string; visit: number; at: string; vars: Record<string, string> }): RepairInput | undefined {
+  if (r.stepId !== "check_merge" && r.stepId !== "check_merge_back") return undefined;
+  const clean = r.ok && /^MERGE_CHECKED:/m.test(r.output);
+  const left = !r.ok && /^MERGE_LEFT:/m.test(r.output);
+  if (!clean && !left) return undefined;
+  const issue = r.vars.issue ? ` (#${r.vars.issue})` : "";
+  return {
+    repair: clean ? "conflict-tree-clean" : "conflict-tree-left",
+    what: clean
+      ? `the conflict agent ended without a result; the merge${issue} was clean, is committed and goes to the tests`
+      : `the conflict agent ended without a result and conflicts are left${issue}; the run stopped`,
+    where: r.vars.github_repo || HERE,
+    result: clean ? "done" : "failed",
+    key: `conflict-tree|${r.runId}|${r.stepId}|${r.visit}|${r.at}`,
+    subject: `conflict-tree|${r.vars.github_repo || HERE}|${r.vars.issue || r.runId}`,
+  };
+}
+
+/**
  * The entry for a gitflow run that lost the race for develop: a `wait_quiet_develop` that stopped the run is failed; a
  * later `push_develop` that landed the work is done (it prints DEVELOP_LANDED only after such a stop).
  */

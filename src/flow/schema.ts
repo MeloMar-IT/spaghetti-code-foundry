@@ -173,6 +173,8 @@ export const ClaudeStepSchema = z
     ...baseStep,
     type: z.literal("claude"),
     prompt: z.string().min(1),
+    /** Where to go when the agent ends without a result (no result event, or out of time); other failures follow on_failure. */
+    on_no_result: z.string().optional(),
     /** Model spec: sonnet · codex · codex:gpt-5 · ollama:qwen3-coder · codex:ollama:gpt-oss:20b */
     model: z.string().optional(),
     /** claude (Claude Code, default) or codex (OpenAI Codex CLI). */
@@ -333,6 +335,7 @@ export function checkStepRefs(steps: AnyStep[], known: Set<string>, addIssue: (p
     };
     target(s.on_success, ["on_success"]);
     target(s.on_failure, ["on_failure"]);
+    if (s.type === "claude") target(s.on_no_result, ["on_no_result"]);
     s.routes?.forEach((r, j) => {
       target(r.goto, ["routes", j, "goto"]);
       try {

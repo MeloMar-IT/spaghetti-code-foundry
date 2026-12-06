@@ -42,7 +42,7 @@ describe("self-update: install and build are tried again", () => {
     const v2 = f.publish({ "install.sh": failsUntil(marker) });
     const t = updater(f, { now: () => clock });
     await t.u.tick(true);
-    expect(f.state().retry).toEqual({ commit: v2, tries: 1, at: new Date(start).toISOString(), stage: "install", mixed: true });
+    expect(f.state().retry).toEqual({ commit: v2, tries: 1, at: new Date(start).toISOString(), stage: "install", mixed: true, history: [{ stage: "install" }] });
     expect(f.state().failed).toBeUndefined();
     expect(f.state().tested).toBeUndefined();
     expect(t.drained).toBe(0);
@@ -104,7 +104,7 @@ describe("self-update: the worktree set-up is tried again", () => {
     hook(f, `[ -e "${marker}" ] && exit 0\necho "disk full" >&2\nexit 1\n`);
     const t = updater(f, { now: () => clock });
     await t.u.tick(true);
-    expect(f.state().retry).toEqual({ commit: v2, tries: 1, at: new Date(start).toISOString(), stage: "setup", mixed: true });
+    expect(f.state().retry).toEqual({ commit: v2, tries: 1, at: new Date(start).toISOString(), stage: "setup", mixed: true, history: [{ stage: "setup" }] });
     expect(f.state().failed).toBeUndefined();
     expect(t.u.view().update?.text).toBe(waiting(v2, "the folder to build it in could not be set up (try 1 of 3). It is tried again in about 20 minutes."));
     expect(t.logs.find((l) => l.includes("failed at set-up (try 1 of 3)"))).toContain("disk full");
@@ -210,7 +210,9 @@ describe("self-update: tries that fail at different stages", () => {
     await t.u.tick(true);
     expect(f.state().failed).toMatchObject({ commit: sha, stage: "test", tries: 3, mixed: true, tests: ["tests/a.test.ts > adds numbers"] });
     expect(f.state().retry).toBeUndefined();
-    expect(t.u.view().update?.text).toBe(waiting(sha, `its tests failed (try 3 of 3); failing tests: tests/a.test.ts > adds numbers. ${NEWER}`));
+    // two tries failed before the tests and one in them: that looks like a busy machine, so it is tried again later (#1015)
+    expect(f.state().failed?.load).toBe(true);
+    expect(t.u.view().update?.text).toBe(waiting(sha, "its tests failed (try 3 of 3); failing tests: tests/a.test.ts > adds numbers. It looked like a busy machine, so the Foundry tries it again by itself in about 1 hour."));
     await t.u.tick(true);
     expect(building(t.logs)).toHaveLength(3);
   });
