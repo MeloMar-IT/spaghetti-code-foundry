@@ -77,6 +77,12 @@ describe("confirmStart: retries", () => {
     expect(c.logs.filter((l) => l.includes("asking again"))).toHaveLength(1);
   });
 
+  it("clears the schedule of an automatic retry (#1015)", async () => {
+    saveUpdateState({ pending: install(), later: { commit: head, since: "2026-01-01T00:00:00.000Z", rounds: 1 } }, file);
+    expect(await confirm([true]).done).toBe(true);
+    expect(state().later).toBeUndefined();
+  });
+
   it("gives up after the window and leaves the install unconfirmed", async () => {
     save();
     const c = confirm([false], { untilMs: 1_000 });

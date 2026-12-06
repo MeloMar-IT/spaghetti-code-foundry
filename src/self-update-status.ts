@@ -23,7 +23,7 @@ export type UpdateStage =
   | { kind: "tested"; commit: string; since: string; runs?: string[] }
   | { kind: "retry"; commit: string; tries: number; of: number; nextAt: string }
   | { kind: "restarting"; since: string; commit?: string }
-  | { kind: "blocked"; reason: BlockedReason; commit?: string; failed?: { commit: string; stage: FailStage; tries?: number; back?: string } }
+  | { kind: "blocked"; reason: BlockedReason; commit?: string; nextAt?: string; failed?: { commit: string; stage: FailStage; tries?: number; back?: string } }
   | { kind: "off" };
 
 /** A stage without the time the tracker adds; a known `since` may be given. */
