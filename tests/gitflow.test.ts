@@ -391,8 +391,8 @@ describe("gitflow pipeline", () => {
     const step = loadFlow("issue-gitflow", gh.tmp).flow.steps.find((x) => x.id === "resolve_conflicts");
     if (step?.type !== "claude") throw new Error("resolve_conflicts is not a claude step");
     expect(step.allowed_tools).toContain("Bash(npm run flows)");
-    // Only that one script: no other script, no interpreter, no sed.
-    expect(step.allowed_tools!.filter((t) => t.startsWith("Bash(") && !t.startsWith("Bash(git "))).toEqual(["Bash(npm run flows)"]);
+    // Only these two commands (making the flows, and installing what the lock file names): no other script, no interpreter, no sed.
+    expect(step.allowed_tools!.filter((t) => t.startsWith("Bash(") && !t.startsWith("Bash(git "))).toEqual(["Bash(npm run flows)", "Bash(npm ci)"]);
     expect(step.prompt).toContain("npm run flows");
     expect(step.prompt).toContain("npm test -- <file>");
   });
