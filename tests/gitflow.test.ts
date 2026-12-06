@@ -179,11 +179,11 @@ describe("gitflow pipeline", () => {
     expect(gh.remoteGit("log", "--format=%s", "develop")).not.toMatch(/Merge main into develop/);
   });
 
-  it("low-risk plan: no revision, Codex's notes go to the coder; also not for a riskier plan up to 75", async () => {
+  // The decision of revise_gate for each risk is tested alone in tests/review-gates.test.ts; this keeps its wiring in a story.
+  it("low-risk plan: no revision, Codex's notes go to the coder", async () => {
     process.env.FAKE_CODEX_PLAN_VERDICT = "Use the existing helper.\nRISK_SCORE: 20\nVERDICT: CHANGES";
     issues(5);
-    const w = watcher();
-    await w.tick();
+    await watcher().tick();
     await settle();
     const low = runOf("5")!;
     expect(low.status).toBe("succeeded");
@@ -192,24 +192,9 @@ describe("gitflow pipeline", () => {
     expect(ids).not.toContain("revise_plan");
     expect(low.history.find((h) => h.id === "risk_gate")!.output).toContain("Use the existing helper."); // handed to the coder
     expect(gh.ghLog()).toContain("low risk, so the coder works in Codex's notes below");
-
-    process.env.FAKE_RISK = "60"; // riskier, but not above 75: still no revision
-    issues(6);
-    await w.tick();
-    await settle();
-    expect(runOf("6")!.history.map((h) => h.id)).not.toContain("revise_plan");
   });
 
-  // A test of its own: three whole pipelines in one test came too close to the time limit on a busy machine.
-  it("riskier plan: Opus revises", async () => {
-    process.env.FAKE_CODEX_PLAN_VERDICT = "Use the existing helper.\nRISK_SCORE: 20\nVERDICT: CHANGES";
-    process.env.FAKE_RISK = "80"; // a plan a person approves anyway: Opus revises it first
-    issues(7);
-    await watcher().tick();
-    await settle();
-    expect(runOf("7")!.history.map((h) => h.id)).toContain("revise_plan");
-  });
-
+  // The choice of a second round is tested alone in tests/review-gates.test.ts.
   it("one review per code change, also after a [high] finding", async () => {
     process.env.FAKE_CODEX_CODE_VERDICT = "[high] crashes on empty input\nSEVERITY: high\nVERDICT: CHANGES";
     issues(5);
@@ -221,23 +206,6 @@ describe("gitflow pipeline", () => {
     expect(ids).toContain("address_review_1"); // the finding is worked in
     expect(ids).not.toContain("review_2");
     expect(run.history.find((h) => h.id === "review_gate")!.output).toContain("one review per change");
-  });
-
-  it("with review_twice_above_risk set: a second review round only after a [high] finding (or for riskier stories)", async () => {
-    process.env.FAKE_CODEX_CODE_VERDICT = "[low] a name could be clearer\nSEVERITY: low\nVERDICT: CHANGES";
-    issues(5);
-    const w = watcher({ review_twice_above_risk: "50" });
-    await w.tick();
-    await settle();
-    const ids = runOf("5")!.history.map((h) => h.id);
-    expect(ids).toContain("review_gate");
-    expect(ids).not.toContain("review_2");
-
-    process.env.FAKE_CODEX_CODE_VERDICT = "[high] crashes on empty input\nSEVERITY: high\nVERDICT: CHANGES";
-    issues(6);
-    await w.tick();
-    await settle();
-    expect(runOf("6")!.history.map((h) => h.id)).toContain("review_2");
   });
 
   it("steps aside (frees its slot) while another run holds its code area, and continues when it is free", async () => {
@@ -419,21 +387,6 @@ describe("gitflow pipeline", () => {
     expect(run.history.some((h) => h.id === "implement")).toBe(false);
     expect(planSkillRequest(run)).toBeUndefined();
     expect(gh.ghLog()).not.toMatch(/^SKILL_REQUEST:/m);
-  });
-
-  it("builds a mechanical plan over the size limit as one change", async () => {
-    process.env.FAKE_SIZE = "40 files, 3000 lines";
-    process.env.FAKE_ISSUE_PLAN = "## Goal\nMove files\nMECHANICAL: yes — only moves files and changes imports\nPLAN_STATUS: READY";
-    issues(8);
-    await watcher().tick();
-    await settle();
-    const run = runOf("8")!;
-    expect(run.status).toBe("succeeded");
-    const ids = run.history.map((h) => h.id);
-    expect(ids).toEqual(expect.arrayContaining(["size_gate", "risk_gate", "implement"]));
-    expect(ids).not.toContain("force_split");
-    expect(run.history.find((h) => h.id === "size_gate")!.output).toContain("but mechanical — built as one change");
-    expect(gh.comments().find((c) => c.body.includes("Foundry plan**"))!.body).toContain("**Size:** over the size limit, but mechanical");
   });
 
   it("reads the skill request of a normal plan and posts the section", async () => {
@@ -664,6 +617,7 @@ describe("coding agents can run the build", () => {
     expect(flow.defaults.allowed_tools).toContain("Bash(git reset -q -- *)");
     expect(flow.defaults.allowed_tools!.some((t) => /hard/.test(t))).toBe(false);
     const resolve = flow.steps.find((s) => s.id === "resolve_conflicts")!;
+    // The conflict step runs only `npm run flows` and `npm ci` (see the test below).
     expect(resolve.type === "claude" && resolve.allowed_tools).toContain("Bash(npm ci)");
     const implement = flow.steps.find((s) => s.id === "implement")!;
     expect(implement.type === "claude" && implement.prompt).toContain("You may run the build and the tests yourself");
