@@ -43,6 +43,8 @@ defaults:
     - Bash(git diff*)
     - Bash(git log*)
     - Bash(git show*)
+    - Bash(git reset -q -- *)
+    - Bash(git reset HEAD -- *)
     - Bash(ls*)
     - Bash(find *)
     - Bash(grep *)
@@ -974,7 +976,7 @@ steps:
       === What the coding agents may run ===
       The steps that write the code may use only this (from their permission rules):
       - Tools: `Read`, `Edit`, `Write`, `Glob`, `Grep`
-      - Build and test tools: `./gradlew`, `gradle`, `./mvnw`, `mvn`, `npm`, `npx`, `yarn`, `pnpm`, `pytest`, `python3 -m pytest`, `python -m pytest`, `go test`, `go build`, `go vet`, `cargo`, `make`
+      - Build and test tools: `./gradlew`, `gradle`, `./mvnw`, `mvn`, `npm`, `npx`, `yarn`, `pnpm`, `pytest`, `python3 -m pytest`, `python -m pytest`, `go test`, `go build`, `go vet`, `cargo`, `make`, `git reset -q --`, `git reset HEAD --`
       - Read-only checks: `git status`, `git diff`, `git log`, `git show`, `ls`, `find`, `grep`, `cat`, `head`, `tail`, `wc`
       - Command sets of the code steps: `images` (the installed image tools magick, sips, cwebp, dwebp, pngquant and qlmanage -t, inside the checkout only); `project_scripts` (the repository's own build and test scripts: the build and test scripts of the root package.json, with npm, pnpm or yarn); `read_only` (read-only git and gh checks: git log, show, diff, status and rev-parse, git ls-remote origin, git branch -r, and gh run list, run view, pr view, issue view and api (GET only, only when gh is installed, and with no GitHub sign-in))
       They may never do this:

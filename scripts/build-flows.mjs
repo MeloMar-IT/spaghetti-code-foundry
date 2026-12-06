@@ -395,6 +395,8 @@ const CODING_TOOLS = [
   "Bash(pytest*)", "Bash(python3 -m pytest*)", "Bash(python -m pytest*)",
   "Bash(go test*)", "Bash(go build*)", "Bash(go vet*)", "Bash(cargo *)", "Bash(make *)",
   "Bash(git status*)", "Bash(git diff*)", "Bash(git log*)", "Bash(git show*)",
+  // Un-stage files only (never `git reset --hard`): e.g. test output the agent did not mean to add.
+  "Bash(git reset -q -- *)", "Bash(git reset HEAD -- *)",
   "Bash(ls*)", "Bash(find *)", "Bash(grep *)", "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(wc *)",
 ];
 
@@ -2313,7 +2315,7 @@ write("issue-plan", {
       "Finish with one line per file saying how you resolved it.",
     ].join("\n"),
     // `npm run flows` makes flows/ again from blocks/ (it is not a build or test script, so project_scripts does not cover it).
-    allowed_tools: ["Read", "Edit", "Write", "Glob", "Grep", "Bash(git status*)", "Bash(git diff*)", "Bash(git add*)", "Bash(git log*)", "Bash(git show*)", "Bash(npm run flows)"],
+    allowed_tools: ["Read", "Edit", "Write", "Glob", "Grep", "Bash(git status*)", "Bash(git diff*)", "Bash(git add*)", "Bash(git log*)", "Bash(git show*)", "Bash(npm run flows)", "Bash(npm ci)"],
     on_success: "finish_merge",
     // An agent that ends without a result (no result event, or out of time) may have finished the work: the work tree decides.
     on_no_result: "check_merge",
