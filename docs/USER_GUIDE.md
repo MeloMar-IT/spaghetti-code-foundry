@@ -1325,7 +1325,7 @@ Every release tag the Foundry makes follows one naming scheme, so tags are predi
 
 - **Default.** `release-{date}`, where `{date}` is the day in the watcher's time zone (`YYYY-MM-DD`): `release-2026-12-02`. A second release on the same day gets `release-2026-12-02-2`, then `-3`, and so on.
 - **A taken name is never reused, moved or deleted.** The next free `-N` is picked, so an old tag stays where it is.
-- **`release_tag` setting** (per repository, a local project for now; **Settings → Release tag**). The pattern may use `{date}` and `{n}` (each at most once). With `{n}`, the number is put where you write it; without it, the second and later names get `-2`, `-3`. Without the setting, the default applies.
+- **`release_tag` setting** (per repository, for local projects and GitHub repositories, used by the release watcher and by hotfixes; **Settings → Release tag**). The pattern may use `{date}` and `{n}` (each at most once). With `{n}`, the number is put where you write it; without it, the second and later names get `-2`, `-3`. Without the setting, the default applies.
 - **Refused on save:** a pattern longer than 60 characters, control characters, any other `{…}` text, a name that is not a valid git tag name, `HEAD`, and any name that starts with `v` followed by a version (`v1.2.3`-like, which the glob `v*.*.*` matches).
 
 Examples: `release-{date}` gives `release-2026-12-02`; `rel-{date}-{n}` gives `rel-2026-12-02-1`, `rel-2026-12-02-2`.
@@ -1341,6 +1341,14 @@ A schedule watcher of a GitHub repository tags releases by itself. On each check
 - **Time limit.** One check spends at most 2 minutes on tags. The rest waits for the next check.
 - **A refused tag.** If GitHub refuses to create a tag (no rights, a ruleset that blocks tags, or HTTP 401, 403, 404 or 422), the release pull request gets one comment that says the commit has no release tag, and the watcher's activity says so too. The check goes on, and the same commit is not tried again. Create the tag by hand if you need it. Rate limits are retried later and are not treated as a refusal.
 - **Window.** Only the newest 5000 merged pull requests are looked at. The activity says so when there are more.
+
+#### Tags on hotfixes
+
+A hotfix goes to `main` without a release pull request, so its own step, `tag_hotfix`, tags it after the fix is on `main`.
+
+- **Which commit.** The fix commit that is on `main`, with an annotated tag. The name follows the scheme above and the repository's `release_tag` setting. The day is today in the flow's `timezone` variable, else this machine's time zone.
+- **Existing tags stay.** A tag is never moved or deleted. A taken name gets the next `-N`. A commit that already has a release tag (from the watcher or by hand) is not tagged again, and the watcher does not tag a commit that a hotfix tagged.
+- **A refused tag.** If GitHub refuses the tag (no rights, a ruleset), the step says `TAG_FAILED` with the reason, the comment on the issue says the fix has no release tag, and the run still ends well. The fix stays on `main`. Create the tag by hand if you need it.
 
 ### Commits for story changes
 
@@ -5281,7 +5289,7 @@ flowchart LR
   - After the reviews the Foundry merges it into `main` (no fast-forward), **runs the tests on the
     merge result and pushes `main` only when they pass.** If `main` moved meanwhile, it merges and
     tests again. The issue is closed as soon as the fix is on `main`; it does not wait for the
-    release. No pull request, no tag.
+    release. No pull request. The fix commit gets a release tag ([Release tag names](#release-tag-names)); if GitHub refuses the tag, the comment says so and the fix stays on `main`.
   - Then `main` goes into `develop` (conflicts are resolved by an agent and tested, like for a
     feature), so the release has no conflicts from hotfixes. Its tests must pass before `develop` is
     pushed, and only the commit that passed is pushed. The merged `hotfix/…` branch is
@@ -5290,7 +5298,7 @@ flowchart LR
   - A hotfix is never split by itself, and a plan above the risk threshold still waits for you.
   - The comment on the issue says: fixed on `main` (with the commit), merged into `develop`, and
     whether the running Foundry already has the fix (only when the issue belongs to the Foundry's
-    own repository).
+    own repository). It also names the release tag of the fix, or warns that the fix has no tag and why.
 
 ```mermaid
 flowchart LR
