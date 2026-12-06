@@ -169,6 +169,7 @@ describe("next-step records, one per kind", () => {
     ["dependency", { ...data, blockers: [{ issue: 3 }] }, "Another story", "Nothing — it continues by itself", ISSUE],
     ["one_at_a_time", { ...data, blockingRun: "r0" }, "Another story", "Nothing — it continues by itself", "#/runs/r0"],
     ["bug_first", data, "Another story", "Nothing — it continues by itself", ISSUE],
+    ["budget_first", data, "Another story", "Nothing — it continues by itself", ISSUE],
     ["area_lock", { areaWait: { runId: "r0", areas: "src" } }, "Another story", "Nothing — it continues by itself", "#/runs/r0"],
     ["usage_limit", data, "A time limit", "Nothing — it continues by itself", ISSUE],
     ["daily_budget", data, "A time limit", "Nothing — it continues by itself", ISSUE],
@@ -385,7 +386,7 @@ describe("next-step records, one per kind", () => {
   });
 
   it("has a kind in the table for every kind", () => {
-    expect(new Set(cases.map((c) => c[0])).size).toBe(32);
+    expect(new Set(cases.map((c) => c[0])).size).toBe(33);
   });
 
   it("words a late schedule run by its reason", () => {

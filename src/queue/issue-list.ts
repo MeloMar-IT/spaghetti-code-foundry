@@ -94,6 +94,17 @@ const PARENT_LINE = /^[ \t]*(?:\*\*)?Parent:(?:\*\*)?[ \t]*#([1-9]\d*)\b/im;
 export const PART_OF_LINE = /^[ \t]*Part(?:[ \t]+\d+[ \t]+of[ \t]+\d+)?[ \t]+of[ \t]+#([1-9]\d*)\b/im;
 export const EPIC_LABEL = "epic";
 
+/** The epic a story names (`**Epic:** #N`, `Parent: #N` or `Part of #N`), without the lines in code fences; undefined when it names none. */
+export function epicOf(issue: { number: number; body?: string | null }): number | undefined {
+  const text = plainLines(issue.body ?? "").join("\n");
+  const valid = validFor(issue.number);
+  for (const re of [EPIC_LINE, PARENT_LINE, PART_OF_LINE]) {
+    const m = re.exec(text);
+    if (m && valid(Number(m[1]))) return Number(m[1]);
+  }
+  return undefined;
+}
+
 /** The stories an issue body lists (the same rule as `toRecord`), sorted. */
 export function storiesIn(body: string, number: number): number[] {
   return storiesOf(plainLines(body ?? ""), validFor(number));

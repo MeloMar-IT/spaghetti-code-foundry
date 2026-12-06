@@ -1,0 +1,223 @@
+// The error budget changes what is built first (#1032): unit tests of the pure rules, the record and the override route. No server, no git, no child process.
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Readable } from "node:stream";
+import { afterEach, describe, expect, it } from "vitest";
+import type { RunSummary } from "../src/engine/state.js";
+import { auditPath } from "../src/auth/audit.js";
+import { backText, budgetOf, holdsFeature, inputForRepo, isReliabilityWork, noticeText, reliabilityEpics, spentFor, spentTargets } from "../src/reliability/budget.js";
+import { backLines, readBudgetFile, setOverride, settleBudget } from "../src/reliability/budget-record.js";
+import { DEFAULT_SETTINGS, computeReliability, type ReliabilityInput } from "../src/reliability/targets.js";
+import { reliabilityRoutes } from "../src/server/api-reliability.js";
+import { epicOf } from "../src/queue/issue-list.js";
+
+const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
+const NOW = new Date("2026-12-06T12:00:00.000Z");
+const ago = (ms: number) => new Date(NOW.getTime() - ms).toISOString();
+const SELF = "o/foundry";
+
+const empty = (): ReliabilityInput => ({ now: NOW, runs: [], facts: new Map(), releases: [], incidents: [], findings: [], up: { version: 1, days: {} } });
+/** A red branch incident of `repo` that started `since` ms ago (and ended `end` ms ago, or is open): its bad time starts one hour after it started. */
+const red = (repo: string | undefined, since: number, end?: number) => ({ kind: "red-branch" as const, start: ago(since), ...(end !== undefined ? { end: ago(end) } : {}), ...(repo ? { repo } : {}) });
+const withRed = (...incidents: ReturnType<typeof red>[]): ReliabilityInput => ({ ...empty(), incidents: incidents as never });
+
+const dirs: string[] = [];
+const tmp = () => { const d = mkdtempSync(join(tmpdir(), "budget-")); dirs.push(d); return d; };
+afterEach(() => { while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true }); });
+
+describe("when a target has used its budget", () => {
+  const spent = (input: ReliabilityInput) => spentTargets(computeReliability(input, DEFAULT_SETTINGS));
+
+  it("is spent when the last 7 days have more bad minutes than the objective allows", () => {
+    // 99%: 100.8 of 10080 minutes allowed. A branch red for 5 hours is bad for 4 (240 minutes).
+    const [t] = spent(withRed(red("o/a", 5 * HOUR)));
+    expect(t).toMatchObject({ id: "branches_green", used: 240, allowed: 100.8, over: 139.2 });
+  });
+
+  it("is not spent while some budget is left, and not when nothing was counted", () => {
+    expect(spent(withRed(red("o/a", 2 * HOUR)))).toEqual([]); // 60 bad minutes of 100.8
+    expect(spent(empty())).toEqual([]);
+  });
+
+  it("looks at 7 days, not 30: bad time of 10 days ago does not spend it", () => {
+    expect(spent(withRed(red("o/a", 10 * DAY + 5 * HOUR, 10 * DAY)))).toEqual([]);
+  });
+});
+
+describe("per repository", () => {
+  it("counts the red branches of a repository for that repository only", () => {
+    const input = withRed(red("o/a", 5 * HOUR));
+    expect(spentFor(input, DEFAULT_SETTINGS, "o/a", SELF).map((t) => t.id)).toEqual(["branches_green"]);
+    expect(spentFor(input, DEFAULT_SETTINGS, "O/A", SELF).map((t) => t.id)).toEqual(["branches_green"]); // without case
+    expect(spentFor(input, DEFAULT_SETTINGS, "o/b", SELF)).toEqual([]);
+  });
+
+  it("gives the Foundry's own records (updates, health, an incident without a repository) to its own repository only", () => {
+    const input: ReliabilityInput = { ...withRed(red(undefined, 5 * HOUR)), releases: [{ commit: "a".repeat(40), seenAt: ago(3 * DAY) }], up: { version: 1, first: NOW.getTime() - DAY, days: {} } };
+    expect(inputForRepo(input, SELF, SELF).incidents).toHaveLength(1);
+    expect(inputForRepo(input, SELF, SELF).releases).toHaveLength(1);
+    expect(inputForRepo(input, "o/b", SELF).incidents).toHaveLength(0);
+    expect(inputForRepo(input, "o/b", SELF).releases).toHaveLength(0);
+    expect(inputForRepo(input, "o/b", SELF).up.days).toEqual({});
+    expect(inputForRepo(input, "o/b", undefined).incidents).toHaveLength(0);
+    // A release not installed within 24 hours is bad for the own repository: 1 bad of 1 counted spends the 95% target.
+    expect(spentFor(input, DEFAULT_SETTINGS, SELF, SELF).map((t) => t.id)).toEqual(expect.arrayContaining(["release_installed", "branches_green"]));
+    expect(spentFor(input, DEFAULT_SETTINGS, "o/b", SELF)).toEqual([]);
+  });
+
+  it("keeps only the runs of the repository", () => {
+    const run = (repo: string) => ({ runId: repo, vars: { github_repo: repo } }) as unknown as RunSummary;
+    expect(inputForRepo({ ...empty(), runs: [run("o/a"), run("o/b")] }, "o/a", SELF).runs.map((r) => r.runId)).toEqual(["o/a"]);
+  });
+});
+
+describe("what counts as reliability work", () => {
+  const story = (number: number, labels: string[], body = "") => ({ number, labels: labels.map((name) => ({ name })), body });
+  const epics = reliabilityEpics([
+    { number: 10, title: "Epic: Reliability — a Foundry others can rely on", labels: [], body: "### Stories\n1. #11\n2. #12\n" },
+    { number: 20, title: "Epic: New dashboards", labels: [], body: "### Stories\n1. #21\n" },
+    { number: 30, title: "Something", labels: [{ name: "epic" }, { name: "reliability" }], body: "" },
+    { number: 40, title: "Reliability of one story", labels: [], body: "**Epic:** #10\n" }, // a story, not an epic
+  ]);
+
+  it("finds the reliability epics: a title or a label says reliability, and the issue is an epic", () => {
+    expect([...epics].sort((a, b) => a - b)).toEqual([10, 30]);
+  });
+
+  it("is a bug story, a story with the reliability label, or a story of a reliability epic", () => {
+    expect(isReliabilityWork(story(1, ["bug"]), epics, ["bug"])).toBe(true);
+    expect(isReliabilityWork(story(1, ["Reliability"]), epics, ["bug"])).toBe(true);
+    expect(isReliabilityWork(story(11, [], "As an owner\n\n**Epic:** #10\n"), epics, ["bug"])).toBe(true);
+    expect(isReliabilityWork(story(12, [], "Parent: #10"), epics, ["bug"])).toBe(true);
+    expect(isReliabilityWork(story(13, [], "Part 2 of 4 of #30"), epics, ["bug"])).toBe(true);
+  });
+
+  it("is not a feature story, nor a story of another epic, nor a bug label that is not a priority label", () => {
+    expect(isReliabilityWork(story(21, [], "**Epic:** #20"), epics, ["bug"])).toBe(false);
+    expect(isReliabilityWork(story(50, ["enhancement"]), epics, ["bug"])).toBe(false);
+    expect(isReliabilityWork(story(51, ["bug"]), epics, [])).toBe(false);
+  });
+
+  it("reads the epic a story names, outside code fences, and never the story itself", () => {
+    expect(epicOf({ number: 5, body: "**Epic:** #10" })).toBe(10);
+    expect(epicOf({ number: 5, body: "```\n**Epic:** #10\n```" })).toBeUndefined();
+    expect(epicOf({ number: 10, body: "**Epic:** #10" })).toBeUndefined();
+  });
+});
+
+describe("the rules", () => {
+  const target = { id: "stories_unaided" as const, label: "Stories done without help", used: 4, allowed: 1.5, over: 2.5, counts: "stories" as const };
+
+  it("holds feature stories only while the budget is spent, no override holds, and reliability work waits", () => {
+    const on = budgetOf("o/a", [target], undefined, NOW);
+    expect(on.active).toBe(true);
+    expect(holdsFeature(on, true)).toBe(true);
+    expect(holdsFeature(on, false)).toBe(false); // nothing waits: features may start
+    expect(holdsFeature(budgetOf("o/a", [], undefined, NOW), true)).toBe(false);
+    expect(holdsFeature(undefined, true)).toBe(false);
+  });
+
+  it("an override gives the normal order back until it ends", () => {
+    const override = { until: ago(-2 * HOUR), by: "admin", at: ago(0) };
+    const b = budgetOf("o/a", [target], override, NOW);
+    expect(b.active).toBe(false);
+    expect(b.override).toEqual(override);
+    expect(holdsFeature(b, true)).toBe(false);
+    const ended = budgetOf("o/a", [target], { ...override, until: ago(HOUR) }, NOW);
+    expect(ended.active).toBe(true);
+    expect(ended.override).toBeUndefined();
+  });
+
+  it("the notice says which target, by how much, and what is built first", () => {
+    const text = noticeText("o/a", [target]);
+    expect(text).toContain("o/a");
+    expect(text).toContain("Stories done without help: 4 bad stories in 7 days, 1.5 allowed, 2.5 over");
+    expect(text).toContain("Bug stories and stories of a reliability epic go first");
+    expect(text).toContain("no new feature story starts");
+    expect(budgetOf("o/a", [target], undefined, NOW).notice).toBe(text);
+    expect(budgetOf("o/a", [], undefined, NOW).notice).toBeUndefined();
+  });
+});
+
+describe("the record", () => {
+  const target = { id: "branches_green" as const, label: "develop and main not red", used: 240, allowed: 100.8, over: 139.2, counts: "minutes" as const };
+
+  it("tells once when the budget is spent, and once when it is back", () => {
+    const file = join(tmp(), "reliability-budget.json");
+    expect(settleBudget(file, "o/a", [target], NOW).change).toBe("on");
+    const later = new Date(NOW.getTime() + HOUR);
+    expect(settleBudget(file, "o/a", [target], later).change).toBeUndefined();
+    expect(readBudgetFile(file).repos["o/a"]!.since).toBe(NOW.toISOString());
+    const back = new Date(NOW.getTime() + 2 * HOUR);
+    const settled = settleBudget(file, "o/a", [], back);
+    expect(settled.change).toBe("off");
+    expect(settled.budget.active).toBe(false);
+    expect(settleBudget(file, "o/a", [], new Date(back.getTime() + HOUR)).change).toBeUndefined();
+    expect(readBudgetFile(file).repos).toEqual({});
+  });
+
+  it("puts one line in the digest of the day the budget came back, and no line for a budget that is still spent", () => {
+    const file = join(tmp(), "reliability-budget.json");
+    settleBudget(file, "o/a", [target], NOW);
+    expect(backLines(file, new Date(NOW.getTime() + HOUR))).toEqual([]);
+    const back = new Date(NOW.getTime() + 2 * HOUR);
+    settleBudget(file, "o/a", [], back);
+    expect(backLines(file, back)).toEqual([backText("o/a", ["develop and main not red"])]);
+    expect(backLines(file, back)[0]).toContain("normal order is back");
+    expect(backLines(file, new Date(back.getTime() + 2 * DAY))).toEqual([]);
+  });
+
+  it("keeps an override for the time set, then forgets it", () => {
+    const file = join(tmp(), "reliability-budget.json");
+    settleBudget(file, "o/a", [target], NOW);
+    const o = setOverride(file, "o/a", "admin-1", 6, NOW)!;
+    expect(o.until).toBe(new Date(NOW.getTime() + 6 * HOUR).toISOString());
+    expect(settleBudget(file, "o/a", [target], new Date(NOW.getTime() + HOUR)).budget).toMatchObject({ active: false, override: { by: "admin-1" } });
+    expect(settleBudget(file, "o/a", [target], new Date(NOW.getTime() + 7 * HOUR)).budget.active).toBe(true);
+    expect(setOverride(file, "o/a", "admin-1", 0, NOW)).toBeUndefined();
+    expect(readBudgetFile(file).repos["o/a"]!.override).toBeUndefined();
+  });
+
+  it("refuses an override longer than a week or below 0, and reads a broken file as empty", () => {
+    const file = join(tmp(), "reliability-budget.json");
+    expect(() => setOverride(file, "o/a", "x", 169, NOW)).toThrow(RangeError);
+    expect(() => setOverride(file, "o/a", "x", -1, NOW)).toThrow(RangeError);
+    expect(readBudgetFile(join(tmp(), "none.json"))).toEqual({ version: 1, repos: {}, ended: [] });
+  });
+});
+
+describe("POST /api/reliability/override", () => {
+  const admin = { id: "6f1f2f4e-3c1a-4c53-9a53-0a4b8d0a1111", role: "admin" } as never;
+  const call = async (body: unknown, user: never = admin) => {
+    const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]), { headers: { "content-type": "application/json" } }) as never;
+    const out: { status?: number; body?: string } = {};
+    const res = { writeHead: (s: number) => { out.status = s; }, end: (b: string) => { out.body = b; } } as never;
+    try {
+      await reliabilityRoutes({} as never, req, res, ["reliability", "override"], "POST", user);
+    } catch (e) {
+      return { status: (e as { status?: number }).status ?? 500, body: (e as Error).message };
+    }
+    return { status: out.status, body: out.body };
+  };
+
+  it("sets the override for an admin and writes one audit line", async () => {
+    const r = await call({ repo: "o/a", hours: 12 });
+    expect(r.status).toBe(200);
+    expect(JSON.parse(r.body!).override.by).toBe((admin as { id: string }).id);
+    const lines = readFileSync(auditPath(), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    const line = lines.at(-1);
+    expect(line).toMatchObject({ action: "budget-override", result: "ok", target: "o/a", by: (admin as { id: string }).id });
+    expect(line.detail).toMatch(/^normal order until 20/);
+    expect((await call({ repo: "o/a", hours: 0 })).status).toBe(200);
+    expect(readFileSync(auditPath(), "utf8")).toContain("override cleared");
+  });
+
+  it("refuses a user, a bad repository and bad hours", async () => {
+    expect((await call({ repo: "o/a", hours: 1 }, { id: "u", role: "user" } as never)).status).toBe(403);
+    expect((await call({ repo: "nope", hours: 1 })).status).toBe(400);
+    expect((await call({ repo: "o/a" })).status).toBe(400);
+    expect((await call({ repo: "o/a", hours: 1000 })).status).toBe(400);
+  });
+});

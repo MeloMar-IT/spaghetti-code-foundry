@@ -182,6 +182,7 @@ const EXAMPLES: Record<string, Example> = {
   "GET run-filters": { path: "run-filters", user: 200, admin: 200 },
   "GET outcomes": { path: "outcomes", user: 200, admin: 200 },
   "GET reliability": no("reliability", 200),
+  "POST reliability/override": no("reliability/override", 400, {}),
   "GET test-times": { path: "test-times", user: 200, admin: 200 },
   "GET autonomy": { path: "autonomy", user: 403, admin: 200 },
   "GET autonomy/history": { path: "autonomy/history", user: 403, admin: 200 },
