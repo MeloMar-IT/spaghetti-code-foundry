@@ -1,0 +1,195 @@
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { parseFlow } from "../src/flow/load.js";
+
+// check_merge and check_merge_back: the work tree is checked after a conflict agent ended without a result.
+// Real git in a temporary folder; no server, no agent. The flow's own script text is used.
+const flow = parseFlow(readFileSync(resolve("flows/issue-gitflow.yaml"), "utf8"));
+const script = (id: string): string => String((flow.steps.find((s) => s.id === id) as { run?: string }).run);
+const MARKED = "<<<<<<< HEAD\ndevelop\n=======\nfeature\n>>>>>>> feature/6-x\n";
+
+describe("check_merge", () => {
+  let tmp: string, work: string, runDir: string;
+  const env = { ...process.env, FACTORY_VAR_DEVELOP_BRANCH: "develop", FACTORY_VAR_MAIN_BRANCH: "main", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
+  const git = (...a: string[]) => spawnSync("git", a, { cwd: work, encoding: "utf8", env });
+  const out = (...a: string[]) => git(...a).stdout.trim();
+  const check = (id = "check_merge") => spawnSync("sh", ["-c", script(id).replaceAll("{{run.dir}}", runDir)], { cwd: work, encoding: "utf8", env });
+  const write = (f: string, text: string) => writeFileSync(join(work, f), text);
+  /** develop and feature/6-x both changed `file`; the merge of the feature into develop is pending (conflicted). */
+  const conflict = (file = "a.txt", into = "develop", from = "feature/6-x") => {
+    git("checkout", "-q", "-b", from, "develop"); write(file, "feature\n"); git("add", "."); git("commit", "-qm", "feature");
+    git("checkout", "-q", into); write(file, "develop\n"); git("add", "."); git("commit", "-qm", "develop work");
+    writeFileSync(join(runDir, "develop-before"), out("rev-parse", "HEAD"));
+    git("merge", "--no-ff", "--no-edit", from);
+    expect(out("diff", "--name-only", "--diff-filter=U")).not.toBe("");
+  };
+
+  beforeEach(() => {
+    tmp = mkdtempSync(join(tmpdir(), "check-merge-"));
+    work = join(tmp, "work"); runDir = join(tmp, "run");
+    mkdirSync(work); mkdirSync(runDir);
+    git("init", "-q", "-b", "develop");
+    write("a.txt", "start\n"); write("b.txt", "b\n");
+    git("add", "."); git("commit", "-qm", "start");
+    writeFileSync(join(runDir, "feature-branch"), "feature/6-x\n");
+  });
+  afterEach(() => rmSync(tmp, { recursive: true, force: true }));
+
+  it("commits a resolved and staged merge, and schedules the static checks", () => {
+    conflict();
+    write("a.txt", "develop\nfeature\n"); git("add", "a.txt");
+    const r = check();
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).toMatch(/^MERGE_CHECKED:/m);
+    expect(out("rev-parse", "HEAD^2")).toBe(out("rev-parse", "feature/6-x"));
+    expect(existsSync(join(runDir, "static-due"))).toBe(true);
+    expect(git("rev-parse", "-q", "--verify", "MERGE_HEAD").status).not.toBe(0);
+  });
+
+  it("refuses a file that is still unmerged, lists it and keeps the merge", () => {
+    conflict();
+    const r = check();
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain("still unresolved:\na.txt");
+    expect(r.stdout).toMatch(/^MERGE_LEFT:/m);
+    expect(r.stdout).not.toMatch(/^MERGE_CHECKED:/m);
+    expect(git("rev-parse", "-q", "--verify", "MERGE_HEAD").status).toBe(0);
+    expect(existsSync(join(runDir, "static-due"))).toBe(false);
+  });
+
+  it("refuses a staged file with conflict markers", () => {
+    conflict();
+    git("add", "a.txt");
+    const r = check();
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain("conflict markers left in:\na.txt");
+    expect(git("rev-parse", "-q", "--verify", "MERGE_HEAD").status).toBe(0);
+  });
+
+  it("names a file with spaces in its name whole, and sees markers staged there", () => {
+    conflict("my notes.txt");
+    write("my notes.txt", MARKED); git("add", "--", "my notes.txt");
+    const r = check();
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain("conflict markers left in:\nmy notes.txt\n");
+  });
+
+  it("finds markers in a text file that git would show as binary (-diff in .gitattributes)", () => {
+    write(".gitattributes", "a.txt -diff\n"); git("add", "."); git("commit", "-qm", "attributes");
+    conflict();
+    write("a.txt", MARKED); git("add", "a.txt");
+    const r = check();
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain("conflict markers left in:\na.txt");
+    expect(git("rev-parse", "-q", "--verify", "MERGE_HEAD").status).toBe(0);
+  });
+
+  it("finds markers that a textconv driver would hide", () => {
+    write(".gitattributes", "a.txt diff=hide\n"); git("add", "."); git("commit", "-qm", "attributes");
+    git("config", "diff.hide.textconv", "tr -d '<>='");
+    conflict();
+    write("a.txt", MARKED); git("add", "a.txt");
+    const r = check();
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain("conflict markers left in:\na.txt");
+  });
+
+  it("refuses markers that were staged and then removed in the working file only (the index is what is committed)", () => {
+    conflict();
+    write("a.txt", MARKED); git("add", "a.txt");
+    write("a.txt", "develop\nfeature\n");
+    const r = check();
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain("conflict markers left in:\na.txt");
+    expect(r.stdout).toContain("changed but not staged:\na.txt");
+    expect(git("rev-parse", "-q", "--verify", "MERGE_HEAD").status).toBe(0);
+  });
+
+  it("refuses a resolved file that was not staged", () => {
+    conflict();
+    write("a.txt", "develop\nfeature\n");
+    const r = check();
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain("still unresolved:\na.txt");
+  });
+
+  it("passes a merge that is already committed without markers, and makes no new commit", () => {
+    conflict();
+    write("a.txt", "develop\nfeature\n"); git("add", "a.txt"); git("commit", "-q", "--no-edit");
+    const head = out("rev-parse", "HEAD");
+    const r = check();
+    expect(r.status, r.stdout).toBe(0);
+    expect(r.stdout).toMatch(/^MERGE_CHECKED:/m);
+    expect(out("rev-parse", "HEAD")).toBe(head);
+    // an interruption after the commit: the static checks are still scheduled
+    expect(existsSync(join(runDir, "static-due"))).toBe(true);
+  });
+
+  it("refuses a committed merge that holds conflict markers", () => {
+    conflict();
+    write("a.txt", MARKED); git("add", "a.txt"); git("commit", "-q", "--no-edit");
+    const r = check();
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain("conflict markers left in:\na.txt");
+  });
+
+  it("refuses when no merge is pending and the feature is not in develop", () => {
+    git("branch", "feature/6-x");
+    git("checkout", "-q", "feature/6-x"); write("b.txt", "feature\n"); git("add", "."); git("commit", "-qm", "feature"); git("checkout", "-q", "develop");
+    writeFileSync(join(runDir, "develop-before"), out("rev-parse", "HEAD"));
+    const r = check();
+    expect(r.status).toBe(1);
+    expect(r.stdout).toMatch(/^MERGE_LEFT:/m);
+    expect(existsSync(join(runDir, "static-due"))).toBe(false);
+  });
+
+  it("refuses when the workspace is not on develop", () => {
+    conflict();
+    write("a.txt", "x\n"); git("add", "a.txt");
+    git("merge", "--abort");
+    git("checkout", "-q", "feature/6-x");
+    const r = check();
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain("not on develop");
+  });
+
+  it("refuses when the feature branch of the run is not known", () => {
+    conflict();
+    rmSync(join(runDir, "feature-branch"));
+    const r = check();
+    expect(r.status).toBe(1);
+    expect(r.stdout).toMatch(/^MERGE_LEFT:/m);
+  });
+
+  it("stops, with the merge kept, when the note for the static checks cannot be written", () => {
+    conflict();
+    write("a.txt", "develop\nfeature\n"); git("add", "a.txt");
+    mkdirSync(join(runDir, "static-due")); // a folder where the note goes: the write fails
+    const r = check();
+    expect(r.status).toBe(1);
+    expect(r.stdout).toMatch(/^MERGE_LEFT: state not written/m);
+    expect(git("rev-parse", "-q", "--verify", "MERGE_HEAD").status).toBe(0);
+  });
+
+  it("check_merge_back commits a clean pending merge of origin/main into develop", () => {
+    // origin/main is a remote branch of a bare repository
+    const remote = join(tmp, "remote.git");
+    spawnSync("git", ["init", "-q", "--bare", "-b", "main", remote]);
+    git("remote", "add", "origin", remote);
+    git("branch", "-m", "main"); git("push", "-q", "origin", "main");
+    git("checkout", "-q", "-b", "develop"); write("a.txt", "develop\n"); git("add", "."); git("commit", "-qm", "develop work");
+    git("checkout", "-q", "main"); write("a.txt", "hotfix\n"); git("add", "."); git("commit", "-qm", "hotfix"); git("push", "-q", "origin", "main");
+    git("checkout", "-q", "develop");
+    writeFileSync(join(runDir, "develop-before"), out("rev-parse", "HEAD"));
+    git("fetch", "-q", "origin");
+    git("merge", "--no-edit", "origin/main");
+    write("a.txt", "develop\nhotfix\n"); git("add", "a.txt");
+    const r = check("check_merge_back");
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).toMatch(/^MERGE_CHECKED:/m);
+    expect(out("rev-parse", "HEAD^2")).toBe(out("rev-parse", "origin/main"));
+  });
+});

@@ -8,6 +8,8 @@ export const MIN_SAMPLES = 3;
 const SLOW_FACTOR = 3;
 const SLOW_FLOOR_MS = 2 * 60_000;
 const MIN = 60_000;
+/** The rule for a slow visit: more than `factor` times the usual time, and more than 2 minutes. */
+const slowBy = (ms: number, usualMs: number, factor: number) => ms > factor * usualMs && ms > SLOW_FLOOR_MS;
 /** Steps that only split an issue into smaller ones; the run still ends as succeeded. */
 const SPLIT_STEPS = ["create_split", "force_split"];
 
@@ -190,28 +192,49 @@ export function runTiming(run: RunSummary, history: DurationHistory, now: Date =
 /** A visit of a step that took much longer than usual. Both times leave out the wait for a test slot and overload pauses; `endedAt` is the real end. */
 export interface SlowVisit { id: string; visit: number; endedAt: number; durationMs: number; usualMs: number }
 
+/** A visit of a step compared with the usual times of the same visit. */
+export interface StepVisit extends SlowVisit {
+  /** More than `factor` times the median of the usual times, and more than 2 minutes. */
+  slow: boolean;
+  /** Share (0–1) of the usual times of this visit that were slow by the same rule. */
+  usualSlowShare: number;
+}
+
+/**
+ * Every visit of a run with at least `minSamples` usual times of the same visit, and a valid start and duration.
+ * Visits cut short by a limit and children of other steps are ignored.
+ */
+export function stepVisits(run: RunSummary, history: DurationHistory, factor = SLOW_FACTOR, minSamples = MIN_SAMPLES): StepVisit[] {
+  const key = keyOf(run);
+  const h = key ? history.get(key) : undefined;
+  if (!h) return [];
+  const out: StepVisit[] = [];
+  const seen: Record<string, number> = {};
+  for (const r of counted(run)) {
+    const visit = (seen[r.id] = (seen[r.id] ?? 0) + 1);
+    const ms = h.work[`${r.id}#${visit}`];
+    if (!ms || ms.length < minSamples || !validMs(r.durationMs)) continue;
+    const took = workMs(r);
+    const started = Date.parse(r.startedAt);
+    if (!Number.isFinite(started)) continue;
+    const usualMs = quantile(ms, 0.5);
+    out.push({
+      id: r.id, visit, endedAt: started + r.durationMs, durationMs: took, usualMs: Math.round(usualMs),
+      slow: slowBy(took, usualMs, factor),
+      usualSlowShare: ms.filter((m) => slowBy(m, usualMs, factor)).length / ms.length,
+    });
+  }
+  return out;
+}
+
 /**
  * The visits of a run that took more than `factor` times the median of the same visit in the history (and more than
  * 2 minutes), both without the wait for a test slot and overload pauses (`workMs`). Needs MIN_SAMPLES samples. Visits cut short by a limit and children of other steps are ignored.
  */
 export function slowVisits(run: RunSummary, history: DurationHistory, factor = SLOW_FACTOR): SlowVisit[] {
-  const key = keyOf(run);
-  const h = key ? history.get(key) : undefined;
-  if (!h) return [];
-  const out: SlowVisit[] = [];
-  const seen: Record<string, number> = {};
-  for (const r of counted(run)) {
-    const visit = (seen[r.id] = (seen[r.id] ?? 0) + 1);
-    const work = h.work[`${r.id}#${visit}`];
-    if (!enough(work) || !validMs(r.durationMs)) continue;
-    const usualMs = quantile(work, 0.5);
-    const took = workMs(r);
-    const started = Date.parse(r.startedAt);
-    if (took > factor * usualMs && took > SLOW_FLOOR_MS && Number.isFinite(started)) {
-      out.push({ id: r.id, visit, endedAt: started + r.durationMs, durationMs: took, usualMs: Math.round(usualMs) });
-    }
-  }
-  return out;
+  return stepVisits(run, history, factor)
+    .filter((v) => v.slow)
+    .map(({ id, visit, endedAt, durationMs, usualMs }) => ({ id, visit, endedAt, durationMs, usualMs }));
 }
 
 /** "after #88" becomes "after #88 (about 20 min left)". */

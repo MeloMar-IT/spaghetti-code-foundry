@@ -1,0 +1,3 @@
+#!/bin/sh
+# See _gate.mjs: agent steps may not read or delete Keychain items.
+exec node "${0%/*}/_gate.mjs" security "$@"

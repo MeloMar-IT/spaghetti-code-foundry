@@ -25,10 +25,20 @@
 //        at the limit the command's whole process tree is stopped — SIGTERM, SIGKILL after 5 s, at most 6 s — the slot
 //        is freed, "test-slot: stopped after <n> s — the time limit is <m> s" is printed and the exit code is 124; default: none),
 //      FACTORY_TEST_SLOT_STARTED_FILE (the epoch seconds are written here just before the command starts),
-//      FACTORY_TEST_SLOT_TRACK_FILE (processes that left the command's group are remembered here from one call to the next),
+//      FACTORY_TEST_SLOT_TRACK_FILE (the command does not get the variable. With it, what the command leaves running is stopped
+//        when it ends — SIGTERM, SIGKILL after 5 s, only a process with the same pid and start time — and one line per process
+//        is printed; the exit code stays. A shared build daemon (Gradle, Kotlin, mvnd) and what runs under it is left running
+//        and named. The file keeps the processes that could not be stopped or checked, for the next call. The command also gets
+//        a variable FACTORY_TEST_SLOT_TAG_<random>=1, by which a process that detached at once is found (Linux: every process;
+//        macOS: not the programs of the system itself, which hide their environment). The time limit reports what it stopped
+//        the same way. With FACTORY_TEST_SLOT_WAIT_DIR the result is written there as <startMs>-<pid>.leftovers),
 //      FACTORY_TEST_SLOT_WAIT_DIR (a folder of the step: each wait for a slot is recorded there as <startMs>-<pid>.wait, touched
 //        at least every 5 s while it lasts and renamed to .done when it ends, so the step's time limit can leave the wait out;
 //        a folder that cannot be written changes nothing),
+//      FACTORY_TEST_SLOT_KIND (set by a test step: "full" or "below"; the command does not get the variable). When the command
+//        starts, one line "full" or "below" ("full" for an agent's full run) is added to <FACTORY_TEST_SLOT_WAIT_DIR>/test-runs;
+//        nothing for a command that cannot start, a narrow agent run or a test-slot inside another one. When the line cannot
+//        be added, test-runs.missing is made instead),
 //      FACTORY_TEST_SLOT_PGID_FILE (the id of the command's process group is written here; the command does not get the variable),
 //      FACTORY_TEST_SLOT_TRACK_MS (how often the processes are noted while a limit or a track file is set; default 2000).
 //      FACTORY_TEST_SLOT_AGENT (set by the test gate of agent steps; the command does not get the variable; any other value
@@ -59,9 +69,10 @@
 // limit counts working time only, and the started file is moved forward by the paused time. A group that is paused when
 // this process exits is continued first. No pause with FACTORY_VAR_TEST_SLOTS=0 or a slots folder that cannot be used.
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { accessSync, appendFileSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { getPriority } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 
 const [dir, cmd, ...args] = process.argv.slice(2);
 if (!dir || !cmd) {
@@ -100,6 +111,10 @@ const trackMs = num(process.env.FACTORY_TEST_SLOT_TRACK_MS, 2000) || 2000;
 const startedFile = process.env.FACTORY_TEST_SLOT_STARTED_FILE || "";
 const trackFile = process.env.FACTORY_TEST_SLOT_TRACK_FILE || "";
 const waitDir = process.env.FACTORY_TEST_SLOT_WAIT_DIR || "";
+// What goes into <waitDir>/test-runs when the command starts: an agent's full run, or what the test step says it runs.
+// A test-slot inside another one records nothing: that run is counted already.
+const asks = agentMode || process.env.FACTORY_TEST_SLOT_KIND;
+const kind = !process.env.FACTORY_IN_TEST_SLOT && (asks === "full" || (!agentMode && asks === "below")) ? asks : "";
 
 // The record of one wait or one pause (see the header): `<startMs>-<pid><suffix>.wait`, renamed to .done at the end.
 // Every function swallows its errors: recording must never stop a story.
@@ -403,6 +418,12 @@ const env = { ...process.env, FACTORY_IN_TEST_SLOT: "1" };
 const pgidFile = process.env.FACTORY_TEST_SLOT_PGID_FILE || "";
 delete env.FACTORY_TEST_SLOT_PGID_FILE;
 delete env.FACTORY_TEST_SLOT_AGENT; // this run only: a test-slot inside the command behaves as usual
+delete env.FACTORY_TEST_SLOT_KIND;
+// A test-slot inside the command must not share the track file of this one.
+delete env.FACTORY_TEST_SLOT_TRACK_FILE;
+// The mark every process of the command inherits. A name of its own per call, so a test-slot inside keeps this one.
+const tag = `FACTORY_TEST_SLOT_TAG_${randomBytes(8).toString("hex")}`;
+if (trackFile) env[tag] = "1";
 
 /** The last org.gradle.workers.max (1 or more) in a text of options; undefined when there is none. */
 function lastOpt(text) {
@@ -465,7 +486,8 @@ async function loadProcTree() {
   try {
     return await import(new URL("../dist/steps/proc-tree.js", import.meta.url).href);
   } catch (e) {
-    console.error(`test-slot: cannot load the process tracker (${e.message}) — only the process group is stopped at the limit`);
+    const also = trackFile ? " — processes the tests leave behind are not stopped" : "";
+    console.error(`test-slot: cannot load the process tracker (${e.message}) — only the process group is stopped at the limit${also}`);
     return undefined;
   }
 }
@@ -487,11 +509,10 @@ function readTrack(pt) {
     return [];
   }
 }
-/** Writes back the remembered rows that still run (checked against a fresh table within 1 s; unchecked when ps fails — the next call checks them). */
-async function writeTrack(pt, tracker) {
-  if (!trackFile || !pt || !tracker) return;
+/** Writes back the rows that still run (checked against a fresh table within 1 s; unchecked when ps fails — the next call checks them). */
+async function writeTrack(pt, rows) {
+  if (!trackFile || !pt || !rows) return;
   try {
-    let rows = tracker.remembered();
     const t = await pt.processTableAsync(1000);
     if (t) {
       const starts = new Map(t.map((r) => [r.pid, r.start]));
@@ -517,6 +538,44 @@ if (startedFile) {
 let have = 0;
 try { have = getPriority(); } catch { /* unknown: count it as normal */ }
 const more = Math.min(nice, 19) - have;
+// The record of the run comes before the command. `test-runs.pending` says a run of this kind may be coming: its line
+// replaces it once the process exists (settleRun), and a command that cannot start removes it again (dropRun). When the
+// pending file cannot be written nothing runs (exit 75): a run that is not recorded must never look like none.
+// With `nice` the process is `nice` itself, which starts even when the command is not there: the command must be a program too.
+const runnable = (file) => {
+  try {
+    accessSync(file, constants.X_OK);
+    return statSync(file).isFile();
+  } catch {
+    return false;
+  }
+};
+const found = () => (cmd.includes("/") ? runnable(cmd) : (env.PATH ?? "").split(delimiter).some((d) => runnable(join(d || ".", cmd))));
+const recordRun = Boolean(waitDir && kind) && (more <= 0 || found());
+const pendingFile = join(waitDir, "test-runs.pending");
+if (recordRun) {
+  try {
+    writeFileSync(pendingFile, `${kind}\n`);
+  } catch {
+    release();
+    try { if (startedFile) rmSync(startedFile, { force: true }); } catch { /* the step reads no start */ }
+    console.error(`test-slot: cannot record the test run in ${waitDir} — not running`);
+    process.exit(75);
+  }
+}
+/** The command started: its line goes in, then the pending file goes. Whatever cannot be written stays as "not known". */
+function settleRun() {
+  try {
+    appendFileSync(join(waitDir, "test-runs"), `${kind}\n`);
+  } catch {
+    try { writeFileSync(join(waitDir, "test-runs.missing"), ""); } catch { return; } // the pending file stays: not known
+  }
+  try { rmSync(pendingFile, { force: true }); } catch { /* stays: not known */ }
+}
+/** The command did not start: nothing ran, so nothing is pending. */
+function dropRun() {
+  try { rmSync(pendingFile, { force: true }); } catch { /* stays: not known */ }
+}
 // Always in a group of its own: only this process signals it (the pause below, the limit, the forwarded signals).
 const opts = { stdio: "inherit", env, detached: true };
 const child = more > 0 ? spawn("nice", ["-n", String(more), cmd, ...args], opts) : spawn(cmd, args, opts);
@@ -527,6 +586,7 @@ if (pgidFile && child.pid) {
     console.error(`test-slot: cannot write the group file (${e.message})`);
   }
 }
+if (recordRun) child.once("spawn", settleRun);
 let ending = false;
 for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
   process.on(sig, () => {
@@ -638,6 +698,102 @@ async function confirm(rows, deadline, sig) {
   return undefined;
 }
 
+/** Writes the result of the check for the engine (FACTORY_TEST_SLOT_WAIT_DIR); `unchecked`: not everything could be looked at. */
+function writeReport({ stopped = [], kept = 0, unchecked = false, atLimit = false }) {
+  if (!waitDir || !trackFile) return;
+  try {
+    const now = Date.now();
+    const entry = (r) => ({ program: pt.programOf(r.command), ageSec: Math.max(0, Math.round((now - Date.parse(r.start)) / 1000) || 0) });
+    const body = { version: 1, stopped: stopped.map(entry), kept, ...(unchecked ? { unchecked: true } : {}), ...(atLimit ? { atLimit: true } : {}) };
+    writeFileSync(join(waitDir, `${startedAt}-${process.pid}.leftovers`), JSON.stringify(body));
+  } catch (e) {
+    console.log(`test-slot: cannot record the processes the tests left behind (${e.code ?? "error"})`);
+  }
+}
+
+/** The processes of the command that are there now; undefined when the process table cannot be read. */
+async function lookForLeftovers(remembered) {
+  const table = await pt.processDetailsAsync(2000);
+  if (!table) return undefined;
+  const of = (tagged) => pt.leftBehind(table, { remembered: remembered(), group: child.pid, groupSince: startedAt, tagged, self: process.pid });
+  const known = of();
+  const tagged = await pt.taggedPidsAsync(tag, pt.markCandidates(table, [...known.stop, ...known.keep], startedAt, process.pid), 2000);
+  return { ...of(tagged), tagsRead: !!tagged };
+}
+const NO_TABLE = "test-slot: cannot look for processes the tests left behind (ps did not answer)";
+const NO_TAGS = "test-slot: cannot read the environment of the processes — one that detached at once may be missed";
+const rowId = (r) => `${r.pid} ${r.start}`;
+
+/**
+ * After the command ended: stops what it left running. A second look finds what was started while the first ones were stopped.
+ * Returns the rows to remember for the next call.
+ */
+async function stopLeftBehind() {
+  tracker.stop();
+  let remembered = tracker.remembered();
+  const stopped = [];
+  const kept = new Set();
+  const unresolved = new Map();
+  let unchecked = false;
+  // two passes: a process that shows up while the first one stops things gets the same grace before SIGKILL
+  for (let pass = 0; pass < 2; pass++) {
+    const found = await lookForLeftovers(() => remembered);
+    if (!found) {
+      console.log(stopped.length ? `${NO_TABLE} — what was started meanwhile is not checked` : `${NO_TABLE} — none stopped`);
+      unchecked = true;
+      for (const r of remembered) unresolved.set(rowId(r), r);
+      break;
+    }
+    if (!found.tagsRead && !unchecked) {
+      console.log(NO_TAGS);
+      unchecked = true;
+    }
+    for (const r of found.keep) {
+      if (!kept.has(rowId(r))) console.log(`test-slot: left a shared build daemon (or a process under it) running, other runs may use it so it cannot be stopped safely: ${pt.shownCommand(r.command)}`);
+      kept.add(rowId(r));
+    }
+    const todo = found.stop.filter((r) => !unresolved.has(rowId(r)));
+    if (!todo.length) break;
+    const res = await pt.stopLeftovers(todo, { table: () => pt.processTableAsync(1500), graceMs: 5000 });
+    const now = Date.now();
+    for (const r of res.stopped) console.log(pt.leftoverLine(r, now));
+    stopped.push(...res.stopped);
+    for (const r of [...res.stubborn, ...res.unresolved]) unresolved.set(rowId(r), r);
+    if (res.stubborn.length) {
+      console.log(`test-slot: ${res.stubborn.length} process(es) the tests left behind did not stop`);
+      unchecked = true;
+    }
+    if (!res.checked) {
+      console.log(`test-slot: the check for processes the tests left behind could not finish (ps did not answer) — ${res.unresolved.length} not confirmed stopped`);
+      unchecked = true;
+      break;
+    }
+    const done = new Set([...res.stopped.map(rowId), ...kept]);
+    remembered = remembered.filter((r) => !done.has(rowId(r)));
+  }
+  writeReport({ stopped, kept: kept.size, unchecked });
+  return [...unresolved.values()];
+}
+
+/** At the limit: prints and records which of the processes found before the first signal are gone now. */
+async function reportAtLimit(found) {
+  if (!found) {
+    console.log("test-slot: cannot list the processes stopped at the time limit (ps did not answer in time)");
+    writeReport({ unchecked: true, atLimit: true });
+    return;
+  }
+  const t = await pt.processTableAsync(1000);
+  const same = new Set((t ?? []).map(rowId));
+  const isGone = (r) => (t && !same.has(rowId(r))) || !pt.anyPidAlive([r]);
+  const gone = [...found.stop, ...found.keep].filter(isGone);
+  const now = Date.now();
+  for (const r of gone) console.log(pt.leftoverLine(r, now));
+  const left = found.stop.filter((r) => !isGone(r)).length;
+  if (left) console.log(`test-slot: ${left} process(es) were not confirmed stopped at the time limit`);
+  if (!found.tagsRead) console.log(NO_TAGS);
+  writeReport({ stopped: gone, kept: found.keep.filter((r) => !isGone(r)).length, unchecked: !found.tagsRead || left > 0, atLimit: true });
+}
+
 /** (Re)arms the limit timer for the working time that is left; none while paused. */
 function armLimit() {
   clearTimeout(limitTimer);
@@ -651,8 +807,16 @@ async function stopAtLimit() {
   clearInterval(pauseTimer);
   const pid = child.pid;
   // Note the descendants before anything is signalled, but never let a slow ps hold the signal back for long.
-  if (tracker) await Promise.race([tracker.poll().catch(() => {}), sleep(1000)]);
-  const candidates = tracker ? tracker.remembered() : [];
+  // What there is to report is noted in the same second: after the signals it is gone.
+  let seen;
+  if (tracker) {
+    const polled = tracker.poll().catch(() => {});
+    const looked = trackFile ? lookForLeftovers(() => tracker.remembered()).then((f) => { seen = f; }).catch(() => {}) : undefined;
+    await Promise.race([Promise.all([polled, looked]), sleep(1000)]);
+  }
+  const atSignal = seen; // a look that ends after this is too late: the signals have gone out
+  // a marked process that left the group before the tracker saw it is stopped too
+  const candidates = tracker ? [...new Map([...tracker.remembered(), ...(atSignal?.stop ?? [])].map((r) => [rowId(r), r])).values()] : [];
   tracker?.stop();
   const first = Date.now();
   // `found.rows` are the candidates that passed the last check. A check still running (ps is slow) keeps the wait
@@ -681,7 +845,8 @@ async function stopAtLimit() {
     await sleep(50);
   }
   release();
-  await writeTrack(pt, tracker);
+  if (trackFile && tracker) await reportAtLimit(atSignal).catch((e) => console.log(`test-slot: cannot report the processes stopped at the time limit (${e.message})`));
+  await writeTrack(pt, tracker ? candidates : undefined);
   const n = Math.round(countedMs() / 1000);
   const note = pausedMs > 0 ? ` (paused ${Math.round(pausedMs / 1000)} s, which did not count)` : "";
   process.stdout.write(`test-slot: stopped after ${n} s — the time limit is ${limitSec} s${note}\n`, () => process.exit(124));
@@ -702,17 +867,48 @@ child.on("error", (e) => {
   clearTimeout(limitTimer);
   stopPause();
   tracker?.stop();
+  if (recordRun) dropRun();
   release();
   console.error(`test-slot: cannot run ${cmd}: ${e.message}`);
   process.exit(127);
 });
+/** The report when the check cannot even start. */
+function writeUncheckedReport() {
+  if (!waitDir) return;
+  try {
+    writeFileSync(join(waitDir, `${startedAt}-${process.pid}.leftovers`), JSON.stringify({ version: 1, stopped: [], kept: 0, unchecked: true }));
+  } catch { /* the printed line says it already */ }
+}
+/** What follows the end of the command. Nothing here may change the exit code. */
+async function afterCommand() {
+  if (!trackFile) {
+    tracker?.stop();
+    return;
+  }
+  if (!tracker) {
+    console.log("test-slot: cannot look for processes the tests left behind (no process tracker) — none stopped");
+    writeUncheckedReport();
+    return;
+  }
+  let rows;
+  try {
+    rows = await stopLeftBehind();
+  } catch (e) {
+    console.log(`test-slot: the check for processes the tests left behind failed (${e.message})`);
+    writeUncheckedReport();
+    rows = tracker.remembered();
+  }
+  await writeTrack(pt, rows);
+}
 child.on("exit", (code, signal) => {
   if (stopping) return; // the stop at the limit owns the exit
   clearTimeout(limitTimer);
   stopPause();
-  tracker?.stop();
-  void writeTrack(pt, tracker).finally(() => {
-    release();
-    process.exit(code ?? (signal ? 1 : 0));
-  });
+  const status = code ?? (signal ? 1 : 0);
+  void afterCommand()
+    .catch((e) => console.log(`test-slot: the check for processes the tests left behind failed (${e.message})`))
+    .finally(() => {
+      release();
+      process.stdout.write("", () => process.exit(status)); // the lines above are written first
+    });
 });

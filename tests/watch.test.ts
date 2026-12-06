@@ -56,7 +56,11 @@ describe("monitor entries in the config", () => {
   });
 
   it("the monitor section has defaults, and rejects out-of-range and unknown keys", () => {
+    for (const bad of [0, 721]) expect(() => ConfigSchema.parse({ monitor: { wait_hours: bad } })).toThrow();
     expect(ConfigSchema.parse({}).monitor).toEqual({
+      enabled: true,
+      report_to_own: false,
+      wait_hours: 6,
       restart_loop: { resumes: 5, within_minutes: 10 },
       watcher_error: { checks: 3 },
       github_limit: { percent: 80 },
@@ -68,6 +72,7 @@ describe("monitor entries in the config", () => {
       orphan_lock: { minutes: 10 },
       queue_stalled: { minutes: 15 },
       restart_overdue: { hours: 2 },
+      monitor_blind: { minutes: 60 },
       develop_red: { failures: 2, within_hours: 24 },
       slow_step: { factor: 3, times: 3, within_hours: 24 },
       policy_service_failure: { decisions: 1, within_hours: 1 },
@@ -84,6 +89,9 @@ describe("monitor entries in the config", () => {
     expect(() => ConfigSchema.parse({ monitor: { slow_step: { factor: 1 } } })).toThrow();
     expect(() => ConfigSchema.parse({ monitor: { stuck_run: { no_timeout_minutes: 10081 } } })).toThrow();
     expect(() => ConfigSchema.parse({ monitor: { queue_stalled: { minutes: 0 } } })).toThrow();
+    expect(() => ConfigSchema.parse({ monitor: { monitor_blind: { minutes: 4 } } })).toThrow();
+    expect(() => ConfigSchema.parse({ monitor: { monitor_blind: { minutes: 1441 } } })).toThrow();
+    expect(ConfigSchema.parse({ monitor: { monitor_blind: { minutes: 5 } } }).monitor.monitor_blind.minutes).toBe(5);
     expect(ConfigSchema.parse({ monitor: { restart_loop: { resumes: 9 } } }).monitor.restart_loop).toEqual({ resumes: 9, within_minutes: 10 });
     expect(() => ConfigSchema.parse({ monitor: { restart_loop: { resumes: 50 } } })).toThrow(); // run.json keeps 50 resumes
     expect(() => ConfigSchema.parse({ monitor: { github_limit: { percent: 0 } } })).toThrow();

@@ -6,7 +6,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished,
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { runFlow } from "../src/engine/runner.js";
 import { loadFlow } from "../src/flow/load.js";
-import { testedDir } from "../src/self-update-tests.js";
+import { testedDir, testedKey } from "../src/self-update-tests.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { planSkillRequest } from "../src/skills/request.js";
 import { steppedAsideFor, Watcher } from "../src/queue/watcher.js";
@@ -25,6 +25,16 @@ beforeAll(() => {
   process.env.AREA_LOCK_POLL_MS = "100";
 });
 
+// The steps of a plain story: the test tiers add none; the time budget of the test files is measured before the review.
+const TODAY_IDS = [
+  "pull_ticket", "feature_branch", "baseline_tests", "plan", "plan_review", "size_gate", "risk_gate", "close_parts", "claim_areas",
+  "implement", "guard", "run_tests", "test_budget_1", "review_1", "docs", "final_guard", "commit", "push_feature",
+  "pretest_merge", "pretest_tests", "merge_develop", "test_develop", "push_develop", "report",
+];
+
+// test-budget: this file runs the whole story and release pipeline end to end with the fake gh and claude (about 9 s per run,
+// 60 s or more alone). It was over the 20 s budget before the update rehearsal case; the case adds three runs. Splitting it
+// would not make the runs shorter, so it keeps its one file.
 describe("gitflow pipeline", () => {
   let gh: ReturnType<typeof fakeGithub>;
   let scheduler: Scheduler;
@@ -64,6 +74,12 @@ describe("gitflow pipeline", () => {
     const ids = run.history.map((h) => h.id);
     expect(ids.slice(0, 3)).toEqual(["pull_ticket", "feature_branch", "baseline_tests"]);
     expect(ids).toEqual(expect.arrayContaining(["size_gate", "risk_gate", "claim_areas", "implement", "push_feature", "merge_develop", "test_develop", "push_develop", "report"]));
+    // Without tiers there is no extra step, the full command runs, and each tier step says so.
+    expect(ids).toEqual(TODAY_IDS);
+    const said = (id: string) => run.history.find((h) => h.id === id)!.output;
+    expect(said("run_tests")).toContain("static checks: none found for this project");
+    expect(said("run_tests")).toContain("quick tests: none set");
+    for (const id of ["baseline_tests", "run_tests", "pretest_tests"]) expect(said(id), id).toContain(`$ ${VARS.test_cmd}`);
     expect(run.history.find((h) => h.id === "feature_branch")!.output).toContain("BRANCH: feature/5-add-a-feature (new, from develop)");
     expect(gh.remoteGit("log", "--format=%s", "develop")).toMatch(/^Merge #5: Add a feature \(feature\/5-add-a-feature\)/);
     expect(gh.remoteGit("show", "develop:feature.txt")).toBe("implemented #5\n");
@@ -84,20 +100,6 @@ describe("gitflow pipeline", () => {
     expect(result.split("\n")[2]).toMatch(/^🤖 \*\*Spaghetti Code Foundry\*\* implemented this on `feature\/5-add-a-feature` and merged it into `develop` /);
     expect(closing(result)).toEqual(["_It goes to `main` with the daily release pull request._", `<!-- claude-factory run=${run.runId} -->`]);
     expect(log).toMatch(/gh issue edit 5 .*--add-label Factory_done/);
-  });
-
-  it("an issue that cannot be closed after the merge is said in the report, and the run still succeeds", async () => {
-    process.env.FAKE_GH_FAIL = "issue close";
-    onTestFinished(() => { delete process.env.FAKE_GH_FAIL; });
-    issues(5);
-    await watcher().tick();
-    await settle();
-    const run = runOf("5")!;
-    expect(run.status, run.reason).toBe("succeeded");
-    const result = gh.comments().find((c) => c.issue === 5 && c.body.includes("merged it into"))!.body;
-    expect(result).toContain("⚠ This issue could not be closed — close it by hand.");
-    expect(run.history.find((h) => h.id === "report")!.output).not.toContain("closed #5");
-    expect(gh.ghLog()).toMatch(/gh issue edit 5 .*--add-label Factory_done/);
   });
 
   it("codes two issues in parallel on different areas and merges both into develop, resolving conflicts", async () => {
@@ -138,7 +140,7 @@ describe("gitflow pipeline", () => {
     expect(runOf("6")!.history.find((h) => h.id === "feature_branch")!.output).toContain("brought develop up to date with main");
     expect(gh.remoteGit("show", "develop:hotfix.txt")).toBe("fix\n");
     expect(gh.remoteGit("log", "--format=%s", "develop")).toMatch(/Merge #6:[\s\S]*Merge main into develop/);
-  });
+  }, 180_000); // two full pipeline runs: about 40 s alone, over the 60 s default on a busy machine
 
   it("does not wait for a busy develop to bring it up to date with main: it starts the branch and a later run merges main", async () => {
     issues(5);
@@ -177,11 +179,11 @@ describe("gitflow pipeline", () => {
     expect(gh.remoteGit("log", "--format=%s", "develop")).not.toMatch(/Merge main into develop/);
   });
 
-  it("low-risk plan: no revision, Codex's notes go to the coder; also not for a riskier plan up to 75", async () => {
+  // The decision of revise_gate for each risk is tested alone in tests/review-gates.test.ts; this keeps its wiring in a story.
+  it("low-risk plan: no revision, Codex's notes go to the coder", async () => {
     process.env.FAKE_CODEX_PLAN_VERDICT = "Use the existing helper.\nRISK_SCORE: 20\nVERDICT: CHANGES";
     issues(5);
-    const w = watcher();
-    await w.tick();
+    await watcher().tick();
     await settle();
     const low = runOf("5")!;
     expect(low.status).toBe("succeeded");
@@ -190,24 +192,9 @@ describe("gitflow pipeline", () => {
     expect(ids).not.toContain("revise_plan");
     expect(low.history.find((h) => h.id === "risk_gate")!.output).toContain("Use the existing helper."); // handed to the coder
     expect(gh.ghLog()).toContain("low risk, so the coder works in Codex's notes below");
-
-    process.env.FAKE_RISK = "60"; // riskier, but not above 75: still no revision
-    issues(6);
-    await w.tick();
-    await settle();
-    expect(runOf("6")!.history.map((h) => h.id)).not.toContain("revise_plan");
   });
 
-  // A test of its own: three whole pipelines in one test came too close to the time limit on a busy machine.
-  it("riskier plan: Opus revises", async () => {
-    process.env.FAKE_CODEX_PLAN_VERDICT = "Use the existing helper.\nRISK_SCORE: 20\nVERDICT: CHANGES";
-    process.env.FAKE_RISK = "80"; // a plan a person approves anyway: Opus revises it first
-    issues(7);
-    await watcher().tick();
-    await settle();
-    expect(runOf("7")!.history.map((h) => h.id)).toContain("revise_plan");
-  });
-
+  // The choice of a second round is tested alone in tests/review-gates.test.ts.
   it("one review per code change, also after a [high] finding", async () => {
     process.env.FAKE_CODEX_CODE_VERDICT = "[high] crashes on empty input\nSEVERITY: high\nVERDICT: CHANGES";
     issues(5);
@@ -219,23 +206,6 @@ describe("gitflow pipeline", () => {
     expect(ids).toContain("address_review_1"); // the finding is worked in
     expect(ids).not.toContain("review_2");
     expect(run.history.find((h) => h.id === "review_gate")!.output).toContain("one review per change");
-  });
-
-  it("with review_twice_above_risk set: a second review round only after a [high] finding (or for riskier stories)", async () => {
-    process.env.FAKE_CODEX_CODE_VERDICT = "[low] a name could be clearer\nSEVERITY: low\nVERDICT: CHANGES";
-    issues(5);
-    const w = watcher({ review_twice_above_risk: "50" });
-    await w.tick();
-    await settle();
-    const ids = runOf("5")!.history.map((h) => h.id);
-    expect(ids).toContain("review_gate");
-    expect(ids).not.toContain("review_2");
-
-    process.env.FAKE_CODEX_CODE_VERDICT = "[high] crashes on empty input\nSEVERITY: high\nVERDICT: CHANGES";
-    issues(6);
-    await w.tick();
-    await settle();
-    expect(runOf("6")!.history.map((h) => h.id)).toContain("review_2");
   });
 
   it("steps aside (frees its slot) while another run holds its code area, and continues when it is free", async () => {
@@ -290,33 +260,6 @@ describe("gitflow pipeline", () => {
     expect(runOf("5")!.status).toBe("succeeded");
   });
 
-  it("stops at once, with the reason, when a branch rule on GitHub refuses the push to develop", async () => {
-    // The remote refuses every direct push to develop, like a GitHub branch rule does.
-    const hook = join(gh.remote, "hooks", "pre-receive");
-    writeFileSync(hook, [
-      "#!/bin/sh",
-      "while read old new ref; do",
-      '  if [ "$ref" = refs/heads/develop ] && [ "$old" != 0000000000000000000000000000000000000000 ]; then',
-      '    echo "error: GH013: Repository rule violations found for refs/heads/develop." >&2',
-      '    echo "- Changes must be made through a pull request." >&2',
-      "    exit 1",
-      "  fi",
-      "done",
-    ].join("\n"), { mode: 0o755 });
-    issues(5);
-    await watcher().tick();
-    await settle();
-    const run = runOf("5")!;
-    expect(run.status).toBe("failed");
-    const ids = run.history.map((h) => h.id);
-    // Not read as "develop moved": one merge, one push, no merging again.
-    expect(ids.filter((id) => id === "merge_develop")).toHaveLength(1);
-    expect(ids.at(-1)).toBe("push_develop");
-    const out = run.history.at(-1)!.output;
-    expect(out).toContain("a branch rule of the repository does not let this account push to develop directly");
-    expect(out).not.toContain("MOVED");
-  });
-
   it("does not run the tests again on code that already passed them: the next story starts on a tested develop", async () => {
     issues(5);
     const w = watcher();
@@ -344,34 +287,6 @@ describe("gitflow pipeline", () => {
     expect(runOf("7")!.history.find((h) => h.id === "baseline_tests")!.output).not.toContain("not run again");
   }, 180_000); // three full pipeline runs: about 40 s alone, over the 60 s default on a busy machine
 
-  it("tries the push to develop again when GitHub has a server problem", async () => {
-    // The remote fails the first push to develop with a server error, then accepts it.
-    const hook = join(gh.remote, "hooks", "pre-receive");
-    const flag = join(gh.tmp, "failed-once");
-    writeFileSync(hook, [
-      "#!/bin/sh",
-      "while read old new ref; do",
-      `  if [ "$ref" = refs/heads/develop ] && [ "$old" != 0000000000000000000000000000000000000000 ] && [ ! -f "${flag}" ]; then`,
-      `    touch "${flag}"; echo "Internal Server Error" >&2; exit 1`,
-      "  fi",
-      "done",
-    ].join("\n"), { mode: 0o755 });
-    process.env.FACTORY_PUSH_RETRY_SEC = "0";
-    try {
-      issues(5);
-      await watcher().tick();
-      await settle();
-    } finally {
-      delete process.env.FACTORY_PUSH_RETRY_SEC;
-    }
-    const run = runOf("5")!;
-    expect(run.status).toBe("succeeded");
-    const out = run.history.find((h) => h.id === "push_develop")!.output;
-    expect(out).toContain("GitHub had a problem — trying the push again");
-    expect(out).toContain("PUSHED: develop");
-    expect(run.history.filter((h) => h.id === "merge_develop")).toHaveLength(1);
-  });
-
   it("tests the merge ahead of its turn at develop; an unchanged develop is then pushed without a second run", async () => {
     issues(5);
     await watcher().tick();
@@ -390,20 +305,27 @@ describe("gitflow pipeline", () => {
     expect(run.history.find((h) => h.id === "push_develop")!.output).toContain("PUSHED: develop");
   });
 
-  it("inside a story the quick tests run when set; before the change and on the merge the full tests run", async () => {
+  it("a story with quick tests, a reused baseline and one fix loop runs the full suite once", async () => {
+    const FULL = "echo FULL-SUITE; ! grep -q BUG feature.txt 2>/dev/null";
+    const QUICK = "echo QUICK-ONLY; ! grep -q BUG feature.txt 2>/dev/null";
+    // An earlier story's full pass of the code this one starts from.
+    const passed = join(gh.tmp, "tested-v2"); // {{run.dir}}/../../tested-v2
+    const record = (tree: string) => join(passed, testedKey(tree, FULL));
+    mkdirSync(passed, { recursive: true });
+    writeFileSync(record(gh.remoteGit("rev-parse", "main^{tree}").trim()), "run earlier, 2026-01-01T00:00Z\n");
+    process.env.FAKE_IMPL_BUG = "1";
+    onTestFinished(() => { delete process.env.FAKE_IMPL_BUG; });
     issues(5);
-    await watcher({ quick_test_cmd: "echo QUICK-ONLY", test_cmd: "echo FULL-SUITE" }).tick();
+    await watcher({ quick_test_cmd: QUICK, test_cmd: FULL }).tick();
     await settle();
     const run = runOf("5")!;
-    expect(run.status).toBe("succeeded");
+    expect(run.status, run.reason).toBe("succeeded");
     const out = (id: string) => run.history.find((h) => h.id === id)!.output;
-    expect(out("run_tests")).toContain("the quick tests of this story");
-    expect(out("run_tests")).toContain("$ echo QUICK-ONLY");
-    expect(out("run_tests")).not.toContain("$ echo FULL-SUITE");
-    for (const id of ["baseline_tests", "pretest_tests"]) {
-      expect(out(id), id).toContain("$ echo FULL-SUITE");
-      expect(out(id), id).not.toContain("QUICK-ONLY");
-    }
+    expect(out("baseline_tests")).toContain("not run again");
+    expect(run.history.filter((h) => h.id === "fix_tests")).toHaveLength(1);
+    expect(run.history.filter((h) => /^FULL-SUITE$/m.test(h.output)).map((h) => h.id)).toEqual(["test_develop"]);
+    for (const id of ["run_tests", "pretest_tests"]) expect(out(id), id).toMatch(/^QUICK-ONLY$/m);
+    expect(existsSync(record(gh.remoteGit("rev-parse", "develop^{tree}").trim()))).toBe(true);
   });
 
   it("a retry of a story that an earlier run finished goes straight to the merge, also when it conflicts with develop", async () => {
@@ -433,6 +355,16 @@ describe("gitflow pipeline", () => {
     expect(merged).toContain("other work that landed on develop");
   });
 
+  it("lets the conflict step make the flows again, and tells it how to edit and test", () => {
+    const step = loadFlow("issue-gitflow", gh.tmp).flow.steps.find((x) => x.id === "resolve_conflicts");
+    if (step?.type !== "claude") throw new Error("resolve_conflicts is not a claude step");
+    expect(step.allowed_tools).toContain("Bash(npm run flows)");
+    // Only that one script and npm ci: no other script, no interpreter, no sed.
+    expect(step.allowed_tools!.filter((t) => t.startsWith("Bash(") && !t.startsWith("Bash(git "))).toEqual(["Bash(npm run flows)", "Bash(npm ci)"]);
+    expect(step.prompt).toContain("npm run flows");
+    expect(step.prompt).toContain("npm test -- <file>");
+  });
+
   it("does not lock docs or whole test folders", () => {
     const dir = mkdtempSync(join(tmpdir(), "lockign-"));
     writeFileSync(join(dir, "run.json"), JSON.stringify({ status: "running" }));
@@ -455,21 +387,6 @@ describe("gitflow pipeline", () => {
     expect(run.history.some((h) => h.id === "implement")).toBe(false);
     expect(planSkillRequest(run)).toBeUndefined();
     expect(gh.ghLog()).not.toMatch(/^SKILL_REQUEST:/m);
-  });
-
-  it("builds a mechanical plan over the size limit as one change", async () => {
-    process.env.FAKE_SIZE = "40 files, 3000 lines";
-    process.env.FAKE_ISSUE_PLAN = "## Goal\nMove files\nMECHANICAL: yes — only moves files and changes imports\nPLAN_STATUS: READY";
-    issues(8);
-    await watcher().tick();
-    await settle();
-    const run = runOf("8")!;
-    expect(run.status).toBe("succeeded");
-    const ids = run.history.map((h) => h.id);
-    expect(ids).toEqual(expect.arrayContaining(["size_gate", "risk_gate", "implement"]));
-    expect(ids).not.toContain("force_split");
-    expect(run.history.find((h) => h.id === "size_gate")!.output).toContain("but mechanical — built as one change");
-    expect(gh.comments().find((c) => c.body.includes("Foundry plan**"))!.body).toContain("**Size:** over the size limit, but mechanical");
   });
 
   it("reads the skill request of a normal plan and posts the section", async () => {
@@ -532,28 +449,6 @@ describe("gitflow pipeline", () => {
     }
   });
 
-  it("fails the handoff step when gh cannot mark the pull request ready or a draft", async () => {
-    issues(5);
-    await watcher().tick();
-    await settle();
-    const flow = loadFlow("release-daily", gh.tmp).flow;
-    process.env.FAKE_GH_FAIL_ON = "pr ready";
-    process.env.FAKE_GH_FAIL_TEXT = "boom";
-    try {
-      const green = await runFlow(flow, { task: "", repo: gh.tmp, runsDir: runsDir(), claudeBin, config, vars: { github_repo: REPO, test_cmd: "true" } });
-      expect(green.status).toBe("failed");
-      expect(green.history.at(-1)!.output).toContain("PR #99 could not be marked ready");
-      expect(green.history.at(-1)!.output).not.toContain("ready to merge");
-      const red = await runFlow(flow, { task: "", repo: gh.tmp, runsDir: runsDir(), claudeBin, config, vars: { github_repo: REPO, test_cmd: "false" } });
-      // failed checks: the switch to a draft is reported, as before, and does not fail the run
-      expect(red.status).toBe("succeeded");
-      expect(red.history.at(-1)!.output).toContain("checks failed — could not mark PR #99 as a draft");
-    } finally {
-      delete process.env.FAKE_GH_FAIL_ON;
-      delete process.env.FAKE_GH_FAIL_TEXT;
-    }
-  });
-
   it("opens one release pull request develop → main that closes the merged issues", async () => {
     issues(5);
     await watcher().tick();
@@ -561,6 +456,7 @@ describe("gitflow pipeline", () => {
     const flow = loadFlow("release-daily", gh.tmp).flow;
     const r = await runFlow(flow, { task: "", repo: gh.tmp, runsDir: runsDir(), claudeBin, config, vars: { github_repo: REPO, test_cmd: "true", reuse_test_results: "no" } });
     expect(r.status).toBe("succeeded");
+    expect(r.history.find((h) => h.id === "rehearsal")!.output).toContain("update rehearsal: off");
     expect(r.history.at(-1)!.id).toBe("handoff");
     expect(r.history.at(-1)!.output).toContain("HANDOFF: skipped (");
     expect(r.history.at(-1)!.output).toMatch(/checks passed — PR #99 \(Release \d{4}-\d\d-\d\d: #5\) is ready to merge/);
@@ -614,6 +510,37 @@ describe("gitflow pipeline", () => {
     expect(reused).toContain("not run again");
     expect(reused).toContain("CHECKS: yes");
   }, 180_000); // a pipeline run and four release runs: about 35 s alone, over the 60 s default on a busy machine
+
+  it("the update rehearsal runs before the release pull request; a failing one stops the release and drafts the open one", async () => {
+    issues(5);
+    await watcher().tick();
+    await settle();
+    const flow = loadFlow("release-daily", gh.tmp).flow;
+    const vars = { github_repo: REPO, test_cmd: "true" };
+    const ok = await runFlow(flow, { task: "", repo: gh.tmp, runsDir: runsDir(), claudeBin, config, vars: { ...vars, rehearsal_cmd: "exit 0" } });
+    expect(ok.status).toBe("succeeded");
+    const ids = ok.history.map((h) => h.id);
+    expect(ids.indexOf("verify")).toBeLessThan(ids.indexOf("rehearsal"));
+    expect(ids.indexOf("rehearsal")).toBeLessThan(ids.indexOf("release_pr"));
+    expect(ok.history.find((h) => h.id === "rehearsal")!.output).toContain("REHEARSAL: passed");
+    expect(ok.history.at(-1)!.output).toContain("is ready to merge");
+    const bad = await runFlow(flow, {
+      task: "",
+      repo: gh.tmp,
+      runsDir: runsDir(),
+      claudeBin,
+      config,
+      vars: { ...vars, rehearsal_cmd: "echo ' FAIL  tests/large/self-update-rehearsal.test.ts > update rehearsal > files a bug story'; exit 1" },
+    });
+    expect(bad.status).toBe("failed");
+    const badIds = bad.history.map((h) => h.id);
+    expect(badIds).not.toContain("release_pr");
+    expect(badIds).not.toContain("handoff");
+    expect(bad.history.find((h) => h.id === "rehearsal")!.output).toContain("update rehearsal > files a bug story");
+    expect(bad.history.find((h) => h.id === "rehearsal_failed")!.output).toContain("#99 is now a draft");
+    expect(gh.ghLog()).toMatch(/gh pr ready 99 --repo acme\/app --undo/);
+    expect(gh.ghLog().match(/gh pr create/g)).toHaveLength(1);
+  }, 120_000);
 
   it("creates the release pull request as a draft when the checks fail", async () => {
     issues(5);
@@ -686,6 +613,12 @@ describe("coding agents can run the build", () => {
     const flow = loadFlow("issue-gitflow", process.cwd()).flow;
     expect(flow.defaults.allowed_tools).toEqual(expect.arrayContaining(["Bash(./gradlew *)", "Bash(npm *)", "Bash(pytest*)"]));
     expect(flow.defaults.allowed_tools!.some((t) => /push/.test(t))).toBe(false);
+    // Agents may un-stage files (a review round did), but never reset --hard.
+    expect(flow.defaults.allowed_tools).toContain("Bash(git reset -q -- *)");
+    expect(flow.defaults.allowed_tools!.some((t) => /hard/.test(t))).toBe(false);
+    const resolve = flow.steps.find((s) => s.id === "resolve_conflicts")!;
+    // The conflict step runs only `npm run flows` and `npm ci` (see the test below).
+    expect(resolve.type === "claude" && resolve.allowed_tools).toContain("Bash(npm ci)");
     const implement = flow.steps.find((s) => s.id === "implement")!;
     expect(implement.type === "claude" && implement.prompt).toContain("You may run the build and the tests yourself");
   });

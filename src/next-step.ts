@@ -11,9 +11,9 @@ import { statusHelp, statusName } from "./words.js";
 export type NextKind =
   | "questions" | "planner_questions" | "approve_plan" | "approve_split" | "approval"
   | "dependency" | "one_at_a_time" | "area_lock" | "usage_limit" | "daily_budget" | "release"
-  | "failed" | "restart" | "watcher_error" | "monitor_stopped" | "monitor_needs_you" | "watcher_stale" | "closed_elsewhere"
+  | "failed" | "restart" | "watcher_error" | "monitor_stopped" | "monitor_needs_you" | "monitor_silent" | "watcher_stale" | "closed_elsewhere"
   | "running" | "queued" | "checking" | "starting" | "interrupted" | "cancelled" | "stopped" | "done"
-  | "red_base" | "superseded" | "bug_first" | "issue_closed" | "user_limit" | "project_limit" | "parked" | "epic" | "owner_action" | "chore_late" | "sign_in";
+  | "red_base" | "superseded" | "bug_first" | "issue_closed" | "user_limit" | "project_limit" | "parked" | "epic" | "owner_action" | "chore_late" | "sign_in" | "capped" | "held_unknown";
 
 /** Which limit holds a queued job; `sign_in`: the Foundry has no AI sign-in. */
 export type QueueLimit = "concurrent" | "per_day" | "budget" | "project" | "workspace" | "workspace_budget" | "install_budget" | "sign_in";
@@ -181,6 +181,8 @@ export interface NextData {
   choreAt?: string;
   choreName?: "release" | "schedule run";
   choreWait?: ChoreWait;
+  /** `restart`: a queued job waits because the server drains before a restart. */
+  drain?: boolean;
   /** `user_limit`: which per-user limit holds the job. */
   userLimit?: QueueLimit;
   /** `sign_in`: how many runs wait for the sign-in. */
@@ -218,6 +220,8 @@ export interface NextData {
   ended?: boolean;
   /** `watcher_stale`: ISO time of the last finished check. */
   lastCheck?: string;
+  /** monitor_silent: why the monitor is off by choice; absent when it is on but silent. */
+  monitorOff?: "setting" | "watcher";
   /** `restart`: runs the server still waits for (without it the text is the one issue records use). */
   runsLeft?: number;
   /** `usage_limit`: the agent whose limit it is, e.g. "codex". */
@@ -334,7 +338,8 @@ function blockerClause(b: BlockerInfo): string {
     case "dependency": return "which waits for another story";
     case "red_base": return "which waits for the base branch";
     case "running": return "which is being worked on";
-    case "queued": case "one_at_a_time": case "starting": case "checking": return "which is queued";
+    case "queued": case "one_at_a_time": case "starting": case "checking": case "capped": return "which is queued";
+    case "held_unknown": return "which is held, reason unknown";
     case "area_lock": return "which waits for a code area";
     case "bug_first": return "which waits for a bug story";
     case "usage_limit": case "daily_budget": case "user_limit": case "project_limit": case "sign_in": return "which is paused by a limit";
@@ -675,7 +680,11 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       const startOver = (!factory && e.startOver) || d.canResume === false || !!d.retired;
       const timed = factory ? undefined : d.failure?.timedOut;
       const timedOut = !factory && (!!timed || !!e.timedOut);
-      if (factory && d.forUser) {
+      const scanStop = !!d.failure?.scanStop;
+      if (scanStop) {
+        // The fixed sentence, for admins and users: no step output, hint or model text.
+        why = d.failure!.why.replace(/[.!?]+$/, "");
+      } else if (factory && d.forUser) {
         why = "The Foundry failed, not the code";
       } else if (factory) {
         const what = clean(d.what) || clean(d.reason);
@@ -713,6 +722,11 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
     }
     case "restart": {
       who = "Foundry";
+      if (d.drain) {
+        why = "The server finishes its runs before it restarts";
+        say = "nothing to do, it starts after the restart";
+        break;
+      }
       if (d.restartWhy === "health") {
         const safely = "it restarts once no push, merge or release step runs";
         if (d.runsLeft !== undefined) {
@@ -764,6 +778,21 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       else action = "Press Approve to make the bug story, or mute the finding on the Watchers page";
       say = lowerFirst(action);
       w = WATCHERS;
+      break;
+    }
+    case "monitor_silent": {
+      who = "Something is wrong";
+      const stopped = "so self-repair, SLO checks and CI watching do not run";
+      if (d.monitorOff === "setting") {
+        why = `The monitor is turned off (monitor.enabled), ${stopped}`;
+        action = "Turn the monitor on again on the Problems page";
+        w = { label: "Problems page", url: "#/problems" };
+      } else {
+        why = d.monitorOff ? `The monitor watcher is disabled, ${stopped}` : `The monitor has not finished a check since ${hhmm(d.lastCheck, d)}`;
+        action = d.monitorOff ? "Enable the monitor on the Watchers page" : "Press Check now on the monitor's page under Watchers, or restart the server";
+        w = WATCHERS;
+      }
+      say = lowerFirst(action);
       break;
     }
     case "watcher_stale": {
@@ -822,6 +851,15 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       break;
     case "running":
       why = "It is being worked on"; say = "nothing to do, it continues by itself";
+      break;
+    case "capped":
+      who = "Foundry";
+      why = "Fewer runs may work at the same time for now"; say = "nothing to do, it starts when the cap is lifted or a run ends";
+      break;
+    case "held_unknown":
+      who = "Something is wrong";
+      why = "Held, reason unknown"; say = "look at the queue on the Runs page"; action = "Look at the queue on the Runs page";
+      w = RUNS;
       break;
     case "queued":
       why = "It is in the queue"; say = "nothing to do, it starts when a slot is free";
@@ -1011,9 +1049,21 @@ function stoppedStep(reason: string | undefined): string | undefined {
   return m?.[2];
 }
 
+/** What the scheduler knows about a queued job (from Scheduler.queue()). */
+export interface QueuedFacts { waitingFor?: string; behindPriority?: boolean; limit?: QueueLimit; capped?: boolean; draining?: boolean }
+
+/** Why a queued job waits: the drain, the run it waits for, a limit, a helper's cap, a bug story ahead, else a free slot. */
+export function queuedNext(q: QueuedFacts): { kind: NextKind; data: NextData } {
+  if (q.draining) return { kind: "restart", data: { drain: true } };
+  if (q.waitingFor) return { kind: "one_at_a_time", data: { blockingRun: q.waitingFor } };
+  if (q.limit) return { kind: "user_limit", data: { userLimit: q.limit } };
+  if (q.capped) return { kind: "capped", data: {} };
+  return { kind: q.behindPriority ? "bug_first" : "queued", data: {} };
+}
+
 export interface RunNextOptions extends NextData {
   /** Pending-job info from Scheduler.queue(). */
-  queued?: { waitingFor?: string; behindPriority?: boolean; limit?: QueueLimit };
+  queued?: QueuedFacts;
   title?: string;
 }
 
@@ -1029,7 +1079,7 @@ export function runNextStep(run: RunSummary, o: RunNextOptions = {}): NextStep {
   const make = (k: NextKind, extra: NextData = {}) => nextStep(k, base, { ...d, ...extra });
   const reason = run.reason ?? "";
 
-  if (o.queued) return o.queued.waitingFor ? make("one_at_a_time", { blockingRun: o.queued.waitingFor }) : o.queued.limit ? make("user_limit", { userLimit: o.queued.limit }) : make(o.queued.behindPriority ? "bug_first" : "queued");
+  if (o.queued) { const qn = queuedNext(o.queued); return make(qn.kind, qn.data); }
   if (o.superseded && run.status !== "running" && run.status !== "succeeded") return make("superseded");
   if (o.issueClosed && issue !== undefined && run.status !== "running" && run.status !== "succeeded" && !runClosedIssue(run, run.status === "failed")) return make("issue_closed", { issueUrl: o.issueUrl ?? gh });
   switch (run.status) {

@@ -1,6 +1,7 @@
 // How `scf ui` starts its supervisor. It is part of the supervisor's own code (SUPERVISOR_FILES in supervise.ts), so a
 // change to the guard or the options here also makes a running supervisor start its new code.
 import { loadPerCore } from "./ops/load.js";
+import { guardEnvOptions, selfUpdateEnv } from "./self-update-env.js";
 import { selfRestart, startGuard } from "./self-update-state.js";
 import { supervise, type SelfRestart } from "./supervise.js";
 
@@ -43,5 +44,5 @@ export function startSupervisor(cliPath: string, args: string[]): Promise<number
   for (const k of ["SUPERVISED", "NO_OPEN", "START_GUARD", "START_RETRY", "SUPERVISOR_CODE", "SUPERVISOR_COMMIT", "SUPERVISOR_RENEW"]) delete process.env[`SCF_${k}`];
   const takeOver = takeOverFromEnv();
   const say = (m: string) => process.stdout.write(`${new Date().toISOString()} ${m}\n`);
-  return supervise(cliPath, args, say, startGuard(say, { load: () => loadPerCore().load1 }), { ...selfRestart(), ...(takeOver ? { takeOver } : {}) });
+  return supervise(cliPath, args, say, startGuard(say, { load: () => loadPerCore().load1, ...guardEnvOptions(selfUpdateEnv()) }), { ...selfRestart(), ...(takeOver ? { takeOver } : {}) });
 }

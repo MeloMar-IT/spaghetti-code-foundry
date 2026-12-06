@@ -8,6 +8,8 @@ import { ignoreClosedPipe, watchParent } from "../tools/test-silence.mjs";
 import { Watched } from "./helpers/stray-procs.js";
 import { stubbornShell } from "./helpers/stray-tag.js";
 
+// test-budget: over 20 s alone (about 30 s): each case waits for the real 1 s silence limit, the grace period and the kill of
+// real processes, which is what the file checks. It passes alone, so it is the timing, not the load; it predates the activity change.
 // tools/test-env silence around tools/test-slot, as the test steps run it. The silence limit is 1 s here.
 const TOOL = resolve("tools/test-env");
 const SLOT = resolve("tools/test-slot");
@@ -76,12 +78,18 @@ const pidIn = async (name: string) => {
 };
 
 describe("test-env silence", () => {
-  it("stops a silent command and runs it once more", () => {
-    const r = toFile('echo x >> runs; echo start; if [ ! -f again ]; then touch again; sleep 60; fi; echo done');
+  it("stops a silent command, runs it once more, and counts the activity of the second run only", () => {
+    // Each run records one activity line; the stopped run's line must not be counted again.
+    const activity = join(tmp, "activity.jsonl");
+    const r = toFile(
+      'echo x >> runs; echo x >> "$FACTORY_TEST_ACTIVITY_FILE"; echo start; if [ ! -f again ]; then touch again; sleep 60; fi; echo done',
+      { FACTORY_TEST_ACTIVITY_FILE: activity },
+    );
     expect(r.status).toBe(0);
     expect(r.out).toContain("run once more");
     expect(lastLine(r.out)).toBe("done");
     expect(runs()).toBe(2);
+    expect(readFileSync(activity, "utf8").trim().split("\n")).toHaveLength(1);
   });
 
   it("fails after a second hang, with a last line that says so", () => {

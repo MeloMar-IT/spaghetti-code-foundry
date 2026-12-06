@@ -576,6 +576,98 @@ describe("bug stories from the monitor", () => {
     expect(gh.createdBodies()).toHaveLength(2);
   });
 
+  describe("a heavy test file", () => {
+    const fp = (name: string) => `slow-test-file|acme/app|tests/${name}.test.ts`;
+    const slow = (name = "a"): FindingInput => ({
+      detector: "slow-test-file", fingerprint: fp(name), severity: "major", summary: "s", about: "foundry", repo: TARGET,
+      evidence: { testFile: { file: `tests/${name}.test.ts`, days: [{ day: "2026-10-01", percent: 15, seconds: 15, suiteSeconds: 100, reports: 1 }] } },
+    });
+    const open = (n: number, over: Partial<FakeIssue> = {}) => issue(n, "none", { body: "another story", labels: [{ name: "enhancement" }], ...over });
+    const planted = (n: number, over: Partial<FakeIssue> = {}) => open(n, { body: markerFor(fp("a")), ...over });
+    const many = (n: number) => Array.from({ length: n }, (_, i) => open(i + 1));
+    const enhancementLists = () => calls().filter((l) => l.includes("labels=enhancement"));
+
+    beforeEach(() => {
+      found = [slow()];
+    });
+
+    it("gets one story with only the enhancement label, once per file", async () => {
+      await check(0);
+      expect(calls()).toHaveLength(0);
+      await check(1);
+      expect(gh.createdBodies()).toMatchObject([{ title: "Speed up the test file tests/a.test.ts", labels: ["enhancement"] }]);
+      expect(enhancementLists()).toHaveLength(1);
+      expect(gh.labels()).toEqual(["enhancement"]);
+      for (const h of [2, 3, 8, 15]) await check(h);
+      expect(gh.createdBodies()).toHaveLength(1);
+    });
+
+    it("gives a second file its own story", async () => {
+      await check(0);
+      await check(1);
+      found = [slow(), slow("b")];
+      await check(2);
+      await check(3);
+      expect(gh.createdBodies().map((s) => s.title)).toEqual(["Speed up the test file tests/a.test.ts", "Speed up the test file tests/b.test.ts"]);
+      expect(gh.createdBodies()[1]!.body).toContain(markerFor(fp("b")));
+    });
+
+    it("makes every file's story over the checks, within the limits", async () => {
+      found = ["a", "b", "c", "d", "e"].map(slow);
+      limits = { per_day: 3, per_check: 1 };
+      for (const h of [0, 1, 2, 3, 4]) await check(h);
+      expect(gh.createdBodies()).toHaveLength(3);
+      for (const h of [25, 26, 27]) await check(h);
+      expect(new Set(gh.createdBodies().map((s) => s.title)).size).toBe(5);
+      expect(gh.createdBodies()).toHaveLength(5);
+    });
+
+    it("takes up an open story beyond the first page when the local save was lost", async () => {
+      gh.setBugIssues([...many(100), planted(150)]);
+      await check(0);
+      await check(1);
+      expect(gh.createdBodies()).toEqual([]);
+      expect(stored()[0]!.report).toMatchObject({ issue: 150 });
+      expect(enhancementLists()).toHaveLength(2);
+    });
+
+    it("makes the story once all open stories were searched, though they span more than three pages", async () => {
+      gh.setBugIssues(many(350));
+      await check(0);
+      await check(1);
+      expect(gh.createdBodies()).toEqual([]); // pages 1 to 3 read: 300 open stories, the rest not yet
+      await check(2); // page 4 (the last) read: the search is complete
+      expect(gh.createdBodies()).toMatchObject([{ title: "Speed up the test file tests/a.test.ts", labels: ["enhancement"] }]);
+    });
+
+    it("makes no story while not every open story can be searched", async () => {
+      gh.setBugIssues([...many(300), planted(350)]);
+      await check(0);
+      const status = await check(1);
+      expect(gh.createdBodies()).toEqual([]);
+      expect(status.notes?.join(" ")).toContain("not every open story on GitHub could be searched");
+      expect(stored()[0]!.due).toBeDefined();
+      expect(stored()[0]!.skipped).toEqual(["lookup"]);
+    });
+
+    it("does not hold up a bug story while it waits for the search", async () => {
+      gh.setBugIssues(many(300));
+      found = [slow(), fi("a", "major")];
+      await check(0);
+      await check(1);
+      await check(2);
+      // The bug story is made at check 2 although the search of the open stories is still going; the file's story may follow.
+      expect(gh.createdBodies().map((s) => s.labels)).toContainEqual(["bug", "go"]);
+    });
+
+    it("costs no extra call in a check without such a finding", async () => {
+      found = [fi("a")];
+      await check(0);
+      await check(1);
+      expect(enhancementLists()).toEqual([]);
+    });
+  });
+
   it("refuses bad settings and has defaults", () => {
     expect(ConfigSchema.safeParse({ monitor: { report_to: "x" } }).success).toBe(false);
     expect(ConfigSchema.safeParse({ monitor: { report_limits: { per_check: 4 } } }).success).toBe(false);

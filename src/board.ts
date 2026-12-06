@@ -76,7 +76,7 @@ starts("planning", [
   "split_gate", "approve_split", "create_split", "size_gate", "force_split", "risk_gate", "approve_plan", "claim_areas", "post_plan",
 ]);
 starts("coding", ["implement"]);
-starts("reviewing", ["review", "review_1", "review_2"]);
+starts("reviewing", ["test_budget_1", "review", "review_1", "review_2"]);
 starts("merging", ["commit", "push", "push_feature", "push_result", "merge_develop", "open_pr", "wait_ci", "report"]);
 
 /** The phase of every step of a flow, by position. Steps before the first known name are coding. */
@@ -110,7 +110,7 @@ export function columnOf(next: NextStep, phase?: Phase): ColumnId | undefined {
     case "failed": return "failed";
     case "dependency": return next.who === "You" ? "your_turn" : "waiting";
     case "red_base": case "one_at_a_time": case "area_lock": case "bug_first": return "waiting";
-    case "usage_limit": case "daily_budget": case "user_limit": case "project_limit": case "queued": case "checking": case "starting": case "restart": return "queued";
+    case "usage_limit": case "daily_budget": case "user_limit": case "project_limit": case "queued": case "capped": case "checking": case "starting": case "restart": return "queued";
     case "running": return phase ?? "coding";
     case "done": return "done";
     case "superseded": case "issue_closed": case "parked": case "epic": return undefined;

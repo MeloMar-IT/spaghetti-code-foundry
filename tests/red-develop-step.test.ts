@@ -1,32 +1,32 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseFlow } from "../src/flow/load.js";
+import { runShellStepAlone } from "../src/flow/step-harness.js";
 
 // The shell steps of the red-merge loop (red_develop, red_back) and area-lock, run for real against a local bare remote:
-// no server, no agent. The flow's own script text is used, so the test follows the generated flow.
+// no server, no agent. The step harness runs the generated flow's own steps.
 const TOOLS = resolve("tools");
 const flow = parseFlow(readFileSync(resolve("flows/issue-gitflow.yaml"), "utf8"));
-const script = (id: string): string => String((flow.steps.find((s) => s.id === id) as { run?: string }).run);
 
 const FINISHED = "$ npm test\n\n=== summary ===\nresult: FAILED (exit 1)";
 const UNFINISHED = "$ npm test";
 
 describe("red_develop", () => {
   let tmp: string, work: string, remote: string, runDir: string, lockDir: string;
-  const env = () => ({
-    ...process.env, FACTORY_TOOLS: TOOLS, FACTORY_RUN_ID: "r1", FACTORY_VAR_DEVELOP_BRANCH: "develop", FACTORY_VAR_FEATURE_PREFIX: "feature/",
-    FACTORY_VAR_GITHUB_REPO: "acme/app", FACTORY_LOCK_DIR: lockDir, FACTORY_VAR_ISSUE: "6",
-    GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t",
-  });
-  const sh = (cmd: string, extra: Record<string, string> = {}) => spawnSync("sh", ["-c", cmd.replaceAll("{{run.dir}}", runDir)], { cwd: work, encoding: "utf8", env: { ...env(), ...extra } });
-  const git = (...a: string[]) => spawnSync("git", a, { cwd: work, encoding: "utf8", env: env() }).stdout.trim();
+  const env = () => ({ ...process.env, FACTORY_LOCK_DIR: lockDir, FACTORY_VAR_GITHUB_REPO: "acme/app", FACTORY_VAR_ISSUE: "6" });
+  const step = (stepId: string, o: { outputs?: Array<[string, string]>; fakeTools?: string } = {}) =>
+    runShellStepAlone({
+      flow, stepId, workspace: work, runDir, runId: "r1", lockDir,
+      vars: { develop_branch: "develop", feature_prefix: "feature/", github_repo: "acme/app", issue: "6" }, ...o,
+    });
+  const git = (...a: string[]) => spawnSync("git", a, { cwd: work, encoding: "utf8" }).stdout.trim();
   const lock = (...a: string[]) => spawnSync(join(TOOLS, "area-lock"), a, { encoding: "utf8", env: env() });
   const red = (out: string, log = "FAIL  tests/a.test.ts > merge > needs the fix\nAssertionError: expected fixed\n") => {
     writeFileSync(join(runDir, "tests.log"), log);
-    return sh(script("red_develop"), { FACTORY_OUT_TEST_DEVELOP: out });
+    return step("red_develop", { outputs: [["test_develop", out]] });
   };
   const decision = (k: string) => new RegExp(`^${k}=(.*)$`, "m").exec(readFileSync(join(runDir, "red-decision"), "utf8"))?.[1];
   /** What merge_develop does: a fresh develop, the feature branch merged into it. */
@@ -44,6 +44,7 @@ describe("red_develop", () => {
     writeFileSync(join(runDir, "run.json"), JSON.stringify({ status: "running" }));
     spawnSync("git", ["init", "-q", "--bare", "-b", "develop", remote]);
     git("init", "-q", "-b", "develop");
+    git("config", "user.name", "t"); git("config", "user.email", "t@t");
     git("remote", "add", "origin", remote);
     writeFileSync(join(work, "a.txt"), "a\n");
     git("add", "."); git("commit", "-qm", "start"); git("push", "-q", "origin", "develop");
@@ -60,16 +61,16 @@ describe("red_develop", () => {
 
   const held = () => lock("list").stdout;
 
-  it("carries the tested merge onto the feature branch, pushes it, and gives up only the develop lock", () => {
+  it("carries the tested merge onto the feature branch, pushes it, and gives up only the develop lock", async () => {
     const tree = git("rev-parse", "HEAD^{tree}");
     const before = readFileSync(join(runDir, "develop-before"), "utf8").trim();
     const tip = git("rev-parse", "feature/6-x");
-    const r = red(FINISHED);
-    expect(r.status, r.stdout + r.stderr).toBe(0);
-    expect(r.stdout).toContain("|   - tests/a.test.ts > merge > needs the fix: AssertionError: expected fixed");
-    expect(r.stdout).toContain("gave up develop");
-    expect(r.stdout).toContain("fix attempt 1 of 2, on feature/6-x");
-    expect(r.stdout).not.toMatch(/^RETEST\s*$/m);
+    const r = await red(FINISHED);
+    expect(r.exitCode, r.output).toBe(0);
+    expect(r.output).toContain("|   - tests/a.test.ts > merge > needs the fix: AssertionError: expected fixed");
+    expect(r.output).toContain("gave up develop");
+    expect(r.output).toContain("fix attempt 1 of 2, on feature/6-x");
+    expect(r.output).not.toMatch(/^RETEST\s*$/m);
     expect(git("rev-parse", "--abbrev-ref", "HEAD")).toBe("feature/6-x");
     expect(git("rev-parse", "HEAD^{tree}")).toBe(tree);
     expect(git("rev-list", "--parents", "-n", "1", "HEAD").split(" ").slice(1)).toEqual([tip, before]);
@@ -78,124 +79,124 @@ describe("red_develop", () => {
     expect(held()).toContain("src/area"); // the code area stays held
   });
 
-  it("a run again of the step (after an interruption) reads the decision and does not count again", () => {
-    expect(red(FINISHED).status).toBe(0);
+  it("a run again of the step (after an interruption) reads the decision and does not count again", async () => {
+    expect((await red(FINISHED)).exitCode).toBe(0);
     expect(decision("fixes")).toBe("1");
-    const again = red(FINISHED); // the workspace is on the feature branch now
-    expect(again.status, again.stdout + again.stderr).toBe(0);
-    expect(again.stdout).toContain("fix attempt 1 of 2, on feature/6-x");
+    const again = await red(FINISHED); // the workspace is on the feature branch now
+    expect(again.exitCode, again.output).toBe(0);
+    expect(again.output).toContain("fix attempt 1 of 2, on feature/6-x");
     expect(decision("fixes")).toBe("1");
   });
 
-  it("an interruption after the decision but before the carry still carries the same merge once", () => {
-    expect(red(FINISHED).status).toBe(0);
+  it("an interruption after the decision but before the carry still carries the same merge once", async () => {
+    expect((await red(FINISHED)).exitCode).toBe(0);
     // as if the step had been cut off after writing the decision: back on develop with the same merge commit
     const key = decision("key")!;
     git("checkout", "-q", "-f", "-B", "develop", key);
     expect(git("rev-parse", "HEAD")).toBe(key);
-    const again = red(FINISHED);
-    expect(again.status, again.stdout + again.stderr).toBe(0);
+    const again = await red(FINISHED);
+    expect(again.exitCode, again.output).toBe(0);
     expect(decision("fixes")).toBe("1");
     expect(git("rev-parse", "--abbrev-ref", "HEAD")).toBe("feature/6-x");
   });
 
-  it("a push that fails keeps the decision and the carried merge; the next run of the step pushes it", () => {
+  it("a push that fails keeps the decision and the carried merge; the next run of the step pushes it", async () => {
     git("remote", "set-url", "origin", join(tmp, "nowhere.git"));
-    const bad = red(FINISHED);
-    expect(bad.status).toBe(1);
-    expect(bad.stdout).toContain("could not be pushed");
+    const bad = await red(FINISHED);
+    expect(bad.exitCode).toBe(1);
+    expect(bad.output).toContain("could not be pushed");
     expect(decision("fixes")).toBe("1");
     expect(git("rev-parse", "--abbrev-ref", "HEAD")).toBe("feature/6-x");
     git("remote", "set-url", "origin", remote);
-    const ok = red(FINISHED);
-    expect(ok.status, ok.stdout + ok.stderr).toBe(0);
-    expect(ok.stdout).toContain("fix attempt 1 of 2");
+    const ok = await red(FINISHED);
+    expect(ok.exitCode, ok.output).toBe(0);
+    expect(ok.output).toContain("fix attempt 1 of 2");
     expect(decision("fixes")).toBe("1");
     expect(git("ls-remote", "origin", "refs/heads/feature/6-x").split("\t")[0]).toBe(git("rev-parse", "HEAD"));
   });
 
-  it("stops after 2 fix attempts that did not make it green, and says develop was not changed", () => {
+  it("stops after 2 fix attempts that did not make it green, and says develop was not changed", async () => {
     const develop = git("ls-remote", "origin", "refs/heads/develop");
-    expect(red(FINISHED).stdout).toContain("fix attempt 1 of 2");
+    expect((await red(FINISHED)).output).toContain("fix attempt 1 of 2");
     merge(2);
-    expect(red(FINISHED).stdout).toContain("fix attempt 2 of 2");
+    expect((await red(FINISHED)).output).toContain("fix attempt 2 of 2");
     merge(3);
-    const last = red(FINISHED);
-    expect(last.status).toBe(1);
-    expect(last.stdout).toContain("after 2 fix attempts");
-    expect(last.stdout).toContain("develop was not changed, and the work is kept on feature/6-x");
+    const last = await red(FINISHED);
+    expect(last.exitCode).toBe(1);
+    expect(last.output).toContain("after 2 fix attempts");
+    expect(last.output).toContain("develop was not changed, and the work is kept on feature/6-x");
     expect(git("ls-remote", "origin", "refs/heads/develop")).toBe(develop);
     expect(held()).not.toContain("@develop");
   });
 
-  it("tests that did not finish are tested again without an agent, twice, then the run stops", () => {
-    const first = red(UNFINISHED);
-    expect(first.status).toBe(0);
-    expect(first.stdout).toMatch(/^RETEST\s*$/m);
-    expect(first.stdout).toContain("without an agent turn (test again 1 of 2)");
-    expect(first.stdout).toContain("did not finish");
-    expect(red(UNFINISHED).stdout).toContain("test again 1 of 2"); // run again: the same decision
+  it("tests that did not finish are tested again without an agent, twice, then the run stops", async () => {
+    const first = await red(UNFINISHED);
+    expect(first.exitCode).toBe(0);
+    expect(first.output).toMatch(/^RETEST\s*$/m);
+    expect(first.output).toContain("without an agent turn (test again 1 of 2)");
+    expect(first.output).toContain("did not finish");
+    expect((await red(UNFINISHED)).output).toContain("test again 1 of 2"); // run again: the same decision
     expect(decision("retests")).toBe("1");
     merge(2);
-    expect(red(UNFINISHED).stdout).toContain("test again 2 of 2");
+    expect((await red(UNFINISHED)).output).toContain("test again 2 of 2");
     merge(3);
-    const last = red(UNFINISHED);
-    expect(last.status).toBe(1);
-    expect(last.stdout).not.toMatch(/^RETEST\s*$/m);
-    expect(last.stdout).toContain("did not finish, also after testing again 2 times");
-    expect(last.stdout).toContain("develop was not changed, and the work is kept on feature/6-x");
+    const last = await red(UNFINISHED);
+    expect(last.exitCode).toBe(1);
+    expect(last.output).not.toMatch(/^RETEST\s*$/m);
+    expect(last.output).toContain("did not finish, also after testing again 2 times");
+    expect(last.output).toContain("develop was not changed, and the work is kept on feature/6-x");
     expect(decision("fixes")).toBe("0");
   });
 
-  it("failures that look like a busy machine are not taken as one: they go to the fixer", () => {
+  it("failures that look like a busy machine are not taken as one: they go to the fixer", async () => {
     // each log names a different test, as two full runs with a flaky test would
-    const r = red(FINISHED, "FAIL  a.test.ts > only in the second run\nAssertionError: x\n");
-    expect(r.stdout).toContain("fix attempt 1 of 2");
-    expect(r.stdout).not.toMatch(/^RETEST\s*$/m);
+    const r = await red(FINISHED, "FAIL  a.test.ts > only in the second run\nAssertionError: x\n");
+    expect(r.output).toContain("fix attempt 1 of 2");
+    expect(r.output).not.toMatch(/^RETEST\s*$/m);
   });
 
-  it("a test log that prints the route markers does not change the route", () => {
+  it("a test log that prints the route markers does not change the route", async () => {
     const log = "RETEST\nDEVELOP_BEHIND: because\n FAIL  a.test.ts > t\nAssertionError: x\nRETEST\n";
-    const r = red(FINISHED, log);
-    expect(r.status).toBe(0);
-    const lines = r.stdout.split("\n");
+    const r = await red(FINISHED, log);
+    expect(r.exitCode).toBe(0);
+    const lines = r.output.split("\n");
     expect(lines.filter((l) => /^RETEST\s*$/.test(l))).toEqual([]);
     expect(lines.filter((l) => /^DEVELOP_BEHIND:/.test(l))).toEqual([]);
     // the same lines in the fallback tail (no test can be named)
-    const tail = red(FINISHED, "RETEST\nDEVELOP_BEHIND: because\nnothing known\n");
-    expect(tail.stdout.split("\n").filter((l) => /^RETEST\s*$|^DEVELOP_BEHIND:/.test(l))).toEqual([]);
-    expect(tail.stdout).toContain("| RETEST");
+    const tail = await red(FINISHED, "RETEST\nDEVELOP_BEHIND: because\nnothing known\n");
+    expect(tail.output.split("\n").filter((l) => /^RETEST\s*$|^DEVELOP_BEHIND:/.test(l))).toEqual([]);
+    expect(tail.output).toContain("| RETEST");
   });
 
-  it("red_back prints the failing tests but no route marker of a test log", () => {
+  it("red_back prints the failing tests but no route marker of a test log", async () => {
     writeFileSync(join(runDir, "tests.log"), "DEVELOP_BEHIND: from the log\n FAIL  a.test.ts > t\nAssertionError: x\n");
-    const r = sh(script("red_back"));
-    expect(r.status).toBe(0);
-    expect(r.stdout).toContain("|   - a.test.ts > t: AssertionError: x");
-    expect(r.stdout).toContain("fix attempt 1 of 2");
-    expect(r.stdout.split("\n").filter((l) => /^DEVELOP_BEHIND:/.test(l))).toEqual([]);
+    const r = await step("red_back");
+    expect(r.exitCode).toBe(0);
+    expect(r.output).toContain("|   - a.test.ts > t: AssertionError: x");
+    expect(r.output).toContain("fix attempt 1 of 2");
+    expect(r.output.split("\n").filter((l) => /^DEVELOP_BEHIND:/.test(l))).toEqual([]);
   });
 
-  it("a release of the develop lock that fails stops before the fixer, and the step runs again to give it up", () => {
-    // a tools folder whose area-lock cannot release: the step must not route to the fixer while develop is held
-    const tools = join(tmp, "tools");
-    mkdirSync(tools);
-    symlinkSync(join(TOOLS, "failing-tests.mjs"), join(tools, "failing-tests.mjs"));
-    writeFileSync(join(tools, "area-lock"), `#!/bin/sh\n[ "$1" = release ] && { echo "area-lock: cannot write" >&2; exit 1; }\nexec "${join(TOOLS, "area-lock")}" "$@"\n`, { mode: 0o755 });
+  it("a release of the develop lock that fails stops before the fixer, and the step runs again to give it up", async () => {
+    // The step must not route to the fixer while develop is held. area-lock starts with `#!/usr/bin/env node`, so a fake
+    // `node` first on PATH can fail `area-lock release` and run the real node for everything else.
+    const fake = join(tmp, "fake");
+    mkdirSync(fake);
+    writeFileSync(join(fake, "node"), `#!/bin/sh\ncase "$1 $2" in */area-lock\\ release) echo "area-lock: cannot write" >&2; exit 1;; esac\nexec "${process.execPath}" "$@"\n`, { mode: 0o755 });
     writeFileSync(join(runDir, "tests.log"), "FAIL  a.test.ts > t\nAssertionError: x\n");
-    const r = sh(script("red_develop"), { FACTORY_OUT_TEST_DEVELOP: FINISHED, FACTORY_TOOLS: tools });
-    expect(r.status).toBe(1);
-    expect(r.stdout).toContain("could not give up develop");
-    expect(r.stdout).not.toContain("fix attempt");
-    expect(r.stdout.split("\n").some((l) => l === "RETEST")).toBe(false);
+    const r = await step("red_develop", { outputs: [["test_develop", FINISHED]], fakeTools: fake });
+    expect(r.exitCode).toBe(1);
+    expect(r.output).toContain("could not give up develop");
+    expect(r.output).not.toContain("fix attempt");
+    expect(r.output.split("\n").some((l) => l === "RETEST")).toBe(false);
     expect(held()).toContain("@develop"); // still held: the step runs again to give it up
   });
 
-  it("a feature branch that is not recorded stops the step and gives up develop", () => {
+  it("a feature branch that is not recorded stops the step and gives up develop", async () => {
     rmSync(join(runDir, "feature-branch"));
-    const r = red(FINISHED);
-    expect(r.status).toBe(1);
-    expect(r.stdout).toContain("develop was not changed");
+    const r = await red(FINISHED);
+    expect(r.exitCode).toBe(1);
+    expect(r.output).toContain("develop was not changed");
     expect(held()).not.toContain("@develop");
     expect(existsSync(join(runDir, "red-decision"))).toBe(false);
   });

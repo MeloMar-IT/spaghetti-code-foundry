@@ -97,6 +97,10 @@ const CLS = "a CSS class or element id, never shown";
 const ALLOWED: { file: string; text: string; why: string }[] = [
   { file: "ui/api.js", text: "/api/runs/{}/issue-limit", why: API },
   { file: "ui/ask-handoff.js", text: "issue-draft", why: ID },
+  { file: "ui/ask-model.js", text: "restart-story", why: ID },
+  { file: "ui/ask-model.js", text: "go-story", why: ID },
+  { file: "ui/ask-model.js", text: "file-story", why: ID },
+  { file: "ui/ask-model.js", text: "story", why: ID },
   { file: "ui/board.js", text: "card-{}-issue", why: CLS },
   { file: "ui/change-words.js", text: "Another story", why: "the value the server sends; whoText shows it as Another change" },
   { file: "ui/work-model.js", text: "Another story", why: "the value the server sends; whoText shows it as Another change" },

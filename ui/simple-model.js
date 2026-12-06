@@ -44,7 +44,7 @@ export function projectName(repo, all = []) {
 }
 
 /** Records Simple does not show as work. */
-export const HIDDEN = new Set(["cancelled", "superseded", "issue_closed", "parked", "epic", "watcher_error", "watcher_stale", "monitor_stopped", "closed_elsewhere", "chore_late"]);
+export const HIDDEN = new Set(["cancelled", "superseded", "issue_closed", "parked", "epic", "watcher_error", "watcher_stale", "monitor_stopped", "monitor_silent","closed_elsewhere", "chore_late"]);
 const ANSWER = new Set(["questions", "planner_questions", "owner_action"]);
 
 const recordOf = (e) => e.run?.next ?? e.job?.next;

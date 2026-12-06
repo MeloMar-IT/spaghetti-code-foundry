@@ -39,6 +39,7 @@ beforeEach(() => {
     if (init.method === "GET" && url.endsWith("/ready")) return reply({ items: [], isDefault: true });
     if (init.method === "GET" && url.endsWith("/preview")) return reply({});
     if (init.method === "GET" && url.endsWith("/safe-points")) return reply({ branch: "develop", gitflow: true, complete: true, points: [] });
+    if (init.method === "GET" && url.endsWith("/ci")) return reply({ watched: false, branches: [] });
     if (init.method === "GET" && url.startsWith("/api/outcomes")) return reply({ values: { flows: [] }, definitions: [], measures: [] });
     if (init.method === "GET") return reply([...repos]);
     if (init.method === "POST" && url === "/api/runs") {

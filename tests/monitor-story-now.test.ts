@@ -67,6 +67,33 @@ describe("make a story now", () => {
     expect(records).toEqual([expect.objectContaining({ event: "story-made", by: "admin-1", fingerprint: "restart-loop|a" })]);
   });
 
+  describe("for a heavy test file", () => {
+    const FP = "slow-test-file|acme/app|tests/a.test.ts";
+    const slow = () => [finding("a", { detector: "slow-test-file", fingerprint: FP })];
+    const ask = () => reporter().storyNow(slow(), FP, now(), "admin-1", (f) => saved.push(f));
+    const open = (n: number, body = "another story") => issue(n, "none", { body, labels: [{ name: "enhancement" }] });
+    const many = (n: number) => Array.from({ length: n }, (_, i) => open(i + 1));
+
+    it("makes it with only the enhancement label", async () => {
+      expect(await ask()).toMatchObject({ ok: true, made: true });
+      expect(gh.createdBodies()[0]!.labels).toEqual(["enhancement"]);
+      expect(gh.ghLog()).toContain("labels=enhancement");
+      expect(gh.ghLog()).not.toContain("labels=bug");
+    });
+
+    it("finds an open one beyond the first page", async () => {
+      gh.setBugIssues([...many(100), open(150, markerFor(FP))]);
+      expect(await ask()).toMatchObject({ ok: true, made: false, issue: 150 });
+      expect(gh.createdBodies()).toEqual([]);
+    });
+
+    it("makes none when not every open story can be searched", async () => {
+      gh.setBugIssues(many(1000));
+      expect(await ask()).toEqual({ ok: false, code: "incomplete" });
+      expect(gh.createdBodies()).toEqual([]);
+    }, 20_000);
+  });
+
   it("makes a story for a minor finding seen on one day, and ignores the limits", async () => {
     found = [finding("a", { severity: "minor" }), finding("b", { report: { repo: TARGET, issue: 5, url: "u", at: T0.toISOString(), seen: 1 } })];
     expect(await press(reporter())).toMatchObject({ ok: true, made: true });

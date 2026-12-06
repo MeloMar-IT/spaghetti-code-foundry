@@ -53,6 +53,10 @@ const LOG = "Look at the log of the step on the run page";
 
 /** A step error that says the time limit was reached: `timed out`, or `timed out (waited … for a test slot, …)`. */
 export const isTimedOut = (e?: string): boolean => /^timed out\b/.test(e ?? "");
+/** The Claude CLI ended without printing a result event (the message of steps/claude.ts). */
+export const isNoResult = (e?: string): boolean => /^claude exited with code \S+ and no result\b/.test(e ?? "");
+/** An agent ended without a result: no result event, or out of time. Other failures are something else. */
+export const endedWithoutResult = (e?: string): boolean => isNoResult(e) || isTimedOut(e);
 
 export const NOT_EXPLAINED ="the error is not one the Foundry can explain";
 const NO_REASON = "no reason was saved";

@@ -100,29 +100,29 @@ describe("markFinder", () => {
 describe("slotStep", () => {
   const step: UpdateStep = { name: "test", cmd: "npm", args: ["test", "a b; rm"], timeoutMs: 5 };
 
-  it("runs the command through the slot tool, with arguments as arguments", () => {
-    const s = slotStep(step, { tool: "/t/test-slot", slotsDir: "/d/test-slots" });
+  it("runs the command through the watchdog and the slot tool, with arguments as arguments", () => {
+    const s = slotStep(step, { tool: "/t/test-slot", envTool: "/t/test-env", slotsDir: "/d/test-slots" });
     expect(s.cmd).toBe("node");
     expect(s.startMark).toMatch(/^scf-tests-start-[0-9a-f]{16}$/);
-    expect(s.args).toEqual(["/t/test-slot", "/d/test-slots", "sh", "-c", `echo ${s.startMark}; exec "$@"`, "sh", "npm", "test", "a b; rm"]);
-    expect(s.env).toEqual({ FACTORY_VAR_TEST_SLOTS: "2", FACTORY_TEST_SLOT_WAIT_SEC: "5400", FACTORY_TEST_SLOT_POLL_MS: "2000", FACTORY_TEST_SLOT_STRICT: "1" });
+    expect(s.args).toEqual(["/t/test-env", "silence", "node", "/t/test-slot", "/d/test-slots", "sh", "-c", `echo ${s.startMark}; exec "$@"`, "sh", "npm", "test", "a b; rm"]);
+    expect(s.env).toEqual({ FACTORY_VAR_TEST_SLOTS: "2", FACTORY_TEST_SLOT_WAIT_SEC: "5400", FACTORY_TEST_SLOT_POLL_MS: "2000", FACTORY_TEST_SLOT_STRICT: "1", FACTORY_SELF_TEST_DIAGNOSE: "no" });
     expect(s.waitMs).toBe(5_400_000);
     expect(s.timeoutMs).toBe(5);
     expect(s.name).toBe("test");
   });
 
   it("takes the slot settings", () => {
-    const s = slotStep(step, { tool: "t", slotsDir: "d", slots: 1, waitSec: 0, pollMs: 50 });
-    expect(s.env).toEqual({ FACTORY_VAR_TEST_SLOTS: "1", FACTORY_TEST_SLOT_WAIT_SEC: "0", FACTORY_TEST_SLOT_POLL_MS: "50", FACTORY_TEST_SLOT_STRICT: "1" });
+    const s = slotStep(step, { tool: "t", envTool: "e", slotsDir: "d", slots: 1, waitSec: 0, pollMs: 50, silenceSec: 3 });
+    expect(s.env).toEqual({ FACTORY_VAR_TEST_SLOTS: "1", FACTORY_TEST_SLOT_WAIT_SEC: "0", FACTORY_TEST_SLOT_POLL_MS: "50", FACTORY_TEST_SLOT_STRICT: "1", FACTORY_SELF_TEST_DIAGNOSE: "no", FACTORY_TEST_SILENCE_SEC: "3" });
     expect(s.waitMs).toBe(0);
   });
 
   it("never passes a slot count that would skip the slot", () => {
-    for (const slots of [0, -1, 1.5, Number.NaN]) expect(slotStep(step, { tool: "t", slotsDir: "d", slots }).env?.FACTORY_VAR_TEST_SLOTS, String(slots)).toBe("2");
+    for (const slots of [0, -1, 1.5, Number.NaN]) expect(slotStep(step, { tool: "t", envTool: "e", slotsDir: "d", slots }).env?.FACTORY_VAR_TEST_SLOTS, String(slots)).toBe("2");
   });
 
   it("makes a new mark each time", () => {
-    const o = { tool: "t", slotsDir: "d" };
+    const o = { tool: "t", envTool: "e", slotsDir: "d" };
     expect(slotStep(step, o).startMark).not.toBe(slotStep(step, o).startMark);
   });
 });

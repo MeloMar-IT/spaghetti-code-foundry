@@ -8,6 +8,8 @@ steps:
     allowed_tools: [Read, Edit, Write, Glob, Grep, "Bash(npm *)", "Bash(npx *)", "Bash(git status*)", "Bash(git diff*)"]
     prompt: |
       Implement the work described below. Keep changes focused and add or update tests.
+      Test data never uses values shaped like secrets (webhooks, tokens, keys): use only
+      `https://example.invalid/...` or clearly fake placeholders.
 
       Ticket:
       {{steps.pull_ticket.output}}

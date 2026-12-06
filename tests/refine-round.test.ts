@@ -683,7 +683,9 @@ describe("refine-round definition", () => {
     expect(text).toContain('story" open-stories --limit 50');
     expect(step("check_round")).not.toHaveProperty("repo_access");
     expect(step("check_round")).toHaveProperty("run", 'node "$FACTORY_TOOLS/refine-round-check"');
-    expect(text).not.toMatch(/git push|gh (api|pr)|gh issue (?!list)/);
+    const withoutRules = text.replace(/=== What the coding agents may run ===[\s\S]*?=== End of what the coding agents may run ===/g, "");
+    expect(withoutRules).not.toMatch(/git push|gh (api|pr)|gh issue (?!list)/);
+    expect(text).toContain("never make CPU or memory load");
   });
 
   it("is routed like any flow: the planning model, or the model of a rule for refine-round", () => {

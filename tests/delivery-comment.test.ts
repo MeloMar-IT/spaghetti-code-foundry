@@ -71,7 +71,7 @@ const MARK = deliveryMarker(RUN);
 
 describe("guard option", () => {
   it("safeLine takes a value out with the given redactor", () => {
-    expect(safeLine("a s3cr3t-value b", { stored: () => makeRedactor(["s3cr3t-value"]) })).not.toContain("s3cr3t-value");
+    expect(safeLine("a fake-test-value b", { stored: () => makeRedactor(["fake-test-value"]) })).not.toContain("fake-test-value");
   });
   it("a blocked store makes the comment builder throw, so the handoff passes its own redactor", () => {
     expect(() => deliveryCommentBody({ status: { kind: "stop", condition: "commit-changed", reason: "x" }, lines: ["a"] }, RUN, { stored: () => BLOCKED })).toThrow(GuardError);
