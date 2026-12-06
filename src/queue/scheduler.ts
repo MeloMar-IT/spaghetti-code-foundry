@@ -27,9 +27,9 @@ import { runAutonomyAtStart } from "../governance/run-autonomy.js";
  * nothing; their only load is one test run, which still waits for a test slot.
  */
 export const choreWatcherOf = (source?: string): string | undefined => /^watcher (\S+) schedule$/.exec(source ?? "")?.[1];
-export const isChoreRun =(source?: string): boolean => typeof source === "string" && /^watcher \S+ schedule$/.test(source);
-/** Runs that use no story slot: architect runs of a refinement session and schedule chores. */
-export const ownLane = (source?: string): boolean => isRefinementRun(source) || isChoreRun(source);
+// The lane rule lives in lanes.ts (pure), so the monitor can use it without importing the scheduler.
+import { isChoreRun, ownLane } from "./lanes.js";
+export { isChoreRun, ownLane };
 import { runIdsStartedToday } from "./usage.js";
 import { MERGE_GUARD, mergeStarted } from "./overrule.js";
 import { stepIs, type QueueLimit } from "../next-step.js";
@@ -231,13 +231,7 @@ export class Scheduler {
   private runIndex?: RunIndex;
 
   constructor(private o: SchedulerOptions) {
-    if (o.queueFile && existsSync(o.queueFile)) {
-      try {
-        this.pending = JSON.parse(readFileSync(o.queueFile, "utf8")) as QueuedJob[];
-      } catch {
-        this.pending = [];
-      }
-    }
+    this.readQueue();
     if (o.held) {
       this.holding = true;
       const release = () => {
@@ -255,6 +249,33 @@ export class Scheduler {
 
   /** Set until `held` settles. */
   private holding = false;
+
+  /** The jobs of the queue file; no file means none. Throws when the file cannot be read or is not a list of jobs. */
+  private queueFromFile(): QueuedJob[] {
+    const file = this.o.queueFile;
+    if (!file || !existsSync(file)) return [];
+    const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
+    if (!Array.isArray(parsed)) throw new Error("the queue file is not a list of jobs");
+    return parsed as QueuedJob[];
+  }
+
+  /** At start: an unreadable queue file counts as empty. */
+  private readQueue(): void {
+    try {
+      this.pending = this.queueFromFile();
+    } catch {
+      this.pending = [];
+    }
+  }
+
+  /**
+   * Reads the queue file again: another server may have changed it. Only while still held, so no job is replayed or lost.
+   * Fails closed: when the file cannot be read, the jobs in memory stay as they are and this throws.
+   */
+  reload(): void {
+    if (!this.holding) throw new Error("the queue can only be read again while it is held");
+    this.pending = this.queueFromFile();
+  }
 
   /** A run id that no queued, active or saved run uses. */
   private freeId(): string {
@@ -769,6 +790,7 @@ export class Scheduler {
         const vars = job.kind === "run" ? job.vars : undefined;
         return {
           runId, lockKey, repoLock, source, enqueuedAt, kind: job.kind, waitingFor: blocker?.runId,
+          ...(this.paused ? { draining: true as const } : {}),
           ...(priority ? { priority: true as const } : {}),
           ...(limit ? { limit } : {}),
           // nothing but a helper's cap keeps this new run waiting: on purpose, not a queue that stands still
@@ -776,18 +798,35 @@ export class Scheduler {
           ...(!priority && !limit && this.priorityAhead(i) ? { behindPriority: true as const } : {}),
           ...(typeof vars?.chore_day === "string" ? { choreDay: vars.chore_day } : {}),
           githubRepo: vars?.github_repo, issue: vars?.issue,
+          // a resume job carries no vars: the repository of the run it continues (kept apart from githubRepo, which marks a new run)
+          ...(job.kind === "resume" ? { runRepo: this.repoOfRun(runId) } : {}),
           flow: job.kind === "run" ? job.flow.name : undefined,
           repo: job.kind === "run" ? job.repo : undefined, task: job.kind === "run" ? job.task : undefined,
         };
       }),
       active: [...this.active.values()].map((a) => {
         const cd = a.queued.job.kind === "run" ? a.queued.job.vars?.chore_day : undefined;
-        return { runId: a.queued.runId, lockKey: a.queued.lockKey, repoLock: a.queued.repoLock, source: a.queued.source, ...(typeof cd === "string" ? { choreDay: cd } : {}) };
+        const job = a.queued.job;
+        const repo = (job.kind === "run" ? job.vars?.github_repo : undefined) ?? a.summary?.vars?.github_repo ?? (job.kind === "resume" ? this.repoOfRun(a.queued.runId) : undefined);
+        return {
+          runId: a.queued.runId, lockKey: a.queued.lockKey, repoLock: a.queued.repoLock, source: a.queued.source, ...(typeof cd === "string" ? { choreDay: cd } : {}),
+          ...(a.queued.priority ? { priority: true as const } : {}),
+          ...(repo ? { githubRepo: repo } : {}),
+        };
       }),
       // the configured number; `cap` is there only while a helper's cap lowers it for new runs
       concurrency,
       ...(cap < concurrency ? { cap } : {}),
     };
+  }
+
+  /** The repository of a run that a resume job continues, from the run index (no run file is read once it is ready). */
+  private repoOfRun(runId: string): string | undefined {
+    try {
+      return this.active.get(runId)?.summary?.vars?.github_repo ?? this.slimOf(runId)?.vars?.github_repo;
+    } catch {
+      return undefined;
+    }
   }
 
   /**

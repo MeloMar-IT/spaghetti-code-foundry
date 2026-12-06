@@ -213,9 +213,13 @@ export type UsageRow = z.infer<typeof UsageSchema>;
 /** Usage rows are kept this many days. */
 export const USAGE_KEEP_DAYS = 90;
 
+/** A draft of a reply that was (or may have been) filed as a story: it is never filed again. */
+const FiledSchema = z.object({ conversation: z.uuid(), message: z.uuid(), draft: z.number().int().min(0), at: z.iso.datetime() }).strict();
+type Filed = z.infer<typeof FiledSchema>;
+
 const FileSchema = z
-  // `usage` came after the first version of the file: a file without it has none
-  .object({ version: z.literal(FILE_VERSION), conversations: z.array(ConversationSchema), usage: z.array(UsageSchema).default([]) })
+  // `usage` and `filed` came after the first version of the file: a file without them has none
+  .object({ version: z.literal(FILE_VERSION), conversations: z.array(ConversationSchema), usage: z.array(UsageSchema).default([]), filed: z.array(FiledSchema).optional() })
   .strict()
   .superRefine((f, ctx) => {
     const ids = new Set<string>();
@@ -228,8 +232,15 @@ type FileData = z.infer<typeof FileSchema>;
 
 const EMPTY: FileData = { version: FILE_VERSION, conversations: [], usage: [] };
 const read = (): FileData => readJsonFile(helpPath(), FileSchema, EMPTY);
-/** Writes the file with these conversations; the usage rows of `file` stay as they are unless `usage` is given. */
-const save = (file: FileData, conversations: Conversation[], usage: UsageRow[] = file.usage) => writeJsonFile(helpPath(), { version: FILE_VERSION, conversations, usage });
+/**
+ * Writes the file with these conversations; the usage rows of `file` stay as they are unless `usage` is given. A filed
+ * draft stays as long as the record of its conversation does.
+ */
+const save = (file: FileData, conversations: Conversation[], usage: UsageRow[] = file.usage) => {
+  const kept = new Set(conversations.map((c) => c.id));
+  const filed = (file.filed ?? []).filter((f) => kept.has(f.conversation));
+  writeJsonFile(helpPath(), { version: FILE_VERSION, conversations, usage, ...(filed.length ? { filed } : {}) });
+};
 const copy = <T>(v: T): T => structuredClone(v);
 
 export interface StoreOptions {
@@ -506,6 +517,45 @@ export function addOutcome(owner: string, id: string, message: string, outcome: 
     const next: Conversation = { ...c, messages: c.messages.map((x) => (x === m ? { ...m, outcomes } : x)) };
     return { next, value: copy(next) };
   })!;
+}
+
+// ---- filed drafts ----------------------------------------------------------------------------------
+
+const sameDraft = (f: Filed, conversation: string, message: string, draft: number): boolean => f.conversation === conversation && f.message === message && f.draft === draft;
+
+/** Whether this draft of a reply of the owner was filed, or may have been. */
+export function isFiled(owner: string, conversation: string, message: string, draft: number, opts: StoreOptions = {}): boolean {
+  getConversation(owner, conversation, opts);
+  return (read().filed ?? []).some((f) => sameDraft(f, conversation, message, draft));
+}
+
+/**
+ * Reserves a draft before its story is created: checked and written under one lock, so of two callers (also of two
+ * processes) one gets it. False when it is reserved already. Throws when it cannot be written: create nothing then.
+ */
+export function reserveFiling(owner: string, conversation: string, message: string, draft: number, opts: StoreOptions = {}): boolean {
+  return withAuthLock(() => {
+    const now = clock(opts);
+    const file = read();
+    const list = current(file.conversations, now);
+    const c = list.find((x) => x.id === conversation && x.owner === owner);
+    if (!c) throw new HelpError("not-found", NOT_FOUND);
+    if (c.state === "deleted") throw new HelpError("deleted", DELETED);
+    const filed = file.filed ?? [];
+    if (filed.some((f) => sameDraft(f, conversation, message, draft))) return false;
+    save({ ...file, filed: [...filed, { conversation, message, draft, at: now.toISOString() }] }, list);
+    return true;
+  });
+}
+
+/** Takes a reservation back. Only for a create that was refused before anything was written. */
+export function releaseFiling(owner: string, conversation: string, message: string, draft: number, opts: StoreOptions = {}): void {
+  withAuthLock(() => {
+    const file = read();
+    const list = current(file.conversations, clock(opts));
+    if (!list.some((c) => c.id === conversation && c.owner === owner)) return;
+    save({ ...file, filed: (file.filed ?? []).filter((f) => !sameDraft(f, conversation, message, draft)) }, list);
+  });
 }
 
 /**

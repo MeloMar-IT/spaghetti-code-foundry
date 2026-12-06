@@ -1,5 +1,11 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { localRepoName } from "../src/auth/local-name.js";
+import { addRepo } from "../src/auth/repos.js";
+import { createUser } from "../src/auth/users.js";
+import { storeFor } from "../src/stories/store.js";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { makeRedactor } from "../src/credentials/redact.js";
 import type { Names } from "../src/monitor/clean.js";
@@ -16,6 +22,7 @@ import { WatcherManager } from "../src/queue/watchers.js";
 import { SelfUpdater } from "../src/self-update.js";
 import { loadUpdateState, saveUpdateState, type UpdateState } from "../src/self-update-state.js";
 import { fakeGithub } from "./helpers/fake-github.js";
+import { fakeChannelGh } from "./helpers/self-update.js";
 
 // A self-update whose tests failed three times on one commit asks first, and becomes one bug story, with the fake gh.
 const T0 = new Date(2026, 9, 1, 12, 0, 0);
@@ -235,9 +242,9 @@ describe("a self-update files its own bug story", () => {
       // the folder is no git checkout: the updater stops at that, after the story
       const updater = () => new SelfUpdater({
         config: () => config.self_update, idle: () => true, drain: () => {}, beforeExit: () => {}, log: (m) => logs.push(m),
-        dir: gh.tmp, file: record, now: () => clock, fileStory: (s) => manager.updateStory(s),
+        dir: gh.tmp, file: record, now: () => clock, fileStory: (s) => manager.updateStory(s), channelGh: fakeChannelGh(),
       });
-      return { updater, logs, story: () => loadUpdateState(record).state.reports?.[0]?.story, later: (ms: number) => { clock += ms; } };
+      return { manager, updater, logs, story: () => loadUpdateState(record).state.reports?.[0]?.story, later: (ms: number) => { clock += ms; } };
     };
 
     it("creates exactly one issue in the self-update repository", async () => {
@@ -257,6 +264,39 @@ describe("a self-update files its own bug story", () => {
       await t.updater().tick(true);
       expect(gh.createdBodies()).toHaveLength(1);
       expect(t.story()).toMatchObject({ repo: "acme/stories", url: expect.stringContaining("acme/stories/issues/") });
+    });
+
+    it("files in a local story store when the starter names one, and calls GitHub for nothing", async () => {
+      const dir = join(gh.tmp, "stories-app");
+      mkdirSync(dir);
+      const git = (...a: string[]) => execFileSync("git", a, { cwd: dir, stdio: "pipe", encoding: "utf8" });
+      git("init", "-q", "-b", "main");
+      git("config", "user.name", "T");
+      git("config", "user.email", "t@example.invalid");
+      git("config", "commit.gpgsign", "false");
+      writeFileSync(join(dir, "README.md"), "hello\n");
+      git("add", ".");
+      git("commit", "-qm", "init");
+      const user = await createUser({ name: "Ann", email: "ann@example.invalid", password: "fake-test-value", role: "admin" });
+      const local = localRepoName(addRepo(user.id, { url: dir, method: "local" }));
+
+      const { manager } = setup();
+      const first = await manager.updateStory(replay, local);
+      expect(first).toMatchObject({ ok: true, made: true, repo: local });
+      if (!first.ok) throw new Error(first.code);
+      expect(gh.createdBodies()).toEqual([]);
+      const story = await storeFor(local).get(first.issue);
+      expect(story?.state).toBe("open");
+      expect(story?.body).toContain(markerFor(fingerprint));
+      expect(git("log", "--format=%s", "scf/stories")).not.toBe("");
+
+      // the same commit again: nothing new
+      expect(await manager.updateStory(replay, local)).toMatchObject({ ok: true, made: false, issue: first.issue });
+      expect((await storeFor(local).listByLabel("bug")).filter((i) => i.body?.includes(markerFor(fingerprint)))).toHaveLength(1);
+
+      // a name that is not local is ignored: the story goes where it went before
+      expect(await manager.updateStory(replay, "acme/x")).toMatchObject({ ok: true, repo: "acme/foundry" });
+      expect(gh.createdBodies()).toHaveLength(1);
     });
 
     it("waits while bug stories are off", async () => {

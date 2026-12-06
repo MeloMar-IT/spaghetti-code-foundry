@@ -20,7 +20,7 @@ export interface FakeKeychain {
   calls(): string[][];
   clearLog(): void;
   /** Sets or clears FAKE_KEYCHAIN_FAIL. */
-  fail(op?: "find" | "add" | "delete"): void;
+  fail(op?: "find" | "add" | "delete" | "dump"): void;
   /** How often this fake's script ran: started by this process, or by another one (a child's Keychain call). */
   toolRuns(): { self: number; children: number };
   remove(): void;

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { User } from "../auth/users.js";
 import { OFFER_WORDS, OfferCallSchema, callOf, checkOf, checkText, offerCall, offerDef, subjectPage, type CheckInput, type CheckOutcome, type OfferType } from "../help/actions.js";
-import { aboutOf } from "../help/contract.js";
+import { aboutOf, type StoryAbout } from "../help/contract.js";
 import { ENTITY_LIMIT, pageOf, type Asker } from "../help/context.js";
 import type { HelpRole } from "../help/contract.js";
 import { guardExcerpt, type GuardOptions } from "../help/guard.js";
@@ -11,6 +11,7 @@ import { onHome } from "../your-turn.js";
 import { runsListFor } from "./api-runs.js";
 import { currentAccount, helpSnapshot, type Snapshot } from "./help-context.js";
 import { diagnosisSources } from "./help-diagnosis.js";
+import { storyAboutOf } from "./help-story-actions.js";
 import { testRepo } from "./api-repos.js";
 import { HttpError } from "./http.js";
 import { authorize, findRule } from "./permissions.js";
@@ -39,10 +40,13 @@ export const stateId = (kind: string, id: string): string => `state-${kind}-${cr
  * facts as plain lines. What is not available and what is known to be old is said in the text; a source with an old
  * fact is marked `uncertain`.
  */
-export function sourceOf(s: Snapshot, about = false): Source {
+export function sourceOf(s: Snapshot, about = false, story?: StoryAbout): Source {
   const link = subjectPage(s.kind, s.id);
   const old = s.stale.length > 0;
-  const bound = about && s.kind === "run" && !old ? aboutOf({ kind: "run", id: s.id }) : undefined;
+  const run = about && s.kind === "run" && !old ? aboutOf({ kind: "run", id: s.id }) : undefined;
+  // a repository the asker may see is what a new story is filed in: its `owner/name` (a local path is no such name)
+  const repo = s.kind === "repository" && !old ? aboutOf({ kind: "repo", repo: String(s.fields.name ?? "") }) : undefined;
+  const bound = [...(run ? [run] : []), ...(story && !old ? [story] : []), ...(repo ? [repo] : [])];
   const lines = [
     `Observed by the server at ${s.observedAt}. These are facts as recorded, not conclusions.`,
     ...Object.entries(s.fields).map(([k, v]) => `${k}: ${String(v)}`),
@@ -58,13 +62,13 @@ export function sourceOf(s: Snapshot, about = false): Source {
     subject: { kind: s.kind, id: s.id },
     excerpt: lines.length > STATE_EXCERPT_MAX ? `${lines.slice(0, STATE_EXCERPT_MAX - 2)} …` : lines,
     ...(old ? { uncertain: true } : {}),
-    ...(bound ? { about: bound } : {}),
+    ...(bound.length ? { about: bound.length === 1 ? bound[0] : bound } : {}),
   };
 }
 
-/** The state sources of the shown snapshots. A run carries what it is about only when the asker owns it and no source disagrees; sourceOf adds "not stale". */
-export function stateSources(shown: readonly Snapshot[], mine: (runId: string) => boolean, conflict: boolean): Source[] {
-  return shown.map((s) => sourceOf(s, !conflict && s.kind === "run" && mine(s.id)));
+/** The state sources of the shown snapshots. A run carries what it is about only when the asker owns it, its story only when `storyOf` gives one, and neither when the sources disagree; sourceOf adds "not stale". */
+export function stateSources(shown: readonly Snapshot[], mine: (runId: string) => boolean, conflict: boolean, storyOf: (s: Snapshot) => StoryAbout | undefined = () => undefined): Source[] {
+  return shown.map((s) => sourceOf(s, !conflict && s.kind === "run" && mine(s.id), conflict ? undefined : storyOf(s)));
 }
 
 const FINISHED = new Set(["succeeded", "failed", "cancelled", "stopped"]);
@@ -146,7 +150,9 @@ export function liveEvidence(ctx: ApiContext, input: TurnInput, guard: GuardOpti
   try {
     const { shown, all } = liveSnapshots(ctx, { id: input.owner, role: input.role }, input, guard);
     const conflict = conflictSource(conflictsOf(all), new Date().toISOString());
-    const states = stateSources(shown, (id) => ctx.scheduler.ownerOf(id) === input.owner, !!conflict);
+    // a run or a board issue names its story; a field that was redacted names nothing
+    const storyOf = (s: Snapshot) => (s.kind === "run" || s.kind === "issue" ? storyAboutOf(ctx, { id: input.owner, role: input.role }, { repo: s.fields.repository, issue: s.fields.issue }) : undefined);
+    const states = stateSources(shown, (id) => ctx.scheduler.ownerOf(id) === input.owner, !!conflict, storyOf);
     // what the product itself says is wrong with these things (#237): after the facts, and uncertain when the facts disagree
     const diagnoses = diagnosisSources(ctx, { id: input.owner, role: input.role }, shown, (s) => sourceOf(s).ref, guard, !!conflict);
     return [...(conflict ? [conflict] : []), ...states, ...diagnoses];

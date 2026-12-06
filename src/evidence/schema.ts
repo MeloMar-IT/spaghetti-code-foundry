@@ -68,6 +68,24 @@ export const GovernedComponentSchema = z
   })
   .strict();
 
+/** What a risky check step said, and how one chain test ended (#1128). */
+export const RELIABILITY_VERDICTS = ["none", "ok", "missing", "cannot-check", "incomplete"] as const;
+export const RELIABILITY_RESULTS = ["pending", "passed", "failed", "not-run", "no-slot", "timeout", "no-proof"] as const;
+const riskyName = z.string().regex(/^[a-z0-9][a-z0-9-]{0,39}$/);
+const riskyPath = z.string().regex(/^[A-Za-z0-9_./@+-]{1,200}$/);
+/** Area names, matched path prefixes and test results only: never changed-file names, notes or test output. */
+export const StepReliabilitySchema = z
+  .object({
+    verdict: z.enum(RELIABILITY_VERDICTS),
+    /** Whether a readable report was found. */
+    report: z.boolean(),
+    // 150: the prefixes of one area in the base, HEAD and working-tree configs together
+    areas: z.array(z.object({ name: riskyName, paths: z.array(riskyPath).max(150) }).strict()).max(30),
+    tests: z.array(z.object({ file: riskyPath, areas: z.array(riskyName).max(30), result: z.enum(RELIABILITY_RESULTS) }).strict()).max(600),
+  })
+  .strict();
+export type StepReliability = z.infer<typeof StepReliabilitySchema>;
+
 const step = StepIdentitySchema;
 /** What a finished step leaves behind. `artifacts` are its log and transcript; `durationMs` is the time the step took. */
 const stepEnd = {
@@ -80,6 +98,10 @@ const stepEnd = {
   artifacts: z.array(ArtifactRefSchema),
   /** Set when the step was a test run. */
   test: TestResultSchema.optional(),
+  /** Set when processes the step's tests left running were stopped: how many, and the names of their programs. */
+  leftovers: z.object({ stopped: z.number().int().min(1), programs: z.array(z.string().regex(/^[A-Za-z0-9._+-]{1,64}$/)).max(10) }).strict().optional(),
+  /** What a top-level risky_check step proved. */
+  reliability: StepReliabilitySchema.optional(),
 };
 
 /** Why a step was not allowed to go on. */

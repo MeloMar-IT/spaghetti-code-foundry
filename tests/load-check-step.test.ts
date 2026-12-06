@@ -156,7 +156,7 @@ describe("the load check of a test step", () => {
 
   it("after a quick test command, the calmer run is the full command", () => {
     set("TIMEOUT_1");
-    const r = step("run_tests", { FACTORY_VAR_QUICK_TEST_CMD: "vitest run --silent" });
+    const r = step("run_tests", { FACTORY_VAR_QUICK_TEST_CMD: "vitest run --silent", FACTORY_VAR_FLOW_CHECK: "off" });
     expect(r.status, r.out).toBe(0);
     expect(calls()).toEqual(["run --silent", "run --silent --no-file-parallelism tests/a.test.ts", "run"]);
   });

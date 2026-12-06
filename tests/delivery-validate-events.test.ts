@@ -15,7 +15,7 @@ import { EVENT_MIGRATIONS } from "../src/evidence/parse.js";
 import { DenialSchema, EVIDENCE_EVENT_TYPES, EvidenceEventSchema } from "../src/evidence/schema.js";
 import { EVIDENCE_EVENT_VERSION } from "../src/evidence/version.js";
 import { CONTEXT_OMISSION_REASONS } from "../src/context/schema.js";
-import { CONTEXT_OUTCOMES } from "../src/evidence/schema.js";
+import { CONTEXT_OUTCOMES, RELIABILITY_RESULTS, RELIABILITY_VERDICTS } from "../src/evidence/schema.js";
 import { COMPONENT_KINDS, GOVERNANCE_FAILURES, GOVERNANCE_OUTCOMES, GOVERNANCE_STATUSES, MAX_GOVERNED_COMPONENTS } from "../src/promotion/components.js";
 import { RUN_CONTEXT_CODES } from "../src/engine/run-context.js";
 import { AUTONOMY_LEVELS } from "../src/governance/autonomy.js";
@@ -170,7 +170,7 @@ const BASE: Record<string, Rec> = {
   "step.retried": { type: "step.retried", step: agent, cause: "limit" },
   "step.denied": { type: "step.denied", step: agent, denial: { kind: "policy", policy: { id: "baseline", version: "2026.1" }, reasonCode: "network.blocked", tool: { name: "Bash" } } },
   "step.approved": { type: "step.approved", step: gate, by: user },
-  "step.failed": { type: "step.failed", step: shell, exitCode: 1, durationMs: 900, artifacts: [log], test: { suite: "test", outcome: "failed", passed: 10, failed: 2, skipped: 0 } },
+  "step.failed": { type: "step.failed", step: shell, exitCode: 1, durationMs: 900, artifacts: [log], test: { suite: "test", outcome: "failed", passed: 10, failed: 2, skipped: 0 }, leftovers: { stopped: 2, programs: ["sleep"] }, reliability: { verdict: "missing", report: true, areas: [{ name: "core", paths: ["src/"] }], tests: [{ file: "a.test.js", areas: ["core"], result: "failed" }] } },
   "step.completed": { type: "step.completed", step: agent, model, durationMs: 5000, artifacts: [log, { ...log, kind: "transcript", path: "steps/code-2.transcript.md", required: false }], commit: { commit: C1 }, pullRequest: pr },
   "policy.decided": { type: "policy.decided", decision: DECISION, step: shell },
   "repo.operation": { ...REPO_OP, repository: "own/repo", branch: "feat/x", policy: "allow" },
@@ -200,6 +200,8 @@ const GEN: Rec[] = [
   ...AGENTS.map((a) => ({ type: "step.routed", step: shell, model: { agent: a, provider: "p", model: "m" } })),
   { type: "step.completed", step: shell, durationMs: 0, artifacts: ARTIFACT_KINDS.map((kind) => ({ ...log, kind, path: `steps/${kind}.log` })) },
   { type: "step.failed", step: shell, exitCode: -1, durationMs: 1, artifacts: [], test: { suite: "t", outcome: "passed", report: log } },
+  ...RELIABILITY_VERDICTS.map((verdict) => ({ type: "step.completed", step: shell, durationMs: 1, artifacts: [], reliability: { verdict, report: false, areas: [], tests: [] } })),
+  { type: "step.failed", step: shell, durationMs: 1, artifacts: [], reliability: { verdict: "incomplete", report: true, areas: [], tests: RELIABILITY_RESULTS.map((result) => ({ file: "t", areas: [], result })) } },
   { type: "step.retried", step: shell, cause: "outage" },
   { type: "step.retried", step: shell, cause: "limit" },
   { type: "step.denied", step: gate, denial: { kind: "approval", by: user } },
@@ -302,7 +304,7 @@ describe("drift guard: the copied lists and the event schema", () => {
     const lists: Record<string, unknown> = {
       ARTIFACT_KINDS, STEP_TYPES, AGENTS, OUTCOMES, MODES, BOUNDARIES, CREDENTIALS, REASON_CODES, NO_RULE_REASONS, NO_PACK_REASONS, DENY_ONLY_REASONS,
       TOOL_KINDS, OPERATIONS, PROFILE_SOURCES, FIT_OUTCOMES, FIT_RESTRICTIONS, HELD_BY, UNREADABLE, EXCESS_FIELDS, REPO_EVIDENCE_OPERATIONS, REPO_OUTCOMES, REPO_REFUSALS,
-      CONTEXT_OUTCOMES, CONTEXT_OMISSION_REASONS, RUN_CONTEXT_CODES,
+      CONTEXT_OUTCOMES, CONTEXT_OMISSION_REASONS, RUN_CONTEXT_CODES, RELIABILITY_VERDICTS, RELIABILITY_RESULTS,
       COMPONENT_KINDS, GOVERNANCE_STATUSES, GOVERNANCE_OUTCOMES, GOVERNANCE_FAILURES, MAX_GOVERNED_COMPONENTS,
       RETRY_CAUSES: inline().retry, TEST_OUTCOMES: inline().test,
     };
@@ -434,7 +436,15 @@ describe("parity: events that are hashed and anchored but break the schema", () 
       one("bad artifact kind", (e) => (e.artifacts[0].kind = "video"), "step.failed"),
       one("visit 0", (e) => (e.step.visit = 0)),
       one("durationMs -1", (e) => (e.durationMs = -1), "step.failed"),
-      one("durationMs 1.5", (e) => (e.durationMs = 1.5), "step.failed"),
+      one("leftovers with 0 stopped", (e) => (e.leftovers.stopped = 0), "step.failed"),
+      one("leftovers with a command line", (e) => (e.leftovers.programs = ["sleep 60"]), "step.failed"),
+      one("leftovers with 11 programs", (e) => (e.leftovers.programs = Array.from({ length: 11 }, (_, i) => `p${i}`)), "step.failed"),
+      one("reliability verdict running", (e) => (e.reliability.verdict = "running"), "step.failed"),
+      one("reliability with changed files", (e) => (e.reliability.areas[0].changed = ["src/a"]), "step.failed"),
+      one("reliability path with a space", (e) => (e.reliability.areas[0].paths = ["a b"]), "step.failed"),
+      one("reliability with 31 areas", (e) => (e.reliability.areas = Array.from({ length: 31 }, () => ({ name: "a", paths: [] }))), "step.failed"),
+      one("reliability with 151 paths", (e) => (e.reliability.areas[0].paths = Array(151).fill("a")), "step.failed"),
+      one("durationMs 1.5",(e) => (e.durationMs = 1.5), "step.failed"),
       one("exitCode 1.5", (e) => (e.exitCode = 1.5), "step.failed"),
       one("unmappedRules 2**53", (e) => (e.unmappedRules = 2 ** 53), "step.profiled"),
       one("101 gaps", (e) => (e.gaps = Array.from({ length: 101 }, () => ({ kind: "files", restriction: "timeout" }))), "step.profiled"),

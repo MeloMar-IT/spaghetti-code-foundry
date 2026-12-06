@@ -2,8 +2,8 @@
 // Makes sure the tests of a step really ran.
 //   test-env docker <run-dir> <test-cmd>   before the tests: when they need Docker, check that it answers; on macOS start
 //        Docker Desktop and wait. Exit 1 with "Docker did not start" when it does not come up.
-//   test-env check <marker> <run-dir>      after the tests: exit 1 when container tests did not run (read from
-//        <run-dir>/tests.log and the JUnit reports written after <marker>), or when the test run hung twice. A refused Docker
+//   test-env check <marker> <run-dir> [<log-name>]   after the tests: exit 1 when container tests did not run (read from
+//        <run-dir>/<log-name> (default tests.log) and the JUnit reports written after <marker>), or when the test run hung twice. A refused Docker
 //        API version also writes <run-dir>/docker-api.json (the server files one bug story from it).
 //        With the third word `no-hung`, a run that hung is not judged (the load check asks that first).
 //   test-env silence <command> [args…]     run a command; stop it and run it once more when it prints nothing for too long
@@ -21,7 +21,7 @@ import { closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync, st
 import { basename, join, relative } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
-const USAGE = "usage: test-env docker <run-dir> <test-cmd> | check <marker> <run-dir> [no-hung] | silence <command> [args…]";
+const USAGE = "usage: test-env docker <run-dir> <test-cmd> | check <marker> <run-dir> [no-hung|<log-name>] | silence <command> [args…]";
 const INFO_LIMIT_MS = 20_000;
 const MAX_DEPTH = 3;
 /** Build files are read whole up to this size; the test output and the reports are read in pieces. */
@@ -270,8 +270,10 @@ async function writeDockerApi(runDir, api) {
   }
 }
 
-async function check(marker, runDir, noHung = false) {
-  const log = join(runDir, "tests.log");
+async function check(marker, runDir, third = "") {
+  // third word: `no-hung` (do not judge a hung run) or the name of the log to read
+  const noHung = third === "no-hung";
+  const log = join(runDir, noHung || !third ? "tests.log" : third);
   const hung = noHung ? null : /^test-silence: stopped — no output for (\d+) min, (twice|and )/.exec(lastLine(log));
   if (hung) {
     return stop(runDir, hung[2] === "twice" ? `the tests hung: no output for ${hung[1]} minutes, twice` : `the tests hung: no output for ${hung[1]} minutes, and they could not be stopped`);
@@ -294,7 +296,7 @@ async function check(marker, runDir, noHung = false) {
 
 const [mode, ...rest] = process.argv.slice(2);
 if (mode === "docker" && rest.length === 2) await docker(rest[0], rest[1]);
-else if (mode === "check" && (rest.length === 2 || (rest.length === 3 && rest[2] === "no-hung"))) await check(rest[0], rest[1], rest.length === 3);
+else if (mode === "check" && (rest.length === 2 || rest.length === 3)) await check(...rest);
 else if (mode === "silence" && rest.length) {
   const { silence } = await import("./test-silence.mjs");
   process.exitCode = await silence(rest[0], rest.slice(1));

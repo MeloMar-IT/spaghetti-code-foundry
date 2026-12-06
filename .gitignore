@@ -1,7 +1,10 @@
 node_modules/
 dist/
-.claude-factory/
+**/.claude-factory/*
+# This repository's own settings (risky paths) are tracked.
+!/.claude-factory/config.yaml
 *.log
 .idea/
 tests/browser/test-results/
 playwright-report/
+__pycache__/

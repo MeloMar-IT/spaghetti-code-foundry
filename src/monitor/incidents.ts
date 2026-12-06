@@ -1,0 +1,447 @@
+// The incident record (<data>/monitor-incidents.json): one entry per serious fault. Pure detection and merge, then the file.
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { isRefinementRun } from "../auth/run-owner.js";
+import type { CiRed, CiRun } from "../ci-watch.js";
+import { redactText } from "../credentials/redact.js";
+import type { RunBrief, RunSummary } from "../engine/state.js";
+import { safeSentence } from "../failure.js";
+import { FACTORY_HOME } from "../flow/load.js";
+import type { LiveRed } from "../red-base.js";
+import { TEST_TRIES, type UpdateState } from "../self-update-state.js";
+import { ownerRepo, when } from "./detectors.js";
+import type { Finding } from "./findings.js";
+import type { RepairEntry } from "./repair-log.js";
+
+export const INCIDENT_KINDS = ["self-update", "red-branch", "release", "failed-runs", "watchdog-restart"] as const;
+export type IncidentKind = (typeof INCIDENT_KINDS)[number];
+export const FAILED_RUNS_IN_A_ROW = 3;
+export const RED_FOR_MS = 3_600_000;
+export const MAX_INCIDENTS = 500;
+export const MAX_EVIDENCE = 20;
+/** The newest successes of each release workflow that are kept: they end the failures read later. */
+export const MAX_SUCCESSES = 200;
+/** The red conclusions of a GitHub workflow run. */
+const RED = ["failure", "timed_out", "startup_failure"];
+
+export interface IncidentEvidence {
+  runs?: string[]; workflowRuns?: number[]; times?: string[]; findings?: string[];
+  steps?: string[]; commit?: string; branch?: string; workflow?: string; trigger?: "rollback" | "tries";
+}
+export interface Incident {
+  id: string; kind: IncidentKind; repo?: string; subject: string; key: string; endKey?: string;
+  start: string; end?: string;
+  /** The newest failure of a failed-runs or release incident: a success after it ends the incident. */
+  last?: string;
+  seenAt: string; summary: string; evidence: IncidentEvidence;
+}
+/** How far the runs of one release workflow have been read. */
+export interface WorkflowProgress {
+  readAt?: string;
+  /** The newest run id of the last finished read. */
+  seen?: number;
+  /** While catching up: the next page, and the newest run id when the catch-up began. */
+  page?: number;
+  top?: number;
+  /** The newest successes: they end the incidents of failures that are read later. */
+  ok?: { id: number; at: string }[];
+}
+export interface IncidentFile {
+  version: 1;
+  /** Must stay the first array: the data export reads the records of the first array. */
+  incidents: Incident[];
+  release?: { repo: string; workflows: Record<string, WorkflowProgress> };
+  /** Ended incidents up to this time were dropped at the limit: they are not recorded again. */
+  droppedBefore?: string;
+}
+export interface Signal {
+  kind: IncidentKind; subject: string; key: string; start: string; repo?: string; summary: string;
+  evidence: IncidentEvidence; last?: string; end?: string; endKey?: string;
+  /** Keeps an open record alive but never makes one. */
+  onlyKeep?: true;
+}
+export interface Recovery { subject: string; key: string; at: string }
+/** `presence`: an open record that nothing matches has ended. */
+export interface KindResult { kind: IncidentKind; signals: Signal[]; presence?: boolean; recoveries?: Recovery[] }
+export interface IncidentInput {
+  now: Date; briefs: RunBrief[]; stepOf?: (b: RunBrief) => string | undefined;
+  update?: { state: UpdateState; broken: boolean }; findings: Finding[];
+  /** Undefined: not known, so no red-branch incident ends. */
+  baseReds?: LiveRed[]; ciReds?: CiRed[];
+  developBranch?: (repo: string) => string | undefined;
+  repairs?: RepairEntry[];
+  release?: { repo: string; workflows: { file: string; runs: CiRun[]; ok: { id: number; at: string }[] }[] };
+  selfRepo?: string;
+}
+
+const iso = (ms: number) => new Date(ms).toISOString();
+const clean = (t: string) => safeSentence(redactText(t), 100);
+
+// ---- the file
+
+export const incidentsFile = (): string => join(process.env.FACTORY_HOME ?? FACTORY_HOME, "monitor-incidents.json");
+
+const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+const isTime = (v: unknown): v is string => typeof v === "string" && !Number.isNaN(Date.parse(v));
+const isIncident = (v: unknown): v is Incident =>
+  isObject(v) && ["id", "subject", "key", "summary"].every((k) => typeof v[k] === "string") && (INCIDENT_KINDS as readonly unknown[]).includes(v.kind)
+  && isTime(v.start) && isTime(v.seenAt) && (v.end === undefined || isTime(v.end)) && isObject(v.evidence)
+  && (v.last === undefined || isTime(v.last)) && (v.endKey === undefined || typeof v.endKey === "string")
+  && (v.repo === undefined || typeof v.repo === "string");
+
+// Persisted values are checked field by field: a damaged part is dropped, the rest of the file is kept.
+const int = (v: unknown): number | undefined => (typeof v === "number" && Number.isSafeInteger(v) ? v : undefined);
+const text = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
+const strings = (v: unknown, ok: (x: string) => boolean = () => true): string[] | undefined => {
+  if (!Array.isArray(v)) return undefined;
+  const out = v.filter((x): x is string => typeof x === "string" && ok(x)).slice(0, MAX_EVIDENCE);
+  return out.length ? out : undefined;
+};
+const numbers = (v: unknown): number[] | undefined => {
+  if (!Array.isArray(v)) return undefined;
+  const out = v.flatMap((x): number[] => {
+    const n = int(x);
+    return n === undefined ? [] : [n];
+  }).slice(0, MAX_EVIDENCE);
+  return out.length ? out : undefined;
+};
+
+/** Keeps the parts of an evidence that have the right shape; the rest is dropped. */
+export function cleanEvidence(v: unknown): IncidentEvidence {
+  if (!isObject(v)) return {};
+  const out: IncidentEvidence = {};
+  const runs = strings(v.runs);
+  if (runs) out.runs = runs;
+  const workflowRuns = numbers(v.workflowRuns);
+  if (workflowRuns) out.workflowRuns = workflowRuns;
+  const times = strings(v.times, isTime);
+  if (times) out.times = times;
+  const findings = strings(v.findings);
+  if (findings) out.findings = findings;
+  const steps = strings(v.steps);
+  if (steps) out.steps = steps;
+  const commit = text(v.commit);
+  if (commit !== undefined) out.commit = commit;
+  const branch = text(v.branch);
+  if (branch !== undefined) out.branch = branch;
+  const workflow = text(v.workflow);
+  if (workflow !== undefined) out.workflow = workflow;
+  if (v.trigger === "rollback" || v.trigger === "tries") out.trigger = v.trigger;
+  return out;
+}
+
+const cleanProgress = (v: unknown): WorkflowProgress | undefined => {
+  if (!isObject(v)) return undefined;
+  const readAt = isTime(v.readAt) ? v.readAt : undefined;
+  const seen = int(v.seen);
+  const page = int(v.page);
+  const top = int(v.top);
+  const ok = Array.isArray(v.ok)
+    ? v.ok.flatMap((x): { id: number; at: string }[] => {
+      if (!isObject(x)) return [];
+      const id = int(x.id);
+      return id !== undefined && isTime(x.at) ? [{ id, at: x.at }] : [];
+    }).slice(-MAX_SUCCESSES)
+    : undefined;
+  return {
+    ...(readAt !== undefined ? { readAt } : {}),
+    ...(seen !== undefined ? { seen } : {}),
+    ...(page !== undefined && page >= 2 ? { page } : {}),
+    ...(top !== undefined ? { top } : {}),
+    ...(ok ? { ok } : {}),
+  };
+};
+
+const cleanRelease = (v: unknown): IncidentFile["release"] => {
+  if (!isObject(v) || typeof v.repo !== "string" || !isObject(v.workflows)) return undefined;
+  const workflows = Object.fromEntries(Object.entries(v.workflows).flatMap(([file, p]): [string, WorkflowProgress][] => {
+    const clean = cleanProgress(p);
+    return clean ? [[file, clean]] : [];
+  }));
+  return { repo: v.repo, workflows };
+};
+
+/** Read only. Missing: empty. Not a file of version 1: empty and `broken`. A bad record is left out. Other read errors throw. */
+export function readIncidents(file = incidentsFile()): { file: IncidentFile; broken: boolean } {
+  const empty = (): IncidentFile => ({ version: 1, incidents: [] });
+  let text: string;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { file: empty(), broken: false };
+    throw e;
+  }
+  try {
+    const j: unknown = JSON.parse(text);
+    if (!isObject(j) || j.version !== 1 || !Array.isArray(j.incidents)) return { file: empty(), broken: true };
+    const release = cleanRelease(j.release);
+    const incidents = (j.incidents as unknown[]).filter(isIncident).map((i) => ({ ...i, evidence: cleanEvidence(i.evidence) }));
+    return {
+      file: { version: 1, incidents, ...(release ? { release } : {}), ...(isTime(j.droppedBefore) ? { droppedBefore: j.droppedBefore } : {}) },
+      broken: false,
+    };
+  } catch {
+    return { file: empty(), broken: true };
+  }
+}
+
+/** As readIncidents; a broken file is kept as `<file>.broken`. Throws when it cannot be moved, so it is never written over. */
+export function loadIncidents(file = incidentsFile()): { file: IncidentFile; broken: boolean } {
+  const r = readIncidents(file);
+  if (r.broken) renameSync(file, `${file}.broken`);
+  return r;
+}
+
+export function saveIncidents(data: IncidentFile, file = incidentsFile()): void {
+  mkdirSync(dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
+    renameSync(tmp, file);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
+}
+
+// ---- detection, one function per kind
+
+export function selfUpdateIncidents(update: IncidentInput["update"], findings: Finding[], selfRepo?: string): KindResult | undefined {
+  if (!update || update.broken) return undefined;
+  const f = update.state.failed;
+  const trigger = !f ? undefined : f.back !== undefined ? ("rollback" as const) : (f.tries ?? 0) >= TEST_TRIES ? ("tries" as const) : undefined;
+  if (!f || !trigger || !isTime(f.at)) return { kind: "self-update", signals: [], presence: true };
+  const prints = findings.filter((x) => !x.gone && x.detector.startsWith("self-update")).map((x) => x.fingerprint);
+  const sha = f.commit.slice(0, 7);
+  return {
+    kind: "self-update", presence: true,
+    signals: [{
+      kind: "self-update", subject: f.commit, key: `${f.commit}|${f.at}`, start: f.at, ...(selfRepo ? { repo: selfRepo } : {}),
+      summary: trigger === "rollback" ? `The self-update to ${sha} was rolled back.` : `The self-update to ${sha} was given up after ${f.tries} tries.`,
+      evidence: { commit: f.commit, times: [f.at], trigger, ...(prints.length ? { findings: prints } : {}) },
+    }],
+  };
+}
+
+export function redIncidents(o: Pick<IncidentInput, "baseReds" | "ciReds" | "findings" | "developBranch" | "now">): KindResult {
+  const subjects = new Map<string, { repo: string; branch: string; since: number; evidence: IncidentEvidence }>();
+  const add = (repo: string, branch: string, since: string, evidence: IncidentEvidence) => {
+    const t = Date.parse(since);
+    if (Number.isNaN(t)) return;
+    const subject = `${repo.toLowerCase()}|${branch}`;
+    const have = subjects.get(subject);
+    if (!have) {
+      subjects.set(subject, { repo, branch, since: t, evidence: { branch: clean(branch), ...evidence } });
+      return;
+    }
+    have.since = Math.min(have.since, t);
+    have.evidence = union(have.evidence, evidence);
+  };
+  for (const r of o.ciReds ?? []) add(r.repo, r.branch, r.since, { workflowRuns: [r.runId] });
+  for (const r of o.baseReds ?? []) add(r.repo, r.branch, r.since, { commit: r.commit });
+  for (const f of o.findings) {
+    if (f.gone || f.detector !== "develop-red" || !f.repo) continue;
+    let branch: string | undefined;
+    try {
+      branch = o.developBranch?.(f.repo);
+    } catch {
+      // the usual name
+    }
+    add(f.repo, branch || "develop", f.firstSeen, { findings: [f.fingerprint] });
+  }
+  return {
+    kind: "red-branch", presence: !!o.baseReds && !!o.ciReds,
+    signals: [...subjects].map(([subject, s]) => ({
+      kind: "red-branch" as const, subject, key: `${subject}|${iso(s.since)}`, start: iso(s.since), repo: s.repo,
+      summary: `The branch ${clean(s.branch)} of ${s.repo} was red for more than an hour.`,
+      evidence: { ...s.evidence, times: [iso(s.since)] },
+      ...(o.now.getTime() - s.since < RED_FOR_MS ? { onlyKeep: true as const } : {}),
+    })),
+  };
+}
+
+/** One incident per failed execution of a release workflow; the first success after it ends it. */
+export function releaseIncidents(release: NonNullable<IncidentInput["release"]>): KindResult {
+  const signals: Signal[] = [];
+  const recoveries: Recovery[] = [];
+  for (const w of release.workflows) {
+    const subject = `${release.repo.toLowerCase()}|${w.file}`;
+    for (const ok of w.ok) recoveries.push({ subject, key: `${subject}|${ok.id}`, at: ok.at });
+    for (const r of w.runs) {
+      if (!RED.includes(r.conclusion)) continue;
+      signals.push({
+        kind: "release", subject, key: `${subject}|${r.id}`, start: r.at, last: r.at, repo: release.repo,
+        summary: `The release workflow ${w.file} of ${release.repo} failed.`,
+        evidence: { workflow: w.file, workflowRuns: [r.id], times: [r.at] },
+      });
+    }
+  }
+  return { kind: "release", signals, recoveries };
+}
+
+/** Streaks of failed runs per repository, from every run there is. Cancelled, stopped and interrupted runs neither count nor reset. */
+export function failedRunIncidents(briefs: RunBrief[], now: Date, stepOf?: IncidentInput["stepOf"]): KindResult {
+  type Entry = { b: RunBrief; repo: string; at: number };
+  const repos = new Map<string, Entry[]>();
+  for (const b of briefs) {
+    if ((b.status !== "failed" && b.status !== "succeeded") || b.interrupted || b.localTest || isRefinementRun(b.source)) continue;
+    const repo = ownerRepo({ vars: { github_repo: b.githubRepo ?? "" } } as unknown as RunSummary);
+    const at = when(b as unknown as RunSummary);
+    if (!repo || !Number.isFinite(at) || at > now.getTime()) continue;
+    const key = repo.toLowerCase();
+    const list = repos.get(key) ?? [];
+    list.push({ b, repo, at });
+    repos.set(key, list);
+  }
+  const signals: Signal[] = [];
+  const recoveries: Recovery[] = [];
+  for (const [subject, list] of repos) {
+    list.sort((a, b) => a.at - b.at || a.b.dirName.localeCompare(b.b.dirName));
+    let streak: Entry[] = [];
+    const close = (ok?: Entry) => {
+      const first = streak[0];
+      if (first && streak.length >= FAILED_RUNS_IN_A_ROW) {
+        const kept = streak.slice(-MAX_EVIDENCE);
+        const steps = [...new Set(kept.flatMap((x) => stepOf?.(x.b) || []))];
+        signals.push({
+          kind: "failed-runs", subject, key: `${subject}|${first.b.dirName}`, start: iso(first.at), last: iso(streak[streak.length - 1]!.at), repo: first.repo,
+          summary: `${streak.length} runs of ${first.repo} failed in a row.`,
+          evidence: { runs: kept.map((x) => x.b.dirName), ...(steps.length ? { steps } : {}), times: kept.map((x) => iso(x.at)) },
+          ...(ok ? { end: iso(ok.at), endKey: ok.b.dirName } : {}),
+        });
+      }
+      streak = [];
+    };
+    for (const x of list) {
+      if (x.b.status === "failed") {
+        streak.push(x);
+        continue;
+      }
+      recoveries.push({ subject, key: x.b.dirName, at: iso(x.at) });
+      close(x);
+    }
+    close();
+  }
+  return { kind: "failed-runs", signals, recoveries };
+}
+
+export function watchdogIncidents(repairs: RepairEntry[] | undefined, now: Date): KindResult | undefined {
+  if (!repairs) return undefined;
+  return {
+    kind: "watchdog-restart",
+    signals: repairs.filter((e) => e.repair === "restart-wedged-server" && e.result === "done").map((e) => ({
+      kind: "watchdog-restart" as const, subject: `restart|${e.at}`, key: `restart|${e.at}`, start: e.at, end: now.toISOString(),
+      summary: "The watchdog restarted the stalled server.", evidence: { times: [e.at] },
+    })),
+  };
+}
+
+export function detectIncidents(i: IncidentInput): KindResult[] {
+  return [
+    selfUpdateIncidents(i.update, i.findings, i.selfRepo),
+    redIncidents(i),
+    i.release ? releaseIncidents(i.release) : undefined,
+    failedRunIncidents(i.briefs, i.now, i.stepOf),
+    watchdogIncidents(i.repairs, i.now),
+  ].filter((r): r is KindResult => !!r);
+}
+
+// ---- merge
+
+function union(a: IncidentEvidence, b: IncidentEvidence): IncidentEvidence {
+  const both = <T>(x: T[] = [], y: T[] = []): T[] => [...new Set([...x, ...y])].slice(-MAX_EVIDENCE);
+  const out: IncidentEvidence = { ...a, ...b };
+  if (out.runs) out.runs = both(a.runs, b.runs);
+  if (out.workflowRuns) out.workflowRuns = both(a.workflowRuns, b.workflowRuns);
+  if (out.times) out.times = both(a.times, b.times);
+  if (out.findings) out.findings = both(a.findings, b.findings);
+  if (out.steps) out.steps = both(a.steps, b.steps);
+  return out;
+}
+
+/** Is this signal the fault the record already holds (when the key differs)? */
+function same(r: Incident, s: Signal): boolean {
+  if (r.kind !== s.kind || r.subject !== s.subject) return false;
+  // A self-update lasts as long as it is seen: an open record is the same fault.
+  if (s.kind === "self-update") return !r.end;
+  // A red streak is identified by its start (the key). A streak that began again after a recovery is a new fault: the old record ends.
+  if (s.kind === "red-branch") return false;
+  if (s.kind !== "failed-runs") return false;
+  if (s.endKey && r.endKey === s.endKey) return true;
+  // The same streak only when they share a run: an old open record never takes over a new fault.
+  return (!r.end || Date.parse(r.end) >= Date.parse(s.start)) && !!s.evidence.runs?.some((x) => r.evidence.runs?.includes(x));
+}
+
+export function mergeIncidents(cur: Incident[], results: KindResult[], now: Date, droppedBefore?: string): { incidents: Incident[]; fresh: Incident[]; ended: Incident[]; droppedBefore?: string } {
+  const stamp = now.toISOString();
+  const incidents = cur.map((r) => ({ ...r }));
+  const wasOpen = new Set(incidents.filter((r) => !r.end).map((r) => r.id));
+  const fresh: Incident[] = [];
+  const matched = new Set<Incident>();
+  for (const result of results) {
+    for (const s of [...result.signals].sort((a, b) => Date.parse(a.start) - Date.parse(b.start))) {
+      const r = incidents.find((x) => x.key === s.key && x.kind === s.kind) ?? incidents.find((x) => same(x, s));
+      if (r) {
+        matched.add(r);
+        if (r.end) continue;
+        const evidence = union(r.evidence, s.evidence);
+        if (!s.onlyKeep && (r.summary !== s.summary || JSON.stringify(evidence) !== JSON.stringify(r.evidence))) {
+          r.summary = s.summary;
+          r.seenAt = stamp;
+          r.evidence = evidence;
+        }
+        if (s.last && (!r.last || Date.parse(s.last) > Date.parse(r.last))) r.last = s.last;
+        if (s.end) {
+          r.end = s.end;
+          if (s.endKey) r.endKey = s.endKey;
+        }
+        continue;
+      }
+      if (s.onlyKeep || (droppedBefore && Date.parse(s.last ?? s.start) <= Date.parse(droppedBefore))) continue;
+      const { onlyKeep: _, ...rest } = s;
+      const made: Incident = { id: createHash("sha256").update(`${s.kind}|${s.key}`).digest("hex").slice(0, 12), ...rest, seenAt: stamp };
+      incidents.push(made);
+      matched.add(made);
+      fresh.push(made);
+    }
+    for (const r of incidents) {
+      if (r.kind !== result.kind || r.end) continue;
+      const ok = result.recoveries
+        ?.filter((x) => x.subject === r.subject && Date.parse(x.at) > Date.parse(r.last ?? r.start))
+        .sort((a, b) => Date.parse(a.at) - Date.parse(b.at))[0];
+      if (ok) {
+        r.end = ok.at;
+        r.endKey = ok.key;
+      } else if (result.presence && !matched.has(r)) r.end = stamp;
+    }
+  }
+  const ended = incidents.filter((r) => r.end && (wasOpen.has(r.id) || fresh.includes(r)));
+  let floor = droppedBefore;
+  const over = incidents.length - MAX_INCIDENTS;
+  if (over > 0) {
+    const old = incidents.filter((r) => r.end).sort((a, b) => Date.parse(a.last ?? a.start) - Date.parse(b.last ?? b.start)).slice(0, over);
+    for (const r of old) {
+      incidents.splice(incidents.indexOf(r), 1);
+      const at = r.last ?? r.start;
+      if (!floor || Date.parse(at) > Date.parse(floor)) floor = at;
+    }
+  }
+  return { incidents, fresh, ended, ...(floor ? { droppedBefore: floor } : {}) };
+}
+
+/** The text of one record, for the command line. */
+export function incidentLines(i: Incident): string[] {
+  const e = i.evidence;
+  const parts = [
+    e.runs?.length ? `runs: ${e.runs.join(", ")}` : "",
+    e.workflowRuns?.length ? `GitHub runs: ${e.workflowRuns.join(", ")}` : "",
+    e.times?.length ? `times: ${e.times.join(", ")}` : "",
+    e.findings?.length ? `findings: ${e.findings.join(", ")}` : "",
+  ].filter(Boolean);
+  return [
+    `${i.id}  ${i.kind}  ${i.repo ?? "the Foundry"}  ${i.start} → ${i.end ?? "open"}`,
+    `    ${i.summary}`,
+    ...(parts.length ? [`    ${parts.join("; ")}`] : []),
+  ];
+}

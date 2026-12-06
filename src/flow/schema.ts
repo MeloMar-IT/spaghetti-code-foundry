@@ -165,7 +165,7 @@ export function reviewerStepProblem(
 }
 
 /** The named command sets a step may ask for with `allow_commands` (see src/agents/command-allow.ts). */
-export const ALLOW_COMMAND_SETS = ["images", "project_scripts"] as const;
+export const ALLOW_COMMAND_SETS = ["images", "project_scripts", "read_only"] as const;
 export type AllowCommandSet = (typeof ALLOW_COMMAND_SETS)[number];
 
 export const ClaudeStepSchema = z
@@ -173,6 +173,8 @@ export const ClaudeStepSchema = z
     ...baseStep,
     type: z.literal("claude"),
     prompt: z.string().min(1),
+    /** Where to go when the agent ends without a result (no result event, or out of time); other failures follow on_failure. */
+    on_no_result: z.string().optional(),
     /** Model spec: sonnet · codex · codex:gpt-5 · ollama:qwen3-coder · codex:ollama:gpt-oss:20b */
     model: z.string().optional(),
     /** claude (Claude Code, default) or codex (OpenAI Codex CLI). */
@@ -183,7 +185,7 @@ export const ClaudeStepSchema = z
     system_prompt: z.string().optional(),
     permission_mode: z.enum(PERMISSION_MODES).optional(),
     allowed_tools: z.array(z.string()).optional(),
-    /** Extra commands the step may run: images (image tools on workspace paths) and project_scripts (the repository's build and test scripts). Write steps only. */
+    /** Extra commands the step may run: images (image tools on workspace paths), project_scripts (the repository's build and test scripts) and read_only (read-only git and gh checks). Write steps only. */
     allow_commands: z
       .array(z.enum(ALLOW_COMMAND_SETS))
       .min(1)
@@ -333,6 +335,7 @@ export function checkStepRefs(steps: AnyStep[], known: Set<string>, addIssue: (p
     };
     target(s.on_success, ["on_success"]);
     target(s.on_failure, ["on_failure"]);
+    if (s.type === "claude") target(s.on_no_result, ["on_no_result"]);
     s.routes?.forEach((r, j) => {
       target(r.goto, ["routes", j, "goto"]);
       try {

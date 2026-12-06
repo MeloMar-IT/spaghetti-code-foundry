@@ -8,7 +8,8 @@ import { buildRepoProfile } from "../skills/repo-profile.js";
 import { PLAN_CHECK_STEP, planGateRecord, planSkillRequest, type SkillRequest } from "../skills/request.js";
 import { planHashOf, sha256Of } from "../skills/run-lock.js";
 import { stopRunSkills } from "../skills/run-plan.js";
-import { headCommit } from "./skill-lock.js";
+import { isRiskyStory, withReliabilityEntry } from "../skills/reliability-rules.js";
+import { headCommit, storyText } from "./skill-lock.js";
 import type { RunSummary } from "./state.js";
 
 // What the engine carries from the posted plan to the coding run: the plan record. Written by the engine, after
@@ -155,6 +156,14 @@ function checkRecord(run: RunSummary, config: Config, log: (m: string) => void, 
   return undefined;
 }
 
+/**
+ * The request the plan record keeps. For a risky story the reliability checklist is added here, while the plan text is at hand,
+ * so the coding run (which may not see the plan text) gets the same checklist. The lock judges it again (skill-lock.ts).
+ */
+export function recordRequest(run: Pick<RunSummary, "task" | "history">, request: SkillRequest, planOutput: string): SkillRequest {
+  return isRiskyStory(storyText(run), planOutput, request) ? withReliabilityEntry(request) : request;
+}
+
 function writeRecord(run: RunSummary, config: Config, stepId: string, log: (m: string) => void, deps: PlanCarryDeps): string | undefined {
   const request = planSkillRequest(run);
   const gate = planGateRecord(run);
@@ -165,6 +174,7 @@ function writeRecord(run: RunSummary, config: Config, stepId: string, log: (m: s
     return undefined;
   };
   if (!request || !gate) return fail("the plan has no skill request");
+  const recorded = recordRequest(run, request, gate.output);
   const ref = planCommentRefOf(gate.output);
   if (!ref) return fail("the comment link or the hash line is missing");
   const key = planRecordKey(run.vars?.github_repo ?? "", run.vars?.issue ?? "");
@@ -181,7 +191,7 @@ function writeRecord(run: RunSummary, config: Config, stepId: string, log: (m: s
         planHash: planHashOf(gate.output),
         commentId: ref.id,
         commentSha256: ref.sha256,
-        request: storableRequest(request),
+        request: storableRequest(recorded),
         ...(commit ? { commit } : {}),
         ...(technology ? { technology } : {}),
         createdAt: new Date().toISOString(),

@@ -67,7 +67,21 @@ afterEach(() => {
   delete (globalThis as any).location;
 });
 
-const flush = () => new Promise((r) => setTimeout(r, 5));
+describe("the built-in monitor (#1030)", () => {
+  const builtin = { id: "monitor", source: "monitor", every: "5m", enabled: true, builtin: true, state: { name: "active" }, status: { id: "monitor", lastActions: [] } };
+
+  it("is named built in and cannot be deleted", async () => {
+    watchers = [builtin];
+    expect(watchersMod.describeWatcher(builtin)).toBe("built in: checks the Foundry itself for problems");
+    const main = new FakeElement("div");
+    await watchersMod.renderWatcherDetail(main, "monitor");
+    expect(main.textContent).toContain("Built in. Turn it off on the Problems page");
+    expect(button(main, "Edit")).toBeDefined();
+    expect(button(main, "Delete")).toBeUndefined();
+  });
+});
+
+const flush = () =>new Promise((r) => setTimeout(r, 5));
 const root = () => (document as any).getElementById("modal-root") as FakeElement;
 const toastText = () => (document as any).getElementById("toast").textContent as string;
 const walk = (el: FakeElement): FakeElement[] => el.children.flatMap((c) => (c instanceof FakeElement ? [c, ...walk(c)] : []));

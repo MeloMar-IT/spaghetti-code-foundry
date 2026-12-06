@@ -8,7 +8,7 @@ import { isRefinementRun } from "../auth/run-owner.js";
 import { GONE_AFTER_MS, readFindings, type Finding } from "../monitor/findings.js";
 import { SLO_DETECTORS } from "../monitor/slo-detectors.js";
 import type { OutcomeFacts } from "../outcome-facts.js";
-import { computeOutcomes, endOfRun, type OutcomeWindow } from "../outcomes.js";
+import { endOfRun, evidenceCompleteness, type OutcomeWindow } from "../outcomes.js";
 import { MAX_REPORT_BYTES, REPORT_FILE } from "../promotion/promote.js";
 import type { AutonomyLevel } from "./autonomy.js";
 import type { AutonomyKind } from "./autonomy-store.js";
@@ -85,15 +85,14 @@ function evidenceCheck(loaded: GateRuns, window: OutcomeWindow, s: GateSettings)
   const threshold = s.evidence_completeness;
   if (loaded.failedLoads > 0) return unknown("evidence_completeness", threshold, FAILED_LOADS);
   const { ended } = eligible(loaded.runs, window);
-  const m = computeOutcomes(ended, loaded.facts, window).measures.find((x) => x.id === "evidence_completeness");
-  const counted = m?.counted ?? 0;
+  const { value, counted } = evidenceCompleteness(ended, loaded.facts);
   if (counted < s.min_runs) {
     return unknown("evidence_completeness", threshold, `Only ${plural(counted, "run")} with an evidence file in the last ${plural(s.within_days, "day")}; at least ${s.min_runs} are needed.`);
   }
-  if (m?.value === null || m?.value === undefined) return unknown("evidence_completeness", threshold, "The share could not be worked out.");
-  const passed = m.value >= threshold;
-  return check("evidence_completeness", passed, m.value, threshold,
-    `${pct(m.value)} of ${plural(counted, "run")} have complete evidence${passed ? "" : `; ${pct(threshold)} is needed`}.`);
+  if (value === null) return unknown("evidence_completeness", threshold, "The share could not be worked out.");
+  const passed = value >= threshold;
+  return check("evidence_completeness", passed, value, threshold,
+    `${pct(value)} of ${plural(counted, "run")} have complete evidence${passed ? "" : `; ${pct(threshold)} is needed`}.`);
 }
 
 function policyCheck(loaded: GateRuns, window: OutcomeWindow, s: GateSettings): GateCheck {

@@ -78,6 +78,28 @@ describe("reviewing a change: the model", () => {
     expect(m.outcomesFor({})).toEqual([]);
   });
 
+  it("shows a filing in full, confirms it with File it and links the new story", async () => {
+    const about = { kind: "repo", repo: "acme/app" };
+    expect(m.aboutLabel(about)).toBe("repository acme/app");
+    const filed = { repo: "acme/app", title: "A story", body: "line one\n<b>two</b> story" };
+    const preview = { action: "file-story", about, filed };
+    const rows = m.previewRows(preview);
+    expect(rows.slice(6)).toEqual([{ label: "Repository", text: "acme/app" }, { label: "Title", text: "A story", pre: true }, { label: "Text", text: filed.body, pre: true }]);
+    expect(m.reviewTextFor(preview).confirm).toBe("File it");
+    expect(m.reviewTextFor({ action: "go-story" })).toBe(m.REVIEW_TEXT);
+
+    const made = (repo: string) => m.outcomeOf(outcome({ action: "file-story", about: { kind: "story", repo, issue: 7 } }));
+    expect(made("acme/app").link).toEqual({ href: "https://github.com/acme/app/issues/7", title: "Open acme/app#7 on GitHub" });
+    for (const repo of ["local:my-app-0123abcd", "acme/..", "a/b/c", "evil.com:x/y"]) expect(made(repo).link, repo).toBeUndefined();
+    expect(m.outcomeOf(outcome({ action: "go-story", about: { kind: "story", repo: "acme/app", issue: 7 } })).link).toBeUndefined();
+
+    const view: any = await import("../ui/ask-view.js" as string);
+    const find = (e: any): any => (e.tag === "a" ? e : (e.children ?? []).map(find).find(Boolean));
+    const a = find(view.outcomeNodes([made("acme/app")]));
+    expect(a.getAttribute("href")).toBe("https://github.com/acme/app/issues/7");
+    expect(a.getAttribute("rel")).toBe("noopener noreferrer");
+  });
+
   it("explains the errors of an action", () => {
     expect(m.explainActionError({ preview: true, message: "This is a preview." })).toBe("This is a preview.");
     expect(m.explainActionError({ status: 403 })).toMatch(/may not do this now/);
@@ -89,5 +111,42 @@ describe("reviewing a change: the model", () => {
   it("puts the outcomes in the layout of an answer", () => {
     const e = m.entryOf({ id: "a1", role: "assistant", status: "done", text: "", reply: reply() }, { outcomes: () => [outcome()] });
     expect(e.layout.outcomes).toHaveLength(1);
+  });
+
+  it("knows which preview waits for a text, and shows the text as the person typed it", () => {
+    const preview = { action: "retry-hint", needsText: true, about: { kind: "story", repo: "acme/app", issue: 12 } };
+    expect(m.textAsk({ preview })).toMatchObject({ title: "Write a hint", row: "Your hint", max: 60_000 });
+    for (const no of [null, { token: "t", preview }, { preview: { ...preview, needsText: false } }, { preview: { ...preview, action: "go-story" } }, { preview: { ...preview, action: "toString" } }]) expect(m.textAsk(no)).toBeNull();
+    const rows = m.previewRows({ ...preview, needsText: undefined, text: "Read the story first." });
+    expect(rows).toHaveLength(7);
+    expect(rows[6]).toEqual({ label: "Your hint", text: "Read the story first." });
+  });
+
+  it("asks for an answer and shows the exact comment with Run it", () => {
+    const about = { kind: "story", repo: "acme/app", issue: 12 };
+    const preview = { action: "answer-question", about, text: "Use B." };
+    expect(m.textAsk({ preview: { ...preview, needsText: true } })).toMatchObject({ title: "Write your answer", row: "Your answer", confirm: "Show the comment", max: 60_000 });
+    const body = "Use B.\n\n— Ann, via Spaghetti Code Foundry";
+    expect(m.previewRows({ ...preview, posted: { repo: "acme/app", issue: 12, body } }).slice(-3)).toEqual([
+      { label: "Repository", text: "acme/app" },
+      { label: "Change", text: "acme/app#12" },
+      { label: "Comment", text: body, pre: true },
+    ]);
+    expect(m.previewRows(preview).slice(-3).map((r: any) => r.text)).toEqual(Array(3).fill("The server did not say."));
+    expect(m.reviewTextFor(preview)).toMatchObject({ confirm: "Run it", note: expect.stringContaining("Nothing is posted until you press Run it.") });
+    expect(m.reviewTextFor({ action: "retry-hint" })).toBe(m.REVIEW_TEXT);
+  });
+
+  it("names the story of a story action: card, preview, outcome and 404", () => {
+    const about = { kind: "story", repo: "acme/app", issue: 12 };
+    expect(cards(reply({ actions: [act({ id: "go-story", title: "Give the change the go", about })] }))[0]).toMatchObject({ act: 0, note: m.ACT_NOTE });
+    const rows = m.previewRows({ action: "restart-story", about, now: "The story acme/app#12 is open." });
+    expect(rows[0].text).toBe("Restart the change (change acme/app#12)");
+    expect(rows[1].text).toBe("The change acme/app#12 is open.");
+    expect(m.outcomeOf(outcome({ action: "restart-story", about, result: "partly", words: "Nothing on the story." }))).toMatchObject({ story: "change acme/app#12", words: "Nothing on the change.", word: "Partly done", pill: "sem-warning" });
+    expect(m.outcomeOf(outcome()).story).toBeUndefined();
+    const two = [outcome({ about }), outcome({ about: { ...about, issue: 13 } })];
+    expect(m.outcomesFor({ outcomes: two })).toHaveLength(2);
+    expect(m.explainActionError({ status: 404, message: "story not found" })).toMatch(/^This change or this answer is not there/);
   });
 });

@@ -16,7 +16,7 @@ function uniqueId(flow, base) {
 
 function renameStep(flow, from, to) {
   for (const s of flow.steps) {
-    for (const k of ["on_success", "on_failure", "resume", "resume_from"]) if (s[k] === from) s[k] = to;
+    for (const k of ["on_success", "on_failure", "on_no_result", "resume", "resume_from"]) if (s[k] === from) s[k] = to;
     for (const r of s.routes ?? []) if (r.goto === from) r.goto = to;
     if (s.type === "parallel") s.steps = (s.steps ?? []).map((id) => (id === from ? to : id));
   }
