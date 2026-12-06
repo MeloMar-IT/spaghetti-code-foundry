@@ -4077,7 +4077,7 @@ or is wrong with its bug stories, and lists the findings and the mutes (see
 The monitor also notices serious faults in the Foundry and writes each one down as an **incident**, so
 none is forgotten. Each check reads the sources again. An incident is recorded once, when its
 condition holds, and a later check that sees the same fault again does not add a second record. Two
-separate faults of the same kind make two records. The five kinds:
+separate faults of the same kind make two records. The six kinds:
 
 | Kind | Recorded when | Ends when |
 |---|---|---|
@@ -4086,6 +4086,7 @@ separate faults of the same kind make two records. The five kinds:
 | `release` | a run of the release workflows (`publish.yml`, `release-note.yml`) fails | the next successful run of that workflow |
 | `failed-runs` | three runs in a row of one repository fail | a run of that repository succeeds |
 | `watchdog-restart` | the watchdog restarts the server | at once: the record has its end time from the start |
+| `budget` | a repository's reliability target has used its error budget (see "The error budget changes what is built first") | the budget is back |
 
 Cancelled, stopped and interrupted runs neither count as failures nor end a streak. A record has a
 kind, the repository (or none for the Foundry itself), the start time, the end time once known, a
@@ -9232,6 +9233,10 @@ features do not pile on top of an unstable base. This applies to each repository
 - **Override.** An admin can switch this off for a set time: **Build in the normal order for 24 hours** on the Reliability card,
   or `POST /api/reliability/override` with `repo` (owner/name) and `hours` (from 0 to 168; 0 ends it). The normal order holds until the
   time is over. Each change is one line in the audit log (`budget-override`: who, which repository, until when).
+- **An incident.** A budget that is spent is also an incident of the kind `budget` (see "Incidents the Foundry records"), so it gets
+  a postmortem and stories for its gaps like the other incidents. The record names the repository and has each spent target with
+  its budget in the evidence (bad events, allowed, over). There is one record for each period in which the budget stays spent, also
+  when it is spent again by another target or an override is set; it ends when the budget is back, and a later spend is a new incident.
 - **Back to normal.** When the target is back within budget, the normal order comes back by itself, and the next daily digest
   has one line for it ("back within the error budget").
 - **A check that cannot be made** (unreadable records) never holds anything back.

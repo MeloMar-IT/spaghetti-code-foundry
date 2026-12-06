@@ -2,7 +2,7 @@
 // the override an admin set, and the times the budget came back (the digest reads those). Reading never throws; a broken file reads as empty.
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { backText, budgetOf, MAX_OVERRIDE_HOURS, type RepoBudget, type SpentTarget } from "./budget.js";
+import { backText, budgetOf, MAX_OVERRIDE_HOURS, spentText, type RepoBudget, type SpentTarget } from "./budget.js";
 
 export const BUDGET_FILE = "reliability-budget.json";
 const DAY = 86_400_000;
@@ -15,6 +15,8 @@ export interface BudgetEntry {
   since?: string;
   /** The labels of the targets that were spent at the last check. */
   targets: string[];
+  /** Each target that was spent in this period, in words with its budget, as it was when it was first seen spent (the incident evidence, #1134). */
+  spent?: string[];
   override?: { until: string; by: string; at: string };
 }
 export interface EndedEntry { repo: string; at: string; targets: string[] }
@@ -36,7 +38,7 @@ export function readBudgetFile(file: string): BudgetFile {
       if (!isObject(v) || typeof v.repo !== "string") continue;
       const o = v.override;
       const override = isObject(o) && isTime(o.until) && isTime(o.at) && typeof o.by === "string" ? { until: o.until, by: o.by, at: o.at } : undefined;
-      repos[k] = { repo: v.repo, ...(isTime(v.since) ? { since: v.since } : {}), targets: strings(v.targets), ...(override ? { override } : {}) };
+      repos[k] = { repo: v.repo, ...(isTime(v.since) ? { since: v.since } : {}), targets: strings(v.targets), ...(strings(v.spent).length ? { spent: strings(v.spent) } : {}), ...(override ? { override } : {}) };
     }
     const ended = (Array.isArray(j.ended) ? j.ended : []).flatMap((e): EndedEntry[] =>
       isObject(e) && typeof e.repo === "string" && isTime(e.at) ? [{ repo: e.repo, at: e.at, targets: strings(e.targets) }] : []);
@@ -70,7 +72,10 @@ export function settleBudget(file: string, repo: string, spent: SpentTarget[], n
   let entry: BudgetEntry | undefined;
   if (spent.length) {
     if (!prev?.since) change = "on";
-    entry = { repo, since: prev?.since ?? now.toISOString(), targets: spent.map((t) => t.label), ...(override ? { override } : {}) };
+    // The words of a target stay as they were when it was first seen spent: one period, one set of evidence.
+    const words = new Map((prev?.since ? prev.spent ?? [] : []).map((w) => [w.split(":")[0]!, w] as const));
+    for (const t of spent) if (!words.has(t.label)) words.set(t.label, spentText(t));
+    entry = { repo, since: prev?.since ?? now.toISOString(), targets: spent.map((t) => t.label), spent: [...words.values()].slice(0, 10), ...(override ? { override } : {}) };
   } else {
     if (prev?.since) {
       change = "off";
@@ -97,7 +102,7 @@ export function setOverride(file: string, repo: string, by: string, hours: numbe
   const data = readBudgetFile(file);
   const prev = data.repos[key(repo)];
   const override = hours > 0 ? { until: new Date(now.getTime() + hours * 3_600_000).toISOString(), by, at: now.toISOString() } : undefined;
-  const entry: BudgetEntry = { repo: prev?.repo ?? repo, ...(prev?.since ? { since: prev.since } : {}), targets: prev?.targets ?? [], ...(override ? { override } : {}) };
+  const entry: BudgetEntry = { repo: prev?.repo ?? repo, ...(prev?.since ? { since: prev.since } : {}), targets: prev?.targets ?? [], ...(prev?.spent ? { spent: prev.spent } : {}), ...(override ? { override } : {}) };
   if (entry.since || override) data.repos[key(repo)] = entry;
   else delete data.repos[key(repo)];
   write(file, data);
