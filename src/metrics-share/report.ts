@@ -40,6 +40,7 @@ export const SHIPPED_STEPS = [
   "run_tests_2", "screen", "send_back", "size_gate", "slow_tests", "split_gate", "test_back", "test_budget_1", "test_budget_2", "test_develop", "test_main", "upload", "verify", "wait_for_area", "wait_for_merge",
   "wait_for_story", "wait_local_tree", "wait_quiet_develop", "write",
   "risky_check", "risky_round", "reliability_review", "fix_chain", "address_reliability", "run_tests_3", "fix_tests_3",
+  "risky_approve", "risky_gate_develop", "risky_gate_back", "risky_check_back", "reliability_review_back", "risky_back_stop",
 ] as const;
 
 /** The model names that are kept: the Claude aliases and ids, and every model of the built-in price table (src/usage/events.ts). */

@@ -50,6 +50,8 @@ function segment(name: string, answers: { risky: string[]; review?: string[]; te
     stub("address_reliability", "echo addressed review"),
     stub("run_tests_3", queue("tests", answers.tests ?? Array(9).fill("0|tests pass"))),
     stub("fix_tests_3", "echo fixed tests"),
+    // The real one records the approval in a git repository and goes back to where a recheck came from (risky-recheck-flow.test.ts).
+    stub("risky_approve", "echo 'NEXT: docs'"),
     { id: "docs", type: "shell", run: "echo docs" } as Step,
   ];
   return { ...flow, steps, workspace: "inplace" } as Flow;
@@ -69,31 +71,31 @@ describe.each(FLOWS)("%s: the routes out of risky_check", (name) => {
   it("RISKY: none goes straight to docs", async () => {
     const s = await exec(name, { risky: [NONE] });
     expect(s.status).toBe("succeeded");
-    expect(ids(s)).toEqual(["start", "risky_check", "docs"]);
+    expect(ids(s)).toEqual(["start", "risky_check", "risky_approve", "docs"]);
   });
 
   it("RISKY: ok and VERDICT: APPROVE go to docs", async () => {
     const s = await exec(name, { risky: [OK], review: [APPROVE] });
     expect(s.status).toBe("succeeded");
-    expect(ids(s)).toEqual(["start", "risky_check", "reliability_review", "docs"]);
+    expect(ids(s)).toEqual(["start", "risky_check", "reliability_review", "risky_approve", "docs"]);
   });
 
   it("RISKY: ok with an APPROVE that still has a [medium] finding does not pass", async () => {
     const s = await exec(name, { risky: [OK, OK], review: ["0|[medium] x\nVERDICT: APPROVE", APPROVE] });
     expect(s.status).toBe("succeeded");
-    expect(ids(s)).toEqual(["start", "risky_check", "reliability_review", "risky_round", "address_reliability", "run_tests_3", "risky_check", "reliability_review", "docs"]);
+    expect(ids(s)).toEqual(["start", "risky_check", "reliability_review", "risky_round", "address_reliability", "run_tests_3", "risky_check", "reliability_review", "risky_approve", "docs"]);
   });
 
   it("RISKY: missing goes to fix_chain, run_tests_3 and risky_check again", async () => {
     const s = await exec(name, { risky: [missing, NONE] });
     expect(s.status).toBe("succeeded");
-    expect(ids(s)).toEqual(["start", "risky_check", "risky_round", "fix_chain", "run_tests_3", "risky_check", "docs"]);
+    expect(ids(s)).toEqual(["start", "risky_check", "risky_round", "fix_chain", "run_tests_3", "risky_check", "risky_approve", "docs"]);
   });
 
   it("a [medium] finding goes to address_reliability, run_tests_3 and risky_check again", async () => {
     const s = await exec(name, { risky: [OK, NONE], review: [MEDIUM] });
     expect(s.status).toBe("succeeded");
-    expect(ids(s)).toEqual(["start", "risky_check", "reliability_review", "risky_round", "address_reliability", "run_tests_3", "risky_check", "docs"]);
+    expect(ids(s)).toEqual(["start", "risky_check", "reliability_review", "risky_round", "address_reliability", "run_tests_3", "risky_check", "risky_approve", "docs"]);
   });
 
   it("a review without APPROVE and without a finding is not a pass either", async () => {
@@ -104,7 +106,7 @@ describe.each(FLOWS)("%s: the routes out of risky_check", (name) => {
 
   it("a failing run_tests_3 goes through fix_tests_3 before the check runs again", async () => {
     const s = await exec(name, { risky: [missing, NONE], tests: ["1|tests fail", "0|tests pass"] });
-    expect(ids(s)).toEqual(["start", "risky_check", "risky_round", "fix_chain", "run_tests_3", "fix_tests_3", "run_tests_3", "risky_check", "docs"]);
+    expect(ids(s)).toEqual(["start", "risky_check", "risky_round", "fix_chain", "run_tests_3", "fix_tests_3", "run_tests_3", "risky_check", "risky_approve", "docs"]);
   });
 
   it.each([

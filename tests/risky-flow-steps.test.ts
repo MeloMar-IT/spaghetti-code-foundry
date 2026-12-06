@@ -25,7 +25,7 @@ describe("the risky-area steps in the story flows", () => {
     const at = ids.indexOf("risky_check");
     expect(ids[ids.indexOf("fix_tests_2") + 1]).toBe("risky_check");
     expect(ids.indexOf("run_tests_2")).toBeLessThan(at);
-    expect(ids.slice(at, ids.indexOf("docs"))).toEqual(["risky_check", "risky_round", "reliability_review", "fix_chain", "address_reliability", "run_tests_3", "fix_tests_3"]);
+    expect(ids.slice(at, ids.indexOf("docs"))).toEqual(["risky_check", "risky_round", "reliability_review", "fix_chain", "address_reliability", "run_tests_3", "fix_tests_3", "risky_approve"]);
   });
 
   it.each(FLOWS)("%s: the reviews go to risky_check, not to docs", (name) => {
@@ -40,7 +40,9 @@ describe("the risky-area steps in the story flows", () => {
     expect(check.timeout_sec).toBeGreaterThan(7200);
     expect(check.on_failure).toBeUndefined();
     expect(check.on_success).toBe("docs");
-    expect(check.routes?.map((r) => r.goto)).toEqual(["reliability_review", "risky_round"]);
+    // 3 passes for the story's own rounds, 3 more for rechecks after the code changed again (#1130)
+    expect(check.max_visits).toBe(6);
+    expect(check.routes?.map((r) => r.goto)).toEqual(["reliability_review", "risky_approve", "risky_round"]);
     const round = stepOf(name, "risky_round") as ShellStep;
     expect(round).toMatchObject({ max_visits: 2, jump_only: true, on_success: "address_reliability" });
     expect(round.routes?.map((r) => r.goto)).toEqual(["fix_chain"]);
@@ -48,7 +50,8 @@ describe("the risky-area steps in the story flows", () => {
     expect(review).toMatchObject({ agent: "codex", permission_mode: "dontAsk", allowed_tools: ["Read", "Glob", "Grep"], on_success: "risky_round" });
     expect(review.on_failure).toBeUndefined();
     expect(review.skill_role).toBeUndefined();
-    expect(review.routes?.map((r) => r.goto)).toEqual(["risky_round", "docs"]);
+    expect(review.routes?.map((r) => r.goto)).toEqual(["risky_round", "risky_approve"]);
+    expect(review.max_visits).toBe(6);
     for (const id of ["fix_chain", "address_reliability"]) expect(stepOf(name, id)).toMatchObject({ resume: "implement", on_success: "run_tests_3" });
     expect(stepOf(name, "run_tests_3")).toMatchObject({ on_failure: "fix_tests_3", on_success: "risky_check" });
     expect(stepOf(name, "fix_tests_3")).toMatchObject({ on_success: "run_tests_3" });

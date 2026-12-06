@@ -13,7 +13,8 @@ const MARKED = "<<<<<<< HEAD\ndevelop\n=======\nfeature\n>>>>>>> feature/6-x\n";
 
 describe("check_merge", () => {
   let tmp: string, work: string, runDir: string;
-  const env = { ...process.env, FACTORY_VAR_DEVELOP_BRANCH: "develop", FACTORY_VAR_MAIN_BRANCH: "main", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
+  // FACTORY_TOOLS: the step notes the repair for the reliability check with tools/risky-approval.mjs
+  const env = { ...process.env, FACTORY_TOOLS: resolve("tools"), FACTORY_VAR_DEVELOP_BRANCH: "develop", FACTORY_VAR_MAIN_BRANCH: "main", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
   const git = (...a: string[]) => spawnSync("git", a, { cwd: work, encoding: "utf8", env });
   const out = (...a: string[]) => git(...a).stdout.trim();
   const check = (id = "check_merge") => spawnSync("sh", ["-c", script(id).replaceAll("{{run.dir}}", runDir)], { cwd: work, encoding: "utf8", env });

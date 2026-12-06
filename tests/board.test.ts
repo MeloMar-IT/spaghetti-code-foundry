@@ -20,13 +20,13 @@ const ago = (days: number) => new Date(NOW.getTime() - days * 86_400_000).toISOS
 
 type Groups = [Phase, string][];
 const g = (phase: Phase, ids: string): [Phase, string][] => ids.split(" ").map((id) => [phase, id]);
-const REVIEW = "test_budget_1 review_1 address_review_1 run_tests_1 fix_tests_1 test_budget_2 review_2 address_review_2 run_tests_2 fix_tests_2 risky_check risky_round reliability_review fix_chain address_reliability run_tests_3 fix_tests_3 docs final_guard fixed_tests fix_fixed_tests";
+const REVIEW = "test_budget_1 review_1 address_review_1 run_tests_1 fix_tests_1 test_budget_2 review_2 address_review_2 run_tests_2 fix_tests_2 risky_check risky_round reliability_review fix_chain address_reliability run_tests_3 fix_tests_3 risky_approve docs final_guard fixed_tests fix_fixed_tests";
 const FLOWS: Record<string, Groups> = {
   "issue-gitflow": [
     ...g("planning", "pull_ticket feature_branch baseline_tests fetch_main baseline_main hotfix_branch plan plan_review revise_gate revise_plan wait_for_story send_back split_gate approve_split create_split size_gate force_split risk_gate approve_plan close_parts claim_areas wait_for_area"),
     ...g("coding", "implement guard fix_guard run_tests fix_tests"),
-    ...g("reviewing", "test_budget_1 review_1 address_review_1 run_tests_1 fix_tests_1 review_gate test_budget_2 review_2 address_review_2 run_tests_2 fix_tests_2 risky_check risky_round reliability_review fix_chain address_reliability run_tests_3 fix_tests_3 docs final_guard fixed_tests fix_fixed_tests"),
-    ...g("merging", "commit push_feature pretest_merge pretest_tests merge_develop resolve_conflicts finish_merge check_merge test_develop red_develop fix_develop commit_develop_fix push_develop wait_local_tree wait_quiet_develop merge_main test_main red_main push_main merge_back resolve_back finish_back check_merge_back test_back red_back fix_back commit_back_fix push_back hotfix_done report"),
+    ...g("reviewing", "test_budget_1 review_1 address_review_1 run_tests_1 fix_tests_1 review_gate test_budget_2 review_2 address_review_2 run_tests_2 fix_tests_2 risky_check risky_round reliability_review fix_chain address_reliability run_tests_3 fix_tests_3 risky_approve docs final_guard fixed_tests fix_fixed_tests"),
+    ...g("merging", "commit push_feature pretest_merge pretest_tests merge_develop resolve_conflicts finish_merge check_merge test_develop red_develop fix_develop commit_develop_fix risky_gate_develop push_develop wait_local_tree wait_quiet_develop merge_main test_main red_main push_main merge_back resolve_back finish_back check_merge_back test_back red_back fix_back commit_back_fix risky_gate_back risky_check_back reliability_review_back risky_back_stop push_back hotfix_done report"),
     ...g("planning", "baseline_failed"),
   ],
   "issue-deliver": [

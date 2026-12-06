@@ -1255,36 +1255,107 @@ write("issue-plan", {
   // After the code reviews, before docs: a story that touches a risky area needs proof from its chain tests, then a Codex
   // reliability review. The engine applies `routes` only to steps that succeed, so the wrapper turns the tool's exit
   // codes (1 = missing, 3 = cannot-check) into a pass or a failure of the step.
+  // The approval (#1130): the chain tests and the reliability review passed, so the code of the working tree is recorded as
+  // approved. Code that changes after that (see RISKY_RECHECK below) is checked again before it is committed or pushed. The
+  // step that asked for the recheck wrote where to go back to (risky-return); a first approval goes on to docs.
+  const RISKY_APPROVAL = 'node "$FACTORY_TOOLS/risky-approval.mjs"';
+  const RISKY_RETURNS = ["final_guard", "merge_develop", "push_back"];
+  const riskyApprove = {
+    id: "risky_approve",
+    type: "shell",
+    jump_only: true,
+    // Once for the story and once for each recheck (risky_check runs at most 6 times, the hotfix recheck once).
+    max_visits: 8,
+    description: "The chain tests and the reliability review passed: record this code as approved, and go back to where a recheck came from",
+    run: [
+      RISKY_APPROVAL + ' approve "{{run.dir}}" || { echo "risky approval: the approval could not be recorded — the run stops here"; exit 1; }',
+      'next=$(cat "{{run.dir}}/risky-return" 2>/dev/null); rm -f "{{run.dir}}/risky-return"',
+      'case "$next" in ' + RISKY_RETURNS.join("|") + ') echo "NEXT: $next" ;; *) echo "NEXT: docs" ;; esac',
+    ].join("\n"),
+    routes: [{ if: "^NEXT: final_guard\\s*$", goto: "final_guard" }],
+    on_success: "docs",
+  };
+  // What a step prints when the approval is out of date: the run goes to risky_check, and risky_approve then comes back to `to`.
+  const RISKY_GATE = (to, mode, before = "") => [
+    'out=$(' + RISKY_APPROVAL + ' check "{{run.dir}}" ' + mode + '); code=$?; printf \'%s\\n\' "$out"',
+    'case "$code" in',
+    '  0) ;;',
+    '  1) echo "' + to + '" > "{{run.dir}}/risky-return"; ' + before + 'echo "RISKY_RECHECK: the code changed after the reliability approval — the chain tests and the reliability review run again"; exit 0 ;;',
+    '  *) echo "risky approval: it could not be checked — nothing is committed or pushed, and the work is kept"; exit 1 ;;',
+    'esac',
+  ];
+  // A repair of the merge changed code after the approval: the files go on the list that stops the push (see RISKY_GATE).
+  const RISKY_STALE = (source, onError) => RISKY_APPROVAL + ' mark-stale "{{run.dir}}" ' + source + ' || ' + onError;
+  // The check of one step: the story's own (`risky_check`) and the hotfix's recheck after a repair of the merge (`risky_check_back`,
+  // which holds the develop lock and so has a shorter deadline). A code change after the approval is checked again by these.
+  const riskyCheckStep = (id, { ok, missing, none, after, sec, failTo }) => ({
+    id,
+    type: "shell",
+    ...(failTo ? { on_failure: failTo } : {}),
+    // The tool's largest deadline is 7200 s (FACTORY_RISKY_CHECK_SEC), plus its kill margins.
+    timeout_sec: sec ? sec + 300 : 7500,
+    // 3 for the story's own passes (the first and two fix rounds) and 3 more for rechecks after the code changed again;
+    // the hotfix recheck runs once and never fixes.
+    max_visits: sec ? 2 : 6,
+    ...(sec ? { jump_only: true } : {}),
+    description: "Risky areas: runs the chain tests of the areas the story touches and keeps proof (RISKY: none, ok or missing); no verdict fails the run",
+    run: [
+      ...(sec ? [`export FACTORY_RISKY_CHECK_SEC="\${FACTORY_RISKY_CHECK_SEC:-${sec}}"`] : []),
+      'cmd="$FACTORY_VAR_TEST_CMD"',
+      'if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi',
+      'out="{{run.dir}}/risky-step.out"; rm -f "$out" "$out.code"',
+      '{ node "$FACTORY_TOOLS/risky-check.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" 2>&1; echo "$?" > "$out.code"; } | tee "$out"',
+      'code=$(cat "$out.code" 2>/dev/null); last=$(grep \'^RISKY: \' "$out" 2>/dev/null | tail -1); rm -f "$out" "$out.code"',
+      'case "${code:-x}:$last" in',
+      '  "0:RISKY: none"|"0:RISKY: ok"|"1:RISKY: missing") exit 0 ;;',
+      '  "3:RISKY: cannot-check") echo "risky check: the chain tests could not be checked (no test slot, the deadline, or no proof) — the run stops here" ;;',
+      '  *) echo "risky check: the check gave no verdict (exit ${code:-unknown}) — the run stops here" ;;',
+      "esac",
+      "exit 1",
+    ].join("\n"),
+    routes: [{ if: "^RISKY: ok\\s*$", goto: ok }, { if: "^RISKY: none\\s*$", goto: none }, { if: "^RISKY: missing\\s*$", goto: missing }],
+    on_success: after,
+  });
+  // The reliability review: for the story, and for the hotfix's recheck (`back`: no fix round, a blocking finding stops it).
+  const reliabilityReviewStep = (id, { checkId, blocked, approved, where, failTo }) => ({
+    id,
+    type: "claude",
+    ...(failTo ? { on_failure: failTo } : {}),
+    agent: "codex",
+    permission_mode: "dontAsk",
+    allowed_tools: ["Read", "Glob", "Grep"],
+    jump_only: true,
+    // Like risky_check: 3 for the story's own passes and 3 for rechecks.
+    max_visits: where ? 2 : 6,
+    prompt: [
+      "Reliability review. Another AI implemented the GitHub issue below; the change touches risky areas of this repository",
+      "(the risky check below names them and the chain tests that ran). " + (where ?? "Its changes are\nuncommitted in this repository (run `git status` and `git diff HEAD`)."),
+      "Review how the change behaves when things go wrong, with the checks below. Report only real problems, each with file,",
+      "line, problem and the fix. Start each problem with [high] (data loss, a wrong verdict, a hang, a crash), [medium] or [low].",
+      "",
+      RELIABILITY_CHECKS,
+      "",
+      "The risky check:",
+      `{{steps.${checkId}.output}}`,
+      "",
+      "{{steps.pull_ticket.output}}",
+      "",
+      "Write VERDICT: APPROVE only when you found no [high] or [medium] problem.",
+      "End with these two lines: SEVERITY: high | medium | low | none   (the most serious problem)",
+      "VERDICT: APPROVE   or   VERDICT: CHANGES",
+    ].join("\n"),
+    routes: [{ if: BLOCKING_FINDING, goto: blocked }, { if: "^VERDICT: APPROVE\\s*$", goto: approved }],
+    on_success: blocked,
+  });
   const riskySteps = () => {
     const [runTests3, fixTests3] = tests("run_tests_3", "fix_tests_3", "risky_check");
     return [
-      {
-        id: "risky_check",
-        type: "shell",
-        // The tool's largest deadline is 7200 s (FACTORY_RISKY_CHECK_SEC), plus its kill margins.
-        timeout_sec: 7500,
-        max_visits: 3,
-        description: "Risky areas: runs the chain tests of the areas the story touches and keeps proof (RISKY: none, ok or missing); no verdict fails the run",
-        run: [
-          'cmd="$FACTORY_VAR_TEST_CMD"',
-          'if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi',
-          'out="{{run.dir}}/risky-step.out"; rm -f "$out" "$out.code"',
-          '{ node "$FACTORY_TOOLS/risky-check.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" 2>&1; echo "$?" > "$out.code"; } | tee "$out"',
-          'code=$(cat "$out.code" 2>/dev/null); last=$(grep \'^RISKY: \' "$out" 2>/dev/null | tail -1); rm -f "$out" "$out.code"',
-          'case "${code:-x}:$last" in',
-          '  "0:RISKY: none"|"0:RISKY: ok"|"1:RISKY: missing") exit 0 ;;',
-          '  "3:RISKY: cannot-check") echo "risky check: the chain tests could not be checked (no test slot, the deadline, or no proof) — the run stops here" ;;',
-          '  *) echo "risky check: the check gave no verdict (exit ${code:-unknown}) — the run stops here" ;;',
-          "esac",
-          "exit 1",
-        ].join("\n"),
-        routes: [{ if: "^RISKY: ok\\s*$", goto: "reliability_review" }, { if: "^RISKY: missing\\s*$", goto: "risky_round" }],
-        on_success: "docs",
-      },
+      riskyCheckStep("risky_check", { ok: "reliability_review", none: "risky_approve", missing: "risky_round", after: "docs" }),
       {
         id: "risky_round",
         type: "shell",
         jump_only: true,
+        // The two fix rounds are for the whole run: a recheck after the code changed again (see risky_approve) has what is left.
         max_visits: 2,
         description: "At most two fix rounds for the chain tests and the reliability review together; a third fails the run",
         run: [
@@ -1297,35 +1368,7 @@ write("issue-plan", {
         routes: [{ if: "^NEXT: fix_chain\\s*$", goto: "fix_chain" }],
         on_success: "address_reliability",
       },
-      {
-        id: "reliability_review",
-        type: "claude",
-        agent: "codex",
-        permission_mode: "dontAsk",
-        allowed_tools: ["Read", "Glob", "Grep"],
-        jump_only: true,
-        max_visits: 3,
-        prompt: [
-          "Reliability review. Another AI implemented the GitHub issue below; the change touches risky areas of this repository",
-          "(the risky check below names them and the chain tests that ran). Its changes are",
-          "uncommitted in this repository (run `git status` and `git diff HEAD`).",
-          "Review how the change behaves when things go wrong, with the checks below. Report only real problems, each with file,",
-          "line, problem and the fix. Start each problem with [high] (data loss, a wrong verdict, a hang, a crash), [medium] or [low].",
-          "",
-          RELIABILITY_CHECKS,
-          "",
-          "The risky check:",
-          "{{steps.risky_check.output}}",
-          "",
-          "{{steps.pull_ticket.output}}",
-          "",
-          "Write VERDICT: APPROVE only when you found no [high] or [medium] problem.",
-          "End with these two lines: SEVERITY: high | medium | low | none   (the most serious problem)",
-          "VERDICT: APPROVE   or   VERDICT: CHANGES",
-        ].join("\n"),
-        routes: [{ if: BLOCKING_FINDING, goto: "risky_round" }, { if: "^VERDICT: APPROVE\\s*$", goto: "docs" }],
-        on_success: "risky_round",
-      },
+      reliabilityReviewStep("reliability_review", { checkId: "risky_check", blocked: "risky_round", approved: "risky_approve" }),
       {
         id: "fix_chain",
         type: "claude",
@@ -1366,6 +1409,7 @@ write("issue-plan", {
       },
       { ...runTests3, jump_only: true, max_visits: 5 },
       { ...fixTests3, prompt: `${fixTests3.prompt}\n\n${RISKY_RULE}` },
+      riskyApprove,
     ];
   };
   // Codex only reads, so a shell step measures the changed test files before each review. It never stops a story.
@@ -1550,6 +1594,8 @@ write("issue-plan", {
     {
       id: "final_guard",
       type: "shell",
+      // The first pass, the fixes of the failing tests (2), and the returns of a recheck (3: see risky_approve).
+      max_visits: 8,
       description: "Same checks as guard, plus: required docs were updated",
       run: guardRun(true),
       on_failure: "docs",
@@ -1560,6 +1606,7 @@ write("issue-plan", {
       id: "fixed_tests",
       type: "shell",
       jump_only: true,
+      max_visits: 8,
       timeout_sec: 7200,
       description: "A story that fixes failing tests: the named tests pass now and every test that passed before still passes",
       run: [
@@ -1592,10 +1639,13 @@ write("issue-plan", {
       repo_access: true,
       run: [
         "git add -A",
+        // Code that changed after the reliability approval (a fix of the failing tests, for one) is checked again first.
+        ...RISKY_GATE("final_guard", "tree"),
         'title=$(node "$FACTORY_TOOLS/story" title 2>/dev/null)',
         'git commit -q -m "Resolve #$FACTORY_VAR_ISSUE: $title" -m "Written by Claude, reviewed by Codex, tests passing. Spaghetti Code Foundry run $FACTORY_RUN_ID"',
         "git log --oneline -1",
       ].join("\n"),
+      routes: [{ if: "^RISKY_RECHECK:", goto: "risky_check" }],
     },
     {
       id: "push",
@@ -2206,7 +2256,7 @@ write("issue-plan", {
       HOT_ONLY,
       'dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"',
       'behind() { echo "$1" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: $1"; exit 0; }',
-      'rm -f "{{run.dir}}/develop-behind" "{{run.dir}}/back-red" "{{run.dir}}/back-unresolved" "{{run.dir}}/back-tested"',
+      'rm -f "{{run.dir}}/develop-behind" "{{run.dir}}/back-red" "{{run.dir}}/back-unresolved" "{{run.dir}}/back-tested" "{{run.dir}}/merge-conflicts"',
       '"$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 7000 >/dev/null || behind "$dev stayed locked too long"',
       'git merge --abort >/dev/null 2>&1 || true',
       'git fetch -q origin || behind "cannot fetch from GitHub"',
@@ -2216,6 +2266,7 @@ write("issue-plan", {
       'if git merge-base --is-ancestor "origin/$main" HEAD; then echo "UP_TO_DATE: $dev already has $main"; exit 0; fi',
       'if git merge --no-edit -m "Merge $main into $dev (hotfix #$FACTORY_VAR_ISSUE)" "origin/$main" >/dev/null 2>&1; then echo "MERGED: $main into $dev"; exit 0; fi',
       '[ -n "$(git diff --name-only --diff-filter=U)" ] || behind "the merge of $main into $dev failed without conflicts"',
+      'git diff -z --name-only --diff-filter=U | tr \'\\0\' \'\\n\' > "{{run.dir}}/merge-conflicts"',
       'echo "CONFLICTS merging $main into $dev:"; git diff --name-only --diff-filter=U; echo "CONFLICTS"; exit 0',
     ].join("\n"),
     routes: [
@@ -2239,6 +2290,7 @@ write("issue-plan", {
       UNMERGED + '; [ -z "$left" ] || fail "still unresolved: $left"',
       MARKER_SCAN,
       '[ -z "$markers" ] || fail "conflict markers left in:$markers"',
+      RISKY_STALE("conflicts", 'fail "cannot note the repair for the reliability check"'),
       'if git commit -q --no-edit; then ' + SET_STATIC_DUE + '; echo "merge committed after resolving conflicts"; else fail "the merge could not be committed"; fi',
     ].join("\n"),
     routes: [{ if: "^DEVELOP_BEHIND:", goto: "hotfix_done" }],
@@ -2267,7 +2319,7 @@ write("issue-plan", {
     ].join("\n"),
     // The guard cannot use on_failure (red_back counts a red test): it prints DEVELOP_BEHIND and exits 0.
     routes: [{ if: "^DEVELOP_BEHIND:", goto: "hotfix_done" }],
-    on_success: "push_back",
+    on_success: "risky_gate_back",
     on_failure: "red_back",
   };
   const redBack = {
@@ -2300,6 +2352,8 @@ write("issue-plan", {
       '[ -n "$tested" ] || behind "$dev was not tested after main was merged in, so nothing was pushed"',
       '[ "$tested" = "$(git rev-parse HEAD)" ] || behind "$dev is not the commit the tests passed on, so nothing was pushed"',
       '[ -z "$(git status --porcelain --untracked-files=no)" ] || behind "$dev has changes that are not committed, so it is not the tested commit; nothing was pushed"',
+      '# A repair of the merge after the reliability approval is checked again (risky_gate_back sends it back; this is for a resumed run).',
+      'out=$(' + RISKY_APPROVAL + ' check "{{run.dir}}" stale); rcode=$?; [ "$rcode" -eq 0 ] || { printf \'%s\\n\' "$out"; behind "the reliability approval is out of date after a repair of the merge, so nothing was pushed"; }',
       'out=$(git push origin "$tested:refs/heads/$dev" 2>&1); code=$?; printf \'%s\\n\' "$out"',
       'if [ "$code" -eq 0 ]; then echo "PUSHED: $dev $(git rev-parse --short HEAD)"; exit 0; fi',
       '# GitHub refused the push because of a branch rule: that is not "the branch moved", and merging again cannot help.',
@@ -2333,6 +2387,70 @@ write("issue-plan", {
       'exit 0',
     ].join("\n"),
     on_success: "report",
+  };
+  // Code that changed after the reliability approval (#1130) is checked again before it reaches develop.
+  // Feature: test_develop passed and this run holds develop. When a repair (a conflict resolution, a fix after the merge) is
+  // waiting, the merge result goes onto the feature branch, develop is given up, and the chain tests and the reliability
+  // review run again there (risky_check, with the story's own fix rounds that are left); risky_approve then goes back to
+  // merge_develop. When the rounds are used up the run fails with the work kept on the feature branch.
+  const riskyGateDevelop = {
+    id: "risky_gate_develop",
+    type: "shell",
+    repo_access: true,
+    jump_only: true,
+    max_visits: 10,
+    description: "Before develop is pushed: code repaired after the reliability approval goes back to the chain tests and the reliability review, off the develop lock",
+    run: [
+      'dev="$FACTORY_VAR_DEVELOP_BRANCH"; d="{{run.dir}}"; f=$(cat "$d/feature-branch" 2>/dev/null)',
+      'giveup() { "$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" @develop >/dev/null 2>&1 || { echo "could not give up develop (the area-lock release failed): the merge result is on $f, and develop was not changed"; exit 1; }; }',
+      'carry() {',
+      '  case "$f" in "$FACTORY_VAR_FEATURE_PREFIX"?*) ;; *) giveup; echo "no feature branch is recorded for this run, so the repaired merge cannot be kept; $dev was not changed"; exit 1 ;; esac',
+      '  if [ "$(git rev-parse --abbrev-ref HEAD)" = "$dev" ]; then',
+      '    before=$(cat "$d/develop-before" 2>/dev/null); tip=$(git rev-parse -q --verify "refs/heads/$f")',
+      '    [ -n "$before" ] && [ -n "$tip" ] || { giveup; echo "cannot carry the merge to $f: the commits are missing"; exit 1; }',
+      '    c=$(git commit-tree "HEAD^{tree}" -p "$tip" -p "$before" -m "Merge $dev into $f") && git checkout -q -f -B "$f" "$c" || { giveup; echo "cannot move the merge result onto $f (see above)"; exit 1; }',
+      '  fi',
+      LOCAL_YES,
+      '  if [ "$loc" != yes ]; then git push -q origin "$f" || { giveup; echo "the merge result could not be pushed to $f (see above); $dev was not changed"; exit 1; }; fi',
+      '  giveup; echo "gave up $dev: the repaired merge is checked again on $f"',
+      '}',
+      ...RISKY_GATE("merge_develop", "events", "carry; "),
+    ].join("\n"),
+    routes: [{ if: "^RISKY_RECHECK:", goto: "risky_check" }],
+    on_success: "push_develop",
+  };
+  // Hotfix: this run holds develop from the merge of main to the push, so nothing is fixed here: the chain tests (a shorter
+  // deadline) and one reliability review run on the repaired merge. A blocking finding, a failed chain test or no proof
+  // never pushes: develop stays without the fix (the fix is already on main), like any other merge that cannot be finished.
+  const riskyGateBack = {
+    id: "risky_gate_back",
+    type: "shell",
+    jump_only: true,
+    description: "Hotfix: before develop is pushed, a repair of the merge of main goes back to the chain tests and the reliability review",
+    run: RISKY_GATE("push_back", "stale").join("\n"),
+    routes: [{ if: "^RISKY_RECHECK:", goto: "risky_check_back" }],
+    on_success: "push_back",
+  };
+  const riskyCheckBack = riskyCheckStep("risky_check_back", { ok: "reliability_review_back", none: "risky_approve", missing: "risky_back_stop", after: "risky_back_stop", sec: 1800, failTo: "risky_back_stop" });
+  const reliabilityReviewBack = reliabilityReviewStep("reliability_review_back", {
+    checkId: "risky_check_back",
+    blocked: "risky_back_stop",
+    approved: "risky_approve",
+    failTo: "risky_back_stop",
+    where: "The hotfix is already on main. Main was merged into develop (not pushed yet) and the merge was repaired afterwards\n(a conflict resolution or a fix): review the whole merge with `git diff origin/{{vars.develop_branch}}...HEAD`.",
+  });
+  const riskyBackStop = {
+    id: "risky_back_stop",
+    type: "shell",
+    jump_only: true,
+    description: "Hotfix: the repaired merge did not pass the chain tests or the reliability review again: develop is not pushed",
+    run: [
+      'main="$FACTORY_VAR_MAIN_BRANCH"; dev="$FACTORY_VAR_DEVELOP_BRANCH"',
+      'why="the merge of $main into $dev was repaired after the reliability approval and did not pass the chain tests and the reliability review again"',
+      'echo "$why" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: $why"; echo "The fix is on $main; $dev was not pushed."; exit 0',
+    ].join("\n"),
+    routes: [{ if: "^DEVELOP_BEHIND:", goto: "hotfix_done" }],
+    on_success: "hotfix_done",
   };
   const claimAreas = {
     id: "claim_areas",
@@ -2409,7 +2527,7 @@ write("issue-plan", {
     run: [
       LOCAL_YES,
       '# A new merge is never pushed on the strength of an earlier test.',
-      'rm -f "{{run.dir}}/develop-tested"',
+      'rm -f "{{run.dir}}/develop-tested" "{{run.dir}}/merge-conflicts"',
       '"$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 28000 >/dev/null || { echo "develop stayed locked for 8 hours — another run holds the merge turn and does not finish; look at that run"; exit 1; }',
       'dev="$FACTORY_VAR_DEVELOP_BRANCH"; f=$(git rev-parse --abbrev-ref HEAD); [ "$f" = "$dev" ] && f=$(cat "{{run.dir}}/feature-branch")',
       'echo "$f" > "{{run.dir}}/feature-branch"',
@@ -2426,6 +2544,8 @@ write("issue-plan", {
       'title=$(node "$FACTORY_TOOLS/story" title 2>/dev/null)',
       'if git merge --no-ff --no-edit -m "Merge #$FACTORY_VAR_ISSUE: $title ($f)" "$f" >/dev/null 2>&1; then echo "MERGED: $f into $dev"; exit 0; fi',
       'if [ -z "$(git diff --name-only --diff-filter=U)" ]; then echo "the merge failed without conflicts:"; git status --short | head -20; exit 2; fi',
+      '# The files in conflict: when the agent resolves them, the repair is code that the reliability approval did not see.',
+      'git diff -z --name-only --diff-filter=U | tr \'\\0\' \'\\n\' > "{{run.dir}}/merge-conflicts"',
       'echo "CONFLICTS merging $f into $dev:"; git diff --name-only --diff-filter=U; echo "CONFLICTS"; exit 0',
     ].join("\n"),
     // Conflicts go to the agent; any other problem stops the run with the real message.
@@ -2469,6 +2589,8 @@ write("issue-plan", {
       UNMERGED + '; [ -z "$left" ] || { echo "still unresolved:"; echo "$left"; exit 1; }',
       MARKER_SCAN,
       '[ -z "$markers" ] || { echo "conflict markers left in:$markers"; exit 1; }',
+      // The agent's resolution is code the reliability approval did not see: note it before the commit (a cut-off here is repeated).
+      RISKY_STALE("conflicts", '{ echo "cannot note the repair for the reliability check"; exit 1; }'),
       'git commit -q --no-edit && echo "merge committed after resolving conflicts" && ' + SET_STATIC_DUE,
     ].join("\n"),
     on_success: "test_develop",
@@ -2518,6 +2640,7 @@ write("issue-plan", {
       'fi',
       '[ "$pending" = yes ] || git merge-base --is-ancestor "$m" HEAD || stop "no merge is pending, and $m is not in $dev" "no merge to check"',
       '# Every successful path schedules the static checks, and the note is written before the commit: a cut-off here is repeated.',
+      RISKY_STALE("conflicts", 'stop "cannot note the repair for the reliability check" "state not written"'),
       SET_STATIC_DUE + ' || stop "cannot note that the static checks are due" "state not written"',
       'if [ "$pending" = yes ]; then',
       '  git commit -q --no-edit || stop "the merge could not be committed" "merge not committed"',
@@ -2621,7 +2744,8 @@ write("issue-plan", {
     // The guard above cannot use on_failure: that is red_develop, which would treat it as a red test. Routes are read
     // on success only, so the guard prints NOT_ON_DEVELOP, exits 0, and this route fails the run.
     routes: [{ if: "^NOT_ON_DEVELOP\\s*$", goto: "fail" }],
-    on_success: "push_develop",
+    // risky_gate_develop first: a repair after the reliability approval is checked again before develop is pushed.
+    on_success: "risky_gate_develop",
     on_failure: "red_develop",
   };
   // A red merge does not keep develop: the merge result is carried onto the feature branch, develop is given up
@@ -2713,6 +2837,8 @@ write("issue-plan", {
       '[ -n "$f" ] && [ "$(git rev-parse --abbrev-ref HEAD)" = "$f" ] || { echo "not on the feature branch ($f)"; exit 1; }',
       'case "$f" in "$FACTORY_VAR_FEATURE_PREFIX"*) ;; *) echo "refusing to push $f: not a feature branch"; exit 1;; esac',
       'git add -A',
+      // The fix is code the reliability approval did not see: noted before the commit; risky_gate_develop stops it before develop.
+      RISKY_STALE("staged", '{ echo "cannot note the fix for the reliability check"; exit 1; }'),
       SET_STATIC_DUE,
       'if git diff --cached --quiet; then echo "the fix changed nothing — merging with the newest develop and testing again"',
       'else git commit -q -m "Fix #$FACTORY_VAR_ISSUE after merging into develop" && git log --oneline -1 || exit 1; fi',
@@ -2754,7 +2880,9 @@ write("issue-plan", {
     id: "commit_back_fix",
     type: "shell",
     jump_only: true,
-    run: SET_STATIC_DUE + '\ngit add -A; if git diff --cached --quiet; then echo "the fix changed nothing — testing again"; else git commit -q -m "Fix #$FACTORY_VAR_ISSUE after merging main into develop" && git log --oneline -1; fi',
+    // The fix is code the reliability approval did not see: noted before the commit; risky_gate_back stops it before develop is pushed.
+    run: SET_STATIC_DUE + '\ngit add -A\n' + RISKY_STALE("staged", '{ echo "cannot note the fix for the reliability check"; exit 1; }') +
+      '\nif git diff --cached --quiet; then echo "the fix changed nothing — testing again"; else git commit -q -m "Fix #$FACTORY_VAR_ISSUE after merging main into develop" && git log --oneline -1; fi',
     on_success: "test_back",
   };
   // After a stop (see wait_quiet_develop), landing the work says so.
@@ -2776,6 +2904,9 @@ write("issue-plan", {
       '[ -z "$(git status --porcelain --untracked-files=no)" ] || refuse "$dev has changes that are not committed, so it is not the tested commit (they are kept)"',
       'tip=""; [ -n "$f" ] && tip=$(git rev-parse -q --verify "refs/heads/$f")',
       '[ -z "$tip" ] || git merge-base --is-ancestor "$tip" "$tested" || refuse "$f has commits that are not in $dev"',
+      '# A change that touches a risky path needs its reliability approval, and a repair after it needs a new one (risky_gate_develop',
+      '# sends it back; this is for a run that was resumed at this step).',
+      'out=$(' + RISKY_APPROVAL + ' check "{{run.dir}}" events); rcode=$?; [ "$rcode" -eq 0 ] || { printf \'%s\\n\' "$out"; refuse "the reliability approval is missing or out of date"; }',
       LOCAL_YES,
       '# A local project: develop moves in the owner\'s folder (never by a push into a checked-out branch); see tools/local-branch.',
       'if [ "$loc" = yes ]; then',
@@ -3033,11 +3164,12 @@ write("issue-plan", {
     redDevelop,
     fixDevelop,
     commitDevelopFix,
+    riskyGateDevelop,
     pushDevelop,
     waitLocalTree,
     waitQuietDevelop,
     mergeMain, testMain, redMain, pushMain,
-    mergeBack, resolveBack, finishBack, checkMergeBack, testBack, redBack, fixBack, commitBackFix, pushBack, hotfixDone,
+    mergeBack, resolveBack, finishBack, checkMergeBack, testBack, redBack, fixBack, commitBackFix, riskyGateBack, riskyCheckBack, reliabilityReviewBack, riskyBackStop, pushBack, hotfixDone,
     gitflowReport,
     byId("baseline_failed"),
   ];
@@ -3056,6 +3188,8 @@ write("issue-plan", {
   }
   gitflowSteps.find((x) => x.id === "push_feature").on_success = "pretest_merge";
   gitflowSteps.find((x) => x.id === "push_develop").on_success = "report";
+  // risky_approve goes back to where a recheck came from (the story's flows have only final_guard).
+  gitflowSteps.find((x) => x.id === "risky_approve").routes.push({ if: "^NEXT: merge_develop\\s*$", goto: "merge_develop" }, { if: "^NEXT: push_back\\s*$", goto: "push_back" });
   // Static checks (copies: other flows use the same step objects).
   const STATIC_NOTE = "A failed static check (type check, lint) counts as a failing test: fix what it reports.";
   const FIX_TESTS = "The tests fail. Fix the code so they pass.";

@@ -140,8 +140,8 @@ export function requiredTests(areas: RiskyArea[], touched: { name: string }[]): 
 export type RiskyGit = (args: readonly string[]) => { status: number | null; stdout: Buffer };
 
 /** Git with a clean environment, no hooks, no monitor and no fetch. */
-export function riskyGit(cwd: string): RiskyGit {
-  const env = cleanEnv({ GIT_ALLOW_PROTOCOL: "", GIT_NO_LAZY_FETCH: "1", GIT_OPTIONAL_LOCKS: "0" });
+export function riskyGit(cwd: string, extraEnv: Record<string, string> = {}): RiskyGit {
+  const env = cleanEnv({ GIT_ALLOW_PROTOCOL: "", GIT_NO_LAZY_FETCH: "1", GIT_OPTIONAL_LOCKS: "0", ...extraEnv });
   return (args) => {
     const r = spawnSync("git", [...SAFE_OPTIONS, "-c", "protocol.allow=never", ...args], {
       cwd,
