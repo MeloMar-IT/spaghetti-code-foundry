@@ -288,6 +288,9 @@ describe("slow visits leave out overload pauses", () => {
   it("counts a pause and wait longer than the visit as 0", () => {
     const g = buildHistory([1, 2, 3].map((i) => run({ runId: `z${i}`, history: [rec("a", 5), rec("b", 40, { slotWaitMs: 20 * MIN, pausedMs: 30 * MIN }), rec("c", 10)] })));
     expect([...g.values()][0]!.work["b#1"]).toEqual([0, 0, 0]);
+  });
+});
+
 describe("stepVisits", () => {
   const h = buildHistory(five()); // step b: 10, 10, 15, 25, 25 minutes (median 15)
 
