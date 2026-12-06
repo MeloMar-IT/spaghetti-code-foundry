@@ -2159,7 +2159,6 @@ steps:
       - Bash(git log*)
       - Bash(git show*)
       - Bash(npm run flows)
-      - Bash(npm ci)
     on_success: finish_merge
     allow_commands:
       - images
@@ -2652,7 +2651,6 @@ steps:
       - Bash(git log*)
       - Bash(git show*)
       - Bash(npm run flows)
-      - Bash(npm ci)
     on_success: finish_back
     allow_commands:
       - images
