@@ -21,6 +21,8 @@ if (refusals) process.env.SCF_TEST_KEYCHAIN_REFUSALS = refusals;
 process.env.FACTORY_HOME = mkdtempSync(join(tmpdir(), "factory-home-"));
 process.env.FACTORY_LOCK_DIR = join(process.env.FACTORY_HOME, "locks");
 process.env.FACTORY_NO_NOTIFY = "1";
+// No server of a test starts the built-in monitor (config.yaml without a monitor); tests/monitor-builtin-server.test.ts drives it.
+process.env.FACTORY_NO_BUILTIN_MONITOR = "1";
 // No server of a test pushes shared metrics; the pusher tests drive their own pusher against a fake receiver.
 process.env.FACTORY_NO_METRICS_PUSH = "1";
 // Servers of tests check the run files on every read (no background run index): many tests write run.json directly.

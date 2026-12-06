@@ -14,6 +14,8 @@ import { CLOSED_MESSAGE } from "../src/run-gate.js";
 import { opaqueKey, readAct, turnAct, turnDetail, turnMine } from "../src/server/turn-actions.js";
 import type { ApiContext } from "../src/server/server.js";
 import { turnFor } from "../src/server/your-turn.js";
+import { claimRetry } from "../src/server/story-retry.js";
+import { composeComment } from "../src/turn-actions.js";
 import { storeFor } from "../src/stories/store.js";
 import { formatStoryFile, type FileStory } from "../src/stories/story-file.js";
 import { fakeGithub } from "./helpers/fake-github.js";
@@ -217,6 +219,48 @@ describe("a local project, as its owner", () => {
     await act(ctx, owner, false, { key, action: "retry_hint", stamp: SINCE, text: "try X" });
     expect(await bodies(8)).toHaveLength(1);
     expect(await labels(8)).not.toContain("factory:failed");
+  });
+
+  it("a hint that Ask Foundry posted (same signer) is not posted again by Your turn", async () => {
+    // Ask Foundry posted the hint, then its label removal failed: the story holds the comment, the label stays
+    await storeFor(name).comment(8, composeComment("retry_hint", { name: "Marcel K", text: "try Z" }));
+    await act(localCtx(), owner, false, { key: keyOf(name, 8, "failed"), action: "retry_hint", stamp: SINCE, text: "try Z" });
+    expect(await bodies(8)).toHaveLength(1);
+    expect(await labels(8)).not.toContain("factory:failed");
+  });
+
+  it("refuses a retry_hint while an Ask Foundry retry of the same story holds the story", async () => {
+    const ctx = localCtx();
+    const release = claimRetry(ctx, name, 8);
+    expect(release).toBeDefined();
+    try {
+      expect(await status(act(ctx, owner, false, { key: keyOf(name, 8, "failed"), action: "retry_hint", stamp: SINCE, text: "try W" }))).toBe(409);
+      expect(await bodies(8)).toEqual([]);
+    } finally {
+      release?.();
+    }
+    await act(ctx, owner, false, { key: keyOf(name, 8, "failed"), action: "retry_hint", stamp: SINCE, text: "try W" });
+    expect(await bodies(8)).toHaveLength(1);
+  });
+});
+
+describe("an answer while Ask Foundry holds the story", () => {
+  it("is refused for answer and defaults, and goes through after", async () => {
+    const ctx = localCtx();
+    const key = keyOf(name, 5, "questions");
+    const { digest } = await turnDetail(ctx, owner, false, key, NOW);
+    const answer = { key, action: "answer", stamp: SINCE, digest, answers: [{ n: 1, text: "(a)" }] };
+    const release = claimRetry(ctx, name, 5);
+    try {
+      for (const body of [answer, { key, action: "defaults", stamp: SINCE, digest }]) {
+        await expect(turnAct(ctx, owner, false, readAct(body), NOW)).rejects.toMatchObject({ status: 409, message: "this is already being done — look again in a moment" });
+      }
+      expect(await bodies(5)).toHaveLength(1);
+    } finally {
+      release?.();
+    }
+    await turnAct(ctx, owner, false, readAct(answer), NOW);
+    expect(await bodies(5)).toHaveLength(2);
   });
 });
 

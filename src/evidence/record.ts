@@ -13,7 +13,7 @@ import {
   CommitSchema, GitIdentitySchema, isSafeRelativePath, modelIdentityOf, PullRequestIdentitySchema, RepositorySchema, StepIdSchema, ToolIdentitySchema,
   type Actor, type ArtifactRef, type GitIdentity, type ModelIdentity, type PullRequestIdentity, type StepIdentity, type TestResult,
 } from "./identity.js";
-import type { Denial } from "./schema.js";
+import { StepReliabilitySchema, type Denial, type StepReliability } from "./schema.js";
 import { emitTelemetry,telemetryEnabled } from "../telemetry/telemetry.js";
 import { telemetryFromEvidence } from "../telemetry/envelope.js";
 import { closeEvidenceStream, evidenceStream, hashPlainFile, type EvidenceEventBody, type EvidenceStream } from "./stream.js";
@@ -281,6 +281,8 @@ export class RunRecorder {
         durationMs: Math.max(0, Math.round(rec.durationMs)),
         artifacts: this.logOf(rec),
         ...(test ? { test } : {}),
+        ...(rec.leftovers && rec.leftovers.stopped > 0 ? { leftovers: { stopped: rec.leftovers.stopped, programs: rec.leftovers.programs } } : {}),
+        ...reliabilityOf(rec),
       };
       return rec.ok ? { type: "step.completed", ...end } : { type: "step.failed", ...end };
     });
@@ -293,6 +295,12 @@ export class RunRecorder {
     const file = hashPlainFile(join(this.runDir, path));
     return file ? [{ kind: rec.type === "claude" ? "transcript" : "log", path, ...file, required: true }] : [];
   }
+}
+
+/** A record that does not fit the schema (a hand-edited run.json) loses the field, never the event stream. */
+function reliabilityOf(rec: StepRecord): { reliability?: StepReliability } {
+  const parsed = StepReliabilitySchema.safeParse(rec.reliability);
+  return parsed.success ? { reliability: parsed.data } : {};
 }
 
 /** The recorder of a run. Making it reads and writes nothing. */

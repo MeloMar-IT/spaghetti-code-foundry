@@ -9,6 +9,7 @@ import { sinceMs } from "../since-date.js";
 import { runsFor } from "./api-runs.js";
 import { currentAccount, runWithNext } from "./help-context.js";
 import { STATE_EXCERPT_MAX, stateId } from "./help-evidence.js";
+import { storyAboutOf } from "./help-story-actions.js";
 import { githubStatusTool } from "./help-github-status.js";
 import { issuePullsTool, issueTool, type GithubToolOptions } from "./help-github.js";
 import { NOT_FOUND, failingTests, stepLog } from "./help-log-tools.js";
@@ -124,7 +125,11 @@ async function showRun(ctx: ApiContext, asker: Asker, id: string, guard: GuardOp
     ...line("nextStatus", next?.status), ...line("nextWho", next?.who), ...line("nextWhy", next?.why),
     ...(steps.length ? ["steps, newest first:", ...steps.map((h) => `- ${v(h.id)} (visit ${h.visit}, step ${h.i}): ${h.ok ? "succeeded" : "failed"}${h.error ? ` · ${v(h.error)}` : ""}`)] : ["steps: none recorded"]),
   ].join("\n");
-  const about = ctx.scheduler.ownerOf(id) === asker.id ? aboutOf({ kind: "run", id }) : undefined;
+  const mine = ctx.scheduler.ownerOf(id) === asker.id ? aboutOf({ kind: "run", id }) : undefined;
+  // the story of the run, only when the guard leaves its repository and number as they are
+  const { github_repo: repo, issue } = run.vars;
+  const story = repo !== undefined && issue !== undefined && v(repo) === repo && v(issue) === issue ? storyAboutOf(ctx, asker, { repo, issue }) : undefined;
+  const about = [...(mine ? [mine] : []), ...(story ? [story] : [])];
   const source: Source = {
     id: stateId("run", id),
     kind: "state",
@@ -133,7 +138,7 @@ async function showRun(ctx: ApiContext, asker: Asker, id: string, guard: GuardOp
     observedAt,
     subject: { kind: "run", id },
     excerpt: text.length > STATE_EXCERPT_MAX ? `${text.slice(0, STATE_EXCERPT_MAX - 2)} …` : text,
-    ...(about ? { about } : {}),
+    ...(about.length ? { about: about.length === 1 ? about[0] : about } : {}),
   };
   return { note: `Read the run: its status is ${v(run.status)}.`, sources: [source] };
 }

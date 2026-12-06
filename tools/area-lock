@@ -9,6 +9,9 @@
 //       drops everything the run holds; with areas, only those (e.g. "@develop" gives up the merge turn
 //       and keeps the code areas)
 //   area-lock list                    shows the current locks
+//   area-lock busy <run-id> <area>...
+//       does another run hold, or wait for, one of these areas? Prints "BUSY: run X holds …",
+//       "BUSY: run X waits for …" or "QUIET" (exit 0). A waiting acquire writes <lock folder>/<repo>/.waiting/<run>.json.
 //
 // Areas are paths ("platform/src/main/java/…/update", "desktop-compose/…/Main.kt"); two areas
 // overlap when one is a prefix of the other. "*" overlaps every path. Areas starting with "@"
@@ -75,6 +78,32 @@ function locks() {
   return out;
 }
 
+// The runs that wait in `acquire` right now. Each rewrites its file on every poll, so an old file is left over.
+const waitDir = join(dir, ".waiting");
+const pollMs = () => Number(process.env.AREA_LOCK_POLL_MS || 15_000);
+
+function waiters() {
+  let files;
+  try {
+    files = readdirSync(waitDir);
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const f of files) {
+    if (!f.endsWith(".json")) continue;
+    try {
+      const w = JSON.parse(readFileSync(join(waitDir, f), "utf8"));
+      const fresh = Date.now() - Date.parse(w.at) <= Math.max(120_000, 4 * pollMs());
+      if (fresh && Array.isArray(w.areas) && alive(w)) out.push(w);
+      else rmSync(join(waitDir, f), { force: true });
+    } catch {
+      // half-written: skip it this round
+    }
+  }
+  return out;
+}
+
 /** A tiny cross-process mutex (mkdir is atomic); broken if its holder died more than a minute ago. */
 async function withMutex(fn) {
   const m = join(dir, ".mutex");
@@ -117,10 +146,13 @@ if (cmd === "acquire") {
   let told = "";
   // While it waits, <run dir>/area-wait.json says so (the server tells a stuck wait from real work by it).
   const waitFile = join(runDir, "area-wait.json");
+  const waiterFile = join(waitDir, `${runId.replace(/[^\w.-]/g, "_")}.json`);
   const clearWait = () => {
-    try {
-      rmSync(waitFile, { force: true });
-    } catch {}
+    for (const f of [waitFile, waiterFile]) {
+      try {
+        rmSync(f, { force: true });
+      } catch {}
+    }
   };
   process.on("exit", clearWait);
   for (;;) {
@@ -147,12 +179,19 @@ if (cmd === "acquire") {
       writeFileSync(tmp, JSON.stringify({ runId, waitingFor: blocker.runId, areas: blocker.areas, ...(blocker.issue ? { issue: blocker.issue } : {}), since: blocker.at, at: new Date().toISOString() }));
       renameSync(tmp, waitFile);
     } catch {}
+    // Other runs may not read this run's folder, so the lock folder says who waits (see `busy`).
+    try {
+      mkdirSync(waitDir, { recursive: true });
+      const tmp = `${waiterFile}.${process.pid}.tmp`;
+      writeFileSync(tmp, JSON.stringify({ runId, runDir, areas, at: new Date().toISOString(), ...(running(runId) ? { marker: true } : {}) }));
+      renameSync(tmp, waiterFile);
+    } catch {}
     if (Date.now() > deadline) {
       clearWait();
       console.log(`TIMEOUT: ${msg}`);
       process.exit(1);
     }
-    await sleep(Number(process.env.AREA_LOCK_POLL_MS || 15_000));
+    await sleep(pollMs());
   }
 } else if (cmd === "release") {
   const [runId, ...only] = rest;
@@ -181,8 +220,19 @@ if (cmd === "acquire") {
     }
   });
   console.log(drop.length ? `released: ${drop.join(", ")}` : "released");
+} else if (cmd === "busy") {
+  const [runId, ...raw] = rest;
+  const areas = raw.flatMap((a) => a.split(",")).map(norm).filter(Boolean);
+  if (!runId || !areas.length) fail("usage: area-lock busy <run-id> <area>...");
+  const hits = (l) => l.runId !== runId && l.areas.some((x) => areas.some((a) => overlaps(a, x)));
+  console.log(await withMutex(() => {
+    const held = locks().find(hits);
+    if (held) return `BUSY: run ${held.runId} holds ${held.areas.join(", ")}`;
+    const waits = waiters().find(hits);
+    return waits ? `BUSY: run ${waits.runId} waits for ${waits.areas.join(", ")}` : "QUIET";
+  }));
 } else if (cmd === "list") {
   for (const l of locks()) console.log(`${l.runId}  ${l.areas.join(", ")}  since ${l.at}`);
 } else {
-  fail("usage: area-lock acquire <run-id> <run-dir> <area>... [--wait-sec N] | release <run-id> [area...] | list");
+  fail("usage: area-lock acquire <run-id> <run-dir> <area>... [--wait-sec N] | release <run-id> [area...] | busy <run-id> <area>... | list");
 }

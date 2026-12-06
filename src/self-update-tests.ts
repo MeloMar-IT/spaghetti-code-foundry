@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { execFile } from "node:child_process";
-import { lstatSync, readFileSync } from "node:fs";
+import { lstatSync, opendirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { githubKey } from "./auth/repo-url.js";
@@ -30,6 +30,145 @@ export function failingTests(output: string): string[] {
     all.add(name);
   }
   return [...all].slice(0, 20);
+}
+
+/** A test file name that is safe to pass to a command: no shell characters, relative, no "..", never read as an option. */
+const SAFE_FILE = /^[\w./-]+\.(?:test|spec)\.\w+$/;
+export const safeTestFile = (file: unknown): file is string =>
+  typeof file === "string" && file.length <= 200 && SAFE_FILE.test(file) && !file.includes("..") && !/^[/-]/.test(file);
+
+/** " FAIL  file > name", or " FAIL  file [ file ]" for a file that did not load. */
+const FAIL_FILE = /^\s*FAIL\s+(\S+\.(?:test|spec)\.\w+)(?=\s+(?:>|\[)|\s*$)/;
+
+const plainLines = (output: string): string[] => output.replace(ANSI, "").split("\n").map((l) => l.replace(/\r$/, ""));
+
+/** The distinct safe test files that have a FAIL line. */
+export function failingFiles(output: string): string[] {
+  const out = new Set<string>();
+  for (const l of plainLines(output)) {
+    const file = FAIL_FILE.exec(l)?.[1];
+    if (safeTestFile(file)) out.add(file);
+  }
+  return [...out];
+}
+
+/** The number in vitest's last "Test Files  N failed" summary line; undefined when there is none. */
+export function failedFileCount(output: string): number | undefined {
+  let n: number | undefined;
+  for (const l of plainLines(output)) {
+    const m = /^\s*Test Files\s+(\d+) failed\b/.exec(l);
+    if (m) n = Number(m[1]);
+  }
+  return n;
+}
+
+/** True when vitest's summary counts errors outside any test ("Errors  1 error"). */
+export const hasUnhandledErrors = (output: string): boolean => plainLines(output).some((l) => /^\s*Errors\s+\d+ errors?\b/.test(l));
+
+/** For each FAIL block of `file`: its FAIL line and the first line of its error. At most `max` lines. */
+export function failureLines(output: string, file: string, max = 5): string[] {
+  const out = new Set<string>();
+  let mine = false;
+  for (const l of plainLines(output)) {
+    const other = FAIL_FILE.exec(l)?.[1];
+    if (other !== undefined) {
+      if (other === file) {
+        out.add(l.trim().slice(0, 300));
+        mine = true;
+      }
+      continue;
+    }
+    if (!mine || !l.trim()) continue;
+    if (!/^\s*⎯/.test(l)) out.add(l.trim().slice(0, 300));
+    mine = false;
+  }
+  return [...out].slice(0, max);
+}
+
+/** The output of the last attempt of a run under the silence watchdog: what follows its "run once more" line, without start marks. */
+export function lastAttempt(output: string): string {
+  const again = [...output.matchAll(/^test-silence: no output for .*run once more\r?$/gm)].at(-1);
+  const tail = again ? output.slice(again.index + again[0].length).replace(/^\n/, "") : output;
+  return tail.replace(/^scf-tests-start-[0-9a-f]{16}(?:\n|$)/gm, "");
+}
+
+/** True when the silence watchdog finally stopped the tests. */
+export const hung = (output: string): boolean => /^test-silence: stopped\b/m.test(output);
+
+const MAX_LINE = 4_096;
+const MAX_NAME = 300;
+const MAX_FILES = 10_000;
+/** A finished test file in vitest's output: "✓ file", "× file > test", "❯ file (…)", with or without a project label. */
+const FILE_LINE = /^\s*[✓✔×✗↓❯]\s+(?:\|[^|\s]+\|\s+|[\w-]+\s{2,})?(\S+\.(?:test|spec)\.\w+)(?:\s|$)/;
+/** A string of its own: a slice would keep the whole piece it was cut from in memory. */
+const copy = (s: string) => Buffer.from(s, "utf8").toString("utf8");
+
+/**
+ * Counts the test files a vitest run has finished, from its stdout in pieces. Memory is bounded: a line over 4,096 characters
+ * and a name over 300 are skipped. After more than 10,000 files `done()` is undefined for good.
+ */
+export function testProgress(): { push(piece: string): void; done(): number | undefined } {
+  const files = new Set<string>();
+  let tail = "";
+  let skipping = false;
+  let over = false;
+  const take = (line: string) => {
+    const name = FILE_LINE.exec(line.replace(ANSI, ""))?.[1];
+    if (!name || name.length > MAX_NAME || files.has(name)) return;
+    if (files.size >= MAX_FILES) {
+      over = true;
+      files.clear();
+    } else files.add(copy(name));
+  };
+  return {
+    push(piece) {
+      let from = 0;
+      while (!over && from < piece.length) {
+        const i = piece.indexOf("\n", from);
+        const end = i < 0 ? piece.length : i;
+        if (!skipping) {
+          if (tail.length + (end - from) > MAX_LINE) {
+            skipping = true;
+            tail = "";
+          } else tail += piece.slice(from, end);
+        }
+        if (i < 0) break;
+        if (!skipping) take(tail);
+        tail = "";
+        skipping = false;
+        from = i + 1;
+      }
+      tail = over ? "" : copy(tail);
+    },
+    done: () => (over ? undefined : files.size),
+  };
+}
+
+/** The number of `.test.ts` files under `dir`/tests. Undefined when there are none, on an error, or past 10,000 entries. Never throws. */
+export function countTestFiles(dir: string): number | undefined {
+  try {
+    const root = join(dir, "tests");
+    if (!lstatSync(root).isDirectory()) return undefined;
+    const todo = [root];
+    let entries = 0;
+    let found = 0;
+    for (let folder = todo.pop(); folder !== undefined; folder = todo.pop()) {
+      const open = opendirSync(folder);
+      try {
+        for (let e = open.readSync(); e; e = open.readSync()) {
+          if (++entries > MAX_FILES) return undefined;
+          if (e.isDirectory()) {
+            if (e.name !== "node_modules") todo.push(join(folder, e.name));
+          } else if (e.isFile() && e.name.endsWith(".test.ts")) found++;
+        }
+      } finally {
+        open.closeSync();
+      }
+    }
+    return found || undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Removes the first line that is exactly `mark` from a stream that comes in pieces. Holds back only a tail that could still be the start of the mark. */
@@ -224,10 +363,13 @@ export function slotPostponed(r: { ok: boolean; killed?: boolean; timedOut?: boo
   return !r.ok && !r.killed && !r.timedOut && r.code === 75 && r.started === false;
 }
 
-/** The same step, run through tools/test-slot in strict mode (never without a slot); it prints a start mark right before the command starts. */
+/**
+ * The same step, run through tools/test-slot in strict mode (never without a slot) under the silence watchdog (`envTool silence`);
+ * it prints a start mark right before the command starts. The updater diagnoses a failure itself, so the watchdog is told not to.
+ */
 export function slotStep(
   step: UpdateStep,
-  o: { tool: string; slotsDir: string; waitDir?: string; slots?: number; waitSec?: number; pollMs?: number },
+  o: { tool: string; envTool: string; slotsDir: string; waitDir?: string; slots?: number; waitSec?: number; pollMs?: number; silenceSec?: number },
 ): UpdateStep {
   const mark = `scf-tests-start-${randomBytes(8).toString("hex")}`; // letters, digits and "-" only: safe inside the shell text
   const waitSec = o.waitSec ?? SELF_UPDATE_SLOT_WAIT_SEC;
@@ -236,13 +378,15 @@ export function slotStep(
   return {
     ...step,
     cmd: "node",
-    args: [o.tool, o.slotsDir, "sh", "-c", `echo ${mark}; exec "$@"`, "sh", step.cmd, ...step.args],
+    args: [o.envTool, "silence", "node", o.tool, o.slotsDir, "sh", "-c", `echo ${mark}; exec "$@"`, "sh", step.cmd, ...step.args],
     env: {
       ...step.env,
       FACTORY_VAR_TEST_SLOTS: String(slots),
       FACTORY_TEST_SLOT_WAIT_SEC: String(waitSec),
       FACTORY_TEST_SLOT_POLL_MS: String(o.pollMs ?? 2000),
       FACTORY_TEST_SLOT_STRICT: "1",
+      FACTORY_SELF_TEST_DIAGNOSE: "no",
+      ...(o.silenceSec !== undefined ? { FACTORY_TEST_SILENCE_SEC: String(o.silenceSec) } : {}),
     },
     waitMs: waitSec * 1000,
     startMark: mark,

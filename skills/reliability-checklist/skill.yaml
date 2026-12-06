@@ -1,0 +1,6 @@
+# A risky story gets this skill by the fixed rules of src/skills/reliability-rules.ts, which also rank it in the catalogue.
+id: reliability-checklist
+version: 1.0.0
+category: quality
+capabilities: [reliability-review, failure-modes]
+roles: [coder, reviewer]

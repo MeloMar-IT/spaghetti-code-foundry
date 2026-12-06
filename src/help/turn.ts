@@ -9,7 +9,7 @@ import { OFFERS, SUBJECT_KINDS, type Subject } from "./actions.js";
 import { STEP_KINDS } from "./plan.js";
 import { simpleRules, type SimpleProject } from "./simple.js";
 import { simpleProjects } from "./simple-projects.js";
-import { ACTIONS, CERTAINTY, LIMIT_CODES, LIST_MAX, NAV_PAGES, QUESTION_RULES, QUESTION_TYPES, STOP_WORDS, TEXT_MAX, aboutOf, checkReply, hideNames, type About, type Evidence, type HelpRole, type Investigation, type Reply } from "./contract.js";
+import { ACTIONS, CERTAINTY, LIMIT_CODES, LIST_MAX, NAV_PAGES, QUESTION_RULES, QUESTION_TYPES, STOP_WORDS, TEXT_MAX, aboutsOf, checkReply, hideNames, type About, type Evidence, type HelpRole, type Investigation, type Reply } from "./contract.js";
 import { investigate, investigating, type CallCaps, type PromptTools } from "./investigate.js";
 import { toolsPart, type ToolRunner } from "./tools.js";
 import { SELECTION_MAX, resolveContext, type EntityResolver, type ResolvedContext } from "./context.js";
@@ -98,8 +98,8 @@ export type Source = Evidence & {
   excerpt?: string;
   /** The server knows this source is old, or that it disagrees with another one: a reply that rests on it is never "confirmed". */
   uncertain?: boolean;
-  /** Set by the server only: the run this source is about. An action can be bound to it. Never offered to the model. */
-  about?: About;
+  /** Set by the server only: the run and/or story this source is about. An action can be bound to it. Never offered to the model. */
+  about?: About | About[];
   /** What the source is about. It never goes to the model: `prepareTurn` keeps it in `Prepared.subjects`. */
   subject?: Subject;
 };
@@ -121,7 +121,7 @@ export interface Prepared {
   /** The ids of the offered sources the server marked as uncertain (old, or in disagreement). */
   uncertain: string[];
   /** What each offered source is about, by source id: only sources that were actually offered. */
-  targets: Record<string, About>;
+  targets: Record<string, About | About[]>;
   /** The subject of each offered state source, by evidence id, only when its id passes the guard unchanged; never sent to the model. */
   subjects: Record<string, Subject>;
   removed: SecretCategory[];
@@ -154,7 +154,7 @@ export function prepareTurn(input: TurnInput, sources: readonly Source[], guard:
   const excerpts: Excerpt[] = [];
   let withheld = 0;
   const uncertain: string[] = [];
-  const targets: Record<string, About> = {};
+  const targets: Record<string, About | About[]> = {};
   const subjects: Record<string, Subject> = {};
   let room = EXCERPTS_MAX;
   let context: TurnInput["context"];
@@ -204,8 +204,10 @@ export function prepareTurn(input: TurnInput, sources: readonly Source[], guard:
     }
     offered.push({ ...evidence, title: title.text.slice(0, TEXT_MAX.item), ref: ref.text.slice(0, TEXT_MAX.ref) });
     if (doubt === true) uncertain.push(evidence.id);
-    const bound = aboutOf(about);
-    if (bound) targets[evidence.id] = bound;
+    const bound = aboutsOf(about);
+    // the repository of a story the server bound: where a new story can be filed
+    for (const a of [...bound]) if (a.kind === "story" && !bound.some((b) => b.kind === "repo" && b.repo === a.repo)) bound.push({ kind: "repo", repo: a.repo });
+    if (bound.length) targets[evidence.id] = bound.length === 1 ? bound[0]! : bound;
     if (subject && evidence.kind === "state" && (SUBJECT_KINDS as readonly string[]).includes(subject.kind)) {
       // an id the guard would change is never kept: no offer can point at it
       const g = guardExcerpt(subject.id, guard);
@@ -335,6 +337,7 @@ export function turnPrompt(input: TurnInput, offered: readonly Evidence[], excer
   // a Simple turn has no actions, whatever help.actions says
   const actions = opts.actions === true && !opts.simple;
   const ids = actions ? ACTIONS.filter((a) => a.roles.includes(input.role)) : [];
+  const filing = ids.some((a) => a.id === "file-story");
   const where = context
     ? {
         page: context.page ? { type: context.page.id, title: context.page.title } : null,
@@ -378,7 +381,7 @@ export function turnPrompt(input: TurnInput, offered: readonly Evidence[], excer
     "- When the question is how to solve a problem, give `plan`: ordered steps, the safest reversible one first. Put a check that verifies a change directly after it. Every change step needs `expected`, `failure` and `fallback`. Give a high-impact change only when a diagnosis source confirms the cause. Never say that a step was done or that it worked: you cannot know.",
     ...(opts.simple ? [] : ["- An offer is a button the person may press; it never runs by itself. `open-run`, `open-repository` and `open-turn-item` (administrators only) open the page of the thing a `state` source is about. `refresh-evidence` reads that thing again (any `state` source). `test-repository` tests the connection of a repository (a source about a repository). Nothing is changed by either. Their results are saved in the conversation and may come back as `state` sources whose title starts with \"Check\". Never say a check ran or what it found unless such a source says so. Never write an address for an offer."]),
     ...(actions
-      ? [`- An action is a change to one of the person's own runs that the server can carry out: ${ids.map((a) => `\`${a.id}\` (${a.title})`).join(", ")}. Propose one only when a \`state\` source is about that run: put that source's id in \`source\`, and list it in \`evidence\` too. Nothing happens when you propose it: it runs only after the person reads the server's preview and confirms it. Never say that it was done.`]
+      ? [`- An action is a change to one of the person's own runs, stories or repositories that the server can carry out: ${ids.map((a) => `\`${a.id}\` (${a.title})`).join(", ")}. Propose one only when a \`state\` source is about that run (for ${ids.filter((a) => a.about === "story").map((a) => `\`${a.id}\``).join(", ")}: about the story's run or issue): put that source's id in \`source\`, and list it in \`evidence\` too. Nothing happens when you propose it: it runs only after the person reads the server's preview and confirms it. Never say that it was done.${ids.some((a) => a.id === "resume-from-step") ? " For `resume-from-step` never name a step: the person picks it in the server's preview." : ""}${ids.some((a) => a.id === "retry-hint") ? " For \`retry-hint\` never write the hint: the person types it in the server's preview." : ""}${ids.some((a) => a.id === "answer-question") ? " For \`answer-question\` never write the answer: the person types it in the server's preview." : ""}${filing ? " Propose `file-story` only when the person asks to file a story: write the story as a draft in `drafts`, put the index of that draft (from 0) in `\"draft\"` of the action, and use as `source` the `state` source about a run or issue of the repository the story is for." : ""}`]
       : []),
     "- Never ask for, repeat or guess a password, a token or a key.",
     `- The person is ${input.role === "admin" ? "an administrator" : "a user, not an administrator: say nothing about settings, accounts, the monitor or other people's work"}.`,
@@ -396,7 +399,7 @@ export function turnPrompt(input: TurnInput, offered: readonly Evidence[], excer
     opts.simple ? ' "drafts": [],' : ' "drafts": [{"title": …, "text": a text the person may copy; it is not sent anywhere}],',
     ` "plan": [{"kind": one of ${JSON.stringify(STEP_KINDS)}, "title": …, "instructions": …, "to": one of the pages above or leave out, "evidence": [ids from \`sources\`], "expected": what the person should see, "failure": what failure looks like, "fallback": what to do then}],`,
     actions
-      ? ` "actions": [{"id": one of ${JSON.stringify(ids.map((a) => a.id))}, "source": the id of the \`state\` source about the run, also in \`evidence\`}],`
+      ? ` "actions": [{"id": one of ${JSON.stringify(ids.map((a) => a.id))}, "source": the id of the \`state\` source about the run or story, also in \`evidence\`${filing ? `, "draft": for \`file-story\` only, the index of its draft in "drafts"` : ""}}],`
       : ' "actions": [],',
     opts.simple ? ' "offers": [],' : ` "offers": [{"type": one of ${JSON.stringify(OFFERS.filter((o) => o.roles.includes(input.role)).map((o) => o.type))}, "evidence": the id of the \`state\` source it is about}],`,
     ' "limit": only when you do not answer, one of the codes below}',
@@ -406,14 +409,14 @@ export function turnPrompt(input: TurnInput, offered: readonly Evidence[], excer
     "",
     "Do not answer, and set `limit`, when the question:",
     actions
-      ? "- changes-state: asks you to do or change something; to resume or cancel one of the person's own runs, answer and propose the action instead"
+      ? `- changes-state: asks you to do or change something; to resume or cancel one of the person's own runs, or to restart a story or give it the go, answer and propose the action instead${filing ? "; the same for a request to draft a story and file it (`file-story`)" : ""}`
       : "- changes-state: asks you to do or change something",
     "- other-account: is about the work or data of another account",
     "- admin-only: is about models, costs, accounts or server settings",
     "- secret: asks for a secret, or holds one",
     "- not-scf: is not about Spaghetti Code Foundry",
     "- no-evidence: cannot be answered from what you were given, and a guess would mislead",
-    "- refinement: asks you to write or improve a story or the backlog",
+    `- refinement: asks you to write or improve a story or the backlog${filing ? "; a request to draft a story and file it is not this: answer it with the draft and the \`file-story\` action" : ""}`,
     "- next-step: asks what happens next with one run or issue, or who must act",
     "- monitor-finding: is about a finding of the monitor",
     `(the codes: ${LIMIT_CODES.join(", ")})`,

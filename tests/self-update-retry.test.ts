@@ -23,7 +23,7 @@ describe("self-update: the tests are tried again", () => {
     const v2 = f.publish({ "test.sh": `[ -e "${marker}" ] && exit 0\n${FAILING}` });
     const t = updater(f, { now: () => clock });
     await t.u.tick(true);
-    expect(f.state().retry).toEqual({ commit: v2, tries: 1, at: new Date(start).toISOString(), stage: "test" });
+    expect(f.state().retry).toEqual({ commit: v2, tries: 1, at: new Date(start).toISOString(), stage: "test", history: [{ stage: "test", tests: ["tests/a.test.ts > adds numbers"] }] });
     expect(f.state().failed).toBeUndefined();
     expect(f.state().tested).toBeUndefined();
     expect(t.drained).toBe(0);
@@ -371,8 +371,8 @@ describe("self-update: no test slot, so the tests are postponed", () => {
 });
 
 describe("self-update: a test run that runs out of time", () => {
-  it("gives the whole suite 60 minutes", () => {
-    expect(DEFAULT_STEPS.find((s) => s.name === "test")?.timeoutMs).toBe(60 * MIN);
+  it("gives the whole suite 2 hours, and can run one test file", () => {
+    expect(DEFAULT_STEPS.find((s) => s.name === "test")).toMatchObject({ timeoutMs: 120 * MIN, alone: ["test", "--"] });
   });
 
   it("marks a step stopped at its limit, and only that one", async () => {

@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { loadConfig } from "../config.js";
 import { listAllRunIds, listRunIds, loadRun, pidAlive, runsArchiveDir, type RunSummary } from "../engine/state.js";
 import { digestRepairLines, repairsSince } from "../monitor/repair-log.js";
@@ -12,7 +12,8 @@ import { blockageReport, blockers, dependencyWaits, fileWaits, watcherRepos } fr
 import { governorBusyApps } from "./busy.js";
 import { capsPath, loadCaps, runLimit, setCap } from "./caps.js";
 import { digestFacts, digestLine, digestReport, localDay, supersededLines } from "./digest.js";
-import { collectHits, flakyReport, stories, suspects, type Story } from "./flaky.js";
+import { collectHits, flakyReport, stories, suspects, withLoadSensitive, type Story } from "./flaky.js";
+import { readLoadSensitive } from "../self-tests.js";
 import { changesToday, clearGovernor, DEFAULTS, fitsText, freeCores, HOLD_MS, loadState, MANY_CHANGES, runGovernor, runsFit, sample, type Sample } from "./governor.js";
 import { belowLine, capHistory, heldCap, logSince } from "./governor-history.js";
 import { EMPTY_LIMITS, FAMILIES, MAX_RESET_AHEAD_MS, forecast, limitsReport, parseReset, thresholdRuns, usageThreshold, type Family, type LimitsState } from "./limits.js";
@@ -172,7 +173,8 @@ export function runFlaky(o: { runsDir: string; dir: string; now: Date; file?: Fi
       save(o.dir, "state.json", JSON.stringify(state, null, 2));
     }
   }
-  const text = flakyReport(list, logs, days, state.filed);
+  // `dir` is <data>/flaky: the marks live in it
+  const text = flakyReport(list, logs, days, state.filed, readLoadSensitive(dirname(o.dir)));
   save(o.dir, "report.md", text);
   save(o.dir, "latest.json", JSON.stringify({ at: o.now.toISOString(), suspects: list }, null, 2));
   return { text, filed };
@@ -392,8 +394,11 @@ export async function opsCommand(name: string, positionals: string[], cliPath: s
         return 0;
       }
       const file = join(dir, "report.md");
-      if (!existsSync(file)) throw new Error(`no report yet; run \`scf ${name} run\``);
-      out(readFileSync(file, "utf8"));
+      // the load-sensitive tests are marked as the tests run, so their list is read now, also before the first check
+      const marks = name === "flaky" ? readLoadSensitive(dataDir()) : [];
+      if (!existsSync(file) && !marks.length) throw new Error(`no report yet; run \`scf ${name} run\``);
+      const saved = existsSync(file) ? readFileSync(file, "utf8") : "# Unreliable tests\n\nThe test logs are not checked yet: run `scf flaky run`.\n";
+      out(name === "flaky" ? withLoadSensitive(saved, marks) : saved);
       return 0;
     }
     case "install":

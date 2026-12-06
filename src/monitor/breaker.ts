@@ -53,9 +53,11 @@ export function withoutStoryRuns(seen: Seen, stories: Set<string>, ids: string[]
     runs: seen.runs.filter((r) => !summaryIsStory(r, stories)),
     active: seen.active.filter((a) => !summaryIsStory(a.run, stories)),
     watchers: seen.watchers.map((w) => {
-      if (!w.issues) return w;
-      const issues = w.issues.filter((i) => !stories.has(key(w.cfg.github_repo, i.issue)));
-      return issues.length === w.issues.length ? w : { ...w, issues };
+      const mine = (issue: number, repo = w.cfg.github_repo) => stories.has(key(repo, issue));
+      const issues = w.issues?.filter((i) => !mine(i.issue));
+      const holds = w.status.holds?.filter((h) => h.issue === undefined || !mine(h.issue, h.next.repo || w.cfg.github_repo));
+      if (issues?.length === w.issues?.length && holds?.length === w.status.holds?.length) return w;
+      return { ...w, ...(issues ? { issues } : {}), ...(holds ? { status: { ...w.status, holds } } : {}) };
     }),
     locks: seen.locks.filter((l) => !gone.has(l.runId)),
   };

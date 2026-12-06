@@ -226,3 +226,27 @@ export function addKey(keyId: string, keyHex: string): void {
 export function deleteKey(keyId: string): void {
   removeItem(KEYCHAIN_SERVICE, keyId, "the Keychain did not remove the old credential key");
 }
+
+/**
+ * The accounts of the credential key items in the output of `dump-keychain`, in order, one per item.
+ * An account that is not printed as quoted text (`<NULL>`, hex) is returned as it is printed.
+ */
+export function parseKeyItems(dump: string): string[] {
+  const accounts: string[] = [];
+  for (const block of dump.split(/^(?=class: )/m)) {
+    const lines = block.split("\n").map((l) => l.trim());
+    if (lines[0] !== 'class: "genp"' || !lines.includes(`"svce"<blob>="${KEYCHAIN_SERVICE}"`)) continue;
+    const prefix = '"acct"<blob>=';
+    const value = lines.find((l) => l.startsWith(prefix))?.slice(prefix.length) ?? "";
+    accounts.push(/^"(.*)"$/.exec(value)?.[1] ?? value);
+  }
+  return accounts;
+}
+
+/** The accounts of all credential key items. Lists attributes only (no `-d`), so no key is read. */
+export function listKeyItems(): string[] {
+  // a large keychain can take minutes to list and prints a lot
+  const r = security(["dump-keychain"], undefined, { timeoutMs: 600_000, maxBuffer: 512 * 1024 * 1024 });
+  if (r.status !== 0) throw new KeyError("failed", "the Keychain could not be listed (is the login keychain locked?)");
+  return parseKeyItems(r.stdout ?? "");
+}

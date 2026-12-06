@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -233,6 +233,35 @@ describe("release-daily on a local project", { timeout: 240_000 }, () => {
     expect(r.status, r.reason).toBe("succeeded");
     expect(git(dir, "rev-parse", "main^2")).toBe(git(dir, "rev-parse", "develop"));
     expect(git(dir, "tag")).toBe(`release-${today()}`);
+  });
+
+  it("names the tag by release_tag, keeps the name before it changes anything, and never moves a taken tag", async () => {
+    await setup();
+    setRepoSettings(repoId, { release_tag: "build-{date}.{n}" });
+    const taken = `build-${today()}.1`;
+    const next = `build-${today()}.2`;
+    git(dir, "tag", "-a", taken, "-m", "mine", "main");
+    const takenObject = git(dir, "rev-parse", taken);
+    const mainBefore = git(dir, "rev-parse", "main");
+    const s = await start();
+    // the name cannot be written (a folder is in the way, also for mv): nothing is changed
+    mkdirSync(join(s.runDir, "final-tag.tmp", "final-tag.tmp"), { recursive: true });
+    const unkept = await decide(s.runId, true);
+    expect(unkept.status).toBe("failed");
+    expect(unkept.history.at(-1)?.output).toContain("could not keep the name");
+    expect([git(dir, "rev-parse", "main"), git(dir, "tag")]).toEqual([mainBefore, taken]);
+    rmdirSync(join(s.runDir, "final-tag.tmp", "final-tag.tmp"));
+    rmdirSync(join(s.runDir, "final-tag.tmp"));
+    // stopped after the name was kept: the resume uses the same one
+    writeFileSync(join(dir, "README.md"), "my own change\n");
+    expect((await again(s.runId)).status).toBe("failed");
+    expect(readFileSync(join(s.runDir, "final-tag"), "utf8").trim()).toBe(next);
+    git(dir, "checkout", "--", "README.md");
+    const r = await again(s.runId);
+    expect(r.status, r.reason).toBe("succeeded");
+    expect(git(dir, "rev-parse", `${next}^{commit}`)).toBe(git(dir, "rev-parse", "main"));
+    expect(git(dir, "rev-parse", taken)).toBe(takenObject);
+    expect(git(dir, "tag").split("\n")).toEqual([taken, next]);
   });
 
   it("approves with every guard off: no protected branch, no secret scan, no observing policy", async () => {

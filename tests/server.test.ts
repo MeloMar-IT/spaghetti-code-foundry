@@ -232,7 +232,11 @@ describe("ui server", () => {
     expect(syntax.ok).toBe(false);
     expect(syntax.error.startsWith("<flow>: invalid YAML:")).toBe(true);
     expect(syntax.issues).toEqual([]);
-    expect(await (await json("POST", "/api/validate", { yaml: FLOW })).json()).not.toHaveProperty("issues");
+    const clean = await (await json("POST", "/api/validate", { yaml: FLOW })).json();
+    expect(clean).toMatchObject({ ok: true, warnings: [] });
+    expect(clean).not.toHaveProperty("issues");
+    const idle = "name: idle\nsteps:\n  - {id: a, type: shell, run: x, on_success: end}\n  - {id: b, type: shell, run: x}";
+    expect(await (await json("POST", "/api/validate", { yaml: idle })).json()).toMatchObject({ ok: true, warnings: [{ path: ["steps", 1], message: expect.stringContaining('"b"') }] });
     expect((await json("PUT", "/api/flows/bad", { yaml: conflict, scope: "repo" })).status).toBe(400);
     expect((await json("PUT", "/api/flows/other", { yaml: FLOW, scope: "repo" })).status).toBe(400); // name mismatch
     expect((await json("PUT", "/api/flows/mine", { yaml: FLOW, scope: "repo" })).status).toBe(200);

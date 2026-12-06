@@ -150,6 +150,13 @@ A run is **not** checked against `var_info`. Values from `--var`, from `.claude-
 **Targets:** `next` = the following step (skipping `jump_only` steps) · `end` = the run succeeds ·
 `fail` = the run fails · `stop` = the run stops as *stopped* (waits for a human; they can resume it).
 
+**Warnings.** `scf validate` and the flow editor also warn about things that still run but are
+probably wrong: a step nothing reaches, a loop with no `max_visits` on any of its steps (and no
+`defaults.max_visits`), a `{{vars.<name>}}` or `$FACTORY_VAR_<NAME>` that is not declared in `vars`
+and is not set by the run (such as `github_repo` or `issue`), and a `jump_only` step that nothing
+points at. A broken target is an error instead. A warning never stops the flow from loading, saving
+or running, so fix it when it is a mistake and leave it when it is on purpose.
+
 ## Step types
 
 ### `claude` — an agent step
@@ -167,15 +174,18 @@ A run is **not** checked against `var_info`. Values from `--var`, from `.claude-
   system_prompt: You are a careful senior engineer.   # optional, appended to the agent's system prompt
   permission_mode: acceptEdits      # optional: acceptEdits | auto | bypassPermissions | default | dontAsk | plan
   allowed_tools: [Read, Edit, Write, Glob, Grep, "Bash(npm test*)"]   # optional
-  allow_commands: [images, project_scripts]   # optional; extra commands for a step that can write
+  allow_commands: [images, project_scripts, read_only]   # optional; extra commands for a step that can write
   resume: plan                      # optional: continue the session of an earlier claude step (by id)
   max_budget_usd: 3                 # optional: stop this step at this cost
+  on_no_result: check               # optional: where to go when the agent ends without a result (a step id)
   sandbox: true                     # optional: agent's shell commands may only write inside the workspace
   skill_role: reviewer              # optional: give this read-only step compact review checks from the run's skills (coder is the default)
   skills: selected                  # optional: catalog | selected (default) | off; see "Skills" below
   repo_ops: [commit, status]        # optional: repository operations the agent may ask the engine for (clone, fetch, branch, commit, push, pull-request, status)
 ```
 
+- `on_no_result`: where to go when the agent ends without a result (no result event, or out of time).
+  Other failures follow `on_failure`.
 - `repo_ops`: the agent may ask the engine for these repository operations; the agent never runs
   them with a credential itself. Give a unique list of names from `clone`, `fetch`, `branch`,
   `commit`, `push`, `pull-request`, `status`. Not on a reviewer step or a step listed in a `parallel` step.
@@ -207,9 +217,12 @@ A run is **not** checked against `var_info`. Values from `--var`, from `.claude-
 - **`allow_commands`** (optional, claude steps): a list of named command sets the step may run on top of its
   tools. The values are `images` (magick, sips, cwebp, dwebp, pngquant, qlmanage -t: only the installed ones,
   only through the image gate, workspace paths only) and `project_scripts` (the build and test scripts of the
-  repository's `package.json`). Each value at most once; the list is not empty. It is refused on a reviewer step
+  repository's `package.json`) and `read_only` (read-only `git` and `gh` checks: `git log`, `show`, `diff`, `status`,
+  `rev-parse`, `ls-remote origin`, `branch -r`; `gh run list`, `run view`, `pr view`, `issue view`, `api` GET only;
+  `git log`/`show`/`diff` refuse `--output` and `--ext-diff`; a gate refusal is logged and the run goes on unless the
+  step's marker says it blocked the work). Each value at most once; the list is not empty. It is refused on a reviewer step
   and on a read-only step (`dontAsk` or `plan`), because only a step that can write may use it. With a declared
-  tool profile the sets add nothing. A refused command that the step needs stops the run once, as needs you; see
+  tool profile the sets add nothing. A refused command that blocked the step stops the run once, as needs you; see
   "What agent steps may run" in the user guide.
 - `resume: <id>` continues that step's conversation: the agent already knows the code, so fix
   and follow-up steps are cheaper and better. Only resume steps of the **same agent**.
@@ -262,6 +275,9 @@ The output is stdout + stderr (long output is trimmed to the end).
 - A failed sign-in ends the run: `on_failure` is not followed. A refusal on stderr fails the step
   even if the script goes on, so a call you tolerate on purpose must send its error output to
   `/dev/null`.
+- To test one shell step alone, run `scf test-step <flow> <step-id>` (with `--var`, `--out`, `--fake-bin`,
+  `--expect-exit`, `--expect-file`, `--expect-run-file`). It refuses a step that is not a shell step. The
+  step sees the same `FACTORY_*` variables as in a run, so read untrusted values from them there too.
 
 ### `approval` — wait for a human
 
@@ -666,7 +682,7 @@ steps:
 
 ## Checklist before you answer
 
-1. Every jump target (`on_success`, `on_failure`, `routes[].goto`, `resume_from`, `resume`,
+1. Every jump target (`on_success`, `on_failure`, `on_no_result`, `routes[].goto`, `resume_from`, `resume`,
    `parallel.steps`) is an existing step id or `next`/`end`/`fail`/`stop`.
 2. Fix/handler steps are `jump_only: true`, and every loop has a `max_visits`.
 3. The step before a `jump_only` block ends with an explicit `on_success` (usually `end` or a

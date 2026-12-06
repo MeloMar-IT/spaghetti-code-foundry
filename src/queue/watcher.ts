@@ -1,5 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { getRepo } from "../auth/repos.js";
 import { watcherOwner } from "../auth/run-owner.js";
 import type { WatcherConfig } from "../config.js";
 import { isTimeLimitNote, retryComment, retryNoteMarker } from "../engine/auto-retry.js";
@@ -24,17 +25,20 @@ import { LABEL_WORDS } from "../words.js";
 import { RELEASE_BUILD_FLOW, RELEASE_BUILD_SUBMISSION_VAR, RELEASE_BUILD_VAR } from "../release/auto-build.js";
 import { effectiveVars } from "../engine/runner.js";
 import { closedDependencies, DEPS_MARK, dependencies, foundryDependsOn, openDependencies, type DoneRule } from "./deps.js";
-import { dependencyCountedDone, labelCorrected, recordRepair } from "../monitor/repair-log.js";
-import { checkReleaseBuild, inOrder, mainBranchOf, readMain, releaseCheckEvery } from "./release-trigger.js";
+import { dependencyCountedDone, labelCorrected, recordRepair, unreadDependencyCountedDone } from "../monitor/repair-log.js";
+import { checkReleaseTags, releaseTagOf, type ReleaseTagEvent } from "./release-tags.js";
+import { checkReleaseBuild,inOrder, mainBranchOf, readMain, releaseCheckEvery } from "./release-trigger.js";
 import { dockerApiProblem, dockerApiStateFile, fileDockerApiStories } from "../test-env-story.js";
 import { NO_STORY_AUTONOMY, NO_STORY_HOTFIX, checkRed, greenOf, labelNames as issueLabelNames, readBaseStop, readCommits, redBaseFacts, redComment, redFile, redLine, readRed, runBody, writeRed, stoppedOnRed, storyHeld, judgeStops, type BaseGreen, type BaseStop, type RedResult } from "../red-base.js";
 import { hotfixState } from "../engine/guards.js";
+import { CI_NO_STORY_AUTONOMY, ciWatchFile, watchCi } from "../ci-watch.js";
 import { runAutonomyAtStart } from "../governance/run-autonomy.js";
 import { autonomyRefuses } from "../governance/autonomy-rules.js";
-import { freshIssueList, isTrackingEpic } from "./issue-list.js";
+import { freshIssueList, isTrackingEpic, readIssueList } from "./issue-list.js";
 import type { RepoGhIdentity } from "./gh-identity.js";
-import { CrossDeps } from "./cross-deps.js";
+import { CrossDeps, unreadNote } from "./cross-deps.js";
 import type { Scheduler } from "./scheduler.js";
+import { bugStoryLive, runIsLive, stampHolds, waitStarts } from "./wait-reason.js";
 import { StatusComments } from "./status-comment.js";
 import { appBase, appLink } from "../public-url.js";
 import { notCodeStop, parkedComment, wantsPark } from "./park.js";
@@ -166,14 +170,14 @@ export interface Hold {
   since?: string;
   /** When this server first saw the hold; starts again after a restart. */
   seen?: string;
+  /** Since when this server saw the story held, whatever the kind (long-wait). */
+  waiting?: string;
   /** Built from the label alone: the comments could not be read in this check. */
   byLabel?: true;
 }
 
 /** An issue a story waits for: of this repository, or of another one (`repo`, "owner/name"). */
 type BlockerRef = { issue: number; repo?: string; notPlanned?: true; noSignIn?: true };
-
-const holdKey = (h: Hold) => `${h.issue ?? ""}|${h.next.kind}|${h.next.runId ?? ""}`;
 
 /** A hold carries its record; reason and url come from it. */
 export function toHold(next: NextStep): Hold {
@@ -193,6 +197,10 @@ export interface TrackedIssue {
   labelOff?: { checks: number; label: string; run: string };
   /** Listed only because of its waiting label (not in the trigger list): never changed. */
   extra?: true;
+  /** Its job is queued: since when the story was held before that (long-wait). */
+  waiting?: string;
+  /** A line for the status comment: why the story started although a dependency could not be read. */
+  note?: string;
 }
 
 /** Does the issue carry one of the priority labels? GitHub label names ignore case. */
@@ -299,6 +307,8 @@ export class Watcher {
   /** /overrule: comment keys whose ack or note is being posted right now (a given-up check may still be posting). */
   private overruleInFlight = new Set<string>();
   private kickAgain = false;
+  /** The last problem of the release tags, so the same one is said once. */
+  private tagProblem?: string;
   private setupDone = false;
   private stopped = false;
   /** Stopped for good (changed or removed): a check that is still running starts nothing more. */
@@ -314,6 +324,8 @@ export class Watcher {
   /** Checks that are running now (a check given up by its timeout runs on until it ends). */
   private checksRunning = 0;
   private crossDeps?: CrossDeps;
+  /** Per story: why it counts a dependency as done that could not be read (shown in its status comment). */
+  private unreadNotes = new Map<number, string>();
 
   private L: LabelNames;
   private allStatus: string[];
@@ -401,7 +413,18 @@ export class Watcher {
       selfIdentity: () => this.d.gh, // owned by the caller: not disposed with the others
       act: (m) => { if (!this.status.lastActions.some((a) => a.endsWith(m))) this.act(m); },
       warn: (m) => this.d.log(`[${this.cfg.id}] ! ${m}`),
+      knownState: (repo, n) => this.storedState(repo, n),
     }));
+  }
+
+  /** The state of an issue of another repository in its stored issue list; only when a watcher of this account watches that repository. No GitHub call. */
+  private storedState(repo: string, n: number): { closed: boolean; at: string } | undefined {
+    const account = watcherAccount(this.cfg);
+    const peer = this.d.peers?.().find((p) => p.watcher.github_repo.toLowerCase() === repo.toLowerCase() && watcherAccount(p.watcher) === account);
+    if (!account || !peer) return undefined;
+    const list = readIssueList(peer.watcher.github_repo);
+    const rec = list?.issues.find((i) => i.number === n);
+    return list && rec ? { closed: rec.state === "closed" && rec.stateReason !== "not_planned", at: list.readAt } : undefined;
   }
 
   private act(msg: string) {
@@ -425,6 +448,11 @@ export class Watcher {
     }
     loadFlow(this.flowName(), this.d.repo); // fail early on a missing flow
     this.setupDone = true;
+  }
+
+  /** True while a check runs, also one that was given up by its timeout: it may still write. */
+  busy(): boolean {
+    return this.ticking || this.checksRunning > 0;
   }
 
   /** Check now (e.g. a run just finished): no human needed means no waiting for the next interval. */
@@ -590,6 +618,17 @@ export class Watcher {
       return { branch, hotfix };
     } catch {
       return undefined;
+    }
+  }
+
+  /** The branches whose GitHub CI is read: main, and the develop branch of the flow (gitflow). */
+  private ciBranches(): { main: string; develop?: string } {
+    const main = mainBranchOf(this.cfg);
+    try {
+      const develop = (effectiveVars(loadFlow(this.flowName(), this.d.repo).flow, this.d.repo, this.cfg.vars).develop_branch ?? "").trim();
+      return develop && validBranchName(develop) ? { main, develop } : { main };
+    } catch {
+      return { main }; // unknown flow: no gitflow
     }
   }
 
@@ -789,7 +828,57 @@ export class Watcher {
 
   private async tickSchedule(token: number) {
     await this.tickChore();
+    if (!this.access.local) await this.tickReleaseTags(token);
     if (this.cfg.release_build) await this.tickReleaseBuild(token);
+  }
+
+  /** The branch release pull requests come from: the flow's develop_branch, else the repository's setting, else "develop". */
+  private releaseSourceBranch(): string {
+    try {
+      const fromFlow = (effectiveVars(loadFlow(this.flowName(), this.d.repo).flow, this.d.repo, this.cfg.vars).develop_branch ?? "").trim();
+      const setting = this.cfg.repoId === undefined ? undefined : getRepo(this.cfg.repoId)?.settings?.developBranch;
+      const branch = fromFlow || setting || "develop";
+      return validBranchName(branch) ? branch : "develop";
+    } catch {
+      return "develop";
+    }
+  }
+
+  /** Tags merged release pull requests (see queue/release-tags.ts). A problem is shown once and never fails the check. */
+  private async tickReleaseTags(token: number) {
+    const alive = () => {
+      if (token !== this.tickToken || this.retired) throw new Error("this check was given up");
+    };
+    const main = mainBranchOf(this.cfg);
+    let problem: string | undefined;
+    const tell = (msg: string) => {
+      problem = msg;
+      if (msg !== this.tagProblem) this.act(`release tags: ${msg}`);
+    };
+    const report = (e: ReleaseTagEvent) => {
+      if (e.kind === "window_full") {
+        tell(`only the newest ${e.limit} merged release pull requests are checked; older ones are not tagged`);
+        return;
+      }
+      const sha = e.sha.slice(0, 7);
+      const pr = e.pr ? ` (pull request #${e.pr})` : "";
+      if (e.kind === "first") this.act(`first release tag ${e.name} → ${sha} on ${main}`);
+      else if (e.kind === "tagged") this.act(`release tag ${e.name} → ${sha}${pr}`);
+      else if (e.kind === "found") this.act(`release tag ${e.name} on ${sha} was made before a stop; remembered`);
+      else if (e.kind === "refused") this.act(`could not add the release tag ${e.name} to ${sha}${pr}: ${e.reason}`);
+      else if (e.kind === "noted") this.act(`said on pull request #${e.pr} that ${sha} has no release tag`);
+      else if (e.kind === "note_failed") tell(`could not say on pull request #${e.pr} that ${sha} has no release tag: ${e.error}`);
+    };
+    try {
+      await checkReleaseTags({
+        repo: this.repo, branch: main, develop: this.releaseSourceBranch(), pattern: releaseTagOf(this.cfg),
+        timeZone: this.cfg.timezone, alive, report,
+      });
+    } catch (e) {
+      if (token !== this.tickToken || this.retired) return;
+      tell((e as Error).message);
+    }
+    this.tagProblem = problem;
   }
 
   /** Looks at the main branch; a new commit with a release-build recipe gets one queued release-build run (see queue/release-trigger.ts). */
@@ -849,7 +938,8 @@ export class Watcher {
     const { flow } = loadFlow(this.flowName(), this.d.repo);
     const runId = this.queue({
       kind: "run", flow, repo: this.d.repo, task: this.cfg.task ?? "",
-      vars: { ...this.cfg.vars, github_repo: this.repo, chore_watcher: this.cfg.id, ...(choreDay ? { chore_day: choreDay } : {}) },
+      // chore_timezone: the day in a release tag is the watcher's day (tools/release-tag)
+      vars: { ...this.cfg.vars, github_repo: this.repo, chore_watcher: this.cfg.id, ...(choreDay ? { chore_day: choreDay } : {}), ...(this.cfg.timezone ? { chore_timezone: this.cfg.timezone } : {}) },
     }, { lockKey, source: `watcher ${this.cfg.id} schedule` });
     this.act(`scheduled chore → run ${runId}`);
   }
@@ -1262,6 +1352,14 @@ export class Watcher {
     return toHold(nextStep(kind, { repo: this.repo, issue: issue?.number, title: issue?.title }, { watched: true, issueUrl, ...data }));
   }
 
+  /**
+   * A hold for a story held back for bug stories: "a bug story goes first" only while one of this repository is queued or
+   * running now (read fresh, so a bug story queued earlier in this check counts). Else nothing known holds it.
+   */
+  private bugFirst(issue: { number: number; title: string }, data: NextData = {}): Hold {
+    return this.held(bugStoryLive(this.d.scheduler.queue(), this.repo) ? "bug_first" : "held_unknown", issue, data);
+  }
+
   /** A hold for an issue with the failed label: the run's own record when it failed, else a plain one (a cancelled run also gets the label). */
   private failedHold(issue: { number: number; title: string }, run?: RunSummary, reason?: string): Hold {
     if (run?.status === "failed") {
@@ -1454,6 +1552,25 @@ export class Watcher {
       this.d.log(`[${this.cfg.id}] ! ${dockerApiProblem(e)}`);
     }
     alive();
+    // GitHub CI on develop and main (see src/ci-watch.ts). A failure never fails the check.
+    if (!this.access.local) {
+      try {
+        const ci = await watchCi({
+          repo: this.repo, file: ciWatchFile(this.d.runsDir), ...this.ciBranches(), label: this.cfg.label, store: this.store, alive,
+          noStory: () => autonomyRefuses(runAutonomyAtStart({ githubRepo: this.repo, flow: this.flowName() }).autonomy.level, "push") ? CI_NO_STORY_AUTONOMY : undefined,
+          log: (m) => this.act(m.replace(/^! /, "")),
+        });
+        alive();
+        // A story closed in this check must not start; one made in this check may start now.
+        for (let i = issues.length - 1; i >= 0; i--) if (ci.closed.includes(issues[i]!.number)) issues.splice(i, 1);
+        for (const m of ci.made) {
+          if (!issues.some((i) => i.number === m.number)) issues.push({ number: m.number, title: m.title, labels: [{ name: this.cfg.label }], body: m.body ?? "", createdAt: m.created_at } as Issue);
+        }
+      } catch (e) {
+        alive();
+        this.d.log(`[${this.cfg.id}] ! GitHub CI: ${errorLine((e as Error).message)}`);
+      }
+    }
     const runs = this.latestRuns("issue");
     const redFlow = this.redFlow();
     if (redFlow) {
@@ -1536,7 +1653,8 @@ export class Watcher {
     const overLimit = (isFirst: boolean) => started >= this.cfg.max_per_tick && !isFirst;
     /** Why a story is not started: the per-check limit, or the bug stories that went first. */
     const limited = (issue: Issue, runId?: string) =>
-      firstStarted > 0 ? this.held("bug_first", issue, { runId }) : this.held("starting", issue, { maxPerTick: this.cfg.max_per_tick, runId });
+      // The per-check limit holds it too: a bug story that finished meanwhile does not make the reason unknown.
+      firstStarted > 0 && bugStoryLive(this.d.scheduler.queue(), this.repo) ? this.held("bug_first", issue, { runId }) : this.held("starting", issue, { maxPerTick: this.cfg.max_per_tick, runId });
 
     /** The gate let a story through: each dependency that counts as done because it is closed is one automatic repair. */
     const noteClosedDeps = async (issue: Issue) => {
@@ -1554,6 +1672,10 @@ export class Watcher {
         this.d.log(`[${this.cfg.id}] ! #${issue.number} repair log: ${errorLine((e as Error).message)}`);
       }
       for (const dependency of refs) recordRepair(dependencyCountedDone({ repo: this.repo, issue: issue.number, dependency }));
+      const unread = cross.unreadDone(issue);
+      for (const u of unread) recordRepair(unreadDependencyCountedDone({ repo: this.repo, issue: issue.number, dependency: refText(u), seen: u.at }));
+      if (unread.length) this.unreadNotes.set(issue.number, unreadNote(unread));
+      else this.unreadNotes.delete(issue.number);
     };
 
     /** A story with open dependencies neither starts nor resumes: all "Depends on" issues with wait_for_dependencies, else only those in the Foundry's marked part. True when it is held. */
@@ -1565,6 +1687,7 @@ export class Watcher {
         alive();
         return false;
       }
+      this.unreadNotes.delete(issue.number);
       const msg = `#${issue.number} waits for ${blockers.map(refText).join(", ")} (depends on)`;
       if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
       for (const b of blockers.filter((x) => x.notPlanned)) {
@@ -2028,8 +2151,12 @@ export class Watcher {
         if (isFirst && holder && !paused) { firstWaits.add(holder); track.claims = holder; }
         if ((resumable || lateDecision || lateAnswers.length) && (await holdForDeps(issue, run.runId))) { offNow.delete(n); delete track.labelOff; continue; }
         if (resumable && !isFirst && holder && firstWaits.has(holder)) {
-          // A bug story waits for the same code area: it gets the area first.
-          holds.push(this.held("bug_first", issue, { runId: run.runId }));
+          // A bug story waits for the same code area: it gets the area first. While the run that holds the area is still
+          // queued or running, that run is the known reason; without it, the bug story is (or is not) the reason.
+          const q = this.d.scheduler.queue();
+          holds.push(runIsLive(q, holder)
+            ? this.held("one_at_a_time", issue, { runId: run.runId, blockingRun: holder })
+            : this.bugFirst(issue, { runId: run.runId }));
         } else if (resumable && !projectLeft) {
           // the project reached its daily cap: the run would stop at its first step (#792)
           holds.push(this.held("project_limit", issue, { runId: run.runId }));
@@ -2158,8 +2285,14 @@ export class Watcher {
       const bugs = toCheck.filter(prio);
       if (bugs.length) {
         const firstAt = bugs.map((i) => i.createdAt).filter((t): t is string => !!t).sort()[0];
+        const before = holds.length;
         await this.precheck(bugs, holds, budgetLeft, { storyAt: firstAt });
-        for (const i of toCheck) if (!prio(i)) holds.push(this.held("bug_first", i));
+        // What holds the bug stories (the precheck lock, a limit) holds the others too; else "a bug story goes first" only while one is live.
+        const why = holds.slice(before).find((h) => ["checking", "daily_budget", "user_limit", "project_limit"].includes(h.next.kind));
+        for (const i of toCheck) {
+          if (prio(i)) continue;
+          holds.push(bugStoryLive(this.d.scheduler.queue(), this.repo) ? this.held("bug_first", i) : why ? this.held(why.next.kind, i, why.next.kind === "user_limit" ? { userLimit: "budget" } : {}) : this.bugFirst(i));
+        }
       } else await this.precheck(toCheck, holds, budgetLeft);
     }
     const swept = await this.sweepMerged({ listed: new Set(issues.map((i) => i.number)), every: everyIssue, excluded, reads, followedUp, alive });
@@ -2187,12 +2320,19 @@ export class Watcher {
     alive();
     // Logged after everything the check did (labels of held issues too), so it stays the newest line while the pause holds.
     if (paused && this.status.lastActions[0]?.includes(paused.text) !== true) this.act(`not starting new work while ${paused.text} is open`);
-    const before = new Map((this.status.holds ?? []).map((h) => [holdKey(h), h.seen]));
-    const now = new Date().toISOString();
-    for (const h of holds) {
-      if (!h.since && h.next.kind === "release") h.since = paused?.createdAt;
-      h.seen = before.get(holdKey(h)) ?? now;
+    for (const h of holds) if (!h.since && h.next.kind === "release") h.since = paused?.createdAt;
+    const starts = waitStarts(this.status.holds ?? [], this.tracked);
+    stampHolds(this.status.holds ?? [], holds, new Date().toISOString(), starts);
+    // A story whose job is queued keeps its wait start until the run starts.
+    const queuedIssues = new Set(this.d.scheduler.queue().pending.filter((p) => p.githubRepo === this.repo).map((p) => p.issue));
+    for (const t of tracked) {
+      const since = starts.get(t.issue);
+      if (since && queuedIssues.has(String(t.issue))) t.waiting = since;
+      const note = t.done ? undefined : this.unreadNotes.get(t.issue);
+      if (note) t.note = note;
     }
+    const noted = new Set(tracked.filter((t) => t.note).map((t) => t.issue));
+    for (const n of [...this.unreadNotes.keys()]) if (!noted.has(n)) this.unreadNotes.delete(n);
     this.status.holds = holds;
     this.status.pausedBy = paused ? { number: paused.number, url: paused.url, title: paused.title, createdAt: paused.createdAt } : undefined;
     this.tracked = tracked;
