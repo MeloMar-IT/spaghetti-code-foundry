@@ -451,6 +451,7 @@ const TEST_RULES = [
   "Setting test_rules is `{{vars.test_rules}}`: when it is `no`, ignore every rule below except the time budget.",
   "- If the repository has docs/TESTING.md, follow it; where it differs from these rules, it wins.",
   "- Test the details in small unit tests (call the function: no server, process or real repository). Keep end-to-end tests few.",
+  "- A decision made by one step (a gate or a check) is tested by running just that step, with the repository's own helper for it if there is one, not by a whole pipeline run.",
   "- Use fakes and a fake clock instead of real processes and fixed waits; wait for the event you expect, never for a fixed time.",
   "- Build expensive setup once per file (`beforeAll`, a fixture with module or class scope), not in every test.",
   "- In a test helper, don't start a new process for each call when an in-process fake works.",
