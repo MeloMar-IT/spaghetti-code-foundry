@@ -137,6 +137,14 @@ describe("guarded-write", () => {
     expect(remoteBranches()).toEqual(["refs/heads/main"]);
   });
 
+  it("keeps the refusal on the run, but not after a later failure for another reason (#922)", { timeout: 60_000 }, async () => {
+    const refused = await go("guarded-write", shell("push", PUSH));
+    expect(loadRun(join(gh.tmp, "runs"), refused.runId)?.refused).toMatchObject({ kind: "autonomy", action: "push", step: "push" });
+    const other = await go("guarded-write", shell("push", PUSH, "    on_failure: rescue\n") + shell("rescue", "exit 1", "    jump_only: true\n"));
+    expect(other.status).toBe("failed");
+    expect(other.refused).toBeUndefined();
+  });
+
   it("records the denial in verified evidence", { timeout: 60_000 }, async () => {
     const s = await go("guarded-write", shell("push", PUSH));
     expect(denials(s)).toMatchObject([{ type: "step.denied", denial: { kind: "policy", policy: { id: "foundry.autonomy", version: "1" }, reasonCode: "autonomy.denied" } }]);

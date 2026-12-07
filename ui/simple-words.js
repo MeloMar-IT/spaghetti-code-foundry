@@ -317,6 +317,7 @@ export const KIND_WORDS = {
   release: { todo: "Check the result", line: "It is finished and waits for you." },
   failed: { todo: "See why it got stuck", line: "It got stuck." },
   monitor_needs_you: { todo: "Take a look", line: "Something needs a look from you." },
+  decision: { todo: "Decide", line: "Choose what the Foundry may do; then it goes on." },
   import_paused: { todo: "Start the Foundry", line: "It was moved here and waits for your go-ahead." },
   home_changed: { todo: "Take a look", line: "Tests changed your home folder or Keychain." },
   red_base: { todo: "See what it needs", line: "It waits until the project's checks pass again." },

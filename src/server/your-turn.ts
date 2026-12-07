@@ -15,6 +15,7 @@ import { breakerNow, breakerWhy, loadGuard } from "../monitor/guard.js";
 import { activeMutes, muteFor } from "../monitor/mutes.js";
 import { markerHash } from "../monitor/story.js";
 import { askText, isAskDetector } from "../monitor/work-detectors.js";
+import { activeRefusals } from "../governance/refusals.js";
 import { isWatcherReleaseBuild } from "../release/auto-build.js";
 import { hiddenRuns } from "../release/superseded.js";
 import { nextStep, releaseWatchersFor, trackingWatcher, type NextData, type NextStep } from "../next-step.js";
@@ -207,7 +208,19 @@ export function turnFor(ctx: ApiContext, now = new Date()) {
       stamp: stampOf(e.since, e.next), dismissable: !error, watcher: e.watcher, prTitle: e.prTitle,
     };
   };
-  const sources: TurnSource[] = [...c.watchers.map(fromEntry), ...c.issues.map(fromEntry)];
+  // A refusal that would happen again is one item (#922): it speaks for its refused runs and for every story that waits for it.
+  const refusals = activeRefusals(ctx.scheduler.refusedRuns?.() ?? [], { config: () => cfg });
+  const refusedRuns = new Set(refusals.flatMap((r) => r.runIds));
+  const entries = [...c.watchers, ...c.issues];
+  const sources: TurnSource[] = entries
+    .filter((e) => e.next.kind !== "decision" && !(e.next.kind === "failed" && e.next.runId && refusedRuns.has(e.next.runId)))
+    .map(fromEntry);
+  for (const r of refusals) {
+    const held = entries.filter((e) => e.next.refusal === r.hash && e.next.issue !== undefined);
+    const members = [...held.map(({ next: n }) => ({ repo: n.repo, issue: n.issue, ...(n.runId ? { runId: n.runId } : {}) })), ...r.runIds.map((runId) => ({ repo: r.repo, runId }))];
+    const next = nextStep("decision", { repo: r.repo, title: `${r.flow} waits for your decision` }, { refusal: r.facts });
+    sources.push({ key: `refusal|${r.hash}`, next, since: r.since, stamp: r.since, dismissable: false, members });
+  }
 
   // The circuit breaker is open: one item for the admin that goes away when it is closed. The monitor is not a tracked watcher.
   const mon = ctx.watchers.statuses().find((w) => w.source === "monitor" && w.enabled);
@@ -261,6 +274,7 @@ export function turnFor(ctx: ApiContext, now = new Date()) {
 
   // Runs that no tracked issue speaks for: by hand, or by a watcher that is not an issues watcher.
   const covered = new Set<string | undefined>([
+    ...refusedRuns,
     ...c.issues.map((i) => i.next.runId),
     ...tracked.flatMap((t) => [...t.issues.map((i) => i.runId), ...(t.status.holds ?? []).map((h) => h.next.runId)]),
   ]);
