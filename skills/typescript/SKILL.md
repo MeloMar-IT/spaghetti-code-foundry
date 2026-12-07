@@ -43,6 +43,15 @@ description: TypeScript engineering - strict types, narrowing, safe async code a
 - Use `Promise.all` for independent work and say what happens when one part fails.
 - Pass an existing `AbortSignal` or cancellation token through to the calls you make. Clear timers and listeners on every path, also on failure.
 
+## Collections, numbers and patterns
+
+- `sort()` and `toSorted()` always get a compare function: `localeCompare` for text a person reads, a `<` / `>` comparator where the order is stored, hashed or compared.
+- `reduce()` gets a start value, so an empty list does not throw.
+- Pass `map`, `filter` and the like an arrow function, not a function that would also receive the index and the array.
+- Write `Number.parseInt`, `Number.parseFloat` and `Number.isNaN`, not the globals.
+- No `return`, `throw` or `break` inside `finally`.
+- A regular expression must stay fast on long input: no nested quantifiers, and no neighbouring quantifiers that can match the same characters (`\s*(.*?)\s*$`). Group alternatives before anchoring them (`^(?:a|b)$`). Use string methods where they are enough.
+
 ## Module boundaries
 
 - Follow the import style in use: ESM or CommonJS, file extensions in paths, path aliases, barrel files. Use `import type` for types where the project does.
@@ -56,6 +65,7 @@ description: TypeScript engineering - strict types, narrowing, safe async code a
 ## Tests
 
 - Add or update tests in the repository's test framework for the behaviour you change.
+- Every test has an assertion that can fail.
 - Where the repository has type-level tests (`expectTypeOf`, `tsd`, `*.test-d.ts`), add one for a public type you change.
 - In a type-level test, `@ts-expect-error` is allowed only as an intentional negative assertion: put it directly above the one expression whose error is tested, and add a comment with the error you expect. Any other use follows the existing-boundary exception above.
 - Finish only when the type check, the linter and the tests pass. Report what you ran.

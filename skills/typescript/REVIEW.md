@@ -5,6 +5,7 @@ Check the TypeScript files of the change, and also any `tsconfig` file (includin
 - `tsconfig`, lint rules and compiler flags were not loosened to make the change pass.
 - Exported types: is a changed public type intended, and are callers and type tests updated?
 - Promises: none left floating; errors of async work are handled; an `AbortSignal` that exists is passed on; timers and listeners are cleaned up.
+- No `sort()` without a compare function, `reduce()` without a start value, `finally` that returns or throws, or regular expression that can backtrack badly. New tests have an assertion that can fail.
 - Unions are handled exhaustively; caught errors are narrowed before use.
 - Generated files were not edited by hand.
 - JavaScript files were not converted or given type syntax unless the task asked for it.
