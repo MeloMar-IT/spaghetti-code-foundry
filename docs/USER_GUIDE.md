@@ -1755,7 +1755,8 @@ in a service account's scope).
 - `kind` — `turn` (a Your turn item is new or changed; the text is the one the Mac shows for that item),
   `done` (a run succeeded; only when "Also notify when a run succeeds" is on), `summary` (the daily summary) or
   `budget` (a repository's error budget is spent; see "The error budget changes what is built first") or
-  `alert` (an urgent reliability alert; see "The weekly reliability report and urgent alerts").
+  `alert` (an urgent reliability alert; see "The weekly reliability report and urgent alerts") or
+  `watch` (a run an administrator watches in Ask Foundry ended; see "Watch it").
   `key` is the item's opaque key, as `GET /api/your-turn/mine` shows it.
 - `link` — the public address (**Public address** in Settings, see Network) when it is set, otherwise
   this Mac's address.
@@ -6904,7 +6905,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/search` | yes | yes | summary | find runs, repositories, refinement sessions and flows by text or id (a user: their own and the flows they can start; an admin: all accounts and the board's issues) |
 | `GET /api/since` | yes | no | summary | what changed since a time |
 | `GET /api/feed` | yes | yes | summary | what changed since `since` (the `seq` of your last answer): `{ seq, changes: [{ kind, id, at }] }` with the kinds `turn` (a Your turn item), `run`, `repo` and `change` (a change request), never any detail; `wait` (0 to 30 seconds) holds the call until a change you may read is recorded; `reset: true` when `since` is missing or older than what is kept (changes younger than 24 hours and the newest 10,000 are kept, within a hard cap of 20,000); only what you may read, and a service account only the kinds whose read route is in its scope; read the details through their own routes |
-| `GET /api/notices` | yes | no | inbox | the notices the Mac shows, for programs: `{ seq, notices: [{ seq, kind, at, title, text, key, runId, link }] }` after `since` (the `seq` of your last answer); one notice per Your turn item (`turn`), per run that succeeded (`done`, when success notices are on) per daily summary (`summary`) and each time a repository's error budget is spent (`budget`), with the text the Mac shows and a link that uses the public address when it is set; `wait` (0 to 30 seconds) holds the call until a notice is recorded; `reset: true` when `since` is missing or older than what is kept (7 days); known secret values are redacted; admin only, or a service account whose scope has `GET notices` or `class:inbox`; refused (403) to a service account while a repository is closed to service accounts |
+| `GET /api/notices` | yes | no | inbox | the notices the Mac shows, for programs: `{ seq, notices: [{ seq, kind, at, title, text, key, runId, link }] }` after `since` (the `seq` of your last answer); one notice per Your turn item (`turn`), per run that succeeded (`done`, when success notices are on) per daily summary (`summary`), each time a repository's error budget is spent (`budget`) and when a run an administrator watches in Ask Foundry ends (`watch`), with the text the Mac shows and a link that uses the public address when it is set; `wait` (0 to 30 seconds) holds the call until a notice is recorded; `reset: true` when `since` is missing or older than what is kept (7 days); known secret values are redacted; admin only, or a service account whose scope has `GET notices` or `class:inbox`; refused (403) to a service account while a repository is closed to service accounts |
 | `GET /api/your-turn` | yes | no | inbox | what waits for you |
 | `POST /api/your-turn/dismiss` | yes | no | inbox | dismiss an item |
 | `POST /api/your-turn/restore` | yes | no | inbox | restore dismissed items; with `{ "key": "…" }` only that item |
@@ -7048,8 +7049,8 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `POST /api/help/conversations/:id/messages` | yes | yes | inbox | ask the next question in one of your Ask Foundry conversations; the same answers as for a new one |
 | `POST /api/help/conversations/:id/retry` | yes | yes | inbox | try the failed or stopped last answer of one of your Ask Foundry conversations again; no message is added, and it counts as a turn of today |
 | `POST /api/help/conversations/:id/cancel` | yes | yes | inbox | stop the answer that is being written in one of your Ask Foundry conversations |
-| `POST /api/help/conversations/:id/actions` | yes | yes | inbox | follow an offer of an Ask Foundry reply (`message`, `offer`): the server checks again that you may open its page and answers `{type, to}`, or runs a read-only check (read it again, test the connection) and stores its result as a check message of the conversation, answering `{type, outcome, conversation}`; 404 when the thing is gone or you can no longer see it, 403 when you may not do it now, 409 when the conversation is not open, is waiting, is full, changed while the check ran, or already runs a check, 410 for a deleted conversation. Or see what an action Ask Foundry proposed in one of your answers would do (`message`, `index`): the server describes it in its own words and gives a confirmation token that works once for 5 minutes; nothing changes. 503 while Ask Foundry or its actions are switched off. An action about a story (restart it, give it the go) follows the owner rule of Your turn: 404 for a story you may not act on. A workspace fix (administrators, own runs only) first answers with its commands; sent again with that answer's `shown` it runs them on a throwaway copy in a sandbox, writes an audit line and answers with the files they change and a token |
-| `POST /api/help/conversations/:id/actions/confirm` | yes | yes | inbox | carry out a previewed action with its token (`token`, `message`, `index`): the server checks the token, that the run did not change since the preview, the settings, your account and the rule of the same button on the run's page (your own runs only, an admin too; for a story action the owner rule of Your turn; for a workspace fix also that the workspace did not change, and it runs the shown commands in a sandbox, records them as the step `owner_fix` of the run and resumes it), then reads the result back from the run or the story and answers `{ outcome, stored }`; 409 for a token that is used, expired or does not fit, or a run or story that changed; writes an audit line |
+| `POST /api/help/conversations/:id/actions` | yes | yes | inbox | follow an offer of an Ask Foundry reply (`message`, `offer`): the server checks again that you may open its page and answers `{type, to}`, or runs a read-only check (read it again, test the connection) and stores its result as a check message of the conversation, answering `{type, outcome, conversation}`; 404 when the thing is gone or you can no longer see it, 403 when you may not do it now, 409 when the conversation is not open, is waiting, is full, changed while the check ran, or already runs a check, 410 for a deleted conversation. Or see what an action Ask Foundry proposed in one of your answers would do (`message`, `index`): the server describes it in its own words and gives a confirmation token that works once for 5 minutes; nothing changes. 503 while Ask Foundry or its actions are switched off. An action about a story (restart it, give it the go) follows the owner rule of Your turn: 404 for a story you may not act on. A watch (`watch-run`, your own runs only) changes no run. A workspace fix (administrators, own runs only) first answers with its commands; sent again with that answer's `shown` it runs them on a throwaway copy in a sandbox, writes an audit line and answers with the files they change and a token |
+| `POST /api/help/conversations/:id/actions/confirm` | yes | yes | inbox | carry out a previewed action with its token (`token`, `message`, `index`): the server checks the token, that the run did not change since the preview, the settings, your account and the rule of the same button on the run's page (your own runs only, an admin too; for a story action the owner rule of Your turn; for a workspace fix also that the workspace did not change, and it runs the shown commands in a sandbox, records them as the step `owner_fix` of the run and resumes it), then reads the result back from the run or the story and answers `{ outcome, stored }`; 409 for a token that is used, expired or does not fit, or a run or story that changed; a watch needs only the rule of reading the run, and its run may go on meanwhile; writes an audit line |
 | `POST /api/help/conversations/:id/actions/cancel` | yes | yes | inbox | drop the confirmation token of a preview (`token`); nothing changes |
 | `GET /api/help/conversations/:id/handoffs` | yes | yes | inbox | the pages you may take one answer of your Ask Foundry conversation to (`?message=`), with what each would copy; checked again for your account now; nothing is written |
 | `POST /api/help/conversations/:id/handoffs` | yes | yes | inbox | record that you took an answer of your Ask Foundry conversation to another page (`message`, `offer`, and the `page` and `fill` you saw); only the conversation changes, never the target; 409 when the offer, its page or what it copies changed |
@@ -11498,7 +11499,8 @@ and its messages: your questions and the replies. A question keeps the page you 
 most, the kind and id of the one thing selected there (a run, an issue, a repository, a queue item, a
 refinement session or a problem). Nothing else of the page is stored. A reply keeps its checked parts
 (sources, recommendations, links, drafts) and, apart from them, the text you read. A check (see "What a reply can hold") is kept as its own
-message with its result: the title, the outcome, the lines and the time it was read. Limits: 100
+message with its result: the title, the outcome, the lines and the time it was read. The result of a watched
+run (see "Watch it") is its own message too, and the runs a conversation watches are kept with it. Limits: 100
 conversations per account, 100 messages per conversation, 4,000 characters per question.
 
 **States.**
@@ -11833,7 +11835,7 @@ The two money limits are not applied with `cost_limits: false` or for a model wi
 (a local model, a subscription login). Help turns are not runs: their cost is counted here, not
 in the daily budget of runs.
 
-**Proposed actions (`help.actions`).** Off by default. On, Ask Foundry may propose to **resume** or **cancel** a run, but only one of
+**Proposed actions (`help.actions`).** Off by default. On, Ask Foundry may propose to **resume**, **cancel** or **watch** a run, but only one of
 your own runs, for administrators and users alike: an administrator gets no exception for another
 account's run. The proposal shows a fixed text of what would happen, written by the server, and it is
 kept only when the run is current and the evidence agrees (a run that is out of date, or that the
@@ -11871,6 +11873,25 @@ you. The run then goes on from the step you picked, and that step and the ones a
 is read back in one of these words: the run went on from that step, the resume waits in the queue, or the run
 did not start again from that step and is still as it was. Nothing is changed by picking a step; cancel the
 dialog to change nothing.
+
+**Watch it.** Ask Foundry can follow one of your own runs and tell you how it ended, with the action
+**Watch the run** (all accounts, with `help.actions` on). Open the run, ask "watch it", then press
+**Review the change** on the card and confirm. It is offered for a run that is queued, running or waiting
+for approval. The run itself is not changed.
+
+- When the run succeeds, fails, stops or is cancelled, a message with the result appears in the same
+  conversation. The server writes it: it names the run and, for a failed or stopped run, the step. It never
+  holds the reason or the log of the run.
+- After a **failed** run, Ask Foundry asks why, as your next question in that conversation (it starts with
+  "Watch it:"). It is an ordinary question: it counts as one of your questions of the day, and the same
+  limits on look-ups, time and cost apply. While Ask Foundry answers another question of yours, it waits.
+  When it cannot ask (a limit, a pause, a closed conversation), the conversation says why.
+- You can watch several runs at once, at most 10 per conversation.
+- A watch ends when the run ends, or after 24 hours (the conversation says so). Deleting the conversation
+  ends it too. A restart of the Foundry does not end it.
+- A push goes out for a watch of an **administrator**, on the channels of the server (macOS, Slack) and in
+  the [notices for programs](#notices-api), after the quiet hours. Those channels belong to the
+  administrators, so a user's watch is only told in the conversation. `FACTORY_NO_NOTIFY=1` stops the push.
 
 **Fix a run's workspace.** Sometimes a run is stuck on a small thing it cannot do itself: images that are
 missing, a generated file that conflicts on every merge, or packages that are not installed. An administrator

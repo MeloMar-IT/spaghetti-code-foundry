@@ -93,9 +93,13 @@ export function sendPlan({ draft, busy = false, conversation = null, where = nul
   return { ok: true, to: open ? conversation.id : null, body: context ? { question, context } : { question } };
 }
 
-/** How long to wait before the conversation is read again, in ms; null: do not read (closed drawer, no reply waited for). */
+/** How often a conversation that watches a run is read again, in ms. */
+export const WATCH_POLL_MS = 10_000;
+
+/** How long to wait before the conversation is read again, in ms; null: do not read (closed drawer, no reply or watched run waited for). */
 export function pollDelay({ open, conversation, polls = 0 } = {}) {
-  if (!open || !isWaiting(conversation)) return null;
+  if (!open) return null;
+  if (!isWaiting(conversation)) return conversation?.watches?.length ? WATCH_POLL_MS : null;
   return polls < 10 ? 1500 : 4000;
 }
 
@@ -128,6 +132,7 @@ export function entryOf(message, { elapsedMs = 0, role = "user", planDone = () =
   const plain = (t, fallback) => (simple ? plainWords(t, fallback) : t || fallback);
   if (message?.role === "user") return { id: message.id, kind: "question", who: "You", text, note: "" };
   if (message?.role === "check") return { id: message.id, kind: "check", who: "Check", text: simple ? "" : text, note: "", check: checkLayout(message.check, message.at, { simple }) };
+  if (message?.role === "watch") return { id: message.id, kind: "watch", who: "Ask Foundry", text: plain(text, "A watched run ended."), note: "" };
   const note = triesNote(message);
   if (message?.status === "pending") return { id: message?.id, kind: "waiting", who: "Ask Foundry", text: waitNote(elapsedMs).text, note };
   if (message?.status === "failed") return { id: message.id, kind: message.failure?.retry === false ? "limit" : "failed", who: "Ask Foundry", text: plain(text, ASK.noAnswer), note };
@@ -179,6 +184,7 @@ export const threadOf = (conversation, opts) => (conversation?.messages ?? []).m
 export function announce(before, after) {
   const was = lastOf(before);
   const now = lastOf(after);
+  if (now?.role === "watch") return before && was?.id !== now.id ? entryOf(now).text : "";
   if (!now || now.role !== "assistant") return "";
   if (was && was.id === now.id && was.status === now.status && was.tries === now.tries) return "";
   if (now.status === "pending") return "Ask Foundry is working on your answer.";
@@ -233,7 +239,7 @@ export function controlsFor(conversation, { busy = false, paused = false } = {})
  */
 export function solveOffered(conversation, { busy = false } = {}) {
   // a stored check result after the answer does not change that the answer is the last thing said
-  const last = [...(conversation?.messages ?? [])].reverse().find((m) => m?.role !== "check") ?? null;
+  const last = [...(conversation?.messages ?? [])].reverse().find((m) => m?.role !== "check" && m?.role !== "watch") ?? null;
   return !busy && conversation?.state === "active" && last?.role === "assistant" && last.status === "done";
 }
 
@@ -586,7 +592,7 @@ export function planOf(reply, role = "user", done = [], { simple = false } = {})
 // ---- reviewing a change: the preview, the confirmation and what was read back ------------------------
 
 /** The title of each action (ACTIONS in src/help/contract.ts; a test keeps them equal). */
-export const ACTION_TITLES = { "resume-run": "Resume the run", "cancel-run": "Cancel the run", "resume-from-step": "Resume the run from a step", "workspace-fix": "Fix the run's workspace", "restart-story": "Restart the change", "go-story": "Give the change the go", "retry-hint": "Retry the change with a hint", "answer-question": "Answer the question of the change", "file-story": "File the draft as a new change" };
+export const ACTION_TITLES = { "resume-run": "Resume the run", "cancel-run": "Cancel the run", "resume-from-step": "Resume the run from a step", "watch-run": "Watch the run", "workspace-fix": "Fix the run's workspace", "restart-story": "Restart the change", "go-story": "Give the change the go", "retry-hint": "Retry the change with a hint", "answer-question": "Answer the question of the change", "file-story": "File the draft as a new change" };
 /** What an action is about, in a few words: the run, the story or the repository; "" when it names none. */
 export function aboutLabel(about) {
   if (about?.kind === "run") return str(about.id) ? `run ${str(about.id)}` : "";

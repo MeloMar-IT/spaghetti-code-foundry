@@ -15,6 +15,7 @@ import { ActionRefused, ConfirmBody, OUTCOME_WORDS, PrepareBody, asAsker, auditO
 import { currentAccount } from "./help-context.js";
 import { confirmFileStory, prepareFileStory } from "./help-file-story.js";
 import { confirmWorkspaceFix, prepareWorkspaceFix } from "./help-workspace-fix.js";
+import { confirmWatch, prepareWatch } from "./help-watch.js";
 import { answerPreviewOf, answerRefusal, answerVersion, answerWords, checkAnswer, checkRecommendation, readQuestion, type OpenQuestion } from "./help-story-answer.js";
 import { checkGate, checkHint, claimStory,decideHint, hintPreviewOf, hintRefusal, hintWords, writeHint, type HintWrite } from "./help-story-hint.js";
 import { HttpError } from "./http.js";
@@ -472,6 +473,7 @@ export async function prepareAnyAction(ctx: ApiContext, user: User, conversation
     } catch {
       kind = undefined; // refused with the same words below
     }
+    if (id === "watch-run") return prepareWatch(ctx, user, conversation, body, deps);
     if (id === "workspace-fix") return prepareWorkspaceFix(ctx, user, conversation, body, deps);
     if (kind === "story") return prepareStoryAction(ctx, user, conversation, body, deps);
     if (kind === "repo") return prepareFileStory(ctx, user, conversation, body, deps);
@@ -491,6 +493,7 @@ export async function confirmAnyAction(ctx: ApiContext, user: User, conversation
   } catch {
     peeked = undefined; // the same rejection is met again below
   }
+  if (peeked?.action === "watch-run") return confirmWatch(ctx, user, conversation, once, deps);
   if (peeked?.action === "workspace-fix") return confirmWorkspaceFix(ctx, user, conversation, once, deps);
   const kind = peeked?.about.kind;
   if (kind === "repo") return confirmFileStory(ctx, user, conversation, once, deps);

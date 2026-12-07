@@ -100,6 +100,7 @@ import { REFINEMENT_SWEEP_MS, refinementRoutes, refinementSweeper } from "./api-
 import { startProjectBudgetSweep } from "./project-budget-sweep.js";
 import { refinementBacklogRoutes } from "./api-refinement-backlog.js";
 import { HELP_SWEEP_MS, helpRoutes, helpSweeper, helpTurnsOf } from "./api-help.js";
+import { RunWatches } from "./help-watch.js";
 import { previewsOf } from "./api-preview.js";
 import { refinementPublishRoutes } from "./api-refinement-publish.js";
 import { auditRoutes } from "./api-audit.js";
@@ -776,6 +777,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let weekTimer: NodeJS.Timeout | undefined;
   let stopBackups: (() => void) | undefined;
   let notifier: TurnNotifier | undefined;
+  let runWatches: RunWatches | undefined;
   let metrics: MetricsPusher | undefined;
   let clarity: ClarityRecorder | undefined;
   let feed: FeedRecorder | undefined;
@@ -912,6 +914,9 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       });
       metrics.start(opts.metricsTickMs);
     }
+    // "Watch it" of Ask Foundry: tells a conversation how its watched run ended.
+    runWatches = new RunWatches(ctx, { turns: () => helpTurnsOf(ctx), baseUrl: localUrl(listen, opts.port) });
+    runWatches.start(undefined, retired);
     weekTimer = startWeekReport(ctx, log);
     stopBackups = startBackups(ctx, log);
     clarity = new ClarityRecorder(ctx, { log });
@@ -985,6 +990,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       stopProjectSweep();
       stopSignInSweep();
       clearInterval(helpTimer);
+      runWatches?.stop();
       helpTurnsOf(ctx).stopAll();
       void previewsOf(ctx).stopAll();
       servicesWatch?.stop();
