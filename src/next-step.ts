@@ -13,7 +13,7 @@ export type NextKind =
   | "dependency" | "one_at_a_time" | "area_lock" | "usage_limit" | "daily_budget" | "release"
   | "failed" | "restart" | "watcher_error" | "monitor_stopped" | "monitor_needs_you" | "monitor_silent" | "watcher_stale" | "closed_elsewhere"
   | "running" | "queued" | "checking" | "starting" | "interrupted" | "cancelled" | "stopped" | "done"
-  | "red_base" | "superseded" | "bug_first" | "budget_first" | "issue_closed" | "user_limit" | "project_limit" | "parked" | "epic" | "owner_action" | "chore_late" | "sign_in" | "capped" | "held_unknown" | "home_changed" | "import_paused";
+  | "red_base" | "superseded" | "bug_first" | "budget_first" | "issue_closed" | "user_limit" | "project_limit" | "parked" | "epic" | "owner_action" | "chore_late" | "sign_in" | "capped" | "held_unknown" | "home_changed" | "import_paused" | "decision" | "install_retired" | "other_install";
 
 /** Which limit holds a queued job; `sign_in`: the Foundry has no AI sign-in. */
 export type QueueLimit = "concurrent" | "per_day" | "budget" | "project" | "workspace" | "workspace_budget" | "install_budget" | "sign_in";
@@ -29,7 +29,12 @@ export type ChoreWait = "restart" | "no_runs" | "other_chore" | "other_run" | "o
 
 export type NextWho = "You" | "Foundry" | "Another story" | "A time limit" | "Something is wrong";
 
+/** `decision` (#922): what was refused, by what, and the one change that allows it. */
+export interface RefusalFacts { hash: string; what: string; by: string; change: string; command?: string; where: { label: string; url: string } }
+
 export interface NextStep {
+  /** `decision`: which refusal it waits for. */
+  refusal?: string;
   kind: NextKind;
   /** Short plain status name, e.g. "waiting for you — questions". */
   status: string;
@@ -153,6 +158,8 @@ const refOf = (b: BlockerInfo): string => (b.repo ? `${b.repo}#${b.issue}` : `#$
 
 /** What the caller knows about a record. Every field is optional. */
 export interface NextData {
+  /** `decision`: the refusal behind it. */
+  refusal?: RefusalFacts;
   /** The issue is watched (labels, resume and retry work from GitHub). */
   watched?: boolean;
   failedLabel?: string;
@@ -224,6 +231,9 @@ export interface NextData {
   lastCheck?: string;
   /** `import_paused`: the computer the bundle came from. */
   importedFrom?: string;
+  /** `install_retired`: "retired, moved to <name> on <date>", and the day the data is kept until. */
+  retiredAs?: string;
+  keptUntil?: string;
   /** monitor_silent: why the monitor is off by choice; absent when it is on but silent. */
   monitorOff?: "setting" | "watcher";
   /** `restart`: runs the server still waits for (without it the text is the one issue records use). */
@@ -452,6 +462,21 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       if (kind === "planner_questions" && (here || !d.watched)) w = runWhere ?? where;
       break;
     }
+    case "decision": {
+      who = "You";
+      const r = d.refusal;
+      if (!r || d.forUser) {
+        why = "It waits for a decision of the administrator";
+        action = "Nothing — ask your administrator";
+        say = "ask your administrator; it goes on by itself after the change";
+        break;
+      }
+      why = `${r.what.charAt(0).toUpperCase()}${r.what.slice(1)} is refused by ${r.by}, and the next run would be refused the same way`;
+      action = r.change;
+      say = `${lowerFirst(r.change)}; it goes on by itself after that`;
+      w = issue ? { label: "Your turn", url: "#/your-turn" } : r.where;
+      break;
+    }
     case "owner_action": {
       who = "You";
       why = "A question needs something only you can do";
@@ -648,6 +673,22 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       who = "You";
       why = `This Foundry was imported${d.importedFrom ? ` from ${d.importedFrom}` : ""}, so watchers, schedules and queued runs are paused`;
       action = "Stop the Foundry on the old computer, then start the watchers on the Settings page";
+      say = lowerFirst(action);
+      w = { label: "Settings page", url: "#/settings" };
+      break;
+    }
+    case "install_retired": {
+      who = "You";
+      why = `This Foundry is ${d.retiredAs ?? "retired"}, so nothing starts here and its data is read-only`;
+      action = `Use the Foundry on the new computer${d.keptUntil ? `; keep this data until ${d.keptUntil} as the way back` : ""}`;
+      say = lowerFirst(action);
+      w = { label: "Settings page", url: "#/settings" };
+      break;
+    }
+    case "other_install": {
+      who = "You";
+      why = `Another Foundry works on ${base.repo || "the same repositories"}, so the watchers here are paused`;
+      action = "Stop or retire one of the two, then start the watchers on the Settings page";
       say = lowerFirst(action);
       w = { label: "Settings page", url: "#/settings" };
       break;
@@ -984,6 +1025,7 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
     ...(kind === "monitor_needs_you" && d.stories?.length ? { stories: d.stories } : {}),
     ...(kind === "monitor_needs_you" && d.change ? { change: d.change } : {}),
     ...(kind === "monitor_needs_you" && d.monitor ? { monitor: d.monitor } : {}),
+    ...(kind === "decision" && d.refusal && !d.forUser ? { change: d.refusal.command ? `${d.refusal.change}: ${d.refusal.command}` : d.refusal.change, refusal: d.refusal.hash } : {}),
   };
 }
 

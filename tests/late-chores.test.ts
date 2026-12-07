@@ -16,6 +16,13 @@ const input = (o: Partial<LateChoreInput> = {}, w: Partial<W> = {}): LateChoreIn
 const job = (o: Record<string, unknown> = {}) => ({ runId: "q1", kind: "run", source: "watcher rel schedule", enqueuedAt: "2026-07-01T17:00:00Z", choreDay: "2026-07-01", ...o });
 const kinds = (i: LateChoreInput) => lateChores(i).map((n) => n.kind);
 
+describe("a schedule that waits for a decision", () => {
+  it("is not late (#922)", () => {
+    expect(kinds(input())).toEqual(["chore_late"]);
+    expect(kinds(input({}, { status: { ...checked, holds: [{ next: { kind: "decision" } }] } } as never))).toEqual([]);
+  });
+});
+
 describe("slotTime", () => {
   it("gives the instant of a local time", () => {
     expect(iso(slotTime("2026-07-01", "17:00", "UTC"))).toBe("2026-07-01T17:00:00.000Z");

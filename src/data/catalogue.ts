@@ -150,6 +150,11 @@ const SERVER: CatalogueItem[] = [
 
 const MACHINE: CatalogueItem[] = [
   item("machine", "import-pause.json", "an import waits for the owner: watchers and schedules are paused", { ...PERSONAL, ...VERSIONED }),
+  item("machine", "redo-list.json", "what the owner sets up again after an import", VERSIONED),
+  item("machine", "install.json", "the id of this install, and the installs it knows about", VERSIONED),
+  item("machine", "retired.json", "this install is retired: the work moved to another computer", { ...PERSONAL, ...VERSIONED }),
+  item("machine", "other-install.json", "another install was seen on the same repositories: watchers are paused", VERSIONED),
+  item("machine", "handover.json", "the file that tells the old computer to retire", { ...PERSONAL, ...VERSIONED }),
   item("machine", "heartbeat.json", "the server's sign of life"),
   item("machine", "restart-guard.json", "guard against restart loops"),
   item("machine", "restart-intent.json", "a restart that was asked for"),

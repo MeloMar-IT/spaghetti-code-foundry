@@ -140,7 +140,7 @@ export interface SchedulerOptions {
   queueFile?: string;
   /** While this promise is not settled nothing starts: the server confirms its own start first. */
   held?: Promise<unknown>;
-  /** True while an import waits for the owner (#1042): nothing starts. */
+  /** True while an import waits for the owner (#1042) or the install is retired (#1044): nothing starts. */
   importPaused?: () => boolean;
   /** Test hook: milliseconds between two looks at the queue while a helper's cap holds new runs back. */
   capRecheckMs?: number;
@@ -964,6 +964,13 @@ export class Scheduler {
     const i = this.idx();
     const entries = i.ready ? i.entries() : listAllRunIds(this.o.runsDir).flatMap((e) => readIndexSlot(e.runsDir, e.id)?.entry ?? []);
     return entries.slice(0, limit).map((e) => this.slimOfEntry(e));
+  }
+
+  /** Every run that keeps a refusal by autonomy or a policy (#922), however old. */
+  refusedRuns(): SlimRun[] {
+    const i = this.idx();
+    const entries = i.ready ? i.entries() : listAllRunIds(this.o.runsDir).flatMap((e) => readIndexSlot(e.runsDir, e.id)?.entry ?? []);
+    return entries.filter((e) => e.slim.refused).map((e) => this.slimOfEntry(e));
   }
 
   /** One run by folder name as a slim run, from the index. Before the index is ready it reads the file, as get() does. */

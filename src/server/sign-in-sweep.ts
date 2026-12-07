@@ -20,6 +20,8 @@ export interface SignInSweepDeps {
   reprobe?: () => Promise<void>;
   /** Looks for a token, on every tick and whether or not a run waits. Default: recheckAiSignIn. */
   recheck?: () => unknown;
+  /** True: do nothing (a retired install, #1044). */
+  off?: () => boolean;
 }
 
 /**
@@ -55,6 +57,7 @@ export function resumeSignInStopped(deps: SignInSweepDeps): string[] {
 export function startSignInSweep(deps: SignInSweepDeps, everyMs = SIGN_IN_SWEEP_MS): () => void {
   let told = false;
   const tick = () => {
+    if (deps.off?.()) return;
     try {
       // a token set by another process clears the state here, whether or not a run is waiting
       (deps.recheck ?? recheckAiSignIn)();

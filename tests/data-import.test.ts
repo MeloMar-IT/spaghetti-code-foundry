@@ -302,7 +302,7 @@ describe("an untrusted bundle", () => {
     );
     const plan = await run();
     expect(plan.leftOut.map((l) => l.path).sort()).toEqual(["cli-session.json", "heartbeat.json", "hooks/pre-push", "stray.sh", "users.json"]);
-    expect(readdirSync(target).sort()).toEqual(["flows", IMPORT_PAUSE_FILE]);
+    expect(readdirSync(target).sort()).toEqual(["flows", IMPORT_PAUSE_FILE, "redo-list.json"]);
   });
 });
 

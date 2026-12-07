@@ -44,6 +44,7 @@ export const SETTING_EXCEPTIONS: Record<string, string> = {
   "usage.prices.*.input_per_mtok": "Prices are set in config.yaml by model name; a Settings control is a follow-up.",
   "usage.prices.*.cached_input_per_mtok": "Prices are set in config.yaml by model name; a Settings control is a follow-up.",
   "usage.prices.*.output_per_mtok": "Prices are set in config.yaml by model name; a Settings control is a follow-up.",
+  "retired.keep_days": "Used once, when an install is retired; it is set in config.yaml, and a Settings control is a follow-up.",
   "telemetry.keep_days": "Telemetry is a new local file for operators; a Settings control is a follow-up.",
   "telemetry.local": "Telemetry is a new local file for operators; a Settings control is a follow-up.",
   "telemetry.otlp.enabled": "The OTLP exporter is for operators with a collector and is set in config.yaml; a Settings control is a follow-up with endpoint authentication.",

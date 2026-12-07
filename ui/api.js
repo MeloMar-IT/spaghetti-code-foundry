@@ -195,7 +195,11 @@ export const api = {
   pluginUi: () => req("GET", "/api/plugins/ui"),
   adminComponents:() => req("GET", "/api/admin/components"),
   dataImport: () => req("GET", "/api/admin/data/import"),
-  confirmImport: () => req("POST", "/api/admin/data/import-confirm"),
+  install: () => req("GET", "/api/admin/install"),
+  activateInstall: () => req("POST", "/api/admin/install/activate"),
+  resumeInstall: () => req("POST", "/api/admin/install/resume"),
+  retireInstall: (body) => req("POST", "/api/admin/install/retire", body),
+  confirmImport: (override = false) => req("POST", "/api/admin/data/import-confirm", override ? { override } : undefined),
   dataSelection: () => req("GET", "/api/admin/data/selection"),
   saveDataSelection: (selection) => req("PUT", "/api/admin/data/selection", { selection }),
   // `stay`: a 401 must not reload the page while a typed idea is kept in memory

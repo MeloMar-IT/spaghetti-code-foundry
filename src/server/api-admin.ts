@@ -32,6 +32,7 @@ import { resolveCodexBin } from "../steps/codex.js";
 import { componentsView, listGoverned } from "../promotion/governed.js";
 import { sharedInventory } from "../data/inventory.js";
 import { importRoute } from "./data-import.js";
+import { installRoute } from "./api-install.js";
 import { selectionView, saveSelection } from "./data-selection.js";
 import { exportHoldRoute } from "./data-export-hold.js";
 import type { Route } from "./server.js";
@@ -324,8 +325,11 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
     if (method === "GET") return send(res, 200, await selectionView(home, opts.runsDir)), true;
     return send(res, 200, saveSelection(home, (await readJson(req)).selection)), true;
   }
+  if (seg[0] === "admin" && seg[1] === "install" && seg.length <= 3) {
+    return installRoute(ctx, req, res, process.env.FACTORY_HOME ?? FACTORY_HOME, seg[2], method, user);
+  }
   if (seg[0] === "admin" && seg[1] === "data" && (seg[2] === "import" || seg[2] === "import-confirm") && seg.length === 3) {
-    return importRoute(ctx, res, process.env.FACTORY_HOME ?? FACTORY_HOME, seg[2], method, user);
+    return importRoute(ctx, req, res, process.env.FACTORY_HOME ?? FACTORY_HOME, seg[2], method, user);
   }
   if (seg[0] === "admin" && seg[1] === "data" && (seg[2] === "export-hold" || seg[2] === "export-release") && seg.length === 3) {
     return exportHoldRoute(ctx, req, res, seg, method, user);
