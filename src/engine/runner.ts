@@ -59,6 +59,7 @@ import type { Actor } from "../evidence/identity.js";
 import { logAutonomyProblems, recordRunAutonomy, runAutonomyAtStart, runAutonomyOnResume } from "../governance/run-autonomy.js";
 import { AutonomyLevelSchema, autonomyOfRun, autonomyRefuses } from "../governance/autonomy.js";
 import { dropRunEvidence, finalizeRunEvidence } from "../evidence/finalize.js";
+import { homeWatchEnv, recordHomeChanges } from "../test-home.js";
 import { governanceCheckFailed, isProductionRun, type GovernanceDecision } from "../promotion/governance.js";
 import { flowFileId } from "../promotion/flow-id.js";
 import { baseFacts, loadRunPacks, repositoryFact, runPolicy, type LoadedPack, type RunPolicy } from "./policy-hooks.js";
@@ -71,6 +72,7 @@ import { snapshotToolProfile } from "../tool-profile/session.js";
 import { configureTelemetry } from "../telemetry/telemetry.js";
 import { emitRunMeasured } from "../monitor/measures.js";
 import { runEndEvents, runStartedEvent } from "../usage/events.js";
+import { contractsEnv } from "../contracts/config.js";
 import { emitUsage } from "../usage/hub.js";
 import { knownWorkspace, workspaceForJob, workspaceSlotEnv } from "../workspaces/index.js";
 import { DEFAULT_WORKSPACE, validWorkspaceId } from "../workspaces/list.js";
@@ -537,6 +539,7 @@ async function drive(
       FACTORY_BRANCH: summary.branch ?? "",
       FACTORY_LEARNINGS_FILE: lf,
       FACTORY_TOOLS: TOOLS_DIR,
+      ...contractsEnv(config.contracts.enabled),
       FACTORY_TESTED_DIR: testedDir(), // where release-daily records a passed check for the self-update
       ...(validWorkspaceId(summary.workspace) && summary.workspace !== DEFAULT_WORKSPACE ? { FACTORY_LOCK_DIR: lockRoot(summary.workspace), SCF_LOCK_DIR: lockRoot(summary.workspace) } : {}),
       FACTORY_BASE_SHA: summary.baseSha ?? "",
@@ -551,6 +554,7 @@ async function drive(
       // A final release (see finalReleaseState) needs the hook folder in the environment, or its grant is never recognised: observe it.
       ...protectedBranchEnv(config.protected_branches, config.secret_scan, policy.observesPushes || finalReleaseState(summary.flowDef, summary.vars.github_repo) === "on", autonomyRefuses(autonomyOfRun(summary), "push") ? autonomyOfRun(summary) : undefined),
       ...selfEnv(),
+      ...homeWatchEnv(),
       ...(opts.pathPrefix?.length ? { PATH: [...opts.pathPrefix, process.env.PATH ?? ""].join(delimiter) } : {}),
     };
     // fails before any step, as before, when the run starts with the machine's login and has a step that uses the token
@@ -795,6 +799,8 @@ async function finish(summary: RunSummary, opts: CommonOptions, config: Config, 
   summary.finishedAt = new Date().toISOString();
   // The real outcome is saved first: a crash during the model call must not lose it.
   saveRun(summary);
+  // what the tests of this run changed on this computer, counted per repository (never throws)
+  recordHomeChanges(summary, { log: (l) => appendLiveLog(summary.runDir, l) });
   opts.onUpdate?.(summary);
   runRecorder(summary).ended(summary, { failedStep: r.failedStep, cancelledBy: opts.cancelledBy?.() });
   finalizeRunEvidence(summary); // only for a run that ended; a failure is one line in the live log and no manifest

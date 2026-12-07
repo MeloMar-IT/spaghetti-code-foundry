@@ -5,6 +5,7 @@ import { loadRepoVars, type SelfUpdateConfig } from "./config.js";
 import { redactText } from "./credentials/redact.js";
 import { cleanLine } from "./errors.js";
 import { findingsFile } from "./monitor/findings.js";
+import { recordRelease, releasesFile } from "./reliability/record.js";
 import type { UpdateStoryResult } from "./monitor/update-story.js";
 import { loadSensitiveRetry, recordRepair } from "./monitor/repair-log.js";
 import { diagnoseStep, type Diagnosis } from "./self-tests.js";
@@ -378,6 +379,8 @@ export class SelfUpdater {
       // whatever it found: the health restart had its one look. When the update is ready, the drain below holds on to it.
       this.look = undefined;
     }
+    // for the reliability targets (#1031): a new commit of main is noted when it is first seen, an install closes the earlier ones
+    recordRelease(releasesFile(dirname(this.file)), { main: this.seen?.main, running: this.version?.commit, installedAt: loadUpdateState(this.file).state.updated?.at, now: new Date(this.now()) });
     // for the status only, against the running commit: the checkout may have moved since the start
     const seen = this.seen;
     this.tracker.main(seen && this.version ? await compareMain(this.dir, this.version.commit, seen.main, seen.head) : undefined);

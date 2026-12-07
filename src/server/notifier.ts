@@ -8,6 +8,7 @@ import { refOf, type RaisedNotice } from "../notices.js";
 import { runOrigin } from "../your-turn.js";
 import { opaqueKey } from "./turn-actions.js";
 import type { ApiContext } from "./server.js";
+import { succeededRuns } from "./notices.js";
 import { turnFor } from "./your-turn.js";
 
 const DAY = 86_400_000;
@@ -170,9 +171,11 @@ export class TurnNotifier {
     const turn = turnFor(ctx, now);
     const shownKeys = new Set(turn.data.groups.flatMap((g) => g.items).map((i) => i.key));
     const shown = turn.all.filter((i) => shownKeys.has(i.key));
-    const fresh = shown.filter((i) => state.notified[i.key]?.stamp !== i.stamp);
-
     const briefs = ctx.scheduler.briefs();
+    // A hold of a run that succeeded is out of date (a watcher's cached failure may outlive the success): never told again.
+    const succeeded = succeededRuns(briefs);
+    const fresh = shown.filter((i) => state.notified[i.key]?.stamp !== i.stamp && !(i.next.runId && succeeded.has(i.next.runId)));
+
     const doneRuns: { runId: string; finishedAt: string; item: NoticeItem; title: string }[] = [];
     if (cfg.successes) {
       const after = Math.max(time(state.doneSince), now.getTime() - DONE_WINDOW_MS);
