@@ -23,6 +23,7 @@ import type { UpdateState } from "../self-update-state.js";
 import type { RunSummary } from "../engine/state.js";
 import { type RepoGhIdentity, repoGhIdentity } from "./gh-identity.js";
 import { skillGapReady } from "../skills/gap-issues.js";
+import type { RepoBudget } from "../reliability/budget.js";
 import type { Scheduler } from "./scheduler.js";
 import { StatusComments, statusFile } from "./status-comment.js";
 import { Watcher, type WatcherStatus } from "./watcher.js";
@@ -50,6 +51,8 @@ export interface WatcherManagerOptions {
   held?: () => boolean;
   /** The GitHub sign-in of a stored repository (tests replace it). */
   ghIdentity?: (repoId: string) => RepoGhIdentity;
+  /** The error budget of a repository (#1032); without it, or without an answer, the normal order holds. */
+  reliabilityBudget?: (repo: string) => Promise<RepoBudget | undefined>;
 }
 
 /** What a watcher tracks right now, for the next-step records. */
@@ -161,6 +164,7 @@ export class WatcherManager {
         // the watcher's own copy: it removes it when it stops
         repoGh: (repoId) => (this.o.ghIdentity ? this.o.ghIdentity(repoId) : repoGhIdentity(repoId, { config: this.o.config, log: this.o.log })),
         skillReady: (run) => skillGapReady(run, this.o.config().skills),
+        budget: this.o.reliabilityBudget,
       });
       this.running.set(id, { watcher, key: JSON.stringify(cfg), board });
       watcher.start();

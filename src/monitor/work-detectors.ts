@@ -630,7 +630,7 @@ const testLeftovers: Detector = {
 };
 
 /** The kinds of wait that count as "queued without starting" for long-wait. */
-export const LONG_WAIT_KINDS: ReadonlySet<NextKind> = new Set<NextKind>(["queued", "starting", "bug_first", "capped", "one_at_a_time", "area_lock", "red_base", "held_unknown", "dependency"]);
+export const LONG_WAIT_KINDS: ReadonlySet<NextKind> = new Set<NextKind>(["queued", "starting", "bug_first", "budget_first", "capped", "one_at_a_time", "area_lock", "red_base", "held_unknown", "dependency"]);
 
 const longWait: Detector = {
   name: "long-wait",

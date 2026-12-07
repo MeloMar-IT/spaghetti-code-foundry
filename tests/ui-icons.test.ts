@@ -80,7 +80,7 @@ describe("status", () => {
       running: ["running", "checking", "starting"],
       danger: ["failed", "watcher_error", "monitor_stopped", "monitor_silent", "watcher_stale", "sign_in", "held_unknown"],
       warning: ["usage_limit", "daily_budget", "user_limit", "capped", "interrupted", "restart", "chore_late", "closed_elsewhere"],
-      waiting: ["questions", "planner_questions", "owner_action","approve_plan", "approve_split", "approval", "monitor_needs_you", "dependency", "red_base", "one_at_a_time", "area_lock", "queued", "release", "stopped", "bug_first", "home_changed"],
+      waiting: ["questions", "planner_questions", "owner_action","approve_plan", "approve_split", "approval", "monitor_needs_you", "dependency", "red_base", "one_at_a_time", "area_lock", "queued", "release", "stopped", "bug_first", "budget_first", "home_changed"],
       disabled: ["cancelled", "superseded", "issue_closed", "epic"],
     };
     for (const [sem, kinds] of Object.entries(expected)) for (const k of kinds) expect(m.KIND_SEMANTIC[k], k).toBe(sem);
