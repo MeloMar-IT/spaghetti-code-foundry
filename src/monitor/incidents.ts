@@ -14,7 +14,7 @@ import { ownerRepo, when } from "./detectors.js";
 import type { Finding } from "./findings.js";
 import type { RepairEntry } from "./repair-log.js";
 
-export const INCIDENT_KINDS = ["self-update", "red-branch", "release", "failed-runs", "watchdog-restart"] as const;
+export const INCIDENT_KINDS = ["self-update", "red-branch", "release", "failed-runs", "watchdog-restart", "budget"] as const;
 export type IncidentKind = (typeof INCIDENT_KINDS)[number];
 export const FAILED_RUNS_IN_A_ROW = 3;
 export const RED_FOR_MS = 3_600_000;
@@ -30,7 +30,7 @@ const RED = ["failure", "timed_out", "startup_failure"];
 
 export interface IncidentEvidence {
   runs?: string[]; workflowRuns?: number[]; times?: string[]; findings?: string[];
-  steps?: string[]; commit?: string; branch?: string; workflow?: string; trigger?: "rollback" | "tries";
+  steps?: string[]; targets?: string[]; commit?: string; branch?: string; workflow?: string; trigger?: "rollback" | "tries";
 }
 export interface Incident {
   id: string; kind: IncidentKind; repo?: string; subject: string; key: string; endKey?: string;
@@ -114,7 +114,11 @@ export interface IncidentInput {
   repairs?: RepairEntry[];
   release?: { repo: string; workflows: { file: string; runs: CiRun[]; ok: { id: number; at: string }[] }[] };
   selfRepo?: string;
+  /** The repositories whose error budget is spent (#1134). Undefined: not known, so no budget incident ends. */
+  budgets?: BudgetSpent[];
 }
+/** A repository whose error budget is spent: since when (the start of this budget period) and each spent target with its budget, in words. */
+export interface BudgetSpent { repo: string; since: string; spent: string[] }
 
 const iso = (ms: number) => new Date(ms).toISOString();
 const clean = (t: string) => safeSentence(redactText(t), 100);
@@ -162,6 +166,8 @@ export function cleanEvidence(v: unknown): IncidentEvidence {
   if (findings) out.findings = findings;
   const steps = strings(v.steps);
   if (steps) out.steps = steps;
+  const targets = strings(v.targets);
+  if (targets) out.targets = targets;
   const commit = text(v.commit);
   if (commit !== undefined) out.commit = commit;
   const branch = text(v.branch);
@@ -427,6 +433,22 @@ export function watchdogIncidents(repairs: RepairEntry[] | undefined, now: Date)
   };
 }
 
+/** A Reliability 2 target that has used its error budget is an incident (#1134). One record for each budget period: the period is from the budget being spent until it is back. */
+export function budgetIncidents(budgets: BudgetSpent[] | undefined): KindResult | undefined {
+  if (!budgets) return undefined;
+  const signals: Signal[] = [];
+  for (const b of budgets) {
+    if (!isTime(b.since)) continue;
+    const subject = b.repo.toLowerCase();
+    signals.push({
+      kind: "budget", subject, key: `${subject}|${b.since}`, start: b.since, repo: b.repo,
+      summary: `${clean(b.repo)} used up the error budget of a reliability target.`,
+      evidence: { times: [b.since], targets: b.spent.map((t) => safeSentence(redactText(t), 200)) },
+    });
+  }
+  return { kind: "budget", signals, presence: true };
+}
+
 export function detectIncidents(i: IncidentInput): KindResult[] {
   return [
     selfUpdateIncidents(i.update, i.findings, i.selfRepo),
@@ -434,6 +456,7 @@ export function detectIncidents(i: IncidentInput): KindResult[] {
     i.release ? releaseIncidents(i.release) : undefined,
     failedRunIncidents(i.briefs, i.now, i.stepOf),
     watchdogIncidents(i.repairs, i.now),
+    budgetIncidents(i.budgets),
   ].filter((r): r is KindResult => !!r);
 }
 
@@ -532,6 +555,7 @@ export function incidentLines(i: Incident): string[] {
     e.workflowRuns?.length ? `GitHub runs: ${e.workflowRuns.join(", ")}` : "",
     e.times?.length ? `times: ${e.times.join(", ")}` : "",
     e.findings?.length ? `findings: ${e.findings.join(", ")}` : "",
+    e.targets?.length ? `targets: ${e.targets.join("; ")}` : "",
   ].filter(Boolean);
   return [
     `${i.id}  ${i.kind}  ${i.repo ?? "the Foundry"}  ${i.start} → ${i.end ?? "open"}`,
