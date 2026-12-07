@@ -18,6 +18,7 @@ import { HttpError } from "./http.js";
 import { authorize, findRule } from "./permissions.js";
 import type { ApiContext } from "./server.js";
 import type { FixPreview } from "./help-workspace-fix.js";
+import type { ChangeView } from "./repo-change.js";
 
 /** How long the server waits for a run to show the result of an action, in ms. */
 export const READ_BACK_MS = 5000;
@@ -136,6 +137,8 @@ export interface Preview {
   posted?: { repo: string; issue: number; body: string };
   /** The commands of a workspace fix and what its dry check found. */
   fix?: FixPreview;
+  /** The one-off repository change of a story, as it would run. */
+  change?: Omit<ChangeView, "shown">;
 }
 
 export const WHO = "Only the owner of the run. An administrator too can do this only for their own runs.";

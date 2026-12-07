@@ -206,3 +206,36 @@ describe("retry with a hint", () => {
     expect(posted).toEqual([{ key: "kf", action: "retry_hint", text: "try the other file", stamp: "S5" }]);
   });
 });
+
+describe("the repository change of a question", () => {
+  const change = { repo: "o/a", branch: "develop", commands: ["git rm a"], mine: true };
+
+  it("shows the commands, repository and branch; the first press only asks, the second sends what was shown", async () => {
+    const shown = "a".repeat(64);
+    (globalThis as any).fetch = async (url: string, init?: { method?: string; body?: string }) => {
+      const ok = (body: unknown) => ({ ok: true, status: 200, statusText: "x", json: async () => body });
+      if (init?.method !== "POST") return ok({ ...QUESTIONS, change });
+      const sent = JSON.parse(init.body ?? "{}");
+      posted.push(sent);
+      return ok(sent.shown ? { outcome: { result: "not-done", words: "The repository refused the push.", recovery: "r" } } : { view: { ...change, files: ["D a"], shown } });
+    };
+    const root = await open(item("owner_action"), "Show question", { ...QUESTIONS, change });
+    for (const text of ["Repository: o/a", "Branch: develop", "$ git rm a"]) expect(root.textContent).toContain(text);
+    click(button(root, "Run it…"));
+    await flush();
+    expect(posted).toEqual([{ key: "k1", stamp: "S1", digest: "DS1" }]);
+    expect(root.textContent).toContain("D a");
+    click(button(root, "Run it"));
+    await flush();
+    expect(posted[1]).toEqual({ key: "k1", stamp: "S1", digest: "DS1", shown });
+    expect(root.textContent).toContain("The repository refused the push.");
+  });
+
+  it("offers no button for a refused change or for someone else's repository", async () => {
+    for (const c of [{ ...change, refused: "a force push is never done" }, { ...change, mine: false }]) {
+      modalRoot().replaceChildren();
+      const root = await open(item("owner_action"), "Show question", { ...QUESTIONS, change: c });
+      expect(button(root, "Run it…")).toBeUndefined();
+    }
+  });
+});

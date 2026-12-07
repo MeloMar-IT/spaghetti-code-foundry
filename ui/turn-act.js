@@ -106,6 +106,7 @@ export function questionsPanel(item, detail, { onAct, close }) {
             q.text ? h("div", { class: "turn-text" }, q.text) : null,
             q.recommendation ? h("div", {}, `Recommendation: ${q.recommendation}`) : null))
         : h("pre", { class: "turn-text", ...aiProps("questions") }, detail.text ?? ""),
+      detail.change ? changeSection(item, detail, close) : null,
       h("div", { class: "row" }, ...actions, h("button", { onClick: () => close() }, "Close")));
   };
   const form = () => {
@@ -137,6 +138,57 @@ export function questionsPanel(item, detail, { onAct, close }) {
   };
   show();
   return panel;
+}
+
+/**
+ * The repository change a question names: the commands, the repository and the branch, with "Run it". The first press
+ * asks the server what the commands change; only the second press, on what is then shown, runs and pushes them.
+ */
+export function changeSection(item, detail, close) {
+  const change = detail.change;
+  const box = h("div", { class: "turn-q" });
+  const commands = (list) => h("pre", { class: "turn-text", ...aiProps("commands") }, list.map((c) => `$ ${c}`).join("\n"));
+  const head = [
+    h("b", {}, "Repository change"),
+    h("div", {}, `Repository: ${change.repo}`),
+    h("div", {}, `Branch: ${change.branch ?? "(not named)"}`),
+    commands(change.commands ?? []),
+  ];
+  const call = async (btn, extra) => {
+    btn.disabled = true;
+    try {
+      return await api.turnChange({ key: item.key, stamp: detail.stamp, digest: detail.digest, ...extra });
+    } catch (e) {
+      btn.disabled = false;
+      toast(e.message, "error");
+      return undefined;
+    }
+  };
+  const ask = () => {
+    if (change.refused) return mount(box, ...head, h("div", { class: "muted" }, `The Foundry cannot run this: ${change.refused}. Do it yourself, then answer.`));
+    if (!change.mine) return mount(box, ...head, h("div", { class: "muted" }, "Only the owner of this repository's watcher can run it here."));
+    const press = h("button", { onClick: async () => { const res = await call(press); if (res?.view) review(res.view); } }, "Run it…");
+    mount(box, ...head, press);
+  };
+  const review = (view) => {
+    const go = h("button", {
+      class: "danger",
+      onClick: async () => {
+        const res = await call(go, { shown: view.shown });
+        if (!res?.outcome) return;
+        mount(box, h("div", {}, res.outcome.words), h("div", { class: "muted" }, res.outcome.recovery));
+        if (res.outcome.result === "done") { close(); toast("Done — continuing"); }
+      },
+    }, "Run it");
+    mount(box, h("b", {}, "Run this change?"),
+      h("div", {}, `One commit is pushed to ${view.branch} of ${view.repo}. A push cannot be taken back here.`),
+      commands(view.commands),
+      h("div", {}, "Files they change:"),
+      h("pre", { class: "turn-text" }, view.files.join("\n")),
+      h("div", { class: "row" }, go, h("button", { onClick: ask }, "Back")));
+  };
+  ask();
+  return box;
 }
 
 export function proposalPanel(item, detail, { onAct, close }) {

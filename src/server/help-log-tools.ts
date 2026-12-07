@@ -22,7 +22,9 @@ import {
 import { STEP_LOG_TAIL_DEFAULT, type FailingTestsArgs, type StepLogArgs, type ToolResult } from "../help/tools.js";
 import { EXCERPT_MAX, type Asker, type Source } from "../help/turn.js";
 import { parseTestLog } from "../ops/flaky.js";
+import { readLoadSensitive } from "../self-tests.js";
 import { checkedRun } from "./api-runs.js";
+import { ownRepoName } from "./budget-service.js";
 import { currentAccount } from "./help-context.js";
 import { authorize, findRule } from "./permissions.js";
 import type { ApiContext } from "./server.js";
@@ -285,6 +287,20 @@ function placeOf(lines: readonly string[], w: WindowOk, f: Failure): Place {
   return { from: Math.max(w.usable.from, f.index - BEFORE), to, hit: f.index };
 }
 
+/**
+ * The failing test files that are marked as load-sensitive (#923). The marks are about the Foundry's own tests, so they are
+ * shown only to an administrator and only for a run in the Foundry's own repository.
+ */
+function loadMarked(ctx: ApiContext, asker: Asker, run: RunSummary, tests: readonly string[]): string[] {
+  const own = ownRepoName(ctx)?.toLowerCase();
+  if (asker.role !== "admin" || currentAccount(asker)?.role !== "admin" || !own || run.vars?.github_repo?.toLowerCase() !== own) return [];
+  const failed = new Set(tests.map((t) => t.split(" > ")[0]));
+  return readLoadSensitive()
+    .filter((m) => failed.has(m.file))
+    .slice(0, NAMES / 2)
+    .map((m) => `- ${cutLine(m.file, LINE_MAX)} (seen ${m.times} time(s))`);
+}
+
 export async function failingTests(ctx: ApiContext, asker: Asker, args: FailingTestsArgs, guard: GuardOptions): Promise<ToolResult> {
   const run = await access(ctx, asker, args.id);
   if (typeof run === "string") return nothing(run);
@@ -305,6 +321,7 @@ export async function failingTests(ctx: ApiContext, asker: Asker, args: FailingT
 
   // a name is read from the redacted line: the parser cuts it, and a cut must never split a secret
   const names: string[] = [];
+  const tests: string[] = [];
   let size = head.length;
   for (const f of failures.slice(0, NAMES)) {
     const safe = redactRange(lines, f.index, f.index + 1, guard)?.[0];
@@ -315,8 +332,11 @@ export async function failingTests(ctx: ApiContext, asker: Asker, args: FailingT
     if (size + need > ROOM) break;
     size += need;
     names.push(line);
+    tests.push(test);
   }
   if (names.length) sources.push(source(origin, "tests", ["names", ...names], `The failing tests of run ${args.id}`, names));
+  const marked = loadMarked(ctx, asker, run, tests);
+  if (marked.length) sources.push(source(origin, "tests", ["load", ...marked], `Failing test files of run ${args.id} marked as load-sensitive`, ["These failed in a full run and passed on their own: they are marked as load-sensitive.", ...marked]));
 
   const shownRows: Row[][] = [];
   const explained = (f: Failure) => !f.bare && shownRows.some((rows) => rows.some((r) => r.index === f.index));
