@@ -1,3 +1,4 @@
+import type { BotPrsAsk } from "../bot-prs.js";
 import type { CiMainRed } from "../ci-watch.js";
 import type { MonitorConfig, WatcherConfig } from "../config.js";
 import type { DurationHistory } from "../estimate.js";
@@ -77,6 +78,8 @@ export interface DetectorInput {
   selfTests?: SelfTests;
   /** GitHub CI workflows that are red on main, from the state file of ci-watch.ts. */
   ciWatch?: CiMainRed[];
+  /** Repositories set to Ask that have open pull requests of dependency-update bots (see bot-prs.ts). */
+  botPrs?: BotPrsAsk[];
 }
 
 /** A saved issue list of a repository that enabled issue watchers check (for `dead-chain`). */
@@ -445,7 +448,26 @@ const ciMainRed: Detector = {
   },
 };
 
-export const DETECTORS: Detector[] = [restartLoop, watcherError, githubLimit, watcherSilent, unexplainedFailure, selfUpdate, memoryGrowth, ciMainRed];
+/** Dependency-update bots have open pull requests on a repository that is set to Ask (see bot-prs.ts). */
+const botPrsOpen: Detector = {
+  name: "bot-prs",
+  repair: "ask",
+  ask: "Close the open pull requests of dependency-update bots, or set Bot pull requests to Close or Keep in the repository's Run settings.",
+  description: "Dependency-update bots have open pull requests on a watched repository whose Bot pull requests setting is Ask. They pile up while nobody closes or merges them.",
+  run({ botPrs }) {
+    return (botPrs ?? []).map((r): FindingInput => ({
+      detector: "bot-prs",
+      fingerprint: `bot-prs|${r.repo.toLowerCase()}`,
+      severity: "minor",
+      summary: `${r.open} open pull ${r.open === 1 ? "request" : "requests"} of dependency-update bots on ${r.repo}.`,
+      evidence: { counts: { open: r.open }, times: [r.since], repos: [r.repo], lines: r.titles },
+      about: "project",
+      repo: r.repo,
+    }));
+  },
+};
+
+export const DETECTORS: Detector[] = [restartLoop, watcherError, githubLimit, watcherSilent, unexplainedFailure, selfUpdate, memoryGrowth, ciMainRed, botPrsOpen];
 
 /** Hides what an error message of a crashed detector may hold: folders and long numbers. */
 const safeMessage = (e: unknown) => cleanLine(String((e as Error)?.message ?? e)).slice(0, 200);

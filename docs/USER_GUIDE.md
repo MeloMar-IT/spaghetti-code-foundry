@@ -1089,6 +1089,7 @@ Today asks again every 30 seconds; Your turn on the admin page every 5 seconds.
 - **Every waiting label counts.** The issue is listed also past the first 100 issues, also next to another status label, and also without the trigger label unless its run is parked. An answered issue stays listed until its label goes. No status comment is written on it.
 - **One item per issue.** When several watchers list the same issue (the repository name is not case-sensitive), Your turn shows one item. It is the ordinary listing before an extra one, then the one that needs you, then the first watcher's. A waiting-label issue does not also get a separate item for its older runs.
 - **Something to do:** a question that needs something only you can do (a file, an account, access) is listed as "waiting for you — something to do". The action is the question's title, as one line. **Show question** opens the question and **Answer…** sends your answer as a comment on the issue. When the question names a file (`**Needs:** file <path>`), the story goes on by itself once that file is on the develop branch (the default branch without gitflow); the item says so, and no answer is needed. `/defaults` does not answer such a question. **Answer…** offers no **Use recommendation** for it, and an answer that only takes the recommendation is refused while every open question waits for a file: committing the file is what helps.
+- **A run that succeeded:** its items leave Your turn, and its turn notifications stop, within about 30 seconds of its end, also when the run was resumed with `scf resume` in a terminal. A watcher's older hold for such a run is not shown.
 - **Each item:** what it is, why it waits, the action, and since when. The button opens the place to do it (GitHub in a new tab, or the change's page).
 - **Runs you started yourself** (with **+ New change** or `scf run`) count when they wait for approval, at any age, or when they failed or stopped in the last 7 days. Failed release, CI-fix and review runs started by a watcher show the same way. A failed automatic release build (see [Sources](#sources)) is titled "Build failed — open the run" and links to its run; Dismiss works as for other failed runs. Runs of older versions have no record of who started them and are treated like watcher runs.
 - **Archived and replaced runs:** an archived run is never listed here, whoever started it. A failed, stopped or interrupted `release-daily` or `daily-pr` run is not listed once a later run of the same flow and repository succeeded. The server then archives it by itself, with no age limit: when the release finishes, and at start-up for the older ones. Its change page and the Runs list still show it. **Take out of the archive** lists it again until the next release finish or server start archives it again.
@@ -1609,6 +1610,8 @@ runs execute at the same time (Settings → Runs at the same time); the rest que
 shows its place (`1 of 4`), a link to what it waits for and, for a bug story, a "goes first" mark.
 An admin sees the running count (`2/3 running`) in the **Queued** heading. **Remove** on a queued
 row takes it out of the queue; it asks first.
+If the queue cannot check one queued job (for example a file it reads is broken), it holds that job
+and starts the others. The server log then says "the queue holds job …: its checks failed" once for that job.
 
 **Search and filters.** A bar above the list helps you find a run. It is on both **Runs** and
 **My runs**; only admins have the **Owner** select.
@@ -1892,6 +1895,14 @@ Keychain, run `git push`, or reach the network unless the step allows it. So a "
 names only checks inside that list. A check that needs more (for example a test under load) is not written as a
 check; the writer says a person checks it instead.
 
+**A split is checked before its issues are made (#1086).** After the split is written, the Foundry looks at the
+"Done when", "Acceptance criteria" and "Tests" lines of each part for checks the agents are refused: busy loops
+and other CPU or memory load, `stress`, `yes > /dev/null`, `dump-keychain`, running for hours, "N times out of N
+under load". If a line matches, the split goes back to the model once (a new step, `split_rewrite`) with the
+lines and the reasons. A line that still matches is not removed: it gets the fixed ending
+`— a person checks this`, the part keeps it as written, and the comment on the split issue lists these lines
+under "For a person to check". The coding agent does not try a marked line.
+
 #### Checks to try
 
 A READY plan has a **Try it** section (`## Try it`) right after the acceptance criteria. It lists 2 to 4 things
@@ -1982,7 +1993,7 @@ Runs survive restarts: if the Foundry stops mid-run, the run is marked *interrup
 resumed. A run is never left as *running* when nothing drives it any more. At start-up, and then
 every minute, the server saves each stored *running* run whose process is gone as interrupted. The
 run's stored status is `failed` with the reason "interrupted by a restart of the server — resume it
-to continue"; the run list and the digest show it as interrupted, and `runs cancel` and the lists agree on it. A live run is never touched.
+to continue"; the run list and the digest show it as interrupted, and `runs cancel` and the lists agree on it. A live run is never touched. A run that another live process drives (an `scf resume` in a terminal) is not saved as interrupted either: it stays *running* until that process ends it.
 
 Only one process drives a run at a time. Resuming, approving, rejecting, retrying or answering a run takes a lock in the run folder (`driver.lock`, with the process id, the host and the start time). While the lock is held, a second request is refused with "this run is already running (process …, since …)" and changes nothing. This holds for the command line (`scf resume`), the server and the watchers alike. A run that another process still drives is shown as running after a restart, and the server does not resume it. A lock whose process is gone is taken over, and the run log says so. A lock that names another host always counts as held: on a Mac the host name can change with the network, so after a crash on the same machine a lock may need removing by hand. A lock file that cannot be read is never taken over either; if no process drives the run, remove `driver.lock` from the run folder.
 
@@ -2362,7 +2373,10 @@ $ scf evidence verify 20260131-120000-ab12
   the Evidence section of the **Details** tab shows a **Slowest test files** table below the Context
   sources: up to 10 files, slowest first, with the time, the number of tests and the result
   (**Passed**, **Failed** or **Skipped**). Under the table, a line gives the suite total (tests, files,
-  time and worst result), and says how many of the files are shown. A run without the file shows
+  time and worst result), and says how many of the files are shown. When the files have sizes (see
+  **Size of each test file** under the test steps), a **Time per test size** table follows, with one row
+  each for **Small**, **Medium** and **Large**: the number of files, the number of tests and the time.
+  The table is left out when any file has no valid size. A run without the file shows
   nothing extra. A file that cannot be used shows one sentence and no table. Entries that are not well
   formed are left out. Names are shown as plain text. A user sees the same table for their own runs
   only, with folder paths hidden; an administrator sees the names as they are written. The data is also
@@ -3948,6 +3962,20 @@ For every repository with an enabled **issues** watcher on GitHub, the Foundry r
 
 The state is kept in `ci-watch.json` in the data folder.
 
+### Dependency-update bot pull requests
+
+For every repository with an enabled **issues** watcher on GitHub, the Foundry also reads the open pull requests of dependency-update bots. It does this in the same throttled read as GitHub CI (at most once every 15 minutes per repository). The setting is **Bot pull requests** in the repository's Run settings (field `bot_prs`, values `close`, `keep` and `ask`; the default is `ask`, which is stored as no value).
+
+- **The bots.** A pull request counts only when its author is a bot account in this list: `dependabot[bot]`, `dependabot-preview[bot]`, `renovate[bot]`, `depfu[bot]`, `pyup-bot` or `snyk-bot`, and its branch is in the repository itself. Pull requests from people, from other bots (also the Foundry's own GitHub App) and from forks are never touched.
+- **Close.** Each check closes at most 10 of them with a fixed comment that says why, and deletes their branch. Every pull request that is closed writes one `close-bot-pr` line, listed under **Automatic repairs** in the daily digest. Use this on a repository that does not use these bots, so they do not pile up.
+- **Ask.** While open bot pull requests exist, **Your turn** shows one item, `bot-prs`: close them, or set the setting to Close or Keep. Nothing is closed. There is one item per repository, and it goes away when no bot pull request is open, or when the setting is changed.
+- **Keep.** Nothing is read into a finding and nothing is closed.
+- **The page.** The **GitHub CI** section of the repository's page shows the setting, the number of open bot pull requests and the last 10 closed by the Foundry, with the time of each (`GET /api/repos/:id/ci`, field `botPrs`).
+- **Failures.** A failed read or close is written to the server log, and the watcher's check goes on as before. A close that was sent but not yet written to the repair log is written at the next check. A repository without a stored entry counts as `ask`.
+- **Limits.** One read covers the first 100 open pull requests of the repository. At most 10 are closed per check.
+
+The state is kept in `ci-watch.json` in the data folder.
+
 ### The monitor: the Foundry checks itself
 
 The monitor is a watcher that looks at the Foundry itself and writes down what is wrong, so you
@@ -3998,7 +4026,7 @@ log; none calls an AI or GitHub.
 | Queue not moving | jobs are queued, slots are free, and nothing started | critical | 15 minutes |
 | Restart overdue | a new version is installed and the server has not restarted | major | more than 2 hours |
 | Develop is red | the tests after merges into develop failed for several different stories in a row | critical | 2 different stories in a row, looking back 24 hours |
-| Slow step | a step took much longer than its usual time, not counting the wait for a test slot (the times kept for estimates; needs 3 earlier runs and more than 2 minutes) | minor | more than 3 times, 3 times in 24 hours |
+| Slow step | a step took much longer than its usual time, not counting the wait for a test slot or the pauses while the machine was overloaded (the times kept for estimates; needs 3 earlier runs and more than 2 minutes) | minor | more than 3 times, 3 times in 24 hours |
 | Policy service failed | policy decisions said the policy was unavailable or invalid (`policy.unavailable`, `policy.invalid`) | major | 1 decision in the last hour |
 | Evidence not finalized | a run ended more than 2 minutes ago with `evidence.jsonl` but no `evidence.json`, or its stream was marked incomplete. An interrupted run (failed, with a reason that starts with "interrupted") counts only when its stream is marked incomplete | major | 1 run in the last 24 hours |
 | Step latency p95 | the p95 of a step's durations, per repository, flow and step, is above the limit (approval and flow steps are not counted) | minor | p95 above 60 minutes, from at least 5 visits, in the last 24 hours |
@@ -4056,8 +4084,9 @@ Notes:
   cannot be read is counted the same way.
 - Slow step compares with the newest 500 succeeded runs that finished before the last
   `within_hours`, rebuilt about once an hour. Both sides leave out the time a step waited for a test
-  slot; the wait is the one the run records for the step, and retries add up. Overload pauses are not
-  left out.
+  slot and the time its test runs were paused while the machine was overloaded (`pausedMs`, recorded
+  by shell steps); the waits and pauses are the ones the run records for the step, and retries add up.
+  A visit whose pauses and waits together are longer than the visit counts as 0 work time.
 - The monitor keeps running while a new version waits for the server to restart.
 - The five service-level detectors (policy service failed, evidence not finalized, step latency
   p95, repeated tool denial, abnormal output) read only local files: `run.json` and the evidence
@@ -4111,7 +4140,34 @@ To list them, on the command line:
 - `scf incidents list --json`: the same records as JSON, with `version` and `incidents`. If the
   file cannot be read, the output says so and the command exits with code 1.
 
-This part only records incidents. It does not write a postmortem and does not file an issue.
+#### Postmortems of incidents
+
+Each incident gets a short, blameless write-up. The monitor's check writes it once the incident is
+an hour old, or ten minutes after the incident ended if that comes first. The file is
+`docs/postmortems/<date>-<kind>-<id>.md` in the data folder, where `<date>` is the day the incident
+started (UTC), `<kind>` its kind from the table above, and `<id>` its ID. Each file has four parts:
+
+- **Timeline:** the times, in UTC and in order, taken from the run records, the logs and the
+  monitor's findings. At most 30 lines; when there are more, the middle is left out and the line says how many.
+- **Impact:** what the kind of fault does, and the facts of the record (repository, branch, commit, failed steps, how long it lasted).
+- **Why it was not found sooner:** the delay of that kind of check, for example that a single failed run is not an incident.
+- **What helped:** how the incident ended, and the automatic repairs that belong to it.
+
+The text is a fixed template filled from the records. No agent writes it, and it names no person as the
+cause. Every value is cleaned first: tokens and secrets are removed, the names of this install and its repositories and the
+home folder are taken out, and a value that cannot be cleaned with certainty is shown as `(left out)`.
+Nothing of the text goes out that the cleaner would not have allowed.
+
+The same write-up is filed as one issue, labelled `postmortem`, in the repository of bug stories:
+`monitor.report_to`, or the Foundry's own connected repository when that is not set (see
+[Bug stories from the monitor](#bug-stories-from-the-monitor)). Each issue has a hidden marker. Before a
+new issue is made, the repository is searched for that marker, so an issue that was already made is
+taken up and nothing is filed twice. If there is no repository, or GitHub cannot be reached, the file
+is still written and the issue is tried again on later checks. An incident that has a postmortem is
+never written up again. The files are listed in the data catalogue.
+
+Each check writes at most three postmortems. The file is written first, so a crash leaves a file that
+the next check finds, not a second one.
 
 #### Bug stories from the monitor
 
@@ -4375,6 +4431,8 @@ an issue on GitHub while its run is still working or waits for approval, nothing
 watcher says so (see [Why is nothing happening?](#why-is-nothing-happening)) and you decide
 whether to cancel the run. Every label change is in the card's **Recent activity**. Next to the
 repository the card shows **last successful check …**, also when the newest check failed.
+
+The labels follow the end of a run whoever drives it: the service, the interface, or `scf resume` in a terminal. When such a run ends, the next check sets the label of its outcome: `factory:done` for a run that succeeded, which also removes the working and trigger labels (the labels in `remove_on_done`), and `factory:failed` for a run that failed. While another process drives a run, the issue shows `factory:working`; the watcher does not resume that run or start a second one beside it. An issue that is closed on GitHub gets the same outcome label when its run succeeded or failed (a split gets none); a stopped or cancelled run only loses its status labels.
 
 The needs-info and waiting labels stay only while the Foundry really waits for you. Once you have
 answered the questions and the issue waits for something else (another story, the release pull
@@ -5197,6 +5255,10 @@ flowchart LR
   - **Reasons for no sizes.** Without a `test-times.json` the step log says `test-sizes: no sizes: there is no test-times.json`, and nothing is written. If the earlier runs of the repository cannot be listed, the step log says `no sizes: earlier runs could not be read`, and nothing is written, even for files with a marker or a rule. Runs of users and teams under the macOS sandbox cannot read the other runs, so they get no sizes at all for now.
   - **Limit in a Docker sandbox.** When the earlier runs are not mounted there, the tool cannot tell that from a repository with no history. Files with no marker or rule then get `medium`, and no message is shown.
 - **What each test file did (#1050).** Node tests (vitest, jest) and pytest tests record, per test file, whether they started processes, ran `git` or listened on a port. The recording goes to `test-activity.json` in the run folder (the calls are matched to their test file from the call stack for Node, and through `PYTEST_CURRENT_TEST` for pytest). The recorders are switched on with environment variables by `tools/test-activity/env.sh`: a preload in `NODE_OPTIONS` and a pytest plugin in `PYTHONPATH`. Sizes use the recording after the times and the default: a file that started a process or ran git is at least `medium`, and a file that listened on a port or started 20 or more processes is `large`. A marker in the file and the test size rules still win. Other runners (Gradle, Maven, Go, and so on) keep the time-based sizes only, and the step log says so in one `test-activity:` line. A recording that cannot be read changes nothing except one note in the step log. The recording never changes the step's result or exit code. Turn it off with the flow variable "Test activity" (`test_activity: no`; default `yes`). Limits: the recording does not run in the daily and nightly check paths, and in a Docker sandbox it has no writable place yet, so there the sizes come from the times only. `npm test` that runs another runner is judged by its words, so it may count as Node.
+- **Test lanes and time limits per size (#1054).** With sizes on and the test lanes flow variable (`test_lanes`, default `yes`), a full test run runs in two lanes, one after the other. The **main** lane runs all small and medium files, in parallel, and takes no test slot. The **large** lane runs only the large files, under its own slot folder `test-slots/large`. Its slots are set by **Large test runs at once** (`large_test_slots`, default `1` per machine, `0` = no limit), so large files wait for that slot while another holds it. The step passes only when every lane passes. Without sizes, with an unknown test runner, or without a test command for the lanes, the step runs the whole suite once, as before, and its log says why in one `test lanes:` line. Set `test_lanes: no` to turn lanes off.
+  - **Time limits per size.** Each file has a time limit: **Time limit per small / medium / large test file** (`test_limit_small_sec`, `test_limit_medium_sec`, `test_limit_large_sec`; defaults `60`, `300` and `900` seconds; `0` = no limit). A lane's limit is the sum over its files, and the whole lane is stopped when it runs out, so one slow file can use the time of the others. The limit is passed on as `FACTORY_TEST_SLOT_LIMIT_SEC`.
+  - **Reports.** The reports of both lanes are merged into one `test-report.json` in the run folder, and `test-times.json` is written from it. A lane that wrote no usable report adds nothing to the merged file.
+  - **Result.** A lane that fails, or runs out of its time limit, fails the step. The first failing exit code is the result. A lane that cannot start fails the step too.
 - **Tests that did not really run are never green.** A test step first checks Docker when its tests
   need it: a Testcontainers or Docker Compose dependency in a build file (up to 3 folders deep), or a
   `docker` command in `test_cmd`. If Docker does not answer, on macOS the Foundry starts Docker
@@ -6440,6 +6502,7 @@ generate a new key; only the owner can. Three calls, all admin only: `GET /api/a
   on by default, so a repository that has no such setting, including one registered before this change, counts as
   on. Off: the Foundry asks you every question on the issue. Runs get it as `$FACTORY_DECIDE_TECHNICAL` (`1` or `0`), read when a run starts or resumes. See [Questions the Foundry decides itself](#questions-the-foundry-decides-itself).
   If a run's repository is registered under two accounts and one of them is off, the run is treated as off.
+- **Bot pull requests** (a choice in the Run settings dialog, field `bot_prs`): **Ask me once** (the default), **Close them** or **Keep them**. Close closes and deletes the branches of open pull requests from dependency-update bots; Ask raises one item in **Your turn**; Keep does nothing. See [Dependency-update bot pull requests](#dependency-update-bot-pull-requests).
 - **Also push to the remote** (a checkbox in the Run settings dialog, field `pushRemote`, for a local project with a git remote only): off by default; off removes the field. It can be turned on only through the owner's **Yes, publish** (`POST /api/repos/:id/publish-remote`, see the API table); a plain settings save that turns it on is refused (409). When on, the Foundry pushes `develop` from your folder after each merge (see "Local projects"). Runs get it as `$FACTORY_LOCAL_PUSH` (`yes`).
 - **The settings are only stored and shown, with three exceptions.** Runs do not use the other settings yet: the test command still
   comes from the flow var `test_cmd` and the protected branches from `protected_branches` in `config.yaml`. The
@@ -6694,7 +6757,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/runs/:id/diff` | yes | own runs | diff | the changes of a run |
 | `GET /api/runs/:id/evidence` | yes | own runs | summary | the evidence of a run: its manifest, whether it still verifies, and the hashes of the files it names (never their content; a user: without models, policy rules, pack hashes and account ids; `policyDecisions` holds the grouped policy decisions of the run); `state` is `not_available` for a run without a manifest |
 | `GET /api/runs/:id/context` | yes | own runs | summary | the context sources of a run and the ones left out, each with a status and a next action (never source text; a user: no address, id or owners for any entry, and only kind, classification, selection and freshness for confidential and restricted sources); `state` is `absent` for a run without a bundle |
-| `GET /api/runs/:id/test-times` | yes | own runs | summary | the slowest test files (at most 10) of the run's last test step, from test-times.json, with the suite total; badly formed entries are left out and counted in `dropped`; `state` is `absent` for a run without the file |
+| `GET /api/runs/:id/test-times` | yes | own runs | summary | the slowest test files (at most 10) of the run's last test step, from test-times.json, with the suite total and, when the files were sized, `sizes`: files, tests and time per size (small, medium, large); badly formed entries are left out and counted in `dropped`; `state` is `absent` for a run without the file |
 | `GET /api/runs/:id/transcript/:n` | yes | no | log | the transcript of a step |
 | `GET /api/next` | yes | no | summary | what happens next, for all runs |
 | `GET /api/health` | yes | no | admin | server health, with the package version (`package`) |
@@ -6755,7 +6818,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/repos/:id/epics` | yes | yes | summary | the epics of your repository with counts, growth, the expected finish and what holds each up, from what the watchers saved (no call to GitHub); saves the day's forecast (an admin: any repository) |
 | `GET /api/repos/:id/epics/:issue` | yes | yes | summary | one epic of your repository: its stories in build order, chains and critical path, the series per day, the pace, the median story time and the forecast per day (an admin: any repository) |
 | `POST /api/repos/:id/safe-points/restore` | yes | yes | admin | Restore a safe point of your repository (an admin: any repository): { commit, dryRun: true } answers the titles of the changes that would be taken back, what a restore does not undo and a single-use confirmation valid for 10 minutes, and changes nothing; { commit, confirm } opens one normal change (an issue with the build label, made with the owner's own GitHub sign-in) that takes the code back to that commit with new revert commits, with tests and review; nothing is pushed directly; 409 when the confirmation is used up or does not fit, the shown points changed, the commit is not a safe point or the project has no enabled issues watcher; writes one audit line |
-| `GET /api/repos/:id/ci` | yes | yes | summary | the GitHub CI of your repository as the Foundry last read it: each watched branch with its red workflows, their bug story and when CI was last read; from the stored state, no call to GitHub (an admin: any repository) |
+| `GET /api/repos/:id/ci` | yes | yes | summary | the GitHub CI of your repository as the Foundry last read it: each watched branch with its red workflows, their bug story and when CI was last read; from the stored state, no call to GitHub (an admin: any repository); `botPrs` gives the bot pull request setting, the number of open ones and the last 10 closed by the Foundry |
 | `GET /api/repos/:id/safe-points` | yes | yes | summary | the safe points of your repository: the last 10 commits of its develop branch (gitflow) or main branch that a successful run or a release left green, newest first, with the time, the change titles and who started them; read from the run records, no call to GitHub, changes nothing (an admin: any repository) |
 | `POST /api/repos/:id/preview` | yes | yes | admin | start the develop version, or the version of a run that waits for your check (`version`, `runId`), of your repository (an admin: any repository) in a folder of its own; replaces a running one; answers 202 |
 | `GET /api/repos/:id/preview` | yes | yes | log | the state, URL, reason, version and redacted output of the preview of your repository (an admin: any repository) |
@@ -10550,6 +10613,7 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `load-sensitive-test` | fixes alone | a test file of the Foundry failed in a full run and passed on its own (major) |
 | `detector-failed` | fixes alone | a detector crashed, so its problem is not checked (the monitor needs a fix) |
 | `ci-main-red` | asks you first | a GitHub CI workflow failed twice in a row on `main` of a watched repository (major) |
+| `bot-prs` | asks you first | dependency-update bots have open pull requests on a watched repository whose Bot pull requests setting is Ask (minor) |
 
 The automatic repairs the Foundry does today:
 
@@ -10573,6 +10637,7 @@ The automatic repairs the Foundry does today:
 | `develop-kept-moving` | asks you first | when `develop` moved three times before a gitflow run could push it, the run waits for a quiet moment and tries once more; if `develop` moves again, the run stops and asks you (see "`develop` keeps moving" under Branches: gitflow) |
 | `conflict-tree-clean` | fixes alone | a gitflow run's conflict agent ended without a result, but the work tree is clean (nothing unmerged, no conflict markers, the merge committed): the run goes on to the tests (see "The conflict agent ends without a result" under Branches: gitflow) |
 | `conflict-tree-left` | asks you first | a gitflow run's conflict agent ended without a result and conflicts or conflict markers are left: the run stops, lists the files and asks you to resolve them |
+| `close-bot-pr` | fixes alone | a repository set to Close bot pull requests has an open pull request of a dependency-update bot, which is closed and its branch deleted (see [Dependency-update bot pull requests](#dependency-update-bot-pull-requests)) |
 
 **Test values after a blocked push.** Coding agents are told to use only `https://example.invalid/...`
 or clearly fake placeholders in tests. When an agent still writes a secret-shaped value into a test, the

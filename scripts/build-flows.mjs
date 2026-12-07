@@ -22,7 +22,7 @@ const swap = (text, from, to) => {
 };
 // How every test step runs the tests: in a test slot, under the silence watchdog (tools/test-env silence).
 // test-slot records the run for the run page: "full" for the whole suite (`$suite`, when the step set it), "below" for less.
-const RUN_TESTS = 'FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?';
+const RUN_TESTS = 'FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?';
 
 // A step that takes an earlier pass records that too (see TEST_RUNS_FILE in src/steps/slot-waits.ts).
 const MARK_REUSED = '[ -z "$FACTORY_TEST_SLOT_WAIT_DIR" ] || { echo reused >> "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs"; } 2>/dev/null || true';
@@ -51,6 +51,11 @@ const VAR_INFO = {
   test_slots: { label: "Parallel test runs", help: "How many test runs may run at the same time on this machine.", kind: "number", min: 0 },
   test_activity: { label: "Test activity", help: "Let Node and pytest tests record which test files start processes, run git or open a port, so those files get a bigger test size.", kind: "yes_no" },
   test_sizes: { label: "Test sizes", help: "Give each test file a size (small, medium or large) after the tests: from a test-size marker in the file, the test size rules, or its earlier times.", kind: "yes_no" },
+  test_lanes: { label: "Test lanes", help: "With test sizes on, a full test run runs its large test files in a lane of their own after the other files. The other files take no machine test slot. no: one run of the whole suite, as before.", kind: "yes_no" },
+  large_test_slots: { label: "Large test runs at once", help: "How many large-test lanes may run at the same time on this machine. 0 = no limit.", kind: "number", min: 0 },
+  test_limit_small_sec: { label: "Time limit per small test file (seconds)", help: "Seconds allowed per small test file. A lane's time limit is the sum over its files, and the whole lane is stopped at that sum (one slow file can use the time of the others). 0 = no limit.", kind: "number", min: 0, max: 86400 },
+  test_limit_medium_sec: { label: "Time limit per medium test file (seconds)", help: "Seconds allowed per medium test file. A lane's time limit is the sum over its files, and the whole lane is stopped at that sum. 0 = no limit.", kind: "number", min: 0, max: 86400 },
+  test_limit_large_sec: { label: "Time limit per large test file (seconds)", help: "Seconds allowed per large test file. A lane's time limit is the sum over its files, and the whole lane is stopped at that sum. 0 = no limit.", kind: "number", min: 0, max: 86400 },
   test_size_rules: { label: "Test size rules", help: "One rule per line: a glob and a size, for example tests/e2e/** large. A marker in the file wins over a rule.", kind: "list", separator: "line" },
   verify_timeout_min: { label: "Check time limit (minutes)", help: "How long the full tests and build of the daily check may work, in minutes. The wait for a test slot does not count. At the limit they are stopped and the pull request stays a draft. 1 to 720.", kind: "number", min: 1, max: 720 },
   reuse_test_results: { label: "Reuse test results", help: "Skip a test run when the same code was already tested.", kind: "yes_no" },
@@ -498,6 +503,8 @@ const FRESH_PLAN = [
   'fresh "$FACTORY_RAN_REVISE_GATE" || FACTORY_OUT_REVISE_GATE=""',
   'fresh "$FACTORY_RAN_REVISE_PLAN" || FACTORY_OUT_REVISE_PLAN=""',
   'fresh "$FACTORY_RAN_FORCE_SPLIT" || FACTORY_OUT_FORCE_SPLIT=""',
+  "# A rewritten split counts only when it is newer than the answer it rewrote (the forced split, the revision, the draft).",
+  'fresh "$FACTORY_RAN_SPLIT_REWRITE" && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_FORCE_SPLIT:-0}" ] && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_SPLIT_REWRITE=""',
   'fresh "$FACTORY_RAN_WAIT_FOR_STORY" || FACTORY_OUT_WAIT_FOR_STORY=""',
 ].join("\n");
 const WAITS_FOR_LINES = [
@@ -511,8 +518,8 @@ const WAITS_FOR_LINES = [
 ];
 // The plan text of this round:the revised plan when it finished as READY, else the first draft.
 const PLAN_OUT = '"${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}"';
-// The answer that carries a split: the forced split (size limit), else the revision, else the draft.
-const SPLIT_OUT = '"${FACTORY_OUT_FORCE_SPLIT:-${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}}"';
+// The answer that carries a split: the rewrite for refused checks (split_rewrite), else the forced split (size limit), else the revision, else the draft.
+const SPLIT_OUT = '"${FACTORY_OUT_SPLIT_REWRITE:-${FACTORY_OUT_FORCE_SPLIT:-${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}}}"';
 const PICK_PLAN = [
   FRESH_PLAN,
   'out="$FACTORY_OUT_PLAN"; notes=""',
@@ -737,7 +744,7 @@ const planPhase = (post, { risk = false, split = false, sized = false, reviseAbo
         "",
         "End with exactly one line: PLAN_STATUS: READY | NEEDS_INFO | NOT_CODE | TOO_BIG | WAITS_FOR",
       ].join("\n"),
-      routes: [{ if: "^PLAN_STATUS: READY\\s*$", goto: "plan_review" }, { if: "^PLAN_STATUS: WAITS_FOR\\s*$", goto: "wait_for_story" },...(split ? [{ if: "^PLAN_STATUS: TOO_BIG\\s*$", goto: "split_gate" }] : [])],
+      routes: [{ if: "^PLAN_STATUS: READY\\s*$", goto: "plan_review" }, { if: "^PLAN_STATUS: WAITS_FOR\\s*$", goto: "wait_for_story" },...(split ? [{ if: "^PLAN_STATUS: TOO_BIG\\s*$", goto: "split_check" }] : [])],
       on_success: "send_back",
     },
     {
@@ -830,7 +837,7 @@ const planPhase = (post, { risk = false, split = false, sized = false, reviseAbo
       // READY → post it; another status → send back; no status (cut off) or a failure → post the draft.
       routes: [
         { if: "^PLAN_STATUS: READY\\s*$", goto: post },
-        ...(split ? [{ if: "^PLAN_STATUS: TOO_BIG\\s*$", goto: "split_gate" }] : []),
+        ...(split ? [{ if: "^PLAN_STATUS: TOO_BIG\\s*$", goto: "split_check" }] : []),
         { if: "^PLAN_STATUS: WAITS_FOR\\s*$", goto: "wait_for_story" },
         { if: "^PLAN_STATUS: [A-Z_]+\\s*$", goto: "send_back" },
       ],
@@ -1590,6 +1597,50 @@ write("issue-plan", {
   // itself when the split is low risk (or the owner already agreed), else after /approve.
   const splitSteps = [
     {
+      id: "split_check",
+      type: "shell",
+      jump_only: true,
+      description: "Look for lines of the split that ask for an action the coding agent is refused; send the split back once to be rewritten",
+      run: [
+        FRESH_PLAN,
+        `out=$(printf '%s\\n' ${SPLIT_OUT}| sed '/^SKILL_REQUEST:/d')`,
+        "# The text is read in Node only (tools/refused-lines); it never reaches a shell command.",
+        'printf \'%s\\n\' "$out" | node "$FACTORY_TOOLS/refused-lines" check',
+        'echo "=== THE SPLIT ==="; printf \'%s\\n\' "$out"',
+      ].join("\n"),
+      routes: [{ if: "^REFUSED: [1-9]", goto: "split_rewrite" }],
+      on_success: "split_gate",
+    },
+    {
+      id: "split_rewrite",
+      type: "claude",
+      model: "claude-opus-5-5",
+      effort: "medium",
+      jump_only: true,
+      max_visits: 1,
+      max_budget_usd: 2,
+      permission_mode: "dontAsk",
+      allowed_tools: ["Read", "Glob", "Grep"],
+      description: "Rewrite the lines of the split that ask for a refused action (once; a line that still matches gets the person mark)",
+      prompt: [
+        "Below is a split of an issue into parts. Some lines of its \"Acceptance criteria\", \"Done when\" or \"Tests\" ask for an action the coding agents are refused. The lines are listed first, each with the reason.",
+        "",
+        "{{steps.split_check.output}}",
+        "",
+        "Write the whole split again, in the same format, with the same parts, titles, order and DEPENDS_ON lines. Change only those lines: write a check the agents can run (see the rules below) that still shows the same thing. If a line cannot be checked that way, keep it as it is: the Foundry marks it for a person.",
+        "",
+        ...AGENT_RULES,
+        "",
+        ...SPLIT_FORMAT.map((l) => l.replace(/^  /, "")),
+        "",
+        "Do not write a SKILL_REQUEST line.",
+        "",
+        "End with exactly one line: PLAN_STATUS: TOO_BIG",
+      ].join("\n"),
+      on_success: "split_gate",
+      on_failure: "split_gate",
+    },
+    {
       id: "split_gate",
       type: "shell",
       repo_access: true,
@@ -1597,7 +1648,7 @@ write("issue-plan", {
       description: "Low-risk split of an issue without earlier splits (or already agreed): create the issues; otherwise ask the owner",
       run: [
         FRESH_PLAN,
-        `out=$(printf '%s\\n' ${SPLIT_OUT}| sed '/^SKILL_REQUEST:/d')`,
+        `out=$(printf '%s\\n' ${SPLIT_OUT}| sed '/^SKILL_REQUEST:/d' | node "$FACTORY_TOOLS/refused-lines" mark)`,
         'printf \'%s\\n\' "$out" | grep -q "^### ISSUE [0-9]" || { echo "SPLIT: none (no parts in the answer)"; exit 0; }',
         'risk=$(printf \'%s\\n\' "$out" | sed -n \'s/^SPLIT_RISK: *\\([0-9][0-9]*\\).*/\\1/p\' | tail -1); risk=${risk:-100}',
         'limit=${FACTORY_VAR_AUTO_SPLIT_MAX_RISK:-50}; agreed=""; forced=""',
@@ -1641,7 +1692,7 @@ write("issue-plan", {
         FRESH_PLAN,
         "# Only an approve_split after the last split_gate (and an approval, not a rejection) lets create-split split a family.",
         'if [ "${FACTORY_RAN_APPROVE_SPLIT:-0}" -gt "${FACTORY_RAN_SPLIT_GATE:-0}" ] && printf \'%s\\n\' "$FACTORY_OUT_APPROVE_SPLIT" | grep -q "^approved"; then export FACTORY_SPLIT_CONFIRMED=1; fi',
-        `printf '%s\\n' ${SPLIT_OUT} | sed '/^SKILL_REQUEST:/d' | "$FACTORY_TOOLS/create-split"`,
+        `printf '%s\\n' ${SPLIT_OUT} | sed '/^SKILL_REQUEST:/d' | node "$FACTORY_TOOLS/refused-lines" mark | "$FACTORY_TOOLS/create-split"`,
       ].join("\n"),
       on_success: "end",
     },
@@ -1802,7 +1853,7 @@ write("issue-plan", {
       "Split this issue into smaller issues instead, each within the limit and buildable and testable on its",
       "own, in order. Use the plan you made (and the review notes, if any) for the parts.",
     ]),
-    routes: [{ if: "^PLAN_STATUS: TOO_BIG\\s*$", goto: "split_gate" }, { if: "^PLAN_STATUS: NEEDS_INFO\\s*$", goto: "send_back" }],
+    routes: [{ if: "^PLAN_STATUS: TOO_BIG\\s*$", goto: "split_check" }, { if: "^PLAN_STATUS: NEEDS_INFO\\s*$", goto: "send_back" }],
     on_success: "risk_gate", // it disagreed and kept the plan: continue with it
     on_failure: "risk_gate",
   };
@@ -3018,6 +3069,7 @@ write("issue-plan", {
       max_files: "15", max_code_lines: "800", delete_merged_branches: "yes", close_when_merged: "yes",
       revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", static_check_cmd: "auto", flow_check: "yes", quick_test_cmd: "", agent_quick_tests: "yes", test_slots: "2", test_silence_minutes: "20",
       test_sizes: "yes", test_activity: "yes", test_size_rules: "",
+      test_lanes: "yes", large_test_slots: "1", test_limit_small_sec: "60", test_limit_medium_sec: "300", test_limit_large_sec: "900",
       hotfix_labels: "bug", hotfix_prefix: "hotfix/",
       test_rules: "yes", test_file_budget_sec: "20", propose_testing_doc: "yes",
     },

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  appendNotices, emptyNotices, NOTICE_KEEP_MS, noticesAnswer, parseNotices, pruneNotices, refOf,
+  appendNotices, clearEndedTurns, emptyNotices, NOTICE_KEEP_MS, noticesAnswer, parseNotices, pruneNotices, refOf,
   type NoticeState, type RaisedNotice,
 } from "../src/notices.js";
 
@@ -104,5 +104,18 @@ describe("parseNotices", () => {
       expect(parseNotices(JSON.stringify(copy)), JSON.stringify(bad)).toBeUndefined();
     }
     expect(parseNotices(JSON.stringify({ ...s, version: 2 }))).toBe("newer");
+  });
+});
+
+describe("clearEndedTurns", () => {
+  it("removes only earlier turn notices of runs that succeeded; seq and floor stay", () => {
+    const st = emptyNotices(1000);
+    appendNotices(st, [raised(1), raised(2, { kind: "done" }), raised(3), raised(4, { runId: "r1", ref: refOf("x") })], 5000, same);
+    appendNotices(st, [raised(5, { runId: "r1", ref: refOf("late") })], 9000, same);
+    const { seq, floor } = st;
+    expect(clearEndedTurns(st, new Map([["r1", 7000], ["r2", 7000]]))).toBe(2);
+    expect(st.notices.map((n) => `${n.kind}:${n.runId}:${n.at}`)).toEqual(["done:r2:5000", "turn:r3:5000", "turn:r1:9000"]);
+    expect({ seq: st.seq, floor: st.floor }).toEqual({ seq, floor });
+    expect(clearEndedTurns(st, new Map())).toBe(0);
   });
 });
