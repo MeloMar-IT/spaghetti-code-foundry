@@ -489,6 +489,7 @@ Ask Foundry can read the log of one step (`step_log`) and the failing tests of a
 - **Bounded reads.** A tail reads at most 128 KB from the end; a search or a test log streams at most 4 MB and stops at the cap. A read never loads a whole log, and the window is the only text the look-up sees.
 - **Guard before cut and numbering.** Lines are made readable, private key blocks are masked over the whole window, and secrets are removed (`guard.ts`, with `help.sensitive_patterns`, and the `keepLines` option so removals keep the line numbers) before any line is cut or numbered. Lines that read like an order are held back. A window that is cut at its edge is checked with the context beside the edge, so a secret split by the cap is still removed.
 - **Fixed notes.** The tool note holds only fixed words and numbers; the search text is guarded before it is used. A line is cut to a fixed length.
+- **Load-sensitive marks (#954).** `failing_tests` also names the failing test files the Foundry marked as load-sensitive. The marks are about the Foundry's own tests, so they are added only for an administrator and only for a run in the Foundry's own repository. Only the file name and a count go to the model.
 - **Remaining risk.** The guard recognises known kinds of secret and the patterns that the administrator configured. A secret of a kind it does not know, in a log the asker may read, reaches the model and the model provider as text. Lines that an answer cites are only those the server gave it.
 
 ## Ask Foundry workspace look-ups (#972)
