@@ -108,6 +108,12 @@ describe("the profile of a team's step", () => {
     expect(t).toContain('(allow file-read* (literal "/h/d/test-slots/cap") (literal "/h/d/test-slots/workers") (literal "/h/d/test-slots/pause"))');
     expect(t).toContain('(allow file-read* (literal "/h/d/workspaces/team-a/test-slots"))');
     expect(t).not.toContain('(subpath "/h/d/test-slots")');
+    // the large lane (#1054): the folder can be listed; its slots and their lock generations can be used; nothing else beside it
+    expect(t).toContain('(allow file-read* (literal "/h/d/test-slots/large"))');
+    const rule = t.split("\n").find((l) => l.includes("/test-slots/large/slot-"));
+    const re = new RegExp(/#"(.*)"/.exec(rule ?? "")![1]!);
+    for (const ok of ["/h/d/test-slots/large/slot-1", "/h/d/test-slots/large/slot-1/pid", "/h/d/test-slots/large/slot-2.lock.3", "/h/d/test-slots/large/slot-2.lock.3/x"]) expect(re.test(ok), ok).toBe(true);
+    for (const no of ["/h/d/test-slots/large/other", "/h/d/test-slots/largeX/slot-1", "/h/d/test-slots/other/slot-1.lock.1", "/h/d/test-slots/large/slot-1.lockX"]) expect(re.test(no), no).toBe(false);
     expect(t).not.toContain("team-b");
     // after the write deny, so the slots also hold when the workspace is read-only
     const lines = t.split("\n");
@@ -123,6 +129,7 @@ describe("the profile of a team's step", () => {
       expect(s.root).toBe(join(realpathSync(join(data, "elsewhere")), "test-slots"));
       expect(s.workspace).toBe("team-a");
       expect(lstatSync(join(s.root, "workspaces", "team-a")).isDirectory()).toBe(true);
+      expect(lstatSync(join(s.root, "large")).isDirectory()).toBe(true); // the large lane's slots (#1054)
       expect(s.link.endsWith(join("workspaces", "team-a", "test-slots"))).toBe(true);
     } finally {
       rmSync(data, { recursive: true, force: true });

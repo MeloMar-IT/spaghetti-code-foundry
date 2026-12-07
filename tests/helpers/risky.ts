@@ -61,6 +61,8 @@ export function project({ runner, tests = ["a.test.js"], files = {}, config, rea
 
   const base = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(FACTORY_|VITEST)/.test(k)));
   return {
+    root,
+    bin,
     dir,
     runDir,
     slots,

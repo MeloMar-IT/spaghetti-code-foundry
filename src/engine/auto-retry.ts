@@ -86,7 +86,7 @@ export function timeLimitHandover(o: RetryAsk & { stepId: string; flow: Pick<Flo
 
 /** With too_big set: did the planner give a split (parts) or a question? */
 export function splitAnswered(routed: string | undefined, output: string): boolean {
-  if (routed === "split_gate") return /^### ISSUE [0-9]/m.test(output);
+  if (routed === "split_gate" || routed === "split_check") return /^### ISSUE [0-9]/m.test(output);
   if (routed === "send_back") return /^\*\*Q\d+\./m.test(output);
   return false;
 }

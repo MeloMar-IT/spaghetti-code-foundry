@@ -16,7 +16,10 @@ export const TEST_TIME_NAME_CHARS = 500;
 export const TEST_TIME_MAX_SECONDS = 1e9;
 
 export type TestTimeResult = "passed" | "failed" | "skipped";
-export interface TestTimeEntry { file: string; tests: number; time: number; result: TestTimeResult }
+export type TestSize = "small" | "medium" | "large";
+export const TEST_SIZES: readonly TestSize[] = ["small", "medium", "large"];
+export interface SizeTotal { files: number; tests: number; time: number }
+export interface TestTimeEntry { file: string; tests: number; time: number; result: TestTimeResult; size?: TestSize }
 export type TestTimesProblem = "not-a-file" | "too-large" | "invalid" | "version";
 
 export interface RunTestTimesView {
@@ -26,6 +29,8 @@ export interface RunTestTimesView {
   at?: string;
   source?: "junit" | "json";
   total?: { files: number; tests: number; time: number; result: TestTimeResult };
+  /** Files, tests and time per size; only when every kept file has a valid size. Worked out here, not copied. */
+  sizes?: Record<TestSize, SizeTotal>;
   slowest: TestTimeEntry[];
   /** How many badly formed entries were left out; only when there are some. */
   dropped?: number;
@@ -54,7 +59,8 @@ function entryOf(v: unknown): TestTimeEntry | undefined {
   if (typeof tests !== "number" || !Number.isSafeInteger(tests) || tests < 0) return undefined;
   if (typeof time !== "number" || !(time >= 0 && time <= TEST_TIME_MAX_SECONDS)) return undefined;
   if (!isResult(result)) return undefined;
-  return { file, tests, time: round(time), result };
+  const size = TEST_SIZES.find((x) => x === v.size);
+  return { file, tests, time: round(time), result, ...(size ? { size } : {}) };
 }
 
 /** Pure. The content of a test-times.json. `clean` is applied to each shown name before it is cut. */
@@ -79,6 +85,25 @@ export function parseTestTimes(text: string, clean: (name: string) => string = (
   }
   if (!Number.isSafeInteger(total.tests) || total.time > TEST_TIME_MAX_SECONDS) return unreadable("invalid");
   total.time = round(total.time);
+  let sizes: Record<TestSize, SizeTotal> | undefined;
+  if (entries.length > 0 && entries.every((e) => e.size)) {
+    const sums: Record<TestSize, SizeTotal> = {
+      small: { files: 0, tests: 0, time: 0 },
+      medium: { files: 0, tests: 0, time: 0 },
+      large: { files: 0, tests: 0, time: 0 },
+    };
+    for (const e of entries) {
+      if (!e.size) continue;
+      const t = sums[e.size];
+      t.files += 1;
+      t.tests += e.tests;
+      t.time += e.time;
+    }
+    if (TEST_SIZES.every((k) => Number.isSafeInteger(sums[k].tests) && sums[k].time <= TEST_TIME_MAX_SECONDS)) {
+      for (const k of TEST_SIZES) sums[k].time = round(sums[k].time);
+      sizes = sums;
+    }
+  }
   const slowest = entries
     .sort((a, b) => b.time - a.time || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0))
     .slice(0, TEST_TIMES_SHOWN)
@@ -89,6 +114,7 @@ export function parseTestTimes(text: string, clean: (name: string) => string = (
     ...(typeof at === "string" && !Number.isNaN(Date.parse(at)) ? { at } : {}),
     ...(source === "junit" || source === "json" ? { source } : {}),
     total,
+    ...(sizes ? { sizes } : {}),
     slowest,
     ...(dropped > 0 ? { dropped } : {}),
   };

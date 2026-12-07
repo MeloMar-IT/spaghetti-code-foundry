@@ -186,6 +186,7 @@ describe("next-step records, one per kind", () => {
     ["monitor_silent", {}, "Something is wrong", "Press Check now on the monitor's page under Watchers, or restart the server", "#/watchers"],
     ["monitor_needs_you", { reason: "Runs of flow x are resumed again and again." }, "Something is wrong", "Press Try again or mute the finding on the Watchers page", "#/watchers"],
     ["watcher_stale", { lastCheck: "2026-10-01T11:20:00Z", timeZone: "UTC" }, "Something is wrong", "Press Check now on the Watchers page", "#/watchers"],
+    ["home_changed", { homeSummary: "acme/app: tests changed ~/.x, 3 runs in a row", lastRun: "r9" }, "You", "Make the tests use a temporary home folder and a fake Keychain", "#/runs/r9"],
     ["running", data, "Foundry", "Nothing — it continues by itself", ISSUE],
     ["queued", {}, "Foundry", "Nothing — it continues by itself", "#/runs/r1"],
     ["checking", data, "Foundry", "Nothing — it continues by itself", ISSUE],
@@ -386,7 +387,7 @@ describe("next-step records, one per kind", () => {
   });
 
   it("has a kind in the table for every kind", () => {
-    expect(new Set(cases.map((c) => c[0])).size).toBe(33);
+    expect(new Set(cases.map((c) => c[0])).size).toBe(34);
   });
 
   it("words a late schedule run by its reason", () => {
