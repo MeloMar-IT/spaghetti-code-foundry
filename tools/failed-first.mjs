@@ -14,6 +14,9 @@
 // name can be empty (a test file that could not be loaded). Targets come from test output: each one is checked against a
 // strict pattern for its runner and single-quoted before it is part of a command.
 //
+// With `oneWorker` (the load check, tools/load-check.mjs) the command also holds the runner to one worker: other worker
+// settings are replaced. A package script with worker settings of its own gets no command: they cannot be replaced.
+//
 // A command that selects tests by path (`pytest tests/`, `vitest run src`) has those paths replaced by the failing
 // targets: appending would still run everything under them. A flag whose meaning is not known, followed by a word,
 // could take that word as its value or not, so such a command gets no focused run. The command is built by
@@ -44,7 +47,7 @@ function dedupe(list) {
 
 const JS_FILE = String.raw`[\w./@+-]+\.(?:[cm]?[jt]sx?|vue|svelte)`;
 /** vitest `FAIL  file > suite > test` and `FAIL  file [ file ]`; jest `FAIL file (1.2 s)`. A project name may come first. */
-const JS_FAIL = new RegExp(String.raw`^\s*FAIL\s+(?:\|[^|]*\|\s+)?(${JS_FILE})(?:\s+>\s+(.+?)|\s+\[[^\]]*\]|\s+\([\d.]+\s*m?s\))?\s*$`);
+export const JS_FAIL = new RegExp(String.raw`^\s*FAIL\s+(?:\|[^|]*\|\s+)?(${JS_FILE})(?:\s+>\s+(.+?)|\s+\[[^\]]*\]|\s+\([\d.]+\s*m?s\))?\s*$`);
 
 /** The failing targets a test log names: vitest, jest, pytest, go, gradle and maven lines. */
 export function targetsFromLog(text) {
@@ -142,13 +145,33 @@ export function record(marker, runDir, code, root = ".") {
 
 // ── the focused command ──
 
-/** The test command that runs only the failing targets; "" when there is no safe one. */
-export function focusedCommand(cmd, targets, { packageJson = null, exists = () => false } = {}) {
+/**
+ * The test command that runs only the failing targets; "" when there is no safe one. `oneWorker`: held to one worker.
+ * `complete`: "" also when one of the targets cannot be selected (without it, that target is left out).
+ */
+export function focusedCommand(cmd, targets, { packageJson = null, exists = () => false, oneWorker = false, complete = false, pytestSpreads = false } = {}) {
   // skipBad keeps the rules this tool always had: bad targets are dropped, flags are read as before.
-  return onlyCommand(cmd, targets, { packageJson, exists, max: MAX_TARGETS, maxChars: Infinity, skipBad: true });
+  return onlyCommand(cmd, targets, { packageJson, exists, max: MAX_TARGETS, maxChars: Infinity, skipBad: true, oneWorker, complete, pytestSpreads });
 }
 
-function readPackageJson() {
+const PYTEST_CONFIG = ["pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml"];
+// A worker setting of pytest-xdist: -n, --numprocesses, --maxprocesses or --dist (a match only ever costs a fallback to -n 0).
+const PY_SPREAD = /(?:^|[\s"'=])(?:-n(?=[\s=\d"']|$)|--numprocesses|--maxprocesses|--dist(?=[\s=]|$))/m;
+
+/** Whether pytest's configuration in `root` or PYTEST_ADDOPTS may spread the tests over worker processes. */
+export function pytestSpreads(root = ".", env = process.env) {
+  const texts = [env.PYTEST_ADDOPTS ?? ""];
+  for (const f of PYTEST_CONFIG) {
+    try {
+      texts.push(readFileSync(join(root, f), "utf8"));
+    } catch {
+      // no such file
+    }
+  }
+  return texts.some((t) => PY_SPREAD.test(t));
+}
+
+export function readPackageJson() {
   try {
     return JSON.parse(readFileSync("package.json", "utf8"));
   } catch {
@@ -156,7 +179,7 @@ function readPackageJson() {
   }
 }
 
-const isFile = (path) => {
+export const isFile = (path) => {
   try {
     return statSync(path).isFile();
   } catch {

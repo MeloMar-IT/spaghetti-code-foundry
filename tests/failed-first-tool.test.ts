@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 // @ts-expect-error -- plain JavaScript tool, no types
-import { focusedCommand, readList, record, targetsFromLog, targetsFromReports, writeList } from "../tools/failed-first.mjs";
+import { focusedCommand, pytestSpreads, readList, record, targetsFromLog, targetsFromReports, writeList } from "../tools/failed-first.mjs";
 
 type Target = { target: string; test: string };
 const fromLog = (text: string) => targetsFromLog(text) as Target[];
@@ -144,6 +144,75 @@ describe("focusedCommand", () => {
     ["./gradlew build test", JAVA], ["./gradlew test --tests Foo", JAVA], ["mvn test -Dtest=Foo", JAVA], ["mvn -q verify", JAVA], ["vitest run", JAVA],
   ])("no focused run for %s", (cmd, list) => {
     expect(run(cmd, list)).toBe("");
+  });
+
+  describe("held to one worker", () => {
+    const one = (cmd: string, list: string[], script?: string) =>
+      focusedCommand(cmd, targets(...list), { packageJson: script ? { scripts: { test: script } } : null, exists: (f: string) => files.has(f), oneWorker: true }) as string;
+    const A = "'tests/a.test.ts'", P = "'tests/test_a.py'", J = "--tests 'com.acme.A' --tests 'B'";
+
+    it.each([
+      ["vitest run", JS, `vitest run --no-file-parallelism ${A}`],
+      ["npx vitest run --reporter dot --maxWorkers=4 --minWorkers 2", JS, `npx vitest run --reporter dot --no-file-parallelism ${A}`],
+      ["vitest run --no-file-parallelism", JS, `vitest run --no-file-parallelism ${A}`],
+      ["jest --ci", JS, `jest --ci --runInBand ${A}`],
+      ["jest -w 4 -i", JS, `jest --runInBand ${A}`],
+      ["jest --maxWorkers=2 --ci",JS, `jest --ci --runInBand ${A}`],
+      ["pytest -q", PY, `pytest -q ${P}`],
+      ["pytest -n 4 -q", PY, `pytest -q -n 0 ${P}`],
+      ["pytest -n=4", PY, `pytest -n 0 ${P}`],
+      ["pytest -n4 -q", PY, `pytest -q -n 0 ${P}`],
+      ["pytest -nauto tests", PY, `pytest -n 0 ${P}`],
+      ["pytest --numprocesses=8", PY, `pytest -n 0 ${P}`],
+      ["pytest --numprocesses 8 -x", PY, `pytest -x -n 0 ${P}`],
+      ["go test -p 4 ./...", ["m/pkg"], "go test -p 1 -count=1 'm/pkg'"],
+      ["go test -p=4 -count=3 ./...", ["m/pkg"], "go test -count=3 -p 1 'm/pkg'"],
+      ["./gradlew test --max-workers=8 --parallel", JAVA, `./gradlew --max-workers=1 test ${J}`],
+      ["./gradlew test --max-workers 8", JAVA, `./gradlew --max-workers=1 test ${J}`],
+      ["mvn -T 4 test", JAVA, "mvn test -T 1 -Dtest='com.acme.A,B' -Dsurefire.failIfNoSpecifiedTests=false"],
+      ["mvn --threads=1C -DforkCount=4 -q test", JAVA, "mvn -q test -T 1 -DforkCount=1 -Dtest='com.acme.A,B' -Dsurefire.failIfNoSpecifiedTests=false"],
+    ])("%s", (cmd, list, expected) => {
+      expect(one(cmd, list)).toBe(expected);
+    });
+
+    it("a package script gets the setting, unless it has it; worker settings of its own rule it out", () => {
+      expect(one("npm test", JS, "vitest run")).toBe(`npm test -- --no-file-parallelism ${A}`);
+      expect(one("pnpm test", JS, "jest --ci")).toBe(`pnpm test --runInBand ${A}`);
+      expect(one("npm test", JS, "jest -i")).toBe(`npm test -- ${A}`);
+      expect(one("npm test", JS, "jest --maxWorkers=4")).toBe("");
+      expect(one("npm test", JS, "vitest run --maxWorkers 4")).toBe("");
+    });
+
+    it("has no command for a way of spreading tests that cannot be set to one", () => {
+      expect(one("pytest -d --tx popen", PY)).toBe("");
+    });
+
+    it("a pytest setting that spreads the tests (configuration or environment) is overridden with -n 0, even without -n", () => {
+      const cfg = (text: string) => focusedCommand("pytest -q", targets("tests/test_a.py"), { exists: (f: string) => files.has(f), oneWorker: true, pytestSpreads: true });
+      expect(cfg("")).toBe(`pytest -q -n 0 ${P}`);
+      expect(focusedCommand("pytest -n 4", targets("tests/test_a.py"), { exists: (f: string) => files.has(f), oneWorker: true, pytestSpreads: true })).toBe(`pytest -n 0 ${P}`);
+      expect(focusedCommand("pytest -q", targets("tests/test_a.py"), { exists: (f: string) => files.has(f), oneWorker: true })).toBe(`pytest -q ${P}`);
+    });
+
+    it("pytestSpreads reads the configuration files and PYTEST_ADDOPTS of a folder", () => {
+      const dir = mkdtempSync(join(tmpdir(), "pytest-spreads-"));
+      try {
+        expect(pytestSpreads(dir, {})).toBe(false);
+        expect(pytestSpreads(dir, { PYTEST_ADDOPTS: "--no-cov -q" })).toBe(false);
+        expect(pytestSpreads(dir, { PYTEST_ADDOPTS: "--numprocesses=2" })).toBe(true);
+        writeFileSync(join(dir, "pyproject.toml"), '[tool.pytest.ini_options]\naddopts = "-q -n 4"\n');
+        expect(pytestSpreads(dir, {})).toBe(true);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("with `complete`, every target must be usable", () => {
+      const list = targets("tests/a.test.ts", "tests/gone.test.ts");
+      const exists = (f: string) => files.has(f);
+      expect(focusedCommand("vitest run", list, { exists, complete: true })).toBe("");
+      expect(focusedCommand("vitest run", list, { exists })).toBe(`vitest run ${A}`);
+    });
   });
 
   it("leaves out targets that are not safe or not there", () => {
