@@ -84,6 +84,8 @@ export function lateChores(i: LateChoreInput): NextStep[] {
     // Case 2: nothing is queued.
     const status = w.status;
     if (!status?.lastTick) return undefined;
+    // It waits for the admin's decision, which has its own item (#922).
+    if (status.holds?.some((h) => h.next.kind === "decision")) return undefined;
     const today = minutesNow(zone, i.now).day;
     let slotDay = today;
     let slot = slotTime(today, at, zone);

@@ -1,3 +1,4 @@
+import type { RunRefusal } from "../governance/refusals.js";
 import { randomBytes } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
@@ -197,6 +198,8 @@ export interface RunSummary {
   toolProfile?: unknown;
   /** True for a local test (`scf run --local-test`, evals): it is not checked against `promotion.enforce` and never counts as a promoted delivery (#740). Only evals skip governance (#665). */
   localTest?: true;
+  /** Set when autonomy or a policy refused a step and the next run would be refused too (#922); gone once the run is resumed. */
+  refused?: RunRefusal;
   /** The most autonomy the run may use, worked out at the start and again on each resume (#643, #905). Absent on older runs, which read as `delivery-handoff` through `autonomyOfRun`. The engine enforces it (#644). */
   autonomy?: RunAutonomy;
   /** The id of the custom flow as `scf promote` knows it (its file name), saved so a resume checks the same id (#665). Absent: the flow's name. */

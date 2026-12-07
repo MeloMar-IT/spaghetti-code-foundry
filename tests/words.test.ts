@@ -8,8 +8,8 @@ const BANNED = ["hold", "precheck", "area lock", "jump_only"];
 const EXPLAIN = "how risky it is to create the smaller issues without you looking, 0–100";
 
 describe("glossary", () => {
-  it("has 42 distinct kinds", () => {
-    expect(new Set(KINDS).size).toBe(42);
+  it("has 43 distinct kinds", () => {
+    expect(new Set(KINDS).size).toBe(43);
   });
 
   const rows: [NextKind, WordFacts, string][] = [

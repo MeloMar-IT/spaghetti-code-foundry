@@ -164,6 +164,7 @@ export class WatcherManager {
         watchers: () => this.o.config().watchers,
         hotfixToMain: () => this.o.config().hotfix_to_main,
         peers: () => this.tracked(),
+        config: () => this.o.config(),
         afterCheck: isLocalRepoName(cfg.github_repo) ? undefined : () => this.noteRateLimit(),
         gh: this.identityOf(cfg),
         // the watcher's own copy: it removes it when it stops
