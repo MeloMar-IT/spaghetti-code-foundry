@@ -101,6 +101,7 @@ const describeVars = (vars, own = {}) => Object.fromEntries(Object.keys(vars).ma
 //                       refine-round — the architect asks the questions of a refinement round, answers one, suggests text for a draft, reviews a draft, says what a draft touches, judges its readiness, or proposes ways to split a draft (read-only)
 //   repository review — repo-review (reviews a whole repository, confirms each finding with a second agent, files the confirmed problems as stories)
 //   dependency check  — deps-weekly (lists outdated Maven, npm, Gradle, pip, Go and GitHub Actions dependencies of the develop branch and files them as stories)
+//   contract check    — contracts-nightly (runs the contract suites against the real tools and files one story per fake that differs)
 // Everything else is retired: still generated (the tests run on these flows), but not shipped.
 const RETIRED = new Set(["chore", "ci-fix", "github-auto", "github-issue", "github-pr", "jira-ticket", "linear-ticket", "pr-feedback", "issue-deliver"]);
 
@@ -125,7 +126,7 @@ ${header.lines.map((l) => `# ${l}`).join("\n")}
 `;
   // Flows that change code: one run per repository at a time. Planning / PR-only flows run in parallel.
   const { description, workspace, vars, var_info, steps: flowSteps, ...rest } = flow;
-  const coding = !["issue-plan", "daily-pr", "epic-questions", "release-daily", "release-build", "issue-gitflow", "refine-brief", "refine-round", "repo-review", "deps-weekly", "nightly-slow-tests"].includes(name);
+  const coding = !["issue-plan", "daily-pr", "epic-questions", "release-daily", "release-build", "issue-gitflow", "refine-brief", "refine-round", "repo-review", "deps-weekly", "nightly-slow-tests", "contracts-nightly"].includes(name);
   // Retired flows are no longer shipped; they stay as test material (tests/fixtures/flows) and get no var_info.
   const retired = RETIRED.has(name);
   const described = vars === undefined || retired ? {} : { var_info: describeVars(vars, var_info) };
@@ -5027,6 +5028,47 @@ write("deps-weekly", {
       repo_access: true,
       description: "File the updates as stories (patch and minor together, each major alone, security as bug); only issues and labels are written; safe to run again",
       run: 'node "$FACTORY_TOOLS/deps-weekly" file "{{run.dir}}"',
+    },
+  ],
+});
+
+// ── contracts-nightly: check the fakes of a repository against the real tools (a schedule watcher starts it every night, #1064) ──
+// clone (the repo-review clone: no way back to the remote) → check_contracts (repository code, without a token; tools/contracts-nightly
+// gives the suites their own environment) → file_stories (issues only; fails when a fake differs). No agent.
+write("contracts-nightly", {
+  title: "Check the fakes of a repository against the real tools and file one story per fake that differs",
+  lines: [
+    "scf run contracts-nightly --var github_repo=owner/name [--var develop_branch=develop]",
+    "",
+    "clone → check_contracts (tools/contracts run --side real, for the tools of the setting contracts.nightly_tools) → file_stories",
+    "A fake that differs gets one story, without labels, and fails the run; while that story is open no other one is filed.",
+    "Skipped tools, no contracts section or contracts turned off: the run ends green and says why.",
+  ],
+}, {
+  description: "Runs the contract suites of the develop branch against the real tools, and files one story for each fake that no longer matches its tool",
+  workspace: "empty",
+  defaults: { timeout_sec: 600 },
+  vars: { github_repo: "owner/repo", develop_branch: "", chore_watcher: "" },
+  var_info: {
+    develop_branch: { label: "Branch to check", help: "The branch to clone. Empty: develop, else the default branch.", kind: "text" },
+    chore_watcher: RUN_SET,
+  },
+  steps: [
+    REVIEW_CLONE,
+    {
+      id: "check_contracts",
+      type: "shell",
+      description: "Run the contract suites against the real tools with a HOME of their own and no token (only a read-only one for gh) and write contracts.json",
+      // At most 70 min for all tools after 10 min of installing; 90 min leaves room for start-up.
+      timeout_sec: 5400,
+      run: 'node "$FACTORY_TOOLS/contracts-nightly" check "{{run.dir}}"',
+    },
+    {
+      id: "file_stories",
+      type: "shell",
+      repo_access: true,
+      description: "File one story per fake that differs (none while one is open) and fail the run; without a difference, say why and end green",
+      run: 'node "$FACTORY_TOOLS/contracts-nightly" file "{{run.dir}}"',
     },
   ],
 });

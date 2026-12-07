@@ -67,7 +67,7 @@ describe("{{context.index}}", () => {
 describe("flow schema", () => {
   it("parses the built-in flows", () => {
     const shipped = readdirSync("flows").filter((f) => f.endsWith(".yaml")).map((f) => f.replace(/\.yaml$/, ""));
-    expect(shipped.sort()).toEqual(["daily-pr", "deps-weekly", "epic-questions", "issue-code-daily", "issue-gitflow", "issue-plan", "nightly-slow-tests", "refine-brief", "refine-round", "release-build", "release-daily", "repo-review", "skill-write"]);
+    expect(shipped.sort()).toEqual(["contracts-nightly", "daily-pr", "deps-weekly", "epic-questions", "issue-code-daily", "issue-gitflow", "issue-plan", "nightly-slow-tests", "refine-brief", "refine-round", "release-build", "release-daily", "repo-review", "skill-write"]);
     for (const f of shipped) {
       const flow = parseFlow(readFileSync(`flows/${f}.yaml`, "utf8"), f);
       expect(flow.name).toBe(f);
