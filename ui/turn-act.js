@@ -167,10 +167,10 @@ export function changeSection(item, detail, close) {
   const ask = () => {
     if (change.refused) return mount(box, ...head, h("div", { class: "muted" }, `The Foundry cannot run this: ${change.refused}. Do it yourself, then answer.`));
     if (!change.mine) return mount(box, ...head, h("div", { class: "muted" }, "Only the owner of this repository's watcher can run it here."));
-    const press = h("button", { onClick: async () => { const res = await call(press); if (res?.view) confirm(res.view); } }, "Run it…");
+    const press = h("button", { onClick: async () => { const res = await call(press); if (res?.view) review(res.view); } }, "Run it…");
     mount(box, ...head, press);
   };
-  const confirm = (view) => {
+  const review = (view) => {
     const go = h("button", {
       class: "danger",
       onClick: async () => {
