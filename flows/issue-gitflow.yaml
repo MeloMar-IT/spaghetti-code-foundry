@@ -679,7 +679,7 @@ steps:
       - if: "^PLAN_STATUS: WAITS_FOR\\s*$"
         goto: wait_for_story
       - if: "^PLAN_STATUS: TOO_BIG\\s*$"
-        goto: split_gate
+        goto: split_check
     on_success: send_back
     max_budget_usd: 8
   - id: plan_review
@@ -852,7 +852,7 @@ steps:
       - if: "^PLAN_STATUS: READY\\s*$"
         goto: size_gate
       - if: "^PLAN_STATUS: TOO_BIG\\s*$"
-        goto: split_gate
+        goto: split_check
       - if: "^PLAN_STATUS: WAITS_FOR\\s*$"
         goto: wait_for_story
       - if: "^PLAN_STATUS: [A-Z_]+\\s*$"
@@ -872,6 +872,8 @@ steps:
       fresh "$FACTORY_RAN_REVISE_GATE" || FACTORY_OUT_REVISE_GATE=""
       fresh "$FACTORY_RAN_REVISE_PLAN" || FACTORY_OUT_REVISE_PLAN=""
       fresh "$FACTORY_RAN_FORCE_SPLIT" || FACTORY_OUT_FORCE_SPLIT=""
+      # A rewritten split counts only when it is newer than the answer it rewrote (the forced split, the revision, the draft).
+      fresh "$FACTORY_RAN_SPLIT_REWRITE" && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_FORCE_SPLIT:-0}" ] && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_SPLIT_REWRITE=""
       fresh "$FACTORY_RAN_WAIT_FOR_STORY" || FACTORY_OUT_WAIT_FOR_STORY=""
       printf '%s\n' "${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}" | node "$FACTORY_TOOLS/waits-for"
     routes:
@@ -894,8 +896,10 @@ steps:
       fresh "$FACTORY_RAN_REVISE_GATE" || FACTORY_OUT_REVISE_GATE=""
       fresh "$FACTORY_RAN_REVISE_PLAN" || FACTORY_OUT_REVISE_PLAN=""
       fresh "$FACTORY_RAN_FORCE_SPLIT" || FACTORY_OUT_FORCE_SPLIT=""
+      # A rewritten split counts only when it is newer than the answer it rewrote (the forced split, the revision, the draft).
+      fresh "$FACTORY_RAN_SPLIT_REWRITE" && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_FORCE_SPLIT:-0}" ] && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_SPLIT_REWRITE=""
       fresh "$FACTORY_RAN_WAIT_FOR_STORY" || FACTORY_OUT_WAIT_FOR_STORY=""
-      out=$(printf '%s\n' "${FACTORY_OUT_FORCE_SPLIT:-${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}}"| sed '/^SKILL_REQUEST:/d; /^DECIDED:/d')
+      out=$(printf '%s\n' "${FACTORY_OUT_SPLIT_REWRITE:-${FACTORY_OUT_FORCE_SPLIT:-${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}}}"| sed '/^SKILL_REQUEST:/d; /^DECIDED:/d')
       status=$(printf '%s\n' "$out" | sed -n 's/^PLAN_STATUS: *\([A-Z_]*\).*/\1/p' | tail -1)
       # NEEDS_INFO: tools/decide-questions.mjs decides the technical questions, posts the one comment and records the round.
       if [ "$status" = NEEDS_INFO ]; then
@@ -929,6 +933,84 @@ steps:
       fi
       printf '%s\n' "$body"
     on_success: stop
+  - id: split_check
+    type: shell
+    jump_only: true
+    description: Look for lines of the split that ask for an action the coding agent is refused; send the split back once to be rewritten
+    run: |-
+      fresh() { [ "${1:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ]; }
+      fresh "$FACTORY_RAN_PLAN_REVIEW" || FACTORY_OUT_PLAN_REVIEW=""
+      fresh "$FACTORY_RAN_REVISE_GATE" || FACTORY_OUT_REVISE_GATE=""
+      fresh "$FACTORY_RAN_REVISE_PLAN" || FACTORY_OUT_REVISE_PLAN=""
+      fresh "$FACTORY_RAN_FORCE_SPLIT" || FACTORY_OUT_FORCE_SPLIT=""
+      # A rewritten split counts only when it is newer than the answer it rewrote (the forced split, the revision, the draft).
+      fresh "$FACTORY_RAN_SPLIT_REWRITE" && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_FORCE_SPLIT:-0}" ] && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_SPLIT_REWRITE=""
+      fresh "$FACTORY_RAN_WAIT_FOR_STORY" || FACTORY_OUT_WAIT_FOR_STORY=""
+      out=$(printf '%s\n' "${FACTORY_OUT_SPLIT_REWRITE:-${FACTORY_OUT_FORCE_SPLIT:-${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}}}"| sed '/^SKILL_REQUEST:/d')
+      # The text is read in Node only (tools/refused-lines); it never reaches a shell command.
+      printf '%s\n' "$out" | node "$FACTORY_TOOLS/refused-lines" check
+      echo "=== THE SPLIT ==="; printf '%s\n' "$out"
+    routes:
+      - if: "^REFUSED: [1-9]"
+        goto: split_rewrite
+    on_success: split_gate
+  - id: split_rewrite
+    type: claude
+    model: claude-opus-5-5
+    effort: medium
+    jump_only: true
+    max_visits: 1
+    max_budget_usd: 2
+    permission_mode: dontAsk
+    allowed_tools:
+      - Read
+      - Glob
+      - Grep
+    description: Rewrite the lines of the split that ask for a refused action (once; a line that still matches gets the person mark)
+    prompt: |-
+      Below is a split of an issue into parts. Some lines of its "Acceptance criteria", "Done when" or "Tests" ask for an action the coding agents are refused. The lines are listed first, each with the reason.
+
+      {{steps.split_check.output}}
+
+      Write the whole split again, in the same format, with the same parts, titles, order and DEPENDS_ON lines. Change only those lines: write a check the agents can run (see the rules below) that still shows the same thing. If a line cannot be checked that way, keep it as it is: the Foundry marks it for a person.
+
+      === What the coding agents may run ===
+      The steps that write the code may use only this (from their permission rules):
+      - Tools: `Read`, `Edit`, `Write`, `Glob`, `Grep`
+      - Build and test tools: `./gradlew`, `gradle`, `./mvnw`, `mvn`, `npm`, `npx`, `yarn`, `pnpm`, `pytest`, `python3 -m pytest`, `python -m pytest`, `go test`, `go build`, `go vet`, `cargo`, `make`, `git reset -q --`, `git reset HEAD --`
+      - Read-only checks: `git status`, `git diff`, `git log`, `git show`, `ls`, `find`, `grep`, `cat`, `head`, `tail`, `wc`
+      - Command sets of the code steps: `images` (the installed image tools magick, sips, cwebp, dwebp, pngquant and qlmanage -t, inside the checkout only); `project_scripts` (the repository's own build and test scripts: the build and test scripts of the root package.json, with npm, pnpm or yarn); `read_only` (read-only git and gh checks: git log, show, diff, status and rev-parse, git ls-remote origin, git branch -r, and gh run list, run view, pr view, issue view and api (GET only, only when gh is installed, and with no GitHub sign-in))
+      They may never do this:
+      - never make CPU or memory load (busy loops, stress tools, many processes at once)
+      - never start long-running background processes (servers, watchers, daemons) that outlive a command
+      - never touch the system Keychain (securityd) or saved passwords
+      - never reach the network, unless the step allows it
+      - never run `git push` (always refused)
+      Write acceptance criteria, "Done when" and "Tests" lines only for checks these steps can run within this list. Leave out a check that needs anything else (for example a test under CPU load, or one that needs the network); say instead that a person checks it.
+      === End of what the coding agents may run ===
+
+      For TOO_BIG, write the split in exactly this format so the factory can create the issues:
+        ## Split
+        ### ISSUE 1: <title>
+        DEPENDS_ON: none   (or earlier parts by number, e.g. 1 or 1, 2; or existing issues, e.g. #72)
+        <the issue text: the user story, a "### Acceptance criteria" checklist, and "### Notes for this codebase">
+        ### ISSUE 2: <title>
+        …
+      Each part must be buildable and testable on its own; together they cover every acceptance criterion
+      of this issue. Then score how risky it is to create these issues WITHOUT the owner looking (0-100):
+      0-25 a mechanical split along existing boundaries, nothing dropped or decided; 26-50 only ordering or
+      boundary choices; 51-75 some scope is deferred or reinterpreted; 76-100 the split changes what the issue
+      asks for, or needs decisions only the owner can make. Write it as the line: SPLIT_RISK: <0-100>
+      If the owner already agreed to split this issue (in the comments above), also write: SPLIT_APPROVED: yes
+      Never split on top of an earlier split: if this issue is itself a split part (a "Part N of M of #X" line) or
+      parts of the same original are still open, do not propose new parts. Re-plan it against those parts, or ask
+      (NEEDS_INFO) for the changes to them you need.
+
+      Do not write a SKILL_REQUEST line.
+
+      End with exactly one line: PLAN_STATUS: TOO_BIG
+    on_success: split_gate
+    on_failure: split_gate
   - id: split_gate
     type: shell
     repo_access: true
@@ -940,8 +1022,10 @@ steps:
       fresh "$FACTORY_RAN_REVISE_GATE" || FACTORY_OUT_REVISE_GATE=""
       fresh "$FACTORY_RAN_REVISE_PLAN" || FACTORY_OUT_REVISE_PLAN=""
       fresh "$FACTORY_RAN_FORCE_SPLIT" || FACTORY_OUT_FORCE_SPLIT=""
+      # A rewritten split counts only when it is newer than the answer it rewrote (the forced split, the revision, the draft).
+      fresh "$FACTORY_RAN_SPLIT_REWRITE" && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_FORCE_SPLIT:-0}" ] && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_SPLIT_REWRITE=""
       fresh "$FACTORY_RAN_WAIT_FOR_STORY" || FACTORY_OUT_WAIT_FOR_STORY=""
-      out=$(printf '%s\n' "${FACTORY_OUT_FORCE_SPLIT:-${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}}"| sed '/^SKILL_REQUEST:/d')
+      out=$(printf '%s\n' "${FACTORY_OUT_SPLIT_REWRITE:-${FACTORY_OUT_FORCE_SPLIT:-${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}}}"| sed '/^SKILL_REQUEST:/d' | node "$FACTORY_TOOLS/refused-lines" mark)
       printf '%s\n' "$out" | grep -q "^### ISSUE [0-9]" || { echo "SPLIT: none (no parts in the answer)"; exit 0; }
       risk=$(printf '%s\n' "$out" | sed -n 's/^SPLIT_RISK: *\([0-9][0-9]*\).*/\1/p' | tail -1); risk=${risk:-100}
       limit=${FACTORY_VAR_AUTO_SPLIT_MAX_RISK:-50}; agreed=""; forced=""
@@ -989,12 +1073,14 @@ steps:
       fresh "$FACTORY_RAN_REVISE_GATE" || FACTORY_OUT_REVISE_GATE=""
       fresh "$FACTORY_RAN_REVISE_PLAN" || FACTORY_OUT_REVISE_PLAN=""
       fresh "$FACTORY_RAN_FORCE_SPLIT" || FACTORY_OUT_FORCE_SPLIT=""
+      # A rewritten split counts only when it is newer than the answer it rewrote (the forced split, the revision, the draft).
+      fresh "$FACTORY_RAN_SPLIT_REWRITE" && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_FORCE_SPLIT:-0}" ] && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_SPLIT_REWRITE=""
       fresh "$FACTORY_RAN_WAIT_FOR_STORY" || FACTORY_OUT_WAIT_FOR_STORY=""
       # Only an approve_split after the last split_gate (and an approval, not a rejection) lets create-split split a family.
       if [ "${FACTORY_RAN_APPROVE_SPLIT:-0}" -gt "${FACTORY_RAN_SPLIT_GATE:-0}" ] && printf '%s\n' "$FACTORY_OUT_APPROVE_SPLIT" | grep -q "^approved"; then export FACTORY_SPLIT_CONFIRMED=1; fi
       # split_family_gate=split: the owner has agreed to splits of earlier splits in advance.
       [ "${FACTORY_VAR_SPLIT_FAMILY_GATE:-ask}" = split ] && export FACTORY_SPLIT_CONFIRMED=1
-      printf '%s\n' "${FACTORY_OUT_FORCE_SPLIT:-${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}}" | sed '/^SKILL_REQUEST:/d' | "$FACTORY_TOOLS/create-split"
+      printf '%s\n' "${FACTORY_OUT_SPLIT_REWRITE:-${FACTORY_OUT_FORCE_SPLIT:-${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}}}" | sed '/^SKILL_REQUEST:/d' | node "$FACTORY_TOOLS/refused-lines" mark | "$FACTORY_TOOLS/create-split"
     on_success: end
   - id: size_gate
     type: shell
@@ -1006,6 +1092,8 @@ steps:
       fresh "$FACTORY_RAN_REVISE_GATE" || FACTORY_OUT_REVISE_GATE=""
       fresh "$FACTORY_RAN_REVISE_PLAN" || FACTORY_OUT_REVISE_PLAN=""
       fresh "$FACTORY_RAN_FORCE_SPLIT" || FACTORY_OUT_FORCE_SPLIT=""
+      # A rewritten split counts only when it is newer than the answer it rewrote (the forced split, the revision, the draft).
+      fresh "$FACTORY_RAN_SPLIT_REWRITE" && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_FORCE_SPLIT:-0}" ] && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_SPLIT_REWRITE=""
       fresh "$FACTORY_RAN_WAIT_FOR_STORY" || FACTORY_OUT_WAIT_FOR_STORY=""
       out="$FACTORY_OUT_PLAN"; notes=""
       if printf '%s\n' "$FACTORY_OUT_REVISE_PLAN" | grep -q "^PLAN_STATUS: READY"; then out="$FACTORY_OUT_REVISE_PLAN"
@@ -1118,7 +1206,7 @@ steps:
       End with exactly one line: PLAN_STATUS: TOO_BIG (or PLAN_STATUS: NEEDS_INFO in the case above)
     routes:
       - if: "^PLAN_STATUS: TOO_BIG\\s*$"
-        goto: split_gate
+        goto: split_check
       - if: "^PLAN_STATUS: NEEDS_INFO\\s*$"
         goto: send_back
     on_success: risk_gate
@@ -1134,6 +1222,8 @@ steps:
       fresh "$FACTORY_RAN_REVISE_GATE" || FACTORY_OUT_REVISE_GATE=""
       fresh "$FACTORY_RAN_REVISE_PLAN" || FACTORY_OUT_REVISE_PLAN=""
       fresh "$FACTORY_RAN_FORCE_SPLIT" || FACTORY_OUT_FORCE_SPLIT=""
+      # A rewritten split counts only when it is newer than the answer it rewrote (the forced split, the revision, the draft).
+      fresh "$FACTORY_RAN_SPLIT_REWRITE" && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_FORCE_SPLIT:-0}" ] && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_SPLIT_REWRITE=""
       fresh "$FACTORY_RAN_WAIT_FOR_STORY" || FACTORY_OUT_WAIT_FOR_STORY=""
       out="$FACTORY_OUT_PLAN"; notes=""
       if printf '%s\n' "$FACTORY_OUT_REVISE_PLAN" | grep -q "^PLAN_STATUS: READY"; then out="$FACTORY_OUT_REVISE_PLAN"
@@ -1206,6 +1296,8 @@ steps:
       fresh "$FACTORY_RAN_REVISE_GATE" || FACTORY_OUT_REVISE_GATE=""
       fresh "$FACTORY_RAN_REVISE_PLAN" || FACTORY_OUT_REVISE_PLAN=""
       fresh "$FACTORY_RAN_FORCE_SPLIT" || FACTORY_OUT_FORCE_SPLIT=""
+      # A rewritten split counts only when it is newer than the answer it rewrote (the forced split, the revision, the draft).
+      fresh "$FACTORY_RAN_SPLIT_REWRITE" && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_FORCE_SPLIT:-0}" ] && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_SPLIT_REWRITE=""
       fresh "$FACTORY_RAN_WAIT_FOR_STORY" || FACTORY_OUT_WAIT_FOR_STORY=""
       plan="${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}"; printf '%s\n' "$FACTORY_OUT_REVISE_PLAN" | grep -q "^AREAS:" || plan="$FACTORY_OUT_PLAN"
       areas=$(printf '%s\n' "$plan" | sed -n 's/^AREAS: *//p' | tail -1 | tr -d '`')

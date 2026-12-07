@@ -1885,6 +1885,14 @@ Keychain, run `git push`, or reach the network unless the step allows it. So a "
 names only checks inside that list. A check that needs more (for example a test under load) is not written as a
 check; the writer says a person checks it instead.
 
+**A split is checked before its issues are made (#1086).** After the split is written, the Foundry looks at the
+"Done when", "Acceptance criteria" and "Tests" lines of each part for checks the agents are refused: busy loops
+and other CPU or memory load, `stress`, `yes > /dev/null`, `dump-keychain`, running for hours, "N times out of N
+under load". If a line matches, the split goes back to the model once (a new step, `split_rewrite`) with the
+lines and the reasons. A line that still matches is not removed: it gets the fixed ending
+`— a person checks this`, the part keeps it as written, and the comment on the split issue lists these lines
+under "For a person to check". The coding agent does not try a marked line.
+
 #### Checks to try
 
 A READY plan has a **Try it** section (`## Try it`) right after the acceptance criteria. It lists 2 to 4 things
