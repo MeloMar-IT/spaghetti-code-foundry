@@ -25,6 +25,7 @@ import { LABEL_WORDS } from "../words.js";
 import { RELEASE_BUILD_FLOW, RELEASE_BUILD_SUBMISSION_VAR, RELEASE_BUILD_VAR } from "../release/auto-build.js";
 import { effectiveVars } from "../engine/runner.js";
 import { closedDependencies, DEPS_MARK, dependencies, foundryDependsOn, openDependencies, type DoneRule } from "./deps.js";
+import { buildLabelFor } from "../monitor/report.js";
 import { dependencyCountedDone, labelCorrected, recordRepair, unreadDependencyCountedDone } from "../monitor/repair-log.js";
 import { checkReleaseTags, releaseTagOf, type ReleaseTagEvent } from "./release-tags.js";
 import { checkReleaseBuild,inOrder, mainBranchOf, readMain, releaseCheckEvery } from "./release-trigger.js";
@@ -984,10 +985,12 @@ export class Watcher {
     const lockKey = `${this.repo}#chore:${this.cfg.id}`;
     if (this.d.scheduler.isLocked(lockKey) || !this.budgetLeft() || !this.ownerBudgetLeft() || !this.projectLeftNow()) return;
     const { flow } = loadFlow(this.flowName(), this.d.repo);
+    const build = buildLabelFor((this.d.peers?.() ?? []).map((p) => p.watcher), this.repo);
     const runId = this.queue({
       kind: "run", flow, repo: this.d.repo, task: this.cfg.task ?? "",
       // chore_timezone: the day in a release tag is the watcher's day (tools/release-tag)
-      vars: { ...this.cfg.vars, github_repo: this.repo, chore_watcher: this.cfg.id, ...(choreDay ? { chore_day: choreDay } : {}), ...(this.cfg.timezone ? { chore_timezone: this.cfg.timezone } : {}) },
+      // trigger_label: the label of the repository's issues watcher, so the release gate's fix story is built (the watcher's own var wins)
+      vars: { ...(build ? { trigger_label: build } : {}), ...this.cfg.vars, github_repo: this.repo, chore_watcher: this.cfg.id, ...(choreDay ? { chore_day: choreDay } : {}), ...(this.cfg.timezone ? { chore_timezone: this.cfg.timezone } : {}) },
     }, { lockKey, source: `watcher ${this.cfg.id} schedule` });
     this.act(`scheduled chore → run ${runId}`);
   }

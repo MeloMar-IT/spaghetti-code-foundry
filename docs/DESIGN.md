@@ -1864,7 +1864,12 @@ What a watcher takes care of:
   nothing and sets `problem`. A head read happens only when nothing is held and a stop is not yet
   covered by the stored state. `FACTORY_RED_BASE` (`redBaseEnv`, at most 64,000 characters) gives the
   baseline step the state, so the gate in `tools/baseline-tests` (`known-red`) stops a held run
-  before the test command. Test names reach GitHub only after `redactText`.
+  before the test command. Test names reach GitHub only after `redactText`. The step `release_gate` of
+  `release-daily` gets the same variable (plus `problem`, the reason the watcher made no story): `tools/release-gate`
+  (`src/release/gate.ts`) holds the release while the record is red for the commit being released, or while the
+  newest completed CI run of a workflow on develop failed (`story ci-last`, `src/stories/ci-last.ts`). It files one
+  fix story per red check and commit (marker search over all issues first) and prints `FIX_STORY:` lines, which the
+  engine turns into `release-held` repair-log lines (`releaseHeldRepairs`, keyed by repo, branch, check and commit).
 
 ![The Watchers page in the Admin view (Administration → Watchers)](images/watchers.png)
 

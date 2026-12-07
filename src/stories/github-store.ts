@@ -2,6 +2,7 @@ import type { CheckRun } from "../delivery/handoff.js";
 import * as github from "../github.js";
 import { gh, ghInherit, ghJson } from "../github.js";
 import type { Comment, Issue, RestIssue, UpsertOptions, UpsertResult } from "../github.js";
+import { lastCiOf } from "./ci-last.js";
 import type { ChangeActivity, ChangeId, ChangeRef, ChangeState, GhCall, GhRunner, MergedChange, OpenChange, ReviewComment, StoryState, StoryStore, SyncStories, SyncStory } from "./store.js";
 
 const whole = (n: unknown, max = Number.MAX_SAFE_INTEGER): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 1 && n <= max;
@@ -306,6 +307,10 @@ export class GitHubStore implements StoryStore {
     branchRef(o.head);
     if (o.base) branchRef(o.base);
     return ghInherit(this.openChangeArgs(o), o.body);
+  }
+  async stepLastCi(branch: string, timeoutMs = 30_000): Promise<string> {
+    const out = await gh(["api", `repos/${this.repo}/actions/runs?branch=${encodeURIComponent(branch)}&status=completed&per_page=100`], undefined, timeoutMs);
+    return `${JSON.stringify(lastCiOf(JSON.parse(out)))}\n`;
   }
   async stepChecks(branch: string): Promise<number> {
     return ghInherit(["pr", "checks", branchRef(branch), "--repo", this.repo, "--watch", "--fail-fast", "--interval", "20"]);
