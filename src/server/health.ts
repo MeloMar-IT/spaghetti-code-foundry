@@ -1,3 +1,4 @@
+import { backupStatus, type BackupStatus } from "../data/backup-state.js";
 import type { RunSummary } from "../engine/state.js";
 import { AGENTS } from "../flow/schema.js";
 import { briefFailure, FAILURE_SHOWN_MS, LIMIT_SHOWN_MS, nextStep, type NextStep } from "../next-step.js";
@@ -40,6 +41,8 @@ export interface Health {
   supervisor?: SupervisorView;
   /** The findings of the monitor: how many are open and how many are stored. Absent when none is stored. A count only, never a name. */
   monitorFindings?: { open: number; total: number; /** The findings file cannot be read. */ unreadable?: true };
+  /** The scheduled backups and their restore drill (#1045); absent while no backup folder is set. */
+  backup?: BackupStatus;
   /** "An update is waiting" or why self-update does nothing. Not a problem: it does not change `ok`. */
   update?: UpdateView["update"];
   /** What self-update knows and does, in fields (#1009). The `runs` of a tested update are the active runs it waits for. */
@@ -227,6 +230,7 @@ export function health(ctx: ApiContext, now = new Date()): Health {
   const status = self?.status;
   const selfUpdate = status?.stage?.kind === "tested" ? { ...status, stage: { ...status.stage, runs: q.active.map((a) => a.runId) } } : status;
   const monitorFindings = findingsCount(cfg.monitor.report_to);
+  const backup = backupStatus(process.env.FACTORY_HOME ?? FACTORY_HOME, cfg.backup);
   const governorChanges = changesToday(join(process.env.FACTORY_HOME ?? FACTORY_HOME, "governor"), now);
   const pkg = packageVersion();
   return {
@@ -240,6 +244,7 @@ export function health(ctx: ApiContext, now = new Date()): Health {
     ...(pluginAll.length ? { pluginProblems: pluginAll.slice(0, MAX_PLUGIN_PROBLEMS) } : {}),
     ...(services.length ? { services } : {}),
     ...(monitorFindings ? { monitorFindings } : {}),
+    ...(backup ? { backup } : {}),
     ...(governorChanges > 0 ? { governor: { changesToday: governorChanges } } : {}),
     ...(self?.version ? { version: self.version } : {}),
     ...(ctx.supervisor ? { supervisor: ctx.supervisor } : {}),

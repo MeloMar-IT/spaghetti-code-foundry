@@ -71,6 +71,7 @@ export const CATALOGUE_REDO: Readonly<Record<string, RedoId | null>> = {
   "other-install.json": null,
   "handover.json": null,
   "heartbeat.json": null,
+  "backup-state.json": null,
   "restart-guard.json": null,
   "restart-intent.json": null,
   "self-update.json": null,
