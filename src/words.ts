@@ -4,6 +4,8 @@ import type { NextKind } from "./next-step.js";
 export interface WordFacts {
   /** `monitor_needs_you`: the finding asks first and waits for an approval. */
   ask?: boolean;
+  /** `monitor_needs_you`: a story for a gap of a postmortem was filed without the build label. */
+  gap?: boolean;
   /** Label of the schedule watcher's release, e.g. "17:00" (a release without a pull request). */
   releaseAt?: string;
   /** Issue numbers a dependency waits for; "owner/name#12" for an issue of another repository. */
@@ -180,8 +182,10 @@ const GLOSSARY: Record<NextKind, Words> = {
   monitor_stopped: { status: "bug stories stopped", help: "The monitor stopped making bug stories, because many new problems appeared at once or its fixes kept failing. Look at what went wrong, then switch bug stories on again on the Watchers page." },
   monitor_silent: { status: "monitor not running", help: "The monitor is off or has not finished a check for 2 hours. Self-repair, SLO checks and CI watching do not run until it works again." },
   monitor_needs_you: {
-    status: (f) => (f.ask ? "waiting for you — approve a change" : "waiting for you — two fixes did not work"),
-    help: (f) => f.ask
+    status: (f) => (f.gap ? "waiting for you — a story for a gap" : f.ask ? "waiting for you — approve a change" : "waiting for you — two fixes did not work"),
+    help: (f) => f.gap
+      ? "A postmortem showed a gap and the Foundry filed a story for it, but the autonomy level of the repository does not let it be built. Add the build label to the story to have it built, or raise the level."
+      : f.ask
       ? "The monitor found a problem it does not fix alone. Read the change it would make, then press Approve to make the bug story, or mute the finding on the Watchers page."
       : "The monitor made two bug stories for this problem and it is still there, so it makes no third. Press Try again to let it try once more, or mute the finding, on the Watchers page.",
   },

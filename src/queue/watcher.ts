@@ -25,7 +25,7 @@ import { LABEL_WORDS } from "../words.js";
 import { RELEASE_BUILD_FLOW, RELEASE_BUILD_SUBMISSION_VAR, RELEASE_BUILD_VAR } from "../release/auto-build.js";
 import { effectiveVars } from "../engine/runner.js";
 import { closedDependencies, DEPS_MARK, dependencies, foundryDependsOn, openDependencies, type DoneRule } from "./deps.js";
-import { buildLabelFor } from "../monitor/report.js";
+import { buildLabelFor } from "../monitor/build-label.js";
 import { dependencyCountedDone, labelCorrected, recordRepair, unreadDependencyCountedDone } from "../monitor/repair-log.js";
 import { checkReleaseTags, releaseTagOf, type ReleaseTagEvent } from "./release-tags.js";
 import { checkReleaseBuild,inOrder, mainBranchOf, readMain, releaseCheckEvery } from "./release-trigger.js";

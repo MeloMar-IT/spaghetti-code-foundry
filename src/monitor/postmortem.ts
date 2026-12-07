@@ -91,6 +91,9 @@ const KINDS: Record<IncidentKind, Kind> = {
   },
 };
 
+export const kindTitle = (kind: IncidentKind): string => KINDS[kind].title;
+export const dateOfStart = (i: Pick<Incident, "start">): string => dateOf(i);
+
 const stamp = (at: string): string => new Date(Date.parse(at)).toISOString().slice(0, 16).replace("T", " ");
 const value = (v: string | undefined): string => (v === undefined ? LEFT_OUT : `\`${v.replace(/`/g, "'")}\``);
 
