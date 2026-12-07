@@ -312,7 +312,7 @@ export function judge(marker, runDir, cmd, o = {}) {
   }
   // pytest names the tests that passed only with -rA: that shows every file ran
   if (targets.every((t) => t.endsWith(".py"))) command += " -rA";
-  return { ok: true, command, targets };
+  return { ok: true, command, targets, failures: failures.map(({ target, test }) => ({ target, test })) };
 }
 
 // ── the run alone ──
@@ -462,6 +462,7 @@ async function main() {
       return;
     }
     writeFileSync(join(a[1], TARGETS), JSON.stringify(r.targets));
+    writeFileSync(join(a[1], "load-failures.json"), JSON.stringify(r.failures)); // read by tools/quarantine.mjs
     process.stdout.write(`${r.command}\n`);
   } else if (mode === "snapshot" && a.length === 1) snapshot(a[0]);
   else if (mode === "alone" && a.length === 4 && /^\d+$/.test(a[3])) {

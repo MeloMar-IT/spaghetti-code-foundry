@@ -5446,6 +5446,26 @@ flowchart LR
     the run alone. A mix of timeouts and assertion failures goes to the fix step as before. A runner
     without a per-file run, or one that cannot be limited to one worker, says so in the step log and
     the step goes on as before.
+  - **Quarantine for tests that fail only on load (#1006).** A test that timed out and passed alone in
+    3 runs in a row is quarantined (flow `issue-gitflow`). A run where the whole suite passed at once,
+    or where the test failed alone too, starts the count again. The watcher files one repair story
+    (without labels; add your watcher's label to have it built). From then on the test still runs and its
+    failure is shown, but the story's own test steps (the tests before the change, and after coding,
+    review and fixes) go on when every failure is a quarantined test and those files pass alone. The
+    step says `PASSED except quarantined tests`. A quarantined test that fails alone too, or fails by
+    anything other than a timeout, still blocks.
+    - **The develop gate does not change.** The tests on the merge with `develop` (and, for a hotfix,
+      on `main`) count quarantined tests, so nothing is pushed without a full pass.
+    - **End.** When the repair story is closed or its run pushed to `develop`, or after 14 days.
+    - **Settings.** `quarantine_max` ("Quarantined tests at most", default 5 per repository, `0` is
+      off) and `quarantine_protected` ("Never quarantine"): a test whose path, class or package holds
+      one of these words is never quarantined. The default covers security, sign-in, delivery and
+      merge.
+    - **Where you see it.** The step log, and **Quarantined tests** in the daily digest.
+    - **When it does not apply.** The runner must be one the busy-machine check supports. It is also
+      not applied when the failed run may have left tests out (silence stop, a command that stops at
+      the first failure, skipped Maven modules, a multi-project Gradle build without `--continue`),
+      without a watcher (no repair story, so nothing is excused), and in `issue-code-daily`.
 - **A wait for a slot does not use up a step's time limit.** While a step waits for a test slot, its
   time limit stops: the wait is moved back, at most `FACTORY_TEST_SLOT_WAIT_SEC` seconds (default
   `5400`, 90 minutes). A step never runs longer than its limit plus that bound, so a step that waits
