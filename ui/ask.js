@@ -2,7 +2,7 @@ import { api as realApi } from "./api.js";
 import { confirmDialog, mount, tabStops, trapTarget } from "./dom.js";
 import {
   CONSEQUENCES, MAX_READ_FAILURES, PAUSED_WORDS, QUESTION_MAX, REASON_WORDS, announce, closesOn, contextFor, controlsFor, NOT_STORED_NOTE, reviewTextFor, STEP_TEXT, stepChoices,explainActionError, explainAskError, explainOfferError, feedbackPlan, historyRows, isPausedError, isWaiting, lastOf,
-  offerTarget, outcomeOf, planKey, previewDanger, previewRows, pollDelay, restorePick, sendPlan, solveOffered, staleGuard, suggestionsFor, textAsk, threadOf, voteNote, waitNote, whereOf,
+  offerTarget, outcomeOf, planKey, checkAsk, CHECK_TEXT, CHECK_FAILED_TEXT, previewDanger, previewRows, pollDelay, restorePick, sendPlan, solveOffered, staleGuard, suggestionsFor, textAsk, threadOf, voteNote, waitNote, whereOf,
 } from "./ask-model.js";
 import { actionNodes, askButton, askFrame, entryNode, handoffDialog, historyNodes, rateNodes, reviewDialog, stepDialog, suggestionNodes, textDialog } from "./ask-view.js";
 import { ASK_OPEN_EVENT, isConversationId, offersOf, recordsOf, wishOf } from "./ask-handoff.js";
@@ -315,7 +315,7 @@ export function createAsk(role, {
       if (!current()) { if (prep.token) await dropToken(id, prep.token); return false; }
       // an action that takes a step or a text: the person gives it, and a second preview shows the exact effect
       let picked = {};
-      if (!prep.token) {
+      if (!prep.token && !checkAsk(prep)) {
         const asks = textAsk(prep);
         const steps = asks ? [] : stepChoices(prep);
         const answer = asks ? await textPicker(asks) : steps.length ? await stepPicker({ ...STEP_TEXT, steps }) : null;
@@ -324,8 +324,26 @@ export function createAsk(role, {
         picked = asks ? { text: answer } : { step: answer };
         prep = null;
         const again = await act(async () => { prep = await api.prepareHelpAction(id, { message, index, ...picked }); }, () => draw(), explainActionError);
-        if (!again || !prep?.token) return false;
-        if (!current()) { await dropToken(id, prep.token); return false; }
+        if (!again || !prep || (!prep.token && !checkAsk(prep))) return false;
+        if (!current()) { if (prep.token) await dropToken(id, prep.token); return false; }
+      }
+      // a workspace fix: the person sees the commands, asks for the dry check, and then sees what they change
+      const shown = checkAsk(prep);
+      if (shown) {
+        const go = await review({ ...CHECK_TEXT, rows: previewRows(prep.preview), danger: previewDanger(prep.preview) });
+        if (!current()) return false;
+        if (!go) { draw(); say("Nothing was changed."); return false; }
+        if (prep.preview.step) picked = { step: prep.preview.step };
+        prep = null;
+        say("Checking the commands on a copy. This can take some minutes.");
+        const checked = await act(async () => { prep = await api.prepareHelpAction(id, { message, index, ...picked, shown }); }, () => draw(), explainActionError);
+        if (!checked || !prep) return false;
+        if (!current()) { if (prep.token) await dropToken(id, prep.token); return false; }
+        if (!prep.token) {
+          await review({ ...CHECK_FAILED_TEXT, rows: previewRows(prep.preview), danger: previewDanger(prep.preview) });
+          if (current()) { draw(); say("Nothing was changed."); }
+          return false;
+        }
       }
       const yes = await review({ ...reviewTextFor(prep.preview), rows: previewRows(prep.preview), danger: previewDanger(prep.preview) });
       if (!yes || !current()) {
