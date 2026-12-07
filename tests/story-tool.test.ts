@@ -132,6 +132,33 @@ describe("tools/story refuses bad input before gh runs", () => {
   });
 });
 
+describe("tools/story ci-last", () => {
+  const sha = "a".repeat(40);
+  const runs = JSON.stringify({ total_count: 1, workflow_runs: [{ workflow_id: 7, name: "CI", status: "completed", conclusion: "failure", head_sha: sha, created_at: "2026-01-02T00:00:00Z", html_url: "https://github.com/o/r/actions/runs/9" }] });
+
+  it("prints the newest completed run of each workflow as JSON", () => {
+    const r = run(["ci-last", "--branch", "develop"], { env: { FAKE_GH_CI_RUNS: runs } });
+    expect(r.status, r.stderr).toBe(0);
+    expect(JSON.parse(r.stdout)).toEqual({ state: "red", runs: [{ workflow: "CI", conclusion: "failure", sha, url: "https://github.com/o/r/actions/runs/9", at: "2026-01-02T00:00:00.000Z" }] });
+    expect(ghLog()).toContain("gh api repos/o/r/actions/runs?branch=develop&status=completed&per_page=100");
+  });
+
+  it("says none when there are no runs", () => {
+    expect(JSON.parse(run(["ci-last", "--branch", "develop"]).stdout)).toEqual({ state: "none", runs: [] });
+  });
+
+  it("needs --branch, refuses a local project before any call, and fails when gh fails", () => {
+    expect(run(["ci-last"]).status).toBe(1);
+    const local = run(["ci-last", "--branch", "develop"], { env: { FACTORY_VAR_GITHUB_REPO: "local:app-0123abcd" } });
+    expect(local.status).toBe(1);
+    expect(local.stderr).toContain("CI is not available for a local project");
+    expect(ghLog()).toBe("");
+    const bad = run(["ci-last", "--branch", "develop"], { env: { FAKE_GH_FAIL_API: "ci" } });
+    expect(bad.status).toBe(1);
+    expect(bad.stdout).toBe("");
+  });
+});
+
 describe("tools/story environment", () => {
   it("an empty FACTORY_GH_BIN means gh on the PATH", () => {
     const bin = join(tmp, "bin");
