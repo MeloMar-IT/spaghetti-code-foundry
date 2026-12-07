@@ -7071,10 +7071,10 @@ The last line of the output is one of these, with the exit code in brackets:
 **In the story flows.** `issue-gitflow` and `issue-code-daily` run the check as the step `risky_check`, after
 the code reviews and before `docs`. Where it goes next:
 
-- `RISKY: none` goes on to `docs`.
+- `RISKY: none` goes on to `docs` (through `risky_approve`, which records the approval).
 - `RISKY: ok` goes to `reliability_review`: a read-only Codex review that holds the checks of the reliability
   skill (`skills/reliability-checklist/REVIEW.md`). Only `VERDICT: APPROVE` with no `[high]` or `[medium]`
-  finding passes, and then the story goes on to `docs`.
+  finding passes, and then the story goes on to `risky_approve` and `docs`.
 - `RISKY: missing`, or a blocking finding, starts a fix round: `fix_chain` (a chain test has no proof) or
   `address_reliability` (the review found problems). After it the full tests and static checks run
   (`run_tests_3`, `fix_tests_3`), and then `risky_check` runs again. A fix never goes straight back to the check.
@@ -7085,7 +7085,40 @@ A story gets at most two fix rounds, chain rounds and review rounds together. A 
 with `risky_round exceeded max_visits (2)`. The coder is told never to remove an area, a path or a chain
 test, and never to disable, skip, rename or weaken a chain test; the check reads the config at the story's
 base too, so removing one does not help. The check uses the default deadline unless the flow sets
-`FACTORY_RISKY_CHECK_SEC`. Fixes after `docs` and while merging are not covered yet.
+`FACTORY_RISKY_CHECK_SEC`.
+
+**Code that changes after the approval.** When the chain tests and the reliability review pass, the step
+`risky_approve` records the code of the working tree as approved (`risky-approval.json` in the run folder;
+`tools/risky-approval.mjs`). A file of documentation (`docs/`, `*.md`, `*.mdx`, `*.rst`, `*.adoc`, `*.txt`,
+licence files) is not code, so a change to documentation only never makes the approval out of date, unless a
+risky path names that file. Any other change does, and nothing is committed or pushed until the check and the
+review have run again on the revised change. Only a story that touches a risky path is held:
+
+- **Before the commit** (for example `fix_fixed_tests`): `commit` compares the code with the approval. If it
+  changed, `commit` stops, `risky_check` and `reliability_review` run again (the fix rounds that are left), and
+  `risky_approve` goes back to `final_guard`.
+- **After the merge with develop** (`issue-gitflow`): the repair steps note the code files they changed in
+  `risky-stale` in the run folder: `finish_merge` and `check_merge` (the files that were in conflict, listed by
+  `merge_develop` in `merge-conflicts`) and `commit_develop_fix` (the files of the fix). Documentation in the
+  list does not count. When `test_develop` has passed, `risky_gate_develop` looks at the list and at the
+  approval. If a repair is waiting, the merge result is carried onto the feature branch, develop is given up
+  (so the review does not hold the merge turn), and `risky_check` and `reliability_review` run again there.
+  `risky_approve` then goes back to `merge_develop`, and the merge is tested again.
+- **Hotfix, merge of main into develop** (`resolve_back`, `finish_back`, `check_merge_back`, `fix_back`,
+  `commit_back_fix`): this run holds develop from the merge to the push, so nothing is fixed there.
+  `risky_gate_back` sends a repaired merge to `risky_check_back` (a deadline of 1800 s unless
+  `FACTORY_RISKY_CHECK_SEC` is set) and `reliability_review_back`. If both pass, `push_back` goes on. A failed
+  chain test, a blocking finding, no proof or a failed review goes to `risky_back_stop`: develop is not pushed
+  and stays without the fix, which is already on main (the same way as any merge that cannot be finished).
+
+The fix rounds are the run's: two in all (`risky_round`), also for a recheck. A recheck that needs a third round
+fails the run, with the work kept on the feature branch (the commit is not made, develop is not pushed).
+`risky_check` and `reliability_review` can run six times in a run (three for the story, three for rechecks).
+
+`push_develop` and `push_back` check the approval themselves, so a run that was resumed at that step is held too:
+`push_develop` refuses a risky change with no approval, or with a repair waiting, and says to resume at
+`merge_develop`; `push_back` leaves develop behind when a repair is waiting. A project in which `risky_paths`
+or the config cannot be read fails the check (`cannot-check`) and publishes nothing.
 
 ### Automatic skills
 

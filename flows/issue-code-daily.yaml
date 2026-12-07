@@ -936,7 +936,7 @@ steps:
   - id: risky_check
     type: shell
     timeout_sec: 7500
-    max_visits: 3
+    max_visits: 6
     description: "Risky areas: runs the chain tests of the areas the story touches and keeps proof (RISKY: none, ok or missing); no verdict fails the run"
     run: |-
       cmd="$FACTORY_VAR_TEST_CMD"
@@ -953,6 +953,8 @@ steps:
     routes:
       - if: "^RISKY: ok\\s*$"
         goto: reliability_review
+      - if: "^RISKY: none\\s*$"
+        goto: risky_approve
       - if: "^RISKY: missing\\s*$"
         goto: risky_round
     on_success: docs
@@ -980,7 +982,7 @@ steps:
       - Glob
       - Grep
     jump_only: true
-    max_visits: 3
+    max_visits: 6
     prompt: |-
       Reliability review. Another AI implemented the GitHub issue below; the change touches risky areas of this repository
       (the risky check below names them and the chain tests that ran). Its changes are
@@ -1020,7 +1022,7 @@ steps:
       - if: ^\s*(?:[-*]\s+|\d+[.)]\s+)?(?:\*\*)?\[(?:[Hh][Ii][Gg][Hh]|[Mm][Ee][Dd][Ii][Uu][Mm])\]
         goto: risky_round
       - if: "^VERDICT: APPROVE\\s*$"
-        goto: docs
+        goto: risky_approve
     on_success: risky_round
   - id: fix_chain
     type: claude
@@ -1253,6 +1255,19 @@ steps:
       - images
       - project_scripts
       - read_only
+  - id: risky_approve
+    type: shell
+    jump_only: true
+    max_visits: 8
+    description: "The chain tests and the reliability review passed: record this code as approved, and go back to where a recheck came from"
+    run: |-
+      node "$FACTORY_TOOLS/risky-approval.mjs" approve "{{run.dir}}" || { echo "risky approval: the approval could not be recorded — the run stops here"; exit 1; }
+      next=$(cat "{{run.dir}}/risky-return" 2>/dev/null); rm -f "{{run.dir}}/risky-return"
+      case "$next" in final_guard|merge_develop|push_back) echo "NEXT: $next" ;; *) echo "NEXT: docs" ;; esac
+    routes:
+      - if: "^NEXT: final_guard\\s*$"
+        goto: final_guard
+    on_success: docs
   - id: docs
     type: claude
     prompt: |-
@@ -1272,6 +1287,7 @@ steps:
     max_visits: 2
   - id: final_guard
     type: shell
+    max_visits: 8
     description: "Same checks as guard, plus: required docs were updated"
     run: |-
       git add -A -N >/dev/null 2>&1 || true
@@ -1302,6 +1318,7 @@ steps:
   - id: fixed_tests
     type: shell
     jump_only: true
+    max_visits: 8
     timeout_sec: 7200
     description: "A story that fixes failing tests: the named tests pass now and every test that passed before still passes"
     run: |-
@@ -1457,9 +1474,18 @@ steps:
     repo_access: true
     run: |-
       git add -A
+      out=$(node "$FACTORY_TOOLS/risky-approval.mjs" check "{{run.dir}}" tree); code=$?; printf '%s\n' "$out"
+      case "$code" in
+        0) ;;
+        1) echo "final_guard" > "{{run.dir}}/risky-return"; echo "RISKY_RECHECK: the code changed after the reliability approval — the chain tests and the reliability review run again"; exit 0 ;;
+        *) echo "risky approval: it could not be checked — nothing is committed or pushed, and the work is kept"; exit 1 ;;
+      esac
       title=$(node "$FACTORY_TOOLS/story" title 2>/dev/null)
       git commit -q -m "Resolve #$FACTORY_VAR_ISSUE: $title" -m "Written by Claude, reviewed by Codex, tests passing. Spaghetti Code Foundry run $FACTORY_RUN_ID"
       git log --oneline -1
+    routes:
+      - if: "^RISKY_RECHECK:"
+        goto: risky_check
   - id: push
     type: shell
     repo_access: true

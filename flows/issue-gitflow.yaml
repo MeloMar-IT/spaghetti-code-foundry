@@ -2174,7 +2174,7 @@ steps:
   - id: risky_check
     type: shell
     timeout_sec: 7500
-    max_visits: 3
+    max_visits: 6
     description: "Risky areas: runs the chain tests of the areas the story touches and keeps proof (RISKY: none, ok or missing); no verdict fails the run"
     run: |-
       cmd="$FACTORY_VAR_TEST_CMD"
@@ -2191,6 +2191,8 @@ steps:
     routes:
       - if: "^RISKY: ok\\s*$"
         goto: reliability_review
+      - if: "^RISKY: none\\s*$"
+        goto: risky_approve
       - if: "^RISKY: missing\\s*$"
         goto: risky_round
     on_success: docs
@@ -2218,7 +2220,7 @@ steps:
       - Glob
       - Grep
     jump_only: true
-    max_visits: 3
+    max_visits: 6
     prompt: |-
       Reliability review. Another AI implemented the GitHub issue below; the change touches risky areas of this repository
       (the risky check below names them and the chain tests that ran). Its changes are
@@ -2260,7 +2262,7 @@ steps:
       - if: ^\s*(?:[-*]\s+|\d+[.)]\s+)?(?:\*\*)?\[(?:[Hh][Ii][Gg][Hh]|[Mm][Ee][Dd][Ii][Uu][Mm])\]
         goto: risky_round
       - if: "^VERDICT: APPROVE\\s*$"
-        goto: docs
+        goto: risky_approve
     on_success: risky_round
   - id: fix_chain
     type: claude
@@ -2514,6 +2516,23 @@ steps:
       - images
       - project_scripts
       - read_only
+  - id: risky_approve
+    type: shell
+    jump_only: true
+    max_visits: 8
+    description: "The chain tests and the reliability review passed: record this code as approved, and go back to where a recheck came from"
+    run: |-
+      node "$FACTORY_TOOLS/risky-approval.mjs" approve "{{run.dir}}" || { echo "risky approval: the approval could not be recorded — the run stops here"; exit 1; }
+      next=$(cat "{{run.dir}}/risky-return" 2>/dev/null); rm -f "{{run.dir}}/risky-return"
+      case "$next" in final_guard|merge_develop|push_back) echo "NEXT: $next" ;; *) echo "NEXT: docs" ;; esac
+    routes:
+      - if: "^NEXT: final_guard\\s*$"
+        goto: final_guard
+      - if: "^NEXT: merge_develop\\s*$"
+        goto: merge_develop
+      - if: "^NEXT: push_back\\s*$"
+        goto: push_back
+    on_success: docs
   - id: docs
     type: claude
     prompt: |-
@@ -2533,6 +2552,7 @@ steps:
     max_visits: 2
   - id: final_guard
     type: shell
+    max_visits: 8
     description: "Same checks as guard, plus: required docs were updated"
     run: |-
       git add -A -N >/dev/null 2>&1 || true
@@ -2563,6 +2583,7 @@ steps:
   - id: fixed_tests
     type: shell
     jump_only: true
+    max_visits: 8
     timeout_sec: 7200
     description: "A story that fixes failing tests: the named tests pass now and every test that passed before still passes"
     run: |-
@@ -2741,9 +2762,18 @@ steps:
     repo_access: true
     run: |-
       git add -A
+      out=$(node "$FACTORY_TOOLS/risky-approval.mjs" check "{{run.dir}}" tree); code=$?; printf '%s\n' "$out"
+      case "$code" in
+        0) ;;
+        1) echo "final_guard" > "{{run.dir}}/risky-return"; echo "RISKY_RECHECK: the code changed after the reliability approval — the chain tests and the reliability review run again"; exit 0 ;;
+        *) echo "risky approval: it could not be checked — nothing is committed or pushed, and the work is kept"; exit 1 ;;
+      esac
       title=$(node "$FACTORY_TOOLS/story" title 2>/dev/null)
       git commit -q -m "Resolve #$FACTORY_VAR_ISSUE: $title" -m "Written by Claude, reviewed by Codex, tests passing. Spaghetti Code Foundry run $FACTORY_RUN_ID"
       git log --oneline -1
+    routes:
+      - if: "^RISKY_RECHECK:"
+        goto: risky_check
   - id: push_feature
     type: shell
     repo_access: true
@@ -2870,7 +2900,7 @@ steps:
     run: |-
       loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes ;; esac
       # A new merge is never pushed on the strength of an earlier test.
-      rm -f "{{run.dir}}/develop-tested"
+      rm -f "{{run.dir}}/develop-tested" "{{run.dir}}/merge-conflicts"
       "$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 28000 >/dev/null || { echo "develop stayed locked for 8 hours — another run holds the merge turn and does not finish; look at that run"; exit 1; }
       dev="$FACTORY_VAR_DEVELOP_BRANCH"; f=$(git rev-parse --abbrev-ref HEAD); [ "$f" = "$dev" ] && f=$(cat "{{run.dir}}/feature-branch")
       echo "$f" > "{{run.dir}}/feature-branch"
@@ -2887,6 +2917,8 @@ steps:
       title=$(node "$FACTORY_TOOLS/story" title 2>/dev/null)
       if git merge --no-ff --no-edit -m "Merge #$FACTORY_VAR_ISSUE: $title ($f)" "$f" >/dev/null 2>&1; then echo "MERGED: $f into $dev"; exit 0; fi
       if [ -z "$(git diff --name-only --diff-filter=U)" ]; then echo "the merge failed without conflicts:"; git status --short | head -20; exit 2; fi
+      # The files in conflict: when the agent resolves them, the repair is code that the reliability approval did not see.
+      git diff -z --name-only --diff-filter=U | tr '\0' '\n' > "{{run.dir}}/merge-conflicts"
       echo "CONFLICTS merging $f into $dev:"; git diff --name-only --diff-filter=U; echo "CONFLICTS"; exit 0
     routes:
       - if: ^CONFLICTS\s*$
@@ -2940,6 +2972,7 @@ steps:
       left=$(git diff --name-only --diff-filter=U); [ -z "$left" ] || { echo "still unresolved:"; echo "$left"; exit 1; }
       markers=""; for f in $(git diff --cached --name-only); do [ -f "$f" ] && grep -qE "^(<<<<<<< |>>>>>>> )" "$f" && markers="$markers $f"; done
       [ -z "$markers" ] || { echo "conflict markers left in:$markers"; exit 1; }
+      node "$FACTORY_TOOLS/risky-approval.mjs" mark-stale "{{run.dir}}" conflicts || { echo "cannot note the repair for the reliability check"; exit 1; }
       git commit -q --no-edit && echo "merge committed after resolving conflicts" && : > "{{run.dir}}/static-due"
     on_success: test_develop
     on_failure: resolve_conflicts
@@ -2981,6 +3014,7 @@ steps:
       fi
       [ "$pending" = yes ] || git merge-base --is-ancestor "$m" HEAD || stop "no merge is pending, and $m is not in $dev" "no merge to check"
       # Every successful path schedules the static checks, and the note is written before the commit: a cut-off here is repeated.
+      node "$FACTORY_TOOLS/risky-approval.mjs" mark-stale "{{run.dir}}" conflicts || stop "cannot note the repair for the reliability check" "state not written"
       : > "{{run.dir}}/static-due" || stop "cannot note that the static checks are due" "state not written"
       if [ "$pending" = yes ]; then
         git commit -q --no-edit || stop "the merge could not be committed" "merge not committed"
@@ -3140,7 +3174,7 @@ steps:
     routes:
       - if: ^NOT_ON_DEVELOP\s*$
         goto: fail
-    on_success: push_develop
+    on_success: risky_gate_develop
     on_failure: red_develop
     jump_only: true
   - id: red_develop
@@ -3245,6 +3279,7 @@ steps:
       [ -n "$f" ] && [ "$(git rev-parse --abbrev-ref HEAD)" = "$f" ] || { echo "not on the feature branch ($f)"; exit 1; }
       case "$f" in "$FACTORY_VAR_FEATURE_PREFIX"*) ;; *) echo "refusing to push $f: not a feature branch"; exit 1;; esac
       git add -A
+      node "$FACTORY_TOOLS/risky-approval.mjs" mark-stale "{{run.dir}}" staged || { echo "cannot note the fix for the reliability check"; exit 1; }
       : > "{{run.dir}}/static-due"
       if git diff --cached --quiet; then echo "the fix changed nothing — merging with the newest develop and testing again"
       else git commit -q -m "Fix #$FACTORY_VAR_ISSUE after merging into develop" && git log --oneline -1 || exit 1; fi
@@ -3252,6 +3287,36 @@ steps:
       if [ "$loc" = yes ]; then echo "kept $f in the run's folder"; exit 0; fi
       git push -q origin "$f" && echo "pushed $f" || { echo "the fix is committed on $f but could not be pushed (see above)"; exit 1; }
     on_success: merge_develop
+  - id: risky_gate_develop
+    type: shell
+    repo_access: true
+    jump_only: true
+    max_visits: 10
+    description: "Before develop is pushed: code repaired after the reliability approval goes back to the chain tests and the reliability review, off the develop lock"
+    run: |-
+      dev="$FACTORY_VAR_DEVELOP_BRANCH"; d="{{run.dir}}"; f=$(cat "$d/feature-branch" 2>/dev/null)
+      giveup() { "$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" @develop >/dev/null 2>&1 || { echo "could not give up develop (the area-lock release failed): the merge result is on $f, and develop was not changed"; exit 1; }; }
+      carry() {
+        case "$f" in "$FACTORY_VAR_FEATURE_PREFIX"?*) ;; *) giveup; echo "no feature branch is recorded for this run, so the repaired merge cannot be kept; $dev was not changed"; exit 1 ;; esac
+        if [ "$(git rev-parse --abbrev-ref HEAD)" = "$dev" ]; then
+          before=$(cat "$d/develop-before" 2>/dev/null); tip=$(git rev-parse -q --verify "refs/heads/$f")
+          [ -n "$before" ] && [ -n "$tip" ] || { giveup; echo "cannot carry the merge to $f: the commits are missing"; exit 1; }
+          c=$(git commit-tree "HEAD^{tree}" -p "$tip" -p "$before" -m "Merge $dev into $f") && git checkout -q -f -B "$f" "$c" || { giveup; echo "cannot move the merge result onto $f (see above)"; exit 1; }
+        fi
+      loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes ;; esac
+        if [ "$loc" != yes ]; then git push -q origin "$f" || { giveup; echo "the merge result could not be pushed to $f (see above); $dev was not changed"; exit 1; }; fi
+        giveup; echo "gave up $dev: the repaired merge is checked again on $f"
+      }
+      out=$(node "$FACTORY_TOOLS/risky-approval.mjs" check "{{run.dir}}" events); code=$?; printf '%s\n' "$out"
+      case "$code" in
+        0) ;;
+        1) echo "merge_develop" > "{{run.dir}}/risky-return"; carry; echo "RISKY_RECHECK: the code changed after the reliability approval — the chain tests and the reliability review run again"; exit 0 ;;
+        *) echo "risky approval: it could not be checked — nothing is committed or pushed, and the work is kept"; exit 1 ;;
+      esac
+    routes:
+      - if: "^RISKY_RECHECK:"
+        goto: risky_check
+    on_success: push_develop
   - id: push_develop
     type: shell
     repo_access: true
@@ -3268,6 +3333,9 @@ steps:
       [ -z "$(git status --porcelain --untracked-files=no)" ] || refuse "$dev has changes that are not committed, so it is not the tested commit (they are kept)"
       tip=""; [ -n "$f" ] && tip=$(git rev-parse -q --verify "refs/heads/$f")
       [ -z "$tip" ] || git merge-base --is-ancestor "$tip" "$tested" || refuse "$f has commits that are not in $dev"
+      # A change that touches a risky path needs its reliability approval, and a repair after it needs a new one (risky_gate_develop
+      # sends it back; this is for a run that was resumed at this step).
+      out=$(node "$FACTORY_TOOLS/risky-approval.mjs" check "{{run.dir}}" events); rcode=$?; [ "$rcode" -eq 0 ] || { printf '%s\n' "$out"; refuse "the reliability approval is missing or out of date"; }
       loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes ;; esac
       # A local project: develop moves in the owner's folder (never by a push into a checked-out branch); see tools/local-branch.
       if [ "$loc" = yes ]; then
@@ -3473,7 +3541,7 @@ steps:
       [ "$FACTORY_HOTFIX" = on ] || { echo "hotfixes to $FACTORY_VAR_MAIN_BRANCH are not allowed for this run (the setting is off, or the flow is a changed copy) — nothing was pushed"; exit 1; }
       dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"
       behind() { echo "$1" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: $1"; exit 0; }
-      rm -f "{{run.dir}}/develop-behind" "{{run.dir}}/back-red" "{{run.dir}}/back-unresolved" "{{run.dir}}/back-tested"
+      rm -f "{{run.dir}}/develop-behind" "{{run.dir}}/back-red" "{{run.dir}}/back-unresolved" "{{run.dir}}/back-tested" "{{run.dir}}/merge-conflicts"
       "$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 7000 >/dev/null || behind "$dev stayed locked too long"
       git merge --abort >/dev/null 2>&1 || true
       git fetch -q origin || behind "cannot fetch from GitHub"
@@ -3483,6 +3551,7 @@ steps:
       if git merge-base --is-ancestor "origin/$main" HEAD; then echo "UP_TO_DATE: $dev already has $main"; exit 0; fi
       if git merge --no-edit -m "Merge $main into $dev (hotfix #$FACTORY_VAR_ISSUE)" "origin/$main" >/dev/null 2>&1; then echo "MERGED: $main into $dev"; exit 0; fi
       [ -n "$(git diff --name-only --diff-filter=U)" ] || behind "the merge of $main into $dev failed without conflicts"
+      git diff -z --name-only --diff-filter=U | tr '\0' '\n' > "{{run.dir}}/merge-conflicts"
       echo "CONFLICTS merging $main into $dev:"; git diff --name-only --diff-filter=U; echo "CONFLICTS"; exit 0
     routes:
       - if: ^CONFLICTS\s*$
@@ -3541,6 +3610,7 @@ steps:
       left=$(git diff --name-only --diff-filter=U); [ -z "$left" ] || fail "still unresolved: $left"
       markers=""; for f in $(git diff --cached --name-only); do [ -f "$f" ] && grep -qE "^(<<<<<<< |>>>>>>> )" "$f" && markers="$markers $f"; done
       [ -z "$markers" ] || fail "conflict markers left in:$markers"
+      node "$FACTORY_TOOLS/risky-approval.mjs" mark-stale "{{run.dir}}" conflicts || fail "cannot note the repair for the reliability check"
       if git commit -q --no-edit; then : > "{{run.dir}}/static-due"; echo "merge committed after resolving conflicts"; else fail "the merge could not be committed"; fi
     routes:
       - if: "^DEVELOP_BEHIND:"
@@ -3585,6 +3655,7 @@ steps:
       fi
       [ "$pending" = yes ] || git merge-base --is-ancestor "$m" HEAD || stop "no merge is pending, and $m is not in $dev" "no merge to check"
       # Every successful path schedules the static checks, and the note is written before the commit: a cut-off here is repeated.
+      node "$FACTORY_TOOLS/risky-approval.mjs" mark-stale "{{run.dir}}" conflicts || stop "cannot note the repair for the reliability check" "state not written"
       : > "{{run.dir}}/static-due" || stop "cannot note that the static checks are due" "state not written"
       if [ "$pending" = yes ]; then
         git commit -q --no-edit || stop "the merge could not be committed" "merge not committed"
@@ -3726,7 +3797,7 @@ steps:
     routes:
       - if: "^DEVELOP_BEHIND:"
         goto: hotfix_done
-    on_success: push_back
+    on_success: risky_gate_back
     on_failure: red_back
   - id: red_back
     type: shell
@@ -3790,8 +3861,117 @@ steps:
     jump_only: true
     run: |-
       : > "{{run.dir}}/static-due"
-      git add -A; if git diff --cached --quiet; then echo "the fix changed nothing — testing again"; else git commit -q -m "Fix #$FACTORY_VAR_ISSUE after merging main into develop" && git log --oneline -1; fi
+      git add -A
+      node "$FACTORY_TOOLS/risky-approval.mjs" mark-stale "{{run.dir}}" staged || { echo "cannot note the fix for the reliability check"; exit 1; }
+      if git diff --cached --quiet; then echo "the fix changed nothing — testing again"; else git commit -q -m "Fix #$FACTORY_VAR_ISSUE after merging main into develop" && git log --oneline -1; fi
     on_success: test_back
+  - id: risky_gate_back
+    type: shell
+    jump_only: true
+    description: "Hotfix: before develop is pushed, a repair of the merge of main goes back to the chain tests and the reliability review"
+    run: |-
+      out=$(node "$FACTORY_TOOLS/risky-approval.mjs" check "{{run.dir}}" stale); code=$?; printf '%s\n' "$out"
+      case "$code" in
+        0) ;;
+        1) echo "push_back" > "{{run.dir}}/risky-return"; echo "RISKY_RECHECK: the code changed after the reliability approval — the chain tests and the reliability review run again"; exit 0 ;;
+        *) echo "risky approval: it could not be checked — nothing is committed or pushed, and the work is kept"; exit 1 ;;
+      esac
+    routes:
+      - if: "^RISKY_RECHECK:"
+        goto: risky_check_back
+    on_success: push_back
+  - id: risky_check_back
+    type: shell
+    on_failure: risky_back_stop
+    timeout_sec: 2100
+    max_visits: 2
+    jump_only: true
+    description: "Risky areas: runs the chain tests of the areas the story touches and keeps proof (RISKY: none, ok or missing); no verdict fails the run"
+    run: |-
+      export FACTORY_RISKY_CHECK_SEC="${FACTORY_RISKY_CHECK_SEC:-1800}"
+      cmd="$FACTORY_VAR_TEST_CMD"
+      if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
+      out="{{run.dir}}/risky-step.out"; rm -f "$out" "$out.code"
+      { node "$FACTORY_TOOLS/risky-check.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" 2>&1; echo "$?" > "$out.code"; } | tee "$out"
+      code=$(cat "$out.code" 2>/dev/null); last=$(grep '^RISKY: ' "$out" 2>/dev/null | tail -1); rm -f "$out" "$out.code"
+      case "${code:-x}:$last" in
+        "0:RISKY: none"|"0:RISKY: ok"|"1:RISKY: missing") exit 0 ;;
+        "3:RISKY: cannot-check") echo "risky check: the chain tests could not be checked (no test slot, the deadline, or no proof) — the run stops here" ;;
+        *) echo "risky check: the check gave no verdict (exit ${code:-unknown}) — the run stops here" ;;
+      esac
+      exit 1
+    routes:
+      - if: "^RISKY: ok\\s*$"
+        goto: reliability_review_back
+      - if: "^RISKY: none\\s*$"
+        goto: risky_approve
+      - if: "^RISKY: missing\\s*$"
+        goto: risky_back_stop
+    on_success: risky_back_stop
+  - id: reliability_review_back
+    type: claude
+    on_failure: risky_back_stop
+    agent: codex
+    permission_mode: dontAsk
+    allowed_tools:
+      - Read
+      - Glob
+      - Grep
+    jump_only: true
+    max_visits: 2
+    prompt: |-
+      Reliability review. Another AI implemented the GitHub issue below; the change touches risky areas of this repository
+      (the risky check below names them and the chain tests that ran). The hotfix is already on main. Main was merged into develop (not pushed yet) and the merge was repaired afterwards
+      (a conflict resolution or a fix): review the whole merge with `git diff origin/{{vars.develop_branch}}...HEAD`.
+      Review how the change behaves when things go wrong, with the checks below. Report only real problems, each with file,
+      line, problem and the fix. Start each problem with [high] (data loss, a wrong verdict, a hang, a crash), [medium] or [low].
+
+      # Reliability review checks
+
+      Answer each item for this change or plan:
+
+      - **Timeout**: does every wait have a limit that a slow but healthy system can meet?
+      - **Retry**: can one failed attempt give a wrong verdict? Are retries bounded and safe to repeat?
+      - **Restart halfway**: does a stop between any two writes lose or repeat anything?
+      - **Second run (idempotency)**: is a second run of the same step harmless?
+      - **Partial failure**: is what failed reported and what succeeded kept?
+      - **Full disk**: can a failed or half write destroy data or leave half a file?
+      - **Busy machine**: do timeouts, locks and liveness checks hold when all is slow?
+      - **Old and new version side by side**: can each version read what the other wrote?
+      - **Real chain test**: does a test drive the real chain, not only injected fakes?
+
+      Write a "Reliability checklist:" section with one line for each of the nine items, before any closing lines such as SEVERITY and VERDICT:
+
+      `<item>: covered by <test, code or plan step, file:line>` or `<item>: not relevant because <reason>`
+
+      An item with neither answer, or covered only by fakes, is a problem: report it as [medium], or [high] when data can be lost.
+
+      The risky check:
+      {{steps.risky_check_back.output}}
+
+      {{steps.pull_ticket.output}}
+
+      Write VERDICT: APPROVE only when you found no [high] or [medium] problem.
+      End with these two lines: SEVERITY: high | medium | low | none   (the most serious problem)
+      VERDICT: APPROVE   or   VERDICT: CHANGES
+    routes:
+      - if: ^\s*(?:[-*]\s+|\d+[.)]\s+)?(?:\*\*)?\[(?:[Hh][Ii][Gg][Hh]|[Mm][Ee][Dd][Ii][Uu][Mm])\]
+        goto: risky_back_stop
+      - if: "^VERDICT: APPROVE\\s*$"
+        goto: risky_approve
+    on_success: risky_back_stop
+  - id: risky_back_stop
+    type: shell
+    jump_only: true
+    description: "Hotfix: the repaired merge did not pass the chain tests or the reliability review again: develop is not pushed"
+    run: |-
+      main="$FACTORY_VAR_MAIN_BRANCH"; dev="$FACTORY_VAR_DEVELOP_BRANCH"
+      why="the merge of $main into $dev was repaired after the reliability approval and did not pass the chain tests and the reliability review again"
+      echo "$why" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: $why"; echo "The fix is on $main; $dev was not pushed."; exit 0
+    routes:
+      - if: "^DEVELOP_BEHIND:"
+        goto: hotfix_done
+    on_success: hotfix_done
   - id: push_back
     type: shell
     repo_access: true
@@ -3806,6 +3986,8 @@ steps:
       [ -n "$tested" ] || behind "$dev was not tested after main was merged in, so nothing was pushed"
       [ "$tested" = "$(git rev-parse HEAD)" ] || behind "$dev is not the commit the tests passed on, so nothing was pushed"
       [ -z "$(git status --porcelain --untracked-files=no)" ] || behind "$dev has changes that are not committed, so it is not the tested commit; nothing was pushed"
+      # A repair of the merge after the reliability approval is checked again (risky_gate_back sends it back; this is for a resumed run).
+      out=$(node "$FACTORY_TOOLS/risky-approval.mjs" check "{{run.dir}}" stale); rcode=$?; [ "$rcode" -eq 0 ] || { printf '%s\n' "$out"; behind "the reliability approval is out of date after a repair of the merge, so nothing was pushed"; }
       out=$(git push origin "$tested:refs/heads/$dev" 2>&1); code=$?; printf '%s\n' "$out"
       if [ "$code" -eq 0 ]; then echo "PUSHED: $dev $(git rev-parse --short HEAD)"; exit 0; fi
       # GitHub refused the push because of a branch rule: that is not "the branch moved", and merging again cannot help.
