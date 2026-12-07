@@ -1,6 +1,7 @@
 import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { evalsDir } from "../evals.js";
 import { aiSignIn } from "../auth/ai-sign-in.js";
+import { importPause } from "../data/import-pause.js";
 import { dirname, join } from "node:path";
 import type { RunSummary } from "../engine/state.js";
 import { FACTORY_HOME } from "../flow/load.js";
@@ -215,8 +216,15 @@ export function turnFor(ctx: ApiContext, now = new Date()) {
     sources.push({ key: "monitor|breaker", next: nextStep("monitor_stopped", { title: "Monitor" }, { reason: breakerWhy(open) }), since: open.since, stamp: open.since, dismissable: false, watcher: mon.id });
   }
 
+  // An imported install waits for the owner (#1042): its monitor is paused too, which is no outage.
+  const imported = importPause(process.env.FACTORY_HOME ?? FACTORY_HOME);
+  if (imported) {
+    const next = nextStep("import_paused", { title: "Import" }, { importedFrom: imported.host || undefined });
+    sources.push({ key: "import|paused", next, since: imported.at || undefined, stamp: imported.at, dismissable: false });
+  }
+
   // The monitor is off or silent: one item, told about once per outage. It can be dismissed only when it is off by choice.
-  const alarm = monitorAlarm({ config: cfg, watchersOn: ctx.opts?.watchers !== false, lastCheck: () => ctx.watchers.monitorLastCheck?.(), startedAt: ctx.watchers.startedAt, now });
+  const alarm = monitorAlarm({ config: cfg, watchersOn: !imported && ctx.opts?.watchers !== false, lastCheck: () => ctx.watchers.monitorLastCheck?.(), startedAt: ctx.watchers.startedAt, now });
   if (alarm) {
     const next = nextStep("monitor_silent", { title: "Monitor" }, { lastCheck: alarm.lastCheck, now, ...(alarm.off ? { monitorOff: alarm.off } : {}) });
     sources.push({ key: "monitor|silent", next, since: alarm.since, stamp: `${alarm.off ? "off" : "silent"}|${alarm.since}`, dismissable: !!alarm.off, ...(mon ? { watcher: mon.id } : {}) });
