@@ -167,6 +167,11 @@ export function monitorAlarm(o: MonitorAlarmInput): MonitorAlarm | undefined {
   return { since: episode!.since, long, ...(lastCheck ? { lastCheck } : {}), ...(off ? { off } : {}) };
 }
 
+/** Runs GitHub calls with a repository record's sign-in. Rejects when the sign-in cannot be prepared. */
+export function signInWith(identity: Pick<RepoGhIdentity, "prepare">): <T>(fn: () => Promise<T>) => Promise<T> {
+  return async (fn) => withGhEnv(await identity.prepare(), fn);
+}
+
 /** Runs the reporter's GitHub calls with the sign-in of the repository record the bug stories go to. */
 export function withRepoSignIn(reporter: Pick<Reporter, "report" | "storyNow">, identity: Pick<RepoGhIdentity, "prepare">, log: (msg: string) => void): Pick<Reporter, "report" | "storyNow"> {
   const session = async () => {

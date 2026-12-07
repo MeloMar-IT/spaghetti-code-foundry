@@ -5,6 +5,7 @@ import { loadRepoVars, type SelfUpdateConfig } from "./config.js";
 import { redactText } from "./credentials/redact.js";
 import { cleanLine } from "./errors.js";
 import { findingsFile } from "./monitor/findings.js";
+import { recordRelease, releasesFile } from "./reliability/record.js";
 import type { UpdateStoryResult } from "./monitor/update-story.js";
 import { loadSensitiveRetry, recordRepair } from "./monitor/repair-log.js";
 import { diagnoseStep, type Diagnosis } from "./self-tests.js";
@@ -16,6 +17,7 @@ import { UpdateStatusTracker, compareMain, type UpdateStatus } from "./self-upda
 import {
   SELF_UPDATE_SLOT_WAIT_SEC, TESTED_DIR, countTestFiles, detectTestCmd, failingTests, hung, lastAttempt, releaseRecord, slotPostponed, slotStep, testProgress, updaterCmds,
 } from "./self-update-tests.js";
+import { versionLabel } from "./release/commit-tag.js";
 import {
   addReport, branchOf, DEFAULT_STEPS, foundryDir, git, headOf, isClean, killSteps, loadUpdateState, readVersion, rollBack, runStep, short, START_TRIES, TEST_TRIES, updateFile, updateState,
   type FailStage, type RetryStage, type UpdateState, type UpdateStep,
@@ -49,7 +51,7 @@ export interface StuckRun {
 }
 
 export interface UpdateView {
-  version?: { commit: string; date: string };
+  version?: { commit: string; date: string; tag?: string };
   update?: { waiting: boolean; commit?: string; text: string };
   /** The same state in fields: commits, times, counts and fixed words only. */
   status?: UpdateStatus;
@@ -136,6 +138,7 @@ export class SelfUpdater {
   private file: string;
   private steps: UpdateStep[];
   private version: UpdateView["version"];
+  private versionSaid = false;
   private timer?: NodeJS.Timeout;
   private inflight?: Promise<void>;
   private working = false;
@@ -189,6 +192,10 @@ export class SelfUpdater {
 
   start(): void {
     this.stopped = false;
+    if (this.version && !this.versionSaid) {
+      this.versionSaid = true;
+      this.say(`self-update: running ${versionLabel(this.version.commit, this.version.tag)}`);
+    }
     this.observe();
     // apart from the round: a build and test can hold a round for a long time
     this.timer = setInterval(() => {
@@ -372,6 +379,8 @@ export class SelfUpdater {
       // whatever it found: the health restart had its one look. When the update is ready, the drain below holds on to it.
       this.look = undefined;
     }
+    // for the reliability targets (#1031): a new commit of main is noted when it is first seen, an install closes the earlier ones
+    recordRelease(releasesFile(dirname(this.file)), { main: this.seen?.main, running: this.version?.commit, installedAt: loadUpdateState(this.file).state.updated?.at, now: new Date(this.now()) });
     // for the status only, against the running commit: the checkout may have moved since the start
     const seen = this.seen;
     this.tracker.main(seen && this.version ? await compareMain(this.dir, this.version.commit, seen.main, seen.head) : undefined);

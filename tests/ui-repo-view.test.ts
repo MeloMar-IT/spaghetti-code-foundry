@@ -655,6 +655,14 @@ describe("the GitHub CI section", () => {
     expect(links()[0]!.attrs.href).toBe("https://github.com/acme/app/issues/12");
   });
 
+  it("shows the bot pull request setting, the open count and what was closed", async () => {
+    const at = new Date().toISOString();
+    ciAnswer = { ...view("https://github.com/acme/app/issues/12"), botPrs: { setting: "close", open: 3, readAt: at, closed: [{ number: 21, title: "<b>Bump</b>", at }] } };
+    await show(rec());
+    await settle();
+    for (const part of ["Setting: Close", "Open: 3", "Closed lately:", "#21 <b>Bump</b>"]) expect(section("github-ci").textContent).toContain(part);
+  });
+
   it("links only github.com", async () => {
     ciAnswer = view("http://evil.example/12");
     await show(rec());

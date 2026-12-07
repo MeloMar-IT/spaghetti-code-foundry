@@ -8,7 +8,7 @@ import { claudeBin, fakeGithub } from "./helpers/fake-github.js";
 
 // A story whose coding turn keeps timing out goes to the planner to be split (issue-gitflow and issue-code-daily).
 const REPO = "acme/app";
-const FAKES = ["FAKE_HANG_IMPLEMENT", "FAKE_FORCED_SPLIT", "FAKE_FORCED_SPLIT_CAPTURE", "FAKE_SIZE", "FAKE_AREAS", "FAKE_RISK", "FAKE_ISSUE_PLAN"];
+const FAKES = ["FAKE_HANG_IMPLEMENT", "FAKE_FORCED_SPLIT", "FAKE_FORCED_SPLIT_CAPTURE", "FAKE_SIZE", "FAKE_AREAS", "FAKE_RISK", "FAKE_ISSUE_PLAN", "FAKE_SPLIT_REWRITE", "FAKE_SPLIT_REWRITE_CAPTURE"];
 
 beforeAll(() => {
   process.env.FACTORY_CODEX_BIN = resolve("tests/fixtures/fake-codex.mjs");
@@ -101,6 +101,50 @@ describe("a story that keeps timing out in implement, in the shipped flows", () 
     expect(after).toEqual([]); // nothing ran after the rejection: no daily_branch reset, no coding, no create_split
     expect(existsSync(join(run.workdir!, "half-done.txt"))).toBe(true);
     expect(gh.ghLog()).not.toContain("created issue");
+  });
+
+  describe("a split with a line that asks for a refused action (#1086)", () => {
+    const refused = "## Split\n### ISSUE 1: Small part one\nDEPENDS_ON: none\n### Acceptance criteria\n- [ ] with 16 busy CPU loops running alongside, the test passes\n### ISSUE 2: Small part two\nDEPENDS_ON: 1\nDo two.\nSPLIT_RISK: 20\nPLAN_STATUS: TOO_BIG";
+    const rewrites = () => join(gh.tmp, "rewrite.jsonl");
+    beforeEach(() => {
+      process.env.FAKE_FORCED_SPLIT = refused;
+      process.env.FAKE_SPLIT_REWRITE_CAPTURE = rewrites();
+    });
+    const ids = (run: { history: Array<{ id: string }> }) => run.history.map((h) => h.id);
+
+    it("goes back to the model once with the reason; the rewritten split is filed", async () => {
+      const run = await story("issue-code-daily");
+      expect(run.status).toBe("succeeded");
+      expect(ids(run).filter((id) => id === "split_rewrite")).toHaveLength(1);
+      expect(ids(run).indexOf("split_check")).toBeLessThan(ids(run).indexOf("split_rewrite"));
+      expect(ids(run).indexOf("split_rewrite")).toBeLessThan(ids(run).indexOf("create_split"));
+      expect(readFileSync(rewrites(), "utf8")).toContain("agents may never make CPU or memory load");
+      expect(gh.ghLog()).toContain("`npm test` passes");
+      expect(gh.ghLog()).not.toContain("busy CPU loops");
+    });
+
+    it("marks a line that still matches after the rewrite, and files the split", async () => {
+      process.env.FAKE_SPLIT_REWRITE = refused;
+      const run = await story("issue-code-daily");
+      expect(run.status).toBe("succeeded");
+      expect(ids(run).filter((id) => id === "split_rewrite")).toHaveLength(1);
+      expect(gh.ghLog()).toContain("16 busy CPU loops running alongside, the test passes — a person checks this");
+      expect(gh.ghLog()).toContain("For a person to check");
+    });
+
+    it("a clean split goes straight to the gate", async () => {
+      process.env.FAKE_FORCED_SPLIT = "## Split\n### ISSUE 1: Small part one\nDEPENDS_ON: none\n- [ ] `npm test` passes\n### ISSUE 2: Small part two\nDEPENDS_ON: 1\nDo two.\nSPLIT_RISK: 20\nPLAN_STATUS: TOO_BIG";
+      const run = await story("issue-code-daily");
+      expect(run.status).toBe("succeeded");
+      expect(ids(run)).toEqual(expect.arrayContaining(["split_check", "split_gate", "create_split"]));
+      expect(ids(run)).not.toContain("split_rewrite");
+    });
+
+    it("issue-gitflow has the same two steps", () => {
+      const f = loadFlow("issue-gitflow", gh.tmp).flow;
+      expect(f.steps.find((s) => s.id === "split_rewrite")).toMatchObject({ type: "claude", max_visits: 1 });
+      expect((f.steps.find((s) => s.id === "force_split") as { routes: Array<{ goto: string }> }).routes.map((r) => r.goto)).toContain("split_check");
+    });
   });
 
   it("both flows give force_split the two git tools and name the field", () => {

@@ -47,7 +47,7 @@ describe("the word list", () => {
   });
 
   it("has a button label for every kind that can wait for the person", () => {
-    for (const k of ["questions", "planner_questions", "owner_action", "approve_plan", "approve_split", "approval", "stopped", "release", "failed", "monitor_needs_you", "red_base"]) {
+    for (const k of ["questions", "planner_questions", "owner_action", "approve_plan", "approve_split", "approval", "stopped", "release", "failed", "monitor_needs_you", "red_base", "home_changed"]) {
       expect(words.KIND_WORDS[k].todo, k).toBeTruthy();
     }
     // a kind that usually goes on alone still gets a button when the record says it is the person's move
