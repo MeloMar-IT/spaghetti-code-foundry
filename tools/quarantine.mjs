@@ -164,7 +164,7 @@ export function cutShort(log, cmd, { packageJson = "", gradleSettings = "" } = {
   if (/^test lanes: the large lane did not run/m.test(log)) return "the large tests did not run";
   if (/^\[(?:INFO|ERROR)\].*\.\.\s*SKIPPED\s*$/m.test(log)) return "Maven skipped modules";
   if (/(?:^|\s)(?:--bail|--maxfail|--exitfirst|--failfast|-failfast|-x)(?=[\s=]|$)/.test(`${cmd}\n${packageJson}`)) return "the test command stops at the first failure";
-  if (/(?:^|[\s/])gradlew?(?:\s|$)/.test(cmd) && !/--continue\b/.test(cmd) && /^[^\S\n]*include\b/m.test(gradleSettings)) return "Gradle may stop before other projects ran (add --continue to the test command)";
+  if (/(?:^|[\s/])gradlew?(?:\s|$)/.test(cmd) && !/--continue\b/.test(cmd) && /^[^\S\r\n\u2028\u2029]*include\b/m.test(gradleSettings)) return "Gradle may stop before other projects ran (add --continue to the test command)";
   return "";
 }
 

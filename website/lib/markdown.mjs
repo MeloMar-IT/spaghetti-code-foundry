@@ -3,6 +3,16 @@
 // paragraphs. Inline: code spans, images, links, autolinks, bold, italic, strike-through, hard line breaks.
 // Every piece of text is escaped; raw HTML in the source is shown as text, never rendered.
 
+/** A heading line as [line, hashes, title], without the closing hashes; null for any other line. */
+export function headingOf(line) {
+  const m = /^(#{1,6})\s([^]*)$/.exec(line);
+  if (!m) return null;
+  const text = m[2].trim();
+  let end = text.length;
+  while (end > 0 && text[end - 1] === "#") end--;
+  return [m[0], m[1], text.slice(0, end).trimEnd()];
+}
+
 const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 export const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ESC[c]);
 
@@ -192,7 +202,7 @@ export function render(md, opts = {}) {
       i++;
       continue;
     }
-    const h = /^(#{1,6})\s+((?:.*?\S)??)\s*(?:#+\s*)?$/.exec(line);
+    const h = headingOf(line);
     if (h) {
       flushPara();
       const level = Math.max(2, Math.min(6, h[1].length + shift));

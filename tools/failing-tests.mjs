@@ -19,6 +19,14 @@ const MESSAGE_CHARS = 300;
 // A vitest project label before the file: `|main| `, or `main  ` once colours are removed (only before a test file).
 const PROJECT_LABEL = /^(?:\|[^|\s]+\|\s+|[\w-]+\s{2,}(?=\S+\.(?:test|spec)\.\w+))/;
 
+/** The text without a `[tag]` at its end. */
+function withoutTag(text) {
+  const end = text.trimEnd();
+  if (!end.endsWith("]")) return text;
+  const open = end.indexOf("[", end.lastIndexOf("]", end.length - 2) + 1);
+  return open < 0 ? text : end.slice(0, open).trimEnd();
+}
+
 // Only for what is printed.
 function tidy(text) {
   // A newline inside a name or message (JUnit allows one) would start a line of its own, unprefixed.
@@ -106,7 +114,7 @@ export function fromLog(text) {
     const l = lines[i];
     let m;
     if ((m = /^\s*FAIL\s+(\S(?:.*\S)?)\s*$/.exec(l))) {
-      const name = m[1].replace(PROJECT_LABEL, "").replace(/(?<!\s)\s*\[[^\]]*\]\s*$/, "");
+      const name = withoutTag(m[1].replace(PROJECT_LABEL, ""));
       let message = "";
       for (let j = i + 1; j < Math.min(lines.length, i + 9); j++) if (ERROR_LINE.test(lines[j])) { message = lines[j].trim(); break; }
       out.push({ test: tidy(name), message: tidy(message) });

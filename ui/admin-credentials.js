@@ -33,7 +33,7 @@ export async function renderCredentials(main) {
       if (mine !== generation || !onPage()) return;
       return mount(main, head(), loadFailed(e, {
         what: "The credentials could not be loaded.", denied: "Only an admin can see the stored credentials.",
-        back: { href: "#/repos", label: "My repositories" }, onRetry: () => { mine === generation && load().catch(showUnexpected); },
+        back: { href: "#/repos", label: "My repositories" }, onRetry: () => { if (mine === generation) load().catch(showUnexpected); },
       }));
     }
     // The repositories and the sign-in methods only add detail: when they fail, the integration details are said to be unavailable (null).

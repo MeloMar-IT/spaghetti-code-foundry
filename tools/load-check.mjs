@@ -138,7 +138,22 @@ export function failuresFromJson(report, root = ".") {
   return out;
 }
 
-const PY_LINE = /^(?:FAILED|ERROR)\s+([^\s:]+\.py)(?:::(.+?))?(?:(?<!\s)\s+-\s+(.*))?$/;
+const PY_HEAD = /^(?:FAILED|ERROR)\s+([^\s:]+\.py)/;
+const PY_DASH = /(?<!\s)\s+-\s/g;
+
+/** A pytest summary line: `FAILED file.py`, then an optional `::name`, then an optional ` - message`. */
+function pyLine(line) {
+  const head = PY_HEAD.exec(line);
+  if (!head) return null;
+  const rest = line.slice(head[0].length);
+  const named = rest.startsWith("::") && rest.length > 2;
+  // A name has at least one character, so the message cannot start before the fourth one.
+  PY_DASH.lastIndex = named ? 3 : 0;
+  const dash = PY_DASH.exec(rest);
+  if (!named && rest !== "" && dash?.index !== 0) return null;
+  const test = named ? rest.slice(2, dash?.index) : "";
+  return { target: head[1], test, inline: dash ? rest.slice(dash.index + dash[0].length).trimStart() : undefined };
+}
 const GRADLE_LINE = /^((?:[\w$]+\.)*[A-Z][\w$]*)\s>\s(.+?)\sFAILED$/;
 const MAVEN_LINE = /^\[ERROR\]\s+((?:[\w$]+\.)*[A-Z][\w$]*)\.([\w$]+)(?=[\s:([]|$)(.*)$/;
 const JEST_HEAD = /^\s*●\s+(?!Console\b|Deprecation Warning|Validation Warning)(\S(?:.*\S)?)\s*$/;
@@ -148,7 +163,8 @@ function headerOf(line) {
   let m;
   if ((m = JS_FAIL.exec(line))) return { kind: "js", target: m[1], test: m[2] ?? "", file: m[2] === undefined && !line.includes("[") };
   if ((m = JEST_HEAD.exec(line))) return { kind: "jest", target: "", test: m[1] };
-  if ((m = PY_LINE.exec(line))) return { kind: "python", target: m[1], test: m[2] ?? "", inline: m[3] };
+  const py = pyLine(line);
+  if (py) return { kind: "python", ...py };
   if ((m = /^\s*--- FAIL:\s+(\S+)/.exec(line))) return { kind: "go-test", target: "", test: m[1] };
   if ((m = /^FAIL\t(\S+)((?:\s.*)?)$/.exec(line))) return { kind: "go-package", target: m[1], test: "", build: /\[(?:build|setup) failed\]/.test(m[2]) };
   if (/^panic: /.test(line)) return { kind: "go-panic", target: "", test: "", inline: line };
@@ -232,15 +248,15 @@ const pytestSummaries = (log) =>
 function reported(text) {
   const log = plain(text);
   const tests = Math.max(
-    most(log, /^[^\S\n]*Tests\s+(\d+) failed\b/gm),
+    most(log, /^[^\S\r\n\u2028\u2029]*Tests\s+(\d+) failed\b/gm),
     most(log, /^Tests:\s+(\d+) failed\b/gm),
     sum(all(log, /\b\d+ tests? completed, (\d+) failed/g).map((m) => Number(m[1]))),
     sum(all(log, /^(?:\[[A-Z]+\]\s+)?Tests run: \d+, Failures: (\d+), Errors: (\d+), Skipped: \d+\s*$/gm).map((m) => Number(m[1]) + Number(m[2]))),
-    ...pytestSummaries(log).map((counts) => sum(all(counts, /(\d+) (?:failed|errors?)\b/g).map((n) => Number(n[1])))),
+    ...pytestSummaries(log).map((counts) => sum(all(counts, /(?<!\d)(\d+) (?:failed|errors?)\b/g).map((n) => Number(n[1])))),
   );
-  const files = Math.max(most(log, /^[^\S\n]*Test Files\s+(\d+) failed\b/gm), most(log, /^Test Suites:\s+(\d+) failed\b/gm));
+  const files = Math.max(most(log, /^[^\S\r\n\u2028\u2029]*Test Files\s+(\d+) failed\b/gm), most(log, /^Test Suites:\s+(\d+) failed\b/gm));
   // vitest: errors outside any test (an unhandled rejection)
-  const outside = /^[^\S\n]*Errors\s+\d+ errors?\b/m.test(log);
+  const outside = /^[^\S\r\n\u2028\u2029]*Errors\s+\d+ errors?\b/m.test(log);
   return { tests, files, outside };
 }
 
@@ -378,13 +394,13 @@ function loggedPass(log, target) {
 
 /** Whether the summary lines count every one of the chosen files as passed. */
 function summaryPass(log, count) {
-  const files = [/^[^\S\n]*Test Files\s+(\d+) passed \((\d+)\)/m, /^Test Suites:\s+(\d+) passed, (\d+) total/m];
+  const files = [/^[^\S\r\n\u2028\u2029]*Test Files\s+(\d+) passed \((\d+)\)/m, /^Test Suites:\s+(\d+) passed, (\d+) total/m];
   if (files.some((re) => {
     const m = re.exec(log);
     return m && m[1] === m[2] && Number(m[1]) >= count;
   })) return true;
   // with one file, any passed test is a test of that file
-  return count === 1 && [/^[^\S\n]*Tests\s+[1-9]\d* passed\b/m, /^Tests:\s+(?:\d+ \w+, )*[1-9]\d* passed\b/m, /^(?:=+ )?(?:\d+ \w+, )*[1-9]\d* passed\b.* in [\d.]+s/m].some((re) => re.test(log));
+  return count === 1 && [/^[^\S\r\n\u2028\u2029]*Tests\s+[1-9]\d* passed\b/m, /^Tests:\s+(?:\d+ \w+, )*[1-9]\d* passed\b/m, /^(?:=+ )?(?:\d+ \w+, )*[1-9]\d* passed\b.* in [\d.]+s/m].some((re) => re.test(log));
 }
 
 /** How the run alone ended: "passed", "failed", "unfinished" (did not finish or could not run) or "unproven". */
