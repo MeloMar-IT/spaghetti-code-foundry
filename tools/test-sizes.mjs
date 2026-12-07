@@ -116,7 +116,7 @@ function projectFolders(root) {
 export function sourceFileOf(name, root, folders = () => projectFolders(root)) {
   if (isAbsolute(name) || name.split(/[\\/]/).includes("..")) return undefined;
   if (fileInside(root, name)) return name;
-  const cls = name.replace(/\$.*$/, "");
+  const cls = name.split("$")[0];
   // A class of the default package has no dot: `FooTest` is src/test/java/FooTest.java.
   if (!/^[A-Za-z_]\w*(\.[A-Za-z_]\w*)*$/.test(cls)) return undefined;
   const path = cls.replaceAll(".", "/");

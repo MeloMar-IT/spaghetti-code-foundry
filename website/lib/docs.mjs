@@ -92,7 +92,7 @@ export function summary(md, max = 155) {
     if (text.length < 40) continue;
     if (text.length <= max) return text;
     const cut = text.slice(0, max - 1);
-    return `${cut.slice(0, cut.lastIndexOf(" ")).replace(/[,;:.\s]+$/, "")}…`;
+    return `${cut.slice(0, cut.lastIndexOf(" ")).replace(/(?<![,;:.\s])[,;:.\s]+$/, "")}…`;
   }
   return "";
 }

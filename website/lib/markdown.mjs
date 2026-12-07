@@ -11,7 +11,8 @@ export function plainText(md) {
   return String(md)
     .replace(/`([^`]*)`/g, "$1")
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+    // a link: the "[…" is taken even without a link behind it, so that no part of it is read twice
+    .replace(/\[([^\]]*)(?:\]\([^)]*(\))?)?/g, (all, text, closed) => (closed ? text : all))
     .replace(/<(https?:[^>\s]+)>/g, "$1")
     .replace(/(\*\*|__)(.+?)\1/g, "$2")
     .replace(/(\*|_)(.+?)\1/g, "$2")
@@ -53,6 +54,38 @@ const safeUrl = (url) => {
 };
 
 /**
+ * Replaces every code span with `span(content)`. A run of backticks opens a span that ends at the next run of the same
+ * length; when there is none, the last backticks of the opening run are tried as content, one more each time.
+ */
+export function replaceCodeSpans(text, span) {
+  const runs = [...text.matchAll(/`+/g)].map((m) => ({ at: m.index, length: m[0].length }));
+  const byLength = new Map();
+  runs.forEach((run, i) => {
+    if (!byLength.has(run.length)) byLength.set(run.length, { list: [], next: 0 });
+    byLength.get(run.length).list.push(i);
+  });
+  const runAfter = (length, i) => {
+    const same = byLength.get(length);
+    if (!same) return undefined;
+    while (same.next < same.list.length && same.list[same.next] <= i) same.next++;
+    return runs[same.list[same.next]];
+  };
+  let out = "";
+  let done = 0;
+  runs.forEach((open, i) => {
+    if (open.at < done) return;
+    for (let length = open.length; length > 0; length--) {
+      const close = runAfter(length, i);
+      if (!close) continue;
+      out += text.slice(done, open.at) + span(text.slice(open.at + length, close.at));
+      done = close.at + length;
+      return;
+    }
+  });
+  return out + text.slice(done);
+}
+
+/**
  * Inline Markdown to HTML. `opts.href(url)` may rewrite link targets, `opts.src(url)` image sources,
  * `opts.image(src, alt)` may return the full <img> markup.
  */
@@ -60,17 +93,18 @@ export function inline(md, opts = {}) {
   const href = opts.href ?? ((u) => u);
   const src = opts.src ?? ((u) => u);
   const tokens = [];
-  const stash = (html) => `\u0000${tokens.push(html) - 1}\u0000`;
+  // U+FDD0 is not a character: Unicode keeps it for markers inside a program
+  const stash = (html) => `﷐${tokens.push(html) - 1}﷐`;
   let s = String(md);
   // code spans first: their content is literal
-  s = s.replace(/(`+)([\s\S]*?[^`])\1(?!`)/g, (_, _t, code) => stash(`<code>${escapeHtml(code.replace(/^ (.*) $/, "$1"))}</code>`));
+  s = replaceCodeSpans(s, (code) => stash(`<code>${escapeHtml(code.replace(/^ (.*) $/, "$1"))}</code>`));
   // images and links (one level of brackets inside the text)
   s = s.replace(/!\[((?:[^\]\\]|\\.)*)\]\(\s*<?([^)\s>]+)>?(?:\s+"([^"]*)")?\s*\)/g, (_, alt, url, title) => {
     const a = plainText(alt);
     if (opts.image) return stash(opts.image(src(url), a, title));
     return stash(`<img src="${escapeHtml(safeUrl(src(url)))}" alt="${escapeHtml(a)}" loading="lazy">`);
   });
-  s = s.replace(/\[((?:[^\[\]]|\[[^\]]*\])*)\]\(\s*<?([^)\s>]+)>?(?:\s+"([^"]*)")?\s*\)/g, (_, text, url, title) => {
+  s = s.replace(/\[((?:[^\[\]]|\[[^\[\]]*\])*)\]\(\s*<?((?:[^)\s>\]]|\](?!\())+)>?(?:\s+"([^"]*)")?\s*\)/g, (_, text, url, title) => {
     const target = safeUrl(href(url));
     const ext = /^https?:\/\//.test(target);
     const t = title ? ` title="${escapeHtml(title)}"` : "";
@@ -85,11 +119,11 @@ export function inline(md, opts = {}) {
     .replace(/(^|[^\w])_(?=\S)([^_]*?\S)_(?!\w)/g, "$1<em>$2</em>")
     .replace(/~~(?=\S)([\s\S]*?\S)~~/g, "<del>$1</del>")
     .replace(/(?<! ) {2,}\n/g, "<br>\n");
-  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => tokens[Number(i)]);
+  return s.replace(/﷐(\d+)﷐/g, (_, i) => tokens[Number(i)]);
 }
 
 const isFence = (line) => /^\s{0,3}(```|~~~)/.exec(line);
-const listItem = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
+const listItem = /^(\s*)([-*+]|\d{1,9}[.)])\s(.*)$/;
 const isTableSep = (line) => /^\s*(?:\|\s*)?:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*(?:\|\s*)?$/.test(line);
 const splitRow = (line) => {
   let t = line.trim();
@@ -229,7 +263,7 @@ function renderList(lines, start, opts, slug) {
     const m = listItem.exec(lines[i]);
     if (!m || m[1].length !== baseIndent || /\d/.test(m[2]) !== ordered) break;
     const contentIndent = m[1].length + m[2].length + 1;
-    const body = [m[3]];
+    const body = [m[3].trimStart()];
     i++;
     let blank = false;
     while (i < lines.length) {

@@ -101,6 +101,13 @@ function hideField(value) {
 
 const SECRET_OPTIONS = { "-H": hideHeader, "--header": hideHeader, "-f": hideField, "-F": hideField, "--field": hideField, "--raw-field": hideField };
 
+/** One word with the login of a URL hidden: everything from "//" to the last "@" becomes "//***@". */
+function hideLogin(word) {
+  const from = word.indexOf("//");
+  const at = word.lastIndexOf("@");
+  return from >= 0 && at >= from + 2 ? `${word.slice(0, from)}//***@${word.slice(at + 1)}` : word;
+}
+
 /** The arguments for the refusal log: no header values, field values or URL passwords. When unsure, the rest is `***`. */
 export function redactGhArgs(args) {
   const out = [];
@@ -124,7 +131,7 @@ export function redactGhArgs(args) {
       out.push(a);
     }
   }
-  return out.map((a) => a.replace(/\/\/\S*@/g, "//***@"));
+  return out.map((a) => a.replace(/\S+/g, hideLogin));
 }
 
 function main() {

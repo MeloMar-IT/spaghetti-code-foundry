@@ -75,7 +75,7 @@ export function pyImports(file, text) {
     const parts = name.split(".").filter(Boolean);
     for (let i = 1; i <= parts.length; i++) out.push(parts.slice(0, i).join("."));
   };
-  const names = (list) => list.replace(/#.*$/gm, "").split(",").map((n) => n.trim().split(/(?<!\s)\s+as\s+/)[0]).filter((n) => /^[\w.]+$/.test(n));
+  const names = (list) => list.replace(/#.*/g, "").split(",").map((n) => n.trim().split(/(?<!\s)\s+as\s+/)[0]).filter((n) => /^[\w.]+$/.test(n));
   for (const m of text.matchAll(/^[ \t]*from[ \t]+(?=[.\w])(\.*)((?:\w[\w.]*)?)[ \t]+import[ \t]+(\([^)]*\)|[^\n#;]+)/gm)) {
     let from = m[2];
     if (m[1]) {
@@ -318,7 +318,7 @@ export async function select(testCmd, { base, runDir, list = listFor } = {}) {
 
 function summary(res) {
   const whys = [...res.why.values()];
-  const count = (test) => whys.filter(test).length;
+  const count = (test) => whys.filter((w) => test(w)).length;
   const parts = [
     [count((w) => w === "uses a changed file" || w.startsWith("imports ")), "use changed code"],
     [count((w) => w === "new or changed test"), "new or changed"],
