@@ -24,6 +24,7 @@ export const API_ONLY: Record<string, string> = {
   "POST runs/:id/checks/add": "adds a check of the person's own to a change that waits (#862); the change page and the Simple card call it, the command line has no command for it",
   "POST runs/:id/checks": "marks a check of the plan as Works or Not quite (#861); the change page and the Simple card call it, the command line has no command for it",
   "GET reliability": "the reliability targets and error budgets (#1031) for the Overview card; `scf api GET reliability` makes the call, there is no command for it",
+  "GET reliability/week": "the weekly reliability report (#1035) for the Overview card; `scf api GET reliability/week` makes the call, there is no command for it",
   "POST reliability/override": "an admin sets or clears the error budget override of one repository (#1032) from the Overview card; `scf api POST reliability/override --data '{\"repo\":\"o/n\",\"hours\":4}'` makes the call, there is no command for it",
   "GET setup-check": "the Setup check page; on the machine itself `scf doctor --simple` prints the same",
   "POST onboarding/sign-in": "starts the sign-in of Claude Code or Codex on the server's computer; done from the Setup check page, or in a terminal with `claude` then `/login`, or `codex login`",
