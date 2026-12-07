@@ -1,0 +1,45 @@
+{
+  "tool": "security",
+  "note": "Answers of /usr/bin/security on macOS, for a keychain without items.",
+  "cases": {
+    "find missing item": {
+      "exit": 44,
+      "stdout": {
+        "kind": "empty"
+      },
+      "stderr": {
+        "kind": "matches",
+        "pattern": "The specified item could not be found in the keychain"
+      }
+    },
+    "delete missing item": {
+      "exit": 44,
+      "stdout": {
+        "kind": "empty"
+      },
+      "stderr": {
+        "kind": "matches",
+        "pattern": "The specified item could not be found in the keychain"
+      }
+    },
+    "dump empty keychain": {
+      "exit": 0,
+      "stdout": {
+        "kind": "empty"
+      },
+      "stderr": {
+        "kind": "empty"
+      }
+    },
+    "unknown command": {
+      "exit": 1,
+      "stdout": {
+        "kind": "empty"
+      },
+      "stderr": {
+        "kind": "matches",
+        "pattern": "^security: unknown command \"nonsense\"$"
+      }
+    }
+  }
+}
