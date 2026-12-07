@@ -30,7 +30,7 @@ export interface PushTarget {
 export const userAgent = (version: string): string => `spaghetti-code-foundry/${/^[\w.+-]{1,64}$/.test(version) ? version : "unknown"}`;
 
 /** `<endpoint>/<install>`. */
-export const deleteUrl = (endpoint: string, install: string): string => `${endpoint.replace(/\/+$/, "")}/${install}`;
+export const deleteUrl = (endpoint: string, install: string): string => `${endpoint.replace(/(?<!\/)\/+$/, "")}/${install}`;
 
 /** `retry_after` of a JSON answer: a whole number of seconds from 1 to 86400, else undefined. */
 export function retryAfterOf(body: string): number | undefined {

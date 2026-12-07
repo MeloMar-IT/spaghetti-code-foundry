@@ -145,7 +145,7 @@ class Source {
 }
 
 function octal(b: Buffer, at: number, length: number): number {
-  const text = b.toString("latin1", at, at + length).replace(/[\0 ]+$/g, "").replace(/^ +/, "");
+  const text = b.toString("latin1", at, at + length).replace(/(?<![\0 ])[\0 ]+$/g, "").replace(/^ +/, "");
   if (!/^[0-7]+$/.test(text)) throw new TarError("a header field is not a number");
   return parseInt(text, 8);
 }

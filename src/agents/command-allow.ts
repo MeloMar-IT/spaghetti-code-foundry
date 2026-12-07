@@ -24,7 +24,7 @@ export const IMAGE_GATE = join(TOOLS_DIR, "image-gate.mjs");
 
 const MAX_SCRIPT_RULES = 40;
 const SCRIPT_NAME = /^(build|test)([:._-][A-Za-z0-9:._-]{1,40})?$/;
-const MARKER = /^[ \t]*REFUSED_COMMAND:[ \t]*(.*)$/gm;
+const MARKER = /^[ \t]*REFUSED_COMMAND:[ \t]*(?![ \t])(.*)$/gm;
 /** Marker values that say nothing was refused (`<the command>` is the placeholder of the prompt). */
 const NO_REFUSAL = /^(?:none|n\/a|-|nothing|<the command>)?$/i;
 

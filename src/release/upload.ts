@@ -227,7 +227,7 @@ export async function uploadRelease(i: UploadInput): Promise<UploadResult> {
   i.log(`RELEASE: ${rel.tag} (draft, ${created ? "new" : "existing"}, id ${rel.id})`);
   i.log(`URL: ${rel.url}`);
 
-  const uploadBase = rel.uploadUrl.replace(/\{[^}]*\}$/, "");
+  const uploadBase = rel.uploadUrl.replace(/\{[^}]*(\}$)?/g, (m, end?: string) => (end ? "" : m));
   if (!uploadBase) throw new UploadError(`release ${rel.id} has no upload address`);
   for (const [n, f] of files.entries()) {
     if (n > 0) {

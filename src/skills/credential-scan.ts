@@ -55,7 +55,7 @@ function realHost(raw: string): boolean {
     const h = raw.replace(/^\[|\]$/g, "").toLowerCase();
     return /^[0-9a-f:.]+$/.test(h) && h.includes(":") && h !== "::1" && h !== "::";
   }
-  const h = raw.toLowerCase().replace(/\.+$/, "");
+  const h = raw.toLowerCase().replace(/(?<!\.)\.+$/, "");
   if (!h || !/^[a-z0-9.-]+$/.test(h)) return false;
   if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(h)) return !DOC_IPV4.test(h);
   return !EXAMPLE_HOSTS.has(h) && !EXAMPLE_NAME.test(h);

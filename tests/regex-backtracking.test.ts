@@ -11,6 +11,7 @@ import { questionKinds, takesRecommendationOnly } from "../src/queue/owner-actio
 import { quickChecks } from "../src/refinement/backlog.js";
 import { splitSections } from "../src/refinement/issue-import.js";
 import { scrubCredentials } from "../src/repos/local-branch.js";
+import { dependenciesIn, importsIn } from "../src/skills/repo-profile-detect.js";
 import { findRefusedLines } from "../src/stories/refused-lines.js";
 
 const LONG = 50_000;
@@ -81,5 +82,30 @@ describe("text from outside", () => {
     expect(takesRecommendationOnly("/defaults\n\n— Ann, via Spaghetti Code Foundry\n")).toBe(true);
     expect(takesRecommendationOnly(`${"—".repeat(LONG)} x`)).toBe(false);
     expect(takesRecommendationOnly(`/defaults${"\n".repeat(LONG)}x`)).toBe(false);
+  });
+});
+
+describe("rules now read in steps", () => {
+  const refused = (line: string) => findRefusedLines(`## Tests\n${line}`).length;
+
+  it("finds load tests, also on a long line", () => {
+    for (const line of ["passes 3 of 5 times under load", "works under heavy load", "1/1 ok under cpu load"]) expect(refused(line)).toBe(1);
+    for (const line of ["3 of 5 done. It is under load", "under load, 3 of 5", "stays under load"]) expect(refused(line)).toBe(0);
+    expect(refused("1/1 ".repeat(LONG))).toBe(0);
+  });
+
+  it("knows a value sentence", () => {
+    const value = (body: string) => quickChecks({ number: 1, title: "t", body }, new Set()).value;
+    expect(value("As a user, I want a button,\nso that it works.")).toBe(true);
+    expect(value("As a user I want a button.")).toBe(false);
+    expect(value("As … I want … so that …")).toBe(false);
+    expect(value(`as a${" i want a".repeat(5000)}`)).toBe(false);
+  });
+
+  it("reads imports and go.mod comments as before", () => {
+    const modules = (text: string) => importsIn("a.ts", text).map((i) => i.module);
+    expect(modules("import type { A } from 'one';\nimport  from 'two';\nexport * from 'three';")).toEqual(["one", "two", "three"]);
+    expect(modules("import from 'four';")).toEqual([]);
+    expect(dependenciesIn("go.mod", "require example.com/a v1.0.0 // indirect")).toHaveLength(1);
   });
 });

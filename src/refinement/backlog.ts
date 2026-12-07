@@ -78,7 +78,20 @@ function sectionLines(text: string, name: RegExp): string[] | undefined {
 
 const PLACEHOLDER = /^[\s….]*$|^[<[({]\s*(?:[….]+\s*)?[>\])}]$/;
 const realPart = (t: string) => !PLACEHOLDER.test(t.trim());
-const SENTENCE = /^as\s+(.+?),?\s+i\s+want\s+(.+?),?\s+so\s+that\s+(.+)$/i;
+const WANT = /,? i want /i;
+const SO_THAT = /,? so that (?=.)/i;
+
+/** The three parts of "As …, I want …, so that …"; `text` has single spaces only. Each part has at least one character. */
+function sentenceParts(text: string): [string, string, string] | undefined {
+  if (!/^as /i.test(text)) return undefined;
+  const cut = (t: string, at: RegExp): [string, string] | undefined => {
+    const m = at.exec(t.slice(1));
+    return m ? [t.slice(0, m.index + 1), t.slice(m.index + 1 + m[0].length)] : undefined;
+  };
+  const who = cut(text.slice(3), WANT);
+  const rest = who && cut(who[1], SO_THAT);
+  return who && rest ? [who[0], ...rest] : undefined;
+}
 
 /** Whether a paragraph outside code fences is, as a whole, a sentence with three real parts. */
 function hasValueSentence(text: string): boolean {
@@ -98,8 +111,8 @@ function hasValueSentence(text: string): boolean {
   }
   flush();
   return paragraphs.some((p) => {
-    const m = SENTENCE.exec(p.replace(/[*_]/g, "").replace(/\s+/g, " ").trim());
-    return m !== null && [m[1]!, m[2]!, m[3]!.replace(/\.$/, "")].every(realPart);
+    const m = sentenceParts(p.replace(/[*_]/g, "").replace(/\s+/g, " ").trim());
+    return m !== undefined && [m[0], m[1], m[2].replace(/\.$/, "")].every(realPart);
   });
 }
 

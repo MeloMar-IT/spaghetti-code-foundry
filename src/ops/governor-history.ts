@@ -45,7 +45,7 @@ const ENDED = new RegExp(`${CAP_ENDED.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} fr
 /** A group of reasons for the card and the digest. */
 export function reasonOf(why: string): string {
   if (/memory pressure/i.test(why)) return "memory pressure";
-  if (/\d+ runs? fits?\b|\bfit\b/i.test(why)) return FITS;
+  if (/\d runs? fits?\b|\bfit\b/i.test(why)) return FITS;
   if (/throttled/i.test(why)) return "throttled";
   if (/swapping|swap grew/i.test(why)) return "swapping";
   if (/^load\b|\bload \d/i.test(why)) return "high load";

@@ -14,7 +14,7 @@ export function closedNotPlanned(reason: string | null | undefined): boolean {
   return /^not[\s_]?planned$/i.test(String(reason ?? "").trim());
 }
 
-const HEADER = /^[ \t]*(?:#{1,6}[ \t]*|\*\*)?(?:depends[ \t]+on|blocked[ \t]+by)\b[*:\s]*(.*)$/im;
+const HEADER = /^[ \t]*(?:#{1,6}[ \t]*|\*\*)?(?:depends[ \t]+on|blocked[ \t]+by)\b[*:\s]*(?![*:\s])(.*)$/im;
 
 /** The text of the "Depends on" line or section (up to the next heading), or "". Exactly the piece of the body that dependencyRange names. */
 export function dependencyText(body: string): string {

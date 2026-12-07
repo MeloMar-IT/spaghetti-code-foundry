@@ -97,7 +97,7 @@ export async function verifyPassword(password: string, stored: string): Promise<
 
 // ---- the file --------------------------------------------------------------------------------------
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const EMAIL_RE = /^[^\s@]+@[^\s@][^\s@.]*\.[^\s@]+$/;
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 
 export function checkName(input: string): string {

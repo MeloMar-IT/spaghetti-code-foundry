@@ -9,7 +9,7 @@ import { timedOutError, type SlotWaitWatch } from "./slot-waits.js";
 /** Where the Claude desktop app keeps its bundled Claude Code, one folder per version. */
 const desktopClaudeCodeDir = () => process.env.FACTORY_DESKTOP_CLAUDE_DIR ?? join(homedir(), "Library/Application Support/Claude/claude-code");
 
-const VERSION_RE = /(\d+)\.(\d+)\.(\d+)/;
+const VERSION_RE = /(?<!\d)(\d+)\.(\d+)\.(\d+)/;
 function cmpVersion(a: string, b: string): number {
   const x = VERSION_RE.exec(a)?.slice(1).map(Number) ?? [0, 0, 0];
   const y = VERSION_RE.exec(b)?.slice(1).map(Number) ?? [0, 0, 0];
@@ -288,7 +288,7 @@ export function buildClaudeArgs(o: ClaudeRunOptions): string[] {
   if (o.noMcp || strict) args.push("--strict-mcp-config");
   if (strict) args.push("--setting-sources", "project,local", "--disable-slash-commands");
   // Through --settings, not --allowedTools: a path with a space or a comma would break the list.
-  const readOnly = (o.readOnlyDirs ?? []).map((dir) => `//${dir.replace(/^\/+/, "").replace(/\/+$/, "")}/**`);
+  const readOnly = (o.readOnlyDirs ?? []).map((dir) => `//${dir.replace(/^\/+/, "").replace(/(?<!\/)\/+$/, "")}/**`);
   const settings = {
     ...(readOnly.length
       ? { permissions: { allow: readOnly.map((p) => `Read(${p})`), deny: readOnly.flatMap((p) => [`Edit(${p})`, `Write(${p})`, `NotebookEdit(${p})`]) } }

@@ -17,7 +17,7 @@ const PS_ARGS = ["-A", "-o", "pid=,ppid=,lstart="];
 export function parsePs(text: string): ProcRow[] {
   const rows: ProcRow[] = [];
   for (const line of text.split("\n")) {
-    const m = /^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line);
+    const m = /^\s*(\d+)\s+(\d+)\s+(\S.*)(?<!\s)\s*$/.exec(line);
     if (!m) continue;
     const pid = Number(m[1]);
     const ppid = Number(m[2]);

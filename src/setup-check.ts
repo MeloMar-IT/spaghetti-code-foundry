@@ -87,7 +87,7 @@ export function createProbe(spawnFn: typeof spawn = spawn, o: { timeoutMs?: numb
 
 /** Whether this Claude Code lists `auth` in its help (an old one does not, and could take the words as a prompt). */
 export function hasAuthCommand(help: ProbeResult): boolean {
-  return help.code !== null && !help.missing && /^\s+auth\b/m.test(help.out);
+  return help.code !== null && !help.missing && /auth(?<=^\s+auth)\b/m.test(help.out);
 }
 
 /** What `claude auth status` says. Asked only when this Claude Code lists `auth`: an old one could take the words as a prompt. Never throws. */

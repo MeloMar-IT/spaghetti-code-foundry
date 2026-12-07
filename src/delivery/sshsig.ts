@@ -184,7 +184,7 @@ export function publicKeyFingerprint(line: string): string | undefined {
     if (!parseKeyLine(line)) return undefined;
     const blob = decodeBase64Exact(line.trim().split(/\s+/)[1]!, 4 + KEY_TYPE.length + 4 + 32);
     if (!blob) return undefined;
-    return `SHA256:${createHash("sha256").update(blob).digest("base64").replace(/=+$/, "")}`;
+    return `SHA256:${createHash("sha256").update(blob).digest("base64").replace(/(?<!=)=+$/, "")}`;
   } catch {
     return undefined;
   }

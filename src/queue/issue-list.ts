@@ -146,7 +146,7 @@ export function toRecord(issue: RestIssue, ctx: RecordContext): IssueRecord {
   const partOf = pick(PART_OF_LINE);
   if (partOf !== undefined) r.partOf = partOf;
   for (const l of labels) {
-    const m = /^epic:\s*(.+)$/i.exec(l);
+    const m = /^epic:(.+)$/i.exec(l);
     if (!m) continue;
     const t = m[1]!.trim();
     const num = /^#?([1-9]\d*)$/.exec(t);

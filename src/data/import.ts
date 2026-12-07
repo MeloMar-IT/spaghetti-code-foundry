@@ -219,7 +219,7 @@ function writeFile(root: string, path: string, bytes: Buffer | undefined, mode: 
   return fd;
 }
 
-const stampOf = (now: number) => new Date(now).toISOString().replace(/[-:]/g, "").replace(/\..*$/, "Z");
+const stampOf = (now: number) => new Date(now).toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
 
 export async function importBundle(o: ImportOptions): Promise<ImportPlan> {
   const home = resolve(o.home);
