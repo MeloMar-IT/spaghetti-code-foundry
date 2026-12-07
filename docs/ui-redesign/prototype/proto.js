@@ -74,11 +74,11 @@
     return base + (all ? "?" + all : "") + hash;
   }
 
-  /** Opens or closes a panel. Opening focuses the first [autofocus] inside; closing returns focus to the opener. */
+  /** Opens or closes a panel. Opening focuses the first [data-autofocus] inside; closing returns focus to the opener. */
   function toggle(panel, open, opener) {
     panel.hidden = !open;
     if (open) {
-      var first = panel.querySelector("[autofocus]");
+      var first = panel.querySelector("[data-autofocus]");
       if (first) first.focus();
     } else if (opener) {
       opener.focus();

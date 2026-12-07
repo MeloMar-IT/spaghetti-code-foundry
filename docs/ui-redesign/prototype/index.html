@@ -77,7 +77,7 @@
 </div>
 <div class="panel cmd" id="cmd" hidden>
   <button class="small close" data-close>Close</button>
-  <input autofocus aria-label="Search runs, repositories, actions" placeholder="Type to search runs, repositories, actions">
+  <input data-autofocus aria-label="Search runs, repositories, actions" placeholder="Type to search runs, repositories, actions">
   <ul>
     <li><a href="runs.html">Runs</a></li>
     <li><a href="run.html?run=failed">Run: Rename the config keys (failed)</a></li>
@@ -89,7 +89,7 @@
 <div class="panel side-panel" id="start" hidden>
   <button class="small close" data-close>Close</button>
   <h2>Start work</h2>
-  <label class="field"><span>What should be done?</span><textarea autofocus placeholder="Describe the task"></textarea></label>
+  <label class="field"><span>What should be done?</span><textarea data-autofocus placeholder="Describe the task"></textarea></label>
   <label class="field"><span>Repository</span><select><option>example/app</option><option>example/site</option></select></label>
   <a class="btn primary" href="run.html?run=running">Start</a>
 </div>
