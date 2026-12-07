@@ -1,3 +1,4 @@
+// test-budget: an end-to-end file: one real server is started once for all 89 cases (its sign-ins, runs and flows), so the file takes about 45 s alone; splitting it would start the server again per file.
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -1208,6 +1209,26 @@ describe("security review", () => {
       expect(list.map((f) => f.name)).not.toContain("wtx");
       expect(list.map((f) => f.name)).toContain("walk");
     }
+  });
+
+  it("shows the time per size of a run's tests to its owner only", async () => {
+    const mine = await waitingRun(ann);
+    const files = [
+      { file: "a.test.ts", tests: 3, time: 0.1, result: "passed", size: "small" },
+      { file: "b.test.ts", tests: 4, time: 0.5, result: "passed", size: "large" },
+    ];
+    writeFileSync(join(runsDir, mine, "test-times.json"), JSON.stringify({ version: 1, files, extra: "x" }));
+    const path = `/api/runs/${mine}/test-times`;
+    const res = await call(ann, "GET", path);
+    expect(res.status).toBe(200);
+    const body = res.json() as Record<string, unknown>;
+    expect(body.sizes).toEqual({ small: { files: 1, tests: 3, time: 0.1 }, medium: { files: 0, tests: 0, time: 0 }, large: { files: 1, tests: 4, time: 0.5 } });
+    expect(body).not.toHaveProperty("files");
+    expect(body).not.toHaveProperty("extra");
+    const other = await call(bob, "GET", path);
+    expect(other.status).toBe(404);
+    expect(other.json()).toEqual({ error: "run not found" });
+    await ctx.scheduler.idle();
   });
 
   it("the changes of such a run are for admins only", async () => {
