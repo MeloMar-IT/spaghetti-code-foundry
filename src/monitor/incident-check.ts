@@ -12,7 +12,7 @@ import type { CleanDeps, Names } from "./clean.js";
 import { failure } from "./detectors.js";
 import type { Finding } from "./findings.js";
 import type { GapPolicy } from "./gap-stories.js";
-import { detectIncidents, incidentLines, incidentsFile, loadIncidents, MAX_SUCCESSES, mergeIncidents, readIncidents, saveIncidents, type IncidentFile, type IncidentInput, type WorkflowProgress } from "./incidents.js";
+import { detectIncidents, incidentLines, incidentsFile, loadIncidents, MAX_SUCCESSES, mergeIncidents, readIncidents, saveIncidents, type Incident, type IncidentFile, type IncidentInput, type WorkflowProgress } from "./incidents.js";
 import { FACTORY_HOME } from "../home.js";
 import { repairsSince } from "./repair-log.js";
 import { budgetFile, readBudgetFile } from "../reliability/budget-record.js";
@@ -66,6 +66,8 @@ export interface IncidentSources {
   postmortemsDir?: string;
   /** The time limit of each GitHub call of a postmortem. */
   ghTimeoutMs?: number;
+  /** Told of the incidents recorded by this check, once each (urgent alerts, #1035). Never allowed to stop the check. */
+  fresh?: (incidents: Incident[]) => void;
 }
 
 export interface IncidentCheck {
@@ -179,6 +181,7 @@ async function check(o: IncidentCheck, counted: { calls: number }): Promise<void
   const next: IncidentFile = { version: 1, incidents: merged.incidents, ...(release ? { release } : {}), ...(merged.droppedBefore ? { droppedBefore: merged.droppedBefore } : {}) };
   if (JSON.stringify(next) !== JSON.stringify(cur)) saveIncidents(next, file);
   for (const i of merged.fresh) o.act(`incident recorded (${i.kind}): ${i.summary}`);
+  if (merged.fresh.length) attempt(() => s.fresh?.(merged.fresh));
   for (const i of merged.ended) o.act(`incident over (${i.kind}): ${i.summary}`);
 }
 

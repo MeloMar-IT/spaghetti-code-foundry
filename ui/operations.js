@@ -10,7 +10,7 @@ import { governorBody } from "./governor.js";
 import { askCancelRun, renderHealth } from "./health.js";
 import { statusPill } from "./icons.js";
 import { pageHeader } from "./kit/product.js";
-import { reliabilityBody } from "./reliability.js";
+import { reliabilityBody, weekReportBody } from "./reliability.js";
 import { ownerLabel } from "./runs.js";
 import { loadingState } from "./states.js";
 import { overviewPage } from "./templates.js";
@@ -111,7 +111,7 @@ export async function renderOperations(main, { readOnly = false } = {}) {
     if (live()) await load();
   };
 
-  const draw = ([health, stats, info, queue, watchers, providers, audit, gov, rel, repos, runs]) => {
+  const draw = ([health, stats, info, queue, watchers, providers, audit, gov, rel, week, repos, runs]) => {
     const f = ok(health) ? health.value?.monitorFindings : undefined;
     const findingsText = f?.unreadable ? "The findings file cannot be read." : f ? `${f.open} open of ${f.total} stored` : "No findings stored.";
     const q = ok(queue) ? queueSummary(queue.value) : null;
@@ -206,6 +206,7 @@ export async function renderOperations(main, { readOnly = false } = {}) {
         card("Limits", "card", limitsBody, h("p", {}, link("#/settings", "Settings"), " · ", link("#/users", "Users"))),
         card("Load governor", "card span-all", ok(gov) ? governorBody(gov.value) : notAvailable(gov), link("#/settings", "Settings")),
         card("Reliability", "card span-all", ok(rel) ? reliabilityBody(rel.value, onOverride) : notAvailable(rel), link("#/settings", "Settings")),
+        card("Weekly reliability report", "card span-all", ok(week) ? weekReportBody(week.value) : notAvailable(week), null),
         card("Recent audit", "card span-all", auditBody, link("#/audit", "Audit"))));
       return;
     }
@@ -219,11 +220,12 @@ export async function renderOperations(main, { readOnly = false } = {}) {
       card("Limits", "card", limitsBody, h("p", {}, link("#/settings", "Settings"), " · ", link("#/users", "Users"))),
       card("Load governor", "card span-all", ok(gov) ? governorBody(gov.value) : notAvailable(gov), link("#/settings", "Settings")),
       card("Reliability", "card span-all", ok(rel) ? reliabilityBody(rel.value, onOverride) : notAvailable(rel), link("#/settings", "Settings")),
+      card("Weekly reliability report", "card span-all", ok(week) ? weekReportBody(week.value) : notAvailable(week), null),
       card("Recent audit", "card span-all", auditBody, link("#/audit", "Audit"))) }));
   };
 
   const load = async () => {
-    const results = await Promise.allSettled([api.health(), api.stats(), api.info(), api.queue(), api.watchers(), api.providers(), api.audit(), api.governor(), api.reliability(),
+    const results = await Promise.allSettled([api.health(), api.stats(), api.info(), api.queue(), api.watchers(), api.providers(), api.audit(), api.governor(), api.reliability(), api.reliabilityWeek(),
       // read only for a layout that shows repositories and their last run
       ...(currentLayout() ? [api.allRepos(), api.runs()] : [])]);
     if (!live()) return;
