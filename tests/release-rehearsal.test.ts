@@ -56,7 +56,7 @@ function setup() {
 
 describe("release-daily: update rehearsal, flow shape (no process)", () => {
   it("has the order and routes the release relies on", () => {
-    expect(flow.steps.filter((s) => !s.jump_only).map((s) => s.id)).toEqual(["clone", "changes", "release_gate", "verify", "rehearsal", "release_pr", "handoff"]);
+    expect(flow.steps.filter((s) => !s.jump_only).map((s) => s.id)).toEqual(["clone", "changes", "release_gate", "verify", "rehearsal", "contracts", "contracts_file", "release_pr", "handoff"]);
     const reh = flow.steps.find((s) => s.id === "rehearsal")!;
     const failed = flow.steps.find((s) => s.id === "rehearsal_failed")!;
     expect(reh.routes).toEqual([

@@ -6,7 +6,7 @@ export type NightlyOutcome = "match" | "differs" | "skipped";
 export interface ToolResult { tool: string; outcome: NightlyOutcome; why?: string; difference?: string }
 export interface NightlyStory { tool: string; title: string; body: string }
 export interface StoryPlan { file: NightlyStory[]; open: { tool: string; issue: number }[] }
-export interface StoryContext { branch?: string; commit?: string }
+export interface StoryContext { branch?: string; commit?: string; release?: boolean }
 
 const TOOL = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 export const DIFFERENCE_LINES = 60;
@@ -67,7 +67,7 @@ export function storyBody(r: ToolResult, ctx: StoryContext = {}): string {
     ? ` on \`${ctx.branch}\`${ctx.commit && /^[0-9a-f]{40}$/.test(ctx.commit) ? ` at \`${ctx.commit.slice(0, 7)}\`` : ""}`
     : "";
   return [
-    `The nightly contract run${at} ran the contract suite of \`${r.tool}\` against the real \`${r.tool}\`, and it failed.`,
+    `The ${ctx.release ? "release" : "nightly"} contract run${at} ran the contract suite of \`${r.tool}\` against the real \`${r.tool}\`, and it failed.`,
     "", "## The difference", "", "```text", r.difference || "(the run printed nothing)", "```", "",
     "## Acceptance criteria", "",
     `- [ ] The fake of \`${r.tool}\` answers as the real \`${r.tool}\` does now, and the contract and its recorded answers say the same.`,
