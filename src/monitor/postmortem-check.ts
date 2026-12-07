@@ -1,0 +1,283 @@
+// Writes the postmortem of each due incident to <data>/docs/postmortems/ and files it once as an issue.
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { validGithubName } from "../auth/repo-url.js";
+import { liveRedactor, redactText } from "../credentials/redact.js";
+import type { RunSummary } from "../engine/state.js";
+import { safeSentence } from "../failure.js";
+import { FACTORY_HOME } from "../flow/load.js";
+import type { RestIssue } from "../github.js";
+import { inOrder } from "../queue/release-trigger.js";
+import { storeFor } from "../stories/store.js";
+import { blockedWords, cleanValues, safeWords, type Names } from "./clean.js";
+import { failure, ownerRepo } from "./detectors.js";
+import type { Finding } from "./findings.js";
+import type { IncidentSources } from "./incident-check.js";
+import { incidentsFile, readIncidents, saveIncidents, type Incident, type PostmortemRef } from "./incidents.js";
+import {
+  buildPostmortem, isPostmortemFileName, POSTMORTEM_LABEL, postmortemDue, postmortemFileName, postmortemHash,
+  postmortemMarker, postmortemTitle, replaceSpans, safePostmortem, spansOf, withoutMarkers, type PostmortemFacts,
+} from "./postmortem.js";
+import { repairsSince, type RepairEntry } from "./repair-log.js";
+import { storiesByMarker } from "./report.js";
+
+const MAX_WRITE_TRIES = 10;
+const MAX_WRITES = 3;
+const MAX_REPAIRS = 10;
+/** The most pages (100 issues each) a search for an existing issue reads. */
+const MAX_PAGES = 64;
+/** A search that reaches issues this much older than the file cannot miss its issue. */
+const SEARCH_MARGIN_MS = 600_000;
+const CALL_TIMEOUT_MS = 20_000;
+
+export const postmortemsDir = (): string => join(process.env.FACTORY_HOME ?? FACTORY_HOME, "docs", "postmortems");
+
+export interface PostmortemCheck {
+  now: Date;
+  load: (dirName: string) => RunSummary | undefined;
+  findings: Finding[];
+  /** `monitor.report_to`: where the issue goes. */
+  target?: string;
+  sources: IncidentSources;
+  log: (line: string) => void;
+  act: (msg: string) => void;
+}
+
+interface Context extends PostmortemCheck {
+  dir: string;
+  names: (target: string) => Names;
+  save: () => void;
+}
+
+const errorLine = (e: unknown): string => safeSentence(redactText(String((e as Error)?.message ?? e).split("\n")[0]!), 200);
+const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+const redact = (c: Context) => (t: string) => (c.sources.clean?.redactor ?? liveRedactor)().redact(t);
+/** Records that give no safe file name, said once per process. */
+const refused = new Set<string>();
+
+/** Never tried first, then the least recently tried, then the oldest start. */
+const fair = (tried: (i: Incident) => string | undefined) => (a: Incident, b: Incident) =>
+  (Date.parse(tried(a) ?? "") || 0) - (Date.parse(tried(b) ?? "") || 0) || Date.parse(a.start) - Date.parse(b.start);
+
+function runsOf(c: Context, i: Incident): { dirName: string; run: RunSummary }[] {
+  return (i.evidence.runs ?? []).flatMap((dirName) => {
+    try {
+      const run = c.load(dirName);
+      return run ? [{ dirName, run }] : [];
+    } catch {
+      return [];
+    }
+  });
+}
+
+/** The names of the install, plus the repositories of this incident. No target: every repository name goes. */
+function namesFor(c: Context, i: Incident, runs: { run: RunSummary }[]): Names {
+  const names = c.names("");
+  const own = [i.repo, ...runs.map((r) => ownerRepo(r.run))].filter((r): r is string => !!r);
+  return { ...names, target: "", repos: [...new Set([...names.repos, ...own])] };
+}
+
+/** The repair log entries that can be tied to this incident. */
+function repairsOf(c: Context, i: Incident): RepairEntry[] {
+  const to = Date.parse(i.end ?? c.now.toISOString());
+  const commit = i.evidence.commit?.slice(0, 7);
+  const tied = (e: RepairEntry): boolean => {
+    if (i.kind === "watchdog-restart") return e.repair === "restart-wedged-server" && Date.parse(e.at) === Date.parse(i.start);
+    if (i.kind === "self-update") return e.repair === "retry-load-sensitive-test" && !!commit && e.what.includes(commit);
+    return !!i.repo && same(e.where, i.repo);
+  };
+  return repairsSince(Date.parse(i.start), { file: c.sources.repairsFile }).filter((e) => Date.parse(e.at) <= to && tied(e)).slice(0, MAX_REPAIRS);
+}
+
+/** The cleaned facts; undefined when nothing can be cleaned with certainty now. */
+async function factsOf(c: Context, i: Incident): Promise<PostmortemFacts | undefined> {
+  const runs = runsOf(c, i);
+  const names = namesFor(c, i, runs);
+  const raw: string[] = [];
+  const want = (v: string | undefined): number => (v ? raw.push(v) - 1 : -1);
+  const summary = want(i.summary);
+  const branch = want(i.evidence.branch);
+  const workflow = want(i.evidence.workflow);
+  const commit = want(i.evidence.commit?.slice(0, 7));
+  const steps = (i.evidence.steps ?? []).map(want);
+  const runAt = runs.map(({ dirName, run }) => {
+    const f = failure(run);
+    return { at: run.finishedAt ?? run.startedAt, id: want(dirName), step: want(f.step), error: want(f.error) };
+  });
+  const findings = (i.evidence.findings ?? []).flatMap((print) => {
+    const f = c.findings.find((x) => x.fingerprint === print);
+    return f ? [{ at: f.firstSeen, detector: want(f.detector), summary: want(f.summary) }] : [];
+  });
+  const repairs = repairsOf(c, i).map((e) => ({ at: e.at, what: want(e.what), done: e.result === "done" }));
+  const cleaned = await cleanValues(raw, names, c.sources.clean);
+  if (!cleaned) return undefined;
+  const get = (n: number): string | undefined => cleaned[n];
+  const blocked = blockedWords(names);
+  return {
+    summary: get(summary), branch: get(branch), workflow: get(workflow), commit: get(commit), steps: steps.map(get),
+    runs: runAt.map((r) => {
+      const error = get(r.error);
+      return { at: r.at, id: get(r.id), step: get(r.step), error: error === undefined ? undefined : safeWords(error, blocked) };
+    }),
+    findings: findings.map((f) => ({ at: f.at, detector: get(f.detector), summary: get(f.summary) })),
+    repairs: repairs.map((r) => ({ at: r.at, what: get(r.what), done: r.done })),
+  };
+}
+
+/** Writes the file of one incident, or takes up the one that is there. True when a file was written. */
+async function writeOne(c: Context, i: Incident, fileName: string): Promise<boolean> {
+  const path = join(c.dir, fileName);
+  if (existsSync(path)) {
+    i.postmortem = { file: fileName, at: statSync(path).mtime.toISOString() };
+    delete i.writeTriedAt;
+    c.save();
+    return false;
+  }
+  const facts = await factsOf(c, i);
+  if (!facts) throw new Error("the values could not be cleaned with certainty");
+  const doc = buildPostmortem(i, facts);
+  if (!doc || !safePostmortem(withoutMarkers(doc.body), redact(c))) throw new Error("the text did not pass the last check");
+  mkdirSync(c.dir, { recursive: true });
+  const tmp = `${path}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmp, doc.body, { mode: 0o600 });
+    renameSync(tmp, path);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
+  i.postmortem = { file: fileName, at: c.now.toISOString() };
+  delete i.writeTriedAt;
+  c.save();
+  c.act(`postmortem written: ${fileName}`);
+  return true;
+}
+
+async function write(c: Context, incidents: Incident[]): Promise<void> {
+  const due = incidents.filter((i) => postmortemDue(i, c.now)).sort(fair((i) => i.writeTriedAt));
+  let tries = 0;
+  let written = 0;
+  for (const i of due) {
+    if (tries >= MAX_WRITE_TRIES || written >= MAX_WRITES) return;
+    const fileName = postmortemFileName(i);
+    if (!fileName) {
+      const key = `${c.dir}|${i.id}|${i.start}`;
+      if (!refused.has(key)) c.log("! postmortems: an incident has an id or a date that gives no safe file name; none is written");
+      refused.add(key);
+      continue;
+    }
+    tries++;
+    try {
+      if (await writeOne(c, i, fileName)) written++;
+    } catch (e) {
+      c.log(`! postmortems: ${fileName} was not written: ${errorLine(e)}`);
+      i.writeTriedAt = c.now.toISOString();
+      try {
+        c.save();
+      } catch (saveError) {
+        c.log(`! postmortems: ${errorLine(saveError)}`);
+      }
+    }
+  }
+}
+
+/** The issue text: the file, every value cleaned again with the names of now, guarded, with the marker. */
+async function issueBody(c: Context, i: Incident, file: string): Promise<string> {
+  const text = withoutMarkers(readFileSync(join(c.dir, file), "utf8"));
+  const values = await cleanValues(spansOf(text), namesFor(c, i, runsOf(c, i)), c.sources.clean);
+  if (!values) throw new Error("the values could not be cleaned with certainty");
+  const body = replaceSpans(text, values);
+  if (!safePostmortem(body, redact(c))) throw new Error("the text did not pass the last check");
+  return `${body}\n\n${postmortemMarker(i.id)}\n`;
+}
+
+/** Searches the open and closed issues for the marker. `complete`: found, or no issue of this file can be further back. */
+async function search(c: Context, i: Incident, ref: PostmortemRef, repo: string, pages: number): Promise<{ match?: RestIssue; complete: boolean }> {
+  const r = await storeFor(repo).listAll({ pages, timeoutMs: c.sources.ghTimeoutMs ?? CALL_TIMEOUT_MS });
+  const match = storiesByMarker(r.issues).get(postmortemHash(i.id));
+  const before = Date.parse(ref.at) - SEARCH_MARGIN_MS;
+  return { match, complete: !!match || !r.cut || r.issues.some((x) => Date.parse(x.created_at) < before) };
+}
+
+function filed(c: Context, ref: PostmortemRef, repo: string, issue: RestIssue, how: string): void {
+  ref.repo = repo;
+  ref.issue = issue.number;
+  ref.url = issue.html_url;
+  delete ref.attempt;
+  delete ref.triedAt;
+  c.save();
+  c.act(`postmortem issue #${issue.number} ${how} (${ref.file})`);
+}
+
+/**
+ * Files the issue of one written postmortem, once. A repository where an issue may have been made is searched first, and
+ * nothing is made while a search there is not complete. Throws when it stays pending.
+ */
+async function fileOne(c: Context, i: Incident, ref: PostmortemRef, target: string): Promise<void> {
+  if (!isPostmortemFileName(ref.file)) throw new Error("the record does not name a postmortem file");
+  const now = c.now.toISOString();
+  const timeout = c.sources.ghTimeoutMs ?? CALL_TIMEOUT_MS;
+  /** Searches one repository; a match is taken up. True when it has none for certain. */
+  const clear = async (repo: string, pages: number): Promise<boolean> => {
+    const r = await search(c, i, ref, repo, pages);
+    if (r.match) {
+      filed(c, ref, repo, r.match, "found and taken up");
+      return false;
+    }
+    if (r.complete) return true;
+    ref.attempt = { repo, at: ref.attempt?.at ?? now, pages: Math.min(MAX_PAGES, pages * 2) };
+    c.save();
+    throw new Error(pages >= MAX_PAGES ? "the repository has too many issues to search; the issue stays pending" : "not every issue was searched yet");
+  };
+  const earlier = ref.attempt;
+  if (earlier && !same(earlier.repo, target)) {
+    if (!validGithubName(earlier.repo)) throw new Error("the record names no GitHub repository");
+    if (!(await clear(earlier.repo, earlier.pages))) return;
+    ref.attempt = { repo: target, at: now, pages: 1 };
+    c.save();
+  }
+  const pages = ref.attempt?.pages ?? 1;
+  if (!(await clear(target, pages))) return;
+  const body = await issueBody(c, i, ref.file);
+  // Saved before the call: a lost answer or save is found by the next search. Without this save nothing is made.
+  ref.attempt = { repo: target, at: now, pages };
+  c.save();
+  const store = storeFor(target);
+  await store.createLabelIfMissing(POSTMORTEM_LABEL, "5319e7", "A blameless postmortem of an incident", timeout);
+  filed(c, ref, target, await store.create({ title: postmortemTitle(i), body, labels: [POSTMORTEM_LABEL] }, timeout), "filed");
+}
+
+/** At most one issue candidate per check. */
+async function publish(c: Context, incidents: Incident[]): Promise<void> {
+  const target = c.target;
+  if (!target || !validGithubName(target)) return;
+  const i = incidents.filter((x) => x.postmortem && x.postmortem.issue === undefined).sort(fair((x) => x.postmortem!.triedAt))[0];
+  if (!i) return;
+  const ref = i.postmortem!;
+  try {
+    const run = () => fileOne(c, i, ref, target);
+    await (c.sources.signIn ? c.sources.signIn(run) : run());
+  } catch (e) {
+    c.log(`! postmortems: an issue is pending (incident ${postmortemFileName(i) ?? "without a safe name"}): ${errorLine(e)}`);
+    ref.triedAt = c.now.toISOString();
+    c.save();
+  }
+}
+
+/** Never throws. Runs in the same order as the incident check, so neither writes over the other's record. */
+export async function checkPostmortems(o: PostmortemCheck): Promise<void> {
+  const names = o.sources.names;
+  if (!names) return;
+  const file = o.sources.file ?? incidentsFile();
+  try {
+    await inOrder(`incidents:${file}`, async () => {
+      const read = readIncidents(file);
+      if (read.broken) return;
+      const c: Context = { ...o, names, dir: o.sources.postmortemsDir ?? postmortemsDir(), save: () => saveIncidents(read.file, file) };
+      await write(c, read.file.incidents);
+      await publish(c, read.file.incidents);
+    });
+  } catch (e) {
+    o.log(`! postmortems: ${errorLine(e)}`);
+  }
+}

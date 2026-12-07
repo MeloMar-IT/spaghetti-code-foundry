@@ -1,5 +1,6 @@
 import { LONG_TEXT_MAX, REMARK_KINDS, REMARK_MAX, REMARK_SENTENCES, REVIEW_MAX, bad, checkText, isObject, keysAre, oneLine, sentenceCount, type Draft, type DraftChange, type DraftState, type Remark, type RemarkKind } from "./draft.js";
 import { REMARK_FIELDS, draftRemarks, type RemarkField } from "./draft-check.js";
+import { findRefusedLines } from "../stories/refused-lines.js";
 import { RefinementError } from "./errors.js";
 import { chars } from "./talk.js";
 
@@ -38,6 +39,12 @@ export function setReview(st: DraftState, draftId: string, output: unknown, refs
     const ref = refs[criteria ? (x.item as string) : field];
     if (!ref || (criteria && ref.id === undefined) || chars(ref.text) > LONG_TEXT_MAX) continue;
     remarks.push({ field, ...(criteria ? { item: ref.id } : {}), kind: x.kind as RemarkKind, text, about: ref.text });
+  }
+  // A criterion that asks for an action the coding agents are refused is always an uncheckable one, whatever the model said (#1087).
+  for (const [key, ref] of Object.entries(refs)) {
+    if (!/^C\d+$/.test(key) || ref.id === undefined || chars(ref.text) > LONG_TEXT_MAX || remarks.some((r) => r.field === "criteria" && r.item === ref.id)) continue;
+    const hit = findRefusedLines(`### Acceptance criteria\n- [ ] ${oneLine(ref.text)}`)[0];
+    if (hit && remarks.length < REVIEW_MAX) remarks.push({ field: "criteria", item: ref.id, kind: "uncheckable", text: `This asks for an action the coding agent is refused (${hit.reason}), so a person has to check it.`, about: ref.text });
   }
   const next: Draft = { ...d, review: { at, remarks } };
   return { ...st, drafts: st.drafts.map((y) => (y === d ? next : y)), line: { what: "architect-reviewed", detail: String(remarks.length) } };

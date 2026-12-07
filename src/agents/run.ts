@@ -25,7 +25,7 @@ import { runSandbox, sandboxHomeEnv, sandboxProfile, stepSandboxPaths, workspace
 import { modelHosts, proxyEnv, startEgress, type Egress } from "../engine/egress.js";
 import { shortEnv, shortEnvRun } from "../engine/short-env.js";
 import { addAiToken } from "../auth/ai-token.js";
-import { type StepCommands, gateDenied, readGateRefusals, refusedCommandStop, stepCommands } from "./command-allow.js";
+import { type StepCommands, gateDenied, readGateRefusals, refusedCommandStop, stepCommands, storyOfRun } from "./command-allow.js";
 import { applyRepoRequests, repoRequestsEnv } from "../engine/repo-requests.js";
 import { TOOLS_DIR, botIdentityEnv } from "../engine/guards.js";
 import { stepContextIndex } from "../engine/context-index.js";
@@ -717,7 +717,7 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
     seen(r);
     // A step that still needs a refused command stops here, before any repository request (commit, push, pull request) is applied.
     if (r.ok || final) {
-      const stop = refusedCommandStop(step, engine, { ...r, ...tries() }, target.agent);
+      const stop = refusedCommandStop(step, engine, { ...r, ...tries() }, target.agent, () => storyOfRun(engine.summary.runDir));
       if (stop.refusedCommand) return stop;
     }
     if (r.ok || engine.signal?.aborted || final) return await applyRepoRequests({ engine, scope, step, identity, logFile, profile: resolved.session.profile }, { ...r, ...tries() });
@@ -762,7 +762,7 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
       return { ...r, ...tries(), limited: true, error };
     }
     // Still unavailable after the retries: pause the run like a limit (it is tried again later).
-    if (!isLimitError(r.error, r.output) && !isTransientError(r.error, r.output)) return refusedCommandStop(step, engine, { ...r, ...tries() }, target.agent);
+    if (!isLimitError(r.error, r.output) && !isTransientError(r.error, r.output)) return refusedCommandStop(step, engine, { ...r, ...tries() }, target.agent, () => storyOfRun(engine.summary.runDir));
     const next = fallbacks.find((t) => !tried.has(t.label));
     // No model left to try: the loop pauses the run until the limit resets.
     if (!next) return { ...r, ...tries(), limited: true, ...(isTransientError(r.error, r.output) && !isQuotaError(r.error, r.output) ? { unreachable: true } : {}), error: `usage limit reached: ${r.output.trim().split("\n")[0] || r.error}` };

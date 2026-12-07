@@ -8,6 +8,7 @@ import { gh } from "../github.js";
 import { inOrder } from "../queue/release-trigger.js";
 import type { LiveRed } from "../red-base.js";
 import type { UpdateState } from "../self-update-state.js";
+import type { CleanDeps, Names } from "./clean.js";
 import { failure } from "./detectors.js";
 import type { Finding } from "./findings.js";
 import { detectIncidents, incidentLines, incidentsFile, loadIncidents, MAX_SUCCESSES, mergeIncidents, readIncidents, saveIncidents, type IncidentFile, type IncidentInput, type WorkflowProgress } from "./incidents.js";
@@ -54,6 +55,14 @@ export interface IncidentSources {
   /** The record of the error budget (#1032); the data folder's own when not set. */
   budgetFile?: string;
   limitMs?: number;
+  /** The names of this install. Without it no postmortem is written (postmortem-check.ts). */
+  names?: (target: string) => Names;
+  /** Runs the postmortem's GitHub calls with the sign-in bug stories use. */
+  signIn?: <T>(fn: () => Promise<T>) => Promise<T>;
+  clean?: CleanDeps;
+  postmortemsDir?: string;
+  /** The time limit of each GitHub call of a postmortem. */
+  ghTimeoutMs?: number;
 }
 
 export interface IncidentCheck {

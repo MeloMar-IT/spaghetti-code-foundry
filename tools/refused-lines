@@ -1,0 +1,24 @@
+#!/usr/bin/env node
+// Checks story text for lines that ask a coding agent for an action it is refused (src/stories/refused-lines.ts; build first).
+// Usage (the text comes on stdin; it is read here, never put into a shell command):
+//   refused-lines check   prints "REFUSED: <n>" and one "- <section>: <line> (<reason>)" per match; always exit 0
+//   refused-lines mark    prints the text with the mark (" — a person checks this") added to each matching line
+//   refused-lines marked  prints the marked lines, one per line
+import { readFileSync } from "node:fs";
+
+const { findRefusedLines, markRefusedLines, markedLines } = await import(new URL("../dist/stories/refused-lines.js", import.meta.url).href);
+const text = readFileSync(0, "utf8");
+const one = (s) => String(s).replace(/\s+/g, " ").slice(0, 240);
+const mode = process.argv[2];
+if (mode === "check") {
+  const found = findRefusedLines(text);
+  console.log(`REFUSED: ${found.length}`);
+  for (const f of found) console.log(`- ${f.section}: ${one(f.line)} (${f.reason})`);
+} else if (mode === "mark") {
+  process.stdout.write(markRefusedLines(text).text);
+} else if (mode === "marked") {
+  for (const l of markedLines(text)) console.log(one(l));
+} else {
+  console.error("usage: refused-lines check|mark|marked < text");
+  process.exit(2);
+}

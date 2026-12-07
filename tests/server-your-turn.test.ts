@@ -21,6 +21,7 @@ import { NoticeLog } from "../src/server/notices.js";
 import { allNext, collectNext, knownRuns } from "../src/server/next.js";
 import { asideCheck, dismissTurn, putAside, restoreTurn, turnFor, withNotNow } from "../src/server/your-turn.js";
 import type { ApiContext } from "../src/server/server.js";
+import { recordHomeChanges } from "../src/test-home.js";
 
 // The Your turn rules against a stub context (no server, no GitHub).
 
@@ -294,6 +295,15 @@ describe("Your turn runs", () => {
     const r = run("r1", { vars: { github_repo: "acme/app", issue: "7" }, source: "watcher a issue #7" });
     const failed = hold(nextStep("failed", { repo: "acme/app", issue: 7, title: "T7", runId: "r1" }, { watched: true, reason: "boom" }));
     expect(items(stub({ config: c, runs: [r], tracked: [tracked(c, 0, [failed], [{ issue: 7, title: "T7", runId: "r1" }])] }))).toHaveLength(1);
+  });
+
+  it("drops a cached failure hold of a run that has since succeeded", () => {
+    const c = cfg([issuesWatcher]);
+    const r = run("r1", { status: "succeeded", vars: { github_repo: "acme/app", issue: "7" }, source: "watcher a issue #7" });
+    const failed = hold(nextStep("failed", { repo: "acme/app", issue: 7, title: "T7", runId: "r1" }, { watched: true, reason: "boom" }));
+    const ctx = stub({ config: c, runs: [r], tracked: [tracked(c, 0, [failed], [{ issue: 7, title: "T7", runId: "r1" }])] });
+    expect(items(ctx).filter((i) => i.next.kind === "failed")).toEqual([]);
+    expect(turnFor(ctx, NOW).data.count).toBe(0);
   });
 
   it("does not list a cancelled run", () => {
@@ -856,6 +866,60 @@ describe("Your turn notifications", () => {
     expect(t.sent).toHaveLength(1);
     expect(t.sent[0]!.message).toContain("Runs of flow x are resumed again and again");
     expect(t.sent[0]!.message).not.toContain("exit code 1");
+  });
+
+  describe("tests that changed this computer", () => {
+    const change = (path: string) => ({ kind: "home", change: "new", path });
+    /** One finished run of the repository whose test step reported these changes. */
+    const testRun = (id: string, paths: string[], at: Date) => {
+      const runDir = join(home, "runs", id);
+      mkdirSync(runDir, { recursive: true });
+      writeFileSync(join(runDir, "home-changes.json"), JSON.stringify({ version: 1, at: at.toISOString(), checks: 1, incomplete: 0, keychain: "checked", home: "checked", changes: paths.map(change), more: 0 }));
+      recordHomeChanges({ runId: id, runDir, vars: { github_repo: "acme/a-repository-with-a-long-name" }, repo: runDir }, { now: at });
+    };
+    const three = () => ["h1", "h2", "h3"].forEach((id, i) => testRun(id, ["~/.made-by-tests", "~/.also"], min(i)));
+    const key = "home-changes|acme/a-repository-with-a-long-name";
+
+    it("gives the admin one item after three runs in a row, which can be dismissed", () => {
+      testRun("h1", ["~/.made-by-tests"], min(0));
+      testRun("h2", ["~/.made-by-tests"], min(1));
+      expect(items(stub())).toEqual([]);
+      testRun("h3", ["~/.made-by-tests"], min(2));
+      const out = items(stub());
+      expect(out).toMatchObject([{ key, dismissable: true, acts: [], since: min(2).toISOString(), next: { kind: "home_changed", who: "You", repo: "acme/a-repository-with-a-long-name", where: { url: "#/runs/h3" }, evidence: ["new: ~/.made-by-tests"] } }]);
+      // no owner and no run id: it is the admin's, and it stays when the run is archived
+      expect(out[0]!.owner).toBeUndefined();
+      expect(out[0]!.next.runId).toBeUndefined();
+      dismissTurn(stub(), key, NOW);
+      expect(items(stub())).toEqual([]);
+    });
+
+    it("names the repository and a change in the recorded and the delivered notice, once", async () => {
+      const recorded: RaisedNotice[] = [];
+      const t = rig({}, (n) => (recorded.push(...n), true));
+      three();
+      await t.notifier.check(min(10));
+      expect(t.sent).toHaveLength(1);
+      for (const text of [t.sent[0]!.message, recorded[0]!.text]) {
+        expect(text).toContain("acme/a-repository");
+        expect(text).toContain("~/.made-by-tests");
+        expect(text).toContain("Make the tests use a temporary home folder".slice(1));
+      }
+      testRun("h4", ["~/.made-by-tests"], min(20));
+      await t.notifier.check(min(40));
+      expect(t.sent).toHaveLength(1);
+      expect(recorded).toHaveLength(1);
+    });
+
+    it("names a change in a grouped notice too", async () => {
+      const t = rig();
+      t.holds(qh(3));
+      three();
+      await t.notifier.check(min(10));
+      expect(t.sent).toHaveLength(1);
+      expect(t.sent[0]!.title).toBe("Foundry · 2 things need you");
+      expect(t.sent[0]!.message).toContain("~/.made-by-tests");
+    });
   });
 
   it("links each kind of item", async () => {

@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -66,6 +67,25 @@ describe("GET /api/runs/:id/evidence", () => {
       expect(a.sha256).toMatch(/^[0-9a-f]{64}$/);
     }
     expect(Object.keys(v).sort()).toEqual(["artifacts", "manifest", "policyDecisions", "runId", "state", "verification"]);
+  });
+
+  it("names the release tag of the commits of the run, read from the local checkout (#1122)", async () => {
+    const g = (...a: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd: repo, encoding: "utf8" }).trim();
+    g("init", "-q");
+    g("commit", "-q", "--allow-empty", "-m", "one");
+    const first = g("rev-parse", "HEAD");
+    g("tag", "-a", "release-2026-12-02", "-m", "release");
+    g("commit", "-q", "--allow-empty", "-m", "two");
+    const second = g("rev-parse", "HEAD");
+    const s = await run(PLAIN);
+    const file = join(s.runDir, "evidence.json");
+    const m = JSON.parse(readFileSync(file, "utf8"));
+    m.git = { base: first, final: second };
+    writeFileSync(file, JSON.stringify(m));
+    for (const admin of [true, false]) expect(runEvidenceView(s, admin).tags).toEqual({ [first]: "release-2026-12-02" });
+    // no tag at all: no field
+    g("tag", "-d", "release-2026-12-02");
+    expect(runEvidenceView(s, true)).not.toHaveProperty("tags");
   });
 
   it("gives a user no models, no policies, no account ids and no folder of the machine", async () => {

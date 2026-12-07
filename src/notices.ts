@@ -91,6 +91,20 @@ export function appendNotices(state: NoticeState, raised: readonly RaisedNotice[
 }
 
 /** Drops notices older than 7 days and raises the floor. Returns true when something was dropped. */
+/**
+ * Removes the `turn` notices of runs that succeeded (`ended`: run id → finish time in ms), when they were raised before that time.
+ * `done` notices, other runs' notices and later ones stay; `seq` and `floor` do not change. Returns how many were removed.
+ */
+export function clearEndedTurns(state: NoticeState, ended: ReadonlyMap<string, number>): number {
+  if (!ended.size) return 0;
+  const before = state.notices.length;
+  state.notices = state.notices.filter((n) => {
+    const at = n.kind === "turn" && n.runId !== undefined ? ended.get(n.runId) : undefined;
+    return at === undefined || !(n.at < at);
+  });
+  return before - state.notices.length;
+}
+
 export function pruneNotices(state: NoticeState, now: number): boolean {
   const keep = state.notices.filter((n) => n.at >= now - NOTICE_KEEP_MS);
   if (keep.length === state.notices.length) return false;

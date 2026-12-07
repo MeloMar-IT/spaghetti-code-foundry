@@ -184,11 +184,17 @@ if [ -n "$FAKE_GH_JQ" ]; then
       node -e "$JQ_JS" comments "$FAKE_GH_LOG" "$n" "" "$jq_prog" "$jq_comments"; rc=$?; [ "$rc" -ne 3 ] && exit "$rc" ;; esac ;;
   esac
 fi
-# REST calls for bug stories. State: $FAKE_GH_LOG.issues.json (issues made by the POST). $FAKE_GH_FAIL_API=list|read|create|update makes that call fail.
+# REST calls for bug stories. State: $FAKE_GH_LOG.issues.json (issues made by the POST). $FAKE_GH_FAIL_API=list|read|create|update|ci makes that call fail.
 # "api repos/…/issues/<n> -X PATCH --input -" sets the title and body of that issue and logs "--- updated issue <n> (api):" with the JSON from stdin.
 # $FAKE_GH_FAIL_CREATE_AT=<n>: the nth create call (the count is kept in $FAKE_GH_LOG.creates) fails with $FAKE_GH_FAIL_TEXT (default "boom").
 api_fail() { [ "$FAKE_GH_FAIL_API" = "$1" ] && { printf '%s\n' "${FAKE_GH_FAIL_TEXT:-boom}" >&2; exit 1; }; }
+# "api repos/R/actions/runs?branch=…" (story ci-last) answers $FAKE_GH_CI_RUNS (the JSON of the runs list), or no runs when it is unset;
+# $FAKE_GH_FAIL_API=ci makes it fail.
 case "$all" in
+  "api repos/"*"/actions/runs?"*)
+    api_fail ci
+    if [ -n "$FAKE_GH_CI_RUNS" ]; then printf '%s\n' "$FAKE_GH_CI_RUNS"; else echo '{"total_count":0,"workflow_runs":[]}'; fi
+    exit 0 ;;
   "api repos/"*"/issues -X POST --input -")
     api_fail create
     if [ -n "$FAKE_GH_FAIL_CREATE_AT" ]; then
@@ -275,6 +281,10 @@ case "$1 $2" in
       *"\"$cref:$cpath\""*) printf '{"type":"file","path":"%s"}\n' "$cpath"; exit 0 ;;
     esac
     echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+esac
+# Open pull requests (src/bot-prs.ts): "api repos/R/pulls?state=open…" answers $FAKE_GH_OPEN_PULLS (a JSON list), default [].
+case "$1 $2" in
+  "api repos/"*"/pulls?state=open"*) printf '%s\n' "${FAKE_GH_OPEN_PULLS:-[]}"; exit 0 ;;
 esac
 # GitHub Actions (src/ci-watch.ts): "api repos/R/actions/runs?branch=B…" answers from $FAKE_GH_ACTION_RUNS (JSON {"branch": [runs]}), else no runs;
 # ".../actions/runs/<id>/jobs" answers $FAKE_GH_ACTION_JOBS (default {"jobs":[]}); ".../actions/jobs/<id>/logs" prints $FAKE_GH_JOB_LOG, else 404.
