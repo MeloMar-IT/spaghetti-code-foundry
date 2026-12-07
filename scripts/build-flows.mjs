@@ -22,7 +22,7 @@ const swap = (text, from, to) => {
 };
 // How every test step runs the tests: in a test slot, under the silence watchdog (tools/test-env silence).
 // test-slot records the run for the run page: "full" for the whole suite (`$suite`, when the step set it), "below" for less.
-const RUN_TESTS = 'FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?';
+const RUN_TESTS = 'FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?';
 
 // A step that takes an earlier pass records that too (see TEST_RUNS_FILE in src/steps/slot-waits.ts).
 const MARK_REUSED = '[ -z "$FACTORY_TEST_SLOT_WAIT_DIR" ] || { echo reused >> "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs"; } 2>/dev/null || true';
@@ -51,6 +51,11 @@ const VAR_INFO = {
   test_slots: { label: "Parallel test runs", help: "How many test runs may run at the same time on this machine.", kind: "number", min: 0 },
   test_activity: { label: "Test activity", help: "Let Node and pytest tests record which test files start processes, run git or open a port, so those files get a bigger test size.", kind: "yes_no" },
   test_sizes: { label: "Test sizes", help: "Give each test file a size (small, medium or large) after the tests: from a test-size marker in the file, the test size rules, or its earlier times.", kind: "yes_no" },
+  test_lanes: { label: "Test lanes", help: "With test sizes on, a full test run runs its large test files in a lane of their own after the other files. The other files take no machine test slot. no: one run of the whole suite, as before.", kind: "yes_no" },
+  large_test_slots: { label: "Large test runs at once", help: "How many large-test lanes may run at the same time on this machine. 0 = no limit.", kind: "number", min: 0 },
+  test_limit_small_sec: { label: "Time limit per small test file (seconds)", help: "Seconds allowed per small test file. A lane's time limit is the sum over its files, and the whole lane is stopped at that sum (one slow file can use the time of the others). 0 = no limit.", kind: "number", min: 0, max: 86400 },
+  test_limit_medium_sec: { label: "Time limit per medium test file (seconds)", help: "Seconds allowed per medium test file. A lane's time limit is the sum over its files, and the whole lane is stopped at that sum. 0 = no limit.", kind: "number", min: 0, max: 86400 },
+  test_limit_large_sec: { label: "Time limit per large test file (seconds)", help: "Seconds allowed per large test file. A lane's time limit is the sum over its files, and the whole lane is stopped at that sum. 0 = no limit.", kind: "number", min: 0, max: 86400 },
   test_size_rules: { label: "Test size rules", help: "One rule per line: a glob and a size, for example tests/e2e/** large. A marker in the file wins over a rule.", kind: "list", separator: "line" },
   verify_timeout_min: { label: "Check time limit (minutes)", help: "How long the full tests and build of the daily check may work, in minutes. The wait for a test slot does not count. At the limit they are stopped and the pull request stays a draft. 1 to 720.", kind: "number", min: 1, max: 720 },
   reuse_test_results: { label: "Reuse test results", help: "Skip a test run when the same code was already tested.", kind: "yes_no" },
@@ -3019,6 +3024,7 @@ write("issue-plan", {
       max_files: "15", max_code_lines: "800", delete_merged_branches: "yes", close_when_merged: "yes",
       revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", static_check_cmd: "auto", flow_check: "yes", quick_test_cmd: "", agent_quick_tests: "yes", test_slots: "2", test_silence_minutes: "20",
       test_sizes: "yes", test_activity: "yes", test_size_rules: "",
+      test_lanes: "yes", large_test_slots: "1", test_limit_small_sec: "60", test_limit_medium_sec: "300", test_limit_large_sec: "900",
       hotfix_labels: "bug", hotfix_prefix: "hotfix/",
       test_rules: "yes", test_file_budget_sec: "20", propose_testing_doc: "yes",
     },
