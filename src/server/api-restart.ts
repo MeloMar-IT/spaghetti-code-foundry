@@ -17,6 +17,8 @@ export interface SettingsRestartOptions {
   beforeExit: () => void;
   log: (m: string) => void;
   supervised?: () => boolean;
+  /** True when a person has to restart the Foundry: a side-by-side start left it unable to restart by itself. */
+  broken?: () => boolean;
   exit?: (code: number) => void;
   everyMs?: number;
 }
@@ -28,9 +30,13 @@ export class SettingsRestart {
 
   constructor(private o: SettingsRestartOptions) {}
 
-  /** True when the server runs under the supervisor, which starts it again on exit code 75. */
+  /** True when the server runs under the supervisor, which starts it again on exit code 75, and can still be restarted. */
   available(): boolean {
-    return (this.o.supervised ?? (() => process.env.FACTORY_SUPERVISED === "1"))();
+    return !this.broken() && (this.o.supervised ?? (() => process.env.FACTORY_SUPERVISED === "1"))();
+  }
+
+  broken(): boolean {
+    return !!this.o.broken?.();
   }
 
   waiting(): { since: string } | undefined {
@@ -94,7 +100,7 @@ export function recordSafeRestart(restart: RestartState | undefined, memory?: { 
   recordRepair(memory ? memoryRestartRepair({ at: memory.at, limitMb: memory.limit_mb }) : safeRestartRepair(restart, new Date().toISOString()));
 }
 
-export function settingsRestartFor(ctx: ApiContext, o: Pick<SettingsRestartOptions, "idle" | "beforeExit" | "log" | "supervised" | "exit" | "everyMs">): SettingsRestart {
+export function settingsRestartFor(ctx: ApiContext, o: Pick<SettingsRestartOptions, "idle" | "beforeExit" | "log" | "supervised" | "broken" | "exit" | "everyMs">): SettingsRestart {
   return new SettingsRestart({
     ...o,
     drain: () => {
@@ -111,6 +117,17 @@ export function settingsRestartFor(ctx: ApiContext, o: Pick<SettingsRestartOptio
     },
     other: () => !!ctx.restart && ctx.restart.why !== "settings",
   });
+}
+
+/**
+ * The server goes on after a side-by-side start that failed (#1112): the restart that started it is off. With `updates`
+ * false nothing restarts by itself any more, so a restart for a changed setting is cancelled too: it would hold the queue
+ * until a person restarts the Foundry (#913). A moved data folder keeps its hold.
+ */
+export function stayAfterHandover(ctx: ApiContext, updates: boolean): void {
+  if (ctx.restart?.why === "new_version" || ctx.restart?.why === "health") ctx.restart = undefined;
+  if (!updates) ctx.settingsRestart?.cancel();
+  if (!ctx.restart && !ctx.startHeld && !ctx.exportHold?.active()) ctx.scheduler.resume();
 }
 
 /** The line the server logs when it holds back a new version's work. */
@@ -192,7 +209,10 @@ export interface RestartView {
 export function restartView(ctx: ApiContext): RestartView {
   const canRestart = !!ctx.settingsRestart?.available();
   const view: RestartView = { needed: restartNeeded(ctx), canRestart };
-  if (!canRestart) view.manual = "This server cannot restart itself (it runs without the supervisor, FACTORY_NO_SUPERVISE=1). Stop it and start it again with scf ui to use the new values.";
+  if (!canRestart) {
+    const why = ctx.settingsRestart?.broken() ? "a new version did not start and the recovery is incomplete" : "it runs without the supervisor, FACTORY_NO_SUPERVISE=1";
+    view.manual = `This server cannot restart itself (${why}). Stop it and start it again with scf ui to use the new values.`;
+  }
   if (ctx.restart) view.waiting = { why: ctx.restart.why, since: ctx.restart.since, activeRuns: ctx.scheduler.queue().active.length, cancellable: ctx.restart.why === "settings" };
   return view;
 }
