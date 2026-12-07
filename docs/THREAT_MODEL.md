@@ -575,6 +575,18 @@ Ask Foundry can file a draft of an answer as a new story (`file-story`, `src/ser
 - **Read back, not assumed.** The new story is read again and the result is `done`, `missing`, `unconfirmed` or `partly` (a local file not committed with git). The words name the story and its address or file. A local story's read-back and a GitHub timeout (`GH_TIMEOUT_MS`) count as "unconfirmed", never as a second try. The audit line `help-action` records each confirmation, without the text of the draft.
 - **Remaining risk.** The draft is written by the model and checked only by the secret filter and the markers; a secret of a kind the filter does not know, or text that reads like an instruction, is filed as plain text in the story, where anyone who can read the repository sees it. The story has no labels, so the watcher does not start it on its own. The change is made with the watcher's sign-in, which may have more rights than the asker. A server stopped after the story was created but before its result was stored leaves the draft reserved and the result unshown; it is not filed again, but nothing in Ask Foundry says that it was.
 
+## Ask Foundry watches a run (#953)
+
+Ask Foundry can follow a run and report its end in the conversation (`watch-run`, `src/help/watch.ts`, `src/server/help-watch.ts`).
+
+- **Own runs only.** The preview and the confirmation check the rule of `GET /api/runs/:id` and that the run belongs to the asker, also for an administrator. Another account's run gets the same answer as an unknown one.
+- **Checked again when it reports.** The account is read at every look. A blocked or removed account is told nothing, and a run that is no longer the account's own is dropped without a word.
+- **No text of the run.** The message and the push are the server's fixed words with the run id and a step id that has the shape of one. No reason, log, task or output of the run is copied, so no secret and no injected text reaches the conversation, Slack or the notices.
+- **The investigation is an ordinary question.** It goes through the same admission as a typed one (switches, audience, questions per day, budgets) and writes an audit line (`help-ask`, `watch`). A watch starts at most one.
+- **Pushes go to administrators' channels only.** The macOS, Slack and program channels are the server's; only an administrator's watch uses them.
+- **Bounded.** At most 10 runs per conversation, each for at most 24 hours.
+- **Remaining risk.** A question can be asked, and its cost spent, up to 24 hours after the person confirmed the watch, while they are away. The confirmation says so, and the daily limits apply.
+
 ## Open findings
 
 Issues are filed without the label `Factory_go`. In this build `gh` was not available, so the

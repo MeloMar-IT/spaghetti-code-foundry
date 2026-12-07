@@ -64,6 +64,7 @@ describe("the Ask Foundry contract", () => {
       ["resume-run", "reversible", true, ["admin", "user"]],
       ["cancel-run", "high", false, ["admin", "user"]],
       ["resume-from-step", "reversible", true, ["admin"]],
+      ["watch-run", "reversible", true, ["admin", "user"]],
       ["workspace-fix", "high", false, ["admin"]],
       ["restart-story", "reversible", true, ["admin", "user"]],
       ["go-story", "reversible", true, ["admin", "user"]],
@@ -252,6 +253,7 @@ describe("what a normal user never sees", () => {
     expect(user.actions).toEqual([
       { id: "resume-run", title: "Resume the run" },
       { id: "cancel-run", title: "Cancel the run" },
+      { id: "watch-run", title: "Watch the run" },
       { id: "restart-story", title: "Restart the change" },
       { id: "go-story", title: "Give the change the go" },
       { id: "retry-hint", title: "Retry the change with a hint" },

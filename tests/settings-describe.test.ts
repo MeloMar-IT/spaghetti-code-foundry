@@ -137,7 +137,7 @@ describe("what is described", () => {
     expect(described.find((d) => d.key === "simple.help_contact")).toMatchObject({ kind: "text", optional: true, effect: "now", control: "generated" });
     expect(described.find((d) => d.key === "simple.help_contact")?.default).toBeUndefined();
     expect(described.find((d) => d.key === "restarts.drain_limit_minutes")).toMatchObject({ kind: "number", integer: true, min: 0, max: 10080, default: 60, effect: "now", control: "generated" });
-    expect(described).toHaveLength(183);
+    expect(described).toHaveLength(186);
   });
 
   it("describes the look-ups of Ask Foundry, and says that the limits of one call are per model call", () => {
@@ -285,6 +285,7 @@ describe("the advertised ranges are the schema's", () => {
   const item = (key: string, i: number): unknown => {
     if (key === "step_env.pass" || key === "step_env.agent_pass") return `VAR_${i}`;
     if (key === "sandbox.user_read" || key === "skills.roots") return `/p/${i}`;
+    if (key === "contracts.nightly_tools" || key === "contracts.release_tools") return `tool-${i}`;
     if (key === "skills.releases.keys") return { id: `k${i}`, ed25519: Buffer.alloc(32, i + 1).toString("base64") };
     if (key === "skills.releases.approved") return { catalogue: `c${i}`, version: "1.0.0", digest: `sha256:${"a".repeat(64)}` };
     return `s${i}`;
@@ -298,7 +299,7 @@ describe("the advertised ranges are the schema's", () => {
   const TABLE = new Set([
     "step_env.pass", "step_env.agent_pass", "sandbox.user_read", "skills.roots", "skills.releases.approved", "skills.releases.keys",
     "skills.catalogue.include", "skills.selection.include", "skills.catalogue.exclude", "skills.selection.exclude", "skills.selection.exclusive", "skills.unresolved.high_risk",
-    "delivery.required_checks", "delivery.artifacts", "governor.busy_apps", "simple.hidden_starters",
+    "delivery.required_checks", "delivery.artifacts", "governor.busy_apps", "simple.hidden_starters", "contracts.nightly_tools", "contracts.release_tools",
   ]);
 
   it("list limits: exactly maxItems are accepted, one more is not", () => {

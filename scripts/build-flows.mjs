@@ -103,6 +103,7 @@ const describeVars = (vars, own = {}) => Object.fromEntries(Object.keys(vars).ma
 //                       refine-round — the architect asks the questions of a refinement round, answers one, suggests text for a draft, reviews a draft, says what a draft touches, judges its readiness, or proposes ways to split a draft (read-only)
 //   repository review — repo-review (reviews a whole repository, confirms each finding with a second agent, files the confirmed problems as stories)
 //   dependency check  — deps-weekly (lists outdated Maven, npm, Gradle, pip, Go and GitHub Actions dependencies of the develop branch and files them as stories)
+//   contract check    — contracts-nightly (runs the contract suites against the real tools and files one story per fake that differs)
 // Everything else is retired: still generated (the tests run on these flows), but not shipped.
 const RETIRED = new Set(["chore", "ci-fix", "github-auto", "github-issue", "github-pr", "jira-ticket", "linear-ticket", "pr-feedback", "issue-deliver"]);
 
@@ -127,7 +128,7 @@ ${header.lines.map((l) => `# ${l}`).join("\n")}
 `;
   // Flows that change code: one run per repository at a time. Planning / PR-only flows run in parallel.
   const { description, workspace, vars, var_info, steps: flowSteps, ...rest } = flow;
-  const coding = !["issue-plan", "daily-pr", "epic-questions", "release-daily", "release-build", "issue-gitflow", "refine-brief", "refine-round", "repo-review", "deps-weekly", "nightly-slow-tests"].includes(name);
+  const coding = !["issue-plan", "daily-pr", "epic-questions", "release-daily", "release-build", "issue-gitflow", "refine-brief", "refine-round", "repo-review", "deps-weekly", "nightly-slow-tests", "contracts-nightly"].includes(name);
   // Retired flows are no longer shipped; they stay as test material (tests/fixtures/flows) and get no var_info.
   const retired = RETIRED.has(name);
   const described = vars === undefined || retired ? {} : { var_info: describeVars(vars, var_info) };
@@ -3659,6 +3660,7 @@ write("release-daily", {
     "                                   (the tests never run without a test slot: none after 90 min → postponed to the next daily run → end)",
     "                                   → slow tests (T4, slow_test_cmd) when set and all passed, within the same time limit; a failure blocks the release",
     "                                   → update rehearsal (rehearsal_cmd) when set and the checks passed; a failure stops the release (no pull request; an open one becomes a draft)",
+    "                                   → contract check against the real tools (repositories with release tools; never holds the release)",
     "                                   → open / update the PR develop → main",
     "                                   (lists and closes the merged issues; draft while red or not finished in time) → comment the checks",
     "                                   → handoff (check the contract, then ready or draft)",
@@ -3852,6 +3854,25 @@ write("release-daily", {
       ].join("\n"),
     },
     {
+      // The contract check of the release (#1065). It never holds the release: the tool ends green, and a step that is cut
+      // off goes on to release_pr. The suites run repository code, so only the second step may reach the repository.
+      id: "contracts",
+      type: "shell",
+      description: "Run the contract suites against the real tools, also the paid ones (contracts.release), in a copy of the code",
+      timeout_sec: 5400, // as check_contracts of contracts-nightly
+      on_failure: "release_pr",
+      run: 'node "$FACTORY_TOOLS/contracts-nightly" release-check "{{run.dir}}"',
+    },
+    {
+      id: "contracts_file",
+      type: "shell",
+      repo_access: true,
+      description: "File one story per fake that differs and keep one line about it for the release comment",
+      timeout_sec: 600,
+      on_failure: "release_pr",
+      run: 'node "$FACTORY_TOOLS/contracts-nightly" release-file "{{run.dir}}"',
+    },
+    {
       id: "release_pr",
       type: "shell",
       repo_access: true,
@@ -3877,7 +3898,7 @@ write("release-daily", {
         'case "$pr" in \'\'|*[!0-9]*) echo "the release pull request has no number — nothing was created"; exit 1;; esac',
         'node "$FACTORY_TOOLS/pr-output" "{{run.dir}}" "https://github.com/$FACTORY_VAR_GITHUB_REPO/pull/$pr" || true',
         '{ echo "$first"; echo',
-        '  echo "🤖 **Spaghetti Code Foundry daily release check** — $(date \'+%Y-%m-%d %H:%M\')"; echo; cat "{{run.dir}}/checks.md"; echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID daily -->"; } \\',
+        '  echo "🤖 **Spaghetti Code Foundry daily release check** — $(date \'+%Y-%m-%d %H:%M\')"; echo; cat "{{run.dir}}/checks.md"; echo; if [ -s "{{run.dir}}/contracts.md" ]; then cat "{{run.dir}}/contracts.md"; echo; fi; echo "<!-- claude-factory run=$FACTORY_RUN_ID daily -->"; } \\',
         '  | node "$FACTORY_TOOLS/story" pr-comment "$pr" >/dev/null',
         // ready or draft is decided by the handoff step, after the delivery contract is checked
         'echo "PR: $pr"; echo "TITLE: $title"',
@@ -4080,6 +4101,7 @@ write("release-daily", {
         'if printf \'%s\\n\' "$FACTORY_OUT_FINAL_FILES" | grep -q "^NO_FILES"; then echo "Release files: no release files"',
         'else printf \'%s\\n\' "$FACTORY_OUT_FINAL_FILES" | sed -n "s/^KEPT[^:]*: [0-9]* files in /Release files: /p"; fi',
         'if [ -s "{{run.dir}}/final-remote" ]; then echo "Remote: $(head -n 1 "{{run.dir}}/final-remote")"; fi',
+        'if [ -s "{{run.dir}}/contracts.md" ]; then cat "{{run.dir}}/contracts.md"; fi',
       ].join("\n"),
       on_success: "end",
     },
@@ -5066,6 +5088,47 @@ write("deps-weekly", {
       repo_access: true,
       description: "File the updates as stories (patch and minor together, each major alone, security as bug); only issues and labels are written; safe to run again",
       run: 'node "$FACTORY_TOOLS/deps-weekly" file "{{run.dir}}"',
+    },
+  ],
+});
+
+// ── contracts-nightly: check the fakes of a repository against the real tools (a schedule watcher starts it every night, #1064) ──
+// clone (the repo-review clone: no way back to the remote) → check_contracts (repository code, without a token; tools/contracts-nightly
+// gives the suites their own environment) → file_stories (issues only; fails when a fake differs). No agent.
+write("contracts-nightly", {
+  title: "Check the fakes of a repository against the real tools and file one story per fake that differs",
+  lines: [
+    "scf run contracts-nightly --var github_repo=owner/name [--var develop_branch=develop]",
+    "",
+    "clone → check_contracts (tools/contracts run --side real, for the tools of the setting contracts.nightly_tools) → file_stories",
+    "A fake that differs gets one story, without labels, and fails the run; while that story is open no other one is filed.",
+    "Skipped tools, no contracts section or contracts turned off: the run ends green and says why.",
+  ],
+}, {
+  description: "Runs the contract suites of the develop branch against the real tools, and files one story for each fake that no longer matches its tool",
+  workspace: "empty",
+  defaults: { timeout_sec: 600 },
+  vars: { github_repo: "owner/repo", develop_branch: "", chore_watcher: "" },
+  var_info: {
+    develop_branch: { label: "Branch to check", help: "The branch to clone. Empty: develop, else the default branch.", kind: "text" },
+    chore_watcher: RUN_SET,
+  },
+  steps: [
+    REVIEW_CLONE,
+    {
+      id: "check_contracts",
+      type: "shell",
+      description: "Run the contract suites against the real tools with a HOME of their own and no token (only a read-only one for gh) and write contracts.json",
+      // At most 70 min for all tools after 10 min of installing; 90 min leaves room for start-up.
+      timeout_sec: 5400,
+      run: 'node "$FACTORY_TOOLS/contracts-nightly" check "{{run.dir}}"',
+    },
+    {
+      id: "file_stories",
+      type: "shell",
+      repo_access: true,
+      description: "File one story per fake that differs (none while one is open) and fail the run; without a difference, say why and end green",
+      run: 'node "$FACTORY_TOOLS/contracts-nightly" file "{{run.dir}}"',
     },
   ],
 });
