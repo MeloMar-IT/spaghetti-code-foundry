@@ -218,6 +218,9 @@ export function createAsk(role, {
     }
     if (!current()) return;
     st.failures = 0;
+    // a watch is read for a long time: nothing new draws nothing, so the person's place in the thread stays
+    const had = st.conversation;
+    if (had?.watches?.length && !isWaiting(had) && next?.updated === had.updated && next.messages.length === had.messages.length) return void schedule();
     take(next);
   }
 
