@@ -523,6 +523,19 @@ export async function pullState(repo: string, pr: number, timeoutMs?: number): P
   return "unknown";
 }
 
+/** The first 100 open pull requests, as GitHub gives them (src/bot-prs.ts). The caller checks the repository name. */
+export const openPullsRaw = async (repo: string, timeoutMs?: number): Promise<unknown> =>
+  JSON.parse(await gh(["api", `repos/${repo}/pulls?state=open&per_page=100`], undefined, timeoutMs)) as unknown;
+
+/** One pull request, as GitHub gives it. The caller checks the repository name and the number. */
+export const pullRaw = async (repo: string, pr: number, timeoutMs?: number): Promise<unknown> =>
+  JSON.parse(await gh(["api", `repos/${repo}/pulls/${pr}`], undefined, timeoutMs)) as unknown;
+
+/** Closes a pull request with a comment and deletes its branch. The comment must be a fixed text. */
+export async function closePullAndBranch(repo: string, pr: number, comment: string, timeoutMs?: number): Promise<void> {
+  await gh(["pr", "close", String(pr), "--repo", repo, "--comment", comment, "--delete-branch"], undefined, timeoutMs);
+}
+
 /** Makes an issue. Title and text go through stdin as JSON, never into the command line. */
 export async function createIssue(repo: string, o: { title: string; body: string; labels: string[] }, timeoutMs?: number): Promise<RestIssue> {
   const out = await gh(["api", `repos/${repo}/issues`, "-X", "POST", "--input", "-"], undefined, timeoutMs, JSON.stringify(o));

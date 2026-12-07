@@ -2,8 +2,11 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { checkStatus, put, removeWorkFolders, ROOT, workFolder } from "./engineering-practice-helpers.js";
+import { checkStatus, put, removeWorkFolders, ROOT, workFolder } from "../engineering-practice-helpers.js";
 
+// Large lane (`npm run test:large`, and the nightly slow tests): each case compiles the Java fixture with javac several
+// times (about 30 s a case on a busy machine), and the cases run at once. Inside `npm test` this file took over 7 minutes
+// and hung the whole suite ("no output for 20 minutes") in several stories.
 afterAll(removeWorkFolders);
 
 const hasJavac = spawnSync("sh", ["-c", "javac -version"], { stdio: "ignore" }).status === 0;
