@@ -106,7 +106,7 @@ describe("the test tiers", () => {
   });
 
   it.each([
-    ["auto", "quick tests: quick_test_cmd is auto"],
+    ["auto", "affected tests: the full suite runs"],
     ["off", "quick tests: none set"],
     ["no-such-cmd-xyz", "the quick test command could not run (exit 127) — running the full suite"],
     ["./a.txt", "the quick test command could not run (exit 126) — running the full suite"],

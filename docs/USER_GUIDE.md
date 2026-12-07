@@ -5265,9 +5265,9 @@ flowchart LR
     `.claude-factory/config.yaml`. The check does not depend on the test runner. `issue-code-daily`
     says in one line that it has no flow check.
   - **Quick tests** (`quick_test_cmd`): the tests inside a story, in every fix loop, in the
-    re-tests of fixed tests and before the merge (`pretest_tests`). For example only the tests the
-    change touches (`npx vitest run --changed --passWithNoTests`). Empty or `off` uses the full
-    `test_cmd`. When the quick command cannot run, the full suite runs instead, and the log says so.
+    re-tests of fixed tests and before the merge (`pretest_tests`). The default in `issue-gitflow`
+    is `auto`: only the tests the change affects (see **Only the affected tests** below). Or type a
+    faster command of your own. Empty or `off` uses the full `test_cmd`. When the quick command cannot run, the full suite runs instead, and the log says so.
     Before the merge with `develop` (`test_develop` not yet run in the run), a full test run that an
     agent starts itself is swapped for the quick command too (see **Tests an agent starts itself**
     below).
@@ -5282,6 +5282,39 @@ flowchart LR
     (the default) or `off` means none. `auto` finds no command from the project files: it uses only
     a `slow_test_cmd` pinned in `.claude-factory/config.yaml`. A failure blocks the release like a
     failed test.
+- **Only the affected tests (`quick_test_cmd: auto`, #1000).** Before the merge with `develop`, a
+  step runs only the tests that the change affects. The change is everything since the story left
+  `develop`, committed or not.
+  - **Runners.** vitest uses its own `related` rules and jest uses `--findRelatedTests`. pytest uses
+    a map from each test file to the files it imports. Gradle runs its full command, because its own
+    up-to-date checks skip test tasks with no change. Every other test command (Maven, Go, a script
+    and so on) runs in full, and the step says so in one line.
+  - **Always included:** new and changed test files, and every test file that failed earlier in this
+    run.
+  - **The full suite runs when in doubt:** a change to a lock file, `package.json` or another project
+    setup file, the test configuration, a test setup or helper file (anything in a test folder that
+    is not a test), or more than 20% of the files; a removed code file; a file that is not code and
+    that no rule covers; coverage turned on; no test linked to the change; or a selection that cannot
+    run. Documentation files (`.md`, `.rst`, `.adoc`) need no rule.
+  - **Files that are not code** get a map in the repository's `.claude-factory/config.yaml`:
+
+    ```yaml
+    affected_tests:
+      map:
+        - files: [flows/*.yaml]            # changed files
+          tests: [tests/flow*.test.ts]     # the tests to run for them
+        - files: [tools/*]
+          tests: ["tests/{name}*.test.ts"] # {name}: the changed file's name without its ending
+          mentions: true                   # also every test that names the file
+        - files: [website/**]
+          tests: []                        # no test reads these
+    ```
+
+    `affected_tests: { enabled: false }` turns the selection off for the repository.
+  - **What you see.** The step prints how many test files it picked and why, and records the choice
+    in `affected-tests.json` in the run folder, which is part of the run's evidence.
+  - The full suite still runs on the merge with `develop` (`test_develop`), and nothing is pushed to
+    `develop` without it.
 - **The merge is tested ahead of its turn.** A finished story tests its merge with `develop` before
   it takes its turn at `develop` (steps `pretest_merge` and `pretest_tests`), with the quick tests,
   so several stories test side by side. `test_develop` then runs the full suite on that merge. If
@@ -5394,7 +5427,9 @@ flowchart LR
   command `quick_test_cmd` instead, in the project folder, with no wait for a test slot. The gate
   prints one `test gate:` line naming the quick command and saying that the full suite runs once on
   the merged `develop` (`test_develop`). The exit code of the quick command is the agent's exit code.
-  A quick command that exits 126 or 127 falls back to the full run. The full run stays as it was,
+  A quick command that exits 126 or 127 falls back to the full run. With `quick_test_cmd: auto` the
+  gate picks the affected tests the same way as the test steps, and keeps the full run when it cannot.
+  The full run stays as it was,
   with one `test gate:` line giving the reason, when:
   - no `quick_test_cmd` is set;
   - the step is `fix_develop`, `resolve_back` or `fix_back`, or `test_develop` has already run in this
