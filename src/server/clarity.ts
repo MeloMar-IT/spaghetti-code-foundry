@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { missing, newerClarity, parseClarity, sampleState, summarize, emptyClarity, type Candidate, type ClarityState, type ClaritySummary, type SampleItem } from "../clarity.js";
-import { factoryHome } from "../flow/load.js";
+import { FACTORY_HOME } from "../flow/load.js";
 import { trackingWatcher } from "../next-step.js";
 import { hiddenRuns } from "../release/superseded.js";
 import { runOrigin } from "../your-turn.js";
@@ -15,7 +15,7 @@ const DAY = 86_400_000;
 /** A failed run started by hand is a candidate for this long (Your turn shows it longer; the edge is not a miss). */
 const CANDIDATE_RECENT_MS = DAY;
 
-const file = () => join(process.env.FACTORY_HOME ?? factoryHome(), "clarity.json");
+const file = () => join(process.env.FACTORY_HOME ?? FACTORY_HOME, "clarity.json");
 
 /** The saved state, or undefined when the file is from a newer version (then it is left alone). A missing or broken file reads as empty. */
 function readState(): ClarityState | undefined {

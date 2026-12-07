@@ -7,7 +7,7 @@ import type { CiRed, CiRun } from "../ci-watch.js";
 import { redactText } from "../credentials/redact.js";
 import type { RunBrief, RunSummary } from "../engine/state.js";
 import { safeSentence } from "../failure.js";
-import { factoryHome } from "../flow/load.js";
+import { FACTORY_HOME } from "../flow/load.js";
 import type { LiveRed } from "../red-base.js";
 import { TEST_TRIES, type UpdateState } from "../self-update-state.js";
 import { ownerRepo, when } from "./detectors.js";
@@ -127,7 +127,7 @@ const clean = (t: string) => safeSentence(redactText(t), 100);
 
 // ---- the file
 
-export const incidentsFile = (): string => join(process.env.FACTORY_HOME ?? factoryHome(), "monitor-incidents.json");
+export const incidentsFile = (): string => join(process.env.FACTORY_HOME ?? FACTORY_HOME, "monitor-incidents.json");
 
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const isTime = (v: unknown): v is string => typeof v === "string" && !Number.isNaN(Date.parse(v));

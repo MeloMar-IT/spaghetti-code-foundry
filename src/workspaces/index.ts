@@ -3,7 +3,7 @@ import { findLocalRepo, getRepo, listAllRepos } from "../auth/repos.js";
 import { githubNameOf } from "../auth/repo-url.js";
 import { loadConfig } from "../config.js";
 import { loadRun } from "../engine/state.js";
-import { factoryHome } from "../flow/load.js";
+import { FACTORY_HOME } from "../flow/load.js";
 import { DEFAULT_WORKSPACE, suppliedWorkspaces, validWorkspaceId, type Workspace, type WorkspaceLimits } from "./list.js";
 
 /**
@@ -47,7 +47,7 @@ export function workspaceOfRepo(id: string): string {
 }
 
 /** The workspace stored with a run; "default" for a missing run or an older run.json. */
-export function workspaceOfRun(runId: string, runsDir = join(process.env.FACTORY_HOME ?? factoryHome(), "runs")): string {
+export function workspaceOfRun(runId: string, runsDir = join(process.env.FACTORY_HOME ?? FACTORY_HOME, "runs")): string {
   try {
     if (typeof runId !== "string" || !/^[\w-]+$/.test(runId)) return DEFAULT_WORKSPACE;
     const ws = loadRun(runsDir, runId)?.workspace;

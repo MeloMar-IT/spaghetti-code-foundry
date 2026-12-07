@@ -30,7 +30,7 @@ import type { RepoBudget } from "../reliability/budget.js";
 import type { Scheduler } from "./scheduler.js";
 import { StatusComments, statusFile } from "./status-comment.js";
 import { ensureInstall } from "../data/install.js";
-import { factoryHome } from "../flow/load.js";
+import { FACTORY_HOME } from "../flow/load.js";
 import { Watcher, type WatcherStatus } from "./watcher.js";
 
 export interface WatcherManagerOptions {
@@ -124,7 +124,7 @@ export class WatcherManager {
     let b = this.boards.get(key);
     if (!b) {
       // a local project's comments live in its story files: no install id there
-      const installId = isLocalRepoName(repo) ? undefined : () => ensureInstall(process.env.FACTORY_HOME ?? factoryHome())?.id;
+      const installId = isLocalRepoName(repo) ? undefined : () => ensureInstall(process.env.FACTORY_HOME ?? FACTORY_HOME)?.id;
       const shared = { file: statusFile(), publicUrl: () => this.o.config().server.public_url, installId };
       b = new StatusComments(repo, (m) => this.o.log(`[${repo}] ${m}`), key === repo ? shared : { ...shared, key, gh: this.identityOf(cfg) });
       this.boards.set(key, b);

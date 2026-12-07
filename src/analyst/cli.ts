@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { listRunIds, loadRun, type RunSummary } from "../engine/state.js";
-import { factoryHome } from "../flow/load.js";
+import { FACTORY_HOME } from "../flow/load.js";
 import { macHost, type ServiceHost } from "../service.js";
 import { advise, type Advice } from "./advise.js";
 import { collect } from "./collect.js";
@@ -22,7 +22,7 @@ export const ANALYST_USAGE = `usage: scf analyst run [--no-web]   Write a new re
        scf analyst auto on|off       Let the analyst change models and efforts by itself, or only advise
        scf analyst reset             Put back everything the analyst changed`;
 
-const dataDir = () => process.env.FACTORY_HOME ?? factoryHome();
+const dataDir = () => process.env.FACTORY_HOME ?? FACTORY_HOME;
 export const analystDir = () => join(dataDir(), "analyst");
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 

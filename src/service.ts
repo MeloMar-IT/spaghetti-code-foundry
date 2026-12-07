@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, sep } from "node:path";
-import { factoryHome } from "./flow/load.js";
+import { FACTORY_HOME } from "./flow/load.js";
 
 /** macOS login agent that keeps `scf serve` (UI + watchers + queue) running. */
 export const SERVICE_LABEL = "com.spaghetti-code-foundry.server";
@@ -83,7 +83,7 @@ function removeAgent(host: ServiceHost, label: string): boolean {
 
 export function installService(o: { cliPath: string; port: number; repo: string }, host: ServiceHost = macHost()): string {
   requireMac(host);
-  const dataDir = process.env.FACTORY_HOME ?? factoryHome();
+  const dataDir = process.env.FACTORY_HOME ?? FACTORY_HOME;
   const logFile = join(dataDir, "service.log");
   const home = process.env.SCF_HOME ?? process.env.FACTORY_HOME;
   mkdirSync(host.agentsDir, { recursive: true });
@@ -146,7 +146,7 @@ function logHint(plist: string): string {
   const raw = /<key>StandardOutPath<\/key>\s*<string>([^<]*)<\/string>/.exec(readFileSync(plist, "utf8"))?.[1];
   if (!raw) return "";
   const logPath = raw.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
-  const dataDir = process.env.FACTORY_HOME ?? factoryHome();
+  const dataDir = process.env.FACTORY_HOME ?? FACTORY_HOME;
   if (logPath.startsWith(dataDir + sep)) return "";
   return `\n  the service still logs to ${logPath} — run \`scf service install\` once to use ${dataDir}`;
 }

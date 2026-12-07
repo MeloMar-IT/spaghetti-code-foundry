@@ -4,7 +4,7 @@ import { basename, dirname, isAbsolute, join, normalize, resolve as resolvePath,
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { parse } from "yaml";
-import { factoryHome } from "../flow/load.js";
+import { FACTORY_HOME } from "../flow/load.js";
 import { disposeIdentity, supplyIdentity, type IdentityProvider } from "../auth/identity.js";
 import { disposeUsage, subscribeUsage } from "../usage/hub.js";
 import type { UsageHandler } from "../usage/schema.js";
@@ -365,7 +365,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
 }
 
 /** The plugins in config.yaml as it is on disk now; undefined when it cannot be read or is not valid. */
-export function readFilePlugins(path = join(process.env.FACTORY_HOME ?? factoryHome(), "config.yaml")): PluginEntry[] | undefined {
+export function readFilePlugins(path = join(process.env.FACTORY_HOME ?? FACTORY_HOME, "config.yaml")): PluginEntry[] | undefined {
   try {
     if (!existsSync(path)) return [];
     const doc = parse(readFileSync(path, "utf8")) as { plugins?: unknown } | null;

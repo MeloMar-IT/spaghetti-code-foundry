@@ -1,4 +1,4 @@
-import { factoryHome } from "../flow/load.js";
+import { FACTORY_HOME } from "../flow/load.js";
 import type { Incident } from "../monitor/incidents.js";
 import { deliver, notifyAlertCommand, type Notice } from "../notify.js";
 import { refOf } from "../notices.js";
@@ -16,7 +16,7 @@ const MAX_MESSAGE = 600;
 export async function sendAlerts(ctx: ApiContext, alerts: readonly Alert[], now: Date = new Date()): Promise<number> {
   try {
     if (process.env.FACTORY_NO_NOTIFY === "1" || !alerts.length) return 0;
-    const fresh = claimAlerts(alertsFile(process.env.FACTORY_HOME ?? factoryHome()), alerts, now);
+    const fresh = claimAlerts(alertsFile(process.env.FACTORY_HOME ?? FACTORY_HOME), alerts, now);
     const cfg = ctx.config();
     const base = appBase(cfg.server.public_url);
     for (const a of fresh) {

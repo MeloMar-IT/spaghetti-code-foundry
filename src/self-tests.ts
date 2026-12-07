@@ -3,7 +3,7 @@ import { mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync,
 import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 import { redactText } from "./credentials/redact.js";
-import { factoryHome } from "./flow/load.js";
+import { FACTORY_HOME } from "./flow/load.js";
 import { foundryDir, git, headOf, isClean, runStep } from "./self-update-state.js";
 import { failedFileCount, failingFiles, failingTests, failureLines, hasUnhandledErrors, hung, safeTestFile } from "./self-update-tests.js";
 import { readSlotWaits, slotClock } from "./steps/slot-waits.js";
@@ -54,7 +54,7 @@ export type LoadMark = z.infer<typeof MarkSchema>;
 
 export interface SelfTests { runs: RunRecord[]; marks: LoadMark[] }
 
-const dataHome = (): string => process.env.FACTORY_HOME ?? factoryHome();
+const dataHome = (): string => process.env.FACTORY_HOME ?? FACTORY_HOME;
 const runsDirOf = (data: string) => join(data, "test-runs");
 export const marksDirOf = (data: string) => join(data, "flaky", "load-sensitive");
 const markName = (file: string) => `${createHash("sha256").update(file).digest("hex").slice(0, 32)}.json`;

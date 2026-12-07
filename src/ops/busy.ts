@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { factoryHome } from "../flow/load.js";
+import { FACTORY_HOME } from "../flow/load.js";
 import { capsPath, loadCaps, setCap, type Cap } from "./caps.js";
 
 /** Busy mode ("I'm using this machine"): the cap set by hand (by the server) and the cap set while a listed program runs (by the governor). */
@@ -15,7 +15,7 @@ export const BUSY_WHY = "someone is using this machine";
 /** The switch set by hand. No `until`: on until it is switched off. */
 export interface BusySwitch { since: string; until?: string }
 
-export const busyPath = (home = process.env.FACTORY_HOME ?? factoryHome()) => join(home, "governor", "busy.json");
+export const busyPath = (home = process.env.FACTORY_HOME ?? FACTORY_HOME) => join(home, "governor", "busy.json");
 
 const isDate = (v: unknown): v is string => typeof v === "string" && Number.isFinite(Date.parse(v));
 

@@ -1,7 +1,7 @@
 import { closeSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ZodType } from "zod";
-import { factoryHome, claimHomeWrite } from "../home.js";
+import { FACTORY_HOME, claimHomeWrite } from "../home.js";
 import { acquireLock, releaseLock } from "../home-migrate.js";
 
 export type StoreErrorKind = "unreadable" | "not-json" | "wrong-format" | "locked" | "cannot-write" | "too-large";
@@ -19,7 +19,7 @@ export class StoreError extends Error {
 }
 
 /** The data folder, read on every call so tests and the data-folder move keep working. */
-export const dataHome = () => process.env.FACTORY_HOME ?? factoryHome();
+export const dataHome = () => process.env.FACTORY_HOME ?? FACTORY_HOME;
 
 const LOCK_NAME = "auth.lock";
 const WAIT_MS = 2000;

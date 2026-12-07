@@ -9,7 +9,7 @@ import { z } from "zod";
 import { isLocalRepoName } from "./auth/local-name.js";
 import { readPlainFile } from "./engine/os-sandbox.js";
 import type { RunSummary } from "./engine/state.js";
-import { factoryHome } from "./flow/load.js";
+import { FACTORY_HOME } from "./flow/load.js";
 import { withDataFileLock, writeAtomic } from "./skills/update-schedule.js";
 
 export const HOME_REPORT_FILE = "home-changes.json";
@@ -165,7 +165,7 @@ export function nextHomeLedger(prev: RepoLedger | undefined, repo: string, runId
   return { repo, ...(since ? { since } : {}), runs };
 }
 
-const dataHome = () => process.env.FACTORY_HOME ?? factoryHome();
+const dataHome = () => process.env.FACTORY_HOME ?? FACTORY_HOME;
 
 /** The state file by repository (lower case). A missing or broken file, and a broken entry, read as nothing. */
 function readLedger(file: string): Record<string, RepoLedger> {

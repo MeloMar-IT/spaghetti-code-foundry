@@ -1,13 +1,13 @@
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { factoryHome } from "./flow/load.js";
+import { FACTORY_HOME } from "./flow/load.js";
 
 export type IssueState = "open" | "closed";
 export interface IssueStateEntry { state: IssueState; at: string }
 export interface RepoIssueStates { repo: string; checkedAt?: string; failedAt?: string; issues: Record<string, IssueStateEntry> }
 
 /** One file per repository, so two repositories (or two processes) never overwrite each other. */
-export const issueStatesDir = (): string => join(process.env.FACTORY_HOME ?? factoryHome(), "issue-states");
+export const issueStatesDir = (): string => join(process.env.FACTORY_HOME ?? FACTORY_HOME, "issue-states");
 const fileOf = (repo: string) => join(issueStatesDir(), `${encodeURIComponent(repo)}.json`);
 
 const cache = new Map<string, { mtimeMs: number; size: number; value: RepoIssueStates | undefined }>();

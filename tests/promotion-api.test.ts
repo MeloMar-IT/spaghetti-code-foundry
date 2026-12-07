@@ -10,7 +10,7 @@ import { evalsDir, loadSuite, SAFETY_DIR } from "../src/evals.js";
 import { promoteCommand } from "../src/promotion/cli.js";
 import { currentSuiteInputs } from "../src/promotion/promote.js";
 import { SAFETY_CATALOGUE } from "../src/promotion/required-suites.js";
-import { factoryHome } from "../src/home.js";
+import { FACTORY_HOME } from "../src/home.js";
 import { startTestServer } from "./helpers/port.js";
 import { signInAs, type TestSession } from "./helpers/session.js";
 
@@ -29,7 +29,7 @@ let admin: TestSession;
 let user: TestSession;
 const logged: string[] = [];
 
-const globalFlows = join(factoryHome(), "flows");
+const globalFlows = join(FACTORY_HOME, "flows");
 const put = (path: string, text: string) => {
   mkdirSync(join(path, ".."), { recursive: true });
   writeFileSync(path, text);

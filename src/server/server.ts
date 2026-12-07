@@ -20,7 +20,7 @@ import { TOKEN_MIN } from "../credentials/store.js";
 import { aiTokenStartLine, hideAiToken } from "../auth/ai-token.js";
 import { aiSignIn, probeAiSignIn, recheckAiSignIn } from "../auth/ai-sign-in.js";
 import { startSignInSweep } from "./sign-in-sweep.js";
-import { factoryHome } from "../flow/load.js";
+import { FACTORY_HOME } from "../flow/load.js";
 import { homeMoved } from "../home.js";
 import { sweepSignInDirs } from "../engine/repo-access.js";
 import { RUNNING_SWEEP_MS, sweepStaleRunning, type StaleSweep } from "../engine/running.js";
@@ -344,7 +344,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   opts.onStartStage?.("plugins");
   try {
     plugins = await loadPlugins(config.plugins, {
-      blockedDirs: pluginBlockedDirs(opts.runsDir, process.env.FACTORY_HOME ?? factoryHome(), opts.repo),
+      blockedDirs: pluginBlockedDirs(opts.runsDir, process.env.FACTORY_HOME ?? FACTORY_HOME, opts.repo),
       log,
       pluginSettings: () => config.plugin_settings,
     });
@@ -407,9 +407,9 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let endHold: (() => void) | undefined;
   const held = holding ? new Promise<void>((r) => (endHold = r)) : undefined;
   // After an import (#1042) nothing starts until the owner confirms.
-  const importWaits = () => isImportPaused(process.env.FACTORY_HOME ?? factoryHome());
+  const importWaits = () => isImportPaused(process.env.FACTORY_HOME ?? FACTORY_HOME);
   // A retired install (#1044) starts nothing; after another install was seen only the watchers wait.
-  const retired = () => isRetired(process.env.FACTORY_HOME ?? factoryHome());
+  const retired = () => isRetired(process.env.FACTORY_HOME ?? FACTORY_HOME);
   const queueWaits = () => importWaits() || retired();
   const scheduler = new Scheduler({
     importPaused: queueWaits,
@@ -418,7 +418,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     runsDir: opts.runsDir,
     claudeBin: opts.claudeBin,
     config: () => effective,
-    queueFile: join(process.env.FACTORY_HOME ?? factoryHome(), "queue.json"),
+    queueFile: join(process.env.FACTORY_HOME ?? FACTORY_HOME, "queue.json"),
     accountActive,
     userLimits: (id) => effectiveLimits(id, log),
     // The run has left the active list: a release run can be archived (a later success replaces older failures).
@@ -492,9 +492,9 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     reliabilityBudget: (repo) => (budgetFor ??= budgetService(ctx))(repo),
     onIncidents: (fresh) => void sendAlerts(ctx, alertsOfIncidents(fresh)),
     startedAt: new Date(), beforeSync: refreshStored, held: () => holding || importWaits() || !!ctx.exportHold?.active(),
-    stopped: () => retired() || isOtherInstallPaused(process.env.FACTORY_HOME ?? factoryHome()),
+    stopped: () => retired() || isOtherInstallPaused(process.env.FACTORY_HOME ?? FACTORY_HOME),
     otherInstall: otherInstallDetector({
-      home: () => process.env.FACTORY_HOME ?? factoryHome(),
+      home: () => process.env.FACTORY_HOME ?? FACTORY_HOME,
       log,
       // after the check that saw it has ended
       found: () => void setImmediate(() => watchers.sync()),
@@ -527,9 +527,9 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     scheduler.kick();
     void (ctx.services as ServiceSupervisor | undefined)?.update(retired() ? [] : wantedServices);
   };
-  const gone = retiredState(process.env.FACTORY_HOME ?? factoryHome());
+  const gone = retiredState(process.env.FACTORY_HOME ?? FACTORY_HOME);
   if (gone) log(`! this install is ${retiredText(gone)}: nothing starts and the data is read-only (\`scf admin activate\` is the way back)`);
-  if (isOtherInstallPaused(process.env.FACTORY_HOME ?? factoryHome())) log("! another Foundry was seen on the same repositories: the watchers are paused (Your turn)");
+  if (isOtherInstallPaused(process.env.FACTORY_HOME ?? FACTORY_HOME)) log("! another Foundry was seen on the same repositories: the watchers are paused (Your turn)");
   if (importWaits()) log("! this install was imported: watchers, schedules and queued runs wait until an administrator confirms (Your turn, or `scf admin import-confirm`)");
   let sweep: () => void = () => {};
   let refinementSweep: () => void = () => {};
@@ -542,7 +542,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   };
   /** What a start writes and starts once the queue and the watchers exist. */
   const writeAfterQueue = () => {
-    ensureInstall(process.env.FACTORY_HOME ?? factoryHome());
+    ensureInstall(process.env.FACTORY_HOME ?? FACTORY_HOME);
     // a stored watcher without a repository is removed before the lists are built
     try {
       for (const w of removeOrphanWatchers(() => listAllRepos().map((r) => r.id))) {
@@ -657,7 +657,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       checkServiceRepos(ctx, user, rule, seg, new URL(req.url ?? "/", "http://x").searchParams);
       const moved = method === "GET" ? undefined : homeMoved();
       if (moved) throw new HttpError(503, movedText(moved, admin));
-      const old = method === "GET" || RETIRED_WRITES.has(ruleKey(rule)) ? undefined : retiredState(process.env.FACTORY_HOME ?? factoryHome());
+      const old = method === "GET" || RETIRED_WRITES.has(ruleKey(rule)) ? undefined : retiredState(process.env.FACTORY_HOME ?? FACTORY_HOME);
       if (old) throw new HttpError(409, `This Foundry is ${retiredText(old)}. Its data is read-only.`);
       if (call) serviceOk(ctx, call, res);
       for (const route of ROUTES) {
@@ -806,7 +806,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     // always made, so services added to config.yaml later can start (#941); an empty supervisor creates no files
     const supervisor = new ServiceSupervisor({
       services: retired() ? [] : (ctx.started?.services ?? config.services),
-      home: process.env.FACTORY_HOME ?? factoryHome(),
+      home: process.env.FACTORY_HOME ?? FACTORY_HOME,
       runsDir: opts.runsDir,
       url: localUrl(listen, opts.port),
       log,

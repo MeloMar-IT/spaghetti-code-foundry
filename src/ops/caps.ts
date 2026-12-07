@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { factoryHome } from "../flow/load.js";
+import { FACTORY_HOME } from "../flow/load.js";
 
 /** A temporary limit on how many runs may work at once, set by a helper process. It ends by itself at `until`. */
 export interface Cap { runs: number; until: string; why: string }
@@ -13,7 +13,7 @@ export type Caps = Record<string, Cap>;
  * read, so an upgrade does not lose a cap that holds. The caps themselves are next to it, one file per helper:
  * <data folder>/governor/caps/<who>.json — two helpers never write the same file.
  */
-export const capsPath = (home = process.env.FACTORY_HOME ?? factoryHome()) => join(home, "governor", "caps.json");
+export const capsPath = (home = process.env.FACTORY_HOME ?? FACTORY_HOME) => join(home, "governor", "caps.json");
 const capsDir = (path: string) => join(dirname(path), "caps");
 const usable = (c: Cap | undefined): c is Cap => !!c && Number.isInteger(c.runs) && c.runs >= 0 && typeof c.until === "string";
 const read = <T>(file: string): T | undefined => {

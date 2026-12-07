@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
-import { factoryHome, flowDir, type FlowScope } from "./load.js";
+import { FACTORY_HOME, flowDir, type FlowScope } from "./load.js";
 import { checkStepRefs, RESERVED_TARGETS, StepSchema } from "./schema.js";
 
 /**
@@ -36,7 +36,7 @@ export const BlockSchema = z
 export type Block = z.infer<typeof BlockSchema>;
 
 export function blockDir(scope: FlowScope, repo: string): string {
-  if (scope === "global") return join(factoryHome(), "blocks");
+  if (scope === "global") return join(FACTORY_HOME, "blocks");
   return join(flowDir(scope, repo), "..", "blocks");
 }
 

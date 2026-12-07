@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { cleanLine } from "./errors.js";
-import { factoryHome } from "./flow/load.js";
+import { FACTORY_HOME } from "./flow/load.js";
 import type { SafeRestart } from "./safe-restart.js";
 
 /**
@@ -43,7 +43,7 @@ const RecordSchema = z
 export type MemoryRecord = z.infer<typeof RecordSchema>;
 export type MemorySample = MemoryRecord["samples"][number];
 
-export const memoryFile = (): string => join(process.env.FACTORY_HOME ?? factoryHome(), "memory-growth.json");
+export const memoryFile = (): string => join(process.env.FACTORY_HOME ?? FACTORY_HOME, "memory-growth.json");
 
 /** The saved growth. Missing or not valid: undefined. Never throws. */
 export function loadMemoryRecord(file = memoryFile()): MemoryRecord | undefined {

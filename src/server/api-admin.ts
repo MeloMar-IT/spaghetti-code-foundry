@@ -24,7 +24,7 @@ import { hostAllowed, listenCovers, listenProblem } from "./net.js";
 import { configIdProblem, fileWatcherProblem } from "../repos/watchers.js";
 import { watcherRows } from "./api-repos.js";
 import { setWatcherEnabled } from "./watcher-pause.js";
-import { factoryHome } from "../flow/load.js";
+import { FACTORY_HOME } from "../flow/load.js";
 import { describeSettings, startupSettings } from "../settings/describe.js";
 import { resolveClaudeBinAsync } from "../steps/claude.js";
 import { parseNeeds, sharedSetupCheck } from "../setup-check.js";
@@ -117,7 +117,7 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
       settings: describeSettings(),
       ...(plugins.length ? { plugins } : {}),
       startup: startupSettings({
-        home: process.env.FACTORY_HOME ?? factoryHome(),
+        home: process.env.FACTORY_HOME ?? FACTORY_HOME,
         port: opts.port,
         repo: opts.repo,
         claudeBin: opts.claudeBin ?? (await resolveClaudeBinAsync()),
@@ -318,18 +318,18 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
   }
   if (seg[0] === "admin" && seg[1] === "components" && seg.length === 2 && method === "GET") return send(res, 200, componentsView(listGoverned())), true;
   if (seg[0] === "admin" && seg[1] === "data" && seg[2] === "inventory" && seg.length === 3 && method === "GET") {
-    return send(res, 200, await sharedInventory(process.env.FACTORY_HOME ?? factoryHome())), true;
+    return send(res, 200, await sharedInventory(process.env.FACTORY_HOME ?? FACTORY_HOME)), true;
   }
   if (seg[0] === "admin" && seg[1] === "data" && seg[2] === "selection" && seg.length === 3 && (method === "GET" || method === "PUT")) {
-    const home = process.env.FACTORY_HOME ?? factoryHome();
+    const home = process.env.FACTORY_HOME ?? FACTORY_HOME;
     if (method === "GET") return send(res, 200, await selectionView(home, opts.runsDir)), true;
     return send(res, 200, saveSelection(home, (await readJson(req)).selection)), true;
   }
   if (seg[0] === "admin" && seg[1] === "install" && seg.length <= 3) {
-    return installRoute(ctx, req, res, process.env.FACTORY_HOME ?? factoryHome(), seg[2], method, user);
+    return installRoute(ctx, req, res, process.env.FACTORY_HOME ?? FACTORY_HOME, seg[2], method, user);
   }
   if (seg[0] === "admin" && seg[1] === "data" && (seg[2] === "import" || seg[2] === "import-confirm") && seg.length === 3) {
-    return importRoute(ctx, req, res, process.env.FACTORY_HOME ?? factoryHome(), seg[2], method, user);
+    return importRoute(ctx, req, res, process.env.FACTORY_HOME ?? FACTORY_HOME, seg[2], method, user);
   }
   if (seg[0] === "admin" && seg[1] === "data" && (seg[2] === "export-hold" || seg[2] === "export-release") && seg.length === 3) {
     return exportHoldRoute(ctx, req, res, seg, method, user);

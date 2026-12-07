@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { capsPath, loadCaps, runLimit } from "../ops/caps.js";
-import { factoryHome } from "../flow/load.js";
+import { FACTORY_HOME } from "../flow/load.js";
 import { HOLD_MS, loadState } from "../ops/governor.js";
 import { capHistory, heldCap, logSince } from "../ops/governor-history.js";
 import { TOP_KEPT } from "../ops/usage.js";
@@ -101,6 +101,6 @@ export const governorRoutes: Route = async (ctx, _req, res, seg, method) => {
   if (seg[0] !== "governor" || seg.length !== 1) return false;
   if (method !== "GET") throw new HttpError(405, "method not allowed");
   const cfg = ctx.config();
-  const home = process.env.FACTORY_HOME ?? factoryHome();
+  const home = process.env.FACTORY_HOME ?? FACTORY_HOME;
   return send(res, 200, governorView({ dir: join(home, "governor"), capsFile: capsPath(home), configured: cfg.concurrency, reserve: cfg.governor.reserve_cores, now: new Date() })), true;
 };

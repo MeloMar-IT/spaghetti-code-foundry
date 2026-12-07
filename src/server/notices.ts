@@ -1,7 +1,7 @@
 import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { redactText } from "../credentials/redact.js";
-import { factoryHome } from "../flow/load.js";
+import { FACTORY_HOME } from "../flow/load.js";
 import { FeedQueryError, parseFeedQuery } from "../feed.js";
 import {
   appendNotices, clearEndedTurns, emptyNotices, noticesAnswer, parseNotices, pruneNotices,
@@ -16,7 +16,7 @@ import { checkServiceRepos } from "./service-requests.js";
 /** A failed save is tried again after this long. */
 export const NOTICE_RETRY_MS = 5000;
 
-const noticesFile = () => join(process.env.FACTORY_HOME ?? factoryHome(), "notices.json");
+const noticesFile = () => join(process.env.FACTORY_HOME ?? FACTORY_HOME, "notices.json");
 
 /** Runs that succeeded: run id → finish time in ms. */
 export function succeededRuns(briefs: readonly { runId: string; status: string; finishedAt?: string }[]): Map<string, number> {

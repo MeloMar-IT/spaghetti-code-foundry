@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { StoreError } from "../src/auth/store.js";
-import { factoryHome } from "../src/flow/load.js";
+import { FACTORY_HOME } from "../src/flow/load.js";
 import { homePaths, migrateDataHome, setFactoryHome } from "../src/home.js";
 import { acquireLock, lockPath, releaseLock } from "../src/home-migrate.js";
 import { addSkillPins, parseSkillKey, readSkillLock, removeSkillPin, SkillLockError, skillLockPath } from "../src/skills/lock.js";
@@ -17,7 +17,7 @@ const T2 = new Date("2026-02-01T00:00:00.000Z");
 let home: string;
 let saved: { HOME?: string; FACTORY_HOME?: string; SCF_HOME?: string; binding: string };
 beforeEach(() => {
-  saved = { HOME: process.env.HOME, FACTORY_HOME: process.env.FACTORY_HOME, SCF_HOME: process.env.SCF_HOME, binding: factoryHome() };
+  saved = { HOME: process.env.HOME, FACTORY_HOME: process.env.FACTORY_HOME, SCF_HOME: process.env.SCF_HOME, binding: FACTORY_HOME };
   home = realpathSync(mkdtempSync(join(tmpdir(), "skilllock-")));
   process.env.FACTORY_HOME = home;
 });

@@ -7,7 +7,7 @@ import { ConfigSchema } from "../src/config.js";
 import { resumeRun, runFlow } from "../src/engine/runner.js";
 import { loadRun } from "../src/engine/state.js";
 import { parseEvidenceEventLine } from "../src/evidence/parse.js";
-import { factoryHome, parseFlow } from "../src/flow/load.js";
+import { FACTORY_HOME, parseFlow } from "../src/flow/load.js";
 import { contextSelectorSha256, flowSha256, modelRoutesSha256 } from "../src/promotion/components.js";
 import { governanceGate, governedComponents, runComponents, type GateInput } from "../src/promotion/gate.js";
 import { readHomeComponents } from "../src/promotion/home.js";
@@ -33,7 +33,7 @@ const decided = (runDir: string) => events(runDir).filter((e) => e.type === "gov
 
 beforeEach(() => {
   base = mkdtempSync(join(tmpdir(), "governance-run-"));
-  home = factoryHome();
+  home = FACTORY_HOME;
   gh = fakeGithub();
 });
 afterEach(() => {

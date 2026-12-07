@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { githubKey } from "./auth/repo-url.js";
 import type { WatcherConfig } from "./config.js";
-import { factoryHome } from "./flow/load.js";
+import { FACTORY_HOME } from "./flow/load.js";
 import type { UpdateStep } from "./self-update-state.js";
 
 const ANSI =/\x1b\[[0-9;?]*[ -/]*[@-~]/g;
@@ -220,7 +220,7 @@ export const TESTED_DIR = "tested-v2";
 
 /** The folder of the release records the self-update reads: next to self-update.json in the data folder. Steps get it as FACTORY_TESTED_DIR. */
 export function testedDir(): string {
-  return join(process.env.FACTORY_HOME ?? factoryHome(), TESTED_DIR);
+  return join(process.env.FACTORY_HOME ?? FACTORY_HOME, TESTED_DIR);
 }
 
 /** The key of a test record: as the flows compute it, `printf '%s\n%s\n' tree cmd | shasum | cut -c1-40`. */

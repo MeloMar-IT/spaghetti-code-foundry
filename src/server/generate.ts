@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { factoryHome, flowDir, parseFlow } from "../flow/load.js";
+import { FACTORY_HOME, flowDir, parseFlow } from "../flow/load.js";
 import { runClaude } from "../steps/claude.js";
 
 const SYSTEM = `You design workflow files for "Spaghetti Code Foundry". The reference you get describes the
@@ -33,7 +33,7 @@ export interface GenerateResult {
  */
 export async function generateFlow(request: string, current?: string, claudeBin?: string): Promise<GenerateResult> {
   const reference = flowGuide();
-  const logDir = join(factoryHome(), "generate");
+  const logDir = join(FACTORY_HOME, "generate");
   mkdirSync(logDir, { recursive: true });
   const logFile = join(logDir, `${Date.now()}.log`);
 

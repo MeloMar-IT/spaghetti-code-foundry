@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, realpathSync, readFileSync, rename
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
-import { factoryHome } from "./flow/load.js";
+import { FACTORY_HOME } from "./flow/load.js";
 import { tagOfCommit } from "./release/commit-tag.js";
 import { acquireLock, releaseLock } from "./home-migrate.js";
 import { claimStart, clearClaims, releaseClaim } from "./self-update-claim.js";
@@ -85,7 +85,7 @@ const StateSchema = z.object({
 });
 export type UpdateState = z.infer<typeof StateSchema>;
 
-export const updateFile = (): string => join(process.env.FACTORY_HOME ?? factoryHome(), "self-update.json");
+export const updateFile = (): string => join(process.env.FACTORY_HOME ?? FACTORY_HOME, "self-update.json");
 
 /** The folder of the Foundry itself (the parent of `dist/`). */
 export const foundryDir = (): string => resolve(dirname(fileURLToPath(import.meta.url)), "..");

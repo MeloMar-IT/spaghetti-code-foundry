@@ -4,7 +4,7 @@ import { join, sep } from "node:path";
 import type { Config } from "../config.js";
 import type { Engine } from "../engine/execute.js";
 import { DELIVERY_KEYS_DIR } from "../engine/os-sandbox.js";
-import { factoryHome } from "../flow/load.js";
+import { FACTORY_HOME } from "../flow/load.js";
 import { canonicalJson } from "../evidence/canonical.js";
 import { readEvidenceChain, splitEvidenceLines } from "../evidence/chain.js";
 import { PullRequestIdentitySchema, RepositorySchema, type PullRequestIdentity } from "../evidence/identity.js";
@@ -365,7 +365,7 @@ export function deliveryAfterStep(engine: Engine): void {
     if (!pullRequest) return;
     const delivery = (engine.deliverySettings ?? (() => engine.config.delivery))();
     try {
-      const w = writeContract({ runDir: s.runDir, runId: s.runId, dataDir: process.env.FACTORY_HOME ?? factoryHome(), workdir: s.workdir, repository: repo, pullRequest, delivery, localTest: s.localTest === true });
+      const w = writeContract({ runDir: s.runDir, runId: s.runId, dataDir: process.env.FACTORY_HOME ?? FACTORY_HOME, workdir: s.workdir, repository: repo, pullRequest, delivery, localTest: s.localTest === true });
       if (w) engine.log(`  delivery: contract ${w.sequence} written (${w.signed ? "signed" : "unsigned"})`);
     } catch (e) {
       engine.log(`  delivery: ${e instanceof DeliveryWriteError || e instanceof CommitFactsError ? e.message : DELIVERY_WRITE_FAULTS.write}`);

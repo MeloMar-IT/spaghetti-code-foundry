@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node
 import { dirname, join } from "node:path";
 import type { Config } from "../config.js";
 import type { RunSummary } from "../engine/state.js";
-import { factoryHome } from "../flow/load.js";
+import { FACTORY_HOME } from "../flow/load.js";
 import type { GapSignal } from "./gap-signals.js";
 import { IMPROVE_MARKER_RE, improveKey, improveMarker, type ImproveSignal } from "./improve.js";
 import { discoverSkills, findSkill } from "./registry.js";
@@ -144,7 +144,7 @@ export function improveIssueText(s: ImproveSignal): { title: string; body: strin
 export interface GapLedgerEntry { issue: number; url: string; state: "open" | "closed"; closedAt?: string }
 /** `library`: names of library skills `skill-write` published (name → ISO date first seen). Absent in old ledgers. */
 export interface GapLedger { version: 1; repository: string; at: string; topics: Record<string, GapLedgerEntry>; library?: Record<string, string> }
-export const gapLedgerFile = (): string => join(process.env.FACTORY_HOME ?? factoryHome(), "skill-gaps.json");
+export const gapLedgerFile = (): string => join(process.env.FACTORY_HOME ?? FACTORY_HOME, "skill-gaps.json");
 const URL_RE = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/\d{1,10}$/;
 const MAX_LEDGER = 200;
 const MAX_LIBRARY = 500;

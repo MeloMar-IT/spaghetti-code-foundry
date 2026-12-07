@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { factoryHome } from "../flow/load.js";
+import { FACTORY_HOME } from "../flow/load.js";
 import { macHost, type ServiceHost } from "../service.js";
 
 /** A helper process of the Foundry that launchd starts by itself: every so many seconds, or once a day at a time. */
@@ -14,7 +14,7 @@ export interface Job {
 }
 
 export const labelOf = (name: string) => `com.spaghetti-code-foundry.${name}`;
-export const dataDir = () => process.env.FACTORY_HOME ?? factoryHome();
+export const dataDir = () => process.env.FACTORY_HOME ?? FACTORY_HOME;
 export const jobDir = (name: string) => join(dataDir(), name);
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const plistPath = (host: ServiceHost, name: string) => join(host.agentsDir, `${labelOf(name)}.plist`);

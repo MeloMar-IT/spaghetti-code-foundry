@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { factoryHome } from "../flow/load.js";
+import { FACTORY_HOME } from "../flow/load.js";
 import { bootTime, runDriverHolder, withRunStateLock } from "./run-driver.js";
 import { DEFAULT_WORKSPACE, validWorkspaceId } from "../workspaces/list.js";
 import { appendLiveLog, pidAlive, rewriteRunMark, runDirOf, runFile, saveRun, workspaceFolderIn, workspaceFoldersIn, type RunSummary } from "./state.js";
@@ -18,13 +18,13 @@ import { appendLiveLog, pidAlive, rewriteRunMark, runDirOf, runFile, saveRun, wo
  */
 export const lockRoot = (ws?: string): string =>
   validWorkspaceId(ws) && ws !== DEFAULT_WORKSPACE
-    ? join(workspaceFolderIn(process.env.FACTORY_HOME ?? factoryHome(), ws), "locks")
-    : process.env.SCF_LOCK_DIR || process.env.FACTORY_LOCK_DIR || join(process.env.FACTORY_HOME ?? factoryHome(), "locks");
+    ? join(workspaceFolderIn(process.env.FACTORY_HOME ?? FACTORY_HOME, ws), "locks")
+    : process.env.SCF_LOCK_DIR || process.env.FACTORY_LOCK_DIR || join(process.env.FACTORY_HOME ?? FACTORY_HOME, "locks");
 
 /** The default lock folder, then the `locks` folder of every workspace folder that has a real one. Never throws. */
 export function allLockRoots(): { workspace?: string; dir: string }[] {
   const out: { workspace?: string; dir: string }[] = [{ dir: lockRoot() }];
-  for (const w of workspaceFoldersIn(process.env.FACTORY_HOME ?? factoryHome())) {
+  for (const w of workspaceFoldersIn(process.env.FACTORY_HOME ?? FACTORY_HOME)) {
     try {
       const dir = lockRoot(w.id);
       if (lstatSync(dir).isDirectory()) out.push({ workspace: w.id, dir });

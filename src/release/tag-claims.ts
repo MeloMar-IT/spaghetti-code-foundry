@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { githubKey } from "../auth/repo-url.js";
-import { factoryHome } from "../flow/load.js";
+import { FACTORY_HOME } from "../flow/load.js";
 import { validCommit } from "./build-claims.js";
 import { validReleaseTagName } from "./tag-name.js";
 
@@ -31,7 +31,7 @@ export interface ReleaseTagState {
   notices: (TagWork & { pr: number; reason: string })[];
 }
 
-export const releaseTagsDir = (): string => join(process.env.FACTORY_HOME ?? factoryHome(), "release-tags");
+export const releaseTagsDir = (): string => join(process.env.FACTORY_HOME ?? FACTORY_HOME, "release-tags");
 const dirOf = (repo: string) => join(releaseTagsDir(), createHash("sha256").update(githubKey(repo)).digest("hex"));
 const shaFile = (repo: string, kind: "commits" | "objects" | "releases", sha: string) => {
   if (!validCommit(sha)) throw new Error("not a commit id");
