@@ -48,7 +48,7 @@ export function reasonOf(why: string): string {
   if (/\d+ runs? fits?\b|\bfit\b/i.test(why)) return FITS;
   if (/throttled/i.test(why)) return "throttled";
   if (/swapping|swap grew/i.test(why)) return "swapping";
-  if (/^load\b|\bload \d/i.test(why)) return "high load";
+  if (/(?:^load\b)|\bload \d/i.test(why)) return "high load";
   return why.trim().slice(0, 80) || "no reason given";
 }
 

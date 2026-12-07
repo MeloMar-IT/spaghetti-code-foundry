@@ -121,7 +121,7 @@ export function columnOf(next: NextStep, phase?: Phase): ColumnId | undefined {
   }
 }
 
-const time = (iso: string | undefined): number => (iso ? Date.parse(iso) : NaN);
+const time = (iso: string | undefined): number => (iso ? Date.parse(iso) : Number.NaN);
 const sameDay = (a: Date, b: Date) => a.toDateString() === b.toDateString();
 
 /** The cards of every repository, in columns. One card per story. */

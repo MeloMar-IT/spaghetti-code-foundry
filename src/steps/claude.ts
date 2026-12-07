@@ -33,7 +33,7 @@ export function claudePathVersionText(probe: () => Promise<string> = claudeVersi
     (out) => out,
     () => null,
   );
-  pathProbe.then(() => (pathSettled = true));
+  void pathProbe.then(() => (pathSettled = true));
   return pathProbe;
 }
 

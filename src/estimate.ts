@@ -164,7 +164,7 @@ export function runTiming(run: RunSummary, history: DurationHistory, now: Date =
   const out: RunTiming = { ...t };
   if (enough(h.totals)) out.usualTotalMs = [Math.round(quantile(h.totals, 0.25)), Math.round(quantile(h.totals, 0.75))];
 
-  const started = run.stepStartedAt ? Date.parse(run.stepStartedAt) : NaN;
+  const started = run.stepStartedAt ? Date.parse(run.stepStartedAt) : Number.NaN;
   const elapsed = Number.isFinite(started) ? Math.max(0, now.getTime() - started) : undefined;
   // Loops: samples are per visit, so a second visit of a step has its own numbers.
   const visit = counted(run).filter((r) => r.id === t.stepId).length + 1;

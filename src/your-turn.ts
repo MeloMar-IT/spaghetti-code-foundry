@@ -113,8 +113,8 @@ export function emptyText(building: number, releaseAt?: string): string {
 }
 
 const time = (iso: string | undefined): number => {
-  const t = iso ? Date.parse(iso) : NaN;
-  return Number.isNaN(t) ? NaN : t;
+  const t = iso ? Date.parse(iso) : Number.NaN;
+  return Number.isNaN(t) ? Number.NaN : t;
 };
 
 /** The earliest valid time of a list, as the original text. */

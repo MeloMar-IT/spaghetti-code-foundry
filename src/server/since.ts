@@ -26,7 +26,7 @@ async function readMerged(repo: string, timeoutMs: number): Promise<MergedRead> 
     if (!isReleaseBody(typeof p.body === "string" ? p.body : "")) continue;
     prs.push({ number: p.number, title: p.title, url: p.url, mergedAt: p.mergedAt, baseRefName: p.baseRefName });
   }
-  const times = raw.map((p) => (typeof p.mergedAt === "string" ? Date.parse(p.mergedAt) : NaN)).filter((t) => !Number.isNaN(t));
+  const times = raw.map((p) => (typeof p.mergedAt === "string" ? Date.parse(p.mergedAt) : Number.NaN)).filter((t) => !Number.isNaN(t));
   const oldest = times.length ? new Date(Math.min(...times)).toISOString() : undefined;
   return { repo, ok: true, full: raw.length >= MERGED_LIMIT, oldest, prs };
 }
@@ -57,7 +57,7 @@ export async function sinceFor(
   const finished = ctx.scheduler.briefs()
     .filter((b) => {
       if (b.status !== "succeeded" && b.status !== "failed") return false;
-      const t = b.finishedAt ? Date.parse(b.finishedAt) : NaN;
+      const t = b.finishedAt ? Date.parse(b.finishedAt) : Number.NaN;
       if (!(t > from && t <= to)) return false;
       const origin = runOrigin(b.source);
       if (origin === "eval" || origin === "refinement") return false;

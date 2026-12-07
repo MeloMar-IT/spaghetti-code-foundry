@@ -107,7 +107,7 @@ export interface Candidate {
 
 export interface Missing { id: string; status: string }
 
-const time = (iso: string | undefined): number => (iso ? Date.parse(iso) : NaN);
+const time = (iso: string | undefined): number => (iso ? Date.parse(iso) : Number.NaN);
 const REPO = /^[\w.-]+\/[\w.-]+$/;
 
 /** A name for a candidate that is unique and carries no path: "acme/app#7", or the repository and the run, release or watcher. */

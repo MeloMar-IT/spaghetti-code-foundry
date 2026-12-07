@@ -21,7 +21,7 @@ export function lastCiOf(raw: unknown): CiLast {
   const newest = new Map<string, CiRunFact & { t: number }>();
   for (const r of list as Record<string, unknown>[]) {
     if (!r || typeof r !== "object" || r.status !== "completed" || typeof r.conclusion !== "string") continue;
-    const t = typeof r.created_at === "string" ? Date.parse(r.created_at) : NaN;
+    const t = typeof r.created_at === "string" ? Date.parse(r.created_at) : Number.NaN;
     const sha = typeof r.head_sha === "string" ? r.head_sha.toLowerCase() : "";
     if (Number.isNaN(t) || !/^[0-9a-f]{40}$/.test(sha)) continue;
     const name = clean(typeof r.name === "string" && r.name ? r.name : "workflow");

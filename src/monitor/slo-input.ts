@@ -74,7 +74,7 @@ interface EventFacts { segments: Map<string, Segment[]>; policyFailures: number[
 const keyOf = (s: { id: string; visit: number; parent?: string }) => `${s.parent ? `${s.parent}/` : ""}${s.id}#${s.visit}`;
 const stamp = (t: string | undefined): number => {
   const n = Date.parse(t ?? "");
-  return Number.isFinite(n) ? n : NaN;
+  return Number.isFinite(n) ? n : Number.NaN;
 };
 const nap = () => new Promise<void>((r) => setImmediate(r));
 
@@ -188,7 +188,7 @@ function measure(run: RunSummary, facts: EventFacts | undefined): MeasuredRun {
     const visit = typeof rec.visit === "number" && rec.visit >= 1 ? Math.round(rec.visit) : 1;
     const dur = typeof rec.durationMs === "number" && Number.isFinite(rec.durationMs) && rec.durationMs >= 0 ? Math.round(rec.durationMs) : undefined;
     const started = stamp(rec.startedAt);
-    const end = Number.isFinite(started) ? started + (dur ?? 0) : NaN;
+    const end = Number.isFinite(started) ? started + (dur ?? 0) : Number.NaN;
     const tokensOut = typeof rec.tokens?.output === "number" && Number.isFinite(rec.tokens.output) && rec.tokens.output >= 0 ? Math.round(rec.tokens.output) : undefined;
     if (Number.isFinite(end)) out.visits.push({ flow: out.flow, step: rec.id, type: rec.type as StepRecord["type"], ...(repo ? { repo } : {}), at: end, ...(dur !== undefined ? { durationMs: dur } : {}), ...(tokensOut !== undefined ? { tokensOut } : {}) });
     // the same visit can be run again (a resume): the n-th record is the n-th start in the evidence
