@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { validBranchName } from "./auth/repo-settings.js";
+import type { BotPrsState } from "./bot-prs.js";
 import { githubKey, validGithubName } from "./auth/repo-url.js";
 import { redactText } from "./credentials/redact.js";
 import { safeSentence } from "./failure.js";
@@ -43,12 +44,16 @@ export interface CiRepo {
   repo: string; main: string; develop?: string; checkedAt: string; readAt?: string; error?: string; workflows: Record<string, CiWorkflow>;
   /** Per branch and workflow: since when its newest run fails (one failed run is enough; for the incident record). */
   failing?: Record<string, Record<string, CiFailing>>;
+  /** Dependency-update bot pull requests (see bot-prs.ts). */
+  botPrs?: BotPrsState;
 }
 export interface CiFailing { name: string; runId: number; since: string }
 export interface CiRed { repo: string; workflow: number; name: string; branch: string; since: string; runId: number }
 export interface CiMainRed { repo: string; workflow: number; name: string; branch: string; since: string; story?: number }
 export interface CiView {
   watched: boolean; readAt?: string; checkedAt?: string; error?: string;
+  /** The stored bot pull request state, as it is in the file (see bot-prs.ts). */
+  botPrs?: BotPrsState;
   branches: { branch: string; red: { workflow: string; since: string; story?: { issue: number; url: string }; problem?: string }[] }[];
 }
 export interface CiReader {
@@ -120,6 +125,9 @@ export function writeCi(file: string, repo: string, s: CiRepo): void {
   }
 }
 
+/** Every readable entry of the state file; never throws. */
+export const ciRepos = (file: string): CiRepo[] => Object.values(readFileOrNone(file).repos).flatMap((raw) => usable(raw) ?? []);
+
 // ---- cleaning text from GitHub
 
 /** Takes the meaning from words that other parts of the Foundry read in an issue's text. */
@@ -175,7 +183,7 @@ export function workflowStates(runs: CiRun[]): Map<number, WorkflowState> {
   }));
 }
 
-export function isDue(cur: CiRepo | undefined, now: Date): boolean {
+export function isDue(cur: { checkedAt: string } | undefined, now: Date): boolean {
   const since = cur ? now.getTime() - Date.parse(cur.checkedAt) : NaN;
   // A time that cannot be read, or that lies in the future (the clock was set back), does not stop the reads.
   return !(since >= 0 && since < CI_READ_EVERY_MS);
@@ -229,7 +237,10 @@ export function planCi(cur: CiRepo | undefined, o: { repo: string; main: string;
     else if (!w.story && !w.pending) delete workflows[key]; // nothing red and nothing made: nothing to keep
   }
   const failing = failingOf(cur?.failing, o.reads);
-  const next: CiRepo = { repo: o.repo, main: o.main, ...(o.develop ? { develop: o.develop } : {}), checkedAt: o.now, readAt: o.now, workflows, ...(Object.keys(failing).length ? { failing } : {}) };
+  const next: CiRepo = {
+    repo: o.repo, main: o.main, ...(o.develop ? { develop: o.develop } : {}), checkedAt: o.now, readAt: o.now, workflows,
+    ...(Object.keys(failing).length ? { failing } : {}), ...(cur?.botPrs ? { botPrs: cur.botPrs } : {}),
+  };
   return { next, wanted, green };
 }
 
@@ -331,7 +342,7 @@ export function ciView(file: string, key: string): CiView {
       }];
     }),
   }));
-  return { watched: true, ...(s.readAt ? { readAt: s.readAt } : {}), checkedAt: s.checkedAt, ...(s.error ? { error: s.error } : {}), branches };
+  return { watched: true, ...(s.readAt ? { readAt: s.readAt } : {}), checkedAt: s.checkedAt, ...(s.error ? { error: s.error } : {}), branches, ...(isObject(s.botPrs) ? { botPrs: s.botPrs } : {}) };
 }
 
 // ---- the check
@@ -353,9 +364,12 @@ export function ghCiReader(): CiReader {
 
 const errorLine = (e: unknown): string => safeSentence(redactText(String((e as Error)?.message ?? e).split("\n")[0]!), 200);
 
+/** The `inOrder` key of everything that changes a repository's entry. */
+export const ciWatchKey = (repo: string): string => `ci-watch:${githubKey(repo)}`;
+
 /** One check of one repository; reads GitHub at most every 15 minutes, whatever the number of watchers. */
 export function watchCi(o: CiCheck): Promise<CiResult> {
-  return inOrder(`ci-watch:${githubKey(o.repo)}`, () => check(o));
+  return inOrder(ciWatchKey(o.repo), () => check(o));
 }
 
 async function check(o: CiCheck): Promise<CiResult> {

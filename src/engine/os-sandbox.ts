@@ -243,6 +243,9 @@ export function sandboxProfile(paths: SandboxPaths, real: Real = realpathSync): 
   if (slotRoot && slotOwn) {
     out.push(`(allow file-read* file-write* (subpath ${quote(slotOwn)}))`);
     out.push(`(allow file-read* file-write* (regex #"^${regexQuote(slotRoot)}/slot-[0-9]+(/.*)?$"))`);
+    // the large lane (#1054): its folder may be listed, and its slots and their lock generations (slot-N.lock.<n>) used
+    out.push(`(allow file-read* (literal ${quote(join(slotRoot, "large"))}))`);
+    out.push(`(allow file-read* file-write* (regex #"^${regexQuote(join(slotRoot, "large"))}/slot-[0-9]+(\\.lock\\.[0-9]+)?(/.*)?$"))`);
     out.push(`(allow file-read* ${slotFiles.map((f) => `(literal ${quote(f)})`).join(" ")})`);
     if (slotLink) out.push(`(allow file-read* (literal ${quote(slotLink)}))`);
   }
@@ -401,6 +404,7 @@ export function workspaceSlotsDir(runsDir: string | undefined, ws: string): { ro
   const data = runsDir ? dirname(runsDir) : (process.env.FACTORY_HOME ?? FACTORY_HOME);
   const rd = runsDir ?? join(data, "runs");
   mkdirSync(join(data, "test-slots", "workspaces", ws), { recursive: true });
+  mkdirSync(join(data, "test-slots", "large"), { recursive: true });
   return { root: realpathSync(join(data, "test-slots")), workspace: ws, link: join(workspaceDir(rd, ws), "test-slots") };
 }
 

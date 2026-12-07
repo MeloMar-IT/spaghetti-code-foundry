@@ -35,6 +35,30 @@ describe("parseTestTimes", () => {
     expect(inf).toMatchObject({ dropped: 1, total: { time: 1 } });
   });
 
+  describe("sizes", () => {
+    const sized = (file: string, size: unknown, time = 0.1, tests = 2) => ({ ...entry(file, time, "passed", tests), size });
+    it("sums files, tests and time per size, and the sizes add up to the total", () => {
+      const v = parseTestTimes(report([sized("a", "small", 0.1, 3), sized("b", "medium", 0.2), sized("c", "medium", 0.3), sized("bad", "small", -1)]));
+      expect(v.sizes).toEqual({ small: { files: 1, tests: 3, time: 0.1 }, medium: { files: 2, tests: 4, time: 0.5 }, large: { files: 0, tests: 0, time: 0 } });
+      const s = Object.values(v.sizes!);
+      expect(s.reduce((n, x) => n + x.files, 0)).toBe(v.total?.files);
+      expect(s.reduce((n, x) => n + x.tests, 0)).toBe(v.total?.tests);
+    });
+    it("rounds to the millisecond", () => {
+      expect(parseTestTimes(report([sized("a", "large", 1.00049)])).sizes?.large.time).toBe(1);
+    });
+    it.each([
+      ["no size", [entry("a")]],
+      ["an unknown size", [sized("a", "huge"), sized("b", "small")]],
+      ["a part without size", [entry("a"), sized("b", "small")]],
+      ["no files", []],
+    ])("leaves sizes out for %s", (_n, files) => {
+      const v = parseTestTimes(report(files));
+      expect(v).not.toHaveProperty("sizes");
+      expect(v.state).toBe("available");
+    });
+  });
+
   it("cannot read a report whose totals pass the bounds", () => {
     const manyTests = [entry("a", 1, "passed", Number.MAX_SAFE_INTEGER), entry("b", 1, "passed", 1)];
     const longTime = [entry("a", TEST_TIME_MAX_SECONDS), entry("b", 1)];

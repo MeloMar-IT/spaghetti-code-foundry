@@ -11,6 +11,8 @@ const ID = { GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t", GIT_AUTHOR_NAM
 let dir: string;
 let bare: string;
 const git = (...a: string[]) => execFileSync("git", a, { cwd: dir, encoding: "utf8", env: { ...process.env, ...ID } });
+const on = (commit: string, env: Record<string, string> = {}) =>
+  spawnSync(process.execPath, [TOOL, "on", commit], { cwd: dir, encoding: "utf8", env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", TZ: "UTC", GIT_CEILING_DIRECTORIES: tmpdir(), ...env } });
 const run = (env: Record<string, string> = {}, cwd = dir) =>
   spawnSync(process.execPath, [TOOL, "next"], { cwd, encoding: "utf8", env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", TZ: "UTC", GIT_CEILING_DIRECTORIES: tmpdir(), ...env } });
 
@@ -67,5 +69,36 @@ describe("tools/release-tag", () => {
     const flow = readFileSync("flows/release-daily.yaml", "utf8");
     expect(flow).toContain('$FACTORY_TOOLS/release-tag" next');
     expect(flow).not.toContain("release-$day");
+  });
+
+  describe("on <commit>", () => {
+    it("lists the matching tags on that commit, annotated and lightweight, sorted", () => {
+      git("commit", "-q", "--allow-empty", "-m", "second");
+      const head = git("rev-parse", "HEAD").trim();
+      git("tag", "release-2026-12-03-2");
+      git("tag", "-a", "release-2026-12-03", "-m", "Release");
+      git("tag", "v1");
+      git("tag", "other");
+      git("commit", "-q", "--allow-empty", "-m", "third");
+      git("tag", "release-2026-12-04");
+      expect(on(head).stdout).toBe("release-2026-12-03\nrelease-2026-12-03-2\n");
+      expect(on(head.slice(0, 8)).stdout).toBe("release-2026-12-03\nrelease-2026-12-03-2\n");
+      expect(on(head, { FACTORY_RELEASE_TAG: "rel-{date}-{n}" }).stdout).toBe("");
+    });
+
+    it("prints nothing and exits 0 when there is none", () => {
+      git("commit", "-q", "--allow-empty", "-m", "untagged");
+      const r = on(git("rev-parse", "HEAD").trim());
+      expect(r.status).toBe(0);
+      expect(r.stdout).toBe("");
+    });
+
+    it("exits 2 on a bad commit id and 1 with a reason on an unknown commit", () => {
+      expect(on("nothex").status).toBe(2);
+      expect(spawnSync(process.execPath, [TOOL, "on"], { cwd: dir, encoding: "utf8" }).status).toBe(2);
+      const r = on("0".repeat(40));
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain("release-tag:");
+    });
   });
 });

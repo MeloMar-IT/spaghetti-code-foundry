@@ -134,12 +134,21 @@ console.log(`SPLIT_PARTS: ${partRefs.join(" ")}`);
 
 // ── close the original with the list ──
 const list = parts.map((p) => `- #${created.get(p.n)} ${p.title}`).join("\n");
+// Lines that carry the person mark (src/stories/refused-lines.ts): the parts keep them as they are, and the comment lists them.
+let marked = [];
+try {
+  const { markedLines } = await import(new URL("../dist/stories/refused-lines.js", import.meta.url).href);
+  marked = parts.flatMap((p) => markedLines(p.lines.join("\n")).map((l) => `- #${created.get(p.n)}: ${l.replace(/\s+/g, " ").slice(0, 240)}`));
+} catch {
+  // an old build: no list
+}
 const comment = [
   ...(first ? [first, ""] : []),
   `${HEADING} ${parts.length} issues, built in this order:`,
   "",
   list,
   "",
+  ...(marked.length ? ["For a person to check (these lines ask for an action the coding agent is refused; the agent does not try them):", "", ...marked, ""] : []),
   "Closing this one in favour of them.",
   "",
   `${MARK} run=${process.env.FACTORY_RUN_ID ?? ""} -->`,

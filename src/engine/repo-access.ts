@@ -4,11 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isLocalRepoName } from "../auth/local-name.js";
 import { githubNameOf, validGithubName } from "../auth/repo-url.js";
-import { NO_RUN_OWNER, type RepoAccess, TOKEN_UNREADABLE, findLocalRepo, listRepos, ownsProject, repoAccess } from "../auth/repos.js";
+import { NO_RUN_OWNER, type RepoAccess, TOKEN_UNREADABLE, findLocalRepo, listAllRepos, listRepos, ownsProject, repoAccess } from "../auth/repos.js";
 import { isRefinementRun } from "../auth/run-owner.js";
 import type { Config } from "../config.js";
 import type { Step } from "../flow/schema.js";
 import { type AppPermissions, GithubAppError, installationTokenInfo, repoApp } from "../github-app.js";
+import { releaseTagProblem } from "../release/tag-name.js";
 import { sshKeyEnv } from "../repos/connect.js";
 import { APP_BROKEN_RUN, APP_FAILED_RUN, APP_NOT_INSTALLED_RUN, APP_NOT_SET_UP_RUN, APP_RATE_LIMIT_RUN, APP_REFUSED_RUN, APP_UNREACHABLE_RUN, DEPLOY_KEY_NO_GH, isRepoReadStep } from "./guards.js";
 import type { RunSummary } from "./state.js";
@@ -354,6 +355,34 @@ export function localRepoEnv(githubRepo: string | undefined, find: (name: string
     if (!rec) return {};
     const { pushRemote, release_tag } = rec.settings ?? {};
     return { FACTORY_LOCAL_REPO_DIR: rec.url, ...(pushRemote === true ? { FACTORY_LOCAL_PUSH: "yes" } : {}), ...(release_tag ? { FACTORY_RELEASE_TAG: release_tag } : {}) };
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * The repository's `release_tag` pattern for the tools of a step (`FACTORY_RELEASE_TAG`), for a GitHub repository: the run owner's
+ * record first, else the first record with a valid pattern. Nothing for a local name, no setting, a bad pattern or any error.
+ */
+export function githubReleaseTagEnv(
+  githubRepo: string | undefined,
+  owner: string | undefined,
+  records: () => readonly { url: string; owner?: string; settings?: { release_tag?: string } }[] = listAllRepos,
+): Record<string, string> {
+  if (!githubRepo || isLocalRepoName(githubRepo)) return {};
+  try {
+    const want = githubNameOf(`https://github.com/${githubRepo}`)?.toLowerCase();
+    if (!want) return {};
+    const mine: string[] = [];
+    const others: string[] = [];
+    for (const r of records()) {
+      if (typeof r?.url !== "string" || githubNameOf(r.url)?.toLowerCase() !== want) continue;
+      const p = r.settings?.release_tag;
+      if (typeof p !== "string" || releaseTagProblem(p) !== undefined) continue;
+      (owner && r.owner === owner ? mine : others).push(p);
+    }
+    const p = mine[0] ?? others[0];
+    return p ? { FACTORY_RELEASE_TAG: p } : {};
   } catch {
     return {};
   }
