@@ -489,6 +489,11 @@ function todoOf(m: Manifest, taken: ReadonlySet<string>, report: PathReport, kep
   if ([...taken].some((p) => /(^|\/)runs(-archive)?\/[^/]+\/workspace\//.test(p))) todo.push("Run workspaces came along: link them to their repository with `git worktree repair` before you resume such a run.");
   if (report.unmapped.length) todo.push("Some paths could not be mapped: add those again, or import again with --map old=new.");
   for (const line of report.check) todo.push(`Check by hand: ${line}.`);
+  const running = m.snapshot?.running ?? [];
+  if (running.length) {
+    const more = running.length > 10 ? ` and ${running.length - 10} more` : "";
+    todo.push(`These runs were still going on when the backup was made; they are marked as interrupted: ${running.slice(0, 10).map(shown).join(", ")}${more}.`);
+  }
   if (keptAs) todo.push(`The data that was here is kept as ${keptAs}: delete it when everything works.`);
   return todo;
 }

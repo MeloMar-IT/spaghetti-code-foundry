@@ -156,6 +156,7 @@ const MACHINE: CatalogueItem[] = [
   item("machine", "other-install.json", "another install was seen on the same repositories: watchers are paused", VERSIONED),
   item("machine", "handover.json", "the file that tells the old computer to retire", { ...PERSONAL, ...VERSIONED }),
   item("machine", "heartbeat.json", "the server's sign of life"),
+  item("machine", "backup-state.json", "when the last backup and restore drill were, and the backup files this install made", VERSIONED),
   item("machine", "restart-guard.json", "guard against restart loops"),
   item("machine", "restart-intent.json", "a restart that was asked for"),
   item("machine", "self-update.json", "state of the self-update"),

@@ -1077,6 +1077,7 @@ You can ask Claude Code or Codex to make a change while you watch. The same chan
 - **Since you last looked, Problems and Metrics (Admin view):** below Your turn. **Problems** lists the problems of the Foundry that Your turn does not already show. **Metrics** is closed until you open it; **All metrics** goes to the Dashboard (**Administration → Dashboard**).
 - **GitHub CI (Admin view):** above Version, a block **GitHub CI** shows a red mark for every GitHub repository that has a red workflow on its develop or main branch. A failed release workflow on main counts like any other workflow. Each line names the repository (a link to its page), the workflow, the branch, since when it fails and, when there is one, the bug-fix change. It shows what the Foundry last read (every 15 minutes at most); the page never asks GitHub. When nothing is red the block is not shown. Users do not see it.
 - **Version (Admin view):** below Problems, a block **Version** shows the running version and what the self-update does, read-only. Its lines: **Running** (the short commit, its date and the package version); **Last update** ("Updated from 149719b to 3800cec on 27 Nov, 23:15", or "No update was installed yet"); whether main has a newer commit ("A newer version is waiting: 9581b4d (28 Nov, 12:49)" or "This is the newest version"); and, while an update is in progress, its stage: "Being built and tested since 12:54" (with the test files done, when known), "Tested; installed when the active runs are done" (with the runs it waits for, linked), "Tests failed (try 1 of 3); next try at 14:20", or "Restarting". With self-update off or unable to update, the block gives the reason in plain words. It shows no paths or secrets, and it refreshes with the page. Users do not see it. with nothing yet, Today says "Nothing here yet. Start work to begin." and offers **Start work** and **My repositories**. **+ New change** in the top bar does the same as **Start work**.
+- **Backups (Admin view):** when a backup folder is set, a block **Backups** above Version says when the last backup and the last restore drill were and whether they passed, with the reason when they did not. See [Scheduled backups and the restore drill](#scheduled-backups-and-the-restore-drill).
 - **Users** see only their own work: no cost, model, health or other accounts.
 
 Today asks again every 30 seconds; Your turn on the admin page every 5 seconds.
@@ -4178,7 +4179,7 @@ or is wrong with its bug stories, and lists the findings and the mutes (see
 The monitor also notices serious faults in the Foundry and writes each one down as an **incident**, so
 none is forgotten. Each check reads the sources again. An incident is recorded once, when its
 condition holds, and a later check that sees the same fault again does not add a second record. Two
-separate faults of the same kind make two records. The six kinds:
+separate faults of the same kind make two records. The seven kinds:
 
 | Kind | Recorded when | Ends when |
 |---|---|---|
@@ -4188,6 +4189,7 @@ separate faults of the same kind make two records. The six kinds:
 | `failed-runs` | three runs in a row of one repository fail | a run of that repository succeeds |
 | `watchdog-restart` | the watchdog restarts the server | at once: the record has its end time from the start |
 | `budget` | a repository's reliability target has used its error budget (see "The error budget changes what is built first") | the budget is back |
+| `restore-drill` | the weekly restore drill of the backups fails (see [Scheduled backups and the restore drill](#scheduled-backups-and-the-restore-drill)) | a later drill passes |
 
 Cancelled, stopped and interrupted runs neither count as failures nor end a streak. A record has a
 kind, the repository (or none for the Foundry itself), the start time, the end time once known, a
@@ -10277,6 +10279,31 @@ scf doctor --new-machine --json
 - The stored credentials cannot be read on another computer: remove them and add them again.
 
 Without an import, the command checks what the data folder here asks for.
+
+### Scheduled backups and the restore drill
+
+The Foundry can make the [export bundle](#write-the-export-bundle) by itself. Set a folder under **Settings → Scheduled backups**, or in `config.yaml`:
+
+```yaml
+backup:
+  folder: /Volumes/backup/foundry   # a full path to a folder that exists; no folder: no backups
+  every_hours: 24                   # daily
+  keep: 14                          # how many backups stay
+  passphrase_file: /Users/me/.foundry-backup-passphrase   # optional
+```
+
+- **What goes in.** The choice saved under **Move or back up** (see [Choose what a move or backup takes along](#choose-what-a-move-or-backup-takes-along)), or the default choice.
+- **Secrets.** Without `passphrase_file`, secrets are left out, as in an export without `--encrypt`: the settings (`config.yaml`), the accounts and the stored credentials are then not in the backup, and you set them up again after a restore. With `passphrase_file`, the backup is encrypted with the first line of that file (at least 12 characters) and holds them. The file must be readable by you only (`chmod 600`), outside the data folder and the backup folder. Keep a copy of the passphrase somewhere else: a backup cannot be read without it.
+- **No pause.** Runs and the queue go on. The Foundry copies the files, looks what changed, and copies that again. Runs that were going on are named in the backup and marked as interrupted in it. The copy is made next to the data folder and removed afterwards.
+- **Old backups.** The newest `keep` stay. Only backups that this Foundry made and recorded, and that were not changed in size since, are deleted. Other files in the folder are never touched. After you change the folder, the backups in the old folder stay.
+- **A failure.** A backup that fails (for example because the disk is not connected) is tried again after an hour. The folder is never made for you.
+- A retired install and an import that waits for your confirmation make no backups. The server looks every 10 minutes what is due.
+
+**The restore drill.** Once a week the Foundry checks the newest backup: every file against the manifest, and then the [import](#import-a-bundle) as a dry run with a temporary folder as the data folder. It writes nothing there and never touches your data folder. A failed drill is an [incident](#incidents-the-foundry-records). After a failure the drill also runs a day later when there is a newer backup.
+
+**Today** in the Admin view shows when the last backup and the last drill were, and whether they passed. The server log says the same.
+
+To restore, stop the server and run `scf data import <backup>` (add `--replace` when the data folder still holds data). See [Import a bundle](#import-a-bundle).
 
 ### Only one active install
 
