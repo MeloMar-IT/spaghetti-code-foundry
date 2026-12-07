@@ -298,7 +298,7 @@ export async function exportCommand(o: ExportOptions): Promise<number> {
     if (before && !selected.stateIncluded) note(`The Foundry is no longer drained: state is left out of the bundle.`);
     if (held && !before && selected.stateIncluded) say("The Foundry is drained for the export: state is taken along.");
     record = held?.drain() ?? { server: false, at: new Date(now).toISOString(), drained: state.drained, finished: [], stopped: [] };
-    const result = await writeBundle({ home: o.home, out: o.out, selection, stateIncluded: selected.stateIncluded, now, drain: record, passphrase, signal: o.signal, beforeRename: held?.confirm });
+    const result = await writeBundle({ home: o.home, out: o.out, selection, stateIncluded: selected.stateIncluded, now, runsDir: o.runsDir, drain: record, passphrase, signal: o.signal, beforeRename: held?.confirm });
     const m = result.manifest;
     if (o.json) io.out(JSON.stringify({ selection, choices, selected, drain: record, bundle: { file: result.file, bytes: result.bytes, manifest: manifestSummary(m), check: result.check } }, null, 2));
     else {

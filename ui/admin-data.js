@@ -118,6 +118,39 @@ function form(r, readOnly) {
   ].filter(Boolean);
 }
 
+/** What an import still waits for (#1042): shown only while it waits. Nothing is shown when the call fails. */
+export function importPausedNotice({ readOnly = false } = {}) {
+  const box = h("div", {});
+  const load = async () => {
+    let paused;
+    try {
+      paused = (await api.dataImport()).paused;
+    } catch {
+      return;
+    }
+    if (!paused) return void mount(box, []);
+    const failed = h("div", {});
+    const start = readOnly ? null : h("button", { type: "button", class: "primary" }, "Start watchers and schedules");
+    start?.addEventListener("click", async () => {
+      start.disabled = true;
+      mount(failed, []);
+      try {
+        await api.confirmImport();
+        mount(box, h("p", { class: "status ok", role: "status" }, "Watchers, schedules and queued runs have started."));
+      } catch (e) {
+        start.disabled = false;
+        mount(failed, bad(explainError(e, { what: "They were not started." }).what));
+      }
+    });
+    mount(box, h("div", { class: "card mb-14" }, h("h3", {}, "Imported: waiting for you"),
+      h("p", { class: "flush" }, `This Foundry was imported${paused.host ? ` from ${paused.host}` : ""}. Watchers, schedules and queued runs wait until you start them. Stop the Foundry on the old computer first.`),
+      paused.todo.length ? h("ul", {}, paused.todo.map((line) => h("li", {}, line))) : [],
+      start ? h("div", { class: "row" }, start) : [], failed));
+  };
+  void load();
+  return box;
+}
+
 /** The "Move or back up" card. It loads by itself and drops an answer that a newer load has replaced. */
 export function dataSelectionPanel({ readOnly = false } = {}) {
   const body = h("div", { class: "stack" });
