@@ -51,6 +51,23 @@ describe.concurrent("tools/test-slot", () => {
     expect(normal.stdout).toMatch(new RegExp(`nice=${getPriority()} slot=1`));
   });
 
+  it("holds every slot with FACTORY_TEST_SLOT_ALL, and frees them all", async () => {
+    const d = dir();
+    const r = await runTool([d, "sh", "-c", `ls "${d}"; echo "all=[$FACTORY_TEST_SLOT_ALL]"`], { env: env({ FACTORY_VAR_TEST_SLOTS: "3", FACTORY_TEST_SLOT_ALL: "1" }) });
+    expect(r.stdout).toContain("slot-1\nslot-2\nslot-3\nall=[]");
+    expect(readdirSync(d)).toEqual([]);
+  });
+
+  it("does not run with FACTORY_TEST_SLOT_ALL while another run holds a slot, also one above the count", async () => {
+    const d = dir();
+    mkdirSync(join(d, "slot-3"));
+    writeFileSync(join(d, "slot-3", "pid"), String(process.pid));
+    const r = await runTool([d, "sh", "-c", "echo ran"], { env: env({ FACTORY_VAR_TEST_SLOTS: "2", FACTORY_TEST_SLOT_ALL: "1", FACTORY_TEST_SLOT_STRICT: "1", FACTORY_TEST_SLOT_WAIT_SEC: "0" }) });
+    expect(r.status).toBe(75);
+    expect(r.stdout).not.toContain("ran");
+    expect(readdirSync(d)).toEqual(["slot-3"]);
+  });
+
   it("runs without a slot when the slots folder cannot be made", async () => {
     const blocker = join(dir(), "file");
     writeFileSync(blocker, "x");

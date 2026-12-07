@@ -45,6 +45,10 @@
 //        changes nothing): "full" — when no machine slot comes free in time, the command is not run, every slot is released
 //        and the exit code is 75 (a slots folder that cannot be used still runs it); "narrow" (a few test files, or only
 //        what changed) — no machine slot, no workspace slot, no wait and no pause; nice and the workers file still apply.
+// FACTORY_TEST_SLOT_ALL=1 (the self-update, when it runs failing tests again alone; the command does not get the variable): the
+// command holds every machine slot (1 to the slot count, and any higher slot folder), so no other test run works next to it.
+// Slots are taken one by one and kept while it waits for the rest, except while the pause file is fresh (a paused run waits
+// for slot-1, so keeping it would stop both). The wait and strict rules are as for one slot.
 // Workspace limit (#819): FACTORY_WORKSPACE (a workspace id, checked against ^[a-z0-9][a-z0-9-]{0,39}$ before it is used in a
 // path; anything else is ignored) and FACTORY_WORKSPACE_TEST_SLOTS (1 or more) limit the test runs of one workspace: the
 // command first takes a slot in <slots-dir>/workspaces/<id>/slot-N, then a machine slot, always in that order. The machine
@@ -327,6 +331,34 @@ function takeWorkspace() {
 
 let slot;
 let wsSlot;
+const allSlots = process.env.FACTORY_TEST_SLOT_ALL === "1";
+const others = new Set(); // with FACTORY_TEST_SLOT_ALL: the slots held next to `slot`
+/** Takes every machine slot; returns slot-1 once all of them are held. */
+function takeEvery() {
+  let last = asked;
+  try {
+    for (const name of readdirSync(dir)) last = Math.max(last, Number(/^slot-(\d{1,3})$/.exec(name)?.[1] ?? 0));
+  } catch { /* the asked number */ }
+  let all = true;
+  for (let i = 1; i <= last; i++) {
+    const folder = join(dir, `slot-${i}`);
+    if (others.has(folder)) continue;
+    const got = takeSlot(i);
+    if (got) others.add(got);
+    else all = false;
+  }
+  const first = join(dir, "slot-1");
+  if (all) {
+    others.delete(first);
+    return first;
+  }
+  if (pauseFileFresh()) freeOthers();
+  return undefined;
+}
+function freeOthers() {
+  for (const folder of others) freeSlot(folder);
+  others.clear();
+}
 let usable = true;
 if (wsWanted) {
   try {
@@ -356,7 +388,7 @@ if ((slots > 0 && usable) || wsWanted) {
   const tryTake = () => {
     if (wsWanted && !wsSlot) wsSlot = takeWorkspace();
     if (wsWanted && !wsSlot) return false;
-    if (slots > 0 && usable && !slot) slot = take();
+    if (slots > 0 && usable && !slot) slot = allSlots ? takeEvery() : take();
     return !(slots > 0 && usable) || !!slot;
   };
   while (!tryTake()) {
@@ -408,6 +440,7 @@ function releaseMachine() {
 /** Frees every slot this process holds. */
 function releaseAll() {
   releaseMachine();
+  freeOthers();
   if (wsSlot) freeSlot(wsSlot);
   wsSlot = undefined;
 }
@@ -419,6 +452,7 @@ const pgidFile = process.env.FACTORY_TEST_SLOT_PGID_FILE || "";
 delete env.FACTORY_TEST_SLOT_PGID_FILE;
 delete env.FACTORY_TEST_SLOT_AGENT; // this run only: a test-slot inside the command behaves as usual
 delete env.FACTORY_TEST_SLOT_KIND;
+delete env.FACTORY_TEST_SLOT_ALL;
 // A test-slot inside the command must not share the track file of this one.
 delete env.FACTORY_TEST_SLOT_TRACK_FILE;
 // The mark every process of the command inherits. A name of its own per call, so a test-slot inside keeps this one.
