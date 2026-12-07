@@ -154,7 +154,7 @@ export async function checkReleaseTags(o: ReleaseTagCheck): Promise<void> {
     const out: MergedRelease[] = [];
     for (const p of Array.isArray(list) ? (list as Record<string, unknown>[]) : []) {
       const sha = (p.mergeCommit as { oid?: unknown } | null | undefined)?.oid;
-      const at = new Date(typeof p.mergedAt === "string" ? p.mergedAt : NaN);
+      const at = new Date(typeof p.mergedAt === "string" ? p.mergedAt : Number.NaN);
       // a fork's branch with the same name is not our develop branch
       if (p.headRefName !== develop || p.isCrossRepository === true || typeof p.body !== "string" || !isReleasePrBody(p.body)) continue;
       if (!validCommit(sha) || Number.isNaN(at.getTime()) || typeof p.number !== "number" || !Number.isInteger(p.number)) continue;

@@ -239,11 +239,11 @@ export function projectSlug(name: string): string {
       .replace(/\p{M}/gu, "")
       .toLowerCase()
       .replace(/[^\p{L}\p{N}]+/gu, "-")
-      .replace(/^-+|-+$/g, ""),
+      .replace(/^-+|(?<!-)-+$/g, ""),
   )
     .slice(0, MAX_NAME) // by code point, so a character is never cut in half
     .join("")
-    .replace(/-+$/, "");
+    .replace(/(?<!-)-+$/, "");
   if (!slug) throw new StarterError("bad-name", "the name needs at least one letter or digit");
   return slug;
 }

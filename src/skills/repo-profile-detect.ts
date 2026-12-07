@@ -119,7 +119,7 @@ function tomlDeps(file: string, ls: string[]): RawFinding[] {
       continue;
     }
     if (/^(?:dependencies|dev-dependencies|build-dependencies|tool\.poetry\.dependencies|tool\.poetry\.group\.[\w-]+\.dependencies)$/.test(section)) {
-      const kv = ex(/^([A-Za-z0-9_.-]{1,100})\s*=\s*(.*)$/, l);
+      const kv = ex(/^([A-Za-z0-9_.-]{1,100})\s*=\s*(?!\s)(.*)$/, l);
       if (kv && kv[1] !== "python") {
         const ver = ex(/^["']([^"']{1,60})["']/, kv[2]) ?? ex(/\bversion\s*=\s*["']([^"']{1,60})["']/, kv[2]);
         const f = dep(file, kv[1], ver?.[1], section);
@@ -144,7 +144,7 @@ function goDeps(file: string, ls: string[]): RawFinding[] {
   const out: RawFinding[] = [];
   let block = false;
   for (const raw of ls) {
-    const l = raw.replace(/\/\/.*$/, "").trim();
+    const l = raw.replace(/\/\/.*/g, (m, at: number) => (at + m.length === raw.length ? "" : m)).trim();
     if (/^require\s*\($/.test(l)) block = true;
     else if (block && l === ")") block = false;
     else {
@@ -178,7 +178,7 @@ function pomDeps(file: string, ls: string[]): RawFinding[] {
   return out;
 }
 
-const GRADLE = /^\s*(?:implementation|api|compileOnly|runtimeOnly|testImplementation|testRuntimeOnly|annotationProcessor|kapt|classpath)\s*\(?\s*["']([^"']{1,200})["']/;
+const GRADLE = /^\s*(?:implementation|api|compileOnly|runtimeOnly|testImplementation|testRuntimeOnly|annotationProcessor|kapt|classpath)\s*(?:\(\s*)?["']([^"']{1,200})["']/;
 
 /** Dependencies declared in one manifest file; [] for an unknown or malformed file. Never throws. */
 export function dependenciesIn(relPath: string, text: string): RawFinding[] {
@@ -277,7 +277,7 @@ export function importsIn(relPath: string, text: string): { ecosystem: string; m
         if (open >= 0 && !l.includes("*/", open + 2) && !inString(l.slice(0, open))) block = true;
         if (/^\s*(?:\/\/|\*|\/\*)/.test(l)) continue;
         const m =
-          ex(/^\s*(?:import|export)\s+(?:type\s+)?(?:[^'"]{0,200}?\s+from\s+)?['"]([^'"]{1,200})['"]/, l) ??
+          ex(/^\s*(?:import|export)\s+(?!\s)(?:type\s+(?!\s))?(?:[^'"]{0,201}?(?<=\s)(?<!^\s*(?:import|export)\s)from\s+)?['"]([^'"]{1,200})['"]/, l) ??
           ex(/^\s*\}\s*from\s+['"]([^'"]{1,200})['"]/, l) ??
           callImport(l);
         if (!m) continue;

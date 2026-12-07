@@ -39,7 +39,7 @@ export type SourceProfilesRead =
   | { state: "ok"; profiles: SourceProfiles };
 
 const ENV_NAME_RE = /^[A-Z][A-Z0-9_]{0,63}$/;
-const URL_USERINFO_RE = /[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s/?#]*@/;
+const URL_USERINFO_RE = /[A-Za-z][0-9+.-]*:\/\/[^\s/?#]*@/;
 const SHOWN_NAME_RE = /^[A-Za-z0-9_.-]{1,64}$/;
 /** Longest text any field may hold; longer text is refused before the (slower) URL check. */
 const MAX_TEXT = 64;

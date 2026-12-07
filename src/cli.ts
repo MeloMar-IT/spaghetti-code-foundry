@@ -20,10 +20,10 @@ import { warmUpFromEnv } from "./server/warm-up.js";
 import { startProgress } from "./start-progress.js";
 import { previewsOf } from "./server/api-preview.js";
 import { withServicesStopped } from "./services/supervisor.js";
-import { confirmHeldStart, recordSafeRestart, settingsRestartFor, START_HELD_LINE, type SettingsRestart } from "./server/api-restart.js";
+import { confirmHeldStart, recordSafeRestart, settingsRestartFor, START_HELD_LINE, stayAfterHandover, type SettingsRestart } from "./server/api-restart.js";
 import { otherRestartIdle, restartIdle, safeRestartFor, uncuttableRuns, watcherResumes, type SafeRestart } from "./safe-restart.js";
 import { createRestartHandover, pinLazyModules } from "./restart-handover.js";
-import { DrainLimit } from "./drain-limit.js";
+import { DrainLimit, waitingRestart } from "./drain-limit.js";
 import { memoryRestartGapMs, MemoryWatch, restartOnGrowth } from "./memory-watch.js";
 import { createRestartGate } from "./restart-gate.js";
 import { startHeartbeat } from "./heartbeat.js";
@@ -681,7 +681,7 @@ async function main(argv: string[]): Promise<number> {
       const queueIdle = () => restartIdle(ctx.scheduler);
       const drain = () => {
         // a health restart that waits keeps its reason: it is the one that stops runs
-        if (ctx.restart?.why !== "health") ctx.restart = { why: "new_version", since: new Date().toISOString() };
+        if (ctx.restart?.why !== "health") ctx.restart = waitingRestart(ctx.restart, "new_version");
         ctx.scheduler.drain();
         // the watchers keep running (holds stay fresh, Retry works); nothing they queue starts before the restart
       };
@@ -743,8 +743,7 @@ async function main(argv: string[]): Promise<number> {
         onStay: (updates) => {
           safeRestart.stop();
           memoryGrowth = undefined;
-          if (ctx.restart?.why === "new_version" || ctx.restart?.why === "health") ctx.restart = undefined;
-          if (!ctx.restart && !ctx.startHeld && !ctx.exportHold?.active()) ctx.scheduler.resume();
+          stayAfterHandover(ctx, updates);
           if (updates) updater.reopen();
         },
         beforeExit: () => beforeExit(),
@@ -765,12 +764,12 @@ async function main(argv: string[]): Promise<number> {
       });
       watchDataHome({ idle, beforeExit, log, busy: () => {
         // takes over a wait for a changed setting: it can no longer be cancelled, and this restart applies the settings too
-        if (!ctx.restart || ctx.restart.why === "settings") ctx.restart = { why: "data_folder", since: new Date().toISOString() };
+        if (!ctx.restart || ctx.restart.why === "settings") ctx.restart = waitingRestart(ctx.restart, "data_folder");
         ctx.scheduler.drain();
         ctx.watchers.stopAll(true); // drain, as for a new version: start nothing new while the restart waits; the monitor keeps watching the drain
       } });
       ctx.selfUpdate = updater;
-      const settingsRestart: SettingsRestart = settingsRestartFor(ctx, { idle, beforeExit: () => { settingsRestart.stop(); beforeExit(); }, log });
+      const settingsRestart: SettingsRestart = settingsRestartFor(ctx, { idle, broken: () => handover.broken(), beforeExit: () => { settingsRestart.stop(); beforeExit(); }, log });
       ctx.settingsRestart = settingsRestart;
       // waits only for push, merge and release steps and for the updater (this restart also installs a tested update); the health checks ask for it
       const safeRestart: SafeRestart = safeRestartFor(ctx, { busy: () => updater.busy(), blocked: () => handover.held(), refused: () => handover.broken(), handOff: () => updater.waitsToInstall(), hold: () => updater.holdsRestart(), onRequest: (r) => updater.restartDue(r), beforeExit: () => { safeRestart.stop(); settingsRestart.stop(); beforeExit(); }, log });

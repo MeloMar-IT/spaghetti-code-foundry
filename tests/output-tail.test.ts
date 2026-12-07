@@ -61,6 +61,11 @@ describe("AnsiStripper", () => {
     expect(s.end()).toBe("\x1b");
   });
 
+  it("keeps an escape character that does not start a colour code", () => {
+    const s = new AnsiStripper();
+    expect(s.write("a\x1b\x1b[1mb\x1bzc") + s.end()).toBe("a\x1bb\x1bzc");
+  });
+
   it("gives the same text however the pieces are cut", () => {
     const text = "x\x1b[1;31mred\x1b[0m done\x1b";
     for (let at = 0; at <= text.length; at++) {

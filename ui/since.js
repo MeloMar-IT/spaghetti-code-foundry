@@ -19,7 +19,7 @@ const defaultStore = () => {
   }
 };
 
-const ms = (iso) => (typeof iso === "string" ? Date.parse(iso) : NaN);
+const ms = (iso) => (typeof iso === "string" ? Date.parse(iso) : Number.NaN);
 
 /** {} when storage is missing, throws, or holds garbage. */
 export function readState(store) {

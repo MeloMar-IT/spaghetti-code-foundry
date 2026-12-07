@@ -1,6 +1,7 @@
 import { lstatSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import { PROGRAM_NAME } from "./proc-tree.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 // The time a step spends waiting for a test slot (tools/test-slot) does not count against its time limit.
 // test-slot writes one file per wait into a folder of the step (FACTORY_TEST_SLOT_WAIT_DIR): `<startMs>-<pid>.wait`
@@ -79,7 +80,7 @@ export function readLeftovers(dir: string): Leftovers | undefined {
     }
   }
   if (!reports) return undefined;
-  return { stopped, kept, programs: [...programs].sort().slice(0, MAX_LEFTOVERS.programs), ...(atLimit ? { atLimit } : {}), ...(unchecked ? { unchecked: true as const } : {}) };
+  return { stopped, kept, programs: [...programs].sort(compareCodeUnits).slice(0, MAX_LEFTOVERS.programs), ...(atLimit ? { atLimit } : {}), ...(unchecked ? { unchecked: true as const } : {}) };
 }
 
 /** Removes the reports once the step's record holds them, so a later visit with the same folder does not count them again. */

@@ -203,7 +203,7 @@ export function takeMoveLock(dir: string, kind = "move"): () => void {
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
     }
-    let pid = NaN;
+    let pid = Number.NaN;
     let ageMs = 0;
     try {
       pid = Number(readFileSync(file, "utf8").trim());

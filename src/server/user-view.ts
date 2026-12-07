@@ -191,13 +191,13 @@ export function criteriaOf(text: unknown): Criterion[] {
   const lines = text.split(/\r?\n/);
   const cut = lines.findIndex((l) => /^--- comment by /.test(l));
   const body = cut < 0 ? lines : lines.slice(0, cut);
-  const start = body.findIndex((l) => /^#{1,6}\s+acceptance criteria\s*:?\s*$/i.test(l));
+  const start = body.findIndex((l) => /^#{1,6}\s+acceptance criteria\s*(?::\s*)?$/i.test(l));
   if (start < 0) return [];
   const out: Criterion[] = [];
   for (const line of body.slice(start + 1)) {
     if (/^#{1,6}\s/.test(line)) break;
     if (line.trim() === "" || /^(\s{4,}|\t)/.test(line)) continue;
-    const m = /^ {0,3}[-*]\s+(?:\[([ xX])\]\s+)?(.*\S)\s*$/.exec(line);
+    const m = /^ {0,3}[-*]\s+(?!\s)(?:\[([ xX])\]\s+(?!\s))?(.*\S)\s*$/.exec(line);
     if (!m) break;
     out.push({ text: [...m[2]!].slice(0, CRITERION_CHARS).join(""), done: /x/i.test(m[1] ?? "") });
     if (out.length >= CRITERIA_MAX) break;

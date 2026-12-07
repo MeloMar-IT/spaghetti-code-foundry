@@ -7,6 +7,7 @@ import { publicKeyLine } from "../src/delivery/sshsig.js";
 import { BLOCKED, emptyRedactor, makeRedactor } from "../src/credentials/redact.js";
 import { ranOrder, stepEnv, type Engine, type Scope } from "../src/engine/execute.js";
 import {
+  replaceMarked,
   UNTRUSTED_DATA_NOTE,
   UNTRUSTED_VALUE_MAX,
   UntrustedRefusal,
@@ -385,5 +386,19 @@ describe("isPersonActor", () => {
     expect(isPersonActor({ kind: "watcher", id: "w" })).toBe(false);
     expect(isPersonActor({ kind: "system" })).toBe(false);
     expect(isPersonActor(undefined)).toBe(false);
+  });
+});
+
+describe("replaceMarked", () => {
+  const known = (p: string) => (p === "a" ? "<A>" : undefined);
+
+  it("fills the marked places it knows and leaves everything else", () => {
+    expect(replaceMarked("x \u0000a\u0000 y \u0000b\u0000 z", known)).toBe("x <A> y \u0000b\u0000 z");
+    expect(replaceMarked("\u0000a\u0000\u0000a\u0000", known)).toBe("<A><A>");
+  });
+
+  it("leaves a mark without a partner", () => {
+    expect(replaceMarked("a\u0000a", known)).toBe("a\u0000a");
+    expect(replaceMarked("\u0000\u0000a\u0000", known)).toBe("\u0000<A>");
   });
 });

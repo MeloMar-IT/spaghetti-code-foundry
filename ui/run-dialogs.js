@@ -1,7 +1,7 @@
 // The dialogs of the run page of an administrator. Relative imports only; ui/runs.js imports this file, not the other way.
 import { api } from "./api.js";
 import { errorText } from "./auth.js";
-import { confirmDialog, h, modal, toast } from "./dom.js";
+import { confirmDialog, h, modal, showUnexpected, toast } from "./dom.js";
 
 const NOT_CANCELLED = "The run could not be cancelled. It may have just finished.";
 
@@ -36,7 +36,7 @@ export async function decisionDialog(kind, send) {
     note.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
         e.preventDefault?.();
-        submit();
+        submit().catch(showUnexpected);
       }
     });
     return h("form", { class: "run-dialog", onSubmit: submit },

@@ -3,6 +3,7 @@ import { GAP_LIMITS, history, reviewKindsOfRun, runIds, timeOf, within } from ".
 import type { EffectRead } from "./evaluation-store.js";
 import type { RegisteredSkill } from "./registry.js";
 import { compareSkillVersions, SKILL_ID_RE } from "./schema.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 // Skill improvement (#777): which skill of the library does not help, keeps being overruled, or is quarantined, and the rule that
 // decides whether a new version may be published. Pure: no file system, no clock (readers are injected), no GitHub. Only validated
@@ -69,7 +70,7 @@ export function publishedLibrarySkills(runs: readonly RunSummary[], repo: string
     const name = /^SKILL_NAME: ([a-z0-9-]+)\s*$/m.exec(String(pick?.output ?? ""))?.[1];
     if (name && SKILL_ID_RE.test(name)) out.add(name);
   }
-  return [...out].sort();
+  return [...out].sort(compareCodeUnits);
 }
 
 /** Adds names to the ledger's `library` (name → ISO date). Keeps the newest `max`. */
@@ -145,7 +146,7 @@ export function reviewImproveSignals(i: { now: number; runs: readonly RunSummary
     const [name, kind] = key.split("|") as [string, string];
     const runs = [...g.runs.values()];
     out.push({
-      topic: improveKey(name), skill: name, installed: [...g.installed].sort(), kinds: ["review"], at: Math.max(0, ...runs.map(timeOf)),
+      topic: improveKey(name), skill: name, installed: [...g.installed].sort(compareCodeUnits), kinds: ["review"], at: Math.max(0, ...runs.map(timeOf)),
       evidence: { runs: runIds(runs), findingKinds: [kind] },
     });
   }

@@ -12,6 +12,7 @@ import { endOfRun, evidenceCompleteness, type OutcomeWindow } from "../outcomes.
 import { MAX_REPORT_BYTES, REPORT_FILE } from "../promotion/promote.js";
 import type { AutonomyLevel } from "./autonomy.js";
 import type { AutonomyKind } from "./autonomy-store.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 /**
  * The promotion gate: does a repository or a flow show enough to earn the next autonomy level? Four checks read evidence; the
@@ -126,7 +127,7 @@ function evalCheck(kind: AutonomyKind, id: string, loaded: GateRuns | undefined,
   if (kind === "flows") flows = [id];
   else {
     if (!loaded) return unreadable("eval_pass_rate", threshold);
-    flows = [...new Set(eligible(loaded.runs, window).ended.map((r) => r.flow))].sort();
+    flows = [...new Set(eligible(loaded.runs, window).ended.map((r) => r.flow))].sort(compareCodeUnits);
     if (!flows.length) return unknown("eval_pass_rate", threshold, "No run of this repository in the window, so no flow can be checked.");
   }
   const failing: string[] = [];

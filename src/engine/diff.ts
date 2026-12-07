@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { isSafeRelativePath } from "../evidence/identity.js";
 import type { RunSummary } from "./state.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 const MAX_DIFF = 2_000_000;
 const BUDGET_MS = 30_000;
@@ -273,7 +274,7 @@ export async function changedPaths(cwd: string, base: string, opts: PathsOptions
     if (all.size > (opts.maxPaths ?? MAX_PATHS)) return undefined;
     const list = [...all];
     if (!list.every(isSafeRelativePath)) return undefined;
-    return list.sort();
+    return list.sort(compareCodeUnits);
   } catch {
     return undefined;
   } finally {

@@ -254,12 +254,12 @@ export function draftSection(ctx) {
     };
     return ctx.save(run).then(
       (next) => {
-        if (next === undefined) return true;
-        failed.delete(keyNow());
-        if (p.li && !p.ta.value.trim()) saves.clear(keyNow()); else saves.set(keyNow(), unsaved.has(keyNow()) ? "saving" : "saved"); // newer text is still waiting; an emptied row is not sent
-        if (pending()) setStatus("Saving…");
-        else if ([...failed].some((k) => unsaved.has(k) && placeOf(k))) setStatus(lastError, true); // another field is still not saved: keep saying so
-        else setStatus("Saved");
+        if (next !== undefined) {
+          failed.delete(keyNow()); if (p.li && !p.ta.value.trim()) saves.clear(keyNow()); else saves.set(keyNow(), unsaved.has(keyNow()) ? "saving" : "saved"); // newer text is still waiting; an emptied row is not sent
+          if (pending()) setStatus("Saving…");
+          else if ([...failed].some((k) => unsaved.has(k) && placeOf(k))) setStatus(lastError, true); // another field is still not saved: keep saying so
+          else setStatus("Saved");
+        }
         return true;
       },
       (e) => {

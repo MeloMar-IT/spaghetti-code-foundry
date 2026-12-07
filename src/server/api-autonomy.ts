@@ -34,6 +34,7 @@ import { autonomyHistory } from "./api-audit.js";
 import { guardedRepos } from "./api-repos.js";
 import { HttpError, readJson, send } from "./http.js";
 import type { ApiContext, Route } from "./server.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 // GET /api/autonomy: the autonomy level of every repository and flow, and whether it has earned the next one (the promotion
 // gate), its waiting promotion request and the accountable owner. Admin only. POST autonomy/promote|approve|demote (#646)
@@ -188,7 +189,7 @@ function flowNames(ctx: ApiContext, store: AutonomyStore): string[] {
   } catch {
     // no flow folder: only the stored names
   }
-  return [...names].filter((n) => !isRefinementFlow(n)).sort();
+  return [...names].filter((n) => !isRefinementFlow(n)).sort(compareCodeUnits);
 }
 
 /** The accountable owner now. Logs one fixed line when the configured owner is not used. Undefined when the users cannot be read. */

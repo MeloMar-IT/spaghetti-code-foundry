@@ -5,6 +5,7 @@ import { basename, join } from "node:path";
 import { z } from "zod";
 import { clientOf } from "./audit-client.js";
 import { dataHome, openAppendLocked, replaceFileLocked, StoreError, withAuthLock } from "./store.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 /**
  * The audit log: one JSON line per account change or event (a sign-in), in `audit.jsonl` (not `.json`, so the
@@ -551,5 +552,5 @@ export async function latestAudit(filter: AuditFilter, limit: number): Promise<{
 
 /** The names of the top-level keys whose values differ, sorted. Names only, never a value. */
 export function changedKeys(before: Readonly<Record<string, unknown>>, after: Readonly<Record<string, unknown>>): string[] {
-  return [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((k) => !isDeepStrictEqual(before[k], after[k])).sort();
+  return [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((k) => !isDeepStrictEqual(before[k], after[k])).sort(compareCodeUnits);
 }

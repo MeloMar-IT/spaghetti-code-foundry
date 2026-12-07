@@ -3,6 +3,8 @@
  * Acceptance criteria sections rest on. Pure: no file access.
  */
 
+import { headingText, LINE_END } from "../heading-text.js";
+
 export const CITED_SECTIONS = ["requirements", "constraints", "acceptance-criteria"] as const;
 export type CitedSection = (typeof CITED_SECTIONS)[number];
 
@@ -21,11 +23,11 @@ export interface PlanCitations {
   uncited: number;
 }
 
-const HEADING = /^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$/;
+const HEADING = /^ {0,3}(#{1,6})[ \t]+(?![ \t])([^]*)$/;
 const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/;
 const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
 const NAME = /^(requirements|constraints|acceptance criteria)(?![a-z0-9])/;
-const CITATION = /\[source:\s*([^\]\n]*)\]/gi;
+const CITATION = /\[source:\s*(?!\s)([^\]\n]*)\]/gi;
 const SOURCE_ID = /^s-[0-9a-f]{16}$/;
 
 const toSection = (n: string): CitedSection => (n === "acceptance criteria" ? "acceptance-criteria" : (n as CitedSection));
@@ -48,10 +50,10 @@ export function planCitations(output: string, known: ReadonlySet<string>): PlanC
       continue;
     }
     const h = HEADING.exec(line);
-    if (h) {
+    if (h && !LINE_END.test(h[2]!)) {
       const level = h[1]!.length;
       if (current && level <= current.level) current = undefined;
-      const m = NAME.exec(h[2]!.toLowerCase().replace(/[*_`]/g, "").trim());
+      const m = NAME.exec(headingText(h[2]!, /(?<![ \t])[ \t]+$/).toLowerCase().replace(/[*_`]/g, "").trim());
       if (m) {
         const section = byName.get(toSection(m[1]!))!;
         section.present = true;

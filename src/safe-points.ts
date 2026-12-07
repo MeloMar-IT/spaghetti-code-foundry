@@ -44,7 +44,7 @@ export function mergedChanges(output: string): SafeChange[] {
   const seen = new Set<number>();
   const out: SafeChange[] = [];
   for (const line of String(output ?? "").split("\n")) {
-    const m = /^(?:Merge|Resolve) #(\d+): (.+?)(?: \([^()\s]+\))?\s*$/.exec(line.trim());
+    const m = /^(?:Merge|Resolve) #(\d+): (.+?)(?: \([^()\s]+\))?$/.exec(line.trim());
     if (!m) continue;
     const issue = Number(m[1]);
     const title = clean(m[2]!);

@@ -39,8 +39,10 @@ export const WHO = ["You", "Something is wrong", "Foundry", "Another story", "A 
 export const COLUMN_IDS = ["your_turn", "waiting", "queued", "planning", "coding", "reviewing", "merging", "done", "failed"];
 
 const NO_OWNER = "No owner";
+// The default order of `sort()`, said out loud.
+const byCodeUnit = (a, b) => Number(a > b) - Number(a < b);
 const time = (iso) => {
-  const t = typeof iso === "string" ? Date.parse(iso) : NaN;
+  const t = typeof iso === "string" ? Date.parse(iso) : Number.NaN;
   return Number.isNaN(t) ? undefined : t;
 };
 
@@ -100,7 +102,7 @@ export function groupItems(items, prefs, columns = []) {
     case "none":
       return [make("all", "", items)];
     case "repo":
-      return [...new Set(items.map((i) => i.repo))].sort().map((r) => make(r, r, items.filter((i) => i.repo === r)));
+      return [...new Set(items.map((i) => i.repo))].sort(byCodeUnit).map((r) => make(r, r, items.filter((i) => i.repo === r)));
     case "owner": {
       const owners = new Map();
       for (const i of items) if (i.owner && !owners.has(i.owner)) owners.set(i.owner, ownerName(i));
@@ -111,7 +113,7 @@ export function groupItems(items, prefs, columns = []) {
     case "next": {
       const found = [...new Set(items.map((i) => i.next?.who))];
       const known = WHO.filter((w) => found.includes(w));
-      const rest = found.filter((w) => !WHO.includes(w)).sort();
+      const rest = found.filter((w) => !WHO.includes(w)).sort(byCodeUnit);
       return [...known, ...rest].map((w) => make(w, whoText(w), items.filter((i) => i.next?.who === w)));
     }
     default: {

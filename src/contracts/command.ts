@@ -1,5 +1,6 @@
 // Runner detection, file selection, runner commands and result lines of tools/contracts (#1062). Pure: no child process.
 import { globToRegExp } from "../release/build.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 export type Runner = "vitest" | "jest" | "pytest" | "gradle" | "maven";
 export type Side = "fake" | "real";
@@ -37,7 +38,7 @@ export const unsupportedLine = (reason: string): string => `contracts: ${reason.
 /** The files that match a pattern. Paths over 500 characters are ignored (a bound on the cost of the match). */
 export function selectFiles(files: string[], paths: string[]): string[] {
   const res = paths.map(globToRegExp);
-  return files.filter((f) => f.length <= 500 && res.some((r) => r.test(f))).sort();
+  return files.filter((f) => f.length <= 500 && res.some((r) => r.test(f))).sort(compareCodeUnits);
 }
 
 const words = (s: string): string => `-${s.replace(/([a-z0-9])([A-Z])/g, "$1-$2").replace(/[^A-Za-z0-9]+/g, "-").toLowerCase()}-`;

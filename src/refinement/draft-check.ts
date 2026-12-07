@@ -58,7 +58,7 @@ function buildSteps(t: string): string | undefined {
     const next = /\b(then|next)\b/i.exec(from);
     if (next) return from.slice(0, next.index + next[0].length).trim().slice(0, 60);
   }
-  const numbered = t.split("\n").map((l) => /^\s*\d+[.)]\s+(.+)$/.exec(l)?.[1]).filter((x): x is string => x !== undefined && isBuildStep(x));
+  const numbered = t.split("\n").map((l) => /^\s*\d+[.)]\s+(?!\s)(.+)$/.exec(l)?.[1]).filter((x): x is string => x !== undefined && isBuildStep(x));
   return numbered.length >= 2 ? numbered[0]!.trim() : undefined;
 }
 

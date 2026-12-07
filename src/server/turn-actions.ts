@@ -289,13 +289,13 @@ export async function turnAct(ctx: ApiContext, user: Pick<User, "id" | "name">, 
         if (idleOnly) throw new HttpError(409, idleOnly);
         if (approval && !local) {
           // Like the watcher: a /approve or /reject only counts from someone with write access (the app's own comment: gh says it is its own).
-          later = later.filter((x) => /^\s*\/(approve|reject)\b/im.test(x.body));
+          later = later.filter((x) => /^[^\S\r\n\u2028\u2029]*\/(approve|reject)\b/im.test(x.body));
           const ok: typeof later = [];
           for (const x of later) if ((app && x.viewerDidAuthor === true) || (await canWrite(repo, x.author.login))) ok.push(x);
           later = ok;
         } else if (approval) {
           // On this machine its owner has write access: every later /approve or /reject counts.
-          later = later.filter((x) => /^\s*\/(approve|reject)\b/im.test(x.body));
+          later = later.filter((x) => /^[^\S\r\n\u2028\u2029]*\/(approve|reject)\b/im.test(x.body));
         }
         if (later.length) throw new HttpError(409, `${approval ? "this was decided" : "this was answered"} ${local ? "on the story" : "on GitHub"} already — look again in a moment`);
       }

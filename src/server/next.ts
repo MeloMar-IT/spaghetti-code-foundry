@@ -58,7 +58,7 @@ export function developWait(run: RunSummary, now = Date.now()): AreaWait | undef
     if (typeof w.waitingFor !== "string" || !/^[\w.-]{1,100}$/.test(w.waitingFor)) return undefined;
     if (!Array.isArray(w.areas) || !w.areas.includes("@develop")) return undefined;
     const issue = typeof w.issue === "number" && Number.isInteger(w.issue) && w.issue >= 1 && w.issue <= 1e9 ? w.issue : undefined;
-    const since = typeof w.since === "string" && !isNaN(Date.parse(w.since)) ? w.since : undefined;
+    const since = typeof w.since === "string" && !Number.isNaN(Date.parse(w.since)) ? w.since : undefined;
     return { runId: w.waitingFor, areas: "@develop", ...(issue ? { issue } : {}), ...(since ? { since } : {}) };
   } catch {
     return undefined;

@@ -59,7 +59,7 @@ function tokensText(t) {
 
 /** One row per key of a map, or one "none" row. */
 function mapRows(label, m, text) {
-  const keys = isObj(m) ? Object.keys(m).sort() : [];
+  const keys = isObj(m) ? Object.keys(m).sort((a, b) => Number(a > b) - Number(a < b)) : [];
   if (!isObj(m)) return [[label, SHARED.notKnown]];
   if (!keys.length) return [[label, SHARED.none]];
   return keys.map((k) => [`${label}: ${k}`, text(m[k])]);

@@ -6,6 +6,7 @@
 import { planGateRecord, SKILL_REQUEST_GATES } from "../skills/request.js";
 import { createHash } from "node:crypto";
 import { rewriteRunMark, type RunSummary } from "./state.js";
+import { LINE_END } from "../heading-text.js";
 
 export const CHECK_MARKS = ["works", "not-quite"] as const;
 export type CheckMarkValue = (typeof CHECK_MARKS)[number];
@@ -40,7 +41,8 @@ const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/;
 const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
 const CHECK_LINE = /^(?:- )?CHECK:/i;
 const NO_CHECKS_LINE = /^(?:- )?NO_CHECKS:(.*)$/i;
-const CHECK_PARTS = /^(?:- )?CHECK:\s*Try:\s*(.*?)\s*(?:—|–|--|-)?\s*Expect:\s*(.*?)\s*$/i;
+// The Try part is everything up to the first "Expect:".
+const CHECK_PARTS = /^(?:- )?CHECK:\s*Try:([^]*?)Expect:([^]*)$/i;
 // The gate prints the review notes of Codex after the plan; they are not the plan.
 const NOTES_HEADING = /^## Review notes to work in\s*$/;
 
@@ -51,9 +53,17 @@ export function cleanCheckPart(s: unknown): string {
 
 function clean(s: string): string {
   let t = s.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
-  t = t.replace(/\s*[—–-]$/, "").trim();
+  t = t.replace(/[—–-]$/, "").trim();
   const chars = Array.from(t);
   return chars.length > PLAN_CHECK_LIMITS.partChars ? chars.slice(0, PLAN_CHECK_LIMITS.partChars - 1).join("") + "…" : t;
+}
+
+/** The Try and Expect texts of a CHECK line, without the dash between them; undefined when a part is not one line. */
+function checkParts(line: string): [string, string] | undefined {
+  const m = CHECK_PARTS.exec(line);
+  if (!m) return undefined;
+  const parts: [string, string] = [m[1]!.trim().replace(/(?:—|–|--|-)$/, "").trim(), m[2]!.trim()];
+  return parts.some((p) => LINE_END.test(p)) ? undefined : parts;
 }
 
 /** Pure. Lines at column 0, outside ``` / ~~~ fences, before the review notes of the gate. */
@@ -77,9 +87,9 @@ export function parsePlanChecks(output: string): PlanChecks {
     }
     if (NOTES_HEADING.test(line)) break;
     if (CHECK_LINE.test(line)) {
-      const m = CHECK_PARTS.exec(line);
-      const t = m ? clean(m[1]!) : "";
-      const e = m ? clean(m[2]!) : "";
+      const m = checkParts(line);
+      const t = m ? clean(m[0]) : "";
+      const e = m ? clean(m[1]) : "";
       if (!t || !e) {
         problems.push("a CHECK line has no Try or no Expect part");
       } else if (checks.length >= PLAN_CHECK_LIMITS.checks) {

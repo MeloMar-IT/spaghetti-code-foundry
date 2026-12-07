@@ -61,20 +61,24 @@ export function withAuthLock<T>(fn: () => T, waitMs = WAIT_MS): T {
       }
       if (!got) throw new StoreError("locked", lock, "is held by another scf process; try again, or delete this folder if no scf is running");
       held = lock;
-      let failed = false;
+      const release = () => {
+        held = undefined;
+        releaseLock(lock);
+      };
       try {
         result = { value: fn() };
       } catch (e) {
-        failed = true;
-        throw e;
-      } finally {
-        held = undefined;
         try {
-          releaseLock(lock);
-        } catch (e) {
+          release();
+        } catch {
           // a failed release must not hide the error of `fn`
-          if (!failed) throw new StoreError("cannot-write", lock, `cannot be unlocked (${(e as NodeJS.ErrnoException).code ?? "error"})`);
         }
+        throw e;
+      }
+      try {
+        release();
+      } catch (e) {
+        throw new StoreError("cannot-write", lock, `cannot be unlocked (${(e as NodeJS.ErrnoException).code ?? "error"})`);
       }
     },
     waitMs,
