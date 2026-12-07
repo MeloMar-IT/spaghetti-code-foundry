@@ -206,7 +206,7 @@
   }
 
   if (typeof document !== "undefined" && document.addEventListener) {
-    if (document.readyState === "loading" || document.readyState === undefined) document.addEventListener("DOMContentLoaded", wire);
-    else wire();
+    if (document.readyState === "interactive" || document.readyState === "complete") wire();
+    else document.addEventListener("DOMContentLoaded", wire);
   }
 })();

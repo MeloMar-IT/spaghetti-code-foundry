@@ -59,8 +59,8 @@
 </section>
 <section class="view" data-only-alt="a" data-only-state="empty">
 <header class="head"><div><h1>Home</h1><p class="muted">Nothing runs and nothing waits.</p></div></header>
-<div class="empty"><h2>What should be done?</h2>
-  <label class="field"><textarea placeholder="Describe the task"></textarea></label>
+<div class="empty"><h2><label for="empty-task">What should be done?</label></h2>
+  <textarea id="empty-task" placeholder="Describe the task"></textarea>
   <button class="btn primary">Start</button>
 </div>
 </section>
@@ -83,7 +83,7 @@
 </div>
 <div class="panel cmd" id="cmd" hidden>
   <button class="small close" data-close>Close</button>
-  <input autofocus placeholder="Type to search runs, repositories, actions">
+  <input autofocus aria-label="Search runs, repositories, actions" placeholder="Type to search runs, repositories, actions">
   <ul>
     <li><a href="runs.html">Runs</a></li>
     <li><a href="run.html?run=failed">Run: Rename the config keys (failed)</a></li>
