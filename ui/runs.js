@@ -1,6 +1,6 @@
 import { api } from "./api.js";
 import { plainServerText, whoText } from "./change-words.js";
-import { h, mount, timeAgo, toast } from "./dom.js";
+import { h, mount, showUnexpected, timeAgo, toast } from "./dom.js";
 import { defaultGo, filterBar, filterEmpty, sameRepo } from "./filters.js";
 import { pageViews } from "./views.js";
 import { nextStatus, whenParts, whereLink, whoClass } from "./next.js";
@@ -631,12 +631,12 @@ export function renderRunDetail(main, runId, { admin = true, onName = null, step
     setAlert: (t) => { alertEl.textContent = t; },
     // The closing dialog gives the focus back to the select, which would keep the held update away: release it once anyway.
     onDialogClosed: () => { released = true; release(); },
-    onDone: () => { released = true; release(); load(); },
+    onDone: () => { released = true; release(); load().catch(showUnexpected); },
   });
 
   showState(null);
   stream.start();
-  load();
+  load().catch(showUnexpected);
   return () => {
     open = false;
     clearInterval(clock);

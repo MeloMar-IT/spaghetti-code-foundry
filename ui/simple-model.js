@@ -32,7 +32,7 @@ const workOf = (e, key, repo) => {
   return sameRepo(e.run?.vars?.github_repo ?? e.job?.githubRepo ?? n.repo, key);
 };
 
-const lastPart = (s) => String(s ?? "").replace(/\/+$/, "").replace(/(\.git)+$/i, "").split(/[/:]/).pop() ?? "";
+const lastPart = (s) => String(s ?? "").replace(/(?<!\/)\/+$/, "").replace(/(?<!\.git)(\.git)+$/i, "").split(/[/:]/).pop() ?? "";
 
 /** The project name: the short name, or the full "owner/name" when two projects of the list share the short name. */
 export function projectName(repo, all = []) {

@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { h, mount, tabStops, toast, trapTarget } from "./dom.js";
+import { h, mount, showUnexpected, tabStops, toast, trapTarget } from "./dom.js";
 import { NOT_IN_LIST, contextOffer, defaultGo, filterEmpty, sameRepo, watchContextOffer, withQuery } from "./filters.js";
 import { pageViews } from "./views.js";
 import { workBoard } from "./work-board.js";
@@ -239,7 +239,7 @@ export function renderWork(main, wantedRepo, { user, store, now, query = {}, med
       next = await api.board();
     } catch (e) {
       if (!closed && !data) {
-        mount(main, heading, h("div", { class: "errors" }, e.message), h("button", { "data-focus": "work-retry", onClick: () => load() }, "Retry"));
+        mount(main, heading, h("div", { class: "errors" }, e.message), h("button", { "data-focus": "work-retry", onClick: () => load().catch(showUnexpected) }, "Retry"));
       }
       return;
     }
@@ -273,21 +273,21 @@ export function renderWork(main, wantedRepo, { user, store, now, query = {}, med
       await fetchOnce();
     } finally {
       busy = false;
-      if (again && !closed) { again = false; load(); }
+      if (again && !closed) { again = false; load().catch(showUnexpected); }
     }
   };
 
   mount(main, heading, h("p", { class: "muted" }, "Loading…"));
-  const timer = setInterval(() => { if (!busy) load(); }, 5000);
+  const timer = setInterval(() => { if (!busy) load().catch(showUnexpected); }, 5000);
   // The age of a story grows while the answer stays the same: update those cells only.
   const ageTimer = setInterval(() => { if (data) refreshAges(main, now?.()); }, AGE_MS);
-  load();
+  load().catch(showUnexpected);
   const onVisible = async () => {
     if (document.visibilityState !== "visible" || !left) return;
     const id = left;
     left = undefined;
     await api.tickWatcher(id).catch(() => {});
-    if (!closed) load();
+    if (!closed) load().catch(showUnexpected);
   };
   document.addEventListener("visibilitychange", onVisible);
   const onKey = (e) => {
