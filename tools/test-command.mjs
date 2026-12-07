@@ -368,6 +368,14 @@ export function exceptCommand(cmd, targets, opts = {}) {
   return build("except", cmd, targets, { ...opts, skipBad: false });
 }
 
+/** The vitest or jest call behind the command (directly or as the test script): { runner, kept }, or null. */
+export function jsRunnerCall(cmd, { packageJson = null } = {}) {
+  const { part } = split(cmd);
+  if (!SAFE_COMMAND.test(part)) return null;
+  const script = PACKAGE_SCRIPT[words(part).join(" ")] ? packageJson?.scripts?.test : part;
+  return typeof script === "string" && SAFE_COMMAND.test(script) ? jsCall(words(script), true) : null;
+}
+
 /** The runner of the part after the last " && ": { name, kind }, or null. */
 export function testRunner(cmd, { packageJson = null } = {}) {
   const { part } = split(cmd);
