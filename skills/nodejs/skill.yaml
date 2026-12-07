@@ -1,5 +1,5 @@
 id: nodejs
-version: 1.0.0
+version: 1.1.0
 category: platform
 capabilities: [node-runtime, node-service, node-process-lifecycle, node-streams, esm-commonjs]
 # Metadata only: ranking comes from src/skills/repo-profile-rules.ts and candidate-rules.ts.
