@@ -36,6 +36,7 @@ import { adminRoutes } from "./api-admin.js";
 import { autonomyRoutes } from "./api-autonomy.js";
 import { outcomeRoutes } from "./api-outcomes.js";
 import { reliabilityRoutes } from "./api-reliability.js";
+import { budgetService } from "./budget-service.js";
 import { testTimeRoutes } from "./api-test-times.js";
 import { skillRoutes } from "./api-skills.js";
 import { credentialRoutes } from "./api-credentials.js";
@@ -461,9 +462,11 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     watchers.sync();
   };
   opts.onStartStage?.("watchers");
+  let budgetFor: ReturnType<typeof budgetService> | undefined;
   const watchers = new WatcherManager({ scheduler, runsDir: opts.runsDir, repo: opts.repo, config: () => effective, areaWait, log, serverLog: ring.lines, restart: () => ctx.restart, hold: () => !!ctx.startHeld,
     // Read on every monitor check; files only. It must never throw into the monitor, not even before ctx exists.
     needsYou: () => { try { return listedIssues(turnFor(ctx).all); } catch { return undefined; } },
+    reliabilityBudget: (repo) => (budgetFor ??= budgetService(ctx))(repo),
     startedAt: new Date(), beforeSync: refreshStored, held: () => holding || !!ctx.exportHold?.active() });
   const ctx: ApiContext = {
     opts,

@@ -20,6 +20,7 @@ import { EMPTY_LIMITS, FAMILIES, MAX_RESET_AHEAD_MS, forecast, limitsReport, par
 import { measureUsage, measurement, readCpuTable, runRepos, usageLine, type Usage } from "./usage.js";
 import { dataDir, installJob, jobDir, jobState, uninstallJob, type Job } from "./schedule.js";
 import { runWatchdog } from "./watchdog.js";
+import { backLines, budgetFile } from "../reliability/budget-record.js";
 
 export const JOBS: Record<string, Job> = {
   governor: { name: "governor", everySec: 60 },
@@ -309,6 +310,7 @@ export function runDigest(o: { runs: RunSummary[]; /** Runs of every folder; onl
     }),
     part("Unreliable tests", () => (latest<{ suspects: { test: string; failedIn: string[]; retriedIn?: string[] }[] }>("flaky").suspects ?? []).slice(0, 3).map((s) => `${s.test} — failed in ${s.failedIn.length} stories${s.retriedIn?.length ? `, passed only on a retry in ${s.retriedIn.length}` : ""}`)),
     part("Archived by itself", () => supersededLines(o.allRuns ?? o.runs, o.now)),
+    part("Error budget", () => backLines(budgetFile(o.home), o.now)),
     part("Automatic repairs", () => digestRepairLines(repairsSince(o.now.getTime() - 86_400_000, { file: join(o.home, "monitor-repairs.jsonl") }))),
   ];
   const text = digestReport({ ...facts, extra }, o.now);

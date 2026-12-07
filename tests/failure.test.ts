@@ -29,6 +29,14 @@ describe("classifyFailure", () => {
     if (cause === "factory") expect(f.fix).toBeTruthy();
   });
 
+  it("a machine that was too busy for the tests is the Foundry's failure, other stops of the test environment are not", () => {
+    const stopped = (error: string) => classifyFailure(run("failed", `step "run_tests" failed: ${error}`, [rec({ id: "run_tests", envFailed: true, error })]));
+    const f = stopped("the machine was too busy: the tests failed by timeouts twice and passed alone each time");
+    expect(f).toMatchObject({ cause: "factory", what: "the machine was too busy for the tests" });
+    expect(f.fix).toBeTruthy();
+    expect(stopped("the tests hung: no output for 20 minutes, twice").cause).toBe("code");
+  });
+
   it("is factory for a run that failed before any step ran", () => {
     expect(classifyFailure(run("failed", undefined, []))).toMatchObject({ cause: "factory", what: "the run failed before any step ran" });
   });

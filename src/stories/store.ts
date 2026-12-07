@@ -124,6 +124,8 @@ export interface StoryStore {
   stepReviews(pr: number, timeoutMs?: number): Promise<string>;
   stepOpenStories(o: { limit: number; comments: boolean }): Promise<number>;
   stepOpenChange(o: { head: string; base?: string; title: string; body: string; draft?: boolean }): Promise<number>;
+  /** The newest completed CI run of every workflow on a branch, as JSON (see ci-last.ts). GitHub only. */
+  stepLastCi?(branch: string, timeoutMs?: number): Promise<string>;
   stepChecks(branch: string): Promise<number>;
   stepCheckout(pr: ChangeId): Promise<number>;
   stepMerge(branch: string): Promise<number>;

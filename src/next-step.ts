@@ -13,7 +13,7 @@ export type NextKind =
   | "dependency" | "one_at_a_time" | "area_lock" | "usage_limit" | "daily_budget" | "release"
   | "failed" | "restart" | "watcher_error" | "monitor_stopped" | "monitor_needs_you" | "monitor_silent" | "watcher_stale" | "closed_elsewhere"
   | "running" | "queued" | "checking" | "starting" | "interrupted" | "cancelled" | "stopped" | "done"
-  | "red_base" | "superseded" | "bug_first" | "issue_closed" | "user_limit" | "project_limit" | "parked" | "epic" | "owner_action" | "chore_late" | "sign_in" | "capped" | "held_unknown" | "home_changed";
+  | "red_base" | "superseded" | "bug_first" | "budget_first" | "issue_closed" | "user_limit" | "project_limit" | "parked" | "epic" | "owner_action" | "chore_late" | "sign_in" | "capped" | "held_unknown" | "home_changed";
 
 /** Which limit holds a queued job; `sign_in`: the Foundry has no AI sign-in. */
 export type QueueLimit = "concurrent" | "per_day" | "budget" | "project" | "workspace" | "workspace_budget" | "install_budget" | "sign_in";
@@ -175,6 +175,8 @@ export interface NextData {
   reason?: string;
   blockers?: BlockerInfo[];
   /** `red_base`: the base branch has failing tests. `line` names them (already redacted); `problem` is a fixed sentence when a person must act. */
+  /** `budget_first`: the error budget is spent. `line` is the notice (already redacted). */
+  budgetFirst?: { line: string };
   redBase?: { branch: string; line: string; fix?: { issue: number; url?: string }; problem?: string };
   blockingRun?: string;
   /** `chore_late`: the time of the slot, the name of the run ("release" or "schedule run") and why it waits. */
@@ -345,6 +347,7 @@ function blockerClause(b: BlockerInfo): string {
     case "held_unknown": return "which is held, reason unknown";
     case "area_lock": return "which waits for a code area";
     case "bug_first": return "which waits for a bug story";
+    case "budget_first": return "which waits for reliability work";
     case "usage_limit": case "daily_budget": case "user_limit": case "project_limit": case "sign_in": return "which is paused by a limit";
     case "release": return n.until ? `which waits for the ${n.until}` : "which waits for the release pull request";
     case "issue_closed": return "which is closed";
@@ -856,6 +859,10 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       until = "tomorrow";
       why = "The project's limit for today is reached";
       say = "nothing to do, it goes on tomorrow";
+      break;
+    case "budget_first":
+      who = "Another story";
+      why = "It waits: the error budget is spent, so reliability work goes first"; say = "nothing to do, it starts by itself when the budget is back";
       break;
     case "bug_first":
       who = "Another story";

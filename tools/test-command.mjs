@@ -12,6 +12,8 @@
 // Targets come from outside: each one is checked against a strict pattern of its runner and single-quoted. In strict
 // mode (the default) one bad target gives no command; `skipBad` drops bad targets instead (only for "only") and
 // also keeps the older, looser reading of flags that tools/failed-first.mjs always had.
+// `oneWorker` (only): the runner is held to one worker; `pytestSpreads`: pytest's configuration sets workers;
+// `complete` (only): "" when one target cannot be selected.
 // The result is "" (the caller runs the full suite) for: an unknown runner, a command that cannot be read safely,
 // an unknown flag, no usable target, a list over `max` targets or `maxChars` characters, or a runner for which the
 // exclusion cannot be shown to keep the suite as it is:
@@ -160,6 +162,37 @@ function jsCall(tokens, strict) {
   return parsed && { runner, head, ...parsed };
 }
 
+// ── one worker (the load check, tools/load-check.mjs) ──
+
+/** The arguments without the flags that match; a `valued` one also takes the next word with it. */
+function without(args, match, valued) {
+  const out = [];
+  for (let i = 0; i < args.length; i++) {
+    if (!match.test(args[i])) out.push(args[i]);
+    else if (valued?.test(args[i]) && args[i + 1] !== undefined && !args[i + 1].startsWith("-")) i++;
+  }
+  return out;
+}
+
+const ONE_WORKER = {
+  vitest: {
+    add: "--no-file-parallelism",
+    has: /^--no-file-parallelism$/,
+    drop: /^--(?:maxWorkers|minWorkers|max-workers|min-workers|fileParallelism|file-parallelism|no-file-parallelism|poolOptions\.[\w.-]+)(?:=.*)?$/,
+    valued: /^--(?:maxWorkers|minWorkers|max-workers|min-workers)$/,
+  },
+  jest: {
+    add: "--runInBand",
+    has: /^(?:--runInBand|-i)$/,
+    drop: /^(?:(?:--maxWorkers|--max-workers|--runInBand)(?:=.*)?|-w(?:=?[\d%]+)?|-i)$/,
+    valued: /^(?:--maxWorkers|--max-workers|-w)$/,
+  },
+};
+
+/** Every way to give pytest-xdist a number of workers: -n 4, -n=4, -n4, -nauto, --numprocesses[=]4, --maxprocesses. */
+const PY_WORKERS = /^(?:-n(?:=?(?:\d+|auto|logical))?|--(?:numprocesses|maxprocesses)(?:=.*)?)$/;
+const PY_WORKERS_VALUE = /^(?:-n|--numprocesses|--maxprocesses)$/;
+
 const PACKAGE_SCRIPT = { "npm test": "npm test --", "npm run test": "npm run test --", "pnpm test": "pnpm test", "pnpm run test": "pnpm run test", "yarn test": "yarn test", "yarn run test": "yarn run test", "bun run test": "bun run test" };
 
 const q = (t) => `'${t}'`;
@@ -194,28 +227,62 @@ function runnerOf(part, direction, opts) {
     // A path inside the script cannot be replaced, and the files appended to it would run next to everything under it.
     // Leaving files out does not widen the run, so "all but" may keep it.
     if (!call || (direction === "only" && call.others.length)) return null;
-    return { name: call.runner, kind: "file", only: (t) => `${script} ${t}`, except: jsExcept(call, script, opts) };
+    let only = (t) => `${script} ${t}`;
+    if (opts.oneWorker) {
+      const one = ONE_WORKER[call.runner];
+      // worker settings inside the script cannot be replaced
+      if (call.kept.some((a) => one.drop.test(a) && !one.has.test(a))) return null;
+      const add = call.kept.some((a) => one.has.test(a)) ? "" : `${one.add} `;
+      only = (t) => `${script} ${add}${t}`;
+    }
+    return { name: call.runner, kind: "file", only, except: jsExcept(call, script, opts) };
   }
   const js = jsCall(tokens, strict);
-  if (js) return { name: js.runner, kind: "file", only: (t) => [...js.head, ...js.kept, t].join(" "), except: jsExcept(js, tokens.join(" "), opts) };
+  if (js) {
+    let kept = js.kept;
+    let add = [];
+    if (opts.oneWorker) {
+      const one = ONE_WORKER[js.runner];
+      kept = without(kept, one.drop, one.valued);
+      add = [one.add];
+    }
+    return { name: js.runner, kind: "file", only: (t) => [...js.head, ...kept, ...add, t].join(" "), except: jsExcept(js, tokens.join(" "), opts) };
+  }
 
   const py = /^(?:pytest|py\.test|python[\d.]* -m pytest)(?= |$)/.exec(tokens.join(" "))?.[0];
   if (py) {
-    const parsed = parseArgs(tokens.slice(words(py).length), PY_FLAGS, strict);
+    let args = tokens.slice(words(py).length);
+    let workers = [];
+    if (opts.oneWorker) {
+      // other ways of spreading tests over processes cannot be set to one
+      if (args.some((a) => /^(?:-d$|--tx(?:=|$))/.test(a))) return null;
+      const rest = without(args, PY_WORKERS, PY_WORKERS_VALUE);
+      // -n is only given when the command already had it, or when the configuration or the environment sets workers
+      // (a command-line -n 0 comes after those settings and overrides them). Without pytest-xdist the flag is not known.
+      if (rest.length !== args.length || opts.pytestSpreads) workers = ["-n", "0"];
+      args = rest;
+    }
+    const parsed = parseArgs(args, PY_FLAGS, strict);
     if (!parsed) return null;
     // pytest collects a file or node id named on the command line even when it is ignored.
     const explicit = parsed.others.some((o) => o.includes("::") || o.endsWith(".py"));
     return {
       name: "pytest",
       kind: "python",
-      only: (t) => [py, ...parsed.kept, t].join(" "),
+      only: (t) => [py, ...parsed.kept, ...workers, t].join(" "),
       except: (list) => (explicit ? "" : `${tokens.join(" ")} ${list.map((f) => `--ignore=${q(f)}`).join(" ")}`),
     };
   }
   if (tokens[0] === "go" && tokens[1] === "test") {
     const parsed = parseGoArgs(tokens.slice(2), strict);
     if (!parsed) return null;
-    return { name: "go", kind: "go", only: (t) => ["go", "test", ...parsed.kept, t].join(" ") };
+    let kept = parsed.kept;
+    if (opts.oneWorker) {
+      kept = [...without(kept, /^--?p(?:=.*)?$/, /^--?p$/), "-p", "1"];
+      // a result from Go's test cache is not a run
+      if (!kept.some((a) => /^--?count(?:=|$)/.test(a))) kept.push("-count=1");
+    }
+    return { name: "go", kind: "go", only: (t) => ["go", "test", ...kept, t].join(" ") };
   }
   if (/^(?:\.\/gradlew|gradle)$/.test(tokens[0] ?? "")) {
     const parsed = parseArgs(tokens.slice(1), GRADLE_FLAGS, strict);
@@ -223,10 +290,11 @@ function runnerOf(part, direction, opts) {
     if (!parsed || parsed.others.length !== 1 || !/^(?::?[\w-]+:)*:?test$/.test(parsed.others[0])) return null;
     const task = parsed.others[0];
     const init = opts.initScript ?? GRADLE_INIT;
+    const gkept = !opts.oneWorker ? parsed.kept : [...without(parsed.kept, /^(?:--max-workers(?:=.*)?|--parallel|-Dorg\.gradle\.(?:workers\.max|parallel)(?:=.*)?)$/, /^--max-workers$/), "--max-workers=1"];
     return {
       name: "gradle",
       kind: "java",
-      only: (t) => [tokens[0], ...parsed.kept, task, t].join(" "),
+      only: (t) => [tokens[0], ...gkept, task, t].join(" "),
       join: (list) => list.map((c) => `--tests '${c}'`).join(" "),
       except: (list) => (/^\/[\w./@+-]+$/.test(init) && !init.split("/").includes("..") ? `${tokens.join(" ")} -I ${q(init)} -Dfactory.excludeTests=${q(list.join(","))}` : ""),
     };
@@ -235,10 +303,15 @@ function runnerOf(part, direction, opts) {
     if (tokens.some((a) => a.startsWith("-Dtest="))) return null;
     const parsed = parseArgs(tokens.slice(1), MAVEN_FLAGS, strict);
     if (!parsed || !parsed.others.includes("test") || parsed.others.some((g) => g !== "test" && g !== "clean")) return null;
+    let all = tokens;
+    if (opts.oneWorker) {
+      const forks = tokens.some((a) => /^-DforkCount(?:=|$)/.test(a)) ? ["-DforkCount=1"] : [];
+      all = [...without(tokens, /^(?:-T.*|--threads(?:=.*)?|-D(?:forkCount|parallel)(?:=.*)?)$/, /^(?:-T|--threads)$/), "-T", "1", ...forks];
+    }
     return {
       name: "maven",
       kind: "java",
-      only: (t) => `${tokens.join(" ")} ${t}`,
+      only: (t) => `${all.join(" ")} ${t}`,
       join: (list) => `-Dtest='${list.join(",")}' -Dsurefire.failIfNoSpecifiedTests=false`,
       // No "all but": see the header. The "!" form would drop Surefire's default includes.
       except: refuse,
@@ -264,11 +337,11 @@ function split(cmd) {
 }
 
 function build(direction, cmd, targets, opts) {
-  const { packageJson = null, exists = () => false, max = MAX_TARGETS, maxChars = MAX_CHARS, skipBad = false, initScript, configFiles } = opts;
+  const { packageJson = null, exists = () => false, max = MAX_TARGETS, maxChars = MAX_CHARS, skipBad = false, initScript, configFiles, oneWorker = false, pytestSpreads = false, complete = false } = opts;
   if (typeof cmd !== "string") return "";
   const { prefix, part } = split(cmd);
   if (!SAFE_COMMAND.test(part)) return "";
-  const runner = runnerOf(part, direction, { packageJson, strict: !skipBad, initScript, configFiles });
+  const runner = runnerOf(part, direction, { packageJson, strict: !skipBad, initScript, configFiles, oneWorker, pytestSpreads });
   if (!runner) return "";
   const all = [...new Set(targets.map((x) => (typeof x === "string" ? x : x.target)))];
   let usable;
@@ -277,7 +350,7 @@ function build(direction, cmd, targets, opts) {
     if (!all.every((t) => SHAPE[runner.kind](t))) return "";
     usable = all.filter((t) => !NEEDS_FILE.has(runner.kind) || exists(t));
   }
-  if (!usable.length || usable.length > max) return "";
+  if (!usable.length || usable.length > max || (complete && usable.length !== all.length)) return "";
   let out;
   if (direction === "only") out = runner.only(runner.join ? runner.join(usable) : usable.map(q).join(" "));
   else out = runner.except ? runner.except(usable) : "";

@@ -1,4 +1,5 @@
 import { api } from "./api.js";
+import { ciModel, ciView } from "./ci-block.js";
 import { clarityCard } from "./dashboard.js";
 import { h, mount } from "./dom.js";
 import { withActive } from "./home.js";
@@ -48,6 +49,11 @@ export async function renderAdminHome(main, { a = api, since = null } = {}) {
   let versionHealth = null; // the last good health answer
   let versionFailed = false;
   let versionDrawn = "";
+  // The red marks of GitHub CI (#1021): read from the stored state of each GitHub repository; a failure leaves the last marks.
+  const ciBox = h("div");
+  let ciDrawn = "";
+  let ciAsked = 0;
+  let ciShown = 0;
   let healthAsked = 0;
   let healthShown = 0; // the number of the newest request whose answer is on the page
   const states = liveStates({
@@ -60,7 +66,7 @@ export async function renderAdminHome(main, { a = api, since = null } = {}) {
   });
   // the sharing question (#887), above everything else; mounted below, disposed in the cleanup
   const askBox = h("div", { class: "today-ask-slot" });
-  const box = h("div", { class: "home" }, askBox, todayBox, states.alert, needsBox, since, problemsBox, versionBox, states.note, metricsBox);
+  const box = h("div", { class: "home" }, askBox, todayBox, states.alert, needsBox, since, problemsBox, ciBox, versionBox, states.note, metricsBox);
 
   /** Mounted only when a line changed, so an unchanged answer leaves the same nodes. */
   function drawVersion() {
@@ -71,6 +77,25 @@ export async function renderAdminHome(main, { a = api, since = null } = {}) {
     mount(versionBox, versionView(model, { focus: "home" }));
   }
   drawVersion();
+
+  /** Reads every GitHub repository's CI state; the answer is drawn only when it changed. Never throws. */
+  async function loadCi() {
+    const number = ++ciAsked;
+    try {
+      const list = await a.allRepos();
+      const watched = (Array.isArray(list) ? list : []).filter((r) => r?.github && r.id);
+      const entries = await Promise.all(watched.map((repo) => Promise.resolve().then(() => a.repoCi(repo.id)).then((view) => ({ repo, view }), () => ({ repo, view: null }))));
+      if (gone || number < ciShown) return;
+      ciShown = number;
+      const model = ciModel(entries);
+      const text = JSON.stringify(model);
+      if (text === ciDrawn) return;
+      ciDrawn = text;
+      keepScroll(box, () => mount(ciBox, ciView(model, { focus: "home" })));
+    } catch {
+      // the marks of the last good answer stay
+    }
+  }
 
   /** Your turn without what #838 dropped. */
   const keep = (item) => !dropped.has(item.next?.runId);
@@ -190,6 +215,7 @@ export async function renderAdminHome(main, { a = api, since = null } = {}) {
         versionFailed = !answer.ok;
         keepScroll(box, drawVersion);
       }).catch((e) => console.error(e));
+      loadCi();
       const [runs, queue, hl] = await Promise.all([a.runs(), a.queue(), asked]);
       return { runs: await withActive(a, runs, queue), pending: queue?.pending, health: hl };
     },

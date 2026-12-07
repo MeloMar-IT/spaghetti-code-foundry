@@ -9,6 +9,7 @@ import { lookupServiceToken } from "../src/auth/service-accounts.js";
 import { ServiceSupervisor, withServicesStopped } from "../src/services/supervisor.js";
 import { ConfigSchema } from "../src/config.js";
 import { SelfUpdater } from "../src/self-update.js";
+import { versionLabel } from "../src/release/commit-tag.js";
 import { confirmStart, loadUpdateState, readVersion, saveUpdateState, startGuard } from "../src/self-update-state.js";
 import { buildStamp, RESTART_CODE, supervise, type StartGuard } from "../src/supervise.js";
 import { fixture, git, installV2, removeFixtures, sha7, STEPS, updater, V1, type Fx } from "./helpers/self-update.js";
@@ -623,6 +624,15 @@ describe("self-update: the record", () => {
     writeFileSync(f.file, JSON.stringify({ updated: { from: sha, to: sha, at: "x" }, future: 1 }));
     expect(loadUpdateState(f.file).broken).toBe(false);
     expect(loadUpdateState(f.file).state.updated?.to).toBe(sha);
+  });
+
+  it("reads the tag of the running commit when it has one, and no tag when it has none (#1122)", () => {
+    const f = fixture();
+    expect(readVersion(f.install)).not.toHaveProperty("tag");
+    execFileSync("git", ["tag", "-a", "release-2026-12-02", "-m", "release"], { cwd: f.install });
+    expect(readVersion(f.install)?.tag).toBe("release-2026-12-02");
+    expect(versionLabel(f.head(), "release-2026-12-02")).toBe(`release-2026-12-02 (${f.head().slice(0, 7)})`);
+    expect(versionLabel(f.head())).toBe(f.head().slice(0, 7));
   });
 
   it("reads the version of a checkout only", () => {

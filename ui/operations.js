@@ -106,6 +106,11 @@ export async function renderOperations(main, { readOnly = false } = {}) {
     if (live()) await load();
   };
 
+  const onOverride = async (repo, hours) => {
+    await api.budgetOverride(repo, hours).catch((e) => toast(e.message, "error"));
+    if (live()) await load();
+  };
+
   const draw = ([health, stats, info, queue, watchers, providers, audit, gov, rel, repos, runs]) => {
     const f = ok(health) ? health.value?.monitorFindings : undefined;
     const findingsText = f?.unreadable ? "The findings file cannot be read." : f ? `${f.open} open of ${f.total} stored` : "No findings stored.";
@@ -200,7 +205,7 @@ export async function renderOperations(main, { readOnly = false } = {}) {
         card("Watchers", "card", watchersBody, link("#/watchers", "Watchers")),
         card("Limits", "card", limitsBody, h("p", {}, link("#/settings", "Settings"), " · ", link("#/users", "Users"))),
         card("Load governor", "card span-all", ok(gov) ? governorBody(gov.value) : notAvailable(gov), link("#/settings", "Settings")),
-        card("Reliability", "card span-all", ok(rel) ? reliabilityBody(rel.value) : notAvailable(rel), link("#/settings", "Settings")),
+        card("Reliability", "card span-all", ok(rel) ? reliabilityBody(rel.value, onOverride) : notAvailable(rel), link("#/settings", "Settings")),
         card("Recent audit", "card span-all", auditBody, link("#/audit", "Audit"))));
       return;
     }
@@ -213,7 +218,7 @@ export async function renderOperations(main, { readOnly = false } = {}) {
       card("Watchers", "card", watchersBody, link("#/watchers", "Watchers")),
       card("Limits", "card", limitsBody, h("p", {}, link("#/settings", "Settings"), " · ", link("#/users", "Users"))),
       card("Load governor", "card span-all", ok(gov) ? governorBody(gov.value) : notAvailable(gov), link("#/settings", "Settings")),
-      card("Reliability", "card span-all", ok(rel) ? reliabilityBody(rel.value) : notAvailable(rel), link("#/settings", "Settings")),
+      card("Reliability", "card span-all", ok(rel) ? reliabilityBody(rel.value, onOverride) : notAvailable(rel), link("#/settings", "Settings")),
       card("Recent audit", "card span-all", auditBody, link("#/audit", "Audit"))) }));
   };
 

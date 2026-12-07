@@ -576,6 +576,35 @@ describe("renderAdminHome", () => {
   });
 });
 
+describe("renderAdminHome: the GitHub CI block", () => {
+  const ci = (main: FakeElement) => main.all("section").find((s) => s.all("h2")[0]?.textContent === "GitHub CI");
+
+  it("marks a repository with a red workflow, between Problems and Version, and hides the block when nothing is red", async () => {
+    set({});
+    answers["/api/admin/repos"] = [{ id: "r1", github: "acme/app" }, { id: "r2", github: "acme/ok" }, { id: "r3", github: null }];
+    answers["/api/repos/r1/ci"] = { watched: true, branches: [{ branch: "main", red: [{ workflow: "Release", since: iso(90) }] }] };
+    answers["/api/repos/r2/ci"] = { watched: true, branches: [{ branch: "develop", red: [] }] };
+    const { main, off } = await open();
+    expect(ci(main)!.textContent).toContain("acme/app");
+    expect(ci(main)!.textContent).toContain("Release on main fails");
+    expect(ci(main)!.textContent).not.toContain("acme/ok");
+    expect(log).not.toContain("/api/repos/r3/ci");
+    expect(h2(main).indexOf("GitHub CI")).toBeLessThan(h2(main).indexOf("Version"));
+    answers["/api/repos/r1/ci"] = { watched: true, branches: [{ branch: "main", red: [] }] };
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(ci(main)).toBeUndefined();
+    off();
+  });
+
+  it("shows no block when the repositories or their CI cannot be read", async () => {
+    set({});
+    answers["/api/admin/repos"] = new Error("down");
+    const { main, off } = await open();
+    expect(ci(main)).toBeUndefined();
+    off();
+  });
+});
+
 describe("renderAdminHome: the Version block", () => {
   const commit = "3800cec".padEnd(40, "0");
   const answer = (pkg: string, selfUpdate: any = {}) => ({ ok: true, summary: "All good", problems: [], package: pkg, version: { commit, date: iso(60) }, selfUpdate });

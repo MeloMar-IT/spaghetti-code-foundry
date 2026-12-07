@@ -25,6 +25,7 @@ import { LABEL_WORDS } from "../words.js";
 import { RELEASE_BUILD_FLOW, RELEASE_BUILD_SUBMISSION_VAR, RELEASE_BUILD_VAR } from "../release/auto-build.js";
 import { effectiveVars } from "../engine/runner.js";
 import { closedDependencies, DEPS_MARK, dependencies, foundryDependsOn, openDependencies, type DoneRule } from "./deps.js";
+import { buildLabelFor } from "../monitor/report.js";
 import { dependencyCountedDone, labelCorrected, recordRepair, unreadDependencyCountedDone } from "../monitor/repair-log.js";
 import { checkReleaseTags, releaseTagOf, type ReleaseTagEvent } from "./release-tags.js";
 import { checkReleaseBuild,inOrder, mainBranchOf, readMain, releaseCheckEvery } from "./release-trigger.js";
@@ -52,6 +53,7 @@ import { releasedLater, retainedSuccesses, SUPERSEDED_BY } from "../release/supe
 import { RELEASE_FLOWS } from "../next-step.js";
 import { interruptedLockKey } from "./interrupted-runs.js";
 import { isBusyLabel, jobLabel, labelFor, labelLies, labelNames, STATUS_LABELS, type JobState, type LabelKey, type LabelNames } from "./status-labels.js";
+import { holdsFeature, isReliabilityWork, reliabilityEpics, type RepoBudget } from "../reliability/budget.js";
 
 export { STATUS_LABELS, labelNames, labelLies };
 
@@ -135,6 +137,8 @@ export interface WatcherDeps {
   skillReady?: (run: RunSummary) => boolean;
   /** May a run that stopped for the AI sign-in go on now? Default: `signInRetry`. */
   signInReady?: (run: RunSummary) => boolean;
+  /** The error budget of this repository (#1032): when it is spent, reliability work goes first. No answer: the normal order. */
+  budget?: (repo: string) => Promise<RepoBudget | undefined>;
 }
 
 export interface WatcherStatus {
@@ -937,10 +941,12 @@ export class Watcher {
     const lockKey = `${this.repo}#chore:${this.cfg.id}`;
     if (this.d.scheduler.isLocked(lockKey) || !this.budgetLeft() || !this.ownerBudgetLeft() || !this.projectLeftNow()) return;
     const { flow } = loadFlow(this.flowName(), this.d.repo);
+    const build = buildLabelFor((this.d.peers?.() ?? []).map((p) => p.watcher), this.repo);
     const runId = this.queue({
       kind: "run", flow, repo: this.d.repo, task: this.cfg.task ?? "",
       // chore_timezone: the day in a release tag is the watcher's day (tools/release-tag)
-      vars: { ...this.cfg.vars, github_repo: this.repo, chore_watcher: this.cfg.id, ...(choreDay ? { chore_day: choreDay } : {}), ...(this.cfg.timezone ? { chore_timezone: this.cfg.timezone } : {}) },
+      // trigger_label: the label of the repository's issues watcher, so the release gate's fix story is built (the watcher's own var wins)
+      vars: { ...(build ? { trigger_label: build } : {}), ...this.cfg.vars, github_repo: this.repo, chore_watcher: this.cfg.id, ...(choreDay ? { chore_day: choreDay } : {}), ...(this.cfg.timezone ? { chore_timezone: this.cfg.timezone } : {}) },
     }, { lockKey, source: `watcher ${this.cfg.id} schedule` });
     this.act(`scheduled chore → run ${runId}`);
   }
@@ -1499,7 +1505,18 @@ export class Watcher {
     }
     // A red base branch (see src/red-base.ts); the fix story it made goes ahead of the waiting stories.
     let red: RedResult | undefined;
-    const prio = (i: Issue) => goesFirst(i, this.cfg.priority_labels) || (red?.state.fix?.label === this.cfg.label && red.state.fix.issue === i.number);
+    // The error budget (#1032): while a target of this repository has used its budget, reliability work goes first and feature stories wait.
+    let budget: RepoBudget | undefined;
+    try {
+      budget = await this.d.budget?.(this.repo);
+    } catch {
+      budget = undefined; // no answer: the normal order
+    }
+    alive();
+    const budgetOn = !!budget?.active;
+    let reliabilityEpicSet: Set<number> | undefined;
+    const reliabilityWork = (i: Issue) => isReliabilityWork(i, (reliabilityEpicSet ??= reliabilityEpics(everyIssue ?? [])), this.cfg.priority_labels);
+    const prio = (i: Issue) => goesFirst(i, this.cfg.priority_labels) || (red?.state.fix?.label === this.cfg.label && red.state.fix.issue === i.number) || (budgetOn && reliabilityWork(i));
     let rule: DoneRule | undefined;
     const allIssues = async () => (everyIssue ??= await this.store.listWithBodies(500));
     const openDepsOf = async (issue: Issue) => {
@@ -1716,6 +1733,18 @@ export class Watcher {
       const msg = `#${issue.number} waits: ${redLine(red.state)}`;
       if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
       holds.push(this.held("red_base", issue, { ...(runId ? { runId } : {}), redBase: redBaseFacts(red.state) }));
+      return true;
+    };
+    /** While the error budget is spent and reliability work waits, a new feature story does not start (running ones go on). True when it is held. */
+    const holdForBudget = (issue: Issue, runId?: string): boolean => {
+      if (!budget || !budgetOn || reliabilityWork(issue)) return false;
+      const waiting = issues.some((i) => {
+        if (!reliabilityWork(i)) return false;
+        const names = i.labels.map((l) => l.name);
+        return !names.includes(this.L.done) && !names.includes(this.L.failed);
+      });
+      if (!holdsFeature(budget, waiting)) return false;
+      holds.push(this.held("budget_first", issue, { ...(runId ? { runId } : {}), budgetFirst: { line: budget.notice ?? "" } }));
       return true;
     };
     const depHeldBefore = new Set((this.status.holds ?? []).filter((h) => h.next.kind === "dependency" && h.issue !== undefined).map((h) => h.issue!));
@@ -2117,6 +2146,7 @@ export class Watcher {
           status = this.L.queued;
         };
         if (holdForRed(issue, run?.runId)) continue;
+        if (holdForBudget(issue, run?.runId)) continue;
         if (this.cfg.precheck_flow && !status && !run && !checked.has(n)) {
           toCheck.push(issue);
           continue;

@@ -39,6 +39,7 @@ describe("glossary", () => {
     ["checking", {}, "checking for questions"],
     ["starting", {}, "starting soon"],
     ["bug_first", {}, "waiting — a bug story goes first"],
+    ["budget_first", {}, "waiting — reliability work goes first"],
     ["queued", {}, "queued"],
     ["running", {}, "working"],
     ["interrupted", {}, "interrupted"],

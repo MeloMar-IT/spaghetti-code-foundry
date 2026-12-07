@@ -109,7 +109,7 @@ const ALLOW_COMMAND_STEPS = new Set(["implement", "fix_guard", "fix_tests", "fix
 // The allow_commands sets of those steps. The block "What the coding agents may run" names the same sets.
 const CODE_STEP_SETS = ["images", "project_scripts", "read_only"];
 const ALLOW_COMMAND_FLOWS =new Set(["issue-gitflow", "issue-code-daily"]);
-const REFUSED_HINT = "Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.";
+const REFUSED_HINT = "Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH. A line of the issue that ends with `— a person checks this` is for a person: do not try it, and do not write `REFUSED_COMMAND` for it. List it in your answer under the heading `For a person to check`.";
 
 function write(name, header, flow) {
   if (ALLOW_COMMAND_FLOWS.has(name)) {
@@ -1178,42 +1178,134 @@ write("issue-plan", {
   // Used on every full run that gates a push or merge (the report files of this very run are read, never a cache).
   // The old reports go first, so a runner that skips unchanged work (Gradle's UP-TO-DATE) has to write new ones.
   const withPurge = (run) => swap(run, 'touch "$marker"', 'touch "$marker"\nnode "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"');
+  // A busy machine (tools/load-check.mjs): when every failing test of a step that a fix follows failed by a timeout (or
+  // the run was stopped for silence), only those test files run again, with one worker, in a test slot. When they pass
+  // alone, no fix step runs: the whole suite runs once more when the load governor says the machine is calmer, and a
+  // second such failure ends the run ("the machine was too busy"; on_failure is not followed). Whatever the check cannot
+  // do leaves the step as without it. load_check returns 0 (failed on load, passed alone; the wait is over), 1 (they fail
+  // alone too) or 2 (the check does not apply or could not run). The EXIT trap puts the output of a failing run alone at
+  // the very end of the step output, where the fix step's prompt keeps it. The run alone comes after the full run's
+  // reports were read (times, failed-tests.txt): it may overwrite them.
+  const SHOW_ALONE = 'if [ -n "$alone_failed" ]; then echo; echo "load check: they fail alone too (exit $alone_failed) — the fix step gets the output of the run alone:"; tail -100 "{{run.dir}}/tests.alone.log"; fi';
+  const LOAD_FUNCTIONS = [
+    'loads=0; alone_failed=""; alone_left=""',
+    `trap '${SHOW_ALONE}' EXIT`,
+    'load_check() {',
+    // Container tests that did not run are never a matter of load (REALLY_RAN then ends the run as always).
+    '  FACTORY_ENV_STOP_FILE=/dev/null node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" no-hung >/dev/null 2>&1 || return 2',
+    // The command comes only from focusedCommand, which checks and quotes every test file.
+    '  alone=$(node "$FACTORY_TOOLS/load-check.mjs" judge "$marker" "{{run.dir}}" "$1") && [ -n "$alone" ] || return 2',
+    '  echo "load check: every failing test failed by a timeout — running only those test files, with one worker:"; echo "\\$ $alone"',
+    '  adir="{{run.dir}}/load-alone"; rm -rf "$adir"; rm -f "{{run.dir}}/tests.alone.log"',
+    '  mkdir -p "$adir" && node "$FACTORY_TOOLS/load-check.mjs" snapshot "$adir" || return 2',
+    // The variable vitest.config.ts of some repositories reads, spelled in two parts (see tools/test-slot).
+    '  w=SCF; env "${w}_TEST_WORKERS=1" PYTEST_XDIST_AUTO_NUM_WORKERS=1 FACTORY_TEST_REPORT_DIR="$adir" node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$alone" > "{{run.dir}}/tests.alone.log" 2>&1; acode=$?',
+    '  alone_left=yes',
+    '  result=$(node "$FACTORY_TOOLS/load-check.mjs" alone "{{run.dir}}" "$adir" "{{run.dir}}/tests.alone.log" "$acode") || result=unproven',
+    '  if [ "$result" = failed ]; then alone_failed=$acode; return 1; fi',
+    '  if [ "$result" != passed ]; then',
+    '    if [ "$result" = unfinished ]; then echo "load check: the run alone did not finish or could not run (exit $acode) — the step goes on as without this check"',
+    '    else echo "load check: cannot tell that the run alone ran the tests of every one of those files — the step goes on as without this check"; fi',
+    '    echo "the end of the run alone:"; tail -15 "{{run.dir}}/tests.alone.log"',
+    '    echo "load check: the end of the failed run:"; tail -60 "{{run.dir}}/tests.log"; return 2',
+    '  fi',
+    '  loads=$((loads + 1)); alone_left=""',
+    '  if [ "$loads" -ge 2 ]; then',
+    // A step that holds the merge turn gives it up: the run ends here and no later step would.
+    '    if [ -n "$holds_develop" ]; then "$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" @develop >/dev/null 2>&1 || echo "load check: could not give up develop"; fi',
+    '    node "$FACTORY_TOOLS/load-check.mjs" busy "{{run.dir}}"; exit 1',
+    '  fi',
+    '  echo "load check: failed on load, passed alone — the whole suite runs once more when the machine is calmer"',
+    '  node "$FACTORY_TOOLS/load-check.mjs" calm "{{run.dir}}" || true',
+    '  return 0',
+    '}',
+  ].join("\n");
+  const PURGE_AGAIN = 'if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi';
   // A step that follows a fix first runs only the test files that failed last time (tools/failed-first.mjs). One of them
-  // still failing fails the step at once; else the whole suite runs as before, so the gate is the same. Only a full run or
-  // such a failure writes <run-dir>/failed-tests.txt. Every first run is checked (REALLY_RAN) before the marker, the
-  // reports or tests.log change. Order: wrap the finished templates (testsRunRetry built later would add its second run
-  // to the first run), and wrap before withPurge and the swaps of `exit "$code"`: their anchors are the template's own.
+  // still failing fails the step at once (unless it failed on load); else the whole suite runs as before, so the gate is
+  // the same. Only a full run or such a failure writes <run-dir>/failed-tests.txt. Every first run is checked
+  // (REALLY_RAN) before the marker, the reports or tests.log change. Order: wrap the finished templates, and wrap before
+  // withPurge and the swaps of `exit "$code"`: their anchors are the template's own.
   const RECORD = 'node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true';
+  // The final check of the step. After a run alone that failed, the silence stop of the full run is not the reason the
+  // step ends (the failing tests are real): the other environment checks still run, and the fix step follows.
+  const REALLY_RAN_LOAD = 'node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" ${alone_failed:+no-hung} || exit 1';
   const FAILED_FIRST = [
     'first=""; [ -s "{{run.dir}}/failed-tests.txt" ] && first=$(node "$FACTORY_TOOLS/failed-first.mjs" command "{{run.dir}}" "$cmd")',
     'if [ -n "$first" ]; then',
     '  full="$cmd"; cmd="$first"',
     '  echo "first the tests that failed last time (the whole suite runs when they pass):"; echo "\\$ $cmd"',
     '  ' + RUN_TESTS,
-    '  cmd="$full"',
+    '  cmd="$full"; loaded=""',
     '  if [ "$code" -ne 0 ] && node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code"; then',
     '    tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="',
     '    { "$FACTORY_TOOLS/test-summary" "$marker"; echo "result: FAILED (exit $code) — tests that failed before still fail; the whole suite did not run"; } | tee "{{run.dir}}/last-tests.txt"',
     // This run ends the step here, so its times are kept now (a passing one is followed by the whole suite).
     '    ' + TEST_TIMES,
-    '    ' + REALLY_RAN,
-    '    exit 1',
+    '    if load_check "$cmd"; then loaded=yes',
+    '    else',
+    '      ' + REALLY_RAN_LOAD,
+    '      exit 1',
+    '    fi',
     '  fi',
+    // After a failure on load the whole suite runs with the full command, not the quick one.
+    '  if [ -n "$loaded" ]; then',
+    '    cmd="$suite"; echo "\\$ $cmd"',
+    '    ' + DOCKER_UP,
+    '  else',
     // this check can end the step too: the home folder is compared first
-    '  node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || { ' + HOME_AFTER + '; exit 1; }',
-    '  if [ "$code" -eq 0 ]; then echo "they pass now — running the whole suite"; else tail -20 "{{run.dir}}/tests.log"; echo "the first run named no failing test — running the whole suite"; fi',
-    '  touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi',
+    '    node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || { ' + HOME_AFTER + '; exit 1; }',
+    '    if [ "$code" -eq 0 ]; then echo "they pass now — running the whole suite"; else tail -20 "{{run.dir}}/tests.log"; echo "the first run named no failing test — running the whole suite"; fi',
+    '  fi',
+    '  touch "$marker"; ' + PURGE_AGAIN,
+    'fi',
+  ].join("\n");
+  // The load check of the step's own run. `retry`: the template ran failing tests once more (testsOnceMore). That second
+  // run happens here instead: after a failure on load it is the calmer run, none follows tests that fail alone too, and
+  // every other failure gets it as before.
+  // The loop runs a second full run (the ordinary retry, or the calmer run after a failure on load). A failure of that run
+  // is checked the same way; load_check counts its calmer runs, so the loop ends at the second one ("too busy").
+  const loadBlock = (retry) => [
+    'if [ "$code" -ne 0 ]; then',
+    '  load_check "$cmd"; lc=$?; again=""',
+    '  if [ "$lc" -eq 0 ]; then',
+    '    again=load; cmd="$suite"; echo "\\$ $cmd"',
+    '    ' + DOCKER_UP,
+    ...(retry ? [
+      '  elif [ "$lc" -eq 2 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then',
+      '    again=once; echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"',
+    ] : []),
+    '  fi',
+    '  while [ -n "$again" ]; do',
+    '    alone_left=""; touch "$marker"; ' + PURGE_AGAIN,
+    '    mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"',
+    '    ' + RUN_TESTS,
+    '    tail -150 "{{run.dir}}/tests.log"',
+    '    echo; echo "=== summary ==="',
+    '    { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"',
+    '    ' + TEST_TIMES,
+    '    ' + RECORD,
+    // The log of the first run is kept only when the second run passes: it names the tests `scf flaky` reads.
+    '    again=""',
+    '    if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi',
+    '    if [ "$code" -ne 0 ] && load_check "$cmd"; then again=load; cmd="$suite"; echo "\\$ $cmd"; ' + DOCKER_UP + '; fi',
+    '  done',
     'fi',
   ].join("\n");
   // RECORD goes in first: after FAILED_FIRST the first REALLY_RAN would be the one of the first run.
-  const withFailedFirst = (run) => {
-    const pad = run.includes("\n  " + REALLY_RAN) ? "  " : ""; // testsRunReuse runs them inside an `if`
-    const recorded = swap(run, REALLY_RAN, RECORD + "\n" + pad + REALLY_RAN);
-    const first = swap(recorded, DOCKER_UP, DOCKER_UP + "\n" + pad + FAILED_FIRST.split("\n").join("\n" + pad));
+  const withFailedFirst = (template) => {
+    const pad = template.includes("\n  " + REALLY_RAN) ? "  " : ""; // testsRunReuse runs them inside an `if`
+    const indent = (text) => text.split("\n").join("\n" + pad);
+    const retry = template.includes(testsOnceMore);
+    const run = retry ? swap(template, "\n" + pad + testsOnceMore, "") : template;
+    const recorded = swap(run, REALLY_RAN, indent(RECORD + "\n" + loadBlock(retry) + "\n" + REALLY_RAN_LOAD));
+    const first = swap(recorded, DOCKER_UP, indent(LOAD_FUNCTIONS + "\n" + DOCKER_UP + "\n" + FAILED_FIRST));
     // A pass taken from an earlier run (only testsRunReuse) is a pass too: the list goes.
     return first.replace('code=0; echo "not run again:', () => 'code=0; rm -f "{{run.dir}}/failed-tests.txt"; echo "not run again:');
   };
   const verifyCheck ='if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" verify "$marker" "{{run.dir}}" || code=1; fi';
+  // After a run alone that did not pass, the reports are no longer those of the full run (the step has failed already).
+  const verifyAfterLoad = swap(verifyCheck, 'if [ -f', 'if [ -z "$alone_left" ] && [ -f');
   // fixed_tests with the quick tests: their reports must show every test the comparison needs, else the full suite runs
   // and decides. A build fix has no test names to compare, so it always runs the full suite.
   const fixedTestsRun = () => {
@@ -1223,7 +1315,7 @@ write("issue-plan", {
       'echo "\\$ $cmd"',
     ].join("\n"));
     const fallback = swap(picked, RUN_TESTS + "\n" + testsOnceMore, RUN_TESTS + "\n" + quickFallback() + "\n" + testsOnceMore);
-    const verify = 'v=0; vout=""; if [ -f "{{run.dir}}/baseline-red.json" ]; then vout=$(node "$FACTORY_TOOLS/baseline-tests" verify "$marker" "{{run.dir}}") || v=1; fi';
+    const verify = 'v=0; vout=""; if [ -z "$alone_left" ] && [ -f "{{run.dir}}/baseline-red.json" ]; then vout=$(node "$FACTORY_TOOLS/baseline-tests" verify "$marker" "{{run.dir}}") || v=1; fi';
     return swap(withPurge(withFailedFirst(fallback)), 'exit "$code"', [
       verify,
       'if [ "$v" -ne 0 ] && [ "$code" -eq 0 ] && [ -n "$q" ] && [ "$cmd" = "$q" ]; then',
@@ -1683,6 +1775,12 @@ write("issue-plan", {
     description: "Post the plan with its risk score; above the threshold (or with the review label) a human approves first",
     run: [
       PICK_PLAN,
+      "# Criteria and tests that ask for an action the agents are refused: back to the planner once (plan_rewrite), then marked for a person.",
+      'rw=0; [ "${FACTORY_RAN_PLAN_REWRITE:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ] && rw=1',
+      'if [ "$rw" = 1 ] && printf \'%s\\n\' "$FACTORY_OUT_PLAN_REWRITE" | grep -q "^PLAN_STATUS: READY"; then out="$FACTORY_OUT_PLAN_REWRITE"; fi',
+      'chk=$(printf \'%s\\n\' "$out" | node "$FACTORY_TOOLS/refused-lines" check)',
+      'if [ "$rw" = 0 ] && printf \'%s\\n\' "$chk" | grep -q "^REFUSED: [1-9]"; then printf \'PLAN_REFUSED\\n%s\\n=== THE PLAN ===\\n%s\\n\' "$chk" "$out"; exit 0; fi',
+      'out=$(printf \'%s\\n\' "$out" | node "$FACTORY_TOOLS/refused-lines" mark)',
       CHECK_SKILLS,
       'score() { printf \'%s\\n\' "$1" | sed -n \'s/^RISK_SCORE: *\\([0-9][0-9]*\\).*/\\1/p\' | tail -1; }',
       'p=$(score "$out"); [ -n "$p" ] || p=$(score "$FACTORY_OUT_PLAN"); c=$(score "$FACTORY_OUT_PLAN_REVIEW")',
@@ -1721,8 +1819,34 @@ write("issue-plan", {
       '[ -n "$notes" ] && { echo; echo "## Review notes to work in"; printf \'%s\\n\' "$notes" | sed \'/^VERDICT:/d; /^RISK_SCORE:/d; /^SKILL_REQUEST:/d; /^MECHANICAL:/d\'; }',
       'echo; echo "RISK: $risk"; echo "GATE: $gate"; printf \'%s\\n\' "$skill_line"',
     ].join("\n"),
-    routes: [{ if: "^GATE: yes\\s*$", goto: "approve_plan" }],
+    routes: [{ if: "^PLAN_REFUSED\\s*$", goto: "plan_rewrite" }, { if: "^GATE: yes\\s*$", goto: "approve_plan" }],
     on_success: "implement",
+  };
+  // risk_gate found criteria or tests that ask for a refused action: the planner writes the plan again once (a new session; it only edits text).
+  const planRewrite = {
+    id: "plan_rewrite",
+    type: "claude",
+    model: "claude-opus-5-5",
+    effort: "medium",
+    jump_only: true,
+    max_visits: 1,
+    max_budget_usd: 2,
+    permission_mode: "dontAsk",
+    allowed_tools: ["Read", "Glob", "Grep"],
+    description: "Rewrite the lines of the plan that ask for a refused action (once; a line that still matches gets the person mark)",
+    prompt: [
+      "Below is a plan. Some lines of its \"Acceptance criteria\" or \"Tests\" ask for an action the coding agents are refused. The lines are listed first, each with the reason.",
+      "",
+      "{{steps.risk_gate.output}}",
+      "",
+      "Write the whole plan again, with the same sections and the same decisions. Change only those lines: write a check the agents can run (see the rules below) that still shows the same thing. If a line cannot be checked that way, keep it as it is: the Foundry marks it for a person. Keep every other line as it is, also the RISK_SCORE, RISK_REASON, MECHANICAL and SKILL_REQUEST lines.",
+      "",
+      ...AGENT_RULES,
+      "",
+      "End with exactly one line: PLAN_STATUS: READY",
+    ].join("\n"),
+    on_success: "risk_gate",
+    on_failure: "risk_gate",
   };
   // TOO_BIG with a machine-readable split: create the parts as issues and close this one — by
   // itself when the split is low risk (or the owner already agreed), else after /approve.
@@ -1864,6 +1988,7 @@ write("issue-plan", {
     ...planPhase("risk_gate", { risk: true, split: true }),
     ...splitSteps,
     riskGate,
+    planRewrite,
     approvePlan,
     implement,
     ...s.slice(s.findIndex((x) => x.id === "guard"), s.findIndex((x) => x.id === "report")).map((x) => structuredClone(x)),
@@ -2310,6 +2435,7 @@ write("issue-plan", {
     timeout_sec: 3600,
     description: "Hotfix: develop with main merged in must pass the tests before it is pushed",
     run: [
+      'holds_develop=yes',
       'dev="$FACTORY_VAR_DEVELOP_BRANCH"; rm -f "{{run.dir}}/back-tested"',
       '# Only a clean commit on develop is tested: push_back pushes exactly the commit that passed here.',
       'untested() { echo "$1 — nothing is tested or pushed; $dev stays without the fix."; echo "$1" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: $1"; exit 0; }',
@@ -2708,10 +2834,11 @@ write("issue-plan", {
       '[ -z "$tip" ] || git merge-base --is-ancestor "$tip" HEAD || untested "$f has commits that are not in $dev"',
       '[ -z "$(git status --porcelain --untracked-files=no)" ] || untested "$dev has changes that are not committed (they are kept, but the tests would not test a commit)"',
       'tested=$(git rev-parse HEAD)',
+      'holds_develop=yes',
       STATIC_DUE,
       'export FACTORY_VAR_TEST_SLOTS=0',
       '[ -f "{{run.dir}}/baseline-red.json" ] && export FACTORY_VAR_REUSE_TEST_RESULTS=no',
-      swap(withPurge(withFailedFirst(testsRunReuse)), '\nexit "$code"', "\n" + verifyCheck +
+      swap(withPurge(withFailedFirst(testsRunReuse)), '\nexit "$code"', "\n" + verifyAfterLoad +
         '\n# Recorded only when the tests passed on exactly this commit: HEAD did not move and no tracked file changed meanwhile.' +
         '\nif [ "$code" -eq 0 ] && [ "$(git rev-parse HEAD)" = "$tested" ] && [ -z "$(git status --porcelain --untracked-files=no)" ]; then printf \'%s\\n\' "$tested" > "{{run.dir}}/develop-tested"; fi' +
         '\nexit "$code"'),
@@ -3118,6 +3245,7 @@ write("issue-plan", {
     sizeGate,
     forceSplit,
     hotfixRiskGate(riskGate),
+    planRewrite,
     approvePlan,
     closeParts,
     claimAreas,
@@ -3348,7 +3476,9 @@ write("release-daily", {
     "(a schedule watcher runs this once a day, e.g. 17:00 Europe/Berlin)",
     "",
     "clone → develop ahead of main? ─┬─ no → end",
-    "                                └─ full tests (skipped when this exact code already passed them: reuse_test_results) + build on develop (limit verify_timeout_min, 180 min; the slot wait does not count)",
+    "                                └─ release gate: develop's tests (the red-base record) or the last GitHub CI run on develop red → release held:",
+    "                                   no pull request is opened (an open one becomes a draft), the output and the PR say which check is red, one fix story per red commit → end",
+    "                                   full tests (skipped when this exact code already passed them: reuse_test_results) + build on develop (limit verify_timeout_min, 180 min; the slot wait does not count)",
     "                                   (the tests never run without a test slot: none after 90 min → postponed to the next daily run → end)",
     "                                   → slow tests (T4, slow_test_cmd) when set and all passed, within the same time limit; a failure blocks the release",
     "                                   → update rehearsal (rehearsal_cmd) when set and the checks passed; a failure stops the release (no pull request; an open one becomes a draft)",
@@ -3363,7 +3493,7 @@ write("release-daily", {
   description: "Once a day: full tests and build on develop, then one pull request develop → main that closes the merged issues",
   workspace: "empty",
   defaults: { timeout_sec: 3600 },
-  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", rehearsal_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2" },
+  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", rehearsal_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2", trigger_label: "" },
   steps: [
     clone,
     {
@@ -3378,6 +3508,26 @@ write("release-daily", {
         'echo "$n commits on $dev that are not on $main:"; git log --format="%s" "origin/$main..origin/$dev" | grep -E "^(Merge #|Resolve #)" | sort -u',
       ].join("\n"),
       routes: [{ if: "^NONE:", goto: "end" }],
+    },
+    {
+      // The release gate: no release to main while develop's tests or GitHub CI are red. It runs before verify, so a held release
+      // spends no test slot. A held run still ends as succeeded (see release_held). Daily and manual runs both pass through it.
+      id: "release_gate",
+      type: "shell",
+      repo_access: true,
+      timeout_sec: 600,
+      description: "Hold the release while develop's tests or CI are red, and file one fix story per red commit",
+      routes: [{ if: "^GATE: held\\s*$", goto: "release_held" }],
+      run: [
+        'dev="$FACTORY_VAR_DEVELOP_BRANCH"; sha=$(git rev-parse HEAD) || exit 1',
+        'rm -f "{{run.dir}}/ci-last.json" "{{run.dir}}/ci-last.json.tmp" "{{run.dir}}/gate.md"',
+        // The newest completed CI run of every workflow on develop. A local project has no CI. A lookup that fails leaves no file, and the gate holds.
+        'case "$FACTORY_VAR_GITHUB_REPO" in local:*) ;; *)',
+        '  if node "$FACTORY_TOOLS/story" ci-last --branch "$dev" > "{{run.dir}}/ci-last.json.tmp" 2>"{{run.dir}}/ci-last.err"; then mv -f "{{run.dir}}/ci-last.json.tmp" "{{run.dir}}/ci-last.json"',
+        '  else echo "CI on $dev could not be read: $(head -c 300 "{{run.dir}}/ci-last.err" | tr \'\\n\' \' \')"; fi ;;',
+        'esac',
+        'node "$FACTORY_TOOLS/release-gate" "{{run.dir}}" --head "$sha" --ci "{{run.dir}}/ci-last.json"',
+      ].join("\n"),
     },
     {
       id: "verify",
@@ -3582,6 +3732,27 @@ write("release-daily", {
         '  if [ "$drafted" = yes ] || draft; then echo "checks failed — PR #$pr is a draft"; else echo "checks failed — could not mark PR #$pr as a draft"; fi',
         'elif node "$FACTORY_TOOLS/story" pr-ready "$pr" >/dev/null 2>&1; then echo "checks passed — PR #$pr ($title) is ready to merge"',
         'else echo "checks passed — PR #$pr could not be marked ready"; exit 1; fi',
+      ].join("\n"),
+    },
+    {
+      // Reached only from release_gate. Opens no pull request; an open one gets a comment and becomes a draft. Nothing is merged.
+      id: "release_held",
+      type: "shell",
+      repo_access: true,
+      jump_only: true,
+      timeout_sec: 600,
+      description: "Release held: say which check is red, and set an open release pull request back to a draft",
+      on_success: "end",
+      run: [
+        'dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"',
+        '[ -f "{{run.dir}}/gate.md" ] && cat "{{run.dir}}/gate.md"',
+        'case "$FACTORY_VAR_GITHUB_REPO" in local:*) echo "HELD: release held — nothing was merged into $main"; exit 0 ;; esac',
+        OPEN_RELEASE_PR,
+        'if [ -z "$pr" ]; then echo "HELD: release held — no release pull request was opened"; exit 0; fi',
+        '{ echo "$FACTORY_FIRST_DRAFT"; echo',
+        '  echo "🤖 **Spaghetti Code Foundry daily release check** — $(date \'+%Y-%m-%d %H:%M\')"; echo; cat "{{run.dir}}/gate.md"; echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID daily -->"; } \\',
+        '  | node "$FACTORY_TOOLS/story" pr-comment "$pr" >/dev/null || echo "the comment on PR #$pr could not be posted"',
+        'if node "$FACTORY_TOOLS/story" pr-ready "$pr" --undo >/dev/null 2>&1; then echo "HELD: release held — PR #$pr is a draft"; else echo "HELD: release held — PR #$pr could not be made a draft"; fi',
       ].join("\n"),
     },
     // ── A local project (github_repo "local:…"): no pull request. Green checks → ask the owner → merge into main in the owner's folder. ──
