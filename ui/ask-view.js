@@ -83,6 +83,7 @@ export function cardNode(card, { onNavigate, onReview, focusKey } = {}) {
       h("span", { class: `pill ${card.effect === "changes-state" ? "sem-warning" : "sem-neutral"}` }, card.effect === "changes-state" ? "Changes state" : "Read-only")),
     card.link ? h("a", { href: card.link.href, onClick: () => onNavigate?.() }, card.link.title) : null,
     card.text ? h(card.pre ? "pre" : "p", { class: "ask-card-text" }, card.text) : null,
+    card.code ? h("pre", { class: "ask-card-text pre-wrap" }, card.code) : null,
     card.act !== undefined ? h("button", { type: "button", class: "small", "data-act": String(card.act), "data-focus": `ask-review-${focusKey ?? ""}-${card.act}`, onClick: () => onReview?.(card.act) }, "Review the change") : null,
     h("p", { class: "ask-card-note muted" }, card.note));
 }

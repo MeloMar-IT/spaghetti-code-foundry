@@ -228,6 +228,7 @@ const RUN_DATA: CatalogueItem[] = [
   tree("state", "learnings", "what runs learned about repositories", { scope: "workspace" }),
   tree("cache", "agent-java", "the Java stand-in for agents", { scope: "workspace" }),
   tree("cache", "cache", "package caches of sandboxed steps", { scope: "workspace" }),
+  tree("cache", "ws-fix", "throwaway copies of workspaces for the dry check of a workspace fix"),
 ];
 
 /** The items of one run folder. A run folder is one record: flows may write any file into it. */
