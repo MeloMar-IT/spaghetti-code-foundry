@@ -94,6 +94,7 @@ steps:
       - Pick one kind. technical: the code, the docs or common practice can settle it. product: what users get.
       - policy: rules, security, money or legal. owner_action: something only the owner can do (an account, a secret, a setting).
       - An owner_action question that waits for a file adds `**Needs:** file <path>` (the path from the repository root): the Foundry goes on by itself once the file is there.
+      - A one-off repository change that you may not make (such as removing a file from git's index) is one owner_action question, asked alone, with `**Branch:** <develop or the feature branch>` and one `**Run:** <command>` line per command: only `git rm [-r] [--cached] <path>`, `git mv <from> <to>` or `git update-index --chmod=+x <path>`. The owner runs it with one press.
       - Every question gets a recommendation. For a technical one write the answer you would pick, or `none` if the owner must choose.
 
       {{steps.read_issues.output}}

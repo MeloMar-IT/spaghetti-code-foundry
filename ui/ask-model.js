@@ -586,7 +586,7 @@ export function planOf(reply, role = "user", done = [], { simple = false } = {})
 // ---- reviewing a change: the preview, the confirmation and what was read back ------------------------
 
 /** The title of each action (ACTIONS in src/help/contract.ts; a test keeps them equal). */
-export const ACTION_TITLES = { "resume-run": "Resume the run", "cancel-run": "Cancel the run", "resume-from-step": "Resume the run from a step", "workspace-fix": "Fix the run's workspace", "restart-story": "Restart the change", "go-story": "Give the change the go", "retry-hint": "Retry the change with a hint", "answer-question": "Answer the question of the change", "file-story": "File the draft as a new change" };
+export const ACTION_TITLES = { "resume-run": "Resume the run", "cancel-run": "Cancel the run", "resume-from-step": "Resume the run from a step", "workspace-fix": "Fix the run's workspace", "restart-story": "Restart the change", "go-story": "Give the change the go", "retry-hint": "Retry the change with a hint", "answer-question": "Answer the question of the change", "repo-change": "Make the repository change it asks for", "file-story": "File the draft as a new change" };
 /** What an action is about, in a few words: the run, the story or the repository; "" when it names none. */
 export function aboutLabel(about) {
   if (about?.kind === "run") return str(about.id) ? `run ${str(about.id)}` : "";
@@ -638,6 +638,19 @@ export function previewRows(preview) {
     ...filed,
     ...posted,
     ...fixRows(p.fix),
+    ...changeRows(p.change),
+  ];
+}
+
+/** The one-off repository change of a story: where it goes, the commands, the files and the commit. */
+function changeRows(change) {
+  if (!change || typeof change !== "object") return [];
+  return [
+    { label: "Repository", text: said(change.repo) },
+    { label: "Branch", text: said(change.branch) },
+    { label: "Commands", text: list(change.commands).map((c) => `$ ${str(c)}`).join("\n") || UNSAID, pre: true },
+    { label: "Files they change", text: list(change.files).join("\n") || UNSAID, pre: true },
+    { label: "Commit message", text: said(change.message), pre: true },
   ];
 }
 /** The commands of a workspace fix, the scripts they run and, after the dry check, what they changed on the copy. */
@@ -679,6 +692,7 @@ export const REVIEW_TEXT = {
 /** The words of the dialog for this preview: a filing is confirmed with "File it", an answer with "Run it". */
 export const reviewTextFor = (preview) => {
   if (preview?.action === "workspace-fix") return { ...REVIEW_TEXT, intro: "The dry check ran the commands on a copy. Nothing in the workspace of the run has changed yet.", confirm: "Run it", note: "Nothing runs in the workspace until you press Run it. You can press it once, within 5 minutes. The server checks everything again first." };
+  if (preview?.action === "repo-change") return { ...REVIEW_TEXT, intro: "The commands ran in a fresh clone. Nothing has been pushed.", confirm: "Run it", note: "Nothing is pushed until you press Run it. You can press it once, within 5 minutes. The server checks everything again first." };
   if (preview?.action === "file-story") return { ...REVIEW_TEXT, confirm: "File it" };
   if (preview?.action !== "answer-question") return REVIEW_TEXT;
   return { ...REVIEW_TEXT, confirm: "Run it", note: "Nothing is posted until you press Run it. You can press it once, within 5 minutes. The server checks everything again first." };

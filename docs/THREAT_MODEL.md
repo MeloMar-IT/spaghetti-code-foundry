@@ -526,6 +526,16 @@ Ask Foundry can run commands in the workspace of a stuck run and resume it (`wor
 - **Recorded.** An audit line is written before the dry check and before **Run it**; if it cannot be written nothing runs. The step `owner_fix` in the run's history holds who approved, the commands, the output and the diff, with secrets removed and files with secret names left out.
 - **Remaining risk.** A build or install script is code of the repository, and the dry check and **Run it** execute it; the sandbox is the limit, not the allow-list. An install can reach any host on port 443 (Seatbelt cannot limit by host), and can send what is in the workspace there, as a user's run can. A script that behaves differently the second time can change other content in the files that were shown; other files stop the resume. Ignored files are neither listed nor compared. The resumed run commits what is staged, so look at the diff before you press **Run it**.
 
+## One-off repository changes a story needs (#952)
+
+A question of kind `owner_action` can name commands; **Your turn** and Ask Foundry can run them and push (`src/queue/owner-change.ts`, `src/engine/repo-change.ts`, `src/server/repo-change.ts`). The commands come from the planner, which reads untrusted issue and repository text, so they are untrusted, and it is **ask first**. The model of Ask Foundry never writes them: the server reads them from the Foundry's own comment on the story.
+
+- **A very small allow-list, and no shell.** `git rm`, `git mv` and `git update-index --chmod` with plain paths. They run no code of the repository and add no new content. Hooks are switched off in the clone, pathspecs are literal, and files that hold checks, hooks, rules or agent settings are refused, both in the command and in the resulting change.
+- **Who.** The rule of **Your turn** (or of a story action), and the owner of the repository's watcher; an administrator only for their own, or for a watcher of `config.yaml`. The push uses that repository's own sign-in (an app token limited to `contents: write`), never the server's in place of a stored one.
+- **Where.** The develop branch or a feature branch; never a production, default or protected branch, and no force push. The autonomy level must allow a push, and the repository's rulesets decide at the push.
+- **What is shown is what runs.** `shown` hashes the repository, the branch, the question comment, the commands, each changed file with its old and new content ids, and the commit message. **Run it** makes the change again in a new clone and pushes only when the hash is the same, after the question and the rights are checked once more. The approval is written to the audit log before the push; if it cannot be written nothing is pushed.
+- **Remaining risk.** A removal or a move can break a build; look at the file list. The policy engine of runs (`policy` settings) is not asked, because no run does the push. Someone with write access to the issue comments of the Foundry's account could change the commands; the person sees them before the press.
+
 ## Ask Foundry story actions (#1105)
 
 Ask Foundry can restart a story and give it the go (`restart-story` and `go-story`, `src/server/help-story-actions.ts`, `src/help/contract.ts`, `src/help/turn.ts`). A story is named by its repository and issue number in the answer's `about`.

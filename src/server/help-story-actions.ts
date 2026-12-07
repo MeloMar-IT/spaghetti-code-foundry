@@ -14,6 +14,7 @@ import { isLocalRepoName, storeFor } from "../stories/store.js";
 import { ActionRefused, ConfirmBody, OUTCOME_WORDS, PrepareBody, asAsker, auditOf, bad, checkRole, checkSwitches, confirmAction, defOf, prepareAction, refusalOf, replyAction, type ActionDeps, type Preview, type StoryDetail } from "./help-actions.js";
 import { currentAccount } from "./help-context.js";
 import { confirmFileStory, prepareFileStory } from "./help-file-story.js";
+import { confirmRepoChange, prepareRepoChange } from "./help-repo-change.js";
 import { confirmWorkspaceFix, prepareWorkspaceFix } from "./help-workspace-fix.js";
 import { answerPreviewOf, answerRefusal, answerVersion, answerWords, checkAnswer, checkRecommendation, readQuestion, type OpenQuestion } from "./help-story-answer.js";
 import { checkGate, checkHint, claimStory,decideHint, hintPreviewOf, hintRefusal, hintWords, writeHint, type HintWrite } from "./help-story-hint.js";
@@ -473,6 +474,7 @@ export async function prepareAnyAction(ctx: ApiContext, user: User, conversation
       kind = undefined; // refused with the same words below
     }
     if (id === "workspace-fix") return prepareWorkspaceFix(ctx, user, conversation, body, deps);
+    if (id === "repo-change") return prepareRepoChange(ctx, user, conversation, body, deps);
     if (kind === "story") return prepareStoryAction(ctx, user, conversation, body, deps);
     if (kind === "repo") return prepareFileStory(ctx, user, conversation, body, deps);
   }
@@ -492,6 +494,7 @@ export async function confirmAnyAction(ctx: ApiContext, user: User, conversation
     peeked = undefined; // the same rejection is met again below
   }
   if (peeked?.action === "workspace-fix") return confirmWorkspaceFix(ctx, user, conversation, once, deps);
+  if (peeked?.action === "repo-change") return confirmRepoChange(ctx, user, conversation, once, deps);
   const kind = peeked?.about.kind;
   if (kind === "repo") return confirmFileStory(ctx, user, conversation, once, deps);
   return kind === "story" ? confirmStoryAction(ctx, user, conversation, once, deps) : confirmAction(ctx, user, conversation, once, deps);

@@ -303,6 +303,7 @@ export const api = {
   retryChange: (id) => req("POST", `/api/changes/${enc(id)}/retry`, {}),
   turnDetail: (key) => req("GET", `/api/your-turn/detail?key=${enc(key)}`),
   actTurn: (body) => req("POST", "/api/your-turn/act", body),
+  turnChange: (body) => req("POST", "/api/your-turn/change", body),
   clarity: () => req("GET", "/api/clarity"),
   board: () => req("GET", "/api/board"),
   stats: () => req("GET", "/api/stats"),
