@@ -3944,6 +3944,20 @@ For every repository with an enabled **issues** watcher on GitHub, the Foundry r
 
 The state is kept in `ci-watch.json` in the data folder.
 
+### Dependency-update bot pull requests
+
+For every repository with an enabled **issues** watcher on GitHub, the Foundry also reads the open pull requests of dependency-update bots. It does this in the same throttled read as GitHub CI (at most once every 15 minutes per repository). The setting is **Bot pull requests** in the repository's Run settings (field `bot_prs`, values `close`, `keep` and `ask`; the default is `ask`, which is stored as no value).
+
+- **The bots.** A pull request counts only when its author is a bot account in this list: `dependabot[bot]`, `dependabot-preview[bot]`, `renovate[bot]`, `depfu[bot]`, `pyup-bot` or `snyk-bot`, and its branch is in the repository itself. Pull requests from people, from other bots (also the Foundry's own GitHub App) and from forks are never touched.
+- **Close.** Each check closes at most 10 of them with a fixed comment that says why, and deletes their branch. Every pull request that is closed writes one `close-bot-pr` line, listed under **Automatic repairs** in the daily digest. Use this on a repository that does not use these bots, so they do not pile up.
+- **Ask.** While open bot pull requests exist, **Your turn** shows one item, `bot-prs`: close them, or set the setting to Close or Keep. Nothing is closed. There is one item per repository, and it goes away when no bot pull request is open, or when the setting is changed.
+- **Keep.** Nothing is read into a finding and nothing is closed.
+- **The page.** The **GitHub CI** section of the repository's page shows the setting, the number of open bot pull requests and the last 10 closed by the Foundry, with the time of each (`GET /api/repos/:id/ci`, field `botPrs`).
+- **Failures.** A failed read or close is written to the server log, and the watcher's check goes on as before. A close that was sent but not yet written to the repair log is written at the next check. A repository without a stored entry counts as `ask`.
+- **Limits.** One read covers the first 100 open pull requests of the repository. At most 10 are closed per check.
+
+The state is kept in `ci-watch.json` in the data folder.
+
 ### The monitor: the Foundry checks itself
 
 The monitor is a watcher that looks at the Foundry itself and writes down what is wrong, so you
@@ -6442,6 +6456,7 @@ generate a new key; only the owner can. Three calls, all admin only: `GET /api/a
   on by default, so a repository that has no such setting, including one registered before this change, counts as
   on. Off: the Foundry asks you every question on the issue. Runs get it as `$FACTORY_DECIDE_TECHNICAL` (`1` or `0`), read when a run starts or resumes. See [Questions the Foundry decides itself](#questions-the-foundry-decides-itself).
   If a run's repository is registered under two accounts and one of them is off, the run is treated as off.
+- **Bot pull requests** (a choice in the Run settings dialog, field `bot_prs`): **Ask me once** (the default), **Close them** or **Keep them**. Close closes and deletes the branches of open pull requests from dependency-update bots; Ask raises one item in **Your turn**; Keep does nothing. See [Dependency-update bot pull requests](#dependency-update-bot-pull-requests).
 - **Also push to the remote** (a checkbox in the Run settings dialog, field `pushRemote`, for a local project with a git remote only): off by default; off removes the field. It can be turned on only through the owner's **Yes, publish** (`POST /api/repos/:id/publish-remote`, see the API table); a plain settings save that turns it on is refused (409). When on, the Foundry pushes `develop` from your folder after each merge (see "Local projects"). Runs get it as `$FACTORY_LOCAL_PUSH` (`yes`).
 - **The settings are only stored and shown, with three exceptions.** Runs do not use the other settings yet: the test command still
   comes from the flow var `test_cmd` and the protected branches from `protected_branches` in `config.yaml`. The
@@ -6757,7 +6772,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/repos/:id/epics` | yes | yes | summary | the epics of your repository with counts, growth, the expected finish and what holds each up, from what the watchers saved (no call to GitHub); saves the day's forecast (an admin: any repository) |
 | `GET /api/repos/:id/epics/:issue` | yes | yes | summary | one epic of your repository: its stories in build order, chains and critical path, the series per day, the pace, the median story time and the forecast per day (an admin: any repository) |
 | `POST /api/repos/:id/safe-points/restore` | yes | yes | admin | Restore a safe point of your repository (an admin: any repository): { commit, dryRun: true } answers the titles of the changes that would be taken back, what a restore does not undo and a single-use confirmation valid for 10 minutes, and changes nothing; { commit, confirm } opens one normal change (an issue with the build label, made with the owner's own GitHub sign-in) that takes the code back to that commit with new revert commits, with tests and review; nothing is pushed directly; 409 when the confirmation is used up or does not fit, the shown points changed, the commit is not a safe point or the project has no enabled issues watcher; writes one audit line |
-| `GET /api/repos/:id/ci` | yes | yes | summary | the GitHub CI of your repository as the Foundry last read it: each watched branch with its red workflows, their bug story and when CI was last read; from the stored state, no call to GitHub (an admin: any repository) |
+| `GET /api/repos/:id/ci` | yes | yes | summary | the GitHub CI of your repository as the Foundry last read it: each watched branch with its red workflows, their bug story and when CI was last read; from the stored state, no call to GitHub (an admin: any repository); `botPrs` gives the bot pull request setting, the number of open ones and the last 10 closed by the Foundry |
 | `GET /api/repos/:id/safe-points` | yes | yes | summary | the safe points of your repository: the last 10 commits of its develop branch (gitflow) or main branch that a successful run or a release left green, newest first, with the time, the change titles and who started them; read from the run records, no call to GitHub, changes nothing (an admin: any repository) |
 | `POST /api/repos/:id/preview` | yes | yes | admin | start the develop version, or the version of a run that waits for your check (`version`, `runId`), of your repository (an admin: any repository) in a folder of its own; replaces a running one; answers 202 |
 | `GET /api/repos/:id/preview` | yes | yes | log | the state, URL, reason, version and redacted output of the preview of your repository (an admin: any repository) |
@@ -10552,6 +10567,7 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `load-sensitive-test` | fixes alone | a test file of the Foundry failed in a full run and passed on its own (major) |
 | `detector-failed` | fixes alone | a detector crashed, so its problem is not checked (the monitor needs a fix) |
 | `ci-main-red` | asks you first | a GitHub CI workflow failed twice in a row on `main` of a watched repository (major) |
+| `bot-prs` | asks you first | dependency-update bots have open pull requests on a watched repository whose Bot pull requests setting is Ask (minor) |
 
 The automatic repairs the Foundry does today:
 
@@ -10575,6 +10591,7 @@ The automatic repairs the Foundry does today:
 | `develop-kept-moving` | asks you first | when `develop` moved three times before a gitflow run could push it, the run waits for a quiet moment and tries once more; if `develop` moves again, the run stops and asks you (see "`develop` keeps moving" under Branches: gitflow) |
 | `conflict-tree-clean` | fixes alone | a gitflow run's conflict agent ended without a result, but the work tree is clean (nothing unmerged, no conflict markers, the merge committed): the run goes on to the tests (see "The conflict agent ends without a result" under Branches: gitflow) |
 | `conflict-tree-left` | asks you first | a gitflow run's conflict agent ended without a result and conflicts or conflict markers are left: the run stops, lists the files and asks you to resolve them |
+| `close-bot-pr` | fixes alone | a repository set to Close bot pull requests has an open pull request of a dependency-update bot, which is closed and its branch deleted (see [Dependency-update bot pull requests](#dependency-update-bot-pull-requests)) |
 
 **Test values after a blocked push.** Coding agents are told to use only `https://example.invalid/...`
 or clearly fake placeholders in tests. When an agent still writes a secret-shaped value into a test, the

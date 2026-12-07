@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it } from "vitest";
 import { decideTechnicalEnv } from "../src/engine/runner.js";
-import { RepoSettingsSchema, checkRepoSettings, closedToServices, decideTechnicalFor, decidesTechnical, skillLibraryFor, type RepoSettings, validBranchName, validBranchPattern, validDocPath } from "../src/auth/repo-settings.js";
+import { RepoSettingsSchema, botPrsOf, checkRepoSettings,closedToServices, decideTechnicalFor, decidesTechnical, skillLibraryFor, type RepoSettings, validBranchName, validBranchPattern, validDocPath } from "../src/auth/repo-settings.js";
 import { PERSONAL_METHODS, REPO_BOUND_METHODS, REPO_LIMIT, REPO_METHODS, RepoError, type TransferOptions, addRepo, listAllRepos, listRepos, ownsRepo, removeGithubRepo, removeRepo, reposPath, setRepoAuth, setRepoSettings, transferRepo, watchersRemovedDetail } from "../src/auth/repos.js";
 import { StoreError } from "../src/auth/store.js";
 import { AuditEntrySchema, DETAIL_MAX } from "../src/auth/audit.js";
@@ -120,6 +120,18 @@ describe("checkRepoSettings", () => {
     expect(listAllRepos().find((r) => r.id === id)?.settings).toEqual({ services: "none", mainBranch: "main" });
     setRepoSettings(id, { services: "all", mainBranch: "main" });
     expect(listAllRepos().find((r) => r.id === id)?.settings).toEqual({ mainBranch: "main" });
+  });
+
+  it("stores bot_prs close and keep; ask is the default and is not stored (#1100)", () => {
+    expect(checkRepoSettings({ bot_prs: "close" })).toEqual({ bot_prs: "close" });
+    expect(checkRepoSettings({ bot_prs: "keep" })).toEqual({ bot_prs: "keep" });
+    expect(checkRepoSettings({ bot_prs: "ask" })).toEqual({});
+    expect(checkRepoSettings({ bot_prs: null })).toEqual({});
+    for (const bot_prs of ["x", true]) expect(() => checkRepoSettings({ bot_prs })).toThrowError(expect.objectContaining({ code: "bad-settings" }));
+    expect(botPrsOf(undefined)).toBe("ask");
+    const id = addRepo(ANN, "acme/bots", OK).id;
+    setRepoSettings(id, { bot_prs: "close" });
+    expect(botPrsOf(listAllRepos().find((r) => r.id === id)?.settings)).toBe("close");
   });
 
   it("stores only the off value of decide_technical", () => {
