@@ -22,6 +22,8 @@ import { mapPath, plainPath, type PathContext } from "./import-paths.js";
 import { PathReport, rewriteConfigText, rewriteQueue, rewriteRepos, rewriteRepoWatchers, rewriteRun, runJsonFolder, type PathChange, type Unmapped } from "./import-rewrite.js";
 import { checkBundle, DATA_PREFIX, MANIFEST_NAME, parseManifest, printable, type Manifest } from "./manifest.js";
 import { MigrateError, upgradeFile } from "./migrators.js";
+import { listFromData } from "./redo-gather.js";
+import { parseRedo, writeRedoList, type RedoEntry } from "./redo-list.js";
 import { groupOf, REDO } from "./selection.js";
 import { KEEP_BYTES, readTar, TarError } from "./tar.js";
 
@@ -60,6 +62,8 @@ export interface ImportPlan {
   unmapped: Unmapped[];
   leftOut: { path: string; why: string }[];
   todo: string[];
+  /** The redo list of the bundle (#1043); absent for a bundle made before it. */
+  redo?: RedoEntry[];
 }
 
 /** The most bytes of one file that is read into memory to be upgraded or rewritten. */
@@ -401,6 +405,7 @@ export async function importBundle(o: ImportOptions): Promise<ImportPlan> {
 
     const keptAs = state === "data" ? `${home}.before-import-${stampOf(now)}` : undefined;
     const todo = todoOf(manifest, taken, report, keptAs);
+    const redo = parseRedo(manifest.redo);
     const plan: ImportPlan = {
       written: !o.dryRun,
       bundle: { host: shown(String(manifest.source.host)), version: shown(manifest.foundry.version!), createdAt: shown(String(manifest.createdAt)), encrypted, dataFolder: shown(String(manifest.source.dataFolder)) },
@@ -411,8 +416,11 @@ export async function importBundle(o: ImportOptions): Promise<ImportPlan> {
       unmapped: report.unmapped.map((u) => ({ ...u, path: shown(u.path) })),
       leftOut,
       todo,
+      ...(redo ? { redo } : {}),
     };
     if (o.dryRun) return plan;
+
+    writeRedoList(staging, redo ?? listFromData(staging));
 
     writeImportPause(staging, { at: new Date(now).toISOString(), host: plan.bundle.host, version: plan.bundle.version, todo });
     await o.beforeSwitch?.(staging);
@@ -466,6 +474,7 @@ function todoOf(m: Manifest, taken: ReadonlySet<string>, report: PathReport, kep
     "Stop the Foundry on the old computer, so that two installs never work on the same repositories.",
     "Start the server and confirm the import (Your turn, or `scf admin import-confirm`). Until then watchers, schedules and queued runs wait.",
     ...REDO.map((r) => `${r}.`),
+    "Check what this computer still needs: `scf doctor --new-machine`. The watchers do not start while a required item is missing.",
   ];
   for (const l of m.leftOut as unknown as { id?: unknown; path?: unknown; reason?: unknown }[]) {
     if (l?.reason !== "secret-not-encrypted") continue;

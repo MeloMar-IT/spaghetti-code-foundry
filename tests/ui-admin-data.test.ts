@@ -160,4 +160,24 @@ describe("the Settings card", () => {
     await flush();
     expect(el.all("select")).toHaveLength(6);
   });
+
+  it("names what an import still misses, and starts anyway only when asked", async () => {
+    answers.push({ body: { paused: { host: "oldmac", todo: [] } } });
+    const el = ui.importPausedNotice() as FakeElement;
+    await flush();
+    await flush();
+    const button = (text: string) => el.all("button").find((b) => b.textContent === text)!;
+    answers.push({ status: 409, body: { error: "not started", canOverride: true, missing: [{ id: "git", name: "Git", how: "Install Git" }] } });
+    button("Start watchers and schedules").click();
+    await flush();
+    await flush();
+    expect(el.textContent).toContain("Git: Install Git");
+    expect(calls.at(-1)!.body).toBeUndefined();
+    answers.push({ body: { confirmed: true } });
+    button("Start anyway").click();
+    await flush();
+    await flush();
+    expect(calls.at(-1)!.body).toEqual({ override: true });
+    expect(el.textContent).toContain("have started");
+  });
 });

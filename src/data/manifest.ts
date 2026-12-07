@@ -7,6 +7,7 @@
 import { createReadStream } from "node:fs";
 import type { HistoryType } from "./catalogue.js";
 import { CIPHER, CryptError, decryptStream, KDF } from "./crypt.js";
+import type { RedoEntry } from "./redo-list.js";
 import { parseSelection, type Keep, type Selection } from "./selection.js";
 import { KEEP_BYTES, readTar, TarError } from "./tar.js";
 
@@ -66,6 +67,8 @@ export interface Manifest {
   /** Absent in a bundle written before #1096. */
   history?: Record<HistoryType, HistoryCut>;
   drain?: ManifestDrain;
+  /** What the new computer needs that the bundle cannot carry (#1043). Read it with `parseRedo`. */
+  redo?: RedoEntry[];
 }
 
 const GROUPS: readonly TakenGroup[] = ["essential", "state", "history", "rebuildable"];
@@ -80,6 +83,7 @@ export function buildManifest(i: {
   history?: Manifest["history"];
   drain?: ManifestDrain;
   encrypted?: boolean;
+  redo?: RedoEntry[];
 }): Manifest {
   const groups = Object.fromEntries(GROUPS.map((g) => [g, { count: 0, bytes: 0 }])) as Manifest["groups"];
   const items = new Map<string, Manifest["items"][number]>();
@@ -105,6 +109,7 @@ export function buildManifest(i: {
     leftOut: i.leftOut,
     ...(i.history ? { history: i.history } : {}),
     ...(i.drain ? { drain: i.drain } : {}),
+    ...(i.redo ? { redo: i.redo } : {}),
   };
 }
 

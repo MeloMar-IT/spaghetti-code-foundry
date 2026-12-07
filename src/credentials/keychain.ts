@@ -171,6 +171,14 @@ function removeItem(service: string, account: string, problem: string): boolean 
 
 const UNREADABLE = "the Keychain could not be read (is the login keychain locked?)";
 
+/** Whether a generic password item is there. Asks for its attributes only (no `-w`), so no value is read. */
+export function hasItem(service: string, account: string): boolean {
+  const r = security(["find-generic-password", "-s", service, "-a", account]);
+  if (r.status === NOT_FOUND) return false;
+  if (r.status !== 0) throw new KeyError("failed", UNREADABLE);
+  return true;
+}
+
 /** The value of a generic password item, or undefined when there is no such item. */
 export function findItem(service: string, account: string): string | undefined {
   const out = readItem(service, account, UNREADABLE);
