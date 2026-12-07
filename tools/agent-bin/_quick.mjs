@@ -1,8 +1,11 @@
 // The rules of the quick-test swap of the test gate (_gate.mjs): may a full test run be replaced by `quick_test_cmd`?
 // Only a call that clearly asks for the whole suite and nothing else is swapped. Everything not on a list is kept.
 // Not a wrapper of a command.
-import { readFileSync, realpathSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const set = (text) => new Set(text.split(" ").filter(Boolean));
 
@@ -181,6 +184,29 @@ function sameFolder(a, b) {
   try { return realpathSync(a) === realpathSync(b); } catch { return false; }
 }
 
+/** `quick_test_cmd: auto`: the tests the change affects (tools/affected-tests.mjs), or the full run and why. */
+function affected(env, dir) {
+  const tools = (name) => fileURLToPath(new URL(`../${name}`, import.meta.url));
+  // the selector and what it starts are not gated again
+  const options = { cwd: dir, encoding: "utf8", env: { ...env, FACTORY_IN_TEST_SLOT: "1", FACTORY_VAR_DEVELOP_BRANCH: env.FACTORY_AGENT_QUICK_TEST_BASE } };
+  let suite = env.FACTORY_AGENT_QUICK_TEST_SUITE;
+  if (!suite || suite === "auto") suite = spawnSync(tools("detect-commands"), ["test"], options).stdout?.trim();
+  if (!suite) return { keep: "no test command was found to pick the affected tests from" };
+  const out = mkdtempSync(join(tmpdir(), "affected-"));
+  try {
+    const file = join(out, "command");
+    const r = spawnSync(process.execPath, [tools("affected-tests.mjs"), "select", env.FACTORY_AGENT_QUICK_TEST_RUN_DIR, suite, file], options);
+    if (r.stdout) process.stderr.write(r.stdout);
+    try {
+      return { run: readFileSync(file, "utf8") };
+    } catch {
+      return { keep: "the affected tests could not be picked here" };
+    }
+  } finally {
+    rmSync(out, { recursive: true, force: true });
+  }
+}
+
 /**
  * What the gate does with a full test run: `{ run }` the quick command instead, `{ keep }` the full run and why, or
  * undefined when there are no test tiers. `jvm`: the options before the main class of a `java` start.
@@ -192,6 +218,7 @@ export function quickSwap(tool, args, env, cwd, jvm = []) {
   if (call) return { keep: `this call ${call}` };
   const dir = env.FACTORY_AGENT_QUICK_TEST_DIR;
   if (!dir || !sameFolder(cwd, dir)) return { keep: "this call does not start in the project folder, where quick_test_cmd runs" };
+  if (cmd === "auto") return affected(env, dir);
   const script = quickScriptProblem(cmd, dir);
   return script ? { keep: script } : { run: cmd };
 }

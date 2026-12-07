@@ -27,7 +27,11 @@ describe("agentQuickTests", () => {
   it("says nothing in a flow without test_develop", () => expect(agentQuickTests({ ...base, flowStepIds: ["implement"] })).toBeUndefined());
   it.each(["no", " NO "])("is off with agent_quick_tests %j", (v) => expect(note({ vars: { quick_test_cmd: "x", agent_quick_tests: v } })).toContain("agent_quick_tests is off"));
   it.each(["", " off ", "no", "none"])("needs a quick command, not %j", (v) => expect(note({ vars: { quick_test_cmd: v } })).toContain("no quick test command"));
-  it("does not know auto", () => expect(note({ vars: { quick_test_cmd: "auto" } })).toContain("quick_test_cmd is auto"));
+  it("auto lets the gate pick the affected tests, when it can see what changed", () => {
+    const vars = { quick_test_cmd: "auto", develop_branch: "develop", test_cmd: "auto" };
+    expect(agentQuickTests({ ...base, vars, runDir: "/r" })).toEqual({ cmd: "auto", dir: "/w", pick: { base: "develop", suite: "auto", runDir: "/r" } });
+    expect(note({ vars: { quick_test_cmd: "auto" } })).toContain("no develop branch");
+  });
   it("keeps full runs in a hotfix", () => expect(note({ hotfix: true })).toContain("hotfix"));
 
   it("reads the scope and the hotfix file", () => {
@@ -41,8 +45,8 @@ describe("agentQuickTests", () => {
 });
 
 describe("the quick test environment", () => {
-  const empty = { FACTORY_AGENT_QUICK_TEST_CMD: "", FACTORY_AGENT_QUICK_TEST_DIR: "", FACTORY_AGENT_QUICK_TEST_NOTE: "" };
-  it("always has all three names", () => {
+  const empty = { FACTORY_AGENT_QUICK_TEST_BASE: "", FACTORY_AGENT_QUICK_TEST_SUITE: "", FACTORY_AGENT_QUICK_TEST_RUN_DIR: "", FACTORY_AGENT_QUICK_TEST_CMD: "", FACTORY_AGENT_QUICK_TEST_DIR: "", FACTORY_AGENT_QUICK_TEST_NOTE: "" };
+  it("always has all the names", () => {
     expect(quickTestEnv(undefined)).toEqual(empty);
     expect(quickTestEnv({ note: "n" })).toEqual({ ...empty, FACTORY_AGENT_QUICK_TEST_NOTE: "n" });
     expect(quickTestEnv({ cmd: "c", dir: "/w" })).toEqual({ ...empty, FACTORY_AGENT_QUICK_TEST_CMD: "c", FACTORY_AGENT_QUICK_TEST_DIR: "/w" });
@@ -123,6 +127,10 @@ describe("quickSwap", () => {
     mkdirSync(join(d, "sub"));
     expect(quickSwap("npm", ["test"], env, join(d, "sub")).keep).toContain("project folder");
     expect(quickSwap("npm", ["test"], { ...env, FACTORY_AGENT_QUICK_TEST_DIR: join(d, "missing") }, d).keep).toContain("project folder");
+  });
+  it("with auto keeps the full run when the affected tests cannot be picked", () => {
+    const { d, env } = project("auto");
+    expect(quickSwap("npm", ["test"], { ...env, FACTORY_AGENT_QUICK_TEST_DIR: d, FACTORY_AGENT_QUICK_TEST_SUITE: "make check", FACTORY_AGENT_QUICK_TEST_RUN_DIR: d }, d)).toEqual({ keep: "the affected tests could not be picked here" });
   });
   it("keeps with the note, and says nothing without tiers", () => {
     expect(quickSwap("npm", ["test"], { FACTORY_AGENT_QUICK_TEST_NOTE: "why" }, "/")).toEqual({ keep: "why" });
