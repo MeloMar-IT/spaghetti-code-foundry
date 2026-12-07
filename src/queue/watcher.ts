@@ -864,6 +864,9 @@ export class Watcher {
       else if (e.kind === "tagged") this.act(`release tag ${e.name} → ${sha}${pr}`);
       else if (e.kind === "found") this.act(`release tag ${e.name} on ${sha} was made before a stop; remembered`);
       else if (e.kind === "refused") this.act(`could not add the release tag ${e.name} to ${sha}${pr}: ${e.reason}`);
+      else if (e.kind === "released") this.act(`GitHub release (a draft) for the tag ${e.name}${pr}${e.latest ? "" : ", not marked as the latest"}`);
+      else if (e.kind === "release_left") this.act(`the tag ${e.name} has a GitHub release already (${e.draft ? "a draft" : "published"}): left as it is`);
+      else if (e.kind === "release_failed") this.act(`could not make the GitHub release for the tag ${e.name}${pr}: ${e.reason}. The tag stays; make the release by hand if you want one`);
       else if (e.kind === "noted") this.act(`said on pull request #${e.pr} that ${sha} has no release tag`);
       else if (e.kind === "note_failed") tell(`could not say on pull request #${e.pr} that ${sha} has no release tag: ${e.error}`);
     };

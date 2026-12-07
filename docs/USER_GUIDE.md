@@ -1360,6 +1360,17 @@ A hotfix goes to `main` without a release pull request, so its own step, `tag_ho
 - **Existing tags stay.** A tag is never moved or deleted. A taken name gets the next `-N`. A commit that already has a release tag (from the watcher or by hand) is not tagged again, and the watcher does not tag a commit that a hotfix tagged.
 - **A refused tag.** If GitHub refuses the tag (no rights, a ruleset), the step says `TAG_FAILED` with the reason, the comment on the issue says the fix has no release tag, and the run still ends well. The fix stays on `main`. Create the tag by hand if you need it.
 
+#### The GitHub release of a tag
+
+For each tag the Foundry makes itself (the watcher's tag for a merged release pull request, the first tag of a repository, and the tag of a hotfix), it also makes a GitHub release, so you can see on GitHub what each version contains.
+
+- **A draft.** The release is made as a draft, never published: a published release sends `release` events that many repositories use to start their own package publishing, and a Foundry tag must never do that. Read it, then publish it yourself if you want it public.
+- **What it says.** For a release pull request, the list of stories of that pull request (the "Issues" list; the lines that close issues are left out). For a hotfix, the number of the hotfix issue. For the first tag, a line that says it is the first.
+- **Latest.** The release is marked as not the latest only when the repository already has a published release (not a draft, not a pre-release) that is newer than the change the tag is on.
+- **An existing release stays.** If a release for the tag exists already, for example the draft that release-build made, the Foundry leaves it as it is: it does not publish it and does not change its text.
+- **A failure.** If the release cannot be made, the watcher's activity (or the hotfix comment) says so once, and the tag stays. Make the release by hand if you want one. A rate limit or a passing error is tried again at the next check and is not reported. Tags made by someone else, and tags that were made before this feature, get no release.
+- **No release is fine.** A tag without a GitHub release is normal, as with release-build.
+
 ### Commits for story changes
 
 When the Foundry writes a story file in a local project, it also makes one git commit for that change, so every change to your stories is in the history:
