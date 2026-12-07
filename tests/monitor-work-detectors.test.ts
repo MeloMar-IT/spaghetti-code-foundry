@@ -457,6 +457,19 @@ describe("slow step", () => {
     expect(f[0]!.evidence.counts).toEqual({ slow_visits: 3, visits: 3, usual_slow_percent: 0, slowest_minutes: 60, usual_minutes: 5 });
   });
 
+  it("does not report time a test run was paused while the machine was overloaded", () => {
+    // Made-up figures built from the report (91 min against a usual 14 min): how much was paused is assumed.
+    const usual = buildHistory(Array.from({ length: 10 }, () => done(14))); // the check needs 10 usual times
+    const long = (extra: Record<string, number>) =>
+      [10, 20, 30].map((end) =>
+        done(91, { history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "b", durationMs: 91 * MIN, ...extra, startedAt: ago((end + 91) * MIN) })] }));
+    expect(find("slow-step", { runs: long({ pausedMs: 60 * MIN }), history: usual })).toEqual([]);
+    const f = find("slow-step", { runs: long({ pausedMs: 20 * MIN }), history: usual });
+    expect(f).toHaveLength(1);
+    expect(f[0]!.evidence.counts).toEqual({ slow_visits: 3, visits: 3, usual_slow_percent: 0, slowest_minutes: 71, usual_minutes: 14 });
+    expect(find("slow-step", { runs: long({ slotWaitMs: 30 * MIN, pausedMs: 30 * MIN }), history: usual })).toEqual([]);
+  });
+
   it("does not count a visit outside the window, and needs a history", () => {
     expect(find("slow-step", { runs: [slow(10), slow(20), slow(25 * 60)], history })).toEqual([]);
     expect(find("slow-step", { runs: [slow(10), slow(20), slow(30)] })).toEqual([]);
@@ -823,15 +836,16 @@ describe("repair classes", () => {
 
   it("the ask detectors are exactly the five of the rule", () => {
     const info = detectorInfo();
-    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["ci-main-red", "dead-chain", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
+    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["bot-prs", "ci-main-red","dead-chain", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
     expect(info.find((d) => d.name === "detector-failed")!.repair).toBe("auto");
   });
 
   it("the repair list has unique names, one-sentence descriptions and sources that exist", () => {
-    expect(REPAIRS).toHaveLength(18);
-    expect(new Set(REPAIRS.map((r) => r.name)).size).toBe(18);
+    expect(REPAIRS).toHaveLength(19);
+    expect(new Set(REPAIRS.map((r) => r.name)).size).toBe(19);
     expect(REPAIRS.find((r) => r.name === "conflict-tree-clean")).toMatchObject({ repair: "auto", where: "scripts/build-flows.mjs" });
     expect(REPAIRS.find((r) => r.name === "conflict-tree-left")).toMatchObject({ repair: "ask", where: "scripts/build-flows.mjs" });
+    expect(REPAIRS.find((r) => r.name === "close-bot-pr")).toMatchObject({ repair: "auto", where: "src/bot-prs.ts" });
     expect(REPAIRS.find((r) => r.name === "unread-dependency")).toMatchObject({ repair: "auto", where: "src/queue/cross-deps.ts" });
     expect(REPAIRS.find((r) => r.name === "ci-bug-story")).toMatchObject({ repair: "auto", where: "src/ci-watch.ts" });
     expect(REPAIRS.find((r) => r.name === "develop-kept-moving")).toMatchObject({ repair: "ask", where: "scripts/build-flows.mjs" });
@@ -852,8 +866,8 @@ describe("repair classes", () => {
 describe("descriptions", () => {
   it("every detector has a unique name and a description of two sentences, at most 240 characters", () => {
     const info = detectorInfo();
-    expect(info).toHaveLength(33); // with the 5 SLO detectors, monitor-blind, the 2 about the own tests and ci-main-red
-    expect(new Set(info.map((d) => d.name)).size).toBe(33);
+    expect(info).toHaveLength(34); // with the 5 SLO detectors, monitor-blind, the 2 about the own tests, ci-main-red and bot-prs
+    expect(new Set(info.map((d) => d.name)).size).toBe(34);
     expect(info.find((d) => d.name === "monitor-blind")!.repair).toBe("auto");
     expect(info.map((d) => d.name)).toContain("skill-source-check");
     expect(info.map((d) => d.name)).toContain("detector-failed");

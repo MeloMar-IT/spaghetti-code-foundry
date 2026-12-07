@@ -90,6 +90,8 @@ export const dayOf = (d: Date): string => `${d.getFullYear()}-${String(d.getMont
 
 export interface Finding extends FindingInput {
   firstSeen: string;
+  /** The earliest time of evidence the first check saw (ISO); the reliability target "fault found in time" (#1031) measures `firstSeen` against it. */
+  evidenceAt?: string;
   lastSeen: string;
   /** In how many checks it was seen (since it was first seen or reopened). */
   count: number;
@@ -174,6 +176,12 @@ export interface Merged {
 
 const byLastSeen = (a: Finding, b: Finding) => Date.parse(a.lastSeen) - Date.parse(b.lastSeen);
 
+/** The earliest valid time of the evidence that is not in the future (ISO), or undefined. */
+function firstEvidence(e: Evidence | undefined, now: number): string | undefined {
+  const times = (Array.isArray(e?.times) ? e!.times : []).map((x) => Date.parse(x)).filter((n) => Number.isFinite(n) && n <= now);
+  return times.length ? new Date(Math.min(...times)).toISOString() : undefined;
+}
+
 /** Pure. Joins what a check found with what is stored. */
 /** `resolved`: fingerprints known to be fixed (e.g. the server freed the lock); an open one that is not found now is gone at once, not after GONE_AFTER_MS. */
 export function mergeFindings(stored: Finding[], found: FindingInput[], now: Date, resolved?: ReadonlySet<string>): Merged {
@@ -191,9 +199,10 @@ export function mergeFindings(stored: Finding[], found: FindingInput[], now: Dat
     const carry = have ? { ...(have.report ? { report: have.report } : {}), ...(have.due ? { due: have.due } : {}), ...(have.missedAt ? { missedAt: have.missedAt } : {}), ...(have.skipped ? { skipped: have.skipped } : {}), ...(have.fixFailed ? { fixFailed: have.fixFailed } : {}), ...(have.earlier ? { earlier: have.earlier } : {}), ...(have.tries !== undefined ? { tries: have.tries } : {}), ...(have.needsYou ? { needsYou: have.needsYou } : {}) } : {};
     const days = [...new Set([...(have?.days ?? []), dayOf(now)])].slice(-3);
     if (have && !have.gone) {
-      out.push({ ...input, firstSeen: have.firstSeen, lastSeen: at, count: have.count + 1, gone: false, streak: (have.streak ?? have.count) + 1, days, ...(have.quietStart ? { quietStart: true } : {}), ...(have.autoDemote ? { autoDemote: have.autoDemote } : {}), ...carry });
+      out.push({ ...input, firstSeen: have.firstSeen, ...(have.evidenceAt ? { evidenceAt: have.evidenceAt } : {}), lastSeen: at, count: have.count + 1, gone: false, streak: (have.streak ?? have.count) + 1, days, ...(have.quietStart ? { quietStart: true } : {}), ...(have.autoDemote ? { autoDemote: have.autoDemote } : {}), ...carry });
     } else {
-      const f: Finding = { ...input, firstSeen: at, lastSeen: at, count: 1, gone: false, streak: 1, days, ...carry };
+      const evidenceAt = firstEvidence(input.evidence, t);
+      const f: Finding = { ...input, firstSeen: at, ...(evidenceAt ? { evidenceAt } : {}), lastSeen: at, count: 1, gone: false, streak: 1, days, ...carry };
       fresh.push(f);
       out.push(f);
     }
@@ -267,9 +276,10 @@ const validReport = (r: unknown): r is StoryRef => {
 };
 /** The optional fields of a stored finding: a malformed one is dropped, the finding stays. */
 function tidy(f: Finding): Finding {
-  const { days, due, report, missedAt, streak, skipped, fixFailed, quietStart, earlier, tries, needsYou, autoDemote, ...rest } = f;
+  const { evidenceAt, days, due, report, missedAt, streak, skipped, fixFailed, quietStart, earlier, tries, needsYou, autoDemote, ...rest } = f;
   return {
     ...rest,
+    ...(isTime(evidenceAt) ? { evidenceAt } : {}),
     ...(Number.isInteger(streak) && streak! >= 0 ? { streak } : {}),
     ...(Array.isArray(days) && days.every((d) => typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d)) ? { days: days.slice(-3) } : {}),
     ...(isTime(due) ? { due } : {}),

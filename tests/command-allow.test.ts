@@ -411,7 +411,7 @@ describe("refusals", () => {
 });
 
 describe("the shipped flows", () => {
-  const WITH = ["implement", "fix_guard", "fix_tests", "fix_tests_1", "fix_tests_2", "fix_fixed_tests", "address_review_1", "address_review_2", "resolve_conflicts", "resolve_back", "fix_develop", "fix_back"];
+  const WITH = ["implement", "fix_guard", "fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_3", "fix_chain", "address_reliability", "fix_fixed_tests", "address_review_1", "address_review_2", "resolve_conflicts", "resolve_back", "fix_develop", "fix_back"];
   const MARKER = "REFUSED_COMMAND: <the command>";
   for (const name of ["issue-gitflow", "issue-code-daily"]) {
     it(`${name}: the code steps carry allow_commands, the reviewers and docs do not`, () => {

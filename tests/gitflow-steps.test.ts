@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseFlow } from "../src/flow/load.js";
@@ -101,6 +101,97 @@ describe("hotfix_done", () => {
   });
 });
 
+describe("tag_hotfix", () => {
+  const DAY = /^release-\d{4}-\d{2}-\d{2}$/;
+  let sha: string, before: string;
+  beforeEach(() => void ({ sha, before } = mergedHotfix()));
+  const remoteTags = () => gh.remoteGit("tag", "--list").split("\n").filter(Boolean);
+  const refuseTags = () => {
+    const hook = join(gh.remote, "hooks", "pre-receive");
+    writeFileSync(hook, '#!/bin/sh\nwhile read old new ref; do case "$ref" in refs/tags/*) echo "tags are not allowed" >&2; exit 1 ;; esac; done; exit 0\n');
+    chmodSync(hook, 0o755);
+  };
+
+  it("tags the fix with an annotated tag and keeps the name in the run folder", async () => {
+    const r = await step("tag_hotfix");
+    expect(r.exitCode, r.output).toBe(0);
+    const [name] = remoteTags();
+    expect(name).toMatch(DAY);
+    expect(r.output).toContain(`TAG: ${name}`);
+    expect(gh.remoteGit("rev-list", "-n", "1", name!).trim()).toBe(sha);
+    expect(gh.remoteGit("cat-file", "-t", `refs/tags/${name}`).trim()).toBe("tag");
+    expect(readFileSync(join(runDir, "main-tag"), "utf8").trim()).toBe(name);
+  });
+
+  it("makes no second tag when it runs again, and says the tag is already there", async () => {
+    await step("tag_hotfix");
+    const r = await step("tag_hotfix");
+    expect(r.exitCode, r.output).toBe(0);
+    expect(r.output).toMatch(/TAG: release-\d{4}-\d{2}-\d{2} \(already there\)/);
+    expect(remoteTags()).toHaveLength(1);
+  });
+
+  it("uses the next name when the name of the day is taken by another commit, and never moves the old tag", async () => {
+    // the name of the day is taken by another commit: this hotfix gets -2 and the old tag stays
+    const first = await step("tag_hotfix");
+    const [name] = remoteTags();
+    expect(first.exitCode).toBe(0);
+    gh.remoteGit("tag", "-d", name!);
+    gh.remoteGit("tag", name!, before);
+    execFileSync("git", ["tag", "-d", name!], { cwd: work, stdio: "pipe" });
+    rmSync(join(runDir, "main-tag"), { force: true });
+    const r = await step("tag_hotfix");
+    expect(r.exitCode, r.output).toBe(0);
+    expect(r.output).toContain(`TAG: ${name}-2`);
+    expect(gh.remoteGit("rev-list", "-n", "1", name!).trim()).toBe(before);
+    expect(gh.remoteGit("rev-list", "-n", "1", `${name}-2`).trim()).toBe(sha);
+  });
+
+  it("a refused push is only reported: exit 0, TAG_FAILED, no tag here or on the remote", async () => {
+    refuseTags();
+    const r = await step("tag_hotfix");
+    expect(r.exitCode, r.output).toBe(0);
+    expect(r.output).toMatch(/TAG_FAILED: GitHub refused the tag release-\d{4}-\d{2}-\d{2}: .*tags are not allowed/);
+    expect(remoteTags()).toEqual([]);
+    expect(git("tag", "--list")).toBe("");
+  });
+
+  it("replaces a local tag of an earlier visit that never reached the remote", async () => {
+    runFile("main-tag", "release-2000-01-01");
+    git("tag", "release-2000-01-01", sha);
+    const r = await step("tag_hotfix");
+    expect(r.exitCode, r.output).toBe(0);
+    const tags = remoteTags();
+    expect(tags).toHaveLength(1);
+    expect(tags[0]).toMatch(DAY);
+    expect(tags[0]).not.toBe("release-2000-01-01");
+  });
+
+  it("ignores a matching local-only tag when the remote does not have it", async () => {
+    git("tag", "release-2001-02-03", sha); // not in main-tag, never pushed
+    const r = await step("tag_hotfix");
+    expect(r.exitCode, r.output).toBe(0);
+    expect(r.output).not.toContain("already there");
+    expect(remoteTags()).toHaveLength(1);
+    expect(remoteTags()[0]).toMatch(DAY);
+  });
+
+  it("does not tag a commit that already has a tag of another kind", async () => {
+    git("tag", "v1.0", sha);
+    git("push", "-q", "origin", "v1.0");
+    const r = await step("tag_hotfix");
+    expect(r.output).toMatch(/TAG: release-/);
+    expect(remoteTags().sort()).toHaveLength(2);
+  });
+
+  it("says so and exits 0 when the fix commit is not known", async () => {
+    rmSync(join(runDir, "main-sha"));
+    const r = await step("tag_hotfix");
+    expect(r.exitCode).toBe(0);
+    expect(r.output).toContain("TAG_FAILED: the fix commit on main is not known");
+  });
+});
+
 describe("report of a hotfix", () => {
   beforeEach(() => void mergedHotfix());
   const report = (done: string, pushed = "PUSHED: main abc\nclosed #5") =>
@@ -125,6 +216,28 @@ describe("report of a hotfix", () => {
     expect(r.exitCode, r.output).toBe(0);
     expect(comment()).toContain("could not be closed — close it by hand");
     expect(r.output).not.toContain("closed #5");
+  });
+
+  it("names the release tag", async () => {
+    const r = await step("report", { outputs: [["push_main", "PUSHED: main abc\nclosed #5"], ["hotfix_done", "DEVELOP: merged"], ["tag_hotfix", "TAG: release-2026-12-04"]] });
+    expect(r.exitCode, r.output).toBe(0);
+    expect(comment()).toContain("It is tagged `release-2026-12-04`.");
+    expect(comment()).not.toContain("no release tag");
+  });
+
+  it("warns when the fix has no release tag, and does not fail", async () => {
+    const t = "TAG_FAILED: GitHub refused the tag release-2026-12-04: tags are not allowed";
+    const r = await step("report", { outputs: [["push_main", "PUSHED: main abc\nclosed #5"], ["hotfix_done", "DEVELOP: merged"], ["tag_hotfix", t]] });
+    expect(r.exitCode, r.output).toBe(0);
+    expect(comment()).toContain("has no release tag");
+    expect(comment()).toContain("tags are not allowed");
+    expect(comment()).not.toContain("It is tagged");
+  });
+
+  it("says nothing about a tag when tag_hotfix has no output (an older run)", async () => {
+    const r = await report("DEVELOP: merged");
+    expect(r.exitCode, r.output).toBe(0);
+    expect(comment()).not.toMatch(/tagged|release tag/);
   });
 
   it("fails when the report cannot be posted, and posts it when run again", async () => {

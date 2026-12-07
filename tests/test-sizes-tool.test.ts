@@ -165,6 +165,7 @@ describe("keepSizes", () => {
     expect(read("test-sizes.json").sizes).toEqual(times.sizes);
     const text = readFileSync(join(runDir, "test-times.json"), "utf8");
     expect(serverParse(text).state).toBe("available");
+    expect(serverParse(text).sizes).toEqual(times.sizes);
     expect(JSON.stringify(monitorParse(text))).toContain('"a"');
   });
 

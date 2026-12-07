@@ -216,6 +216,25 @@ describe("saving notices.json", () => {
     }
   });
 
+  it("clearTurns removes the turn notices of a run that succeeded and writes only then", () => {
+    const real = server.ctx.notices!;
+    const l = new NoticeLog({ now: () => Date.now() });
+    l.start();
+    try {
+      const before = l.answer(undefined).seq;
+      l.record([raise({ runId: "gone-run" }), raise({ runId: "other-run" })]);
+      expect(l.answer(before).notices).toHaveLength(2);
+      expect(l.clearTurns(new Map([["nobody", Date.now() + 1000]]))).toBe(true);
+      expect(l.answer(before).notices).toHaveLength(2);
+      expect(l.clearTurns(new Map([["gone-run", Date.now() + 1000]]))).toBe(true);
+      expect(l.answer(before).notices.map((x) => x.runId)).toEqual(["other-run"]);
+      expect(readFileSync(file(), "utf8")).not.toContain("gone-run");
+    } finally {
+      l.stop();
+      server.ctx.notices = real;
+    }
+  });
+
   it("prunes on a read too, so an idle server stops answering a notice older than 7 days", () => {
     const real = server.ctx.notices!;
     let t = Date.now();

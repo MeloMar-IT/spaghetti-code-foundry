@@ -17,6 +17,8 @@ useDefaultKeychain();
 // src refuses the real tool in a test run and records the call here; tests/global-setup.ts then fails the run.
 const refusals = inject("keychainRefusals");
 if (refusals) process.env.SCF_TEST_KEYCHAIN_REFUSALS = refusals;
+// No test looks at the real home folder: the home folder check of a test step gets an empty one (see tools/home-watch.mjs).
+process.env.SCF_WATCH_HOME = mkdtempSync(join(tmpdir(), "watch-home-"));
 // Keep tests away from the real ~/.claude-factory (config, hooks, learnings, locks) and notifications.
 process.env.FACTORY_HOME = mkdtempSync(join(tmpdir(), "factory-home-"));
 process.env.FACTORY_LOCK_DIR = join(process.env.FACTORY_HOME, "locks");

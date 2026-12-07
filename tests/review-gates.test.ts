@@ -70,13 +70,13 @@ describe("review_gate", () => {
 
   it("is one review per change by default, also after a [high] finding", async () => {
     const r = await review("high", "90");
-    expect(r.goto).toBe("docs");
+    expect(r.goto).toBe("risky_check");
     expect(r.output).toContain("one review per change");
   });
 
   it("with review_twice_above_risk set: no second round for a low finding on a quiet story", async () => {
     const r = await review("low", "20", { review_twice_above_risk: "50" });
-    expect(r.goto).toBe("docs");
+    expect(r.goto).toBe("risky_check");
     expect(r.output).toContain("no round 2 needed");
   });
 
@@ -88,7 +88,7 @@ describe("review_gate", () => {
 
   it("with review_twice_above_risk set: a second round for a riskier story, whatever the finding", async () => {
     expect((await review("low", "60", { review_twice_above_risk: "50" })).goto).toBeUndefined();
-    expect((await review("low", "50", { review_twice_above_risk: "50" })).goto).toBe("docs");
+    expect((await review("low", "50", { review_twice_above_risk: "50" })).goto).toBe("risky_check");
   });
 
   it("asks for the second round when the severity or the risk cannot be read (both count as the worst case)", async () => {
@@ -97,7 +97,7 @@ describe("review_gate", () => {
   });
 
   it("treats off, no, never and an empty value as one review", async () => {
-    for (const v of ["off", "no", "never", ""]) expect((await review("high", "99", { review_twice_above_risk: v })).goto, v).toBe("docs");
+    for (const v of ["off", "no", "never", ""]) expect((await review("high", "99", { review_twice_above_risk: v })).goto, v).toBe("risky_check");
   });
 });
 
