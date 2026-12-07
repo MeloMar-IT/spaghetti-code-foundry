@@ -32,6 +32,7 @@ import { dependencyCountedDone, labelCorrected, recordRepair, unreadDependencyCo
 import { checkReleaseTags, releaseTagOf, type ReleaseTagEvent } from "./release-tags.js";
 import { checkReleaseBuild,inOrder, mainBranchOf, readMain, releaseCheckEvery } from "./release-trigger.js";
 import { dockerApiProblem, dockerApiStateFile, fileDockerApiStories } from "../test-env-story.js";
+import { quarantineProblem, upkeepQuarantines } from "../quarantine.js";
 import { NO_STORY_AUTONOMY, NO_STORY_HOTFIX, checkRed, greenOf, labelNames as issueLabelNames, readBaseStop, readCommits, redBaseFacts, redComment, redFile, redLine, readRed, runBody, writeRed, stoppedOnRed, storyHeld, judgeStops, type BaseGreen, type BaseStop, type RedResult } from "../red-base.js";
 import { hotfixState } from "../engine/guards.js";
 import { botPrsSettingOf, watchBotPrs } from "../bot-prs.js";
@@ -1608,6 +1609,13 @@ export class Watcher {
       await fileDockerApiStories({ repo: this.repo, runs: this.repoRuns().filter((r) => !r.localTest), store: this.store, stateFile: dockerApiStateFile(this.d.runsDir), log: (m) => this.act(m) });
     } catch (e) {
       this.d.log(`[${this.cfg.id}] ! ${dockerApiProblem(e)}`);
+    }
+    alive();
+    // Quarantined tests: file their repair stories and end the quarantines that are over (see src/quarantine.ts).
+    try {
+      await upkeepQuarantines({ repo: this.repo, runs: this.repoRuns().filter((r) => !r.localTest), runsDir: this.d.runsDir, store: this.store, log: (m) => this.act(m) });
+    } catch (e) {
+      this.d.log(`[${this.cfg.id}] ! ${quarantineProblem(e)}`);
     }
     alive();
     // GitHub CI on develop and main (see src/ci-watch.ts). A failure never fails the check.

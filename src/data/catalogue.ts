@@ -126,6 +126,8 @@ const SERVER: CatalogueItem[] = [
   item("state", "reliability-alerts.json", "the urgent reliability alerts that were sent, so none is sent twice", VERSIONED),
   item("state", "ci-watch.json", "GitHub CI of the watched repositories and its bug stories"),
   item("state", "docker-api-stories.json", "stories made about the Docker API"),
+  item("state", "quarantine.json", "tests quarantined for failing only on a busy machine", { scope: "workspace", ...VERSIONED }),
+  tree("lock", "quarantine.json.lock", "held while the quarantined tests are changed", { scope: "workspace" }),
   item("state", "split-links.json", "links between split stories"),
   item("state", "issue-limits.json", "limits per issue", PERSONAL),
   item("essential", "refinements.json", "refinements", { ...PERSONAL, ...VERSIONED }),
