@@ -2226,6 +2226,7 @@ Every status in the app has a **?** that shows the two sentences from this table
 | waiting — a bug story goes first | A story with a bug label is repaired before other work. Nothing to do — it goes on by itself after that. |
 | waiting — reliability work goes first | A reliability target has used its error budget, so bug stories and stories of a reliability epic are built before feature stories. Nothing to do — it starts by itself when the target is back within budget, or when an admin sets an override. |
 | waiting — fewer runs at once for now | A helper lowered the number of runs at the same time for a while, because the machine is busy or a usage limit is near. Nothing to do — it starts by itself when the cap is lifted. |
+| waits for your decision | Autonomy or a policy refused an action, and the next run would be refused the same way. Make the change shown on Your turn, or archive the refused runs, and the work goes on by itself. |
 | held, reason unknown | The Foundry keeps it back, but no known reason applies: no bug story, lock, limit, cap or restart. The monitor reports it — look at the queue on the Runs page. |
 | waiting — the base branch has failing tests | The tests on the base branch fail, so this story waits. Nothing to do — it starts by itself when a new commit lands. |
 | paused — usage limit | The usage limit of the AI account is reached. Nothing to do — the Foundry tries again after the limit resets. |
@@ -3364,6 +3365,31 @@ up again only through a new request and an approval, so every step can be undone
 
 The reason follows the break-glass rules: required, at most 200 characters, no control characters and no
 credential-like text. Requests waiting for approval are kept in `autonomy.json` next to the levels.
+
+### When a refusal would happen again
+
+When autonomy refuses an action, and the next run of the same repository and flow would be refused the same way,
+the Foundry asks you once. **Your turn** shows one item, "waits for your decision" (admins only), and you are told
+once, also when several runs were refused. The item names the action, the level, the change that allows it and the
+`scf autonomy promote` command when there is one. Its button opens that repository or flow on the Autonomy page.
+You still decide: the promotion goes through the gate and the approval as above, one level at a time. The item
+cannot be dismissed.
+
+Until you decide, watchers start no new run that would be refused again. Stories show "waits for your decision"
+with a link to Your turn, and the daily release is not started (it is not reported as late). Runs of other flows go
+on.
+
+After the change, the held work starts by itself at the watcher's next check. A refused story goes on from the
+refused step, at the new level. A scheduled run starts new, and the refused one does not count as that day's run.
+
+The same happens for two kinds of policy refusal: a mandatory policy pack that cannot be used, and the enforced
+baseline rules `workspace-admin-only` and `sandbox-required` (for runs that a watcher started). The button then
+opens the refused run, and the item names the file or config key to change. Other policy refusals fail the run as
+before.
+
+To start again without a change, archive the refused runs: an archived run holds nothing. This also helps when the
+gate cannot pass because no new runs were made for some time. When the Foundry cannot tell (for example
+`autonomy.json` cannot be read), nothing is held.
 
 ### The Autonomy page
 

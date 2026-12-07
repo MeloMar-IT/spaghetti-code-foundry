@@ -293,7 +293,7 @@ async function startClaimed(flow: Flow, opts: RunOptions, config: Config, summar
   const packs = loadRunPacks(summary, config);
   const policy = runPolicy(summary, config, log, evidence, undefined, packs);
   const start = policy?.at("run.start");
-  if (start?.denied) return finish(summary, opts, config, { outcome: "failed", reason: refuseRunByPolicy({ log, evidence }, start.denied), next: null, lastOutput: "" });
+  if (start?.denied) return finish(summary, opts, config, { outcome: "failed", reason: refuseRunByPolicy({ log, evidence }, start.denied, { summary, config }), next: null, lastOutput: "" });
   if (refused) return finish(summary, opts, config, { outcome: "failed", reason: refused, next: null, lastOutput: "" });
   // plugin checks (#786) are asked here too, before the workspace is made: a stop touches no repository. No workspace exists
   // yet, so there is nothing to resume: the run ends as failed and a new run asks again.
@@ -429,6 +429,7 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   // A retry after a time limit begins here. The allowance is counted again now, over all runs of the story: two stopped runs of
   // one issue cannot both use the last retry.
   // The level is worked out again from the stores as they are now: a raise or a demotion since the stop counts.
+  delete summary.refused; // a later failure for another reason is never taken for a refusal
   const autonomy = runAutonomyOnResume(summary);
   summary.autonomy = autonomy.autonomy;
   const retry = pendingRetry(summary, from, summary.state.next);
@@ -492,7 +493,7 @@ async function drive(
   const policy = early ? early.policy : runPolicy(summary, config, log, evidence, undefined, packs);
   if (packs) {
     const start = policy?.at("run.start");
-    if (start?.denied) return finish(summary, opts, config, { outcome: "failed", reason: refuseRunByPolicy({ log, evidence }, start.denied), next: summary.state.next, lastOutput: "" });
+    if (start?.denied) return finish(summary, opts, config, { outcome: "failed", reason: refuseRunByPolicy({ log, evidence }, start.denied, { summary, config }), next: summary.state.next, lastOutput: "" });
     const ungoverned = await governanceStop(summary, opts, config, log, evidence, packs);
     if (ungoverned) return finish(summary, opts, config, { outcome: "failed", reason: ungoverned, next: summary.state.next, lastOutput: "" });
     // a resume asks the plugin checks again (#786); the run waits at the step it was at

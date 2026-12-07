@@ -966,6 +966,13 @@ export class Scheduler {
     return entries.slice(0, limit).map((e) => this.slimOfEntry(e));
   }
 
+  /** Every run that keeps a refusal by autonomy or a policy (#922), however old. */
+  refusedRuns(): SlimRun[] {
+    const i = this.idx();
+    const entries = i.ready ? i.entries() : listAllRunIds(this.o.runsDir).flatMap((e) => readIndexSlot(e.runsDir, e.id)?.entry ?? []);
+    return entries.filter((e) => e.slim.refused).map((e) => this.slimOfEntry(e));
+  }
+
   /** One run by folder name as a slim run, from the index. Before the index is ready it reads the file, as get() does. */
   slimOf(dirName: string): SlimRun | undefined {
     const i = this.idx();
