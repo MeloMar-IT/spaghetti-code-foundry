@@ -156,6 +156,16 @@ describe("release tags", () => {
     expect(tagMark("acme/app", B)).toBeUndefined();
   });
 
+  it("does not tag a commit that a hotfix run tagged", async () => {
+    writeTagState("acme/app", { firstAt: "2026-12-01T00:00:00Z", initial: A, notices: [] });
+    process.env.FAKE_GH_TAGS = JSON.stringify({ "release-2026-12-03": A });
+    await check();
+    expect(posts()).toBe(0);
+    expect(tagMark("acme/app", A)).toBe("tagged release-2026-12-03");
+    expect(readTagState("acme/app")?.initial).toBeUndefined();
+    expect(events.filter((e) => e.kind === "first" || e.kind === "tagged")).toEqual([]);
+  });
+
   it("takes over existing tags, annotated and lightweight", async () => {
     started();
     merged(pr(1, B));

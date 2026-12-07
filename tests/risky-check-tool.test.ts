@@ -1,3 +1,4 @@
+// test-budget: about 22 s on a busy machine; the cases that run the tool start real processes in temporary repositories.
 import { existsSync, mkdirSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -38,6 +39,9 @@ describe("risky-check: pure parts", () => {
 
   it.each([
     [{ late: true, status: 0 }, "timeout"],
+    // A busy machine: the deadline passed while the slot tool still waited, or just after it gave up.
+    [{ late: true, queued: true, status: null, signal: "SIGTERM" }, "no-slot"],
+    [{ late: true, queued: true, status: 75 }, "no-slot"],
     [{ error: new Error("x") }, "no-proof"],
     [{ status: null, signal: "SIGTERM" }, "timeout"],
     [{ status: 75 }, "no-slot"],

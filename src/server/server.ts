@@ -54,7 +54,7 @@ import { boardRoutes } from "./board.js";
 import { searchRoutes } from "./search.js";
 import { TurnNotifier } from "./notifier.js";
 import { FeedRecorder, feedRoutes } from "./feed.js";
-import { NoticeLog, noticesRoutes } from "./notices.js";
+import { NoticeLog, noticesRoutes, succeededRuns } from "./notices.js";
 import { ClarityRecorder, clarityRoutes } from "./clarity.js";
 import { busyRoutes } from "./api-busy.js";
 import { onboardingRoutes } from "./api-onboarding.js";
@@ -718,6 +718,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let staleTimer: NodeJS.Timeout | undefined;
   let servicesWatch: ReturnType<typeof watchServiceConfig> | undefined;
   let notices: NoticeLog | undefined;
+  let clearTimer: NodeJS.Timeout | undefined;
   let notifier: TurnNotifier | undefined;
   let metrics: MetricsPusher | undefined;
   let clarity: ClarityRecorder | undefined;
@@ -825,6 +826,15 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     notices = record;
     ctx.notices = record;
     record.start();
+    // Turn notices of a run that succeeded are removed, also when notifications are off.
+    clearTimer = setInterval(() => {
+      try {
+        if (scheduler.runIndexReady()) record.clearTurns(succeededRuns(scheduler.briefs()));
+      } catch (e) {
+        log(`notices: ${(e as Error).message}`);
+      }
+    }, 30_000);
+    clearTimer.unref();
     if (process.env.FACTORY_NO_NOTIFY !== "1") {
       notifier = new TurnNotifier(ctx, { baseUrl: localUrl(listen, opts.port), log, record: (n) => record.record(n) });
       notifier.start();
@@ -916,11 +926,13 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       servicesWatch?.stop();
       void ctx.services?.stop();
       clearInterval(auditTimer);
+      clearInterval(clearTimer);
       clearInterval(skillTimer);
       clearInterval(gapTimer);
       gapSweep?.stop();
       clearInterval(breakGlassTimer);
       clearInterval(staleTimer);
+      clearInterval(clearTimer);
       clearInterval(busyTimer);
       skillSweep.stop();
       metrics?.stop();

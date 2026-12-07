@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parse as parseYaml } from "yaml";
 import { ConfigSchema } from "../src/config.js";
-import { ownerReposEnv } from "../src/engine/repo-access.js";
+import { githubReleaseTagEnv, ownerReposEnv } from "../src/engine/repo-access.js";
 import { runFlow } from "../src/engine/runner.js";
 import { loadFlow } from "../src/flow/load.js";
 import { listBlocks } from "../src/flow/blocks.js";
@@ -269,5 +269,26 @@ describe("ownerReposEnv", () => {
   it("is empty with no owner or when the list cannot be read", () => {
     expect(ownerReposEnv(undefined, () => [{ url: "https://github.com/acme/lib" }])).toEqual({ FACTORY_OWNER_REPOS: "" });
     expect(ownerReposEnv("ann", () => { throw new Error("registry"); })).toEqual({ FACTORY_OWNER_REPOS: "" });
+  });
+});
+
+describe("githubReleaseTagEnv", () => {
+  const rec = (url: string, owner: string, release_tag?: string) => ({ url, owner, ...(release_tag ? { settings: { release_tag } } : {}) });
+  it("takes the run owner's record first, else the first record with a valid pattern", () => {
+    const list = [rec("https://github.com/acme/app", "bob", "bob-{date}"), rec("https://github.com/acme/app", "ann", "ann-{date}")];
+    expect(githubReleaseTagEnv("acme/app", "ann", () => list)).toEqual({ FACTORY_RELEASE_TAG: "ann-{date}" });
+    expect(githubReleaseTagEnv("acme/app", "cy", () => list)).toEqual({ FACTORY_RELEASE_TAG: "bob-{date}" });
+    expect(githubReleaseTagEnv("acme/app", "ann", () => [rec("https://github.com/acme/app", "ann"), rec("https://github.com/acme/app", "bob", "bob-{date}")])).toEqual({ FACTORY_RELEASE_TAG: "bob-{date}" });
+  });
+  it("ignores case and .git in the name", () => {
+    expect(githubReleaseTagEnv("Acme/App", "ann", () => [rec("https://github.com/acme/app.git", "ann", "r-{date}")])).toEqual({ FACTORY_RELEASE_TAG: "r-{date}" });
+  });
+  it("is empty for a local name, no setting, a bad pattern, no repository or an error", () => {
+    expect(githubReleaseTagEnv("local:shop", "ann", () => [rec("/work/shop", "ann", "r-{date}")])).toEqual({});
+    expect(githubReleaseTagEnv("acme/app", "ann", () => [rec("https://github.com/acme/app", "ann")])).toEqual({});
+    expect(githubReleaseTagEnv("acme/app", "ann", () => [rec("https://github.com/acme/app", "ann", "v{n}.0.0")])).toEqual({});
+    expect(githubReleaseTagEnv("acme/other", "ann", () => [rec("https://github.com/acme/app", "ann", "r-{date}")])).toEqual({});
+    expect(githubReleaseTagEnv(undefined, "ann", () => [rec("https://github.com/acme/app", "ann", "r-{date}")])).toEqual({});
+    expect(githubReleaseTagEnv("acme/app", "ann", () => { throw new Error("registry"); })).toEqual({});
   });
 });
