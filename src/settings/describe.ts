@@ -249,6 +249,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "monitor.abnormal_output.within_hours": M("Abnormal output window (hours)", "The time in which step visits are counted."),
   "monitor.enabled": M("Monitor on", "Whether the monitor checks the Foundry; off is risky: self-repair, SLO checks and CI watching stop, Your turn tells you at once and Health turns red after 2 hours."),
   "monitor.report_to_own": M("Bug stories to the own repository", "Without a repository for bug stories, write them to the Foundry's own connected repository; set when the built-in monitor is edited."),
+  "monitor.gap_epic": M("Epic for gap stories", "The issue number of the epic that stories for the gaps of a postmortem are part of; without it they have no epic line."),
   "monitor.report_to": M("Repository for bug stories", "The repository where the monitor writes bug stories; without it findings are only shown."),
   "monitor.report_limits.per_day": M("Bug stories per day", "The most new bug stories the monitor writes in one day."),
   "monitor.report_limits.per_check": M("Bug stories per check", "The most new bug stories the monitor writes in one check."),
@@ -360,7 +361,7 @@ export const ITEM_SETTINGS: Record<string, ItemSettingText> = {
     fields: {
       ...on("watcher-form.js", ["id", "enabled", "source", "flow", "github_repo", "label", "every", "max_per_tick", "vars", "task", "branch", "exclude_labels", "at", "timezone", "owner", "release_build"]),
       ...on("watcher-options.js", [
-        "priority_labels", "status_labels.working", "status_labels.done", "status_labels.needs_info", "status_labels.waiting", "status_labels.failed",
+        "priority_labels", "status_labels.working", "status_labels.done", "status_labels.needs_info", "status_labels.waiting", "status_labels.failed", "status_labels.queued",
         "wait_for_dependencies", "dependency_done_labels", "precheck_flow", "auto_defaults", "remove_on_done", "comment_on_failure", "status_comment",
         "pause_while_pr_open", "one_at_a_time", "reference_repos", "reference_private_ok",
       ]),

@@ -169,6 +169,7 @@ describe("next-step records, one per kind", () => {
     ["dependency", { ...data, blockers: [{ issue: 3 }] }, "Another story", "Nothing — it continues by itself", ISSUE],
     ["one_at_a_time", { ...data, blockingRun: "r0" }, "Another story", "Nothing — it continues by itself", "#/runs/r0"],
     ["bug_first", data, "Another story", "Nothing — it continues by itself", ISSUE],
+    ["budget_first", data, "Another story", "Nothing — it continues by itself", ISSUE],
     ["area_lock", { areaWait: { runId: "r0", areas: "src" } }, "Another story", "Nothing — it continues by itself", "#/runs/r0"],
     ["usage_limit", data, "A time limit", "Nothing — it continues by itself", ISSUE],
     ["daily_budget", data, "A time limit", "Nothing — it continues by itself", ISSUE],
@@ -386,7 +387,7 @@ describe("next-step records, one per kind", () => {
   });
 
   it("has a kind in the table for every kind", () => {
-    expect(new Set(cases.map((c) => c[0])).size).toBe(33);
+    expect(new Set(cases.map((c) => c[0])).size).toBe(34);
   });
 
   it("words a late schedule run by its reason", () => {
@@ -740,7 +741,7 @@ describe("runNextStep: a story waiting for another story", () => {
 
 describe("a run the Foundry stopped for an update or a restart", () => {
   const stopped = run({ status: "cancelled", reason: RESTART_INTERRUPTED, totalCostUsd: 1.5 });
-  const labels = { working: "factory:working", done: "factory:done", needsInfo: "factory:needs-info", waiting: "factory:waiting", failed: "factory:failed" } as Parameters<typeof labelLies>[3];
+  const labels = { working: "factory:working", done: "factory:done", needsInfo: "factory:needs-info", waiting: "factory:waiting-approval", failed: "factory:failed", queued: "factory:waiting" } as Parameters<typeof labelLies>[3];
 
   it("says so, and that it goes on after the restart when it is watched", () => {
     const n = runNextStep(stopped, watched);
@@ -754,8 +755,9 @@ describe("a run the Foundry stopped for an update or a restart", () => {
     expect(runNextStep(stopped, { ...watched, retired: true })).toMatchObject({ why: "The run was cancelled", status: "cancelled" });
   });
 
-  it("keeps the working label, and the watcher's log line says why it ended", () => {
-    expect(labelLies(labels.working, false, stopped, labels)).toBeUndefined();
+  it("gets the queued label, and the watcher's log line says why it ended", () => {
+    expect(labelLies(labels.queued, undefined, stopped, labels)).toBeUndefined();
+    expect(labelLies(labels.working, undefined, stopped, labels)).toMatchObject({ run: "cancelled" });
     expect(finishedLine(7, stopped, labels.working, "x: y")).toBe("#7 → stopped for an update or a restart; it goes on after the restart · $1.500 · label → factory:working");
     expect(finishedLine(7, run({ status: "failed", totalCostUsd: 0 }), undefined, "x: y")).toBe("#7 → failed (x: y) · $0.000 · label → none");
     expect(finishedLine(7, run({ status: "succeeded", totalCostUsd: 0 }), "factory:done")).toBe("#7 → succeeded · $0.000 · label → factory:done");

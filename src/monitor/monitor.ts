@@ -480,7 +480,7 @@ export class Monitor {
     // A wished check makes its one story and nothing else.
     if (!wish) {
       await checkPostmortems({
-        now: start, load: (dir) => this.d.scheduler.get(dir), findings, target: config.report_to, sources: this.d.incidents ?? {},
+        now: start, load: (dir) => this.d.scheduler.get(dir), findings, target: config.report_to, epic: config.gap_epic, sources: this.d.incidents ?? {},
         log: (l) => this.d.log(`[${this.cfg.id}] ${l}`), act: (m) => this.act(m),
       });
     }

@@ -14,7 +14,7 @@ import { ownerRepo, when } from "./detectors.js";
 import type { Finding } from "./findings.js";
 import type { RepairEntry } from "./repair-log.js";
 
-export const INCIDENT_KINDS = ["self-update", "red-branch", "release", "failed-runs", "watchdog-restart"] as const;
+export const INCIDENT_KINDS = ["self-update", "red-branch", "release", "failed-runs", "watchdog-restart", "budget"] as const;
 export type IncidentKind = (typeof INCIDENT_KINDS)[number];
 export const FAILED_RUNS_IN_A_ROW = 3;
 export const RED_FOR_MS = 3_600_000;
@@ -30,7 +30,7 @@ const RED = ["failure", "timed_out", "startup_failure"];
 
 export interface IncidentEvidence {
   runs?: string[]; workflowRuns?: number[]; times?: string[]; findings?: string[];
-  steps?: string[]; commit?: string; branch?: string; workflow?: string; trigger?: "rollback" | "tries";
+  steps?: string[]; targets?: string[]; commit?: string; branch?: string; workflow?: string; trigger?: "rollback" | "tries";
 }
 export interface Incident {
   id: string; kind: IncidentKind; repo?: string; subject: string; key: string; endKey?: string;
@@ -55,6 +55,27 @@ export interface PostmortemRef {
   attempt?: { repo: string; at: string; pages: number };
   /** When filing the issue was tried last without success. */
   triedAt?: string;
+  /** The gaps the incident shows, each with its story (gap-stories.ts). */
+  gaps?: GapRef[];
+  /** The file and the issue list every gap with its story. */
+  gapsListed?: true;
+  /** When the work on the gaps failed last. */
+  gapsTriedAt?: string;
+}
+export const GAP_KINDS = ["detector", "chain-test", "retry"] as const;
+export type GapKind = (typeof GAP_KINDS)[number];
+export interface GapRef {
+  kind: GapKind;
+  /** The story, when there is one: filed for this gap, or an open one that already covers it. */
+  repo?: string;
+  issue?: number;
+  url?: string;
+  /** An open story that was there already covers the gap: no story was filed. */
+  covered?: true;
+  /** The story has no build label: the owner decides (Your turn). */
+  held?: true;
+  /** A story may have been made: it is searched for before another is made. */
+  attempt?: true;
 }
 /** How far the runs of one release workflow have been read. */
 export interface WorkflowProgress {
@@ -93,7 +114,11 @@ export interface IncidentInput {
   repairs?: RepairEntry[];
   release?: { repo: string; workflows: { file: string; runs: CiRun[]; ok: { id: number; at: string }[] }[] };
   selfRepo?: string;
+  /** The repositories whose error budget is spent (#1134). Undefined: not known, so no budget incident ends. */
+  budgets?: BudgetSpent[];
 }
+/** A repository whose error budget is spent: since when (the start of this budget period) and each spent target with its budget, in words. */
+export interface BudgetSpent { repo: string; since: string; spent: string[] }
 
 const iso = (ms: number) => new Date(ms).toISOString();
 const clean = (t: string) => safeSentence(redactText(t), 100);
@@ -141,6 +166,8 @@ export function cleanEvidence(v: unknown): IncidentEvidence {
   if (findings) out.findings = findings;
   const steps = strings(v.steps);
   if (steps) out.steps = steps;
+  const targets = strings(v.targets);
+  if (targets) out.targets = targets;
   const commit = text(v.commit);
   if (commit !== undefined) out.commit = commit;
   const branch = text(v.branch);
@@ -151,6 +178,26 @@ export function cleanEvidence(v: unknown): IncidentEvidence {
   return out;
 }
 
+const cleanGaps = (v: unknown): GapRef[] | undefined => {
+  if (!Array.isArray(v)) return undefined;
+  const out = v.flatMap((g): GapRef[] => {
+    if (!isObject(g) || !(GAP_KINDS as readonly unknown[]).includes(g.kind)) return [];
+    const issue = int(g.issue);
+    const repo = text(g.repo);
+    const url = text(g.url);
+    const ok = issue !== undefined && issue > 0 && repo !== undefined;
+    return [{
+      kind: g.kind as GapKind,
+      ...(ok ? { repo, issue } : {}),
+      ...(ok && url !== undefined ? { url } : {}),
+      ...(ok && g.covered === true ? { covered: true as const } : {}),
+      ...(ok && g.held === true ? { held: true as const } : {}),
+      ...(g.attempt === true ? { attempt: true as const } : {}),
+    }];
+  }).slice(0, GAP_KINDS.length);
+  return out.length ? out : undefined;
+};
+
 const cleanPostmortem = (v: unknown): PostmortemRef | undefined => {
   if (!isObject(v) || typeof v.file !== "string" || !isTime(v.at)) return undefined;
   const repo = text(v.repo);
@@ -159,6 +206,7 @@ const cleanPostmortem = (v: unknown): PostmortemRef | undefined => {
   const a = isObject(v.attempt) ? v.attempt : undefined;
   const pages = int(a?.pages);
   const attempt = a && typeof a.repo === "string" && isTime(a.at) && pages !== undefined && pages >= 1 ? { repo: a.repo, at: a.at, pages } : undefined;
+  const gaps = cleanGaps(v.gaps);
   return {
     file: v.file, at: v.at,
     ...(repo !== undefined ? { repo } : {}),
@@ -166,6 +214,9 @@ const cleanPostmortem = (v: unknown): PostmortemRef | undefined => {
     ...(url !== undefined ? { url } : {}),
     ...(attempt ? { attempt } : {}),
     ...(isTime(v.triedAt) ? { triedAt: v.triedAt } : {}),
+    ...(gaps ? { gaps } : {}),
+    ...(v.gapsListed === true ? { gapsListed: true as const } : {}),
+    ...(isTime(v.gapsTriedAt) ? { gapsTriedAt: v.gapsTriedAt } : {}),
   };
 };
 
@@ -382,6 +433,22 @@ export function watchdogIncidents(repairs: RepairEntry[] | undefined, now: Date)
   };
 }
 
+/** A Reliability 2 target that has used its error budget is an incident (#1134). One record for each budget period: the period is from the budget being spent until it is back. */
+export function budgetIncidents(budgets: BudgetSpent[] | undefined): KindResult | undefined {
+  if (!budgets) return undefined;
+  const signals: Signal[] = [];
+  for (const b of budgets) {
+    if (!isTime(b.since)) continue;
+    const subject = b.repo.toLowerCase();
+    signals.push({
+      kind: "budget", subject, key: `${subject}|${b.since}`, start: b.since, repo: b.repo,
+      summary: `${clean(b.repo)} used up the error budget of a reliability target.`,
+      evidence: { times: [b.since], targets: b.spent.map((t) => safeSentence(redactText(t), 200)) },
+    });
+  }
+  return { kind: "budget", signals, presence: true };
+}
+
 export function detectIncidents(i: IncidentInput): KindResult[] {
   return [
     selfUpdateIncidents(i.update, i.findings, i.selfRepo),
@@ -389,6 +456,7 @@ export function detectIncidents(i: IncidentInput): KindResult[] {
     i.release ? releaseIncidents(i.release) : undefined,
     failedRunIncidents(i.briefs, i.now, i.stepOf),
     watchdogIncidents(i.repairs, i.now),
+    budgetIncidents(i.budgets),
   ].filter((r): r is KindResult => !!r);
 }
 
@@ -487,6 +555,7 @@ export function incidentLines(i: Incident): string[] {
     e.workflowRuns?.length ? `GitHub runs: ${e.workflowRuns.join(", ")}` : "",
     e.times?.length ? `times: ${e.times.join(", ")}` : "",
     e.findings?.length ? `findings: ${e.findings.join(", ")}` : "",
+    e.targets?.length ? `targets: ${e.targets.join("; ")}` : "",
   ].filter(Boolean);
   return [
     `${i.id}  ${i.kind}  ${i.repo ?? "the Foundry"}  ${i.start} → ${i.end ?? "open"}`,

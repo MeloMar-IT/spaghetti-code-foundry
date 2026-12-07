@@ -231,6 +231,13 @@ export class Scheduler {
   private unsavedResumes = new Map<string, QueuedJob>();
 
   private runIndex?: RunIndex;
+  private startListeners = new Set<(runId: string) => void>();
+
+  /** `fn` is called when a job starts, before the run emits anything. Returns an unsubscribe function. */
+  onStarted(fn: (runId: string) => void): () => void {
+    this.startListeners.add(fn);
+    return () => void this.startListeners.delete(fn);
+  }
 
   constructor(private o: SchedulerOptions) {
     this.readQueue();
@@ -1583,6 +1590,13 @@ export class Scheduler {
     };
     this.pendingListeners.delete(q.runId);
     this.active.set(q.runId, a);
+    for (const fn of [...this.startListeners]) {
+      try {
+        fn(q.runId);
+      } catch {
+        // a listener never breaks the queue
+      }
+    }
     const emit = (e: RunEvent) => a.listeners.forEach((l) => l(e));
     const common = {
       runsDir: this.o.runsDir,

@@ -1075,6 +1075,7 @@ You can ask Claude Code or Codex to make a change while you watch. The same chan
 - **Your turn (Admin view):** below Today, the admin page lists the same items as [Your turn](#your-turn), with their buttons. A change is shown once: when Your turn has it, the Today cards leave it out.
 - **Share the metrics of your runs:** the first item on Today in every view (Simple, Advanced and Admin) while you have not answered. It is removed once you choose **Share** or **Don't share**. See **Share the metrics of your runs** in the sign-in and account part of chapter 1, and **Account settings** in the account menu.
 - **Since you last looked, Problems and Metrics (Admin view):** below Your turn. **Problems** lists the problems of the Foundry that Your turn does not already show. **Metrics** is closed until you open it; **All metrics** goes to the Dashboard (**Administration → Dashboard**).
+- **GitHub CI (Admin view):** above Version, a block **GitHub CI** shows a red mark for every GitHub repository that has a red workflow on its develop or main branch. A failed release workflow on main counts like any other workflow. Each line names the repository (a link to its page), the workflow, the branch, since when it fails and, when there is one, the bug-fix change. It shows what the Foundry last read (every 15 minutes at most); the page never asks GitHub. When nothing is red the block is not shown. Users do not see it.
 - **Version (Admin view):** below Problems, a block **Version** shows the running version and what the self-update does, read-only. Its lines: **Running** (the short commit, its date and the package version); **Last update** ("Updated from 149719b to 3800cec on 27 Nov, 23:15", or "No update was installed yet"); whether main has a newer commit ("A newer version is waiting: 9581b4d (28 Nov, 12:49)" or "This is the newest version"); and, while an update is in progress, its stage: "Being built and tested since 12:54" (with the test files done, when known), "Tested; installed when the active runs are done" (with the runs it waits for, linked), "Tests failed (try 1 of 3); next try at 14:20", or "Restarting". With self-update off or unable to update, the block gives the reason in plain words. It shows no paths or secrets, and it refreshes with the page. Users do not see it. with nothing yet, Today says "Nothing here yet. Start work to begin." and offers **Start work** and **My repositories**. **+ New change** in the top bar does the same as **Start work**.
 - **Users** see only their own work: no cost, model, health or other accounts.
 
@@ -1739,7 +1740,8 @@ in a service account's scope).
 - The answer is `{ "seq": 57, "notices": [{ "seq": 57, "kind": "turn", "at": "2026-11-13T10:02:11.000Z", "title": "…", "text": "…", "key": "…", "runId": "…", "link": "https://…/#/your-turn" }] }`.
   A notice has no `key`, `runId` or `link` when it has none.
 - `kind` — `turn` (a Your turn item is new or changed; the text is the one the Mac shows for that item),
-  `done` (a run succeeded; only when "Also notify when a run succeeds" is on) or `summary` (the daily summary).
+  `done` (a run succeeded; only when "Also notify when a run succeeds" is on), `summary` (the daily summary) or
+  `budget` (a repository's error budget is spent; see "The error budget changes what is built first").
   `key` is the item's opaque key, as `GET /api/your-turn/mine` shows it.
 - `link` — the public address (**Public address** in Settings, see Network) when it is set, otherwise
   this Mac's address.
@@ -2209,6 +2211,7 @@ Every status in the app has a **?** that shows the two sentences from this table
 | waiting for develop | Another run is merging into `develop` and testing it, and only one run does that at a time. It shows who holds the turn and since when. Nothing to do — it goes on when that run has pushed `develop` or given up its turn. |
 | waiting for another run in the same code | Another run is changing the same part of the code. Nothing to do — it goes on when that run is finished. |
 | waiting — a bug story goes first | A story with a bug label is repaired before other work. Nothing to do — it goes on by itself after that. |
+| waiting — reliability work goes first | A reliability target has used its error budget, so bug stories and stories of a reliability epic are built before feature stories. Nothing to do — it starts by itself when the target is back within budget, or when an admin sets an override. |
 | waiting — fewer runs at once for now | A helper lowered the number of runs at the same time for a while, because the machine is busy or a usage limit is near. Nothing to do — it starts by itself when the cap is lifted. |
 | held, reason unknown | The Foundry keeps it back, but no known reason applies: no bug story, lock, limit, cap or restart. The monitor reports it — look at the queue on the Runs page. |
 | waiting — the base branch has failing tests | The tests on the base branch fail, so this story waits. Nothing to do — it starts by itself when a new commit lands. |
@@ -4133,7 +4136,7 @@ or is wrong with its bug stories, and lists the findings and the mutes (see
 The monitor also notices serious faults in the Foundry and writes each one down as an **incident**, so
 none is forgotten. Each check reads the sources again. An incident is recorded once, when its
 condition holds, and a later check that sees the same fault again does not add a second record. Two
-separate faults of the same kind make two records. The five kinds:
+separate faults of the same kind make two records. The six kinds:
 
 | Kind | Recorded when | Ends when |
 |---|---|---|
@@ -4142,6 +4145,7 @@ separate faults of the same kind make two records. The five kinds:
 | `release` | a run of the release workflows (`publish.yml`, `release-note.yml`) fails | the next successful run of that workflow |
 | `failed-runs` | three runs in a row of one repository fail | a run of that repository succeeds |
 | `watchdog-restart` | the watchdog restarts the server | at once: the record has its end time from the start |
+| `budget` | a repository's reliability target has used its error budget (see "The error budget changes what is built first") | the budget is back |
 
 Cancelled, stopped and interrupted runs neither count as failures nor end a streak. A record has a
 kind, the repository (or none for the Foundry itself), the start time, the end time once known, a
@@ -4189,6 +4193,44 @@ never written up again. The files are listed in the data catalogue.
 
 Each check writes at most three postmortems. The file is written first, so a crash leaves a file that
 the next check finds, not a second one.
+
+#### Stories for the gaps of an incident
+
+Each postmortem is turned into fixes without your asking. Once the postmortem issue is filed, the
+monitor proposes one story for each gap the incident shows. A gap is one of three kinds: a missing
+**detector**, a missing **test of the real chain**, or a missing **retry**. Which of the three an
+incident shows comes from a fixed list per kind of incident, not from an agent. The story text is fixed
+too and holds no value of the record.
+
+- **Already covered:** before a story is made, the open stories with the label `postmortem-gap` are
+  searched for the hidden marker of that gap (one marker for each kind of incident and kind of gap). An
+  open story that has it covers the gap: it is linked and no new story is made. Only stories the Foundry
+  made carry the marker; a story you wrote by hand is not recognised.
+- **New story:** it is filed in the same repository as the postmortem, with the labels `enhancement` and
+  `postmortem-gap`. If the autonomy level of the repository and its flow lets a story push (`delivery-handoff`),
+  it also gets the build label of the repository's issue watcher, and, when `monitor.gap_epic` is set, the
+  line `**Epic:** #<number>`, so it is part of the Reliability epic.
+- **Below that level:** the story still gets the labels above, but no build label and no epic line, and
+  **Your turn** shows it as "waiting for you — a story for a gap". Add the build label yourself to have it
+  built, or raise the autonomy level. The item stays until you press Dismiss.
+- **The list:** the postmortem file gets a `## Gaps` section and the postmortem issue is edited to match.
+  Each gap is listed with its story number.
+
+A marker is saved before a story is made, so a crash or a restart never leads to a duplicate: the next
+check finds the story by its marker and takes it up. If GitHub cannot be reached, the gaps stay pending
+and are tried again at the next check. At most one postmortem gets its stories in each check.
+
+The weekly reliability report has a section for the incidents. It lists each incident that began in the last 7 days,
+newest first: the kind, the repository, the time (and "still open" while it lasts), a link to the postmortem issue, and
+under it each gap with its story and the state of the story (open, closed, covered by an open story, waiting for you, or
+not filed yet). A week without incidents says "No incidents this week." in one line. Incidents from before the week are
+left out. At most 20 are listed; the rest are counted. A postmortem whose issue is not filed yet shows "postmortem
+written, issue not filed yet". Budget incidents get the gaps "detector" and "chain test".
+
+```yaml
+monitor:
+  gap_epic: 1038   # the epic issue in report_to; leave it out for no epic line
+```
 
 #### Bug stories from the monitor
 
@@ -4430,7 +4472,8 @@ in GitHub:
 
 | Label (default name) | Meaning |
 |---|---|
-| `factory:working` | Working — nothing to do, it continues by itself |
+| `factory:working` | Working — nothing to do, it continues by itself. Set only while the run is really active |
+| `factory:waiting` | Waiting for its turn — nothing to do. The run is queued, or waits for a slot, a dependency, a lock or a limit. It changes to `factory:working` when the run starts. Set with `status_labels.queued` (older configs without it get this default) |
 | `factory:needs-info` | Waiting for you — questions: reply on the issue, or reply `/defaults` |
 | `factory:waiting-approval` | Waiting for you — approval: reply `/approve` or `/reject` on the issue |
 | `factory:done` | Done — nothing to do |
@@ -4444,9 +4487,12 @@ Each watcher's card on the **Watchers** page lists the labelled issues it is *no
 right now under **What happens next**, with the same lines as the **Dashboard**. A watcher error is
 a line too; the raw error is under **Error details**.
 
-Every check also compares the label with the newest run and fixes what is safe to fix: a run that
-is working (for example approved or resumed on its page) gets `factory:working`, and a label that
-does not match the run (say `factory:failed` while the run waits for approval) is corrected. A
+Every check also compares the label with the job and the newest run and fixes what is safe to fix:
+a run that is active (for example approved or resumed on its page) gets `factory:working`; a run
+that is queued, or waits for its turn, a dependency, a lock or a limit, gets `factory:waiting`, never
+`factory:working`; and a label that does not match (say `factory:failed` while the run waits for
+approval, or `factory:working` on a queued issue) is corrected. Each correction is an automatic
+repair (`correct-labels`, see [Self-repair](#13-self-repair-for-admins)). A
 `factory:done` label is left alone, and an issue without a status label starts over. If you close
 an issue on GitHub while its run is still working or waits for approval, nothing is changed; the
 watcher says so (see [Why is nothing happening?](#why-is-nothing-happening)) and you decide
@@ -4458,10 +4504,11 @@ The labels follow the end of a run whoever drives it: the service, the interface
 The needs-info and waiting labels stay only while the Foundry really waits for you. Once you have
 answered the questions and the issue waits for something else (another story, the release pull
 request, the budget, the limit of new stories per check or a story that is running), the label is
-removed at the next check, so the issue looks like every other story that waits. When the release
-pull request holds it, the thing to do (merge it) is on that pull request. A run that asked, was
-answered and cannot continue yet shows `factory:working`. The label comes back only for new,
-unanswered questions. A waiting label on an issue that has no run, or next to another status label, is not changed; the
+replaced at the next check by `factory:waiting`, so the issue looks like every other story that
+waits for its turn. When the release pull request holds it, the thing to do (merge it) is on that
+pull request. A run that is answered and starts again shows `factory:working` once it runs, and
+`factory:waiting` while it is queued. The needs-info label comes back only for new, unanswered
+questions. A waiting label on an issue that has no run, or next to another status label, is not changed; the
 issue is listed under **Needs you** on **Today** as waiting for you. Remove the label to start it.
 
 **Something to do.** A question that needs something only you can do keeps the needs-info label, and `/defaults` does not answer it. The story waits with no run, no cost and no comment until someone answers on the issue, or the file the question names is on the develop branch (the default branch without gitflow). The Foundry checks for that file at each check: when it is there, it posts one note ("Nothing needed from you — …, so the Foundry goes on.") and resumes the story. It does this at most twice for one issue; after that the story waits for a person. A file path that is not a plain repository path is not checked. While every open question waits for a file, an answer that only takes the recommendation ("Go with the recommendation." or `/defaults`, with nothing else) does not resume the story: the run would only ask again. The story keeps waiting for the file, and the Your turn item says that going with the recommendation cannot do it. Any other answer, or an answer to a question that is not an owner action, resumes it as usual.
@@ -5368,6 +5415,7 @@ flowchart LR
   checkout, the run also records that pass in the data folder, so that [self-update](#self-update) can skip its own test run on the same code.
 - **The time limit of the daily checks.** The full tests and build of `release-daily` and `daily-pr` may work for `verify_timeout_min` minutes (flow variable, 1 to 720, default `180`). The wait for a test slot does not count: the limit starts when the tests start, and the build gets the time that is left. A check never fails just for waiting. `release-daily` waits up to 90 minutes for a slot by default (`FACTORY_TEST_SLOT_WAIT_SEC`, `5400`) and never runs its tests without one; if none comes free, the check is postponed to the next daily run. The wait does not count against the time limit, and the wait is capped at 6 hours in all. When the limit runs out, the processes are stopped, the run still succeeds, and the pull request is a draft with the line `⏱ **Checks did not finish in time** — the time limit of … (verify_timeout_min) ran out before …`. A time-out writes no `tested-v2/` record, so [self-update](#self-update) runs its tests again. Set another limit in the watcher's `vars` (see the watcher examples in [6. Automate with watchers](#6-automate-with-watchers)). The server environment variable `FACTORY_CHECK_LIMIT_SEC` (1 to 43200 seconds) replaces the limit of these checks; a value that is not a whole number is ignored with a message.
 - **Reuse of test results.** `release-daily` skips the full tests when this exact code already passed them in a story run or in an earlier daily check: the same clean tree and the same test command. The log and the checks then say `not run again: this exact code already passed these tests (run <id>, <time>)`. The build still runs. The reused result is still passed on: the run writes the release record in the data folder for this tree, naming the run that tested it, so [self-update](#self-update) can skip its own tests. A story result written before this change is reused but not passed on. Set the flow variable `reuse_test_results` to `no` to run the tests every day. `daily-pr` always runs its tests. [Self-update](#self-update) still runs its own tests unless the daily check recorded them, as described there.
+- **The release gate.** Right after it sees that `develop` is ahead of `main`, and before the tests, `release-daily` (the daily run and a run you start by hand) checks two things on the `develop` commit it would release: (1) the Foundry's own test result, that is the [red base](#a-red-base-branch) record, when it is red for exactly this commit; (2) the newest completed GitHub CI run of every workflow on `develop`. `failure`, `timed_out` and `startup_failure` are red. `cancelled`, `skipped`, `neutral` and runs that are still going are not. A repository with no completed CI run, and a local project, skip the CI check. If CI cannot be read (a GitHub error), the release is held too, and the output says so. When a check is red the release is **held**: no pull request is opened, an open release pull request gets a "Release held" comment and becomes a draft, nothing is merged into `main`, and no test slot is used. The run output and the comment name each red check ("Tests on develop", "CI on develop") with a link: the fix story or the commit for tests, the Actions run for CI. A held run still ends as succeeded, and the next daily run looks again. The Foundry files **one fix story per red check and red commit** with the build label of the repository's issues watcher, and never a second one for the same commit (it looks for the story's marker among all issues, open and closed). For tests it uses the red base fix story, so the watcher adopts it. It logs one `release-held` line in the [repair log](#13-self-repair-for-admins) per red check and commit. The label comes from the flow variable `trigger_label`, which the schedule watcher fills in from the issues watcher of the same repository. Start `release-daily` by hand with `--var trigger_label=<your build label>` to get a story too; without it, the release is still held but no story is filed, and the output says so. A green `develop` releases exactly as before.
 - **Update rehearsal before the release (optional).** Set the flow variable `rehearsal_cmd` (for example `npm ci && npm run test:large`) and `release-daily` runs it after the checks pass and before the release pull request. It takes a test slot, like the tests, and stops at the same time limit (`verify_timeout_min`). If it fails, the release stops: the run output names the failing scenarios, no pull request is opened or made ready, and an open release pull request becomes a draft (GitHub repositories). The next daily run tries again. If no test slot comes free, the release is postponed to the next daily run, as for the tests. Empty (the default) or `off`: no rehearsal, and the release runs as before.
 - `develop` is created from `main` the first time, and kept up to date with `main` (for example
   after a hotfix) before new work starts. `develop` must not be in *Protected branches*
@@ -6768,6 +6816,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/run-filters` | yes | yes | summary | the repositories and flows of the runs you can see, for the filter menus |
 | `GET /api/outcomes` | yes | yes | summary | the outcome measures of the runs you can see over the last `days` (1 to 90, default 30), with optional `repo` and `flow`, and for an admin `model` (`agent:provider:model`) and `policy` (`id@version`); a user sees no cost, no returning users and no model or policy values |
 | `GET /api/reliability` | yes | no | admin | the reliability targets over 7 and 30 days: for each of stories done without help, release installed in time, develop and main not red, fault found in time and the server answering, its objective, its value, the good and bad events (or minutes), the error budget (allowed, used, left) and whether it is met, with the definition and what is left out; read-only |
+| `POST /api/reliability/override` | yes | no | admin | an admin sets the error budget override of one repository: `repo` (owner/name) and `hours` (0 to 168; 0 clears it); for that time the normal order of stories holds although a reliability target has used its error budget; one `budget-override` audit line says who, which repository and until when |
 | `GET /api/test-times` | yes | yes | summary | the slowest test files of the last 7 days per repository of the runs you can see: the median and latest time of each file from the runs' `test-times.json`, and whether it got slower (latest more than 2 × the median, from at least 3 runs); the 10 slowest files and every other file that got slower |
 | `GET /api/autonomy` | yes | no | secret | the autonomy level of every repository and flow and its promotion gate: whether it has earned the next level, with the checks evidence completeness, eval pass rate, policy conformance, operational SLOs and approval (pending), any waiting promotion request with its token, who asked and who may approve it, the level of the newest run, and the accountable owner; read-only, changes nothing |
 | `GET /api/autonomy/history` | yes | no | secret | the changes of the autonomy levels, newest first: every audit line whose action starts with `autonomy-` (at most 500, with `more` when older ones exist); `?target=repos:<id>` or `?target=flows:<name>` reads one component; read-only |
@@ -6800,7 +6849,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/search` | yes | yes | summary | find runs, repositories, refinement sessions and flows by text or id (a user: their own and the flows they can start; an admin: all accounts and the board's issues) |
 | `GET /api/since` | yes | no | summary | what changed since a time |
 | `GET /api/feed` | yes | yes | summary | what changed since `since` (the `seq` of your last answer): `{ seq, changes: [{ kind, id, at }] }` with the kinds `turn` (a Your turn item), `run`, `repo` and `change` (a change request), never any detail; `wait` (0 to 30 seconds) holds the call until a change you may read is recorded; `reset: true` when `since` is missing or older than what is kept (changes younger than 24 hours and the newest 10,000 are kept, within a hard cap of 20,000); only what you may read, and a service account only the kinds whose read route is in its scope; read the details through their own routes |
-| `GET /api/notices` | yes | no | inbox | the notices the Mac shows, for programs: `{ seq, notices: [{ seq, kind, at, title, text, key, runId, link }] }` after `since` (the `seq` of your last answer); one notice per Your turn item (`turn`), per run that succeeded (`done`, when success notices are on) and per daily summary (`summary`), with the text the Mac shows and a link that uses the public address when it is set; `wait` (0 to 30 seconds) holds the call until a notice is recorded; `reset: true` when `since` is missing or older than what is kept (7 days); known secret values are redacted; admin only, or a service account whose scope has `GET notices` or `class:inbox`; refused (403) to a service account while a repository is closed to service accounts |
+| `GET /api/notices` | yes | no | inbox | the notices the Mac shows, for programs: `{ seq, notices: [{ seq, kind, at, title, text, key, runId, link }] }` after `since` (the `seq` of your last answer); one notice per Your turn item (`turn`), per run that succeeded (`done`, when success notices are on) per daily summary (`summary`) and each time a repository's error budget is spent (`budget`), with the text the Mac shows and a link that uses the public address when it is set; `wait` (0 to 30 seconds) holds the call until a notice is recorded; `reset: true` when `since` is missing or older than what is kept (7 days); known secret values are redacted; admin only, or a service account whose scope has `GET notices` or `class:inbox`; refused (403) to a service account while a repository is closed to service accounts |
 | `GET /api/your-turn` | yes | no | inbox | what waits for you |
 | `POST /api/your-turn/dismiss` | yes | no | inbox | dismiss an item |
 | `POST /api/your-turn/restore` | yes | no | inbox | restore dismissed items; with `{ "key": "…" }` only that item |
@@ -9395,7 +9444,40 @@ makes an incident for a red branch only after an hour.
   within its limit, a fault with no time of evidence). The Table view has the definition of each target.
 - **The first evidence of a fault** is the earliest time the monitor noted when it first saw the fault. Faults seen before this
   version have no such time and are not counted.
-- **Read-only.** The card reads `GET /api/reliability` and changes nothing.
+- **Read-only.** The card reads `GET /api/reliability`. Only the override below changes anything.
+
+### The error budget changes what is built first
+
+A target that has used its error budget is a sign the Foundry is not stable. Then it puts reliability first, so that new
+features do not pile on top of an unstable base. This applies to each repository on its own.
+
+- **When.** A target has used its error budget when, over the last 7 days, it has at least one bad event and no budget left
+  (the "left" number of the Reliability card is 0 or below). The 30-day window is not used for this.
+- **Which repository.** Stories, red branches and faults count for the repository they belong to. What belongs to the Foundry
+  itself counts only for the Foundry's own repository: updates, the health route, and an incident or fault that names no
+  repository. Another repository is never held back for a slow update.
+- **What goes first.** The queue builds the *reliability work* of that repository before feature stories: a story with a
+  priority label (`bug` by default, see "Bug stories go first"), a story with the label `reliability`, and a story of a
+  reliability epic. A reliability epic is an epic whose title says "reliability" (or that has the label `reliability`); a story
+  belongs to it with a line `**Epic:** #N`, `Parent: #N` or `Part of #N`.
+- **What waits.** While such work is open, no new feature story of that repository starts. They show
+  "waiting — reliability work goes first". Stories that already run or are queued go on. Work that is done or failed does not
+  hold anything back. When no reliability work is open, feature stories start as usual.
+- **The notice.** When a budget is spent, the owner gets one notice (the notices for programs, kind `budget`, and a line in the
+  server log): which target, by how much it is over, and what is now built first. It is not repeated while the budget stays
+  spent. The Reliability card names each such repository too.
+- **Override.** An admin can switch this off for a set time: **Build in the normal order for 24 hours** on the Reliability card,
+  or `POST /api/reliability/override` with `repo` (owner/name) and `hours` (from 0 to 168; 0 ends it). The normal order holds until the
+  time is over. Each change is one line in the audit log (`budget-override`: who, which repository, until when).
+- **An incident.** A budget that is spent is also an incident of the kind `budget` (see "Incidents the Foundry records"), so it gets
+  a postmortem and stories for its gaps like the other incidents. The record names the repository and has each spent target with
+  its budget in the evidence (bad events, allowed, over). There is one record for each period in which the budget stays spent, also
+  when it is spent again by another target or an override is set; it ends when the budget is back, and a later spend is a new incident.
+- **Back to normal.** When the target is back within budget, the normal order comes back by itself, and the next daily digest
+  has one line for it ("back within the error budget").
+- **A check that cannot be made** (unreadable records) never holds anything back.
+
+The state is in `reliability-budget.json` in the data folder; the budget is read again at most every 5 minutes.
 
 ### Dashboard
 
@@ -10789,6 +10871,7 @@ The automatic repairs the Foundry does today:
 | `develop-kept-moving` | asks you first | when `develop` moved three times before a gitflow run could push it, the run waits for a quiet moment and tries once more; if `develop` moves again, the run stops and asks you (see "`develop` keeps moving" under Branches: gitflow) |
 | `conflict-tree-clean` | fixes alone | a gitflow run's conflict agent ended without a result, but the work tree is clean (nothing unmerged, no conflict markers, the merge committed): the run goes on to the tests (see "The conflict agent ends without a result" under Branches: gitflow) |
 | `conflict-tree-left` | asks you first | a gitflow run's conflict agent ended without a result and conflicts or conflict markers are left: the run stops, lists the files and asks you to resolve them |
+| `release-held` | fixes alone | the release to `main` is held because the tests or the GitHub CI on `develop` are red, and one fix story is filed for the red commit (see "The release gate" under Gitflow) |
 | `close-bot-pr` | fixes alone | a repository set to Close bot pull requests has an open pull request of a dependency-update bot, which is closed and its branch deleted (see [Dependency-update bot pull requests](#dependency-update-bot-pull-requests)) |
 
 **Test values after a blocked push.** Coding agents are told to use only `https://example.invalid/...`

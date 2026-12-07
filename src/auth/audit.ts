@@ -78,6 +78,7 @@ export const EVENT_ACTIONS = [
   "service-refuse",
   "ai-token-set",
   "ai-token-clear",
+  "budget-override",
 ] as const;
 export type EventAction = (typeof EVENT_ACTIONS)[number];
 export const TARGET_MAX = 255;

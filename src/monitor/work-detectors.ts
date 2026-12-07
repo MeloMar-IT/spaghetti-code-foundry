@@ -152,7 +152,7 @@ const sameStepFailing: Detector = {
   },
 };
 
-const LABEL_WORDS: Record<string, string> = { working: "working", done: "done", needsInfo: "needs-info", waiting: "waiting-approval", failed: "failed" };
+const LABEL_WORDS: Record<string, string> = { working: "working", done: "done", needsInfo: "needs-info", waiting: "waiting-approval", failed: "failed", queued: "waiting for its turn" };
 
 /** An issue's status label did not fit its newest run for several checks in a row. */
 const labelMismatch: Detector = {
@@ -630,7 +630,7 @@ const testLeftovers: Detector = {
 };
 
 /** The kinds of wait that count as "queued without starting" for long-wait. */
-export const LONG_WAIT_KINDS: ReadonlySet<NextKind> = new Set<NextKind>(["queued", "starting", "bug_first", "capped", "one_at_a_time", "area_lock", "red_base", "held_unknown", "dependency"]);
+export const LONG_WAIT_KINDS: ReadonlySet<NextKind> = new Set<NextKind>(["queued", "starting", "bug_first", "budget_first", "capped", "one_at_a_time", "area_lock", "red_base", "held_unknown", "dependency"]);
 
 const longWait: Detector = {
   name: "long-wait",

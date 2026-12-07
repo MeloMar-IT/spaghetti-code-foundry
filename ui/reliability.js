@@ -55,11 +55,25 @@ export function reliabilityTable(answer) {
   return table(["Target", "Objective", "7 days", "Budget over 7 days", "30 days", "Budget over 30 days", "Definition"], rows, { cards: true, caption: "Reliability targets" });
 }
 
-/** The body of the card: a short line per target (30-day value and budget) and the table inside a details element. */
-export function reliabilityBody(answer) {
+/** One sentence per repository whose error budget is spent or overridden (#1032): which targets, and what is built first. */
+export function budgetLines(answer) {
+  const list = Array.isArray(answer?.budgets) ? answer.budgets : [];
+  return list.map((b) => {
+    const targets = (b.targets ?? []).join(", ");
+    if (b.override) return `${b.repo}: the error budget of ${targets || "a target"} is spent, but the normal order stays until ${String(b.override.until).slice(0, 16).replace("T", " ")} UTC (override).`;
+    return `${b.repo}: the error budget of ${targets} is spent. Bug stories and stories of a reliability epic go first, and no new feature story starts while they wait.`;
+  });
+}
+
+/** The body of the card: the error budget notices, a short line per target (30-day value and budget) and the table inside a details element. `onOverride(repo, hours)` sets or clears an override. */
+export function reliabilityBody(answer, onOverride) {
   const targets = Array.isArray(answer?.targets) ? answer.targets : [];
   if (!targets.length) return h("p", { class: "muted" }, "No targets.");
+  const budgets = Array.isArray(answer?.budgets) ? answer.budgets : [];
+  const lines = budgetLines(answer);
   return h("div", {},
+    lines.length ? h("ul", { class: "holds" }, lines.map((text, i) => h("li", {}, text, " ",
+      onOverride ? h("button", { type: "button", class: "btn", onClick: () => onOverride(budgets[i].repo, budgets[i].override ? 0 : 24) }, budgets[i].override ? "End the override" : "Build in the normal order for 24 hours") : null))) : null,
     h("ul", { class: "holds" }, targets.map((t) => {
       const w7 = windowOf(t, 7);
       const w30 = windowOf(t, 30);

@@ -103,7 +103,7 @@ describe("an /overrule survives failures and holds", () => {
     delete process.env.FAKE_GH_PRS;
     await w.tick();
     expect(acks()).toBe(1);
-    expect(log()).toContain(`--add-label ${WORKING}`);
+    expect(log()).toContain("--add-label factory:waiting"); // the job waits for its turn
     expect(t.submit.mock.calls[0]![0]).toMatchObject({ kind: "run" });
   });
 });

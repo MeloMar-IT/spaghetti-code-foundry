@@ -3610,7 +3610,9 @@ write("release-daily", {
     "(a schedule watcher runs this once a day, e.g. 17:00 Europe/Berlin)",
     "",
     "clone → develop ahead of main? ─┬─ no → end",
-    "                                └─ full tests (skipped when this exact code already passed them: reuse_test_results) + build on develop (limit verify_timeout_min, 180 min; the slot wait does not count)",
+    "                                └─ release gate: develop's tests (the red-base record) or the last GitHub CI run on develop red → release held:",
+    "                                   no pull request is opened (an open one becomes a draft), the output and the PR say which check is red, one fix story per red commit → end",
+    "                                   full tests (skipped when this exact code already passed them: reuse_test_results) + build on develop (limit verify_timeout_min, 180 min; the slot wait does not count)",
     "                                   (the tests never run without a test slot: none after 90 min → postponed to the next daily run → end)",
     "                                   → slow tests (T4, slow_test_cmd) when set and all passed, within the same time limit; a failure blocks the release",
     "                                   → update rehearsal (rehearsal_cmd) when set and the checks passed; a failure stops the release (no pull request; an open one becomes a draft)",
@@ -3625,7 +3627,7 @@ write("release-daily", {
   description: "Once a day: full tests and build on develop, then one pull request develop → main that closes the merged issues",
   workspace: "empty",
   defaults: { timeout_sec: 3600 },
-  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", rehearsal_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2" },
+  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", rehearsal_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2", trigger_label: "" },
   steps: [
     clone,
     {
@@ -3640,6 +3642,26 @@ write("release-daily", {
         'echo "$n commits on $dev that are not on $main:"; git log --format="%s" "origin/$main..origin/$dev" | grep -E "^(Merge #|Resolve #)" | sort -u',
       ].join("\n"),
       routes: [{ if: "^NONE:", goto: "end" }],
+    },
+    {
+      // The release gate: no release to main while develop's tests or GitHub CI are red. It runs before verify, so a held release
+      // spends no test slot. A held run still ends as succeeded (see release_held). Daily and manual runs both pass through it.
+      id: "release_gate",
+      type: "shell",
+      repo_access: true,
+      timeout_sec: 600,
+      description: "Hold the release while develop's tests or CI are red, and file one fix story per red commit",
+      routes: [{ if: "^GATE: held\\s*$", goto: "release_held" }],
+      run: [
+        'dev="$FACTORY_VAR_DEVELOP_BRANCH"; sha=$(git rev-parse HEAD) || exit 1',
+        'rm -f "{{run.dir}}/ci-last.json" "{{run.dir}}/ci-last.json.tmp" "{{run.dir}}/gate.md"',
+        // The newest completed CI run of every workflow on develop. A local project has no CI. A lookup that fails leaves no file, and the gate holds.
+        'case "$FACTORY_VAR_GITHUB_REPO" in local:*) ;; *)',
+        '  if node "$FACTORY_TOOLS/story" ci-last --branch "$dev" > "{{run.dir}}/ci-last.json.tmp" 2>"{{run.dir}}/ci-last.err"; then mv -f "{{run.dir}}/ci-last.json.tmp" "{{run.dir}}/ci-last.json"',
+        '  else echo "CI on $dev could not be read: $(head -c 300 "{{run.dir}}/ci-last.err" | tr \'\\n\' \' \')"; fi ;;',
+        'esac',
+        'node "$FACTORY_TOOLS/release-gate" "{{run.dir}}" --head "$sha" --ci "{{run.dir}}/ci-last.json"',
+      ].join("\n"),
     },
     {
       id: "verify",
@@ -3844,6 +3866,27 @@ write("release-daily", {
         '  if [ "$drafted" = yes ] || draft; then echo "checks failed — PR #$pr is a draft"; else echo "checks failed — could not mark PR #$pr as a draft"; fi',
         'elif node "$FACTORY_TOOLS/story" pr-ready "$pr" >/dev/null 2>&1; then echo "checks passed — PR #$pr ($title) is ready to merge"',
         'else echo "checks passed — PR #$pr could not be marked ready"; exit 1; fi',
+      ].join("\n"),
+    },
+    {
+      // Reached only from release_gate. Opens no pull request; an open one gets a comment and becomes a draft. Nothing is merged.
+      id: "release_held",
+      type: "shell",
+      repo_access: true,
+      jump_only: true,
+      timeout_sec: 600,
+      description: "Release held: say which check is red, and set an open release pull request back to a draft",
+      on_success: "end",
+      run: [
+        'dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"',
+        '[ -f "{{run.dir}}/gate.md" ] && cat "{{run.dir}}/gate.md"',
+        'case "$FACTORY_VAR_GITHUB_REPO" in local:*) echo "HELD: release held — nothing was merged into $main"; exit 0 ;; esac',
+        OPEN_RELEASE_PR,
+        'if [ -z "$pr" ]; then echo "HELD: release held — no release pull request was opened"; exit 0; fi',
+        '{ echo "$FACTORY_FIRST_DRAFT"; echo',
+        '  echo "🤖 **Spaghetti Code Foundry daily release check** — $(date \'+%Y-%m-%d %H:%M\')"; echo; cat "{{run.dir}}/gate.md"; echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID daily -->"; } \\',
+        '  | node "$FACTORY_TOOLS/story" pr-comment "$pr" >/dev/null || echo "the comment on PR #$pr could not be posted"',
+        'if node "$FACTORY_TOOLS/story" pr-ready "$pr" --undo >/dev/null 2>&1; then echo "HELD: release held — PR #$pr is a draft"; else echo "HELD: release held — PR #$pr could not be made a draft"; fi',
       ].join("\n"),
     },
     // ── A local project (github_repo "local:…"): no pull request. Green checks → ask the owner → merge into main in the owner's folder. ──

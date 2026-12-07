@@ -82,6 +82,13 @@ const KINDS: Record<IncidentKind, Kind> = {
     ended: "The failed self-update was not seen any more.",
     seen: "The self-update failed.",
   },
+  budget: {
+    title: "An error budget was used up",
+    impact: "A reliability target used its error budget, so the Foundry builds reliability work first for this repository.",
+    late: "This is recorded when the budget is spent, and read with each monitor check.",
+    ended: "The error budget was back within its limit.",
+    seen: "The error budget was spent.",
+  },
   "watchdog-restart": {
     title: "The watchdog restarted the server",
     impact: "The server stalled and was restarted. Work that was running could be interrupted.",
@@ -90,6 +97,9 @@ const KINDS: Record<IncidentKind, Kind> = {
     seen: "The watchdog restarted the server.",
   },
 };
+
+export const kindTitle = (kind: IncidentKind): string => KINDS[kind].title;
+export const dateOfStart = (i: Pick<Incident, "start">): string => dateOf(i);
 
 const stamp = (at: string): string => new Date(Date.parse(at)).toISOString().slice(0, 16).replace("T", " ");
 const value = (v: string | undefined): string => (v === undefined ? LEFT_OUT : `\`${v.replace(/`/g, "'")}\``);

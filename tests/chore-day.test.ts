@@ -63,6 +63,16 @@ describe("daily schedule chore", () => {
     expect(queued()).toHaveLength(0);
   });
 
+  it("passes the build label of the repository's issues watcher as trigger_label; the watcher's own var wins", async () => {
+    const issues = WatcherSchema.parse({ id: "iss", github_repo: "acme/app", source: "issues", flow: "issue-gitflow", label: "Factory_go" });
+    const make = (vars: Record<string, string>) => new Watcher(WatcherSchema.parse({ id: "rel", github_repo: "acme/app", source: "schedule", flow: "release-daily", at: "00:00", timezone: "UTC", task: "release", vars }), {
+      scheduler, runsDir: join(tmp, "runs"), repo: tmp, log: () => undefined, peers: () => [{ watcher: issues, status: {}, issues: [] } as never],
+    });
+    await (make({}) as unknown as { tickChore(): Promise<void> }).tickChore();
+    expect(queued()[0]!.vars).toMatchObject({ trigger_label: "Factory_go" });
+    for (const p of scheduler.queue().pending) scheduler.cancel?.(p.runId);
+  });
+
   it("queues no second chore while one is still queued", async () => {
     await tickChore();
     await tickChore();

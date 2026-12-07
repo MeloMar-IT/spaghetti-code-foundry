@@ -305,6 +305,14 @@ describe("the reliability card", () => {
     expect(text).toContain("49.4 of 50.4 minutes left");
     expect(cardOf("Reliability").all("table")).toHaveLength(1);
   });
+
+  it("says in words which repository builds reliability work first, and offers an override", async () => {
+    answers["/api/reliability"] = { ...answers["/api/reliability"], budgets: [{ repo: "acme/app", spent: true, since: "2026-10-01T00:00:00.000Z", targets: ["Stories done without help"] }] };
+    await show();
+    const text = cardOf("Reliability").textContent;
+    expect(text).toContain("acme/app: the error budget of Stories done without help is spent. Bug stories and stories of a reliability epic go first");
+    expect(text).toContain("Build in the normal order for 24 hours");
+  });
 });
 
 describe("a failing call", () => {

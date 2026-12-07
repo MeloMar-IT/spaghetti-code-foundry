@@ -332,6 +332,7 @@ export const KIND_WORDS = {
   project_limit: { line: "The Foundry has done enough for today; it continues tomorrow." },
   restart: { line: "It is paused for now and goes on by itself." },
   bug_first: { line: "A repair goes first." },
+  budget_first: { line: "A repair goes first." },
   capped: { line: "It starts soon." },
   held_unknown: { line: "It is held back for a reason the Foundry does not know." },
   interrupted: { line: "It was cut off and goes on later." },

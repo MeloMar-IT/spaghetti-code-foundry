@@ -8,8 +8,8 @@ const BANNED = ["hold", "precheck", "area lock", "jump_only"];
 const EXPLAIN = "how risky it is to create the smaller issues without you looking, 0–100";
 
 describe("glossary", () => {
-  it("has 41 distinct kinds", () => {
-    expect(new Set(KINDS).size).toBe(41);
+  it("has 42 distinct kinds", () => {
+    expect(new Set(KINDS).size).toBe(42);
   });
 
   const rows: [NextKind, WordFacts, string][] = [
@@ -39,6 +39,7 @@ describe("glossary", () => {
     ["checking", {}, "checking for questions"],
     ["starting", {}, "starting soon"],
     ["bug_first", {}, "waiting — a bug story goes first"],
+    ["budget_first", {}, "waiting — reliability work goes first"],
     ["queued", {}, "queued"],
     ["running", {}, "working"],
     ["interrupted", {}, "interrupted"],
@@ -118,7 +119,7 @@ describe("user guide", () => {
 
 describe("label words", () => {
   it("are short, say Foundry and use no banned word", () => {
-    expect(Object.keys(LABEL_WORDS)).toHaveLength(8);
+    expect(Object.keys(LABEL_WORDS)).toHaveLength(9);
     for (const t of Object.values(LABEL_WORDS)) {
       expect(t.length, t).toBeLessThanOrEqual(100);
       expect(t).toContain("Foundry");

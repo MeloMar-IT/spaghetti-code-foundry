@@ -88,6 +88,17 @@ describe("a story run resumed outside the service", () => {
     expect(e).not.toContain("--add-label");
   });
 
+  it("then interrupted, the issue closed: working is removed and the queued label is not added", async () => {
+    save("failed", { reason: "interrupted — resume it to continue", finishedAt: new Date().toISOString() });
+    issue("CLOSED", ["Factory_go", "Factory_working"]);
+    await watcher().tick();
+    await settle();
+    const e = edits().join("\n");
+    expect(e).toContain("--remove-label");
+    expect(e).toContain("Factory_working");
+    expect(e).not.toContain("--add-label");
+  });
+
   it("then succeeded and the issue still open: done is set, working and go are removed", async () => {
     save("succeeded", { finishedAt: new Date().toISOString() });
     issue("OPEN", ["Factory_go", "Factory_working"]);
