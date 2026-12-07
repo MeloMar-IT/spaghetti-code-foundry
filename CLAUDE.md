@@ -57,6 +57,14 @@ npm run flows          # regenerate flows/*.yaml (node scripts/build-flows.mjs; 
   A decision made by one shell step of a flow (a gate, a check) is tested with `runShellStepAlone()`
   (`src/flow/step-harness.ts`; see `tests/review-gates.test.ts` and `tests/size-gate.test.ts`), about 0.1 s a case:
   never start a story or release run for it. `tests/gitflow.test.ts` keeps one end-to-end case per gate, for its wiring.
+- **Code rules** (from the SonarQube scan, #1194), in `src/`, `ui/`, `tools/`, `scripts/` and `website/`:
+  - Every promise is awaited, returned or caught. In `ui/`, show the error the way that screen already does.
+  - `sort()` gets a compare function. Keep the plain `<` / `>` order where a list is stored, hashed or compared.
+  - `reduce()` gets a start value; `map` and `filter` get an arrow function, not a function with other parameters.
+  - `Number.parseInt` / `Number.parseFloat` / `Number.isNaN`, not the globals. No `return` or `throw` in `finally`.
+  - Regular expressions stay fast on long input (issue text, logs): no nested or overlapping quantifiers; group
+    alternatives before anchoring them.
+  - Every test has an assertion that can fail. Write invisible or text-direction characters as escapes.
 - Security rules: enforce permissions on the server; never put untrusted text (issue text, step
   output, task) into shell commands — use the `$FACTORY_…` environment variables; secrets never
   appear in API responses, logs or agent environments.
