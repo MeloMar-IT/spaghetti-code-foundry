@@ -137,6 +137,14 @@ describe("allow_commands: images", () => {
     expect(s.history[0]!.denied).toEqual(["Bash: magick /etc/hosts out.png"]);
   });
 
+  it("names the line of the story that asks for the refused command (#1088)", async () => {
+    const story = "### Acceptance criteria\\n- [ ] with stress --cpu 8 running alongside, the test passes\\n";
+    const yaml = flow("RUN stress --cpu 8\nSAY REFUSED_COMMAND: stress --cpu 8", images).replace("steps:\n", `steps:\n  - {id: story, type: shell, run: "printf '${story}' > {{run.dir}}/issue-body.md"}\n`);
+    const s = await start(yaml);
+    expect(s.status).toBe("stopped");
+    expect(s.reason).toBe('step "a" is blocked by a refused command: stress --cpu 8. The story asks for it: "- [ ] with stress --cpu 8 running alongside, the test passes". Change the story instead of resuming the run.');
+  });
+
   it("stops once on the marker line with a real refusal, does not follow on_failure, and a resume runs the step again", async () => {
     const yaml = flow("RUN npx foo --flag\nSAY REFUSED_COMMAND: npx foo --flag", `${images}    on_failure: never\n`, "  - {id: never, type: shell, run: echo no}\n");
     const s = await start(yaml);
