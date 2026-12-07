@@ -26,6 +26,7 @@ import { RELEASE_BUILD_FLOW, RELEASE_BUILD_SUBMISSION_VAR, RELEASE_BUILD_VAR } f
 import { effectiveVars } from "../engine/runner.js";
 import { closedDependencies, DEPS_MARK, dependencies, foundryDependsOn, openDependencies, type DoneRule } from "./deps.js";
 import { buildLabelFor } from "../monitor/report.js";
+import { parseInterval } from "./interval.js";
 import { dependencyCountedDone, labelCorrected, recordRepair, unreadDependencyCountedDone } from "../monitor/repair-log.js";
 import { checkReleaseTags, releaseTagOf, type ReleaseTagEvent } from "./release-tags.js";
 import { checkReleaseBuild,inOrder, mainBranchOf, readMain, releaseCheckEvery } from "./release-trigger.js";
@@ -118,15 +119,7 @@ export const DEFAULT_FLOWS: Partial<Record<WatcherConfig["source"], string>> = {
   // pr-feedback and ci-failures have no shipped flow any more: such a watcher names its own.
 };
 
-/** "5m" | "30s" | "1h" | "7d" | "10" (minutes) → ms. */
-export function parseInterval(text: string): number {
-  const m = /^(\d+(?:\.\d+)?)\s*(s|m|h|d)?$/.exec(text.trim());
-  if (!m) throw new Error(`invalid interval "${text}" (use e.g. 30s, 5m, 1h, 7d)`);
-  const n = Number(m[1]) * { s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 }[(m[2] ?? "m") as "s" | "m" | "h" | "d"];
-  if (n > 2_000_000_000) throw new Error("interval must be at most 23 days");
-  if (n < 10_000) throw new Error("interval must be at least 10s");
-  return n;
-}
+export { parseInterval } from "./interval.js";
 
 export interface WatcherDeps {
   /** Is the hotfix path switched on (hotfix_to_main)? Stories with a hotfix label are then not held by a red base branch. */

@@ -12,9 +12,9 @@ import type { CleanDeps, Names } from "./clean.js";
 import { failure } from "./detectors.js";
 import type { Finding } from "./findings.js";
 import { detectIncidents, incidentLines, incidentsFile, loadIncidents, MAX_SUCCESSES, mergeIncidents, readIncidents, saveIncidents, type IncidentFile, type IncidentInput, type WorkflowProgress } from "./incidents.js";
-import { budgetFile, readBudgetFile } from "../reliability/budget-record.js";
-import { FACTORY_HOME } from "../flow/load.js";
+import { FACTORY_HOME } from "../home.js";
 import { repairsSince } from "./repair-log.js";
+import { budgetFile, readBudgetFile } from "../reliability/budget-record.js";
 
 export const RELEASE_WORKFLOWS = ["publish.yml", "release-note.yml"] as const;
 export const RELEASE_READ_EVERY_MS = 15 * 60_000;
