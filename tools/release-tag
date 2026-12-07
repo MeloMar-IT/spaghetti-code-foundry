@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // The name of the next release tag, for the clone in the current folder (the rules are in src/release/tag-name.ts).
-//   release-tag next    print the first free name
+//   release-tag next            print the first free name
+//   release-tag on <commit>     print the tags on that commit that match the pattern (annotated or not), one per line, sorted
 // $FACTORY_RELEASE_TAG is the repository's release_tag pattern (empty: release-{date}). The day is today in
 // $FACTORY_VAR_CHORE_TIMEZONE (the watcher's time zone), else $FACTORY_VAR_TIMEZONE, else this machine's zone.
 import { execFileSync, spawnSync } from "node:child_process";
@@ -9,13 +10,21 @@ const fail = (msg, code = 1) => {
   console.error(`release-tag: ${msg}`);
   process.exit(code);
 };
-if (process.argv[2] !== "next" || process.argv.length > 3) fail("usage: release-tag next", 2);
+const USAGE = "usage: release-tag next | release-tag on <commit>";
+const mode = process.argv[2];
+if (!((mode === "next" && process.argv.length === 3) || (mode === "on" && process.argv.length === 4 && /^[0-9a-f]{7,64}$/.test(process.argv[3])))) fail(USAGE, 2);
 
 try {
-  const { DEFAULT_RELEASE_TAG, dayIn, nextTagName, releaseTagProblem } = await import(new URL("../dist/release/tag-name.js", import.meta.url).href);
+  const { DEFAULT_RELEASE_TAG, dayIn, nextTagName, releaseTagMatcher, releaseTagProblem } = await import(new URL("../dist/release/tag-name.js", import.meta.url).href);
   const pattern = process.env.FACTORY_RELEASE_TAG || DEFAULT_RELEASE_TAG;
   const problem = releaseTagProblem(pattern);
   if (problem) fail(`the release_tag setting is not usable: it ${problem}`);
+  if (mode === "on") {
+    const out = execFileSync("git", ["tag", "--points-at", `${process.argv[3]}^{commit}`], { encoding: "utf8", timeout: 60_000, maxBuffer: 1 << 26, stdio: ["ignore", "pipe", "pipe"] });
+    const re = releaseTagMatcher(pattern);
+    for (const name of out.split("\n").filter((n) => n && re.test(n)).sort()) console.log(name);
+    process.exit(0);
+  }
   const day = dayIn(process.env.FACTORY_VAR_CHORE_TIMEZONE || process.env.FACTORY_VAR_TIMEZONE || undefined);
   const git = { encoding: "utf8", timeout: 60_000, maxBuffer: 1 << 26 };
   const listed = execFileSync("git", ["for-each-ref", "--format=%(refname:strip=2)", "refs/tags"], { ...git, stdio: ["ignore", "pipe", "pipe"] });

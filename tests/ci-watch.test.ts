@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ciStory, ciView, cleanTail, countedRuns, firstFailure, mainReds, readCi, watchCi, workflowStates, type CiCheck } from "../src/ci-watch.js";
+import { ciStory, ciView, cleanTail, countedRuns, firstFailure, mainReds, readCi, watchCi, workflowStates, writeCi, type CiCheck } from "../src/ci-watch.js";
 import type { Comment, RestIssue } from "../src/github.js";
 import { repairsSince, resetRepairMemory } from "../src/monitor/repair-log.js";
 
@@ -248,6 +248,15 @@ describe("the check", () => {
     expect(readFileSync(file(), "utf8")).toBe(content);
     expect(reads).toEqual([]);
     expect(count("create")).toBe(0);
+  });
+
+  it("keeps the stored bot pull request state over a check, and gives it to the view", async () => {
+    await check();
+    const botPrs = { setting: "ask" as const, checkedAt: "2026-01-01T00:00:00Z", open: 1, titles: [], closed: [] };
+    writeCi(file(), "acme/app", { ...readCi(file(), "acme/app")!, botPrs });
+    await check();
+    expect(readCi(file(), "acme/app")!.botPrs).toEqual(botPrs);
+    expect(ciView(file(), "github.com/acme/app").botPrs).toEqual(botPrs);
   });
 
   it("reads a missing or broken file as no state", () => {

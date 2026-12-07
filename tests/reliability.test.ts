@@ -1,0 +1,270 @@
+// Reliability targets (#1031): unit tests of the pure computation and of the two small records. No server, no git, no child process.
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import type { RunSummary } from "../src/engine/state.js";
+import { mergeFindings } from "../src/monitor/findings.js";
+import type { OutcomeFacts } from "../src/outcome-facts.js";
+import { UpRecorder, markUp, noteRelease, readReleases, readUpFile, recordRelease, releasesFile, upFile, upMinutes, type UpRecord } from "../src/reliability/record.js";
+import { DEFAULT_SETTINGS, TARGET_DEFINITIONS, TARGET_IDS, budgetOf, computeReliability, faultEvents, redIntervals, releaseEvents, storyEvents, type ReliabilityInput } from "../src/reliability/targets.js";
+import { ConfigSchema } from "../src/config.js";
+import { startHeartbeat } from "../src/heartbeat.js";
+
+const HOUR = 3_600_000;
+const MIN = 60_000;
+const NOW = new Date("2026-12-06T12:00:00.000Z");
+const ago = (ms: number) => new Date(NOW.getTime() - ms).toISOString();
+const SHA = (c: string) => c.repeat(40);
+
+let n = 0;
+function run(issue: number, over: Partial<RunSummary> = {}): RunSummary {
+  return { runId: `r${++n}`, flow: "story", flowDef: {} as never, task: "", vars: { github_repo: "o/a", issue: String(issue) }, repo: "o/a", status: "succeeded", runDir: `/x/r${n}`, startedAt: ago(5 * HOUR), finishedAt: ago(4 * HOUR), totalCostUsd: 0, history: [], state: {} as never, ...over } as RunSummary;
+}
+function facts(runs: RunSummary[], over: Record<string, Partial<OutcomeFacts>> = {}): Map<string, OutcomeFacts> {
+  return new Map(runs.map((r) => [r.runId, {
+    runId: r.runId, evidence: { stream: true, read: true, manifest: true, incomplete: false }, pushed: true, delivered: r.status === "succeeded", policyBlocks: 0, observeDenies: 0,
+    policyBadAt: [], linesSkipped: 0, models: [], policies: [], approvals: { decided: 0, totalMs: 0, maxMs: 0 }, resumes: 0, ...over[r.runId],
+  } as OutcomeFacts]));
+}
+const empty = (): ReliabilityInput => ({ now: NOW, runs: [], facts: new Map(), releases: [], incidents: [], findings: [], up: { version: 1, days: {} } });
+const result = (input: ReliabilityInput, id: (typeof TARGET_IDS)[number], days = 7) => computeReliability(input).find((t) => t.id === id)!.windows.find((w) => w.days === days)!;
+
+describe("the definitions", () => {
+  it("has five targets with a definition, what is left out and a setting that exists", () => {
+    expect(TARGET_DEFINITIONS.map((d) => d.id)).toEqual([...TARGET_IDS]);
+    const config = ConfigSchema.parse({}).reliability as Record<string, number>;
+    for (const d of TARGET_DEFINITIONS) {
+      expect(d.definition.length).toBeGreaterThan(20);
+      expect(d.exclusions.length).toBeGreaterThan(5);
+      expect(config[d.setting.replace("reliability.", "")]).toBeDefined();
+    }
+  });
+
+  it("takes its defaults from the config schema", () => {
+    expect(ConfigSchema.parse({}).reliability).toEqual(DEFAULT_SETTINGS);
+  });
+
+  it("refuses an objective above 1 and an unknown key", () => {
+    expect(() => ConfigSchema.parse({ reliability: { health_up: 1.2 } })).toThrow();
+    expect(() => ConfigSchema.parse({ reliability: { nope: 1 } })).toThrow();
+  });
+});
+
+describe("the error budget", () => {
+  it("allows (1 - objective) of what was counted and says what is left", () => {
+    expect(budgetOf(0.9, 1, 20)).toEqual({ allowed: 2, used: 1, left: 1, leftShare: 0.5 });
+  });
+  it("goes below 0 when it is overspent", () => {
+    expect(budgetOf(0.9, 5, 20)).toMatchObject({ left: -3, leftShare: -1.5 });
+  });
+  it("has no share when nothing is allowed", () => {
+    expect(budgetOf(1, 0, 10)).toMatchObject({ allowed: 0, left: 0, leftShare: null });
+  });
+});
+
+describe("stories done without help (target 1)", () => {
+  it("counts a story delivered by one run as good, and one that needed a resume, an approval or an earlier failure as bad", () => {
+    const clean = run(1);
+    const resumed = run(2);
+    const approved = run(3);
+    const failedFirst = run(4, { status: "failed", finishedAt: ago(8 * HOUR) });
+    const retried = run(4);
+    const runs = [clean, resumed, approved, failedFirst, retried];
+    const fx = facts(runs, { [resumed.runId]: { resumes: 1 }, [approved.runId]: { approvals: { decided: 1, totalMs: 1, maxMs: 1 } } });
+    const { events } = storyEvents(runs, fx);
+    expect(events.filter((e) => e.good)).toHaveLength(1);
+    expect(events.filter((e) => !e.good)).toHaveLength(3);
+  });
+
+  it("counts a story whose newest run failed as bad, and leaves out one that is still open, cancelled or a pull request", () => {
+    const failed = run(1, { status: "failed" });
+    const open = run(2, { status: "running", finishedAt: undefined });
+    const cancelled = run(3, { status: "cancelled" });
+    const pr = run(4, { vars: { github_repo: "o/a", pr: "9" } });
+    const runs = [failed, open, cancelled, pr];
+    const { events, leftOut } = storyEvents(runs, facts(runs));
+    expect(events).toEqual([{ at: Date.parse(failed.finishedAt!), good: false }]);
+    expect(leftOut).toBe(2);
+  });
+
+  it("leaves refinement runs out", () => {
+    const r = run(1, { source: "refinement session 1" });
+    expect(storyEvents([r], facts([r])).events).toHaveLength(0);
+  });
+
+  it("gives the value and the budget over 7 and 30 days, by when the story ended", () => {
+    const recent = Array.from({ length: 9 }, (_, i) => run(10 + i));
+    const bad = run(30, { status: "failed" });
+    const old = run(31, { finishedAt: ago(10 * 24 * HOUR), startedAt: ago(10 * 24 * HOUR + HOUR) });
+    const runs = [...recent, bad, old];
+    const input = { ...empty(), runs, facts: facts(runs) };
+    expect(result(input, "stories_unaided", 7)).toMatchObject({ good: 9, bad: 1, counted: 10, value: 0.9, met: true, budget: { allowed: 1, used: 1, left: 0 } });
+    expect(result(input, "stories_unaided", 30)).toMatchObject({ good: 10, bad: 1, counted: 11 });
+  });
+
+  it("has no value and no verdict when nothing was counted", () => {
+    expect(result(empty(), "stories_unaided")).toMatchObject({ value: null, met: null, counted: 0 });
+  });
+});
+
+describe("a release installed in time (target 2)", () => {
+  const limit = 24 * HOUR;
+  it("is good within the limit, bad after it, and bad when still not installed past the limit", () => {
+    const { events, leftOut } = releaseEvents([
+      { commit: SHA("a"), seenAt: ago(30 * HOUR), installedAt: ago(20 * HOUR) },
+      { commit: SHA("b"), seenAt: ago(60 * HOUR), installedAt: ago(10 * HOUR) },
+      { commit: SHA("c"), seenAt: ago(30 * HOUR) },
+      { commit: SHA("d"), seenAt: ago(2 * HOUR) },
+    ], NOW, limit);
+    expect(events.map((e) => e.good)).toEqual([true, false, false]);
+    expect(leftOut).toBe(1);
+  });
+
+  it("uses the limit of the settings", () => {
+    const input = { ...empty(), releases: [{ commit: SHA("a"), seenAt: ago(30 * HOUR), installedAt: ago(20 * HOUR) }] };
+    expect(computeReliability(input, { ...DEFAULT_SETTINGS, release_hours: 6 }).find((t) => t.id === "release_installed")!.windows[0]).toMatchObject({ bad: 1, good: 0 });
+    expect(result(input, "release_installed")).toMatchObject({ bad: 0, good: 1 });
+  });
+
+  it("notes a new commit of main once, not the running one, and an install closes the earlier ones", () => {
+    const file = { version: 1 as const, releases: [] };
+    expect(noteRelease(file, { main: SHA("a"), running: SHA("0"), now: NOW })).toBe(true);
+    expect(noteRelease(file, { main: SHA("a"), running: SHA("0"), now: new Date(NOW.getTime() + MIN) })).toBe(false);
+    expect(noteRelease(file, { main: SHA("0"), running: SHA("0"), now: NOW })).toBe(false);
+    expect(noteRelease(file, { main: SHA("b"), running: SHA("0"), now: new Date(NOW.getTime() + HOUR) })).toBe(true);
+    // an install between the two: the first is closed, the second (seen later) is not
+    expect(noteRelease(file, { running: SHA("a"), installedAt: new Date(NOW.getTime() + 30 * MIN).toISOString(), now: new Date(NOW.getTime() + 2 * HOUR) })).toBe(true);
+    expect(file.releases[0]!.installedAt).toBe(new Date(NOW.getTime() + 30 * MIN).toISOString());
+    expect(file.releases[1]!.installedAt).toBeUndefined();
+  });
+
+  describe("the file", () => {
+    const dirs: string[] = [];
+    afterEach(() => dirs.splice(0).forEach((d) => rmSync(d, { recursive: true, force: true })));
+    const dir = () => dirs[dirs.push(mkdtempSync(join(tmpdir(), "rel-"))) - 1]!;
+
+    it("is written and read back, and a broken file reads as empty", () => {
+      const d = dir();
+      recordRelease(releasesFile(d), { main: SHA("a"), running: SHA("0"), now: NOW });
+      expect(readReleases(releasesFile(d)).releases).toEqual([{ commit: SHA("a"), seenAt: NOW.toISOString() }]);
+      expect(readReleases(join(d, "nothing.json")).releases).toEqual([]);
+    });
+  });
+});
+
+describe("develop and main not red (target 3)", () => {
+  it("counts the time after the first hour of a red branch, to its end", () => {
+    const input = { ...empty(), incidents: [{ kind: "red-branch" as const, start: ago(5 * HOUR), end: ago(2 * HOUR) }] };
+    // red from -5 h to -2 h: the first hour is allowed, so 2 hours are bad
+    expect(result(input, "branches_green")).toMatchObject({ bad: 120, counted: 7 * 1440, good: 7 * 1440 - 120 });
+  });
+
+  it("counts an open incident up to now, clips it to the window and does not count two branches twice", () => {
+    const spans = redIntervals([
+      { kind: "red-branch", start: ago(10 * HOUR) },
+      { kind: "red-branch", start: ago(8 * HOUR), end: ago(4 * HOUR) },
+      { kind: "failed-runs", start: ago(10 * HOUR) },
+    ], NOW);
+    expect(spans).toEqual([[NOW.getTime() - 9 * HOUR, NOW.getTime()]]);
+    const input = { ...empty(), incidents: [{ kind: "red-branch" as const, start: ago(8 * 24 * HOUR) }] };
+    // red for 8 days: all of the 7-day window except nothing (the first hour is long past)
+    expect(result(input, "branches_green", 7)).toMatchObject({ bad: 7 * 1440, good: 0, met: false });
+  });
+
+  it("is fully good with no incident", () => {
+    expect(result(empty(), "branches_green")).toMatchObject({ bad: 0, value: 1, met: true });
+  });
+});
+
+describe("a fault found in time (target 4)", () => {
+  const limit = 60 * MIN;
+  it("compares the first sight with the first evidence and leaves out a fault with no evidence time", () => {
+    const { events, leftOut } = faultEvents([
+      { firstSeen: ago(1 * HOUR), evidenceAt: ago(90 * MIN) },
+      { firstSeen: ago(1 * HOUR), evidenceAt: ago(3 * HOUR) },
+      { firstSeen: ago(1 * HOUR) },
+    ], limit);
+    expect(events.map((e) => e.good)).toEqual([true, false]);
+    expect(leftOut).toBe(1);
+  });
+
+  it("the monitor stores the earliest time of evidence when it first sees a fault, and keeps it", () => {
+    const input = { detector: "d", fingerprint: "f", severity: "minor" as const, summary: "s", evidence: { times: [ago(3 * HOUR), ago(2 * HOUR), new Date(NOW.getTime() + HOUR).toISOString()] }, about: "foundry" as const };
+    const first = mergeFindings([], [input], NOW).findings[0]!;
+    expect(first.evidenceAt).toBe(ago(3 * HOUR));
+    const later = mergeFindings([first], [{ ...input, evidence: { times: [ago(10 * MIN)] } }], new Date(NOW.getTime() + 5 * MIN)).findings[0]!;
+    expect(later.evidenceAt).toBe(ago(3 * HOUR));
+    expect(later.firstSeen).toBe(first.firstSeen);
+    expect(mergeFindings([], [{ ...input, evidence: {} }], NOW).findings[0]!.evidenceAt).toBeUndefined();
+  });
+
+  it("gives the value in a window by when the fault was first seen", () => {
+    const input = { ...empty(), findings: [{ firstSeen: ago(HOUR), evidenceAt: ago(HOUR + 10 * MIN) }, { firstSeen: ago(2 * HOUR), evidenceAt: ago(5 * HOUR) }] };
+    expect(result(input, "fault_found")).toMatchObject({ good: 1, bad: 1, value: 0.5, met: false });
+  });
+});
+
+describe("the server answers its health route (target 5)", () => {
+  const rec = (): UpRecord => ({ version: 1, days: {} });
+  it("counts the minutes with a mark, and not the minutes before the first one", () => {
+    const r = rec();
+    const start = Math.floor(NOW.getTime() / MIN) * MIN - 100 * MIN;
+    for (let i = 0; i < 100; i++) if (i !== 40 && i !== 41) markUp(r, new Date(start + i * MIN));
+    expect(upMinutes(r, new Date(start - 50 * MIN), NOW)).toEqual({ up: 98, total: 100 });
+  });
+
+  it("marks a minute once and writes once a minute at most", () => {
+    const r = rec();
+    expect(markUp(r, NOW)).toBe(true);
+    expect(markUp(r, new Date(NOW.getTime() + 20_000))).toBe(false);
+  });
+
+  it("has no value before the first record, and gives the budget after it", () => {
+    expect(result(empty(), "health_up")).toMatchObject({ value: null, met: null });
+    const r = rec();
+    const start = Math.floor(NOW.getTime() / MIN) * MIN - 1000 * MIN;
+    for (let i = 0; i < 1000; i++) if (i % 100 !== 5) markUp(r, new Date(start + i * MIN));
+    expect(result({ ...empty(), up: r }, "health_up")).toMatchObject({ good: 990, bad: 10, counted: 1000, value: 0.99, met: false });
+  });
+
+  describe("the recorder", () => {
+    const dirs: string[] = [];
+    afterEach(() => dirs.splice(0).forEach((d) => rmSync(d, { recursive: true, force: true })));
+    it("writes the file the API reads, and drops days after 35", () => {
+      const d = mkdtempSync(join(tmpdir(), "up-"));
+      dirs.push(d);
+      const rec1 = new UpRecorder(upFile(d));
+      rec1.mark(new Date(NOW.getTime() - 40 * 24 * HOUR));
+      rec1.mark(NOW);
+      const read = readUpFile(d);
+      expect(Object.keys(read.days)).toEqual(["2026-12-06"]);
+      expect(JSON.parse(readFileSync(upFile(d), "utf8")).version).toBe(1);
+      expect(upMinutes(read, new Date(NOW.getTime() - HOUR), new Date(NOW.getTime() + 2 * MIN)).up).toBe(1);
+    });
+  });
+});
+
+describe("computeReliability", () => {
+  it("never throws and always answers every target for both windows", () => {
+    const out = computeReliability({ ...empty(), runs: [null as never], releases: [{ commit: "x", seenAt: "nope" }], findings: [{ firstSeen: "bad" }] });
+    expect(out.map((t) => t.id)).toEqual([...TARGET_IDS]);
+    for (const t of out) expect(t.windows.map((w) => w.days)).toEqual([7, 30]);
+  });
+});
+
+describe("the heartbeat", () => {
+  it("marks the minute it is written in, for the up-minutes", () => {
+    const d = mkdtempSync(join(tmpdir(), "hb-"));
+    try {
+      const stop = startHeartbeat({
+        dir: d, log: () => {}, now: () => NOW, everyMs: 3_600_000,
+        source: () => ({ pid: 1, startedAt: NOW.toISOString(), queue: { pending: [], active: [], concurrency: 1 }, watchers: [], draining: false, restartWaits: false }),
+      });
+      stop();
+      expect(upMinutes(readUpFile(d), new Date(NOW.getTime() - MIN), new Date(NOW.getTime() + 2 * MIN)).up).toBe(1);
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
+});
