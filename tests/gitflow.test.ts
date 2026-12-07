@@ -18,7 +18,7 @@ import { claudeBin, closing, fakeGithub, first } from "./helpers/fake-github.js"
 const REPO = "acme/app";
 const LABELS = { working: "Factory_working", done: "Factory_done", needs_info: "Factory_needs_info", waiting: "Factory_waiting", failed: "Factory_ERROR" };
 const VARS = { test_cmd: "! grep -q BUG feature.txt 2>/dev/null", docs_required: "docs/CHANGELOG.md", union_merge_files: "docs/CHANGELOG.md" };
-const FAKES = ["FAKE_CODEX_VERDICT", "FAKE_CODEX_PLAN_VERDICT", "FAKE_CODEX_CODE_VERDICT", "FAKE_SIZE", "FAKE_AREAS", "FAKE_RISK", "FAKE_GH_COMMENTS", "FAKE_GH_ISSUE_LABELS", "FAKE_ISSUE_PLAN", "FAKE_SKILL_REQUEST"];
+const FAKES = ["FAKE_CODEX_VERDICT", "FAKE_CODEX_PLAN_VERDICT", "FAKE_CODEX_CODE_VERDICT", "FAKE_SIZE", "FAKE_AREAS", "FAKE_RISK", "FAKE_GH_COMMENTS", "FAKE_GH_ISSUE_LABELS", "FAKE_ISSUE_PLAN", "FAKE_SKILL_REQUEST", "FAKE_PLAN_REWRITE"];
 
 beforeAll(() => {
   process.env.FACTORY_CODEX_BIN = resolve("tests/fixtures/fake-codex.mjs");
@@ -28,7 +28,7 @@ beforeAll(() => {
 // The steps of a plain story: the test tiers add none; the time budget of the test files is measured before the review.
 const TODAY_IDS = [
   "pull_ticket", "feature_branch", "baseline_tests", "plan", "plan_review", "size_gate", "risk_gate", "close_parts", "claim_areas",
-  "implement", "guard", "run_tests", "test_budget_1", "review_1", "docs", "final_guard", "commit", "push_feature",
+  "implement", "guard", "run_tests", "test_budget_1", "review_1", "risky_check", "docs", "final_guard", "commit", "push_feature",
   "pretest_merge", "pretest_tests", "merge_develop", "test_develop", "push_develop", "report",
 ];
 
@@ -192,6 +192,34 @@ describe("gitflow pipeline", () => {
     expect(ids).not.toContain("revise_plan");
     expect(low.history.find((h) => h.id === "risk_gate")!.output).toContain("Use the existing helper."); // handed to the coder
     expect(gh.ghLog()).toContain("low risk, so the coder works in Codex's notes below");
+  });
+
+  // The check of the plan's lines is tested alone in tests/review-gates.test.ts; this keeps its wiring in a story (#1087).
+  it("a plan with a criterion that asks for a refused action goes back to the planner once, and the rewrite is posted", async () => {
+    process.env.FAKE_ISSUE_PLAN = "## Acceptance criteria\n- [ ] with 16 busy CPU loops running, the test passes\n## Tests\n- a case\nPLAN_STATUS: READY";
+    issues(5);
+    await watcher().tick();
+    await settle();
+    const r = runOf("5")!;
+    expect(r.status).toBe("succeeded");
+    const ids = r.history.map((h) => h.id);
+    expect(ids.filter((id) => id === "plan_rewrite")).toHaveLength(1);
+    expect(ids.filter((id) => id === "risk_gate")).toHaveLength(2);
+    expect(gh.ghLog()).toContain("`npm test` passes");
+    expect(gh.ghLog()).not.toContain("busy CPU loops");
+  });
+
+  it("a plan whose rewrite still asks for it is posted with the person mark", async () => {
+    process.env.FAKE_ISSUE_PLAN = "## Acceptance criteria\n- [ ] with 16 busy CPU loops running, the test passes\n## Tests\n- a case\nPLAN_STATUS: READY";
+    process.env.FAKE_PLAN_REWRITE = process.env.FAKE_ISSUE_PLAN;
+    issues(5);
+    await watcher().tick();
+    await settle();
+    const r = runOf("5")!;
+    expect(r.status).toBe("succeeded");
+    expect(r.history.filter((h) => h.id === "plan_rewrite")).toHaveLength(1);
+    expect(gh.ghLog()).toContain("with 16 busy CPU loops running, the test passes — a person checks this");
+    expect(r.history.filter((h) => h.id === "risk_gate").at(-1)!.output).toContain("— a person checks this"); // handed to the coder
   });
 
   // The choice of a second round is tested alone in tests/review-gates.test.ts.
@@ -359,7 +387,7 @@ describe("gitflow pipeline", () => {
     const step = loadFlow("issue-gitflow", gh.tmp).flow.steps.find((x) => x.id === "resolve_conflicts");
     if (step?.type !== "claude") throw new Error("resolve_conflicts is not a claude step");
     expect(step.allowed_tools).toContain("Bash(npm run flows)");
-    // Only that one script and npm ci: no other script, no interpreter, no sed.
+    // Only these two commands (making the flows, and installing what the lock file names): no other script, no interpreter, no sed.
     expect(step.allowed_tools!.filter((t) => t.startsWith("Bash(") && !t.startsWith("Bash(git "))).toEqual(["Bash(npm run flows)", "Bash(npm ci)"]);
     expect(step.prompt).toContain("npm run flows");
     expect(step.prompt).toContain("npm test -- <file>");

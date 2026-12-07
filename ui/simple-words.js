@@ -317,6 +317,7 @@ export const KIND_WORDS = {
   release: { todo: "Check the result", line: "It is finished and waits for you." },
   failed: { todo: "See why it got stuck", line: "It got stuck." },
   monitor_needs_you: { todo: "Take a look", line: "Something needs a look from you." },
+  home_changed: { todo: "Take a look", line: "Tests changed your home folder or Keychain." },
   red_base: { todo: "See what it needs", line: "It waits until the project's checks pass again." },
   queued: { line: "It starts soon." },
   starting: { line: "It starts soon." },

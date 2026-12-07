@@ -6,6 +6,8 @@ import { timeText } from "./run-tabs.js";
 
 export const TEST_TIMES_TITLE = "Slowest test files";
 export const RESULT_WORDS = { passed: "Passed", failed: "Failed", skipped: "Skipped" };
+export const SIZE_TITLE = "Time per test size";
+export const SIZE_WORDS = { small: "Small", medium: "Medium", large: "Large" };
 const TONES = { passed: "ok", failed: "fail", skipped: "sem-neutral" };
 const SHOWN = 10;
 
@@ -23,11 +25,23 @@ export function secondsText(n) {
   return `${Math.floor(s / 60)} min ${s % 60} s`;
 }
 
+/** Pure. sizes: the `sizes` of the answer. Three rows (Small, Medium, Large) of text, or [] when anything is off. */
+export function sizeRows(sizes) {
+  if (!sizes || typeof sizes !== "object") return [];
+  const rows = [];
+  for (const key of Object.keys(SIZE_WORDS)) {
+    const t = sizes[key];
+    if (!t || !isCount(t.files) || !isCount(t.tests) || !isTime(t.time)) return [];
+    rows.push({ size: SIZE_WORDS[key], files: String(t.files), tests: String(t.tests), time: secondsText(t.time) });
+  }
+  return rows;
+}
+
 /** Pure. view: the answer of GET /api/runs/:id/test-times (or undefined). */
 export function testTimesModel(view) {
   const nothing = { show: false };
   if (view?.state === "unreadable") {
-    return { show: true, text: String(view.problem?.reason ?? "The test times of this run cannot be read."), rows: [], total: "", more: "", at: "" };
+    return { show: true, text: String(view.problem?.reason ?? "The test times of this run cannot be read."), rows: [], sizes: [], total: "", more: "", at: "" };
   }
   if (view?.state !== "available" || !Array.isArray(view.slowest)) return nothing;
   const rows = view.slowest
@@ -41,6 +55,7 @@ export function testTimesModel(view) {
   return {
     show: true,
     rows,
+    sizes: sizeRows(view.sizes),
     total: whole ? `Total: ${counted(t.tests, "test")} in ${counted(t.files, "file")}, ${secondsText(t.time)} — ${RESULT_WORDS[t.result]}` : "",
     more: whole && t.files > rows.length ? `The ${rows.length} slowest of ${t.files} files.` : "",
     at: when ? `Recorded ${when}` : "",
@@ -48,6 +63,16 @@ export function testTimesModel(view) {
 }
 
 let counter = 0;
+
+// the caption of a table is only for screen readers (ui/dom.js), so a visible heading goes with it
+function sizeNodes(rows) {
+  return [
+    h("h4", { class: "mt-16" }, SIZE_TITLE),
+    table(["Size", "Files", "Tests", "Time"], rows.map((r) => h("tr", {},
+      h("td", {}, r.size), h("td", {}, r.files), h("td", {}, r.tests), h("td", {}, r.time))),
+    { cards: true, caption: SIZE_TITLE }),
+  ];
+}
 
 function tableNode(rows) {
   return table(["File", "Time", "Tests", "Result"], rows.map((r) => h("tr", {},
@@ -74,7 +99,7 @@ export function testTimesSection({ load }) {
     drawn = key;
     if (!m.show) mount(body);
     else if (m.text) mount(body, h("p", { class: "muted" }, m.text));
-    else mount(body, tableNode(m.rows), [m.total, m.more, m.at].filter(Boolean).map((line) => h("p", { class: "muted" }, line)));
+    else mount(body, tableNode(m.rows), [m.total, m.more, m.at].filter(Boolean).map((line) => h("p", { class: "muted" }, line)), m.sizes.length ? sizeNodes(m.sizes) : []);
   }
 
   async function reload() {

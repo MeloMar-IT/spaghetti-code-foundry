@@ -68,15 +68,24 @@ describe("release-build flow", () => {
     return git("rev-parse", "HEAD");
   }
 
-  async function go(ref = "main", signal?: AbortSignal, log: string[] = [], extra: Record<string, string> = {}) {
+  async function go(ref = "main", signal?: AbortSignal, log: string[] = [], extra: Record<string, string> = {}, stopBefore?: (id: string) => string | undefined) {
     const s = await runFlow(loadFlow("release-build", gh.tmp).flow, {
-      task: "", repo: gh.tmp, runsDir: join(gh.tmp, "runs"), claudeBin, config, vars: { github_repo: "acme/app", ref, ...extra }, signal,
+      task: "", repo: gh.tmp, runsDir: join(gh.tmp, "runs"), claudeBin, config, vars: { github_repo: "acme/app", ref, ...extra }, signal, stopBefore,
       log: (l) => void log.push(l),
     });
     const out = join(s.runDir, "release", "out");
     const outputs = s.history.map((h) => h.output ?? "");
     return { s, log: [...log, ...outputs].join("\n"), out, files: existsSync(out) ? readdirSync(out, { recursive: true }).map(String).filter((f) => statSync(join(out, f)).isFile()).sort() : [], text: (f: string) => readFileSync(join(out, f), "utf8") };
   }
+  // A case that checks only what the builds made stops before the upload (it is checked in describe("upload") and by the
+  // watcher cases): the upload alone starts about 20 processes.
+  const NO_UPLOAD = "test: build only";
+  const buildOnly = (id: string) => (id === "upload" ? NO_UPLOAD : undefined);
+  const expectBuilt = (s: { status: string; reason?: string; history: { id: string; ok?: boolean }[] }) => {
+    expect(s.status).toBe("stopped");
+    expect(s.reason).toBe(NO_UPLOAD);
+    expect(s.history.map((h) => [h.id, h.ok])).toEqual([["lock", true], ["clone", true], ["resolve", true], ["build", true]]);
+  };
   const worktrees = (s: { workdir?: string }) => execFileSync("git", ["worktree", "list"], { cwd: s.workdir, encoding: "utf8" }).trim().split("\n");
 
   it("builds a Node CLI package with a short environment and no tokens", async () => {
@@ -90,8 +99,8 @@ describe("release-build flow", () => {
       ].join("\n"),
       { "package.json": '{"name":"mycli"}\n', "bin/cli.js": "console.log(1)\n" },
     );
-    const r = await go();
-    expect(r.s.status, r.s.reason).toBe("succeeded");
+    const r = await go("main", undefined, [], {}, buildOnly);
+    expectBuilt(r.s);
     expect(r.log).toContain("VERSION: 202610182030");
     expect(r.log).toContain("TAG: v202610182030");
     // without assemble the collected files are used as they are: one folder per build
@@ -107,10 +116,8 @@ describe("release-build flow", () => {
     const names = env.split("\n").filter((l) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(l)).map((l) => l.split("=")[0]!);
     expect(names.filter((n) => !allowed.has(n))).toEqual([]);
     expect(names).toContain("FACTORY_RELEASE_SHA");
-    // the only gh calls are the upload's (the clone uses git); the build steps never call gh
-    const calls = gh.ghLog().split("\n").filter((l) => l.startsWith("gh "));
-    expect(calls.length).toBeGreaterThan(0);
-    expect(calls.every((l) => l.startsWith("gh api "))).toBe(true);
+    // no step before the upload calls gh (the clone uses git); the upload's calls are checked in describe("upload")
+    expect(gh.ghLog().split("\n").filter((l) => l.startsWith("gh "))).toEqual([]);
     expect(worktrees(r.s)).toHaveLength(1);
   });
 
@@ -127,8 +134,8 @@ describe("release-build flow", () => {
         '  env > "$FACTORY_RELEASE_OUT/assemble-env.txt"',
       ].join("\n"),
     );
-    const r = await go();
-    expect(r.s.status, r.s.reason).toBe("succeeded");
+    const r = await go("main", undefined, [], {}, buildOnly);
+    expectBuilt(r.s);
     expect(r.log).toContain("windows-x64: skipped, needs windows");
     expect(r.files).toEqual(["SHA256SUMS", "assemble-env.txt", V, VSUM, "site.html.gz"]);
     for (const v of Object.values(MARKERS)) expect(r.text("assemble-env.txt")).not.toContain(v);
@@ -156,8 +163,8 @@ describe("release-build flow", () => {
     );
     commit(undefined, { "later.txt": "x" });
     process.env.FACTORY_TEST_RELEASE_HOST = "macos-arm64";
-    const r = await go("v1");
-    expect(r.s.status, r.s.reason).toBe("succeeded");
+    const r = await go("v1", undefined, [], {}, buildOnly);
+    expectBuilt(r.s);
     expect(r.log).toContain(`COMMIT: ${tagged}`);
     expect(r.log).toContain("linux-x64: skipped, needs linux");
     expect(r.files).toEqual(["SHA256SUMS", "app-macos-arm64", V, VSUM]);
@@ -320,8 +327,8 @@ describe("release-build flow", () => {
   it("uses the recipe stored in the Foundry settings when the commit has no file", async () => {
     store(STORED);
     commit(undefined);
-    const r = await go();
-    expect(r.s.status, r.s.reason).toBe("succeeded");
+    const r = await go("main", undefined, [], {}, buildOnly);
+    expectBuilt(r.s);
     expect(r.log).toContain("recipe: stored in the Foundry settings");
     expect(r.files).toContain("stored/s.txt");
   });
@@ -329,8 +336,8 @@ describe("release-build flow", () => {
   it("lets the file at the commit win over the stored recipe", async () => {
     store(STORED);
     commit(FILE);
-    const r = await go();
-    expect(r.s.status, r.s.reason).toBe("succeeded");
+    const r = await go("main", undefined, [], {}, buildOnly);
+    expectBuilt(r.s);
     expect(r.log).toContain("recipe: .factory/release-build.yaml");
     expect(r.files).toContain("filed/f.txt");
     expect(r.files).not.toContain("stored/s.txt");
@@ -354,8 +361,8 @@ describe("release-build flow", () => {
 
   it("keeps equal file names of two builds apart when there is no assemble", async () => {
     commit("builds:\n  - {name: one, run: 'mkdir -p bin && echo 1 > bin/app', artifacts: [bin/app]}\n  - {name: two, run: 'mkdir -p bin && echo 2 > bin/app', artifacts: [bin/app]}\n");
-    const r = await go();
-    expect(r.s.status, r.s.reason).toBe("succeeded");
+    const r = await go("main", undefined, [], {}, buildOnly);
+    expectBuilt(r.s);
     expect(r.files).toEqual(["SHA256SUMS", "one/bin/app", V, VSUM, "two/bin/app"]);
     expect(r.text("SHA256SUMS")).toContain("  two/bin/app\n");
   });

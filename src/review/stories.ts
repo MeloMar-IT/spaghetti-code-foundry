@@ -5,6 +5,7 @@
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { redactText } from "../credentials/redact.js";
+import { markRefusedLines } from "../stories/refused-lines.js";
 import { safeSentence } from "../failure.js";
 import { CREDENTIAL_RULES } from "../skills/credential-scan.js";
 
@@ -23,7 +24,9 @@ export interface Baseline {
   testCmd: string; buildCmd: string; note: string;
 }
 export interface OpenIssue { number: number; title: string }
-export interface PlannedStory { key: string; title: string; body: string; labels: string[]; kind: Kind; severity: Severity; dependsOnBuild: boolean }
+export interface PlannedStory { key: string; title: string; body: string; labels: string[]; kind: Kind; severity: Severity; dependsOnBuild: boolean;
+  /** Criteria that ask for an action the coding agent is refused: they carry the person mark in `body` (#1087). */
+  forPerson?: string[] }
 export interface Plan {
   version: 1; repo: string; runId: string; baseline: Baseline; stories: PlannedStory[]; buildIssue?: number;
   skipped: { title: string; reason: string }[]; dropped: { finding: string; title: string; reason: string }[];
@@ -449,7 +452,8 @@ export function planStories(o: PlanInput): Plan {
   ];
   const stories: PlannedStory[] = items.map((p, i) => {
     const key = String(i + 1);
-    return { key, title: line(p.title, 120), body: p.body(key), labels: labelsFor(p.kind), kind: p.kind, severity: p.severity, dependsOnBuild: p.dependsOnBuild };
+    const marked = markRefusedLines(p.body(key));
+    return { key, title: line(p.title, 120), body: marked.text, labels: labelsFor(p.kind), kind: p.kind, severity: p.severity, dependsOnBuild: p.dependsOnBuild, ...(marked.marked.length ? { forPerson: marked.marked.map((l) => line(l, 300)) } : {}) };
   });
   return { version: 1, repo: o.repo, runId: o.runId, baseline: o.baseline, stories, ...(buildIssue ? { buildIssue } : {}), skipped, dropped, summaryIssue: o.settings.summaryIssue, notes };
 }
@@ -467,6 +471,8 @@ export function summaryText(plan: Plan, filed: Filed): string {
     out.push(`- ${f ? `#${f.number} ` : ""}${line(s.title, 120)} (${s.kind}, ${s.severity})${f?.url ? ` ${f.url}` : ""}`);
   }
   if (plan.stories.length === 0) out.push("- none");
+  const forPerson = plan.stories.flatMap((s) => (s.forPerson ?? []).map((l) => `- ${line(s.title, 120)}: ${l}`));
+  if (forPerson.length > 0) out.push("", "For a person to check (these criteria ask for an action the coding agent is refused):", ...forPerson);
   if (plan.skipped.length > 0) out.push("", "Not filed:", ...plan.skipped.map((s) => `- ${line(s.title, 120)} — ${line(s.reason)}`));
   if (plan.dropped.length > 0) out.push("", "Dropped findings:", ...plan.dropped.map((d) => `- ${line(d.finding, 60)}${d.title ? ` ${line(d.title, 120)}` : ""} — ${line(d.reason, 300)}`));
   if (plan.notes.length > 0) out.push("", ...plan.notes.map((n) => line(n, 300)));

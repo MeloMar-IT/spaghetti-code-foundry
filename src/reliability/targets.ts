@@ -1,0 +1,256 @@
+// The reliability targets (#1031): a few clear targets the Foundry measures itself, each with a value over 7 and 30 days
+// and an error budget. Pure: the inputs are plain data that src/reliability/input.ts reads from the records the Foundry keeps.
+// Every target is a share of good events (or good minutes) with an objective; the budget is how many bad ones it may still have.
+import { isRefinementRun } from "../auth/run-owner.js";
+import type { RunSummary } from "../engine/state.js";
+import type { Finding } from "../monitor/findings.js";
+import type { Incident } from "../monitor/incidents.js";
+import type { OutcomeFacts } from "../outcome-facts.js";
+import { endOfRun, firstDeliveries, round4 } from "../outcomes.js";
+import { upMinutes, type ReleaseRecord, type UpRecord } from "./record.js";
+
+export const TARGET_IDS = ["stories_unaided", "release_installed", "branches_green", "fault_found", "health_up"] as const;
+export type TargetId = (typeof TARGET_IDS)[number];
+export const WINDOW_DAYS = [7, 30] as const;
+const MIN = 60_000;
+const HOUR = 3_600_000;
+const DAY = 86_400_000;
+/** A red branch becomes an incident after this long (src/monitor/incidents.ts), so a shorter limit cannot be measured. */
+export const RED_LIMIT_MS = HOUR;
+
+/** The settings (`reliability` in config.yaml): the objective of each target (a share from 0 to 1) and the two limits an admin can move. */
+export interface ReliabilitySettings {
+  stories_unaided: number;
+  release_installed: number;
+  branches_green: number;
+  fault_found: number;
+  health_up: number;
+  /** A release counts as installed in time within this many hours of when the self-update first saw it. */
+  release_hours: number;
+  /** A fault counts as found in time within this many minutes of its first evidence. */
+  found_minutes: number;
+}
+export const DEFAULT_SETTINGS: ReliabilitySettings = { stories_unaided: 0.9, release_installed: 0.95, branches_green: 0.99, fault_found: 0.9, health_up: 0.995, release_hours: 24, found_minutes: 60 };
+
+export interface TargetDefinition {
+  id: TargetId;
+  label: string;
+  /** What one counted thing is. */
+  counts: "stories" | "releases" | "minutes" | "faults";
+  /** The key of the objective in the settings. */
+  setting: `reliability.${TargetId}`;
+  owner: "admin";
+  definition: string;
+  exclusions: string;
+}
+
+export const TARGET_DEFINITIONS: readonly TargetDefinition[] = [
+  {
+    id: "stories_unaided", label: "Stories done without help", counts: "stories", setting: "reliability.stories_unaided", owner: "admin",
+    definition: "The share of stories (GitHub issues the Foundry worked on) that reached done with no help: delivered by a run, with no earlier run that failed, no resume and no approval by a person. A story that ended failed counts as not done. Counted by when it was delivered or failed.",
+    exclusions: "Stories still in progress, cancelled or stopped. Refinement runs. Runs without readable evidence cannot show a delivery.",
+  },
+  {
+    id: "release_installed", label: "Release installed in time", counts: "releases", setting: "reliability.release_installed", owner: "admin",
+    definition: "The share of commits of main that the self-update installed within the limit (24 hours by default) after it first saw them. An installed version holds every earlier commit of main, so it ends their wait too.",
+    exclusions: "Commits that are not installed yet and are still within the limit. Commits seen before this record began. Nothing is counted while the self-update is off.",
+  },
+  {
+    id: "branches_green", label: "develop and main not red", counts: "minutes", setting: "reliability.branches_green", owner: "admin",
+    definition: "The share of minutes in which no watched repository had a develop or main branch that was red for more than 1 hour. Minutes after the first hour of a red branch are bad, until it is green again.",
+    exclusions: "A branch that is red for less than 1 hour (no incident is made for it). Time when the Foundry did not watch.",
+  },
+  {
+    id: "fault_found", label: "Fault found in time", counts: "faults", setting: "reliability.fault_found", owner: "admin",
+    definition: "The share of faults that the monitor found within the limit (60 minutes by default) of their first evidence. The first evidence is the earliest time the monitor noted for the fault; the finding is the check that first saw it.",
+    exclusions: "Faults with no time of evidence. Faults found before this measure began.",
+  },
+  {
+    id: "health_up", label: "Server answers its health route", counts: "minutes", setting: "reliability.health_up", owner: "admin",
+    definition: "The share of minutes in which the server was running and its heartbeat, the same loop that answers the health route, was written at least once.",
+    exclusions: "Minutes before the first record. The current minute.",
+  },
+];
+
+export interface ErrorBudget {
+  /** How many bad events (or minutes) the objective allows in this window: (1 - objective) × counted. */
+  allowed: number;
+  used: number;
+  /** allowed - used; below 0 when it is overspent. */
+  left: number;
+  /** left ÷ allowed (below 0 when overspent, 1 when none is used); null when nothing is allowed. */
+  leftShare: number | null;
+}
+export interface TargetWindow {
+  days: number;
+  /** good ÷ counted; null when nothing was counted. */
+  value: number | null;
+  good: number;
+  bad: number;
+  counted: number;
+  /** Items that did not count (still open, no evidence). */
+  left_out: number;
+  budget: ErrorBudget;
+  /** Whether the target is met; null when nothing was counted. */
+  met: boolean | null;
+}
+export interface TargetResult {
+  id: TargetId;
+  label: string;
+  objective: number;
+  /** The limit in words, where there is one ("24 hours"). */
+  limit?: string;
+  counts: TargetDefinition["counts"];
+  windows: TargetWindow[];
+}
+
+/** One event of a target: when it happened, whether it was good, or that it did not count. */
+interface Event { at: number; good: boolean }
+interface Counted { events: Event[]; leftOut: number }
+
+export interface ReliabilityInput {
+  now: Date;
+  /** Every run that may matter (ended in the longest window, or the earlier runs of the same stories), with the facts of settled ones. */
+  runs: readonly RunSummary[];
+  facts: ReadonlyMap<string, OutcomeFacts>;
+  releases: readonly ReleaseRecord[];
+  incidents: readonly Pick<Incident, "kind" | "start" | "end">[];
+  findings: readonly Pick<Finding, "firstSeen" | "evidenceAt">[];
+  up: UpRecord;
+}
+
+const stamp = (t: string | undefined): number => (typeof t === "string" ? Date.parse(t) : NaN);
+
+/** The stories of the runs, each with the time it was delivered or failed and whether it needed help. Pure. */
+export function storyEvents(runsIn: readonly RunSummary[], facts: ReadonlyMap<string, OutcomeFacts>): Counted {
+  const runs = runsIn.filter((r) => !!r && typeof r === "object" && !isRefinementRun(r.source));
+  const fx = (r: RunSummary) => facts.get(r.runId);
+  const { byKey, first } = firstDeliveries(runs, fx);
+  const events: Event[] = [];
+  let leftOut = 0;
+  for (const [key, list] of byKey) {
+    if (!key.includes("#issue:")) continue;
+    const delivered = first.get(key);
+    if (delivered) {
+      const end = endOfRun(delivered);
+      const before = list.filter((r) => Number.isFinite(endOfRun(r)) && endOfRun(r) <= end);
+      const helped = before.some((r) => r !== delivered && r.status !== "succeeded")
+        || before.some((r) => (fx(r)?.resumes ?? (typeof r.resumes === "number" ? r.resumes : 0)) > 0 || (fx(r)?.approvals.decided ?? 0) > 0);
+      events.push({ at: end, good: !helped });
+      continue;
+    }
+    const ended = list.filter((r) => Number.isFinite(endOfRun(r))).sort((a, b) => endOfRun(b) - endOfRun(a));
+    const newest = ended[0];
+    if (newest && newest.status === "failed" && list.every((r) => Number.isFinite(endOfRun(r)))) events.push({ at: endOfRun(newest), good: false });
+    else leftOut++;
+  }
+  return { events, leftOut };
+}
+
+/** The releases that count: installed (late or in time), or not installed and past the limit. */
+export function releaseEvents(releases: readonly ReleaseRecord[], now: Date, limitMs: number): Counted {
+  const events: Event[] = [];
+  let leftOut = 0;
+  for (const r of releases) {
+    const seen = stamp(r.seenAt);
+    if (!Number.isFinite(seen)) continue;
+    const installed = stamp(r.installedAt);
+    if (Number.isFinite(installed)) events.push({ at: seen, good: installed - seen <= limitMs });
+    else if (now.getTime() - seen > limitMs) events.push({ at: seen, good: false });
+    else leftOut++;
+  }
+  return { events, leftOut };
+}
+
+/** The faults with a time of first evidence, good when found within the limit. */
+export function faultEvents(findings: ReliabilityInput["findings"], limitMs: number): Counted {
+  const events: Event[] = [];
+  let leftOut = 0;
+  for (const f of findings) {
+    const found = stamp(f.firstSeen);
+    const evidence = stamp(f.evidenceAt);
+    if (!Number.isFinite(found) || !Number.isFinite(evidence)) {
+      leftOut++;
+      continue;
+    }
+    events.push({ at: found, good: Math.max(0, found - evidence) <= limitMs });
+  }
+  return { events, leftOut };
+}
+
+/** The bad time of the red branches: each incident is bad from one hour after its start to its end (or now). Merged, so two branches do not count twice. */
+export function redIntervals(incidents: ReliabilityInput["incidents"], now: Date): [number, number][] {
+  const spans: [number, number][] = [];
+  for (const i of incidents) {
+    if (i.kind !== "red-branch") continue;
+    const start = stamp(i.start) + RED_LIMIT_MS;
+    const end = i.end ? stamp(i.end) : now.getTime();
+    if (Number.isFinite(start) && Number.isFinite(end) && end > start) spans.push([start, end]);
+  }
+  spans.sort((a, b) => a[0] - b[0]);
+  const merged: [number, number][] = [];
+  for (const s of spans) {
+    const last = merged[merged.length - 1];
+    if (last && s[0] <= last[1]) last[1] = Math.max(last[1], s[1]);
+    else merged.push([s[0], s[1]]);
+  }
+  return merged;
+}
+
+const clip = (spans: [number, number][], from: number, to: number): number => spans.reduce((n, [a, b]) => n + Math.max(0, Math.min(b, to) - Math.max(a, from)), 0);
+
+/** The budget of a window: what the objective allows of `counted`, what is used and what is left. */
+export function budgetOf(objective: number, bad: number, counted: number): ErrorBudget {
+  const allowed = Math.round((1 - objective) * counted * 100) / 100;
+  const left = Math.round((allowed - bad) * 100) / 100;
+  return { allowed, used: bad, left, leftShare: allowed > 0 ? round4(left / allowed) : null };
+}
+
+function windowOf(days: number, objective: number, good: number, bad: number, leftOut: number): TargetWindow {
+  const counted = good + bad;
+  return { days, value: counted ? round4(good / counted) : null, good, bad, counted, left_out: leftOut, budget: budgetOf(objective, bad, counted), met: counted ? bad <= (1 - objective) * counted + 1e-9 : null };
+}
+
+const eventsWindow = (c: Counted, from: number, to: number, days: number, objective: number): TargetWindow => {
+  const inside = c.events.filter((e) => e.at >= from && e.at <= to);
+  return windowOf(days, objective, inside.filter((e) => e.good).length, inside.filter((e) => !e.good).length, c.leftOut);
+};
+
+const hoursText = (ms: number) => `${Math.round((ms / HOUR) * 10) / 10} hours`;
+
+/** The five targets over 7 and 30 days. Never throws: a target that cannot be worked out has no value. */
+export function computeReliability(input: ReliabilityInput, settings: ReliabilitySettings = DEFAULT_SETTINGS): TargetResult[] {
+  const to = input.now.getTime();
+  const limits = { release: settings.release_hours * HOUR, found: settings.found_minutes * MIN };
+  const sources: Record<TargetId, () => Counted | undefined> = {
+    stories_unaided: () => storyEvents(input.runs, input.facts),
+    release_installed: () => releaseEvents(input.releases, input.now, limits.release),
+    fault_found: () => faultEvents(input.findings, limits.found),
+    branches_green: () => undefined,
+    health_up: () => undefined,
+  };
+  const red = redIntervals(input.incidents, input.now);
+  return TARGET_DEFINITIONS.map((def): TargetResult => {
+    const objective = settings[def.id];
+    const counted = sources[def.id]();
+    const windows = WINDOW_DAYS.map((days): TargetWindow => {
+      const from = to - days * DAY;
+      try {
+        if (def.id === "branches_green") {
+          const total = Math.floor((to - from) / MIN);
+          const bad = Math.min(total, Math.round(clip(red, from, to) / MIN));
+          return windowOf(days, objective, total - bad, bad, 0);
+        }
+        if (def.id === "health_up") {
+          const { up, total } = upMinutes(input.up, new Date(from), input.now);
+          return windowOf(days, objective, up, total - up, 0);
+        }
+        return eventsWindow(counted ?? { events: [], leftOut: 0 }, from, to, days, objective);
+      } catch {
+        return windowOf(days, objective, 0, 0, 0);
+      }
+    });
+    const limit = def.id === "release_installed" ? hoursText(limits.release) : def.id === "fault_found" ? `${settings.found_minutes} minutes` : undefined;
+    return { id: def.id, label: def.label, objective, ...(limit ? { limit } : {}), counts: def.counts, windows };
+  });
+}

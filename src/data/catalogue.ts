@@ -155,6 +155,8 @@ const MACHINE: CatalogueItem[] = [
   item("machine", "self-update.json.claim-*", "who decided about a new version that was not yet confirmed"),
   tree("machine", "self-update-stage", "the build of a new version"),
   tree("machine", "test-slot-waits", "runs waiting for a test slot"),
+  item("state", "home-watch.json", "which runs of each repository changed the Keychain or the home folder", VERSIONED),
+  tree("lock", "home-watch.lock", "lock for changing the home-watch state"),
   item("machine", "memory-growth.json", "memory measurements of the server"),
   item("machine", "service.log", "the log of the login service"),
   tree("machine", "services", "logs of managed services"),

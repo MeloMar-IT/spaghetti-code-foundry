@@ -43,6 +43,8 @@ const WHAT = {
 const CHANGED = new Set(["file-changed", "flow-changed", "manifest-changed", "terminal-hash", "events-added", "events-removed", "events-cut"]);
 
 const short = (c) => String(c ?? "").slice(0, 7);
+// "release-2026-12-02 (abc1234)" when the commit has a tag, the hash alone when it has not
+const withTag = (c, tags) => (tags && typeof tags[c] === "string" ? `${tags[c]} (${short(c)})` : short(c));
 const list = (v) => (Array.isArray(v) ? v : []);
 const cap = (t) => t.charAt(0).toUpperCase() + t.slice(1);
 const safeName = (id) => String(id ?? "").replace(/[^\w-]/g, "_");
@@ -171,7 +173,7 @@ export function evidenceRecordModel(view, { admin = false, ended = true, runId =
   row("Flow", [String(m.flow?.name ?? "")]);
   row("Flow version", [m.flow?.version != null ? String(m.flow.version) : "Not published"]);
   const g = m.git ?? {};
-  const commits = [g.repository && `Repository ${g.repository}`, g.branch && `Branch ${g.branch}`, g.base && `Started from ${short(g.base)}`, g.final && `Ended at ${short(g.final)}`].filter(Boolean);
+  const commits = [g.repository && `Repository ${g.repository}`, g.branch && `Branch ${g.branch}`, g.base && `Started from ${withTag(g.base, view.tags)}`, g.final && `Ended at ${withTag(g.final, view.tags)}`].filter(Boolean);
   row("Commits", commits.length ? commits : ["None recorded"]);
   if (admin && Array.isArray(m.models)) {
     row("Models", m.models.length ? m.models.map((x) => `${x.agent} · ${x.provider} · ${x.model}${x.effort ? ` · ${x.effort} effort` : ""}`) : ["None"]);
