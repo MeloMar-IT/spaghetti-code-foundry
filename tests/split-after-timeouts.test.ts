@@ -56,6 +56,7 @@ describe("timeLimitHandover", () => {
 describe("splitAnswered", () => {
   it("wants parts for the split gate and a question for send_back", () => {
     expect(splitAnswered("split_gate", "## Split\n### ISSUE 1: a\nPLAN_STATUS: TOO_BIG")).toBe(true);
+    expect(splitAnswered("split_check", "## Split\n### ISSUE 1: a\nPLAN_STATUS: TOO_BIG")).toBe(true);
     expect(splitAnswered("send_back", "**Q1. Which way?**\nPLAN_STATUS: NEEDS_INFO")).toBe(true);
   });
   it("is false without them, and without a route", () => {

@@ -362,6 +362,16 @@ describe("GitHub CI red on main", () => {
   });
 });
 
+describe("dependency bot pull requests", () => {
+  it("makes one minor finding per repository", () => {
+    expect(find("bot-prs")).toEqual([]);
+    const f = find("bot-prs", { botPrs: [{ repo: "Acme/App", open: 2, titles: ["Bump a"], since: ago(MIN) }] });
+    expect(f).toHaveLength(1);
+    expect(f[0]).toMatchObject({ fingerprint: "bot-prs|acme/app", severity: "minor", about: "project", repo: "Acme/App", evidence: { counts: { open: 2 }, lines: ["Bump a"] } });
+    expect(f[0]!.summary).toContain("2 open pull requests");
+  });
+});
+
 describe("memory growth", () => {
   const samples = [{ at: ago(2 * MIN), mb: 2100 }, { at: ago(MIN), mb: 2300 }];
   const record = (when: string, handed?: string) => ({ at: when, limit_mb: 2048, samples, ...(handed ? { handed } : {}) });

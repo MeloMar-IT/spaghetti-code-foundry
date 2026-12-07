@@ -4,6 +4,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { ownLane, type Scheduler } from "./queue/scheduler.js";
 import { parseInterval } from "./queue/watcher.js";
+import { UpRecorder, upFile } from "./reliability/record.js";
 import { writeAtomic } from "./restart-gate.js";
 
 export const HEARTBEAT_FILE = "heartbeat.json";
@@ -135,6 +136,7 @@ export interface HeartbeatOptions {
 export function startHeartbeat(o: HeartbeatOptions): () => void {
   let readySince: string | undefined;
   let failing = false;
+  const up = new UpRecorder(upFile(o.dir));
   const once = () => {
     try {
       o.beat?.();
@@ -145,6 +147,7 @@ export function startHeartbeat(o: HeartbeatOptions): () => void {
       const hb = heartbeatOf(o.source(), (o.now ?? (() => new Date()))(), readySince);
       readySince = hb.readySince;
       writeHeartbeat(o.dir, hb);
+      up.mark(new Date(hb.at)); // the minutes the server was up, for the reliability targets (#1031)
       failing = false;
     } catch (e) {
       const first = !failing;
