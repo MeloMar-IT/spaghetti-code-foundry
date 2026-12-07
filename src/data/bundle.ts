@@ -21,6 +21,7 @@ import { encryptStream } from "./crypt.js";
 import { cutDocument, CutError, cutKindOf, cutLines, cutTimeOf, dayNameInRange, DOCUMENT_BYTES, runFolderOf, type CutCount } from "./cut.js";
 import { dataInventory, timeInRecord, type InventoryFile } from "./inventory.js";
 import { buildManifest, checkBundle, DATA_PREFIX, MANIFEST_NAME, type CheckResult, type HistoryCut, type LeftOut, type Manifest, type ManifestDrain, type TakenGroup } from "./manifest.js";
+import type { RedoEntry } from "./redo-list.js";
 import { groupOf, HISTORY_TYPES, type Selection } from "./selection.js";
 import { writeTar, type TarEntry } from "./tar.js";
 
@@ -46,6 +47,8 @@ export interface BundleOptions {
   runsDir?: string;
   /** Recorded in the manifest (#1098). */
   drain?: ManifestDrain;
+  /** What the new computer needs that the bundle cannot carry (#1043), recorded in the manifest. */
+  redo?: RedoEntry[];
   /** Cancels the export: nothing is left behind and an existing `out` stays. */
   signal?: AbortSignal;
   /** Runs after the check, right before the bundle gets its name; a failure fails the export. */
@@ -408,6 +411,7 @@ async function write(o: BundleOptions, out: string, tmp: string, own: () => void
     leftOut,
     history,
     drain: o.drain,
+    redo: o.redo,
     encrypted: withSecrets,
   });
   const manifestBytes = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);

@@ -5,6 +5,7 @@ import { importBundle, ImportError, isEncrypted, type ImportOptions, type Import
 import { parseMap } from "./import-paths.js";
 import { sizeText } from "./inventory.js";
 import { printable } from "./manifest.js";
+import { redoLine } from "./redo-list.js";
 
 export interface ImportCliOptions {
   bundle: string;
@@ -41,6 +42,7 @@ export function planText(p: ImportPlan): string[] {
     ...listed("Paths that change:", p.paths, (c) => `${c.where}: ${c.from} -> ${c.to}${c.count > 1 ? ` (${c.count} times)` : ""}`),
     ...listed("Paths that cannot be mapped:", p.unmapped, (u) => `${u.where}: ${u.path} (${u.effect})`),
     ...listed("Files of the bundle that are left out:", p.leftOut, (l) => `${l.path}: ${l.why}`),
+    ...listed("Redo list (what the bundle cannot carry):", p.redo ?? [], redoLine),
     "",
     "Still to do:",
     ...p.todo.map((t) => `  - ${printable(t)}`),

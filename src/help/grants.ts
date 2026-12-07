@@ -25,6 +25,8 @@ export interface Grant extends GrantBinding {
   about: About;
   /** The state version of the run when the preview was made. */
   version: string;
+  /** Of `workspace-fix`: the files its dry check showed. */
+  expect?: string[];
   expiresAt: number;
 }
 

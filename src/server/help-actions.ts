@@ -17,6 +17,7 @@ import { currentAccount } from "./help-context.js";
 import { HttpError } from "./http.js";
 import { authorize, findRule } from "./permissions.js";
 import type { ApiContext } from "./server.js";
+import type { FixPreview } from "./help-workspace-fix.js";
 
 /** How long the server waits for a run to show the result of an action, in ms. */
 export const READ_BACK_MS = 5000;
@@ -133,6 +134,8 @@ export interface Preview {
   filed?: { repo: string; title: string; body: string };
   /** The comment an answer would post, and where: exactly what is sent. */
   posted?: { repo: string; issue: number; body: string };
+  /** The commands of a workspace fix and what its dry check found. */
+  fix?: FixPreview;
 }
 
 export const WHO = "Only the owner of the run. An administrator too can do this only for their own runs.";
@@ -301,7 +304,8 @@ const INDEX = z.number().int().min(0).max(LIST_MAX.actions - 1);
 const STEP = z.string().regex(STEP_ID).optional();
 /** A text the asker typed; the action that takes it checks it. */
 const TEXT = z.string().optional();
-export const PrepareBody = z.object({ message: z.uuid(), index: INDEX, step: STEP, text: TEXT }).strict();
+/** `shown` is for `workspace-fix` only: it stands for the commands the person saw before its dry check. */
+export const PrepareBody = z.object({ message: z.uuid(), index: INDEX, step: STEP, text: TEXT, shown: z.string().regex(/^[0-9a-f]{64}$/).optional() }).strict();
 export const ConfirmBody = z.object({ token: z.string().regex(/^[A-Za-z0-9_-]{43}$/), message: z.uuid(), index: INDEX, step: STEP, text: TEXT }).strict();
 const CancelBody = z.object({ token: z.string().min(1).max(200) });
 export const bad = () => new ActionRefused("bad-request", 400, "send the answer, the number of the action and its token");
@@ -325,7 +329,7 @@ export function prepareAction(ctx: ApiContext, user: User, conversation: string,
   const parsed = PrepareBody.safeParse(body);
   if (!parsed.success) throw bad();
   const { message, index, step } = parsed.data;
-  if (parsed.data.text !== undefined) throw bad(); // no run action takes a text
+  if (parsed.data.text !== undefined || parsed.data.shown !== undefined) throw bad(); // no run action here takes a text or a dry check
   const proposed = replyAction(user.id, conversation, message, index);
   const def = defOf(proposed.id);
   if (proposed.about.kind !== "run" || def.about !== "run") throw new ActionRefused("not-found", 404, "no such action in this answer");
@@ -357,7 +361,7 @@ export function cancelAction(ctx: ApiContext, user: User, conversation: string, 
  * Watches a run for the read-back. The subscription and the timer are released by `close`, which the caller calls in
  * a `finally`. Events that `subscribe` replays are ignored (`armed` is set after it returns).
  */
-function watchRun(s: Scheduler, runId: string, ms: number, ready: (r: RunSummary) => boolean) {
+export function watchRun(s: Scheduler, runId: string, ms: number, ready: (r: RunSummary) => boolean) {
   let armed = false;
   let wake: (() => void) | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;

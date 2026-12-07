@@ -6953,7 +6953,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/admin/data/selection` | yes | no | admin | the saved choice of what a move or backup takes along (or the defaults), and the count and size of every option; no paths and no file contents |
 | `PUT /api/admin/data/selection` | yes | no | admin | save the choice of what a move or backup takes along (`{ selection }`; unknown keys are refused with 400); nothing is exported |
 | `GET /api/admin/data/import` | yes | no | secret | whether an imported bundle waits for the owner: when, from which computer and Foundry version, and what is still to do; or null |
-| `POST /api/admin/data/import-confirm` | yes | no | secret | confirm an import: the watchers, schedules and queued runs start; 409 when nothing waits; audited |
+| `POST /api/admin/data/import-confirm` | yes | no | secret | confirm an import: the watchers, schedules and queued runs start; 409 when nothing waits or a required item of the redo list is missing (override: true starts anyway); audited |
 | `GET /api/admin/data/export-hold` | yes | no | secret | the export hold that drains the Foundry for `scf data export --out`, or null; run ids only |
 | `POST /api/admin/data/export-hold` | yes | no | secret | start an export hold (`{ waitMinutes }`, 0 to 1440) or renew it (`{ id }`): no new run starts, and runs still active after the wait are stopped and resumed later; ends by itself after 10 minutes without renewal; 409 while a restart or a held start waits or another export holds; audited |
 | `POST /api/admin/data/export-release` | yes | no | secret | end the export hold (`{ id }`): work starts again; audited |
@@ -7014,8 +7014,8 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `POST /api/help/conversations/:id/messages` | yes | yes | inbox | ask the next question in one of your Ask Foundry conversations; the same answers as for a new one |
 | `POST /api/help/conversations/:id/retry` | yes | yes | inbox | try the failed or stopped last answer of one of your Ask Foundry conversations again; no message is added, and it counts as a turn of today |
 | `POST /api/help/conversations/:id/cancel` | yes | yes | inbox | stop the answer that is being written in one of your Ask Foundry conversations |
-| `POST /api/help/conversations/:id/actions` | yes | yes | inbox | follow an offer of an Ask Foundry reply (`message`, `offer`): the server checks again that you may open its page and answers `{type, to}`, or runs a read-only check (read it again, test the connection) and stores its result as a check message of the conversation, answering `{type, outcome, conversation}`; 404 when the thing is gone or you can no longer see it, 403 when you may not do it now, 409 when the conversation is not open, is waiting, is full, changed while the check ran, or already runs a check, 410 for a deleted conversation. Or see what an action Ask Foundry proposed in one of your answers would do (`message`, `index`): the server describes it in its own words and gives a confirmation token that works once for 5 minutes; nothing changes. 503 while Ask Foundry or its actions are switched off. An action about a story (restart it, give it the go) follows the owner rule of Your turn: 404 for a story you may not act on |
-| `POST /api/help/conversations/:id/actions/confirm` | yes | yes | inbox | carry out a previewed action with its token (`token`, `message`, `index`): the server checks the token, that the run did not change since the preview, the settings, your account and the rule of the same button on the run's page (your own runs only, an admin too; for a story action the owner rule of Your turn), then reads the result back from the run or the story and answers `{ outcome, stored }`; 409 for a token that is used, expired or does not fit, or a run or story that changed; writes an audit line |
+| `POST /api/help/conversations/:id/actions` | yes | yes | inbox | follow an offer of an Ask Foundry reply (`message`, `offer`): the server checks again that you may open its page and answers `{type, to}`, or runs a read-only check (read it again, test the connection) and stores its result as a check message of the conversation, answering `{type, outcome, conversation}`; 404 when the thing is gone or you can no longer see it, 403 when you may not do it now, 409 when the conversation is not open, is waiting, is full, changed while the check ran, or already runs a check, 410 for a deleted conversation. Or see what an action Ask Foundry proposed in one of your answers would do (`message`, `index`): the server describes it in its own words and gives a confirmation token that works once for 5 minutes; nothing changes. 503 while Ask Foundry or its actions are switched off. An action about a story (restart it, give it the go) follows the owner rule of Your turn: 404 for a story you may not act on. A workspace fix (administrators, own runs only) first answers with its commands; sent again with that answer's `shown` it runs them on a throwaway copy in a sandbox, writes an audit line and answers with the files they change and a token |
+| `POST /api/help/conversations/:id/actions/confirm` | yes | yes | inbox | carry out a previewed action with its token (`token`, `message`, `index`): the server checks the token, that the run did not change since the preview, the settings, your account and the rule of the same button on the run's page (your own runs only, an admin too; for a story action the owner rule of Your turn; for a workspace fix also that the workspace did not change, and it runs the shown commands in a sandbox, records them as the step `owner_fix` of the run and resumes it), then reads the result back from the run or the story and answers `{ outcome, stored }`; 409 for a token that is used, expired or does not fit, or a run or story that changed; writes an audit line |
 | `POST /api/help/conversations/:id/actions/cancel` | yes | yes | inbox | drop the confirmation token of a preview (`token`); nothing changes |
 | `GET /api/help/conversations/:id/handoffs` | yes | yes | inbox | the pages you may take one answer of your Ask Foundry conversation to (`?message=`), with what each would copy; checked again for your account now; nothing is written |
 | `POST /api/help/conversations/:id/handoffs` | yes | yes | inbox | record that you took an answer of your Ask Foundry conversation to another page (`message`, `offer`, and the `page` and `fill` you saw); only the conversation changes, never the target; 409 when the offer, its page or what it copies changed |
@@ -10025,6 +10025,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf data inventory [--json]` | List what the data folder holds: each kind of item with its kind, scope, sensitivity, count, size and oldest and newest date, the total, and the paths the catalogue does not know. Read only; it never moves an old data folder. `--json` prints the whole result. The same as `GET /api/admin/data/inventory` (admins) |
 | `scf data export [--selection f] [--save f] [--out f [--encrypt [--passphrase-stdin]]] [--wait minutes] [--json]` | Choose what a move or backup takes along, and see the count and size of each choice; saves the choice as `data-selection.json` (or to `--save`). With `--out`, drains a running Foundry (see `--wait`, default 10 minutes), writes one checked bundle (a tar file; secrets are left out unless `--encrypt`, which asks for a passphrase) ([Choose what a move or backup takes along](#choose-what-a-move-or-backup-takes-along), [Write the export bundle](#write-the-export-bundle)) |
 | `scf data import <bundle> [--dry-run] [--map old=new] [--replace] [--passphrase-stdin] [--json]` | Bring a bundle into this install: version check, schema upgrades, new paths, all or nothing; watchers and schedules then wait for your confirmation ([Import a bundle](#import-a-bundle)) |
+| `scf doctor --new-machine [--json] [--port n] [--repo folder]` | Check the redo list after a move: done, missing or a different version; installs a login agent only after you type `yes` ([Set up what a bundle cannot carry](#set-up-what-a-bundle-cannot-carry)) |
 | `scf doctor keychain [--delete]` | Count the credential key items in the macOS Keychain and how many `credentials.json` uses; `--delete` removes the unused ones for good (keys of another data folder included). Prints no key values ([Setup check](#setup-check)) |
 | `scf run <flow> --task "…" [--var k=v] [--repo dir\|owner/name] [--ref ref]` | Run a flow. `--repo owner/name` is for flows that clone the repository themselves (`release-build`); `--ref` sets the variable `ref` |
 | `scf resume <run-id> [--from <step>] [--force]` | Continue a run. Refused when its issue is closed on GitHub; `--force` continues anyway |
@@ -10066,7 +10067,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf validate <flow or file>` | Check a flow without running it; prints its warnings too and exits 0 when there are only warnings |
 | `scf flow-guide` | Print the flow-writing guide for AI assistants ([Let any AI write a flow](#let-any-ai-write-a-flow)) |
 | `scf watch [flow] --var github_repo=o/r [--source …] [--once]` | Run one watcher from the terminal |
-| `scf admin import-status` / `scf admin import-confirm` | After an import: what is still to do, and start watchers, schedules and queued runs (admin) ([Import a bundle](#import-a-bundle)) |
+| `scf admin import-status` / `scf admin import-confirm [--override]` | After an import: what is still to do, and start watchers, schedules and queued runs (admin) ([Import a bundle](#import-a-bundle)) |
 | `scf plugins` (or `scf plugins list`) | List the plugins loaded at server start, with version, module and what each registered; needs a running, signed-in server (admin) ([Plugins](#plugins)) |
 | `scf services` (or `scf services list`) | List the managed services with their state, restarts, last exit and problem; needs a running, signed-in server (admin) ([Managed services](#managed-services)) |
 | `scf eval <suite.yaml> [--flows a,b] [--models …] [--claude-bin p] [--codex-bin p] [--gh-bin p]` | Run an eval suite; the `--…-bin` options use other programs ([Evals](#evals)) |
@@ -10144,7 +10145,7 @@ scf data export --out bundle.tar --encrypt   # asks for the passphrase twice
   - A file that is cut to nothing is left out, except when the choice is `all`.
   - A log line larger than 8 MiB, or a document (findings, run record, queue) larger than 64 MiB, cannot be cut exactly, so the export fails with a message. With `all` nothing is cut, and such files are copied as they are.
   - Items that are never taken, unknown paths and symbolic links are not written.
-- **Manifest.** It records the format (`1`), the Foundry version and commit, the source host name and data folder, the selection, and per item its catalogue id, schema version, count and size. It has one record per file (path, size and SHA-256), `encrypted` (`false`, or `true` with `encryption: { cipher: "aes-256-gcm", kdf: "scrypt" }`), and `leftOut`. Its `history` gives, per history type, the choice, the cut time, and the counts of records and files kept and dropped (a run folder or a digest counts as one record). A manifest from an older version has no `history`.
+- **Manifest.** It records the format (`1`), the Foundry version and commit, the source host name and data folder, the selection, and per item its catalogue id, schema version, count and size. It has one record per file (path, size and SHA-256), `encrypted` (`false`, or `true` with `encryption: { cipher: "aes-256-gcm", kdf: "scrypt" }`), and `leftOut`. Its `history` gives, per history type, the choice, the cut time, and the counts of records and files kept and dropped (a run folder or a digest counts as one record). A manifest from an older version has no `history`. Its `redo` is the [redo list](#set-up-what-a-bundle-cannot-carry), which the command also prints.
 - **Encryption.** `--encrypt` encrypts the whole tar with a passphrase you choose. On a terminal the passphrase is asked twice, and the two must match. With `--passphrase-stdin`, the first line of standard input is the passphrase. It must be 12 to 1024 characters. It is never stored, logged or shown in an error. The file starts with a short clear header (the format, the scrypt settings and a salt), then AES-256-GCM chunks of 64 KiB, each checked on its own, so a cut, reordered or changed part is detected. `--encrypt` needs `--out`. Without a terminal it needs `--passphrase-stdin`, and otherwise it fails before anything is written. Keep the passphrase safe: without it the bundle cannot be read.
 - **Secrets.** Without `--encrypt`, a secret item is never written in plain text. The command lists each one, and the manifest's `leftOut` gives it the reason `secret-not-encrypted`. Set these up again on the new computer. With `--encrypt` the secrets are included, because the whole bundle is encrypted.
 - **Check.** After writing, the bundle is read back (and decrypted, when encrypted). Every member must be in the manifest with the same size and SHA-256, and every manifest file must be in the bundle. A mismatch fails the export with a message that names the problems. A wrong passphrase or a changed byte gives "the bundle cannot be decrypted (wrong passphrase, or the file was changed)".
@@ -10178,7 +10179,36 @@ An encrypted bundle asks for its passphrase, or reads it from the first line of 
   Commands (`notify.command`, service arguments) are not rewritten: the list tells you to check them. Logs and evidence are not changed.
 - **Left out.** Files that belong to the old computer, files this Foundry does not know, git hooks (written again when needed), and secrets in a bundle that is not encrypted. A bundle without `--encrypt` has no settings and no accounts.
 - **Paused until you confirm.** After the import, watchers, schedules, the monitor and queued runs wait, so that two installs never work on the same repositories. Stop the Foundry on the old computer, start the server here, and confirm: **Your turn** shows the item, and **Settings** has **Start watchers and schedules** with the list of what is still to do. On the command line: `scf admin import-status` and `scf admin import-confirm`. `scf watch` refuses until then.
+- **Missing items.** The confirmation is refused while a required item of the [redo list](#set-up-what-a-bundle-cannot-carry) is missing on this computer. Set it up, or start anyway: **Start anyway** on **Settings**, or `scf admin import-confirm --override`. The override is written to the audit log.
 - **Trust.** A bundle holds settings and flows that run commands on this computer. Import only a bundle you made.
+
+### Set up what a bundle cannot carry
+
+A bundle holds data. It cannot hold what belongs to the old computer, so `scf data export --out` writes a **redo list** into the bundle and prints it:
+
+- tools with their versions: Node.js, Git, `gh`, Claude Code, Codex, `terminal-notifier`, and Docker, Xcode and simulators if a repository needs them;
+- sign-ins: GitHub, Claude Code, Codex, and the command line (`scf login`);
+- Keychain items: the Foundry's Claude token and the key of the stored credentials;
+- the login agents (LaunchAgents) of the server and its helpers;
+- the permission for notifications.
+
+The list holds names and version numbers only, never a secret. The import saves it as `redo-list.json`; for a bundle without a list it makes one from the imported data. On the new computer, check it:
+
+```bash
+scf doctor --new-machine          # each item: done, missing, or a different version
+scf doctor --new-machine --json
+```
+
+- It only looks whether something is set. It never reads or prints a secret.
+- You always sign in yourself; the command shows how.
+- For a missing login agent it says what installing it changes, and installs it only when you type `yes`. Without a terminal, or with `--json`, nothing is changed. The server's agent uses `--port` (4777) and `--repo` (the current folder).
+- Everything else (installing tools, adding credentials) is shown and left to you.
+- The Foundry cannot see the notification permission: it is marked **check yourself**.
+- The exit code is 1 while a required item is missing. Optional items (login agents, the command line sign-in, notifications) never block. A different version does not block either.
+- Docker or Xcode is required when your settings or flows use it, or a checkout has an Xcode project. A `Dockerfile` or a Swift package alone makes it optional.
+- The stored credentials cannot be read on another computer: remove them and add them again.
+
+Without an import, the command checks what the data folder here asks for.
 
 ### Environment variables
 
@@ -11762,6 +11792,39 @@ you. The run then goes on from the step you picked, and that step and the ones a
 is read back in one of these words: the run went on from that step, the resume waits in the queue, or the run
 did not start again from that step and is still as it was. Nothing is changed by picking a step; cancel the
 dialog to change nothing.
+
+**Fix a run's workspace.** Sometimes a run is stuck on a small thing it cannot do itself: images that are
+missing, a generated file that conflicts on every merge, or packages that are not installed. An administrator
+can let Ask Foundry fix this in one of their own runs, with the action **Fix the run's workspace**. The card
+shows the commands Ask Foundry proposes and the step the run goes on from. It is offered for a run that
+failed, stopped or was cancelled, and that works in a copy of its own (not in the server's folder or a branch
+of it, and not in a team's workspace).
+
+Only these commands are allowed. Everything else is refused, also a push or a reset:
+
+- `npm ci`, and `npm`, `pnpm` or `yarn` `install`, without package names.
+- `npm test` or `npm run <script>` (also `pnpm`, `yarn`) for the repository's `build`, `test` and `install`
+  scripts (also names such as `build:web`), and the run's own build and test commands.
+- `magick`, `sips` and `cwebp`, on files inside the workspace.
+- `git status`, `git diff`, `git add`, `git checkout --ours` or `--theirs`, and `git rm --cached`.
+
+You press three times, and nothing happens without a press:
+
+1. **Review the change** shows the commands, the scripts they run and the branch. Nothing has run.
+2. **Check it** runs exactly these commands on a throwaway copy of the workspace (the dry check) and then
+   shows the files they change, the diff and the output. The workspace of the run is not touched. If a
+   command fails here, there is nothing to run.
+3. **Run it** runs the same commands in the workspace of the run. It works once, for 5 minutes. If the run or
+   its workspace changed since you saw the commands, it is refused and nothing runs.
+
+Afterwards the run's history has a step `owner_fix`: who approved it, the commands, their output and the
+diff. Then the run resumes from the chosen step. It does not resume when a command fails, or when the commands
+change other files than the dry check showed. Files that git ignores, such as installed packages, are not
+listed.
+
+The commands run in the same sandbox as the steps of a user's run (macOS), also for an administrator's run,
+without any sign-in or key. Only an install reaches the network (port 443). A test that starts a local server
+does not work there. On a computer without the sandbox, Ask Foundry does not run the commands.
 
 **Story actions.** Ask Foundry can also act on a story (a GitHub issue, or a local story), with the actions **Restart the change**, **Give the change the go** and **Retry the change with a hint**. It offers them only for a story you may act on in **Your turn**: the owner of the story's watcher, or an administrator where the role allows it. Another account's story gets the answer "story not found", as for an unknown one.
 
