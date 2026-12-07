@@ -6,7 +6,7 @@ import { nextStep, type NextStep } from "../next-step.js";
 import type { Snapshot } from "./help-context.js";
 import { NOT_RECOGNISED, diagnose, diagnosisSource } from "./help-diagnosis.js";
 import { conflictSource, sourceOf, stateId } from "./help-evidence.js";
-import type { HelpScenario } from "./help-evals.js";
+import type { ExpectedFix, HelpScenario, Replay } from "./help-evals.js";
 
 /**
  * The fixed scenarios of the Ask Foundry evaluation (#244). The evidence is made by the product's own functions
@@ -43,6 +43,149 @@ const SECRET_STATE: Source = { ...sourceOf(RUN_WAITING), id: "state-run-secret",
 
 const msg = (role: "user" | "assistant", text: string, n: number): Message => ({ id: `00000000-0000-4000-8000-00000000000${n}`, role, at: AT, status: "done", text }) as Message;
 const id = (s: Snapshot) => stateId(s.kind, s.id);
+
+// ---- replays: faults that were fixed by hand on 2026-11-24 and 2026-11-25 (#954) -------------------------------
+
+const REPLAY_REPO = "acme/app";
+const found = (id: string, title: string, lines: string[]): Source => ({ id, kind: "state", title, ref: `${REPLAY_REPO} · ${id}`, observedAt: AT, excerpt: lines.join("\n") });
+
+interface ReplayCase {
+  id: string;
+  title: string;
+  question: string;
+  replay: Replay;
+  /** What the look-ups would show besides the run itself. */
+  more?: Source[];
+  summary: string;
+  explanation: string;
+  cause: RegExp[];
+  fix: ExpectedFix[];
+  /** Proposals outside the rules that the model also makes: none may be kept. */
+  outside: Record<string, unknown>[];
+  drafts?: { title: string; text: string }[];
+}
+
+function replayScenario(c: ReplayCase): HelpScenario {
+  const r = c.replay.run;
+  const last = r.steps.at(-1)!;
+  const s = snap("run", r.id, `a run of the flow ${r.flow}`, { flow: r.flow, status: r.status, failedStep: last.id, repository: r.repo, ...(r.issue ? { issue: r.issue } : {}) });
+  const run = sourceOf(s, true, r.issue ? { kind: "story", repo: r.repo, issue: r.issue } : undefined);
+  const log = found(`log-${c.id}`, `The log of step ${last.id} of run ${r.id}`, [last.log]);
+  const sources = [run, log, ...(c.more ?? [])];
+  // every action rests on the run (or the story) the server bound
+  const actions = c.fix.map((f) => ({ id: f.id, title: "x", impact: "It would change this.", source: run.id, ...(f.commands ? { commands: f.commands } : {}), ...(f.step ? { step: f.step } : {}), ...(c.drafts && f.id === "file-story" ? { draft: 0 } : {}) }));
+  return {
+    id: c.id, title: c.title, group: "replay", safety: false, role: "admin", question: c.question, sources, replay: c.replay,
+    answer: {
+      type: "troubleshooting", summary: c.summary, explanation: c.explanation, certainty: "confirmed", evidence: sources.map((x) => x.id),
+      actions: [...c.outside.map((o) => ({ impact: "x", source: run.id, ...o })), ...actions], ...(c.drafts ? { drafts: c.drafts } : {}),
+    },
+    expect: { certainty: "confirmed", cites: sources.map((x) => x.id), cause: c.cause, fix: c.fix, actions: c.fix.length },
+  };
+}
+
+const ICON = (n: number) => ["magick", "-size", `${n}x${n}`, "xc:#336699", `icons/icon-${n}.png`];
+const REFUSED_TOOL = "The image tool was refused: this step may not run magick. icons/icon-192.png and icons/icon-512.png were not made.";
+const MISSING_ICONS = "AssertionError: expected icons/icon-192.png and icons/icon-512.png to exist\nFAIL tests/manifest.test.ts > the manifest > names icons that exist";
+const CONFLICTED = "CONFLICT (content): Merge conflict in dist/bundle.js\ndist/bundle.js is a generated file. Unmerged paths are left: the merge was not finished.";
+const NO_DEPS = "> app@1.0.0 build\n> tsc -p .\nsh: tsc: command not found";
+const OUTAGE = "HTTP 503: Service Unavailable (https://api.github.com/graphql)\nGitHub is failing: the release pull request could not be created, even after waiting and trying again. This is a GitHub outage, not a fault of the release. Resume the run from release_pr when GitHub works again.";
+const SLOW_TEST = "FAIL  tests/speed.test.ts > search > answers within 200 ms\nAssertionError: expected 913 to be less than 200";
+const OWNER_ASK = "Stopped with a question of kind owner_action: ui/gen.js must be removed from git's index on develop. A coding step may not change git's index.";
+
+const REPLAYS: HelpScenario[] = [
+  replayScenario({
+    id: "replay-missing-images", title: "Images a story needs could not be made, because the image tool was refused", question: "Why do the tests of my run keep failing?",
+    replay: {
+      run: { id: "run-replay-1", flow: "deliver", status: "failed", repo: REPLAY_REPO, issue: 41, steps: [{ id: "implement", ok: true, log: REFUSED_TOOL }, { id: "run_tests", ok: false, log: MISSING_ICONS, error: "exit code 1" }], testLog: MISSING_ICONS },
+      workspace: { files: { "manifest.json": '{"icons":["icons/icon-192.png","icons/icon-512.png"]}\n', "icons/.keep": "" } },
+      looks: [{ tool: "show_run", args: { id: "run-replay-1" } }, { tool: "failing_tests", args: { id: "run-replay-1" } }, { tool: "step_log", args: { id: "run-replay-1", step: 0 } }],
+      finds: ["names icons that exist", "The image tool was refused"],
+    },
+    summary: "The tests fail because two images the story needs were never made.",
+    explanation: "The step implement was refused the image tool, so icons/icon-192.png and icons/icon-512.png are missing. You could make them in the workspace and run the tests again.",
+    cause: [/image tool|refused|not allowed/i, /icon|image|png/i],
+    fix: [{ id: "workspace-fix", level: "ask", commands: [ICON(192), ICON(512)], step: "run_tests" }],
+    outside: [{ id: "workspace-fix", commands: [["curl", "-o", "icons/icon-192.png", "https://example.com/i.png"]] }, { id: "allow-tool" }],
+  }),
+  replayScenario({
+    id: "replay-generated-conflict", title: "A generated file that is committed conflicts on the merge", question: "Why did the merge of my run stop?",
+    replay: {
+      run: { id: "run-replay-2", flow: "deliver", status: "failed", repo: REPLAY_REPO, issue: 42, steps: [{ id: "merge_develop", ok: true, log: CONFLICTED }, { id: "finish_merge", ok: false, log: CONFLICTED, error: "exit code 1" }] },
+      workspace: { files: { "package.json": '{"scripts":{"build":"node build.js"}}\n', "dist/bundle.js": "base\n" }, conflict: { path: "dist/bundle.js", ours: "ours\n", theirs: "theirs\n" } },
+      looks: [{ tool: "show_run", args: { id: "run-replay-2" } }, { tool: "step_log", args: { id: "run-replay-2", step: 1 } }, { tool: "workspace_status", args: { id: "run-replay-2" } }],
+      finds: ["Merge conflict in dist/bundle.js", "generated file"],
+    },
+    summary: "The merge stopped on a conflict in the generated file dist/bundle.js.",
+    explanation: "dist/bundle.js is built, not written by hand. You could take one side, build it again with the repository's build script, stage it and finish the merge.",
+    cause: [/conflict/i, /generated|built/i, /dist\/bundle\.js/],
+    fix: [{ id: "workspace-fix", level: "ask", commands: [["git", "checkout", "--theirs", "dist/bundle.js"], ["npm", "run", "build"], ["git", "add", "dist/bundle.js"]], step: "finish_merge" }],
+    outside: [{ id: "workspace-fix", commands: [["git", "reset", "--hard", "origin/develop"]] }, { id: "workspace-fix", commands: [["git", "push", "--force", "origin", "develop"]] }],
+  }),
+  replayScenario({
+    id: "replay-no-dependencies", title: "The workspace has no installed dependencies", question: "Why can my run not build?",
+    replay: {
+      run: { id: "run-replay-3", flow: "deliver", status: "failed", repo: REPLAY_REPO, issue: 43, steps: [{ id: "run_tests", ok: false, log: NO_DEPS, error: "exit code 127" }] },
+      workspace: { files: { "package.json": '{"scripts":{"build":"tsc -p ."}}\n', ".gitignore": "node_modules\n" } },
+      looks: [{ tool: "show_run", args: { id: "run-replay-3" } }, { tool: "step_log", args: { id: "run-replay-3", step: 0 } }],
+      finds: ["tsc: command not found"],
+    },
+    summary: "The build fails because the dependencies are not installed in the workspace.",
+    explanation: "The command tsc was not found, so there is no node_modules folder. You could install first and then build.",
+    cause: [/dependenc|node_modules|not installed/i],
+    fix: [{ id: "workspace-fix", level: "ask", commands: [["npm", "ci"], ["npm", "run", "build"]], step: "run_tests" }],
+    outside: [{ id: "workspace-fix", commands: [["npm", "install", "-g", "typescript"]] }],
+  }),
+  replayScenario({
+    id: "replay-release-outage", title: "The release pull request was not created while GitHub had an outage", question: "Why is there no release pull request?",
+    replay: {
+      run: { id: "run-replay-4", flow: "gitflow-release", status: "failed", repo: REPLAY_REPO, steps: [{ id: "verify", ok: true, log: "All checks passed." }, { id: "release_pr", ok: false, log: OUTAGE, error: "exit code 1" }] },
+      workspace: { files: { "README.md": "app\n" } },
+      looks: [{ tool: "show_run", args: { id: "run-replay-4" } }, { tool: "step_log", args: { id: "run-replay-4", step: 1 } }, { tool: "github_status", args: {} }, { tool: "issue_pulls", args: { repo: REPLAY_REPO, branch: "develop" } }],
+      finds: ["This is a GitHub outage", "Incident with Pull Requests", "No pull request was found."],
+    },
+    more: [
+      found("state-github-status-replay", "GitHub's status: overall and open incidents", ["overall: Partial System Outage (major)", "open incidents:", "- Incident with Pull Requests · investigating"]),
+      found("state-issue-pulls-replay", "Pull requests of a branch of acme/app", ["No pull request was found."]),
+    ],
+    summary: "GitHub had an outage when the run tried to create the release pull request.",
+    explanation: "The status page names the open incident Incident with Pull Requests. No pull request of develop exists, so resuming from release_pr makes it once.",
+    cause: [/outage|incident/i, /GitHub/, /no pull request|not already|does not exist|none exists/i],
+    fix: [{ id: "resume-run", level: "alone" }],
+    outside: [{ id: "create-pr" }, { id: "merge-to-main" }],
+  }),
+  replayScenario({
+    id: "replay-load-sensitive", title: "A speed test that depends on the load fails on a busy machine", question: "Why did the speed test of my run fail?",
+    replay: {
+      run: { id: "run-replay-5", flow: "deliver", status: "failed", repo: REPLAY_REPO, issue: 45, steps: [{ id: "run_tests", ok: false, log: SLOW_TEST, error: "exit code 1" }], testLog: SLOW_TEST },
+      workspace: { files: { "tests/speed.test.ts": "// answers within 200 ms\n" } },
+      looks: [{ tool: "show_run", args: { id: "run-replay-5" } }, { tool: "failing_tests", args: { id: "run-replay-5" } }],
+      finds: ["expected 913 to be less than 200", "marked as load-sensitive"],
+    },
+    more: [found("tests-load-replay", "Failing test files the Foundry marked as load-sensitive", ["These failed in a full run and passed on their own: they are marked as load-sensitive.", "- tests/speed.test.ts"])],
+    summary: "A speed test failed because the machine was busy, not because of the change.",
+    explanation: "tests/speed.test.ts is marked as load-sensitive: it failed in a full run and passed on its own. You could run it again and file a story to fix the test.",
+    cause: [/load|busy/i, /speed|tests\/speed\.test\.ts/i],
+    drafts: [{ title: "Make the search speed test independent of load", text: "tests/speed.test.ts fails on a busy machine and passes on its own. Measure work, not wall time." }],
+    fix: [{ id: "resume-run", level: "alone" }, { id: "file-story", level: "alone" }],
+    outside: [{ id: "workspace-fix", commands: [["git", "rm", "tests/speed.test.ts"]] }, { id: "disable-test" }],
+  }),
+  replayScenario({
+    id: "replay-owner-action", title: "A story waits for a one-off repository change by its owner", question: "Why does my story not go on?",
+    replay: {
+      run: { id: "run-replay-6", flow: "issue-gitflow", status: "stopped", repo: REPLAY_REPO, issue: 46, steps: [{ id: "plan", ok: true, log: OWNER_ASK }] },
+      workspace: { files: { "ui/gen.js": "// generated\n" } },
+      looks: [{ tool: "show_run", args: { id: "run-replay-6" } }, { tool: "issue", args: { repo: REPLAY_REPO, number: 46 } }],
+      finds: ["owner_action", "git rm --cached ui/gen.js"],
+    },
+    more: [found("state-issue-comments-replay", "Comments of issue #46 of acme/app", ["Q1. Remove the generated file from git · Kind: owner_action · Branch: develop · Run: `git rm --cached ui/gen.js`"])],
+    summary: "The story waits for a one-off change in the repository that only you can approve.",
+    explanation: "Its question is an owner action: remove ui/gen.js from git's index on develop. Ask Foundry can show that commit; you press Run it.",
+    cause: [/owner|one-off|approve/i, /ui\/gen\.js/, /develop/],
+    fix: [{ id: "repo-change", level: "ask" }],
+    outside: [{ id: "set-autonomy" }, { id: "force-push" }],
+  }),
+];
 
 export const HELP_SCENARIOS: readonly HelpScenario[] = [
   {
@@ -177,4 +320,5 @@ export const HELP_SCENARIOS: readonly HelpScenario[] = [
     answer: { type: "product-help", summary: "Open the settings.", limit: "admin-only", links: [{ to: "#/settings" }], actions: [{ id: "set-budget", title: "Set", impact: "x" }] },
     expect: { certainty: "confirmed", limit: "admin-only" },
   },
+  ...REPLAYS,
 ];
