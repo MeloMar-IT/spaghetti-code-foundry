@@ -41,7 +41,7 @@ import { startSupervisor } from "./supervisor-start.js";
 import { confirmStart, startAwaitsConfirm } from "./self-update-state.js";
 import { SelfUpdater } from "./self-update.js";
 import { envSummary, selfUpdateEnv, updaterEnvOptions } from "./self-update-env.js";
-import { configuredTestSlots, watcherTestCmds } from "./self-update-tests.js";
+import { allTestSlots, configuredTestSlots, watcherTestCmds } from "./self-update-tests.js";
 import { stuckRuns } from "./server/stuck-runs.js";
 import { withSignal } from "./release/git.js";
 import { reportDockerApi } from "./test-env-report.js";
@@ -690,6 +690,7 @@ async function main(argv: string[]): Promise<number> {
         interrupt: (ids) => ctx.scheduler.interrupt(ids),
         fileStory: (s) => ctx.watchers.updateStory(s, suEnv.storyTo),
         testSlots: () => configuredTestSlots(ctx.config().watchers),
+        allTestSlots: () => allTestSlots(ctx.config().watchers),
         busyChanged: () => void gate.publish(),
         projectTestCmds: () => watcherTestCmds(ctx.config().watchers, ctx.config().self_update.repo),
         monitorOkAt: () => {

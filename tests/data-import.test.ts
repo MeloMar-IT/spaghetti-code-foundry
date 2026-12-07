@@ -373,6 +373,8 @@ describe("the queue of an imported install", () => {
     expect(scheduler.queue().pending.map((p) => p.runId)).toEqual([id]);
     // the heartbeat then counts no ready work, so the watchdog does not restart a queue that waits on purpose
     expect(scheduler.draining).toBe(true);
+    // the queue's own watchdog (#913) does not call it a stall either
+    expect(scheduler.onPurpose).toBe(true);
     waits = false;
     scheduler.kick();
     expect(scheduler.queue().pending).toEqual([]);

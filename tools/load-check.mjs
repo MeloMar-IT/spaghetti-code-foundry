@@ -282,7 +282,7 @@ const testKey = (f) => `${/^(?:[\w$]+\.)*[A-Z][\w$]*$/.test(f.target) ? f.target
 /**
  * Whether every failure of the last test run is a timeout (or the run was stopped for silence), and the command that
  * runs only those test files with one worker. All sources count: one failure that is not a timeout, or that cannot
- * be read or named, rules the check out.
+ * be read or named, rules the check out. With `o.anyFailure` (the self-update) a failure of any kind may be run again.
  */
 export function judge(marker, runDir, cmd, o = {}) {
   const root = o.root ?? ".";
@@ -295,7 +295,8 @@ export function judge(marker, runDir, cmd, o = {}) {
     return { ok: false, why: silent ? "the tests were stopped for silence and no test file can be named" : "no failing test could be named" };
   }
   const count = reported(log);
-  if (!failures.every(isTimeout) || count.outside) return { ok: false, why: "not every failing test failed by a timeout" };
+  if (o.anyFailure && count.outside) return { ok: false, why: "there are errors outside any test" };
+  if (!o.anyFailure && (!failures.every(isTimeout) || count.outside)) return { ok: false, why: "not every failing test failed by a timeout" };
   const named = Math.max(...[junit, json, logged].map((list) => new Set(list.map(testKey)).size));
   if (count.tests > named) return { ok: false, why: "not every failing test could be named" };
   const targets = [...new Set(failures.map((f) => f.target))];

@@ -1092,6 +1092,7 @@ Today asks again every 30 seconds; Your turn on the admin page every 5 seconds.
 **Your turn** lists only what waits for you, one button each: questions to answer, approvals, failed or stopped work, a release pull request to merge, and a watcher that has an error. In the Admin view it is part of **Today**, below the Today cards; the old address `#/your-turn` opens Today. It never lists work that is running, queued, paused by a limit or waiting for another story, and never evaluation runs.
 
 - **The monitor:** admins also see an item when the circuit breaker stopped bug stories, and one item per finding that needs a person. A finding needs a person in two cases: two bug stories did not fix it (the item offers **Try again**, and shows the sentence, the evidence and links to the two stories), or its detector asks you first (the item shows the sentence, the exact change the bug story would make, and **Approve**, which makes the bug story now). The item is shown with or without `monitor.report_to`; without it, the item says to set `monitor.report_to` on the Watchers page, and neither button works. An item cannot be dismissed; it goes when you press its button or mute the finding on the Watchers page (**Administration → Watchers**; see "Two tries, then a person"). A finding that asks first and is gone, or whose repair later succeeded, removes its item.
+- **The queue:** admins see one item when jobs do not start although a slot is free and no reason is known (see "The queue's watchdog" under "Why is nothing happening?"). **Dismiss** hides it.
 - **Owner (admins):** an item that has a run shows the owner's name, `deleted user` when the account is gone, and nothing otherwise. Users see no owner name.
 - **Order:** the item that holds back the most stories comes first, then the one that waits longest. Items are grouped by repository.
 - **Comments that cannot be read:** an issue whose comments cannot be read in time is listed from its label alone, with no number of questions.
@@ -1359,6 +1360,17 @@ A hotfix goes to `main` without a release pull request, so its own step, `tag_ho
 - **Which commit.** The fix commit that is on `main`, with an annotated tag. The name follows the scheme above and the repository's `release_tag` setting. The day is today in the flow's `timezone` variable, else this machine's time zone.
 - **Existing tags stay.** A tag is never moved or deleted. A taken name gets the next `-N`. A commit that already has a release tag (from the watcher or by hand) is not tagged again, and the watcher does not tag a commit that a hotfix tagged.
 - **A refused tag.** If GitHub refuses the tag (no rights, a ruleset), the step says `TAG_FAILED` with the reason, the comment on the issue says the fix has no release tag, and the run still ends well. The fix stays on `main`. Create the tag by hand if you need it.
+
+#### The GitHub release of a tag
+
+For each tag the Foundry makes itself (the watcher's tag for a merged release pull request, the first tag of a repository, and the tag of a hotfix), it also makes a GitHub release, so you can see on GitHub what each version contains.
+
+- **A draft.** The release is made as a draft, never published: a published release sends `release` events that many repositories use to start their own package publishing, and a Foundry tag must never do that. Read it, then publish it yourself if you want it public.
+- **What it says.** For a release pull request, the list of stories of that pull request (the "Issues" list; the lines that close issues are left out). For a hotfix, the number of the hotfix issue. For the first tag, a line that says it is the first.
+- **Latest.** The release is marked as not the latest only when the repository already has a published release (not a draft, not a pre-release) that is newer than the change the tag is on.
+- **An existing release stays.** If a release for the tag exists already, for example the draft that release-build made, the Foundry leaves it as it is: it does not publish it and does not change its text.
+- **A failure.** If the release cannot be made, the watcher's activity (or the hotfix comment) says so once, and the tag stays. Make the release by hand if you want one. A rate limit or a passing error is tried again at the next check and is not reported. Tags made by someone else, and tags that were made before this feature, get no release.
+- **No release is fine.** A tag without a GitHub release is normal, as with release-build.
 
 ### Commits for story changes
 
@@ -5024,6 +5036,16 @@ reports this as the `held-unknown` finding, once the story has been held for mor
 the watcher. A stored "bug story goes first" hold with no bug story in the queue is shown as **held,
 reason unknown** instead.
 
+**The queue's watchdog.** The server looks at its own queue every minute. When a slot is free and a
+job that could start has waited more than 10 minutes, it writes to the server log why each waiting job
+is held (`lock`, `limit`, `cap`, `account` or `none`) and looks for the next job again. A job that
+still does not start, with no reason (`none`), shows **held, reason unknown** on the **Runs** page and
+in `GET /api/queue`, and admins get one item on **Your turn**: "Queue: … do not start although a slot
+is free". The 10 minutes start again after a restart, a drain or a sleep of the computer. The item goes
+when the jobs start or leave the queue; after that, no new item comes for an hour. Restarting the
+server usually clears such a stall. This is not the watchdog under [Helper
+processes](#helper-processes), which restarts a server that stands still.
+
 A line can say "waiting — the base branch has failing tests": the tests on the base branch fail, and
 the story starts by itself when a new commit lands. See [A red base branch](#a-red-base-branch).
 
@@ -5931,7 +5953,7 @@ Then it builds and tests the new commit in a separate folder (`npm ci`, `npm run
 
 The tests run under the silence watchdog: a run with no output for `test_silence_minutes` is stopped and run once more, and a second silence is a failed try. Waiting for a test slot is not silence. The Foundry keeps the working time of every attempt that ends by itself (`test-runs/` in the data folder, the newest 300 runs). When a run takes more than twice the median of the runs before it, the monitor reports `test-suite-slow` with the slowest files.
 
-Before a failed try counts, the failing test files of that run (at most 5, and only when the log says for certain that these are all) are run on their own, one at a time, within 10 minutes each. A file that passes alone twice is marked **load-sensitive**: it fails when the machine is busy. Once marked, one pass alone is enough while the mark is up to 7 days old. When every failing file passes alone, the tests count as passed and the update goes on. A file that still fails alone, a hung run, or a log that does not say which files failed is a failed try as before. A load-sensitive file does not fail an update by itself; the monitor files a `load-sensitive-test` finding for it.
+Before a failed try counts, only the failing test files of that run are run again on their own: with one worker, and holding every test slot, so that no other test suite works next to them (it waits up to 90 minutes for that; each run may take 30 minutes). They run up to two times. When they pass, the try passes and the update goes on; the log and `underLoad` in `self-update.json` name the tests that failed only under load, so that they can be fixed later. The files are also marked **load-sensitive**, and the monitor files a `load-sensitive-test` finding for them. When they fail both times, the try fails and the log names the tests that failed again. Nothing is run again when more than 50 tests, or more than 1% of all tests, failed, when the tests hung or ran out of time, when there are errors outside any test, or when not every failing test can be named; the log says why, and the try fails.
 
 **Main moves on.** When `main` gets a newer commit while a tested update waits for the runs, the tested commit is not thrown away. If the new `main` still contains it, the tested commit is installed first (the log says so once), and the newer commit is built and tested after the restart. If `main` no longer contains it (for example after a force-push), the Foundry waits for the runs to finish, restarts without that update, and builds the new commit after the restart. Nothing new is built or tested while the runs are paused. A commit whose start failed is not installed first: the newer commit is built and tested instead.
 
@@ -10931,7 +10953,7 @@ The automatic repairs the Foundry does today:
 | `memory-restart` | fixes alone | when the server's memory stays above its limit, it restarts at the next safe moment |
 | `hotfix-merge` | fixes alone | with Hotfixes on, a bug story is merged into `main` and then into `develop`. Any other merge to `main` asks you first |
 | `rerun-detectors` | fixes alone | when a measure stands still and no detector reports it, the monitor logs the state of every detector and runs them again |
-| `retry-load-sensitive-test` | fixes alone | in a self-update, a failed test file runs again on its own, and a load-sensitive one does not fail the update |
+| `retry-load-sensitive-test` | fixes alone | in a self-update, failed test files run again on their own, and load-sensitive ones do not fail the update |
 | `unread-dependency` | fixes alone | a dependency on an issue of another repository that cannot be read, but is known to be closed, counts as done |
 | `ci-bug-story` | fixes alone | a GitHub CI workflow that is red twice in a row on `develop` or `main` of a watched repository gets one bug story, closed again when it is green (see [GitHub CI on develop and main](#github-ci-on-develop-and-main)) |
 | `test-values-faked` | fixes alone | the push secret scan blocked a run's push, and every hit is a secret-shaped value in a test file of a commit not pushed yet: the values are replaced by fake ones and the push is tried again, once per run (see below) |

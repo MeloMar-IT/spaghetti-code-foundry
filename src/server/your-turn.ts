@@ -231,6 +231,12 @@ export function turnFor(ctx: ApiContext, now = new Date()) {
   }
 
   if (mon) sources.push(...monitorFindings(cfg.monitor.report_to, mon.id, now), ...heldGapStories(mon.id));
+  // Jobs do not start although a slot is free, and no reason is known (the queue's watchdog, #913).
+  const stuck = ctx.queueWatch?.notice();
+  if (stuck) {
+    const next = nextStep("held_unknown", { title: `Queue: ${stuck.jobs === 1 ? "1 job does" : `${stuck.jobs} jobs do`} not start although a slot is free` });
+    sources.push({ key: "queue|stuck", next, since: stuck.since, stamp: stuck.since, dismissable: true });
+  }
   // Tests of a repository changed this computer in three runs in a row: one item for the admin, until a clean run ends it.
   for (const n of homeNotices()) {
     const next = nextStep("home_changed", { repo: n.repo, title: homeChangeTitle(n) }, { homeSummary: homeChangeSummary(n), evidence: n.changes.slice(0, 5).map(homeChangeLine), lastRun: n.lastRunId });

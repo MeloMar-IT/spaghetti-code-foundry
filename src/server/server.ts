@@ -58,6 +58,7 @@ import { boardRoutes } from "./board.js";
 import { searchRoutes } from "./search.js";
 import { TurnNotifier } from "./notifier.js";
 import { FeedRecorder, feedRoutes } from "./feed.js";
+import { QueueWatch } from "../queue/queue-watch.js";
 import { NoticeLog, noticesRoutes, succeededRuns } from "./notices.js";
 import { ClarityRecorder, clarityRoutes } from "./clarity.js";
 import { busyRoutes } from "./api-busy.js";
@@ -228,6 +229,8 @@ export interface ApiContext {
   diagLog?: (msg: string) => void;
   /** The change feed (#868); set by startServer. */
   feed?: FeedRecorder;
+  /** The queue's watchdog (#913); set by startServer. */
+  queueWatch?: QueueWatch;
   /** The notices for programs (#871); set by startServer. */
   notices?: NoticeLog;
 }
@@ -840,6 +843,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       if (scheduler.runIndexReady()) settle();
     }, RUNNING_SWEEP_MS);
     staleTimer.unref();
+    ctx.queueWatch = new QueueWatch({ scheduler, log });
+    ctx.queueWatch.start();
     const record = new NoticeLog({ log });
     notices = record;
     ctx.notices = record;
@@ -958,6 +963,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       metrics?.stop();
       clearTimeout(retryTimer);
       scheduler.close();
+      ctx.queueWatch?.stop();
       runIndex.stop();
       notifier?.stop();
       notices?.stop();

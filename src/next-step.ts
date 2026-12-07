@@ -1087,14 +1087,15 @@ function stoppedStep(reason: string | undefined): string | undefined {
 }
 
 /** What the scheduler knows about a queued job (from Scheduler.queue()). */
-export interface QueuedFacts { waitingFor?: string; behindPriority?: boolean; limit?: QueueLimit; capped?: boolean; draining?: boolean }
+export interface QueuedFacts { waitingFor?: string; behindPriority?: boolean; limit?: QueueLimit; capped?: boolean; draining?: boolean; stuck?: boolean }
 
-/** Why a queued job waits: the drain, the run it waits for, a limit, a helper's cap, a bug story ahead, else a free slot. */
+/** Why a queued job waits: the drain, the run it waits for, a limit, a helper's cap, no known reason (the queue's watchdog), a bug story ahead, else a free slot. */
 export function queuedNext(q: QueuedFacts): { kind: NextKind; data: NextData } {
   if (q.draining) return { kind: "restart", data: { drain: true } };
   if (q.waitingFor) return { kind: "one_at_a_time", data: { blockingRun: q.waitingFor } };
   if (q.limit) return { kind: "user_limit", data: { userLimit: q.limit } };
   if (q.capped) return { kind: "capped", data: {} };
+  if (q.stuck) return { kind: "held_unknown", data: {} };
   return { kind: q.behindPriority ? "bug_first" : "queued", data: {} };
 }
 

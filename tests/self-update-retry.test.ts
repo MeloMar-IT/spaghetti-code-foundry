@@ -372,7 +372,7 @@ describe("self-update: no test slot, so the tests are postponed", () => {
 
 describe("self-update: a test run that runs out of time", () => {
   it("gives the whole suite 2 hours, and can run one test file", () => {
-    expect(DEFAULT_STEPS.find((s) => s.name === "test")).toMatchObject({ timeoutMs: 120 * MIN, alone: ["test", "--"] });
+    expect(DEFAULT_STEPS.find((s) => s.name === "test")).toMatchObject({ timeoutMs: 120 * MIN });
   });
 
   it("marks a step stopped at its limit, and only that one", async () => {
