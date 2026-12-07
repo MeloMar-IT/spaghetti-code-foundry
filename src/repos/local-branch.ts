@@ -73,7 +73,7 @@ export function isProtectedBranch(branch: string, patterns: readonly string[]): 
 
 /** Removes the sign-in part of addresses in git's text; the last non-empty line, at most 300 characters. */
 export function scrubCredentials(text: string): string {
-  const clean = text.replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/@]*@/g, "$1***@");
+  const clean = text.replace(/([A-Za-z][0-9+.-]*:\/\/)[^\s/@]*@/g, "$1***@");
   const lines = clean.split("\n").map((l) => l.trim()).filter(Boolean);
   return (lines[lines.length - 1] ?? "").slice(0, 300);
 }
@@ -243,7 +243,7 @@ export function ownerPushTarget(ownerDir: string, branch: string, git = "git"): 
   const r = run(git, ownerDir, ["remote", "get-url", "--push", "--all", remote], { owner: true, ms: 10_000 });
   const urls = r.ok ? r.out.split("\n").map((l) => l.trim()).filter(Boolean) : [];
   if (!urls.length) return undefined;
-  const shown = urls.map((url) => url.replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/@]*@/g, "$1***@"));
+  const shown = urls.map((url) => url.replace(/([A-Za-z][0-9+.-]*:\/\/)[^\s/@]*@/g, "$1***@"));
   return { remote, urls, shown };
 }
 

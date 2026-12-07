@@ -1,7 +1,7 @@
 import { api } from "./api.js";
 import { actorText, timeText } from "./audit.js";
 import { errorText } from "./auth.js";
-import { confirmDialog, h, modal, mount, table } from "./dom.js";
+import { confirmDialog, h, modal, mount, showUnexpected, table } from "./dom.js";
 import { statusPill } from "./icons.js";
 import { pageHeader } from "./kit/product.js";
 import { outcomeValueText } from "./outcomes.js";
@@ -331,7 +331,7 @@ export function autonomySection({ load, history, calls, note = defaultNote, read
     return latest;
   }
 
-  reload(true);
+  reload(true).catch(showUnexpected);
   return { el, get ready() { return latest; }, stop: () => { loads++; } };
 }
 

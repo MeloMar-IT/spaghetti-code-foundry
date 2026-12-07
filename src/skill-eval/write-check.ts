@@ -150,7 +150,7 @@ export function fillSuiteDefaults(file: string): string[] {
   const t = readFileSync(file, "utf8");
   const missing = SUITE_DEFAULT_SECTIONS.filter((d) => !new RegExp(`^${d.key}:`, "m").test(t));
   if (missing.length === 0) return [];
-  writeFileSync(file, `${t.replace(/\s*$/, "")}\n${missing.map((d) => d.text).join("\n")}\n`);
+  writeFileSync(file, `${t.trimEnd()}\n${missing.map((d) => d.text).join("\n")}\n`);
   return missing.map((d) => d.key);
 }
 

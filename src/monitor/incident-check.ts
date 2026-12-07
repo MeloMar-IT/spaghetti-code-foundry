@@ -40,7 +40,7 @@ export function ghReleaseReader(): ReleaseReader {
 /** Due while catching up, and when the last read is missing, unreadable, in the future or 15 minutes old. */
 export function releaseDue(p: WorkflowProgress | undefined, now: Date): boolean {
   if (p?.page) return true;
-  const since = p?.readAt ? now.getTime() - Date.parse(p.readAt) : NaN;
+  const since = p?.readAt ? now.getTime() - Date.parse(p.readAt) : Number.NaN;
   return !(since >= 0 && since < RELEASE_READ_EVERY_MS);
 }
 

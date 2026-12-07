@@ -132,7 +132,7 @@ function empty(window: OutcomeWindow): Outcomes {
 }
 
 /** When a run ended (ms); NaN for a run that has not ended. */
-export const endOfRun = (r: RunSummary): number => ((TERMINAL_RUN_STATUSES as readonly string[]).includes(r.status) ? Date.parse(r.finishedAt ?? "") : NaN);
+export const endOfRun = (r: RunSummary): number => ((TERMINAL_RUN_STATUSES as readonly string[]).includes(r.status) ? Date.parse(r.finishedAt ?? "") : Number.NaN);
 
 type Facts = ReadonlyMap<string, OutcomeFacts>;
 

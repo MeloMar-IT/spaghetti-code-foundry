@@ -46,7 +46,7 @@ const FIELD_WORDS: Record<RemarkField, string> = {
 const JUDGE = "The architect has to judge";
 
 /** The text of an item as one sentence: a stop, question mark or exclamation mark before a space would start another one. */
-const inOneSentence = (t: string): string => t.replace(/[.!?]+(?=\s)/g, "").replace(/\s+/g, " ");
+const inOneSentence = (t: string): string => t.replace(/(?<![.!?])[.!?]+(?=\s)/g, "").replace(/\s+/g, " ");
 
 function judge(item: ReadyItem, d: Draft, st: DraftState, talk: Talk | undefined): { result: Result; reason: string } {
   const met = (reason: string) => ({ result: "met" as const, reason });

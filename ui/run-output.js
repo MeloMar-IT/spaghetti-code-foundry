@@ -20,7 +20,7 @@ export function logLine(line) {
  * frame, and follows the end only while the reader is at the end.
  */
 export function createLog({ max = LOG_MAX } = {}) {
-  const cap = Math.max(1, max | 0);
+  const cap = Math.max(1, Math.trunc(max) || 0);
   const el = h("pre", { class: "log", role: "log", "aria-live": "polite", "aria-label": "Run log", tabindex: "0", "data-focus": "log" });
   const note = h("span", { class: "log-note" });
   let lines = [];
@@ -218,7 +218,7 @@ function eventNode(e) {
 
 export function transcriptView(events, { page = TRANSCRIPT_PAGE } = {}) {
   if (!events.length) return h("p", { class: "muted" }, "No transcript recorded.");
-  const size = Math.max(1, page | 0);
+  const size = Math.max(1, Math.trunc(page) || 0);
   const box = h("div", { class: "transcript" });
   let shown = 0;
   let row = null;

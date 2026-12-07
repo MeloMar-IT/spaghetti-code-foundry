@@ -162,7 +162,8 @@ describe("Scheduler.reload", () => {
     writer.drain();
     const id = writer.submit({ kind: "run", flow, task: "t", repo: dir, vars: {} }, { source: "ui" });
     writer.close();
-    const held = new Scheduler({ ...options, held: new Promise<void>(() => {}) });
+    const held = new Scheduler(options);
+    held.holdUntil(new Promise<void>(() => {}));
     held.drain();
     expect(held.isQueued(id)).toBe(true);
     for (const broken of ["{ not json", '{"runId": "x"}']) {
@@ -183,7 +184,8 @@ describe("Scheduler.reload", () => {
     const submit = () => writer.submit({ kind: "run", flow, task: "t", repo: dir, vars: {} }, { source: "ui" });
     const first = submit();
     let release!: () => void;
-    const held = new Scheduler({ ...options, held: new Promise<void>((r) => (release = r)) });
+    const held = new Scheduler(options);
+    held.holdUntil(new Promise<void>((r) => (release = r)));
     held.drain();
     expect(held.isQueued(first)).toBe(true);
     const second = submit();

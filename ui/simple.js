@@ -1,5 +1,5 @@
 import { api, keepPage } from "./api.js";
-import { h, mount } from "./dom.js";
+import { h, mount, showUnexpected } from "./dom.js";
 import { withActive } from "./home.js";
 import { keepScroll, liveStates, poller } from "./live.js";
 import { mountSharingAsk } from "./metrics-sharing.js";
@@ -249,7 +249,7 @@ function tryController({ id, a, local, every }) {
   function onTry() {
     if (s.busy) return;
     s.error = false;
-    if (choices.length) { s.phase = "choosing"; draw(); } else start({ version: "develop" });
+    if (choices.length) { s.phase = "choosing"; draw(); } else start({ version: "develop" }).catch(showUnexpected);
   }
   function onNotNow() {
     if (s.busy) return;
@@ -451,7 +451,7 @@ export async function renderSimpleProject(main, { id, a = api, onName, actions =
       // the first successful render reads the preview once, even when the first list read failed
       if (!previewRead && local) {
         previewRead = true;
-        ctl.load();
+        ctl.load().catch(showUnexpected);
       }
       // Questions are read and answered through Your turn; the page is read again after an answer worked.
       answer = {

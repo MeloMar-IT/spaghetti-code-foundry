@@ -31,7 +31,7 @@ export const ENDPOINT_SCHEMES: ReadonlySet<string> = new Set([
 const PASSWORD_RULE = "connection string with password";
 export const CREDENTIAL_RULE_NAMES: readonly string[] = [...CREDENTIAL_RULES.map((r) => r[0]), ENDPOINT_RULE];
 
-const TEMPLATE = /<[^>]*>|\$\{|\{\{|%[A-Za-z_]\w*%|\$[A-Z][A-Z0-9_]+/;
+const TEMPLATE = /<[^<>]*>|\$\{|\{\{|%[A-Za-z_]\w*%|\$[A-Z][A-Z0-9_]+/;
 const placeholder = (v: string) => PLACEHOLDER.test(v) || TEMPLATE.test(v);
 const ADDRESS = /\b([a-z][a-z0-9+.-]{1,30}):\/\/([^\s"'`]{1,300})/gi;
 const ORACLE = /\bjdbc:oracle:[a-z0-9]{1,10}:([^\s"'`@]{0,200})@(?:tcps?:\/\/|\/\/)?([^\s"'`]{1,300})/gi;
@@ -55,7 +55,7 @@ function realHost(raw: string): boolean {
     const h = raw.replace(/^\[|\]$/g, "").toLowerCase();
     return /^[0-9a-f:.]+$/.test(h) && h.includes(":") && h !== "::1" && h !== "::";
   }
-  const h = raw.toLowerCase().replace(/\.+$/, "");
+  const h = raw.toLowerCase().replace(/(?<!\.)\.+$/, "");
   if (!h || !/^[a-z0-9.-]+$/.test(h)) return false;
   if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(h)) return !DOC_IPV4.test(h);
   return !EXAMPLE_HOSTS.has(h) && !EXAMPLE_NAME.test(h);

@@ -6,6 +6,7 @@ import { NORMALIZE_LIMITS } from "./normalize-rules.js";
 import { readRegular } from "./package.js";
 import { SKILL_DIGEST_RE, SKILL_ID_RE } from "./schema.js";
 import { hasUnsafeChar, MAX_SOURCES_BYTES, OWNER_RE, shownValue, type SourceProblem } from "./sources.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 // Reviewed skill selections: which skills of a source are chosen, with scope, product, SDK and what each needs.
 // Pure except readSkillSelections (it reads one file). It grants nothing; no run reads it. A `catalogue_description` reaches runs only through a published release. Called by `scf skills selections check` (cli.ts).
@@ -424,5 +425,5 @@ export function selectionConnectors(selection: Pick<SkillSelection, "requires">)
       out.add(slug);
     }
   }
-  return [...out].sort();
+  return [...out].sort(compareCodeUnits);
 }

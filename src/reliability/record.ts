@@ -139,7 +139,7 @@ export interface ReleaseNote {
  */
 export function noteRelease(file: ReleasesFile, n: ReleaseNote): boolean {
   let changed = false;
-  const at = n.installedAt && isTime(n.installedAt) ? Date.parse(n.installedAt) : NaN;
+  const at = n.installedAt && isTime(n.installedAt) ? Date.parse(n.installedAt) : Number.NaN;
   for (const r of file.releases) {
     if (r.installedAt === undefined && Number.isFinite(at) && Date.parse(r.seenAt) <= at) {
       r.installedAt = n.installedAt;

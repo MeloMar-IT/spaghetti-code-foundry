@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -56,6 +56,17 @@ describe("generateKeyPair", () => {
     expect((e as KeygenError).message).not.toMatch(/PRIVATE KEY|ssh-(ed25519|rsa)|\//);
     expect(existsSync(kg.calls()[0]!.dir)).toBe(false);
     expect(readdirSync(tmp)).toEqual([]);
+  });
+
+  it.skipIf(process.getuid?.() === 0)("fails when the key folder cannot be removed, also after a good pair", () => {
+    kg.fail("stuck");
+    try {
+      expect(() => generateKeyPair()).toThrow(KeygenError);
+    } finally {
+      const { dir } = kg.calls()[0]!;
+      chmodSync(join(dir, "stuck"), 0o700);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("reports a missing tool", () => {

@@ -3,7 +3,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, it } from "vitest";
+import { afterEach, expect, it } from "vitest";
 import { Watched } from "../../helpers/stray-procs.js";
 import { stubbornArgs } from "../../helpers/stray-tag.js";
 
@@ -16,23 +16,28 @@ const stubborn = () => {
   child.unref();
   return child.pid!;
 };
+const running = (pid: number) => process.kill(pid, 0); // throws when there is no such process
 
 if (process.env.STRAY_CASE === "timeout") {
   const watched = new Watched();
   afterEach(() => watched.kill());
   it("times out with a stubborn child that is ready", async () => {
-    watched.group(stubborn());
+    const pid = stubborn();
+    watched.group(pid);
     await until(join(dir, "stubborn.pid"));
+    expect(running(pid)).toBe(true);
     await new Promise(() => {});
   }, 3000);
 }
 
 if (process.env.STRAY_CASE === "leak") {
   it("leaves a tagged loop, and a child without a mark whose parent has ended", async () => {
-    stubborn();
+    const pid = stubborn();
     // the parent stays long enough to be seen with its child, then ends
     const parent = spawn("sh", ["-c", `sleep 61 >/dev/null 2>&1 & echo $! > "$STRAY_DIR/orphan.pid"; sleep 2`], { stdio: "ignore" });
     await until(join(dir, "stubborn.pid"));
     await new Promise((r) => parent.on("exit", r));
+    expect(parent.exitCode).toBe(0);
+    expect(running(pid)).toBe(true);
   });
 }

@@ -95,7 +95,7 @@ const block = (info: string, content: string): string[] => {
 
 function readBlock(lines: string[], info: string): string | undefined {
   for (let i = 0; i < lines.length; i++) {
-    const open = /^(`{3,})(.*)$/.exec(lines[i]!);
+    const open = /^(`{3,})(?!`)(.*)$/.exec(lines[i]!);
     if (!open || open[2] !== info) continue;
     for (let j = i + 1; j < lines.length; j++) if (lines[j] === open[1]) return lines.slice(i + 1, j).join("\n");
     return undefined;

@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { h, mount, table, toast } from "./dom.js";
+import { h, mount, showUnexpected, table, toast } from "./dom.js";
 import { statusPill } from "./icons.js";
 
 /** The four quick checks, in the order of the columns. */
@@ -103,7 +103,7 @@ export async function renderBacklog(main, { repos, readOnly, errorText, current,
 
   select.addEventListener("change", () => {
     chosen = select.value;
-    load();
+    load().catch(showUnexpected);
   });
   mount(main, back, title, h("label", { class: "field" }, h("span", {}, "Repository"), select), body);
   await load();

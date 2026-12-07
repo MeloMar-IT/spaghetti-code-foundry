@@ -74,7 +74,7 @@ const fetched = {
   /** Default: the `classification` of the selection. */
   classification: z.enum(CONTEXT_CLASSIFICATIONS).optional(),
 };
-const whole = z.number().int().min(1).max(9_999_999_999_999_999);
+const whole = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
 
 const TaskSchema = z
   .object({
@@ -176,7 +176,7 @@ function asText(data: Uint8Array): string | undefined {
 function wordsThatMayBePaths(text: string): string[] {
   const out: string[] = [];
   for (const word of text.slice(0, TASK_TEXT_SCAN_MAX).split(/[\s`'"()[\]<>{},;|*=]+/)) {
-    const w = word.replace(/^\.\//, "").replace(/(?::\d+){1,2}$/, "").replace(/[.:!?]+$/, "");
+    const w = word.replace(/^\.\//, "").replace(/(?::\d+){1,2}$/, "").replace(/(?<![.:!?])[.:!?]+$/, "");
     if (w.length > 1 && w.length <= 1024 && (w.includes("/") || w.includes("."))) out.push(w);
   }
   return out;

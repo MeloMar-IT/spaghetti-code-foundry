@@ -45,7 +45,7 @@ export function gapIssuesOf(issues: readonly GapRestIssue[]): { byTopic: Map<str
     const m = g ?? im;
     if (!m || !SKILL_ID_RE.test(m[1]!)) continue;
     seen.add(i.number);
-    const closedAt = i.closed_at ? Date.parse(i.closed_at) : NaN;
+    const closedAt = i.closed_at ? Date.parse(i.closed_at) : Number.NaN;
     all.push({
       topic: im ? improveKey(m[1]!) : m[1]!, kind: im ? "improve" : "gap", number: i.number, url: i.html_url, open: String(i.state).toLowerCase() !== "closed",
       createdAt: Date.parse(i.created_at) || 0, ...(Number.isNaN(closedAt) ? {} : { closedAt }),

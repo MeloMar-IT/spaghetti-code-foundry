@@ -184,7 +184,7 @@ export function publicKeyFingerprint(line: string): string | undefined {
     if (!parseKeyLine(line)) return undefined;
     const blob = decodeBase64Exact(line.trim().split(/\s+/)[1]!, 4 + KEY_TYPE.length + 4 + 32);
     if (!blob) return undefined;
-    return `SHA256:${createHash("sha256").update(blob).digest("base64").replace(/=+$/, "")}`;
+    return `SHA256:${createHash("sha256").update(blob).digest("base64").replace(/(?<!=)=+$/, "")}`;
   } catch {
     return undefined;
   }
@@ -215,7 +215,7 @@ export function readSigningKey(text: string): SigningKeyRead {
 
 function readOpenSshKey(text: string): SigningKeyRead {
   const bad = (m = "the OpenSSH key file is not well formed") => refuse("unreadable", m);
-  const m = /^-----BEGIN OPENSSH PRIVATE KEY-----\s*([A-Za-z0-9+/=\s]+?)\s*-----END OPENSSH PRIVATE KEY-----\s*$/.exec(text.trim());
+  const m = /^-----BEGIN OPENSSH PRIVATE KEY-----([A-Za-z0-9+/=\s]+)-----END OPENSSH PRIVATE KEY-----$/.exec(text.trim());
   if (!m) return bad();
   const body = (m[1] ?? "").replace(/\s+/g, "");
   const data = Buffer.from(body, "base64");

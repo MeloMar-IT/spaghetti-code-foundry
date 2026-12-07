@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // A fake of /usr/bin/ssh-keygen for `-q -t ed25519 -N "" -C "" -f <file>`; it writes what the real tool writes.
 // FAKE_KEYGEN_LOG: one JSON line per call { args, dir, dirMode }. FAKE_KEYGEN_KEYS: one JSON line per pair { privateKey, publicKey }.
-// FAKE_KEYGEN_FAIL: "exit", "private", "public", "no-private" or "no-public".
-import { appendFileSync, chmodSync, statSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+// FAKE_KEYGEN_FAIL: "exit", "private", "public", "no-private", "no-public" or "stuck" (a folder that cannot be removed).
+import { appendFileSync, chmodSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { generateKeyPairSync } from "node:crypto";
 
 const args = process.argv.slice(2);
@@ -40,5 +40,10 @@ if (process.env.FAKE_KEYGEN_KEYS) appendFileSync(process.env.FAKE_KEYGEN_KEYS, J
 if (fail !== "no-private") {
   writeFileSync(file, fail === "private" ? "not a key" : privateText);
   chmodSync(file, 0o600);
+}
+if (fail === "stuck") {
+  mkdirSync(join(dir, "stuck"));
+  writeFileSync(join(dir, "stuck", "file"), "x");
+  chmodSync(join(dir, "stuck"), 0o500);
 }
 if (fail !== "no-public") writeFileSync(`${file}.pub`, fail === "public" ? "ssh-rsa AAAA\n" : publicText);

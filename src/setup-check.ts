@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { IMAGE_TOOLS, installedImageTools } from "./agents/command-allow.js";
 import { resolveClaudeBinAsync } from "./steps/claude.js";
 import { resolveCodexBin } from "./steps/codex.js";
+import { compareCodeUnits } from "./code-unit-order.js";
 
 // The setup check: is what the Foundry needs on this computer, in plain words. The API, `scf doctor` and the page all show this report.
 // It only runs fixed programs with fixed arguments (--version, --help, auth status, login status). It never reads a secret.
@@ -87,7 +88,7 @@ export function createProbe(spawnFn: typeof spawn = spawn, o: { timeoutMs?: numb
 
 /** Whether this Claude Code lists `auth` in its help (an old one does not, and could take the words as a prompt). */
 export function hasAuthCommand(help: ProbeResult): boolean {
-  return help.code !== null && !help.missing && /^\s+auth\b/m.test(help.out);
+  return help.code !== null && !help.missing && /auth(?<=^\s+auth)\b/m.test(help.out);
 }
 
 /** What `claude auth status` says. Asked only when this Claude Code lists `auth`: an old one could take the words as a prompt. Never throws. */
@@ -264,7 +265,7 @@ const running = new Map<string, Promise<SetupReport>>();
 
 /** While a check runs, a second caller with the same needs gets the same answer; a finished answer is never reused. */
 export function sharedSetupCheck(o: SetupCheckOptions = {}): Promise<SetupReport> {
-  const key = JSON.stringify([[...(o.needs ?? [])].sort(), o.claudeBin ?? "", o.codexBin ?? ""]);
+  const key = JSON.stringify([[...(o.needs ?? [])].sort(compareCodeUnits), o.claudeBin ?? "", o.codexBin ?? ""]);
   const have = running.get(key);
   if (have) return have;
   const p = setupCheck(o).finally(() => running.delete(key));

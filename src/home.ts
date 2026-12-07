@@ -161,7 +161,7 @@ function worktreeGroups(home: string): { groups: Map<string, string[]>; warnings
     } catch {
       continue;
     }
-    const gitdir = /^gitdir:\s*(.+)$/m.exec(gitFile)?.[1]?.trim();
+    const gitdir = /^gitdir:\s*(\S.*)$/m.exec(gitFile)?.[1]?.trim();
     if (!gitdir || !existsSync(gitdir) || !run.repo || !existsSync(run.repo)) {
       warnings.push(`run ${id}: its worktree is not linked to a repository any more, so it was not repaired`);
       continue;

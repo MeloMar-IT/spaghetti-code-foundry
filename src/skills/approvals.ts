@@ -9,6 +9,7 @@ import { decodeBase64Exact } from "./release-signature.js";
 import { SKILL_DIGEST_RE, SKILL_ID_RE, SKILL_VERSION_RE } from "./schema.js";
 import type { SourcesManifest, SourcesRead } from "./sources.js";
 import { withDataFileLock, writeAtomic } from "./update-schedule.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 // Approvals made by the server itself, kept in the data folder: <data folder>/skill-approvals.json (schema 1).
 // Per source id: the repository key, an approved commit (`ref`) and the catalogue releases built from it. Read never throws; write
@@ -185,7 +186,7 @@ export function mergeApprovedReleases(
   stored: ApprovalsFile,
 ): { approved: ApprovedRelease[]; conflicts: Set<string> } {
   const all: ApprovedRelease[] = [...config];
-  for (const id of Object.keys(stored).sort()) {
+  for (const id of Object.keys(stored).sort(compareCodeUnits)) {
     for (const r of stored[id]!.releases) {
       all.push({ catalogue: r.catalogue, version: r.version, digest: r.digest, ...(r.key !== undefined ? { key: r.key, signature: r.signature! } : {}) });
     }
@@ -226,7 +227,7 @@ export function approvedReleases(rel: Pick<Config["skills"]["releases"], "approv
   return {
     approved: m.approved,
     conflicts: m.conflicts,
-    problems: [...m.conflicts].sort().map((k) => ({
+    problems: [...m.conflicts].sort(compareCodeUnits).map((k) => ({
       kind: "conflict" as const,
       text: `${k} is approved with different digests in skills.releases.approved and ${APPROVALS_FILE}, so it is not loaded`,
     })),

@@ -7,6 +7,7 @@ import type { ScanException } from "./scan-exceptions.js";
 import type { ToolPolicy } from "./schema.js";
 import { PROFILES_FILE, readSourceProfiles, type SourceProfile } from "./source-profiles.js";
 import { loadExceptions, plural, stagedImport } from "./staged-import.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 // `scf skills profiles evaluate`: offline and read-only. Reads the files, prints PASS or BLOCKED per staged skill.
 // It writes nothing, promotes nothing, takes no lock and reads no environment variable or credential.
@@ -89,7 +90,7 @@ export function profilesEvaluate(
   let failed = false;
   if (profileExclusive(profile, exclusive).length > 0 && opts.catalogue) {
     const reg = opts.catalogue();
-    const problems = [...new Set(reg.problems.filter((p) => p.source !== "repository").map((p) => `PROBLEM catalogue ${p.source} ${p.kind}`))].sort();
+    const problems = [...new Set(reg.problems.filter((p) => p.source !== "repository").map((p) => `PROBLEM catalogue ${p.source} ${p.kind}`))].sort(compareCodeUnits);
     for (const line of problems) out(line);
     if (problems.length) failed = true;
     try {

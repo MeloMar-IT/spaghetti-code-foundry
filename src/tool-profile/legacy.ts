@@ -54,7 +54,7 @@ export interface LegacyToolProfile {
 const FILE_READ = new Set(["Read", "Glob", "Grep", "LS", "NotebookRead"]);
 const FILE_WRITE = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 const RULE = /^([A-Za-z][A-Za-z0-9_]*)(?:\(([^]*)\))?$/;
-const MCP_RULE = /^mcp__([A-Za-z0-9_.-]+?)(?:__([A-Za-z0-9_.*-]+))?$/;
+const MCP_RULE = /^mcp__([\w.-](?:(?!__[^])[\w.-])*)(?:__([\w.*-]+))?$/;
 
 /** A path rule as a files target: only a relative path whose every `*` is part of `**`. Anything else is not mapped. */
 function filePattern(spec: string): string | undefined {

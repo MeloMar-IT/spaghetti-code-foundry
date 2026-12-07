@@ -48,7 +48,7 @@ export function unquoteGitPath(s: string): string | undefined {
     }
     const octal = /^[0-3][0-7]{2}/.exec(body.slice(i + 1))?.[0];
     if (octal) {
-      bytes.push(parseInt(octal, 8));
+      bytes.push(Number.parseInt(octal, 8));
       i += 4;
       continue;
     }

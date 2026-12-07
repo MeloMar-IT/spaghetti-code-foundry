@@ -91,6 +91,9 @@ function dedupe(list) {
 
 const ERROR_LINE = /(Error|Exception)\b.*:|^\s*(expected|Expected|assert)\b/;
 
+/** Whether a name has text before and after its last dot (`Class.method`). */
+const isDotted = (name) => name.lastIndexOf(".") > 0 && !name.endsWith(".");
+
 /** The failing tests a test log names: vitest (without its project label), jest, pytest, go, gradle and maven lines. */
 export function fromLog(text) {
   const lines = String(text).replace(/\u001b\[[0-9;]*[A-Za-z]/g, "").split("\n");
@@ -102,16 +105,17 @@ export function fromLog(text) {
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
     let m;
-    if ((m = /^\s*FAIL\s+(.+?)\s*$/.exec(l))) {
-      const name = m[1].replace(PROJECT_LABEL, "").replace(/\s*\[[^\]]*\]\s*$/, "");
+    if ((m = /^\s*FAIL\s+(\S(?:.*\S)?)\s*$/.exec(l))) {
+      const name = m[1].replace(PROJECT_LABEL, "").replace(/(?<!\s)\s*\[[^\]]*\]\s*$/, "");
       let message = "";
       for (let j = i + 1; j < Math.min(lines.length, i + 9); j++) if (ERROR_LINE.test(lines[j])) { message = lines[j].trim(); break; }
       out.push({ test: tidy(name), message: tidy(message) });
-    } else if ((m = /^\s*●\s+(.+›.+)$/.exec(l))) out.push({ test: tidy(m[1]), message: tidy(nextText(i)) });
-    else if ((m = /^FAILED\s+(\S+)(?:\s+-\s+(.+))?$/.exec(l))) out.push({ test: tidy(m[1]), message: tidy(m[2] ?? "") });
+    // jest: "● describe › test", with text on both sides of a "›"
+    } else if ((m = /^\s*●(\s.*)$/.exec(l)) && m[1].slice(2, -1).includes("›")) out.push({ test: tidy(m[1].trimStart()), message: tidy(nextText(i)) });
+    else if ((m = /^FAILED\s+(\S+)(?:\s+-(\s.+))?$/.exec(l))) out.push({ test: tidy(m[1]), message: tidy(m[2]?.trimStart() ?? "") });
     else if ((m = /^\s*--- FAIL:\s+(\S+)/.exec(l))) out.push({ test: tidy(m[1]), message: tidy(nextText(i)) });
     else if ((m = /^(\S.*?)\s>\s(.+?)\sFAILED$/.exec(l))) out.push({ test: tidy(`${m[1]} > ${m[2]}`), message: tidy(nextText(i)) });
-    else if ((m = /^\[ERROR\]\s+([\w$.]+\.[\w$]+)(?::\d+)?\s+(.+)$/.exec(l))) out.push({ test: tidy(m[1]), message: tidy(m[2]) });
+    else if ((m = /^\[ERROR\]\s+([\w$.]+)(?::\d+)?(\s.+)$/.exec(l)) && isDotted(m[1])) out.push({ test: tidy(m[1]), message: tidy(m[2].trimStart()) });
   }
   return dedupe(out);
 }
@@ -136,7 +140,7 @@ function readLog(runDir) {
   }
 }
 
-const tail = (text, n) => text.replace(/\n+$/, "").split("\n").slice(-n);
+const tail = (text, n) => text.replace(/(?<!\n)\n+$/, "").split("\n").slice(-n);
 
 export function summary(marker, runDir, unfinished) {
   const log = readLog(runDir);

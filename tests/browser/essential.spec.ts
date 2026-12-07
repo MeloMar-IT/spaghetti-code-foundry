@@ -306,13 +306,26 @@ ESSENTIAL.forEach((name, i) => {
   }
 });
 
-// Not run as a drawer test: Ask Foundry is switched off on the seeded servers (help.enabled is not set), so there is no drawer
-// to open. The guard below proves it is off; the drawer itself waits for the follow-up named in the annotation.
-test("Ask Foundry drawer at every width", () => {
+// Ask Foundry is switched off on the seeded servers (help.enabled is not set), so there is no drawer to open: this checks that
+// none shows at any width. The drawer itself waits for the follow-up named in the annotation.
+test("Ask Foundry drawer at every width", async ({ browser }) => {
   test.info().annotations.push({
     type: "follow-up",
     description: 'follow-up "UI quality 1f follow-up — Ask Foundry drawer at the four widths with help switched on"',
   });
+  for (const v of VARIANTS) {
+    let waited: Promise<Response> | undefined;
+    const page = await openAs(browser, "user", v.width, "", {
+      touch: v.touch,
+      before: async (p) => { waited = p.waitForResponse((r) => new URL(r.url()).pathname === "/api/help/conversations"); },
+    });
+    try {
+      await waited;
+      await expect(page.locator("#ask-scf"), v.label).toBeHidden();
+    } finally {
+      await page.context().close();
+    }
+  }
 });
 
 for (const role of ["admin", "user"] as const) {

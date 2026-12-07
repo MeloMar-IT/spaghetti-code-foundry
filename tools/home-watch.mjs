@@ -43,7 +43,7 @@ export const hashed = (s) => createHash("sha256").update(String(s)).digest("hex"
 /** A value of `dump-keychain`: "text", 0xHEX  "escaped text", or <NULL>. */
 function dumpValue(raw) {
   const hex = /^0x([0-9A-Fa-f]+)/.exec(raw);
-  if (hex) return Buffer.from(hex[1], "hex").toString("utf8").replace(/\0+$/, "");
+  if (hex) return Buffer.from(hex[1], "hex").toString("utf8").replace(/(?<!\0)\0+$/, "");
   const quoted = /^"(.*)"\s*$/.exec(raw);
   return quoted ? quoted[1] : "";
 }
