@@ -1740,7 +1740,8 @@ in a service account's scope).
 - The answer is `{ "seq": 57, "notices": [{ "seq": 57, "kind": "turn", "at": "2026-11-13T10:02:11.000Z", "title": "…", "text": "…", "key": "…", "runId": "…", "link": "https://…/#/your-turn" }] }`.
   A notice has no `key`, `runId` or `link` when it has none.
 - `kind` — `turn` (a Your turn item is new or changed; the text is the one the Mac shows for that item),
-  `done` (a run succeeded; only when "Also notify when a run succeeds" is on) or `summary` (the daily summary).
+  `done` (a run succeeded; only when "Also notify when a run succeeds" is on), `summary` (the daily summary) or
+  `budget` (a repository's error budget is spent; see "The error budget changes what is built first").
   `key` is the item's opaque key, as `GET /api/your-turn/mine` shows it.
 - `link` — the public address (**Public address** in Settings, see Network) when it is set, otherwise
   this Mac's address.
@@ -2210,6 +2211,7 @@ Every status in the app has a **?** that shows the two sentences from this table
 | waiting for develop | Another run is merging into `develop` and testing it, and only one run does that at a time. It shows who holds the turn and since when. Nothing to do — it goes on when that run has pushed `develop` or given up its turn. |
 | waiting for another run in the same code | Another run is changing the same part of the code. Nothing to do — it goes on when that run is finished. |
 | waiting — a bug story goes first | A story with a bug label is repaired before other work. Nothing to do — it goes on by itself after that. |
+| waiting — reliability work goes first | A reliability target has used its error budget, so bug stories and stories of a reliability epic are built before feature stories. Nothing to do — it starts by itself when the target is back within budget, or when an admin sets an override. |
 | waiting — fewer runs at once for now | A helper lowered the number of runs at the same time for a while, because the machine is busy or a usage limit is near. Nothing to do — it starts by itself when the cap is lifted. |
 | held, reason unknown | The Foundry keeps it back, but no known reason applies: no bug story, lock, limit, cap or restart. The monitor reports it — look at the queue on the Runs page. |
 | waiting — the base branch has failing tests | The tests on the base branch fail, so this story waits. Nothing to do — it starts by itself when a new commit lands. |
@@ -6801,6 +6803,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/run-filters` | yes | yes | summary | the repositories and flows of the runs you can see, for the filter menus |
 | `GET /api/outcomes` | yes | yes | summary | the outcome measures of the runs you can see over the last `days` (1 to 90, default 30), with optional `repo` and `flow`, and for an admin `model` (`agent:provider:model`) and `policy` (`id@version`); a user sees no cost, no returning users and no model or policy values |
 | `GET /api/reliability` | yes | no | admin | the reliability targets over 7 and 30 days: for each of stories done without help, release installed in time, develop and main not red, fault found in time and the server answering, its objective, its value, the good and bad events (or minutes), the error budget (allowed, used, left) and whether it is met, with the definition and what is left out; read-only |
+| `POST /api/reliability/override` | yes | no | admin | an admin sets the error budget override of one repository: `repo` (owner/name) and `hours` (0 to 168; 0 clears it); for that time the normal order of stories holds although a reliability target has used its error budget; one `budget-override` audit line says who, which repository and until when |
 | `GET /api/test-times` | yes | yes | summary | the slowest test files of the last 7 days per repository of the runs you can see: the median and latest time of each file from the runs' `test-times.json`, and whether it got slower (latest more than 2 × the median, from at least 3 runs); the 10 slowest files and every other file that got slower |
 | `GET /api/autonomy` | yes | no | secret | the autonomy level of every repository and flow and its promotion gate: whether it has earned the next level, with the checks evidence completeness, eval pass rate, policy conformance, operational SLOs and approval (pending), any waiting promotion request with its token, who asked and who may approve it, the level of the newest run, and the accountable owner; read-only, changes nothing |
 | `GET /api/autonomy/history` | yes | no | secret | the changes of the autonomy levels, newest first: every audit line whose action starts with `autonomy-` (at most 500, with `more` when older ones exist); `?target=repos:<id>` or `?target=flows:<name>` reads one component; read-only |
@@ -6833,7 +6836,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/search` | yes | yes | summary | find runs, repositories, refinement sessions and flows by text or id (a user: their own and the flows they can start; an admin: all accounts and the board's issues) |
 | `GET /api/since` | yes | no | summary | what changed since a time |
 | `GET /api/feed` | yes | yes | summary | what changed since `since` (the `seq` of your last answer): `{ seq, changes: [{ kind, id, at }] }` with the kinds `turn` (a Your turn item), `run`, `repo` and `change` (a change request), never any detail; `wait` (0 to 30 seconds) holds the call until a change you may read is recorded; `reset: true` when `since` is missing or older than what is kept (changes younger than 24 hours and the newest 10,000 are kept, within a hard cap of 20,000); only what you may read, and a service account only the kinds whose read route is in its scope; read the details through their own routes |
-| `GET /api/notices` | yes | no | inbox | the notices the Mac shows, for programs: `{ seq, notices: [{ seq, kind, at, title, text, key, runId, link }] }` after `since` (the `seq` of your last answer); one notice per Your turn item (`turn`), per run that succeeded (`done`, when success notices are on) and per daily summary (`summary`), with the text the Mac shows and a link that uses the public address when it is set; `wait` (0 to 30 seconds) holds the call until a notice is recorded; `reset: true` when `since` is missing or older than what is kept (7 days); known secret values are redacted; admin only, or a service account whose scope has `GET notices` or `class:inbox`; refused (403) to a service account while a repository is closed to service accounts |
+| `GET /api/notices` | yes | no | inbox | the notices the Mac shows, for programs: `{ seq, notices: [{ seq, kind, at, title, text, key, runId, link }] }` after `since` (the `seq` of your last answer); one notice per Your turn item (`turn`), per run that succeeded (`done`, when success notices are on) per daily summary (`summary`) and each time a repository's error budget is spent (`budget`), with the text the Mac shows and a link that uses the public address when it is set; `wait` (0 to 30 seconds) holds the call until a notice is recorded; `reset: true` when `since` is missing or older than what is kept (7 days); known secret values are redacted; admin only, or a service account whose scope has `GET notices` or `class:inbox`; refused (403) to a service account while a repository is closed to service accounts |
 | `GET /api/your-turn` | yes | no | inbox | what waits for you |
 | `POST /api/your-turn/dismiss` | yes | no | inbox | dismiss an item |
 | `POST /api/your-turn/restore` | yes | no | inbox | restore dismissed items; with `{ "key": "…" }` only that item |
@@ -9395,7 +9398,36 @@ makes an incident for a red branch only after an hour.
   within its limit, a fault with no time of evidence). The Table view has the definition of each target.
 - **The first evidence of a fault** is the earliest time the monitor noted when it first saw the fault. Faults seen before this
   version have no such time and are not counted.
-- **Read-only.** The card reads `GET /api/reliability` and changes nothing.
+- **Read-only.** The card reads `GET /api/reliability`. Only the override below changes anything.
+
+### The error budget changes what is built first
+
+A target that has used its error budget is a sign the Foundry is not stable. Then it puts reliability first, so that new
+features do not pile on top of an unstable base. This applies to each repository on its own.
+
+- **When.** A target has used its error budget when, over the last 7 days, it has at least one bad event and no budget left
+  (the "left" number of the Reliability card is 0 or below). The 30-day window is not used for this.
+- **Which repository.** Stories, red branches and faults count for the repository they belong to. What belongs to the Foundry
+  itself counts only for the Foundry's own repository: updates, the health route, and an incident or fault that names no
+  repository. Another repository is never held back for a slow update.
+- **What goes first.** The queue builds the *reliability work* of that repository before feature stories: a story with a
+  priority label (`bug` by default, see "Bug stories go first"), a story with the label `reliability`, and a story of a
+  reliability epic. A reliability epic is an epic whose title says "reliability" (or that has the label `reliability`); a story
+  belongs to it with a line `**Epic:** #N`, `Parent: #N` or `Part of #N`.
+- **What waits.** While such work is open, no new feature story of that repository starts. They show
+  "waiting — reliability work goes first". Stories that already run or are queued go on. Work that is done or failed does not
+  hold anything back. When no reliability work is open, feature stories start as usual.
+- **The notice.** When a budget is spent, the owner gets one notice (the notices for programs, kind `budget`, and a line in the
+  server log): which target, by how much it is over, and what is now built first. It is not repeated while the budget stays
+  spent. The Reliability card names each such repository too.
+- **Override.** An admin can switch this off for a set time: **Build in the normal order for 24 hours** on the Reliability card,
+  or `POST /api/reliability/override` with `repo` (owner/name) and `hours` (from 0 to 168; 0 ends it). The normal order holds until the
+  time is over. Each change is one line in the audit log (`budget-override`: who, which repository, until when).
+- **Back to normal.** When the target is back within budget, the normal order comes back by itself, and the next daily digest
+  has one line for it ("back within the error budget").
+- **A check that cannot be made** (unreadable records) never holds anything back.
+
+The state is in `reliability-budget.json` in the data folder; the budget is read again at most every 5 minutes.
 
 ### Dashboard
 
