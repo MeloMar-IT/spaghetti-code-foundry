@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Config } from "../config.js";
 import { stepFinishedEvent } from "../usage/events.js";
@@ -37,6 +37,7 @@ import { shortEnv,shortEnvRun } from "./short-env.js";
 import { shellImage, shellSandboxed, stepAfterPaths } from "./step-facts.js";
 import { DRIVER_LOST } from "./run-driver.js";
 import { redBaseEnv } from "../red-base.js";
+import { closeHomeWatch } from "../test-home.js";
 import type { RunSummary, StepRecord } from "./state.js";
 import { GitIdentitySchema, RepositorySchema, type Actor, type StepIdentity } from "../evidence/identity.js";
 import { emitLiveTelemetry, telemetryEnabled } from "../telemetry/telemetry.js";
@@ -148,7 +149,7 @@ export interface ApprovalDecision {
   note?: string;
 }
 
-export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode" | "sessionId" | "codexHome" | "costUsd" | "agent" | "tokens" | "limited" | "denied" | "unreachable" | "retried" | "tools" | "contextTokens" | "skills" | "skillCatalogue" | "held" | "slotWaitMs" | "envFailed"> & {
+export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode" | "sessionId" | "codexHome" | "costUsd" | "agent" | "tokens" | "limited" | "denied" | "unreachable" | "retried" | "tools" | "contextTokens" | "skills" | "skillCatalogue" | "held" | "slotWaitMs" | "pausedMs" | "envFailed"> & {
   /** A shell step printed more than it kept. Not stored in the record: it shows as the `oversize` signal of its label. */
   oversize?: boolean;
   /** A step with `allow_commands` needed a command that was refused (the command): the loop stops the run there. Not stored. */
@@ -631,6 +632,16 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       } catch (e) {
         thrown = e;
       } finally {
+        // a step that was killed left its home folder check open: it is closed before the step's end is recorded
+        const unfinished = closeHomeWatch(runDir);
+        if (unfinished) {
+          try {
+            appendFileSync(logFile, `\n${unfinished}\n`);
+          } catch {
+            /* the live log still has the line */
+          }
+          engine.log(`    · ${unfinished}`);
+        }
         if (egress) {
           const refusedHosts = egress.refused();
           await egress.close();
@@ -658,12 +669,12 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
         const expired = appExpires !== undefined && Date.now() >= appExpires;
         const reason = keyAccess ? KEY_REFUSED_RUN : access?.kind === "app" ? (expired ? APP_TOKEN_EXPIRED : APP_REFUSED_RUN) : refinement ? TOKEN_REFUSED_REASON : TOKEN_REFUSED_RUN;
         engine.accessFailed = true;
-        return { ok: false, output: r.output, error: reason, exitCode: r.exitCode, ...(r.truncated ? { oversize: true } : {}), ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}) };
+        return { ok: false, output: r.output, error: reason, exitCode: r.exitCode, ...(r.truncated ? { oversize: true } : {}), ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}), ...(r.pausedMs ? { pausedMs: r.pausedMs } : {}) };
       }
       const spent = shellStepCost(r.output);
       // only a command that ended with a failure code: a time limit or a cancel keeps its own reason
       const noEnv = !r.ok && r.error?.startsWith("exit code") ? readEnvStop(envStop) : undefined;
-      return { ok: r.ok, output: r.output, ...(noEnv ? { envFailed: true } : {}), error: noEnv ?? r.error,exitCode: r.exitCode, ...(spent > 0 ? { costUsd: spent } : {}), ...(r.truncated ? { oversize: true } : {}), ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}) };
+      return { ok: r.ok, output: r.output, ...(noEnv ? { envFailed: true } : {}), error: noEnv ?? r.error,exitCode: r.exitCode, ...(spent > 0 ? { costUsd: spent } : {}), ...(r.truncated ? { oversize: true } : {}), ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}), ...(r.pausedMs ? { pausedMs: r.pausedMs } : {}) };
     }
 
     case "parallel": {

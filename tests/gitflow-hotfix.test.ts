@@ -86,7 +86,7 @@ describe("gitflow hotfix path", { timeout: 240_000 }, () => {
     expect(h.indexOf("fetch_main")).toBeGreaterThan(-1);
     expect(h.indexOf("fetch_main")).toBeLessThan(h.indexOf("baseline_main"));
     expect(h.indexOf("baseline_main")).toBeLessThan(h.indexOf("hotfix_branch"));
-    expect(h).toEqual(expect.arrayContaining(["fetch_main", "baseline_main", "hotfix_branch", "merge_main", "test_main", "push_main", "merge_back", "test_back", "push_back", "hotfix_done", "report"]));
+    expect(h).toEqual(expect.arrayContaining(["fetch_main", "baseline_main", "hotfix_branch", "merge_main", "test_main", "push_main", "merge_back", "test_back", "push_back", "hotfix_done", "tag_hotfix", "report"]));
     for (const no of ["baseline_tests", "merge_develop", "push_develop"]) expect(h).not.toContain(no);
     expect(h.indexOf("test_back")).toBeLessThan(h.indexOf("push_back"));
     expect(gh.remoteGit("log", "-1", "--format=%s", "main").trim()).toBe("Merge #5: Add a feature (hotfix/5-add-a-feature)");
@@ -105,7 +105,15 @@ describe("gitflow hotfix path", { timeout: 240_000 }, () => {
     const body = report();
     expect(first(body)).toBe(reportFirst("fixed"));
     expect(body).toContain(`/commit/${mainSha}`);
-    expect(closing(body)).toEqual(["_The fix is on `main` and in `develop`._", `<!-- claude-factory run=${r.runId} -->`]);
+    // tag_hotfix: one release tag on the new head of main, between hotfix_done and report; the comment names it
+    expect(h.indexOf("hotfix_done")).toBeLessThan(h.indexOf("tag_hotfix"));
+    expect(h.indexOf("tag_hotfix")).toBeLessThan(h.indexOf("report"));
+    const tagged = gh.remoteGit("tag", "--list").split("\n").filter(Boolean);
+    expect(tagged).toHaveLength(1);
+    expect(tagged[0]).toMatch(/^release-\d{4}-\d{2}-\d{2}$/);
+    expect(gh.remoteGit("rev-list", "-n", "1", tagged[0]!).trim()).toBe(mainSha);
+    expect(out(r, "tag_hotfix")).toContain(`TAG: ${tagged[0]}`);
+    expect(closing(body)).toEqual([`_The fix is on \`main\` and in \`develop\`. It is tagged \`${tagged[0]}\`._`, `<!-- claude-factory run=${r.runId} -->`]);
   });
 
   it("2. develop has its own work: the back merge conflicts, the agent keeps both, the tests run", async () => {
@@ -196,7 +204,7 @@ describe("gitflow hotfix path", { timeout: 240_000 }, () => {
     expect(first(body)).toBe(reportFirst("merge_back"));
     expect(body).toContain("does not have this fix yet");
     expect(body).toContain("The Foundry tries again when it starts the next story");
-    expect(closing(body)[0]).toBe("_The fix is on `main`, not yet in `develop`._");
+    expect(closing(body)[0]).toMatch(/^_The fix is on `main`, not yet in `develop`\. It is tagged `release-\d{4}-\d{2}-\d{2}`\._$/);
   });
 
   it("7b. tests that stay red on develop end the same way", async () => {
@@ -207,6 +215,20 @@ describe("gitflow hotfix path", { timeout: 240_000 }, () => {
     expect(isAncestor("main", "develop")).toBe(false);
     expect(first(report())).toBe(reportFirst("merge_back"));
     expect(runFile(r, "main-sha")).toBe(rev("main"));
+  });
+
+  it("7c. a refused tag is only reported: the run succeeds, the fix stays on main, and the comment has the warning", async () => {
+    remoteHook("pre-receive", 'while read old new ref; do case "$ref" in refs/tags/*) echo "tags are not allowed" >&2; exit 1 ;; esac; done; exit 0');
+    const r = await run("5");
+    expect(r.status, r.reason).toBe("succeeded");
+    expect(out(r, "tag_hotfix")).toContain("TAG_FAILED: GitHub refused the tag release-");
+    expect(gh.remoteGit("tag", "--list").trim()).toBe("");
+    expect(gh.remoteGit("show", "main:feature.txt")).toBe("implemented #5\n");
+    expect(rev("main")).toBe(runFile(r, "main-sha"));
+    const body = report();
+    expect(body).toContain("has no release tag");
+    expect(body).toContain("tags are not allowed");
+    expect(body).not.toContain("It is tagged");
   });
 
   it("8. a feature story is unchanged, and the hotfix steps refuse to run for it", async () => {

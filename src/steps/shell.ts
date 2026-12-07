@@ -24,6 +24,8 @@ export interface ShellRunResult {
   truncated?: boolean;
   /** Time the command waited for a test slot (ms). Absent when it did not wait. */
   slotWaitMs?: number;
+  /** Time test runs were paused while the machine was overloaded (ms). Absent when not paused. */
+  pausedMs?: number;
 }
 
 export async function runShell(o: {
@@ -89,7 +91,7 @@ export async function runShell(o: {
     meter: o.meter,
     slotWaits: o.slotWaits,
   });
-  const slot = res.slotWait ? { slotWaitMs: res.slotWait.waitedMs } : {};
+  const slot = res.slotWait ? { slotWaitMs: res.slotWait.waitedMs, ...(res.slotWait.pausedMs ? { pausedMs: res.slotWait.pausedMs } : {}) } : {};
   const { output, stderr, scanned, truncated: cut } = shown.end();
   const truncated = cut ? { truncated: true } : {};
   if (res.aborted) return { ok: false, output, stderr, scanned, exitCode: res.exitCode, error: "cancelled", ...truncated, ...slot };

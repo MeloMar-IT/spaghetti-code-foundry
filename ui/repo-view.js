@@ -207,10 +207,16 @@ function ciPart(id) {
       story ? [" · bug-fix change ", story] : null,
       r.problem ? h("div", { class: "muted" }, plainServerText(r.problem)) : null);
   };
+  const botBlock = (b) => b ? h("div", { class: "field" },
+    h("strong", {}, "Bot pull requests"),
+    h("div", {}, `Setting: ${b.setting === "close" ? "Close" : b.setting === "keep" ? "Keep" : "Ask"}`),
+    h("div", { class: "muted" }, b.readAt ? `Open: ${b.open}` : "Not read yet"),
+    b.error ? h("div", { class: "status bad" }, b.error) : null,
+    b.closed?.length ? [h("div", {}, "Closed lately:"), b.closed.map((c) => h("div", { class: "muted" }, `#${c.number} ${c.title} · ${timeAgo(c.at)}`))] : null) : null;
   const draw = (v) => {
     const again = h("button", { type: "button", onClick: reload }, "Read again");
     if (!v?.watched) {
-      mount(el, h("p", { class: "muted" }, "CI has not been read. The Foundry reads it for GitHub repositories with an enabled issues watcher."), again);
+      mount(el, h("p", { class: "muted" }, "CI has not been read. The Foundry reads it for GitHub repositories with an enabled issues watcher."), botBlock(v?.botPrs), again);
       return;
     }
     mount(el,
@@ -219,6 +225,7 @@ function ciPart(id) {
         b.red?.length ? b.red.map(redLine) : h("div", { class: "muted" }, v.readAt ? "No red workflow" : "Not read yet"))),
       h("p", { class: "muted" }, v.readAt ? `CI last read ${timeAgo(v.readAt)}` : "CI has not been read yet."),
       v.error ? h("div", { class: "status bad" }, v.error) : null,
+      botBlock(v.botPrs),
       again);
   };
   function reload() {

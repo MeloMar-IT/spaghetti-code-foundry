@@ -4,7 +4,7 @@ import { redactText } from "../credentials/redact.js";
 import { FACTORY_HOME } from "../flow/load.js";
 import { FeedQueryError, parseFeedQuery } from "../feed.js";
 import {
-  appendNotices, emptyNotices, noticesAnswer, parseNotices, pruneNotices,
+  appendNotices, clearEndedTurns, emptyNotices, noticesAnswer, parseNotices, pruneNotices,
   type NoticeState, type NoticesAnswer, type RaisedNotice,
 } from "../notices.js";
 import { sessionUser } from "./api-auth.js";
@@ -17,6 +17,16 @@ import { checkServiceRepos } from "./service-requests.js";
 export const NOTICE_RETRY_MS = 5000;
 
 const noticesFile = () => join(process.env.FACTORY_HOME ?? FACTORY_HOME, "notices.json");
+
+/** Runs that succeeded: run id → finish time in ms. */
+export function succeededRuns(briefs: readonly { runId: string; status: string; finishedAt?: string }[]): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const b of briefs) {
+    const at = b.status === "succeeded" && b.finishedAt ? Date.parse(b.finishedAt) : NaN;
+    if (Number.isFinite(at)) out.set(b.runId, at);
+  }
+  return out;
+}
 
 interface Waiter {
   wake: () => void;
@@ -78,6 +88,13 @@ export class NoticeLog {
     const ok = this.dirty ? this.save() : true;
     if (n > 0) this.wakeAll();
     return ok;
+  }
+
+  /** Removes the `turn` notices of runs that succeeded (run id → finish time). True when nothing is left to write or it was written. */
+  clearTurns(ended: ReadonlyMap<string, number>): boolean {
+    if (clearEndedTurns(this.state, ended) === 0) return true;
+    this.dirty = true;
+    return this.save();
   }
 
   private save(retry = true): boolean {

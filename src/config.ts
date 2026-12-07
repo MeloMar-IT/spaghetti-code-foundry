@@ -587,6 +587,19 @@ export const ConfigSchema = z
      */
     watchdog: z.object({ pump_minutes: z.number().int().min(5).max(1440).default(30), watcher_minutes: z.number().int().min(5).max(1440).default(30) }).strict().prefault({}),
     /**
+     * Reliability targets (#1031): the objective of each target as a share from 0 to 1 (the error budget is what it leaves),
+     * how many hours a release may wait for its install, and how many minutes a fault may take to be found.
+     */
+    reliability: z.object({
+      stories_unaided: z.number().min(0).max(1).default(0.9),
+      release_installed: z.number().min(0).max(1).default(0.95),
+      branches_green: z.number().min(0).max(1).default(0.99),
+      fault_found: z.number().min(0).max(1).default(0.9),
+      health_up: z.number().min(0).max(1).default(0.995),
+      release_hours: z.number().min(1).max(720).default(24),
+      found_minutes: z.number().int().min(1).max(1440).default(60),
+    }).strict().prefault({}),
+    /**
      * Governance (#645): what a component must show before it earns the next autonomy level. `min_runs`: the fewest runs in the
      * window; `evidence_completeness` and `eval_pass_rate`: the lowest shares; `within_days`: the window. Nothing is enforced by these.
      * `owner` (#646): the id of the admin account that approves promotions; not set (or no longer an active admin): the first active admin.
@@ -951,6 +964,7 @@ export const ConfigSchema = z
      */
     auto_retry: z.object({ timeouts: z.number().int().min(0).default(2) }).strict().prefault({}),
     /** A restart that waits longer than this for active runs restarts at a safe moment instead (0: it waits for the runs). */
+    contracts: z.object({ enabled: z.boolean().default(true) }).strict().prefault({}),
     restarts: z.object({ drain_limit_minutes: z.number().int().min(0).max(10080).default(60) }).strict().prefault({}),
     /** Delivery contracts written at pull-request creation: the signing key and what a contract requires (installation-wide, then per repository). Read from issue 3 on. */
     delivery: z

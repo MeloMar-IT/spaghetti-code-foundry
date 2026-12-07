@@ -107,6 +107,14 @@ const TEMPLATES: Record<string, Template> = {
     reproduce: ["Open the GitHub Actions page of the repository named on the Problems page.", "Look at the newest runs of the workflow on the main branch.", "Run the failing step on the same commit."],
     where: ["the workflow files of the repository under `.github/workflows/`", "the code or tests that the failing step runs"],
   },
+  "bot-prs": {
+    title: "Pull requests of dependency-update bots are open",
+    happened: "Dependency-update bots have open pull requests on a watched repository whose Bot pull requests setting is Ask.",
+    effect: "The pull requests pile up while nobody closes or merges them.",
+    expected: "No pull request of a dependency-update bot waits without a decision.",
+    reproduce: ["Open the pull requests of the repository named on the Problems page.", "Look for those opened by a dependency-update bot such as Dependabot or Renovate."],
+    where: ["the repository's Run settings (Bot pull requests: Close or Keep)", "the configuration file of the bot in the repository, such as `.github/dependabot.yml`"],
+  },
   "develop-red": {
     title: "The tests fail after merges into develop, story after story",
     happened: "The tests on the merge with develop failed for several different stories in a row, with no passing test run between them. The merges are tested before they are pushed. So this does not show that develop alone fails, or that the same tests failed each time. The cause may be on develop, in the test environment or in the stories.",
