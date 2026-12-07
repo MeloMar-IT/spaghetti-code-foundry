@@ -149,14 +149,14 @@ export const labelNames = (issue: Pick<RestIssue, "labels">): string[] =>
 /** The tests a story names under "Failing tests to fix" (the same rules as tools/baseline-tests). */
 export function namedTests(body: string): string[] {
   const lines = String(body ?? "").replace(/\r\n?/g, "\n").split("\n");
-  const start = lines.findIndex((l) => /^#{1,6}\s*failing tests to fix\s*:?\s*$/i.test(l.trim()));
+  const start = lines.findIndex((l) => /^#{1,6}\s*failing tests to fix\s*(?::\s*)?$/i.test(l.trim()));
   if (start < 0) return [];
   const names: string[] = [];
   for (const raw of lines.slice(start + 1)) {
     if (/^#{1,6}\s/.test(raw)) break;
     let l = raw.trim();
     if (!l || l.startsWith("```") || l.startsWith("<!--")) continue;
-    l = l.replace(/^(?:[-*+]|\d+[.)])\s+/, "").trim().replace(/^`+|`+$/g, "").trim();
+    l = l.replace(/^(?:[-*+]|\d+[.)])\s+/, "").trim().replace(/^`+|(?<!`)`+$/g, "").trim();
     if (!l || l.length > 300 || names.includes(l)) continue;
     names.push(l);
     if (names.length >= 100) break;

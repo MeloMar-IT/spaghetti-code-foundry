@@ -176,7 +176,7 @@ function asText(data: Uint8Array): string | undefined {
 function wordsThatMayBePaths(text: string): string[] {
   const out: string[] = [];
   for (const word of text.slice(0, TASK_TEXT_SCAN_MAX).split(/[\s`'"()[\]<>{},;|*=]+/)) {
-    const w = word.replace(/^\.\//, "").replace(/(?::\d+){1,2}$/, "").replace(/[.:!?]+$/, "");
+    const w = word.replace(/^\.\//, "").replace(/(?::\d+){1,2}$/, "").replace(/(?<![.:!?])[.:!?]+$/, "");
     if (w.length > 1 && w.length <= 1024 && (w.includes("/") || w.includes("."))) out.push(w);
   }
   return out;

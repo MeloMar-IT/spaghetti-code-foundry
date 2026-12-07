@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Long text from outside (issue text, comments, step output, model answers) can no longer stall the server in a slow regular expression (#1198, part of epic #1194). Some patterns took minutes on a few thousand spaces, and one never ended on a long run of dots in a failure reason.
 - Fixed SonarQube findings about regular expressions, number handling and code structure in `src/` (#1197, part of epic #1194). Behaviour is the same. In the code, `Scheduler.holdUntil()` replaces the `held` option.
 - Code quality: SonarQube findings in `src/` about arrays are fixed (#1196, part of epic #1194). Every `sort()` has a compare function that keeps the old order (UTF-16 code units, `src/code-unit-order.ts`), every `reduce()` has a start value and functions are no longer passed bare to `map` and `reduce`. Nothing changes for users.
 - Web UI cleanup after a SonarQube scan (#1195, part of epic #1194): a few text patterns can no longer take very long on odd input, and after **Sign in** or **Test** on the "Claude and Codex" page the keyboard focus returns to the button. An error that a page did not expect now shows as a message instead of only reaching the browser console.

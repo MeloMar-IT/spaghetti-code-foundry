@@ -55,8 +55,8 @@ interface Version { nums: [number, number, number]; pre: string[]; suffix: strin
 const PLAIN_TAG = /^(jre|android|final|release|ga|sp\d*)$/i;
 
 export function parseVersion(v: string): Version | undefined {
-  const s = String(v ?? "").trim().replace(/^[v=]+/, "").replace(/\+.*$/, "");
-  const m = /^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(.*)$/.exec(s);
+  const s = String(v ?? "").trim().replace(/^[v=]+/, "").replace(/\+.*/, "");
+  const m = /^(\d+)(?!\d)(?:\.(\d+)(?!\d))?(?:\.(\d+)(?!\d))?(?:-([0-9A-Za-z.-]+)(?![0-9A-Za-z.-]))?(.*)$/.exec(s);
   if (!m) return undefined;
   const tag = m[4] ?? "";
   const plain = tag !== "" && PLAIN_TAG.test(tag);

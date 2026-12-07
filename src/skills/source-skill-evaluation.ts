@@ -89,7 +89,7 @@ const MAX_SLUG = 64;
 const sortedUnique = (a: Iterable<string>): string[] => [...new Set(a)].sort(byteCmp);
 
 function sdkSlug(name: string): string {
-  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, MAX_SLUG).replace(/-+$/, "");
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|(?<!-)-+$/g, "").slice(0, MAX_SLUG).replace(/(?<!-)-+$/, "");
 }
 
 function mergeTechnologies(declared: readonly Tech[], add: readonly Tech[]): Tech[] {

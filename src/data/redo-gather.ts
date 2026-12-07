@@ -88,7 +88,7 @@ export function installUses(home: string): InstallUses {
     docker,
     xcode,
     codex: names(join(home, "codex-logins")).some((n) => n.endsWith(".json")),
-    macosNotices: !/^\s+macos:\s*false\b/m.test(config),
+    macosNotices: !/macos:(?<=^\s+macos:)\s*false\b/m.test(config),
   };
 }
 

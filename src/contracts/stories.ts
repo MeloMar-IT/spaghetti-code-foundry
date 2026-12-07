@@ -51,7 +51,7 @@ export function cleanDifference(raw: string, o: CleanOptions): string {
   for (const f of [...(o.folders ?? [])].filter((x) => x.length > 1).sort((a, b) => b.length - a.length)) t = t.split(f).join(".");
   t = t
     .replace(/\/(?:Users|home)\/[^/\s:'")]+/g, "~")
-    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[removed: an address]")
+    .replace(/[A-Za-z0-9._%+-]+(@[A-Za-z0-9.-]+\.[A-Za-z]{2,})?/g, (word, at?: string) => (at ? "[removed: an address]" : word))
     .replace(/`{3,}/g, "'''")
     .replace(/<!--/g, "<! --");
   const lines = t.split("\n").map((l) => (l.length > LINE_MAX ? `${l.slice(0, LINE_MAX)}…` : l.trimEnd()));

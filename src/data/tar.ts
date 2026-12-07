@@ -145,7 +145,7 @@ class Source {
 }
 
 function octal(b: Buffer, at: number, length: number): number {
-  const text = b.toString("latin1", at, at + length).replace(/[\0 ]+$/g, "").replace(/^ +/, "");
+  const text = b.toString("latin1", at, at + length).replace(/(?<![\0 ])[\0 ]+$/g, "").replace(/^ +/, "");
   if (!/^[0-7]+$/.test(text)) throw new TarError("a header field is not a number");
   return Number.parseInt(text, 8);
 }
@@ -171,9 +171,9 @@ function parsePax(data: Buffer): Record<string, string> {
 }
 
 function safePath(path: string): string {
-  const segments = path.replace(/\/+$/, "").split("/");
+  const segments = path.replace(/(?<!\/)\/+$/, "").split("/");
   if (!path || path.includes("\0") || path.startsWith("/") || segments.some((s) => s === ".." || s === "")) throw new TarError("a member has an unsafe path");
-  return path.replace(/\/+$/, "");
+  return path.replace(/(?<!\/)\/+$/, "");
 }
 
 export async function* readTar(

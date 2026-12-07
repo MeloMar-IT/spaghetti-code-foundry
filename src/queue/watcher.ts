@@ -80,10 +80,10 @@ export function failureComment(s: RunSummary, next: NextStep, appUrl?: string): 
     "",
     factory ? "🤖 **Spaghetti Code Foundry** itself failed on this issue, not the code." : "🤖 **Spaghetti Code Foundry** could not finish this issue.",
     "",
-    `- **What happened:** ${sum.what.replace(/[.!?]+$/, "")}.`,
+    `- **What happened:** ${sum.what.replace(/(?<![.!?])[.!?]+$/, "")}.`,
     `- **Why:** ${sum.why}`,
     `- **Kind of problem:** ${sum.kind}`,
-    `- **Already tried:** ${sum.tried.replace(/[.!?]+$/, "")}.`,
+    `- **Already tried:** ${sum.tried.replace(/(?<![.!?])[.!?]+$/, "")}.`,
     ...(runLink ? [`- **Run:** [run \`${s.runId}\`](${runLink}) in the Foundry app`] : []),
     ...(sum.byModel ? ["", "_(A model read the output of the failing step to write the Why line. It can be wrong; the raw text is under Details.)_"] : []),
     "",
@@ -216,7 +216,7 @@ export function goesFirst(issue: { labels: { name: string }[] }, labels: string[
 
 const firstMeta = (first?: { storyAt?: string }) => (first ? { priority: true, ...(first.storyAt ? { storyAt: first.storyAt } : {}) } : {});
 
-const APPROVE_RE = /^\s*\/(approve|reject)\b[ \t]*(.*)$/im;
+const APPROVE_RE = /^[^\S\r\n\u2028\u2029]*\/(approve|reject)\b[ \t]*(?![ \t])(.*)$/im;
 
 /** The hidden mark of a `/defaults` comment the watcher wrote itself (auto_defaults), and how many it writes per issue. */
 const AUTO_DEFAULTS_MARK = "<!-- spaghetti-code-foundry auto-defaults -->";

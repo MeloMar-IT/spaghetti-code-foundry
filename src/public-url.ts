@@ -14,7 +14,7 @@ export function isPublicUrl(s: string): boolean {
 
 /** The base for links without trailing slashes; undefined when not set or empty. */
 export function appBase(url: string | undefined): string | undefined {
-  const b = url?.trim().replace(/\/+$/, "");
+  const b = url?.trim().replace(/(?<!\/)\/+$/, "");
   return b ? b : undefined;
 }
 

@@ -2,6 +2,8 @@
 // The patterns follow the "never" list of the writers' prompts (AGENT_NEVER in scripts/build-flows.mjs): CPU or memory load,
 // long-running processes, the Keychain. Pure: text in, findings out. Used by tools/refused-lines.
 
+import { LINE_END } from "../heading-text.js";
+
 /** The one fixed text that marks a line a person checks. A marked line is never found again, and the coding agent does not try it. */
 export const PERSON_MARK = "— a person checks this";
 
@@ -13,20 +15,38 @@ export interface RefusedLine {
   reason: string;
 }
 
-const PATTERNS: Array<{ re: RegExp; reason: string; /** The same refused action as a command an agent was refused. */ command?: RegExp }> = [
+const NAMED_LOAD = /\bunder\s+(?:(?:heavy|high|cpu|memory)\s+)+load\b/i;
+const COUNT = /\b\d+\s*(?:times\s+)?(?:out\s+of|of|\/)\s*\d/i;
+const ANY_LOAD = /\bunder\s+(?:(?:heavy|high|cpu|memory)\s+)*load\b/gi;
+
+/** "under heavy load" anywhere, or "under load" after a count such as "3 of 5" in the same sentence. */
+const underLoad = {
+  test: (line: string): boolean =>
+    NAMED_LOAD.test(line) ||
+    line.split(/[.\n]/).some((sentence) => {
+      const count = COUNT.exec(sentence);
+      if (!count) return false;
+      ANY_LOAD.lastIndex = count.index + count[0].length;
+      return ANY_LOAD.test(sentence);
+    }),
+};
+
+const PATTERNS: Array<{ re: Pick<RegExp, "test">; reason: string; /** The same refused action as a command an agent was refused. */ command?: RegExp }> = [
   { re: /\bbusy[\s-]+(?:cpu[\s-]+)?(?:loops?|threads?|processes)\b|\bcpu[\s-]+(?:loops?|load|hogs?|stress|burners?)\b|\b(?:memory|cpu)[\s-]+(?:load|pressure|hogs?)\b/i, reason: "agents may never make CPU or memory load", command: /\bstress(?:-ng)?\b|\byes\b\s*>\s*\/dev\/null|while\s+true|\bdd\s+if=\/dev\/(?:zero|urandom)|openssl\s+speed/i },
   { re: /`stress(?:-ng)?(?:\s[^`]*)?`|\bstress(?:-ng)?\s+(?:--?[a-z]|\d)/i, reason: "agents may never run stress tools", command: /\bstress(?:-ng)?\b/i },
   { re: /\byes\s*>\s*\/dev\/null/i, reason: "agents may never make CPU load (`yes > /dev/null`)", command: /\byes\b/ },
   { re: /dump-keychain/i, reason: "agents may never touch the system Keychain", command: /dump-keychain|\bsecurity\b/i },
   { re: /\b(?:run(?:s|ning)?|loop(?:s|ing)?|soak(?:s|ing)?|for)\s+(?:at least |about |more than |over )?(?:\d+|several|many|a few|an|one|two|three|four|five|six|twelve)\s+hours?\b/i, reason: "agents may not run for hours (a step has a time limit)" },
-  { re: /\b\d+\s*(?:times\s+)?(?:out\s+of|of|\/)\s*\d+(?:\s+times)?[^.\n]*\bunder\s+(?:(?:heavy|high|cpu|memory)\s+)*load\b|\bunder\s+(?:(?:heavy|high|cpu|memory)\s+)+load\b/i, reason: "agents may never make load to test under it" },
+  { re: underLoad, reason: "agents may never make load to test under it" },
 ];
 
 const WANTED = /^(?:done when|acceptance criteria|tests?(?: plan)?)\b/i;
 
 /** The title of a heading line (`## Tests — …`, `**Done when**`, `Done when:`), else undefined. */
 function headingOf(line: string): string | undefined {
-  const h = /^#{1,6}\s*(.*?)\s*#*$/.exec(line) ?? /^\*\*(.+?)\*\*:?\s*$/.exec(line) ?? /^(done when|acceptance criteria|tests?)\s*:?\s*$/i.exec(line);
+  const hashed = /^#{1,6}([^]*)$/.exec(line)?.[1]?.trimStart().replace(/(?<!#)#+$/, "").trim();
+  if (hashed !== undefined && !LINE_END.test(hashed)) return hashed;
+  const h = /^\*\*(.+?)\*\*:?\s*$/.exec(line) ?? /^(done when|acceptance criteria|tests?)\s*(?::\s*)?$/i.exec(line);
   return h?.[1]?.trim();
 }
 

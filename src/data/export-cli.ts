@@ -78,7 +78,7 @@ async function askSelection(io: UserIo, c: DataChoices, start: Selection): Promi
     const current = history[h.type];
     const options = KEEPS.map((k) => option(k, h.options[k])).join(" · ");
     for (;;) {
-      const answer = (await io.ask(`${h.label}: ${options}  [${KEEP_NAMES[current]}]: `)).trim().toLowerCase().replace(/\s*days?$/, "");
+      const answer = (await io.ask(`${h.label}: ${options}  [${KEEP_NAMES[current]}]: `)).trim().toLowerCase().replace(/days?$/, "").trimEnd();
       if (!answer) break;
       if (Object.hasOwn(ANSWERS, answer)) {
         history[h.type] = ANSWERS[answer]!;

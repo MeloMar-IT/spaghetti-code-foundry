@@ -89,8 +89,8 @@ export function nextCommentId(comments: StoryComment[], floor = 0): number {
 export function storyFileName(number: number, title: string): string {
   if (!isWhole(number)) throw new RangeError(`story number must be a positive whole number: ${number}`);
   const slug = title.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "")
-    .slice(0, SLUG_MAX).replace(/-+$/, "") || "story";
+    .replace(/[^a-z0-9]+/g, "-").replace(/^-+|(?<!-)-+$/g, "")
+    .slice(0, SLUG_MAX).replace(/(?<!-)-+$/, "") || "story";
   return `${number}-${slug}.md`;
 }
 
