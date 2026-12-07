@@ -9423,10 +9423,12 @@ that says so and exits 0; it never stops a run. A bad section is ignored. The to
 extra arguments of a pinned `test_cmd` are dropped; a pinned `poetry run` or `uv run` is skipped. Gradle modules are
 taken from folder names. A run of one tool stops after 30 minutes (`FACTORY_CONTRACTS_TIMEOUT_MIN`, 1 to 240).
 
-In Settings, the card **Contract suites** has two settings. **Contract suites** (`contracts.enabled`): when it is off,
+In Settings, the card **Contract suites** has four settings. **Contract suites** (`contracts.enabled`): when it is off,
 `tools/contracts` runs nothing. A repository can still turn its own contracts off with `contracts.enabled: false`.
 **Tools checked every night** (`contracts.nightly_tools`, default `git, npm, security, gh`): the tools the flow
-`contracts-nightly` checks.
+`contracts-nightly` checks. **Contract check at release** (`contracts.release`, default on) and **Tools checked at
+release** (`contracts.release_tools`, default `claude, codex, git, npm, security, gh`): see
+[Check the fakes at each release](#check-the-fakes-at-each-release).
 
 #### Check the fakes every night
 
@@ -9475,6 +9477,36 @@ The File step signs in like other steps that write issues. To file with a narrow
 
 Before a story is filed, tokens, mail addresses and home folder paths are taken out of the output. This check knows the
 usual shapes of secrets; it cannot know every one, so do not print private data in a contract test.
+
+#### Check the fakes at each release
+
+The flow `release-daily` also runs the contract suites against the real tools, after the full tests, so the paid tools
+`claude` and `codex` are checked too. It runs when all of these are true:
+
+- **Contract check at release** (`contracts.release`) is on, and contracts are on;
+- the repository lists at least one tool as `release` under `contracts.tools`;
+- the checks of the release passed.
+
+It then checks every tool that is in `contracts.release_tools` **and** under `contracts.tools`, with
+`FOUNDRY_CONTRACT_PAID=1`, at most once in a release run (a resumed run does not run the suites again). A real call to
+`claude` or `codex` can cost model tokens, and `release-daily` may run every day: turn the setting off if you do not
+want that.
+
+**Sign-in for the paid tools.** The suites never get your own `claude` or `codex` sign-in. Set one of these in the
+environment of the Foundry (best a separate key with a spending limit). Without it that tool is skipped with one line:
+
+| Tool | Set | The suite of that tool gets |
+|---|---|---|
+| `claude` | `FOUNDRY_CONTRACT_ANTHROPIC_API_KEY` or `FOUNDRY_CONTRACT_CLAUDE_OAUTH_TOKEN` | `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` |
+| `codex` | `FOUNDRY_CONTRACT_OPENAI_API_KEY` | `OPENAI_API_KEY` and `CODEX_API_KEY` |
+
+A tool that is not installed (`claude`, `codex`, `gh`, `git`, `npm`, `security`) is skipped with one line too. The
+suites run with the same protection as the nightly check, in a copy of the code with no remote. For a run of a user
+account, list the variables under `step_env.pass`.
+
+**A difference never holds the release.** The run files the same story as the nightly check (none while one is open, no
+labels) and adds one line to the comment of the release pull request, or to the report of a local project. The release
+goes on as before.
 
 ## 8. Costs, dashboard and evals
 

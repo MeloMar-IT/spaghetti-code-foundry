@@ -3624,6 +3624,7 @@ write("release-daily", {
     "                                   (the tests never run without a test slot: none after 90 min → postponed to the next daily run → end)",
     "                                   → slow tests (T4, slow_test_cmd) when set and all passed, within the same time limit; a failure blocks the release",
     "                                   → update rehearsal (rehearsal_cmd) when set and the checks passed; a failure stops the release (no pull request; an open one becomes a draft)",
+    "                                   → contract check against the real tools (repositories with release tools; never holds the release)",
     "                                   → open / update the PR develop → main",
     "                                   (lists and closes the merged issues; draft while red or not finished in time) → comment the checks",
     "                                   → handoff (check the contract, then ready or draft)",
@@ -3817,6 +3818,25 @@ write("release-daily", {
       ].join("\n"),
     },
     {
+      // The contract check of the release (#1065). It never holds the release: the tool ends green, and a step that is cut
+      // off goes on to release_pr. The suites run repository code, so only the second step may reach the repository.
+      id: "contracts",
+      type: "shell",
+      description: "Run the contract suites against the real tools, also the paid ones (contracts.release), in a copy of the code",
+      timeout_sec: 5400, // as check_contracts of contracts-nightly
+      on_failure: "release_pr",
+      run: 'node "$FACTORY_TOOLS/contracts-nightly" release-check "{{run.dir}}"',
+    },
+    {
+      id: "contracts_file",
+      type: "shell",
+      repo_access: true,
+      description: "File one story per fake that differs and keep one line about it for the release comment",
+      timeout_sec: 600,
+      on_failure: "release_pr",
+      run: 'node "$FACTORY_TOOLS/contracts-nightly" release-file "{{run.dir}}"',
+    },
+    {
       id: "release_pr",
       type: "shell",
       repo_access: true,
@@ -3842,7 +3862,7 @@ write("release-daily", {
         'case "$pr" in \'\'|*[!0-9]*) echo "the release pull request has no number — nothing was created"; exit 1;; esac',
         'node "$FACTORY_TOOLS/pr-output" "{{run.dir}}" "https://github.com/$FACTORY_VAR_GITHUB_REPO/pull/$pr" || true',
         '{ echo "$first"; echo',
-        '  echo "🤖 **Spaghetti Code Foundry daily release check** — $(date \'+%Y-%m-%d %H:%M\')"; echo; cat "{{run.dir}}/checks.md"; echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID daily -->"; } \\',
+        '  echo "🤖 **Spaghetti Code Foundry daily release check** — $(date \'+%Y-%m-%d %H:%M\')"; echo; cat "{{run.dir}}/checks.md"; echo; if [ -s "{{run.dir}}/contracts.md" ]; then cat "{{run.dir}}/contracts.md"; echo; fi; echo "<!-- claude-factory run=$FACTORY_RUN_ID daily -->"; } \\',
         '  | node "$FACTORY_TOOLS/story" pr-comment "$pr" >/dev/null',
         // ready or draft is decided by the handoff step, after the delivery contract is checked
         'echo "PR: $pr"; echo "TITLE: $title"',
@@ -4045,6 +4065,7 @@ write("release-daily", {
         'if printf \'%s\\n\' "$FACTORY_OUT_FINAL_FILES" | grep -q "^NO_FILES"; then echo "Release files: no release files"',
         'else printf \'%s\\n\' "$FACTORY_OUT_FINAL_FILES" | sed -n "s/^KEPT[^:]*: [0-9]* files in /Release files: /p"; fi',
         'if [ -s "{{run.dir}}/final-remote" ]; then echo "Remote: $(head -n 1 "{{run.dir}}/final-remote")"; fi',
+        'if [ -s "{{run.dir}}/contracts.md" ]; then cat "{{run.dir}}/contracts.md"; fi',
       ].join("\n"),
       on_success: "end",
     },

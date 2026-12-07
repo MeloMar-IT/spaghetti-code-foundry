@@ -1,28 +1,36 @@
 #!/usr/bin/env node
-// The steps of the contracts-nightly flow (#1064). The logic is dist/contracts/*.js (build first).
+// The steps of the contracts-nightly flow (#1064) and of the contract check of release-daily (#1065). The logic is dist/contracts/*.js (build first).
 // Usage:
 //   contracts-nightly check <run-dir>   in the workspace: runs `contracts run --side real` in repo/ once for each nightly tool; writes contracts.json; prints one line per tool; never fails
 //   contracts-nightly file <run-dir>    files one story per tool that differs (not while one is open) and then fails; without a difference it only says so
-// repo-access: remote for file
+//   contracts-nightly release-check <run-dir>   in the release workspace: clones the checked-out commit (without a remote) into <run-dir>/contracts and checks the release
+//                                               tools there, with FOUNDRY_CONTRACT_PAID=1; at most once per run; only after green checks; never fails
+//   contracts-nightly release-file <run-dir>    files the same stories and writes one line to <run-dir>/contracts.md for the release comment; never fails
+// repo-access: remote for file and release-file
 // The suites run repository code, so check gives them an environment built from scratch: a HOME and temp folders in the run folder, no token
-// except FOUNDRY_CONTRACT_GH_TOKEN (a read-only token for gh), never FOUNDRY_CONTRACT_PAID. On macOS they can also write only in the run folder.
+// except FOUNDRY_CONTRACT_GH_TOKEN (a read-only token for gh), never FOUNDRY_CONTRACT_PAID (release-check sets it, and gives claude and codex their own sign-in only). On macOS they can also write only in the run folder.
 // Env: FACTORY_CONTRACTS (on|off), FACTORY_CONTRACTS_NIGHTLY_TOOLS (comma list), FACTORY_OUT_CLONE (branch and commit),
+//      release-check: FACTORY_CONTRACTS_RELEASE (on|off), FACTORY_CONTRACTS_RELEASE_TOOLS, FACTORY_OUT_VERIFY, FACTORY_VAR_DEVELOP_BRANCH,
+//      FOUNDRY_CONTRACT_ANTHROPIC_API_KEY or FOUNDRY_CONTRACT_CLAUDE_OAUTH_TOKEN (claude), FOUNDRY_CONTRACT_OPENAI_API_KEY (codex).
 //      file: FACTORY_VAR_GITHUB_REPO, FOUNDRY_CONTRACTS_ISSUE_TOKEN (optional; the token that files, instead of the repository's sign-in).
 import { spawnSync } from "node:child_process";
-import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { accessSync, constants, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, sep } from "node:path";
+import { delimiter, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const env = process.env;
 const here = dirname(fileURLToPath(import.meta.url));
-const [cmd, runDir] = process.argv.slice(2);
+const [cmd, runArg] = process.argv.slice(2);
 const say = (s) => process.stdout.write(`${s}\n`);
 function fail(msg) {
   process.stderr.write(`contracts-nightly: ${msg}\n`);
-  process.exit(1);
+  process.exit(cmd?.startsWith("release-") && runArg ? 0 : 1);
 }
-if ((cmd !== "check" && cmd !== "file") || !runDir) fail("usage: contracts-nightly check|file <run-dir>");
+if (!["check", "file", "release-check", "release-file"].includes(cmd) || !runArg) fail("usage: contracts-nightly check|file|release-check|release-file <run-dir>");
+const release = cmd.startsWith("release-");
+// The release run has a folder of its own: the suites may write only there, never into the release workspace or the run folder.
+const runDir = release ? join(resolve(runArg), "contracts") : runArg;
 
 const dist = (p) => import(new URL(`../dist/${p}`, import.meta.url).href);
 let S;
@@ -39,12 +47,12 @@ const TOOL_MIN = 15;
 const ALL_MS = 70 * 60_000;
 const INSTALL_MS = 10 * 60_000;
 
-const readPlain = (rel, max) => {
-  const p = join("repo", rel);
+const readPlain = (rel, max, root = "repo") => {
+  const p = join(root, rel);
   try {
     const st = lstatSync(p);
     if (!st.isFile() || st.size > max) return undefined;
-    if (!realpathSync(p).startsWith(realpathSync("repo") + sep)) return undefined;
+    if (!realpathSync(p).startsWith(realpathSync(root) + sep)) return undefined;
     return readFileSync(p, "utf8");
   } catch {
     return undefined;
@@ -82,6 +90,7 @@ async function wrapper() {
 
 async function check() {
   const clone = env.FACTORY_OUT_CLONE ?? "";
+  const R = release ? await dist("contracts/release.js") : undefined;
   const report = { branch: /^branch: (\S+)$/m.exec(clone)?.[1], commit: /^BASE: ([0-9a-f]{40})$/m.exec(clone)?.[1], results: [] };
   const done = (why) => {
     if (why) report.why = why;
@@ -95,20 +104,32 @@ async function check() {
   const section = C.parseContractsSection(readPlain(C.CONTRACTS_FILE, C.CONFIG_MAX_BYTES));
   const state = C.contractsState(env.FACTORY_CONTRACTS !== "off", section);
   if (state !== "on") return done(state);
-  const nightly = S.toolList(env.FACTORY_CONTRACTS_NIGHTLY_TOOLS ?? C.DEFAULT_NIGHTLY_TOOLS.join(","));
-  const tools = nightly.filter((t) => Object.hasOwn(section.contracts.tools, t));
-  if (!tools.length) return done(nightly.length ? `contracts: none of the nightly tools (${nightly.join(", ")}) is listed in contracts.tools of this repository` : "contracts: contracts.nightly_tools is empty in the Foundry settings");
+  const [kind, setting, fallback] = release
+    ? ["release", env.FACTORY_CONTRACTS_RELEASE_TOOLS, C.DEFAULT_RELEASE_TOOLS]
+    : ["nightly", env.FACTORY_CONTRACTS_NIGHTLY_TOOLS, C.DEFAULT_NIGHTLY_TOOLS];
+  const wanted = S.toolList(setting ?? fallback.join(","));
+  const tools = wanted.filter((t) => Object.hasOwn(section.contracts.tools, t));
+  if (!tools.length) return done(wanted.length ? `contracts: none of the ${kind} tools (${wanted.join(", ")}) is listed in contracts.tools of this repository` : `contracts: contracts.${kind}_tools is empty in the Foundry settings`);
 
   const childEnv = sandboxEnv();
   const wrap = await wrapper();
-  const run = (bin, args, ms) => {
+  const run = (bin, args, ms, extra = {}) => {
     const [b, a] = wrap(bin, args);
-    return spawnSync(b, a, { cwd: "repo", env: childEnv, encoding: "utf8", timeout: Math.max(1, ms), killSignal: "SIGKILL", maxBuffer: 32 * 1024 * 1024 });
+    return spawnSync(b, a, { cwd: "repo", env: { ...childEnv, ...extra }, encoding: "utf8", timeout: Math.max(1, ms), killSignal: "SIGKILL", maxBuffer: 32 * 1024 * 1024 });
   };
   const skipAll = (why) => {
     report.results = tools.map((tool) => ({ tool, outcome: "skipped", why }));
     done();
   };
+  const installed = (name) =>
+    (childEnv.PATH ?? "").split(delimiter).filter(Boolean).some((d) => {
+      try {
+        accessSync(join(d, name), constants.X_OK);
+        return statSync(join(d, name)).isFile();
+      } catch {
+        return false;
+      }
+    });
   const started = Date.now();
 
   // A fresh clone has no dependencies; without them a runner fails, which is not a difference.
@@ -124,15 +145,21 @@ async function check() {
   if (found.runner === "pytest" && run("python3", ["-m", "pytest", "--version"], 60_000).status !== 0) return skipAll("pytest is not installed");
 
   const G = await dist("help/guard.js");
-  const secrets = [env.FOUNDRY_CONTRACT_GH_TOKEN, env.FOUNDRY_CONTRACTS_ISSUE_TOKEN, env.GH_TOKEN, env.GITHUB_TOKEN].filter(Boolean);
+  const logins = Object.values(R?.PAID_LOGINS ?? {}).flat().map((l) => env[l.from]);
+  const secrets = [...logins, env.FOUNDRY_CONTRACT_GH_TOKEN, env.FOUNDRY_CONTRACTS_ISSUE_TOKEN, env.GH_TOKEN, env.GITHUB_TOKEN].filter(Boolean);
   const folders = [realpathSync("repo"), join(process.cwd(), "repo"), realpathSync(runDir), runDir];
   for (const tool of tools) {
     const left = ALL_MS - (Date.now() - started);
     if (left < 60_000) {
-      report.results.push({ tool, outcome: "skipped", why: "the nightly run is out of time" });
+      report.results.push({ tool, outcome: "skipped", why: `the ${kind} run is out of time` });
       continue;
     }
-    const r = run(process.execPath, [join(here, "contracts"), "run", "--side", "real", "--only", tool], left);
+    const own = R ? R.releaseToolEnv(tool, env, installed) : { env: {} };
+    if (own.skip) {
+      report.results.push({ tool, outcome: "skipped", why: own.skip });
+      continue;
+    }
+    const r = run(process.execPath, [join(here, "contracts"), "run", "--side", "real", "--only", tool], left, own.env);
     const result = r.error ? { tool, outcome: "skipped", why: "the contract run was stopped or printed too much" } : S.parseResult(tool, String(r.stdout || ""));
     if (result.outcome === "differs") {
       const stdout = String(r.stdout || "").trimEnd().split("\n").slice(0, -1).join("\n");
@@ -144,22 +171,46 @@ async function check() {
   done();
 }
 
-// ── file ──
-async function file() {
-  let report;
+// ── release-check ──
+async function releaseCheck() {
+  const C = await dist("contracts/config.js");
+  const R = await dist("contracts/release.js");
+  const section = C.parseContractsSection(readPlain(C.CONTRACTS_FILE, C.CONFIG_MAX_BYTES, "."));
+  const state = C.contractsState(env.FACTORY_CONTRACTS !== "off", section);
+  if (state !== "on") return say(state);
+  const gate = R.releaseGate({ settingOn: env.FACTORY_CONTRACTS_RELEASE !== "off", checksFailed: /^CHECKS: no/m.test(env.FACTORY_OUT_VERIFY ?? ""), contracts: section.contracts });
+  if (gate !== "on") return say(gate);
+  mkdirSync(runDir, { recursive: true });
   try {
-    report = S.validReport(JSON.parse(readFileSync(reportFile, "utf8")));
+    // Kept before anything runs: the suites can cost model tokens, so a resumed run never starts them a second time.
+    writeFileSync(join(runDir, "started"), "", { flag: "wx" });
   } catch {
-    report = undefined;
+    return say("contracts: the suites were already started in this run; they are not run again");
   }
-  if (!report) fail("contracts.json is missing or not readable: run the check step first");
-  const differs = report.results.filter((r) => r.outcome === "differs");
-  if (!differs.length) {
-    if (report.why) return say(report.why);
-    const skipped = report.results.filter((r) => r.outcome === "skipped");
-    return say(skipped.length ? `contracts: no difference found; not checked: ${skipped.map((r) => `${r.tool} (${r.why})`).join(", ")}` : "contracts: every fake matches its tool");
-  }
+  // A copy of the checked-out commit without a way back: the suites run repository code.
+  const git = (...a) => spawnSync("git", a, { encoding: "utf8", timeout: 600_000, killSignal: "SIGKILL" });
+  const copy = join(runDir, "repo");
+  if (git("clone", "-q", "--no-hardlinks", ".", copy).status !== 0 || git("-C", copy, "remote", "remove", "origin").status !== 0) return say("contracts: the code could not be copied; nothing was checked");
+  const branch = env.FACTORY_VAR_DEVELOP_BRANCH ?? "";
+  env.FACTORY_OUT_CLONE = `branch: ${branch}\nBASE: ${String(git("-C", copy, "rev-parse", "HEAD").stdout || "").trim()}`;
+  process.chdir(runDir);
+  await check();
+}
 
+// ── file ──
+const readReport = () => {
+  try {
+    return S.validReport(JSON.parse(readFileSync(reportFile, "utf8")));
+  } catch {
+    return undefined;
+  }
+};
+
+/** One story per tool that differs, unless one is open. Adds the issue of each tool to `issues`; throws when it cannot go on. */
+async function fileStories(report, differs, issues) {
+  const stop = (msg) => {
+    throw new Error(msg);
+  };
   if (env.FOUNDRY_CONTRACTS_ISSUE_TOKEN) {
     env.GH_TOKEN = env.FOUNDRY_CONTRACTS_ISSUE_TOKEN;
     delete env.GITHUB_TOKEN;
@@ -169,29 +220,75 @@ async function file() {
   let store;
   try {
     const M = await dist("stories/store.js");
-    if (!M.isStoryRepoName(repo)) fail("github_repo is not a repository name");
+    if (!M.isStoryRepoName(repo)) stop("github_repo is not a repository name");
     store = M.storeForTool(repo);
   } catch (e) {
-    fail(`could not load the story store: ${String(e?.message || e).split("\n")[0]}`);
+    stop(`could not load the story store: ${String(e?.message || e).split("\n")[0]}`);
   }
   let open;
   try {
     open = await store.listOpen({ pages: 10 });
   } catch (e) {
-    fail(`could not read the issues: ${String(e?.message || e).split("\n")[0]}; nothing was filed`);
+    stop(`could not read the issues: ${String(e?.message || e).split("\n")[0]}; nothing was filed`);
   }
-  if (open.cut) fail("the repository has more open issues than the Foundry reads, so it cannot tell what is already filed; nothing was filed");
-  const plan = S.planStories(differs, open.issues.map((i) => ({ number: i.number, body: String(i.body ?? "") })), report);
+  if (open.cut) stop("the repository has more open issues than the Foundry reads, so it cannot tell what is already filed; nothing was filed");
+  const plan = S.planStories(differs, open.issues.map((i) => ({ number: i.number, body: String(i.body ?? "") })), { ...report, release });
   for (const s of plan.file) {
     try {
       const made = await store.create({ title: s.title, body: s.body, labels: [] });
+      issues.set(s.tool, made.number);
       say(`Filed #${made.number}: ${s.title}`);
     } catch {
-      fail(`could not create the story "${s.title}"`);
+      stop(`could not create the story "${s.title}"`);
     }
   }
-  for (const o of plan.open) say(`Already filed: ${o.tool} is in open #${o.issue}`);
+  for (const o of plan.open) {
+    issues.set(o.tool, o.issue);
+    say(`Already filed: ${o.tool} is in open #${o.issue}`);
+  }
+}
+
+async function releaseFile() {
+  const line = join(resolve(runArg), "contracts.md");
+  rmSync(line, { force: true });
+  const report = readReport();
+  const differs = report?.results.filter((r) => r.outcome === "differs") ?? [];
+  if (!differs.length) return say("contracts: no story to file");
+  const issues = new Map();
+  try {
+    await fileStories(report, differs, issues);
+  } catch (e) {
+    say(`contracts: ${e.message}`);
+  }
+  const R = await dist("contracts/release.js");
+  const text = R.releaseLine(differs.map((r) => r.tool), issues);
+  writeFileSync(line, `${text}\n`);
+  say(text);
+}
+
+async function file() {
+  const report = readReport();
+  if (!report) fail("contracts.json is missing or not readable: run the check step first");
+  const differs = report.results.filter((r) => r.outcome === "differs");
+  if (!differs.length) {
+    if (report.why) return say(report.why);
+    const skipped = report.results.filter((r) => r.outcome === "skipped");
+    return say(skipped.length ? `contracts: no difference found; not checked: ${skipped.map((r) => `${r.tool} (${r.why})`).join(", ")}` : "contracts: every fake matches its tool");
+  }
+
+  try {
+    await fileStories(report, differs, new Map());
+  } catch (e) {
+    fail(e.message);
+  }
   fail(`a fake no longer matches its tool: ${differs.map((r) => r.tool).join(", ")}`);
 }
 
-await (cmd === "check" ? check() : file());
+// The release steps never hold the release.
+const steps = { check, file, "release-check": releaseCheck, "release-file": releaseFile };
+try {
+  await steps[cmd]();
+} catch (e) {
+  if (!release) throw e;
+  say(`contracts: the contract check could not be done: ${String(e?.message || e).split("\n")[0].slice(0, 200)}`);
+}
