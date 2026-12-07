@@ -109,7 +109,7 @@ const ALLOW_COMMAND_STEPS = new Set(["implement", "fix_guard", "fix_tests", "fix
 // The allow_commands sets of those steps. The block "What the coding agents may run" names the same sets.
 const CODE_STEP_SETS = ["images", "project_scripts", "read_only"];
 const ALLOW_COMMAND_FLOWS =new Set(["issue-gitflow", "issue-code-daily"]);
-const REFUSED_HINT = "Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH.";
+const REFUSED_HINT = "Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH. A line of the issue that ends with `— a person checks this` is for a person: do not try it, and do not write `REFUSED_COMMAND` for it. List it in your answer under the heading `For a person to check`.";
 
 function write(name, header, flow) {
   if (ALLOW_COMMAND_FLOWS.has(name)) {
@@ -1683,6 +1683,12 @@ write("issue-plan", {
     description: "Post the plan with its risk score; above the threshold (or with the review label) a human approves first",
     run: [
       PICK_PLAN,
+      "# Criteria and tests that ask for an action the agents are refused: back to the planner once (plan_rewrite), then marked for a person.",
+      'rw=0; [ "${FACTORY_RAN_PLAN_REWRITE:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ] && rw=1',
+      'if [ "$rw" = 1 ] && printf \'%s\\n\' "$FACTORY_OUT_PLAN_REWRITE" | grep -q "^PLAN_STATUS: READY"; then out="$FACTORY_OUT_PLAN_REWRITE"; fi',
+      'chk=$(printf \'%s\\n\' "$out" | node "$FACTORY_TOOLS/refused-lines" check)',
+      'if [ "$rw" = 0 ] && printf \'%s\\n\' "$chk" | grep -q "^REFUSED: [1-9]"; then printf \'PLAN_REFUSED\\n%s\\n=== THE PLAN ===\\n%s\\n\' "$chk" "$out"; exit 0; fi',
+      'out=$(printf \'%s\\n\' "$out" | node "$FACTORY_TOOLS/refused-lines" mark)',
       CHECK_SKILLS,
       'score() { printf \'%s\\n\' "$1" | sed -n \'s/^RISK_SCORE: *\\([0-9][0-9]*\\).*/\\1/p\' | tail -1; }',
       'p=$(score "$out"); [ -n "$p" ] || p=$(score "$FACTORY_OUT_PLAN"); c=$(score "$FACTORY_OUT_PLAN_REVIEW")',
@@ -1721,8 +1727,34 @@ write("issue-plan", {
       '[ -n "$notes" ] && { echo; echo "## Review notes to work in"; printf \'%s\\n\' "$notes" | sed \'/^VERDICT:/d; /^RISK_SCORE:/d; /^SKILL_REQUEST:/d; /^MECHANICAL:/d\'; }',
       'echo; echo "RISK: $risk"; echo "GATE: $gate"; printf \'%s\\n\' "$skill_line"',
     ].join("\n"),
-    routes: [{ if: "^GATE: yes\\s*$", goto: "approve_plan" }],
+    routes: [{ if: "^PLAN_REFUSED\\s*$", goto: "plan_rewrite" }, { if: "^GATE: yes\\s*$", goto: "approve_plan" }],
     on_success: "implement",
+  };
+  // risk_gate found criteria or tests that ask for a refused action: the planner writes the plan again once (a new session; it only edits text).
+  const planRewrite = {
+    id: "plan_rewrite",
+    type: "claude",
+    model: "claude-opus-5-5",
+    effort: "medium",
+    jump_only: true,
+    max_visits: 1,
+    max_budget_usd: 2,
+    permission_mode: "dontAsk",
+    allowed_tools: ["Read", "Glob", "Grep"],
+    description: "Rewrite the lines of the plan that ask for a refused action (once; a line that still matches gets the person mark)",
+    prompt: [
+      "Below is a plan. Some lines of its \"Acceptance criteria\" or \"Tests\" ask for an action the coding agents are refused. The lines are listed first, each with the reason.",
+      "",
+      "{{steps.risk_gate.output}}",
+      "",
+      "Write the whole plan again, with the same sections and the same decisions. Change only those lines: write a check the agents can run (see the rules below) that still shows the same thing. If a line cannot be checked that way, keep it as it is: the Foundry marks it for a person. Keep every other line as it is, also the RISK_SCORE, RISK_REASON, MECHANICAL and SKILL_REQUEST lines.",
+      "",
+      ...AGENT_RULES,
+      "",
+      "End with exactly one line: PLAN_STATUS: READY",
+    ].join("\n"),
+    on_success: "risk_gate",
+    on_failure: "risk_gate",
   };
   // TOO_BIG with a machine-readable split: create the parts as issues and close this one — by
   // itself when the split is low risk (or the owner already agreed), else after /approve.
@@ -1864,6 +1896,7 @@ write("issue-plan", {
     ...planPhase("risk_gate", { risk: true, split: true }),
     ...splitSteps,
     riskGate,
+    planRewrite,
     approvePlan,
     implement,
     ...s.slice(s.findIndex((x) => x.id === "guard"), s.findIndex((x) => x.id === "report")).map((x) => structuredClone(x)),
@@ -3118,6 +3151,7 @@ write("issue-plan", {
     sizeGate,
     forceSplit,
     hotfixRiskGate(riskGate),
+    planRewrite,
     approvePlan,
     closeParts,
     claimAreas,

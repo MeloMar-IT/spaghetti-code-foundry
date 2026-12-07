@@ -100,3 +100,34 @@ describe("review_gate", () => {
     for (const v of ["off", "no", "never", ""]) expect((await review("high", "99", { review_twice_above_risk: v })).goto, v).toBe("risky_check");
   });
 });
+
+describe("risk_gate: lines that ask for a refused action (#1087)", () => {
+  const refusedPlan = "## Acceptance criteria\n- [ ] with 16 busy CPU loops running, the test passes\n## Tests\n- a case\nRISK_SCORE: 20\nPLAN_STATUS: READY";
+  const clean = "## Acceptance criteria\n- [ ] `npm test` passes\n## Tests\n- a case\nRISK_SCORE: 20\nPLAN_STATUS: READY";
+
+  it("sends the plan back to the planner once, with the lines and the plan", async () => {
+    const r = await gate("risk_gate", [["plan", refusedPlan]]);
+    expect(r.ok).toBe(true);
+    expect(r.goto).toBe("plan_rewrite");
+    expect(r.output).toMatch(/^PLAN_REFUSED\nREFUSED: 1\n- Acceptance criteria: .*busy CPU loops.*\(agents may never make CPU or memory load\)/);
+    expect(r.output).toContain("=== THE PLAN ===\n## Acceptance criteria");
+  });
+
+  it("does not send a clean plan back", async () => {
+    const r = await gate("risk_gate", [["plan", clean]]);
+    expect(r.goto).not.toBe("plan_rewrite");
+    expect(r.output).not.toContain("PLAN_REFUSED");
+  });
+
+  it("goes on after the rewrite, with the rewrite as the plan", async () => {
+    const r = await gate("risk_gate", [["plan", refusedPlan], ["plan_rewrite", clean]]);
+    expect(r.goto).not.toBe("plan_rewrite");
+    expect(r.output).not.toContain("PLAN_REFUSED");
+  });
+
+  it("marks a line that still matches after the rewrite", async () => {
+    const r = await gate("risk_gate", [["plan", refusedPlan], ["plan_rewrite", refusedPlan]]);
+    expect(r.goto).not.toBe("plan_rewrite");
+    expect(r.output).toContain("- [ ] with 16 busy CPU loops running, the test passes — a person checks this");
+  });
+});

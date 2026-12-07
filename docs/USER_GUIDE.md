@@ -595,6 +595,14 @@ A run that stops waits as needs you, and the reason names the command, for examp
 A long command is shortened at a space. The step is not retried by its `on_failure` branch, and a stop from a sub-flow
 stops the parent run too.
 
+When the story itself asks for the refused command, the reason says so (#1088). The Foundry reads the "Done when",
+"Acceptance criteria" and "Tests" lines of the story the run read (`issue-body.md`) and looks for one that asks for
+what the refused command does (for example `stress`, `yes > /dev/null` or `security dump-keychain`). The reason then
+quotes that line, shortened, and says to change the story instead of resuming: for example
+`step "implement" is blocked by a refused command: stress --cpu 8. The story asks for it: "- [ ] with stress --cpu 8 running alongside, the test passes". Change the story instead of resuming the run.`
+A refusal that matches no line keeps the note above. The coding steps are also told that a line ending in
+`— a person checks this` is for a person: they do not try it, and they list it in the answer under "For a person to check".
+
 To go on, first fix the cause: install the tool, or, in a custom flow, add the set the step needs to `allow_commands`
 and save the flow. Then **Retry from the failing step** on the run's page, or `scf resume <run>`. The step runs again
 from its first visit. A run keeps the copy of the flow it started with, so a change to a flow file reaches new runs only.
@@ -1902,6 +1910,14 @@ under load". If a line matches, the split goes back to the model once (a new ste
 lines and the reasons. A line that still matches is not removed: it gets the fixed ending
 `— a person checks this`, the part keeps it as written, and the comment on the split issue lists these lines
 under "For a person to check". The coding agent does not try a marked line.
+
+**Plans and other stories are checked the same way (#1087).** The plan gate (`risk_gate`) checks the plan's
+"Acceptance criteria" and "Tests" lines. A match sends the plan back to the planner once (a new step,
+`plan_rewrite`) with the reason; a line that still matches is posted with the mark `— a person checks this`, and
+the coder gets it with the mark. A repository review marks such criteria in the stories it files and lists them in
+its summary under "For a person to check". The monitor marks them in its stories. In a refinement session, the
+review ("Ask for a review") reports such a criterion as an uncheckable remark, and publishing a draft marks the
+line in the issue.
 
 #### Checks to try
 

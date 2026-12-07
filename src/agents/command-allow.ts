@@ -2,6 +2,7 @@ import { accessSync, chmodSync, closeSync, constants, existsSync, fstatSync, mkd
 import { basename, delimiter, join, resolve } from "node:path";
 import type { Engine, StepResult } from "../engine/execute.js";
 import { TOOLS_DIR } from "../engine/guards.js";
+import { lineForCommand } from "../stories/refused-lines.js";
 import { ALLOW_COMMAND_SETS, type AllowCommandSet, type ClaudeStep } from "../flow/schema.js";
 import { MAX_REFUSALS, MAX_REFUSAL_CHARS, SESSION_DENY_RULES, type CommandRefusal } from "../steps/claude.js";
 import { ghGateScript, gitGateScript, quote, readOnlyGhRules, readOnlyGitRules } from "./read-only-set.js";
@@ -369,20 +370,33 @@ export function cutCommand(command: string, max = REASON_COMMAND_MAX): string {
   return program && program.length + 2 <= max ? `${program} …` : "a long command";
 }
 
-export function refusedCommandReason(stepId: string, command: string): string {
-  return `step "${stepId}" is blocked by a refused command: ${cutCommand(command)}. Allow it in the flow or install the tool, then resume the run.`;
+/** The story of the run (issue-body.md in its folder), cut to a safe length; "" when there is none. */
+export function storyOfRun(runDir: string | undefined): string {
+  if (!runDir) return "";
+  try {
+    return readFileSync(join(runDir, "issue-body.md"), "utf8").slice(0, 200_000);
+  } catch {
+    return "";
+  }
+}
+
+/** With `line` (a line of the story that asks for the refused command) the note says to change the story, not to resume. */
+export function refusedCommandReason(stepId: string, command: string, line?: string): string {
+  const head = `step "${stepId}" is blocked by a refused command: ${cutCommand(command)}.`;
+  if (line) return `${head} The story asks for it: "${cutCommand(line, 200)}". Change the story instead of resuming the run.`;
+  return `${head} Allow it in the flow or install the tool, then resume the run.`;
 }
 
 /**
  * A step with `allow_commands` that was really blocked by a refused command does not count as done, even when it answered "ok".
  * Returns the result unchanged, or a failed result with `refusedCommand` set (the loop stops the run there).
  */
-export function refusedCommandStop(step: ClaudeStep, engine: Pick<Engine, "log" | "signal">, res: StepResult, agent: "claude" | "codex"): StepResult {
+export function refusedCommandStop(step: ClaudeStep, engine: Pick<Engine, "log" | "signal">, res: StepResult, agent: "claude" | "codex", story?: () => string): StepResult {
   if (!step.allow_commands?.length || res.limited || res.held || engine.signal?.aborted) return res;
   if (/timed out/i.test(res.error ?? "")) return res;
   const command = refusedCommand({ output: res.output, refusals: res.refusals, agent, allowRules: res.allowRules });
   if (!command) return res;
-  const reason = refusedCommandReason(step.id, command);
+  const reason = refusedCommandReason(step.id, command, story ? lineForCommand(story(), command) : undefined);
   engine.log(`    ! ${reason}`);
   return { ...res, ok: false, error: reason, refusedCommand: command };
 }

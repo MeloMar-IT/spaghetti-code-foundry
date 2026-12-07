@@ -13,11 +13,11 @@ export interface RefusedLine {
   reason: string;
 }
 
-const PATTERNS: Array<{ re: RegExp; reason: string }> = [
-  { re: /\bbusy[\s-]+(?:cpu[\s-]+)?(?:loops?|threads?|processes)\b|\bcpu[\s-]+(?:loops?|load|hogs?|stress|burners?)\b|\b(?:memory|cpu)[\s-]+(?:load|pressure|hogs?)\b/i, reason: "agents may never make CPU or memory load" },
-  { re: /`stress(?:-ng)?(?:\s[^`]*)?`|\bstress(?:-ng)?\s+(?:--?[a-z]|\d)/i, reason: "agents may never run stress tools" },
-  { re: /\byes\s*>\s*\/dev\/null/i, reason: "agents may never make CPU load (`yes > /dev/null`)" },
-  { re: /dump-keychain/i, reason: "agents may never touch the system Keychain" },
+const PATTERNS: Array<{ re: RegExp; reason: string; /** The same refused action as a command an agent was refused. */ command?: RegExp }> = [
+  { re: /\bbusy[\s-]+(?:cpu[\s-]+)?(?:loops?|threads?|processes)\b|\bcpu[\s-]+(?:loops?|load|hogs?|stress|burners?)\b|\b(?:memory|cpu)[\s-]+(?:load|pressure|hogs?)\b/i, reason: "agents may never make CPU or memory load", command: /\bstress(?:-ng)?\b|\byes\b\s*>\s*\/dev\/null|while\s+true|\bdd\s+if=\/dev\/(?:zero|urandom)|openssl\s+speed/i },
+  { re: /`stress(?:-ng)?(?:\s[^`]*)?`|\bstress(?:-ng)?\s+(?:--?[a-z]|\d)/i, reason: "agents may never run stress tools", command: /\bstress(?:-ng)?\b/i },
+  { re: /\byes\s*>\s*\/dev\/null/i, reason: "agents may never make CPU load (`yes > /dev/null`)", command: /\byes\b/ },
+  { re: /dump-keychain/i, reason: "agents may never touch the system Keychain", command: /dump-keychain|\bsecurity\b/i },
   { re: /\b(?:run(?:s|ning)?|loop(?:s|ing)?|soak(?:s|ing)?|for)\s+(?:at least |about |more than |over )?(?:\d+|several|many|a few|an|one|two|three|four|five|six|twelve)\s+hours?\b/i, reason: "agents may not run for hours (a step has a time limit)" },
   { re: /\b\d+\s*(?:times\s+)?(?:out\s+of|of|\/)\s*\d+(?:\s+times)?[^.\n]*\bunder\s+(?:(?:heavy|high|cpu|memory)\s+)*load\b|\bunder\s+(?:(?:heavy|high|cpu|memory)\s+)+load\b/i, reason: "agents may never make load to test under it" },
 ];
@@ -64,4 +64,23 @@ export function markRefusedLines(text: string): { text: string; marked: string[]
 /** The lines that carry the mark (without it), also those a person marked. */
 export function markedLines(text: string): string[] {
   return text.split("\n").filter(isMarked).map((l) => bare(l).trim());
+}
+
+/**
+ * The line of the "Done when", "Acceptance criteria" and "Tests" sections that asks for what a refused command does, or undefined.
+ * A line with the person mark counts too: the agent was told not to try it. Used for the note of a run that a refused command stopped.
+ */
+export function lineForCommand(text: string, command: string): string | undefined {
+  const lines = text.split("\n").map(bare).join("\n");
+  const out: string[] = [];
+  let section = "";
+  for (const line of lines.split("\n")) {
+    const head = headingOf(line);
+    if (head !== undefined) {
+      section = WANTED.test(head) ? head : "";
+      continue;
+    }
+    if (section) out.push(line);
+  }
+  return out.find((l) => PATTERNS.some((p) => p.command?.test(command) && p.re.test(l)))?.trim();
 }

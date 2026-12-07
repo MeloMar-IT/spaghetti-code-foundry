@@ -6,6 +6,7 @@ import {
   IMAGE_TOOLS, commandParts, commandProgram, cutCommand, deniedProgram, excusedRefusal, findOnPath, gateDenied, imageToolRules, installedImageTools, projectScriptRules, readGateRefusals, refusedCommand, refusedCommandReason, refusedCommandStop, ruleAllows, stepCommands,
 } from "../src/agents/command-allow.js";
 import { mergeRules, writable } from "../src/agents/run.js";
+import { PERSON_MARK, lineForCommand } from "../src/stories/refused-lines.js";
 import { loadFlow, parseFlow } from "../src/flow/load.js";
 import { ALLOW_COMMAND_SETS, type ClaudeStep } from "../src/flow/schema.js";
 import { buildClaudeArgs } from "../src/steps/claude.js";
@@ -341,6 +342,36 @@ describe("refusals", () => {
   const engine = () => ({ log: () => {} });
   const ok = { ok: true, output: "done" };
 
+  describe("a story that asks for the refused command (#1088)", () => {
+    const story = ["## Goal", "stress the importance of speed", "### Acceptance criteria", "- [ ] `npm test` passes", "- [ ] with `stress --cpu 8` running alongside, the test passes", "### Notes", "- `stress` is not installed"].join("\n");
+    const stop = (command: string, text?: string) =>
+      refusedCommandStop(step(), engine(), { ...ok, output: `REFUSED_COMMAND: ${command}` }, "codex", text === undefined ? undefined : () => text);
+
+    it("names the line and says to change the story instead of resuming", () => {
+      const res = stop("stress --cpu 8", story);
+      expect(res.refusedCommand).toBe("stress --cpu 8");
+      expect(res.error).toBe('step "s" is blocked by a refused command: stress --cpu 8. The story asks for it: "- [ ] with `stress --cpu 8` running alongside, the test passes". Change the story instead of resuming the run.');
+    });
+
+    it("also names a line that has the person mark (the agent should not have tried it)", () => {
+      expect(stop("stress --cpu 8", `### Acceptance criteria\n- [ ] run \`stress -c 4\` ${PERSON_MARK}`).error).toContain('The story asks for it: "- [ ] run `stress -c 4`"');
+    });
+
+    it("keeps the old note when no line matches, there is no story, or the story cannot be read", () => {
+      const old = 'step "s" is blocked by a refused command: stress --cpu 8. Allow it in the flow or install the tool, then resume the run.';
+      expect(stop("stress --cpu 8", "### Acceptance criteria\n- [ ] `npm test` passes").error).toBe(old);
+      expect(stop("stress --cpu 8", "").error).toBe(old);
+      expect(stop("stress --cpu 8").error).toBe(old);
+      expect(stop("magick a b", story).error).toBe('step "s" is blocked by a refused command: magick a b. Allow it in the flow or install the tool, then resume the run.');
+    });
+
+    it("lineForCommand looks only at the Done when, Acceptance criteria and Tests sections", () => {
+      expect(lineForCommand(story, "stress --cpu 8")).toContain("with `stress --cpu 8` running");
+      expect(lineForCommand("### Notes\n- `stress` is used", "stress -c 1")).toBeUndefined();
+      expect(lineForCommand("## Done when\n- `security dump-keychain` shows nothing", "security dump-keychain")).toContain("dump-keychain");
+    });
+  });
+
   it("turns an ok answer with a real refusal into a stop", () => {
     const res = refusedCommandStop(step(), engine(), { ...ok, output: "REFUSED_COMMAND: cwebp a", refusals: [gate("cwebp a")] }, "claude");
     expect(res).toMatchObject({ ok: false, refusedCommand: "cwebp a" });
@@ -390,6 +421,9 @@ describe("the shipped flows", () => {
         if (WITH.includes(s.id)) {
           expect(s.allow_commands, s.id).toEqual(["images", "project_scripts", "read_only"]);
           expect(s.prompt.split(MARKER).length - 1, s.id).toBe(1);
+          // A line with the person mark is not attempted; it is listed in the answer (#1088).
+          expect(s.prompt, s.id).toContain(`ends with \`${PERSON_MARK}\``);
+          expect(s.prompt, s.id).toContain("`For a person to check`");
           for (const part of ["Read-only checks are allowed", "only when a refusal keeps you from finishing", "Leave this line out when you found a workaround", "only a check", "go on without it", "never write `REFUSED_COMMAND: none`"]) {
             expect(s.prompt, s.id).toContain(part);
           }
