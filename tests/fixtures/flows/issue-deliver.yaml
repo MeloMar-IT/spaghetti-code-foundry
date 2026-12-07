@@ -125,13 +125,13 @@ steps:
         [ -z "$FACTORY_TEST_SLOT_WAIT_DIR" ] || { echo reused >> "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs"; } 2>/dev/null || true
         echo; echo "=== summary ==="; echo "result: PASSED (already tested)" | tee "{{run.dir}}/last-tests.txt"
       else
-        node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
+        node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
         FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
         if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; [ -z "$FACTORY_TEST_ACTIVITY_FILE" ] || rm -f "$FACTORY_TEST_ACTIVITY_FILE"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
         tail -150 "{{run.dir}}/tests.log"
         echo; echo "=== summary ==="
         { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
-        node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true
+        node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
         node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
         # Remember a pass: the tree must still be clean and the same (the tests may not change tracked files or move HEAD).
         if [ "$code" -eq 0 ] && [ -n "$key" ] && st=$(git status --porcelain 2>/dev/null) && [ -z "$st" ] && after_tree=$(git rev-parse "HEAD^{tree}" 2>/dev/null) && [ "$after_tree" = "$tree" ]; then mkdir -p "$passed_dir" && printf 'run %s, %s, checked %s\n' "$FACTORY_RUN_ID" "$(date -u +%Y-%m-%dT%H:%MZ)" "$tree" > "$passed_dir/$key"; fi
@@ -827,7 +827,7 @@ steps:
       esac
       if [ -n "$q" ] && [ -f package.json ]; then s=$(printf '%s\n' "$q" | sed -nE 's/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\2/p'); if [ -n "$s" ] && ! grep -Fq "\"$s\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi
       echo "\$ $cmd"
-      node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
+      node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
       first=""; [ -s "{{run.dir}}/failed-tests.txt" ] && first=$(node "$FACTORY_TOOLS/failed-first.mjs" command "{{run.dir}}" "$cmd")
       if [ -n "$first" ]; then
         full="$cmd"; cmd="$first"
@@ -837,24 +837,24 @@ steps:
         if [ "$code" -ne 0 ] && node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code"; then
           tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
           { "$FACTORY_TOOLS/test-summary" "$marker"; echo "result: FAILED (exit $code) — tests that failed before still fail; the whole suite did not run"; } | tee "{{run.dir}}/last-tests.txt"
-          node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true
+          node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
           node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
           exit 1
         fi
-        node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
+        node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || { node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"; exit 1; }
         if [ "$code" -eq 0 ]; then echo "they pass now — running the whole suite"; else tail -20 "{{run.dir}}/tests.log"; echo "the first run named no failing test — running the whole suite"; fi
         touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
       fi
       FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       if { [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; } && [ -n "$q" ] && [ "$cmd" = "$q" ]; then
         echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"; touch "$marker"; [ -z "$FACTORY_TEST_ACTIVITY_FILE" ] || rm -f "$FACTORY_TEST_ACTIVITY_FILE"
-        node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
+        node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
         FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       fi
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
       { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
-      node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true
+      node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
       node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
       exit "$code"
@@ -1003,7 +1003,7 @@ steps:
       esac
       if [ -n "$q" ] && [ -f package.json ]; then s=$(printf '%s\n' "$q" | sed -nE 's/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\2/p'); if [ -n "$s" ] && ! grep -Fq "\"$s\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi
       echo "\$ $cmd"
-      node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
+      node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
       first=""; [ -s "{{run.dir}}/failed-tests.txt" ] && first=$(node "$FACTORY_TOOLS/failed-first.mjs" command "{{run.dir}}" "$cmd")
       if [ -n "$first" ]; then
         full="$cmd"; cmd="$first"
@@ -1013,24 +1013,24 @@ steps:
         if [ "$code" -ne 0 ] && node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code"; then
           tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
           { "$FACTORY_TOOLS/test-summary" "$marker"; echo "result: FAILED (exit $code) — tests that failed before still fail; the whole suite did not run"; } | tee "{{run.dir}}/last-tests.txt"
-          node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true
+          node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
           node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
           exit 1
         fi
-        node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
+        node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || { node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"; exit 1; }
         if [ "$code" -eq 0 ]; then echo "they pass now — running the whole suite"; else tail -20 "{{run.dir}}/tests.log"; echo "the first run named no failing test — running the whole suite"; fi
         touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
       fi
       FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       if { [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; } && [ -n "$q" ] && [ "$cmd" = "$q" ]; then
         echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"; touch "$marker"; [ -z "$FACTORY_TEST_ACTIVITY_FILE" ] || rm -f "$FACTORY_TEST_ACTIVITY_FILE"
-        node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
+        node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
         FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       fi
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
       { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
-      node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true
+      node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
       node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
       exit "$code"
@@ -1179,7 +1179,7 @@ steps:
       esac
       if [ -n "$q" ] && [ -f package.json ]; then s=$(printf '%s\n' "$q" | sed -nE 's/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\2/p'); if [ -n "$s" ] && ! grep -Fq "\"$s\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi
       echo "\$ $cmd"
-      node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
+      node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
       first=""; [ -s "{{run.dir}}/failed-tests.txt" ] && first=$(node "$FACTORY_TOOLS/failed-first.mjs" command "{{run.dir}}" "$cmd")
       if [ -n "$first" ]; then
         full="$cmd"; cmd="$first"
@@ -1189,24 +1189,24 @@ steps:
         if [ "$code" -ne 0 ] && node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code"; then
           tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
           { "$FACTORY_TOOLS/test-summary" "$marker"; echo "result: FAILED (exit $code) — tests that failed before still fail; the whole suite did not run"; } | tee "{{run.dir}}/last-tests.txt"
-          node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true
+          node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
           node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
           exit 1
         fi
-        node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
+        node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || { node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"; exit 1; }
         if [ "$code" -eq 0 ]; then echo "they pass now — running the whole suite"; else tail -20 "{{run.dir}}/tests.log"; echo "the first run named no failing test — running the whole suite"; fi
         touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
       fi
       FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       if { [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; } && [ -n "$q" ] && [ "$cmd" = "$q" ]; then
         echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"; touch "$marker"; [ -z "$FACTORY_TEST_ACTIVITY_FILE" ] || rm -f "$FACTORY_TEST_ACTIVITY_FILE"
-        node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
+        node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
         FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       fi
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
       { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
-      node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true
+      node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
       node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
       exit "$code"
@@ -1421,34 +1421,34 @@ steps:
       esac
       if [ -n "$q" ] && [ -f package.json ]; then s=$(printf '%s\n' "$q" | sed -nE 's/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\2/p'); if [ -n "$s" ] && ! grep -Fq "\"$s\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi
       echo "\$ $cmd"
-      node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
+      node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
       first=""; [ -s "{{run.dir}}/failed-tests.txt" ] && first=$(node "$FACTORY_TOOLS/failed-first.mjs" command "{{run.dir}}" "$cmd")
       if [ -n "$first" ]; then
         full="$cmd"; cmd="$first"
         echo "first the tests that failed last time (the whole suite runs when they pass):"; echo "\$ $cmd"
-        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
         cmd="$full"
         if [ "$code" -ne 0 ] && node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code"; then
           tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
           { "$FACTORY_TOOLS/test-summary" "$marker"; echo "result: FAILED (exit $code) — tests that failed before still fail; the whole suite did not run"; } | tee "{{run.dir}}/last-tests.txt"
-          node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true
+          node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
           node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
           exit 1
         fi
-        node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
+        node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || { node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"; exit 1; }
         if [ "$code" -eq 0 ]; then echo "they pass now — running the whole suite"; else tail -20 "{{run.dir}}/tests.log"; echo "the first run named no failing test — running the whole suite"; fi
         touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
       fi
-      FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       if { [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; } && [ -n "$q" ] && [ "$cmd" = "$q" ]; then
         echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"; touch "$marker"; [ -z "$FACTORY_TEST_ACTIVITY_FILE" ] || rm -f "$FACTORY_TEST_ACTIVITY_FILE"
-        node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
-        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
+        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       fi
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
       { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
-      node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true
+      node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
       node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
       exit "$code"
@@ -1562,7 +1562,7 @@ steps:
       if [ -n "$q" ] && [ -f package.json ]; then s=$(printf '%s\n' "$q" | sed -nE 's/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\2/p'); if [ -n "$s" ] && ! grep -Fq "\"$s\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi
       if [ -n "$q" ] && grep -q '"build":true' "{{run.dir}}/baseline-red.json"; then echo "the full suite runs here, not quick_test_cmd: no test was named before the change, so a quick run cannot be compared"; cmd="$all_cmd"; q=""; fi
       echo "\$ $cmd"
-      node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
+      node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
       first=""; [ -s "{{run.dir}}/failed-tests.txt" ] && first=$(node "$FACTORY_TOOLS/failed-first.mjs" command "{{run.dir}}" "$cmd")
       if [ -n "$first" ]; then
         full="$cmd"; cmd="$first"
@@ -1572,25 +1572,25 @@ steps:
         if [ "$code" -ne 0 ] && node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code"; then
           tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
           { "$FACTORY_TOOLS/test-summary" "$marker"; echo "result: FAILED (exit $code) — tests that failed before still fail; the whole suite did not run"; } | tee "{{run.dir}}/last-tests.txt"
-          node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true
+          node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
           node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
           exit 1
         fi
-        node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
+        node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || { node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"; exit 1; }
         if [ "$code" -eq 0 ]; then echo "they pass now — running the whole suite"; else tail -20 "{{run.dir}}/tests.log"; echo "the first run named no failing test — running the whole suite"; fi
         touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
       fi
       FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       if { [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; } && [ -n "$q" ] && [ "$cmd" = "$q" ]; then
         echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"; touch "$marker"; [ -z "$FACTORY_TEST_ACTIVITY_FILE" ] || rm -f "$FACTORY_TEST_ACTIVITY_FILE"
-        node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
+        node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
         FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       fi
       if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; [ -z "$FACTORY_TEST_ACTIVITY_FILE" ] || rm -f "$FACTORY_TEST_ACTIVITY_FILE"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
       tail -150 "{{run.dir}}/tests.log"
       echo; echo "=== summary ==="
       { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
-      node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true
+      node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
       node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
       v=0; vout=""; if [ -f "{{run.dir}}/baseline-red.json" ]; then vout=$(node "$FACTORY_TOOLS/baseline-tests" verify "$marker" "{{run.dir}}") || v=1; fi
@@ -1598,12 +1598,12 @@ steps:
         printf '%s\n' "$vout"
         echo "the quick tests do not show every test this check needs — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"
         touch "$marker"; node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"
-        node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
+        node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
         FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
         if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; [ -z "$FACTORY_TEST_ACTIVITY_FILE" ] || rm -f "$FACTORY_TEST_ACTIVITY_FILE"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
         tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
         { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
-        node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true
+        node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
         node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true
         node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
         v=0; vout=""; if [ -f "{{run.dir}}/baseline-red.json" ]; then vout=$(node "$FACTORY_TOOLS/baseline-tests" verify "$marker" "{{run.dir}}") || v=1; fi
