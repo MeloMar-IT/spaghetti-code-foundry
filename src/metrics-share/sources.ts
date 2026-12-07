@@ -179,7 +179,7 @@ export async function reduceRun(run: RunSummary, b: RunBrief, maxBytes = MAX_EVI
   return shareRunOf(run, b.runDir, { ...(status === "read" ? { events, linesSkipped: stats.skipped } : {}), stream: status !== "missing", manifest: files.manifest, incomplete: files.incomplete }, roundsOf(b.runDir));
 }
 
-const stamp = (t: unknown): number => (typeof t === "string" ? Date.parse(t) : NaN);
+const stamp = (t: unknown): number => (typeof t === "string" ? Date.parse(t) : Number.NaN);
 
 /**
  * The report of one UTC day for the given accounts. Only their runs count, never runs without an owner.

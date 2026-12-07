@@ -412,7 +412,6 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   const retired = () => isRetired(process.env.FACTORY_HOME ?? FACTORY_HOME);
   const queueWaits = () => importWaits() || retired();
   const scheduler = new Scheduler({
-    held,
     importPaused: queueWaits,
     aiSignIn: { missing: () => aiSignIn().missing, recheck: () => void recheckAiSignIn() },
     runIndex,
@@ -446,6 +445,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       if (s.vars?.github_repo && !steppedAsideFor(s)) watchers.kickRepo(s.vars.github_repo);
     },
   });
+  if (held) scheduler.holdUntil(held);
   // before the first pump (the constructor queues it)
   if (opts.startHeld) scheduler.drain();
   /**

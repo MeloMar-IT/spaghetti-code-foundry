@@ -33,7 +33,7 @@ const CONTROL_IN_TEXT = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/;
 /** A tag of HTML or XML, a comment or a doctype. */
 const MARKUP = /<\s*(?:\/\s*)?[A-Za-z!?][^<>]{0,2000}>/;
 /** A place in a file system: absolute, relative with dots, a home folder, a drive, or a `file:` address. */
-const FILE_PATH = /^(?:[/\\~]|\.{1,2}(?:[/\\]|$)|[A-Za-z]:[/\\]|file:)|(?:^|[/\\])\.\.(?:[/\\]|$)|\\/i;
+const FILE_PATH = /(?:^(?:[/\\~]|\.{1,2}(?:[/\\]|$)|[A-Za-z]:[/\\]|file:))|(?:^|[/\\])\.\.(?:[/\\]|$)|\\/i;
 /** Names a filter may not have: who owns a thing, what an account may do, and anything secret. */
 const FORBIDDEN_NAME = /owner|role|permission|admin|access|token|password|passwd|secret|credential|cookie|auth|session|key/i;
 

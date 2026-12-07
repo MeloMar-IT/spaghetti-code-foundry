@@ -50,7 +50,7 @@ export function laterExpired(later: Later, nowMs: number): boolean {
 export function scheduleLater(prev: Later, commit: string, load: boolean, nowMs: number): Later {
   if (!load) return undefined;
   const same = prev?.commit === commit;
-  const sinceMs = same ? Date.parse(prev.since) : NaN;
+  const sinceMs = same ? Date.parse(prev.since) : Number.NaN;
   const since = Number.isNaN(sinceMs) ? nowMs : sinceMs;
   const rounds = same ? prev.rounds : 0;
   const nextMs = nowMs + (LATER_WAITS_MS[Math.min(rounds, LATER_WAITS_MS.length - 1)] ?? LATER_WAITS_MS[0]!);

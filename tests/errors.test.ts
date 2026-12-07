@@ -29,6 +29,16 @@ describe("a run the Foundry stopped for an update or a restart", () => {
   });
 });
 
+describe("a start-of-text pattern among others", () => {
+  it("counts only at the start", () => {
+    expect(explainError("cannot access the repository", "watcher").what).toBe(CONNECTION[0]);
+    expect(explainError("the user cannot access the repository", "watcher").why).toBe(WHY_GENERAL);
+    expect(explainError("signed out — the Claude Code login has expired").why).toBe("the Foundry has no AI sign-in");
+    expect(explainError("was signed out — the Claude Code login has expired").why).toBe(WHY_GENERAL);
+    expect(explainError("x: OAuth token has expired").why).toBe("the Foundry has no AI sign-in");
+  });
+});
+
 describe("errorLine", () => {
   it("keeps the first output line of a failed command", () => {
     expect(errorLine("Command failed: gh x\nboom\nmore")).toBe("Command failed: gh x — boom");

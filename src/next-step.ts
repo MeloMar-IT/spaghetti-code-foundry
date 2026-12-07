@@ -331,7 +331,7 @@ function limitRetry(d: NextData, retryMs: number): string {
 /** HH:MM of an ISO time. */
 function hhmm(iso: string | undefined, d: NextData): string {
   const t = new Date(iso ?? "");
-  if (!iso || isNaN(t.getTime())) return "an unknown time";
+  if (!iso || Number.isNaN(t.getTime())) return "an unknown time";
   return new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: d.timeZone }).format(t);
 }
 

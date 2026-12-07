@@ -157,8 +157,9 @@ export function issueLookup(gh: GhCall, repo: string): IssueLookup {
 
 /** Does the wanted issue reach `self` through dependencies()? Closed issues block nothing and are not followed. Hitting a limit is `incomplete`, never a pass. */
 export function findCycle(
-  self: WaitIssue, from: readonly number[], lookup: IssueLookup, limits = { views: MAX_VIEWS, nodes: MAX_NODES },
+  self: WaitIssue, from: readonly number[], lookup: IssueLookup, limits: { views?: number; nodes?: number } = {},
 ): { cycle?: number[]; incomplete?: "views" | "nodes" } {
+  const { views: maxViews = MAX_VIEWS, nodes: maxNodes = MAX_NODES } = limits;
   const parent = new Map<number, number>();
   const queue: number[] = [];
   for (const w of from) if (!parent.has(w)) { parent.set(w, 0); queue.push(w); }
@@ -170,7 +171,7 @@ export function findCycle(
   for (let i = 0; i < queue.length; i++) {
     const n = queue[i]!;
     if (n === self.number) return { cycle: [self.number, self.number] };
-    if (!lookup.has(n) && ++views > limits.views) return { incomplete: "views" };
+    if (!lookup.has(n) && ++views > maxViews) return { incomplete: "views" };
     const issue = lookup.get(n);
     if (!issue || issue.state.toUpperCase() !== "OPEN") continue;
     if (lookup.all !== seen) {
@@ -181,7 +182,7 @@ export function findCycle(
     for (const d of dependencies(issue.body, n, all, titles)) {
       if (d === self.number) return { cycle: [self.number, ...chain(n), self.number] };
       if (parent.has(d)) continue;
-      if (parent.size >= limits.nodes) return { incomplete: "nodes" };
+      if (parent.size >= maxNodes) return { incomplete: "nodes" };
       parent.set(d, n);
       queue.push(d);
     }

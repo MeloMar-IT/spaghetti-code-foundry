@@ -104,7 +104,7 @@ export function varInfoProblems(info: VarInfo, value: string): { field?: string;
 export function varValueProblem(info: VarInfo, value: string): string | undefined {
   if (info.kind === "number") {
     // Exponent notation too: YAML 0.0000001 becomes the string "1e-7".
-    const n = /^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(value) ? Number(value) : NaN;
+    const n = /^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(value) ? Number(value) : Number.NaN;
     if (!Number.isFinite(n)) return `"${value}" is not a number`;
     if (info.min !== undefined && n < info.min) return `${value} is below min ${info.min}`;
     if (info.max !== undefined && n > info.max) return `${value} is above max ${info.max}`;

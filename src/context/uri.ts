@@ -56,7 +56,7 @@ export const isIssueCommentUri = (uri: string): boolean => ISSUE_COMMENT.test(ur
 export const isRefinementUri = (uri: string): boolean => REFINEMENT.test(uri);
 
 const whole = (n: number, what: string): number => {
-  if (!Number.isSafeInteger(n) || n < 1 || n > 9_999_999_999_999_999) throw new Error(`${what} must be a whole number above 0`);
+  if (!Number.isSafeInteger(n) || n < 1) throw new Error(`${what} must be a whole number above 0`);
   return n;
 };
 

@@ -569,8 +569,8 @@ export function noteRunWritten(runDir: string, run: object, o: { stat?: boolean 
   try {
     const file = runFile(runDir);
     const old = store.get(file);
-    let mtimeMs = old?.mtimeMs ?? NaN;
-    let size = old?.size ?? NaN;
+    let mtimeMs = old?.mtimeMs ?? Number.NaN;
+    let size = old?.size ?? Number.NaN;
     if (o.stat !== false) {
       const st = statSync(file);
       mtimeMs = st.mtimeMs;

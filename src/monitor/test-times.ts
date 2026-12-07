@@ -44,13 +44,13 @@ export function parseTestTimes(text: string): TestTimesReport | undefined {
     const file = e.file.slice(0, NAME_CHARS);
     if (file !== "" && !files.has(file)) files.set(file, e.time);
   }
-  const at = typeof report.at === "string" ? Date.parse(report.at) : NaN;
+  const at = typeof report.at === "string" ? Date.parse(report.at) : Number.NaN;
   return { ...(Number.isFinite(at) ? { at } : {}), files: [...files].map(([file, time]) => ({ file, time })) };
 }
 
 /** NaN for no values; for an even count the mean of the two in the middle. */
 export function median(values: readonly number[]): number {
-  if (!values.length) return NaN;
+  if (!values.length) return Number.NaN;
   const s = [...values].sort((a, b) => a - b);
   const mid = s.length >> 1;
   return s.length % 2 ? s[mid]! : (s[mid - 1]! + s[mid]!) / 2;

@@ -84,7 +84,7 @@ function occurrenceDay(tz: string | undefined, now: Date, at: string): string {
   return m.minutes >= clockMinutes(at) ? m.day : minutesNow(tz, new Date(now.getTime() - DAY)).day;
 }
 
-const time = (iso: string | undefined): number => (iso ? Date.parse(iso) : NaN);
+const time = (iso: string | undefined): number => (iso ? Date.parse(iso) : Number.NaN);
 
 /** Tells the owner (macOS, Slack) when something lands in Your turn: grouped, throttled, with quiet hours and an optional daily summary. */
 export class TurnNotifier {

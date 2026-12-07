@@ -34,7 +34,7 @@ export interface OutcomeFacts {
   resumes: number;
 }
 
-const stamp = (t: unknown): number => (typeof t === "string" ? Date.parse(t) : NaN);
+const stamp = (t: unknown): number => (typeof t === "string" ? Date.parse(t) : Number.NaN);
 const nap = () => new Promise<void>((r) => setImmediate(r));
 
 /** A suite is a baseline when its own name (after the last "/") has the word "baseline" or "pretest" in it. */
