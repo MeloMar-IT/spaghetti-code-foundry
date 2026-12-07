@@ -10,6 +10,7 @@ import { parse } from "yaml";
 import { z } from "zod";
 import { RELIABILITY_RESULTS } from "../evidence/schema.js";
 import { cleanEnv, SAFE_OPTIONS } from "./diff.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 export const RISKY_CONFIG_PATH = ".claude-factory/config.yaml";
 export const RISKY_REPORT_FILE = "risky-check.json";
@@ -221,7 +222,7 @@ export function changedFiles(git: RiskyGit, base: string): string[] | undefined 
     if (r.status !== 0) return undefined;
     for (const name of r.stdout.toString("utf8").split("\0")) if (name) out.add(name);
   }
-  return [...out].sort();
+  return [...out].sort(compareCodeUnits);
 }
 
 // ── the plan ──

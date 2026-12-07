@@ -128,7 +128,8 @@ export const levelOfFlow = (name: string, home = dataHome()): AutonomyLevel => o
 export function levelsOf(store: AutonomyStore, repoIds: readonly string[], flow: string): RunAutonomy {
   const flowLevel = own(store.flows, flow)?.level ?? DEFAULT_LEVEL;
   if (repoIds.length === 0) return { level: flowLevel, flow: flowLevel };
-  const repository = repoIds.map((id) => own(store.repos, id)?.level ?? DEFAULT_LEVEL).reduce(lowerLevel);
+  const levels = repoIds.map((id) => own(store.repos, id)?.level ?? DEFAULT_LEVEL);
+  const repository = levels.reduce((a, b) => lowerLevel(a, b), levels[0]!);
   return { level: lowerLevel(repository, flowLevel), repository, flow: flowLevel };
 }
 

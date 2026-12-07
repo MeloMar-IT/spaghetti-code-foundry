@@ -25,6 +25,7 @@ import { buildTurn, runOrigin, soonest, type ReleaseTime, type TurnSource, type 
 import { HttpError, readJson, send, str } from "./http.js";
 import { collectNext, indexReady, knownRuns, ownerInfo, runSince, type Entry } from "./next.js";
 import type { ApiContext, Route } from "./server.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 const DAY = 86_400_000;
 /** Failed and stopped runs started by hand show for this long. Waiting runs show at any age. */
@@ -119,7 +120,7 @@ export function holdReason(n: NextStep): string {
   const parts = (n.blockers ?? [])
     .filter((b) => b.notPlanned || b.noSignIn)
     .map((b) => `${b.repo ?? ""}#${b.issue}:${b.noSignIn ? "nosignin" : "notplanned"}`)
-    .sort();
+    .sort(compareCodeUnits);
   return parts.length ? `hold:${parts.join(",")}` : "";
 }
 const stampOf = (since: string | undefined, n: NextStep) => [since ?? "", holdReason(n)].filter(Boolean).join("|");

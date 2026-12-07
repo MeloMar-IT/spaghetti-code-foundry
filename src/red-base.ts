@@ -11,6 +11,7 @@ import { gh, type RestIssue } from "./github.js";
 import type { NextData } from "./next-step.js";
 import { validCommit } from "./release/build-claims.js";
 import type { StoryStore } from "./stories/store.js";
+import { compareCodeUnits } from "./code-unit-order.js";
 
 export const NO_STORY_HOTFIX = "The trigger label is a hotfix label, so a fix story would skip the base branch. Fix the failing tests by hand, or list them in a story.";
 export const NO_STORY_AUTONOMY = "The autonomy level of this flow does not let a story push, so no fix story is made. Fix the failing tests by hand, or raise the level.";
@@ -168,7 +169,7 @@ export function namesAll(body: string, failing: string[]): boolean {
   return failing.length > 0 && failing.every((t) => names.some((n) => covers(n, t)));
 }
 
-const sameList = (a: string[], b: string[]) => a.length === b.length && [...a].sort().every((x, i) => x === [...b].sort()[i]);
+const sameList = (a: string[], b: string[]) => a.length === b.length && [...a].sort(compareCodeUnits).every((x, i) => x === [...b].sort(compareCodeUnits)[i]);
 const inside = (list: string[], set: string[]) => list.every((t) => set.includes(t));
 
 // ---- decisions

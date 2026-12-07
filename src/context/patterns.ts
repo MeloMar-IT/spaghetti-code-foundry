@@ -1,4 +1,5 @@
 import { ContextOwnerSchema } from "./schema.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 /**
  * Reading the three kinds of repository text the selector must understand: path patterns, an ownership file
@@ -122,7 +123,7 @@ export function parseOwnership(text: string): OwnershipRules {
     if (!test) continue;
     const comment = rest.findIndex((t) => t.startsWith("#"));
     const named = [...new Set(comment < 0 ? rest : rest.slice(0, comment))];
-    const handles = named.filter((o) => ContextOwnerSchema.safeParse(o).success).sort();
+    const handles = named.filter((o) => ContextOwnerSchema.safeParse(o).success).sort(compareCodeUnits);
     const kept = handles.slice(0, OWNERS_PER_SOURCE_MAX);
     dropped += named.length - kept.length;
     rules.push({ test, owners: kept });

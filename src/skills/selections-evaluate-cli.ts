@@ -13,6 +13,7 @@ import { readSkillSelections, SELECTIONS_FILE, type SkillSelection } from "./sel
 import { evaluateSourceSkills, type SourceSkillVerdict } from "./source-evaluation.js";
 import { shownValue } from "./sources.js";
 import { filesOf, hidden, loadExceptions, plural, stagedImport } from "./staged-import.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 // `scf skills selections evaluate`: offline and read-only. Reports, per skill of a staged import, whether it is eligible or held
 // back, and how the skills overlap. "Eligible" is a reported verdict; nothing is approved, promoted or written.
@@ -102,7 +103,7 @@ export function selectionsEvaluate(id: string, selectionsFile: string | undefine
   // selection and it cannot make an overlapping provider skill lose with `provider-without-policy`.
   const excluded = new Set(normalized.filter((s) => importExclusions(s).length > 0).map((s) => s.provenance.root));
   const candidates = normalized.map((s) =>
-    excluded.has(s.provenance.root) ? { ...s, package: { ...s.package, connectors: [...new Set([...(s.package.connectors ?? []), EXCLUDED_CONNECTOR])].sort() } } : s,
+    excluded.has(s.provenance.root) ? { ...s, package: { ...s.package, connectors: [...new Set([...(s.package.connectors ?? []), EXCLUDED_CONNECTOR])].sort(compareCodeUnits) } } : s,
   );
 
   let evaluation;
@@ -122,7 +123,7 @@ export function selectionsEvaluate(id: string, selectionsFile: string | undefine
   // A skill that was not selected never reached the tools gate; it still reports the exclusion.
   const verdicts = evaluation.skills.map((v): SourceSkillVerdict => {
     if (!excluded.has(v.root) || v.reasons.includes("needs-unavailable-tools")) return v;
-    return { ...v, eligible: false, reasons: [...v.reasons, "needs-unavailable-tools"].sort() as SourceSkillVerdict["reasons"] };
+    return { ...v, eligible: false, reasons: [...v.reasons, "needs-unavailable-tools"].sort(compareCodeUnits) as SourceSkillVerdict["reasons"] };
   });
 
   const lines: { key: string; text: string }[] = [];
@@ -135,7 +136,7 @@ export function selectionsEvaluate(id: string, selectionsFile: string | undefine
       const sdk = sel.sdk ? `${sel.sdk.name}@${sel.sdk.version}` : "-";
       lines.push({ key: v.id, text: `ELIGIBLE ${shownValue(v.id)} ${v.scope ?? sel.scope} ${shownValue(product)} sdk ${shownValue(sdk)}` });
     } else {
-      lines.push({ key: v.id, text: `HELD ${shownValue(v.id)}: ${[...v.reasons].sort().join(", ")}` });
+      lines.push({ key: v.id, text: `HELD ${shownValue(v.id)}: ${[...v.reasons].sort(compareCodeUnits).join(", ")}` });
     }
   }
   const named = new Set(verdicts.map((v) => v.root));

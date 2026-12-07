@@ -8,6 +8,7 @@ import { OLD_SERVICE_LABEL } from "../service.js";
 import { labelOf } from "../ops/schedule.js";
 import { agentName, cliSignedIn, credentialKeyId, findTool, hasStoredAiToken, signedIn, type Machine } from "./machine.js";
 import { REDO_DEFS, type RedoEntry, type RedoId } from "./redo-list.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 type Need = "required" | "optional" | undefined;
 
@@ -56,7 +57,7 @@ function checkouts(home: string, repos: string): string[] {
   }
   const runRoots = [join(home, "runs"), ...names(join(home, "workspaces")).map((w) => join(home, "workspaces", w, "runs"))];
   for (const root of runRoots) {
-    for (const run of names(root).sort().reverse()) {
+    for (const run of names(root).sort(compareCodeUnits).reverse()) {
       if (found.length >= MAX_FOLDERS) return found;
       const ws = join(root, run, "workspace");
       if (existsSync(ws)) found.push(ws);

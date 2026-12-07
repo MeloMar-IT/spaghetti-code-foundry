@@ -6,6 +6,7 @@ import { DEFAULT_FLOWS, labelNames, parseInterval, type WatcherStatus } from "..
 import { storyKey } from "./breaker.js";
 import type { IssueListInput } from "./detectors.js";
 import type { RunState } from "./unlisted.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 export type DeadReason = "no-label" | "not-planned" | "parked";
 /** An issue that will never be built, and the stories that wait for it. Each chain runs from a waiting story to `issue`, both included. */
@@ -56,7 +57,7 @@ export function chainLists(o: {
         const everys = g.cfgs.map((c) => parseInterval(c.every));
         // The newest list that every watcher of the repository's newest good check saved; the spelling decides a tie.
         let list: RepoIssueList | undefined;
-        for (const name of [...g.names].sort()) {
+        for (const name of [...g.names].sort(compareCodeUnits)) {
           let l: RepoIssueList | undefined;
           try { l = read(name); } catch { l = undefined; }
           if (!l || l.cut) continue;
@@ -82,7 +83,7 @@ export function chainLists(o: {
         }
         const skip = list.issues.filter((r) => o.stories?.has(storyKey(list!.repo, r.number))).map((r) => r.number);
         out.push({
-          repo, watchers: g.cfgs.map((c) => c.id).sort(), labels, done: [...done].sort(), cut: false, issues: list.issues,
+          repo, watchers: g.cfgs.map((c) => c.id).sort(compareCodeUnits), labels, done: [...done].sort(compareCodeUnits), cut: false, issues: list.issues,
           parked: parked.sort((a, b) => a - b), skip: skip.sort((a, b) => a - b),
         });
       } catch {
