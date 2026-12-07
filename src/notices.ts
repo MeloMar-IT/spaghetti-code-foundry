@@ -4,8 +4,8 @@ import { createHash } from "node:crypto";
  * Notices for programs (#871). The notifier records one notice per Your-turn item, per success and per daily summary,
  * with the text the Mac shows. A program reads the notices after its last `seq` (the same long-poll as the change feed).
  */
-export type NoticeKind = "turn" | "done" | "summary" | "budget";
-export const NOTICE_KINDS: readonly NoticeKind[] = ["turn", "done", "summary", "budget"];
+export type NoticeKind = "turn" | "done" | "summary" | "budget" | "alert";
+export const NOTICE_KINDS: readonly NoticeKind[] = ["turn", "done", "summary", "budget", "alert"];
 
 /** Every notice younger than this is kept; there is no count limit. */
 export const NOTICE_KEEP_MS = 7 * 86_400_000;

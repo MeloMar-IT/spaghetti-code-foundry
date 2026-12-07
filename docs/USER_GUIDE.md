@@ -1741,7 +1741,8 @@ in a service account's scope).
   A notice has no `key`, `runId` or `link` when it has none.
 - `kind` — `turn` (a Your turn item is new or changed; the text is the one the Mac shows for that item),
   `done` (a run succeeded; only when "Also notify when a run succeeds" is on), `summary` (the daily summary) or
-  `budget` (a repository's error budget is spent; see "The error budget changes what is built first").
+  `budget` (a repository's error budget is spent; see "The error budget changes what is built first") or
+  `alert` (an urgent reliability alert; see "The weekly reliability report and urgent alerts").
   `key` is the item's opaque key, as `GET /api/your-turn/mine` shows it.
 - `link` — the public address (**Public address** in Settings, see Network) when it is set, otherwise
   this Mac's address.
@@ -6816,6 +6817,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/run-filters` | yes | yes | summary | the repositories and flows of the runs you can see, for the filter menus |
 | `GET /api/outcomes` | yes | yes | summary | the outcome measures of the runs you can see over the last `days` (1 to 90, default 30), with optional `repo` and `flow`, and for an admin `model` (`agent:provider:model`) and `policy` (`id@version`); a user sees no cost, no returning users and no model or policy values |
 | `GET /api/reliability` | yes | no | admin | the reliability targets over 7 and 30 days: for each of stories done without help, release installed in time, develop and main not red, fault found in time and the server answering, its objective, its value, the good and bad events (or minutes), the error budget (allowed, used, left) and whether it is met, with the definition and what is left out; read-only |
+| `GET /api/reliability/week` | yes | no |  | the weekly reliability report of this week (made on Monday and kept): each target over the last 7 days against the 7 days before, the incidents of the week with their postmortems and gap stories, the stories built for reliability, the slowest and most failing tests and the cost of a finished story, with the report as short `lines`; read-only |
 | `POST /api/reliability/override` | yes | no | admin | an admin sets the error budget override of one repository: `repo` (owner/name) and `hours` (0 to 168; 0 clears it); for that time the normal order of stories holds although a reliability target has used its error budget; one `budget-override` audit line says who, which repository and until when |
 | `GET /api/test-times` | yes | yes | summary | the slowest test files of the last 7 days per repository of the runs you can see: the median and latest time of each file from the runs' `test-times.json`, and whether it got slower (latest more than 2 × the median, from at least 3 runs); the 10 slowest files and every other file that got slower |
 | `GET /api/autonomy` | yes | no | secret | the autonomy level of every repository and flow and its promotion gate: whether it has earned the next level, with the checks evidence completeness, eval pass rate, policy conformance, operational SLOs and approval (pending), any waiting promotion request with its token, who asked and who may approve it, the level of the newest run, and the accountable owner; read-only, changes nothing |
@@ -9478,6 +9480,40 @@ features do not pile on top of an unstable base. This applies to each repository
 - **A check that cannot be made** (unreadable records) never holds anything back.
 
 The state is in `reliability-budget.json` in the data folder; the budget is read again at most every 5 minutes.
+
+### The weekly reliability report and urgent alerts
+
+**The weekly report.** Every Monday from 06:00 (this machine's clock) the server makes a short report of how reliable the
+Foundry was in the last 7 days. If the server was off on Monday, it makes the report when it is up again. It has these parts:
+
+- **Targets.** Each reliability target (see "Reliability targets") for the last 7 days against the 7 days before: the value,
+  whether it was met, "up", "down" or "the same" in points, and what is left of the error budget. A week with nothing counted says "no data".
+- **Incidents.** The incidents of the week with their postmortems and gap stories (see "Incidents the Foundry records").
+- **Stories built for reliability.** The stories the Foundry made for reliability problems (the stories for the gaps of a
+  postmortem and the bug stories of the monitor) that a run delivered this week.
+- **Slowest tests and most failing tests.** The 5 slowest test files of the week by their median time (the data of "Slowest
+  test files") and the 5 tests that failed in most stories (the data of "Unreliable tests" in the digest). The report counts the rest.
+- **Cost per finished story.** What all the runs of the stories that were finished this week cost, divided by their number, next to last week.
+
+The report shows in two places: in the **Weekly reliability report** card on the Overview page (admins), and in the daily digest of
+that Monday, under **Weekly reliability report**. It is kept in `reliability-week.json` in the data folder; `GET /api/reliability/week`
+(admin only) answers with it, as data and as short `lines`.
+
+**Urgent alerts.** Four things are urgent. You are told at once, through every channel you have set up (macOS, Slack, the
+notices for programs with the kind `alert`, and the notify command, which then runs with `FACTORY_EVENT=reliability.alert` and the
+alert in `FACTORY_MESSAGE`):
+
+- **A rollback.** The self-update was rolled back to the version that worked before.
+- **A server that does not answer.** The watchdog restarted the stalled server.
+- **A red `main`.** The branch `main` of a repository was red for more than an hour.
+- **A target far out of budget.** A target that used at least twice what its objective allows over 7 days, and at least 2 bad events.
+
+Each alert says what happened and what the Foundry already does about it (for example that it went back to the working version, or
+builds reliability work first, and that it writes a postmortem). An alert is sent at most once for each incident (for the budget: once for each
+period in which the budget stays spent); the record is `reliability-alerts.json` in the data folder. Quiet hours and the throttle
+for other notices do not hold an alert back. With `FACTORY_NO_NOTIFY=1` nothing is sent. A rollback or restart that is more than
+24 hours old when it is first recorded is not sent. The first three come from the incident record, so they need the monitor to be
+on (and a restart needs the watchdog); the server tells you after it is up again.
 
 ### Dashboard
 
