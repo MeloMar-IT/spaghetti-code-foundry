@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { configDefaults, type TestProjectInlineConfiguration } from "vitest/config";
-import config, { LARGE_TESTS, testProjects } from "../vitest.config.js";
+import config, { LARGE_TESTS, REAL_KEYCHAIN_TEST, testProjects } from "../vitest.config.js";
 
 const test = config.test!;
 const projects = test.projects as TestProjectInlineConfiguration[];
@@ -26,7 +26,8 @@ describe("vitest projects", () => {
   it("main runs every test file but the index-scale test and the large lane", () => {
     expect(LARGE_TESTS).toBe("tests/large/**/*.test.ts");
     expect(project("main").include).toEqual(["tests/**/*.test.ts"]);
-    expect(project("main").exclude).toEqual([...configDefaults.exclude, SCALE, LARGE_TESTS]);
+    expect(REAL_KEYCHAIN_TEST).toBe("tests/keychain-real.test.ts");
+    expect(project("main").exclude).toEqual([...configDefaults.exclude, SCALE, LARGE_TESTS, REAL_KEYCHAIN_TEST]);
   });
 
   it("alone runs only the index-scale test", () => {
@@ -34,8 +35,9 @@ describe("vitest projects", () => {
     expect(project("alone").exclude).toBeUndefined();
   });
 
-  it("large runs only tests/large, with a longer test timeout", () => {
-    expect(project("large").include).toEqual([LARGE_TESTS]);
+  it("large runs only tests/large and the real Keychain test, with a longer test timeout", () => {
+    expect(project("large").include).toEqual([LARGE_TESTS, REAL_KEYCHAIN_TEST]);
+    for (const p of testProjects({})) expect(p.test?.include).not.toContain(REAL_KEYCHAIN_TEST);
     expect(project("large").exclude).toBeUndefined();
     expect(project("large").testTimeout).toBeGreaterThan(test.testTimeout!);
   });

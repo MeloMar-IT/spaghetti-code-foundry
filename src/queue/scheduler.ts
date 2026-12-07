@@ -981,6 +981,29 @@ export class Scheduler {
     return b.status === "running" && !this.active.has(b.runId) && !this.heldBy(b.dirName) ? { ...b, status: "failed" as const, finishedAt: b.finishedAt ?? b.updatedAt, interrupted: true } : b;
   }
 
+  /**
+   * Drops queued resumes (no `from`, no approval decision) of runs that ended in another process: a run that succeeded, or a
+   * run that failed, stopped or was cancelled after the watcher queued the resume. Never writes a run.json. Returns the runs.
+   */
+  dropEndedResumes(which: (b: RunBrief) => boolean = () => true, watcherOnly = false): RunBrief[] {
+    if (!this.pending.some((q) => q.job.kind === "resume")) return [];
+    const briefs = new Map(this.rawBriefs().map((b) => [b.runId, b]));
+    const dropped: RunBrief[] = [];
+    for (const q of [...this.pending]) {
+      if (q.job.kind !== "resume" || q.job.from || q.job.decision || this.active.has(q.runId) || (watcherOnly && !q.source?.startsWith("watcher "))) continue;
+      const b = briefs.get(q.runId);
+      if (!b || !which(b)) continue;
+      const later = !!b.finishedAt && Date.parse(b.finishedAt) > Date.parse(q.enqueuedAt);
+      const ended = b.status === "succeeded" || (["failed", "stopped", "cancelled"].includes(b.status) && !!q.source?.startsWith("watcher ") && later && !b.interrupted);
+      if (!ended) continue;
+      this.pending.splice(this.pending.indexOf(q), 1);
+      this.limited.delete(q.runId);
+      dropped.push(b);
+    }
+    if (dropped.length) this.persist();
+    return dropped;
+  }
+
   /** A "running" run.json with no live process was interrupted (e.g. the server died). */
   private markStale(s: RunSummary | undefined): RunSummary | undefined {
     if (s && s.status === "running" && !this.active.has(s.runId) && !runDriverHolder(s.runDir)) return { ...s, status: "failed", reason: "interrupted — resume it to continue", finishedAt: s.finishedAt ?? runUpdatedAt(s.runDir) ?? s.startedAt };
@@ -1094,8 +1117,19 @@ export class Scheduler {
     // holds every new run, also architect runs and schedule chores; resumes go on.
     const limit = this.o.config().concurrency;
     const capped = runLimit(limit);
+    // A queued resume of a run that ended in another process is dropped; one whose run another process drives now waits.
+    const resumeHold = new Set<string>();
+    if (this.pending.some((q) => q.job.kind === "resume" && !q.job.from && !q.job.decision)) {
+      this.dropEndedResumes((b) => b.status === "succeeded", true);
+      const byId = new Map(this.rawBriefs().map((b) => [b.runId, b]));
+      for (const q of this.pending) {
+        const b = q.job.kind === "resume" && !q.job.from && !q.job.decision ? byId.get(q.runId) : undefined;
+        if (b && b.status === "running" && this.heldBy(b.dirName))resumeHold.add(q.runId);
+      }
+    }
     const states = new Map<string, boolean>();
     const held = (q: QueuedJob) => {
+      if (resumeHold.has(q.runId)) return true;
       const id = queuerOf(q);
       if (id === undefined || !this.o.accountActive) return false;
       let ok = states.get(id);

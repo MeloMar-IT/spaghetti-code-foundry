@@ -1,5 +1,8 @@
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { addRepo, setRepoSettings } from "../src/auth/repos.js";
+import { BOT_PR_COMMENT } from "../src/bot-prs.js";
 import { ciWatchFile, watchCi, writeCi } from "../src/ci-watch.js";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { repairsSince, resetRepairMemory } from "../src/monitor/repair-log.js";
@@ -31,6 +34,24 @@ describe("GitHub CI with the fake gh", () => {
     expect(w.status.lastError).toBeUndefined();
     expect(gh.bugIssues()[0]!.state).toBe("closed");
     expect(scheduler.list(10)).toEqual([]);
+  });
+
+  it("closes only the bot pull request of a repository set to close, from a watcher check", async () => {
+    const owner = "11111111-1111-4111-8111-111111111111";
+    const repoId = addRepo(owner, { url: "https://github.com/acme/app.git" }, { ownerOk: () => true }).id;
+    setRepoSettings(repoId, { bot_prs: "close" });
+    const pull = (number: number, login: string, type: string) => ({ number, title: `Bump ${number}`, user: { login, type }, head: { ref: "b", repo: { full_name: "acme/app" } } });
+    process.env.FAKE_GH_OPEN_PULLS = JSON.stringify([pull(21, "dependabot[bot]", "Bot"), pull(22, "ann", "User")]);
+    const runsDir = join(gh.tmp, "runs");
+    const scheduler = new Scheduler({ runsDir, config: () => ConfigSchema.parse({}), claudeBin });
+    const w = new Watcher({ ...WatcherSchema.parse({ id: "w", github_repo: "acme/app", flow: "github-issue" }), repoId, ownerId: owner },{ scheduler, runsDir, repo: gh.tmp, log: () => {} });
+    const before = repairsSince(0).length;
+    await w.tick();
+    expect(w.status.lastError).toBeUndefined();
+    const log = readFileSync(process.env.FAKE_GH_LOG!, "utf8");
+    expect(log).toContain(`pr close 21 --repo acme/app --comment ${BOT_PR_COMMENT} --delete-branch`);
+    expect(log).not.toContain("pr close 22");
+    expect(repairsSince(0)).toHaveLength(before + 1);
   });
 
   it("files one story for two red runs and closes it on green", async () => {
