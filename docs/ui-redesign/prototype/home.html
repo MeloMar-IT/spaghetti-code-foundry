@@ -59,8 +59,8 @@
 </section>
 <section class="view" data-only-alt="a" data-only-state="empty">
 <header class="head"><div><h1>Home</h1><p class="muted">Nothing runs and nothing waits.</p></div></header>
-<div class="empty"><h2>What should be done?</h2>
-  <label class="field"><textarea placeholder="Describe the task"></textarea></label>
+<div class="empty"><h2><label for="empty-task">What should be done?</label></h2>
+  <textarea id="empty-task" placeholder="Describe the task"></textarea>
   <button class="btn primary">Start</button>
 </div>
 </section>
@@ -83,7 +83,7 @@
 </div>
 <div class="panel cmd" id="cmd" hidden>
   <button class="small close" data-close>Close</button>
-  <input autofocus placeholder="Type to search runs, repositories, actions">
+  <input data-autofocus aria-label="Search runs, repositories, actions" placeholder="Type to search runs, repositories, actions">
   <ul>
     <li><a href="runs.html">Runs</a></li>
     <li><a href="run.html?run=failed">Run: Rename the config keys (failed)</a></li>
@@ -95,7 +95,7 @@
 <div class="panel side-panel" id="start" hidden>
   <button class="small close" data-close>Close</button>
   <h2>Start work</h2>
-  <label class="field"><span>What should be done?</span><textarea autofocus placeholder="Describe the task"></textarea></label>
+  <label class="field"><span>What should be done?</span><textarea data-autofocus placeholder="Describe the task"></textarea></label>
   <label class="field"><span>Repository</span><select><option>example/app</option><option>example/site</option></select></label>
   <a class="btn primary" href="run.html?run=running">Start</a>
 </div>
@@ -129,7 +129,7 @@
   <h2>Review request</h2>
   <p><b>Add retry to the uploader</b></p>
   <p class="muted">Plan: add a retry with a 3 s pause. 2 files.</p>
-  <label class="field"><span>Note (optional)</span><textarea autofocus></textarea></label>
+  <label class="field"><span>Note (optional)</span><textarea data-autofocus></textarea></label>
   <button class="btn primary" data-close>Approve</button> <button class="btn danger" data-close>Reject</button>
 </div>
 </div>
