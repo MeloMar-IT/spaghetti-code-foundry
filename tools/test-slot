@@ -550,7 +550,12 @@ const runnable = (file) => {
     return false;
   }
 };
-const found = () => (cmd.includes("/") ? runnable(cmd) : (env.PATH ?? "").split(delimiter).some((d) => runnable(join(d || ".", cmd))));
+/** The program a name means on PATH; undefined when there is none. A folder that may not be read is passed over. */
+const onPath = (name) => (env.PATH ?? "").split(delimiter).map((d) => `${d || "."}/${name}`).find(runnable);
+// Programs are started by their path: in a team's OS sandbox a PATH folder under the home folder may not be read, and a
+// start by name then ends with EPERM there instead of going on to the next folder. Nothing found: the name, as before.
+const program = (name) => (name.includes("/") ? name : (onPath(name) ?? name));
+const found = () => (cmd.includes("/") ? runnable(cmd) : onPath(cmd) !== undefined);
 const recordRun = Boolean(waitDir && kind) && (more <= 0 || found());
 const pendingFile = join(waitDir, "test-runs.pending");
 if (recordRun) {
@@ -578,7 +583,7 @@ function dropRun() {
 }
 // Always in a group of its own: only this process signals it (the pause below, the limit, the forwarded signals).
 const opts = { stdio: "inherit", env, detached: true };
-const child = more > 0 ? spawn("nice", ["-n", String(more), cmd, ...args], opts) : spawn(cmd, args, opts);
+const child = more > 0 ? spawn(program("nice"), ["-n", String(more), program(cmd), ...args], opts) : spawn(program(cmd), args, opts);
 if (pgidFile && child.pid) {
   try {
     writeFileSync(pgidFile, `${child.pid}\n`);

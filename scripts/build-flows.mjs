@@ -69,6 +69,7 @@ const VAR_INFO = {
   develop_branch: { label: "Develop branch", help: "The branch that feature branches are merged into.", kind: "text" },
   main_branch: { label: "Main branch", help: "The branch that releases go to.", kind: "text" },
   feature_prefix: { label: "Feature branch prefix", help: "Feature branches start with this text, followed by the issue.", kind: "text" },
+  release_pr_waits: { label: "Release pull request retry waits (seconds)", help: "When GitHub fails for a moment while the release pull request is made, the step waits this long, then tries again; one wait per extra try, separated by spaces. Default: 120 180.", kind: "text" },
   hotfix_prefix: { label: "Hotfix branch prefix", help: "Hotfix branches start with this text, followed by the issue.", kind: "text" },
   branch_prefix: { label: "Branch prefix", help: "The day's branch starts with this text, followed by the date.", kind: "text" },
   timezone: { label: "Time zone", help: "The time zone that decides which day a run belongs to, for example Europe/Berlin.", kind: "text" },
@@ -3627,7 +3628,7 @@ write("release-daily", {
   description: "Once a day: full tests and build on develop, then one pull request develop → main that closes the merged issues",
   workspace: "empty",
   defaults: { timeout_sec: 3600 },
-  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", rehearsal_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2", trigger_label: "" },
+  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", rehearsal_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2", trigger_label: "", release_pr_waits: "120 180" },
   steps: [
     clone,
     {

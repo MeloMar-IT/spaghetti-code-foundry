@@ -223,7 +223,7 @@ describe("steps of the blocks and flows", () => {
     writeFileSync(join(tmp, "checks.md"), "checks\n");
     const script = stepRun("flows/release-daily.yaml", "release_pr").split("{{run.dir}}").join(tmp);
     const r = sh(script, {
-      FAKE_GH_CREATE_THEN_FAIL: "1", FACTORY_VAR_DEVELOP_BRANCH: "develop", FACTORY_VAR_MAIN_BRANCH: "main",
+      FAKE_GH_CREATE_THEN_FAIL: "1", FAKE_GH_FAIL_TEXT: "HTTP 502: Bad Gateway", FACTORY_VAR_RELEASE_PR_WAITS: "0", FACTORY_VAR_DEVELOP_BRANCH: "develop", FACTORY_VAR_MAIN_BRANCH: "main",
       FACTORY_FIRST_MERGE_RELEASE: "first",
     });
     expect(r.stdout).toContain("PR: 99\n");
