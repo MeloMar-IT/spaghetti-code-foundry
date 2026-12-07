@@ -2992,6 +2992,10 @@ node "scf-delivery-validate-$V.mjs" --contract contract.json --signature contrac
 environment promotion, drift checks, deployment and rollback stay in your external delivery system. The
 validator checks the delivery contract and nothing else.
 
+### Opening the release pull request when GitHub fails for a moment
+
+The step `release_pr` of `release-daily` opens the pull request develop → main. When GitHub answers with a short failure (an HTTP 5xx, "Something went wrong while executing your query", a time-out), the step waits and tries again: after 2 minutes, then after 3 more, so three tries in about 5 minutes. Before each new try it looks for the pull request, because the failed call may have made it; it never makes a second one. If the third try fails too, the step fails with a message that says GitHub is failing, and the run shows up under **Needs you** as a failed run. Resume it from `release_pr` when GitHub works again. A refusal (HTTP 401, 403, 404, 422, or a rate limit) is not tried again. The step never ends with an empty `PR:` line.
+
 ### Delivery handoff of the release pull request
 
 The daily release flow (`release-daily`) ends with a step `handoff`. It checks the latest delivery contract
