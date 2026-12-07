@@ -14,6 +14,7 @@ import { PATTERN_LIMIT, PATTERN_MAX, usablePattern } from "./help/patterns.js";
 import { ContextSettingsSchema } from "./context/settings.js";
 import { MAX_PLUGINS, pluginModuleProblem } from "./plugins/load.js";
 import { WorkspaceListSchema } from "./workspaces/list.js";
+import { STATUS_LABEL_NAMES } from "./words.js";
 import { CATALOGUE_COST, CATALOGUE_DEFAULTS, CATALOGUE_RANGE } from "./skills/catalogue-rules.js";
 import { CANONICAL_LIMITS } from "./skills/canonical-rules.js";
 import { RESOLVE_DEFAULTS, RESOLVE_RANGE } from "./skills/resolve-rules.js";
@@ -46,9 +47,16 @@ const watcherShape = {
     exclude_labels: z.array(z.string()).default([]),
     /** issues: your own names for the status labels (default factory:working, factory:done, …). */
     status_labels: z
-      .object({ working: z.string(), done: z.string(), needs_info: z.string(), waiting: z.string(), failed: z.string() })
+      .object({ working: z.string(), done: z.string(), needs_info: z.string(), waiting: z.string(), failed: z.string(), queued: z.string() })
       .partial()
       .strict()
+      .superRefine((o, ctx) => {
+        if (o.queued === undefined) return;
+        const norm = (s: string) => s.trim().toLowerCase(); // GitHub label names ignore case
+        const d = STATUS_LABEL_NAMES;
+        const others = [o.working ?? d.working, o.done ?? d.done, o.needs_info ?? d.needsInfo, o.waiting ?? d.waiting, o.failed ?? d.failed];
+        if (others.some((n) => norm(n) === norm(o.queued!))) ctx.addIssue({ code: "custom", path: ["queued"], message: "must differ from the other status labels" });
+      })
       .default({}),
     /** issues: don't start an issue while an issue named under "Depends on" / "Blocked by" is not done. */
     wait_for_dependencies: z.boolean().default(true),
@@ -196,6 +204,8 @@ const MonitorSchema = z
     abnormal_output: z.object({ factor: z.number().min(1.5).max(100).default(5), min_tokens: z.number().int().min(1).max(10_000_000).default(20000), min_samples: z.number().int().min(2).max(1000).default(5), within_hours: z.number().int().min(1).max(720).default(24) }).strict().prefault({}),
     /** The repository (owner/repo) where the monitor writes bug stories. Without it, findings are only shown. */
     report_to: z.string().regex(/^[\w.-]+\/[\w.-]+$/, "owner/repo").optional(),
+    /** The epic (an issue number in `report_to`) that the stories for the gaps of a postmortem are part of. Without it they have no epic line. */
+    gap_epic: z.number().int().min(1).optional(),
     /** At most `per_day` new bug stories a day and `per_check` in one check (at most 3: it bounds the GitHub calls of a check). */
     report_limits: z.object({ per_day: z.number().int().min(1).max(50).default(3), per_check: z.number().int().min(1).max(3).default(1) }).strict().prefault({}),
     /** For this many minutes after the server started no bug story is made and none becomes owed (0: no quiet time). */

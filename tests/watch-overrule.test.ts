@@ -17,7 +17,7 @@ describe("the watcher acts on /overrule", () => {
     expect(ackedAtSubmit).toBe(true);
     expect(t.submit).toHaveBeenCalledTimes(1);
     expect(t.submit.mock.calls[0]![0]).toMatchObject({ kind: "resume", runId: "r1", from: "pull_ticket" });
-    expect(log()).toContain(`--add-label ${WORKING}`);
+    expect(log()).toContain("--add-label factory:waiting");
     expect(runLog()).toContain("overrule 901 planned again");
     expect(acts(w)).toContain("overruled by @marcel");
     await w.tick();
@@ -87,7 +87,7 @@ describe("the watcher acts on /overrule", () => {
     expect(acks()).toBe(1);
     expect(t.submit.mock.calls[0]![0]).toMatchObject({ kind: "run" });
     expect(log()).toContain(`--remove-label ${DONE}`);
-    expect(log()).toContain(`--add-label ${WORKING}`);
+    expect(log()).toContain("--add-label factory:waiting");
   });
 
   it("holds a restart while the daily budget is spent, then does it", async () => {
@@ -123,7 +123,7 @@ describe("the watcher acts on /overrule", () => {
     await watcher().tick();
     expect(acks()).toBe(1);
     expect(t.submit.mock.calls[0]![0]).toMatchObject({ kind: "run" });
-    expect(log()).toContain(`--add-label ${WORKING}`);
+    expect(log()).toContain("--add-label factory:waiting");
   });
 
   it("a plain /overrule without a decided comment is no answer", async () => {

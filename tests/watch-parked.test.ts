@@ -223,7 +223,7 @@ describe("a story whose trigger label is removed is parked", () => {
     expect(scheduler.get(first.runId)?.parkedAt).toBeTruthy();
 
     // The label is back and the new job is queued: it waits for a slot, so it has no run file yet.
-    issue4([TRIGGER, "factory:working"]);
+    issue4([TRIGGER, "factory:waiting"]);
     const real = scheduler.queue.bind(scheduler);
     vi.spyOn(scheduler, "queue").mockImplementation(() => {
       const q = real();

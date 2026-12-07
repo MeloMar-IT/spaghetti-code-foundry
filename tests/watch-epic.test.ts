@@ -158,7 +158,7 @@ describe("an epic with the trigger label", () => {
   for (const where of ["queued", "active"] as const) {
     it(`a ${where} resumed run outside the newest runs: no epic hold, no label removed`, async () => {
       outsideWindow("old1", where);
-      issue([TRIGGER, WORKING, "epic"]);
+      issue([TRIGGER, where === "queued" ? "factory:waiting" : WORKING, "epic"]);
       const w = watcher();
       await w.tick();
       expect(hold4(w)?.next.kind).not.toBe("epic");

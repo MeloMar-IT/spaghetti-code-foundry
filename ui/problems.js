@@ -145,7 +145,7 @@ function ownRepoRow(m, reload) {
 /** Bug story limits, the repository and the circuit breaker. Nothing for an answer without `settings`. */
 function monitorSettingsSection(m, reload) {
   if (!m.settings) return null;
-  const stories = [...pick(m, "monitor.report_to"), ...under(m, "monitor.report_limits."), ...pick(m, "monitor.cooldown_minutes"), ...pick(m, "monitor.fix_wait_days")];
+  const stories = [...pick(m, "monitor.report_to"), ...pick(m, "monitor.gap_epic"), ...under(m, "monitor.report_limits."), ...pick(m, "monitor.cooldown_minutes"), ...pick(m, "monitor.fix_wait_days")];
   const breaker = under(m, "monitor.breaker.");
   if (!stories.length && !breaker.length && !pick(m, "monitor.enabled").length) return null;
   return h("section", {},

@@ -55,6 +55,27 @@ export interface PostmortemRef {
   attempt?: { repo: string; at: string; pages: number };
   /** When filing the issue was tried last without success. */
   triedAt?: string;
+  /** The gaps the incident shows, each with its story (gap-stories.ts). */
+  gaps?: GapRef[];
+  /** The file and the issue list every gap with its story. */
+  gapsListed?: true;
+  /** When the work on the gaps failed last. */
+  gapsTriedAt?: string;
+}
+export const GAP_KINDS = ["detector", "chain-test", "retry"] as const;
+export type GapKind = (typeof GAP_KINDS)[number];
+export interface GapRef {
+  kind: GapKind;
+  /** The story, when there is one: filed for this gap, or an open one that already covers it. */
+  repo?: string;
+  issue?: number;
+  url?: string;
+  /** An open story that was there already covers the gap: no story was filed. */
+  covered?: true;
+  /** The story has no build label: the owner decides (Your turn). */
+  held?: true;
+  /** A story may have been made: it is searched for before another is made. */
+  attempt?: true;
 }
 /** How far the runs of one release workflow have been read. */
 export interface WorkflowProgress {
@@ -157,6 +178,26 @@ export function cleanEvidence(v: unknown): IncidentEvidence {
   return out;
 }
 
+const cleanGaps = (v: unknown): GapRef[] | undefined => {
+  if (!Array.isArray(v)) return undefined;
+  const out = v.flatMap((g): GapRef[] => {
+    if (!isObject(g) || !(GAP_KINDS as readonly unknown[]).includes(g.kind)) return [];
+    const issue = int(g.issue);
+    const repo = text(g.repo);
+    const url = text(g.url);
+    const ok = issue !== undefined && issue > 0 && repo !== undefined;
+    return [{
+      kind: g.kind as GapKind,
+      ...(ok ? { repo, issue } : {}),
+      ...(ok && url !== undefined ? { url } : {}),
+      ...(ok && g.covered === true ? { covered: true as const } : {}),
+      ...(ok && g.held === true ? { held: true as const } : {}),
+      ...(g.attempt === true ? { attempt: true as const } : {}),
+    }];
+  }).slice(0, GAP_KINDS.length);
+  return out.length ? out : undefined;
+};
+
 const cleanPostmortem = (v: unknown): PostmortemRef | undefined => {
   if (!isObject(v) || typeof v.file !== "string" || !isTime(v.at)) return undefined;
   const repo = text(v.repo);
@@ -165,6 +206,7 @@ const cleanPostmortem = (v: unknown): PostmortemRef | undefined => {
   const a = isObject(v.attempt) ? v.attempt : undefined;
   const pages = int(a?.pages);
   const attempt = a && typeof a.repo === "string" && isTime(a.at) && pages !== undefined && pages >= 1 ? { repo: a.repo, at: a.at, pages } : undefined;
+  const gaps = cleanGaps(v.gaps);
   return {
     file: v.file, at: v.at,
     ...(repo !== undefined ? { repo } : {}),
@@ -172,6 +214,9 @@ const cleanPostmortem = (v: unknown): PostmortemRef | undefined => {
     ...(url !== undefined ? { url } : {}),
     ...(attempt ? { attempt } : {}),
     ...(isTime(v.triedAt) ? { triedAt: v.triedAt } : {}),
+    ...(gaps ? { gaps } : {}),
+    ...(v.gapsListed === true ? { gapsListed: true as const } : {}),
+    ...(isTime(v.gapsTriedAt) ? { gapsTriedAt: v.gapsTriedAt } : {}),
   };
 };
 

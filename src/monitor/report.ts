@@ -12,7 +12,10 @@ import { muteFor } from "./mutes.js";
 import { bugStoryMade, recordRepair } from "./repair-log.js";
 import { buildStory, fixedComment, hashIn, isFixedComment, markerHash, seenAgainComment, type BuiltinSteps } from "./story.js";
 import { withStoryLock } from "./story-lock.js";
+import { buildLabelFor } from "./build-label.js";
 import { isAskDetector } from "./work-detectors.js";
+
+export { buildLabelFor };
 
 const HOUR = 3_600_000;
 const RANK: Record<Severity, number> = { critical: 0, major: 1, minor: 2 };
@@ -55,6 +58,13 @@ export function storyLabels(detector: string, buildLabel: string | undefined): L
   return [BUG, ...(buildLabel ? [{ name: buildLabel, color: "c2410c", description: LABEL_WORDS.trigger }] : [])].filter((l, i, all) => all.findIndex((x) => x.name === l.name) === i);
 }
 
+export const GAP_LABEL: Label = { name: "postmortem-gap", color: "5319e7", description: "A story for a gap an incident showed" };
+
+/** The labels of a story for a gap of a postmortem: the build label only when the autonomy level lets the story be built. */
+export function gapStoryLabels(buildLabel: string | undefined, allowed: boolean): Label[] {
+  return [ENHANCEMENT, GAP_LABEL, ...(allowed && buildLabel ? [{ name: buildLabel, color: "c2410c", description: LABEL_WORDS.trigger }] : [])];
+}
+
 /** `complete`: every open story with the label was read. `calls`: how many calls it took. */
 interface Lookup { stories: Map<string, RestIssue>; calls: number; complete: boolean }
 
@@ -65,12 +75,6 @@ async function openStories(target: string, label: string, pages: number): Promis
   // A later page that failed was a call too.
   const calls = r.pages.size + (!complete && r.pages.size < pages ? 1 : 0);
   return { stories: storiesByMarker([...r.pages.values()].flat()), calls, complete };
-}
-
-/** Pure helper for the watcher manager: the label of the issue watcher of a repository that builds its stories. */
-export function buildLabelFor(watchers: { enabled: boolean; source: string; github_repo: string; flow: string; label: string }[], repo: string): string | undefined {
-  const mine = watchers.filter((w) => w.enabled && w.source === "issues" && w.github_repo.toLowerCase() === repo.toLowerCase());
-  return (mine.find((w) => w.flow === "issue-gitflow" || w.flow === "default") ?? mine[0])?.label;
 }
 
 export interface ReporterDeps {

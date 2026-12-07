@@ -7,15 +7,16 @@ export const check = (checked, label) => {
   return { el, row: h("label", { class: "row tight" }, el, h("span", {}, label)) };
 };
 
-/** The default status label names, as STATUS_LABELS in src/queue/watcher.ts (needs_info is needsInfo there). */
+/** The default status label names, as STATUS_LABELS in src/queue/status-labels.ts (needs_info is needsInfo there). */
 export const STATUS_DEFAULTS = {
   working: "factory:working",
   done: "factory:done",
   needs_info: "factory:needs-info",
   waiting: "factory:waiting-approval",
   failed: "factory:failed",
+  queued: "factory:waiting",
 };
-const STATUS_WORDS = { working: "working", done: "done", needs_info: "needs info", waiting: "waiting", failed: "failed" };
+const STATUS_WORDS = { working: "working", done: "done", needs_info: "needs info", waiting: "waiting", failed: "failed", queued: "queued (waits for its turn)" };
 const SWITCHES = ["auto_defaults", "wait_for_dependencies", "comment_on_failure", "status_comment", "one_at_a_time"];
 const LISTS = ["priority_labels", "dependency_done_labels", "remove_on_done"];
 // the API name of the questions check, built in two parts so the words test does not read it as shown text
