@@ -4,6 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { FACTORY_HOME } from "./flow/load.js";
+import { tagOfCommit } from "./release/commit-tag.js";
 import { acquireLock, releaseLock } from "./home-migrate.js";
 import { claimStart, clearClaims, releaseClaim } from "./self-update-claim.js";
 import { scheduleLater } from "./self-update-later.js";
@@ -176,14 +177,15 @@ export const isClean = async (dir: string): Promise<boolean> => {
   return r.ok && r.out === "";
 };
 
-/** The commit and date of the checkout the Foundry runs from; undefined when `dir` is not the top of a git checkout. */
-export function readVersion(dir: string): { commit: string; date: string } | undefined {
+/** The commit and date of the checkout the Foundry runs from, and its tag when the commit has one (read locally); undefined when `dir` is not the top of a git checkout. */
+export function readVersion(dir: string): { commit: string; date: string; tag?: string } | undefined {
   try {
     const run = (args: string[]) => execFileSync("git", args, { cwd: dir, env: GIT_ENV, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 15_000 }).trim();
     if (realpathSync(run(["rev-parse", "--show-toplevel"])) !== realpathSync(dir)) return undefined;
     const commit = run(["rev-parse", "HEAD"]);
     if (!/^[0-9a-f]{40}$/.test(commit)) return undefined;
-    return { commit, date: run(["log", "-1", "--format=%cI", "HEAD"]) };
+    const tag = tagOfCommit(dir, commit, GIT_ENV);
+    return { commit, date: run(["log", "-1", "--format=%cI", "HEAD"]), ...(tag ? { tag } : {}) };
   } catch {
     return undefined;
   }

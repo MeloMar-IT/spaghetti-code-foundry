@@ -44,6 +44,12 @@ describe("the Version block", () => {
     expect(texts(health({}, { version: undefined }))[0]).toBe("Running: version 1.2.3");
   });
 
+  it("shows the tag of the running version next to its commit, and only the commit without a tag", () => {
+    const tagged = { version: { commit: RUNNING, date: local(27, 23, 0), tag: "release-2026-12-02" } };
+    expect(texts(health({}, tagged))[0]).toBe("Running: release-2026-12-02 (3800cec) (27 Nov, 23:00), version 1.2.3");
+    expect(texts(health({}))[0]).toBe("Running: 3800cec (27 Nov, 23:00), version 1.2.3");
+  });
+
   it("says when there is no updater, when nothing was checked yet and when it is off", () => {
     expect(texts(health())).toEqual(["Running: 3800cec (27 Nov, 23:00), version 1.2.3", "Self-update does not run on this server."]);
     expect(texts(health({}))).toContain("Not checked yet whether main has a newer version.");
