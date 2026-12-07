@@ -1092,6 +1092,7 @@ Today asks again every 30 seconds; Your turn on the admin page every 5 seconds.
 **Your turn** lists only what waits for you, one button each: questions to answer, approvals, failed or stopped work, a release pull request to merge, and a watcher that has an error. In the Admin view it is part of **Today**, below the Today cards; the old address `#/your-turn` opens Today. It never lists work that is running, queued, paused by a limit or waiting for another story, and never evaluation runs.
 
 - **The monitor:** admins also see an item when the circuit breaker stopped bug stories, and one item per finding that needs a person. A finding needs a person in two cases: two bug stories did not fix it (the item offers **Try again**, and shows the sentence, the evidence and links to the two stories), or its detector asks you first (the item shows the sentence, the exact change the bug story would make, and **Approve**, which makes the bug story now). The item is shown with or without `monitor.report_to`; without it, the item says to set `monitor.report_to` on the Watchers page, and neither button works. An item cannot be dismissed; it goes when you press its button or mute the finding on the Watchers page (**Administration → Watchers**; see "Two tries, then a person"). A finding that asks first and is gone, or whose repair later succeeded, removes its item.
+- **The queue:** admins see one item when jobs do not start although a slot is free and no reason is known (see "The queue's watchdog" under "Why is nothing happening?"). **Dismiss** hides it.
 - **Owner (admins):** an item that has a run shows the owner's name, `deleted user` when the account is gone, and nothing otherwise. Users see no owner name.
 - **Order:** the item that holds back the most stories comes first, then the one that waits longest. Items are grouped by repository.
 - **Comments that cannot be read:** an issue whose comments cannot be read in time is listed from its label alone, with no number of questions.
@@ -5022,6 +5023,16 @@ The status comment and **Your turn** name the same reason. When no known reason 
 reports this as the `held-unknown` finding, once the story has been held for more than two checks of
 the watcher. A stored "bug story goes first" hold with no bug story in the queue is shown as **held,
 reason unknown** instead.
+
+**The queue's watchdog.** The server looks at its own queue every minute. When a slot is free and a
+job that could start has waited more than 10 minutes, it writes to the server log why each waiting job
+is held (`lock`, `limit`, `cap`, `account` or `none`) and looks for the next job again. A job that
+still does not start, with no reason (`none`), shows **held, reason unknown** on the **Runs** page and
+in `GET /api/queue`, and admins get one item on **Your turn**: "Queue: … do not start although a slot
+is free". The 10 minutes start again after a restart, a drain or a sleep of the computer. The item goes
+when the jobs start or leave the queue; after that, no new item comes for an hour. Restarting the
+server usually clears such a stall. This is not the watchdog under [Helper
+processes](#helper-processes), which restarts a server that stands still.
 
 A line can say "waiting — the base branch has failing tests": the tests on the base branch fail, and
 the story starts by itself when a new commit lands. See [A red base branch](#a-red-base-branch).
