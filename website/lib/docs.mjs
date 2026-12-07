@@ -1,7 +1,7 @@
 // Splits a long Markdown document into website pages and keeps every GitHub-style anchor working.
 // The user guide becomes one page per chapter (`## …`); a long chapter becomes one page per section (`### …`).
 // Heading ids are made with one slugger over the whole document, in order, so they equal the anchors GitHub shows.
-import { makeSlugger, plainText } from "./markdown.mjs";
+import { headingOf, makeSlugger, plainText } from "./markdown.mjs";
 
 /** Lines with their heading level (0 = not a heading), ignoring anything inside fenced code. */
 export function scanHeadings(md) {
@@ -16,7 +16,7 @@ export function scanHeadings(md) {
       out.push({ n, line, level: 0 });
       return;
     }
-    const h = !fence && /^(#{1,6})\s+((?:.*?\S)??)\s*(?:#+\s*)?$/.exec(line);
+    const h = !fence && headingOf(line);
     out.push(h ? { n, line, level: h[1].length, text: h[2] } : { n, line, level: 0 });
   });
   return out;

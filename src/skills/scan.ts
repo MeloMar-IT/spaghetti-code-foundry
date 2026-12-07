@@ -128,7 +128,9 @@ function withoutQuoted(text: string): string {
   let from = 0;
   // Per closing mark: up to here a search already found none, so it is not made again.
   const none = new Map<string, number>();
-  for (let i = 0; i < text.length; i++) {
+  let next = 0;
+  while (next < text.length) {
+    const i = next++;
     const close = QUOTES.get(text[i]!);
     if (close === undefined || i < (none.get(close) ?? 0)) continue;
     let j = i + 1;
@@ -139,7 +141,7 @@ function withoutQuoted(text: string): string {
     }
     out += `${text.slice(from, i)},`;
     from = j + 1;
-    i = j;
+    next = from;
   }
   return out + text.slice(from);
 }

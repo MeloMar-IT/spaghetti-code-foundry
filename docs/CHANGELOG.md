@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed the last SonarQube findings a second scan still reported in the helper scripts, the website builder and the web UI (part of epic #1194).
 - SonarQube cleanup of the UI redesign prototype (#1202, part of epic #1194): the search box and the empty Home task box now have labels for screen readers, and panels mark the box to focus with `data-autofocus` instead of `autofocus`.
 - SonarQube findings in `tests/` (#1201, part of epic #1194): tests that relied on "it does not throw" now say so with an assertion, and bidirectional control characters in test strings are written as escapes. The stray-check cases assert that their processes run, and the Ask Foundry drawer browser test now checks that no drawer shows at any width. No change to the product.
 - SonarQube findings in the helper scripts and the website builder are fixed (#1200). The affected-tests step no longer hangs on a long file name that is almost a test setup file, and several patterns that were slow on very long logs or lines are faster.

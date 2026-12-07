@@ -161,7 +161,7 @@ function entry(runId, s, i, { label, depth = 0, admin = true, a = api } = {}) {
 /** One finished step: summary line, and when opened the refused commands, the raw error under "Details" and the output or transcript. `open`: shown opened. */
 export function stepEntry(runId, s, i, { open = false, label, depth = 0, admin = true, a = api } = {}) {
   const e = entry(runId, s, i, { label, depth, admin, a });
-  if (open) e.open?.().catch(showUnexpected);
+  if (open && e.open) e.open().catch(showUnexpected);
   return e.el;
 }
 
