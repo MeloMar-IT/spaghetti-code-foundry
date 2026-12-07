@@ -1,4 +1,4 @@
-import { h, mount } from "./dom.js";
+import { h, mount, showUnexpected } from "./dom.js";
 import { banner, errorState, explainError, loadingState, staleNote, staleText } from "./states.js";
 
 // Pages that refresh themselves: one poller (one request at a time, paused in a hidden tab), scroll keeping and the live states.
@@ -143,7 +143,7 @@ export function poller({ load, draw, every = 5000, onState, hold: isHeld, wake }
       done();
       if (again) {
         again = false;
-        request();
+        request().catch(showUnexpected);
       }
     }
   };
@@ -157,7 +157,7 @@ export function poller({ load, draw, every = 5000, onState, hold: isHeld, wake }
       // A failing wake-up never blocks the refresh.
     }
     waking = false;
-    if (document.visibilityState === "visible") request();
+    if (document.visibilityState === "visible") request().catch(showUnexpected);
   };
   const onOffline = () => {
     if (stopped || local) return;
@@ -167,15 +167,15 @@ export function poller({ load, draw, every = 5000, onState, hold: isHeld, wake }
   const onOnline = () => {
     if (stopped) return;
     offline = false;
-    request();
+    request().catch(showUnexpected);
   };
 
   document.addEventListener("visibilitychange", onVisible);
   globalThis.addEventListener?.("online", onOnline);
   globalThis.addEventListener?.("offline", onOffline);
   timer = setInterval(request, every);
-  if (offline) Promise.resolve().then(() => { if (!stopped) guard(onState, { at, failed: true, error: offlineError() }); });
-  request();
+  if (offline) Promise.resolve().then(() => { if (!stopped) guard(onState, { at, failed: true, error: offlineError() }); }).catch(showUnexpected);
+  request().catch(showUnexpected);
 
   return {
     ready,

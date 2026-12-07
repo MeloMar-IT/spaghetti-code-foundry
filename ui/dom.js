@@ -177,6 +177,15 @@ export function toast(msg, kind = "info", { action, sticky = false } = {}) {
   if (!stays) toastTimer = setTimeout(() => closeToast(), TOAST_MS);
 }
 
+/**
+ * For work that nothing waits for: `load().catch(showUnexpected)`. The pages show their own failed requests, so only
+ * an error they did not catch arrives here. It is logged and shown, so a page never just stops without a word.
+ */
+export function showUnexpected(e) {
+  console.error(e);
+  toast(e?.message ? `Something went wrong. ${e.message}` : "Something went wrong.", "error");
+}
+
 /** The one confirmation dialog. Resolves true only on the confirm button; Escape, ✕, the backdrop and Cancel give false. */
 export function confirmDialog({ title, text, confirm = "Delete", cancel = "Cancel", danger = true } = {}) {
   let cancelBtn;

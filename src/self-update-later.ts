@@ -1,4 +1,5 @@
 import type { RetryStage, UpdateState } from "./self-update-state.js";
+import { compareCodeUnits } from "./code-unit-order.js";
 
 /**
  * The automatic second chance of a failed self-update (#1015): which failures look like a busy machine, and when such a commit is
@@ -27,7 +28,7 @@ type Later = UpdateState["later"];
 export function looksLikeLoad(tries: readonly TryOutcome[]): boolean {
   if (!tries.length || tries.some((t) => t.stage === "build")) return false;
   // the same failing tests (or none named) in every try: a real failure, even when one try also ran out of time
-  const sets = tries.map((t) => [...new Set(t.tests ?? [])].sort().join("\n"));
+  const sets = tries.map((t) => [...new Set(t.tests ?? [])].sort(compareCodeUnits).join("\n"));
   if (tries.every((t) => t.stage === "test") && sets.every((x) => x === sets[0])) return false;
   if (tries.some((t) => t.timedOut)) return true;
   const inTests = tries.map((t) => t.stage === "test");

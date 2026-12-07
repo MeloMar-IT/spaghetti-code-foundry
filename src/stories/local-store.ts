@@ -10,6 +10,7 @@ import { commitStory, type StoryChange } from "./story-commit.js";
 import { pidAlive, type StoryLockOptions, withStoryLock, withStoryLockSync } from "./story-lock.js";
 import type { StoryFileCopy, ChangeActivity, ChangeId, ChangeRef, ChangeState, GhCall, GhRunner, MergedChange, OpenChange, ReviewComment, StoryState, StoryStore, SyncStories, SyncStory } from "./store.js";
 import type { CheckRun } from "../delivery/handoff.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 export { STORIES_DIR, UNREADABLE_TITLE };
 export { StoryCommitError } from "./story-commit.js";
@@ -184,7 +185,7 @@ export class LocalStore implements StoryStore {
   async labels(): Promise<string[]> {
     const names = new Set<string>();
     for (const e of this.all()) if (e.ok) shownLabels(e.story).forEach((l) => names.add(l));
-    return [...names].sort();
+    return [...names].sort(compareCodeUnits);
   }
   async ensureLabel(_name: string, _color: string, _description: string): Promise<void> {}
   async createLabelIfMissing(_name: string, _color: string, _description: string, _timeoutMs?: number): Promise<void> {}

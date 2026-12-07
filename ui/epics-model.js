@@ -16,7 +16,7 @@ export const RANGE_DASH = " – ";
 const upperFirst = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : "");
 const plural = (n, one, many) => (n === 1 ? one : many);
 const time = (iso) => {
-  const t = typeof iso === "string" ? Date.parse(iso) : NaN;
+  const t = typeof iso === "string" ? Date.parse(iso) : Number.NaN;
   return Number.isNaN(t) ? undefined : t;
 };
 

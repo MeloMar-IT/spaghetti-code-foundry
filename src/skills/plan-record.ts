@@ -9,6 +9,7 @@ import {
   MAX_PLAN_RECORD_BYTES, PLAN_RECORD_KEEP, PlanRecordSchema, PurgedNoteSchema, compareCommentIds, planRecordKey, sameKey,
   type PlanRecord, type PlanRecordKey, type PlanRecordsRead,
 } from "./plan-record-rules.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 // The store of plan records: <data folder>/skill-plans/<owner>/<repo>/<issue>/<plan hash hex>.json, one file per plan,
 // with the skill request of the plan. Written under its own lock (skill-plans.lock). Everything that is not exactly a
@@ -224,7 +225,7 @@ export function prunePlanRecords(o: { olderThanMs: number; dryRun?: boolean; hom
       if (o.dryRun) continue;
       for (const e of gone) rmSync(join(dir, e.file), { force: true });
       if (gone.length === scan.entries.length) {
-        const skills = [...new Set(gone.flatMap((e) => e.record.request.skills.map((s) => s.id)))].sort();
+        const skills = [...new Set(gone.flatMap((e) => e.record.request.skills.map((s) => s.id)))].sort(compareCodeUnits);
         writeAtomic(join(dir, PURGED_FILE), JSON.stringify({ skills, at: new Date().toISOString() }, null, 2) + "\n");
       }
     }

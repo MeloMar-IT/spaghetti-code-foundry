@@ -154,7 +154,7 @@ export function heavyTestFiles(samples: readonly TestTimeSample[], o: { now: num
   const today = dayOf(new Date(o.now));
   const out: HeavyTestFile[] = [];
   for (const [repo, byDay] of repos) {
-    const newest = [...byDay.keys()].sort().slice(-count);
+    const newest = [...byDay.keys()].sort(byName).slice(-count);
     const last = newest.at(-1)!;
     if (newest.length < count || (last !== today && last !== previousDay(today))) continue;
     if (newest.some((day, i) => i > 0 && previousDay(day) !== newest[i - 1])) continue;

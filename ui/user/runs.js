@@ -2,7 +2,7 @@
 // answers and show its sentences when it refuses. Relative imports, so a test can load them.
 import { api } from "../api.js";
 import { errorText } from "../auth.js";
-import { h, modal, mount, toast } from "../dom.js";
+import { h, modal, mount, showUnexpected, toast } from "../dom.js";
 import { createLayoutChange } from "../layout-change.js";
 import { portfolio } from "../layout-portfolio.js";
 import { currentLayout } from "../layout-shell.js";
@@ -277,7 +277,7 @@ export function renderMyRun(main, runId, { a = api, ask = confirmDialog, decide 
 
   const head = h("div");
   // The header is built once; its buttons carry aria-disabled, not disabled, so a button keeps the focus while a call is out.
-  const header = createRunHeader({ admin: false, onAction: readOnly ? null : onAction, onMark: readOnly ? null : async (cid, mark, rev) => { const r = await a.markCheck(runId, cid, mark, rev); refresh(); return r; }, onSendBack: readOnly ? null : async (note) => { await a.rejectRun(runId, note); refresh(); }, onAddCheck: readOnly ? null : async (t, e, rev) => { const r = await a.addCheck(runId, t, e, rev); refresh(); return r; }, onFailedStep: (i) => { tabs.show("steps", { byUser: true }); timeline.open(i); }, onTitle: onName, backLabel: "Back to My runs" });
+  const header = createRunHeader({ admin: false, onAction: readOnly ? null : onAction, onMark: readOnly ? null : async (cid, mark, rev) => { const r = await a.markCheck(runId, cid, mark, rev); refresh().catch(showUnexpected); return r; }, onSendBack: readOnly ? null : async (note) => { await a.rejectRun(runId, note); refresh().catch(showUnexpected); }, onAddCheck: readOnly ? null : async (t, e, rev) => { const r = await a.addCheck(runId, t, e, rev); refresh().catch(showUnexpected); return r; }, onFailedStep: (i) => { tabs.show("steps", { byUser: true }); timeline.open(i); }, onTitle: onName, backLabel: "Back to My runs" });
   const taskBox = h("div");
   const layout = currentLayout();
   const picture = layout && !tab ? createLayoutChange(layout, { parts: header.parts, showDetails: () => tabs.show("details", { byUser: true }), a }) : null;
@@ -303,7 +303,7 @@ export function renderMyRun(main, runId, { a = api, ask = confirmDialog, decide 
   answerInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
       e.preventDefault?.();
-      sendAnswer();
+      sendAnswer().catch(showUnexpected);
     }
   });
   const givenBox = h("div");
@@ -345,7 +345,7 @@ export function renderMyRun(main, runId, { a = api, ask = confirmDialog, decide 
         summary = s;
         runError = null;
         draw();
-        if (job !== null) refresh();
+        if (job !== null) refresh().catch(showUnexpected);
       },
       log: (e) => {
         let line;
@@ -538,8 +538,8 @@ export function renderMyRun(main, runId, { a = api, ask = confirmDialog, decide 
 
   draw();
   stream.start();
-  refresh();
-  const timer = setInterval(() => { if (job) refresh(); }, REFRESH_MS);
+  refresh().catch(showUnexpected);
+  const timer = setInterval(() => { if (job) refresh().catch(showUnexpected); }, REFRESH_MS);
   // The times in the header move on even when the stream sends only pings.
   const clock = setInterval(() => { if (mode === "header" && !dialogOpen) header.update(summary, { job, busy }); }, 60_000);
   return () => {
