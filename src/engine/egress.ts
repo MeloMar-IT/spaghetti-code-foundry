@@ -48,7 +48,7 @@ export function hostAllowed(allow: readonly string[], host: string, port: number
 function parseV4(ip: string): number[] | undefined {
   const parts = ip.split(".");
   if (parts.length !== 4) return undefined;
-  const n = parts.map((p) => (/^\d{1,3}$/.test(p) ? Number(p) : NaN));
+  const n = parts.map((p) => (/^\d{1,3}$/.test(p) ? Number(p) : Number.NaN));
   return n.every((x) => x >= 0 && x <= 255) ? n : undefined;
 }
 

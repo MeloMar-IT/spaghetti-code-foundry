@@ -2,6 +2,7 @@ import { cleanLine } from "../errors.js";
 import { HOUR, latest, plural, type Detector, type DetectorInput } from "./detectors.js";
 import type { FindingInput } from "./findings.js";
 import { SETTLE_MS, type StepVisit } from "./slo-input.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 // Detectors of the service levels: each says who owns the finding, the limit, the window and the next step.
 // Plain data in (from run.json and the evidence files, built in slo-input.ts), findings out. They never read telemetry.
@@ -41,8 +42,8 @@ const policyServiceFailure: Detector = {
     const hits = (measures ?? []).map((m) => ({ m, times: m.policyFailures.filter((t) => inWindow(t, now, within_hours)) })).filter((x) => x.times.length);
     const total = hits.reduce((n, x) => n + x.times.length, 0);
     if (total < decisions) return [];
-    const flows = [...new Set(hits.map((x) => x.m.flow))].sort();
-    const repos = [...new Set(hits.flatMap((x) => (x.m.repo ? [x.m.repo] : [])))].sort();
+    const flows = [...new Set(hits.map((x) => x.m.flow))].sort(compareCodeUnits);
+    const repos = [...new Set(hits.flatMap((x) => (x.m.repo ? [x.m.repo] : [])))].sort(compareCodeUnits);
     return [{
       detector: "policy-service-failure",
       fingerprint: "policy-service-failure",
@@ -74,7 +75,7 @@ const evidenceFinalization: Detector = {
     });
     if (bad.length < runs) return [];
     const incomplete = bad.filter((e) => e.incomplete).length;
-    const flows = [...new Set(bad.map((e) => e.flow))].sort();
+    const flows = [...new Set(bad.map((e) => e.flow))].sort(compareCodeUnits);
     return [{
       detector: "evidence-finalization",
       fingerprint: "evidence-finalization",

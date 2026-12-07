@@ -218,7 +218,7 @@ function seriesOf(stories: EpicStory[], firstDay: string, finishedAt: string | u
   else {
     lastDay = clamp(dayOf(now.toISOString()));
     for (const s of stories) {
-      lastDay = [lastDay, clamp(dayOf(s.createdAt)), s.closedAt ? clamp(dayOf(s.closedAt)) : lastDay].reduce((a, b) => (a > b ? a : b));
+      lastDay = [clamp(dayOf(s.createdAt)), s.closedAt ? clamp(dayOf(s.closedAt)) : lastDay].reduce((a, b) => (a > b ? a : b), lastDay);
     }
   }
   if (lastDay < firstDay) lastDay = firstDay;

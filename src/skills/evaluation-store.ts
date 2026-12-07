@@ -330,7 +330,7 @@ export function findNewestRecordOf(id: string, digest: string, opts: { home?: st
     }
     if (found.length === 0) return { state: "none" };
     // One winner per folder (the highest sequence), then the latest time among the winners.
-    const best = found.reduce((a, b) => (byteCmp(b.at, a.at) > 0 ? b : a));
+    const best = found.reduce((a, b) => (byteCmp(b.at, a.at) > 0 ? b : a), found[0]!);
     if (found.some((f) => f !== best && f.at === best.at)) {
       return { state: "invalid", problem: `two records of ${id} have the same time; the newest is ambiguous` };
     }

@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { confirmDialog, h, mount, toast } from "./dom.js";
+import { confirmDialog, h, mount, showUnexpected, toast } from "./dom.js";
 import { allGreen, canContinue, cleanAgentsDraft, clearGuideReturn, isId, knownStep, makeOutcome, markGuideReturn, nextStep, prevStep, progressFrom, requestOf, stepInfo, stepLabel, withAnswer } from "./onboarding-guide-model.js";
 import { renderOnboardingAgents } from "./onboarding-agents.js";
 import { aboutStep, makeStep, whereStep } from "./onboarding-project.js";
@@ -81,7 +81,7 @@ export async function renderOnboardingGuide(box, {
     mount(navBox, h("p", { class: "row" },
       h("button", { type: "button", disabled: busy, "data-focus": "guide-back", onClick: () => { if (!busy) back(); } }, GUIDE.back),
       next && h("button", { type: "button", class: "primary", disabled: !can, "data-focus": "guide-continue", onClick: forward }, GUIDE.next),
-      h("button", { type: "button", disabled: busy, "data-focus": "guide-again", onClick: () => { if (!busy) restart(); } }, GUIDE.again)));
+      h("button", { type: "button", disabled: busy, "data-focus": "guide-again", onClick: () => { if (!busy) restart().catch(showUnexpected); } }, GUIDE.again)));
   };
 
   const welcome = () => mount(stepBox, h("h1", {}, GUIDE.title), h("h2", {}, GUIDE.welcome.title), GUIDE.welcome.lines.map((l) => h("p", {}, l)));

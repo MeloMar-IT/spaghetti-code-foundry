@@ -1,5 +1,6 @@
 import { restartInterrupted } from "../engine/running.js";
 import { pidAlive, type RunSummary } from "../engine/state.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 /** Why a story cannot go on: it waits for files another run holds, or for a story it depends on. */
 export interface Wait { story: string; on: string; why: "files" | "depends on" }
@@ -68,12 +69,12 @@ export function cycles(waits: Wait[]): string[][] {
   const found = new Map<string, string[]>();
   const walk = (start: string, at: string, path: string[]) => {
     for (const n of next.get(at) ?? []) {
-      if (n === start) found.set([...path].sort().join(" "), path);
+      if (n === start) found.set([...path].sort(compareCodeUnits).join(" "), path);
       // only through stories after `start`: every circle is found once, from its first story
       else if (n > start && !path.includes(n) && path.length < 50) walk(start, n, [...path, n]);
     }
   };
-  for (const s of [...next.keys()].sort()) walk(s, s, [s]);
+  for (const s of [...next.keys()].sort(compareCodeUnits)) walk(s, s, [s]);
   return [...found.values()];
 }
 
@@ -110,11 +111,11 @@ export function blockers(waits: Wait[], runs: RunSummary[], now: Date, alive: (p
   const circles: Blocker[] = cycles(waits).map((c) => {
     const others = new Set<string>();
     for (const s of c) for (const d of all(s)) if (!c.includes(d)) others.add(d);
-    return { story: [...c, c[0]!].join(" → "), holdsUp: [...others].sort(), state: "wait for each other — take one of the dependencies away", cycle: true as const };
+    return { story: [...c, c[0]!].join(" → "), holdsUp: [...others].sort(compareCodeUnits), state: "wait for each other — take one of the dependencies away", cycle: true as const };
   });
   const roots = [...dependents.keys()]
     .filter((s) => !waitingOn.has(s))
-    .map((s) => ({ story: s, holdsUp: [...all(s)].sort(), state: stateOf(s) }))
+    .map((s) => ({ story: s, holdsUp: [...all(s)].sort(compareCodeUnits), state: stateOf(s) }))
     .sort((a, b) => b.holdsUp.length - a.holdsUp.length);
   return [...circles, ...roots];
 }

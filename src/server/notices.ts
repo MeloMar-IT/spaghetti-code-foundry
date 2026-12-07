@@ -22,7 +22,7 @@ const noticesFile = () => join(process.env.FACTORY_HOME ?? FACTORY_HOME, "notice
 export function succeededRuns(briefs: readonly { runId: string; status: string; finishedAt?: string }[]): Map<string, number> {
   const out = new Map<string, number>();
   for (const b of briefs) {
-    const at = b.status === "succeeded" && b.finishedAt ? Date.parse(b.finishedAt) : NaN;
+    const at = b.status === "succeeded" && b.finishedAt ? Date.parse(b.finishedAt) : Number.NaN;
     if (Number.isFinite(at)) out.set(b.runId, at);
   }
   return out;

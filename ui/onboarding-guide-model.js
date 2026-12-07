@@ -58,7 +58,7 @@ export function nameProblem(raw) {
   if (!name) return "empty";
   if (name.length > GUIDE_LIMITS.nameMax) return "long";
   if (CONTROL.test(name)) return "control";
-  const slug = name.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "");
+  const slug = name.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "");
   return slug ? null : "letters";
 }
 

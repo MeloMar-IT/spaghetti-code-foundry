@@ -2,6 +2,7 @@ import { basename } from "node:path";
 import { StoreError } from "../auth/store.js";
 import { getUser, listUsers, takeStopWork } from "../auth/users.js";
 import type { AccountCancelCounts, Scheduler } from "../queue/scheduler.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 /** How often the server looks for blocked and deleted accounts, in ms. */
 export const ACCOUNT_SWEEP_MS = 2000;
@@ -48,7 +49,7 @@ export function accountSweeper(scheduler: Scheduler, log: (msg: string) => void,
     // a change of the accounts (or of the stamp) that did not come through the API, e.g. `scf user block`: the watchers follow
     if (watch) {
       try {
-        const sig = [String(watch.stamp?.() ?? ""), ...users.map((u) => `${u.id} ${u.status} ${u.role} ${u.email}`).sort()].join("\n");
+        const sig = [String(watch.stamp?.() ?? ""), ...users.map((u) => `${u.id} ${u.status} ${u.role} ${u.email}`).sort(compareCodeUnits)].join("\n");
         if (seen === undefined) seen = sig;
         else if (sig !== seen) {
           watch.changed();

@@ -1,7 +1,7 @@
 import { api, keepPage } from "./api.js";
 import { defaultGo, filterBar, filterEmpty, filterGone, sameRepo, splitHash, withQuery } from "./filters.js";
 import { pageViews } from "./views.js";
-import { confirmDialog, h, modal, mount, table, timeAgo, toast } from "./dom.js";
+import { confirmDialog, h, modal, mount, showUnexpected, table, timeAgo, toast } from "./dom.js";
 import { onWish, takeWish } from "./palette-data.js";
 import { draftSection, unsaved } from "./refinement-draft.js";
 import { dialogOpen } from "./live.js";
@@ -284,7 +284,7 @@ export async function renderRefinement(main, { admin = false, id, readOnly = fal
         }
         if (!noteUp) {
           noteUp = true;
-          mount(note, staleNote(at, { failed: true, onRetry: () => { stopPoll(); tick(); } }));
+          mount(note, staleNote(at, { failed: true, onRetry: () => { stopPoll(); tick().catch(showUnexpected); } }));
         }
         if (before === draws) poll = setTimeout(tick, POLL_MS); // the page stays; the next round asks again
         return;
@@ -435,7 +435,7 @@ export async function renderRefinement(main, { admin = false, id, readOnly = fal
   const filter = (label, dropped) => h("button", { class: `small${showDropped === dropped ? " primary" : ""}`, "data-focus": `filter-${dropped}`, onClick: () => {
     showDropped = dropped;
     if (last) drawList();
-    load(false);
+    load(false).catch(showUnexpected);
   } }, label);
   const setFilters = (next) => {
     view.filters = next;

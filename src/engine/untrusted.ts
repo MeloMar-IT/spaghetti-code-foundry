@@ -366,6 +366,24 @@ export function envSourceItems(ctx: TemplateContext, stepTypes: Record<string, S
   });
 }
 
+/** Stands before and after the path of a value whose place in the prompt is filled later. */
+const MARK = "\u0000";
+
+/** Replaces every marked path that `replace` knows; all other text stays, marks included. */
+export function replaceMarked(text: string, replace: (path: string) => string | undefined): string {
+  const parts = text.split(MARK);
+  let out = parts[0]!;
+  for (let i = 1; i < parts.length; i++) {
+    const path = parts[i]!;
+    if (path === "" || i === parts.length - 1) {
+      out += MARK + path;
+      continue;
+    }
+    out += (replace(path) ?? `${MARK}${path}${MARK}`) + parts[++i]!;
+  }
+  return out;
+}
+
 /** The deterministic phase: render the prompt with data blocks, check the system prompt. Throws `UntrustedRefusal` or `GuardError`. */
 export function boundAgentPrompt(step: Pick<ClaudeStep, "prompt" | "system_prompt">, ctx: TemplateContext, o: { stepTypes: Record<string, Step["type"]> } & GuardOptions): BoundPrompt {
   if (step.system_prompt && placeholders(step.system_prompt).some((p) => p.split(".")[0] === "context" || trustOf(p, o.stepTypes).trust === "untrusted")) throw new UntrustedRefusal(SYSTEM_PROMPT_REFUSAL);
@@ -378,12 +396,12 @@ export function boundAgentPrompt(step: Pick<ClaudeStep, "prompt" | "system_promp
       const b = boundUntrusted(text, { path, kind: t.kind ?? "log", ...(m ? { step: m[1], stepType: o.stepTypes[m[1]!] } : {}) }, { patterns: o.patterns, stored: o.stored });
       found.set(path, { path, text: b.text, label: b.label });
     }
-    return `\u0000${path}\u0000`;
+    return `${MARK}${path}${MARK}`;
   });
   const items = [...found.values()];
   const compose = (list: BoundItem[]): string => {
     const byPath = new Map(list.map((i) => [i.path, i]));
-    return rendered.replace(/\u0000([^\u0000]+)\u0000/g, (_m, p: string) => (byPath.has(p) ? envelope(p, byPath.get(p)!) : _m));
+    return replaceMarked(rendered, (p) => (byPath.has(p) ? envelope(p, byPath.get(p)!) : undefined));
   };
   const { context: _context, ...systemCtx } = ctx;
   const systemText = step.system_prompt ? render(step.system_prompt, systemCtx) : "";

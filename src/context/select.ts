@@ -74,7 +74,7 @@ const fetched = {
   /** Default: the `classification` of the selection. */
   classification: z.enum(CONTEXT_CLASSIFICATIONS).optional(),
 };
-const whole = z.number().int().min(1).max(9_999_999_999_999_999);
+const whole = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
 
 const TaskSchema = z
   .object({

@@ -57,6 +57,7 @@ import { RELEASE_FLOWS } from "../next-step.js";
 import { interruptedLockKey } from "./interrupted-runs.js";
 import { isBusyLabel, jobLabel, labelFor, labelLies, labelNames, STATUS_LABELS, type JobState, type LabelKey, type LabelNames } from "./status-labels.js";
 import { holdsFeature, isReliabilityWork, reliabilityEpics, type RepoBudget } from "../reliability/budget.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 export { STATUS_LABELS, labelNames, labelLies };
 
@@ -2416,7 +2417,7 @@ export class Watcher {
       // Bug stories are checked on their own and first; the others follow in a later check, so they never ride along at the front.
       const bugs = toCheck.filter(prio);
       if (bugs.length) {
-        const firstAt = bugs.map((i) => i.createdAt).filter((t): t is string => !!t).sort()[0];
+        const firstAt = bugs.map((i) => i.createdAt).filter((t): t is string => !!t).sort(compareCodeUnits)[0];
         const before = holds.length;
         await this.precheck(bugs, holds, budgetLeft, { storyAt: firstAt });
         // What holds the bug stories (the precheck lock, a limit) holds the others too; else "a bug story goes first" only while one is live.

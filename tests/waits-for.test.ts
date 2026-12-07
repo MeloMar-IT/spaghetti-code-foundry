@@ -191,6 +191,10 @@ describe("judgeWaitsFor", () => {
     expect(j.problems).toEqual(["#999 was not found in this repository."]);
     expect(f.views().map((c) => c.args[2])).toEqual(["999"]);
   });
+  it("findCycle keeps the default of a limit that is not given", () => {
+    const f = fakeGh([self, mk(5, "F", dep(12))]);
+    expect(findCycle(self, [5], issueLookup(f.gh, "o/r"), { views: 0 }).cycle).toEqual([12, 5, 12]);
+  });
   it("findCycle returns a cycle found before a limit", () => {
     const f = fakeGh([self, mk(5, "F", dep(12))]);
     expect(findCycle(self, [5], issueLookup(f.gh, "o/r"), { views: 0, nodes: 5 }).cycle).toEqual([12, 5, 12]);

@@ -45,7 +45,7 @@ export function parseOutcomeFilter(params: URLSearchParams): OutcomeFilter {
   const f: OutcomeFilter = { days: OUTCOME_DAYS_DEFAULT };
   const days = params.get("days");
   if (days !== null) {
-    const n = /^\d{1,3}$/.test(days) ? Number(days) : NaN;
+    const n = /^\d{1,3}$/.test(days) ? Number(days) : Number.NaN;
     if (!(n >= 1 && n <= OUTCOME_DAYS_MAX)) throw new HttpError(400, DAYS_TEXT);
     f.days = n;
   }
@@ -88,7 +88,7 @@ export function visibleBriefs(briefs: readonly RunBrief[], scope: Pick<OutcomeSc
   return briefs.filter((b) => b.owner === scope.owner && inWorkspaces(scope.workspaces, b.workspace) && typeof b.githubRepo === "string" && repos.has(b.githubRepo.toLowerCase()));
 }
 
-const stampOf = (t: string | undefined): number => (typeof t === "string" ? Date.parse(t) : NaN);
+const stampOf = (t: string | undefined): number => (typeof t === "string" ? Date.parse(t) : Number.NaN);
 
 /**
  * The visible briefs that matter for a window: filtered by repo and flow, ended in [previousFrom, to) (or open and

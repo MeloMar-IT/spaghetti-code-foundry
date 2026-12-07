@@ -17,6 +17,7 @@ import { SELF_TEST_DETECTORS } from "./self-test-detectors.js";
 import { SLO_DETECTORS } from "./slo-detectors.js";
 import { SKILL_SOURCE_DETECTOR } from "./skill-source-findings.js";
 import { heavyTestFiles, SHARE_DAYS, SHARE_PERCENT } from "./test-times.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 // Detectors of the slower and quieter problems: work that stands still, steps that keep failing, labels that lie.
 // Plain data in, findings out. They never call an AI or GitHub, and no evidence holds a run id.
@@ -403,7 +404,7 @@ function waitsFor(active: DetectorInput["active"], queue: DetectorInput["queue"]
     const issue = run.vars?.issue;
     lines.push(`flow ${run.flow}${step ? ` at step ${step}` : ""}${repo ? ` in ${repo}` : ""}${issue ? ` (issue #${issue})` : ""}`);
   }
-  return { lines: lines.slice(0, 5), flows: [...flows].sort(), steps: [...steps].sort(), repos: [...repos].sort(), runs };
+  return { lines: lines.slice(0, 5), flows: [...flows].sort(compareCodeUnits), steps: [...steps].sort(compareCodeUnits), repos: [...repos].sort(compareCodeUnits), runs };
 }
 
 /** The server waits to restart and has waited too long: for a new version, or while a drain holds ready work. */
@@ -478,7 +479,7 @@ const developRed: Detector = {
         fingerprint: `develop-red|${repo}`,
         severity: "critical",
         summary: `The tests after a merge into develop failed for ${stories === 1 ? "1 story" : `${stories} different stories in a row`}${repo ? ` in ${repo}` : ""}.`,
-        evidence: { counts: { failures_in_a_row: red.length, stories }, times: latest(red.map((x) => x.at)), steps: ["test_develop"], flows: uniq(red.map((x) => x.flow)).sort(), ...(repo ? { repos: [repo] } : {}) },
+        evidence: { counts: { failures_in_a_row: red.length, stories }, times: latest(red.map((x) => x.at)), steps: ["test_develop"], flows: uniq(red.map((x) => x.flow)).sort(compareCodeUnits), ...(repo ? { repos: [repo] } : {}) },
         about: "project",
         ...(repo ? { repo } : {}),
       });

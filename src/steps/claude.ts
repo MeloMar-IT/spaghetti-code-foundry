@@ -29,11 +29,14 @@ let pathProbe: Promise<string | null> | undefined;
 
 /** What `claude --version` on PATH printed, or null when it is not there. Runs once; later calls share it. */
 export function claudePathVersionText(probe: () => Promise<string> = claudeVersion): Promise<string | null> {
-  pathProbe ??= probe().then(
-    (out) => out,
-    () => null,
-  );
-  pathProbe.then(() => (pathSettled = true));
+  pathProbe ??= probe()
+    .then(
+      (out) => out,
+      () => null,
+    )
+    .finally(() => {
+      pathSettled = true;
+    });
   return pathProbe;
 }
 

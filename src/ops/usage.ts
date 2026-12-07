@@ -375,7 +375,7 @@ export function measureUsage(o: { dir: string; runsDir: string; slotsDir: string
     for (const r of table.rows) baseline[String(r.pid)] = [r.start, r.cpuSec];
     const learned = prev?.learned ?? {};
     const at = o.now.getTime();
-    const gap = prev ? at - Date.parse(prev.at) : NaN;
+    const gap = prev ? at - Date.parse(prev.at) : Number.NaN;
     if (!prev || !Number.isFinite(gap) || gap < 0 || gap > HOLD_MS) {
       saveUsage(o.dir, { at: o.now.toISOString(), procs: baseline, learned });
       return undefined;

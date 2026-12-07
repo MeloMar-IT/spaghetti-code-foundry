@@ -126,6 +126,16 @@ describe("readableLine", () => {
   });
 });
 
+describe("readableLine and terminal codes", () => {
+  it("removes title and link codes, and keeps the words of a code that does not end", () => {
+    expect(readableLine("a\x1b]0;title\x07b")).toBe("ab");
+    expect(readableLine("\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\!")).toBe("link!");
+    // only the control characters go
+    expect(readableLine("a\x1b]0;open")).toBe("a]0;open");
+    expect(readableLine("a\x1b]0;open\x1b[1mbold")).toBe("a]0;openbold");
+  });
+});
+
 describe("maskKeyBlocks", () => {
   it("masks a whole key and keeps what stands around it", () => {
     expect(maskKeyBlocks(["a", `key: ${BEGIN}`, "QUJD", `${END} done`, "b"])).toEqual(["a", `key: ${KEY}`, KEY, `${KEY} done`, "b"]);

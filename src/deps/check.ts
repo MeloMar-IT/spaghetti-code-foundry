@@ -252,7 +252,7 @@ export function parseNpmAuditAll(text: string): AuditAll {
   for (const { entry, via, fix } of indirect) {
     const hits = direct.filter((a) => a.package === via);
     if (hits.length === 0) continue;
-    const worst = hits.reduce((a, b) => (rank[b.severity] > rank[a.severity] ? b : a));
+    const worst = hits.reduce((a, b) => (rank[b.severity] > rank[a.severity] ? b : a), hits[0]!);
     const key = `${entry}\u0000via ${via}`;
     if (found.has(key)) continue;
     found.set(key, { package: entry, severity: worst.severity, title: line(`depends on ${via}: ${worst.title}`), url: worst.url, fix: fix || hits.some((h) => h.fix) });

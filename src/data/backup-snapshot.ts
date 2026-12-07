@@ -14,6 +14,7 @@ import { cutTimeOf, runFolderOf } from "./cut.js";
 import { dataInventory, timeInRecord } from "./inventory.js";
 import type { ManifestSnapshot } from "./manifest.js";
 import type { Selection } from "./selection.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 export const RUNNING_REASON = "interrupted: it was still running when the backup was made";
 /** How often what changed is copied again. */
@@ -142,7 +143,7 @@ export async function snapshotData(o: SnapshotOptions): Promise<ManifestSnapshot
     if (!folder || path !== `${folder}/run.json` || (await dropped(folder))) continue;
     if (await markRunning(join(o.to, path))) running.push(folder.slice(folder.lastIndexOf("/") + 1));
   }
-  return { at: new Date(o.now).toISOString(), running: running.sort(), changed: changed.sort().slice(0, MAX_LISTED) };
+  return { at: new Date(o.now).toISOString(), running: running.sort(compareCodeUnits), changed: changed.sort(compareCodeUnits).slice(0, MAX_LISTED) };
 }
 
 async function endAtLine(file: string): Promise<void> {
