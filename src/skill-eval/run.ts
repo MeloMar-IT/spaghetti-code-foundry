@@ -6,7 +6,7 @@ import { setEvaluationLimits } from "../engine/eval-limits.js";
 import { tokenVarNames } from "../engine/isolation.js";
 import type { RunSummary } from "../engine/state.js";
 import { FlowSchema, type Flow } from "../flow/schema.js";
-import { FACTORY_HOME, setFactoryHome } from "../home.js";
+import { factoryHome, setFactoryHome } from "../home.js";
 import { Scheduler } from "../queue/scheduler.js";
 import { evaluateSkillRun, SkillExpectSchema } from "../skills/eval.js";
 import type { InstructionsScenario, InstructionsSuite } from "../skills/evaluation-instructions.js";
@@ -60,12 +60,12 @@ const SWITCHED = [
 ] as const;
 
 /**
- * Points the whole process at `dir` as its data folder: the four folder variables, the live `FACTORY_HOME`, no notifications, no failure
+ * Points the whole process at `dir` as its data folder: the four folder variables, the live `factoryHome()`, no notifications, no failure
  * model, and no server pass list. Returns the function that puts every value back exactly (a variable that was unset is deleted).
  */
 export function switchDataFolder(dir: string): () => void {
   const saved = SWITCHED.map((n) => [n, process.env[n]] as const);
-  const previous = FACTORY_HOME;
+  const previous = factoryHome();
   const locks = join(dir, "locks");
   mkdirSync(locks, { recursive: true });
   process.env.FACTORY_HOME = dir;

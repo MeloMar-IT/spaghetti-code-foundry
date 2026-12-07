@@ -15,7 +15,7 @@ export interface FakeKeygen {
   /** The pairs the fake made, in order. */
   pairs(): { privateKey: string; publicKey: string }[];
   /** Sets or clears FAKE_KEYGEN_FAIL. */
-  fail(mode?: "exit" | "private" | "public" | "no-private" | "no-public"): void;
+  fail(mode?: "exit" | "private" | "public" | "no-private" | "no-public" | "stuck"): void;
   remove(): void;
 }
 

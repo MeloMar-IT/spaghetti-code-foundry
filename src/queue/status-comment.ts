@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { RunSummary } from "../engine/state.js";
 import { errorLine } from "../errors.js";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../flow/load.js";
 import { sameBody, STATUS_MARKER, withGhEnv } from "../github.js";
 import { storeFor } from "../stories/store.js";
 import { issueRank, issueRecord } from "../issue-record.js";
@@ -199,7 +199,7 @@ export const MAX_FAILURES = 3;
 export const GH_TIMEOUT_MS = 15_000;
 
 /** The file that remembers which issues have a status comment (issue numbers only), across restarts. */
-export const statusFile = (): string => join(process.env.FACTORY_HOME ?? FACTORY_HOME, "status-comments.json");
+export const statusFile = (): string => join(process.env.FACTORY_HOME ?? factoryHome(), "status-comments.json");
 
 type FileData = Record<string, Record<string, number[]>>;
 interface Known { id?: string; body?: string; owners: string[] }

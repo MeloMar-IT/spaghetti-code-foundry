@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../flow/load.js";
 
 /**
  * What the analyst set for one step: a model, an effort, or both. `from` is what the flow itself said
@@ -19,7 +19,7 @@ export type Override = z.infer<typeof Override>;
 const Overrides = z.record(z.string(), z.record(z.string(), Override));
 export type Overrides = z.infer<typeof Overrides>;
 
-export const overridesPath = (home = process.env.FACTORY_HOME ?? FACTORY_HOME) => join(home, "analyst", "overrides.json");
+export const overridesPath = (home = process.env.FACTORY_HOME ?? factoryHome()) => join(home, "analyst", "overrides.json");
 
 /** The stored overrides; none when the file is missing or cannot be read, so a bad file never stops a run. */
 export function loadOverrides(path = overridesPath()): Overrides {

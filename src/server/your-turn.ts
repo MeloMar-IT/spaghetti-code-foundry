@@ -5,7 +5,7 @@ import { importPause } from "../data/import-pause.js";
 import { otherInstall, retiredState, retiredText } from "../data/install.js";
 import { dirname, join } from "node:path";
 import type { RunSummary } from "../engine/state.js";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../flow/load.js";
 import { monitorAlarm } from "../monitor/builtin.js";
 import { evidenceLines, readFindings } from "../monitor/findings.js";
 import { asksPerson, waitsForPerson } from "../monitor/fix.js";
@@ -36,7 +36,7 @@ const KEEP_MS = 30 * DAY;
 type Store = Record<string, { since: string; at: string; aside?: true }>;
 const ASIDE_KEEP_MS = 365 * DAY;
 
-const storeFile = () => join(process.env.FACTORY_HOME ?? FACTORY_HOME, "your-turn.json");
+const storeFile = () => join(process.env.FACTORY_HOME ?? factoryHome(), "your-turn.json");
 
 /** What was dismissed. A missing, broken or oddly shaped file reads as empty. */
 function readStore(): Store {
@@ -231,15 +231,15 @@ export function turnFor(ctx: ApiContext, now = new Date()) {
   }
 
   // An imported install waits for the owner (#1042): its monitor is paused too, which is no outage.
-  const imported = importPause(process.env.FACTORY_HOME ?? FACTORY_HOME);
+  const imported = importPause(process.env.FACTORY_HOME ?? factoryHome());
   if (imported) {
     const next = nextStep("import_paused", { title: "Import" }, { importedFrom: imported.host || undefined });
     sources.push({ key: "import|paused", next, since: imported.at || undefined, stamp: imported.at, dismissable: false });
   }
 
   // A retired install, or another install on the same repositories (#1044): the monitor is stopped on purpose.
-  const retired = retiredState(process.env.FACTORY_HOME ?? FACTORY_HOME);
-  const other = retired ? undefined : otherInstall(process.env.FACTORY_HOME ?? FACTORY_HOME);
+  const retired = retiredState(process.env.FACTORY_HOME ?? factoryHome());
+  const other = retired ? undefined : otherInstall(process.env.FACTORY_HOME ?? factoryHome());
   if (retired) {
     const next = nextStep("install_retired", { title: "This install" }, { retiredAs: retiredText(retired), keptUntil: retired.keepUntil.slice(0, 10) || undefined });
     sources.push({ key: "install|retired", next, since: retired.at || undefined, stamp: retired.at, dismissable: false });

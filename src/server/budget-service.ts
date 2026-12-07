@@ -1,5 +1,5 @@
 import { selfBuild } from "../engine/guards.js";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../flow/load.js";
 import { packageRepo } from "../monitor/builtin.js";
 import { refOf } from "../notices.js";
 import { spentFor, type RepoBudget } from "../reliability/budget.js";
@@ -34,13 +34,13 @@ export function budgetService(ctx: ApiContext, now: () => Date = () => new Date(
       if (!cached || at.getTime() - cached.at > BUDGET_CACHE_MS) cached = { at: at.getTime(), input: reliabilityInputFor(ctx, at) };
       const input = await cached.input.catch((e) => { cached = undefined; throw e; });
       const spent = spentFor(input, ctx.config().reliability, repo, ownRepoName(ctx));
-      const { budget, change } = settleBudget(budgetFile(process.env.FACTORY_HOME ?? FACTORY_HOME), repo, spent, at);
+      const { budget, change } = settleBudget(budgetFile(process.env.FACTORY_HOME ?? factoryHome()), repo, spent, at);
       if (change === "on" && budget.notice) {
         ctx.notices?.record([{ kind: "budget", title: "Foundry · error budget spent", text: budget.notice, ref: refOf(`budget|${repo.toLowerCase()}|${at.toISOString()}`) }]);
         ctx.diagLog?.(`[${repo}] ${budget.notice}`);
       }
       // A target far out of budget is urgent (#1035): the owner is told through every channel, once for each budget period.
-      const since = readBudgetFile(budgetFile(process.env.FACTORY_HOME ?? FACTORY_HOME)).repos[repo.toLowerCase()]?.since;
+      const since = readBudgetFile(budgetFile(process.env.FACTORY_HOME ?? factoryHome())).repos[repo.toLowerCase()]?.since;
       const alert = since ? budgetAlert(repo, since, budget.targets) : undefined;
       if (alert) void sendAlerts(ctx, [alert], at);
       return budget;

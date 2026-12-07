@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../flow/load.js";
 import { REPAIR_FAILED } from "./repair-state.js";
 import type { ShareDay } from "./test-times.js";
 
@@ -164,7 +164,7 @@ export const MAX_FINDINGS = 500;
 /** The limit for findings with a story or an owed story, which are not counted in MAX_FINDINGS. */
 export const MAX_STORY_FINDINGS = 1000;
 
-export const findingsFile = (): string => join(process.env.FACTORY_HOME ?? FACTORY_HOME, "monitor-findings.json");
+export const findingsFile = (): string => join(process.env.FACTORY_HOME ?? factoryHome(), "monitor-findings.json");
 
 export interface Merged {
   findings: Finding[];
