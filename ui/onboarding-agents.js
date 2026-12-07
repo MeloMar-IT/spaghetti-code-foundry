@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { confirmDialog, h, mount, table, toast } from "./dom.js";
+import { confirmDialog, h, mount, showUnexpected, table, toast } from "./dom.js";
 import {
   API_KEY_NOTE, ASK_ADMIN, BUSY_OPTIONS, CONFLICT, HAVE_OPTIONS, PLAN_OPTIONS, QUESTIONS, SHARE_OPTIONS, TOOL_NAMES,
   changeSteps, draftFrom, explainAnswer, keptText, requestOf, settingRows, stepsFor, summaryRows, toolsOf,
@@ -81,7 +81,7 @@ export async function renderOnboardingAgents(box, { a = api, admin = false, read
   const next = () => {
     if (at + 1 >= chain.length) {
       emit(chain[at]); // the last answer is kept even when the save fails
-      save();
+      save().catch(showUnexpected);
     } else {
       at++;
       draw();
@@ -193,7 +193,7 @@ export async function renderOnboardingAgents(box, { a = api, admin = false, read
       mode = "summary";
       notice = "";
       draw();
-      refreshReport();
+      refreshReport().catch(showUnexpected);
     } catch (e) {
       if (gone) return;
       if (e?.status === 409) {
@@ -239,7 +239,7 @@ export async function renderOnboardingAgents(box, { a = api, admin = false, read
   const replaceKept = async () => {
     const kept = view?.kept ?? [];
     const ok = await ask({ title: "Replace the settings an admin set by hand?", text: `${keptText(kept)} Your answers will replace them.`, confirm: "Replace them", danger: false });
-    if (ok && !gone) save(kept);
+    if (ok && !gone) save(kept).catch(showUnexpected);
   };
 
   const summary = () => {
@@ -316,7 +316,7 @@ export async function renderOnboardingAgents(box, { a = api, admin = false, read
       draft = copyDraft(resume.draft);
       mode = "summary";
       draw();
-      refreshReport();
+      refreshReport().catch(showUnexpected);
     } else if (resume?.draft) {
       // an unfinished draft of this account wins over the answers saved earlier
       draft = { ...draft, ...resume.draft, plans: { ...resume.draft.plans } };
@@ -327,7 +327,7 @@ export async function renderOnboardingAgents(box, { a = api, admin = false, read
     } else if (view.answers) {
       mode = "summary";
       draw();
-      refreshReport();
+      refreshReport().catch(showUnexpected);
     } else startChain(stepsFor(draft));
   }
 

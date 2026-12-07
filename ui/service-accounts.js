@@ -1,6 +1,6 @@
 import { api } from "./api.js";
 import { errorText } from "./auth.js";
-import { confirmDialog, h, modal, mount, showError, timeAgo, toast } from "./dom.js";
+import { confirmDialog, h, modal, mount, showError, showUnexpected, timeAgo, toast } from "./dom.js";
 import { statusPill } from "./icons.js";
 import { table } from "./kit/display.js";
 import { emptyState } from "./states.js";
@@ -170,13 +170,13 @@ export async function renderServiceAccounts(box, { readOnly = false, clipboard =
       { key: "actsFor", label: "Acts for", cell: actsForCell },
       { key: "scope", label: "Scope", cell: scopeCell },
       ...(readOnly ? [] : [{ key: "actions", label: "Actions", cell: (a) => h("div", { class: "row" },
-        h("button", { onClick: async () => { await formDialog({ account: a, grantable, classes, people, clipboard: clipboard() }); load(); } }, "Edit scope"),
+        h("button", { onClick: async () => { await formDialog({ account: a, grantable, classes, people, clipboard: clipboard() }); load().catch(showUnexpected); } }, "Edit scope"),
         h("button", { onClick: () => run(() => api.rotateServiceToken(a.id), "New service token") }, "Rotate"),
-        h("button", { disabled: a.token === "revoked", onClick: async () => { if (await confirmDialog({ title: `Revoke the token of ${a.name}?`, text: "The token stops working at once. Rotate gives a new one.", confirm: "Revoke" })) run(() => api.revokeServiceToken(a.id), "Token revoked"); } }, "Revoke"),
-        h("button", { class: "danger", onClick: async () => { if (await confirmDialog({ title: `Delete ${a.name}?`, text: "The account and its token are removed. Its runs are kept. This cannot be undone." })) run(() => api.deleteUser(a.id), `${a.name} was deleted`); } }, "Delete")) }]),
+        h("button", { disabled: a.token === "revoked", onClick: async () => { if (await confirmDialog({ title: `Revoke the token of ${a.name}?`, text: "The token stops working at once. Rotate gives a new one.", confirm: "Revoke" })) run(() => api.revokeServiceToken(a.id), "Token revoked").catch(showUnexpected); } }, "Revoke"),
+        h("button", { class: "danger", onClick: async () => { if (await confirmDialog({ title: `Delete ${a.name}?`, text: "The account and its token are removed. Its runs are kept. This cannot be undone." })) run(() => api.deleteUser(a.id), `${a.name} was deleted`).catch(showUnexpected); } }, "Delete")) }]),
     ];
     return draw([
-      readOnly ? null : h("div", { class: "row" }, h("button", { class: "primary", onClick: async () => { await formDialog({ grantable, classes, people, clipboard: clipboard() }); load(); } }, "+ Add service account")),
+      readOnly ? null : h("div", { class: "row" }, h("button", { class: "primary", onClick: async () => { await formDialog({ grantable, classes, people, clipboard: clipboard() }); load().catch(showUnexpected); } }, "+ Add service account")),
       accounts.length === 0 ? emptyState("No service accounts yet.") : table({ caption: "Service accounts", hideCaption: true, columns, rows: accounts, class: "table-box" }),
     ]);
   };

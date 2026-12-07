@@ -1,5 +1,5 @@
 import YAML from "/vendor/yaml/index.js";
-import { confirmDialog, debounce, h, modal, mount, toast } from "./dom.js";
+import { confirmDialog, debounce, h, modal, mount, showUnexpected, toast } from "./dom.js";
 import { cleanFlow, editable, renderEditor } from "./editor.js";
 import { editorState, overviewStartsOpen, overviewStoreFor } from "./flow-state.js";
 import { renderHeader, renderNavigator } from "./flow-shell.js";
@@ -224,7 +224,7 @@ export function createFlowPage({ main, sidebar, state, api, onNavigate, storage 
     drawPromotion();
     drawBody();
     drawGraph();
-    validate();
+    validate().catch(showUnexpected);
   }
 
   /** Reads the choice of the current width (wide or narrow) when the width changed since the last time. */

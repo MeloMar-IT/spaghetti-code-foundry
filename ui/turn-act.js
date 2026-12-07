@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { aiProps, h, modal, mount, toast } from "./dom.js";
+import { aiProps, h, modal, mount, showUnexpected, toast } from "./dom.js";
 
 // The buttons and panels of Your turn that answer, approve, reject or retry an item. Every action is a normal
 // comment on the issue (the server posts it); the panels only collect the text.
@@ -66,7 +66,7 @@ export function openTurnItem(item, onAct) {
       return;
     }
     modal(label, (close) => build(detail, close));
-  })();
+  })().catch(showUnexpected);
   return true;
 }
 
@@ -121,7 +121,7 @@ export function questionsPanel(item, detail, { onAct, close }) {
         // Nothing is filled in for the user: every question needs its own answer (or a press on "Use recommendation").
         const answers = boxes.map(({ q, box }) => ({ n: q.n, text: String(box.value ?? "").trim() }));
         if (answers.some((a) => !a.text)) return toast(boxes.length > 1 ? "Answer every question" : "Write an answer", "error");
-        send({ key: item.key, action: "answer", stamp: detail.stamp, digest: detail.digest, answers: answers.map((a) => (a.n === undefined ? { text: a.text } : a)) });
+        send({ key: item.key, action: "answer", stamp: detail.stamp, digest: detail.digest, answers: answers.map((a) => (a.n === undefined ? { text: a.text } : a)) }).catch(showUnexpected);
       },
     }, "Post answers");
     const back = h("button", { onClick: show }, "Back");
@@ -202,7 +202,7 @@ export function proposalPanel(item, detail, { onAct, close }) {
     onClick: () => {
       const text = String(notes.value ?? "").trim();
       if (!text) return toast("Say what to change", "error");
-      send({ key: item.key, action: "reject", stamp: detail.stamp, digest: detail.digest, text });
+      send({ key: item.key, action: "reject", stamp: detail.stamp, digest: detail.digest, text }).catch(showUnexpected);
     },
   }, "Reject");
   const cancel = h("button", { onClick: () => close() }, "Cancel");
@@ -226,7 +226,7 @@ export function hintPanel(item, { onAct, close }) {
     onClick: () => {
       const text = String(hint.value ?? "").trim();
       if (!text) return toast("Write the hint", "error");
-      send({ key: item.key, action: "retry_hint", text, ...(item.stamp === undefined ? {} : { stamp: item.stamp }) });
+      send({ key: item.key, action: "retry_hint", text, ...(item.stamp === undefined ? {} : { stamp: item.stamp }) }).catch(showUnexpected);
     },
   }, "Retry");
   const cancel = h("button", { onClick: () => close() }, "Cancel");

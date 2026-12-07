@@ -410,10 +410,30 @@ export function forbiddenIn(text) {
   return FORBIDDEN.flatMap((re) => { const m = re.exec(s); return m ? [m[0]] : []; });
 }
 
+/** A markdown link becomes its text. Written as a scan: a pattern for this slows down badly on many "[". */
+function dropLinks(s) {
+  let out = "";
+  let from = 0;
+  for (;;) {
+    const open = s.indexOf("[", from);
+    const close = open < 0 ? -1 : s.indexOf("]", open + 1);
+    if (close < 0) break;
+    if (s[close + 1] !== "(") { // no "[" before this "]" can start a link
+      out += s.slice(from, close + 1);
+      from = close + 1;
+      continue;
+    }
+    const end = s.indexOf(")", close + 2);
+    if (end < 0) break;
+    out += s.slice(from, open) + s.slice(open + 1, close);
+    from = end + 1;
+  }
+  return out + s.slice(from);
+}
+
 /** User content made plain: no #numbers, links or markdown; one line; cut at `max` characters with "…". */
 export function plainText(s, max = 140) {
-  const t = String(s ?? "")
-    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+  const t = dropLinks(String(s ?? ""))
     .replace(/https?:\/\/\S+/g, "")
     .replace(/#\d+/g, "")
     .replace(/^[^\S\r\n\u2028\u2029]*(#+\s+|[-*+]\s+|\d+[.)]\s+|>\s+)/gm, "")
