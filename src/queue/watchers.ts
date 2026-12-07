@@ -29,6 +29,8 @@ import { skillGapReady } from "../skills/gap-issues.js";
 import type { RepoBudget } from "../reliability/budget.js";
 import type { Scheduler } from "./scheduler.js";
 import { StatusComments, statusFile } from "./status-comment.js";
+import { ensureInstall } from "../data/install.js";
+import { FACTORY_HOME } from "../flow/load.js";
 import { Watcher, type WatcherStatus } from "./watcher.js";
 
 export interface WatcherManagerOptions {
@@ -52,6 +54,10 @@ export interface WatcherManagerOptions {
   beforeSync?: () => void;
   /** While true, sync() starts nothing (no watcher, no monitor): the server confirms its own start first. */
   held?: () => boolean;
+  /** While true, sync() stops every watcher and the monitor: the install is retired, or another one was seen (#1044). */
+  stopped?: () => boolean;
+  /** Asked before a watcher's check of a GitHub repository; true: another install works on it, do not check. */
+  otherInstall?: (repo: string) => Promise<boolean>;
   /** The GitHub sign-in of a stored repository (tests replace it). */
   ghIdentity?: (repoId: string) => RepoGhIdentity;
   /** The error budget of a repository (#1032); without it, or without an answer, the normal order holds. */
@@ -117,7 +123,10 @@ export class WatcherManager {
     const repo = cfg.github_repo;
     let b = this.boards.get(key);
     if (!b) {
-      b = new StatusComments(repo, (m) => this.o.log(`[${repo}] ${m}`), key === repo ? { file: statusFile(), publicUrl: () => this.o.config().server.public_url } : { file: statusFile(), key, gh: this.identityOf(cfg), publicUrl: () => this.o.config().server.public_url });
+      // a local project's comments live in its story files: no install id there
+      const installId = isLocalRepoName(repo) ? undefined : () => ensureInstall(process.env.FACTORY_HOME ?? FACTORY_HOME)?.id;
+      const shared = { file: statusFile(), publicUrl: () => this.o.config().server.public_url, installId };
+      b = new StatusComments(repo, (m) => this.o.log(`[${repo}] ${m}`), key === repo ? shared : { ...shared, key, gh: this.identityOf(cfg) });
       this.boards.set(key, b);
     }
     return b;
@@ -139,6 +148,11 @@ export class WatcherManager {
 
   sync() {
     this.o.beforeSync?.();
+    if (this.o.stopped?.()) {
+      this.stopAll();
+      this.drained = []; // stopped on purpose: they track nothing, and none of them is late
+      return;
+    }
     if (this.o.held?.()) return;
     const wanted = new Map(this.o.config().watchers.filter((w) => w.enabled && w.source !== "monitor").map((w) => [w.id, w]));
     // While the server waits to restart, or holds back a new version's start, the running watchers go on (removed or
@@ -160,6 +174,7 @@ export class WatcherManager {
         areaWait: this.o.areaWait,
         log: this.o.log,
         statusComments: this.board(cfg, board),
+        otherInstall: this.o.otherInstall && !isLocalRepoName(cfg.github_repo) ? () => this.o.otherInstall!(cfg.github_repo) : undefined,
         publicUrl: () => this.o.config().server.public_url,
         watchers: () => this.o.config().watchers,
         hotfixToMain: () => this.o.config().hotfix_to_main,

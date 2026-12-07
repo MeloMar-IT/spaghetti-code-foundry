@@ -134,8 +134,9 @@ export function importPausedNotice({ readOnly = false } = {}) {
     const startNow = async (button, override) => {
       button.disabled = true;
       try {
-        await api.confirmImport(override);
-        mount(box, h("p", { class: "status ok", role: "status" }, "Watchers, schedules and queued runs have started."));
+        const r = await api.confirmImport(override);
+        mount(box, [h("p", { class: "status ok", role: "status" }, "Watchers, schedules and queued runs have started."),
+          r?.handover ? h("p", { class: "flush" }, "Now retire the old computer: save the hand-over file from the card below and run ", h("code", {}, "scf admin retire --data @handover.json"), " there.") : null].filter(Boolean));
       } catch (e) {
         button.disabled = false;
         // a required item of the redo list is missing: say which, and let the owner start anyway

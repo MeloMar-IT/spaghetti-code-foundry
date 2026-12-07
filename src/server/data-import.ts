@@ -6,6 +6,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { auditAction } from "../auth/audit.js";
 import { confirmImport, importPause } from "../data/import-pause.js";
+import { takeOver, type Handover } from "../data/install.js";
 import { missingAfterImport } from "../data/machine-check.js";
 import { thisMachine } from "../data/machine.js";
 import { HttpError, readOptionalJson, send } from "./http.js";
@@ -32,10 +33,17 @@ export async function importRoute(ctx: ApiContext, req: IncomingMessage, res: Se
   // another confirmation may have come first while this computer was checked
   const pause = importPause(home);
   if (!pause) throw nothing();
+  // before the pause ends: what the old install wrote until now must not pause the watchers that start
+  let handover: Handover | undefined;
+  try {
+    handover = takeOver(home);
+  } catch {
+    ctx.diagLog?.("! the hand-over file could not be written");
+  }
   confirmImport(home);
   const overridden = names.length ? ` (overridden, missing: ${names.join(", ")})` : "";
   auditAction(ctx.diagLog, user.id, "data-import-confirm", "data", `watchers and schedules started after the import from ${pause.host || "another computer"}${overridden}`.slice(0, 500));
   ctx.importConfirmed?.();
-  send(res, 200, { confirmed: true });
+  send(res, 200, { confirmed: true, ...(handover ? { handover } : {}) });
   return true;
 }

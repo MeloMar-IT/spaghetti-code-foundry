@@ -47,6 +47,8 @@ import { withSignal } from "./release/git.js";
 import { reportDockerApi } from "./test-env-report.js";
 import { configureTelemetry, exitAfterTelemetry } from "./telemetry/telemetry.js";
 import { isImportPaused } from "./data/import-pause.js";
+import { ensureInstall, retiredCommand } from "./data/install.js";
+import { StatusComments } from "./queue/status-comment.js";
 import { dataHomePending, dropEmptyHomeVars, prepareDataHome, watchDataHome } from "./home.js";
 
 const usage = () => `Spaghetti Code Foundry (scf) — run custom flows of headless Claude Code + shell steps
@@ -381,6 +383,14 @@ async function main(argv: string[]): Promise<number> {
     }
   }
 
+  // A retired install (#1044) starts no run and watches nothing; its helpers say so and end.
+  const retired = retiredCommand(FACTORY_HOME, cmd, arg);
+  if (retired && "refuse" in retired) throw new Error(retired.refuse);
+  if (retired) {
+    process.stdout.write(`${retired.skip}\n`);
+    return 0;
+  }
+
   switch (cmd) {
     case "data": {
       if (arg === "import") {
@@ -565,7 +575,8 @@ async function main(argv: string[]): Promise<number> {
       configureTelemetry(config, { log });
       const runsDir = resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs"));
       const scheduler = new Scheduler({ runsDir, config: () => config });
-      const watcher = new Watcher(cfg, { scheduler, runsDir, repo, dailyBudget: () => config.daily_budget_usd, publicUrl: () => config.server.public_url, log });
+      const statusComments = new StatusComments(cfg.github_repo, (m) => log(`[${cfg.id}] ${m}`), { publicUrl: () => config.server.public_url, installId: () => ensureInstall(FACTORY_HOME)?.id });
+      const watcher = new Watcher(cfg, { scheduler, runsDir, repo, dailyBudget: () => config.daily_budget_usd, publicUrl: () => config.server.public_url, log, statusComments });
       if (values.once) {
         await watcher.tick();
         if (watcher.status.lastError) throw new Error(watcher.status.lastError);

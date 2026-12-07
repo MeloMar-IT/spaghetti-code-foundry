@@ -50,12 +50,21 @@ export interface ManifestDrain {
   stopped: string[];
 }
 
+/** A scheduled backup (#1045) is made without a drain, from a copy of the files. */
+export interface ManifestSnapshot {
+  at: string;
+  /** Runs that were going on: their records in the bundle are marked as interrupted. */
+  running: string[];
+  /** Files that were still changing when the copy ended: they hold what was there at the last copy. */
+  changed: string[];
+}
+
 export interface Manifest {
   format: 1;
   createdAt: string;
   foundry: { version: string | null; commit: string | null };
-  /** `home` and `runsDir` are absent in a bundle written before #1042. */
-  source: { host: string; dataFolder: string; home?: string; runsDir?: string };
+  /** `home` and `runsDir` are absent in a bundle written before #1042, `install` (the id of the install) before #1044. */
+  source: { host: string; dataFolder: string; home?: string; runsDir?: string; install?: string };
   selection: Selection;
   items: { id: string; schema: number; group: TakenGroup; count: number; bytes: number }[];
   groups: Record<TakenGroup, { count: number; bytes: number }>;
@@ -67,6 +76,8 @@ export interface Manifest {
   /** Absent in a bundle written before #1096. */
   history?: Record<HistoryType, HistoryCut>;
   drain?: ManifestDrain;
+  /** Only in a scheduled backup (#1045). */
+  snapshot?: ManifestSnapshot;
   /** What the new computer needs that the bundle cannot carry (#1043). Read it with `parseRedo`. */
   redo?: RedoEntry[];
 }
@@ -82,6 +93,7 @@ export function buildManifest(i: {
   leftOut: LeftOut[];
   history?: Manifest["history"];
   drain?: ManifestDrain;
+  snapshot?: ManifestSnapshot;
   encrypted?: boolean;
   redo?: RedoEntry[];
 }): Manifest {
@@ -109,6 +121,7 @@ export function buildManifest(i: {
     leftOut: i.leftOut,
     ...(i.history ? { history: i.history } : {}),
     ...(i.drain ? { drain: i.drain } : {}),
+    ...(i.snapshot ? { snapshot: i.snapshot } : {}),
     ...(i.redo ? { redo: i.redo } : {}),
   };
 }
@@ -141,6 +154,8 @@ export function parseManifest(value: unknown): Manifest {
   if (d !== undefined && !(isObject(d) && typeof d.server === "boolean" && typeof d.drained === "boolean" && typeof d.at === "string" && ids(d.finished) && ids(d.stopped))) {
     throw new Error('"drain" is not valid');
   }
+  const n = value.snapshot;
+  if (n !== undefined && !(isObject(n) && typeof n.at === "string" && ids(n.running) && ids(n.changed))) throw new Error('"snapshot" is not valid');
   return { ...(value as unknown as Manifest), selection: parseSelection(value.selection) };
 }
 

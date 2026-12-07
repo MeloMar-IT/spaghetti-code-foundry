@@ -18,6 +18,7 @@ import { CryptError, decryptStream, MAGIC } from "./crypt.js";
 import { serverOfHome } from "./export-hold-client.js";
 import { rewriteJsonPaths } from "./home-move.js";
 import { writeImportPause } from "./import-pause.js";
+import { ensureInstall, isInstallId } from "./install.js";
 import { mapPath, plainPath, type PathContext } from "./import-paths.js";
 import { PathReport, rewriteConfigText, rewriteQueue, rewriteRepos, rewriteRepoWatchers, rewriteRun, runJsonFolder, type PathChange, type Unmapped } from "./import-rewrite.js";
 import { checkBundle, DATA_PREFIX, MANIFEST_NAME, parseManifest, printable, type Manifest } from "./manifest.js";
@@ -421,6 +422,8 @@ export async function importBundle(o: ImportOptions): Promise<ImportPlan> {
     if (o.dryRun) return plan;
 
     writeRedoList(staging, redo ?? listFromData(staging));
+    // a new id of its own, and the one it takes over from (#1044)
+    if (isInstallId(manifest.source.install)) ensureInstall(staging, { id: manifest.source.install, name: plan.bundle.host });
 
     writeImportPause(staging, { at: new Date(now).toISOString(), host: plan.bundle.host, version: plan.bundle.version, todo });
     await o.beforeSwitch?.(staging);
@@ -471,7 +474,7 @@ function switchTo(staging: string, home: string, was: ImportPlan["target"]["stat
 
 function todoOf(m: Manifest, taken: ReadonlySet<string>, report: PathReport, keptAs: string | undefined): string[] {
   const todo = [
-    "Stop the Foundry on the old computer, so that two installs never work on the same repositories.",
+    "Stop the Foundry on the old computer, so that two installs never work on the same repositories. After you confirm here, retire it: `scf admin retire` on the old computer.",
     "Start the server and confirm the import (Your turn, or `scf admin import-confirm`). Until then watchers, schedules and queued runs wait.",
     ...REDO.map((r) => `${r}.`),
     "Check what this computer still needs: `scf doctor --new-machine`. The watchers do not start while a required item is missing.",
@@ -486,6 +489,11 @@ function todoOf(m: Manifest, taken: ReadonlySet<string>, report: PathReport, kep
   if ([...taken].some((p) => /(^|\/)runs(-archive)?\/[^/]+\/workspace\//.test(p))) todo.push("Run workspaces came along: link them to their repository with `git worktree repair` before you resume such a run.");
   if (report.unmapped.length) todo.push("Some paths could not be mapped: add those again, or import again with --map old=new.");
   for (const line of report.check) todo.push(`Check by hand: ${line}.`);
+  const running = m.snapshot?.running ?? [];
+  if (running.length) {
+    const more = running.length > 10 ? ` and ${running.length - 10} more` : "";
+    todo.push(`These runs were still going on when the backup was made; they are marked as interrupted: ${running.slice(0, 10).map(shown).join(", ")}${more}.`);
+  }
   if (keptAs) todo.push(`The data that was here is kept as ${keptAs}: delete it when everything works.`);
   return todo;
 }

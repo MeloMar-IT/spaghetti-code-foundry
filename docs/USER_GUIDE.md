@@ -1077,6 +1077,7 @@ You can ask Claude Code or Codex to make a change while you watch. The same chan
 - **Since you last looked, Problems and Metrics (Admin view):** below Your turn. **Problems** lists the problems of the Foundry that Your turn does not already show. **Metrics** is closed until you open it; **All metrics** goes to the Dashboard (**Administration → Dashboard**).
 - **GitHub CI (Admin view):** above Version, a block **GitHub CI** shows a red mark for every GitHub repository that has a red workflow on its develop or main branch. A failed release workflow on main counts like any other workflow. Each line names the repository (a link to its page), the workflow, the branch, since when it fails and, when there is one, the bug-fix change. It shows what the Foundry last read (every 15 minutes at most); the page never asks GitHub. When nothing is red the block is not shown. Users do not see it.
 - **Version (Admin view):** below Problems, a block **Version** shows the running version and what the self-update does, read-only. Its lines: **Running** (the short commit, its date and the package version); **Last update** ("Updated from 149719b to 3800cec on 27 Nov, 23:15", or "No update was installed yet"); whether main has a newer commit ("A newer version is waiting: 9581b4d (28 Nov, 12:49)" or "This is the newest version"); and, while an update is in progress, its stage: "Being built and tested since 12:54" (with the test files done, when known), "Tested; installed when the active runs are done" (with the runs it waits for, linked), "Tests failed (try 1 of 3); next try at 14:20", or "Restarting". With self-update off or unable to update, the block gives the reason in plain words. It shows no paths or secrets, and it refreshes with the page. Users do not see it. with nothing yet, Today says "Nothing here yet. Start work to begin." and offers **Start work** and **My repositories**. **+ New change** in the top bar does the same as **Start work**.
+- **Backups (Admin view):** when a backup folder is set, a block **Backups** above Version says when the last backup and the last restore drill were and whether they passed, with the reason when they did not. See [Scheduled backups and the restore drill](#scheduled-backups-and-the-restore-drill).
 - **Users** see only their own work: no cost, model, health or other accounts.
 
 Today asks again every 30 seconds; Your turn on the admin page every 5 seconds.
@@ -1755,7 +1756,8 @@ in a service account's scope).
 - `kind` — `turn` (a Your turn item is new or changed; the text is the one the Mac shows for that item),
   `done` (a run succeeded; only when "Also notify when a run succeeds" is on), `summary` (the daily summary) or
   `budget` (a repository's error budget is spent; see "The error budget changes what is built first") or
-  `alert` (an urgent reliability alert; see "The weekly reliability report and urgent alerts").
+  `alert` (an urgent reliability alert; see "The weekly reliability report and urgent alerts") or
+  `watch` (a run an administrator watches in Ask Foundry ended; see "Watch it").
   `key` is the item's opaque key, as `GET /api/your-turn/mine` shows it.
 - `link` — the public address (**Public address** in Settings, see Network) when it is set, otherwise
   this Mac's address.
@@ -2254,6 +2256,8 @@ Every status in the app has a **?** that shows the two sentences from this table
 | waiting for you — two fixes did not work | The monitor made two bug stories for this problem and it is still there, so it makes no third. Press Try again to let it try once more, or mute the finding, on the Watchers page. |
 | waiting for you — tests changed this computer | Tests of this repository changed the home folder or the Keychain in three runs in a row. Make the tests use a temporary home folder and a fake Keychain; a run that changes nothing removes the item. |
 | waiting for you — confirm the import | A bundle of another computer was imported. Watchers, schedules and queued runs wait until an administrator confirms, so that two Foundries never work on the same repositories. |
+| retired — the work moved to another computer | This install was retired: watchers, schedules, queued runs and helpers do not run and the data is read-only. An administrator can make it active again. |
+| waiting for you — another Foundry is at work | A recent status comment on a watched repository was written by another install. The watchers wait until an administrator has stopped one of the two, so that two Foundries never work on the same repositories. |
 | waiting for you — approve a change | The monitor found a problem it does not fix alone. Read the change it would make, then press Approve to make the bug story, or mute the finding on the Watchers page. Without `monitor.report_to` the item says what to set instead. |
 | watcher silent | The watcher has not finished a check for a long time, so its issues do not move. Press Check now on the Watchers page. |
 | closed on GitHub, run still busy | The issue was closed on GitHub, but its run is still working and nothing was changed. Cancel the run on its page if the work is no longer wanted. |
@@ -4177,7 +4181,7 @@ or is wrong with its bug stories, and lists the findings and the mutes (see
 The monitor also notices serious faults in the Foundry and writes each one down as an **incident**, so
 none is forgotten. Each check reads the sources again. An incident is recorded once, when its
 condition holds, and a later check that sees the same fault again does not add a second record. Two
-separate faults of the same kind make two records. The six kinds:
+separate faults of the same kind make two records. The seven kinds:
 
 | Kind | Recorded when | Ends when |
 |---|---|---|
@@ -4187,6 +4191,7 @@ separate faults of the same kind make two records. The six kinds:
 | `failed-runs` | three runs in a row of one repository fail | a run of that repository succeeds |
 | `watchdog-restart` | the watchdog restarts the server | at once: the record has its end time from the start |
 | `budget` | a repository's reliability target has used its error budget (see "The error budget changes what is built first") | the budget is back |
+| `restore-drill` | the weekly restore drill of the backups fails (see [Scheduled backups and the restore drill](#scheduled-backups-and-the-restore-drill)) | a later drill passes |
 
 Cancelled, stopped and interrupted runs neither count as failures nor end a streak. A record has a
 kind, the repository (or none for the Foundry itself), the start time, the end time once known, a
@@ -5304,9 +5309,9 @@ flowchart LR
     `.claude-factory/config.yaml`. The check does not depend on the test runner. `issue-code-daily`
     says in one line that it has no flow check.
   - **Quick tests** (`quick_test_cmd`): the tests inside a story, in every fix loop, in the
-    re-tests of fixed tests and before the merge (`pretest_tests`). For example only the tests the
-    change touches (`npx vitest run --changed --passWithNoTests`). Empty or `off` uses the full
-    `test_cmd`. When the quick command cannot run, the full suite runs instead, and the log says so.
+    re-tests of fixed tests and before the merge (`pretest_tests`). The default in `issue-gitflow`
+    is `auto`: only the tests the change affects (see **Only the affected tests** below). Or type a
+    faster command of your own. Empty or `off` uses the full `test_cmd`. When the quick command cannot run, the full suite runs instead, and the log says so.
     Before the merge with `develop` (`test_develop` not yet run in the run), a full test run that an
     agent starts itself is swapped for the quick command too (see **Tests an agent starts itself**
     below).
@@ -5321,6 +5326,39 @@ flowchart LR
     (the default) or `off` means none. `auto` finds no command from the project files: it uses only
     a `slow_test_cmd` pinned in `.claude-factory/config.yaml`. A failure blocks the release like a
     failed test.
+- **Only the affected tests (`quick_test_cmd: auto`, #1000).** Before the merge with `develop`, a
+  step runs only the tests that the change affects. The change is everything since the story left
+  `develop`, committed or not.
+  - **Runners.** vitest uses its own `related` rules and jest uses `--findRelatedTests`. pytest uses
+    a map from each test file to the files it imports. Gradle runs its full command, because its own
+    up-to-date checks skip test tasks with no change. Every other test command (Maven, Go, a script
+    and so on) runs in full, and the step says so in one line.
+  - **Always included:** new and changed test files, and every test file that failed earlier in this
+    run.
+  - **The full suite runs when in doubt:** a change to a lock file, `package.json` or another project
+    setup file, the test configuration, a test setup or helper file (anything in a test folder that
+    is not a test), or more than 20% of the files; a removed code file; a file that is not code and
+    that no rule covers; coverage turned on; no test linked to the change; or a selection that cannot
+    run. Documentation files (`.md`, `.rst`, `.adoc`) need no rule.
+  - **Files that are not code** get a map in the repository's `.claude-factory/config.yaml`:
+
+    ```yaml
+    affected_tests:
+      map:
+        - files: [flows/*.yaml]            # changed files
+          tests: [tests/flow*.test.ts]     # the tests to run for them
+        - files: [tools/*]
+          tests: ["tests/{name}*.test.ts"] # {name}: the changed file's name without its ending
+          mentions: true                   # also every test that names the file
+        - files: [website/**]
+          tests: []                        # no test reads these
+    ```
+
+    `affected_tests: { enabled: false }` turns the selection off for the repository.
+  - **What you see.** The step prints how many test files it picked and why, and records the choice
+    in `affected-tests.json` in the run folder, which is part of the run's evidence.
+  - The full suite still runs on the merge with `develop` (`test_develop`), and nothing is pushed to
+    `develop` without it.
 - **The merge is tested ahead of its turn.** A finished story tests its merge with `develop` before
   it takes its turn at `develop` (steps `pretest_merge` and `pretest_tests`), with the quick tests,
   so several stories test side by side. `test_develop` then runs the full suite on that merge. If
@@ -5433,7 +5471,9 @@ flowchart LR
   command `quick_test_cmd` instead, in the project folder, with no wait for a test slot. The gate
   prints one `test gate:` line naming the quick command and saying that the full suite runs once on
   the merged `develop` (`test_develop`). The exit code of the quick command is the agent's exit code.
-  A quick command that exits 126 or 127 falls back to the full run. The full run stays as it was,
+  A quick command that exits 126 or 127 falls back to the full run. With `quick_test_cmd: auto` the
+  gate picks the affected tests the same way as the test steps, and keeps the full run when it cannot.
+  The full run stays as it was,
   with one `test gate:` line giving the reason, when:
   - no `quick_test_cmd` is set;
   - the step is `fix_develop`, `resolve_back` or `fix_back`, or `test_develop` has already run in this
@@ -6901,7 +6941,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/search` | yes | yes | summary | find runs, repositories, refinement sessions and flows by text or id (a user: their own and the flows they can start; an admin: all accounts and the board's issues) |
 | `GET /api/since` | yes | no | summary | what changed since a time |
 | `GET /api/feed` | yes | yes | summary | what changed since `since` (the `seq` of your last answer): `{ seq, changes: [{ kind, id, at }] }` with the kinds `turn` (a Your turn item), `run`, `repo` and `change` (a change request), never any detail; `wait` (0 to 30 seconds) holds the call until a change you may read is recorded; `reset: true` when `since` is missing or older than what is kept (changes younger than 24 hours and the newest 10,000 are kept, within a hard cap of 20,000); only what you may read, and a service account only the kinds whose read route is in its scope; read the details through their own routes |
-| `GET /api/notices` | yes | no | inbox | the notices the Mac shows, for programs: `{ seq, notices: [{ seq, kind, at, title, text, key, runId, link }] }` after `since` (the `seq` of your last answer); one notice per Your turn item (`turn`), per run that succeeded (`done`, when success notices are on) per daily summary (`summary`) and each time a repository's error budget is spent (`budget`), with the text the Mac shows and a link that uses the public address when it is set; `wait` (0 to 30 seconds) holds the call until a notice is recorded; `reset: true` when `since` is missing or older than what is kept (7 days); known secret values are redacted; admin only, or a service account whose scope has `GET notices` or `class:inbox`; refused (403) to a service account while a repository is closed to service accounts |
+| `GET /api/notices` | yes | no | inbox | the notices the Mac shows, for programs: `{ seq, notices: [{ seq, kind, at, title, text, key, runId, link }] }` after `since` (the `seq` of your last answer); one notice per Your turn item (`turn`), per run that succeeded (`done`, when success notices are on) per daily summary (`summary`), each time a repository's error budget is spent (`budget`) and when a run an administrator watches in Ask Foundry ends (`watch`), with the text the Mac shows and a link that uses the public address when it is set; `wait` (0 to 30 seconds) holds the call until a notice is recorded; `reset: true` when `since` is missing or older than what is kept (7 days); known secret values are redacted; admin only, or a service account whose scope has `GET notices` or `class:inbox`; refused (403) to a service account while a repository is closed to service accounts |
 | `GET /api/your-turn` | yes | no | inbox | what waits for you |
 | `POST /api/your-turn/dismiss` | yes | no | inbox | dismiss an item |
 | `POST /api/your-turn/restore` | yes | no | inbox | restore dismissed items; with `{ "key": "…" }` only that item |
@@ -6981,6 +7021,10 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/admin/data/selection` | yes | no | admin | the saved choice of what a move or backup takes along (or the defaults), and the count and size of every option; no paths and no file contents |
 | `PUT /api/admin/data/selection` | yes | no | admin | save the choice of what a move or backup takes along (`{ selection }`; unknown keys are refused with 400); nothing is exported |
 | `GET /api/admin/data/import` | yes | no | secret | whether an imported bundle waits for the owner: when, from which computer and Foundry version, and what is still to do; or null |
+| `GET /api/admin/install` | yes | no | secret | this install: its id, whether it is retired or another install was seen, and the hand-over file |
+| `POST /api/admin/install/retire` | yes | no | secret | retire this install: watchers, schedules, queued runs and helpers stop and the data is read-only; send `to` (the name of the new computer) or the content of its hand-over file; audited |
+| `POST /api/admin/install/activate` | yes | no | secret | make a retired install active again (the way back); audited |
+| `POST /api/admin/install/resume` | yes | no | secret | start the watchers again after another install was seen; audited |
 | `POST /api/admin/data/import-confirm` | yes | no | secret | confirm an import: the watchers, schedules and queued runs start; 409 when nothing waits or a required item of the redo list is missing (override: true starts anyway); audited |
 | `GET /api/admin/data/export-hold` | yes | no | secret | the export hold that drains the Foundry for `scf data export --out`, or null; run ids only |
 | `POST /api/admin/data/export-hold` | yes | no | secret | start an export hold (`{ waitMinutes }`, 0 to 1440) or renew it (`{ id }`): no new run starts, and runs still active after the wait are stopped and resumed later; ends by itself after 10 minutes without renewal; 409 while a restart or a held start waits or another export holds; audited |
@@ -7042,8 +7086,8 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `POST /api/help/conversations/:id/messages` | yes | yes | inbox | ask the next question in one of your Ask Foundry conversations; the same answers as for a new one |
 | `POST /api/help/conversations/:id/retry` | yes | yes | inbox | try the failed or stopped last answer of one of your Ask Foundry conversations again; no message is added, and it counts as a turn of today |
 | `POST /api/help/conversations/:id/cancel` | yes | yes | inbox | stop the answer that is being written in one of your Ask Foundry conversations |
-| `POST /api/help/conversations/:id/actions` | yes | yes | inbox | follow an offer of an Ask Foundry reply (`message`, `offer`): the server checks again that you may open its page and answers `{type, to}`, or runs a read-only check (read it again, test the connection) and stores its result as a check message of the conversation, answering `{type, outcome, conversation}`; 404 when the thing is gone or you can no longer see it, 403 when you may not do it now, 409 when the conversation is not open, is waiting, is full, changed while the check ran, or already runs a check, 410 for a deleted conversation. Or see what an action Ask Foundry proposed in one of your answers would do (`message`, `index`): the server describes it in its own words and gives a confirmation token that works once for 5 minutes; nothing changes. 503 while Ask Foundry or its actions are switched off. An action about a story (restart it, give it the go) follows the owner rule of Your turn: 404 for a story you may not act on. A workspace fix (administrators, own runs only) first answers with its commands; sent again with that answer's `shown` it runs them on a throwaway copy in a sandbox, writes an audit line and answers with the files they change and a token. A repository change of a story (the owner of its watcher only) answers with the commands its question names, the branch, the changed files in a fresh clone and a token |
-| `POST /api/help/conversations/:id/actions/confirm` | yes | yes | inbox | carry out a previewed action with its token (`token`, `message`, `index`): the server checks the token, that the run did not change since the preview, the settings, your account and the rule of the same button on the run's page (your own runs only, an admin too; for a story action the owner rule of Your turn; for a workspace fix also that the workspace did not change, and it runs the shown commands in a sandbox, records them as the step `owner_fix` of the run and resumes it), then reads the result back from the run or the story and answers `{ outcome, stored }`; 409 for a token that is used, expired or does not fit, or a run or story that changed; writes an audit line |
+| `POST /api/help/conversations/:id/actions` | yes | yes | inbox | follow an offer of an Ask Foundry reply (`message`, `offer`): the server checks again that you may open its page and answers `{type, to}`, or runs a read-only check (read it again, test the connection) and stores its result as a check message of the conversation, answering `{type, outcome, conversation}`; 404 when the thing is gone or you can no longer see it, 403 when you may not do it now, 409 when the conversation is not open, is waiting, is full, changed while the check ran, or already runs a check, 410 for a deleted conversation. Or see what an action Ask Foundry proposed in one of your answers would do (`message`, `index`): the server describes it in its own words and gives a confirmation token that works once for 5 minutes; nothing changes. 503 while Ask Foundry or its actions are switched off. An action about a story (restart it, give it the go) follows the owner rule of Your turn: 404 for a story you may not act on. A watch (`watch-run`, your own runs only) changes no run. A workspace fix (administrators, own runs only) first answers with its commands; sent again with that answer's `shown` it runs them on a throwaway copy in a sandbox, writes an audit line and answers with the files they change and a token. A repository change of a story (the owner of its watcher only) answers with the commands its question names, the branch, the changed files in a fresh clone and a token |
+| `POST /api/help/conversations/:id/actions/confirm` | yes | yes | inbox | carry out a previewed action with its token (`token`, `message`, `index`): the server checks the token, that the run did not change since the preview, the settings, your account and the rule of the same button on the run's page (your own runs only, an admin too; for a story action the owner rule of Your turn; for a workspace fix also that the workspace did not change, and it runs the shown commands in a sandbox, records them as the step `owner_fix` of the run and resumes it), then reads the result back from the run or the story and answers `{ outcome, stored }`; 409 for a token that is used, expired or does not fit, or a run or story that changed; a watch needs only the rule of reading the run, and its run may go on meanwhile; writes an audit line |
 | `POST /api/help/conversations/:id/actions/cancel` | yes | yes | inbox | drop the confirmation token of a preview (`token`); nothing changes |
 | `GET /api/help/conversations/:id/handoffs` | yes | yes | inbox | the pages you may take one answer of your Ask Foundry conversation to (`?message=`), with what each would copy; checked again for your account now; nothing is written |
 | `POST /api/help/conversations/:id/handoffs` | yes | yes | inbox | record that you took an answer of your Ask Foundry conversation to another page (`message`, `offer`, and the `page` and `fill` you saw); only the conversation changes, never the target; 409 when the offer, its page or what it copies changed |
@@ -9381,8 +9425,90 @@ that says so and exits 0; it never stops a run. A bad section is ignored. The to
 extra arguments of a pinned `test_cmd` are dropped; a pinned `poetry run` or `uv run` is skipped. Gradle modules are
 taken from folder names. A run of one tool stops after 30 minutes (`FACTORY_CONTRACTS_TIMEOUT_MIN`, 1 to 240).
 
-In Settings, the card **Contract suites** has one switch, `contracts.enabled`. When it is off, `tools/contracts` runs
-nothing. A repository can still turn its own contracts off with `contracts.enabled: false`.
+In Settings, the card **Contract suites** has four settings. **Contract suites** (`contracts.enabled`): when it is off,
+`tools/contracts` runs nothing. A repository can still turn its own contracts off with `contracts.enabled: false`.
+**Tools checked every night** (`contracts.nightly_tools`, default `git, npm, security, gh`): the tools the flow
+`contracts-nightly` checks. **Contract check at release** (`contracts.release`, default on) and **Tools checked at
+release** (`contracts.release_tools`, default `claude, codex, git, npm, security, gh`): see
+[Check the fakes at each release](#check-the-fakes-at-each-release).
+
+#### Check the fakes every night
+
+The flow `contracts-nightly` runs the contract suites of a repository against the real tools, so you hear when a fake
+no longer matches its tool. It uses no agent. Nothing starts it until you add a schedule watcher (or start it by hand):
+
+```bash
+scf run contracts-nightly --var github_repo=owner/name [--var develop_branch=develop]
+```
+
+```yaml
+watchers:
+  - id: webshop-contracts
+    source: schedule
+    flow: contracts-nightly
+    github_repo: acme/webshop
+    at: "03:00"
+    task: Nightly contract check
+```
+
+What it does:
+
+1. **Clone** the branch `develop_branch`, else `develop`, else the default branch. The clone has no remote.
+2. **Check.** For each tool that is in `contracts.nightly_tools` **and** under `contracts.tools` of the repository, it
+   runs `tools/contracts run --side real --only <tool>`. When the repository has a `package.json`, its dependencies are
+   installed first (`npm ci`, without scripts).
+3. **File.** For each tool that `differs`, it files one story, "The fake of X no longer matches X", with the end of the
+   test output and the marker `<!-- contracts-nightly: X -->`. The story gets no labels, so nothing builds it until you
+   add one. While a story of that tool is open, no other one is filed. The run then fails.
+
+The run ends green, with one line that says why, when a tool is `skipped` (and no other one differs), when the
+repository has no contracts, or when contracts are turned off.
+
+What the suites can reach, because they run code of the repository:
+
+- They get an environment of their own: `HOME` and the temp folders are in the run folder, and no token or API key of
+  the Foundry is passed. `FOUNDRY_CONTRACT_PAID` is never set, so `claude` and `codex` are not run against the real tool.
+- For the signed-in `gh` cases, set `FOUNDRY_CONTRACT_GH_TOKEN` in the environment of the Foundry to a **read-only**
+  token. Without it those cases are skipped. It is the only token the suites get.
+- On macOS they can write only in the run folder, and cannot read the sign-in files of your account (such as `~/.ssh`
+  and `~/.config/gh`). On other systems only the environment above applies.
+- A run of a user account needs `FOUNDRY_CONTRACT_GH_TOKEN` (and the token below) listed under `step_env.pass`.
+
+The File step signs in like other steps that write issues. To file with a narrower token instead, set
+`FOUNDRY_CONTRACTS_ISSUE_TOKEN` to a fine-grained token that may only write issues of that repository.
+
+Before a story is filed, tokens, mail addresses and home folder paths are taken out of the output. This check knows the
+usual shapes of secrets; it cannot know every one, so do not print private data in a contract test.
+
+#### Check the fakes at each release
+
+The flow `release-daily` also runs the contract suites against the real tools, after the full tests, so the paid tools
+`claude` and `codex` are checked too. It runs when all of these are true:
+
+- **Contract check at release** (`contracts.release`) is on, and contracts are on;
+- the repository lists at least one tool as `release` under `contracts.tools`;
+- the checks of the release passed.
+
+It then checks every tool that is in `contracts.release_tools` **and** under `contracts.tools`, with
+`FOUNDRY_CONTRACT_PAID=1`, at most once in a release run (a resumed run does not run the suites again). A real call to
+`claude` or `codex` can cost model tokens, and `release-daily` may run every day: turn the setting off if you do not
+want that.
+
+**Sign-in for the paid tools.** The suites never get your own `claude` or `codex` sign-in. Set one of these in the
+environment of the Foundry (best a separate key with a spending limit). Without it that tool is skipped with one line:
+
+| Tool | Set | The suite of that tool gets |
+|---|---|---|
+| `claude` | `FOUNDRY_CONTRACT_ANTHROPIC_API_KEY` or `FOUNDRY_CONTRACT_CLAUDE_OAUTH_TOKEN` | `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` |
+| `codex` | `FOUNDRY_CONTRACT_OPENAI_API_KEY` | `OPENAI_API_KEY` and `CODEX_API_KEY` |
+
+A tool that is not installed (`claude`, `codex`, `gh`, `git`, `npm`, `security`) is skipped with one line too. The
+suites run with the same protection as the nightly check, in a copy of the code with no remote. For a run of a user
+account, list the variables under `step_env.pass`.
+
+**A difference never holds the release.** The run files the same story as the nightly check (none while one is open, no
+labels) and adds one line to the comment of the release pull request, or to the report of a local project. The release
+goes on as before.
 
 ## 8. Costs, dashboard and evals
 
@@ -10096,6 +10222,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf flow-guide` | Print the flow-writing guide for AI assistants ([Let any AI write a flow](#let-any-ai-write-a-flow)) |
 | `scf watch [flow] --var github_repo=o/r [--source …] [--once]` | Run one watcher from the terminal |
 | `scf admin import-status` / `scf admin import-confirm [--override]` | After an import: what is still to do, and start watchers, schedules and queued runs (admin) ([Import a bundle](#import-a-bundle)) |
+| `scf admin install` / `scf admin retire --to <name>` / `scf admin activate` / `scf admin watch-again` | This install: retire the old computer, make it active again, or watch again after another install was seen (admin) ([Only one active install](#only-one-active-install)) |
 | `scf plugins` (or `scf plugins list`) | List the plugins loaded at server start, with version, module and what each registered; needs a running, signed-in server (admin) ([Plugins](#plugins)) |
 | `scf services` (or `scf services list`) | List the managed services with their state, restarts, last exit and problem; needs a running, signed-in server (admin) ([Managed services](#managed-services)) |
 | `scf eval <suite.yaml> [--flows a,b] [--models …] [--claude-bin p] [--codex-bin p] [--gh-bin p]` | Run an eval suite; the `--…-bin` options use other programs ([Evals](#evals)) |
@@ -10210,6 +10337,8 @@ An encrypted bundle asks for its passphrase, or reads it from the first line of 
 - **Missing items.** The confirmation is refused while a required item of the [redo list](#set-up-what-a-bundle-cannot-carry) is missing on this computer. Set it up, or start anyway: **Start anyway** on **Settings**, or `scf admin import-confirm --override`. The override is written to the audit log.
 - **Trust.** A bundle holds settings and flows that run commands on this computer. Import only a bundle you made.
 
+**How this is checked.** The Foundry's own tests move a made-up data folder with every kind of data to other paths, with each kind of choice, and compare the result. They also import bundles made by earlier versions, so an older backup keeps working. The full check is in `npm run test:large`, which the [update rehearsal](#branches-gitflow-recommended-or-one-rolling-pull-request) can run before each release.
+
 ### Set up what a bundle cannot carry
 
 A bundle holds data. It cannot hold what belongs to the old computer, so `scf data export --out` writes a **redo list** into the bundle and prints it:
@@ -10237,6 +10366,50 @@ scf doctor --new-machine --json
 - The stored credentials cannot be read on another computer: remove them and add them again.
 
 Without an import, the command checks what the data folder here asks for.
+
+### Scheduled backups and the restore drill
+
+The Foundry can make the [export bundle](#write-the-export-bundle) by itself. Set a folder under **Settings → Scheduled backups**, or in `config.yaml`:
+
+```yaml
+backup:
+  folder: /Volumes/backup/foundry   # a full path to a folder that exists; no folder: no backups
+  every_hours: 24                   # daily
+  keep: 14                          # how many backups stay
+  passphrase_file: /Users/me/.foundry-backup-passphrase   # optional
+```
+
+- **What goes in.** The choice saved under **Move or back up** (see [Choose what a move or backup takes along](#choose-what-a-move-or-backup-takes-along)), or the default choice.
+- **Secrets.** Without `passphrase_file`, secrets are left out, as in an export without `--encrypt`: the settings (`config.yaml`), the accounts and the stored credentials are then not in the backup, and you set them up again after a restore. With `passphrase_file`, the backup is encrypted with the first line of that file (at least 12 characters) and holds them. The file must be readable by you only (`chmod 600`), outside the data folder and the backup folder. Keep a copy of the passphrase somewhere else: a backup cannot be read without it.
+- **No pause.** Runs and the queue go on. The Foundry copies the files, looks what changed, and copies that again. Runs that were going on are named in the backup and marked as interrupted in it. The copy is made next to the data folder and removed afterwards.
+- **Old backups.** The newest `keep` stay. Only backups that this Foundry made and recorded, and that were not changed in size since, are deleted. Other files in the folder are never touched. After you change the folder, the backups in the old folder stay.
+- **A failure.** A backup that fails (for example because the disk is not connected) is tried again after an hour. The folder is never made for you.
+- A retired install and an import that waits for your confirmation make no backups. The server looks every 10 minutes what is due.
+
+**The restore drill.** Once a week the Foundry checks the newest backup: every file against the manifest, and then the [import](#import-a-bundle) as a dry run with a temporary folder as the data folder. It writes nothing there and never touches your data folder. A failed drill is an [incident](#incidents-the-foundry-records). After a failure the drill also runs a day later when there is a newer backup.
+
+**Today** in the Admin view shows when the last backup and the last drill were, and whether they passed. The server log says the same.
+
+To restore, stop the server and run `scf data import <backup>` (add `--replace` when the data folder still holds data). See [Import a bundle](#import-a-bundle).
+
+### Only one active install
+
+Two Foundries must never work on the same repositories. Every data folder has an **install id** (`install.json`). The id is a random number, and each status comment on GitHub carries it in a hidden line.
+
+**Hand over from the old computer.** After you move with a bundle, retire the old install. Do this on the old computer, in one of two ways:
+
+- Say where it went: **Settings**, **Retire this Foundry**, or `scf admin retire --to <name of the new computer>`.
+- Or use the hand-over file. When you confirm the import on the new computer, it writes `handover.json`. Save it from **Settings** there (or copy it out of the data folder), take it to the old computer and run `scf admin retire --data @handover.json`. The file names the old install, so it cannot retire another one. The old Foundry must have started its server once with this version before you export; else the bundle does not name it and no file is written.
+
+**What retired means.** The app shows "retired, moved to <name> on <date>". Watchers, schedules, the monitor, queued runs, managed services and the helpers (`scf governor`, `scf watchdog` and the others) do nothing. `scf run`, `scf resume` and `scf watch` refuse. Runs that are already working finish. The data is **read-only**: the app can be read, but changes are refused, and nothing is tidied away or deleted. You can still export it.
+
+The data is meant to stay as your way back for 30 days (`retired.keep_days` in `config.yaml`). The Foundry never deletes it by itself.
+
+**The way back.** **Settings**, **Make active again**, or `scf admin activate`. Stop or retire the other Foundry first.
+
+**When another install is seen.** Before a watcher checks a repository, it looks (at most every 5 minutes) for status comments of the last 24 hours with another install id. Only comments of people who can write to the repository (or of the Foundry's own account) count. When it finds one, all watchers and the monitor of this install pause and **Your turn** tells you. Queued and running runs go on. Stop or retire one of the two, then press **The other one is stopped: watch again** on **Settings**, or run `scf admin watch-again`. It pauses again when the other install writes something new.
+
+Limits: a Foundry from before this feature writes no id and is not seen. A data folder that you copied by hand has the same id as the original and is not seen either: move with a bundle.
 
 ### Environment variables
 
@@ -11447,7 +11620,8 @@ and its messages: your questions and the replies. A question keeps the page you 
 most, the kind and id of the one thing selected there (a run, an issue, a repository, a queue item, a
 refinement session or a problem). Nothing else of the page is stored. A reply keeps its checked parts
 (sources, recommendations, links, drafts) and, apart from them, the text you read. A check (see "What a reply can hold") is kept as its own
-message with its result: the title, the outcome, the lines and the time it was read. Limits: 100
+message with its result: the title, the outcome, the lines and the time it was read. The result of a watched
+run (see "Watch it") is its own message too, and the runs a conversation watches are kept with it. Limits: 100
 conversations per account, 100 messages per conversation, 4,000 characters per question.
 
 **States.**
@@ -11782,7 +11956,7 @@ The two money limits are not applied with `cost_limits: false` or for a model wi
 (a local model, a subscription login). Help turns are not runs: their cost is counted here, not
 in the daily budget of runs.
 
-**Proposed actions (`help.actions`).** Off by default. On, Ask Foundry may propose to **resume** or **cancel** a run, but only one of
+**Proposed actions (`help.actions`).** Off by default. On, Ask Foundry may propose to **resume**, **cancel** or **watch** a run, but only one of
 your own runs, for administrators and users alike: an administrator gets no exception for another
 account's run. The proposal shows a fixed text of what would happen, written by the server, and it is
 kept only when the run is current and the evidence agrees (a run that is out of date, or that the
@@ -11820,6 +11994,25 @@ you. The run then goes on from the step you picked, and that step and the ones a
 is read back in one of these words: the run went on from that step, the resume waits in the queue, or the run
 did not start again from that step and is still as it was. Nothing is changed by picking a step; cancel the
 dialog to change nothing.
+
+**Watch it.** Ask Foundry can follow one of your own runs and tell you how it ended, with the action
+**Watch the run** (all accounts, with `help.actions` on). Open the run, ask "watch it", then press
+**Review the change** on the card and confirm. It is offered for a run that is queued, running or waiting
+for approval. The run itself is not changed.
+
+- When the run succeeds, fails, stops or is cancelled, a message with the result appears in the same
+  conversation. The server writes it: it names the run and, for a failed or stopped run, the step. It never
+  holds the reason or the log of the run.
+- After a **failed** run, Ask Foundry asks why, as your next question in that conversation (it starts with
+  "Watch it:"). It is an ordinary question: it counts as one of your questions of the day, and the same
+  limits on look-ups, time and cost apply. While Ask Foundry answers another question of yours, it waits.
+  When it cannot ask (a limit, a pause, a closed conversation), the conversation says why.
+- You can watch several runs at once, at most 10 per conversation.
+- A watch ends when the run ends, or after 24 hours (the conversation says so). Deleting the conversation
+  ends it too. A restart of the Foundry does not end it.
+- A push goes out for a watch of an **administrator**, on the channels of the server (macOS, Slack) and in
+  the [notices for programs](#notices-api), after the quiet hours. Those channels belong to the
+  administrators, so a user's watch is only told in the conversation. `FACTORY_NO_NOTIFY=1` stops the push.
 
 **Fix a run's workspace.** Sometimes a run is stuck on a small thing it cannot do itself: images that are
 missing, a generated file that conflicts on every merge, or packages that are not installed. An administrator

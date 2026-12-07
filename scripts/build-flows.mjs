@@ -45,7 +45,7 @@ const VAR_INFO = {
   max_files: { label: "Most files per issue", help: "A plan that changes more files than this is split instead of built.", kind: "number", min: 1 },
   max_code_lines: { label: "Most code lines per issue", help: "A plan with more lines of new or changed production code than this is split instead of built.", kind: "number", min: 1 },
   test_cmd: { label: "Test command", help: "Use auto to find the command from the project files, or type the command that builds and tests the project.", kind: "text" },
-  quick_test_cmd: { label: "Quick test command", help: "A faster command for the tests inside a story. Empty or off: the full test command. The full tests then normally run once, on the merge with develop; also before the change when this code was not tested yet, and when the quick tests cannot be used.", kind: "text" },
+  quick_test_cmd: { label: "Quick test command", help: "Tests inside a story. auto: only the tests the change affects (vitest, jest, pytest), all when in doubt. Or a faster command. Empty or off: the full test command. The full tests still run on the merge with develop.", kind: "text" },
   agent_quick_tests: { label: "Agents run the quick tests", help: "When an agent starts the full tests during a story, before the merge with develop, the quick tests (quick_test_cmd) run instead, without waiting for a test slot. The full tests still run once on the merge with develop. No: an agent's full test run waits for a test slot as before.", kind: "yes_no" },
   static_check_cmd: { label: "Static check command", help: "Type check, lint or schema checks that run after every agent change, before the tests. auto: found from the project files (lint or typecheck script, go vet, cargo clippy, Gradle check, Maven verify, ruff). Empty or off: no static checks.", kind: "text" },
   slow_test_cmd: { label: "Slow test command", help: "Large and slow tests (T4) that run in the daily release check after the full tests, and in the nightly slow-tests run. They never run in stories. Empty or off: none. auto: only a slow_test_cmd pinned in .claude-factory/config.yaml.", kind: "text" },
@@ -101,6 +101,7 @@ const describeVars = (vars, own = {}) => Object.fromEntries(Object.keys(vars).ma
 //                       refine-round — the architect asks the questions of a refinement round, answers one, suggests text for a draft, reviews a draft, says what a draft touches, judges its readiness, or proposes ways to split a draft (read-only)
 //   repository review — repo-review (reviews a whole repository, confirms each finding with a second agent, files the confirmed problems as stories)
 //   dependency check  — deps-weekly (lists outdated Maven, npm, Gradle, pip, Go and GitHub Actions dependencies of the develop branch and files them as stories)
+//   contract check    — contracts-nightly (runs the contract suites against the real tools and files one story per fake that differs)
 // Everything else is retired: still generated (the tests run on these flows), but not shipped.
 const RETIRED = new Set(["chore", "ci-fix", "github-auto", "github-issue", "github-pr", "jira-ticket", "linear-ticket", "pr-feedback", "issue-deliver"]);
 
@@ -125,7 +126,7 @@ ${header.lines.map((l) => `# ${l}`).join("\n")}
 `;
   // Flows that change code: one run per repository at a time. Planning / PR-only flows run in parallel.
   const { description, workspace, vars, var_info, steps: flowSteps, ...rest } = flow;
-  const coding = !["issue-plan", "daily-pr", "epic-questions", "release-daily", "release-build", "issue-gitflow", "refine-brief", "refine-round", "repo-review", "deps-weekly", "nightly-slow-tests"].includes(name);
+  const coding = !["issue-plan", "daily-pr", "epic-questions", "release-daily", "release-build", "issue-gitflow", "refine-brief", "refine-round", "repo-review", "deps-weekly", "nightly-slow-tests", "contracts-nightly"].includes(name);
   // Retired flows are no longer shipped; they stay as test material (tests/fixtures/flows) and get no var_info.
   const retired = RETIRED.has(name);
   const described = vars === undefined || retired ? {} : { var_info: describeVars(vars, var_info) };
@@ -1034,7 +1035,10 @@ write("issue-plan", {
     'all_cmd="$cmd"; q="$FACTORY_VAR_QUICK_TEST_CMD"',
     'case "$q" in',
     '  ""|off|no|none) q=""; echo "quick tests: none set (quick_test_cmd) — the full suite runs" ;;',
-    '  auto) q=""; echo "quick tests: quick_test_cmd is auto, but no way to pick the quick tests is known yet — the full suite runs" ;;',
+    // auto: the tests the change affects (tools/affected-tests.mjs writes no command when the full suite must run).
+    '  auto) q=""; picked="{{run.dir}}/affected-command"; rm -f "$picked"',
+    '    node "$FACTORY_TOOLS/affected-tests.mjs" select "{{run.dir}}" "$cmd" "$picked" || echo "affected tests: the selection could not run — the full suite runs"',
+    '    if [ -s "$picked" ]; then q=$(cat "$picked"); cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):"; fi ;;',
     '  *) cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):" ;;',
     'esac',
     // A package script that package.json does not have exits 1 like a failing test: it is not run, the full suite is.
@@ -3470,7 +3474,7 @@ write("issue-plan", {
       forbidden_paths: "", docs_required: "", union_merge_files: "", agent_env: "",
       risk_threshold: "75", review_plan_label: "Factory_review_plan", auto_split_max_risk: "50", split_family_gate: "ask", trigger_label: "",
       max_files: "15", max_code_lines: "800", delete_merged_branches: "yes", close_when_merged: "yes",
-      revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", static_check_cmd: "auto", flow_check: "yes", quick_test_cmd: "", agent_quick_tests: "yes", test_slots: "2", test_silence_minutes: "20",
+      revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", static_check_cmd: "auto", flow_check: "yes", quick_test_cmd: "auto", agent_quick_tests: "yes", test_slots: "2", test_silence_minutes: "20",
       test_sizes: "yes", test_activity: "yes", test_size_rules: "",
       test_lanes: "yes", large_test_slots: "1", test_limit_small_sec: "60", test_limit_medium_sec: "300", test_limit_large_sec: "900",
       hotfix_labels: "bug", hotfix_prefix: "hotfix/",
@@ -3621,6 +3625,7 @@ write("release-daily", {
     "                                   (the tests never run without a test slot: none after 90 min → postponed to the next daily run → end)",
     "                                   → slow tests (T4, slow_test_cmd) when set and all passed, within the same time limit; a failure blocks the release",
     "                                   → update rehearsal (rehearsal_cmd) when set and the checks passed; a failure stops the release (no pull request; an open one becomes a draft)",
+    "                                   → contract check against the real tools (repositories with release tools; never holds the release)",
     "                                   → open / update the PR develop → main",
     "                                   (lists and closes the merged issues; draft while red or not finished in time) → comment the checks",
     "                                   → handoff (check the contract, then ready or draft)",
@@ -3814,6 +3819,25 @@ write("release-daily", {
       ].join("\n"),
     },
     {
+      // The contract check of the release (#1065). It never holds the release: the tool ends green, and a step that is cut
+      // off goes on to release_pr. The suites run repository code, so only the second step may reach the repository.
+      id: "contracts",
+      type: "shell",
+      description: "Run the contract suites against the real tools, also the paid ones (contracts.release), in a copy of the code",
+      timeout_sec: 5400, // as check_contracts of contracts-nightly
+      on_failure: "release_pr",
+      run: 'node "$FACTORY_TOOLS/contracts-nightly" release-check "{{run.dir}}"',
+    },
+    {
+      id: "contracts_file",
+      type: "shell",
+      repo_access: true,
+      description: "File one story per fake that differs and keep one line about it for the release comment",
+      timeout_sec: 600,
+      on_failure: "release_pr",
+      run: 'node "$FACTORY_TOOLS/contracts-nightly" release-file "{{run.dir}}"',
+    },
+    {
       id: "release_pr",
       type: "shell",
       repo_access: true,
@@ -3839,7 +3863,7 @@ write("release-daily", {
         'case "$pr" in \'\'|*[!0-9]*) echo "the release pull request has no number — nothing was created"; exit 1;; esac',
         'node "$FACTORY_TOOLS/pr-output" "{{run.dir}}" "https://github.com/$FACTORY_VAR_GITHUB_REPO/pull/$pr" || true',
         '{ echo "$first"; echo',
-        '  echo "🤖 **Spaghetti Code Foundry daily release check** — $(date \'+%Y-%m-%d %H:%M\')"; echo; cat "{{run.dir}}/checks.md"; echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID daily -->"; } \\',
+        '  echo "🤖 **Spaghetti Code Foundry daily release check** — $(date \'+%Y-%m-%d %H:%M\')"; echo; cat "{{run.dir}}/checks.md"; echo; if [ -s "{{run.dir}}/contracts.md" ]; then cat "{{run.dir}}/contracts.md"; echo; fi; echo "<!-- claude-factory run=$FACTORY_RUN_ID daily -->"; } \\',
         '  | node "$FACTORY_TOOLS/story" pr-comment "$pr" >/dev/null',
         // ready or draft is decided by the handoff step, after the delivery contract is checked
         'echo "PR: $pr"; echo "TITLE: $title"',
@@ -4042,6 +4066,7 @@ write("release-daily", {
         'if printf \'%s\\n\' "$FACTORY_OUT_FINAL_FILES" | grep -q "^NO_FILES"; then echo "Release files: no release files"',
         'else printf \'%s\\n\' "$FACTORY_OUT_FINAL_FILES" | sed -n "s/^KEPT[^:]*: [0-9]* files in /Release files: /p"; fi',
         'if [ -s "{{run.dir}}/final-remote" ]; then echo "Remote: $(head -n 1 "{{run.dir}}/final-remote")"; fi',
+        'if [ -s "{{run.dir}}/contracts.md" ]; then cat "{{run.dir}}/contracts.md"; fi',
       ].join("\n"),
       on_success: "end",
     },
@@ -5028,6 +5053,47 @@ write("deps-weekly", {
       repo_access: true,
       description: "File the updates as stories (patch and minor together, each major alone, security as bug); only issues and labels are written; safe to run again",
       run: 'node "$FACTORY_TOOLS/deps-weekly" file "{{run.dir}}"',
+    },
+  ],
+});
+
+// ── contracts-nightly: check the fakes of a repository against the real tools (a schedule watcher starts it every night, #1064) ──
+// clone (the repo-review clone: no way back to the remote) → check_contracts (repository code, without a token; tools/contracts-nightly
+// gives the suites their own environment) → file_stories (issues only; fails when a fake differs). No agent.
+write("contracts-nightly", {
+  title: "Check the fakes of a repository against the real tools and file one story per fake that differs",
+  lines: [
+    "scf run contracts-nightly --var github_repo=owner/name [--var develop_branch=develop]",
+    "",
+    "clone → check_contracts (tools/contracts run --side real, for the tools of the setting contracts.nightly_tools) → file_stories",
+    "A fake that differs gets one story, without labels, and fails the run; while that story is open no other one is filed.",
+    "Skipped tools, no contracts section or contracts turned off: the run ends green and says why.",
+  ],
+}, {
+  description: "Runs the contract suites of the develop branch against the real tools, and files one story for each fake that no longer matches its tool",
+  workspace: "empty",
+  defaults: { timeout_sec: 600 },
+  vars: { github_repo: "owner/repo", develop_branch: "", chore_watcher: "" },
+  var_info: {
+    develop_branch: { label: "Branch to check", help: "The branch to clone. Empty: develop, else the default branch.", kind: "text" },
+    chore_watcher: RUN_SET,
+  },
+  steps: [
+    REVIEW_CLONE,
+    {
+      id: "check_contracts",
+      type: "shell",
+      description: "Run the contract suites against the real tools with a HOME of their own and no token (only a read-only one for gh) and write contracts.json",
+      // At most 70 min for all tools after 10 min of installing; 90 min leaves room for start-up.
+      timeout_sec: 5400,
+      run: 'node "$FACTORY_TOOLS/contracts-nightly" check "{{run.dir}}"',
+    },
+    {
+      id: "file_stories",
+      type: "shell",
+      repo_access: true,
+      description: "File one story per fake that differs (none while one is open) and fail the run; without a difference, say why and end green",
+      run: 'node "$FACTORY_TOOLS/contracts-nightly" file "{{run.dir}}"',
     },
   ],
 });

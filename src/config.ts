@@ -7,6 +7,7 @@ import { parse } from "yaml";
 import { z } from "zod";
 import { editYamlText, removeYamlKey } from "./config-edit.js";
 import { validGithubName } from "./auth/repo-url.js";
+import { DEFAULT_NIGHTLY_TOOLS, DEFAULT_RELEASE_TOOLS, TOOL_NAME } from "./contracts/config.js";
 import { FACTORY_HOME } from "./flow/load.js";
 import { isPublicUrl, PUBLIC_URL_MESSAGE } from "./public-url.js";
 import { BASELINE_POLICY_ID, BASELINE_RULE_IDS } from "./policy/baseline.js";
@@ -323,6 +324,14 @@ const AuditSchema = z
   .strict()
   .prefault({});
 
+const RetiredSchema = z
+  .object({
+    /** How long a retired install is meant to keep its data as the way back (#1044). */
+    keep_days: z.number().int().min(1).max(3650).default(30),
+  })
+  .strict()
+  .prefault({});
+
 const SelfUpdateSchema = z
   .object({
     enabled: z.boolean().default(false),
@@ -501,6 +510,7 @@ export const ConfigSchema = z
     runs_archive_days: z.number().int().min(1).max(3650).default(30),
     /** The audit log (`audit.jsonl`): how long lines are kept. */
     audit: AuditSchema,
+    retired: RetiredSchema,
     /** Model spec for agent steps with no model anywhere (flow, step or router). */
     default_model: z.string().optional(),
     /** Extra or overridden providers; anthropic, openai, ollama and lmstudio are built in. */
@@ -600,6 +610,17 @@ export const ConfigSchema = z
       health_up: z.number().min(0).max(1).default(0.995),
       release_hours: z.number().min(1).max(720).default(24),
       found_minutes: z.number().int().min(1).max(1440).default(60),
+    }).strict().prefault({}),
+    /**
+     * Scheduled backups (#1045): the export bundle, written to `folder` every `every_hours` hours, keeping the newest `keep`.
+     * No folder: no backups. Without `passphrase_file` secrets are left out of the backup; with it the backup is encrypted
+     * with the first line of that file and holds them.
+     */
+    backup: z.object({
+      folder: z.string().max(1000).refine((p) => p.startsWith("/"), "must be an absolute path").optional(),
+      every_hours: z.number().int().min(1).max(720).default(24),
+      keep: z.number().int().min(1).max(365).default(14),
+      passphrase_file: z.string().max(1000).refine((p) => p.startsWith("/"), "must be an absolute path").optional(),
     }).strict().prefault({}),
     /**
      * Governance (#645): what a component must show before it earns the next autonomy level. `min_runs`: the fewest runs in the
@@ -966,7 +987,17 @@ export const ConfigSchema = z
      */
     auto_retry: z.object({ timeouts: z.number().int().min(0).default(2) }).strict().prefault({}),
     /** A restart that waits longer than this for active runs restarts at a safe moment instead (0: it waits for the runs). */
-    contracts: z.object({ enabled: z.boolean().default(true) }).strict().prefault({}),
+    contracts: z
+      .object({
+        enabled: z.boolean().default(true),
+        /** The tools the flow contracts-nightly checks against the real tool. */
+        nightly_tools: z.array(z.string().regex(TOOL_NAME, "a tool name has lower-case letters, digits, - and _")).max(50).default([...DEFAULT_NIGHTLY_TOOLS]),
+        /** Whether release-daily runs the contract suites against the real tools (only for a repository with `release` tools). */
+        release: z.boolean().default(true),
+        release_tools: z.array(z.string().regex(TOOL_NAME, "a tool name has lower-case letters, digits, - and _")).max(50).default([...DEFAULT_RELEASE_TOOLS]),
+      })
+      .strict()
+      .prefault({}),
     restarts: z.object({ drain_limit_minutes: z.number().int().min(0).max(10080).default(60) }).strict().prefault({}),
     /** Delivery contracts written at pull-request creation: the signing key and what a contract requires (installation-wide, then per repository). Read from issue 3 on. */
     delivery: z

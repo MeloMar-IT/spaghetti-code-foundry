@@ -137,7 +137,7 @@ var_info:
     kind: yes_no
   quick_test_cmd:
     label: Quick test command
-    help: "A faster command for the tests inside a story. Empty or off: the full test command. The full tests then normally run once, on the merge with develop; also before the change when this code was not tested yet, and when the quick tests cannot be used."
+    help: "Tests inside a story. auto: only the tests the change affects (vitest, jest, pytest), all when in doubt. Or a faster command. Empty or off: the full test command. The full tests still run on the merge with develop."
     kind: text
 steps:
   - id: pull_ticket
@@ -317,7 +317,9 @@ steps:
       all_cmd="$cmd"; q="$FACTORY_VAR_QUICK_TEST_CMD"
       case "$q" in
         ""|off|no|none) q=""; echo "quick tests: none set (quick_test_cmd) — the full suite runs" ;;
-        auto) q=""; echo "quick tests: quick_test_cmd is auto, but no way to pick the quick tests is known yet — the full suite runs" ;;
+        auto) q=""; picked="{{run.dir}}/affected-command"; rm -f "$picked"
+          node "$FACTORY_TOOLS/affected-tests.mjs" select "{{run.dir}}" "$cmd" "$picked" || echo "affected tests: the selection could not run — the full suite runs"
+          if [ -s "$picked" ]; then q=$(cat "$picked"); cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):"; fi ;;
         *) cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):" ;;
       esac
       if [ -n "$q" ] && [ -f package.json ]; then s=$(printf '%s\n' "$q" | sed -nE 's/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\2/p'); if [ -n "$s" ] && ! grep -Fq "\"$s\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi
@@ -560,7 +562,9 @@ steps:
       all_cmd="$cmd"; q="$FACTORY_VAR_QUICK_TEST_CMD"
       case "$q" in
         ""|off|no|none) q=""; echo "quick tests: none set (quick_test_cmd) — the full suite runs" ;;
-        auto) q=""; echo "quick tests: quick_test_cmd is auto, but no way to pick the quick tests is known yet — the full suite runs" ;;
+        auto) q=""; picked="{{run.dir}}/affected-command"; rm -f "$picked"
+          node "$FACTORY_TOOLS/affected-tests.mjs" select "{{run.dir}}" "$cmd" "$picked" || echo "affected tests: the selection could not run — the full suite runs"
+          if [ -s "$picked" ]; then q=$(cat "$picked"); cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):"; fi ;;
         *) cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):" ;;
       esac
       if [ -n "$q" ] && [ -f package.json ]; then s=$(printf '%s\n' "$q" | sed -nE 's/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\2/p'); if [ -n "$s" ] && ! grep -Fq "\"$s\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi
@@ -803,7 +807,9 @@ steps:
       all_cmd="$cmd"; q="$FACTORY_VAR_QUICK_TEST_CMD"
       case "$q" in
         ""|off|no|none) q=""; echo "quick tests: none set (quick_test_cmd) — the full suite runs" ;;
-        auto) q=""; echo "quick tests: quick_test_cmd is auto, but no way to pick the quick tests is known yet — the full suite runs" ;;
+        auto) q=""; picked="{{run.dir}}/affected-command"; rm -f "$picked"
+          node "$FACTORY_TOOLS/affected-tests.mjs" select "{{run.dir}}" "$cmd" "$picked" || echo "affected tests: the selection could not run — the full suite runs"
+          if [ -s "$picked" ]; then q=$(cat "$picked"); cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):"; fi ;;
         *) cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):" ;;
       esac
       if [ -n "$q" ] && [ -f package.json ]; then s=$(printf '%s\n' "$q" | sed -nE 's/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\2/p'); if [ -n "$s" ] && ! grep -Fq "\"$s\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi
@@ -1120,7 +1126,9 @@ steps:
       all_cmd="$cmd"; q="$FACTORY_VAR_QUICK_TEST_CMD"
       case "$q" in
         ""|off|no|none) q=""; echo "quick tests: none set (quick_test_cmd) — the full suite runs" ;;
-        auto) q=""; echo "quick tests: quick_test_cmd is auto, but no way to pick the quick tests is known yet — the full suite runs" ;;
+        auto) q=""; picked="{{run.dir}}/affected-command"; rm -f "$picked"
+          node "$FACTORY_TOOLS/affected-tests.mjs" select "{{run.dir}}" "$cmd" "$picked" || echo "affected tests: the selection could not run — the full suite runs"
+          if [ -s "$picked" ]; then q=$(cat "$picked"); cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):"; fi ;;
         *) cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):" ;;
       esac
       if [ -n "$q" ] && [ -f package.json ]; then s=$(printf '%s\n' "$q" | sed -nE 's/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\2/p'); if [ -n "$s" ] && ! grep -Fq "\"$s\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi
@@ -1336,7 +1344,9 @@ steps:
       all_cmd="$cmd"; q="$FACTORY_VAR_QUICK_TEST_CMD"
       case "$q" in
         ""|off|no|none) q=""; echo "quick tests: none set (quick_test_cmd) — the full suite runs" ;;
-        auto) q=""; echo "quick tests: quick_test_cmd is auto, but no way to pick the quick tests is known yet — the full suite runs" ;;
+        auto) q=""; picked="{{run.dir}}/affected-command"; rm -f "$picked"
+          node "$FACTORY_TOOLS/affected-tests.mjs" select "{{run.dir}}" "$cmd" "$picked" || echo "affected tests: the selection could not run — the full suite runs"
+          if [ -s "$picked" ]; then q=$(cat "$picked"); cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):"; fi ;;
         *) cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):" ;;
       esac
       if [ -n "$q" ] && [ -f package.json ]; then s=$(printf '%s\n' "$q" | sed -nE 's/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\2/p'); if [ -n "$s" ] && ! grep -Fq "\"$s\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi
