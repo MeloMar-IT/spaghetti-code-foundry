@@ -1,4 +1,4 @@
-import { readdirSync, rmSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
@@ -10,7 +10,7 @@ import { claudeBin, fakeGithub } from "./helpers/fake-github.js";
 
 const A = "a".repeat(40), B = "b".repeat(40), C = "c".repeat(40), D = "d".repeat(40);
 const ENV = [
-  "FAKE_GH_MAIN_SHA", "FAKE_GH_MERGED_PRS", "FAKE_GH_TAGS", "FAKE_GH_TAGS_UNLISTED", "FAKE_GH_FAIL_ON", "FAKE_GH_FAIL_TEXT", "FAKE_GH_FAIL_TIMES",
+  "FAKE_GH_MAIN_SHA", "FAKE_GH_MERGED_PRS", "FAKE_GH_TAGS", "FAKE_GH_TAGS_UNLISTED", "FAKE_GH_FAIL_ON", "FAKE_GH_FAIL_API", "FAKE_GH_FAIL_TEXT", "FAKE_GH_FAIL_TIMES",
   "FAKE_GH_COMMENTS_FROM_LOG", "FACTORY_GH_RETRY_MS", "FAKE_GH_HOLD", "FAKE_GH_HOLD_ON", "FAKE_GH_HOLD2", "FAKE_GH_HOLD2_ON",
 ];
 
@@ -69,7 +69,51 @@ describe("release tags", () => {
     expect(tags()).toEqual(["release-2026-12-03"]);
     expect(objects()).toEqual([expect.objectContaining({ object: A, type: "commit", tag: "release-2026-12-03" })]);
     expect(posts()).toBe(2);
-    expect(events).toEqual([{ kind: "first", sha: A, name: "release-2026-12-03" }]);
+    expect(events).toEqual([
+      { kind: "first", sha: A, name: "release-2026-12-03" },
+      expect.objectContaining({ kind: "released", sha: A, name: "release-2026-12-03", latest: true }),
+    ]);
+  });
+
+  // The GitHub release of a new tag (#1121): a draft with the list of stories, tried once, never undoing the tag.
+  const releasesFile = () => `${process.env.FAKE_GH_LOG}.releases.json`;
+  const made = () => { try { return JSON.parse(readFileSync(releasesFile(), "utf8")) as { tag_name: string; draft: boolean; body: string }[]; } catch { return []; } };
+  it("makes a draft GitHub release with the list of stories of a merged release pull request, once", async () => {
+    rmSync(releasesFile(), { force: true });
+    started();
+    merged(pr(7, B, { body: "### Issues\n- #3 A story\n\nCloses #3\n\n<!-- claude-factory run=r1 release -->" }));
+    await check();
+    await check();
+    expect(made()).toEqual([expect.objectContaining({ tag_name: "release-2026-12-03", draft: true, body: expect.stringContaining("- #3 A story") })]);
+    expect(events.filter((e) => e.kind === "released")).toHaveLength(1);
+  });
+
+  it("a failed GitHub release is reported once and does not undo the tag or stop the next tag", async () => {
+    rmSync(releasesFile(), { force: true });
+    started();
+    merged(pr(7, B), pr(8, C, { mergedAt: "2026-12-02T23:40:00Z" }));
+    Object.assign(process.env, { FAKE_GH_FAIL_API: "release-list", FAKE_GH_FAIL_TEXT: "gh: Resource not accessible (HTTP 403)" });
+    await check();
+    await check();
+    delete process.env.FAKE_GH_FAIL_API;
+    expect(tags()).toHaveLength(2);
+    expect(tagMark("acme/app", B)).toMatch(/^tagged /);
+    expect(events.filter((e) => e.kind === "release_failed")).toHaveLength(2); // once per tag, not once per check
+    expect(events.filter((e) => e.kind === "release_failed")[0]).toMatchObject({ reason: expect.stringContaining("Resource not accessible") });
+    expect(made()).toEqual([]);
+  });
+
+  it("a rate limit on the release is tried again at the next check", async () => {
+    rmSync(releasesFile(), { force: true });
+    started();
+    merged(pr(7, B));
+    Object.assign(process.env, { FAKE_GH_FAIL_API: "release-list", FAKE_GH_FAIL_TEXT: "gh: API rate limit exceeded (HTTP 403)" });
+    await check();
+    expect(events.some((e) => e.kind === "release_failed")).toBe(false);
+    delete process.env.FAKE_GH_FAIL_API;
+    await check();
+    expect(made()).toHaveLength(1);
+    expect(tags()).toHaveLength(1);
   });
 
   it("does not tag the head when a release tag exists", async () => {
