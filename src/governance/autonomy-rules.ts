@@ -25,6 +25,9 @@ const WHAT: Record<AutonomyAction, string> = {
   "pull-request": "a pull request",
 };
 
+/** An action in plain words. */
+export const autonomyWhat = (action: AutonomyAction): string => WHAT[action];
+
 /** Does this level refuse the action? A string that is not a level reads as `observe`. */
 export function autonomyRefuses(level: string, action: AutonomyAction): boolean {
   return LEVELS.indexOf(level as (typeof LEVELS)[number]) < LOWEST[action];

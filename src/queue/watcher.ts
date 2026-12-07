@@ -1,11 +1,12 @@
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { getRepo } from "../auth/repos.js";
 import { watcherOwner } from "../auth/run-owner.js";
-import type { WatcherConfig } from "../config.js";
+import type { Config, WatcherConfig } from "../config.js";
 import { isTimeLimitNote, retryComment, retryNoteMarker } from "../engine/auto-retry.js";
 import { OVERRULED_REASON, appendLiveLog, isOverruledStop, isStoppedCancel, isProjectBudgetStop, isTimeLimitStop, isUserBudgetStop, loadRun, readLiveLog, runDirOf, spentToday, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunSummary } from "../engine/state.js";
 import { errorLine, explainError, isRestartStop, isSignInStop } from "../errors.js";
+import { activeRefusals, refusalFor, refusalLifted, refusalOf, type ActiveRefusal, type RefusalCheck } from "../governance/refusals.js";
 import { signInRetry } from "../auth/ai-sign-in.js";
 import { ActorSchema, RepositorySchema } from "../evidence/identity.js";
 import { watcherRef } from "../telemetry/envelope.js";
@@ -102,6 +103,8 @@ export const DEFAULT_FLOWS: Partial<Record<WatcherConfig["source"], string>> = {
 export { parseInterval } from "./interval.js";
 
 export interface WatcherDeps {
+  /** The config, read at use (a policy refusal is checked against it). Default: the config file. */
+  config?: () => Config;
   /** Is the hotfix path switched on (hotfix_to_main)? Stories with a hotfix label are then not held by a red base branch. */
   hotfixToMain?: () => boolean;
   scheduler: Scheduler;
@@ -281,6 +284,8 @@ export class Watcher {
   private labelOff = new Map<number, number>();
   private timer?: NodeJS.Timeout;
   private ticking = false;
+  /** Refused runs this process resumed after the refusal was lifted (#922). */
+  private readonly liftedTried = new Set<string>();
   private tickToken = 0;
   /** A check that takes longer is given up, so "Check now" and the next check work again (gh has no timeout). */
   checkTimeoutMs = 10 * 60_000;
@@ -818,6 +823,7 @@ export class Watcher {
       const lockKey = `${this.repo}#ci:${r.workflowName}`;
       if (this.d.scheduler.isLocked(lockKey) || started >= this.cfg.max_per_tick || !this.budgetLeft() || !this.ownerBudgetLeft() || !this.projectLeftNow()) continue;
       const { flow } = loadFlow(this.flowName(), this.d.repo);
+      if (refusalFor(this.refusals(), this.repo, flow.name)) continue; // it would be refused again (#922)
       const runId = this.queue({
         kind: "run", flow, repo: this.d.repo,
         task: `Fix failing CI: ${r.workflowName} on ${branch} (${r.headSha.slice(0, 7)})`,
@@ -893,6 +899,7 @@ export class Watcher {
     };
     const branch = mainBranchOf(this.cfg);
     const { flow } = loadFlow(RELEASE_BUILD_FLOW, this.d.repo);
+    if (refusalFor(this.refusals(), this.repo, flow.name)) return; // it would be refused again (#922)
     const r = await checkReleaseBuild({
       repo: this.repo,
       branch,
@@ -920,9 +927,42 @@ export class Watcher {
     else if (r.kind === "no_recipe") this.act(`new commit ${sha} on ${branch} has no release-build recipe — nothing built`);
   }
 
+  private refusalCheck(): RefusalCheck {
+    return this.d.config ? { config: this.d.config } : {};
+  }
+
+  /** The refusals that hold now (#922). Fails open: when they cannot be read, nothing is held. */
+  private refusals(): ActiveRefusal[] {
+    try {
+      return activeRefusals(this.d.scheduler.refusedRuns(), this.refusalCheck());
+    } catch {
+      return [];
+    }
+  }
+
+  /** The refusal a new run of this watcher's flow would meet. */
+  private refusalNow(list = this.refusals()): ActiveRefusal | undefined {
+    if (!list.length) return undefined;
+    try {
+      return refusalFor(list, this.repo, loadFlow(this.flowName(), this.d.repo).flow.name);
+    } catch {
+      return undefined;
+    }
+  }
+
   /** Run the chore when the last one started at least `every` ago (survives restarts). */
   private async tickChore() {
-    const last = this.d.scheduler.list(1000).find((s) => s.vars?.chore_watcher === this.cfg.id);
+    // A run that autonomy or a policy would refuse again is not started (#922): the schedule waits for the admin's decision.
+    const refused = this.refusalNow();
+    this.status.holds = refused ? [this.held("decision", undefined, { refusal: refused.facts })] : undefined;
+    if (refused) {
+      const msg = `scheduled run waits for your decision: ${refused.facts.what} is refused by ${refused.facts.by}`;
+      if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
+      return;
+    }
+    let last: RunSummary | undefined = this.d.scheduler.list(1000).find((s) => s.vars?.chore_watcher === this.cfg.id);
+    // A refused run whose refusal is lifted does not use up its day or its interval.
+    if (last && refusalLifted(last, this.refusalCheck())) last = undefined;
     let choreDay: string | undefined;
     if (this.cfg.at) {
       // Once a day at `at` (caught up later that day if the Mac was off at that time). A chore belongs to the day it was
@@ -1651,6 +1691,9 @@ export class Watcher {
     }
     const excluded = new Set(this.cfg.exclude_labels);
     const paused = await this.pausingPr();
+    // Refusals that would happen again (#922): no new run for them, and their stories wait for the admin's decision.
+    const refusals = this.refusals();
+    const refusedNew = this.refusalNow(refusals);
     const holds: Hold[] = [];
     const tracked: TrackedIssue[] = [];
     const offNow = new Map<number, number>(); // checks in a row that the label did not fit, per issue
@@ -2154,6 +2197,7 @@ export class Watcher {
         // No run yet — also when the working label is left over from a start that failed.
         // A held issue waits for its turn: it gets the queued label (acceptance criteria of #965).
         if (await holdForDeps(issue)) { await waitLabel(); continue; }
+        if (refusedNew) { holds.push(this.held("decision", issue, { refusal: refusedNew.facts })); await waitLabel(); continue; }
         if (paused) { holds.push(this.held("release", issue, { pr: paused })); await waitLabel(); continue; }
         if (!budgetLeft) { holds.push(this.held("daily_budget", issue)); await waitLabel(); continue; }
         if (!ownerLeft) { holds.push(this.held("user_limit", issue, { userLimit: "budget" })); await waitLabel(); continue; }
@@ -2328,7 +2372,36 @@ export class Watcher {
           holds.push(this.heldRun(issue, run));
         }
       } else if (status === this.L.failed) {
-        holds.push(this.failedHold(issue, run, run?.status === "failed" ? run.reason : undefined));
+        const refused = run && refusals.find((r) => r.runIds.includes(run.runId));
+        if (refused) {
+          holds.push(this.held("decision", issue, { refusal: refused.facts, runId: run!.runId }));
+        } else if (run && !this.liftedTried.has(run.runId) && !flowRetired(run) && refusalLifted(run, this.refusalCheck())) {
+          // The change that allows it was made: the refused story goes on by itself, at the new level.
+          if (holdForRed(issue, run.runId) || (await holdForDeps(issue, run.runId))) continue;
+          if (paused) { holds.push(this.held("release", issue, { pr: paused })); continue; }
+          if (!budgetLeft) { holds.push(this.held("daily_budget", issue, { runId: run.runId })); continue; }
+          if (!this.budgetLeftFor(run.owner)) { holds.push(this.held("user_limit", issue, { userLimit: "budget", runId: run.runId })); continue; }
+          if (!projectLeft) { holds.push(this.held("project_limit", issue, { runId: run.runId })); continue; }
+          if (overLimit(isFirst)) { holds.push(limited(issue, run.runId)); continue; }
+          alive();
+          // Once per run: a resume that cannot start must not be queued on every check.
+          this.liftedTried.add(run.runId);
+          await this.store.setLabels(n, this.L.queued, this.allStatus);
+          const from = refusalOf(run)?.step?.split("/")[0];
+          // Refused before its first step, or its workspace is gone: a new run.
+          if (from && run.workdir && existsSync(run.workdir)) {
+            if (!this.resume(n, run.runId, "the refusal is lifted", undefined, true, first, from)) continue;
+            await this.followJob(n, run.runId, this.L.queued);
+          } else {
+            const runId = this.startNew(issue, first);
+            track.runId = runId;
+            await this.followJob(n, runId, this.L.queued);
+          }
+          started++;
+          if (isFirst) firstStarted++;
+        } else {
+          holds.push(this.failedHold(issue, run, run?.status === "failed" ? run.reason : undefined));
+        }
       }
     }
     if (toCheck.length) {
@@ -2719,6 +2792,7 @@ export class Watcher {
       );
       if (lastHuman > lastOurs) {
         const { flow } = loadFlow(this.flowName(), this.d.repo);
+        if (refusalFor(this.refusals(), this.repo, flow.name)) continue; // it would be refused again (#922)
         const runId = this.submit(pr.number, "pr", {
           kind: "run", flow, task: "", repo: this.d.repo,
           vars: { ...this.cfg.vars, github_repo: this.repo, pr: String(pr.number) },
