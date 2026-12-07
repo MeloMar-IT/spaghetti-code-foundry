@@ -878,19 +878,23 @@ steps:
       load_check() {
         FACTORY_ENV_STOP_FILE=/dev/null node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" no-hung >/dev/null 2>&1 || return 2
         alone=$(node "$FACTORY_TOOLS/load-check.mjs" judge "$marker" "{{run.dir}}" "$1") && [ -n "$alone" ] || return 2
+        excuse=""; if [ -n "$quarantine_ok" ] && node "$FACTORY_TOOLS/quarantine.mjs" check "{{run.dir}}" "$1"; then excuse=yes; fi
+        [ "$2" != quarantine ] || [ -n "$excuse" ] || return 2
         echo "load check: every failing test failed by a timeout — running only those test files, with one worker:"; echo "\$ $alone"
         adir="{{run.dir}}/load-alone"; rm -rf "$adir"; rm -f "{{run.dir}}/tests.alone.log"
         mkdir -p "$adir" && node "$FACTORY_TOOLS/load-check.mjs" snapshot "$adir" || return 2
         w=SCF; env "${w}_TEST_WORKERS=1" PYTEST_XDIST_AUTO_NUM_WORKERS=1 FACTORY_TEST_REPORT_DIR="$adir" node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$alone" > "{{run.dir}}/tests.alone.log" 2>&1; acode=$?
         alone_left=yes
         result=$(node "$FACTORY_TOOLS/load-check.mjs" alone "{{run.dir}}" "$adir" "{{run.dir}}/tests.alone.log" "$acode") || result=unproven
-        if [ "$result" = failed ]; then alone_failed=$acode; return 1; fi
+        if [ "$result" = failed ]; then alone_failed=$acode; node "$FACTORY_TOOLS/quarantine.mjs" real "{{run.dir}}" || true; return 1; fi
         if [ "$result" != passed ]; then
           if [ "$result" = unfinished ]; then echo "load check: the run alone did not finish or could not run (exit $acode) — the step goes on as without this check"
           else echo "load check: cannot tell that the run alone ran the tests of every one of those files — the step goes on as without this check"; fi
           echo "the end of the run alone:"; tail -15 "{{run.dir}}/tests.alone.log"
           echo "load check: the end of the failed run:"; tail -60 "{{run.dir}}/tests.log"; return 2
         fi
+        node "$FACTORY_TOOLS/quarantine.mjs" note "{{run.dir}}" || true
+        if [ -n "$excuse" ]; then alone_left=""; node "$FACTORY_TOOLS/quarantine.mjs" show "{{run.dir}}" || true; return 3; fi
         loads=$((loads + 1)); alone_left=""
         if [ "$loads" -ge 2 ]; then
           if [ -n "$holds_develop" ]; then "$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" @develop >/dev/null 2>&1 || echo "load check: could not give up develop"; fi
@@ -900,6 +904,7 @@ steps:
         node "$FACTORY_TOOLS/load-check.mjs" calm "{{run.dir}}" || true
         return 0
       }
+      pass_quarantined() { code=0; rm -f "{{run.dir}}/failed-tests.txt"; echo "result: PASSED except quarantined tests (they failed by a timeout and passed alone)" | tee -a "{{run.dir}}/last-tests.txt"; }
       node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
       first=""; [ -s "{{run.dir}}/failed-tests.txt" ] && first=$(node "$FACTORY_TOOLS/failed-first.mjs" command "{{run.dir}}" "$cmd")
       if [ -n "$first" ]; then
@@ -911,7 +916,8 @@ steps:
           tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
           { "$FACTORY_TOOLS/test-summary" "$marker"; echo "result: FAILED (exit $code) — tests that failed before still fail; the whole suite did not run"; } | tee "{{run.dir}}/last-tests.txt"
           node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
-          if load_check "$cmd"; then loaded=yes
+          load_check "$cmd"; lc=$?
+          if [ "$lc" -eq 0 ] || [ "$lc" -eq 3 ]; then loaded=yes
           else
             node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" ${alone_failed:+no-hung} || exit 1
             exit 1
@@ -942,6 +948,7 @@ steps:
         if [ "$lc" -eq 0 ]; then
           again=load; cmd="$suite"; echo "\$ $cmd"
           node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
+        elif [ "$lc" -eq 3 ]; then pass_quarantined
         fi
         while [ -n "$again" ]; do
           alone_left=""; touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
@@ -954,8 +961,12 @@ steps:
           node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true
           again=""
           if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi
-          if [ "$code" -ne 0 ] && load_check "$cmd"; then again=load; cmd="$suite"; echo "\$ $cmd"; node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true; fi
+          if [ "$code" -ne 0 ]; then
+            load_check "$cmd"; lc=$?
+            if [ "$lc" -eq 0 ]; then again=load; cmd="$suite"; echo "\$ $cmd"; node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true; elif [ "$lc" -eq 3 ]; then pass_quarantined; fi
+          fi
         done
+      elif [ "$cmd" = "$suite" ]; then node "$FACTORY_TOOLS/quarantine.mjs" clean "{{run.dir}}" || true
       fi
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" ${alone_failed:+no-hung} || exit 1
       exit "$code"
@@ -1109,19 +1120,23 @@ steps:
       load_check() {
         FACTORY_ENV_STOP_FILE=/dev/null node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" no-hung >/dev/null 2>&1 || return 2
         alone=$(node "$FACTORY_TOOLS/load-check.mjs" judge "$marker" "{{run.dir}}" "$1") && [ -n "$alone" ] || return 2
+        excuse=""; if [ -n "$quarantine_ok" ] && node "$FACTORY_TOOLS/quarantine.mjs" check "{{run.dir}}" "$1"; then excuse=yes; fi
+        [ "$2" != quarantine ] || [ -n "$excuse" ] || return 2
         echo "load check: every failing test failed by a timeout — running only those test files, with one worker:"; echo "\$ $alone"
         adir="{{run.dir}}/load-alone"; rm -rf "$adir"; rm -f "{{run.dir}}/tests.alone.log"
         mkdir -p "$adir" && node "$FACTORY_TOOLS/load-check.mjs" snapshot "$adir" || return 2
         w=SCF; env "${w}_TEST_WORKERS=1" PYTEST_XDIST_AUTO_NUM_WORKERS=1 FACTORY_TEST_REPORT_DIR="$adir" node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$alone" > "{{run.dir}}/tests.alone.log" 2>&1; acode=$?
         alone_left=yes
         result=$(node "$FACTORY_TOOLS/load-check.mjs" alone "{{run.dir}}" "$adir" "{{run.dir}}/tests.alone.log" "$acode") || result=unproven
-        if [ "$result" = failed ]; then alone_failed=$acode; return 1; fi
+        if [ "$result" = failed ]; then alone_failed=$acode; node "$FACTORY_TOOLS/quarantine.mjs" real "{{run.dir}}" || true; return 1; fi
         if [ "$result" != passed ]; then
           if [ "$result" = unfinished ]; then echo "load check: the run alone did not finish or could not run (exit $acode) — the step goes on as without this check"
           else echo "load check: cannot tell that the run alone ran the tests of every one of those files — the step goes on as without this check"; fi
           echo "the end of the run alone:"; tail -15 "{{run.dir}}/tests.alone.log"
           echo "load check: the end of the failed run:"; tail -60 "{{run.dir}}/tests.log"; return 2
         fi
+        node "$FACTORY_TOOLS/quarantine.mjs" note "{{run.dir}}" || true
+        if [ -n "$excuse" ]; then alone_left=""; node "$FACTORY_TOOLS/quarantine.mjs" show "{{run.dir}}" || true; return 3; fi
         loads=$((loads + 1)); alone_left=""
         if [ "$loads" -ge 2 ]; then
           if [ -n "$holds_develop" ]; then "$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" @develop >/dev/null 2>&1 || echo "load check: could not give up develop"; fi
@@ -1131,6 +1146,7 @@ steps:
         node "$FACTORY_TOOLS/load-check.mjs" calm "{{run.dir}}" || true
         return 0
       }
+      pass_quarantined() { code=0; rm -f "{{run.dir}}/failed-tests.txt"; echo "result: PASSED except quarantined tests (they failed by a timeout and passed alone)" | tee -a "{{run.dir}}/last-tests.txt"; }
       node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
       first=""; [ -s "{{run.dir}}/failed-tests.txt" ] && first=$(node "$FACTORY_TOOLS/failed-first.mjs" command "{{run.dir}}" "$cmd")
       if [ -n "$first" ]; then
@@ -1142,7 +1158,8 @@ steps:
           tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
           { "$FACTORY_TOOLS/test-summary" "$marker"; echo "result: FAILED (exit $code) — tests that failed before still fail; the whole suite did not run"; } | tee "{{run.dir}}/last-tests.txt"
           node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
-          if load_check "$cmd"; then loaded=yes
+          load_check "$cmd"; lc=$?
+          if [ "$lc" -eq 0 ] || [ "$lc" -eq 3 ]; then loaded=yes
           else
             node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" ${alone_failed:+no-hung} || exit 1
             exit 1
@@ -1173,6 +1190,7 @@ steps:
         if [ "$lc" -eq 0 ]; then
           again=load; cmd="$suite"; echo "\$ $cmd"
           node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
+        elif [ "$lc" -eq 3 ]; then pass_quarantined
         fi
         while [ -n "$again" ]; do
           alone_left=""; touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
@@ -1185,8 +1203,12 @@ steps:
           node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true
           again=""
           if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi
-          if [ "$code" -ne 0 ] && load_check "$cmd"; then again=load; cmd="$suite"; echo "\$ $cmd"; node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true; fi
+          if [ "$code" -ne 0 ]; then
+            load_check "$cmd"; lc=$?
+            if [ "$lc" -eq 0 ]; then again=load; cmd="$suite"; echo "\$ $cmd"; node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true; elif [ "$lc" -eq 3 ]; then pass_quarantined; fi
+          fi
         done
+      elif [ "$cmd" = "$suite" ]; then node "$FACTORY_TOOLS/quarantine.mjs" clean "{{run.dir}}" || true
       fi
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" ${alone_failed:+no-hung} || exit 1
       exit "$code"
@@ -1340,19 +1362,23 @@ steps:
       load_check() {
         FACTORY_ENV_STOP_FILE=/dev/null node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" no-hung >/dev/null 2>&1 || return 2
         alone=$(node "$FACTORY_TOOLS/load-check.mjs" judge "$marker" "{{run.dir}}" "$1") && [ -n "$alone" ] || return 2
+        excuse=""; if [ -n "$quarantine_ok" ] && node "$FACTORY_TOOLS/quarantine.mjs" check "{{run.dir}}" "$1"; then excuse=yes; fi
+        [ "$2" != quarantine ] || [ -n "$excuse" ] || return 2
         echo "load check: every failing test failed by a timeout — running only those test files, with one worker:"; echo "\$ $alone"
         adir="{{run.dir}}/load-alone"; rm -rf "$adir"; rm -f "{{run.dir}}/tests.alone.log"
         mkdir -p "$adir" && node "$FACTORY_TOOLS/load-check.mjs" snapshot "$adir" || return 2
         w=SCF; env "${w}_TEST_WORKERS=1" PYTEST_XDIST_AUTO_NUM_WORKERS=1 FACTORY_TEST_REPORT_DIR="$adir" node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$alone" > "{{run.dir}}/tests.alone.log" 2>&1; acode=$?
         alone_left=yes
         result=$(node "$FACTORY_TOOLS/load-check.mjs" alone "{{run.dir}}" "$adir" "{{run.dir}}/tests.alone.log" "$acode") || result=unproven
-        if [ "$result" = failed ]; then alone_failed=$acode; return 1; fi
+        if [ "$result" = failed ]; then alone_failed=$acode; node "$FACTORY_TOOLS/quarantine.mjs" real "{{run.dir}}" || true; return 1; fi
         if [ "$result" != passed ]; then
           if [ "$result" = unfinished ]; then echo "load check: the run alone did not finish or could not run (exit $acode) — the step goes on as without this check"
           else echo "load check: cannot tell that the run alone ran the tests of every one of those files — the step goes on as without this check"; fi
           echo "the end of the run alone:"; tail -15 "{{run.dir}}/tests.alone.log"
           echo "load check: the end of the failed run:"; tail -60 "{{run.dir}}/tests.log"; return 2
         fi
+        node "$FACTORY_TOOLS/quarantine.mjs" note "{{run.dir}}" || true
+        if [ -n "$excuse" ]; then alone_left=""; node "$FACTORY_TOOLS/quarantine.mjs" show "{{run.dir}}" || true; return 3; fi
         loads=$((loads + 1)); alone_left=""
         if [ "$loads" -ge 2 ]; then
           if [ -n "$holds_develop" ]; then "$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" @develop >/dev/null 2>&1 || echo "load check: could not give up develop"; fi
@@ -1362,6 +1388,7 @@ steps:
         node "$FACTORY_TOOLS/load-check.mjs" calm "{{run.dir}}" || true
         return 0
       }
+      pass_quarantined() { code=0; rm -f "{{run.dir}}/failed-tests.txt"; echo "result: PASSED except quarantined tests (they failed by a timeout and passed alone)" | tee -a "{{run.dir}}/last-tests.txt"; }
       node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
       first=""; [ -s "{{run.dir}}/failed-tests.txt" ] && first=$(node "$FACTORY_TOOLS/failed-first.mjs" command "{{run.dir}}" "$cmd")
       if [ -n "$first" ]; then
@@ -1373,7 +1400,8 @@ steps:
           tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
           { "$FACTORY_TOOLS/test-summary" "$marker"; echo "result: FAILED (exit $code) — tests that failed before still fail; the whole suite did not run"; } | tee "{{run.dir}}/last-tests.txt"
           node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
-          if load_check "$cmd"; then loaded=yes
+          load_check "$cmd"; lc=$?
+          if [ "$lc" -eq 0 ] || [ "$lc" -eq 3 ]; then loaded=yes
           else
             node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" ${alone_failed:+no-hung} || exit 1
             exit 1
@@ -1404,6 +1432,7 @@ steps:
         if [ "$lc" -eq 0 ]; then
           again=load; cmd="$suite"; echo "\$ $cmd"
           node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
+        elif [ "$lc" -eq 3 ]; then pass_quarantined
         fi
         while [ -n "$again" ]; do
           alone_left=""; touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
@@ -1416,8 +1445,12 @@ steps:
           node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true
           again=""
           if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi
-          if [ "$code" -ne 0 ] && load_check "$cmd"; then again=load; cmd="$suite"; echo "\$ $cmd"; node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true; fi
+          if [ "$code" -ne 0 ]; then
+            load_check "$cmd"; lc=$?
+            if [ "$lc" -eq 0 ]; then again=load; cmd="$suite"; echo "\$ $cmd"; node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true; elif [ "$lc" -eq 3 ]; then pass_quarantined; fi
+          fi
         done
+      elif [ "$cmd" = "$suite" ]; then node "$FACTORY_TOOLS/quarantine.mjs" clean "{{run.dir}}" || true
       fi
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" ${alone_failed:+no-hung} || exit 1
       exit "$code"
@@ -1639,19 +1672,23 @@ steps:
       load_check() {
         FACTORY_ENV_STOP_FILE=/dev/null node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" no-hung >/dev/null 2>&1 || return 2
         alone=$(node "$FACTORY_TOOLS/load-check.mjs" judge "$marker" "{{run.dir}}" "$1") && [ -n "$alone" ] || return 2
+        excuse=""; if [ -n "$quarantine_ok" ] && node "$FACTORY_TOOLS/quarantine.mjs" check "{{run.dir}}" "$1"; then excuse=yes; fi
+        [ "$2" != quarantine ] || [ -n "$excuse" ] || return 2
         echo "load check: every failing test failed by a timeout — running only those test files, with one worker:"; echo "\$ $alone"
         adir="{{run.dir}}/load-alone"; rm -rf "$adir"; rm -f "{{run.dir}}/tests.alone.log"
         mkdir -p "$adir" && node "$FACTORY_TOOLS/load-check.mjs" snapshot "$adir" || return 2
         w=SCF; env "${w}_TEST_WORKERS=1" PYTEST_XDIST_AUTO_NUM_WORKERS=1 FACTORY_TEST_REPORT_DIR="$adir" node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$alone" > "{{run.dir}}/tests.alone.log" 2>&1; acode=$?
         alone_left=yes
         result=$(node "$FACTORY_TOOLS/load-check.mjs" alone "{{run.dir}}" "$adir" "{{run.dir}}/tests.alone.log" "$acode") || result=unproven
-        if [ "$result" = failed ]; then alone_failed=$acode; return 1; fi
+        if [ "$result" = failed ]; then alone_failed=$acode; node "$FACTORY_TOOLS/quarantine.mjs" real "{{run.dir}}" || true; return 1; fi
         if [ "$result" != passed ]; then
           if [ "$result" = unfinished ]; then echo "load check: the run alone did not finish or could not run (exit $acode) — the step goes on as without this check"
           else echo "load check: cannot tell that the run alone ran the tests of every one of those files — the step goes on as without this check"; fi
           echo "the end of the run alone:"; tail -15 "{{run.dir}}/tests.alone.log"
           echo "load check: the end of the failed run:"; tail -60 "{{run.dir}}/tests.log"; return 2
         fi
+        node "$FACTORY_TOOLS/quarantine.mjs" note "{{run.dir}}" || true
+        if [ -n "$excuse" ]; then alone_left=""; node "$FACTORY_TOOLS/quarantine.mjs" show "{{run.dir}}" || true; return 3; fi
         loads=$((loads + 1)); alone_left=""
         if [ "$loads" -ge 2 ]; then
           if [ -n "$holds_develop" ]; then "$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" @develop >/dev/null 2>&1 || echo "load check: could not give up develop"; fi
@@ -1661,6 +1698,7 @@ steps:
         node "$FACTORY_TOOLS/load-check.mjs" calm "{{run.dir}}" || true
         return 0
       }
+      pass_quarantined() { code=0; rm -f "{{run.dir}}/failed-tests.txt"; echo "result: PASSED except quarantined tests (they failed by a timeout and passed alone)" | tee -a "{{run.dir}}/last-tests.txt"; }
       node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
       first=""; [ -s "{{run.dir}}/failed-tests.txt" ] && first=$(node "$FACTORY_TOOLS/failed-first.mjs" command "{{run.dir}}" "$cmd")
       if [ -n "$first" ]; then
@@ -1672,7 +1710,8 @@ steps:
           tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
           { "$FACTORY_TOOLS/test-summary" "$marker"; echo "result: FAILED (exit $code) — tests that failed before still fail; the whole suite did not run"; } | tee "{{run.dir}}/last-tests.txt"
           node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
-          if load_check "$cmd"; then loaded=yes
+          load_check "$cmd"; lc=$?
+          if [ "$lc" -eq 0 ] || [ "$lc" -eq 3 ]; then loaded=yes
           else
             node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" ${alone_failed:+no-hung} || exit 1
             exit 1
@@ -1703,6 +1742,7 @@ steps:
         if [ "$lc" -eq 0 ]; then
           again=load; cmd="$suite"; echo "\$ $cmd"
           node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
+        elif [ "$lc" -eq 3 ]; then pass_quarantined
         fi
         while [ -n "$again" ]; do
           alone_left=""; touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
@@ -1715,8 +1755,12 @@ steps:
           node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true
           again=""
           if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi
-          if [ "$code" -ne 0 ] && load_check "$cmd"; then again=load; cmd="$suite"; echo "\$ $cmd"; node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true; fi
+          if [ "$code" -ne 0 ]; then
+            load_check "$cmd"; lc=$?
+            if [ "$lc" -eq 0 ]; then again=load; cmd="$suite"; echo "\$ $cmd"; node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true; elif [ "$lc" -eq 3 ]; then pass_quarantined; fi
+          fi
         done
+      elif [ "$cmd" = "$suite" ]; then node "$FACTORY_TOOLS/quarantine.mjs" clean "{{run.dir}}" || true
       fi
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" ${alone_failed:+no-hung} || exit 1
       exit "$code"
@@ -1850,19 +1894,23 @@ steps:
       load_check() {
         FACTORY_ENV_STOP_FILE=/dev/null node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" no-hung >/dev/null 2>&1 || return 2
         alone=$(node "$FACTORY_TOOLS/load-check.mjs" judge "$marker" "{{run.dir}}" "$1") && [ -n "$alone" ] || return 2
+        excuse=""; if [ -n "$quarantine_ok" ] && node "$FACTORY_TOOLS/quarantine.mjs" check "{{run.dir}}" "$1"; then excuse=yes; fi
+        [ "$2" != quarantine ] || [ -n "$excuse" ] || return 2
         echo "load check: every failing test failed by a timeout — running only those test files, with one worker:"; echo "\$ $alone"
         adir="{{run.dir}}/load-alone"; rm -rf "$adir"; rm -f "{{run.dir}}/tests.alone.log"
         mkdir -p "$adir" && node "$FACTORY_TOOLS/load-check.mjs" snapshot "$adir" || return 2
         w=SCF; env "${w}_TEST_WORKERS=1" PYTEST_XDIST_AUTO_NUM_WORKERS=1 FACTORY_TEST_REPORT_DIR="$adir" node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$alone" > "{{run.dir}}/tests.alone.log" 2>&1; acode=$?
         alone_left=yes
         result=$(node "$FACTORY_TOOLS/load-check.mjs" alone "{{run.dir}}" "$adir" "{{run.dir}}/tests.alone.log" "$acode") || result=unproven
-        if [ "$result" = failed ]; then alone_failed=$acode; return 1; fi
+        if [ "$result" = failed ]; then alone_failed=$acode; node "$FACTORY_TOOLS/quarantine.mjs" real "{{run.dir}}" || true; return 1; fi
         if [ "$result" != passed ]; then
           if [ "$result" = unfinished ]; then echo "load check: the run alone did not finish or could not run (exit $acode) — the step goes on as without this check"
           else echo "load check: cannot tell that the run alone ran the tests of every one of those files — the step goes on as without this check"; fi
           echo "the end of the run alone:"; tail -15 "{{run.dir}}/tests.alone.log"
           echo "load check: the end of the failed run:"; tail -60 "{{run.dir}}/tests.log"; return 2
         fi
+        node "$FACTORY_TOOLS/quarantine.mjs" note "{{run.dir}}" || true
+        if [ -n "$excuse" ]; then alone_left=""; node "$FACTORY_TOOLS/quarantine.mjs" show "{{run.dir}}" || true; return 3; fi
         loads=$((loads + 1)); alone_left=""
         if [ "$loads" -ge 2 ]; then
           if [ -n "$holds_develop" ]; then "$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" @develop >/dev/null 2>&1 || echo "load check: could not give up develop"; fi
@@ -1872,6 +1920,7 @@ steps:
         node "$FACTORY_TOOLS/load-check.mjs" calm "{{run.dir}}" || true
         return 0
       }
+      pass_quarantined() { code=0; rm -f "{{run.dir}}/failed-tests.txt"; echo "result: PASSED except quarantined tests (they failed by a timeout and passed alone)" | tee -a "{{run.dir}}/last-tests.txt"; }
       node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
       first=""; [ -s "{{run.dir}}/failed-tests.txt" ] && first=$(node "$FACTORY_TOOLS/failed-first.mjs" command "{{run.dir}}" "$cmd")
       if [ -n "$first" ]; then
@@ -1883,7 +1932,8 @@ steps:
           tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
           { "$FACTORY_TOOLS/test-summary" "$marker"; echo "result: FAILED (exit $code) — tests that failed before still fail; the whole suite did not run"; } | tee "{{run.dir}}/last-tests.txt"
           node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
-          if load_check "$cmd"; then loaded=yes
+          load_check "$cmd"; lc=$?
+          if [ "$lc" -eq 0 ] || [ "$lc" -eq 3 ]; then loaded=yes
           else
             node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" ${alone_failed:+no-hung} || exit 1
             exit 1
@@ -1914,6 +1964,7 @@ steps:
         if [ "$lc" -eq 0 ]; then
           again=load; cmd="$suite"; echo "\$ $cmd"
           node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
+        elif [ "$lc" -eq 3 ]; then pass_quarantined
         elif [ "$lc" -eq 2 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then
           again=once; echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"
         fi
@@ -1928,8 +1979,12 @@ steps:
           node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true
           again=""
           if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi
-          if [ "$code" -ne 0 ] && load_check "$cmd"; then again=load; cmd="$suite"; echo "\$ $cmd"; node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true; fi
+          if [ "$code" -ne 0 ]; then
+            load_check "$cmd"; lc=$?
+            if [ "$lc" -eq 0 ]; then again=load; cmd="$suite"; echo "\$ $cmd"; node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true; elif [ "$lc" -eq 3 ]; then pass_quarantined; fi
+          fi
         done
+      elif [ "$cmd" = "$suite" ]; then node "$FACTORY_TOOLS/quarantine.mjs" clean "{{run.dir}}" || true
       fi
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" ${alone_failed:+no-hung} || exit 1
       v=0; vout=""; if [ -z "$alone_left" ] && [ -f "{{run.dir}}/baseline-red.json" ]; then vout=$(node "$FACTORY_TOOLS/baseline-tests" verify "$marker" "{{run.dir}}") || v=1; fi
