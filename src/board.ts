@@ -1,6 +1,7 @@
 import { ticketTitleOf, type RunSummary } from "./engine/state.js";
 import type { NextStep } from "./next-step.js";
 import { needsUser } from "./your-turn.js";
+import { compareCodeUnits } from "./code-unit-order.js";
 
 /** The board: where every story is. Pure: the server passes in what it knows. */
 
@@ -181,7 +182,7 @@ export function buildBoard(sources: BoardSource[], o: { now?: Date; repos?: stri
     card.chain = [...seen].sort((a, b) => a - b);
   }
 
-  const repos = [...new Set([...(o.repos ?? []), ...[...cards.values()].map((c) => c.next.repo)])].sort();
+  const repos = [...new Set([...(o.repos ?? []), ...[...cards.values()].map((c) => c.next.repo)])].sort(compareCodeUnits);
   return {
     repos: repos.map((repo) => {
       const mine = [...cards.values()].filter((c) => c.next.repo === repo);

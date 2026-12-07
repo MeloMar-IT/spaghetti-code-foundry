@@ -1,6 +1,7 @@
 import { MIN_VISITS, type Advice, type Verdict } from "./advise.js";
 import type { Collected } from "./collect.js";
 import { modelOf, trusted, type Reference } from "./reference.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 const HEAD: Record<Verdict, string> = {
   raise: "Try a higher level",
@@ -49,11 +50,11 @@ export function report(c: Collected, advice: Advice[], ref: Reference, note = ""
   if (!ref.figures.length) out.push(`None yet${note ? ` (${note})` : ""}. The advice above rests on your own runs only.`, "");
   else {
     out.push(`Checked ${day(ref.checkedAt)}${note ? ` (${note})` : ""}. Independent measurements are used when they exist. Makers' own figures and unattributed ones are lowered by a tenth and never outweigh your own runs.`, "", "| Model | Agentic coding | Test | Based on | Makers' figure above independent |", "|---|---|---|---|---|");
-    for (const model of [...new Set(ref.figures.map((f) => f.model))].sort()) {
+    for (const model of [...new Set(ref.figures.map((f) => f.model))].sort(compareCodeUnits)) {
       const t = trusted(ref, model, "agentic-coding");
       if (t) out.push(`| ${cell(model)} | ${t.value.toFixed(0)} | ${cell(t.test) || "–"} | ${t.basis === "independent" ? "independent runs" : "makers' figures, lowered"} (${t.figures}) | ${t.gap !== undefined ? `${(t.gap * 100).toFixed(0)}%` : "–"} |`);
     }
-    out.push("", "Sources:", ...[...new Set(ref.figures.map((f) => f.source.trim()).filter(isUrl))].sort().map((u) => `- ${cell(u)}`), "");
+    out.push("", "Sources:", ...[...new Set(ref.figures.map((f) => f.source.trim()).filter(isUrl))].sort(compareCodeUnits).map((u) => `- ${cell(u)}`), "");
   }
   return out.join("\n");
 }

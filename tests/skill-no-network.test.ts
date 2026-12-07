@@ -9,7 +9,7 @@ import { describe, expect, it } from "vitest";
 const SKILLS = "src/skills";
 const BUILTIN = new Set(["crypto", "fs", "path", "os", "url", "module"]);
 const PACKAGES = new Set(["zod", "yaml"]);
-const OUTSIDE = new Set(["../config.js", "../auth/store.js", "../auth/audit.js", "../auth/repo-url.js", "../engine/state.js", "../flow/schema.js", "../home.js", "../home-migrate.js", "../engine/local-git.js", "../flow/load.js", "../workspaces/list.js"]);
+const OUTSIDE = new Set(["../config.js", "../auth/store.js", "../auth/audit.js", "../auth/repo-url.js", "../engine/state.js", "../flow/schema.js", "../home.js", "../home-migrate.js", "../engine/local-git.js", "../flow/load.js", "../workspaces/list.js", "../code-unit-order.js"]);
 
 const codeLines = (text: string) => text.split("\n").filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l));
 
@@ -28,6 +28,7 @@ const NETWORK_MODULES = /["'](?:node:)?(?:http|https|http2|net|tls|dns|dgram|chi
 describe("skill code does not reach the network", () => {
   const files = readdirSync(SKILLS).filter((f) => f.endsWith(".ts"));
   it("has files to check", () => expect(files.length).toBeGreaterThan(10));
+  it("code-unit-order.ts, a sort order from outside src/skills/, has no imports", () => expect(modulesOf(readFileSync("src/code-unit-order.ts", "utf8"))).toEqual([]));
 
   for (const f of files) {
     it(`${f} imports only reviewed modules and calls no network API`, () => {

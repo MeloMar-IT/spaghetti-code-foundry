@@ -25,6 +25,7 @@ import {
 import { aboutTime, laterDue, laterExpired, looksLikeLoad, scheduleLater, type TryOutcome } from "./self-update-later.js";
 import { calmLoad, loadPerCore } from "./ops/governor.js";
 import { buildStamp, RESTART_CODE } from "./supervise.js";
+import { compareCodeUnits } from "./code-unit-order.js";
 
 export const CHECK_EVERY_MS = 300_000;
 /** The longest a health restart waits for one new look at a saved tested update. */
@@ -919,7 +920,7 @@ export class SelfUpdater {
           const earlier = s.retry?.commit === commit && s.retry.mixed === true;
           // what every try ended in; unknown when earlier tries were counted by an older version
           const before = s.retry?.commit === commit ? s.retry : undefined;
-          const outcome: TryOutcome = { stage: step, ...(tests.length ? { tests: [...tests].sort() } : {}), ...(outOfTime ? { timedOut: true as const } : {}) };
+          const outcome: TryOutcome = { stage: step, ...(tests.length ? { tests: [...tests].sort(compareCodeUnits) } : {}), ...(outOfTime ? { timedOut: true as const } : {}) };
           const history = before ? (before.history ? [...before.history, outcome] : undefined) : n === 1 ? [outcome] : undefined;
           if (again) {
             s.retry = { commit, tries: n, at: new Date(this.now()).toISOString(), stage: step, ...(step !== "test" || earlier ? { mixed: true } : {}), ...(history ? { history } : {}) };

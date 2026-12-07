@@ -129,7 +129,7 @@ export function updateLine(u: DepUpdate, advisories: readonly Advisory[]): strin
   let sec = "";
   if (u.security) {
     const hits = advisories.filter((a) => a.package === u.name && u.tool === "npm");
-    const worst = hits.length > 0 ? hits.reduce((a, b) => (RANK[b.severity] > RANK[a.severity] ? b : a)) : undefined;
+    const worst = hits.length > 0 ? hits.reduce((a, b) => (RANK[b.severity] > RANK[a.severity] ? b : a), hits[0]!) : undefined;
     sec = `${SECURITY_WORD}${worst ? worst.severity : "reported by the audit"}${worst?.url && URL_OK.test(worst.url) ? ` — ${worst.url}` : ""}`;
   }
   const kind = u.kind === "dependency" ? "dependency" : u.kind;
@@ -290,7 +290,7 @@ export function planFiling(i: PlanInput): FilePlan {
       const g = groupOf(u);
       const same = older.filter((k) => k.group === g);
       if (same.length > 0) {
-        const k = same.reduce((a, b) => (b.is.number > a.is.number ? b : a));
+        const k = same.reduce((a, b) => (b.is.number > a.is.number ? b : a), same[0]!);
         edit(k, u, versionIn(k));
         continue;
       }

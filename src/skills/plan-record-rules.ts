@@ -4,6 +4,7 @@ import type { RepoProfile } from "./repo-profile.js";
 import { SkillRequestSchema, type SkillRequest } from "./request.js";
 import { projectEvidence, safeEvidence, safeText, sha256Of } from "./run-lock.js";
 import { SKILL_DIGEST_RE, SkillIdSchema } from "./schema.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 // The rules of the plan record: what a record holds, how it is paired with the plan comment, what changed since.
 // Pure. The rules for the plan comments mirror tools/plan-comment — keep the two the same
@@ -151,7 +152,7 @@ export function pickPlanRecord(read: PlanRecordsRead, facts: PlanCommentFacts | 
   if (read === "invalid") return { kind: "check-unreadable" };
   if (read.records.length === 0) return { kind: read.purged ? "record-purged" : "none" };
   if (!facts) return { kind: "check-unreadable" };
-  const r = read.records.reduce((a, b) => (compareCommentIds(b.commentId, a.commentId) > 0 ? b : a));
+  const r = read.records.reduce((a, b) => (compareCommentIds(b.commentId, a.commentId) > 0 ? b : a), read.records[0]!);
   const n = facts.comments.filter((c) => c.mine).reduce<PlanCommentFact | undefined>((a, c) => (!a || compareCommentIds(c.id, a.id) > 0 ? c : a), undefined);
   if (!n) return { kind: "comment-missing" };
   const cmp = compareCommentIds(n.id, r.commentId);
@@ -170,6 +171,6 @@ export function planChanges(i: { later: number; pathsChanged: boolean; technolog
 
 /** A hash of what the repository is made of: the kinds and names of its findings. Not paths, counts, values or order. */
 export function technologyHashOf(profile: RepoProfile): string {
-  const names = [...new Set(profile.findings.map((f) => `${f.kind}\0${f.name}`))].sort();
+  const names = [...new Set(profile.findings.map((f) => `${f.kind}\0${f.name}`))].sort(compareCodeUnits);
   return sha256Of(names.join("\n"));
 }

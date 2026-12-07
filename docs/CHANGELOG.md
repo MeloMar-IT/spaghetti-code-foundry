@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Code quality: SonarQube findings in `src/` about arrays are fixed (#1196, part of epic #1194). Every `sort()` has a compare function that keeps the old order (UTF-16 code units, `src/code-unit-order.ts`), every `reduce()` has a start value and functions are no longer passed bare to `map` and `reduce`. Nothing changes for users.
 - Web UI cleanup after a SonarQube scan (#1195, part of epic #1194): a few text patterns can no longer take very long on odd input, and after **Sign in** or **Test** on the "Claude and Codex" page the keyboard focus returns to the button. An error that a page did not expect now shows as a message instead of only reaching the browser console.
 - The `typescript` and `nodejs` skills (now 1.1.0) and `CLAUDE.md` hold the coding rules behind the findings of the SonarQube scan, such as a compare function for `sort()` and regular expressions that stay fast (#1203, part of #1194). A run that locked version 1.0.0 of the `typescript` or `nodejs` skill and has not finished stops at its next agent step; plan the story again.
 - Faster tests, the rest of #992: in `tests/release-build-flow.test.ts`, the 12 cases that change no environment variable now run at the same time, each with its own branch and repository name. Together with the earlier part, the five files take about 40% less time than before (about 287 s to 164 s, one file after the other, on a loaded machine). No test was dropped or skipped

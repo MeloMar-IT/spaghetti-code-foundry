@@ -13,6 +13,7 @@ import {
   type SkillFolder,
   type SkillPackage,
 } from "./schema.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 export interface SkillIssue {
   path: string;
@@ -213,7 +214,7 @@ export function parseSkillPackage(entries: readonly SkillEntry[], source = PACKA
 
   // 2b. Credentials and live endpoints. Runs before any file is parsed. On a finding only the scan's own
   // list is reported: it holds rule names and scanned paths, never a value.
-  for (const rule of [...nameRules].sort()) flag(PACKAGE, `a file name looks like a credential (${rule})`);
+  for (const rule of [...nameRules].sort(compareCodeUnits)) flag(PACKAGE, `a file name looks like a credential (${rule})`);
   const dirRule = dirName === undefined ? undefined : credentialProblem(dirName);
   if (dirRule) flag(PACKAGE, `the folder name looks like a credential (${dirRule})`);
   let left = SKILL_LIMITS.totalBytes; // the scan reads at most this much per package
@@ -308,11 +309,11 @@ export function parseSkillPackage(entries: readonly SkillEntry[], source = PACKA
 
   const pkg: SkillPackage = {
     ...manifest,
-    capabilities: [...manifest.capabilities].sort(),
-    composable: [...manifest.composable].sort(),
-    roles: [...manifest.roles].sort(),
-    conflicts: [...manifest.conflicts].sort(),
-    connectors: [...manifest.connectors].sort(),
+    capabilities: [...manifest.capabilities].sort(compareCodeUnits),
+    composable: [...manifest.composable].sort(compareCodeUnits),
+    roles: [...manifest.roles].sort(compareCodeUnits),
+    conflicts: [...manifest.conflicts].sort(compareCodeUnits),
+    connectors: [...manifest.connectors].sort(compareCodeUnits),
     dependencies: [...manifest.dependencies].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
     description: fm.description.trim(),
     instructions: body,
@@ -323,7 +324,7 @@ export function parseSkillPackage(entries: readonly SkillEntry[], source = PACKA
     pkg.provider = {
       ...manifest.provider,
       products: [...manifest.provider.products].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
-      tools: [...manifest.provider.tools].sort(),
+      tools: [...manifest.provider.tools].sort(compareCodeUnits),
     };
   }
   if (review !== undefined) pkg.review = review;

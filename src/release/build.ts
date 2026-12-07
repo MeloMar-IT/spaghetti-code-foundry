@@ -9,6 +9,7 @@ import { buildEnv, deniedNames, findCommand, groupAlive, killTree, matchBuild, t
 import type { Build, CommitInfo, Recipe } from "./recipe.js";
 import { anyPidAlive, descendants, processTable, signalRows, type ProcRow } from "../steps/proc-tree.js";
 import { readSlotWaits, slotClock, slotWaitLimitMs } from "../steps/slot-waits.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 export interface BuildPlan {
   run: Build[];
@@ -61,7 +62,7 @@ function walk(root: string, rel = ""): string[] {
     if (e.isDirectory()) out.push(...walk(root, r));
     else if (e.isFile()) out.push(r);
   }
-  return out.sort();
+  return out.sort(compareCodeUnits);
 }
 
 /** The files below `root` that match one of the globs, as sorted relative POSIX paths. */
@@ -386,7 +387,7 @@ export async function runRelease(o: ReleaseRun): Promise<boolean> {
     return fail("checksums", (e as Error).message);
   }
   if (!names.includes("SHA256SUMS")) names.push("SHA256SUMS");
-  names.sort();
+  names.sort(compareCodeUnits);
   log(`RELEASE: ${plan.tag} (${plan.version})`);
   log(`FILES: ${names.join(" ")}`);
   return true;
