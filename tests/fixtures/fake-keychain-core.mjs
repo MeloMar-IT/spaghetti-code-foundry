@@ -22,6 +22,7 @@ function dumpBlock(name) {
   return lines.join("\n") + "\n";
 }
 
+const NOT_FOUND = "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.\n";
 const result = (status, stdout = "", stderr = "") => ({ status, stdout, stderr });
 
 /** One call of the tool. `input` is what the tool would read from stdin. The environment is read on every call. */
@@ -32,7 +33,7 @@ export function fakeSecurity(args, input, env = process.env) {
   const arg = (flag) => args[args.indexOf(flag) + 1];
   const name = `${arg("-s")}\u0000${arg("-a")}`;
   const op = OPS[args[0]];
-  if (!op) return result(2);
+  if (!op) return result(1, "", `security: unknown command "${args[0] ?? ""}"\n`);
   const once = env.FAKE_KEYCHAIN_FAIL_ONCE === op && !existsSync(`${file}.once`);
   if (once) writeFileSync(`${file}.once`, "");
   if (once || env.FAKE_KEYCHAIN_FAIL === op) return result(1, "", "security: fake failure\n");
@@ -42,11 +43,11 @@ export function fakeSecurity(args, input, env = process.env) {
   }
   if (op === "find") {
     const v = items()[name];
-    return v === undefined ? result(44) : result(0, v + "\n");
+    return v === undefined ? result(44, "", NOT_FOUND) : result(0, v + "\n");
   }
   if (op === "delete") {
     const all = items();
-    if (!(name in all)) return result(44);
+    if (!(name in all)) return result(44, "", NOT_FOUND);
     delete all[name];
     writeFileSync(file, JSON.stringify(all));
     return result(0);

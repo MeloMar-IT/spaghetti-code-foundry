@@ -21,3 +21,17 @@ risky_paths:
   - name: queue
     paths: [src/queue/]
     chain_tests: [tests/repo-watchers-run.test.ts]
+
+# Contract suites (#1063): the fakes in tests/fixtures are checked against recorded answers of the real tools.
+# `npm test` runs them against the fakes. FOUNDRY_CONTRACT=real runs them against the real tools in a sandbox
+# (claude and codex also need FOUNDRY_CONTRACT_PAID=1; the signed-in gh cases need FOUNDRY_CONTRACT_GH_TOKEN).
+contracts:
+  enabled: true
+  paths: [tests/contracts/*.contract.test.ts]
+  tools:
+    git: nightly
+    npm: nightly
+    security: nightly
+    gh: nightly
+    claude: release
+    codex: release

@@ -17,6 +17,9 @@ if [ -n "$FAKE_GH_AUTH_LOG" ]; then
   printf '%s\t%s\t%s\t%s\t%s\n' "${GH_TOKEN:--}" "${GITHUB_TOKEN:--}" "${GH_ENTERPRISE_TOKEN:--}" "$cfg" "$*" >> "$FAKE_GH_AUTH_LOG"
 fi
 echo "gh $*" >> "$FAKE_GH_LOG"
+# "--version" prints the two lines of the real tool. $FAKE_GH_SIGNED_OUT=1: every other call fails like gh without a login (exit 4).
+if [ "$1" = "--version" ]; then echo "gh version 2.0.0 (2024-01-01)"; echo "https://github.com/cli/cli/releases/tag/v2.0.0"; exit 0; fi
+if [ -n "$FAKE_GH_SIGNED_OUT" ]; then printf 'To get started with GitHub CLI, please run:  gh auth login\nAlternatively, populate the GH_TOKEN environment variable with a GitHub API authentication token.\n' >&2; exit 4; fi
 # $FAKE_GH_TOKEN_BY_REPO (JSON {"owner/name": "token"} or {"owner/name": ["token", …]}): a call for a listed repository whose GH_TOKEN is not
 # accepted fails with 401. The repository is the --repo value, "api repos/<o>/<n>/…" or "repo view <o/n>".
 if [ -n "$FAKE_GH_TOKEN_BY_REPO" ]; then
@@ -439,7 +442,7 @@ case "$1 $2" in
     case "$*" in
       *"--json name") # "repo view <owner/name> --json name": does the repository exist? (see the header)
         if [ "$FAKE_GH_VIEW_ERROR" = 1 ]; then echo "HTTP 401: Bad credentials (https://api.github.com/graphql)" >&2; exit 1; fi
-        if [ "$FAKE_GH_REPO_EXISTS" = 1 ] || grep -qxF "$3" "$FAKE_GH_LOG.repos" 2>/dev/null; then echo "$3"
+        if [ "$FAKE_GH_REPO_EXISTS" = 1 ] || grep -qxF "$3" "$FAKE_GH_LOG.repos" 2>/dev/null; then echo "{\"name\":\"${3#*/}\"}"
         else echo "GraphQL: Could not resolve to a Repository with the name '$3'. (repository)" >&2; exit 1; fi ;;
       *--jq*|*nameWithOwner*) echo "repo: owner/repo"; echo "default branch: main" ;;
       *defaultBranchRef*) echo '{"defaultBranchRef":{"name":"main"}}' ;;
