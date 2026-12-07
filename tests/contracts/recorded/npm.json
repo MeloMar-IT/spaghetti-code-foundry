@@ -1,0 +1,84 @@
+{
+  "tool": "npm",
+  "note": "Answers of npm 12 for the calls of src/deps.",
+  "cases": {
+    "version": {
+      "exit": 0,
+      "stdout": {
+        "kind": "lines",
+        "patterns": [
+          "^\\d+\\.\\d+\\.\\d+$"
+        ]
+      },
+      "stderr": {
+        "kind": "empty"
+      }
+    },
+    "outdated": {
+      "exit": 0,
+      "stdout": {
+        "kind": "json",
+        "keys": []
+      },
+      "stderr": {
+        "kind": "empty"
+      }
+    },
+    "audit": {
+      "exit": 0,
+      "stdout": {
+        "kind": "json",
+        "keys": [
+          "auditReportVersion",
+          "vulnerabilities",
+          "metadata"
+        ]
+      },
+      "stderr": {
+        "kind": "empty"
+      }
+    },
+    "audit without a lock file": {
+      "exit": 1,
+      "stdout": {
+        "kind": "json",
+        "keys": [
+          "error"
+        ]
+      },
+      "stderr": {
+        "kind": "matches",
+        "pattern": "^npm error code ENOLOCK$"
+      }
+    },
+    "ci": {
+      "exit": 0,
+      "stdout": {
+        "kind": "any"
+      },
+      "stderr": {
+        "kind": "empty"
+      }
+    },
+    "ci without a lock file": {
+      "exit": 1,
+      "stdout": {
+        "kind": "empty"
+      },
+      "stderr": {
+        "kind": "matches",
+        "pattern": "^npm error code EUSAGE$"
+      }
+    },
+    "unknown command": {
+      "exit": 1,
+      "stdout": {
+        "kind": "matches",
+        "pattern": "^Unknown command: \"frobnicate\"$"
+      },
+      "stderr": {
+        "kind": "empty"
+      }
+    }
+  }
+}

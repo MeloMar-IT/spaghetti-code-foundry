@@ -1,0 +1,51 @@
+{
+  "tool": "gh",
+  "note": "Answers of gh 2.x. Signed in cases need a read-only token (FOUNDRY_CONTRACT_GH_TOKEN) on the real side.",
+  "cases": {
+    "version": {
+      "exit": 0,
+      "stdout": {
+        "kind": "lines",
+        "patterns": [
+          "^gh version \\d+\\.\\d+\\.\\d+ \\(\\d{4}-\\d{2}-\\d{2}\\)$",
+          "^https://github\\.com/cli/cli/releases/tag/v\\d+\\.\\d+\\.\\d+$"
+        ]
+      },
+      "stderr": {
+        "kind": "empty"
+      }
+    },
+    "signed out": {
+      "exit": 4,
+      "stdout": {
+        "kind": "empty"
+      },
+      "stderr": {
+        "kind": "matches",
+        "pattern": "gh auth login"
+      }
+    },
+    "repository found": {
+      "exit": 0,
+      "stdout": {
+        "kind": "json",
+        "keys": [
+          "name"
+        ]
+      },
+      "stderr": {
+        "kind": "empty"
+      }
+    },
+    "repository not found": {
+      "exit": 1,
+      "stdout": {
+        "kind": "empty"
+      },
+      "stderr": {
+        "kind": "matches",
+        "pattern": "Could not resolve to a Repository"
+      }
+    }
+  }
+}
