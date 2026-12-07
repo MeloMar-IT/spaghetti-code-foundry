@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { addRepo } from "../src/auth/repos.js";
+import { addRepo, setRepoSettings } from "../src/auth/repos.js";
 import type { User } from "../src/auth/users.js";
 import { ciWatchFile, writeCi } from "../src/ci-watch.js";
 import { ciFor } from "../src/server/api-github-watch.js";
@@ -35,6 +35,15 @@ describe("GET repos/:id/ci", () => {
     const view = { watched: true, readAt: "2026-01-01T00:00:00Z", branches: [{ branch: "main", red: [] }] };
     expect(ciFor(ctx, user(owner), repoId)).toMatchObject(view);
     expect(ciFor(ctx, user("other", "admin"), repoId)).toMatchObject(view);
+  });
+
+  it("answers the bot pull requests, without the internal fields", () => {
+    expect(ciFor(ctx, user(owner), repoId).botPrs).toEqual({ setting: "ask", open: 0, closed: [] });
+    const at = "2026-01-01T00:00:00Z";
+    const entry = { number: 3, title: "Bump", at };
+    writeCi(ciWatchFile(ctx.opts.runsDir), "acme/app", { repo: "acme/app", main: "main", checkedAt: at, readAt: at, workflows: {}, botPrs: { setting: "close", checkedAt: at, readAt: at, open: 1, titles: ["t"], closed: [entry], pending: [entry] } });
+    setRepoSettings(repoId, { bot_prs: "close" });
+    expect(ciFor(ctx, user(owner), repoId).botPrs).toEqual({ setting: "close", open: 1, closed: [entry], readAt: at });
   });
 
   it("answers 404 to another user and for an unknown id", () => {
