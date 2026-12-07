@@ -8,7 +8,7 @@ export const REPAIR_RULE =
   "The Foundry fixes a problem alone when the fix can be undone and touches only its own work. It asks you first for governance, security, secrets, force pushes, deleting data, merging or releasing to main, spending limits and turning a check off, except where you already agreed by turning on Hotfixes, the daily release or automatic demotion. One exception to secrets and to rewriting commits: values shaped like secrets, only in test files of commits that are not pushed yet, are replaced by fake ones, once per run.";
 
 /** The names of the automatic repairs; each one writes a line to the repair log (repair-log.ts). */
-export const REPAIR_NAMES = ["retry-after-time-limit", "bug-story", "lower-autonomy", "start-service", "restart-wedged-server", "safe-restart", "correct-labels", "completed-dependency", "memory-restart", "hotfix-merge", "rerun-detectors", "retry-load-sensitive-test", "unread-dependency", "ci-bug-story", "test-values-faked", "develop-kept-moving", "conflict-tree-clean", "conflict-tree-left", "release-held"] as const;
+export const REPAIR_NAMES = ["retry-after-time-limit", "bug-story", "lower-autonomy", "start-service", "restart-wedged-server", "safe-restart", "correct-labels", "completed-dependency", "memory-restart", "hotfix-merge", "rerun-detectors", "retry-load-sensitive-test", "unread-dependency", "ci-bug-story", "test-values-faked", "develop-kept-moving", "conflict-tree-clean", "conflict-tree-left", "close-bot-pr", "release-held"] as const;
 export type RepairName = (typeof REPAIR_NAMES)[number];
 
 export interface Repair { name: RepairName; repair: RepairClass; description: string; where: string }
@@ -33,6 +33,7 @@ export const REPAIRS: readonly Repair[] = [
   { name: "develop-kept-moving", repair: "ask", where: "scripts/build-flows.mjs", description: "When develop moved three times before a run could push, the run waits for a quiet moment, tries once more, then stops and asks you." },
   { name: "conflict-tree-clean", repair: "auto", where: "scripts/build-flows.mjs", description: "When the agent that resolves merge conflicts ends without a result, the Foundry checks the work tree; a clean merge is committed and goes on to the tests." },
   { name: "conflict-tree-left", repair: "ask", where: "scripts/build-flows.mjs", description: "When the agent that resolves merge conflicts ends without a result and conflicts or conflict markers are left, the run stops and asks you." },
+  { name: "close-bot-pr", repair: "auto", where: "src/bot-prs.ts", description: "A pull request of a dependency-update bot is closed and its branch deleted, in a repository set to close them." },
   { name: "release-held", repair: "auto", where: "scripts/build-flows.mjs", description: "When develop's tests or GitHub CI are red, the release to main is held and one fix story is filed for the red commit." },
 ];
 

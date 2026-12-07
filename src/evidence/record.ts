@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { z } from "zod";
 import type { PolicyDecision } from "../policy/schema.js";
@@ -14,6 +14,7 @@ import {
   type Actor, type ArtifactRef, type GitIdentity, type ModelIdentity, type PullRequestIdentity, type StepIdentity, type TestResult,
 } from "./identity.js";
 import { StepReliabilitySchema, type Denial, type StepReliability } from "./schema.js";
+import { HOME_REPORT_FILE } from "../test-home.js";
 import { emitTelemetry,telemetryEnabled } from "../telemetry/telemetry.js";
 import { telemetryFromEvidence } from "../telemetry/envelope.js";
 import { closeEvidenceStream, evidenceStream, hashPlainFile, type EvidenceEventBody, type EvidenceStream } from "./stream.js";
@@ -279,13 +280,30 @@ export class RunRecorder {
         ...(model ? { model } : {}),
         ...(typeof rec.exitCode === "number" && Number.isInteger(rec.exitCode) ? { exitCode: rec.exitCode } : {}),
         durationMs: Math.max(0, Math.round(rec.durationMs)),
-        artifacts: this.logOf(rec),
+        artifacts: [...this.logOf(rec), ...this.homeReportOf(rec)],
         ...(test ? { test } : {}),
         ...(rec.leftovers && rec.leftovers.stopped > 0 ? { leftovers: { stopped: rec.leftovers.stopped, programs: rec.leftovers.programs } } : {}),
         ...reliabilityOf(rec),
       };
       return rec.ok ? { type: "step.completed", ...end } : { type: "step.failed", ...end };
     });
+  }
+
+  /**
+   * What the tests changed on this computer (home-changes.json), named by the shell step during whose visit it was written.
+   * Optional: the file may be removed later.
+   */
+  private homeReportOf(rec: StepRecord): ArtifactRef[] {
+    if (rec.type !== "shell") return [];
+    const path = join(this.runDir, HOME_REPORT_FILE);
+    try {
+      // file times may lag the clock by a few milliseconds
+      if (!(lstatSync(path).mtimeMs >= Date.parse(rec.startedAt) - 10)) return [];
+    } catch {
+      return [];
+    }
+    const file = hashPlainFile(path);
+    return file ? [{ kind: "test-report", path: HOME_REPORT_FILE, ...file, required: false }] : [];
   }
 
   /** The log of a step as a reference: the transcript of an agent step, the output of a shell step. Named, never copied. */

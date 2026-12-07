@@ -358,7 +358,10 @@ if (prompt.includes("You are Ask Foundry, the help assistant")) {
 } else if (prompt.includes("You plan one skill for a skill library")) {
   canned = process.env.FAKE_SKILL_PLAN ?? "SKILL_NAME: demo-skill\nSKILL_CHANGE: new\n## What it must teach\n- commit offsets late\n## Sample tasks\n- three tasks\nPLAN_STATUS: READY";
 } else if (prompt.includes("You triage tickets")) canned = process.env.FAKE_TRIAGE ?? "Small change.\nROUTE: SMALL";
-else if (prompt.includes("This issue has to be split.")) { // before the generic planner branch: the forced-split prompt may name NEEDS_INFO
+else if (prompt.includes("Write the whole split again")) { // split_rewrite: FAKE_SPLIT_REWRITE replaces the clean answer; FAKE_SPLIT_REWRITE_CAPTURE (a file path) gets the prompt
+  if (process.env.FAKE_SPLIT_REWRITE_CAPTURE) appendFileSync(process.env.FAKE_SPLIT_REWRITE_CAPTURE, `${JSON.stringify({ args, prompt })}\n`);
+  canned = process.env.FAKE_SPLIT_REWRITE ?? "## Split\n### ISSUE 1: Small part one\nDEPENDS_ON: none\n### Acceptance criteria\n- [ ] `npm test` passes\n### ISSUE 2: Small part two\nDEPENDS_ON: 1\nDo two.\nSPLIT_RISK: 20\nPLAN_STATUS: TOO_BIG";
+} else if (prompt.includes("This issue has to be split.")) { // before the generic planner branch: the forced-split prompt may name NEEDS_INFO
   // FAKE_FORCED_SPLIT_CAPTURE (a file path) gets one JSON line per call with the CLI arguments and the prompt; the answer stays canned.
   if (process.env.FAKE_FORCED_SPLIT_CAPTURE) appendFileSync(process.env.FAKE_FORCED_SPLIT_CAPTURE, `${JSON.stringify({ args, prompt })}\n`);
   canned = process.env.FAKE_FORCED_SPLIT ?? "## Split\n### ISSUE 1: Small part one\nDEPENDS_ON: none\nDo one.\n### ISSUE 2: Small part two\nDEPENDS_ON: 1\nDo two.\nSPLIT_RISK: 20\nPLAN_STATUS: TOO_BIG";

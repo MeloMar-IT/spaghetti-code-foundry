@@ -282,6 +282,10 @@ case "$1 $2" in
     esac
     echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
 esac
+# Open pull requests (src/bot-prs.ts): "api repos/R/pulls?state=open…" answers $FAKE_GH_OPEN_PULLS (a JSON list), default [].
+case "$1 $2" in
+  "api repos/"*"/pulls?state=open"*) printf '%s\n' "${FAKE_GH_OPEN_PULLS:-[]}"; exit 0 ;;
+esac
 # GitHub Actions (src/ci-watch.ts): "api repos/R/actions/runs?branch=B…" answers from $FAKE_GH_ACTION_RUNS (JSON {"branch": [runs]}), else no runs;
 # ".../actions/runs/<id>/jobs" answers $FAKE_GH_ACTION_JOBS (default {"jobs":[]}); ".../actions/jobs/<id>/logs" prints $FAKE_GH_JOB_LOG, else 404.
 # "api repos/R/actions/workflows/<file>/runs?…&per_page=N&page=P" (src/monitor/incident-check.ts) answers page P from $FAKE_GH_WORKFLOW_RUNS

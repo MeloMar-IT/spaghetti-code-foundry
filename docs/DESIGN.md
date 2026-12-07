@@ -2436,7 +2436,9 @@ The rule: every setting of `ConfigSchema` has a control in the interface or a re
   vitest project `large`. `npm test` does not run them. Run them before a release with
   `npm run test:large`, which runs only that project. The project exists only when `SCF_TEST_LARGE=1`
   is set (the script sets it), so a plain `vitest run` does not pick it up. The project has a 10-minute
-  test timeout and inherits the other shared options (setup files, global setup, retry).
+  test timeout and inherits the other shared options (setup files, global setup, retry). The same
+  project also runs `tests/keychain-real.test.ts`: on macOS it uses the real `security` tool on a
+  throw-away keychain the test creates and deletes, never the login keychain. `npm test` excludes it.
 - **Browser tests (separate).** `npm run test:ui` runs Playwright specs (`tests/browser/*.spec.ts`)
   against the real server in a real browser. `npm test` does not run them and passes with no
   browser installed. Install the browser once with `npx playwright install chromium`.
