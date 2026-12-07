@@ -54,7 +54,7 @@ if (/^check/i.test(t)) return kind === "suggest" ? "Checking the suggestion." : 
   if (/reads the code/i.test(t)) return "Reading the code and writing the brief.";
   if (/issues/i.test(t) && /read/i.test(t)) return "Reading the open GitHub issues.";
   if (/check/i.test(t) && /brief/i.test(t)) return "Checking the brief.";
-  if (/[\w.-]+\/|\.\w{1,4}\b/.test(t)) return "Working on the brief.";
+  if (/[\w.-]\/|\.\w{1,4}\b/.test(t)) return "Working on the brief.";
   return t;
 }
 
@@ -94,10 +94,10 @@ export function briefParts(input) {
   const parts = [];
   let cur = { title: "", lines: [] };
   for (const line of String(input ?? "").split(/\r?\n/)) {
-    const m = /^## +(.+?)\s*$/.exec(line);
+    const m = /^## +([^ ].*)/.exec(line);
     if (m) {
       parts.push(cur);
-      cur = { title: m[1], lines: [] };
+      cur = { title: m[1].trimEnd(), lines: [] };
     } else cur.lines.push(line);
   }
   parts.push(cur);

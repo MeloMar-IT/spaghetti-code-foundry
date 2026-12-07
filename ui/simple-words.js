@@ -416,11 +416,11 @@ export function plainText(s, max = 140) {
     .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
     .replace(/https?:\/\/\S+/g, "")
     .replace(/#\d+/g, "")
-    .replace(/^\s*(#+\s+|[-*+]\s+|\d+[.)]\s+|>\s+)/gm, "")
+    .replace(/^[^\S\r\n\u2028\u2029]*(#+\s+|[-*+]\s+|\d+[.)]\s+|>\s+)/gm, "")
     .replace(/[*_`]/g, "")
     .replace(/\(\s*\)/g, "")
     .replace(/\s+/g, " ")
-    .replace(/\s+([.,;:!?)])/g, "$1")
+    .replace(/ ([.,;:!?)])/g, "$1")
     .trim();
   return t.length > max ? `${t.slice(0, max - 1).trimEnd()}…` : t;
 }

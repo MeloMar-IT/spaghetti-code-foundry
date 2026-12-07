@@ -304,7 +304,7 @@ export function createFlowPage({ main, sidebar, state, api, onNavigate, storage 
       mount(ui.body, h("textarea", { class: "yaml-editor", spellcheck: "false", "aria-label": "Flow YAML", value: c.yaml, ...edit }));
       return;
     }
-    const lostComments = /^\s*#/m.test(c.yaml);
+    const lostComments = /^[^\S\r\n\u2028\u2029]*#/m.test(c.yaml);
     mount(ui.body,
       lostComments && !ro ? h("p", { class: "muted mt-0" }, "Note: visual edits rewrite the YAML and drop its comments.") : null,
       renderEditor(c.obj, {

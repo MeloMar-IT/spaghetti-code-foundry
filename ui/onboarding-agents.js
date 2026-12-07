@@ -134,10 +134,17 @@ export async function renderOnboardingAgents(box, { a = api, admin = false, read
         backButton()));
   };
 
+  // The pressed button was off during the call, so the focus fell away: give it back, unless the person moved it.
+  const refocus = (name) => {
+    const active = document.activeElement;
+    if (gone || (active && active !== document.body)) return;
+    [...body.querySelectorAll("[data-focus]")].find((el) => el.getAttribute("data-focus") === name)?.focus();
+  };
+
   const run = async (tool, kind) => {
     if (calling[tool] || gone) return;
     calling[tool] = true;
-    draw(`${kind}-${tool}`);
+    draw();
     try {
       const answer = await (kind === "signin" ? a.onboardingSignIn(tool) : a.onboardingTestCall(tool));
       if (gone) return;
@@ -152,7 +159,8 @@ export async function renderOnboardingAgents(box, { a = api, admin = false, read
     } finally {
       calling[tool] = false;
     }
-    draw(`${kind}-${tool}`);
+    draw();
+    refocus(`${kind}-${tool}`);
   };
 
   const signinStep = () => {
