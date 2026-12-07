@@ -14,7 +14,7 @@ import { ownerRepo, when } from "./detectors.js";
 import type { Finding } from "./findings.js";
 import type { RepairEntry } from "./repair-log.js";
 
-export const INCIDENT_KINDS = ["self-update", "red-branch", "release", "failed-runs", "watchdog-restart", "budget"] as const;
+export const INCIDENT_KINDS = ["self-update", "red-branch", "release", "failed-runs", "watchdog-restart", "budget", "restore-drill"] as const;
 export type IncidentKind = (typeof INCIDENT_KINDS)[number];
 export const FAILED_RUNS_IN_A_ROW = 3;
 export const RED_FOR_MS = 3_600_000;
@@ -116,6 +116,8 @@ export interface IncidentInput {
   selfRepo?: string;
   /** The repositories whose error budget is spent (#1134). Undefined: not known, so no budget incident ends. */
   budgets?: BudgetSpent[];
+  /** The restore drill of the backups (#1045): `since` and `why` while it fails. Undefined: not known, so no incident ends. */
+  drill?: { since?: string; why?: string };
 }
 /** A repository whose error budget is spent: since when (the start of this budget period) and each spent target with its budget, in words. */
 export interface BudgetSpent { repo: string; since: string; spent: string[] }
@@ -449,6 +451,20 @@ export function budgetIncidents(budgets: BudgetSpent[] | undefined): KindResult 
   return { kind: "budget", signals, presence: true };
 }
 
+/** A restore drill that failed is an incident (#1045). One record from the first failed drill until a drill passes again. */
+export function drillIncidents(drill: IncidentInput["drill"]): KindResult | undefined {
+  if (!drill) return undefined;
+  const { since, why } = drill;
+  const signals: Signal[] = isTime(since)
+    ? [{
+      kind: "restore-drill", subject: "restore-drill", key: `drill|${since}`, start: since,
+      summary: `The restore drill of the backups failed${why ? `: ${safeSentence(redactText(why), 200)}` : "."}`,
+      evidence: { times: [since] },
+    }]
+    : [];
+  return { kind: "restore-drill", signals, presence: true };
+}
+
 export function detectIncidents(i: IncidentInput): KindResult[] {
   return [
     selfUpdateIncidents(i.update, i.findings, i.selfRepo),
@@ -457,6 +473,7 @@ export function detectIncidents(i: IncidentInput): KindResult[] {
     failedRunIncidents(i.briefs, i.now, i.stepOf),
     watchdogIncidents(i.repairs, i.now),
     budgetIncidents(i.budgets),
+    drillIncidents(i.drill),
   ].filter((r): r is KindResult => !!r);
 }
 

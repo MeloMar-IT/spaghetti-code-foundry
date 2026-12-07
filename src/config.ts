@@ -611,6 +611,17 @@ export const ConfigSchema = z
       found_minutes: z.number().int().min(1).max(1440).default(60),
     }).strict().prefault({}),
     /**
+     * Scheduled backups (#1045): the export bundle, written to `folder` every `every_hours` hours, keeping the newest `keep`.
+     * No folder: no backups. Without `passphrase_file` secrets are left out of the backup; with it the backup is encrypted
+     * with the first line of that file and holds them.
+     */
+    backup: z.object({
+      folder: z.string().max(1000).refine((p) => p.startsWith("/"), "must be an absolute path").optional(),
+      every_hours: z.number().int().min(1).max(720).default(24),
+      keep: z.number().int().min(1).max(365).default(14),
+      passphrase_file: z.string().max(1000).refine((p) => p.startsWith("/"), "must be an absolute path").optional(),
+    }).strict().prefault({}),
+    /**
      * Governance (#645): what a component must show before it earns the next autonomy level. `min_runs`: the fewest runs in the
      * window; `evidence_completeness` and `eval_pass_rate`: the lowest shares; `within_days`: the window. Nothing is enforced by these.
      * `owner` (#646): the id of the admin account that approves promotions; not set (or no longer an active admin): the first active admin.

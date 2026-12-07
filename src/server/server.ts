@@ -41,6 +41,7 @@ import { outcomeRoutes } from "./api-outcomes.js";
 import { reliabilityRoutes } from "./api-reliability.js";
 import { alertsOfIncidents, sendAlerts } from "./alert-service.js";
 import { startWeekReport } from "./week-report-service.js";
+import { startBackups } from "./backup-service.js";
 import { budgetService } from "./budget-service.js";
 import { testTimeRoutes } from "./api-test-times.js";
 import { skillRoutes } from "./api-skills.js";
@@ -773,6 +774,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let notices: NoticeLog | undefined;
   let clearTimer: NodeJS.Timeout | undefined;
   let weekTimer: NodeJS.Timeout | undefined;
+  let stopBackups: (() => void) | undefined;
   let notifier: TurnNotifier | undefined;
   let metrics: MetricsPusher | undefined;
   let clarity: ClarityRecorder | undefined;
@@ -911,6 +913,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       metrics.start(opts.metricsTickMs);
     }
     weekTimer = startWeekReport(ctx, log);
+    stopBackups = startBackups(ctx, log);
     clarity = new ClarityRecorder(ctx, { log });
     clarity.start();
     feed = new FeedRecorder(ctx, { tickMs: opts.feedTickMs, log });
@@ -989,6 +992,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       clearInterval(auditTimer);
       clearInterval(clearTimer);
       clearInterval(weekTimer);
+      stopBackups?.();
       clearInterval(skillTimer);
       clearInterval(gapTimer);
       gapSweep?.stop();
