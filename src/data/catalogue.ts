@@ -149,6 +149,7 @@ const SERVER: CatalogueItem[] = [
 ];
 
 const MACHINE: CatalogueItem[] = [
+  item("machine", "import-pause.json", "an import waits for the owner: watchers and schedules are paused", { ...PERSONAL, ...VERSIONED }),
   item("machine", "heartbeat.json", "the server's sign of life"),
   item("machine", "restart-guard.json", "guard against restart loops"),
   item("machine", "restart-intent.json", "a restart that was asked for"),
@@ -228,6 +229,7 @@ const RUN_DATA: CatalogueItem[] = [
   tree("state", "learnings", "what runs learned about repositories", { scope: "workspace" }),
   tree("cache", "agent-java", "the Java stand-in for agents", { scope: "workspace" }),
   tree("cache", "cache", "package caches of sandboxed steps", { scope: "workspace" }),
+  tree("cache", "ws-fix", "throwaway copies of workspaces for the dry check of a workspace fix"),
 ];
 
 /** The items of one run folder. A run folder is one record: flows may write any file into it. */

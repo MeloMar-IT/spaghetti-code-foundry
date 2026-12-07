@@ -26,7 +26,7 @@ export const REPAIRS: readonly Repair[] = [
   { name: "memory-restart", repair: "auto", where: "src/memory-watch.ts", description: "When the server's memory stays above its limit, it restarts at the next safe moment." },
   { name: "hotfix-merge", repair: "auto", where: "scripts/build-flows.mjs", description: "With Hotfixes on, a bug story is merged into main and then into develop." },
   { name: "rerun-detectors", repair: "auto", where: "src/monitor/blind.ts", description: "When a measure stands still and no detector reports it, the monitor logs the state of every detector and runs them again." },
-  { name: "retry-load-sensitive-test", repair: "auto", where: "src/self-tests.ts", description: "In a self-update, a failed test file runs again on its own, and a load-sensitive one does not fail the update." },
+  { name: "retry-load-sensitive-test", repair: "auto", where: "src/self-update-rerun.ts", description: "In a self-update, failed test files run again on their own, and load-sensitive ones do not fail the update." },
   { name: "unread-dependency", repair: "auto", where: "src/queue/cross-deps.ts", description: "A dependency on an issue of another repository that cannot be read, but is known to be closed, counts as done." },
   { name: "ci-bug-story", repair: "auto", where: "src/ci-watch.ts", description: "A GitHub CI workflow that fails twice in a row on develop or main gets one bug story, closed again when it is green." },
   { name: "test-values-faked", repair: "auto", where: "tools/secret-scan", description: "When the push scan blocks a run only for values in test files of commits not pushed yet, they are replaced by fake ones and pushed again, once per run." },

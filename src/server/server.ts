@@ -10,6 +10,7 @@ import { SKILL_UPDATE_TICK_MS, skillUpdateSweeper } from "./skill-update-sweep.j
 import { GAP_RUN_LIMIT, GAP_TICK_MS, skillGapSweeper, type SkillGapSweeper } from "./skill-gap-sweep.js";
 import { discoverSkills } from "../skills/registry.js";
 import { readFindings } from "../monitor/findings.js";
+import { isImportPaused } from "../data/import-pause.js";
 import { allRunsDirs, loadRun, type RunSummary } from "../engine/state.js";
 import { hideKeyVars, redactText } from "../credentials/redact.js";
 import { providerKeyVars } from "../agents/targets.js";
@@ -211,6 +212,8 @@ export interface ApiContext {
   settingsRestart?: SettingsRestart;
   /** The restart at a safe moment, for the health checks; only on a server started by the CLI. */
   safeRestart?: SafeRestart;
+  /** After the owner confirmed an import (#1042): start the watchers and the queue. */
+  importConfirmed?: () => void;
   /** Set once an export held the runs (#1098). */
   exportHold?: ExportHold;
   /** config.yaml as it was when the server started (settings that apply after a restart). */
@@ -394,8 +397,11 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let holding = !!opts.afterListen || warming;
   let endHold: (() => void) | undefined;
   const held = holding ? new Promise<void>((r) => (endHold = r)) : undefined;
+  // After an import (#1042) nothing starts until the owner confirms.
+  const importWaits = () => isImportPaused(process.env.FACTORY_HOME ?? FACTORY_HOME);
   const scheduler = new Scheduler({
     held,
+    importPaused: importWaits,
     aiSignIn: { missing: () => aiSignIn().missing, recheck: () => void recheckAiSignIn() },
     runIndex,
     runsDir: opts.runsDir,
@@ -473,7 +479,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     needsYou: () => { try { return listedIssues(turnFor(ctx).all); } catch { return undefined; } },
     reliabilityBudget: (repo) => (budgetFor ??= budgetService(ctx))(repo),
     onIncidents: (fresh) => void sendAlerts(ctx, alertsOfIncidents(fresh)),
-    startedAt: new Date(), beforeSync: refreshStored, held: () => holding || !!ctx.exportHold?.active() });
+    startedAt: new Date(), beforeSync: refreshStored, held: () => holding || importWaits() || !!ctx.exportHold?.active() });
   const ctx: ApiContext = {
     opts,
     diagLog: sink,
@@ -491,6 +497,11 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     plugins,
     ...(opts.startHeld ? { startHeld: { since: new Date().toISOString() } } : {}),
   };
+  ctx.importConfirmed = () => {
+    syncStored();
+    scheduler.kick();
+  };
+  if (importWaits()) log("! this install was imported: watchers, schedules and queued runs wait until an administrator confirms (Your turn, or `scf admin import-confirm`)");
   let sweep: () => void = () => {};
   let refinementSweep: () => void = () => {};
   let helpSweep: () => void = () => {};
@@ -745,9 +756,9 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     helpTimer.unref();
     auditTimer = setInterval(auditSweep, opts.auditSweepMs ?? AUDIT_SWEEP_MS);
     auditTimer.unref();
-    skillTimer = setInterval(() => void skillSweep.tick(), opts.skillUpdateTickMs ?? SKILL_UPDATE_TICK_MS);
+    skillTimer = setInterval(() => void (importWaits() || skillSweep.tick()), opts.skillUpdateTickMs ?? SKILL_UPDATE_TICK_MS);
     skillTimer.unref();
-    gapTimer = setInterval(() => void gapSweep?.tick(), GAP_TICK_MS);
+    gapTimer = setInterval(() => void (importWaits() || gapSweep?.tick()), GAP_TICK_MS);
     gapTimer.unref();
     const breakGlassTick = breakGlassWatch(log);
     breakGlassTick();

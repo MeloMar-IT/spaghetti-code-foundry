@@ -2,6 +2,7 @@ import { z } from "zod";
 import { OFFER_MAX, OfferSchema, offerDef, type Subject } from "./actions.js";
 import { SIMPLE_DROPPED, simplePage, type SimpleProject } from "./simple.js";
 import { LOCAL_NAME_RE } from "../auth/local-name.js";
+import { FIX_COMMANDS_MAX, FIX_WORDS_MAX, FIX_WORD_MAX, commandLine, proposedCommands } from "./workspace-commands.js";
 import { PLAN_MAX,PlanStepSchema, STEP_KINDS, STEP_RULES, checkPlan, claimsResult, type Impact } from "./plan.js";
 
 /**
@@ -84,6 +85,7 @@ export const ACTIONS: readonly ActionDef[] = [
   { id: "resume-run", title: "Resume the run", roles: AU, impact: "reversible", undoable: true, about: "run", effect: "The run goes on from the step where it stopped. It can be stopped again later." },
   { id: "cancel-run", title: "Cancel the run", roles: AU, impact: "high", undoable: false, about: "run", effect: "The run stops and is marked as cancelled. Ask Foundry cannot undo this." },
   { id: "resume-from-step", title: "Resume the run from a step", roles: A, impact: "reversible", undoable: true, about: "run", effect: "The run goes on from a step it did before, which you pick. That step and the ones after it run again. It can be stopped again later." },
+  { id: "workspace-fix", title: "Fix the run's workspace", roles: A, impact: "high", undoable: false, about: "run", effect: "Commands from a short list run in the run's workspace, held in a sandbox, and the run goes on from a step it did before. You see the commands and the files they change first. Ask Foundry cannot undo what they change." },
   { id: "restart-story", title: "Restart the change",roles: AU, impact: "reversible", undoable: true, about: "story", effect: "The labels that stopped the story (failed, needs more information) are removed, so the watcher starts it again. They can be added again later." },
   { id: "go-story", title: "Give the change the go",roles: AU, impact: "reversible", undoable: true, about: "story", effect: "The build label is added to the story, so the watcher starts building it when a slot is free. It can be removed again; work that has started is not taken back." },
   { id: "retry-hint", title: "Retry the change with a hint", roles: AU, impact: "reversible", undoable: true, about: "story", effect: "Your hint goes on the story as a comment, signed with your name (not a second time when it is there already). The failed label comes off, so the watcher starts the story again with the hint. You can delete the comment and add the label again; work that has started is not taken back." },
@@ -141,6 +143,7 @@ export const ACTION_DROPPED = {
   uncertain: "action: its source is uncertain",
   claimed: "action: claimed a result that was not checked",
   noDraft: "action: no draft to file",
+  command: "action: a command is not on the allow-list",
 } as const;
 
 export const actionAllowed = (role: HelpRole, id: string): boolean => ACTIONS.some((a) => a.id === id && a.roles.includes(role));
@@ -322,7 +325,17 @@ const line = (max: number) => z.string().min(1).max(max);
 const LinkSchema = z.object({ label: line(TEXT_MAX.label), to: line(TEXT_MAX.ref) }).strict();
 export const DraftSchema = z.object({ title: line(TEXT_MAX.label), text: line(TEXT_MAX.draft) }).strict();
 const ActionSchema = z
-  .object({ id: line(TEXT_MAX.label), title: line(TEXT_MAX.label), impact: line(TEXT_MAX.item), source: z.string().regex(/^[A-Za-z0-9_-]{1,40}$/), about: AboutSchema, draft: z.number().int().min(0).max(LIST_MAX.drafts - 1).optional() })
+  .object({
+    id: line(TEXT_MAX.label),
+    title: line(TEXT_MAX.label),
+    impact: line(TEXT_MAX.item),
+    source: z.string().regex(/^[A-Za-z0-9_-]{1,40}$/),
+    about: AboutSchema,
+    draft: z.number().int().min(0).max(LIST_MAX.drafts - 1).optional(),
+    /** Of `workspace-fix`: the commands as words, all on the allow-list, and the step to go on from. */
+    commands: z.array(z.array(line(FIX_WORD_MAX)).min(1).max(FIX_WORDS_MAX)).min(1).max(FIX_COMMANDS_MAX).optional(),
+    step: z.string().regex(/^[\w.-]{1,64}$/).optional(),
+  })
   .strict();
 const LimitSchema = z.object({ code: z.enum(LIMIT_CODES), limitation: line(TEXT_MAX.item), nextStep: line(TEXT_MAX.item), to: line(TEXT_MAX.ref).optional() }).strict();
 
@@ -500,8 +513,14 @@ export function checkReply(raw: unknown, input: CheckInput): Checked | undefined
       // only the filing of a story names a draft, and one draft is offered once
       const filing = def.id === "file-story";
       const draft = filing ? keptDrafts.get(o?.draft) : undefined;
+      // the commands of a workspace fix: every one on the list, and none that would be kept changed
+      const fix = def.id === "workspace-fix";
+      let commands = fix ? proposedCommands(o?.commands) : undefined;
+      if (commands && input.clean && commands.some((c) => c.some((w) => input.clean!(w) !== w))) commands = undefined;
+      const step = fix && typeof o?.step === "string" && /^[\w.-]{1,64}$/.test(o.step) ? o.step : undefined;
       if (filing && draft === undefined) dropped.push(ACTION_DROPPED.noDraft);
-      else if (!actions.some((x) => x.id === def.id && (filing ? x.draft === draft : sameAbout(x.about, about))) && actions.length < LIST_MAX.actions) actions.push({ id: def.id, title: def.title, impact: def.effect, source, about, ...(draft === undefined ? {} : { draft }) });
+      else if (fix && !commands) dropped.push(ACTION_DROPPED.command);
+      else if (!actions.some((x) => x.id === def.id && (filing ? x.draft === draft : sameAbout(x.about, about))) && actions.length < LIST_MAX.actions) actions.push({ id: def.id, title: def.title, impact: def.effect, source, about, ...(draft === undefined ? {} : { draft }), ...(commands ? { commands } : {}), ...(step === undefined ? {} : { step }) });
     }
   }
 
@@ -569,7 +588,7 @@ export function displayText(reply: Reply): string {
     });
   }
   if (reply.drafts.length) for (const d of reply.drafts) out.push("", `Draft (not sent): ${d.title}`, d.text);
-  if (reply.actions.length) out.push("", "Needs your approval before anything happens:", ...reply.actions.map((a) => `- ${a.title}: ${a.impact}`));
+  if (reply.actions.length) out.push("", "Needs your approval before anything happens:", ...reply.actions.flatMap((a) => [`- ${a.title}: ${a.impact}`, ...(a.commands ?? []).map((c) => `    $ ${commandLine(c)}`), ...(a.step ? [`    Then the run goes on from step "${a.step}".`] : [])]));
   if (reply.offers?.length) out.push("", "You can open:", ...reply.offers.map((o) => `- ${o.title}`));
   if (reply.links.length) out.push("", "Pages:", ...reply.links.map((l) => `- ${l.label} (${l.to})`));
   if (!reply.limit) {

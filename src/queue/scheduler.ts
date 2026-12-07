@@ -140,6 +140,8 @@ export interface SchedulerOptions {
   queueFile?: string;
   /** While this promise is not settled nothing starts: the server confirms its own start first. */
   held?: Promise<unknown>;
+  /** True while an import waits for the owner (#1042): nothing starts. */
+  importPaused?: () => boolean;
   /** Test hook: milliseconds between two looks at the queue while a helper's cap holds new runs back. */
   capRecheckMs?: number;
   /** False when the account is blocked or gone: the jobs it queued wait. Without it, no job is held. */
@@ -1134,8 +1136,9 @@ export class Scheduler {
     this.pump();
   }
 
+  /** True when nothing starts on purpose: a restart or export waits, or an import is not confirmed. */
   get draining(): boolean {
-    return this.paused;
+    return this.paused || !!this.o.importPaused?.();
   }
 
   /** Problems already reported, so a job that fails its check at every pump is logged once. */
@@ -1150,8 +1153,13 @@ export class Scheduler {
     (this.o.onProblem ?? ((l) => console.error(l)))(`✘ the queue holds job ${q.runId}: its checks failed: ${msg}`);
   }
 
+  /** Looks at the queue again, after something outside it stopped holding it. */
+  kick(): void {
+    this.pump();
+  }
+
   private pump() {
-    if (this.paused || this.closed || this.holding) return;
+    if (this.paused || this.closed || this.holding || this.o.importPaused?.()) return;
     // Helper processes (load governor, limit forecaster) may lower the number for a while. Their cap holds back new
     // runs only: a run that already started may hold the turn to merge or a file area that the others wait for, so
     // keeping it out of a slot would stop everything. Resumes are bound by the configured number alone. A cap of 0
@@ -1590,9 +1598,9 @@ export class Scheduler {
     }
   }
 
-  /** True while nothing starts on purpose: a drain, a warm-up or a shutdown. */
+  /** True while nothing starts on purpose: a drain, a warm-up, a shutdown or an import that is not confirmed. */
   get onPurpose(): boolean {
-    return this.paused || this.closed || this.holding;
+    return this.paused || this.closed || this.holding || !!this.o.importPaused?.();
   }
 
   /** When the queue was last pumped to the end (not while it drains or is closed). */

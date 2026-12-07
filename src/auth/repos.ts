@@ -156,12 +156,20 @@ function read(): RepoFile {
   } catch {
     // keep the fallback
   }
+  return upgradeReposV1(f, added);
+}
+
+/** Version 1 of repos.json as version 2 (also the import's migrator, #1042). */
+export function upgradeReposV1(f: z.infer<typeof FileV1>, added: string): RepoFile {
   const repos: RepoRecord[] = [];
   for (const [owner, names] of Object.entries(f.repos)) {
     for (const name of names) repos.push({ id: legacyId(owner, name), owner, url: `https://github.com/${name}`, method: "none", added });
   }
   return { version: 2, repos };
 }
+
+/** The shape of version 1 of repos.json. */
+export const ReposFileV1Schema = FileV1;
 
 const save = (repos: RepoRecord[]) => writeJsonFile(reposPath(), { version: 2, repos });
 const keyOfRecord = (r: RepoRecord) => tryParseRepoUrl(r.url)?.key ?? r.url;
