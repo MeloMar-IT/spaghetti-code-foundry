@@ -2,6 +2,8 @@
 // The patterns follow the "never" list of the writers' prompts (AGENT_NEVER in scripts/build-flows.mjs): CPU or memory load,
 // long-running processes, the Keychain. Pure: text in, findings out. Used by tools/refused-lines.
 
+import { LINE_END } from "../heading-text.js";
+
 /** The one fixed text that marks a line a person checks. A marked line is never found again, and the coding agent does not try it. */
 export const PERSON_MARK = "— a person checks this";
 
@@ -26,7 +28,9 @@ const WANTED = /^(?:done when|acceptance criteria|tests?(?: plan)?)\b/i;
 
 /** The title of a heading line (`## Tests — …`, `**Done when**`, `Done when:`), else undefined. */
 function headingOf(line: string): string | undefined {
-  const h = /^#{1,6}\s*(.*?)\s*#*$/.exec(line) ?? /^\*\*(.+?)\*\*:?\s*$/.exec(line) ?? /^(done when|acceptance criteria|tests?)\s*:?\s*$/i.exec(line);
+  const hashed = /^#{1,6}([^]*)$/.exec(line)?.[1]?.trimStart().replace(/(?<!#)#+$/, "").trim();
+  if (hashed !== undefined && !LINE_END.test(hashed)) return hashed;
+  const h = /^\*\*(.+?)\*\*:?\s*$/.exec(line) ?? /^(done when|acceptance criteria|tests?)\s*(?::\s*)?$/i.exec(line);
   return h?.[1]?.trim();
 }
 

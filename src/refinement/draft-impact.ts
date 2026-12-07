@@ -40,7 +40,7 @@ const basis = z.enum(BASES);
 const count = z.number().int().min(0).max(IMPACT_SIZE_NUMBER_MAX);
 const issue = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
 
-export const normArea = (a: string): string => a.trim().replace(/^\.\//, "").replace(/\/+$/, "");
+export const normArea = (a: string): string => a.trim().replace(/^\.\//, "").replace(/(?<!\/)\/+$/, "");
 
 /** The rule of overlaps() in tools/area-lock (equal, or one is a path prefix of the other) — keep the two the same. */
 export function areaOverlaps(a: string, b: string): boolean {

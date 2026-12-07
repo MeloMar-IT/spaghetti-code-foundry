@@ -53,7 +53,7 @@ function plainLines(body: string): string[] {
   const out: string[] = [];
   let open: string | undefined; // the opening fence: only a fence of the same character and at least that length closes it
   for (const line of body.replace(/\r/g, "").split("\n")) {
-    const m = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(line);
+    const m = /^[ \t]*(`{3,}(?!`)|~{3,}(?!~))(.*)$/.exec(line);
     if (open === undefined) {
       if (m) { open = m[1]!; continue; }
       out.push(line);
@@ -66,7 +66,7 @@ function plainLines(body: string): string[] {
 
 const HEADING = /^[ \t]{0,3}#{1,6}[ \t]/;
 const BOLD_LINE = /^[ \t]*\*\*[^*]+\*\*:?[ \t]*$/;
-const STORIES_HEAD = /^[ \t]{0,3}(?:#{1,6}[ \t]+(?:user[ \t]+)?stories[ \t]*:?|\*\*(?:user[ \t]+)?stories:?\*\*:?)[ \t]*$/i;
+const STORIES_HEAD = /^[ \t]{0,3}(?:#{1,6}[ \t]+(?:user[ \t]+)?stories(?:[ \t]*:)?|\*\*(?:user[ \t]+)?stories:?\*\*:?)[ \t]*$/i;
 
 function storiesOf(lines: string[], valid: (n: number) => boolean): number[] {
   const found = new Set<number>();

@@ -58,7 +58,7 @@ export function parseSettings(env: Record<string, string | undefined>): Settings
 /** The JSON object of an answer: inside a ```json fence, or from the first "{" to the last "}". */
 export function extractJson(text: string): unknown {
   const t = String(text ?? "");
-  const fence = /```(?:json)?\s*\n([\s\S]*?)```/i.exec(t);
+  const fence = /```(?:json)?(?:[^\S\n]*\n)+(?![^\S\n]*\n)([\s\S]*?)```/i.exec(t);
   const body = fence ? fence[1]! : t;
   const a = body.indexOf("{");
   const b = body.lastIndexOf("}");

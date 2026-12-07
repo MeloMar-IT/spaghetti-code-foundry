@@ -143,7 +143,7 @@ export function labelOutput(text: string, source: SourceInfo, o: { timedOut?: bo
   };
 }
 
-const TAGS = /<(\s*\/?\s*)(untrusted-data|instructions|foundry-skills|foundry-skill-catalogue|system|assistant|user)\b/gi;
+const TAGS = /<(\s*(?:\/\s*)?)(untrusted-data|instructions|foundry-skills|foundry-skill-catalogue|system|assistant|user)\b/gi;
 const MARKERS = /<\|/g;
 
 /** Makes tags that could close the data block or pose as the policy channel harmless (the `<` becomes `‹`). */

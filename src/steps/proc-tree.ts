@@ -255,7 +255,7 @@ const MAX_PS = 64 * 1024 * 1024;
 export function parsePsDetails(text: string): DetailRow[] {
   const rows: DetailRow[] = [];
   for (const line of text.split("\n")) {
-    const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+\s+\S+\s+\S+\s+\S+\s+\S+)(?:\s+(.*?))?\s*$/.exec(line);
+    const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+\s+\S+\s+\S+\s+\S+\s+\S+)(?:\s+(\S.*)(?<!\s))?\s*$/.exec(line);
     if (!m) continue;
     const pid = Number(m[1]);
     const ppid = Number(m[2]);

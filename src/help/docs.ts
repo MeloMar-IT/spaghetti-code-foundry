@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { headingText, LINE_END } from "../heading-text.js";
 import type { HelpRole } from "./contract.js";
 import type { Source } from "./turn.js";
 
@@ -112,14 +113,15 @@ export function sectionsOf(doc: HelpDoc, text: string): DocSection[] {
   };
   for (const line of text.replace(/\r\n?/g, "\n").split("\n")) {
     if (/^\s*(```|~~~)/.test(line)) fenced = !fenced;
-    const h = fenced ? null : /^(#{2,4})\s+(.+?)\s*#*\s*$/.exec(line);
-    if (!h) {
+    const h = fenced ? null : /^(#{2,4})\s+(?!\s)([^]*)$/.exec(line);
+    const title = h ? headingText(h[2]!) : "";
+    if (!h || !title || LINE_END.test(title)) {
       if (open) lines.push(line);
       continue;
     }
     close();
     const level = h[1]!.length - 2;
-    const heading = h[2]!.replace(/[`*]/g, "").slice(0, 150);
+    const heading = title.replace(/[`*]/g, "").slice(0, 150);
     trail.length = level;
     for (let i = 0; i < level; i++) trail[i] ??= "";
     trail[level] = heading;

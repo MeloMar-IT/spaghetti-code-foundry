@@ -147,7 +147,7 @@ function goBuild(files: string[], read: Read, opts: InitOpts): SuggestedBuild {
 function rustBuild(read: Read, opts: InitOpts): SuggestedBuild {
   const toml = read("Cargo.toml") ?? "";
   const section = /^\[package\][^\S\n]*\n([\s\S]*?)(?=^\[|(?![\s\S]))/m.exec(toml)?.[1] ?? "";
-  const declared = /^\s*name\s*=\s*"([^"\n]*)"/m.exec(section)?.[1];
+  const declared = /^[^\S\r\n\u2028\u2029]*name\s*=\s*"([^"\n]*)"/m.exec(section)?.[1];
   const bin = safeName(declared, fallbackName(opts));
   return {
     name: "rust-binary",

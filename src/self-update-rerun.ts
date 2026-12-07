@@ -74,7 +74,7 @@ export function failureCounts(output: string, report: unknown): { failed: number
     // a file that did not load has no failing test of its own, so the files count too
     return { failed: Math.max(r.numFailedTests, files), total: r.numTotalTests };
   }
-  const line = [...output.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").matchAll(/^\s*Tests\s+(?:(\d+) failed\b)?.*\((\d+)\)\s*$/gm)].at(-1);
+  const line = [...output.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").matchAll(/^[^\S\r\n\u2028\u2029]*Tests\s+(?!\s)(?:(\d+) failed\b)?.*\((\d+)\)\s*$/gm)].at(-1);
   return line ? { failed: Math.max(Number(line[1] ?? 0), files), total: Number(line[2]) } : undefined;
 }
 

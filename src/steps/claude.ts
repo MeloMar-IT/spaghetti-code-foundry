@@ -307,7 +307,7 @@ function describeToolUse(name: string, input: Record<string, unknown> = {}): str
 }
 
 // An executed `git` (optionally path-qualified, after env assignments) at a command position, not in an argument.
-const GIT_PUSH = /(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*(?:\S*\/)?git(?:\s+-\S+(?:\s+[^-\s]\S*)?)*\s+push\b/;
+const GIT_PUSH = /(?:^|[;&|(\n])[^\S\n]*(?:\w+=\S*\s+)*(?:[^\s;&|(]*\/)?git(?:\s+-\S+(?:\s+[^-\s]\S*)?)*\s+push\b/;
 
 /** `git push` is always refused on purpose (see buildClaudeArgs); it is not a finding. */
 function isPush(tool: string, input: Record<string, unknown> = {}): boolean {

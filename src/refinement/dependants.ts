@@ -111,7 +111,7 @@ export const announcesClose = (body: string): boolean => body.split("\n")[1] ===
 
 /** A comment on GitHub holds at most 65,536 characters; the list of criteria stays well below that. */
 const COMMENT_MAX = 60_000;
-const oneLine = (t: string) => t.replace(/\s*[\r\n]+\s*/g, " ").trim();
+const oneLine = (t: string) => t.replace(/\s+/g, (run) => (/[\r\n]/.test(run) ? " " : run)).trim();
 
 /**
  * The comment on the split issue itself. The last line is the marker. `labels` are the trigger labels that were taken off. `leftBehind` are

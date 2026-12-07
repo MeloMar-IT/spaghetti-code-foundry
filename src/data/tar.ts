@@ -171,9 +171,9 @@ function parsePax(data: Buffer): Record<string, string> {
 }
 
 function safePath(path: string): string {
-  const segments = path.replace(/\/+$/, "").split("/");
+  const segments = path.replace(/(?<!\/)\/+$/, "").split("/");
   if (!path || path.includes("\0") || path.startsWith("/") || segments.some((s) => s === ".." || s === "")) throw new TarError("a member has an unsafe path");
-  return path.replace(/\/+$/, "");
+  return path.replace(/(?<!\/)\/+$/, "");
 }
 
 export async function* readTar(

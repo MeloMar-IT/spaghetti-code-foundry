@@ -276,7 +276,7 @@ export function commandParts(command: string): string[] {
 export function commandProgram(command: string): string | undefined {
   const rest = command.replace(LEADING_ASSIGNMENTS, "").replace(/^[\s({]+/, "");
   if (ASSIGNMENT.test(rest) && !/\s/.test(rest)) return undefined;
-  const word = rest.split(/\s+/)[0]?.replace(/^['"]+|['"]+$/g, "");
+  const word = rest.split(/\s+/)[0]?.replace(/^['"]+|(?<!['"])['"]+$/g, "");
   return word ? basename(word) || undefined : undefined;
 }
 
@@ -329,7 +329,7 @@ function markedCommand(output: string): string | undefined {
   // control characters become spaces, but runs of spaces are kept: quoted spaces are part of the command
   // eslint-disable-next-line no-control-regex
   const named = last.replace(/`/g, "").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, MAX_REFUSAL_CHARS);
-  return NO_REFUSAL.test(named.replace(/[. ]+$/, "")) ? undefined : named;
+  return NO_REFUSAL.test(named.replace(/(?<![. ])[. ]+$/, "")) ? undefined : named;
 }
 
 /**

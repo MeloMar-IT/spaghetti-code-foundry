@@ -17,7 +17,7 @@ export function flowGuide(): string {
 }
 
 function extractYaml(text: string): string {
-  const m = text.match(/```ya?ml\s*\n([\s\S]*?)```/);
+  const m = text.match(/```ya?ml(?:[^\S\n]*\n)+(?![^\S\n]*\n)([\s\S]*?)```/);
   return (m ? m[1]! : text).trim() + "\n";
 }
 

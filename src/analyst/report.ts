@@ -16,7 +16,7 @@ const day = (iso: string) => iso.slice(0, 10);
 const modelName = (agent: string) => (agent.split(":").length >= 3 ? modelOf(agent) : `${agent.split(":")[0]} (its own default)`);
 const pct = (n: number, of: number) => (of ? `${Math.round((100 * n) / of)}%` : "–");
 /** Text from outside (a model's answer, a flow file) on one line and safe in a table cell. */
-const cell = (s: string) => s.replace(/\s*[\r\n]+\s*/g, " ").replace(/\|/g, "\\|");
+const cell = (s: string) => s.replace(/\s+/g, (run) => (/[\r\n]/.test(run) ? " " : run)).replace(/\|/g, "\\|");
 /** Only a plain web address is printed as a source. */
 const isUrl = (s: string) => /^https?:\/\/\S+$/.test(s);
 
@@ -31,7 +31,7 @@ export function report(c: Collected, advice: Advice[], ref: Reference, note = ""
     out.push(`## ${HEAD[verdict]}`, "");
     for (const a of rows) {
       const on = `${modelName(a.agent)}${a.effort ? `, effort ${a.effort}` : ""}`;
-      out.push(`- **${a.flow} / ${a.step}** (${on}; ${(a.share * 100).toFixed(1)}% of all tokens)${a.to ? ` → **${a.to}**` : ""}. ${a.why.replace(/\s*[\r\n]+\s*/g, " ")}`);
+      out.push(`- **${a.flow} / ${a.step}** (${on}; ${(a.share * 100).toFixed(1)}% of all tokens)${a.to ? ` → **${a.to}**` : ""}. ${a.why.replace(/\s+/g, (run) => (/[\r\n]/.test(run) ? " " : run))}`);
     }
     out.push("");
   }

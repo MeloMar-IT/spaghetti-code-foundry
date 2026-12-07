@@ -90,7 +90,7 @@ export function dependencyRange(body: string): { start: number; end: number } | 
 }
 
 const norm =(s: string) =>
-  s.toLowerCase().replace(/\([^)]*\)/g, " ").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  s.toLowerCase().replace(/\([^)]*(\))?/g, (m, closed?: string) => (closed ? " " : m)).replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 
 /** The normalised titles of a list, as dependencies() uses them. A snapshot: build a new one when the list changes. */
 export type TitleIndex = readonly { n: number; t: string }[];
