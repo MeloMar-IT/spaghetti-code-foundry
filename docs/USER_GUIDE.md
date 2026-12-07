@@ -10217,6 +10217,8 @@ An encrypted bundle asks for its passphrase, or reads it from the first line of 
 - **Missing items.** The confirmation is refused while a required item of the [redo list](#set-up-what-a-bundle-cannot-carry) is missing on this computer. Set it up, or start anyway: **Start anyway** on **Settings**, or `scf admin import-confirm --override`. The override is written to the audit log.
 - **Trust.** A bundle holds settings and flows that run commands on this computer. Import only a bundle you made.
 
+**How this is checked.** The Foundry's own tests move a made-up data folder with every kind of data to other paths, with each kind of choice, and compare the result. They also import bundles made by earlier versions, so an older backup keeps working. The full check is in `npm run test:large`, which the [update rehearsal](#branches-gitflow-recommended-or-one-rolling-pull-request) can run before each release.
+
 ### Set up what a bundle cannot carry
 
 A bundle holds data. It cannot hold what belongs to the old computer, so `scf data export --out` writes a **redo list** into the bundle and prints it:
