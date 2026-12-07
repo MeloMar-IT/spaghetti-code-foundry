@@ -2252,6 +2252,8 @@ Every status in the app has a **?** that shows the two sentences from this table
 | waiting for you — two fixes did not work | The monitor made two bug stories for this problem and it is still there, so it makes no third. Press Try again to let it try once more, or mute the finding, on the Watchers page. |
 | waiting for you — tests changed this computer | Tests of this repository changed the home folder or the Keychain in three runs in a row. Make the tests use a temporary home folder and a fake Keychain; a run that changes nothing removes the item. |
 | waiting for you — confirm the import | A bundle of another computer was imported. Watchers, schedules and queued runs wait until an administrator confirms, so that two Foundries never work on the same repositories. |
+| retired — the work moved to another computer | This install was retired: watchers, schedules, queued runs and helpers do not run and the data is read-only. An administrator can make it active again. |
+| waiting for you — another Foundry is at work | A recent status comment on a watched repository was written by another install. The watchers wait until an administrator has stopped one of the two, so that two Foundries never work on the same repositories. |
 | waiting for you — approve a change | The monitor found a problem it does not fix alone. Read the change it would make, then press Approve to make the bug story, or mute the finding on the Watchers page. Without `monitor.report_to` the item says what to set instead. |
 | watcher silent | The watcher has not finished a check for a long time, so its issues do not move. Press Check now on the Watchers page. |
 | closed on GitHub, run still busy | The issue was closed on GitHub, but its run is still working and nothing was changed. Cancel the run on its page if the work is no longer wanted. |
@@ -6953,6 +6955,10 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/admin/data/selection` | yes | no | admin | the saved choice of what a move or backup takes along (or the defaults), and the count and size of every option; no paths and no file contents |
 | `PUT /api/admin/data/selection` | yes | no | admin | save the choice of what a move or backup takes along (`{ selection }`; unknown keys are refused with 400); nothing is exported |
 | `GET /api/admin/data/import` | yes | no | secret | whether an imported bundle waits for the owner: when, from which computer and Foundry version, and what is still to do; or null |
+| `GET /api/admin/install` | yes | no | secret | this install: its id, whether it is retired or another install was seen, and the hand-over file |
+| `POST /api/admin/install/retire` | yes | no | secret | retire this install: watchers, schedules, queued runs and helpers stop and the data is read-only; send `to` (the name of the new computer) or the content of its hand-over file; audited |
+| `POST /api/admin/install/activate` | yes | no | secret | make a retired install active again (the way back); audited |
+| `POST /api/admin/install/resume` | yes | no | secret | start the watchers again after another install was seen; audited |
 | `POST /api/admin/data/import-confirm` | yes | no | secret | confirm an import: the watchers, schedules and queued runs start; 409 when nothing waits or a required item of the redo list is missing (override: true starts anyway); audited |
 | `GET /api/admin/data/export-hold` | yes | no | secret | the export hold that drains the Foundry for `scf data export --out`, or null; run ids only |
 | `POST /api/admin/data/export-hold` | yes | no | secret | start an export hold (`{ waitMinutes }`, 0 to 1440) or renew it (`{ id }`): no new run starts, and runs still active after the wait are stopped and resumed later; ends by itself after 10 minutes without renewal; 409 while a restart or a held start waits or another export holds; audited |
@@ -10068,6 +10074,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf flow-guide` | Print the flow-writing guide for AI assistants ([Let any AI write a flow](#let-any-ai-write-a-flow)) |
 | `scf watch [flow] --var github_repo=o/r [--source …] [--once]` | Run one watcher from the terminal |
 | `scf admin import-status` / `scf admin import-confirm [--override]` | After an import: what is still to do, and start watchers, schedules and queued runs (admin) ([Import a bundle](#import-a-bundle)) |
+| `scf admin install` / `scf admin retire --to <name>` / `scf admin activate` / `scf admin watch-again` | This install: retire the old computer, make it active again, or watch again after another install was seen (admin) ([Only one active install](#only-one-active-install)) |
 | `scf plugins` (or `scf plugins list`) | List the plugins loaded at server start, with version, module and what each registered; needs a running, signed-in server (admin) ([Plugins](#plugins)) |
 | `scf services` (or `scf services list`) | List the managed services with their state, restarts, last exit and problem; needs a running, signed-in server (admin) ([Managed services](#managed-services)) |
 | `scf eval <suite.yaml> [--flows a,b] [--models …] [--claude-bin p] [--codex-bin p] [--gh-bin p]` | Run an eval suite; the `--…-bin` options use other programs ([Evals](#evals)) |
@@ -10209,6 +10216,25 @@ scf doctor --new-machine --json
 - The stored credentials cannot be read on another computer: remove them and add them again.
 
 Without an import, the command checks what the data folder here asks for.
+
+### Only one active install
+
+Two Foundries must never work on the same repositories. Every data folder has an **install id** (`install.json`). The id is a random number, and each status comment on GitHub carries it in a hidden line.
+
+**Hand over from the old computer.** After you move with a bundle, retire the old install. Do this on the old computer, in one of two ways:
+
+- Say where it went: **Settings**, **Retire this Foundry**, or `scf admin retire --to <name of the new computer>`.
+- Or use the hand-over file. When you confirm the import on the new computer, it writes `handover.json`. Save it from **Settings** there (or copy it out of the data folder), take it to the old computer and run `scf admin retire --data @handover.json`. The file names the old install, so it cannot retire another one. The old Foundry must have started its server once with this version before you export; else the bundle does not name it and no file is written.
+
+**What retired means.** The app shows "retired, moved to <name> on <date>". Watchers, schedules, the monitor, queued runs, managed services and the helpers (`scf governor`, `scf watchdog` and the others) do nothing. `scf run`, `scf resume` and `scf watch` refuse. Runs that are already working finish. The data is **read-only**: the app can be read, but changes are refused, and nothing is tidied away or deleted. You can still export it.
+
+The data is meant to stay as your way back for 30 days (`retired.keep_days` in `config.yaml`). The Foundry never deletes it by itself.
+
+**The way back.** **Settings**, **Make active again**, or `scf admin activate`. Stop or retire the other Foundry first.
+
+**When another install is seen.** Before a watcher checks a repository, it looks (at most every 5 minutes) for status comments of the last 24 hours with another install id. Only comments of people who can write to the repository (or of the Foundry's own account) count. When it finds one, all watchers and the monitor of this install pause and **Your turn** tells you. Queued and running runs go on. Stop or retire one of the two, then press **The other one is stopped: watch again** on **Settings**, or run `scf admin watch-again`. It pauses again when the other install writes something new.
+
+Limits: a Foundry from before this feature writes no id and is not seen. A data folder that you copied by hand has the same id as the original and is not seen either: move with a bundle.
 
 ### Environment variables
 

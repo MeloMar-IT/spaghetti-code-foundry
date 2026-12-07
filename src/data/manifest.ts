@@ -54,8 +54,8 @@ export interface Manifest {
   format: 1;
   createdAt: string;
   foundry: { version: string | null; commit: string | null };
-  /** `home` and `runsDir` are absent in a bundle written before #1042. */
-  source: { host: string; dataFolder: string; home?: string; runsDir?: string };
+  /** `home` and `runsDir` are absent in a bundle written before #1042, `install` (the id of the install) before #1044. */
+  source: { host: string; dataFolder: string; home?: string; runsDir?: string; install?: string };
   selection: Selection;
   items: { id: string; schema: number; group: TakenGroup; count: number; bytes: number }[];
   groups: Record<TakenGroup, { count: number; bytes: number }>;

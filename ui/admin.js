@@ -7,6 +7,7 @@ import { poller } from "./live.js";
 import { promotionPanel } from "./promotions.js";
 import { componentsPanel } from "./admin-components.js";
 import { dataSelectionPanel, importPausedNotice } from "./admin-data.js";
+import { installPanel } from "./admin-install.js";
 import { pluginsPanel } from "./admin-plugins.js";
 import { pluginSettingCards } from "./plugins.js";
 import { loadingState } from "./states.js";
@@ -396,6 +397,7 @@ export async function renderSettings(main, { readOnly = false } = {}) {
     ...pluginCards.cards,
     componentsPanel(),
     importPausedNotice({ readOnly }),
+    installPanel({ readOnly }),
     dataSelectionPanel({ readOnly }),
     pluginsPanel(),
     ...(startup.length ? [startupSection(startup, section)] : []),

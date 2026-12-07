@@ -228,6 +228,10 @@ export const RULES: Rule[] = [
   r("GET", "admin/data/selection", "no", "the saved choice of what a move or backup takes along (or the defaults), and the count and size of every option; no paths and no file contents"),
   r("PUT", "admin/data/selection", "no", "save the choice of what a move or backup takes along (`{ selection }`; unknown keys are refused with 400); nothing is exported"),
   r("GET", "admin/data/import", "no", "whether an imported bundle waits for the owner: when, from which computer and Foundry version, and what is still to do; or null"),
+  r("GET", "admin/install", "no", "this install: its id, whether it is retired or another install was seen, and the hand-over file"),
+  r("POST", "admin/install/retire", "no", "retire this install: watchers, schedules, queued runs and helpers stop and the data is read-only; send `to` (the name of the new computer) or the content of its hand-over file; audited"),
+  r("POST", "admin/install/activate", "no", "make a retired install active again (the way back); audited"),
+  r("POST", "admin/install/resume", "no", "start the watchers again after another install was seen; audited"),
   r("POST", "admin/data/import-confirm", "no", "confirm an import: the watchers, schedules and queued runs start; 409 when nothing waits or a required item of the redo list is missing (override: true starts anyway); audited"),
   r("GET", "admin/data/export-hold", "no", "the export hold that drains the Foundry for `scf data export --out`, or null; run ids only"),
   r("POST", "admin/data/export-hold", "no", "start an export hold (`{ waitMinutes }`, 0 to 1440) or renew it (`{ id }`): no new run starts, and runs still active after the wait are stopped and resumed later; ends by itself after 10 minutes without renewal; 409 while a restart or a held start waits or another export holds; audited"),
@@ -311,7 +315,7 @@ export const ruleKey = (rule: Rule) => `${rule.method} ${rule.path}`;
 export const NEVER_GRANTED: readonly string[] = [
   "credentials", "admin/credentials", "users", "service-accounts", "admin/view-as", "password", "account",
   "config", "settings", "restart", "onboarding/agents", "admin/repos/:id/settings", "repos/:id/publish-remote",
-  "autonomy", "self-update", "plugins", "audit/export", "admin/data/export-hold", "admin/data/export-release", "admin/data/import", "admin/data/import-confirm",
+  "autonomy", "self-update", "plugins", "audit/export", "admin/data/export-hold", "admin/data/export-release", "admin/data/import", "admin/data/import-confirm", "admin/install",
 ];
 
 /** True when no scope may hold a rule with this path. */

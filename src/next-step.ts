@@ -13,7 +13,7 @@ export type NextKind =
   | "dependency" | "one_at_a_time" | "area_lock" | "usage_limit" | "daily_budget" | "release"
   | "failed" | "restart" | "watcher_error" | "monitor_stopped" | "monitor_needs_you" | "monitor_silent" | "watcher_stale" | "closed_elsewhere"
   | "running" | "queued" | "checking" | "starting" | "interrupted" | "cancelled" | "stopped" | "done"
-  | "red_base" | "superseded" | "bug_first" | "budget_first" | "issue_closed" | "user_limit" | "project_limit" | "parked" | "epic" | "owner_action" | "chore_late" | "sign_in" | "capped" | "held_unknown" | "home_changed" | "import_paused";
+  | "red_base" | "superseded" | "bug_first" | "budget_first" | "issue_closed" | "user_limit" | "project_limit" | "parked" | "epic" | "owner_action" | "chore_late" | "sign_in" | "capped" | "held_unknown" | "home_changed" | "import_paused" | "install_retired" | "other_install";
 
 /** Which limit holds a queued job; `sign_in`: the Foundry has no AI sign-in. */
 export type QueueLimit = "concurrent" | "per_day" | "budget" | "project" | "workspace" | "workspace_budget" | "install_budget" | "sign_in";
@@ -224,6 +224,9 @@ export interface NextData {
   lastCheck?: string;
   /** `import_paused`: the computer the bundle came from. */
   importedFrom?: string;
+  /** `install_retired`: "retired, moved to <name> on <date>", and the day the data is kept until. */
+  retiredAs?: string;
+  keptUntil?: string;
   /** monitor_silent: why the monitor is off by choice; absent when it is on but silent. */
   monitorOff?: "setting" | "watcher";
   /** `restart`: runs the server still waits for (without it the text is the one issue records use). */
@@ -648,6 +651,22 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       who = "You";
       why = `This Foundry was imported${d.importedFrom ? ` from ${d.importedFrom}` : ""}, so watchers, schedules and queued runs are paused`;
       action = "Stop the Foundry on the old computer, then start the watchers on the Settings page";
+      say = lowerFirst(action);
+      w = { label: "Settings page", url: "#/settings" };
+      break;
+    }
+    case "install_retired": {
+      who = "You";
+      why = `This Foundry is ${d.retiredAs ?? "retired"}, so nothing starts here and its data is read-only`;
+      action = `Use the Foundry on the new computer${d.keptUntil ? `; keep this data until ${d.keptUntil} as the way back` : ""}`;
+      say = lowerFirst(action);
+      w = { label: "Settings page", url: "#/settings" };
+      break;
+    }
+    case "other_install": {
+      who = "You";
+      why = `Another Foundry works on ${base.repo || "the same repositories"}, so the watchers here are paused`;
+      action = "Stop or retire one of the two, then start the watchers on the Settings page";
       say = lowerFirst(action);
       w = { label: "Settings page", url: "#/settings" };
       break;

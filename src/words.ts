@@ -190,6 +190,8 @@ const GLOSSARY: Record<NextKind, Words> = {
       : "The monitor made two bug stories for this problem and it is still there, so it makes no third. Press Try again to let it try once more, or mute the finding, on the Watchers page.",
   },
   import_paused: { status: "waiting for you — confirm the import", help: "A bundle of another computer was imported. Watchers, schedules and queued runs wait until an administrator confirms, so that two Foundries never work on the same repositories." },
+  install_retired: { status: "retired — the work moved to another computer", help: "This install was retired: watchers, schedules, queued runs and helpers do not run and the data is read-only. An administrator can make it active again." },
+  other_install: { status: "waiting for you — another Foundry is at work", help: "A recent status comment on a watched repository was written by another install. The watchers wait until an administrator has stopped one of the two, so that two Foundries never work on the same repositories." },
   home_changed: { status: "waiting for you — tests changed this computer", help: "Tests of this repository changed the home folder or the Keychain in three runs in a row. Make the tests use a temporary home folder and a fake Keychain; a run that changes nothing removes the item." },
   watcher_stale: { status: "watcher silent", help: "The watcher has not finished a check for a long time, so its issues do not move. Press Check now on the Watchers page." },
   closed_elsewhere: { status: "closed on GitHub, run still busy", help: "The issue was closed on GitHub, but its run is still working and nothing was changed. Cancel the run on its page if the work is no longer wanted." },

@@ -114,6 +114,8 @@ export interface WatcherDeps {
   log: (msg: string) => void;
   /** Shared by the watchers of one repository (the manager sets it). */
   statusComments?: StatusComments;
+  /** True: another install works on this repository, so this check does nothing (#1044). */
+  otherInstall?: () => Promise<boolean>;
   /** server.public_url, read at use; links in the failure comment. */
   publicUrl?: () => string | undefined;
   /** Every watcher's config, to find the scheduled release of a finished run. */
@@ -468,7 +470,9 @@ export class Watcher {
     let timer: NodeJS.Timeout | undefined;
     try {
       await Promise.race([
-        this.asRepo(() => this.check(token, checkStartedAt)),
+        this.asRepo(async () => {
+          if (!(await this.d.otherInstall?.())) await this.check(token, checkStartedAt);
+        }),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
             this.tickToken++; // the check that was given up must not write anything more

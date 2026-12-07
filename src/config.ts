@@ -323,6 +323,14 @@ const AuditSchema = z
   .strict()
   .prefault({});
 
+const RetiredSchema = z
+  .object({
+    /** How long a retired install is meant to keep its data as the way back (#1044). */
+    keep_days: z.number().int().min(1).max(3650).default(30),
+  })
+  .strict()
+  .prefault({});
+
 const SelfUpdateSchema = z
   .object({
     enabled: z.boolean().default(false),
@@ -501,6 +509,7 @@ export const ConfigSchema = z
     runs_archive_days: z.number().int().min(1).max(3650).default(30),
     /** The audit log (`audit.jsonl`): how long lines are kept. */
     audit: AuditSchema,
+    retired: RetiredSchema,
     /** Model spec for agent steps with no model anywhere (flow, step or router). */
     default_model: z.string().optional(),
     /** Extra or overridden providers; anthropic, openai, ollama and lmstudio are built in. */
