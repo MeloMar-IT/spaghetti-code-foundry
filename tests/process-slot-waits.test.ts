@@ -34,6 +34,7 @@ describe("runProcess with recorded slot waits", () => {
       const r = await runShell({ command: "sleep 0.6", cwd: s.dir, env: {}, logFile: s.log, timeoutMs: 200, slotWaits: { dir: s.waits, maxExtraMs: 60_000 }, meter });
       expect(r.ok).toBe(true);
       expect(r.slotWaitMs).toBeGreaterThan(300);
+      expect(r.pausedMs).toBeUndefined();
       expect(meter.slotWaitMs).toBeGreaterThan(300);
     } finally {
       stop();
@@ -71,10 +72,12 @@ describe("runProcess with recorded slot waits", () => {
       const r = await runShell({ command: "sleep 0.6", cwd: s.dir, env: {}, logFile: s.log, timeoutMs: 200, slotWaits: { dir: s.waits, maxExtraMs: 60_000 }, meter });
       expect(r.ok).toBe(true);
       expect(meter.slotWaitMs).toBeGreaterThan(300);
+      expect(r.pausedMs).toBeGreaterThan(300);
+      expect(r.slotWaitMs ?? 0).toBe(0);
     } finally {
       stop();
     }
-    const log = readFileSync(s.log, "utf8");
+    const log =readFileSync(s.log, "utf8");
     expect(log).toMatch(/paused \d+ s while the machine was overloaded/);
     expect(log).not.toContain("for a test slot");
   });

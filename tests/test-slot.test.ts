@@ -1,3 +1,6 @@
+// test-budget: this file starts real slot holders, waiters and process trees (about 70 cases, most of them with a real
+// time limit or a stopped process), so it takes about 50 s alone; the time is mostly that work and the slot polling of
+// the waiting cases, not fixed sleeps.
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { getPriority, tmpdir } from "node:os";
@@ -956,5 +959,53 @@ describe.concurrent("tools/test-slot: what the tests leave behind (#994)", () =>
     expect(lines.at(-1)).toMatch(/^test-slot: stopped after \d+ s — the time limit is 1 s$/);
     expect(lines.slice(0, -1)).toContainEqual(expect.stringMatching(/stopped a process the tests left behind: sleep 60/));
     expect(report(s.reports)[0]).toMatchObject({ atLimit: true, stopped: [{ program: "sleep" }] });
+  });
+});
+
+describe("tools/test-slot: the large lane's slots (#1054)", () => {
+  const until = async (ready: () => boolean) => {
+    for (let i = 0; i < 600 && !ready(); i++) await new Promise((r) => setTimeout(r, 25));
+    expect(ready()).toBe(true);
+  };
+  // What the large lane does: the large folder, one slot, strict, no workspace.
+  const largeEnv = (extra: Record<string, string> = {}) => env({ FACTORY_VAR_TEST_SLOTS: "1", FACTORY_TEST_SLOT_STRICT: "1", FACTORY_WORKSPACE: "", ...extra });
+  const exits = (child: ReturnType<typeof spawn>) => new Promise<number | null>((r) => child.on("exit", (c) => r(c)));
+
+  it("lets a second large run wait while one holds the slot, then runs it", async () => {
+    const d = dir();
+    const large = join(d, "large");
+    const waits = dir();
+    const started = join(d, "second-started");
+    const first = spawn(tool, [large, "sh", "-c", `touch "${join(d, "first-started")}"; ${waitForFile(d, "release")}`], { env: largeEnv() });
+    await until(() => existsSync(join(d, "first-started")));
+    const second = spawn(tool, [large, "sh", "-c", `touch "${started}"`], { env: largeEnv({ FACTORY_TEST_SLOT_WAIT_DIR: waits }) });
+    const done = exits(second);
+    await until(() => readdirSync(waits).some((f) => f.endsWith(".wait")));
+    expect(existsSync(started)).toBe(false); // it waits while the first holds the only slot
+    writeFileSync(join(d, "release"), "");
+    expect(await exits(first)).toBe(0);
+    expect(await done).toBe(0);
+    expect(existsSync(started)).toBe(true);
+    expect(readdirSync(large)).toEqual([]);
+  });
+
+  it("does not run the command when the slot is still held at the wait deadline (strict)", () => {
+    const d = dir();
+    mkdirSync(join(d, "large", "slot-1"), { recursive: true });
+    writeFileSync(join(d, "large", "slot-1", "pid"), String(process.pid));
+    const ran = join(d, "ran");
+    const r = spawnSync(tool, [join(d, "large"), "sh", "-c", `touch "${ran}"`], { env: largeEnv({ FACTORY_TEST_SLOT_WAIT_SEC: "0" }), encoding: "utf8" });
+    expect(r.status).toBe(75);
+    expect(r.stderr).toMatch(/^test-slot: no free slot after 0 s and FACTORY_TEST_SLOT_STRICT is set — not running/m);
+    expect(existsSync(ran)).toBe(false);
+  });
+
+  it("does not run the command when the large folder cannot be used (strict)", () => {
+    const blocker = join(dir(), "file");
+    writeFileSync(blocker, "x");
+    const r = spawnSync(tool, [join(blocker, "large"), "sh", "-c", "echo ran"], { env: largeEnv(), encoding: "utf8" });
+    expect(r.status).toBe(75);
+    expect(r.stdout).not.toContain("ran");
+    expect(r.stderr).toMatch(/^test-slot: the slots folder cannot be used \(\w+\) and FACTORY_TEST_SLOT_STRICT is set — not running/m);
   });
 });

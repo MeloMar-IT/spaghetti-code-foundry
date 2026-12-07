@@ -224,7 +224,46 @@ export async function cleanTestNames(tests: string[] | undefined, names: Names, 
 }
 
 /** Looks like something that must not be published, after all cleaning. */
-const LEFTOVER = [/[\w.+-]+@[\w-]+\.[\w.-]+/, /\/(?:Users|home)\//, /\b(?:gh[pousr]_|github_pat_|sk-|AKIA|ASIA)[\w-]{8,}/, /-----BEGIN /, /https?:\/\//, /\b[0-9a-f]{32,}\b/i];
+export const LEFTOVER: readonly RegExp[] = [/[\w.+-]+@[\w-]+\.[\w.-]+/, /\/(?:Users|home)\//, /\b(?:gh[pousr]_|github_pat_|sk-|AKIA|ASIA)[\w-]{8,}/, /-----BEGIN /, /https?:\/\//, /\b[0-9a-f]{32,}\b/i];
+
+const MAX_VALUE_INPUT = 10_000;
+const MAX_VALUE = 200;
+
+/**
+ * Cleans single values from records for a postmortem. Each value keeps its index; one that cannot be published with
+ * certainty becomes undefined. A value is redacted whole and never cut, so no part of a secret stays. Undefined as a
+ * whole when nothing can be said (names incomplete, credentials unreadable, the secret scan failed). Never throws.
+ */
+export async function cleanValues(values: readonly string[], names: Names, deps: CleanDeps = {}): Promise<(string | undefined)[] | undefined> {
+  try {
+    if (!names.complete) return undefined;
+    const redactor = (deps.redactor ?? liveRedactor)();
+    if (redactor === BLOCKED) return undefined;
+    const first = values.map((v) => {
+      if (v.length > MAX_VALUE_INPUT) return undefined;
+      const line = (redactor.redact(v).split(/[\r\n]+/).find((l) => l.trim()) ?? "").trim();
+      // A key header would make the scan swallow the values after it.
+      if (!line || line.length > MAX_VALUE || line.includes("-----BEGIN ")) return undefined;
+      return cleanText(line, names).replace(/`/g, "'").trim() || undefined;
+    });
+    const kept = first.filter((v): v is string => v !== undefined);
+    if (!kept.length) return first;
+    const scanned = (await (deps.scan ?? scanText)(kept.join("\n"))).split("\n");
+    if (scanned.length !== kept.length) return undefined;
+    const blocked = blockedWords(names);
+    let n = 0;
+    return first.map((v) => {
+      if (v === undefined) return undefined;
+      const l = scanned[n++]!.replace(/\[removed\]/g, "<token>").trim();
+      if (!l || LEFTOVER.some((re) => re.test(l.replace(/<url>/g, "")))) return undefined;
+      if (EXTRA_PATHS.some((re) => re.test(l)) || /npm_[A-Za-z0-9]{8,}/.test(l)) return undefined;
+      if (cleanText(l, names) !== l || redactor.redact(l) !== l) return undefined;
+      return l.toLowerCase().split(/[^a-z0-9]+/).some((w) => w && blocked.has(w)) ? undefined : l;
+    });
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Cleans log lines for a bug story: cut, names removed, stored secrets and the secret scan applied, only known words kept.
