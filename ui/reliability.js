@@ -1,8 +1,9 @@
 import { h, table } from "./dom.js";
+import { CHANGE_WORD } from "./change-words.js";
 
 // The Reliability card of the Overview page (#1031): the targets over 7 and 30 days with their error budget, and a table view.
 
-const COUNTS = { stories: ["story", "stories"], releases: ["release", "releases"], minutes: ["minute", "minutes"], faults: ["fault", "faults"] };
+const COUNTS = { stories: [CHANGE_WORD.one, CHANGE_WORD.many], releases: ["release", "releases"], minutes: ["minute", "minutes"], faults: ["fault", "faults"] };
 
 /** "99.5%"; "—" for no value. */
 export function shareText(v) {
@@ -61,7 +62,7 @@ export function budgetLines(answer) {
   return list.map((b) => {
     const targets = (b.targets ?? []).join(", ");
     if (b.override) return `${b.repo}: the error budget of ${targets || "a target"} is spent, but the normal order stays until ${String(b.override.until).slice(0, 16).replace("T", " ")} UTC (override).`;
-    return `${b.repo}: the error budget of ${targets} is spent. Bug stories and stories of a reliability epic go first, and no new feature story starts while they wait.`;
+    return `${b.repo}: the error budget of ${targets} is spent. Bug-fix changes and changes of a reliability epic go first, and no new feature change starts while they wait.`;
   });
 }
 

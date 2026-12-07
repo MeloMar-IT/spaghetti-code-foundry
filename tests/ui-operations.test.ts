@@ -311,7 +311,7 @@ describe("the reliability card", () => {
     answers["/api/reliability"] = { ...answers["/api/reliability"], budgets: [{ repo: "acme/app", spent: true, since: "2026-10-01T00:00:00.000Z", targets: ["Stories done without help"] }] };
     await show();
     const text = cardOf("Reliability").textContent;
-    expect(text).toContain("acme/app: the error budget of Stories done without help is spent. Bug stories and stories of a reliability epic go first");
+    expect(text).toContain("acme/app: the error budget of Stories done without help is spent. Bug-fix changes and changes of a reliability epic go first");
     expect(text).toContain("Build in the normal order for 24 hours");
   });
 });

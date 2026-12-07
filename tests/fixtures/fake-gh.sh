@@ -196,8 +196,11 @@ api_fail() { [ "$FAKE_GH_FAIL_API" = "$1" ] && { printf '%s\n' "${FAKE_GH_FAIL_T
 case "$all" in
   "api repos/"*"/actions/runs?"*)
     api_fail ci
-    if [ -n "$FAKE_GH_CI_RUNS" ]; then printf '%s\n' "$FAKE_GH_CI_RUNS"; else echo '{"total_count":0,"workflow_runs":[]}'; fi
-    exit 0 ;;
+    # $FAKE_GH_ACTION_RUNS (the CI watch, further down) answers per branch: leave the call to it
+    if [ -n "$FAKE_GH_ACTION_RUNS" ] && [ -z "$FAKE_GH_CI_RUNS" ]; then :; else
+      if [ -n "$FAKE_GH_CI_RUNS" ]; then printf '%s\n' "$FAKE_GH_CI_RUNS"; else echo '{"total_count":0,"workflow_runs":[]}'; fi
+      exit 0
+    fi ;;
   "api repos/"*"/issues -X POST --input -")
     api_fail create
     if [ -n "$FAKE_GH_FAIL_CREATE_AT" ]; then

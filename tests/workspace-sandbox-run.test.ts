@@ -19,7 +19,7 @@ const basic = process.platform === "darwin" && spawnSync("/usr/bin/sandbox-exec"
 if (!basic) console.warn(`workspace-sandbox-run tests skipped: ${process.platform === "darwin" ? "sandbox-exec does not work here (perhaps this process is already inside a sandbox)" : "they need macOS"}`);
 
 const codexBin = resolve("tests/fixtures/fake-codex.mjs");
-const VARS = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "FACTORY_HOME", "FACTORY_LOCK_DIR", "SCF_LOCK_DIR", "SCF_USER_SANDBOX", "FACTORY_USER_SANDBOX"];
+const VARS = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "FACTORY_HOME", "FACTORY_LOCK_DIR", "SCF_LOCK_DIR", "SCF_USER_SANDBOX", "FACTORY_USER_SANDBOX", "PATH"];
 const saved: Record<string, string | undefined> = {};
 let data: string;
 let repo: string;
@@ -144,6 +144,8 @@ describe.skipIf(!basic)("a team's step in the OS sandbox", () => {
   });
 
   it("gets the cache variables, and its test slots work through the link in its workspace folder", async () => {
+    // a PATH folder under the home folder, which the step may not read: test-slot must still find its command
+    process.env.PATH = `${join(homedir(), ".no-such-bin")}:${process.env.PATH}`;
     const s = await go(flowOf([shellStep("s1", ['echo "CACHE=$npm_config_cache"', '"$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" echo slot-ran'].join("\n"))]));
     expect(s.status, out(s, "s1")).toBe("succeeded");
     expect(out(s, "s1")).toContain(`CACHE=${join(data, "workspaces", "team-a", "cache", "npm")}`);
