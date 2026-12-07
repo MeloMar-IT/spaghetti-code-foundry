@@ -5,6 +5,7 @@ import type { OutcomeWindow } from "../outcomes.js";
 import { readReleases, readUpFile, releasesFile } from "../reliability/record.js";
 import { computeReliability, TARGET_DEFINITIONS, WINDOW_DAYS, type ReliabilityInput, type ReliabilitySettings, type TargetResult } from "../reliability/targets.js";
 import { budgetFile, readBudgetFile, setOverride } from "../reliability/budget-record.js";
+import { weekReportFor } from "./week-report-service.js";
 import { slimRow } from "./api-runs.js";
 import { factsCacheOf, loadWithFacts, narrowBriefs, visibleBriefs } from "./api-outcomes.js";
 import { auditAction } from "../auth/audit.js";
@@ -62,12 +63,17 @@ export async function reliabilityFor(ctx: ApiContext, now: Date): Promise<Reliab
 
 const REPO_NAME = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
 
-/** GET /api/reliability, POST /api/reliability/override (admin only). */
+/** GET /api/reliability, GET /api/reliability/week, POST /api/reliability/override (admin only). */
 export const reliabilityRoutes: Route = async (ctx, req, res, seg, method, user) => {
   if (seg[0] !== "reliability") return false;
   if (seg.length === 1 && method === "GET") {
     if (user.role !== "admin") throw new HttpError(403, "only an admin can see the reliability targets");
     send(res, 200, await reliabilityFor(ctx, new Date()));
+    return true;
+  }
+  if (seg.length === 2 && seg[1] === "week" && method === "GET") {
+    if (user.role !== "admin") throw new HttpError(403, "only an admin can see the weekly reliability report");
+    send(res, 200, await weekReportFor(ctx, new Date()));
     return true;
   }
   if (seg.length === 2 && seg[1] === "override" && method === "POST") {

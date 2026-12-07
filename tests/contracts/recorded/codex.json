@@ -1,0 +1,40 @@
+{
+  "tool": "codex",
+  "note": "Answers of codex-cli 0.x. Real side only with FOUNDRY_CONTRACT_PAID=1, in a sandbox that is signed out.",
+  "cases": {
+    "version": {
+      "exit": 0,
+      "stdout": {
+        "kind": "lines",
+        "patterns": [
+          "^codex-cli \\d+\\.\\d+\\.\\d+"
+        ]
+      },
+      "stderr": {
+        "kind": "empty"
+      }
+    },
+    "login status signed out": {
+      "exit": 1,
+      "stdout": {
+        "kind": "empty"
+      },
+      "stderr": {
+        "kind": "lines",
+        "patterns": [
+          "^Not logged in$"
+        ]
+      }
+    },
+    "exec options": {
+      "exit": 0,
+      "stdout": {
+        "kind": "matches",
+        "pattern": "--json"
+      },
+      "stderr": {
+        "kind": "empty"
+      }
+    }
+  }
+}

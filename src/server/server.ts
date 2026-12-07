@@ -36,6 +36,8 @@ import { adminRoutes } from "./api-admin.js";
 import { autonomyRoutes } from "./api-autonomy.js";
 import { outcomeRoutes } from "./api-outcomes.js";
 import { reliabilityRoutes } from "./api-reliability.js";
+import { alertsOfIncidents, sendAlerts } from "./alert-service.js";
+import { startWeekReport } from "./week-report-service.js";
 import { budgetService } from "./budget-service.js";
 import { testTimeRoutes } from "./api-test-times.js";
 import { skillRoutes } from "./api-skills.js";
@@ -55,6 +57,7 @@ import { boardRoutes } from "./board.js";
 import { searchRoutes } from "./search.js";
 import { TurnNotifier } from "./notifier.js";
 import { FeedRecorder, feedRoutes } from "./feed.js";
+import { QueueWatch } from "../queue/queue-watch.js";
 import { NoticeLog, noticesRoutes, succeededRuns } from "./notices.js";
 import { ClarityRecorder, clarityRoutes } from "./clarity.js";
 import { busyRoutes } from "./api-busy.js";
@@ -223,6 +226,8 @@ export interface ApiContext {
   diagLog?: (msg: string) => void;
   /** The change feed (#868); set by startServer. */
   feed?: FeedRecorder;
+  /** The queue's watchdog (#913); set by startServer. */
+  queueWatch?: QueueWatch;
   /** The notices for programs (#871); set by startServer. */
   notices?: NoticeLog;
 }
@@ -467,6 +472,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     // Read on every monitor check; files only. It must never throw into the monitor, not even before ctx exists.
     needsYou: () => { try { return listedIssues(turnFor(ctx).all); } catch { return undefined; } },
     reliabilityBudget: (repo) => (budgetFor ??= budgetService(ctx))(repo),
+    onIncidents: (fresh) => void sendAlerts(ctx, alertsOfIncidents(fresh)),
     startedAt: new Date(), beforeSync: refreshStored, held: () => holding || !!ctx.exportHold?.active() });
   const ctx: ApiContext = {
     opts,
@@ -722,6 +728,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let servicesWatch: ReturnType<typeof watchServiceConfig> | undefined;
   let notices: NoticeLog | undefined;
   let clearTimer: NodeJS.Timeout | undefined;
+  let weekTimer: NodeJS.Timeout | undefined;
   let notifier: TurnNotifier | undefined;
   let metrics: MetricsPusher | undefined;
   let clarity: ClarityRecorder | undefined;
@@ -825,6 +832,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       if (scheduler.runIndexReady()) settle();
     }, RUNNING_SWEEP_MS);
     staleTimer.unref();
+    ctx.queueWatch = new QueueWatch({ scheduler, log });
+    ctx.queueWatch.start();
     const record = new NoticeLog({ log });
     notices = record;
     ctx.notices = record;
@@ -853,6 +862,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       });
       metrics.start(opts.metricsTickMs);
     }
+    weekTimer = startWeekReport(ctx, log);
     clarity = new ClarityRecorder(ctx, { log });
     clarity.start();
     feed = new FeedRecorder(ctx, { tickMs: opts.feedTickMs, log });
@@ -930,6 +940,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       void ctx.services?.stop();
       clearInterval(auditTimer);
       clearInterval(clearTimer);
+      clearInterval(weekTimer);
       clearInterval(skillTimer);
       clearInterval(gapTimer);
       gapSweep?.stop();
@@ -941,6 +952,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       metrics?.stop();
       clearTimeout(retryTimer);
       scheduler.close();
+      ctx.queueWatch?.stop();
       runIndex.stop();
       notifier?.stop();
       notices?.stop();
