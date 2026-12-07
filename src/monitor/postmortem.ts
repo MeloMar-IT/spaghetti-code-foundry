@@ -96,13 +96,6 @@ const KINDS: Record<IncidentKind, Kind> = {
     ended: "The watchdog restarted the server.",
     seen: "The watchdog restarted the server.",
   },
-  budget: {
-    title: "A target used up its error budget",
-    impact: "A reliability target used its whole error budget, so the Foundry builds reliability work first.",
-    late: "This is recorded when the budget record shows the budget spent, which is read at most every 5 minutes.",
-    ended: "The budget was back within its limit.",
-    seen: "The error budget was spent.",
-  },
 };
 
 export const kindTitle = (kind: IncidentKind): string => KINDS[kind].title;
