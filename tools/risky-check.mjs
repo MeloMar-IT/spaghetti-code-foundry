@@ -12,7 +12,7 @@
 // alone is never proof. The report flags are added here, so the repository's own config is not relied on. File names come
 // from the repository: only focusedCommand (strict patterns, quoted) puts one into a command.
 import { spawn } from "node:child_process";
-import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { focusedCommand } from "./failed-first.mjs";
@@ -177,8 +177,10 @@ function clearOldReports(folder, target) {
 }
 
 /** The result of one run from how it ended and what its report says. */
-export function classify({ error, status, signal, lastLine = "", late = false, proof }) {
+export function classify({ error, status, signal, lastLine = "", late = false, queued = false, proof }) {
   const is = (result, detail) => ({ result, detail });
+  // On a busy machine the deadline can pass before the slot tool ends its own wait: the test never started.
+  if (late && queued) return is("no-slot", "no test slot came free");
   if (late) return is("timeout", "the deadline passed before the test finished");
   if (error) return is("no-proof", "the test run could not be started");
   if (signal) return is("timeout", "the test run was stopped");
@@ -218,6 +220,7 @@ function inSlot({ slotsDir, command, dir, left, log }) {
     FACTORY_RISKY_GRADLE_INIT: GRADLE_INIT,
   };
   delete env.FACTORY_TEST_SLOT_AGENT;
+  rmSync(pgidFile, { force: true }); // written again only when the command starts
   const tool = join(process.env.FACTORY_TOOLS || dirname(fileURLToPath(import.meta.url)), "test-slot");
   return new Promise((done) => {
     const child = spawn(tool, [slotsDir, "sh", "-c", command], { stdio: ["ignore", log, log], env });
@@ -250,7 +253,7 @@ function inSlot({ slotsDir, command, dir, left, log }) {
       current = undefined;
       // A test that ignored the signal must not stay behind.
       if (stopping) killGroup();
-      done({ ...result, late });
+      done({ ...result, late, started: existsSync(pgidFile) });
     };
     child.on("error", (error) => end({ error }));
     child.on("exit", (status, signal) => end({ status, signal }));
@@ -284,12 +287,15 @@ async function runTest({ file, index, runDir, slotsDir, cmd, packageJson, end })
   } finally {
     closeSync(log);
   }
-  let lastLine = "";
+  let output = "";
   try {
-    lastLine = readFileSync(logFile, "utf8").trimEnd().split("\n").at(-1) ?? "";
+    output = readFileSync(logFile, "utf8");
   } catch { /* no output to read */ }
+  const lastLine = output.trimEnd().split("\n").at(-1) ?? "";
+  // Only the slot tool can have written the output of a command that never started.
+  const queued = !run.started && output.includes("waiting for a free slot");
   const proof = run.status === 0 ? proofOf({ runner: runner.name, kind: t.kind, target: t.target, file, dir, marker }) : undefined;
-  const out = classify({ ...run, late: run.late || Date.now() > end, lastLine, proof });
+  const out = classify({ ...run, late: run.late || Date.now() > end, queued, lastLine, proof });
   return out.result === "passed" ? out : is(out.result, `${out.detail} (output: risky-check/${index}/output.log)`);
 }
 

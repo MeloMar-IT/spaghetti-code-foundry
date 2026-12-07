@@ -1,0 +1,69 @@
+import { h, table } from "./dom.js";
+
+// The Reliability card of the Overview page (#1031): the targets over 7 and 30 days with their error budget, and a table view.
+
+const COUNTS = { stories: ["story", "stories"], releases: ["release", "releases"], minutes: ["minute", "minutes"], faults: ["fault", "faults"] };
+
+/** "99.5%"; "—" for no value. */
+export function shareText(v) {
+  return typeof v === "number" && Number.isFinite(v) ? `${Math.round(v * 1000) / 10}%` : "—";
+}
+
+/** "3 stories", "1 minute". */
+export function countText(n, counts) {
+  const words = COUNTS[counts];
+  const num = Number.isFinite(n) ? n : 0;
+  return words ? `${num} ${num === 1 ? words[0] : words[1]}` : String(num);
+}
+
+/** The window of a target for `days`, or undefined. */
+export const windowOf = (target, days) => (target?.windows ?? []).find((w) => w.days === days);
+
+/** "on target", "missed" or "no data": words, not only a colour. */
+export function stateOf(w) {
+  if (!w || w.met === null || w.met === undefined) return "no data";
+  return w.met ? "on target" : "missed";
+}
+
+/** What is left of the error budget: "2.5 of 5 minutes left", "overspent by 3 stories", "no data". */
+export function budgetText(w, counts) {
+  if (!w || w.met === null || w.met === undefined) return "no data";
+  const b = w.budget;
+  if (b.left < 0) return `overspent by ${countText(Math.round(-b.left * 10) / 10, counts)}`;
+  return `${Math.round(b.left * 10) / 10} of ${Math.round(b.allowed * 10) / 10} ${(COUNTS[counts] ?? ["", counts])[1]} left`;
+}
+
+/** One table of the targets: a row per target, the value and the budget over 7 and 30 days. `answer` is GET /api/reliability. */
+export function reliabilityTable(answer) {
+  const targets = Array.isArray(answer?.targets) ? answer.targets : [];
+  const defs = new Map((answer?.definitions ?? []).map((d) => [d.id, d]));
+  const rows = targets.map((t) => {
+    const cells = [7, 30].flatMap((days) => {
+      const w = windowOf(t, days);
+      return [
+        h("td", { class: "mono" }, shareText(w?.value), " ", h("span", { class: "muted" }, stateOf(w))),
+        h("td", {}, budgetText(w, t.counts)),
+      ];
+    });
+    const def = defs.get(t.id);
+    return h("tr", {},
+      h("td", {}, t.label, t.limit ? h("span", { class: "muted text-sm" }, ` (${t.limit})`) : null),
+      h("td", { class: "mono" }, shareText(t.objective)),
+      ...cells,
+      h("td", {}, def ? h("details", {}, h("summary", {}, "Definition", h("span", { class: "sr-only" }, ` of ${t.label}`)), h("p", {}, def.definition), h("p", {}, "Not counted: ", def.exclusions), h("p", { class: "muted" }, "Setting: ", h("span", { class: "mono" }, def.setting))) : "—"));
+  });
+  return table(["Target", "Objective", "7 days", "Budget over 7 days", "30 days", "Budget over 30 days", "Definition"], rows, { cards: true, caption: "Reliability targets" });
+}
+
+/** The body of the card: a short line per target (30-day value and budget) and the table inside a details element. */
+export function reliabilityBody(answer) {
+  const targets = Array.isArray(answer?.targets) ? answer.targets : [];
+  if (!targets.length) return h("p", { class: "muted" }, "No targets.");
+  return h("div", {},
+    h("ul", { class: "holds" }, targets.map((t) => {
+      const w7 = windowOf(t, 7);
+      const w30 = windowOf(t, 30);
+      return h("li", {}, h("b", {}, t.label), `: ${shareText(w7?.value)} over 7 days (${stateOf(w7)}), ${shareText(w30?.value)} over 30 days (${stateOf(w30)}); objective ${shareText(t.objective)}. Budget over 30 days: ${budgetText(w30, t.counts)}.`);
+    })),
+    h("details", {}, h("summary", {}, "Table view"), reliabilityTable(answer)));
+}

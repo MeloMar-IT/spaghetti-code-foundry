@@ -67,6 +67,8 @@ const stall = (own = false) => (t: number): Partial<DetectorInput> => ({
 });
 
 export const FAULTS: Fault[] = [
+  { id: "dependency bot pull requests pile up", detector: "bot-prs", fingerprint: "bot-prs|acme/app", limitMinutes: 5,
+    at: (t) => ({ botPrs: t < 0 ? [] : [{ repo: "acme/app", open: 2, titles: ["Bump a"], since: T0.toISOString() }] }) },
   { id: "GitHub CI fails on main", detector: "ci-main-red", fingerprint: "ci-main-red|acme/app|7", limitMinutes: 5,
     at: (t) => ({ ciWatch: t < 0 ? [] : [{ repo: "acme/app", workflow: 7, name: "CI", branch: "main", since: T0.toISOString() }] }) },
   // ── the Foundry's own measures ──
