@@ -147,6 +147,26 @@ describe("tag_hotfix", () => {
     expect(gh.remoteGit("rev-list", "-n", "1", `${name}-2`).trim()).toBe(sha);
   });
 
+  it("makes a draft GitHub release that names the hotfix issue, and does it once", async () => {
+    const r = await step("tag_hotfix");
+    const [name] = remoteTags();
+    expect(r.output).toMatch(/RELEASE: release-\d{4}-\d{2}-\d{2} \(draft\)/);
+    const rel = JSON.parse(readFileSync(`${process.env.FAKE_GH_LOG}.releases.json`, "utf8")) as { tag_name: string; draft: boolean; body: string }[];
+    expect(rel).toEqual([expect.objectContaining({ tag_name: name, draft: true, body: expect.stringContaining("Hotfix for issue #5") })]);
+    await step("tag_hotfix"); // the tag is there already: no second release
+    expect(JSON.parse(readFileSync(`${process.env.FAKE_GH_LOG}.releases.json`, "utf8"))).toHaveLength(1);
+  });
+
+  it("a release that cannot be made is only reported: the tag stays and the step succeeds", async () => {
+    process.env.FAKE_GH_FAIL_API = "release-list";
+    process.env.FAKE_GH_FAIL_TEXT = "gh: Resource not accessible (HTTP 403)";
+    const r = await step("tag_hotfix");
+    expect(r.exitCode, r.output).toBe(0);
+    expect(r.output).toContain("TAG: release-");
+    expect(r.output).toMatch(/RELEASE_FAILED: .*Resource not accessible/);
+    expect(remoteTags()).toHaveLength(1);
+  });
+
   it("a refused push is only reported: exit 0, TAG_FAILED, no tag here or on the remote", async () => {
     refuseTags();
     const r = await step("tag_hotfix");
@@ -232,6 +252,14 @@ describe("report of a hotfix", () => {
     expect(comment()).toContain("has no release tag");
     expect(comment()).toContain("tags are not allowed");
     expect(comment()).not.toContain("It is tagged");
+  });
+
+  it("warns when the tag has no GitHub release, and says the tag is fine", async () => {
+    const t = "TAG: release-2026-12-04\nRELEASE_FAILED: Resource not accessible";
+    const r = await step("report", { outputs: [["push_main", "PUSHED: main abc\nclosed #5"], ["hotfix_done", "DEVELOP: merged"], ["tag_hotfix", t]] });
+    expect(r.exitCode, r.output).toBe(0);
+    expect(comment()).toContain("It is tagged `release-2026-12-04`.");
+    expect(comment()).toContain("has no GitHub release: Resource not accessible");
   });
 
   it("says nothing about a tag when tag_hotfix has no output (an older run)", async () => {

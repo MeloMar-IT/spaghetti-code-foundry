@@ -1092,6 +1092,7 @@ Today asks again every 30 seconds; Your turn on the admin page every 5 seconds.
 **Your turn** lists only what waits for you, one button each: questions to answer, approvals, failed or stopped work, a release pull request to merge, and a watcher that has an error. In the Admin view it is part of **Today**, below the Today cards; the old address `#/your-turn` opens Today. It never lists work that is running, queued, paused by a limit or waiting for another story, and never evaluation runs.
 
 - **The monitor:** admins also see an item when the circuit breaker stopped bug stories, and one item per finding that needs a person. A finding needs a person in two cases: two bug stories did not fix it (the item offers **Try again**, and shows the sentence, the evidence and links to the two stories), or its detector asks you first (the item shows the sentence, the exact change the bug story would make, and **Approve**, which makes the bug story now). The item is shown with or without `monitor.report_to`; without it, the item says to set `monitor.report_to` on the Watchers page, and neither button works. An item cannot be dismissed; it goes when you press its button or mute the finding on the Watchers page (**Administration → Watchers**; see "Two tries, then a person"). A finding that asks first and is gone, or whose repair later succeeded, removes its item.
+- **The queue:** admins see one item when jobs do not start although a slot is free and no reason is known (see "The queue's watchdog" under "Why is nothing happening?"). **Dismiss** hides it.
 - **Owner (admins):** an item that has a run shows the owner's name, `deleted user` when the account is gone, and nothing otherwise. Users see no owner name.
 - **Order:** the item that holds back the most stories comes first, then the one that waits longest. Items are grouped by repository.
 - **Comments that cannot be read:** an issue whose comments cannot be read in time is listed from its label alone, with no number of questions.
@@ -1359,6 +1360,17 @@ A hotfix goes to `main` without a release pull request, so its own step, `tag_ho
 - **Which commit.** The fix commit that is on `main`, with an annotated tag. The name follows the scheme above and the repository's `release_tag` setting. The day is today in the flow's `timezone` variable, else this machine's time zone.
 - **Existing tags stay.** A tag is never moved or deleted. A taken name gets the next `-N`. A commit that already has a release tag (from the watcher or by hand) is not tagged again, and the watcher does not tag a commit that a hotfix tagged.
 - **A refused tag.** If GitHub refuses the tag (no rights, a ruleset), the step says `TAG_FAILED` with the reason, the comment on the issue says the fix has no release tag, and the run still ends well. The fix stays on `main`. Create the tag by hand if you need it.
+
+#### The GitHub release of a tag
+
+For each tag the Foundry makes itself (the watcher's tag for a merged release pull request, the first tag of a repository, and the tag of a hotfix), it also makes a GitHub release, so you can see on GitHub what each version contains.
+
+- **A draft.** The release is made as a draft, never published: a published release sends `release` events that many repositories use to start their own package publishing, and a Foundry tag must never do that. Read it, then publish it yourself if you want it public.
+- **What it says.** For a release pull request, the list of stories of that pull request (the "Issues" list; the lines that close issues are left out). For a hotfix, the number of the hotfix issue. For the first tag, a line that says it is the first.
+- **Latest.** The release is marked as not the latest only when the repository already has a published release (not a draft, not a pre-release) that is newer than the change the tag is on.
+- **An existing release stays.** If a release for the tag exists already, for example the draft that release-build made, the Foundry leaves it as it is: it does not publish it and does not change its text.
+- **A failure.** If the release cannot be made, the watcher's activity (or the hotfix comment) says so once, and the tag stays. Make the release by hand if you want one. A rate limit or a passing error is tried again at the next check and is not reported. Tags made by someone else, and tags that were made before this feature, get no release.
+- **No release is fine.** A tag without a GitHub release is normal, as with release-build.
 
 ### Commits for story changes
 
@@ -1741,7 +1753,8 @@ in a service account's scope).
   A notice has no `key`, `runId` or `link` when it has none.
 - `kind` — `turn` (a Your turn item is new or changed; the text is the one the Mac shows for that item),
   `done` (a run succeeded; only when "Also notify when a run succeeds" is on), `summary` (the daily summary) or
-  `budget` (a repository's error budget is spent; see "The error budget changes what is built first").
+  `budget` (a repository's error budget is spent; see "The error budget changes what is built first") or
+  `alert` (an urgent reliability alert; see "The weekly reliability report and urgent alerts").
   `key` is the item's opaque key, as `GET /api/your-turn/mine` shows it.
 - `link` — the public address (**Public address** in Settings, see Network) when it is set, otherwise
   this Mac's address.
@@ -2238,6 +2251,7 @@ Every status in the app has a **?** that shows the two sentences from this table
 | monitor not running | The monitor is off or has not finished a check for 2 hours. Self-repair, SLO checks and CI watching do not run until it works again. |
 | waiting for you — two fixes did not work | The monitor made two bug stories for this problem and it is still there, so it makes no third. Press Try again to let it try once more, or mute the finding, on the Watchers page. |
 | waiting for you — tests changed this computer | Tests of this repository changed the home folder or the Keychain in three runs in a row. Make the tests use a temporary home folder and a fake Keychain; a run that changes nothing removes the item. |
+| waiting for you — confirm the import | A bundle of another computer was imported. Watchers, schedules and queued runs wait until an administrator confirms, so that two Foundries never work on the same repositories. |
 | waiting for you — approve a change | The monitor found a problem it does not fix alone. Read the change it would make, then press Approve to make the bug story, or mute the finding on the Watchers page. Without `monitor.report_to` the item says what to set instead. |
 | watcher silent | The watcher has not finished a check for a long time, so its issues do not move. Press Check now on the Watchers page. |
 | closed on GitHub, run still busy | The issue was closed on GitHub, but its run is still working and nothing was changed. Cancel the run on its page if the work is no longer wanted. |
@@ -5022,6 +5036,16 @@ reports this as the `held-unknown` finding, once the story has been held for mor
 the watcher. A stored "bug story goes first" hold with no bug story in the queue is shown as **held,
 reason unknown** instead.
 
+**The queue's watchdog.** The server looks at its own queue every minute. When a slot is free and a
+job that could start has waited more than 10 minutes, it writes to the server log why each waiting job
+is held (`lock`, `limit`, `cap`, `account` or `none`) and looks for the next job again. A job that
+still does not start, with no reason (`none`), shows **held, reason unknown** on the **Runs** page and
+in `GET /api/queue`, and admins get one item on **Your turn**: "Queue: … do not start although a slot
+is free". The 10 minutes start again after a restart, a drain or a sleep of the computer. The item goes
+when the jobs start or leave the queue; after that, no new item comes for an hour. Restarting the
+server usually clears such a stall. This is not the watchdog under [Helper
+processes](#helper-processes), which restarts a server that stands still.
+
 A line can say "waiting — the base branch has failing tests": the tests on the base branch fail, and
 the story starts by itself when a new commit lands. See [A red base branch](#a-red-base-branch).
 
@@ -5929,7 +5953,7 @@ Then it builds and tests the new commit in a separate folder (`npm ci`, `npm run
 
 The tests run under the silence watchdog: a run with no output for `test_silence_minutes` is stopped and run once more, and a second silence is a failed try. Waiting for a test slot is not silence. The Foundry keeps the working time of every attempt that ends by itself (`test-runs/` in the data folder, the newest 300 runs). When a run takes more than twice the median of the runs before it, the monitor reports `test-suite-slow` with the slowest files.
 
-Before a failed try counts, the failing test files of that run (at most 5, and only when the log says for certain that these are all) are run on their own, one at a time, within 10 minutes each. A file that passes alone twice is marked **load-sensitive**: it fails when the machine is busy. Once marked, one pass alone is enough while the mark is up to 7 days old. When every failing file passes alone, the tests count as passed and the update goes on. A file that still fails alone, a hung run, or a log that does not say which files failed is a failed try as before. A load-sensitive file does not fail an update by itself; the monitor files a `load-sensitive-test` finding for it.
+Before a failed try counts, only the failing test files of that run are run again on their own: with one worker, and holding every test slot, so that no other test suite works next to them (it waits up to 90 minutes for that; each run may take 30 minutes). They run up to two times. When they pass, the try passes and the update goes on; the log and `underLoad` in `self-update.json` name the tests that failed only under load, so that they can be fixed later. The files are also marked **load-sensitive**, and the monitor files a `load-sensitive-test` finding for them. When they fail both times, the try fails and the log names the tests that failed again. Nothing is run again when more than 50 tests, or more than 1% of all tests, failed, when the tests hung or ran out of time, when there are errors outside any test, or when not every failing test can be named; the log says why, and the try fails.
 
 **Main moves on.** When `main` gets a newer commit while a tested update waits for the runs, the tested commit is not thrown away. If the new `main` still contains it, the tested commit is installed first (the log says so once), and the newer commit is built and tested after the restart. If `main` no longer contains it (for example after a force-push), the Foundry waits for the runs to finish, restarts without that update, and builds the new commit after the restart. Nothing new is built or tested while the runs are paused. A commit whose start failed is not installed first: the newer commit is built and tested instead.
 
@@ -6816,6 +6840,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/run-filters` | yes | yes | summary | the repositories and flows of the runs you can see, for the filter menus |
 | `GET /api/outcomes` | yes | yes | summary | the outcome measures of the runs you can see over the last `days` (1 to 90, default 30), with optional `repo` and `flow`, and for an admin `model` (`agent:provider:model`) and `policy` (`id@version`); a user sees no cost, no returning users and no model or policy values |
 | `GET /api/reliability` | yes | no | admin | the reliability targets over 7 and 30 days: for each of stories done without help, release installed in time, develop and main not red, fault found in time and the server answering, its objective, its value, the good and bad events (or minutes), the error budget (allowed, used, left) and whether it is met, with the definition and what is left out; read-only |
+| `GET /api/reliability/week` | yes | no |  | the weekly reliability report of this week (made on Monday and kept): each target over the last 7 days against the 7 days before, the incidents of the week with their postmortems and gap stories, the stories built for reliability, the slowest and most failing tests and the cost of a finished story, with the report as short `lines`; read-only |
 | `POST /api/reliability/override` | yes | no | admin | an admin sets the error budget override of one repository: `repo` (owner/name) and `hours` (0 to 168; 0 clears it); for that time the normal order of stories holds although a reliability target has used its error budget; one `budget-override` audit line says who, which repository and until when |
 | `GET /api/test-times` | yes | yes | summary | the slowest test files of the last 7 days per repository of the runs you can see: the median and latest time of each file from the runs' `test-times.json`, and whether it got slower (latest more than 2 × the median, from at least 3 runs); the 10 slowest files and every other file that got slower |
 | `GET /api/autonomy` | yes | no | secret | the autonomy level of every repository and flow and its promotion gate: whether it has earned the next level, with the checks evidence completeness, eval pass rate, policy conformance, operational SLOs and approval (pending), any waiting promotion request with its token, who asked and who may approve it, the level of the newest run, and the accountable owner; read-only, changes nothing |
@@ -6927,6 +6952,8 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/admin/data/inventory` | yes | no | admin | every item of the data folder from the catalogue with its count, size and dates, and the paths the catalogue does not know or could not read, relative to the data folder; never file contents |
 | `GET /api/admin/data/selection` | yes | no | admin | the saved choice of what a move or backup takes along (or the defaults), and the count and size of every option; no paths and no file contents |
 | `PUT /api/admin/data/selection` | yes | no | admin | save the choice of what a move or backup takes along (`{ selection }`; unknown keys are refused with 400); nothing is exported |
+| `GET /api/admin/data/import` | yes | no | secret | whether an imported bundle waits for the owner: when, from which computer and Foundry version, and what is still to do; or null |
+| `POST /api/admin/data/import-confirm` | yes | no | secret | confirm an import: the watchers, schedules and queued runs start; 409 when nothing waits; audited |
 | `GET /api/admin/data/export-hold` | yes | no | secret | the export hold that drains the Foundry for `scf data export --out`, or null; run ids only |
 | `POST /api/admin/data/export-hold` | yes | no | secret | start an export hold (`{ waitMinutes }`, 0 to 1440) or renew it (`{ id }`): no new run starts, and runs still active after the wait are stopped and resumed later; ends by itself after 10 minutes without renewal; 409 while a restart or a held start waits or another export holds; audited |
 | `POST /api/admin/data/export-release` | yes | no | secret | end the export hold (`{ id }`): work starts again; audited |
@@ -9479,6 +9506,40 @@ features do not pile on top of an unstable base. This applies to each repository
 
 The state is in `reliability-budget.json` in the data folder; the budget is read again at most every 5 minutes.
 
+### The weekly reliability report and urgent alerts
+
+**The weekly report.** Every Monday from 06:00 (this machine's clock) the server makes a short report of how reliable the
+Foundry was in the last 7 days. If the server was off on Monday, it makes the report when it is up again. It has these parts:
+
+- **Targets.** Each reliability target (see "Reliability targets") for the last 7 days against the 7 days before: the value,
+  whether it was met, "up", "down" or "the same" in points, and what is left of the error budget. A week with nothing counted says "no data".
+- **Incidents.** The incidents of the week with their postmortems and gap stories (see "Incidents the Foundry records").
+- **Stories built for reliability.** The stories the Foundry made for reliability problems (the stories for the gaps of a
+  postmortem and the bug stories of the monitor) that a run delivered this week.
+- **Slowest tests and most failing tests.** The 5 slowest test files of the week by their median time (the data of "Slowest
+  test files") and the 5 tests that failed in most stories (the data of "Unreliable tests" in the digest). The report counts the rest.
+- **Cost per finished story.** What all the runs of the stories that were finished this week cost, divided by their number, next to last week.
+
+The report shows in two places: in the **Weekly reliability report** card on the Overview page (admins), and in the daily digest of
+that Monday, under **Weekly reliability report**. It is kept in `reliability-week.json` in the data folder; `GET /api/reliability/week`
+(admin only) answers with it, as data and as short `lines`.
+
+**Urgent alerts.** Four things are urgent. You are told at once, through every channel you have set up (macOS, Slack, the
+notices for programs with the kind `alert`, and the notify command, which then runs with `FACTORY_EVENT=reliability.alert` and the
+alert in `FACTORY_MESSAGE`):
+
+- **A rollback.** The self-update was rolled back to the version that worked before.
+- **A server that does not answer.** The watchdog restarted the stalled server.
+- **A red `main`.** The branch `main` of a repository was red for more than an hour.
+- **A target far out of budget.** A target that used at least twice what its objective allows over 7 days, and at least 2 bad events.
+
+Each alert says what happened and what the Foundry already does about it (for example that it went back to the working version, or
+builds reliability work first, and that it writes a postmortem). An alert is sent at most once for each incident (for the budget: once for each
+period in which the budget stays spent); the record is `reliability-alerts.json` in the data folder. Quiet hours and the throttle
+for other notices do not hold an alert back. With `FACTORY_NO_NOTIFY=1` nothing is sent. A rollback or restart that is more than
+24 hours old when it is first recorded is not sent. The first three come from the incident record, so they need the monitor to be
+on (and a restart needs the watchdog); the server tells you after it is up again.
+
 ### Dashboard
 
 To open the Dashboard, switch to the Admin view, click **Administration** in the sidebar, then **Dashboard** in
@@ -9963,6 +10024,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf doctor [--simple] [--need node] [--json]` | Check what this computer needs (git, Claude Code and Codex with their sign-ins, and with `--need node` Node.js) and print how to fix each problem; `--simple` prints plain words only. Exits 0 only when everything needed is ready ([Setup check](#setup-check)) |
 | `scf data inventory [--json]` | List what the data folder holds: each kind of item with its kind, scope, sensitivity, count, size and oldest and newest date, the total, and the paths the catalogue does not know. Read only; it never moves an old data folder. `--json` prints the whole result. The same as `GET /api/admin/data/inventory` (admins) |
 | `scf data export [--selection f] [--save f] [--out f [--encrypt [--passphrase-stdin]]] [--wait minutes] [--json]` | Choose what a move or backup takes along, and see the count and size of each choice; saves the choice as `data-selection.json` (or to `--save`). With `--out`, drains a running Foundry (see `--wait`, default 10 minutes), writes one checked bundle (a tar file; secrets are left out unless `--encrypt`, which asks for a passphrase) ([Choose what a move or backup takes along](#choose-what-a-move-or-backup-takes-along), [Write the export bundle](#write-the-export-bundle)) |
+| `scf data import <bundle> [--dry-run] [--map old=new] [--replace] [--passphrase-stdin] [--json]` | Bring a bundle into this install: version check, schema upgrades, new paths, all or nothing; watchers and schedules then wait for your confirmation ([Import a bundle](#import-a-bundle)) |
 | `scf doctor keychain [--delete]` | Count the credential key items in the macOS Keychain and how many `credentials.json` uses; `--delete` removes the unused ones for good (keys of another data folder included). Prints no key values ([Setup check](#setup-check)) |
 | `scf run <flow> --task "…" [--var k=v] [--repo dir\|owner/name] [--ref ref]` | Run a flow. `--repo owner/name` is for flows that clone the repository themselves (`release-build`); `--ref` sets the variable `ref` |
 | `scf resume <run-id> [--from <step>] [--force]` | Continue a run. Refused when its issue is closed on GitHub; `--force` continues anyway |
@@ -10004,6 +10066,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf validate <flow or file>` | Check a flow without running it; prints its warnings too and exits 0 when there are only warnings |
 | `scf flow-guide` | Print the flow-writing guide for AI assistants ([Let any AI write a flow](#let-any-ai-write-a-flow)) |
 | `scf watch [flow] --var github_repo=o/r [--source …] [--once]` | Run one watcher from the terminal |
+| `scf admin import-status` / `scf admin import-confirm` | After an import: what is still to do, and start watchers, schedules and queued runs (admin) ([Import a bundle](#import-a-bundle)) |
 | `scf plugins` (or `scf plugins list`) | List the plugins loaded at server start, with version, module and what each registered; needs a running, signed-in server (admin) ([Plugins](#plugins)) |
 | `scf services` (or `scf services list`) | List the managed services with their state, restarts, last exit and problem; needs a running, signed-in server (admin) ([Managed services](#managed-services)) |
 | `scf eval <suite.yaml> [--flows a,b] [--models …] [--claude-bin p] [--codex-bin p] [--gh-bin p]` | Run an eval suite; the `--…-bin` options use other programs ([Evals](#evals)) |
@@ -10089,7 +10152,33 @@ scf data export --out bundle.tar --encrypt   # asks for the passphrase twice
 - **Drain.** If a Foundry server runs on the data folder, the export first holds it. No new run starts, and the watchers and the monitor stop. Runs that are still active get `--wait <minutes>` (default 10) to finish; the command prints each run that finished. Runs still active after that are stopped, and their resume is saved so they go on after the export. The command prints each stopped run. The stop is not confirmed until the run resumes. Then the bundle is written and checked, and the hold is released, so the Foundry starts again. The release also happens when the export fails or is cancelled with Ctrl-C. A hold is a 10-minute lease that the command renews, so if the command crashes, the hold ends by itself. If a restart is waiting to drain the Foundry, or a held start is waiting, the export is refused (409) until that ends. If the server is running but you are not signed in, the export fails: sign in with `scf login`, or stop the server. Without a running server, the drain check above is used. The manifest's `drain` record names the server, the time, and the runs that finished and were stopped.
 - **Admin routes.** `POST /api/admin/data/export-hold` (`{ waitMinutes }` to start, `{ id }` to renew), `GET /api/admin/data/export-hold` and `POST /api/admin/data/export-release` (`{ id }`). They are for admins only and are audited.
 
-The bundle is not an import yet: restoring it on another computer comes in a later version.
+To bring the bundle into another install, see the next section.
+
+### Import a bundle
+
+`scf data import <bundle>` brings a bundle into the install on this computer. Look first with `--dry-run`: it shows what is added, which schemas are upgraded, which paths change and what you still have to do, and writes nothing.
+
+```bash
+scf data import foundry.tar --dry-run
+scf data import foundry.tar                                  # into an empty data folder
+scf data import foundry.tar --map /Users/old/code=/Users/new/src
+scf data import foundry.tar --replace                        # this install has data: keep it, import in its place
+```
+
+An encrypted bundle asks for its passphrase, or reads it from the first line of standard input with `--passphrase-stdin`. `--json` prints one JSON document.
+
+- **Checks.** The bundle is checked against its manifest. A bundle made by a newer Foundry is refused (a higher version, a newer schema or format, or an item this version does not know): update this Foundry first. Older data is upgraded to the current schema; there is no way back.
+- **All or nothing.** The files are written into a folder next to the data folder. It takes the place of the data folder only when every file checked out; on any failure nothing changes. The data folder must be empty or missing. With `--replace`, what is there is kept as `<data folder>.before-import-<time>`. Stop the server of this data folder first.
+- **New paths.** Paths into the old data folder and runs folder move with them. A path into your old home folder, or under `--map old=new`, moves only when the new path is there. A path outside these stays when it is there. Anything else cannot be mapped and is listed:
+  - a local repository is left out, with its watchers;
+  - a queued run for it is left out;
+  - its run records stay, without the repository folder, and cannot be resumed;
+  - a setting in `config.yaml` that names a missing file or folder is removed (a service, plugin or the GitHub App as a whole).
+
+  Commands (`notify.command`, service arguments) are not rewritten: the list tells you to check them. Logs and evidence are not changed.
+- **Left out.** Files that belong to the old computer, files this Foundry does not know, git hooks (written again when needed), and secrets in a bundle that is not encrypted. A bundle without `--encrypt` has no settings and no accounts.
+- **Paused until you confirm.** After the import, watchers, schedules, the monitor and queued runs wait, so that two installs never work on the same repositories. Stop the Foundry on the old computer, start the server here, and confirm: **Your turn** shows the item, and **Settings** has **Start watchers and schedules** with the list of what is still to do. On the command line: `scf admin import-status` and `scf admin import-confirm`. `scf watch` refuses until then.
+- **Trust.** A bundle holds settings and flows that run commands on this computer. Import only a bundle you made.
 
 ### Environment variables
 
@@ -10864,7 +10953,7 @@ The automatic repairs the Foundry does today:
 | `memory-restart` | fixes alone | when the server's memory stays above its limit, it restarts at the next safe moment |
 | `hotfix-merge` | fixes alone | with Hotfixes on, a bug story is merged into `main` and then into `develop`. Any other merge to `main` asks you first |
 | `rerun-detectors` | fixes alone | when a measure stands still and no detector reports it, the monitor logs the state of every detector and runs them again |
-| `retry-load-sensitive-test` | fixes alone | in a self-update, a failed test file runs again on its own, and a load-sensitive one does not fail the update |
+| `retry-load-sensitive-test` | fixes alone | in a self-update, failed test files run again on their own, and load-sensitive ones do not fail the update |
 | `unread-dependency` | fixes alone | a dependency on an issue of another repository that cannot be read, but is known to be closed, counts as done |
 | `ci-bug-story` | fixes alone | a GitHub CI workflow that is red twice in a row on `develop` or `main` of a watched repository gets one bug story, closed again when it is green (see [GitHub CI on develop and main](#github-ci-on-develop-and-main)) |
 | `test-values-faked` | fixes alone | the push secret scan blocked a run's push, and every hit is a secret-shaped value in a test file of a commit not pushed yet: the values are replaced by fake ones and the push is tried again, once per run (see below) |

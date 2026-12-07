@@ -358,6 +358,16 @@ export function configuredTestSlots(
   return counts.length ? Math.min(...counts) : (slotCount(env.FACTORY_VAR_TEST_SLOTS) ?? DEFAULT_SLOTS);
 }
 
+/** Every test slot that may be in use: the largest `test_slots` of the enabled watchers, the server's variable or 2. For a run
+ *  that must have the machine to itself. Never throws. */
+export function allTestSlots(
+  watchers: ReadonlyArray<{ enabled?: boolean; vars?: Record<string, string> }>,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const counts = watchers.filter((w) => w.enabled).map((w) => slotCount(w.vars?.test_slots) ?? 0);
+  return Math.max(DEFAULT_SLOTS, slotCount(env.FACTORY_VAR_TEST_SLOTS) ?? 0, ...counts);
+}
+
 /** True when tools/test-slot gave no slot and so never started the command (exit 75 before the start mark). */
 export function slotPostponed(r: { ok: boolean; killed?: boolean; timedOut?: boolean; code?: number | null; started?: boolean }): boolean {
   return !r.ok && !r.killed && !r.timedOut && r.code === 75 && r.started === false;

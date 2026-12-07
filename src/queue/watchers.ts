@@ -18,6 +18,7 @@ import { activeMutes } from "../monitor/mutes.js";
 import { Monitor, type MonitorStoryResult } from "../monitor/monitor.js";
 import { runAutonomyAtStart } from "../governance/run-autonomy.js";
 import { gapPolicyFor, type GapPolicy } from "../monitor/gap-stories.js";
+import type { Incident } from "../monitor/incidents.js";
 import { buildLabelFor, Reporter } from "../monitor/report.js";
 import type { BuiltinSteps } from "../monitor/story.js";
 import { fileUpdateStory, type UpdateStoryResult } from "../monitor/update-story.js";
@@ -55,6 +56,8 @@ export interface WatcherManagerOptions {
   ghIdentity?: (repoId: string) => RepoGhIdentity;
   /** The error budget of a repository (#1032); without it, or without an answer, the normal order holds. */
   reliabilityBudget?: (repo: string) => Promise<RepoBudget | undefined>;
+  /** Told of the incidents the monitor recorded in a check, once each: the urgent alerts (#1035). */
+  onIncidents?: (fresh: Incident[]) => void;
 }
 
 /** What a watcher tracks right now, for the next-step records. */
@@ -222,6 +225,7 @@ export class WatcherManager {
         releaseRepo: () => this.o.config().self_update.repo,
         names: (t) => collectNames(t, this.o.config()),
         gapPolicy: (t) => this.gapPolicy(t),
+        ...(this.o.onIncidents ? { fresh: this.o.onIncidents } : {}),
         ...(identity ? { signIn: signInWith(identity) } : {}),
       },
       botPrs: () => ofWatched(botPrAsks(ciWatchFile(this.o.runsDir))),

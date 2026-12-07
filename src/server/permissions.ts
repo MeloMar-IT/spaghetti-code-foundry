@@ -115,6 +115,7 @@ export const RULES: Rule[] = [
   r("GET", "run-filters", "yes", "the repositories and flows of the runs you can see, for the filter menus"),
   r("GET", "outcomes", "yes", "the outcome measures of the runs you can see over the last `days` (1 to 90, default 30), with optional `repo` and `flow`, and for an admin `model` (`agent:provider:model`) and `policy` (`id@version`); a user sees no cost, no returning users and no model or policy values"),
   r("GET", "reliability", "no", "the reliability targets over 7 and 30 days: for each of stories done without help, release installed in time, develop and main not red, fault found in time and the server answering, its objective, its value, the good and bad events (or minutes), the error budget (allowed, used, left) and whether it is met, with the definition and what is left out; read-only"),
+  r("GET", "reliability/week", "no", "the weekly reliability report of this week (made on Monday and kept): each target over the last 7 days against the 7 days before, the incidents of the week with their postmortems and gap stories, the stories built for reliability, the slowest and most failing tests and the cost of a finished story, with the report as short `lines`; read-only"),
   r("POST", "reliability/override", "no", "an admin sets the error budget override of one repository: `repo` (owner/name) and `hours` (0 to 168; 0 clears it); for that time the normal order of stories holds although a reliability target has used its error budget; one `budget-override` audit line says who, which repository and until when"),
   r("GET", "test-times", "yes", "the slowest test files of the last 7 days per repository of the runs you can see: the median and latest time of each file from the runs' `test-times.json`, and whether it got slower (latest more than 2 × the median, from at least 3 runs); the 10 slowest files and every other file that got slower"),
   r("GET", "autonomy", "no", "the autonomy level of every repository and flow and its promotion gate: whether it has earned the next level, with the checks evidence completeness, eval pass rate, policy conformance, operational SLOs and approval (pending), any waiting promotion request with its token, who asked and who may approve it, the level of the newest run, and the accountable owner; read-only, changes nothing"),
@@ -226,6 +227,8 @@ export const RULES: Rule[] = [
   r("GET", "admin/data/inventory", "no", "every item of the data folder from the catalogue with its count, size and dates, and the paths the catalogue does not know or could not read, relative to the data folder; never file contents"),
   r("GET", "admin/data/selection", "no", "the saved choice of what a move or backup takes along (or the defaults), and the count and size of every option; no paths and no file contents"),
   r("PUT", "admin/data/selection", "no", "save the choice of what a move or backup takes along (`{ selection }`; unknown keys are refused with 400); nothing is exported"),
+  r("GET", "admin/data/import", "no", "whether an imported bundle waits for the owner: when, from which computer and Foundry version, and what is still to do; or null"),
+  r("POST", "admin/data/import-confirm", "no", "confirm an import: the watchers, schedules and queued runs start; 409 when nothing waits; audited"),
   r("GET", "admin/data/export-hold", "no", "the export hold that drains the Foundry for `scf data export --out`, or null; run ids only"),
   r("POST", "admin/data/export-hold", "no", "start an export hold (`{ waitMinutes }`, 0 to 1440) or renew it (`{ id }`): no new run starts, and runs still active after the wait are stopped and resumed later; ends by itself after 10 minutes without renewal; 409 while a restart or a held start waits or another export holds; audited"),
   r("POST", "admin/data/export-release", "no", "end the export hold (`{ id }`): work starts again; audited"),
@@ -308,7 +311,7 @@ export const ruleKey = (rule: Rule) => `${rule.method} ${rule.path}`;
 export const NEVER_GRANTED: readonly string[] = [
   "credentials", "admin/credentials", "users", "service-accounts", "admin/view-as", "password", "account",
   "config", "settings", "restart", "onboarding/agents", "admin/repos/:id/settings", "repos/:id/publish-remote",
-  "autonomy", "self-update", "plugins", "audit/export", "admin/data/export-hold", "admin/data/export-release",
+  "autonomy", "self-update", "plugins", "audit/export", "admin/data/export-hold", "admin/data/export-release", "admin/data/import", "admin/data/import-confirm",
 ];
 
 /** True when no scope may hold a rule with this path. */

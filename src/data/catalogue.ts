@@ -122,6 +122,8 @@ const SERVER: CatalogueItem[] = [
   item("state", "notifications.json", "notifications already sent"),
   item("state", "red-base.json", "repositories whose base branch is red"),
   item("state", "reliability-budget.json", "the error budget of each repository and its overrides", VERSIONED),
+  item("state", "reliability-week.json", "the weekly reliability report of this week", VERSIONED),
+  item("state", "reliability-alerts.json", "the urgent reliability alerts that were sent, so none is sent twice", VERSIONED),
   item("state", "ci-watch.json", "GitHub CI of the watched repositories and its bug stories"),
   item("state", "docker-api-stories.json", "stories made about the Docker API"),
   item("state", "split-links.json", "links between split stories"),
@@ -147,6 +149,7 @@ const SERVER: CatalogueItem[] = [
 ];
 
 const MACHINE: CatalogueItem[] = [
+  item("machine", "import-pause.json", "an import waits for the owner: watchers and schedules are paused", { ...PERSONAL, ...VERSIONED }),
   item("machine", "heartbeat.json", "the server's sign of life"),
   item("machine", "restart-guard.json", "guard against restart loops"),
   item("machine", "restart-intent.json", "a restart that was asked for"),

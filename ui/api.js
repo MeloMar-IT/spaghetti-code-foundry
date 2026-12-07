@@ -194,6 +194,8 @@ export const api = {
   plugins: () => req("GET", "/api/plugins"),
   pluginUi: () => req("GET", "/api/plugins/ui"),
   adminComponents:() => req("GET", "/api/admin/components"),
+  dataImport: () => req("GET", "/api/admin/data/import"),
+  confirmImport: () => req("POST", "/api/admin/data/import-confirm"),
   dataSelection: () => req("GET", "/api/admin/data/selection"),
   saveDataSelection: (selection) => req("PUT", "/api/admin/data/selection", { selection }),
   // `stay`: a 401 must not reload the page while a typed idea is kept in memory
@@ -282,6 +284,7 @@ export const api = {
   health: () => req("GET", "/api/health"),
   governor: () => req("GET", "/api/governor"),
   reliability: () => req("GET", "/api/reliability"),
+  reliabilityWeek: () => req("GET", "/api/reliability/week"),
   budgetOverride: (repo, hours) => req("POST", "/api/reliability/override", { repo, hours }),
   yourTurn: () => req("GET", "/api/your-turn"),
   since: (from) => req("GET", `/api/since?since=${enc(from)}`),

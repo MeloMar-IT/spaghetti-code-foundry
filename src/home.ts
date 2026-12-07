@@ -2,11 +2,11 @@ import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statfsSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
-import { parse } from "yaml";
 import {
-  acquireLock, dropEmptyHomeVars, explicitHome, jsonFiles, lockHolder, lockPath, pidAlive, releaseLock, removeTree,
-  replacePath, runningRuns, sameSnapshot, sleepSync, snapshot, type RunningRun,
+  acquireLock, dropEmptyHomeVars, explicitHome, lockHolder, lockPath, pidAlive, releaseLock, removeTree,
+  runningRuns, sameSnapshot, sleepSync, snapshot, type RunningRun,
 } from "./home-migrate.js";
+import { homeMove } from "./data/home-move.js";
 import { allRunsDirs, workspaceFolderIn, workspaceSkillsFolderIn } from "./engine/state.js";
 import { DEFAULT_WORKSPACE, validWorkspaceId } from "./workspaces/list.js";
 import { RESTART_CODE } from "./supervise.js";
@@ -132,44 +132,6 @@ const noteText = (from: string, to: string, extra: string[]) =>
 
 function defaultWriteNote(from: string, to: string, extra: string[]) {
   writeFileSync(join(from, NOTE_NAME), noteText(from, to, extra));
-}
-
-/** Leaf string values of a parsed YAML document, by key path (`watchers.0.flow`). */
-function leaves(v: unknown, path: string[] = [], out: Array<[string, string]> = []): Array<[string, string]> {
-  if (typeof v === "string") out.push([path.join("."), v]);
-  else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) leaves(x, [...path, k], out);
-  return out;
-}
-
-const pointsInto = (value: string, from: string) => replacePath(value, from, "\0") !== value;
-
-/** Rewrites paths into the old folder inside the copy's config.yaml. Returns changed keys and still-old keys. */
-function rewriteConfig(file: string, root: string, from: string, to: string, check?: (p: string) => void): { changed: string[]; stale: string[] } {
-  if (!existsSync(file)) return { changed: [], stale: [] };
-  const text = readFileSync(file, "utf8");
-  let doc: unknown;
-  try {
-    doc = parse(text);
-  } catch {
-    return { changed: [], stale: [] };
-  }
-  const pairs: Array<[string, string]> = [[from, to]];
-  if (dirname(from) === homedir() && dirname(to) === homedir()) pairs.push([`~/${basename(from)}`, `~/${basename(to)}`]);
-  const keys = leaves(doc).filter(([, v]) => pairs.some(([f]) => pointsInto(v, f))).map(([k]) => k);
-  if (!keys.length) return { changed: [], stale: [] };
-  // A symlinked config.yaml is only written when its target is inside the copy; never the original.
-  if (lstatSync(file).isSymbolicLink() && !realpathSync(file).startsWith(realpathSync(root) + sep)) return { changed: [], stale: keys };
-  let next = text;
-  for (const [f, t] of pairs) next = replacePath(next, f, t);
-  if (next === text) return { changed: [], stale: [] };
-  writeFileSync(file, next);
-  try {
-    check?.(file);
-    return { changed: keys, stale: [] };
-  } catch {
-    writeFileSync(file, text);
-    return { changed: [], stale: keys };
-  }
 }
 
 /** Worktrees of copied runs, by repo. Runs whose worktree can't be repaired are named in `warnings`. */
@@ -335,19 +297,7 @@ export function migrateDataHome(o: MigrateOptions): MigrateResult {
     writeMarker(staging, { from, state: "copying", at: new Date().toISOString() });
     renameSync(staging, tmp);
     (o.copy ?? defaultCopy)(from, tmp);
-    for (const f of jsonFiles(tmp)) {
-      const text = readFileSync(f, "utf8");
-      const esc = (s: string) => JSON.stringify(s).slice(1, -1);
-      const next = replacePath(text, esc(from), esc(to));
-      if (next === text) continue;
-      try {
-        JSON.parse(next);
-      } catch {
-        continue;
-      }
-      writeFileSync(f, next);
-    }
-    const cfg = rewriteConfig(join(tmp, "config.yaml"), tmp, from, to, o.checkConfig);
+    const cfg = homeMove.run(tmp, { from, to, checkConfig: o.checkConfig });
     const extra: string[] = [];
     if (cfg.stale.length) {
       const w = `config.yaml still points into ${from} (${cfg.stale.join(", ")}); change these values before you delete the old folder`;

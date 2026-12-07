@@ -113,6 +113,7 @@ const defaults = (): Record<string, any> => ({
   "/api/watchers": [{ id: "w1", enabled: true, status: { lastOk: "2026-10-01T00:00:00Z" } }, { id: "w2", enabled: true, status: { lastError: "bad token\nmore" } }],
   "/api/providers": { agents: [{ agent: "claude", installed: true, detail: "1.0" }], providers: [{ name: "local", ok: false, detail: "down" }] },
   "/api/audit": audit10,
+  "/api/reliability/week": { day: "2026-10-05", at: "2026-10-05T06:00:00.000Z", lines: ["Targets, the last 7 days against the 7 days before:", "- Server answers its health route: 99.9% (objective 99.5%, met), last week 99.9%, the same; error budget 49.4 of 50.4 left.", "No incidents this week."] },
   "/api/reliability": { at: "2026-10-02T00:00:00.000Z", windows: [7, 30], targets: [{ id: "health_up", label: "Server answers its health route", objective: 0.995, counts: "minutes", windows: [{ days: 7, value: 0.999, good: 10079, bad: 1, counted: 10080, left_out: 0, budget: { allowed: 50.4, used: 1, left: 49.4, leftShare: 0.98 }, met: true }, { days: 30, value: null, good: 0, bad: 0, counted: 0, left_out: 0, budget: { allowed: 0, used: 0, left: 0, leftShare: null }, met: null }] }], definitions: [{ id: "health_up", label: "Server answers its health route", counts: "minutes", setting: "reliability.health_up", definition: "Minutes up.", exclusions: "None." }] },
   "/api/governor": { status: "none", configured: 6, limit: 6, caps: [], history: { since: "2026-10-01T00:00:00.000Z", now: "2026-10-02T00:00:00.000Z", start: 6, steps: [], belowMs: 0, reasons: [] } },
 });
@@ -155,7 +156,7 @@ const root = () => (document as any).getElementById("modal-root") as FakeElement
 const dialogButton = (text: string) => root().all("button").find((b) => b.textContent === text)!;
 const show = () => ui.renderOperations(main());
 const getsOnly = () => calls.filter((c) => c.method === "GET").map((c) => c.url);
-const CARDS = ["Health", "Problems", "Providers", "Queue", "Watchers", "Limits", "Load governor", "Reliability", "Recent audit"];
+const CARDS = ["Health", "Problems", "Providers", "Queue", "Watchers", "Limits", "Load governor", "Reliability", "Weekly reliability report", "Recent audit"];
 
 describe("the page", () => {
   it("draws seven cards with their links and no button", async () => {
@@ -172,7 +173,7 @@ describe("the page", () => {
     expect(cardOf("Problems").textContent).toContain("2 open of 5 stored");
     expect(walk(main()).filter((e) => e.tag === "button")).toEqual([]);
     expect(getsOnly().sort()).toEqual([...GETS].sort());
-    expect(calls).toHaveLength(9);
+    expect(calls).toHaveLength(10);
   });
 
   it("mounts one overview page", async () => {
@@ -182,7 +183,7 @@ describe("the page", () => {
   });
 
   it("shows a skeleton and no card while the answers are out", async () => {
-    const waits: (() => void)[][] = Array.from({ length: 9 }, () => []);
+    const waits: (() => void)[][] = Array.from({ length: 10 }, () => []);
     holdAll = [...waits];
     const p = show();
     await flush();
@@ -252,7 +253,7 @@ describe("Cancel run", () => {
     await flush();
     dialogButton("Keep running").click();
     await flush();
-    expect(calls).toHaveLength(9);
+    expect(calls).toHaveLength(10);
   });
 
   it("has no button when read-only, and sends nothing", async () => {
@@ -268,8 +269,8 @@ describe("Cancel run", () => {
     dialogButton("Cancel the run").click();
     await flush();
     await flush();
-    expect(calls[9]).toEqual({ method: "POST", url: "/api/runs/r1/cancel" });
-    expect(calls.slice(10).map((c) => c.url).sort()).toEqual([...GETS].sort());
+    expect(calls[10]).toEqual({ method: "POST", url: "/api/runs/r1/cancel" });
+    expect(calls.slice(11).map((c) => c.url).sort()).toEqual([...GETS].sort());
   });
 
   it("goes on after a failed cancel and does not reject", async () => {
@@ -280,7 +281,7 @@ describe("Cancel run", () => {
     dialogButton("Cancel the run").click();
     await flush();
     await flush();
-    expect(calls).toHaveLength(9 + 1 + 9);
+    expect(calls).toHaveLength(10 + 1 + 10);
   });
 
   it("does not redraw when the person left the page", async () => {
@@ -291,7 +292,7 @@ describe("Cancel run", () => {
     dialogButton("Cancel the run").click();
     await flush();
     await flush();
-    expect(calls).toHaveLength(10);
+    expect(calls).toHaveLength(11);
   });
 });
 
@@ -315,6 +316,16 @@ describe("the reliability card", () => {
   });
 });
 
+describe("the weekly reliability report card", () => {
+  it("shows the lines of the report", async () => {
+    await show();
+    const text = cardOf("Weekly reliability report").textContent;
+    expect(text).toContain("Week of 2026-10-05");
+    expect(text).toContain("Server answers its health route: 99.9% (objective 99.5%, met)");
+    expect(text).toContain("No incidents this week.");
+  });
+});
+
 describe("a failing call", () => {
   const NA = "Not available";
   // url, cards that say Not available, tiles that show "—"
@@ -328,6 +339,7 @@ describe("a failing call", () => {
     ["/api/audit", ["Recent audit"], []],
     ["/api/governor", ["Load governor"], []],
     ["/api/reliability", ["Reliability"], []],
+    ["/api/reliability/week", ["Weekly reliability report"], []],
   ])("%s only hurts what depends on it", async (url, cards, tiles) => {
     failing.add(url);
     await show();
@@ -350,7 +362,7 @@ describe("a failing call", () => {
 
 describe("late answers", () => {
   it("drops an answer that arrives after the person left", async () => {
-    holdAll = Array.from({ length: 9 }, () => []);
+    holdAll = Array.from({ length: 10 }, () => []);
     const waits = [...holdAll];
     const p = show();
     await flush();
@@ -362,8 +374,8 @@ describe("late answers", () => {
   });
 
   it("an old cleanup does not stop the newer render", async () => {
-    const a: (() => void)[][] = Array.from({ length: 9 }, () => []);
-    const b: (() => void)[][] = Array.from({ length: 9 }, () => []);
+    const a: (() => void)[][] = Array.from({ length: 10 }, () => []);
+    const b: (() => void)[][] = Array.from({ length: 10 }, () => []);
     holdAll = [...a, ...b];
     const pa = show();
     await flush();

@@ -64,6 +64,8 @@ const StateSchema = z.object({
   /** The automatic second chance of `failed.commit`: when it is tried again, and how often it was. Absent: no automatic retry. */
   // `trying`: an automatic try was admitted and is not finished; it is checked again (calm, limit) before each try, also after a restart
   later: z.object({ commit: Sha, since: z.string(), rounds: z.number().int().min(0), nextAt: z.string().optional(), trying: z.literal(true).optional() }).optional(),
+  /** The last commit whose tests failed in the full run and passed when they ran again alone (#1013): which tests those were. */
+  underLoad: z.object({ commit: Sha, at: z.string(), tests: z.array(z.string().max(300)).max(50) }).optional(),
   /** `scf update retry` cleared a failed start or apply of this commit: only a supervisor that can guard it again may install it. */
   needsSupervisor: Sha.optional(),
   updated: z.object({ from: Sha, to: Sha, at: z.string() }).optional(),
@@ -206,8 +208,6 @@ export interface UpdateStep {
   timeoutMs?: number;
   /** Added to the environment of the step, over `stepEnv()`. */
   env?: Record<string, string>;
-  /** Arguments that run one test file: `cmd …alone <file>`. Without them, no failing file is ever run on its own. */
-  alone?: string[];
   /** With `startMark`: how long the step may wait before it prints the mark. */
   waitMs?: number;
   /** A line on stdout that says the real work started: the time limit starts again there, and the line is not kept. */
@@ -249,7 +249,7 @@ export const DEFAULT_STEPS: UpdateStep[] = [
   { name: "build", cmd: "npm", args: ["run", "build"], timeoutMs: 10 * MIN },
   // The whole suite takes about 19 minutes on a quiet machine and up to 31 while stories run their tests. The silence watchdog
   // may run it a second time after a hang, so the limit leaves room for two attempts.
-  { name: "test", cmd: "npm", args: ["test"], timeoutMs: 120 * MIN, alone: ["test", "--"] },
+  { name: "test", cmd: "npm", args: ["test"], timeoutMs: 120 * MIN },
 ];
 
 const running = new Set<ChildProcess>();

@@ -82,3 +82,30 @@ export function reliabilityBody(answer, onOverride) {
     })),
     h("details", {}, h("summary", {}, "Table view"), reliabilityTable(answer)));
 }
+
+const LINK = /\[([^\]]{1,200})\]\((https:\/\/[^\s()<>]{1,500})\)/g;
+
+/** A line of the report as nodes: a Markdown link to https becomes a link, all the rest stays text. */
+export function lineNodes(text) {
+  const out = [];
+  let at = 0;
+  const s = String(text ?? "");
+  for (const m of s.matchAll(LINK)) {
+    out.push(s.slice(at, m.index), h("a", { href: m[2], target: "_blank", rel: "noopener noreferrer" }, m[1]));
+    at = m.index + m[0].length;
+  }
+  out.push(s.slice(at));
+  return out;
+}
+
+/** The weekly reliability report (#1035): when it was made and its lines. `report` is GET /api/reliability/week. */
+export function weekReportBody(report) {
+  const lines = Array.isArray(report?.lines) ? report.lines.filter((l) => typeof l === "string") : [];
+  if (!lines.length) return h("p", { class: "muted" }, "No report yet.");
+  return h("div", {},
+    h("p", { class: "muted" }, `Week of ${String(report.day ?? "").slice(0, 10)}, made ${String(report.at ?? "").slice(0, 16).replace("T", " ")} UTC.`),
+    h("ul", { class: "holds" }, lines.map((l) => {
+      const nested = /^\s+-/.test(l);
+      return h("li", nested ? { class: "muted" } : {}, lineNodes(l.trim().replace(/^- /, "")));
+    })));
+}

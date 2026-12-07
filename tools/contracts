@@ -74,7 +74,7 @@ let entries = 0;
 let incomplete = false;
 (function walk(dir, rel, depth) {
   if (incomplete) return;
-  if (depth > 12) return void (incomplete = true);
+  if (depth > 25) return void (incomplete = true);
   let list;
   try {
     list = readdirSync(dir, { withFileTypes: true });
