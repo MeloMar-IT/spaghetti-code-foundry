@@ -50,6 +50,7 @@ import { isImportPaused } from "./data/import-pause.js";
 import { ensureInstall, retiredCommand } from "./data/install.js";
 import { StatusComments } from "./queue/status-comment.js";
 import { dataHomePending, dropEmptyHomeVars, prepareDataHome, watchDataHome } from "./home.js";
+import { keepAbsolutePath } from "./safe-path.js";
 
 const usage = () => `Spaghetti Code Foundry (scf) — run custom flows of headless Claude Code + shell steps
 ("factory" still works as an alias for "scf".)
@@ -254,6 +255,7 @@ function report(s: RunSummary): number {
 }
 
 async function main(argv: string[]): Promise<number> {
+  keepAbsolutePath(); // before any program is started by its name
   dropEmptyHomeVars();
   mirrorEnvPrefixes();
   if (argv[0] === "delivery" && argv[1] === "validate") {
