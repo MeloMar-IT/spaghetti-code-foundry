@@ -8,7 +8,7 @@ import { githubNameOf, RepoError } from "./repo-url.js";
  * `releaseRecipe`: `tools/release-build` reads it through `findReleaseRecipe` in `src/release/recipe.ts` when the commit has
  * no `.factory/release-build.yaml`. `kind: "skill-library"` marks a repository the skill-write flow may publish to: `skillLibraryFor`
  * decides it for a run (src/engine/runner.ts), and it allows the second push to a protected branch (see guards.ts). `services: "none"` closes the
- * repository to every service account (#869): `checkServiceRepos` in src/server/service-requests.ts refuses their requests about it. Nothing under `auth/` may import `release/recipe.ts` (it imports `auth/repos.ts`: a cycle).
+ * repository to every service account (#869): `checkServiceRepos` in src/server/service-requests.ts refuses their requests about it. `bot_prs` is read by the GitHub watch at check time (src/bot-prs.ts). Nothing under `auth/` may import `release/recipe.ts` (it imports `auth/repos.ts`: a cycle).
  */
 export const MAX_BRANCH = 200;
 export const MAX_RECIPE_TEXT = 16_384;
@@ -56,6 +56,7 @@ export const RepoSettingsSchema = z
     kind: z.literal("skill-library"),
     pushRemote: z.literal(true),
     services: z.literal("none"),
+    bot_prs: z.enum(["close", "keep"]),
   })
   .partial()
   .strict()
@@ -64,7 +65,7 @@ export const RepoSettingsSchema = z
 export type RepoSettings = z.infer<typeof RepoSettingsSchema>;
 
 const bad = (message: string) => new RepoError("bad-settings", message);
-const KEYS = ["testCommand", "docs", "protectedBranches", "mainBranch", "developBranch", "releaseRecipe", "release_tag", "questions", "kind", "pushRemote", "services"];
+const KEYS = ["testCommand", "docs", "protectedBranches", "mainBranch", "developBranch", "releaseRecipe", "release_tag", "questions", "kind", "pushRemote", "services", "bot_prs"];
 const PATTERN_HELP = '"*" matches any text, "?" one character';
 const shown = (t: string) => JSON.stringify(t.replace(CONTROL_G, "?").slice(0, 80));
 const CONTROL_G = /[\u0000-\u001f\u007f-\u009f]/g;
@@ -146,6 +147,11 @@ export function checkRepoSettings(input: unknown): RepoSettings {
     if (services === "none") out.services = "none";
     else if (services !== "all") throw bad('services must be "none" or "all"');
   }
+  const bots = o.bot_prs;
+  if (bots !== undefined && bots !== null) {
+    if (bots === "close" || bots === "keep") out.bot_prs = bots;
+    else if (bots !== "ask") throw bad('bot_prs must be "close", "keep" or "ask"');
+  }
   const kind = o.kind;
   if (kind !== undefined && kind !== null) {
     if (typeof kind !== "string") throw bad("kind must be text");
@@ -174,6 +180,11 @@ export const decidesTechnical = (s?: RepoSettings): boolean => s?.questions?.dec
 
 /** True when the repository is closed to service accounts (#869): `services: "none"`. Only "none" is stored; "all" clears it. */
 export const closedToServices = (s?: RepoSettings): boolean => s?.services === "none";
+
+export type BotPrsSetting = "close" | "keep" | "ask";
+
+/** What the Foundry does with open pull requests of dependency-update bots (src/bot-prs.ts). Only "close" and "keep" are stored. */
+export const botPrsOf = (s?: RepoSettings): BotPrsSetting => s?.bot_prs ?? "ask";
 
 /** For a run's `github_repo` ("owner/name", any case, ".git" allowed): false when any record of it has the setting off; true when none matches. */
 export function decideTechnicalFor(githubRepo: string, records: readonly { url: string; settings?: RepoSettings }[]): boolean {

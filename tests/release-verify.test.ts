@@ -440,6 +440,24 @@ describe("release-daily verify: reuse of a test record", () => {
     expect(readFileSync(join(s.runDir, "checks.md"), "utf8")).toContain("(run s1, 2026-10-26T10:00Z)");
     expect(ran(s)).toBe(false);
     expect(snapshot(s.tested)).toEqual(before);
+    // no tests ran, so nothing was looked at
+    expect(r.out).not.toContain("home-watch:");
+    expect(existsSync(join(s.runDir, "home-changes.json"))).toBe(false);
+  });
+
+  it.each(["release-daily", "daily-pr"])("%s verify says what the tests changed, after the tests and before the build", (flow) => {
+    const s = setup();
+    const home = join(s.root, "home");
+    mkdirSync(home);
+    const r = s.run(
+      s.script(flow, "verify"),
+      { test: 'touch "$FACTORY_WATCH_HOME/.made-by-tests"', build: 'touch "$FACTORY_WATCH_HOME/.made-by-build"' },
+      { FACTORY_WATCH_HOME: home, FACTORY_WATCH_SECURITY: process.env.SCF_SECURITY_BIN!, FACTORY_OUT_FIND_BRANCH: "develop" },
+    );
+    expect(r.out).toContain("home-watch: new in the home folder: ~/.made-by-tests");
+    expect(r.out).not.toMatch(/^home-watch: .*made-by-build/m);
+    expect(r.out.trimEnd().split("\n").at(-1)).toMatch(/^CHECKS: /);
+    expect(existsSync(join(s.runDir, "home-changes.json"))).toBe(true);
   });
 
   it("skips the tests on a release record of this tree and shows no tree", () => {

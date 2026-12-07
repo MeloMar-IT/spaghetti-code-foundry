@@ -19,6 +19,10 @@ const idOf = (rel: string, entry: EntryType = "file") => matchItem(rel, entry)?.
 const KINDS = ["essential", "state", "history", "cache", "machine", "lock"];
 
 describe("the table", () => {
+  it("knows a postmortem", () => {
+    expect(idOf("docs/postmortems/2026-12-03-failed-runs-0123456789ab.md")).toBe("docs/postmortems/*-*-*.md");
+  });
+
   it("has unique ids and patterns, also with the derived temporary items", () => {
     for (const list of [CATALOGUE.map((i) => i.id), CATALOGUE.flatMap(patternsOf)]) {
       expect(list.filter((v, n) => list.indexOf(v) !== n)).toEqual([]);
