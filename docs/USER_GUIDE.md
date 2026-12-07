@@ -9423,8 +9423,58 @@ that says so and exits 0; it never stops a run. A bad section is ignored. The to
 extra arguments of a pinned `test_cmd` are dropped; a pinned `poetry run` or `uv run` is skipped. Gradle modules are
 taken from folder names. A run of one tool stops after 30 minutes (`FACTORY_CONTRACTS_TIMEOUT_MIN`, 1 to 240).
 
-In Settings, the card **Contract suites** has one switch, `contracts.enabled`. When it is off, `tools/contracts` runs
-nothing. A repository can still turn its own contracts off with `contracts.enabled: false`.
+In Settings, the card **Contract suites** has two settings. **Contract suites** (`contracts.enabled`): when it is off,
+`tools/contracts` runs nothing. A repository can still turn its own contracts off with `contracts.enabled: false`.
+**Tools checked every night** (`contracts.nightly_tools`, default `git, npm, security, gh`): the tools the flow
+`contracts-nightly` checks.
+
+#### Check the fakes every night
+
+The flow `contracts-nightly` runs the contract suites of a repository against the real tools, so you hear when a fake
+no longer matches its tool. It uses no agent. Nothing starts it until you add a schedule watcher (or start it by hand):
+
+```bash
+scf run contracts-nightly --var github_repo=owner/name [--var develop_branch=develop]
+```
+
+```yaml
+watchers:
+  - id: webshop-contracts
+    source: schedule
+    flow: contracts-nightly
+    github_repo: acme/webshop
+    at: "03:00"
+    task: Nightly contract check
+```
+
+What it does:
+
+1. **Clone** the branch `develop_branch`, else `develop`, else the default branch. The clone has no remote.
+2. **Check.** For each tool that is in `contracts.nightly_tools` **and** under `contracts.tools` of the repository, it
+   runs `tools/contracts run --side real --only <tool>`. When the repository has a `package.json`, its dependencies are
+   installed first (`npm ci`, without scripts).
+3. **File.** For each tool that `differs`, it files one story, "The fake of X no longer matches X", with the end of the
+   test output and the marker `<!-- contracts-nightly: X -->`. The story gets no labels, so nothing builds it until you
+   add one. While a story of that tool is open, no other one is filed. The run then fails.
+
+The run ends green, with one line that says why, when a tool is `skipped` (and no other one differs), when the
+repository has no contracts, or when contracts are turned off.
+
+What the suites can reach, because they run code of the repository:
+
+- They get an environment of their own: `HOME` and the temp folders are in the run folder, and no token or API key of
+  the Foundry is passed. `FOUNDRY_CONTRACT_PAID` is never set, so `claude` and `codex` are not run against the real tool.
+- For the signed-in `gh` cases, set `FOUNDRY_CONTRACT_GH_TOKEN` in the environment of the Foundry to a **read-only**
+  token. Without it those cases are skipped. It is the only token the suites get.
+- On macOS they can write only in the run folder, and cannot read the sign-in files of your account (such as `~/.ssh`
+  and `~/.config/gh`). On other systems only the environment above applies.
+- A run of a user account needs `FOUNDRY_CONTRACT_GH_TOKEN` (and the token below) listed under `step_env.pass`.
+
+The File step signs in like other steps that write issues. To file with a narrower token instead, set
+`FOUNDRY_CONTRACTS_ISSUE_TOKEN` to a fine-grained token that may only write issues of that repository.
+
+Before a story is filed, tokens, mail addresses and home folder paths are taken out of the output. This check knows the
+usual shapes of secrets; it cannot know every one, so do not print private data in a contract test.
 
 ## 8. Costs, dashboard and evals
 
