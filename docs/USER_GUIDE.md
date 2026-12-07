@@ -1077,6 +1077,7 @@ You can ask Claude Code or Codex to make a change while you watch. The same chan
 - **Since you last looked, Problems and Metrics (Admin view):** below Your turn. **Problems** lists the problems of the Foundry that Your turn does not already show. **Metrics** is closed until you open it; **All metrics** goes to the Dashboard (**Administration → Dashboard**).
 - **GitHub CI (Admin view):** above Version, a block **GitHub CI** shows a red mark for every GitHub repository that has a red workflow on its develop or main branch. A failed release workflow on main counts like any other workflow. Each line names the repository (a link to its page), the workflow, the branch, since when it fails and, when there is one, the bug-fix change. It shows what the Foundry last read (every 15 minutes at most); the page never asks GitHub. When nothing is red the block is not shown. Users do not see it.
 - **Version (Admin view):** below Problems, a block **Version** shows the running version and what the self-update does, read-only. Its lines: **Running** (the short commit, its date and the package version); **Last update** ("Updated from 149719b to 3800cec on 27 Nov, 23:15", or "No update was installed yet"); whether main has a newer commit ("A newer version is waiting: 9581b4d (28 Nov, 12:49)" or "This is the newest version"); and, while an update is in progress, its stage: "Being built and tested since 12:54" (with the test files done, when known), "Tested; installed when the active runs are done" (with the runs it waits for, linked), "Tests failed (try 1 of 3); next try at 14:20", or "Restarting". With self-update off or unable to update, the block gives the reason in plain words. It shows no paths or secrets, and it refreshes with the page. Users do not see it. with nothing yet, Today says "Nothing here yet. Start work to begin." and offers **Start work** and **My repositories**. **+ New change** in the top bar does the same as **Start work**.
+- **Backups (Admin view):** when a backup folder is set, a block **Backups** above Version says when the last backup and the last restore drill were and whether they passed, with the reason when they did not. See [Scheduled backups and the restore drill](#scheduled-backups-and-the-restore-drill).
 - **Users** see only their own work: no cost, model, health or other accounts.
 
 Today asks again every 30 seconds; Your turn on the admin page every 5 seconds.
@@ -2253,6 +2254,8 @@ Every status in the app has a **?** that shows the two sentences from this table
 | waiting for you — two fixes did not work | The monitor made two bug stories for this problem and it is still there, so it makes no third. Press Try again to let it try once more, or mute the finding, on the Watchers page. |
 | waiting for you — tests changed this computer | Tests of this repository changed the home folder or the Keychain in three runs in a row. Make the tests use a temporary home folder and a fake Keychain; a run that changes nothing removes the item. |
 | waiting for you — confirm the import | A bundle of another computer was imported. Watchers, schedules and queued runs wait until an administrator confirms, so that two Foundries never work on the same repositories. |
+| retired — the work moved to another computer | This install was retired: watchers, schedules, queued runs and helpers do not run and the data is read-only. An administrator can make it active again. |
+| waiting for you — another Foundry is at work | A recent status comment on a watched repository was written by another install. The watchers wait until an administrator has stopped one of the two, so that two Foundries never work on the same repositories. |
 | waiting for you — approve a change | The monitor found a problem it does not fix alone. Read the change it would make, then press Approve to make the bug story, or mute the finding on the Watchers page. Without `monitor.report_to` the item says what to set instead. |
 | watcher silent | The watcher has not finished a check for a long time, so its issues do not move. Press Check now on the Watchers page. |
 | closed on GitHub, run still busy | The issue was closed on GitHub, but its run is still working and nothing was changed. Cancel the run on its page if the work is no longer wanted. |
@@ -4176,7 +4179,7 @@ or is wrong with its bug stories, and lists the findings and the mutes (see
 The monitor also notices serious faults in the Foundry and writes each one down as an **incident**, so
 none is forgotten. Each check reads the sources again. An incident is recorded once, when its
 condition holds, and a later check that sees the same fault again does not add a second record. Two
-separate faults of the same kind make two records. The six kinds:
+separate faults of the same kind make two records. The seven kinds:
 
 | Kind | Recorded when | Ends when |
 |---|---|---|
@@ -4186,6 +4189,7 @@ separate faults of the same kind make two records. The six kinds:
 | `failed-runs` | three runs in a row of one repository fail | a run of that repository succeeds |
 | `watchdog-restart` | the watchdog restarts the server | at once: the record has its end time from the start |
 | `budget` | a repository's reliability target has used its error budget (see "The error budget changes what is built first") | the budget is back |
+| `restore-drill` | the weekly restore drill of the backups fails (see [Scheduled backups and the restore drill](#scheduled-backups-and-the-restore-drill)) | a later drill passes |
 
 Cancelled, stopped and interrupted runs neither count as failures nor end a streak. A record has a
 kind, the repository (or none for the Foundry itself), the start time, the end time once known, a
@@ -5303,9 +5307,9 @@ flowchart LR
     `.claude-factory/config.yaml`. The check does not depend on the test runner. `issue-code-daily`
     says in one line that it has no flow check.
   - **Quick tests** (`quick_test_cmd`): the tests inside a story, in every fix loop, in the
-    re-tests of fixed tests and before the merge (`pretest_tests`). For example only the tests the
-    change touches (`npx vitest run --changed --passWithNoTests`). Empty or `off` uses the full
-    `test_cmd`. When the quick command cannot run, the full suite runs instead, and the log says so.
+    re-tests of fixed tests and before the merge (`pretest_tests`). The default in `issue-gitflow`
+    is `auto`: only the tests the change affects (see **Only the affected tests** below). Or type a
+    faster command of your own. Empty or `off` uses the full `test_cmd`. When the quick command cannot run, the full suite runs instead, and the log says so.
     Before the merge with `develop` (`test_develop` not yet run in the run), a full test run that an
     agent starts itself is swapped for the quick command too (see **Tests an agent starts itself**
     below).
@@ -5320,6 +5324,39 @@ flowchart LR
     (the default) or `off` means none. `auto` finds no command from the project files: it uses only
     a `slow_test_cmd` pinned in `.claude-factory/config.yaml`. A failure blocks the release like a
     failed test.
+- **Only the affected tests (`quick_test_cmd: auto`, #1000).** Before the merge with `develop`, a
+  step runs only the tests that the change affects. The change is everything since the story left
+  `develop`, committed or not.
+  - **Runners.** vitest uses its own `related` rules and jest uses `--findRelatedTests`. pytest uses
+    a map from each test file to the files it imports. Gradle runs its full command, because its own
+    up-to-date checks skip test tasks with no change. Every other test command (Maven, Go, a script
+    and so on) runs in full, and the step says so in one line.
+  - **Always included:** new and changed test files, and every test file that failed earlier in this
+    run.
+  - **The full suite runs when in doubt:** a change to a lock file, `package.json` or another project
+    setup file, the test configuration, a test setup or helper file (anything in a test folder that
+    is not a test), or more than 20% of the files; a removed code file; a file that is not code and
+    that no rule covers; coverage turned on; no test linked to the change; or a selection that cannot
+    run. Documentation files (`.md`, `.rst`, `.adoc`) need no rule.
+  - **Files that are not code** get a map in the repository's `.claude-factory/config.yaml`:
+
+    ```yaml
+    affected_tests:
+      map:
+        - files: [flows/*.yaml]            # changed files
+          tests: [tests/flow*.test.ts]     # the tests to run for them
+        - files: [tools/*]
+          tests: ["tests/{name}*.test.ts"] # {name}: the changed file's name without its ending
+          mentions: true                   # also every test that names the file
+        - files: [website/**]
+          tests: []                        # no test reads these
+    ```
+
+    `affected_tests: { enabled: false }` turns the selection off for the repository.
+  - **What you see.** The step prints how many test files it picked and why, and records the choice
+    in `affected-tests.json` in the run folder, which is part of the run's evidence.
+  - The full suite still runs on the merge with `develop` (`test_develop`), and nothing is pushed to
+    `develop` without it.
 - **The merge is tested ahead of its turn.** A finished story tests its merge with `develop` before
   it takes its turn at `develop` (steps `pretest_merge` and `pretest_tests`), with the quick tests,
   so several stories test side by side. `test_develop` then runs the full suite on that merge. If
@@ -5452,7 +5489,9 @@ flowchart LR
   command `quick_test_cmd` instead, in the project folder, with no wait for a test slot. The gate
   prints one `test gate:` line naming the quick command and saying that the full suite runs once on
   the merged `develop` (`test_develop`). The exit code of the quick command is the agent's exit code.
-  A quick command that exits 126 or 127 falls back to the full run. The full run stays as it was,
+  A quick command that exits 126 or 127 falls back to the full run. With `quick_test_cmd: auto` the
+  gate picks the affected tests the same way as the test steps, and keeps the full run when it cannot.
+  The full run stays as it was,
   with one `test gate:` line giving the reason, when:
   - no `quick_test_cmd` is set;
   - the step is `fix_develop`, `resolve_back` or `fix_back`, or `test_develop` has already run in this
@@ -6999,6 +7038,10 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/admin/data/selection` | yes | no | admin | the saved choice of what a move or backup takes along (or the defaults), and the count and size of every option; no paths and no file contents |
 | `PUT /api/admin/data/selection` | yes | no | admin | save the choice of what a move or backup takes along (`{ selection }`; unknown keys are refused with 400); nothing is exported |
 | `GET /api/admin/data/import` | yes | no | secret | whether an imported bundle waits for the owner: when, from which computer and Foundry version, and what is still to do; or null |
+| `GET /api/admin/install` | yes | no | secret | this install: its id, whether it is retired or another install was seen, and the hand-over file |
+| `POST /api/admin/install/retire` | yes | no | secret | retire this install: watchers, schedules, queued runs and helpers stop and the data is read-only; send `to` (the name of the new computer) or the content of its hand-over file; audited |
+| `POST /api/admin/install/activate` | yes | no | secret | make a retired install active again (the way back); audited |
+| `POST /api/admin/install/resume` | yes | no | secret | start the watchers again after another install was seen; audited |
 | `POST /api/admin/data/import-confirm` | yes | no | secret | confirm an import: the watchers, schedules and queued runs start; 409 when nothing waits or a required item of the redo list is missing (override: true starts anyway); audited |
 | `GET /api/admin/data/export-hold` | yes | no | secret | the export hold that drains the Foundry for `scf data export --out`, or null; run ids only |
 | `POST /api/admin/data/export-hold` | yes | no | secret | start an export hold (`{ waitMinutes }`, 0 to 1440) or renew it (`{ id }`): no new run starts, and runs still active after the wait are stopped and resumed later; ends by itself after 10 minutes without renewal; 409 while a restart or a held start waits or another export holds; audited |
@@ -10114,6 +10157,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf flow-guide` | Print the flow-writing guide for AI assistants ([Let any AI write a flow](#let-any-ai-write-a-flow)) |
 | `scf watch [flow] --var github_repo=o/r [--source …] [--once]` | Run one watcher from the terminal |
 | `scf admin import-status` / `scf admin import-confirm [--override]` | After an import: what is still to do, and start watchers, schedules and queued runs (admin) ([Import a bundle](#import-a-bundle)) |
+| `scf admin install` / `scf admin retire --to <name>` / `scf admin activate` / `scf admin watch-again` | This install: retire the old computer, make it active again, or watch again after another install was seen (admin) ([Only one active install](#only-one-active-install)) |
 | `scf plugins` (or `scf plugins list`) | List the plugins loaded at server start, with version, module and what each registered; needs a running, signed-in server (admin) ([Plugins](#plugins)) |
 | `scf services` (or `scf services list`) | List the managed services with their state, restarts, last exit and problem; needs a running, signed-in server (admin) ([Managed services](#managed-services)) |
 | `scf eval <suite.yaml> [--flows a,b] [--models …] [--claude-bin p] [--codex-bin p] [--gh-bin p]` | Run an eval suite; the `--…-bin` options use other programs ([Evals](#evals)) |
@@ -10228,6 +10272,8 @@ An encrypted bundle asks for its passphrase, or reads it from the first line of 
 - **Missing items.** The confirmation is refused while a required item of the [redo list](#set-up-what-a-bundle-cannot-carry) is missing on this computer. Set it up, or start anyway: **Start anyway** on **Settings**, or `scf admin import-confirm --override`. The override is written to the audit log.
 - **Trust.** A bundle holds settings and flows that run commands on this computer. Import only a bundle you made.
 
+**How this is checked.** The Foundry's own tests move a made-up data folder with every kind of data to other paths, with each kind of choice, and compare the result. They also import bundles made by earlier versions, so an older backup keeps working. The full check is in `npm run test:large`, which the [update rehearsal](#branches-gitflow-recommended-or-one-rolling-pull-request) can run before each release.
+
 ### Set up what a bundle cannot carry
 
 A bundle holds data. It cannot hold what belongs to the old computer, so `scf data export --out` writes a **redo list** into the bundle and prints it:
@@ -10255,6 +10301,50 @@ scf doctor --new-machine --json
 - The stored credentials cannot be read on another computer: remove them and add them again.
 
 Without an import, the command checks what the data folder here asks for.
+
+### Scheduled backups and the restore drill
+
+The Foundry can make the [export bundle](#write-the-export-bundle) by itself. Set a folder under **Settings → Scheduled backups**, or in `config.yaml`:
+
+```yaml
+backup:
+  folder: /Volumes/backup/foundry   # a full path to a folder that exists; no folder: no backups
+  every_hours: 24                   # daily
+  keep: 14                          # how many backups stay
+  passphrase_file: /Users/me/.foundry-backup-passphrase   # optional
+```
+
+- **What goes in.** The choice saved under **Move or back up** (see [Choose what a move or backup takes along](#choose-what-a-move-or-backup-takes-along)), or the default choice.
+- **Secrets.** Without `passphrase_file`, secrets are left out, as in an export without `--encrypt`: the settings (`config.yaml`), the accounts and the stored credentials are then not in the backup, and you set them up again after a restore. With `passphrase_file`, the backup is encrypted with the first line of that file (at least 12 characters) and holds them. The file must be readable by you only (`chmod 600`), outside the data folder and the backup folder. Keep a copy of the passphrase somewhere else: a backup cannot be read without it.
+- **No pause.** Runs and the queue go on. The Foundry copies the files, looks what changed, and copies that again. Runs that were going on are named in the backup and marked as interrupted in it. The copy is made next to the data folder and removed afterwards.
+- **Old backups.** The newest `keep` stay. Only backups that this Foundry made and recorded, and that were not changed in size since, are deleted. Other files in the folder are never touched. After you change the folder, the backups in the old folder stay.
+- **A failure.** A backup that fails (for example because the disk is not connected) is tried again after an hour. The folder is never made for you.
+- A retired install and an import that waits for your confirmation make no backups. The server looks every 10 minutes what is due.
+
+**The restore drill.** Once a week the Foundry checks the newest backup: every file against the manifest, and then the [import](#import-a-bundle) as a dry run with a temporary folder as the data folder. It writes nothing there and never touches your data folder. A failed drill is an [incident](#incidents-the-foundry-records). After a failure the drill also runs a day later when there is a newer backup.
+
+**Today** in the Admin view shows when the last backup and the last drill were, and whether they passed. The server log says the same.
+
+To restore, stop the server and run `scf data import <backup>` (add `--replace` when the data folder still holds data). See [Import a bundle](#import-a-bundle).
+
+### Only one active install
+
+Two Foundries must never work on the same repositories. Every data folder has an **install id** (`install.json`). The id is a random number, and each status comment on GitHub carries it in a hidden line.
+
+**Hand over from the old computer.** After you move with a bundle, retire the old install. Do this on the old computer, in one of two ways:
+
+- Say where it went: **Settings**, **Retire this Foundry**, or `scf admin retire --to <name of the new computer>`.
+- Or use the hand-over file. When you confirm the import on the new computer, it writes `handover.json`. Save it from **Settings** there (or copy it out of the data folder), take it to the old computer and run `scf admin retire --data @handover.json`. The file names the old install, so it cannot retire another one. The old Foundry must have started its server once with this version before you export; else the bundle does not name it and no file is written.
+
+**What retired means.** The app shows "retired, moved to <name> on <date>". Watchers, schedules, the monitor, queued runs, managed services and the helpers (`scf governor`, `scf watchdog` and the others) do nothing. `scf run`, `scf resume` and `scf watch` refuse. Runs that are already working finish. The data is **read-only**: the app can be read, but changes are refused, and nothing is tidied away or deleted. You can still export it.
+
+The data is meant to stay as your way back for 30 days (`retired.keep_days` in `config.yaml`). The Foundry never deletes it by itself.
+
+**The way back.** **Settings**, **Make active again**, or `scf admin activate`. Stop or retire the other Foundry first.
+
+**When another install is seen.** Before a watcher checks a repository, it looks (at most every 5 minutes) for status comments of the last 24 hours with another install id. Only comments of people who can write to the repository (or of the Foundry's own account) count. When it finds one, all watchers and the monitor of this install pause and **Your turn** tells you. Queued and running runs go on. Stop or retire one of the two, then press **The other one is stopped: watch again** on **Settings**, or run `scf admin watch-again`. It pauses again when the other install writes something new.
+
+Limits: a Foundry from before this feature writes no id and is not seen. A data folder that you copied by hand has the same id as the original and is not seen either: move with a bundle.
 
 ### Environment variables
 

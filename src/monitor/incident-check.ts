@@ -16,6 +16,7 @@ import { detectIncidents, incidentLines, incidentsFile, loadIncidents, MAX_SUCCE
 import { FACTORY_HOME } from "../home.js";
 import { repairsSince } from "./repair-log.js";
 import { budgetFile, readBudgetFile } from "../reliability/budget-record.js";
+import { backupStateFile, drillState } from "../data/backup-state.js";
 
 export const RELEASE_WORKFLOWS = ["publish.yml", "release-note.yml"] as const;
 export const RELEASE_READ_EVERY_MS = 15 * 60_000;
@@ -55,6 +56,8 @@ export interface IncidentSources {
   repairsFile?: string;
   /** The record of the error budget (#1032); the data folder's own when not set. */
   budgetFile?: string;
+  /** The record of backups and restore drills (#1045); the data folder's own when not set. */
+  backupFile?: string;
   limitMs?: number;
   /** The names of this install. Without it no postmortem is written (postmortem-check.ts). */
   names?: (target: string) => Names;
@@ -175,6 +178,7 @@ async function check(o: IncidentCheck, counted: { calls: number }): Promise<void
     repairs: repairsSince(0, { file: s.repairsFile }),
     release: read?.release,
     budgets: budgetsSpent(s.budgetFile ?? budgetFile(process.env.FACTORY_HOME ?? FACTORY_HOME)),
+    drill: drillState(s.backupFile ?? backupStateFile(process.env.FACTORY_HOME ?? FACTORY_HOME)),
   });
   const merged = mergeIncidents(cur.incidents, results, o.now, cur.droppedBefore);
   const release = read?.progress ?? cur.release;
