@@ -26,6 +26,14 @@ describe("website Markdown", () => {
     expect(inline("[x](javascript:alert(1))")).toContain('href="#"');
   });
 
+  it("drops the closing # of a heading and reads table separators", () => {
+    const heads = (md: string) => splitDocument(md, { base: "/x/" }).pages.map((p: { title: string }) => p.title);
+    expect(heads("# A  title  ###  \n\n## C# and F# #\n")).toEqual(["A  title", "C# and F#"]);
+    expect(render(`## Long${" ".repeat(5000)}x`)).toContain("<h2");
+    for (const sep of ["|---|---|", " :--- | ---: ", "---|:--:|  "]) expect(render(`a | b\n${sep}\n1 | 2`)).toContain("<table");
+    expect(render("a | b\n|--|x|\n1 | 2")).not.toContain("<table");
+  }, 5000);
+
   it("renders nested lists, tables and links with a rewritten target", () => {
     const html = render("- a\n  - b\n- c\n\n| A | B |\n|---|---|\n| `x\\|y` | [l](DESIGN.md) |", { href: (u: string) => (u === "DESIGN.md" ? "/design/" : u) });
     expect(html).toMatch(/<li>a\n<ul>\n<li>b<\/li>\n<\/ul><\/li>/);

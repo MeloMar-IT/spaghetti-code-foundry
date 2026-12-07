@@ -223,7 +223,7 @@ export function readHistory(runDir, repoKey, { max = HISTORY_REPORTS } = {}) {
   }
   runs.delete(basename(resolve(runDir)));
   let read = 0;
-  for (const id of [...runs.keys()].sort().reverse().slice(0, HISTORY_RUNS)) {
+  for (const id of [...runs.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).reverse().slice(0, HISTORY_RUNS)) {
     if (reports.length >= max || read >= HISTORY_RUN_FILES) break;
     const dir = runs.get(id);
     const file = join(dir, "test-times.json");

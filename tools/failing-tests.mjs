@@ -102,8 +102,8 @@ export function fromLog(text) {
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
     let m;
-    if ((m = /^\s*FAIL\s+(.+?)\s*$/.exec(l))) {
-      const name = m[1].replace(PROJECT_LABEL, "").replace(/\s*\[[^\]]*\]\s*$/, "");
+    if ((m = /^\s*FAIL\s+(\S(?:.*\S)?)\s*$/.exec(l))) {
+      const name = m[1].replace(PROJECT_LABEL, "").replace(/(?<!\s)\s*\[[^\]]*\]\s*$/, "");
       let message = "";
       for (let j = i + 1; j < Math.min(lines.length, i + 9); j++) if (ERROR_LINE.test(lines[j])) { message = lines[j].trim(); break; }
       out.push({ test: tidy(name), message: tidy(message) });
@@ -136,7 +136,7 @@ function readLog(runDir) {
   }
 }
 
-const tail = (text, n) => text.replace(/\n+$/, "").split("\n").slice(-n);
+const tail = (text, n) => text.replace(/(?<!\n)\n+$/, "").split("\n").slice(-n);
 
 export function summary(marker, runDir, unfinished) {
   const log = readLog(runDir);

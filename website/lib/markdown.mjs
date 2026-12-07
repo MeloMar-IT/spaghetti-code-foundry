@@ -84,13 +84,13 @@ export function inline(md, opts = {}) {
     .replace(/(^|[^\w*])\*(?=\S)([^*]*?\S)\*(?!\w)/g, "$1<em>$2</em>")
     .replace(/(^|[^\w])_(?=\S)([^_]*?\S)_(?!\w)/g, "$1<em>$2</em>")
     .replace(/~~(?=\S)([\s\S]*?\S)~~/g, "<del>$1</del>")
-    .replace(/ {2,}\n/g, "<br>\n");
+    .replace(/(?<! ) {2,}\n/g, "<br>\n");
   return s.replace(/\u0000(\d+)\u0000/g, (_, i) => tokens[Number(i)]);
 }
 
 const isFence = (line) => /^\s{0,3}(```|~~~)/.exec(line);
 const listItem = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
-const isTableSep = (line) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(line);
+const isTableSep = (line) => /^\s*(?:\|\s*)?:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*(?:\|\s*)?$/.test(line);
 const splitRow = (line) => {
   let t = line.trim();
   if (t.startsWith("|")) t = t.slice(1);
@@ -158,7 +158,7 @@ export function render(md, opts = {}) {
       i++;
       continue;
     }
-    const h = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line);
+    const h = /^(#{1,6})\s+((?:.*?\S)??)\s*(?:#+\s*)?$/.exec(line);
     if (h) {
       flushPara();
       const level = Math.max(2, Math.min(6, h[1].length + shift));
@@ -221,7 +221,7 @@ function renderList(lines, start, opts, slug) {
   const first = listItem.exec(lines[start]);
   const baseIndent = first[1].length;
   const ordered = /\d/.test(first[2]);
-  const startNum = ordered ? parseInt(first[2], 10) : 1;
+  const startNum = ordered ? Number.parseInt(first[2], 10) : 1;
   const items = [];
   let i = start;
   let loose = false;

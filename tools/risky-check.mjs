@@ -75,7 +75,7 @@ function goCode(text) {
 
 /** The test functions a Go file declares. */
 export function goTestsIn(text) {
-  return [...goCode(text).matchAll(/^func[ \t]+(Test(?![a-z])\w*)\s*\(\s*\w+\s+\*testing\.T\s*,?\s*\)/gm)].map((m) => m[1]);
+  return [...goCode(text).matchAll(/^func[ \t]+(Test(?![a-z])\w*)\s*\(\s*\w+\s+\*testing\.T\s*(?:,\s*)?\)/gm)].map((m) => m[1]);
 }
 
 function read(path, max = MAX_REPORT) {

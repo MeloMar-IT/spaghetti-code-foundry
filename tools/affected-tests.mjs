@@ -44,7 +44,7 @@ const DOUBT = [
   [/(?:^|\/)(?:package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|poetry\.lock|uv\.lock|Pipfile(?:\.lock)?|(?:requirements|constraints)[^/]*\.txt)$/, "the lock file"],
   [/(?:^|\/)(?:package\.json|pyproject\.toml|setup\.py|setup\.cfg|\.npmrc|\.nvmrc|\.env[^/]*)$/, "the project setup"],
   [/(?:^|\/)(?:(?:vite|vitest|jest|babel)(?:\.[\w-]+)*\.(?:config|workspace)(?:\.[\w-]+)*|[tj]sconfig[^/]*\.json|\.babelrc[^/]*|\.swcrc|pytest\.ini|\.pytest\.ini|tox\.ini)$/, "the test configuration"],
-  [/(?:^|\/)conftest\.py$|(?:^|\/)(?:global[-_.]?setup|setup[-_.]?tests?|(?:jest|vitest|test)[-_.]setup|setup)(?:[-_.][\w-]+)*\.(?:[cm]?[jt]sx?)$/i, "a test setup file"],
+  [/(?:^|\/)conftest\.py$|(?:^|\/)(?:global[-_.]?setup|setup[-_.]?tests?|(?:jest|vitest|test)[-_.]setup|setup)(?:[-_][\w-]+)?(?:\.[\w-]+)*\.(?:[cm]?[jt]sx?)$/i, "a test setup file"],
   [/(?:^|\/)(?:tests?|__tests__|spec|testing|test-utils|__mocks__|__fixtures__|fixtures)\//, "a test helper"],
 ];
 const DOCS = /(?:\.(?:md|mdx|rst|adoc)|(?:^|\/)(?:LICENSE|NOTICE|\.gitignore|\.editorconfig))$/;
@@ -75,8 +75,8 @@ export function pyImports(file, text) {
     const parts = name.split(".").filter(Boolean);
     for (let i = 1; i <= parts.length; i++) out.push(parts.slice(0, i).join("."));
   };
-  const names = (list) => list.replace(/#.*$/gm, "").split(",").map((n) => n.trim().split(/\s+as\s+/)[0]).filter((n) => /^[\w.]+$/.test(n));
-  for (const m of text.matchAll(/^[ \t]*from[ \t]+(\.*)([\w.]*)[ \t]+import[ \t]+(\([^)]*\)|[^\n#;]+)/gm)) {
+  const names = (list) => list.replace(/#.*$/gm, "").split(",").map((n) => n.trim().split(/(?<!\s)\s+as\s+/)[0]).filter((n) => /^[\w.]+$/.test(n));
+  for (const m of text.matchAll(/^[ \t]*from[ \t]+(?=[.\w])(\.*)((?:\w[\w.]*)?)[ \t]+import[ \t]+(\([^)]*\)|[^\n#;]+)/gm)) {
     let from = m[2];
     if (m[1]) {
       const dir = file.split("/").slice(0, -1);
@@ -194,7 +194,7 @@ export function chooseTests({ changed, total, kind, config, list, earlier = [], 
 
   if (!picked.size) return full("no test is linked to the change");
   if (picked.size === known.size) return full("every test is affected");
-  return { picked: [...picked.keys()].sort(), all: all.length, why: picked };
+  return { picked: [...picked.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)), all: all.length, why: picked };
 }
 
 // ── the repository ──
