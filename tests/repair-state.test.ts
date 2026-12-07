@@ -208,10 +208,32 @@ describe("a state that could not take an occurrence", () => {
   });
 });
 
+describe("a state written by a newer version", () => {
+  // An older process beside a newer one: a record of a repair name this version does not know is kept as it is when it writes.
+  const newer = { subject: "aaaaaaaaaaaaaaaa", fails: 1, failures: [{ at: at(1).toISOString(), repair: "future-repair", what: "w", where: "r" }], updated: at(1).toISOString(), keys: ["k|failed"] };
+  const stored = () => JSON.parse(readFileSync(repairStateFile(dir), "utf8")) as { subjects: { subject: string; done?: string }[] };
+
+  it("keeps the record of an unknown repair when this version counts another thing", () => {
+    writeFileSync(repairStateFile(dir), JSON.stringify({ version: 1, subjects: [newer] }));
+    expect(readRepairSubjects(repairStateFile(dir))).toEqual([]); // not read here: no finding is raised for it
+    expect(countRepair(repairStateFile(dir), { at: at(2).toISOString(), repair: "start-service", what: "w", where: "r", result: "failed", subject: hex(7), key: "k2" })).toBe(true);
+    expect(stored().subjects).toContainEqual(newer);
+    expect(readRepairSubjects(repairStateFile(dir)).map((s) => s.subject)).toEqual([hex(7)]);
+  });
+
+  it("gives way to this version when it holds the same subject", () => {
+    writeFileSync(repairStateFile(dir), JSON.stringify({ version: 1, subjects: [{ ...newer, subject: hex(9) }] }));
+    expect(countRepair(repairStateFile(dir), { at: at(2).toISOString(), repair: "start-service", what: "w", where: "r", result: "done", subject: hex(9), key: "k3" })).toBe(true);
+    const mine = stored().subjects.filter((s) => s.subject === hex(9));
+    expect(mine).toHaveLength(1);
+    expect(mine[0]!.done).toBe(at(2).toISOString());
+  });
+});
+
 describe("detectors that ask first", () => {
   it("each have the change as a sentence, and no other detector has one", () => {
     const info = detectorInfo();
-    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["ci-main-red", "dead-chain", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
+    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["bot-prs", "ci-main-red","dead-chain", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
     for (const d of info) {
       if (d.repair === "ask") expect(d.ask, d.name).toMatch(/\.$/);
       else expect(d.ask, d.name).toBeUndefined();

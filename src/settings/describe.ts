@@ -144,7 +144,7 @@ export function isCovered(key: string): boolean {
   // No generated control can edit these safely: src/settings/exceptions.ts says why.
   if (key === "help.disabled_accounts" || key === "help.pilot_accounts" || key === "help.sensitive_patterns" || key === "governance.owner" || key === "metrics_sharing.endpoint" || key === "metrics_sharing.timeout_ms" || key.startsWith("skills.releases.auto_key.")) return false;
   if (["ui.redesign", "runs_archive_days", "default_model", "router.fallback", "router.fallback_on", "isolate_agents", "cost_limits", "daily_budget_usd", "simple_project_daily_budget_usd", "concurrency", "protected_branches", "hotfix_to_main", "secret_scan", "delivery.signing_key_path", "delivery.required_checks", "delivery.artifacts", "delivery.provenance", "policy.enforce", "promotion.enforce"].includes(key)) return true;
-  return ["limits.", "monitor.", "step_env.", "skills.", "sandbox.", "server.", "audit.", "notify.", "bot.", "github_app.", "self_update.", "failure_summary.", "help.", "governor.", "governance.", "auto_retry.", "restarts.", "simple.", "metrics_sharing.", "watchdog."].some((p) => key.startsWith(p));
+  return ["limits.", "monitor.", "step_env.", "skills.", "sandbox.", "server.", "audit.", "notify.", "bot.", "github_app.", "self_update.", "failure_summary.", "help.", "governor.", "governance.", "auto_retry.", "restarts.", "contracts.", "simple.", "metrics_sharing.", "watchdog.", "reliability."].some((p) => key.startsWith(p));
 }
 
 type Text = { label: string; help: string; effect: SettingEffect; control?: string };
@@ -163,6 +163,13 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "router.fallback": A("Fallback models", "Models tried in order when an agent step hits a rate or usage limit, or a budget for free targets.", "new-runs", "models.js"),
   "router.fallback_on": A("Fall back on", "Whether a rate limit, a used-up budget or both make an agent step try the fallback models.", "new-runs", "models.js"),
   runs_archive_days: A("Move old runs to the archive after (days)", "Housekeeping moves runs that ended this many days ago (failed and stopped ones after at least 90) to runs-archive once a night; they still open by their address but are in no list.", "now"),
+  "reliability.stories_unaided": G("Target: stories done without help", "The share of stories (0 to 1) that should reach done with no failed run, resume or approval by a person; what it leaves is the error budget."),
+  "reliability.release_installed": G("Target: release installed in time", "The share of commits of main (0 to 1) the self-update should install within the hours below."),
+  "reliability.branches_green": G("Target: develop and main not red", "The share of minutes (0 to 1) in which no watched develop or main branch should be red for more than 1 hour."),
+  "reliability.fault_found": G("Target: fault found in time", "The share of faults (0 to 1) the monitor should find within the minutes below of their first evidence."),
+  "reliability.health_up": G("Target: server answers", "The share of minutes (0 to 1) in which the server should answer its health route."),
+  "reliability.release_hours": G("Release install limit (hours)", "How long after the self-update first sees a commit of main its install may take before it counts as late."),
+  "reliability.found_minutes": G("Fault found limit (minutes)", "How long after its first evidence a fault may take to be found before it counts as late."),
   "watchdog.pump_minutes": G("Queue stands still (minutes)", "When a job could start but the queue has not moved for this long, the watchdog (scf watchdog install) restarts the server, at most once in 24 hours, and a second time it asks you."),
   "watchdog.watcher_minutes": G("Watchers stand still (minutes)", "When a job could start and no watcher has finished a check for this long (at least three of its intervals), the watchdog restarts the server, at most once in 24 hours."),
   "governor.priority": N("Priority of runs", "How much processor time the agents, builds and tests of a run leave to your other programs; background can slow runs a lot on macOS."),
@@ -182,6 +189,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "delivery.provenance": G("Provenance required", "Whether a delivery contract requires provenance; applies from the next step."),
   "policy.enforce": N("Enforced built-in rules", "Rule ids of the built-in policy (foundry.baseline), such as path-forbidden, that decide in block mode and are asked first; a deny stops the step or the run (at a push it is only recorded), and if the built-in policy cannot be used, the steps of those rules are denied."),
   "auto_retry.timeouts": N("Retries after a time limit", "How often a story of a watcher is tried again by itself when a step ran out of time, counted per story over all its runs, where 0 turns it off and a time limit then goes to Needs you as before, and a run you start yourself is never retried."),
+  "contracts.enabled": N("Contract suites", "Lets tools/contracts run the contract suites that a repository declares in its .claude-factory/config.yaml; when off it prints one line and runs nothing, and a repository can also turn its own off."),
   "restarts.drain_limit_minutes": G("Longest wait for a restart (minutes)", "When a restart for a new version, a self-update, a changed setting or a moved data folder waits longer than this for active runs, the server restarts at a safe moment: push, merge and release steps finish first, the other runs stop and resume after the restart; 0 waits for the runs as before."),
   "promotion.enforce": N("Use only promoted versions", "Whether a new run checks that its flow, sub-flows, policy packs, model routes and tool profile are promoted (scf promote): off does not check, warn logs what is not promoted, on refuses the run, and scf run --local-test is always allowed."),
   "simple.help_contact": G("Help contact", "Who people in the Simple view can ask, shown as plain text on their Help page, for example a name and an e-mail address; empty hides the line."),
@@ -241,6 +249,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "monitor.abnormal_output.within_hours": M("Abnormal output window (hours)", "The time in which step visits are counted."),
   "monitor.enabled": M("Monitor on", "Whether the monitor checks the Foundry; off is risky: self-repair, SLO checks and CI watching stop, Your turn tells you at once and Health turns red after 2 hours."),
   "monitor.report_to_own": M("Bug stories to the own repository", "Without a repository for bug stories, write them to the Foundry's own connected repository; set when the built-in monitor is edited."),
+  "monitor.gap_epic": M("Epic for gap stories", "The issue number of the epic that stories for the gaps of a postmortem are part of; without it they have no epic line."),
   "monitor.report_to": M("Repository for bug stories", "The repository where the monitor writes bug stories; without it findings are only shown."),
   "monitor.report_limits.per_day": M("Bug stories per day", "The most new bug stories the monitor writes in one day."),
   "monitor.report_limits.per_check": M("Bug stories per check", "The most new bug stories the monitor writes in one check."),
@@ -352,7 +361,7 @@ export const ITEM_SETTINGS: Record<string, ItemSettingText> = {
     fields: {
       ...on("watcher-form.js", ["id", "enabled", "source", "flow", "github_repo", "label", "every", "max_per_tick", "vars", "task", "branch", "exclude_labels", "at", "timezone", "owner", "release_build"]),
       ...on("watcher-options.js", [
-        "priority_labels", "status_labels.working", "status_labels.done", "status_labels.needs_info", "status_labels.waiting", "status_labels.failed",
+        "priority_labels", "status_labels.working", "status_labels.done", "status_labels.needs_info", "status_labels.waiting", "status_labels.failed", "status_labels.queued",
         "wait_for_dependencies", "dependency_done_labels", "precheck_flow", "auto_defaults", "remove_on_done", "comment_on_failure", "status_comment",
         "pause_while_pr_open", "one_at_a_time", "reference_repos", "reference_private_ok",
       ]),

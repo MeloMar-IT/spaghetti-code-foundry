@@ -1,7 +1,8 @@
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
+import { takeRunDriver } from "../src/engine/run-driver.js";
 import { saveRun, type RunSummary } from "../src/engine/state.js";
 import { recordRepair, repairFile, repairsSince, resetRepairMemory } from "../src/monitor/repair-log.js";
 import { Scheduler } from "../src/queue/scheduler.js";
@@ -60,7 +61,11 @@ describe("needs-info label follows the record", () => {
     const at = gh.ghLog().split("\n").length;
     issues("OPEN", ["Factory_go"]);
     await w.tick();
-    expect(edits(at)).toHaveLength(0);
+    // Still held by the open dependency: the issue is no longer answered, so no needs-info edit and no working edit.
+    // (It now wears the queued label, since it waits for its turn; before, it had no label.)
+    expect(edits(at).join("\n")).toContain("--add-label factory:waiting");
+    expect(edits(at).join("\n")).not.toContain("--add-label Factory_working");
+    expect(edits(at).join("\n")).not.toContain("--add-label Factory_needs_info");
 
     issues("CLOSED", ["Factory_go"]);
     await w.tick();
@@ -80,6 +85,197 @@ describe("needs-info label follows the record", () => {
     delete process.env.FAKE_GH_FAIL;
     await w.tick();
     expect(edits()).toHaveLength(2);
+  });
+});
+
+describe("the label follows the job", () => {
+  let gh: ReturnType<typeof fakeGithub>;
+  let scheduler: Scheduler;
+  const config = ConfigSchema.parse({ protected_branches: ["main"], concurrency: 2 });
+  const runsDir = () => join(gh.tmp, "runs");
+  beforeEach(() => {
+    gh = fakeGithub();
+    scheduler = new Scheduler({ runsDir: runsDir(), config: () => config, claudeBin });
+    for (const k of FAKES) delete process.env[k];
+    rmSync(repairFile(), { recursive: true, force: true });
+    resetRepairMemory();
+  });
+  afterEach(() => {
+    delete process.env.FAKE_GH_FAIL;
+    rmSync(repairFile(), { recursive: true, force: true });
+    gh.restore();
+  });
+
+  const watcher = (extra: Record<string, unknown> = {}, areaWait?: () => { runId: string; areas: string } | undefined) => new Watcher(WatcherSchema.parse({
+    id: "go", github_repo: REPO, label: "Factory_go", flow: "issue-deliver", status_labels: LABELS, exclude_labels: ["other"], ...extra,
+  }), { scheduler, runsDir: runsDir(), repo: gh.tmp, log: () => {}, ...(areaWait ? { areaWait } : {}) });
+  const six = (labels: string[], body = "") => {
+    process.env.FAKE_GH_ISSUES = JSON.stringify([
+      { number: 4, title: "issue 4", state: "OPEN", labels: [{ name: "other" }], body: "" },
+      { number: 6, title: "issue 6", state: "OPEN", labels: ["Factory_go", ...labels].map((name) => ({ name })), body },
+    ]);
+  };
+  const edits = () => gh.ghLog().split("\n").filter((l) => l.includes("issue edit 6 "));
+  const logged = () => repairsSince(0).map((e) => `${e.repair} ${e.result} ${e.where}: ${e.what}`);
+  const acted = (w: Watcher, text: string) => w.status.lastActions.some((a) => a.includes(text));
+  const interrupted = () => {
+    const runDir = join(runsDir(), "r6");
+    mkdirSync(runDir, { recursive: true });
+    saveRun({
+      runId: "r6", flow: "issue-deliver", flowDef: { name: "issue-deliver", steps: [] }, task: "t", vars: { github_repo: REPO, issue: "6" }, repo: gh.tmp, status: "failed", reason: "interrupted — resume it to continue", runDir,
+      startedAt: "2026-01-01T00:00:00.000Z", finishedAt: "2026-01-01T00:01:00.000Z", totalCostUsd: 0, history: [], state: { next: null, steps: {}, visits: {} },
+    } as unknown as RunSummary);
+  };
+  /** Ends the queued job so nothing is left running. */
+  const drop = () => { for (const p of scheduler.queue().pending) scheduler.cancel(p.runId); };
+
+  it("gives a queued job's issue the queued label, repairs a wrong working label, and turns to working at the start", async () => {
+    scheduler.drain();
+    six([]);
+    const w = watcher();
+    await w.tick();
+    expect(edits().join("\n")).toContain("--add-label factory:waiting");
+    expect(edits().join("\n")).not.toContain("--add-label Factory_working");
+    expect(acted(w, "label → factory:waiting")).toBe(true);
+    expect(logged()).toEqual([]);
+
+    six(["Factory_working"]);
+    await w.tick();
+    expect(edits().at(-1)).toContain("--add-label factory:waiting");
+    expect(logged()).toEqual([`correct-labels done ${REPO}: label of #6 set to factory:waiting to match its newest run`]);
+    expect(acted(w, "(its run waits for its turn)")).toBe(true);
+
+    const before = edits().length;
+    scheduler.resume();
+    await vi.waitFor(() => expect(acted(w, "(its run started)")).toBe(true));
+    expect(edits()[before]).toContain("--add-label Factory_working");
+    await scheduler.idle();
+    await vi.waitFor(() => expect(edits().length).toBeGreaterThan(before + 1)); // the label of the end comes after it
+  });
+
+  for (const labels of [["factory:waiting", "Factory_working"], ["Factory_working", "factory:waiting"], []]) {
+    it(`repairs the whole set of status labels of a queued job (${labels.join(" + ") || "none"})`, async () => {
+      scheduler.drain();
+      six([]);
+      const w = watcher();
+      await w.tick();
+      six(labels);
+      await w.tick();
+      const last = edits().at(-1)!;
+      expect(last).toContain("--add-label factory:waiting");
+      expect(last).toContain("--remove-label");
+      expect(last).toContain("Factory_working");
+      expect(logged()).toHaveLength(1);
+      drop();
+    });
+  }
+
+  it("logs a correction that failed on a queued issue", async () => {
+    scheduler.drain();
+    six([]);
+    const w = watcher();
+    await w.tick();
+    six(["Factory_working"]);
+    process.env.FAKE_GH_FAIL = "issue edit";
+    await w.tick().catch(() => {});
+    expect(w.status.lastError).toBeTruthy();
+    expect(logged()).toEqual([`correct-labels failed ${REPO}: label of #6 could not be set to factory:waiting to match its newest run`]);
+    drop();
+  });
+
+  it("uses the watcher's own queued label and leaves the approval label alone", async () => {
+    scheduler.drain();
+    six([]);
+    await watcher({ status_labels: { ...LABELS, queued: "Factory_queued" } }).tick();
+    expect(edits().join("\n")).toContain("--add-label Factory_queued");
+    expect(edits().join("\n")).not.toContain("--add-label Factory_waiting");
+    drop();
+  });
+
+  for (const [why, body, extra, kind] of [
+    ["a dependency", "Depends on #4", {}, "dependency"],
+    ["the per-check limit", "", { max_per_tick: 1 }, "starting"],
+  ] as const) {
+    it(`gives a held run the queued label: ${why}`, async () => {
+      interrupted();
+      six(["Factory_working"], body);
+      if (kind === "starting") {
+        // issue 5 goes first and uses the only start of this check
+        const all = JSON.parse(process.env.FAKE_GH_ISSUES!) as object[];
+        process.env.FAKE_GH_ISSUES = JSON.stringify([...all, { number: 5, title: "issue 5", state: "OPEN", labels: [{ name: "Factory_go" }], body: "" }]);
+        scheduler.drain();
+      }
+      const w = watcher(extra);
+      await w.tick();
+      expect(edits().at(-1)).toContain("--add-label factory:waiting");
+      expect(w.status.holds!.map((h) => h.next.kind)).toContain(kind);
+      expect(logged().some((l) => l.includes("label of #6 set to factory:waiting"))).toBe(true);
+      expect(acted(w, "(its run waits for its turn)")).toBe(true);
+      drop();
+    });
+  }
+
+  it("keeps the hold of a run paused by a limit and gives it the queued label", async () => {
+    interrupted();
+    const file = join(runsDir(), "r6", "run.json");
+    const run = JSON.parse(readFileSync(file, "utf8")) as RunSummary;
+    saveRun({ ...run, status: "stopped", reason: "usage limit reached", finishedAt: new Date().toISOString() });
+    six(["Factory_working"]);
+    const w = watcher();
+    await w.tick();
+    expect(edits().at(-1)).toContain("--add-label factory:waiting");
+    expect(w.status.holds!.map((h) => h.next.kind)).toContain("usage_limit");
+  });
+
+  it("follows a wait for a code area, in and out", async () => {
+    interrupted();
+    const file = join(runsDir(), "r6", "run.json");
+    saveRun({ ...(JSON.parse(readFileSync(file, "utf8")) as RunSummary), status: "running", reason: undefined });
+    const driver = takeRunDriver(join(runsDir(), "r6")); // the run is working, in another process
+    let wait: { runId: string; areas: string } | undefined = { runId: "r0", areas: "src" };
+    const w = watcher({}, () => wait);
+    six(["Factory_working"]);
+    await w.tick();
+    expect(edits().at(-1)).toContain("--add-label factory:waiting");
+    wait = undefined;
+    six(["factory:waiting"]);
+    await w.tick();
+    expect(edits().at(-1)).toContain("--add-label Factory_working");
+    driver.release();
+  });
+
+  it("a new issue held by an open dependency gets the queued label, with no run and no status label", async () => {
+    six([], "Depends on #4");
+    const w = watcher();
+    await w.tick();
+    expect(w.status.holds!.map((h) => h.next.kind)).toContain("dependency");
+    expect(edits().join("\n")).toContain("--add-label factory:waiting");
+    expect(acted(w, "(it waits for its turn)")).toBe(true);
+    expect(logged()).toEqual([]);
+    expect(scheduler.list().filter((s) => s.vars.issue === "6")).toHaveLength(0);
+  });
+
+  it("a new issue held by the per-check limit with a working label left over gets the queued label", async () => {
+    six(["Factory_working"]);
+    const all = JSON.parse(process.env.FAKE_GH_ISSUES!) as object[];
+    process.env.FAKE_GH_ISSUES = JSON.stringify([...all, { number: 5, title: "issue 5", state: "OPEN", labels: [{ name: "Factory_go" }], body: "" }]);
+    const w = watcher({ max_per_tick: 1 });
+    await w.tick();
+    const held = w.status.holds!.find((h) => h.issue === 6);
+    expect(held?.next.kind).toBe("starting"); // the per-check limit is shown as "starting" (as in watch-labels-limit)
+    expect(edits().at(-1)).toContain("--add-label factory:waiting");
+    expect(edits().at(-1)).toContain("--remove-label Factory_working");
+    drop();
+  });
+
+  it("tells about a start at once, before the run says anything", () => {
+    scheduler.drain();
+    const started: string[] = [];
+    scheduler.onStarted((id) => started.push(id));
+    const id = scheduler.submit({ kind: "resume", runId: "missing" });
+    expect(started).toEqual([]);
+    scheduler.resume();
+    expect(started).toEqual([id]);
   });
 });
 

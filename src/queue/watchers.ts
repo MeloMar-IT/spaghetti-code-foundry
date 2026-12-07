@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isLocalRepoName } from "../auth/local-name.js";
+import { botPrAsks, botPrsResolved } from "../bot-prs.js";
 import { ciReds, ciWatchFile, mainReds, readCi } from "../ci-watch.js";
 import { liveReds, redBranchOf, redFile } from "../red-base.js";
 import type { Config, WatcherConfig } from "../config.js";
@@ -9,12 +10,14 @@ import { flowDir, parseFlow } from "../flow/load.js";
 import { readRateLimit, type RateReading } from "../github.js";
 import { dropIssueStates, storedIssueRepos } from "../issue-states.js";
 import { dropIssueList, storedIssueListRepos } from "./issue-list.js";
-import { withRepoSignIn } from "../monitor/builtin.js";
+import { signInWith, withRepoSignIn } from "../monitor/builtin.js";
 import { collectNames } from "../monitor/clean.js";
 import type { DetectorInput, LogLine } from "../monitor/detectors.js";
 import { describeEntry, loadGuard, storiesVerdict, writeLog } from "../monitor/guard.js";
 import { activeMutes } from "../monitor/mutes.js";
 import { Monitor, type MonitorStoryResult } from "../monitor/monitor.js";
+import { runAutonomyAtStart } from "../governance/run-autonomy.js";
+import { gapPolicyFor, type GapPolicy } from "../monitor/gap-stories.js";
 import { buildLabelFor, Reporter } from "../monitor/report.js";
 import type { BuiltinSteps } from "../monitor/story.js";
 import { fileUpdateStory, type UpdateStoryResult } from "../monitor/update-story.js";
@@ -22,6 +25,7 @@ import type { UpdateState } from "../self-update-state.js";
 import type { RunSummary } from "../engine/state.js";
 import { type RepoGhIdentity, repoGhIdentity } from "./gh-identity.js";
 import { skillGapReady } from "../skills/gap-issues.js";
+import type { RepoBudget } from "../reliability/budget.js";
 import type { Scheduler } from "./scheduler.js";
 import { StatusComments, statusFile } from "./status-comment.js";
 import { Watcher, type WatcherStatus } from "./watcher.js";
@@ -49,6 +53,8 @@ export interface WatcherManagerOptions {
   held?: () => boolean;
   /** The GitHub sign-in of a stored repository (tests replace it). */
   ghIdentity?: (repoId: string) => RepoGhIdentity;
+  /** The error budget of a repository (#1032); without it, or without an answer, the normal order holds. */
+  reliabilityBudget?: (repo: string) => Promise<RepoBudget | undefined>;
 }
 
 /** What a watcher tracks right now, for the next-step records. */
@@ -160,6 +166,7 @@ export class WatcherManager {
         // the watcher's own copy: it removes it when it stops
         repoGh: (repoId) => (this.o.ghIdentity ? this.o.ghIdentity(repoId) : repoGhIdentity(repoId, { config: this.o.config, log: this.o.log })),
         skillReady: (run) => skillGapReady(run, this.o.config().skills),
+        budget: this.o.reliabilityBudget,
       });
       this.running.set(id, { watcher, key: JSON.stringify(cfg), board });
       watcher.start();
@@ -199,7 +206,7 @@ export class WatcherManager {
     const reporter = this.makeReporter(cfg.id, (m) => monitor.act(m));
     // Only repositories that are still watched: an old red state of another one would stay forever.
     const ofWatched = <T extends { repo: string }>(list: T[]): T[] => {
-      const names = new Set(this.o.config().watchers.filter((w) => w.enabled && w.source === "issues").map((w) => w.github_repo.toLowerCase()));
+      const names = this.watchedRepos();
       return list.filter((r) => names.has(r.repo.toLowerCase()));
     };
     const monitor = new Monitor(cfg, {
@@ -213,7 +220,12 @@ export class WatcherManager {
         ciReds: () => ofWatched(ciReds(ciWatchFile(this.o.runsDir))),
         developBranch: (repo) => readCi(ciWatchFile(this.o.runsDir), repo)?.develop ?? redBranchOf(redFile(this.o.runsDir), repo),
         releaseRepo: () => this.o.config().self_update.repo,
+        names: (t) => collectNames(t, this.o.config()),
+        gapPolicy: (t) => this.gapPolicy(t),
+        ...(identity ? { signIn: signInWith(identity) } : {}),
       },
+      botPrs: () => ofWatched(botPrAsks(ciWatchFile(this.o.runsDir))),
+      botPrsResolved: () => botPrsResolved(ciWatchFile(this.o.runsDir)),
       thresholds: () => this.o.config().monitor,
       autoDemote: () => this.o.config().governance.auto_demote,
       serverLog: this.o.serverLog,
@@ -227,6 +239,19 @@ export class WatcherManager {
     this.monitor = { monitor, key: key!, identity };
     monitor.start();
     this.o.log(`[${cfg.id}] monitoring the Foundry every ${cfg.every}`);
+  }
+
+  /** The build label of the repository, and whether its autonomy level lets a story be built (the level of the watcher's flow). */
+  private gapPolicy(repo: string): GapPolicy {
+    const watchers = this.o.config().watchers;
+    const flow = watchers.find((w) => w.enabled && w.source === "issues" && w.github_repo.toLowerCase() === repo.toLowerCase())?.flow ?? "default";
+    const level = runAutonomyAtStart({ githubRepo: repo, flow }).autonomy.level;
+    return gapPolicyFor(level, buildLabelFor(watchers, repo));
+  }
+
+  /** The repositories with an enabled issues watcher, in lower case. */
+  private watchedRepos(): Set<string> {
+    return new Set(this.o.config().watchers.filter((w) => w.enabled && w.source === "issues").map((w) => w.github_repo.toLowerCase()));
   }
 
   private repoIdentity(repoId: string): RepoGhIdentity {
@@ -260,10 +285,10 @@ export class WatcherManager {
     });
   }
 
-  /** The bug story of a self-update whose tests failed for good; it needs no monitor. Goes to `report_to`, else to the self-update's repository. */
-  async updateStory(state: UpdateState): Promise<UpdateStoryResult> {
+  /** The bug story of a self-update whose tests failed for good; it needs no monitor. Goes to `storyTo` (a local project; only the starter's environment gives it), else `report_to`, else to the self-update's repository. */
+  async updateStory(state: UpdateState, storyTo?: string): Promise<UpdateStoryResult> {
     const cfg = this.o.config();
-    const target = cfg.monitor.report_to ?? cfg.self_update.repo;
+    const target = (storyTo && isLocalRepoName(storyTo) ? storyTo : undefined) ?? cfg.monitor.report_to ?? cfg.self_update.repo;
     if (!target) return { ok: false, code: "no_target" };
     const reporter = this.makeReporter("self-update", (m) => this.monitorAct(m), target);
     // The own repository as the inferred target: its record's sign-in, as for the monitor.

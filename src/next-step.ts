@@ -13,7 +13,7 @@ export type NextKind =
   | "dependency" | "one_at_a_time" | "area_lock" | "usage_limit" | "daily_budget" | "release"
   | "failed" | "restart" | "watcher_error" | "monitor_stopped" | "monitor_needs_you" | "monitor_silent" | "watcher_stale" | "closed_elsewhere"
   | "running" | "queued" | "checking" | "starting" | "interrupted" | "cancelled" | "stopped" | "done"
-  | "red_base" | "superseded" | "bug_first" | "issue_closed" | "user_limit" | "project_limit" | "parked" | "epic" | "owner_action" | "chore_late" | "sign_in" | "capped" | "held_unknown";
+  | "red_base" | "superseded" | "bug_first" | "budget_first" | "issue_closed" | "user_limit" | "project_limit" | "parked" | "epic" | "owner_action" | "chore_late" | "sign_in" | "capped" | "held_unknown" | "home_changed";
 
 /** Which limit holds a queued job; `sign_in`: the Foundry has no AI sign-in. */
 export type QueueLimit = "concurrent" | "per_day" | "budget" | "project" | "workspace" | "workspace_budget" | "install_budget" | "sign_in";
@@ -62,7 +62,7 @@ export interface NextStep {
   cause?: FailureCause;
   /** A failed run explained: what, why, what was tried and the four options. */
   failure?: FailureSummary;
-  /** `monitor_needs_you`: the finding's evidence as plain lines, and its bug stories. Never in `text`. */
+  /** `monitor_needs_you`: the finding's evidence as plain lines, and its bug stories. `home_changed`: the changes. Never in `text`. */
   evidence?: string[];
   stories?: { issue: number; url?: string }[];
   /** `monitor_needs_you`: the exact change a bug story would make, and the one action the item offers. Never in `text`. */
@@ -91,7 +91,7 @@ export interface NextStep {
 /** The one action of a monitor item, on a finding (named by its hash). `noTarget`: no repository is set, so it cannot be approved. */
 export interface MonitorAct {
   finding: string;
-  act: "approve" | "try_again";
+  act: "approve" | "try_again" | "gap";
   noTarget?: true;
 }
 
@@ -175,6 +175,8 @@ export interface NextData {
   reason?: string;
   blockers?: BlockerInfo[];
   /** `red_base`: the base branch has failing tests. `line` names them (already redacted); `problem` is a fixed sentence when a person must act. */
+  /** `budget_first`: the error budget is spent. `line` is the notice (already redacted). */
+  budgetFirst?: { line: string };
   redBase?: { branch: string; line: string; fix?: { issue: number; url?: string }; problem?: string };
   blockingRun?: string;
   /** `chore_late`: the time of the slot, the name of the run ("release" or "schedule run") and why it waits. */
@@ -237,11 +239,14 @@ export interface NextData {
   /** `failed`: what went wrong, and the suggested fix. */
   what?: string;
   fix?: string;
-  /** `monitor_needs_you`: the evidence lines and the bug stories of the finding. */
+  /** `monitor_needs_you`: the evidence lines and the bug stories of the finding. `home_changed`: the changes. */
   evidence?: string[];
   stories?: { issue: number; url?: string }[];
   change?: string;
   monitor?: MonitorAct;
+  /** `home_changed`: one bounded sentence that names the repository and what changed, and the last run with changes. */
+  homeSummary?: string;
+  lastRun?: string;
 }
 
 export interface NextBase {
@@ -342,6 +347,7 @@ function blockerClause(b: BlockerInfo): string {
     case "held_unknown": return "which is held, reason unknown";
     case "area_lock": return "which waits for a code area";
     case "bug_first": return "which waits for a bug story";
+    case "budget_first": return "which waits for reliability work";
     case "usage_limit": case "daily_budget": case "user_limit": case "project_limit": case "sign_in": return "which is paused by a limit";
     case "release": return n.until ? `which waits for the ${n.until}` : "which waits for the release pull request";
     case "issue_closed": return "which is closed";
@@ -770,6 +776,14 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       break;
     }
     case "monitor_needs_you": {
+      if (d.monitor?.act === "gap") {
+        who = "You";
+        why = `The monitor filed a story for a gap an incident showed, without the build label: ${clean(d.reason) || "a gap"}`;
+        action = "Add the build label to the story to have it built, or raise the autonomy level of the repository";
+        say = lowerFirst(action);
+        w = WATCHERS;
+        break;
+      }
       who = "Something is wrong";
       const asked = d.monitor?.act === "approve";
       why = `${asked ? "The monitor asks you first" : "The monitor gave up after two bug stories"}: ${clean(d.reason) || "a problem it cannot fix"}`;
@@ -778,6 +792,15 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       else action = "Press Approve to make the bug story, or mute the finding on the Watchers page";
       say = lowerFirst(action);
       w = WATCHERS;
+      break;
+    }
+    case "home_changed": {
+      who = "You";
+      why = d.homeSummary || "Tests changed the home folder or the Keychain, 3 runs in a row";
+      action = "Make the tests use a temporary home folder and a fake Keychain";
+      say = lowerFirst(action);
+      // not base.runId: the item stays when that run is archived
+      w = d.lastRun ? { label: "Run page", url: RUN_PAGE(d.lastRun) } : RUNS;
       break;
     }
     case "monitor_silent": {
@@ -844,6 +867,10 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       until = "tomorrow";
       why = "The project's limit for today is reached";
       say = "nothing to do, it goes on tomorrow";
+      break;
+    case "budget_first":
+      who = "Another story";
+      why = "It waits: the error budget is spent, so reliability work goes first"; say = "nothing to do, it starts by itself when the budget is back";
       break;
     case "bug_first":
       who = "Another story";
@@ -927,7 +954,7 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       break;
   }
 
-  const facts = { ask: kind === "monitor_needs_you" && d.monitor?.act === "approve", releaseAt: kind === "release" && !d.pr ? d.releaseAt : undefined, blockers: (d.blockers ?? []).map((b) => (b.repo ? refOf(b) : b.issue)), dropped: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.notPlanned).map(refOf) : undefined, unread: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.noSignIn).map(refOf) : undefined, factory: kind === "failed" && d.cause === "factory", user: d.forUser, redProblem: kind === "red_base" && !issue, ended: kind === "cancelled" && !!d.ended, limit, perDay: kind === "user_limit" && d.userLimit === "per_day", budget: kind === "user_limit" && (d.userLimit === "budget" || d.userLimit === "workspace_budget" || d.userLimit === "install_budget"), month: kind === "user_limit" && d.userLimit === "install_budget", workspace: kind === "user_limit" && /^workspace/.test(d.userLimit ?? ""),signIn, signedOut: kind === "usage_limit" && !d.unreachable && /signed out/.test(d.reason ?? ""), unreachable: kind === "usage_limit" && d.unreachable, develop: kind === "area_lock" && d.areaWait?.areas === "@develop", restart: restartStopped(kind, d) };
+  const facts = { ask: kind === "monitor_needs_you" && d.monitor?.act === "approve", gap: kind === "monitor_needs_you" && d.monitor?.act === "gap", releaseAt: kind === "release" && !d.pr ? d.releaseAt : undefined, blockers: (d.blockers ?? []).map((b) => (b.repo ? refOf(b) : b.issue)), dropped: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.notPlanned).map(refOf) : undefined, unread: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.noSignIn).map(refOf) : undefined, factory: kind === "failed" && d.cause === "factory", user: d.forUser, redProblem: kind === "red_base" && !issue, ended: kind === "cancelled" && !!d.ended, limit, perDay: kind === "user_limit" && d.userLimit === "per_day", budget: kind === "user_limit" && (d.userLimit === "budget" || d.userLimit === "workspace_budget" || d.userLimit === "install_budget"), month: kind === "user_limit" && d.userLimit === "install_budget", workspace: kind === "user_limit" && /^workspace/.test(d.userLimit ?? ""),signIn, signedOut: kind === "usage_limit" && !d.unreachable && /signed out/.test(d.reason ?? ""), unreachable: kind === "usage_limit" && d.unreachable, develop: kind === "area_lock" && d.areaWait?.areas === "@develop", restart: restartStopped(kind, d) };
   return {
     kind, status: statusName(kind, facts), help: statusHelp(kind, facts), who, why, action, where: w, until,
     repo: base.repo ?? "", user: "", issue, title: base.title ?? "", runId: base.runId,
@@ -943,7 +970,7 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
     ...(kind === "cancelled" && d.ended ? { ended: true as const } : {}),
     ...(kind === "approval" && d.final ? { final: true as const } : {}),
     ...(kind === "failed" && d.failure ? { failure: d.failure } : {}),
-    ...(kind === "monitor_needs_you" && d.evidence?.length ? { evidence: d.evidence } : {}),
+    ...((kind === "monitor_needs_you" || kind === "home_changed") && d.evidence?.length ? { evidence: d.evidence } : {}),
     ...(kind === "monitor_needs_you" && d.stories?.length ? { stories: d.stories } : {}),
     ...(kind === "monitor_needs_you" && d.change ? { change: d.change } : {}),
     ...(kind === "monitor_needs_you" && d.monitor ? { monitor: d.monitor } : {}),

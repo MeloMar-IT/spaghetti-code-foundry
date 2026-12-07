@@ -46,6 +46,7 @@ export function renderGraph(flow, { selected, onSelect } = {}) {
     const fail = targetIndex(steps, i, s.on_failure ?? "fail");
     edges.push({ from: i, to: ok, kind: "ok", label: s.on_success });
     if (s.on_failure) edges.push({ from: i, to: fail, kind: "fail", label: s.on_failure });
+    if (s.on_no_result) edges.push({ from: i, to: targetIndex(steps, i, s.on_no_result), kind: "fail", label: s.on_no_result });
     for (const r of s.routes ?? []) edges.push({ from: i, to: targetIndex(steps, i, r.goto), kind: "route", label: r.if });
     if (s.type === "parallel") for (const id of s.steps ?? []) edges.push({ from: i, to: steps.findIndex((x) => x.id === id), kind: "par" });
   });

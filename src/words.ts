@@ -4,6 +4,8 @@ import type { NextKind } from "./next-step.js";
 export interface WordFacts {
   /** `monitor_needs_you`: the finding asks first and waits for an approval. */
   ask?: boolean;
+  /** `monitor_needs_you`: a story for a gap of a postmortem was filed without the build label. */
+  gap?: boolean;
   /** Label of the schedule watcher's release, e.g. "17:00" (a release without a pull request). */
   releaseAt?: string;
   /** Issue numbers a dependency waits for; "owner/name#12" for an issue of another repository. */
@@ -149,6 +151,7 @@ const GLOSSARY: Record<NextKind, Words> = {
   },
   checking: { status: "checking for questions", help: "The Foundry reads the new issues and looks for questions only you can answer. Nothing to do — an issue without questions starts after the check." },
   starting: { status: "starting soon", help: "Nothing is in the way, it only waits for the watcher's next check. Nothing to do — it starts by itself." },
+  budget_first: { status: "waiting — reliability work goes first", help: "A reliability target has used its error budget, so bug stories and stories of a reliability epic are built before feature stories. Nothing to do — it starts by itself when the target is back within budget, or when an admin sets an override." },
   bug_first: { status: "waiting — a bug story goes first", help: "A story with a bug label is repaired before other work. Nothing to do — it goes on by itself after that." },
   capped: { status: "waiting — fewer runs at once for now", help: "A helper lowered the number of runs at the same time for a while, because the machine is busy or a usage limit is near. Nothing to do — it starts by itself when the cap is lifted." },
   held_unknown: { status: "held, reason unknown", help: "The Foundry keeps it back, but no known reason applies: no bug story, lock, limit, cap or restart. The monitor reports it — look at the queue on the Runs page." },
@@ -179,11 +182,14 @@ const GLOSSARY: Record<NextKind, Words> = {
   monitor_stopped: { status: "bug stories stopped", help: "The monitor stopped making bug stories, because many new problems appeared at once or its fixes kept failing. Look at what went wrong, then switch bug stories on again on the Watchers page." },
   monitor_silent: { status: "monitor not running", help: "The monitor is off or has not finished a check for 2 hours. Self-repair, SLO checks and CI watching do not run until it works again." },
   monitor_needs_you: {
-    status: (f) => (f.ask ? "waiting for you — approve a change" : "waiting for you — two fixes did not work"),
-    help: (f) => f.ask
+    status: (f) => (f.gap ? "waiting for you — a story for a gap" : f.ask ? "waiting for you — approve a change" : "waiting for you — two fixes did not work"),
+    help: (f) => f.gap
+      ? "A postmortem showed a gap and the Foundry filed a story for it, but the autonomy level of the repository does not let it be built. Add the build label to the story to have it built, or raise the level."
+      : f.ask
       ? "The monitor found a problem it does not fix alone. Read the change it would make, then press Approve to make the bug story, or mute the finding on the Watchers page."
       : "The monitor made two bug stories for this problem and it is still there, so it makes no third. Press Try again to let it try once more, or mute the finding, on the Watchers page.",
   },
+  home_changed: { status: "waiting for you — tests changed this computer", help: "Tests of this repository changed the home folder or the Keychain in three runs in a row. Make the tests use a temporary home folder and a fake Keychain; a run that changes nothing removes the item." },
   watcher_stale: { status: "watcher silent", help: "The watcher has not finished a check for a long time, so its issues do not move. Press Check now on the Watchers page." },
   closed_elsewhere: { status: "closed on GitHub, run still busy", help: "The issue was closed on GitHub, but its run is still working and nothing was changed. Cancel the run on its page if the work is no longer wanted." },
   issue_closed: { status: "issue closed", help: "The issue is closed on GitHub, so nothing is left to do for this run. Reopen the issue if you still want the work." },
@@ -224,8 +230,19 @@ export function watcherState(name: WatcherStateName): WatcherState {
   return { name, ...WATCHER_STATES[name] };
 }
 
+/** The default names of the status labels. */
+export const STATUS_LABEL_NAMES = {
+  working: "factory:working",
+  done: "factory:done",
+  needsInfo: "factory:needs-info",
+  waiting: "factory:waiting-approval",
+  failed: "factory:failed",
+  queued: "factory:waiting",
+} as const;
+
 /** Descriptions of the labels on GitHub (at most 100 characters each). */
 export const LABEL_WORDS = {
+  queued: "Waiting for its turn — nothing to do. The Foundry starts or continues it by itself.",
   working: "The Foundry is working on this issue. Nothing to do — it continues by itself.",
   done: "Done — the Foundry finished this issue. Nothing to do.",
   needsInfo: "Waiting for you — questions. Answer the Foundry on the issue, or reply /defaults.",

@@ -102,9 +102,10 @@ describe("repo-review flow", { timeout: 60_000 }, () => {
     addFile("package.json", "{}\n");
     answer([], []);
     const xml = '<testsuite tests="1"><testcase classname="a.B" name="c"><failure message="x">b</failure></testcase></testsuite>';
-    const s = await run({ test_cmd: `printf '%s' '${xml}' > TEST-a.xml; exit 1` });
+    const s = await run({ test_cmd: `printf '%s' '${xml}' > TEST-a.xml; touch "$FACTORY_WATCH_HOME/.made-by-review"; exit 1` });
     expect(s.status).toBe("succeeded");
     expect(out(s, "checks")).toContain("| a.B.c");
+    expect(out(s, "checks")).toContain("home-watch: new in the home folder: ~/.made-by-review");
     const made = gh.createdBodies();
     expect(made).toHaveLength(1);
     expect(made[0]!.body).toContain("## Failing tests to fix\n\n- a.B.c");

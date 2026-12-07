@@ -9,6 +9,7 @@ import { lookupServiceToken } from "../src/auth/service-accounts.js";
 import { ServiceSupervisor, withServicesStopped } from "../src/services/supervisor.js";
 import { ConfigSchema } from "../src/config.js";
 import { SelfUpdater } from "../src/self-update.js";
+import { versionLabel } from "../src/release/commit-tag.js";
 import { confirmStart, loadUpdateState, readVersion, saveUpdateState, startGuard } from "../src/self-update-state.js";
 import { buildStamp, RESTART_CODE, supervise, type StartGuard } from "../src/supervise.js";
 import { fixture, git, installV2, removeFixtures, sha7, STEPS, updater, V1, type Fx } from "./helpers/self-update.js";
@@ -147,7 +148,8 @@ describe("self-update: the update path", () => {
     mkdirSync(plain);
     const t = updater(f, { dir: plain });
     await t.u.tick(true);
-    expect(t.u.view()).toEqual({ update: { waiting: false, text: "Self-update does nothing: the Foundry does not run from a git checkout." } });
+    expect(t.u.view().update).toEqual({ waiting: false, text: "Self-update does nothing: the Foundry does not run from a git checkout." });
+    expect(t.u.view()).not.toHaveProperty("version");
   });
 
   it("keeps the old version when the build or the tests fail, and tries again only for a newer commit", async () => {
@@ -619,9 +621,18 @@ describe("self-update: the record", () => {
     const f = fixture();
     expect(loadUpdateState(f.file)).toEqual({ state: {}, broken: false });
     const sha = "c".repeat(40);
-    writeFileSync(f.file, JSON.stringify({ updated: { from: sha, to: sha, at: "x" }, later: 1 }));
+    writeFileSync(f.file, JSON.stringify({ updated: { from: sha, to: sha, at: "x" }, future: 1 }));
     expect(loadUpdateState(f.file).broken).toBe(false);
     expect(loadUpdateState(f.file).state.updated?.to).toBe(sha);
+  });
+
+  it("reads the tag of the running commit when it has one, and no tag when it has none (#1122)", () => {
+    const f = fixture();
+    expect(readVersion(f.install)).not.toHaveProperty("tag");
+    execFileSync("git", ["tag", "-a", "release-2026-12-02", "-m", "release"], { cwd: f.install });
+    expect(readVersion(f.install)?.tag).toBe("release-2026-12-02");
+    expect(versionLabel(f.head(), "release-2026-12-02")).toBe(`release-2026-12-02 (${f.head().slice(0, 7)})`);
+    expect(versionLabel(f.head())).toBe(f.head().slice(0, 7));
   });
 
   it("reads the version of a checkout only", () => {

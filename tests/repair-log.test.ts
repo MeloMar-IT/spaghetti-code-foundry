@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { autonomyLowered, bugStoryFixFailed, bugStoryMade, dependencyCountedDone, developLoopRepair, digestRepairLines, hotfixMergeRepair, labelCorrected, olderRepairFile, recordRepair, repairFile, repairRecorded, repairsSince, resetRepairMemory, retryRepair, safeRestartRepair, serviceNotStarted, serviceStarted, unreadDependencyCountedDone, type RepairEntry, type RepairInput } from "../src/monitor/repair-log.js";
+import { autonomyLowered, bugStoryFixFailed, bugStoryMade, conflictTreeRepair, dependencyCountedDone, developLoopRepair, digestRepairLines, hotfixMergeRepair, labelCorrected, olderRepairFile, recordRepair, repairFile, repairRecorded, repairsSince, resetRepairMemory, retryRepair, safeRestartRepair, serviceNotStarted, serviceStarted, unreadDependencyCountedDone, type RepairEntry, type RepairInput } from "../src/monitor/repair-log.js";
 import { isRepairName, REPAIR_NAMES, REPAIRS, type RepairName } from "../src/monitor/repairs.js";
 
 // Unit tests of the repair log: a temporary folder, no server, no child process.
@@ -190,5 +190,19 @@ describe("the entry of each repair", () => {
     expect(developLoopRepair({ ...base, output: "could not be pushed" })).toBeUndefined();
     expect(developLoopRepair({ ...base, stepId: "push_develop", ok: true, output: "PUSHED: develop abc" })).toBeUndefined();
     expect(developLoopRepair({ ...base, stepId: "red_develop" })).toBeUndefined();
+  });
+
+  it("tells a conflict check that passed from one that left files", () => {
+    const base = { stepId: "check_merge", ok: true, output: "x\nMERGE_CHECKED: ok", runId: "r", visit: 1, at: "t", vars: { github_repo: "acme/app", issue: "9" } };
+    const clean = conflictTreeRepair(base)!;
+    expect(clean).toMatchObject({ repair: "conflict-tree-clean", result: "done", where: "acme/app" });
+    expect(conflictTreeRepair({ ...base, stepId: "check_merge_back" })).toMatchObject({ result: "done" });
+    const left = conflictTreeRepair({ ...base, ok: false, output: "still unresolved:\nfeature.txt\nMERGE_LEFT: files with conflicts or markers" })!;
+    expect(left).toMatchObject({ repair: "conflict-tree-left", result: "failed", subject: clean.subject });
+    expect(left.what).not.toContain("feature.txt");
+    expect(left.key).toBe(clean.key); // one occurrence; the result tells the two apart
+    expect(conflictTreeRepair({ ...base, output: "no marker" })).toBeUndefined();
+    expect(conflictTreeRepair({ ...base, ok: false, output: "MERGE_CHECKED: x" })).toBeUndefined();
+    expect(conflictTreeRepair({ ...base, stepId: "finish_merge" })).toBeUndefined();
   });
 });

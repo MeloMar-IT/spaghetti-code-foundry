@@ -14,6 +14,7 @@ import { appendLiveLog } from "../engine/state.js";
 import { allLockRoots } from "../engine/running.js";
 import { detectAll, repairBlind } from "./blind.js";
 import { checkIncidents, type IncidentSources } from "./incident-check.js";
+import { checkPostmortems } from "./postmortem-check.js";
 import { ownerRepo, type ActiveRun, type AreaLock, type DetectorLike, type DetectorInput, type LogLine, type WaitingUnlisted } from "./detectors.js";
 import { loadUpdateState, type UpdateState } from "../self-update-state.js";
 import { loadMemoryRecord, markMemoryHanded, type MemoryRecord } from "../memory-watch.js";
@@ -58,6 +59,9 @@ export interface MonitorDeps {
   ciWatch?: () => DetectorInput["ciWatch"];
   /** Sources of the incident record (incident-check.ts) that only the server knows. */
   incidents?: IncidentSources;
+  /** Open bot pull requests to ask about, and the fingerprints that are known to be over (see bot-prs.ts). */
+  botPrs?: () => DetectorInput["botPrs"];
+  botPrsResolved?: () => string[];
   /** For tests. */
   file?: string;
   detectors?: DetectorLike[];
@@ -372,6 +376,7 @@ export class Monitor {
       update, memory, repairs: readRepairSubjects(), measures: sloIn.measures, evidence: sloIn.evidence, testTimes, selfTests: (this.d.selfTests ?? loadSelfTests)(),
       testRuns: testRunsOf(briefs.filter((b) => !isStoryRun(b, stories))),
       ciWatch: this.d.ciWatch?.(),
+      botPrs: this.d.botPrs?.(),
     };
     // The monitor checks itself (blind.ts): a measure that stands still while no detector speaks is a finding of its own.
     const detectors = this.d.detectors ?? ALL_DETECTORS;
@@ -386,6 +391,7 @@ export class Monitor {
     const resolved = new Set([
       ...[...freedNow.keys()].map((r) => `orphan-lock|area|${r}`),
       ...repairedSubjects(repairs).map((s) => `${REPAIR_FAILED}|${s}`),
+      ...(this.d.botPrsResolved?.() ?? []),
     ]);
     const merged = mergeFindings(stored.findings, found, start, resolved);
     let findings = merged.findings;
@@ -470,6 +476,13 @@ export class Monitor {
       this.noted = new Set(r.notes);
       this.status.notes = r.notes.length ? r.notes : undefined;
       filed = r.made ?? 0;
+    }
+    // A wished check makes its one story and nothing else.
+    if (!wish) {
+      await checkPostmortems({
+        now: start, load: (dir) => this.d.scheduler.get(dir), findings, target: config.report_to, epic: config.gap_epic, sources: this.d.incidents ?? {},
+        log: (l) => this.d.log(`[${this.cfg.id}] ${l}`), act: (m) => this.act(m),
+      });
     }
     if (memory && !memory.handed) this.handOverMemory(memory, file, start);
     // One line per check in the server log (not in the card's recent activity), so it can be seen that the monitor ran.

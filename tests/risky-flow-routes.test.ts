@@ -1,0 +1,144 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { runFlow } from "../src/engine/runner.js";
+import { loadFlow } from "../src/flow/load.js";
+import type { Flow, Step } from "../src/flow/schema.js";
+
+// Executed routes of the risky-area segment. The steps carry the real control fields of the generated flows (routes, on_success,
+// on_failure, jump_only, max_visits) and the real risky_round script; the checks and the agents are stubs that read their answers
+// from a queue file ("<exit code>|<output>" per line). The real risky_check script is tested on its own (risky-flow-steps.test.ts).
+const FLOWS = ["issue-gitflow", "issue-code-daily", "issue-deliver"];
+const claudeBin = resolve("tests/fixtures/fake-claude.mjs");
+let tmp: string;
+beforeEach(() => {
+  tmp = mkdtempSync(join(tmpdir(), "risky-routes-"));
+  mkdirSync(join(tmp, "repo"));
+});
+afterEach(() => rmSync(tmp, { recursive: true, force: true }));
+
+const load = (name: string): Flow =>
+  name === "issue-deliver" ? loadFlow(resolve("tests/fixtures/flows/issue-deliver.yaml"), process.cwd()).flow : loadFlow(name, process.cwd()).flow;
+
+const CONTROL = ["routes", "on_success", "on_failure", "jump_only", "max_visits", "timeout_sec"] as const;
+// The engine keeps the one report of a risky check and refuses RISKY: ok or missing without a valid one (#1128): the check stub writes it.
+const report = (status: string, result: string) =>
+  JSON.stringify({ version: 1, status, notes: [], blocked: false, areas: [{ name: "core", paths: ["src/"], changed: ["src/a.ts"], more: 0 }], tests: [{ file: "a.test.js", areas: ["core"], result, detail: "" }] });
+const WRITE_REPORT = [
+  `case "$l" in *"RISKY: ok"*) printf '%s' '${report("ok", "passed")}' > "{{run.dir}}/risky-check.json" ;;`,
+  `*"RISKY: missing"*) printf '%s' '${report("missing", "failed")}' > "{{run.dir}}/risky-check.json" ;; esac;`,
+].join(" ");
+const queue = (name: string, lines: string[], writeReport = false) => {
+  const file = join(tmp, `q-${name}`);
+  // one answer per line; a line break inside an answer is written as \n and printed by printf %b
+  writeFileSync(file, lines.map((l) => `${l.replaceAll("\n", "\\n")}\n`).join(""));
+  return `l=$(head -n 1 '${file}'); tail -n +2 '${file}' > '${file}.n'; mv '${file}.n' '${file}'; ${writeReport ? WRITE_REPORT : ""} printf '%b\\n' "\${l#*|}"; exit "\${l%%|*}"`;
+};
+
+/** The segment from risky_check to docs of a real flow, with stubs in place of the checks and the agents. */
+function segment(name: string, answers: { risky: string[]; review?: string[]; tests?: string[] }): Flow {
+  const flow = load(name);
+  const real = (id: string) => flow.steps.find((s) => s.id === id)! as unknown as Record<string, unknown>;
+  const stub = (id: string, run: string): Step => ({ id, type: "shell", run, ...Object.fromEntries(CONTROL.filter((k) => real(id)[k] !== undefined).map((k) => [k, real(id)[k]])) }) as Step;
+  const steps: Step[] = [
+    { id: "start", type: "shell", run: "echo start", on_success: "risky_check" } as Step,
+    stub("risky_check", queue("risky", answers.risky, true)),
+    flow.steps.find((s) => s.id === "risky_round")!,
+    stub("reliability_review", queue("review", answers.review ?? [])),
+    stub("fix_chain", "echo fixed chain"),
+    stub("address_reliability", "echo addressed review"),
+    stub("run_tests_3", queue("tests", answers.tests ?? Array(9).fill("0|tests pass"))),
+    stub("fix_tests_3", "echo fixed tests"),
+    // The real one records the approval in a git repository and goes back to where a recheck came from (risky-recheck-flow.test.ts).
+    stub("risky_approve", "echo 'NEXT: docs'"),
+    { id: "docs", type: "shell", run: "echo docs" } as Step,
+  ];
+  return { ...flow, steps, workspace: "inplace" } as Flow;
+}
+
+const exec = (name: string, answers: Parameters<typeof segment>[1]) => runFlow(segment(name, answers), { task: "t", repo: join(tmp, "repo"), runsDir: join(tmp, "runs"), claudeBin });
+const ids = (s: Awaited<ReturnType<typeof exec>>) => s.history.map((h) => h.id);
+const NONE = "0|RISKY: none";
+const OK = "0|RISKY: ok";
+const APPROVE = "0|looks fine\nSEVERITY: none\nVERDICT: APPROVE";
+const MEDIUM = "0|[medium] src/a.ts:3 a hang\nSEVERITY: medium\nVERDICT: CHANGES";
+
+describe.each(FLOWS)("%s: the routes out of risky_check", (name) => {
+  // `missing` prints a line with the exit 0 of the real wrapper: the stub says exit 0 and the RISKY line
+  const missing = "0|RISKY: missing";
+
+  it("RISKY: none goes straight to docs", async () => {
+    const s = await exec(name, { risky: [NONE] });
+    expect(s.status).toBe("succeeded");
+    expect(ids(s)).toEqual(["start", "risky_check", "risky_approve", "docs"]);
+  });
+
+  it("RISKY: ok and VERDICT: APPROVE go to docs", async () => {
+    const s = await exec(name, { risky: [OK], review: [APPROVE] });
+    expect(s.status).toBe("succeeded");
+    expect(ids(s)).toEqual(["start", "risky_check", "reliability_review", "risky_approve", "docs"]);
+  });
+
+  it("RISKY: ok with an APPROVE that still has a [medium] finding does not pass", async () => {
+    const s = await exec(name, { risky: [OK, OK], review: ["0|[medium] x\nVERDICT: APPROVE", APPROVE] });
+    expect(s.status).toBe("succeeded");
+    expect(ids(s)).toEqual(["start", "risky_check", "reliability_review", "risky_round", "address_reliability", "run_tests_3", "risky_check", "reliability_review", "risky_approve", "docs"]);
+  });
+
+  it("RISKY: missing goes to fix_chain, run_tests_3 and risky_check again", async () => {
+    const s = await exec(name, { risky: [missing, NONE] });
+    expect(s.status).toBe("succeeded");
+    expect(ids(s)).toEqual(["start", "risky_check", "risky_round", "fix_chain", "run_tests_3", "risky_check", "risky_approve", "docs"]);
+  });
+
+  it("a [medium] finding goes to address_reliability, run_tests_3 and risky_check again", async () => {
+    const s = await exec(name, { risky: [OK, NONE], review: [MEDIUM] });
+    expect(s.status).toBe("succeeded");
+    expect(ids(s)).toEqual(["start", "risky_check", "reliability_review", "risky_round", "address_reliability", "run_tests_3", "risky_check", "risky_approve", "docs"]);
+  });
+
+  it("a review without APPROVE and without a finding is not a pass either", async () => {
+    const s = await exec(name, { risky: [OK, NONE], review: ["0|nothing sure\nVERDICT: CHANGES"] });
+    expect(ids(s)).toContain("address_reliability");
+    expect(ids(s).slice(0, 5)).toEqual(["start", "risky_check", "reliability_review", "risky_round", "address_reliability"]);
+  });
+
+  it("a failing run_tests_3 goes through fix_tests_3 before the check runs again", async () => {
+    const s = await exec(name, { risky: [missing, NONE], tests: ["1|tests fail", "0|tests pass"] });
+    expect(ids(s)).toEqual(["start", "risky_check", "risky_round", "fix_chain", "run_tests_3", "fix_tests_3", "run_tests_3", "risky_check", "risky_approve", "docs"]);
+  });
+
+  it.each([
+    ["cannot-check", "1|risky check: the chain tests could not be checked"],
+    ["a tool crash", "1|risky check: the check gave no verdict (exit 1)"],
+  ])("%s fails the run and docs never runs", async (_n, answer) => {
+    const s = await exec(name, { risky: [answer] });
+    expect(s.status).toBe("failed");
+    expect(ids(s)).toEqual(["start", "risky_check"]);
+  });
+
+  it("a failed Codex review fails the run and docs never runs", async () => {
+    const s = await exec(name, { risky: [OK], review: ["1|codex failed"] });
+    expect(s.status).toBe("failed");
+    expect(ids(s)).toEqual(["start", "risky_check", "reliability_review"]);
+  });
+
+  it.each([
+    ["two chain rounds", [missing, missing, missing], []],
+    ["a chain round and a review round", [missing, OK, OK], [MEDIUM, MEDIUM]],
+    ["a review round and a chain round", [OK, missing, OK], [MEDIUM, MEDIUM]],
+    ["two review rounds", [OK, OK, OK], [MEDIUM, MEDIUM, MEDIUM]],
+  ])("a third fix round fails the run: %s", async (_n, risky, review) => {
+    const s = await exec(name, { risky, review });
+    expect(s.status).toBe("failed");
+    expect(s.reason).toMatch(/risky_round.*exceeded max_visits \(2\)/);
+    expect(ids(s)).not.toContain("docs");
+    expect(ids(s).filter((i) => i === "fix_chain" || i === "address_reliability")).toHaveLength(2);
+  });
+
+  it("the round picks the fix step by which check ran last", async () => {
+    const s = await exec(name, { risky: [OK, missing, NONE], review: [MEDIUM] });
+    expect(ids(s).filter((i) => i.startsWith("fix_") || i.startsWith("address_"))).toEqual(["address_reliability", "fix_chain"]);
+  });
+});

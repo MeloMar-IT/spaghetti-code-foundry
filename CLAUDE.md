@@ -54,6 +54,9 @@ npm run flows          # regenerate flows/*.yaml (node scripts/build-flows.mjs; 
   about a flow, the watcher or the server as a whole. Wait for the event you expect, never for a fixed
   time. One test file should finish in a few seconds on a quiet machine; when an end-to-end file grows
   past that, split it or move cases down to unit tests instead of adding to it.
+  A decision made by one shell step of a flow (a gate, a check) is tested with `runShellStepAlone()`
+  (`src/flow/step-harness.ts`; see `tests/review-gates.test.ts` and `tests/size-gate.test.ts`), about 0.1 s a case:
+  never start a story or release run for it. `tests/gitflow.test.ts` keeps one end-to-end case per gate, for its wiring.
 - Security rules: enforce permissions on the server; never put untrusted text (issue text, step
   output, task) into shell commands — use the `$FACTORY_…` environment variables; secrets never
   appear in API responses, logs or agent environments.

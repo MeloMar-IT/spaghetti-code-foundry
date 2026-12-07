@@ -107,8 +107,11 @@ describe("the watchdog on a full run of the Foundry's own suite", () => {
     fakeNpm(FAILING, `touch "${tmp}/in-alone"; sleep 60`);
     const { child, done } = start("npm test", { FACTORY_TEST_SILENCE_SEC: "600" });
     await new Promise<void>((ready) => {
-      const w = watch(tmp, () => existsSync(join(tmp, "in-alone")) && (w.close(), ready()));
-      if (existsSync(join(tmp, "in-alone"))) (w.close(), ready());
+      // the watch event can be missed on some systems: the file is also looked for at a short interval
+      const done = () => (w.close(), clearInterval(poll), ready());
+      const w = watch(tmp, () => existsSync(join(tmp, "in-alone")) && done());
+      const poll = setInterval(() => existsSync(join(tmp, "in-alone")) && done(), 50);
+      if (existsSync(join(tmp, "in-alone"))) done();
     });
     child.kill("SIGTERM");
     expect((await done).status).toBe(143);

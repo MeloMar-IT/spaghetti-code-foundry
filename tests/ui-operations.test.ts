@@ -113,6 +113,7 @@ const defaults = (): Record<string, any> => ({
   "/api/watchers": [{ id: "w1", enabled: true, status: { lastOk: "2026-10-01T00:00:00Z" } }, { id: "w2", enabled: true, status: { lastError: "bad token\nmore" } }],
   "/api/providers": { agents: [{ agent: "claude", installed: true, detail: "1.0" }], providers: [{ name: "local", ok: false, detail: "down" }] },
   "/api/audit": audit10,
+  "/api/reliability": { at: "2026-10-02T00:00:00.000Z", windows: [7, 30], targets: [{ id: "health_up", label: "Server answers its health route", objective: 0.995, counts: "minutes", windows: [{ days: 7, value: 0.999, good: 10079, bad: 1, counted: 10080, left_out: 0, budget: { allowed: 50.4, used: 1, left: 49.4, leftShare: 0.98 }, met: true }, { days: 30, value: null, good: 0, bad: 0, counted: 0, left_out: 0, budget: { allowed: 0, used: 0, left: 0, leftShare: null }, met: null }] }], definitions: [{ id: "health_up", label: "Server answers its health route", counts: "minutes", setting: "reliability.health_up", definition: "Minutes up.", exclusions: "None." }] },
   "/api/governor": { status: "none", configured: 6, limit: 6, caps: [], history: { since: "2026-10-01T00:00:00.000Z", now: "2026-10-02T00:00:00.000Z", start: 6, steps: [], belowMs: 0, reasons: [] } },
 });
 const GETS = Object.keys(defaults());
@@ -154,7 +155,7 @@ const root = () => (document as any).getElementById("modal-root") as FakeElement
 const dialogButton = (text: string) => root().all("button").find((b) => b.textContent === text)!;
 const show = () => ui.renderOperations(main());
 const getsOnly = () => calls.filter((c) => c.method === "GET").map((c) => c.url);
-const CARDS = ["Health", "Problems", "Providers", "Queue", "Watchers", "Limits", "Load governor", "Recent audit"];
+const CARDS = ["Health", "Problems", "Providers", "Queue", "Watchers", "Limits", "Load governor", "Reliability", "Recent audit"];
 
 describe("the page", () => {
   it("draws seven cards with their links and no button", async () => {
@@ -171,7 +172,7 @@ describe("the page", () => {
     expect(cardOf("Problems").textContent).toContain("2 open of 5 stored");
     expect(walk(main()).filter((e) => e.tag === "button")).toEqual([]);
     expect(getsOnly().sort()).toEqual([...GETS].sort());
-    expect(calls).toHaveLength(8);
+    expect(calls).toHaveLength(9);
   });
 
   it("mounts one overview page", async () => {
@@ -181,7 +182,7 @@ describe("the page", () => {
   });
 
   it("shows a skeleton and no card while the answers are out", async () => {
-    const waits: (() => void)[][] = Array.from({ length: 8 }, () => []);
+    const waits: (() => void)[][] = Array.from({ length: 9 }, () => []);
     holdAll = [...waits];
     const p = show();
     await flush();
@@ -251,7 +252,7 @@ describe("Cancel run", () => {
     await flush();
     dialogButton("Keep running").click();
     await flush();
-    expect(calls).toHaveLength(8);
+    expect(calls).toHaveLength(9);
   });
 
   it("has no button when read-only, and sends nothing", async () => {
@@ -267,8 +268,8 @@ describe("Cancel run", () => {
     dialogButton("Cancel the run").click();
     await flush();
     await flush();
-    expect(calls[8]).toEqual({ method: "POST", url: "/api/runs/r1/cancel" });
-    expect(calls.slice(9).map((c) => c.url).sort()).toEqual([...GETS].sort());
+    expect(calls[9]).toEqual({ method: "POST", url: "/api/runs/r1/cancel" });
+    expect(calls.slice(10).map((c) => c.url).sort()).toEqual([...GETS].sort());
   });
 
   it("goes on after a failed cancel and does not reject", async () => {
@@ -279,7 +280,7 @@ describe("Cancel run", () => {
     dialogButton("Cancel the run").click();
     await flush();
     await flush();
-    expect(calls).toHaveLength(8 + 1 + 8);
+    expect(calls).toHaveLength(9 + 1 + 9);
   });
 
   it("does not redraw when the person left the page", async () => {
@@ -290,7 +291,27 @@ describe("Cancel run", () => {
     dialogButton("Cancel the run").click();
     await flush();
     await flush();
-    expect(calls).toHaveLength(9);
+    expect(calls).toHaveLength(10);
+  });
+});
+
+describe("the reliability card", () => {
+  it("shows each target in words and has a table view", async () => {
+    await show();
+    const text = cardOf("Reliability").textContent;
+    expect(text).toContain("Server answers its health route");
+    expect(text).toContain("99.9% over 7 days (on target)");
+    expect(text).toContain("— over 30 days (no data)");
+    expect(text).toContain("49.4 of 50.4 minutes left");
+    expect(cardOf("Reliability").all("table")).toHaveLength(1);
+  });
+
+  it("says in words which repository builds reliability work first, and offers an override", async () => {
+    answers["/api/reliability"] = { ...answers["/api/reliability"], budgets: [{ repo: "acme/app", spent: true, since: "2026-10-01T00:00:00.000Z", targets: ["Stories done without help"] }] };
+    await show();
+    const text = cardOf("Reliability").textContent;
+    expect(text).toContain("acme/app: the error budget of Stories done without help is spent. Bug stories and stories of a reliability epic go first");
+    expect(text).toContain("Build in the normal order for 24 hours");
   });
 });
 
@@ -306,6 +327,7 @@ describe("a failing call", () => {
     ["/api/stats", ["Limits"], []],
     ["/api/audit", ["Recent audit"], []],
     ["/api/governor", ["Load governor"], []],
+    ["/api/reliability", ["Reliability"], []],
   ])("%s only hurts what depends on it", async (url, cards, tiles) => {
     failing.add(url);
     await show();
@@ -328,7 +350,7 @@ describe("a failing call", () => {
 
 describe("late answers", () => {
   it("drops an answer that arrives after the person left", async () => {
-    holdAll = Array.from({ length: 8 }, () => []);
+    holdAll = Array.from({ length: 9 }, () => []);
     const waits = [...holdAll];
     const p = show();
     await flush();
@@ -340,8 +362,8 @@ describe("late answers", () => {
   });
 
   it("an old cleanup does not stop the newer render", async () => {
-    const a: (() => void)[][] = Array.from({ length: 8 }, () => []);
-    const b: (() => void)[][] = Array.from({ length: 8 }, () => []);
+    const a: (() => void)[][] = Array.from({ length: 9 }, () => []);
+    const b: (() => void)[][] = Array.from({ length: 9 }, () => []);
     holdAll = [...a, ...b];
     const pa = show();
     await flush();

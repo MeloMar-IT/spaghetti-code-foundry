@@ -8,10 +8,14 @@ import { gh } from "../github.js";
 import { inOrder } from "../queue/release-trigger.js";
 import type { LiveRed } from "../red-base.js";
 import type { UpdateState } from "../self-update-state.js";
+import type { CleanDeps, Names } from "./clean.js";
 import { failure } from "./detectors.js";
 import type { Finding } from "./findings.js";
+import type { GapPolicy } from "./gap-stories.js";
 import { detectIncidents, incidentLines, incidentsFile, loadIncidents, MAX_SUCCESSES, mergeIncidents, readIncidents, saveIncidents, type IncidentFile, type IncidentInput, type WorkflowProgress } from "./incidents.js";
+import { FACTORY_HOME } from "../home.js";
 import { repairsSince } from "./repair-log.js";
+import { budgetFile, readBudgetFile } from "../reliability/budget-record.js";
 
 export const RELEASE_WORKFLOWS = ["publish.yml", "release-note.yml"] as const;
 export const RELEASE_READ_EVERY_MS = 15 * 60_000;
@@ -49,7 +53,19 @@ export interface IncidentSources {
   reader?: ReleaseReader;
   file?: string;
   repairsFile?: string;
+  /** The record of the error budget (#1032); the data folder's own when not set. */
+  budgetFile?: string;
   limitMs?: number;
+  /** The names of this install. Without it no postmortem is written (postmortem-check.ts). */
+  names?: (target: string) => Names;
+  /** What the repository of the gap stories allows (gap-stories.ts). Without it no gap story is made. */
+  gapPolicy?: (target: string) => GapPolicy;
+  /** Runs the postmortem's GitHub calls with the sign-in bug stories use. */
+  signIn?: <T>(fn: () => Promise<T>) => Promise<T>;
+  clean?: CleanDeps;
+  postmortemsDir?: string;
+  /** The time limit of each GitHub call of a postmortem. */
+  ghTimeoutMs?: number;
 }
 
 export interface IncidentCheck {
@@ -127,6 +143,15 @@ async function readReleases(o: IncidentCheck, repo: string, stored: IncidentFile
   return { calls, progress, release: { repo, workflows } };
 }
 
+/** The repositories whose error budget is spent, from the budget record. An unreadable file reads as empty, so nothing is recorded or ended wrongly: undefined only when it cannot be read at all. */
+function budgetsSpent(file: string): IncidentInput["budgets"] {
+  try {
+    return Object.values(readBudgetFile(file).repos).flatMap((e) => (e.since ? [{ repo: e.repo, since: e.since, spent: e.spent?.length ? e.spent : e.targets }] : []));
+  } catch {
+    return undefined;
+  }
+}
+
 async function check(o: IncidentCheck, counted: { calls: number }): Promise<void> {
   const s = o.sources;
   const file = s.file ?? incidentsFile();
@@ -147,6 +172,7 @@ async function check(o: IncidentCheck, counted: { calls: number }): Promise<void
     baseReds: attempt(s.baseReds), ciReds: attempt(s.ciReds), developBranch: s.developBranch,
     repairs: repairsSince(0, { file: s.repairsFile }),
     release: read?.release,
+    budgets: budgetsSpent(s.budgetFile ?? budgetFile(process.env.FACTORY_HOME ?? FACTORY_HOME)),
   });
   const merged = mergeIncidents(cur.incidents, results, o.now, cur.droppedBefore);
   const release = read?.progress ?? cur.release;

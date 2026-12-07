@@ -1,0 +1,19 @@
+#!/usr/bin/env node
+// The release gate of release-daily: holds the release while develop's tests or GitHub CI are red, and files one fix story per red commit.
+//   release-gate <run-dir> --head <commit> [--ci <file>]   the file is what `story ci-last` printed; env: FACTORY_VAR_GITHUB_REPO,
+//                                                          FACTORY_VAR_DEVELOP_BRANCH, FACTORY_VAR_TRIGGER_LABEL, FACTORY_RED_BASE
+// The last line is "GATE: green" or "GATE: held". Exit 1: bad input, or the tool could not run (then nothing is released).
+try {
+  const lib = await import(new URL("../dist/release/gate.js", import.meta.url).href);
+  const repo = process.env.FACTORY_VAR_GITHUB_REPO ?? "";
+  let store;
+  if (!repo.startsWith("local:")) {
+    const stories = await import(new URL("../dist/stories/store.js", import.meta.url).href);
+    store = stories.storeForTool(repo);
+  }
+  const io = { out: (s) => process.stdout.write(s), err: (s) => process.stderr.write(s) };
+  process.exitCode = await lib.gateCommand(process.argv.slice(2), io, { store });
+} catch (e) {
+  process.stdout.write(`GATE: error ${String(e?.message || e).split("\n")[0]}\n`);
+  process.exitCode = 1;
+}

@@ -2,31 +2,35 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 // @ts-expect-error a tool without types
 import { ignoreClosedPipe, watchParent } from "../tools/test-silence.mjs";
 import { Watched } from "./helpers/stray-procs.js";
 import { stubbornShell } from "./helpers/stray-tag.js";
 
+// test-budget: over 20 s alone (about 30 s): each case waits for the real 1 s silence limit, the grace period and the kill of
+// real processes, which is what the file checks. It passes alone, so it is the timing, not the load; it predates the activity change.
 // tools/test-env silence around tools/test-slot, as the test steps run it. The silence limit is 1 s here.
 const TOOL = resolve("tools/test-env");
 const SLOT = resolve("tools/test-slot");
 
-let tmp: string;
-let watched: Watched;
-/** The wrappers and callers a test spawned; whatever of them still runs afterwards is killed. */
-let spawned: ChildProcess[];
-beforeEach(() => {
-  tmp = mkdtempSync(join(tmpdir(), "test-silence-t-"));
-  watched = new Watched();
-  spawned = [];
-  for (const name of ["first.pid", "stubborn.pid", "wrapper.pid"]) watched.file(join(tmp, name));
-});
-afterEach(() => {
-  watched.kill(); // before the folder goes: it reads the pid files
-  for (const c of spawned) if (c.exitCode === null && c.signalCode === null) c.kill("SIGKILL");
-  rmSync(tmp, { recursive: true, force: true });
-});
+/** What one case uses: its own folder and the processes it started. The cases run at the same time, so nothing is shared. */
+interface Ctx {
+  tmp: string;
+  watched: Watched;
+  /** The wrappers and callers a test spawned; whatever of them still runs afterwards is killed. */
+  spawned: ChildProcess[];
+}
+function setup(onTestFinished: (fn: () => void) => void): Ctx {
+  const c: Ctx = { tmp: mkdtempSync(join(tmpdir(), "test-silence-t-")), watched: new Watched(), spawned: [] };
+  for (const name of ["first.pid", "stubborn.pid", "wrapper.pid"]) c.watched.file(join(c.tmp, name));
+  onTestFinished(() => {
+    c.watched.kill(); // before the folder goes: it reads the pid files
+    for (const p of c.spawned) if (p.exitCode === null && p.signalCode === null) p.kill("SIGKILL");
+    rmSync(c.tmp, { recursive: true, force: true });
+  });
+  return c;
+}
 
 const envOf = (extra: Record<string, string>): Record<string, string> => ({
   PATH: process.env.PATH ?? "",
@@ -38,20 +42,37 @@ const envOf = (extra: Record<string, string>): Record<string, string> => ({
   FACTORY_TEST_SLOT_TRACK_MS: "100",
   ...extra,
 });
-const args = (cmd: string) => [TOOL, "silence", SLOT, join(tmp, "slots"), "sh", "-c", cmd];
+const args = (c: Ctx, cmd: string) => [TOOL, "silence", SLOT, join(c.tmp, "slots"), "sh", "-c", cmd];
+
+/** Runs a command and waits for it to end, with a deadline; a spawn error rejects. */
+function finish(child: ChildProcess, ms = 30_000): Promise<number | null> {
+  return new Promise((resolveExit, reject) => {
+    const timer = setTimeout(() => child.kill("SIGKILL"), ms);
+    child.once("error", (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      resolveExit(code);
+    });
+  });
+}
 
 /** Like the flows: stdout and stderr go to one file. */
-function toFile(cmd: string, extra: Record<string, string> = {}) {
-  const log = join(tmp, "tests.log");
+async function toFile(c: Ctx, cmd: string, extra: Record<string, string> = {}) {
+  const log = join(c.tmp, "tests.log");
   const fd = openSync(log, "w");
   try {
-    const r = spawnSync(process.execPath, args(cmd), { cwd: tmp, env: envOf(extra), stdio: ["ignore", fd, fd], timeout: 30_000 });
-    return { status: r.status, out: readFileSync(log, "utf8") };
+    const child = spawn(process.execPath, args(c, cmd), { cwd: c.tmp, env: envOf(extra), stdio: ["ignore", fd, fd] });
+    c.spawned.push(child);
+    const status = await finish(child);
+    return { status, out: readFileSync(log, "utf8") };
   } finally {
     closeSync(fd);
   }
 }
-const runs = () => readFileSync(join(tmp, "runs"), "utf8").trim().split("\n").length;
+const runs = (c: Ctx) => readFileSync(join(c.tmp, "runs"), "utf8").trim().split("\n").length;
 const lastLine = (out: string) => out.trimEnd().split("\n").at(-1);
 const alive = (pid: number) => {
   try {
@@ -69,134 +90,159 @@ const until = async (ready: () => boolean, what: string, ms = 15_000) => {
     await new Promise((r) => setTimeout(r, 25));
   }
 };
-const pidIn = async (name: string) => {
-  const file = join(tmp, name);
+const pidIn = async (c: Ctx, name: string) => {
+  const file = join(c.tmp, name);
   await until(() => existsSync(file) && readFileSync(file, "utf8").endsWith("\n"), name);
   return Number(readFileSync(file, "utf8"));
 };
 
-describe("test-env silence", () => {
-  it("stops a silent command and runs it once more", () => {
-    const r = toFile('echo x >> runs; echo start; if [ ! -f again ]; then touch again; sleep 60; fi; echo done');
+describe.concurrent("test-env silence", () => {
+  it("stops a silent command, runs it once more, and counts the activity of the second run only", async ({ onTestFinished }) => {
+    const c = setup(onTestFinished);
+    // Each run records one activity line; the stopped run's line must not be counted again.
+    const activity = join(c.tmp, "activity.jsonl");
+    const r = await toFile(
+      c,
+      'echo x >> runs; echo x >> "$FACTORY_TEST_ACTIVITY_FILE"; echo start; if [ ! -f again ]; then touch again; sleep 60; fi; echo done',
+      { FACTORY_TEST_ACTIVITY_FILE: activity },
+    );
     expect(r.status).toBe(0);
     expect(r.out).toContain("run once more");
     expect(lastLine(r.out)).toBe("done");
-    expect(runs()).toBe(2);
+    expect(runs(c)).toBe(2);
+    expect(readFileSync(activity, "utf8").trim().split("\n")).toHaveLength(1);
   });
 
-  it("fails after a second hang, with a last line that says so", () => {
-    const r = toFile("echo x >> runs; sleep 60");
+  it("fails after a second hang, with a last line that says so", async ({ onTestFinished }) => {
+    const c = setup(onTestFinished);
+    const r = await toFile(c, "echo x >> runs; sleep 60");
     expect(r.status).toBe(125);
     expect(lastLine(r.out)).toBe("test-silence: stopped — no output for 20 min, twice");
-    expect(runs()).toBe(2);
+    expect(runs(c)).toBe(2);
   });
 
-  it("ends every process of the first run, also one that ignores SIGTERM, before the second starts", () => {
+  it("ends every process of the first run, also one that ignores SIGTERM, before the second starts", async ({ onTestFinished }) => {
+    const c = setup(onTestFinished);
     // the second run notes whether the first one's stubborn child is still there
-    const r = toFile(
-      `if [ ! -f first.pid ]; then ${stubbornShell(join(tmp, "first.pid"))} & wait; ` +
+    const r = await toFile(
+      c,
+      `if [ ! -f first.pid ]; then ${stubbornShell(join(c.tmp, "first.pid"))} & wait; ` +
         'else if kill -0 "$(cat first.pid)" 2>/dev/null; then echo STILL-ALIVE; else echo GONE; fi; fi',
     );
     expect(r.out).toContain("GONE");
     expect(r.out).not.toContain("STILL-ALIVE");
     expect(r.status).toBe(0);
-    expect(alive(Number(readFileSync(join(tmp, "first.pid"), "utf8")))).toBe(false);
+    expect(alive(Number(readFileSync(join(c.tmp, "first.pid"), "utf8")))).toBe(false);
   });
 
-  it("does not retry again when the second run fails after a hang", () => {
-    const r = toFile("echo x >> runs; if [ ! -f again ]; then touch again; sleep 60; fi; exit 3");
+  it("does not retry again when the second run fails after a hang", async ({ onTestFinished }) => {
+    const c = setup(onTestFinished);
+    const r = await toFile(c, "echo x >> runs; if [ ! -f again ]; then touch again; sleep 60; fi; exit 3");
     expect(r.status).toBe(3);
     expect(r.out).toContain("test-silence: no output");
-    expect(runs()).toBe(2);
+    expect(runs(c)).toBe(2);
   });
 
-  it("does not stop a command with steady output, and passes the exit code through", () => {
-    const r = toFile("echo x >> runs; for i in 1 2 3 4 5 6; do echo $i; sleep 0.3; done; exit 3");
+  it("does not stop a command with steady output, and passes the exit code through", async ({ onTestFinished }) => {
+    const c = setup(onTestFinished);
+    const r = await toFile(c, "echo x >> runs; for i in 1 2 3 4 5 6; do echo $i; sleep 0.3; done; exit 3");
     expect(r.status).toBe(3);
     expect(r.out).not.toContain("test-silence");
-    expect(runs()).toBe(1);
+    expect(runs(c)).toBe(1);
   });
 
-  it("works when the output is a pipe", () => {
-    const r = spawnSync(process.execPath, args("echo out; echo err >&2"), { cwd: tmp, env: envOf({}), encoding: "utf8", timeout: 30_000 });
-    expect(r.status).toBe(0);
-    expect(r.stdout).toContain("out");
-    expect(r.stderr).toContain("err");
+  it("works when the output is a pipe", async ({ onTestFinished }) => {
+    const c = setup(onTestFinished);
+    const child = spawn(process.execPath, args(c, "echo out; echo err >&2"), { cwd: c.tmp, env: envOf({}), stdio: ["ignore", "pipe", "pipe"] });
+    c.spawned.push(child);
+    let stdout = "";
+    let stderr = "";
+    child.stdout!.on("data", (d) => (stdout += String(d)));
+    child.stderr!.on("data", (d) => (stderr += String(d)));
+    expect(await finish(child)).toBe(0);
+    expect(stdout).toContain("out");
+    expect(stderr).toContain("err");
   });
 
-  it("does not count a wait for a test slot as silence", () => {
-    mkdirSync(join(tmp, "waits"));
-    const r = toFile('touch waits/1-1.wait; sleep 2; mv waits/1-1.wait waits/1-1.done; echo done', { FACTORY_TEST_SLOT_WAIT_DIR: join(tmp, "waits") });
+  it("does not count a wait for a test slot as silence", async ({ onTestFinished }) => {
+    const c = setup(onTestFinished);
+    mkdirSync(join(c.tmp, "waits"));
+    const r = await toFile(c, 'touch waits/1-1.wait; sleep 2; mv waits/1-1.wait waits/1-1.done; echo done', { FACTORY_TEST_SLOT_WAIT_DIR: join(c.tmp, "waits") });
     expect(r.status).toBe(0);
     expect(r.out).not.toContain("test-silence");
   });
 
-  it("is off with 0 minutes, and hides the engine's stop file from the tests", () => {
-    const r = toFile('sleep 1.5; echo "stop=[$FACTORY_ENV_STOP_FILE] pgid=[$FACTORY_TEST_SLOT_PGID_FILE]"', { FACTORY_VAR_TEST_SILENCE_MINUTES: "0", FACTORY_ENV_STOP_FILE: join(tmp, "x") });
+  it("is off with 0 minutes, and hides the engine's stop file from the tests", async ({ onTestFinished }) => {
+    const c = setup(onTestFinished);
+    const r = await toFile(c, 'sleep 1.5; echo "stop=[$FACTORY_ENV_STOP_FILE] pgid=[$FACTORY_TEST_SLOT_PGID_FILE]"', { FACTORY_VAR_TEST_SILENCE_MINUTES: "0", FACTORY_ENV_STOP_FILE: join(c.tmp, "x") });
     expect(r.status).toBe(0);
     expect(r.out).toContain("stop=[] pgid=[]");
     expect(r.out).not.toContain("test-silence");
   });
 
-  it("uses 20 minutes for a value out of range, and says so", () => {
-    expect(toFile("true", { FACTORY_VAR_TEST_SILENCE_MINUTES: "9999" }).out).toContain("using 20");
+  it("uses 20 minutes for a value out of range, and says so", async ({ onTestFinished }) => {
+    const c = setup(onTestFinished);
+    expect((await toFile(c, "true", { FACTORY_VAR_TEST_SILENCE_MINUTES: "9999" })).out).toContain("using 20");
   });
 
-  it("a cancel ends every process and starts no second run", async () => {
-    const child = spawn(process.execPath, args(`echo x >> runs; ${stubbornShell(join(tmp, "stubborn.pid"))} & wait`), {
-      cwd: tmp,
+  it("a cancel ends every process and starts no second run", async ({ onTestFinished }) => {
+    const c = setup(onTestFinished);
+    const child = spawn(process.execPath, args(c, `echo x >> runs; ${stubbornShell(join(c.tmp, "stubborn.pid"))} & wait`), {
+      cwd: c.tmp,
       env: envOf({ FACTORY_TEST_SILENCE_SEC: "600" }),
       stdio: "ignore",
     });
-    spawned.push(child);
+    c.spawned.push(child);
     const ended = new Promise((done) => child.on("exit", done));
-    const pid = await pidIn("stubborn.pid");
+    const pid = await pidIn(c, "stubborn.pid");
     child.kill("SIGTERM");
     await ended;
     expect(alive(pid)).toBe(false);
-    expect(runs()).toBe(1);
+    expect(runs(c)).toBe(1);
   }, 20_000);
 
   /** A caller (a shell) that starts the wrapper around `cmd`, notes its pid and waits. `to` is the wrapper's redirect. */
-  function caller(cmd: string, to: string, stdio: "ignore" | "pipe") {
+  function caller(c: Ctx, cmd: string, to: string, stdio: "ignore" | "pipe") {
     const sh = spawn("sh", ["-c", `"$NODE" "$TOOL" silence "$SLOT" "$SLOTS" sh -c "$CMD" ${to} & echo $! > wrapper.pid; wait`], {
-      cwd: tmp,
-      env: envOf({ FACTORY_TEST_SILENCE_SEC: "600", NODE: process.execPath, TOOL, SLOT, SLOTS: join(tmp, "slots"), CMD: cmd }),
+      cwd: c.tmp,
+      env: envOf({ FACTORY_TEST_SILENCE_SEC: "600", NODE: process.execPath, TOOL, SLOT, SLOTS: join(c.tmp, "slots"), CMD: cmd }),
       stdio: ["ignore", stdio, stdio],
       detached: true,
     });
-    spawned.push(sh);
-    watched.group(sh.pid!);
+    c.spawned.push(sh);
+    c.watched.group(sh.pid!);
     return sh;
   }
   /** SIGKILLs the caller once the command is up, then waits for the wrapper and the stubborn child to be gone. */
-  async function killCaller(sh: ChildProcess) {
-    const stubborn = await pidIn("stubborn.pid");
-    const wrapper = await pidIn("wrapper.pid");
+  async function killCaller(c: Ctx, sh: ChildProcess) {
+    const stubborn = await pidIn(c, "stubborn.pid");
+    const wrapper = await pidIn(c, "wrapper.pid");
     const ended = new Promise((done) => sh.on("exit", done));
     sh.kill("SIGKILL");
     await ended;
     sh.stdout?.destroy();
     sh.stderr?.destroy();
     await until(() => !alive(stubborn) && !alive(wrapper), "the wrapper and its command to end");
-    expect(runs()).toBe(1);
+    expect(runs(c)).toBe(1);
   }
 
-  it("a wrapper whose caller is killed with SIGKILL ends its command and exits", async () => {
-    const sh = caller(`echo x >> runs; ${stubbornShell(join(tmp, "stubborn.pid"))} & wait`, "> tests.log 2>&1", "ignore");
-    await killCaller(sh);
-    expect(readFileSync(join(tmp, "tests.log"), "utf8")).not.toContain("run once more");
+  it("a wrapper whose caller is killed with SIGKILL ends its command and exits", async ({ onTestFinished }) => {
+    const c = setup(onTestFinished);
+    const sh = caller(c, `echo x >> runs; ${stubbornShell(join(c.tmp, "stubborn.pid"))} & wait`, "> tests.log 2>&1", "ignore");
+    await killCaller(c, sh);
+    expect(readFileSync(join(c.tmp, "tests.log"), "utf8")).not.toContain("run once more");
   }, 30_000);
 
-  it("does so too when its output was a pipe that is now closed", async () => {
+  it("does so too when its output was a pipe that is now closed", async ({ onTestFinished }) => {
+    const c = setup(onTestFinished);
     const ticks = 'end=$(( $(date +%s) + 120 )); while [ "$(date +%s)" -lt "$end" ]; do echo tick; echo tock >&2; sleep 0.1; done';
     // the ticks ignore SIGTERM too: they go on writing into the closed pipe until the SIGKILL
-    const sh = caller(`echo x >> runs; (trap "" TERM; ${ticks}) & ${stubbornShell(join(tmp, "stubborn.pid"))} & wait`, "", "pipe");
+    const sh = caller(c, `echo x >> runs; (trap "" TERM; ${ticks}) & ${stubbornShell(join(c.tmp, "stubborn.pid"))} & wait`, "", "pipe");
     let out = "";
     sh.stdout!.on("data", (d) => (out += String(d)));
     sh.stderr!.resume();
     await until(() => out.includes("tick"), "output through the pipe");
-    await killCaller(sh);
+    await killCaller(c, sh);
   }, 30_000);
 });
 

@@ -1864,7 +1864,12 @@ What a watcher takes care of:
   nothing and sets `problem`. A head read happens only when nothing is held and a stop is not yet
   covered by the stored state. `FACTORY_RED_BASE` (`redBaseEnv`, at most 64,000 characters) gives the
   baseline step the state, so the gate in `tools/baseline-tests` (`known-red`) stops a held run
-  before the test command. Test names reach GitHub only after `redactText`.
+  before the test command. Test names reach GitHub only after `redactText`. The step `release_gate` of
+  `release-daily` gets the same variable (plus `problem`, the reason the watcher made no story): `tools/release-gate`
+  (`src/release/gate.ts`) holds the release while the record is red for the commit being released, or while the
+  newest completed CI run of a workflow on develop failed (`story ci-last`, `src/stories/ci-last.ts`). It files one
+  fix story per red check and commit (marker search over all issues first) and prints `FIX_STORY:` lines, which the
+  engine turns into `release-held` repair-log lines (`releaseHeldRepairs`, keyed by repo, branch, check and commit).
 
 ![The Watchers page in the Admin view (Administration → Watchers)](images/watchers.png)
 
@@ -2431,7 +2436,9 @@ The rule: every setting of `ConfigSchema` has a control in the interface or a re
   vitest project `large`. `npm test` does not run them. Run them before a release with
   `npm run test:large`, which runs only that project. The project exists only when `SCF_TEST_LARGE=1`
   is set (the script sets it), so a plain `vitest run` does not pick it up. The project has a 10-minute
-  test timeout and inherits the other shared options (setup files, global setup, retry).
+  test timeout and inherits the other shared options (setup files, global setup, retry). The same
+  project also runs `tests/keychain-real.test.ts`: on macOS it uses the real `security` tool on a
+  throw-away keychain the test creates and deletes, never the login keychain. `npm test` excludes it.
 - **Browser tests (separate).** `npm run test:ui` runs Playwright specs (`tests/browser/*.spec.ts`)
   against the real server in a real browser. `npm test` does not run them and passes with no
   browser installed. Install the browser once with `npx playwright install chromium`.

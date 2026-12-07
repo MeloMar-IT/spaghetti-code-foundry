@@ -154,7 +154,7 @@ function timesToDelivery(byKey: ReadonlyMap<string, RunSummary[]>, deliveredInWi
 }
 
 /** The first delivering run of every work item, over all runs, by work key. */
-function firstDeliveries(runs: readonly RunSummary[], fx: (r: RunSummary) => OutcomeFacts | undefined): { byKey: Map<string, RunSummary[]>; first: Map<string, RunSummary> } {
+export function firstDeliveries(runs: readonly RunSummary[], fx: (r: RunSummary) => OutcomeFacts | undefined): { byKey: Map<string, RunSummary[]>; first: Map<string, RunSummary> } {
   const byKey = new Map<string, RunSummary[]>();
   for (const r of runs) byKey.set(workKey(r), [...(byKey.get(workKey(r)) ?? []), r]);
   const hasEv = (r: RunSummary): boolean => !!fx(r)?.evidence.stream && !!fx(r)?.evidence.read;

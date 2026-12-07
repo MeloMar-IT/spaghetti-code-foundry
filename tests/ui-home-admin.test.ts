@@ -137,7 +137,7 @@ describe("renderAdminHome", () => {
     since.append(new FakeElement("h2"));
     since.all("h2")[0]!.append("Since");
     const { main, off } = await open(since);
-    expect(h2(main)).toEqual(["Building now", "Finished recently", "Your turn (1)", "Since", "Problems"].map((t) => t));
+    expect(h2(main)).toEqual(["Building now", "Finished recently", "Your turn (1)", "Since", "Problems", "Version"]);
     expect(main.all("summary").map((s) => s.textContent)).toContain("Metrics");
     expect(main.textContent).toContain("task a");
     expect(main.textContent).toContain("Owner: Ann");
@@ -572,6 +572,126 @@ describe("renderAdminHome", () => {
     expect(new Set(names).size).toBe(names.length);
     for (const n of ["home-findings", "home-metrics", "home-all-metrics"]) expect(names).toContain(n);
     expect(names.some((n) => n?.startsWith("home-problem-"))).toBe(true);
+    off();
+  });
+});
+
+describe("renderAdminHome: the GitHub CI block", () => {
+  const ci = (main: FakeElement) => main.all("section").find((s) => s.all("h2")[0]?.textContent === "GitHub CI");
+
+  it("marks a repository with a red workflow, between Problems and Version, and hides the block when nothing is red", async () => {
+    set({});
+    answers["/api/admin/repos"] = [{ id: "r1", github: "acme/app" }, { id: "r2", github: "acme/ok" }, { id: "r3", github: null }];
+    answers["/api/repos/r1/ci"] = { watched: true, branches: [{ branch: "main", red: [{ workflow: "Release", since: iso(90) }] }] };
+    answers["/api/repos/r2/ci"] = { watched: true, branches: [{ branch: "develop", red: [] }] };
+    const { main, off } = await open();
+    expect(ci(main)!.textContent).toContain("acme/app");
+    expect(ci(main)!.textContent).toContain("Release on main fails");
+    expect(ci(main)!.textContent).not.toContain("acme/ok");
+    expect(log).not.toContain("/api/repos/r3/ci");
+    expect(h2(main).indexOf("GitHub CI")).toBeLessThan(h2(main).indexOf("Version"));
+    answers["/api/repos/r1/ci"] = { watched: true, branches: [{ branch: "main", red: [] }] };
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(ci(main)).toBeUndefined();
+    off();
+  });
+
+  it("shows no block when the repositories or their CI cannot be read", async () => {
+    set({});
+    answers["/api/admin/repos"] = new Error("down");
+    const { main, off } = await open();
+    expect(ci(main)).toBeUndefined();
+    off();
+  });
+});
+
+describe("renderAdminHome: the Version block", () => {
+  const commit = "3800cec".padEnd(40, "0");
+  const answer = (pkg: string, selfUpdate: any = {}) => ({ ok: true, summary: "All good", problems: [], package: pkg, version: { commit, date: iso(60) }, selfUpdate });
+  const block = (main: FakeElement) => main.all("section").find((s) => s.all("h2")[0]?.textContent === "Version")!;
+  /** Health requests that stay open until the test answers them. */
+  const holdHealth = () => {
+    const releases: ((body: unknown, ok?: boolean) => void)[] = [];
+    const inner = (globalThis as any).fetch;
+    (globalThis as any).fetch = async (url: string, init?: any) => {
+      if (!url.startsWith("/api/health")) return inner(url, init);
+      const r = await new Promise<{ ok: boolean; body: unknown }>((res) => releases.push((body, ok = true) => res({ ok, body })));
+      return { ok: r.ok, status: r.ok ? 200 : 500, statusText: "x", json: async () => r.body };
+    };
+    return releases;
+  };
+
+  it("follows Problems, links the runs an update waits for, and has no button", async () => {
+    const runs = Array.from({ length: 12 }, (_, i) => `w${i}`);
+    const stage = { kind: "tested", commit, since: iso(1), runs };
+    set({ health: { ...answer("1.0.0", { stage }), problems: [nextStep("watcher_error", { repo: "o/b" }, { error: "x" } as any)] } });
+    const { main, off } = await open();
+    const titles = h2(main);
+    expect(titles.indexOf("Version")).toBe(titles.indexOf("Problems") + 1);
+    expect(block(main).textContent).toContain("Tested; installed when the active runs are done");
+    expect(block(main).all("a").map((a) => a.attrs.href)).toEqual(runs.map((id) => `#/runs/${id}`));
+    expect(block(main).all("button")).toEqual([]);
+    off();
+  });
+
+  it.each(["/api/runs", "/api/queue"])("shows health when %s fails on the first load", async (path) => {
+    set({ health: answer("1.0.0") });
+    answers[path] = new Error("down");
+    const { main, off } = await open();
+    expect(block(main).textContent).toContain("version 1.0.0");
+    off();
+  });
+
+  it.each(["/api/runs", "/api/queue"])("updates when %s fails later, with one health request per round", async (path) => {
+    set({ health: answer("1.0.0") });
+    const { main, off } = await open();
+    answers[path] = new Error("down");
+    answers["/api/health"] = answer("2.0.0");
+    log.length = 0;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(block(main).textContent).toContain("version 2.0.0");
+    expect(log.filter((p) => p === "/api/health")).toHaveLength(1);
+    off();
+  });
+
+  it("says it is loading until health answers, and keeps the last answer when health fails", async () => {
+    set({});
+    const releases = holdHealth();
+    const main = new FakeElement("main");
+    const pending = ui.renderAdminHome(main, {});
+    await flush();
+    expect(block(main).textContent).toContain("Loading the version");
+    releases[0]!(answer("1.0.0"));
+    const off = await pending;
+    await flush();
+    expect(block(main).textContent).toContain("version 1.0.0");
+    await vi.advanceTimersByTimeAsync(30_000);
+    releases[1]!({ error: "down" }, false);
+    await flush();
+    expect(block(main).textContent).toContain("version 1.0.0");
+    off();
+  });
+
+  it("says the version could not be read when health never answered well", async () => {
+    set({});
+    answers["/api/health"] = new Error("down");
+    const { main, off } = await open();
+    expect(block(main).textContent).toContain("The version could not be read.");
+    off();
+  });
+
+  it("does not let an older answer that comes late win", async () => {
+    set({});
+    answers["/api/runs"] = new Error("down"); // the round ends at once, while its health request is still out
+    const releases = holdHealth();
+    const { main, off } = await open();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(releases).toHaveLength(2);
+    releases[1]!(answer("2.0.0"));
+    await flush();
+    releases[0]!(answer("1.0.0"));
+    await flush();
+    expect(block(main).textContent).toContain("version 2.0.0");
     off();
   });
 });

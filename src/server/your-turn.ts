@@ -7,6 +7,9 @@ import { FACTORY_HOME } from "../flow/load.js";
 import { monitorAlarm } from "../monitor/builtin.js";
 import { evidenceLines, readFindings } from "../monitor/findings.js";
 import { asksPerson, waitsForPerson } from "../monitor/fix.js";
+import { heldGaps } from "../monitor/gap-stories.js";
+import { gapHash, gapTitle } from "../monitor/gaps.js";
+import { incidentsFile, readIncidents } from "../monitor/incidents.js";
 import { breakerNow, breakerWhy, loadGuard } from "../monitor/guard.js";
 import { activeMutes, muteFor } from "../monitor/mutes.js";
 import { markerHash } from "../monitor/story.js";
@@ -14,6 +17,7 @@ import { askText, isAskDetector } from "../monitor/work-detectors.js";
 import { isWatcherReleaseBuild } from "../release/auto-build.js";
 import { hiddenRuns } from "../release/superseded.js";
 import { nextStep, releaseWatchersFor, trackingWatcher, type NextData, type NextStep } from "../next-step.js";
+import { homeChangeLine, homeChangeSummary, homeChangeTitle, homeNotices } from "../test-home.js";
 import { buildTurn, runOrigin, soonest, type ReleaseTime, type TurnSource, type YourTurn } from "../your-turn.js";
 import { HttpError, readJson, send, str } from "./http.js";
 import { collectNext, indexReady, knownRuns, ownerInfo, runSince, type Entry } from "./next.js";
@@ -170,6 +174,24 @@ function monitorFindings(target: string | undefined, watcher: string, now: Date)
   return out;
 }
 
+/**
+ * One item per story for a gap of a postmortem that was filed without the build label (the autonomy level did not allow it).
+ * It stays until Dismiss: the Foundry does not read the story again.
+ */
+export function heldGapStories(watcher: string): TurnSource[] {
+  const read = readIncidents(incidentsFile());
+  if (read.broken) return [];
+  return heldGaps(read.file.incidents).map(({ incident, gap }) => {
+    const ref = incident.postmortem!;
+    const url = gap.url ?? `https://github.com/${gap.repo}/issues/${gap.issue}`;
+    const data: NextData = {
+      reason: gapTitle(incident.kind, gap.kind), stories: [{ issue: gap.issue!, url }],
+      monitor: { finding: gapHash(incident.kind, gap.kind), act: "gap" },
+    };
+    return { key: `monitor|gap|${incident.id}|${gap.kind}`, next: nextStep("monitor_needs_you", { title: "Monitor" }, data), since: ref.at, stamp: ref.at, dismissable: true, watcher };
+  });
+}
+
 /** Every current item (dismissed ones too) and the page. */
 export function turnFor(ctx: ApiContext, now = new Date()) {
   const cfg = ctx.config();
@@ -200,7 +222,12 @@ export function turnFor(ctx: ApiContext, now = new Date()) {
     sources.push({ key: "monitor|silent", next, since: alarm.since, stamp: `${alarm.off ? "off" : "silent"}|${alarm.since}`, dismissable: !!alarm.off, ...(mon ? { watcher: mon.id } : {}) });
   }
 
-  if (mon) sources.push(...monitorFindings(cfg.monitor.report_to, mon.id, now));
+  if (mon) sources.push(...monitorFindings(cfg.monitor.report_to, mon.id, now), ...heldGapStories(mon.id));
+  // Tests of a repository changed this computer in three runs in a row: one item for the admin, until a clean run ends it.
+  for (const n of homeNotices()) {
+    const next = nextStep("home_changed", { repo: n.repo, title: homeChangeTitle(n) }, { homeSummary: homeChangeSummary(n), evidence: n.changes.slice(0, 5).map(homeChangeLine), lastRun: n.lastRunId });
+    sources.push({ key: n.key, next, since: n.since, stamp: n.since, dismissable: true });
+  }
 
   // An issue closed on GitHub while its run is busy is no longer tracked: the watcher's hold is all there is.
   const q = ctx.scheduler.queue();

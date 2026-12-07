@@ -177,12 +177,15 @@ or running, so fix it when it is a mistake and leave it when it is on purpose.
   allow_commands: [images, project_scripts, read_only]   # optional; extra commands for a step that can write
   resume: plan                      # optional: continue the session of an earlier claude step (by id)
   max_budget_usd: 3                 # optional: stop this step at this cost
+  on_no_result: check               # optional: where to go when the agent ends without a result (a step id)
   sandbox: true                     # optional: agent's shell commands may only write inside the workspace
   skill_role: reviewer              # optional: give this read-only step compact review checks from the run's skills (coder is the default)
   skills: selected                  # optional: catalog | selected (default) | off; see "Skills" below
   repo_ops: [commit, status]        # optional: repository operations the agent may ask the engine for (clone, fetch, branch, commit, push, pull-request, status)
 ```
 
+- `on_no_result`: where to go when the agent ends without a result (no result event, or out of time).
+  Other failures follow `on_failure`.
 - `repo_ops`: the agent may ask the engine for these repository operations; the agent never runs
   them with a credential itself. Give a unique list of names from `clone`, `fetch`, `branch`,
   `commit`, `push`, `pull-request`, `status`. Not on a reviewer step or a step listed in a `parallel` step.
@@ -679,7 +682,7 @@ steps:
 
 ## Checklist before you answer
 
-1. Every jump target (`on_success`, `on_failure`, `routes[].goto`, `resume_from`, `resume`,
+1. Every jump target (`on_success`, `on_failure`, `on_no_result`, `routes[].goto`, `resume_from`, `resume`,
    `parallel.steps`) is an existing step id or `next`/`end`/`fail`/`stop`.
 2. Fix/handler steps are `jump_only: true`, and every loop has a `max_visits`.
 3. The step before a `jump_only` block ends with an explicit `on_success` (usually `end` or a

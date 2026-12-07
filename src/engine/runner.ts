@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, delimiter, join } from "node:path";
+import { endedWithoutResult } from "../errors.js";
 import { stepAfterPaths } from "./step-facts.js";
 import { clearRiskyAttempt, hasRiskyEnd, recoverRiskyStep, removeRiskyReport } from "./risky-step.js";
 import { gitflowRefusal, upgradeGitflowSteps } from "./gitflow-upgrade.js";
@@ -40,7 +41,7 @@ import { testedDir } from "../self-update-tests.js";
 import { finalReleaseState, hotfixState, identityEnv, SKILL_WRITE_FLOW, skillPublishState, protectedBranchEnv, selfEnv, SIGN_IN_NOT_REMOVED, TOOLS_DIR } from "./guards.js";
 import { heldWorkspace, stepIsolated, userAccount, workspaceRefused } from "./isolation.js";
 import { readPlainFile, runSandbox } from "./os-sandbox.js";
-import { localRepoEnv, ownerReposEnv, removeSignInDir } from "./repo-access.js";
+import { githubReleaseTagEnv, localRepoEnv, ownerReposEnv, removeSignInDir } from "./repo-access.js";
 import { lockRoot, markRunning, RESTART_INTERRUPT, RESTART_INTERRUPTED, saveResumedRun, sweepRunning, unmarkRunning } from "./running.js";
 import { DRIVER_LOST, takeRunDriver, type RunDriver } from "./run-driver.js";
 import { isStoryRun,markRetryStart, pendingRetry, retryEntry, splitAnswered, timeLimitAction, timeLimitHandover, timeLimitReason, timeLimitsUsed } from "./auto-retry.js";
@@ -58,6 +59,7 @@ import type { Actor } from "../evidence/identity.js";
 import { logAutonomyProblems, recordRunAutonomy, runAutonomyAtStart, runAutonomyOnResume } from "../governance/run-autonomy.js";
 import { AutonomyLevelSchema, autonomyOfRun, autonomyRefuses } from "../governance/autonomy.js";
 import { dropRunEvidence, finalizeRunEvidence } from "../evidence/finalize.js";
+import { homeWatchEnv, recordHomeChanges } from "../test-home.js";
 import { governanceCheckFailed, isProductionRun, type GovernanceDecision } from "../promotion/governance.js";
 import { flowFileId } from "../promotion/flow-id.js";
 import { baseFacts, loadRunPacks, repositoryFact, runPolicy, type LoadedPack, type RunPolicy } from "./policy-hooks.js";
@@ -70,6 +72,7 @@ import { snapshotToolProfile } from "../tool-profile/session.js";
 import { configureTelemetry } from "../telemetry/telemetry.js";
 import { emitRunMeasured } from "../monitor/measures.js";
 import { runEndEvents, runStartedEvent } from "../usage/events.js";
+import { contractsEnv } from "../contracts/config.js";
 import { emitUsage } from "../usage/hub.js";
 import { knownWorkspace, workspaceForJob, workspaceSlotEnv } from "../workspaces/index.js";
 import { DEFAULT_WORKSPACE, validWorkspaceId } from "../workspaces/list.js";
@@ -536,11 +539,13 @@ async function drive(
       FACTORY_BRANCH: summary.branch ?? "",
       FACTORY_LEARNINGS_FILE: lf,
       FACTORY_TOOLS: TOOLS_DIR,
+      ...contractsEnv(config.contracts.enabled),
       FACTORY_TESTED_DIR: testedDir(), // where release-daily records a passed check for the self-update
       ...(validWorkspaceId(summary.workspace) && summary.workspace !== DEFAULT_WORKSPACE ? { FACTORY_LOCK_DIR: lockRoot(summary.workspace), SCF_LOCK_DIR: lockRoot(summary.workspace) } : {}),
       FACTORY_BASE_SHA: summary.baseSha ?? "",
       FACTORY_DECIDE_TECHNICAL: decideTechnicalEnv(summary.vars.github_repo),
       ...localRepoEnv(summary.vars.github_repo),
+      ...githubReleaseTagEnv(summary.vars.github_repo, summary.owner),
       // the GitHub names of the owner's repositories, which a wait may name as owner/name#N (names only, no credential)
       ...ownerReposEnv(summary.owner),
       // the run's watcher answers questions itself (auto_defaults): question comments say that nothing is needed
@@ -549,6 +554,7 @@ async function drive(
       // A final release (see finalReleaseState) needs the hook folder in the environment, or its grant is never recognised: observe it.
       ...protectedBranchEnv(config.protected_branches, config.secret_scan, policy.observesPushes || finalReleaseState(summary.flowDef, summary.vars.github_repo) === "on", autonomyRefuses(autonomyOfRun(summary), "push") ? autonomyOfRun(summary) : undefined),
       ...selfEnv(),
+      ...homeWatchEnv(),
       ...(opts.pathPrefix?.length ? { PATH: [...opts.pathPrefix, process.env.PATH ?? ""].join(delimiter) } : {}),
     };
     // fails before any step, as before, when the run starts with the machine's login and has a step that uses the token
@@ -793,6 +799,8 @@ async function finish(summary: RunSummary, opts: CommonOptions, config: Config, 
   summary.finishedAt = new Date().toISOString();
   // The real outcome is saved first: a crash during the model call must not lose it.
   saveRun(summary);
+  // what the tests of this run changed on this computer, counted per repository (never throws)
+  recordHomeChanges(summary, { log: (l) => appendLiveLog(summary.runDir, l) });
   opts.onUpdate?.(summary);
   runRecorder(summary).ended(summary, { failedStep: r.failedStep, cancelledBy: opts.cancelledBy?.() });
   finalizeRunEvidence(summary); // only for a run that ended; a failure is one line in the live log and no manifest
@@ -1041,7 +1049,9 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     const retryStep = top && res.ok && !routed && step.id === "claim_areas" && summary.retryStep && indexOf.has(summary.retryStep) ? summary.retryStep : undefined;
     if (retryStep) summary.retryStep = undefined;
     // a step that could not sign in, or whose test environment could not be used, ends the run: `on_failure` is not followed
-    const target = res.ok ? (routed ?? retryStep ?? step.on_success ?? "next") : engine.accessFailed || res.envFailed ? "fail" : (step.on_failure ?? "fail");
+    // an agent that ended without a result (no result event, or out of time) may have its own jump (`on_no_result`); other failures follow on_failure
+    const noResultTo = !res.ok && step.type === "claude" && endedWithoutResult(res.error) ? step.on_no_result : undefined;
+    const target = res.ok ? (routed ?? retryStep ?? step.on_success ?? "next") : engine.accessFailed || res.envFailed ? "fail" : (noResultTo ?? step.on_failure ?? "fail");
     if (skillStop && target === "end") {
       // the gate ends the flow: stop at the gate itself, so a resume runs it again and checks the skills again
       setNext(step.id);

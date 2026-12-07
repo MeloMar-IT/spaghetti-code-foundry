@@ -1,4 +1,5 @@
 import { api } from "./api.js";
+import { ciModel, ciView } from "./ci-block.js";
 import { clarityCard } from "./dashboard.js";
 import { h, mount } from "./dom.js";
 import { withActive } from "./home.js";
@@ -7,9 +8,10 @@ import { mountSharingAsk } from "./metrics-sharing.js";
 import { nextParts } from "./next.js";
 import { droppedRuns, greeting, todayModel, todayView } from "./today.js";
 import { renderYourTurn } from "./turn.js";
+import { versionModel, versionView } from "./version-block.js";
 
 // The admin Home: Today (./today.js, drawn from the runs), then Your turn (the server's answer, drawn by turn.js), Since,
-// Problems and Metrics. A run is shown once: Today leaves out the runs Your turn shows (it has their Approve and Retry
+// Problems, Version (./version-block.js, drawn from the health answer alone) and Metrics. A run is shown once: Today leaves out the runs Your turn shows (it has their Approve and Retry
 // buttons), and Your turn leaves out what #838 dropped (closed issue, "Not now"). The summary counts both feeds, and never
 // says "Nothing needs you" while Your turn is unknown. Each feed has its own poller (Your turn every 5 s, runs every 30 s).
 // Health is a part of the runs answer and can fail alone.
@@ -42,6 +44,18 @@ export async function renderAdminHome(main, { a = api, since = null } = {}) {
   const problemsLine = h("div");
   const problemsBox = h("div", {}, problemsList, problemsLine);
   const metricsBox = h("details", { class: "home-section" });
+  // The Version block has its own copy of health: it follows the health answer also when runs or queue fail.
+  const versionBox = h("div");
+  let versionHealth = null; // the last good health answer
+  let versionFailed = false;
+  let versionDrawn = "";
+  // The red marks of GitHub CI (#1021): read from the stored state of each GitHub repository; a failure leaves the last marks.
+  const ciBox = h("div");
+  let ciDrawn = "";
+  let ciAsked = 0;
+  let ciShown = 0;
+  let healthAsked = 0;
+  let healthShown = 0; // the number of the newest request whose answer is on the page
   const states = liveStates({
     body: todayBox,
     heading: () => h("h1", { class: "today-greeting" }, greeting()),
@@ -52,7 +66,36 @@ export async function renderAdminHome(main, { a = api, since = null } = {}) {
   });
   // the sharing question (#887), above everything else; mounted below, disposed in the cleanup
   const askBox = h("div", { class: "today-ask-slot" });
-  const box = h("div", { class: "home" }, askBox, todayBox, states.alert, needsBox, since, problemsBox, states.note, metricsBox);
+  const box = h("div", { class: "home" }, askBox, todayBox, states.alert, needsBox, since, problemsBox, ciBox, versionBox, states.note, metricsBox);
+
+  /** Mounted only when a line changed, so an unchanged answer leaves the same nodes. */
+  function drawVersion() {
+    const model = versionModel(versionHealth, { failed: versionFailed });
+    const text = JSON.stringify(model);
+    if (text === versionDrawn) return;
+    versionDrawn = text;
+    mount(versionBox, versionView(model, { focus: "home" }));
+  }
+  drawVersion();
+
+  /** Reads every GitHub repository's CI state; the answer is drawn only when it changed. Never throws. */
+  async function loadCi() {
+    const number = ++ciAsked;
+    try {
+      const list = await a.allRepos();
+      const watched = (Array.isArray(list) ? list : []).filter((r) => r?.github && r.id);
+      const entries = await Promise.all(watched.map((repo) => Promise.resolve().then(() => a.repoCi(repo.id)).then((view) => ({ repo, view }), () => ({ repo, view: null }))));
+      if (gone || number < ciShown) return;
+      ciShown = number;
+      const model = ciModel(entries);
+      const text = JSON.stringify(model);
+      if (text === ciDrawn) return;
+      ciDrawn = text;
+      keepScroll(box, () => mount(ciBox, ciView(model, { focus: "home" })));
+    } catch {
+      // the marks of the last good answer stay
+    }
+  }
 
   /** Your turn without what #838 dropped. */
   const keep = (item) => !dropped.has(item.next?.runId);
@@ -162,11 +205,18 @@ export async function renderAdminHome(main, { a = api, since = null } = {}) {
   }).then((stop) => { stopTurn = stop; });
   poll = poller({
     load: async () => {
-      const [runs, queue, hl] = await Promise.all([
-        a.runs(),
-        a.queue(),
-        a.health().then((value) => ({ ok: true, value }), () => ({ ok: false })),
-      ]);
+      const number = ++healthAsked;
+      const asked = a.health().then((value) => ({ ok: true, value }), () => ({ ok: false }));
+      asked.then((answer) => {
+        // A failed runs request lets the next round start while this one is out: an older answer must not win.
+        if (gone || number < healthShown) return;
+        healthShown = number;
+        if (answer.ok) versionHealth = answer.value;
+        versionFailed = !answer.ok;
+        keepScroll(box, drawVersion);
+      }).catch((e) => console.error(e));
+      loadCi();
+      const [runs, queue, hl] = await Promise.all([a.runs(), a.queue(), asked]);
       return { runs: await withActive(a, runs, queue), pending: queue?.pending, health: hl };
     },
     draw: ({ runs, pending, health: hl }) => {

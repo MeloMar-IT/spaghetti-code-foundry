@@ -84,7 +84,8 @@ describe("a comment read that does not work changes nothing", () => {
       const w = watcher();
       await w.tick();
       expect(submit).toHaveBeenCalledTimes(1);
-      expect(log()).toContain(`--add-label ${WORKING}`);
+      expect(log()).toContain(`--add-label factory:waiting`);
+      expect(log()).not.toContain(`--add-label ${WORKING}`);
       expect(lastQuiet()).toEqual([]);
       expect(hold4(w)?.byLabel).toBeUndefined();
     });
@@ -107,7 +108,8 @@ describe("a comment read that does not work changes nothing", () => {
       plant("stopped"); issues([4, [TRIGGER, ASKS]]); comments(question, answer);
       const w = locked();
       await w.tick();
-      expect(log()).toContain(`--add-label ${WORKING}`);
+      expect(log()).toContain(`--add-label factory:waiting`);
+      expect(log()).not.toContain(`--add-label ${WORKING}`);
       expect(hold4(w)?.next.kind).toBe("one_at_a_time");
     });
     it("stopped run, failed read: the run's own hold", async () => {
@@ -123,7 +125,8 @@ describe("a comment read that does not work changes nothing", () => {
       plant("waiting"); issues([4, [TRIGGER, WAITING]]); comments(request, approve);
       const w = locked();
       await w.tick();
-      expect(log()).toContain(`--add-label ${WORKING}`);
+      expect(log()).toContain(`--add-label factory:waiting`);
+      expect(log()).not.toContain(`--add-label ${WORKING}`);
     });
     it("waiting run, failed read: the approval hold", async () => {
       plant("waiting"); issues([4, [TRIGGER, WAITING]]); comments(request, approve);
@@ -233,7 +236,8 @@ describe("a comment read that does not work changes nothing", () => {
       expect(submit).toHaveBeenCalledWith(expect.objectContaining({ kind: "run" }), expect.anything());
       expect(hold4(w)).toMatchObject({ next: { kind: "dependency", runId: "r1" } });
       expect(w.status.holds?.find((h) => h.issue === 5)).toBeUndefined();
-      expect(log()).toContain(`--add-label ${WORKING}`);
+      expect(log()).toContain(`--add-label factory:waiting`);
+      expect(log()).not.toContain(`--add-label ${WORKING}`);
       issues([4, [TRIGGER, WORKING], DEP], [7, [], undefined, "CLOSED"]);
       await w.tick();
       expect(resumed()).toBe(1);
@@ -297,7 +301,8 @@ describe("a comment read that does not work changes nothing", () => {
       await w.tick();
       expect(submit).not.toHaveBeenCalled();
       expect(hold4(w)?.next.kind).toBe("dependency");
-      expect(log()).toContain(`--add-label ${WORKING}`);
+      expect(log()).toContain(`--add-label factory:waiting`);
+      expect(log()).not.toContain(`--add-label ${WORKING}`);
     });
 
     it("the done label counts as done only with a develop branch", async () => {
@@ -338,7 +343,7 @@ describe("a comment read that does not work changes nothing", () => {
         expect(log()).not.toContain("issue edit 4");
         expect(log()).not.toContain("comment on #4");
       };
-      it("working label, answered: nothing is resumed", async () => { await given([TRIGGER, WORKING]); });
+      it("working label, answered: nothing is resumed", async () => { await given([TRIGGER, "factory:waiting"]); });
       it("needs-info label, answered: nothing is relabelled or resumed", async () => { await given([TRIGGER, ASKS]); });
     });
   });
@@ -350,7 +355,7 @@ describe("a comment read that does not work changes nothing", () => {
     beforeEach(() => { process.env.FAKE_GH_LABEL_FILTER = "1"; });
 
     it.each([true, false])("wait_for_dependencies %s: a marked open dependency holds the run", async (on) => {
-      limit(); issues([4, [TRIGGER, WORKING], MARKED], [7, []]);
+      limit(); issues([4, [TRIGGER, "factory:waiting"], MARKED], [7, []]);
       const w = watcher({ wait_for_dependencies: on });
       await w.tick();
       expect(submit).not.toHaveBeenCalled();

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { REMARK_FIELDS } from "./draft-check.js";
+import { markRefusedLines } from "../stories/refused-lines.js";
 import { RefinementError } from "./errors.js";
 import { ImpactSchema } from "./draft-impact.js";
 import { SPLIT_TEXT_MAX, SplitSchema, partOrderProblem } from "./draft-split.js";
@@ -590,5 +591,6 @@ export function preview(
     `### Depends on\n${deps.length ? deps.join("\n") : "None (can be built on its own)."}`,
     ...(accepted.length ? [["### Accepted anyway", ...accepted.map((a) => `- ${a.text}: ${oneLine(a.reason)}`)].join("\n")] : []),
   ];
-  return { title: d.title?.text ?? "", body: blocks.join("\n\n") };
+  // A criterion that asks for a refused action (busy loops, `stress`, …) is marked for a person (#1087); the coding agent does not try it.
+  return { title: d.title?.text ?? "", body: markRefusedLines(blocks.join("\n\n")).text };
 }

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Config } from "../config.js";
 import { stepFinishedEvent } from "../usage/events.js";
@@ -13,7 +13,7 @@ import { runAgentStep } from "../agents/run.js";
 import type { Target } from "../agents/targets.js";
 import type { ProcessMeter } from "../steps/process.js";
 import { runShell } from "../steps/shell.js";
-import { developLoopRepair, hotfixMergeRepair, recordRepair, repairRecorded, testValuesRepair } from "../monitor/repair-log.js";
+import { conflictTreeRepair, developLoopRepair, hotfixMergeRepair, recordRepair, releaseHeldRepairs, repairRecorded, testValuesRepair } from "../monitor/repair-log.js";
 import { isRefinementRun } from "../auth/run-owner.js";
 import { KEY_UNREADABLE } from "../auth/repos.js";
 import { DEPLOY_KEY_NO_GH, KEY_NOT_READY, KEY_REFUSED_RUN, APP_REFUSED_RUN, APP_TOKEN_EXPIRED, SIGN_IN_NOT_REMOVED, TOKEN_REFUSED_REASON, TOKEN_REFUSED_RUN, grantPush, keyRefusedScan, pushAllowEnv, stepMaxOutput, tokenRefusedScan } from "./guards.js";
@@ -37,6 +37,7 @@ import { shortEnv,shortEnvRun } from "./short-env.js";
 import { shellImage, shellSandboxed, stepAfterPaths } from "./step-facts.js";
 import { DRIVER_LOST } from "./run-driver.js";
 import { redBaseEnv } from "../red-base.js";
+import { closeHomeWatch } from "../test-home.js";
 import type { RunSummary, StepRecord } from "./state.js";
 import { GitIdentitySchema, RepositorySchema, type Actor, type StepIdentity } from "../evidence/identity.js";
 import { emitLiveTelemetry, telemetryEnabled } from "../telemetry/telemetry.js";
@@ -148,7 +149,7 @@ export interface ApprovalDecision {
   note?: string;
 }
 
-export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode" | "sessionId" | "codexHome" | "costUsd" | "agent" | "tokens" | "limited" | "denied" | "unreachable" | "retried" | "tools" | "contextTokens" | "skills" | "skillCatalogue" | "held" | "slotWaitMs" | "envFailed"> & {
+export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode" | "sessionId" | "codexHome" | "costUsd" | "agent" | "tokens" | "limited" | "denied" | "unreachable" | "retried" | "tools" | "contextTokens" | "skills" | "skillCatalogue" | "held" | "slotWaitMs" | "pausedMs" | "envFailed"> & {
   /** A shell step printed more than it kept. Not stored in the record: it shows as the `oversize` signal of its label. */
   oversize?: boolean;
   /** A step with `allow_commands` needed a command that was refused (the command): the loop stops the run there. Not stored. */
@@ -205,7 +206,8 @@ export function stepEnv(scope: Scope, engine: StepEnvEngine, step?: Pick<Step, "
   // A story handed to the planner for timing out must reach a person with its questions: the Foundry does not decide them itself.
   if (scope.ctx.steps.implement?.too_big) env.FACTORY_DECIDE_TECHNICAL = "0";
   // A base branch known to be red: the baseline step stops at once (the sandbox hides the data folder, so the facts come by env).
-  if (step?.id === "baseline_tests" && engine.summary) Object.assign(env, redBaseEnv(engine.runsDir ?? dirname(engine.summary.runDir), scope.ctx.vars));
+  // The release gate of release-daily gets the same record, to hold the release while develop's tests are red.
+  if ((step?.id === "baseline_tests" || step?.id === "release_gate") && engine.summary) Object.assign(env, redBaseEnv(engine.runsDir ?? dirname(engine.summary.runDir), scope.ctx.vars));
   const scrubbed = boundEnv(env, { stepTypes: stepTypesOf(scope.flow), patterns: engine.config.help.sensitive_patterns });
   // The trusted public key comes only from the engine, never from the server's own environment: a missing value is blank.
   const keyEnv = { FACTORY_DELIVERY_PUBLIC_KEY: "", ...deliveryKeyEnv((engine.deliverySettings ?? (() => engine.config?.delivery))(), process.env.FACTORY_HOME ?? FACTORY_HOME) };
@@ -276,10 +278,13 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
     } catch (e) {
       engine.log(`  release commit claim failed: ${(e as Error).message}`);
     }
+    for (const held of releaseHeldRepairs({ stepId: step.id, output: res.output ?? "", vars: scope.ctx.vars })) recordRepair(held);
     const merge = hotfixMergeRepair({ hotfix: engine.hotfix, stepId: step.id, ok: res.ok, output: res.output ?? "", runId: engine.summary.runId, visit, at: rec.startedAt, vars: scope.ctx.vars });
     if (merge) recordRepair(merge);
     const faked = testValuesRepair({ stepId: step.id, ok: res.ok, output: res.output ?? "", history: engine.summary.history.slice(0, historyIndex), runDir: engine.summary.runDir, runId: engine.summary.runId, vars: scope.ctx.vars });
     if (faked) recordRepair(faked);
+    const tree = conflictTreeRepair({ stepId: step.id, ok: res.ok, output: res.output ?? "", runId: engine.summary.runId, visit, at: rec.startedAt, vars: scope.ctx.vars });
+    if (tree) recordRepair(tree);
     const loop = developLoopRepair({ stepId: step.id, ok: res.ok, output: res.output ?? "", runId: engine.summary.runId, visit, at: rec.startedAt, vars: scope.ctx.vars });
     if (loop) {
       recordRepair(loop);
@@ -629,6 +634,16 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       } catch (e) {
         thrown = e;
       } finally {
+        // a step that was killed left its home folder check open: it is closed before the step's end is recorded
+        const unfinished = closeHomeWatch(runDir);
+        if (unfinished) {
+          try {
+            appendFileSync(logFile, `\n${unfinished}\n`);
+          } catch {
+            /* the live log still has the line */
+          }
+          engine.log(`    · ${unfinished}`);
+        }
         if (egress) {
           const refusedHosts = egress.refused();
           await egress.close();
@@ -656,12 +671,12 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
         const expired = appExpires !== undefined && Date.now() >= appExpires;
         const reason = keyAccess ? KEY_REFUSED_RUN : access?.kind === "app" ? (expired ? APP_TOKEN_EXPIRED : APP_REFUSED_RUN) : refinement ? TOKEN_REFUSED_REASON : TOKEN_REFUSED_RUN;
         engine.accessFailed = true;
-        return { ok: false, output: r.output, error: reason, exitCode: r.exitCode, ...(r.truncated ? { oversize: true } : {}), ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}) };
+        return { ok: false, output: r.output, error: reason, exitCode: r.exitCode, ...(r.truncated ? { oversize: true } : {}), ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}), ...(r.pausedMs ? { pausedMs: r.pausedMs } : {}) };
       }
       const spent = shellStepCost(r.output);
       // only a command that ended with a failure code: a time limit or a cancel keeps its own reason
       const noEnv = !r.ok && r.error?.startsWith("exit code") ? readEnvStop(envStop) : undefined;
-      return { ok: r.ok, output: r.output, ...(noEnv ? { envFailed: true } : {}), error: noEnv ?? r.error,exitCode: r.exitCode, ...(spent > 0 ? { costUsd: spent } : {}), ...(r.truncated ? { oversize: true } : {}), ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}) };
+      return { ok: r.ok, output: r.output, ...(noEnv ? { envFailed: true } : {}), error: noEnv ?? r.error,exitCode: r.exitCode, ...(spent > 0 ? { costUsd: spent } : {}), ...(r.truncated ? { oversize: true } : {}), ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}), ...(r.pausedMs ? { pausedMs: r.pausedMs } : {}) };
     }
 
     case "parallel": {

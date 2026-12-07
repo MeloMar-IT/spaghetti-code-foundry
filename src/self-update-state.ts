@@ -4,8 +4,10 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { FACTORY_HOME } from "./flow/load.js";
+import { tagOfCommit } from "./release/commit-tag.js";
 import { acquireLock, releaseLock } from "./home-migrate.js";
 import { claimStart, clearClaims, releaseClaim } from "./self-update-claim.js";
+import { scheduleLater } from "./self-update-later.js";
 import { markFinder } from "./self-update-tests.js";
 import { descendants, processTable, signalRows, type ProcRow } from "./steps/proc-tree.js";
 import { readSlotWaits, slotClock, slotWaitLimitMs } from "./steps/slot-waits.js";
@@ -42,7 +44,10 @@ const StateSchema = z.object({
    * A staging step failed; the same commit is tried again after a wait. No `stage`: the tests failed.
    * `mixed`: at least one try of this commit failed before the tests (no key: none did).
    */
-  retry: z.object({ commit: Sha, tries: z.number().int().min(1), at: z.string(), stage: z.enum(RETRY_STAGES).optional(), mixed: z.boolean().optional() }).optional(),
+  retry: z.object({ commit: Sha, tries: z.number().int().min(1), at: z.string(), stage: z.enum(RETRY_STAGES).optional(), mixed: z.boolean().optional(),
+    /** What each try ended in (at most TEST_TRIES): tells a busy machine from a real failure. Absent in older records. */
+    history: z.array(z.object({ stage: z.enum(RETRY_STAGES), tests: z.array(z.string().max(300)).max(20).optional(), timedOut: z.literal(true).optional() })).max(TEST_TRIES).optional(),
+  }).optional(),
   failed: z
     .object({
       commit: Sha, stage: z.enum(STAGES), back: Sha.optional(), backOk: z.boolean().optional(), lines: z.array(z.string().max(300)).max(5).optional(), at: z.string(),
@@ -52,8 +57,13 @@ const StateSchema = z.object({
       // `mixed`: the last try failed in the tests, an earlier one before them. `setup`: the last try failed at set-up (`stage` is then
       // "install", so that an older supervisor can still read the record). No key: not the case.
       mixed: z.boolean().optional(), setup: z.boolean().optional(),
+      /** The failure looked like a busy machine (#1015): it may be tried again by itself, see `later`. */
+      load: z.literal(true).optional(),
     })
     .optional(),
+  /** The automatic second chance of `failed.commit`: when it is tried again, and how often it was. Absent: no automatic retry. */
+  // `trying`: an automatic try was admitted and is not finished; it is checked again (calm, limit) before each try, also after a restart
+  later: z.object({ commit: Sha, since: z.string(), rounds: z.number().int().min(0), nextAt: z.string().optional(), trying: z.literal(true).optional() }).optional(),
   /** `scf update retry` cleared a failed start or apply of this commit: only a supervisor that can guard it again may install it. */
   needsSupervisor: Sha.optional(),
   updated: z.object({ from: Sha, to: Sha, at: z.string() }).optional(),
@@ -167,18 +177,25 @@ export const isClean = async (dir: string): Promise<boolean> => {
   return r.ok && r.out === "";
 };
 
-/** The commit and date of the checkout the Foundry runs from; undefined when `dir` is not the top of a git checkout. */
-export function readVersion(dir: string): { commit: string; date: string } | undefined {
+/** The commit and date of the checkout the Foundry runs from, and its tag when the commit has one (read locally); undefined when `dir` is not the top of a git checkout. */
+export function readVersion(dir: string): { commit: string; date: string; tag?: string } | undefined {
   try {
     const run = (args: string[]) => execFileSync("git", args, { cwd: dir, env: GIT_ENV, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 15_000 }).trim();
     if (realpathSync(run(["rev-parse", "--show-toplevel"])) !== realpathSync(dir)) return undefined;
     const commit = run(["rev-parse", "HEAD"]);
     if (!/^[0-9a-f]{40}$/.test(commit)) return undefined;
-    return { commit, date: run(["log", "-1", "--format=%cI", "HEAD"]) };
+    const tag = tagOfCommit(dir, commit, GIT_ENV);
+    return { commit, date: run(["log", "-1", "--format=%cI", "HEAD"]), ...(tag ? { tag } : {}) };
   } catch {
     return undefined;
   }
 }
+
+/** The commit date of `commit`; undefined when the commit is not here. */
+export const commitDate = async (dir: string, commit: string): Promise<string | undefined> => {
+  const r = await git(dir, ["log", "-1", "--format=%cI", commit, "--"]);
+  return r.ok && r.out ? r.out : undefined;
+};
 
 // ---- steps ----
 
@@ -260,8 +277,8 @@ export interface StepResult {
   waitedMs?: number;
 }
 
-/** Runs a step in its own process group. Never throws. `output` is the tail of stdout and stderr. */
-export function runStep(step: UpdateStep, cwd: string): Promise<StepResult> {
+/** Runs a step in its own process group. Never throws. `output` is the tail of stdout and stderr. `onOutput` watches stdout only. */
+export function runStep(step: UpdateStep, cwd: string, o: { onOutput?: (text: string) => void } = {}): Promise<StepResult> {
   return new Promise((done) => {
     const mark = killed;
     const spawnedAt = Date.now();
@@ -282,6 +299,13 @@ export function runStep(step: UpdateStep, cwd: string): Promise<StepResult> {
     }
     running.add(child);
     const take = (b: Buffer) => { output = (output + b.toString()).slice(-20_000); };
+    const watch = (text: string) => {
+      try {
+        o.onOutput?.(text);
+      } catch {
+        // a watcher that fails must not change the step
+      }
+    };
     const own = step.timeoutMs ?? 10 * MIN;
     const finder = step.startMark ? markFinder(step.startMark) : undefined;
     // The time limit counts working time: the time test-slot paused the step is left out (its pause records in the run's folder).
@@ -305,7 +329,10 @@ export function runStep(step: UpdateStep, cwd: string): Promise<StepResult> {
     if (finder) {
       child.stdout?.on("data", (b: Buffer) => {
         const text = finder.push(b.toString());
-        if (text) output = (output + text).slice(-20_000);
+        if (text) {
+          output = (output + text).slice(-20_000);
+          watch(text);
+        }
         if (markedAt === undefined && finder.found()) {
           markedAt = Date.now();
           clearTimeout(timer);
@@ -313,7 +340,10 @@ export function runStep(step: UpdateStep, cwd: string): Promise<StepResult> {
         }
       });
     } else {
-      child.stdout?.on("data", take);
+      child.stdout?.on("data", (b: Buffer) => {
+        take(b);
+        if (o.onOutput) watch(b.toString());
+      });
     }
     child.stderr?.on("data", take);
     const end = (ok: boolean, extra = "", code?: number | null) => {
@@ -436,10 +466,14 @@ export async function rollBack(o: RollBackOptions): Promise<boolean> {
         if (!(startTries !== undefined && startTries < START_TRIES && backOk && s.tested?.commit === to)) s.tested = undefined;
         s.pending = undefined;
         if (s.updated?.to === to) s.updated = undefined;
+        // only a start that ran out of time looks like load; a first failed start leaves the schedule as it is
+        const load = stage === "start" && o.why === "timeout";
+        if (stage !== "start" || (startTries ?? 0) >= START_TRIES) s.later = scheduleLater(s.later, to, load, Date.now());
         s.failed = {
           commit: to,
           stage,
           ...(startTries !== undefined ? { startTries } : {}),
+          ...(load ? { load: true as const } : {}),
           back: from,
           backOk,
           ...(o.lines?.length ? { lines: o.lines.slice(0, 5) } : {}),
@@ -561,6 +595,7 @@ export async function confirmStart(url: string, o: ConfirmOptions): Promise<bool
           }
           s.pending = undefined;
           s.failed = undefined;
+          s.later = undefined;
           s.tested = undefined;
           if (s.needsSupervisor === p.to) s.needsSupervisor = undefined;
           s.updated = { from: p.from, to: p.to, at: new Date().toISOString() };

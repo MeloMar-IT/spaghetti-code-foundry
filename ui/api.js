@@ -281,6 +281,8 @@ export const api = {
   next: () => req("GET", "/api/next"),
   health: () => req("GET", "/api/health"),
   governor: () => req("GET", "/api/governor"),
+  reliability: () => req("GET", "/api/reliability"),
+  budgetOverride: (repo, hours) => req("POST", "/api/reliability/override", { repo, hours }),
   yourTurn: () => req("GET", "/api/your-turn"),
   since: (from) => req("GET", `/api/since?since=${enc(from)}`),
   dismissTurn: (key) => req("POST", "/api/your-turn/dismiss", { key }),
