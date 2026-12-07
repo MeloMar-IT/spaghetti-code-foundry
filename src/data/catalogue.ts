@@ -176,6 +176,7 @@ const HISTORY: CatalogueItem[] = [
   history("monitor-log*.jsonl", "the monitor's log", "findings", "at"),
   history("monitor-repairs*.jsonl", "automatic repairs", "findings", "at"),
   history("digest/*-*-*.md", "daily digests", "digests", "file-name"),
+  history("docs/postmortems/*-*-*.md", "postmortems of incidents", "findings", "file-name"),
 ];
 
 const JOBS: CatalogueItem[] = [
@@ -274,7 +275,7 @@ export const CATALOGUE: readonly CatalogueItem[] = [...NAMED, ...NAMED.flatMap(t
 
 /** Folders that only hold items. */
 export const CONTAINERS: readonly string[] = [
-  "runs", "workspaces/*/runs", "runs-archive", "workspaces", "workspaces/*", "codex-logins", "onboarding", "usage", "telemetry", "digest",
+  "runs", "workspaces/*/runs", "runs-archive", "workspaces", "workspaces/*", "codex-logins", "onboarding", "usage", "telemetry", "digest", "docs", "docs/postmortems",
 ];
 
 /** The patterns of an item: one of scope `workspace` is also in every workspace folder. */

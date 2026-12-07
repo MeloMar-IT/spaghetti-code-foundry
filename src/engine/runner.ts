@@ -41,7 +41,7 @@ import { testedDir } from "../self-update-tests.js";
 import { finalReleaseState, hotfixState, identityEnv, SKILL_WRITE_FLOW, skillPublishState, protectedBranchEnv, selfEnv, SIGN_IN_NOT_REMOVED, TOOLS_DIR } from "./guards.js";
 import { heldWorkspace, stepIsolated, userAccount, workspaceRefused } from "./isolation.js";
 import { readPlainFile, runSandbox } from "./os-sandbox.js";
-import { localRepoEnv, ownerReposEnv, removeSignInDir } from "./repo-access.js";
+import { githubReleaseTagEnv, localRepoEnv, ownerReposEnv, removeSignInDir } from "./repo-access.js";
 import { lockRoot, markRunning, RESTART_INTERRUPT, RESTART_INTERRUPTED, saveResumedRun, sweepRunning, unmarkRunning } from "./running.js";
 import { DRIVER_LOST, takeRunDriver, type RunDriver } from "./run-driver.js";
 import { isStoryRun,markRetryStart, pendingRetry, retryEntry, splitAnswered, timeLimitAction, timeLimitHandover, timeLimitReason, timeLimitsUsed } from "./auto-retry.js";
@@ -72,6 +72,7 @@ import { snapshotToolProfile } from "../tool-profile/session.js";
 import { configureTelemetry } from "../telemetry/telemetry.js";
 import { emitRunMeasured } from "../monitor/measures.js";
 import { runEndEvents, runStartedEvent } from "../usage/events.js";
+import { contractsEnv } from "../contracts/config.js";
 import { emitUsage } from "../usage/hub.js";
 import { knownWorkspace, workspaceForJob, workspaceSlotEnv } from "../workspaces/index.js";
 import { DEFAULT_WORKSPACE, validWorkspaceId } from "../workspaces/list.js";
@@ -538,11 +539,13 @@ async function drive(
       FACTORY_BRANCH: summary.branch ?? "",
       FACTORY_LEARNINGS_FILE: lf,
       FACTORY_TOOLS: TOOLS_DIR,
+      ...contractsEnv(config.contracts.enabled),
       FACTORY_TESTED_DIR: testedDir(), // where release-daily records a passed check for the self-update
       ...(validWorkspaceId(summary.workspace) && summary.workspace !== DEFAULT_WORKSPACE ? { FACTORY_LOCK_DIR: lockRoot(summary.workspace), SCF_LOCK_DIR: lockRoot(summary.workspace) } : {}),
       FACTORY_BASE_SHA: summary.baseSha ?? "",
       FACTORY_DECIDE_TECHNICAL: decideTechnicalEnv(summary.vars.github_repo),
       ...localRepoEnv(summary.vars.github_repo),
+      ...githubReleaseTagEnv(summary.vars.github_repo, summary.owner),
       // the GitHub names of the owner's repositories, which a wait may name as owner/name#N (names only, no credential)
       ...ownerReposEnv(summary.owner),
       // the run's watcher answers questions itself (auto_defaults): question comments say that nothing is needed

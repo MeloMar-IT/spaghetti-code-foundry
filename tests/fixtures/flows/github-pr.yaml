@@ -160,7 +160,8 @@ steps:
         node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1
         # Says what the tests change on this computer (Keychain, home folder); never changes the result.
         node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
-        FACTORY_TEST_SLOT_KIND=full FACTORY_VAR_TEST_SLOTS=0 FACTORY_TEST_NICE=0 node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        # test-lanes runs the command as test-env silence + test-slot do; with test sizes known, large files get a lane of their own.
+        FACTORY_TEST_SLOT_KIND=full FACTORY_VAR_TEST_SLOTS=0 FACTORY_TEST_NICE=0 node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" >"{{run.dir}}/tests.log" 2>&1; code=$?
         cat "{{run.dir}}/tests.log"
         # Keeps the time of each test file in test-times.json; never changes the result.
         node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true

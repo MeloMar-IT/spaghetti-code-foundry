@@ -297,6 +297,15 @@ describe("Your turn runs", () => {
     expect(items(stub({ config: c, runs: [r], tracked: [tracked(c, 0, [failed], [{ issue: 7, title: "T7", runId: "r1" }])] }))).toHaveLength(1);
   });
 
+  it("drops a cached failure hold of a run that has since succeeded", () => {
+    const c = cfg([issuesWatcher]);
+    const r = run("r1", { status: "succeeded", vars: { github_repo: "acme/app", issue: "7" }, source: "watcher a issue #7" });
+    const failed = hold(nextStep("failed", { repo: "acme/app", issue: 7, title: "T7", runId: "r1" }, { watched: true, reason: "boom" }));
+    const ctx = stub({ config: c, runs: [r], tracked: [tracked(c, 0, [failed], [{ issue: 7, title: "T7", runId: "r1" }])] });
+    expect(items(ctx).filter((i) => i.next.kind === "failed")).toEqual([]);
+    expect(turnFor(ctx, NOW).data.count).toBe(0);
+  });
+
   it("does not list a cancelled run", () => {
     expect(ids([run("c", { status: "cancelled", source: "ui" })])).toEqual([]);
   });

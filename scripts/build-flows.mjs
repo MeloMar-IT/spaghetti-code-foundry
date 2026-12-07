@@ -22,7 +22,7 @@ const swap = (text, from, to) => {
 };
 // How every test step runs the tests: in a test slot, under the silence watchdog (tools/test-env silence).
 // test-slot records the run for the run page: "full" for the whole suite (`$suite`, when the step set it), "below" for less.
-const RUN_TESTS = 'FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?';
+const RUN_TESTS = 'FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?';
 
 // A step that takes an earlier pass records that too (see TEST_RUNS_FILE in src/steps/slot-waits.ts).
 const MARK_REUSED = '[ -z "$FACTORY_TEST_SLOT_WAIT_DIR" ] || { echo reused >> "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs"; } 2>/dev/null || true';
@@ -56,6 +56,11 @@ const VAR_INFO = {
   test_slots: { label: "Parallel test runs", help: "How many test runs may run at the same time on this machine.", kind: "number", min: 0 },
   test_activity: { label: "Test activity", help: "Let Node and pytest tests record which test files start processes, run git or open a port, so those files get a bigger test size.", kind: "yes_no" },
   test_sizes: { label: "Test sizes", help: "Give each test file a size (small, medium or large) after the tests: from a test-size marker in the file, the test size rules, or its earlier times.", kind: "yes_no" },
+  test_lanes: { label: "Test lanes", help: "With test sizes on, a full test run runs its large test files in a lane of their own after the other files. The other files take no machine test slot. no: one run of the whole suite, as before.", kind: "yes_no" },
+  large_test_slots: { label: "Large test runs at once", help: "How many large-test lanes may run at the same time on this machine. 0 = no limit.", kind: "number", min: 0 },
+  test_limit_small_sec: { label: "Time limit per small test file (seconds)", help: "Seconds allowed per small test file. A lane's time limit is the sum over its files, and the whole lane is stopped at that sum (one slow file can use the time of the others). 0 = no limit.", kind: "number", min: 0, max: 86400 },
+  test_limit_medium_sec: { label: "Time limit per medium test file (seconds)", help: "Seconds allowed per medium test file. A lane's time limit is the sum over its files, and the whole lane is stopped at that sum. 0 = no limit.", kind: "number", min: 0, max: 86400 },
+  test_limit_large_sec: { label: "Time limit per large test file (seconds)", help: "Seconds allowed per large test file. A lane's time limit is the sum over its files, and the whole lane is stopped at that sum. 0 = no limit.", kind: "number", min: 0, max: 86400 },
   test_size_rules: { label: "Test size rules", help: "One rule per line: a glob and a size, for example tests/e2e/** large. A marker in the file wins over a rule.", kind: "list", separator: "line" },
   verify_timeout_min: { label: "Check time limit (minutes)", help: "How long the full tests and build of the daily check may work, in minutes. The wait for a test slot does not count. At the limit they are stopped and the pull request stays a draft. 1 to 720.", kind: "number", min: 1, max: 720 },
   reuse_test_results: { label: "Reuse test results", help: "Skip a test run when the same code was already tested.", kind: "yes_no" },
@@ -100,7 +105,7 @@ const RETIRED = new Set(["chore", "ci-fix", "github-auto", "github-issue", "gith
 
 // Steps of the code flows that may run image tools and the repository's own build and test scripts (allow_commands),
 // and that say so when a refused command stops them (the engine then stops the run once and names the command).
-const ALLOW_COMMAND_STEPS = new Set(["implement", "fix_guard", "fix_tests", "fix_tests_1", "fix_tests_2", "fix_fixed_tests", "address_review_1", "address_review_2", "resolve_conflicts", "resolve_back", "fix_develop", "fix_back"]);
+const ALLOW_COMMAND_STEPS = new Set(["implement", "fix_guard", "fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_3", "fix_chain", "address_reliability", "fix_fixed_tests", "address_review_1", "address_review_2", "resolve_conflicts", "resolve_back", "fix_develop", "fix_back"]);
 // The allow_commands sets of those steps. The block "What the coding agents may run" names the same sets.
 const CODE_STEP_SETS = ["images", "project_scripts", "read_only"];
 const ALLOW_COMMAND_FLOWS =new Set(["issue-gitflow", "issue-code-daily"]);
@@ -452,6 +457,13 @@ function agentRules() {
 const AGENT_RULES = agentRules();
 const RUN_HINT = "You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}";
 // The push scan stops a run on values shaped like secrets, also in tests: no coder prompt asks for them.
+// The risky-area check (#1034): the reliability review reads the checklist text when the flows are generated.
+const RELIABILITY_CHECKS = readFileSync(join(root, "skills", "reliability-checklist", "REVIEW.md"), "utf8").trim();
+if (RELIABILITY_CHECKS.includes("{{")) throw new Error("build-flows: skills/reliability-checklist/REVIEW.md must not contain {{");
+const RISKY_RULE = "Never remove an area, a path or a chain test from `risky_paths` in `.claude-factory/config.yaml`, and never delete, disable, skip, rename or weaken a chain test. The risky check also reads the config at the story's base, so removing one never makes it pass.";
+// A blocking finding: a line that starts (after spaces, a list marker or **) with [high] or [medium].
+const BLOCKING_FINDING = "^\\s*(?:[-*]\\s+|\\d+[.)]\\s+)?(?:\\*\\*)?\\[(?:[Hh][Ii][Gg][Hh]|[Mm][Ee][Dd][Ii][Uu][Mm])\\]";
+
 const FIXTURE_RULE = "Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.";
 // Lessons from this repository's own test suite (#979, #981, #982, #985, #923), for fix agents in every repository.
 const TEST_RULES = [
@@ -503,6 +515,8 @@ const FRESH_PLAN = [
   'fresh "$FACTORY_RAN_REVISE_GATE" || FACTORY_OUT_REVISE_GATE=""',
   'fresh "$FACTORY_RAN_REVISE_PLAN" || FACTORY_OUT_REVISE_PLAN=""',
   'fresh "$FACTORY_RAN_FORCE_SPLIT" || FACTORY_OUT_FORCE_SPLIT=""',
+  "# A rewritten split counts only when it is newer than the answer it rewrote (the forced split, the revision, the draft).",
+  'fresh "$FACTORY_RAN_SPLIT_REWRITE" && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_FORCE_SPLIT:-0}" ] && [ "$FACTORY_RAN_SPLIT_REWRITE" -gt "${FACTORY_RAN_REVISE_PLAN:-0}" ] || FACTORY_OUT_SPLIT_REWRITE=""',
   'fresh "$FACTORY_RAN_WAIT_FOR_STORY" || FACTORY_OUT_WAIT_FOR_STORY=""',
 ].join("\n");
 const WAITS_FOR_LINES = [
@@ -516,8 +530,8 @@ const WAITS_FOR_LINES = [
 ];
 // The plan text of this round:the revised plan when it finished as READY, else the first draft.
 const PLAN_OUT = '"${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}"';
-// The answer that carries a split: the forced split (size limit), else the revision, else the draft.
-const SPLIT_OUT = '"${FACTORY_OUT_FORCE_SPLIT:-${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}}"';
+// The answer that carries a split: the rewrite for refused checks (split_rewrite), else the forced split (size limit), else the revision, else the draft.
+const SPLIT_OUT = '"${FACTORY_OUT_SPLIT_REWRITE:-${FACTORY_OUT_FORCE_SPLIT:-${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}}}"';
 const PICK_PLAN = [
   FRESH_PLAN,
   'out="$FACTORY_OUT_PLAN"; notes=""',
@@ -742,7 +756,7 @@ const planPhase = (post, { risk = false, split = false, sized = false, reviseAbo
         "",
         "End with exactly one line: PLAN_STATUS: READY | NEEDS_INFO | NOT_CODE | TOO_BIG | WAITS_FOR",
       ].join("\n"),
-      routes: [{ if: "^PLAN_STATUS: READY\\s*$", goto: "plan_review" }, { if: "^PLAN_STATUS: WAITS_FOR\\s*$", goto: "wait_for_story" },...(split ? [{ if: "^PLAN_STATUS: TOO_BIG\\s*$", goto: "split_gate" }] : [])],
+      routes: [{ if: "^PLAN_STATUS: READY\\s*$", goto: "plan_review" }, { if: "^PLAN_STATUS: WAITS_FOR\\s*$", goto: "wait_for_story" },...(split ? [{ if: "^PLAN_STATUS: TOO_BIG\\s*$", goto: "split_check" }] : [])],
       on_success: "send_back",
     },
     {
@@ -835,7 +849,7 @@ const planPhase = (post, { risk = false, split = false, sized = false, reviseAbo
       // READY → post it; another status → send back; no status (cut off) or a failure → post the draft.
       routes: [
         { if: "^PLAN_STATUS: READY\\s*$", goto: post },
-        ...(split ? [{ if: "^PLAN_STATUS: TOO_BIG\\s*$", goto: "split_gate" }] : []),
+        ...(split ? [{ if: "^PLAN_STATUS: TOO_BIG\\s*$", goto: "split_check" }] : []),
         { if: "^PLAN_STATUS: WAITS_FOR\\s*$", goto: "wait_for_story" },
         { if: "^PLAN_STATUS: [A-Z_]+\\s*$", goto: "send_back" },
       ],
@@ -1252,6 +1266,122 @@ write("issue-plan", {
       on_success: id,
     },
   ];
+  // After the code reviews, before docs: a story that touches a risky area needs proof from its chain tests, then a Codex
+  // reliability review. The engine applies `routes` only to steps that succeed, so the wrapper turns the tool's exit
+  // codes (1 = missing, 3 = cannot-check) into a pass or a failure of the step.
+  const riskySteps = () => {
+    const [runTests3, fixTests3] = tests("run_tests_3", "fix_tests_3", "risky_check");
+    return [
+      {
+        id: "risky_check",
+        type: "shell",
+        // The tool's largest deadline is 7200 s (FACTORY_RISKY_CHECK_SEC), plus its kill margins.
+        timeout_sec: 7500,
+        max_visits: 3,
+        description: "Risky areas: runs the chain tests of the areas the story touches and keeps proof (RISKY: none, ok or missing); no verdict fails the run",
+        run: [
+          'cmd="$FACTORY_VAR_TEST_CMD"',
+          'if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi',
+          'out="{{run.dir}}/risky-step.out"; rm -f "$out" "$out.code"',
+          '{ node "$FACTORY_TOOLS/risky-check.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" 2>&1; echo "$?" > "$out.code"; } | tee "$out"',
+          'code=$(cat "$out.code" 2>/dev/null); last=$(grep \'^RISKY: \' "$out" 2>/dev/null | tail -1); rm -f "$out" "$out.code"',
+          'case "${code:-x}:$last" in',
+          '  "0:RISKY: none"|"0:RISKY: ok"|"1:RISKY: missing") exit 0 ;;',
+          '  "3:RISKY: cannot-check") echo "risky check: the chain tests could not be checked (no test slot, the deadline, or no proof) — the run stops here" ;;',
+          '  *) echo "risky check: the check gave no verdict (exit ${code:-unknown}) — the run stops here" ;;',
+          "esac",
+          "exit 1",
+        ].join("\n"),
+        routes: [{ if: "^RISKY: ok\\s*$", goto: "reliability_review" }, { if: "^RISKY: missing\\s*$", goto: "risky_round" }],
+        on_success: "docs",
+      },
+      {
+        id: "risky_round",
+        type: "shell",
+        jump_only: true,
+        max_visits: 2,
+        description: "At most two fix rounds for the chain tests and the reliability review together; a third fails the run",
+        run: [
+          'if [ "${FACTORY_RAN_RELIABILITY_REVIEW:-0}" -gt "${FACTORY_RAN_RISKY_CHECK:-0}" ]; then',
+          '  echo "fix round: the reliability review found problems"; echo "NEXT: address_reliability"',
+          "else",
+          '  echo "fix round: a chain test has no proof"; echo "NEXT: fix_chain"',
+          "fi",
+        ].join("\n"),
+        routes: [{ if: "^NEXT: fix_chain\\s*$", goto: "fix_chain" }],
+        on_success: "address_reliability",
+      },
+      {
+        id: "reliability_review",
+        type: "claude",
+        agent: "codex",
+        permission_mode: "dontAsk",
+        allowed_tools: ["Read", "Glob", "Grep"],
+        jump_only: true,
+        max_visits: 3,
+        prompt: [
+          "Reliability review. Another AI implemented the GitHub issue below; the change touches risky areas of this repository",
+          "(the risky check below names them and the chain tests that ran). Its changes are",
+          "uncommitted in this repository (run `git status` and `git diff HEAD`).",
+          "Review how the change behaves when things go wrong, with the checks below. Report only real problems, each with file,",
+          "line, problem and the fix. Start each problem with [high] (data loss, a wrong verdict, a hang, a crash), [medium] or [low].",
+          "",
+          RELIABILITY_CHECKS,
+          "",
+          "The risky check:",
+          "{{steps.risky_check.output}}",
+          "",
+          "{{steps.pull_ticket.output}}",
+          "",
+          "Write VERDICT: APPROVE only when you found no [high] or [medium] problem.",
+          "End with these two lines: SEVERITY: high | medium | low | none   (the most serious problem)",
+          "VERDICT: APPROVE   or   VERDICT: CHANGES",
+        ].join("\n"),
+        routes: [{ if: BLOCKING_FINDING, goto: "risky_round" }, { if: "^VERDICT: APPROVE\\s*$", goto: "docs" }],
+        on_success: "risky_round",
+      },
+      {
+        id: "fix_chain",
+        type: "claude",
+        resume: "implement",
+        jump_only: true,
+        max_visits: 2,
+        prompt: [
+          "The risky check below says that a chain test of a risky area this change touches has no proof from this run (it failed,",
+          "did not run, or does not exist). Fix the code so the chain tests pass; when a named chain test does not exist yet,",
+          "write it as a real test of the whole chain, not only of injected fakes.",
+          RISKY_RULE,
+          FIXTURE_RULE,
+          RUN_HINT,
+          "",
+          TEST_RULES,
+          "",
+          "{{steps.risky_check.output}}",
+        ].join("\n"),
+        on_success: "run_tests_3",
+      },
+      {
+        id: "address_reliability",
+        type: "claude",
+        resume: "implement",
+        jump_only: true,
+        max_visits: 2,
+        prompt: [
+          "A reliability review (Codex) of your change found the problems below. Fix every [high] and [medium] point; for a point",
+          "you disagree with, explain why in one line. Where a failure is covered only by fakes or not at all, add a test of the",
+          "real chain. Keep tests passing; don't write docs yet.",
+          RISKY_RULE,
+          "",
+          TEST_RULES,
+          "",
+          "{{steps.reliability_review.output}}",
+        ].join("\n"),
+        on_success: "run_tests_3",
+      },
+      { ...runTests3, jump_only: true, max_visits: 5 },
+      { ...fixTests3, prompt: `${fixTests3.prompt}\n\n${RISKY_RULE}` },
+    ];
+  };
   // Codex only reads, so a shell step measures the changed test files before each review. It never stops a story.
   const testBudget = (n) => ({
     id: `test_budget_${n}`,
@@ -1407,10 +1537,11 @@ write("issue-plan", {
       on_success: "guard",
     },
     ...tests("run_tests", "fix_tests"),
-    ...review(1, "docs"),
+    ...review(1, "risky_check"),
     ...tests("run_tests_1", "fix_tests_1"),
-    ...review(2, "docs"),
+    ...review(2, "risky_check"),
     ...tests("run_tests_2", "fix_tests_2"),
+    ...riskySteps(),
     {
       id: "docs",
       type: "claude",
@@ -1597,6 +1728,50 @@ write("issue-plan", {
   // itself when the split is low risk (or the owner already agreed), else after /approve.
   const splitSteps = [
     {
+      id: "split_check",
+      type: "shell",
+      jump_only: true,
+      description: "Look for lines of the split that ask for an action the coding agent is refused; send the split back once to be rewritten",
+      run: [
+        FRESH_PLAN,
+        `out=$(printf '%s\\n' ${SPLIT_OUT}| sed '/^SKILL_REQUEST:/d')`,
+        "# The text is read in Node only (tools/refused-lines); it never reaches a shell command.",
+        'printf \'%s\\n\' "$out" | node "$FACTORY_TOOLS/refused-lines" check',
+        'echo "=== THE SPLIT ==="; printf \'%s\\n\' "$out"',
+      ].join("\n"),
+      routes: [{ if: "^REFUSED: [1-9]", goto: "split_rewrite" }],
+      on_success: "split_gate",
+    },
+    {
+      id: "split_rewrite",
+      type: "claude",
+      model: "claude-opus-5-5",
+      effort: "medium",
+      jump_only: true,
+      max_visits: 1,
+      max_budget_usd: 2,
+      permission_mode: "dontAsk",
+      allowed_tools: ["Read", "Glob", "Grep"],
+      description: "Rewrite the lines of the split that ask for a refused action (once; a line that still matches gets the person mark)",
+      prompt: [
+        "Below is a split of an issue into parts. Some lines of its \"Acceptance criteria\", \"Done when\" or \"Tests\" ask for an action the coding agents are refused. The lines are listed first, each with the reason.",
+        "",
+        "{{steps.split_check.output}}",
+        "",
+        "Write the whole split again, in the same format, with the same parts, titles, order and DEPENDS_ON lines. Change only those lines: write a check the agents can run (see the rules below) that still shows the same thing. If a line cannot be checked that way, keep it as it is: the Foundry marks it for a person.",
+        "",
+        ...AGENT_RULES,
+        "",
+        ...SPLIT_FORMAT.map((l) => l.replace(/^  /, "")),
+        "",
+        "Do not write a SKILL_REQUEST line.",
+        "",
+        "End with exactly one line: PLAN_STATUS: TOO_BIG",
+      ].join("\n"),
+      on_success: "split_gate",
+      on_failure: "split_gate",
+    },
+    {
       id: "split_gate",
       type: "shell",
       repo_access: true,
@@ -1604,7 +1779,7 @@ write("issue-plan", {
       description: "Low-risk split of an issue without earlier splits (or already agreed): create the issues; otherwise ask the owner",
       run: [
         FRESH_PLAN,
-        `out=$(printf '%s\\n' ${SPLIT_OUT}| sed '/^SKILL_REQUEST:/d')`,
+        `out=$(printf '%s\\n' ${SPLIT_OUT}| sed '/^SKILL_REQUEST:/d' | node "$FACTORY_TOOLS/refused-lines" mark)`,
         'printf \'%s\\n\' "$out" | grep -q "^### ISSUE [0-9]" || { echo "SPLIT: none (no parts in the answer)"; exit 0; }',
         'risk=$(printf \'%s\\n\' "$out" | sed -n \'s/^SPLIT_RISK: *\\([0-9][0-9]*\\).*/\\1/p\' | tail -1); risk=${risk:-100}',
         'limit=${FACTORY_VAR_AUTO_SPLIT_MAX_RISK:-50}; agreed=""; forced=""',
@@ -1648,7 +1823,7 @@ write("issue-plan", {
         FRESH_PLAN,
         "# Only an approve_split after the last split_gate (and an approval, not a rejection) lets create-split split a family.",
         'if [ "${FACTORY_RAN_APPROVE_SPLIT:-0}" -gt "${FACTORY_RAN_SPLIT_GATE:-0}" ] && printf \'%s\\n\' "$FACTORY_OUT_APPROVE_SPLIT" | grep -q "^approved"; then export FACTORY_SPLIT_CONFIRMED=1; fi',
-        `printf '%s\\n' ${SPLIT_OUT} | sed '/^SKILL_REQUEST:/d' | "$FACTORY_TOOLS/create-split"`,
+        `printf '%s\\n' ${SPLIT_OUT} | sed '/^SKILL_REQUEST:/d' | node "$FACTORY_TOOLS/refused-lines" mark | "$FACTORY_TOOLS/create-split"`,
       ].join("\n"),
       on_success: "end",
     },
@@ -1717,7 +1892,9 @@ write("issue-plan", {
       "  → post the plan with its risk score ─┬─ risk > 75 or label Factory_review_plan → wait for /approve",
       "                                       │     (/reject + feedback → plans again)",
       "                                       └─ otherwise → code straight away",
-      "  → Sonnet codes → guard → tests ⟲ fix → 2 × (Codex review → fix → tests) → docs → guard",
+      "  → Sonnet codes → guard → tests ⟲ fix → 2 × (Codex review → fix → tests)",
+      "  → risky areas touched: chain tests (risky_check) → Codex reliability review ⟲ fix (2 rounds at most)",
+      "  → docs → guard",
       "  → commit \"Resolve #N\" → push → open/update the factory PR → report on the issue",
     ],
   }, {
@@ -1809,7 +1986,7 @@ write("issue-plan", {
       "Split this issue into smaller issues instead, each within the limit and buildable and testable on its",
       "own, in order. Use the plan you made (and the review notes, if any) for the parts.",
     ]),
-    routes: [{ if: "^PLAN_STATUS: TOO_BIG\\s*$", goto: "split_gate" }, { if: "^PLAN_STATUS: NEEDS_INFO\\s*$", goto: "send_back" }],
+    routes: [{ if: "^PLAN_STATUS: TOO_BIG\\s*$", goto: "split_check" }, { if: "^PLAN_STATUS: NEEDS_INFO\\s*$", goto: "send_back" }],
     on_success: "risk_gate", // it disagreed and kept the plan: continue with it
     on_failure: "risk_gate",
   };
@@ -1837,6 +2014,7 @@ write("issue-plan", {
       "  → Claude codes → guard → tests ⟲ fix (max 3)",
       "  → Codex review 1 → Claude fixes → tests ⟲ fix (max 3)",
       "  → Codex review 2 → Claude fixes → tests ⟲ fix (max 3)      (an APPROVE skips ahead)",
+      "  → risky areas touched: chain tests (risky_check) → Codex reliability review ⟲ fix (2 rounds at most)",
       "  → docs → guard (+ docs updated) → commit \"Resolve #N\" → push → report on the issue",
       "implement times out again after the retries → the planner splits it (split gate) or asks",
     ],
@@ -2211,6 +2389,47 @@ write("issue-plan", {
       '  if ! git cat-file -e "$FACTORY_SELF_SHA^{commit}" 2>/dev/null; then echo "FOUNDRY: unknown"',
       '  elif git merge-base --is-ancestor "$sha" "$FACTORY_SELF_SHA" 2>/dev/null; then echo "FOUNDRY: has the fix"; else echo "FOUNDRY: not yet"; fi; fi',
       'exit 0',
+    ].join("\n"),
+    on_success: "tag_hotfix",
+  };
+  // The fix commit on main gets a release tag (#1120). A tag is never moved or deleted on the remote; a refused tag is only
+  // reported (TAG_FAILED), so the run goes on to the report and the fix stays on main. The release watcher settles any commit
+  // that already has a matching tag before it makes one, so it does not tag this commit again.
+  const tagHotfix = {
+    id: "tag_hotfix",
+    type: "shell",
+    repo_access: true,
+    jump_only: true,
+    description: "Hotfix: give the fix on main a release tag (a tag is never moved); a refused tag is only reported",
+    run: [
+      'main="$FACTORY_VAR_MAIN_BRANCH"; rd="{{run.dir}}"; no() { echo "TAG_FAILED: $1"; exit 0; }',
+      'sha=$(cat "$rd/main-sha" 2>/dev/null); case "$sha" in ""|*[!0-9a-f]*) no "the fix commit on $main is not known in this run" ;; esac',
+      '# A local tag of an earlier visit that never reached the remote: drop it; the fetch brings it back only if it did reach it.',
+      'old=$(cat "$rd/main-tag" 2>/dev/null); case "$old" in ""|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*) ;; *) git update-ref -d "refs/tags/$old" >/dev/null 2>&1 ;; esac',
+      'n=0; while :; do n=$((n+1))',
+      '  git fetch -q --force --tags origin 2>/dev/null || no "cannot read the tags from GitHub"',
+      '  have=$(node "$FACTORY_TOOLS/release-tag" on "$sha") || no "could not look for a release tag (see above)"',
+      '  # Only a tag that is on the remote counts: a tag that exists only here proves nothing.',
+      '  for t in $have; do',
+      '    case "$t" in ""|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*) continue ;; esac',
+      '    if git ls-remote --exit-code --tags origin "refs/tags/$t" >/dev/null 2>&1; then echo "TAG: $t (already there)"; exit 0; fi',
+      '    git update-ref -d "refs/tags/$t" >/dev/null 2>&1',
+      '  done',
+      '  [ "$n" -le 5 ] || no "5 tag names were taken meanwhile"',
+      '  tag=$(node "$FACTORY_TOOLS/release-tag" next) && [ -n "$tag" ] || no "could not choose the name of the tag"',
+      '  printf \'%s\\n\' "$tag" > "$rd/main-tag.tmp" && mv -f "$rd/main-tag.tmp" "$rd/main-tag" || no "could not keep the name of the tag"',
+      '  git tag -a "$tag" -m "Release $tag" -m "Hotfix #$FACTORY_VAR_ISSUE, tagged by the Spaghetti Code Foundry." "$sha" || no "could not make the tag $tag"',
+      '  out=$(git push origin "refs/tags/$tag" 2>&1); code=$?; printf \'%s\\n\' "$out" | sed \'s/^/  /\'',
+      '  if [ "$code" -eq 0 ]; then echo "TAG: $tag"; exit 0; fi',
+      '  git update-ref -d "refs/tags/$tag" >/dev/null 2>&1',
+      '  if printf \'%s\\n\' "$out" | grep -q "remote rejected"; then :',
+      '  elif printf \'%s\\n\' "$out" | grep -q "\\[rejected\\]"; then echo "the tag $tag was taken meanwhile — trying the next name"; continue; fi',
+      '  # The reason: what the remote said (a hook or ruleset), else the line that names the refusal. No markup or mentions on the issue.',
+      '  why=$(printf \'%s\\n\' "$out" | sed -n \'s/^ *remote: *//p\' | grep -v "^ *$" | head -n 1)',
+      '  [ -n "$why" ] || why=$(printf \'%s\\n\' "$out" | grep -E "remote rejected|denied|error|fatal" | head -n 1)',
+      '  why=$(printf \'%s\' "$why" | tr -d \'`<>@\' | sed \'s/^ *//; s/ *$//\' | cut -c1-200)',
+      '  no "GitHub refused the tag $tag: ${why:-see this run}"',
+      'done',
     ].join("\n"),
     on_success: "report",
   };
@@ -2809,6 +3028,10 @@ write("issue-plan", {
       '    warn="⚠ **\\`$dev\\` does not have this fix yet:** $why. The Foundry tries again when it starts the next story, which works only without conflicts. To be sure, merge \\`$main\\` into \\`$dev\\` yourself — until then the daily release pull request can show conflicts."',
       '    last="The fix is on \\`$main\\`, not yet in \\`$dev\\`.$foundry"',
       '  fi',
+      '  tl=$(printf \'%s\\n\' "$FACTORY_OUT_TAG_HOTFIX" | sed -n \'s/^TAG: *\\([A-Za-z0-9._-]*\\).*/\\1/p\' | tail -1)',
+      '  tf=$(printf \'%s\\n\' "$FACTORY_OUT_TAG_HOTFIX" | sed -n \'s/^TAG_FAILED: *//p\' | tail -1)',
+      '  [ -n "$tl" ] && last="$last It is tagged \\`$tl\\`."',
+      '  [ -n "$tf" ] && warn="${warn:+$warn }⚠ The fix on \\`$main\\` has no release tag: $tf. Add the tag by hand, or let the Foundry\'s GitHub sign-in create tags (a ruleset may block it)."',
       '  if printf \'%s\\n\' "$FACTORY_OUT_HOTFIX_DONE" | grep -q "^BRANCH: kept — unmerged"; then last="$last The branch \\`$h\\` was not deleted: it has commits that are not in \\`$dev\\` — look at them first."',
       '  elif printf \'%s\\n\' "$FACTORY_OUT_HOTFIX_DONE" | grep -q "^BRANCH: kept"; then last="$last The branch \\`$h\\` could not be deleted — delete it by hand."; fi',
       '  # push_main closed the issue; if that did not work, try again and say so when it fails too.',
@@ -2858,7 +3081,7 @@ write("issue-plan", {
       'if [ "${sev:-high}" = high ] || [ "${risk:-100}" -gt "${FACTORY_VAR_REVIEW_TWICE_ABOVE_RISK:-50}" ]; then echo "round 2: severity ${sev:-unknown}, risk ${risk:-unknown}"; echo "REVIEW_AGAIN"',
       'else echo "no round 2 needed: severity $sev, risk $risk"; echo "DONE"; fi',
     ].join("\n"),
-    routes: [{ if: "^DONE\\s*$", goto: "docs" }],
+    routes: [{ if: "^DONE\\s*$", goto: "risky_check" }],
   };
   // A hotfix is never split by itself and its risk gate says it goes straight to main (a feature is unchanged).
   // split_family_gate=split (issue-gitflow only): the owner lets splits of earlier splits go ahead without asking.
@@ -2917,7 +3140,7 @@ write("issue-plan", {
     waitLocalTree,
     waitQuietDevelop,
     mergeMain, testMain, redMain, pushMain,
-    mergeBack, resolveBack, finishBack, checkMergeBack, testBack, redBack, fixBack, commitBackFix, pushBack, hotfixDone,
+    mergeBack, resolveBack, finishBack, checkMergeBack, testBack, redBack, fixBack, commitBackFix, pushBack, hotfixDone, tagHotfix,
     gitflowReport,
     byId("baseline_failed"),
   ];
@@ -2929,7 +3152,7 @@ write("issue-plan", {
   gitflowSteps.splice(gitflowSteps.findIndex((x) => x.id === "test_budget_2"), 0, reviewGate);
   // A local project has no pull request: the review reads the commits already on the feature branch as well as the pending changes.
   for (const x of gitflowSteps) {
-    if (x.id !== "review_1" && x.id !== "review_2") continue;
+    if (x.id !== "review_1" && x.id !== "review_2" && x.id !== "reliability_review") continue;
     x.prompt = swap(x.prompt, "(run `git status` and `git diff HEAD`).", "(run `git status` and `git diff HEAD`).\n" +
       "If the repository name below starts with `local:` (here: {{vars.github_repo}}), it is a local project, and the feature branch may also hold earlier\n" +
       "commits of this change: read them with `git diff origin/{{vars.develop_branch}}...HEAD` too.");
@@ -2940,13 +3163,13 @@ write("issue-plan", {
   const STATIC_NOTE = "A failed static check (type check, lint) counts as a failing test: fix what it reports.";
   const FIX_TESTS = "The tests fail. Fix the code so they pass.";
   for (const [i, x] of gitflowSteps.entries()) {
-    if (["run_tests", "run_tests_1", "run_tests_2", "fixed_tests"].includes(x.id)) {
+    if (["run_tests", "run_tests_1", "run_tests_2", "run_tests_3", "fixed_tests"].includes(x.id)) {
       const run = swap(x.run, ADD_NEW, [ADD_NEW, FLOW_CHECK, staticGate()].join("\n"));
       const pick = ['if [ -n "$flow_unchecked" ]; then all_cmd="$cmd"; q=""', "else", QUICK_PICK, "fi"].join("\n");
       gitflowSteps[i] = { ...x, run: swap(run, QUICK_PICK, pick) };
     }
     else if (["baseline_tests", "baseline_main"].includes(x.id)) gitflowSteps[i] = { ...x, run: swap(x.run, '\nexit "$code"', "\n" + STATIC_PROBE + '\nexit "$code"') };
-    else if (["fix_tests", "fix_tests_1", "fix_tests_2"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: swap(x.prompt, FIX_TESTS, FIX_TESTS + " " + STATIC_NOTE) };
+    else if (["fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_3"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: swap(x.prompt, FIX_TESTS, FIX_TESTS + " " + STATIC_NOTE) };
     else if (["fix_fixed_tests", "fix_develop", "fix_back"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: x.prompt + "\n\n" + STATIC_NOTE };
   }
   write("issue-gitflow", {
@@ -2962,7 +3185,9 @@ write("issue-plan", {
       "  → risk > 75 or Factory_review_plan → wait for /approve",
       "  → a split parent built as one change: close its open parts, their dependants wait for it",
       "  → lock the plan's code areas (runs on other areas code at the same time)",
-      "  → Sonnet codes → tests ⟲ fix → 2 × Codex review → docs → commit → push the feature branch",
+      "  → Sonnet codes → tests ⟲ fix → 2 × Codex review",
+      "  → risky areas touched: chain tests (risky_check) → Codex reliability review ⟲ fix (2 rounds at most)",
+      "  → docs → commit → push the feature branch",
       "  → merge into develop (one at a time; changelog merges keep both sides; conflicts → agent resolves)",
       "  → tests on the merged develop ⟲ (red: develop is freed, fixed on the feature branch, merged again) → push develop ⟲ (moved 3 times: wait for a quiet moment, try once more, then stop and ask) → report on the issue",
       "develop goes to main once a day: see release-daily.",
@@ -2980,6 +3205,7 @@ write("issue-plan", {
       max_files: "15", max_code_lines: "800", delete_merged_branches: "yes", close_when_merged: "yes",
       revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", static_check_cmd: "auto", flow_check: "yes", quick_test_cmd: "", agent_quick_tests: "yes", test_slots: "2", test_silence_minutes: "20",
       test_sizes: "yes", test_activity: "yes", test_size_rules: "",
+      test_lanes: "yes", large_test_slots: "1", test_limit_small_sec: "60", test_limit_medium_sec: "300", test_limit_large_sec: "900",
       hotfix_labels: "bug", hotfix_prefix: "hotfix/",
       test_rules: "yes", test_file_budget_sec: "20", propose_testing_doc: "yes",
     },
@@ -3089,6 +3315,29 @@ const RB_LOCK =
 const OPEN_RELEASE_PR = [
   'pr=$(node "$FACTORY_TOOLS/story" pr-list --head "$dev" --base "$main" \\',
   '  | node -e \'let d="";process.stdin.on("data",(c)=>(d+=c)).on("end",()=>{const p=JSON.parse(d||"[]").find((x)=>x.headRefName===process.argv[1]&&x.state==="OPEN");process.stdout.write(p?String(p.number):"")})\' "$dev")',
+].join("\n");
+
+// Creates the release pull request (#948). A short GitHub failure (5xx, "Something went wrong while executing your query", a
+// timeout) is tried again after each wait of $FACTORY_VAR_RELEASE_PR_WAITS (seconds, default 2 min then 3 min: three tries in
+// about 5 min). Before every new try it looks for the pull request, because the failed call may have made it. Any other
+// failure stops at once. A failure that lasts says GitHub is the cause. Sets $pr and $created; leaves the step with exit 1 otherwise.
+const RELEASE_PR_CREATE = [
+  '  set -- ${FACTORY_VAR_RELEASE_PR_WAITS:-120 180}; err="{{run.dir}}/pr-open.err"',
+  '  while :; do',
+  '    out=$(node "$FACTORY_TOOLS/story" pr-open --base "$main" --head "$dev" --title "$title" $draft <"{{run.dir}}/pr.md" 2>"$err"); code=$?',
+  '    pr=$(printf \'%s\\n\' "$out" | tail -1); pr=${pr##*/}; created=yes',
+  '    case "$pr" in \'\'|*[!0-9]*) pr="" ;; esac',
+  '    if [ "$code" -eq 0 ] && [ -n "$pr" ]; then break; fi',
+  '    pr=""; created=""; cat "$err" >&2',
+  '    if grep -Eiq "HTTP (40[134]|422)|rate limit" "$err" || ! grep -Eiq "HTTP 5[0-9][0-9]|HTTP 499|Something went wrong while executing your query|Bad Gateway|Service Unavailable|Gateway Timeout|timeout|ECONNRESET|connection reset by peer|ETIMEDOUT|EAI_AGAIN|stream error|unexpected EOF" "$err"; then',
+  '      echo "pull request create failed (not a short GitHub failure, so not tried again)"; exit 1',
+  '    fi',
+  '    if [ "$#" -eq 0 ]; then echo "GitHub is failing: the release pull request could not be created, even after waiting and trying again. This is a GitHub outage, not a fault of the release. Resume the run from release_pr when GitHub works again."; exit 1; fi',
+  '    echo "GitHub failed for a moment — trying again in $1 s"; sleep "$1"; shift',
+  // the failed call may have made the pull request: never make a second one
+  OPEN_RELEASE_PR,
+  '    if [ -n "$pr" ]; then created=yes; echo "the pull request #$pr was created in spite of the failure"; break; fi',
+  '  done',
 ].join("\n");
 
 // ── release-daily: develop → main once a day (gitflow) ──
@@ -3294,8 +3543,12 @@ write("release-daily", {
         'created=""; draft=""; if [ "$ok" = no ]; then draft=--draft; fi',
         OPEN_RELEASE_PR,
         'if [ -n "$pr" ]; then node "$FACTORY_TOOLS/story" pr-edit "$pr" --title "$title" <"{{run.dir}}/pr.md" >/dev/null',
-        'else pr=$(node "$FACTORY_TOOLS/story" pr-open --base "$main" --head "$dev" --title "$title" $draft <"{{run.dir}}/pr.md" | tail -1); pr=${pr##*/}; created=yes; fi',
-        'case "$pr" in \'\'|*[!0-9]*) ;; *) node "$FACTORY_TOOLS/pr-output" "{{run.dir}}" "https://github.com/$FACTORY_VAR_GITHUB_REPO/pull/$pr" || true;; esac',
+        'else',
+        RELEASE_PR_CREATE,
+        'fi',
+        // never an empty "PR:" line: the handoff step would fail later with a vague message
+        'case "$pr" in \'\'|*[!0-9]*) echo "the release pull request has no number — nothing was created"; exit 1;; esac',
+        'node "$FACTORY_TOOLS/pr-output" "{{run.dir}}" "https://github.com/$FACTORY_VAR_GITHUB_REPO/pull/$pr" || true',
         '{ echo "$first"; echo',
         '  echo "🤖 **Spaghetti Code Foundry daily release check** — $(date \'+%Y-%m-%d %H:%M\')"; echo; cat "{{run.dir}}/checks.md"; echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID daily -->"; } \\',
         '  | node "$FACTORY_TOOLS/story" pr-comment "$pr" >/dev/null',
