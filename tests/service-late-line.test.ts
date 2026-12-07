@@ -56,7 +56,7 @@ function liveCall(method: string, seg: string[], client?: string, actsFor?: stri
 describe("cleanClient", () => {
   it("removes control, format and separator characters, and trims", () => {
     expect(cleanClient("Kitchen\u0000 tab\u0007let\n")).toBe("Kitchen tablet");
-    expect(cleanClient("a‮b​c d")).toBe("abcd");
+    expect(cleanClient("a\u202eb\u200bc\u2028d")).toBe("abcd");
   });
   it("cuts a long label to 64 code points, never splitting an emoji", () => {
     expect(cleanClient("a".repeat(100))).toBe("a".repeat(CLIENT_MAX));

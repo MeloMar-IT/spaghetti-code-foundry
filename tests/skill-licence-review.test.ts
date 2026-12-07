@@ -161,7 +161,7 @@ describe("reviewImport", () => {
       expect(viaLive).toBe(viaStaged);
     });
     it("a problem text with an unsafe character", () => {
-      const live = withFile(ev(BASE, ["skills/a", "skills/b"]), "skills/a/LICENSE.txt", { problem: "bad‮text" });
+      const live = withFile(ev(BASE, ["skills/a", "skills/b"]), "skills/a/LICENSE.txt", { problem: "bad\u202etext" });
       const viaStaged = reviewImport({ allow: ALLOW, prep: plainPrep(), evidence: staged(live) }).classification.digest;
       expect(reviewImport({ allow: ALLOW, prep: plainPrep(), evidence: live }).classification.digest).toBe(viaStaged);
     });
