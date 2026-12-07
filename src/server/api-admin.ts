@@ -325,7 +325,7 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
     return send(res, 200, saveSelection(home, (await readJson(req)).selection)), true;
   }
   if (seg[0] === "admin" && seg[1] === "data" && (seg[2] === "import" || seg[2] === "import-confirm") && seg.length === 3) {
-    return importRoute(ctx, res, process.env.FACTORY_HOME ?? FACTORY_HOME, seg[2], method, user);
+    return importRoute(ctx, req, res, process.env.FACTORY_HOME ?? FACTORY_HOME, seg[2], method, user);
   }
   if (seg[0] === "admin" && seg[1] === "data" && (seg[2] === "export-hold" || seg[2] === "export-release") && seg.length === 3) {
     return exportHoldRoute(ctx, req, res, seg, method, user);

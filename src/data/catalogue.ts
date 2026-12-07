@@ -150,6 +150,7 @@ const SERVER: CatalogueItem[] = [
 
 const MACHINE: CatalogueItem[] = [
   item("machine", "import-pause.json", "an import waits for the owner: watchers and schedules are paused", { ...PERSONAL, ...VERSIONED }),
+  item("machine", "redo-list.json", "what the owner sets up again after an import", VERSIONED),
   item("machine", "heartbeat.json", "the server's sign of life"),
   item("machine", "restart-guard.json", "guard against restart loops"),
   item("machine", "restart-intent.json", "a restart that was asked for"),
