@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { addRepo, reposPath, setRepoSettings } from "../src/auth/repos.js";
 import { ConfigSchema } from "../src/config.js";
 import { runFlow } from "../src/engine/runner.js";
@@ -21,134 +21,74 @@ const V = validatorFileName(validatorVersion());
 const VSUM = V + ".sha256";
 const config = ConfigSchema.parse({ protected_branches: ["main"], bot: { gh_token_env: "JAVA_HOME" } });
 
+let gh: ReturnType<typeof fakeGithub>;
+let saved: NodeJS.ProcessEnv;
+let commits = 0;
+const homeConfig = () => join(process.env.FACTORY_HOME!, "config.yaml");
+
+function setUp(): void {
+  saved = { ...process.env };
+  gh = fakeGithub();
+  Object.assign(process.env, MARKERS, {
+    FACTORY_LOCK_DIR: join(gh.tmp, "locks"),
+    FACTORY_REPO_URL: gh.remote,
+    FACTORY_VAR_TEST_SLOTS: "0",
+    FACTORY_TEST_RELEASE_HOST: "linux-arm64",
+  });
+  writeFileSync(homeConfig(), "bot:\n  gh_token_env: JAVA_HOME\n");
+}
+function tearDown(): void {
+  rmSync(homeConfig(), { force: true });
+  rmSync(reposPath(), { force: true });
+  gh.restore();
+  for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+  Object.assign(process.env, saved);
+}
+
+/** Commit `files` and the recipe on `branch` of the remote, from main (committer date fixed). Returns the commit. */
+function commit(recipe: string | undefined, files: Record<string, string> = {}, tag?: string, branch = "main"): string {
+  const dir = join(gh.tmp, `work${++commits}`);
+  const git = (...a: string[]) => execFileSync("git", a, { cwd: dir, encoding: "utf8", env: { ...process.env, GIT_COMMITTER_DATE: DATE, GIT_AUTHOR_DATE: DATE } }).trim();
+  execFileSync("git", ["clone", "-q", gh.remote, dir]);
+  for (const [f, text] of Object.entries(files)) {
+    mkdirSync(join(dir, f, ".."), { recursive: true });
+    writeFileSync(join(dir, f), text);
+  }
+  if (recipe !== undefined) {
+    mkdirSync(join(dir, ".factory"), { recursive: true });
+    writeFileSync(join(dir, ".factory", "release-build.yaml"), recipe);
+  }
+  git("add", "-A");
+  git("commit", "-q", "--allow-empty", "-m", `commit ${commits}`);
+  if (tag) git("tag", tag);
+  git("push", "-q", "origin", `HEAD:refs/heads/${branch}`, ...(tag ? [tag] : []));
+  return git("rev-parse", "HEAD");
+}
+
+async function go(ref = "main", signal?: AbortSignal, log: string[] = [], extra: Record<string, string> = {}, stopBefore?: (id: string) => string | undefined) {
+  const s = await runFlow(loadFlow("release-build", gh.tmp).flow, {
+    task: "", repo: gh.tmp, runsDir: join(gh.tmp, "runs"), claudeBin, config, vars: { github_repo: "acme/app", ref, ...extra }, signal, stopBefore,
+    log: (l) => void log.push(l),
+  });
+  const out = join(s.runDir, "release", "out");
+  const outputs = s.history.map((h) => h.output ?? "");
+  return { s, log: [...log, ...outputs].join("\n"), out, files: existsSync(out) ? readdirSync(out, { recursive: true }).map(String).filter((f) => statSync(join(out, f)).isFile()).sort() : [], text: (f: string) => readFileSync(join(out, f), "utf8") };
+}
+// A case that checks only what the builds made stops before the upload (it is checked in describe("upload") and by the
+// watcher cases): the upload alone starts about 20 processes.
+const NO_UPLOAD = "test: build only";
+const buildOnly = (id: string) => (id === "upload" ? NO_UPLOAD : undefined);
+const expectBuilt = (s: { status: string; reason?: string; history: { id: string; ok?: boolean }[] }) => {
+  expect(s.status).toBe("stopped");
+  expect(s.reason).toBe(NO_UPLOAD);
+  expect(s.history.map((h) => [h.id, h.ok])).toEqual([["lock", true], ["clone", true], ["resolve", true], ["build", true]]);
+};
+const worktrees = (s: { workdir?: string }) => execFileSync("git", ["worktree", "list"], { cwd: s.workdir, encoding: "utf8" }).trim().split("\n");
+
+// These cases change environment variables or stores of the Foundry, or look at what gh was asked: one after the other.
 describe("release-build flow", () => {
-  let gh: ReturnType<typeof fakeGithub>;
-  let saved: NodeJS.ProcessEnv;
-  let commits = 0;
-  const homeConfig = () => join(process.env.FACTORY_HOME!, "config.yaml");
-
-  beforeEach(() => {
-    saved = { ...process.env };
-    gh = fakeGithub();
-    Object.assign(process.env, MARKERS, {
-      FACTORY_LOCK_DIR: join(gh.tmp, "locks"),
-      FACTORY_REPO_URL: gh.remote,
-      FACTORY_VAR_TEST_SLOTS: "0",
-      FACTORY_TEST_RELEASE_HOST: "linux-arm64",
-    });
-    writeFileSync(homeConfig(), "bot:\n  gh_token_env: JAVA_HOME\n");
-  });
-  const watched = new Watched();
-  afterEach(() => {
-    watched.kill(); // before the folders go: it reads the pid files
-    rmSync(homeConfig(), { force: true });
-    rmSync(reposPath(), { force: true });
-    gh.restore();
-    for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
-    Object.assign(process.env, saved);
-  });
-
-  /** Commit `files` and the recipe on main of the remote (committer date fixed). Returns the commit. */
-  function commit(recipe: string | undefined, files: Record<string, string> = {}, tag?: string): string {
-    const dir = join(gh.tmp, `work${++commits}`);
-    const git = (...a: string[]) => execFileSync("git", a, { cwd: dir, encoding: "utf8", env: { ...process.env, GIT_COMMITTER_DATE: DATE, GIT_AUTHOR_DATE: DATE } }).trim();
-    execFileSync("git", ["clone", "-q", gh.remote, dir]);
-    for (const [f, text] of Object.entries(files)) {
-      mkdirSync(join(dir, f, ".."), { recursive: true });
-      writeFileSync(join(dir, f), text);
-    }
-    if (recipe !== undefined) {
-      mkdirSync(join(dir, ".factory"), { recursive: true });
-      writeFileSync(join(dir, ".factory", "release-build.yaml"), recipe);
-    }
-    git("add", "-A");
-    git("commit", "-q", "--allow-empty", "-m", `commit ${commits}`);
-    if (tag) git("tag", tag);
-    git("push", "-q", "origin", "HEAD:main", ...(tag ? [tag] : []));
-    return git("rev-parse", "HEAD");
-  }
-
-  async function go(ref = "main", signal?: AbortSignal, log: string[] = [], extra: Record<string, string> = {}, stopBefore?: (id: string) => string | undefined) {
-    const s = await runFlow(loadFlow("release-build", gh.tmp).flow, {
-      task: "", repo: gh.tmp, runsDir: join(gh.tmp, "runs"), claudeBin, config, vars: { github_repo: "acme/app", ref, ...extra }, signal, stopBefore,
-      log: (l) => void log.push(l),
-    });
-    const out = join(s.runDir, "release", "out");
-    const outputs = s.history.map((h) => h.output ?? "");
-    return { s, log: [...log, ...outputs].join("\n"), out, files: existsSync(out) ? readdirSync(out, { recursive: true }).map(String).filter((f) => statSync(join(out, f)).isFile()).sort() : [], text: (f: string) => readFileSync(join(out, f), "utf8") };
-  }
-  // A case that checks only what the builds made stops before the upload (it is checked in describe("upload") and by the
-  // watcher cases): the upload alone starts about 20 processes.
-  const NO_UPLOAD = "test: build only";
-  const buildOnly = (id: string) => (id === "upload" ? NO_UPLOAD : undefined);
-  const expectBuilt = (s: { status: string; reason?: string; history: { id: string; ok?: boolean }[] }) => {
-    expect(s.status).toBe("stopped");
-    expect(s.reason).toBe(NO_UPLOAD);
-    expect(s.history.map((h) => [h.id, h.ok])).toEqual([["lock", true], ["clone", true], ["resolve", true], ["build", true]]);
-  };
-  const worktrees = (s: { workdir?: string }) => execFileSync("git", ["worktree", "list"], { cwd: s.workdir, encoding: "utf8" }).trim().split("\n");
-
-  it("builds a Node CLI package with a short environment and no tokens", async () => {
-    commit(
-      [
-        "builds:",
-        "  - name: cli",
-        "    requires: [tar]",
-        "    run: env > build-env.txt && tar -czf mycli-$FACTORY_RELEASE_VERSION.tgz package.json bin",
-        "    artifacts: ['*.tgz', build-env.txt]",
-      ].join("\n"),
-      { "package.json": '{"name":"mycli"}\n', "bin/cli.js": "console.log(1)\n" },
-    );
-    const r = await go("main", undefined, [], {}, buildOnly);
-    expectBuilt(r.s);
-    expect(r.log).toContain("VERSION: 202610182030");
-    expect(r.log).toContain("TAG: v202610182030");
-    // without assemble the collected files are used as they are: one folder per build
-    expect(r.files).toEqual(["SHA256SUMS", "cli/build-env.txt", "cli/mycli-202610182030.tgz", V, VSUM]);
-    expect(r.text("SHA256SUMS")).toMatch(/^[0-9a-f]{64} {2}cli\/build-env\.txt\n[0-9a-f]{64} {2}cli\/mycli-202610182030\.tgz\n[0-9a-f]{64} {2}scf-delivery-validate-[\d.]+\.mjs\n[0-9a-f]{64} {2}scf-delivery-validate-[\d.]+\.mjs\.sha256\n$/);
-    const env = r.text("cli/build-env.txt");
-    for (const v of Object.values(MARKERS)) expect(env).not.toContain(v);
-    const allowed = new Set([
-      "PATH", "HOME", "LANG", ...TOOLCHAIN_VARS, "FACTORY_RELEASE_VERSION", "FACTORY_RELEASE_TAG", "FACTORY_RELEASE_IN", "FACTORY_RELEASE_OUT", "FACTORY_RELEASE_SHA",
-      "FACTORY_VAR_TEST_SLOTS", "FACTORY_TEST_SLOT_WAIT_SEC", "FACTORY_TEST_SLOT_POLL_MS", "FACTORY_TEST_NICE", "SCF_TEST_WORKERS", "FACTORY_TEST_SLOT_STRICT", "FACTORY_TEST_SLOT_WAIT_DIR", "FACTORY_IN_TEST_SLOT", "PWD", "SHLVL", "_", "OLDPWD",
-      "__CF_USER_TEXT_ENCODING", // added by macOS to every process it starts
-    ]);
-    const names = env.split("\n").filter((l) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(l)).map((l) => l.split("=")[0]!);
-    expect(names.filter((n) => !allowed.has(n))).toEqual([]);
-    expect(names).toContain("FACTORY_RELEASE_SHA");
-    // no step before the upload calls gh (the clone uses git); the upload's calls are checked in describe("upload")
-    expect(gh.ghLog().split("\n").filter((l) => l.startsWith("gh "))).toEqual([]);
-    expect(worktrees(r.s)).toHaveLength(1);
-  });
-
-  it("builds a static site, skips a build for another machine and assembles", async () => {
-    commit(
-      [
-        "builds:",
-        "  - name: site",
-        "    run: mkdir -p public/docs && echo hi > public/docs/index.html",
-        "    artifacts: ['public/**/*.html']",
-        "  - {name: windows-x64, on: [windows], arch: x64, run: exit 1, artifacts: [x]}",
-        "assemble: |",
-        '  gzip -c "$FACTORY_RELEASE_IN/site/public/docs/index.html" > "$FACTORY_RELEASE_OUT/site.html.gz"',
-        '  env > "$FACTORY_RELEASE_OUT/assemble-env.txt"',
-      ].join("\n"),
-    );
-    const r = await go("main", undefined, [], {}, buildOnly);
-    expectBuilt(r.s);
-    expect(r.log).toContain("windows-x64: skipped, needs windows");
-    expect(r.files).toEqual(["SHA256SUMS", "assemble-env.txt", V, VSUM, "site.html.gz"]);
-    for (const v of Object.values(MARKERS)) expect(r.text("assemble-env.txt")).not.toContain(v);
-    expect(worktrees(r.s)).toHaveLength(1);
-  });
-
-  it("fails when the build's own files already have the validator name", async () => {
-    commit(["builds:", "  - {name: a, run: echo x > a.txt, artifacts: [a.txt]}", "assemble: |", `  echo mine > "$FACTORY_RELEASE_OUT/${V}"`].join("\n"));
-    const r = await go();
-    expect(r.s.status).toBe("failed");
-    expect(r.log).toContain("validator: failed, the release files already have " + V);
-    expect(r.text(V)).toBe("mine\n");
-  });
+  beforeEach(setUp);
+  afterEach(tearDown);
 
   it("builds a binary per platform from a tag, skipping the other platform", async () => {
     const tagged = commit(
@@ -205,14 +145,6 @@ describe("release-build flow", () => {
       expect(r.s.status, r.s.reason).toBe("succeeded");
       expect(gh.releases()).toHaveLength(1);
     });
-  });
-
-  it("fails at once when the repository has no recipe", async () => {
-    const r = await go();
-    expect(r.s.status).toBe("failed");
-    expect(r.log).toContain("this repository has no release-build recipe");
-    expect(r.log).toContain("is not a repository in the Foundry");
-    expect(r.s.history.map((h) => h.id)).toEqual(["lock", "clone", "resolve"]);
   });
 
   describe("upload", () => {
@@ -309,64 +241,6 @@ describe("release-build flow", () => {
     }
   });
 
-  const store = (recipe: string) => {
-    const rec = addRepo("11111111-1111-4111-8111-111111111111", "https://github.com/Acme/App", { ownerOk: () => true });
-    setRepoSettings(rec.id, { releaseRecipe: recipe });
-  };
-  const STORED = "builds:\n  - {name: stored, on: [linux, macos, windows], run: echo s > s.txt, artifacts: [s.txt]}\n";
-  const FILE = "builds:\n  - {name: filed, on: [linux, macos, windows], run: echo f > f.txt, artifacts: [f.txt]}\n";
-
-  it("says so when the repository is in the Foundry but has no recipe at all", async () => {
-    addRepo("11111111-1111-4111-8111-111111111111", "https://github.com/Acme/App", { ownerOk: () => true });
-    commit(undefined);
-    const r = await go();
-    expect(r.s.status).toBe("failed");
-    expect(r.log).toContain("none stored in the Foundry settings");
-  });
-
-  it("uses the recipe stored in the Foundry settings when the commit has no file", async () => {
-    store(STORED);
-    commit(undefined);
-    const r = await go("main", undefined, [], {}, buildOnly);
-    expectBuilt(r.s);
-    expect(r.log).toContain("recipe: stored in the Foundry settings");
-    expect(r.files).toContain("stored/s.txt");
-  });
-
-  it("lets the file at the commit win over the stored recipe", async () => {
-    store(STORED);
-    commit(FILE);
-    const r = await go("main", undefined, [], {}, buildOnly);
-    expectBuilt(r.s);
-    expect(r.log).toContain("recipe: .factory/release-build.yaml");
-    expect(r.files).toContain("filed/f.txt");
-    expect(r.files).not.toContain("stored/s.txt");
-  });
-
-  it("fails when every build is for another machine", async () => {
-    commit("builds:\n  - {name: w, on: [windows], run: x, artifacts: [x]}\n");
-    const r = await go();
-    expect(r.s.status).toBe("failed");
-    expect(r.log).toContain("w: skipped, needs windows");
-    expect(r.log).toContain("nothing to build on this machine");
-  });
-
-  it("fails a build whose required command is missing, before anything runs", async () => {
-    commit("builds:\n  - {name: a, run: 'touch ran', artifacts: [ran]}\n  - {name: b, requires: [no-such-tool-xyz], run: x, artifacts: [x]}\n");
-    const r = await go();
-    expect(r.s.status).toBe("failed");
-    expect(r.log).toMatch(/b: failed, the command no-such-tool-xyz is not installed/);
-    expect(r.log).not.toContain("a: building");
-  });
-
-  it("keeps equal file names of two builds apart when there is no assemble", async () => {
-    commit("builds:\n  - {name: one, run: 'mkdir -p bin && echo 1 > bin/app', artifacts: [bin/app]}\n  - {name: two, run: 'mkdir -p bin && echo 2 > bin/app', artifacts: [bin/app]}\n");
-    const r = await go("main", undefined, [], {}, buildOnly);
-    expectBuilt(r.s);
-    expect(r.files).toEqual(["SHA256SUMS", "one/bin/app", V, VSUM, "two/bin/app"]);
-    expect(r.text("SHA256SUMS")).toContain("  two/bin/app\n");
-  });
-
   it("stops before any build when the settings cannot be read, so no secret name is missed", async () => {
     commit("builds:\n  - {name: a, run: 'touch ran', artifacts: [ran]}\n");
     writeFileSync(homeConfig(), "bot: [this is not a mapping\n");
@@ -376,22 +250,167 @@ describe("release-build flow", () => {
     expect(r.log).not.toContain("a: building");
     expect(r.files).toEqual([]);
   });
+});
+
+// These cases change no environment variable, so they run at the same time, with one fake GitHub: each has its own branch in
+// the remote and its own repository name (the release-build lock and the stored recipe are per repository). None reaches the
+// upload, so none calls gh. The longer time limit is for a loaded machine, where each of the flows gets a smaller share.
+describe.concurrent("release-build flow", { timeout: 240_000 }, () => {
+  beforeAll(setUp);
+  afterAll(tearDown);
+
+  /** Commit as `commit` does, on a branch of this case alone. */
+  const branched = (recipe: string | undefined, files: Record<string, string> = {}) => {
+    const ref = `case${commits + 1}`;
+    commit(recipe, files, undefined, ref);
+    return { ref, vars: { github_repo: `acme/${ref}` } };
+  };
+
+  /** Put the repository of a case in the Foundry, with a stored recipe when one is given. */
+  const register = (own: { vars: { github_repo: string } }, recipe?: string) => {
+    const rec = addRepo("11111111-1111-4111-8111-111111111111", `https://github.com/${own.vars.github_repo}`, { ownerOk: () => true });
+    if (recipe) setRepoSettings(rec.id, { releaseRecipe: recipe });
+  };
+  const STORED = "builds:\n  - {name: stored, on: [linux, macos, windows], run: echo s > s.txt, artifacts: [s.txt]}\n";
+  const FILE = "builds:\n  - {name: filed, on: [linux, macos, windows], run: echo f > f.txt, artifacts: [f.txt]}\n";
+
+  it("says so when the repository is in the Foundry but has no recipe at all", async () => {
+    const own = branched(undefined);
+    register(own);
+    const r = await go(own.ref, undefined, [], own.vars);
+    expect(r.s.status).toBe("failed");
+    expect(r.log).toContain("none stored in the Foundry settings");
+  });
+
+  it("uses the recipe stored in the Foundry settings when the commit has no file", async () => {
+    const own = branched(undefined);
+    register(own, STORED);
+    const r = await go(own.ref, undefined, [], own.vars, buildOnly);
+    expectBuilt(r.s);
+    expect(r.log).toContain("recipe: stored in the Foundry settings");
+    expect(r.files).toContain("stored/s.txt");
+  });
+
+  it("lets the file at the commit win over the stored recipe", async () => {
+    const own = branched(FILE);
+    register(own, STORED);
+    const r = await go(own.ref, undefined, [], own.vars, buildOnly);
+    expectBuilt(r.s);
+    expect(r.log).toContain("recipe: .factory/release-build.yaml");
+    expect(r.files).toContain("filed/f.txt");
+    expect(r.files).not.toContain("stored/s.txt");
+  });
+
+  it("builds a Node CLI package with a short environment and no tokens", async () => {
+    const own = branched(
+      [
+        "builds:",
+        "  - name: cli",
+        "    requires: [tar]",
+        "    run: env > build-env.txt && tar -czf mycli-$FACTORY_RELEASE_VERSION.tgz package.json bin",
+        "    artifacts: ['*.tgz', build-env.txt]",
+      ].join("\n"),
+      { "package.json": '{"name":"mycli"}\n', "bin/cli.js": "console.log(1)\n" },
+    );
+    const r = await go(own.ref, undefined, [], own.vars, buildOnly);
+    expectBuilt(r.s);
+    expect(r.log).toContain("VERSION: 202610182030");
+    expect(r.log).toContain("TAG: v202610182030");
+    // without assemble the collected files are used as they are: one folder per build
+    expect(r.files).toEqual(["SHA256SUMS", "cli/build-env.txt", "cli/mycli-202610182030.tgz", V, VSUM]);
+    expect(r.text("SHA256SUMS")).toMatch(/^[0-9a-f]{64} {2}cli\/build-env\.txt\n[0-9a-f]{64} {2}cli\/mycli-202610182030\.tgz\n[0-9a-f]{64} {2}scf-delivery-validate-[\d.]+\.mjs\n[0-9a-f]{64} {2}scf-delivery-validate-[\d.]+\.mjs\.sha256\n$/);
+    const env = r.text("cli/build-env.txt");
+    for (const v of Object.values(MARKERS)) expect(env).not.toContain(v);
+    const allowed = new Set([
+      "PATH", "HOME", "LANG", ...TOOLCHAIN_VARS, "FACTORY_RELEASE_VERSION", "FACTORY_RELEASE_TAG", "FACTORY_RELEASE_IN", "FACTORY_RELEASE_OUT", "FACTORY_RELEASE_SHA",
+      "FACTORY_VAR_TEST_SLOTS", "FACTORY_TEST_SLOT_WAIT_SEC", "FACTORY_TEST_SLOT_POLL_MS", "FACTORY_TEST_NICE", "SCF_TEST_WORKERS", "FACTORY_TEST_SLOT_STRICT", "FACTORY_TEST_SLOT_WAIT_DIR", "FACTORY_IN_TEST_SLOT", "PWD", "SHLVL", "_", "OLDPWD",
+      "__CF_USER_TEXT_ENCODING", // added by macOS to every process it starts
+    ]);
+    const names = env.split("\n").filter((l) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(l)).map((l) => l.split("=")[0]!);
+    expect(names.filter((n) => !allowed.has(n))).toEqual([]);
+    expect(names).toContain("FACTORY_RELEASE_SHA");
+    // no step before the upload calls gh (the clone uses git); the upload's calls are checked in describe("upload")
+    expect(gh.ghLog().split("\n").filter((l) => l.startsWith("gh "))).toEqual([]);
+    expect(worktrees(r.s)).toHaveLength(1);
+  });
+
+  it("builds a static site, skips a build for another machine and assembles", async () => {
+    const own = branched(
+      [
+        "builds:",
+        "  - name: site",
+        "    run: mkdir -p public/docs && echo hi > public/docs/index.html",
+        "    artifacts: ['public/**/*.html']",
+        "  - {name: windows-x64, on: [windows], arch: x64, run: exit 1, artifacts: [x]}",
+        "assemble: |",
+        '  gzip -c "$FACTORY_RELEASE_IN/site/public/docs/index.html" > "$FACTORY_RELEASE_OUT/site.html.gz"',
+        '  env > "$FACTORY_RELEASE_OUT/assemble-env.txt"',
+      ].join("\n"),
+    );
+    const r = await go(own.ref, undefined, [], own.vars, buildOnly);
+    expectBuilt(r.s);
+    expect(r.log).toContain("windows-x64: skipped, needs windows");
+    expect(r.files).toEqual(["SHA256SUMS", "assemble-env.txt", V, VSUM, "site.html.gz"]);
+    for (const v of Object.values(MARKERS)) expect(r.text("assemble-env.txt")).not.toContain(v);
+    expect(worktrees(r.s)).toHaveLength(1);
+  });
+
+  it("fails when the build's own files already have the validator name", async () => {
+    const own = branched(["builds:", "  - {name: a, run: echo x > a.txt, artifacts: [a.txt]}", "assemble: |", `  echo mine > "$FACTORY_RELEASE_OUT/${V}"`].join("\n"));
+    const r = await go(own.ref, undefined, [], own.vars);
+    expect(r.s.status).toBe("failed");
+    expect(r.log).toContain("validator: failed, the release files already have " + V);
+    expect(r.text(V)).toBe("mine\n");
+  });
+
+  it("fails at once when the repository has no recipe", async () => {
+    const r = await go("main", undefined, [], { github_repo: "acme/bare" }); // nothing here commits to main
+    expect(r.s.status).toBe("failed");
+    expect(r.log).toContain("this repository has no release-build recipe");
+    expect(r.log).toContain("is not a repository in the Foundry");
+    expect(r.s.history.map((h) => h.id)).toEqual(["lock", "clone", "resolve"]);
+  });
+
+  it("fails when every build is for another machine", async () => {
+    const own = branched("builds:\n  - {name: w, on: [windows], run: x, artifacts: [x]}\n");
+    const r = await go(own.ref, undefined, [], own.vars);
+    expect(r.s.status).toBe("failed");
+    expect(r.log).toContain("w: skipped, needs windows");
+    expect(r.log).toContain("nothing to build on this machine");
+  });
+
+  it("fails a build whose required command is missing, before anything runs", async () => {
+    const own = branched("builds:\n  - {name: a, run: 'touch ran', artifacts: [ran]}\n  - {name: b, requires: [no-such-tool-xyz], run: x, artifacts: [x]}\n");
+    const r = await go(own.ref, undefined, [], own.vars);
+    expect(r.s.status).toBe("failed");
+    expect(r.log).toMatch(/b: failed, the command no-such-tool-xyz is not installed/);
+    expect(r.log).not.toContain("a: building");
+  });
+
+  it("keeps equal file names of two builds apart when there is no assemble", async () => {
+    const own = branched("builds:\n  - {name: one, run: 'mkdir -p bin && echo 1 > bin/app', artifacts: [bin/app]}\n  - {name: two, run: 'mkdir -p bin && echo 2 > bin/app', artifacts: [bin/app]}\n");
+    const r = await go(own.ref, undefined, [], own.vars, buildOnly);
+    expectBuilt(r.s);
+    expect(r.files).toEqual(["SHA256SUMS", "one/bin/app", V, VSUM, "two/bin/app"]);
+    expect(r.text("SHA256SUMS")).toContain("  two/bin/app\n");
+  });
 
   it("fails a build that matches no files", async () => {
-    commit("builds:\n  - {name: a, run: 'true', artifacts: ['*.nope']}\n");
-    const r = await go();
+    const own = branched("builds:\n  - {name: a, run: 'true', artifacts: ['*.nope']}\n");
+    const r = await go(own.ref, undefined, [], own.vars);
     expect(r.s.status).toBe("failed");
     expect(r.log).toContain("a: failed, no files match");
     expect(worktrees(r.s)).toHaveLength(1);
   });
 
-  it.skipIf(process.platform === "win32")("cancelling stops a build that ignores TERM, with its children, and removes the worktree", async () => {
+  it.skipIf(process.platform === "win32")("cancelling stops a build that ignores TERM, with its children, and removes the worktree", async ({ onTestFinished }) => {
     const pidFile = join(gh.tmp, "build.pid");
-    rmSync(pidFile, { force: true });
+    const watched = new Watched();
     watched.file(pidFile);
-    commit(`builds:\n  - name: a\n    run: |\n      echo $$ > "${pidFile}"\n      trap '' TERM\n      sleep 60 &\n      wait\n    artifacts: [x]\n`);
+    onTestFinished(() => void watched.kill()); // before the folders go: it reads the pid file
+    const own = branched(`builds:\n  - name: a\n    run: |\n      echo $$ > "${pidFile}"\n      trap '' TERM\n      sleep 60 &\n      wait\n    artifacts: [x]\n`);
     const stop = new AbortController();
-    const running = go("main", stop.signal);
+    const running = go(own.ref, stop.signal, [], own.vars);
     while (!existsSync(pidFile)) await new Promise((r) => setTimeout(r, 20));
     stop.abort();
     const r = await running;
