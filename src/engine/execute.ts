@@ -22,6 +22,7 @@ import { proxyEnv, shellHosts, sshProxyOption, startEgress, type Egress } from "
 import { appTokenAccess, ghConfigDir, ghStandInCalled, prepareKeyStep, removeGhConfigDir, removeSignInDir, repoTokenEnv, stepRepoAccess, wantsRepoAccess } from "./repo-access.js";
 import { claimRiskyReport, finishRiskyStep, removeRiskyReport, riskyStepRecord } from "./risky-step.js";
 import { raiseCommand } from "../governance/run-autonomy.js";
+import { autonomyRecord, policyRecord } from "../governance/refusals.js";
 import { AUTONOMY_DENIED, AUTONOMY_POLICY, autonomyOfRun, autonomyRefusal, autonomyRefuses, type AutonomyAction } from "../governance/autonomy.js";
 import { lockRoot } from "./running.js";
 import { ownDir, runSandbox, sandboxHomeEnv, sandboxProfile, stepSandboxPaths, workspaceCacheEnv, workspaceSlotsDir, wrapsStep, type SandboxPaths } from "./os-sandbox.js";
@@ -360,6 +361,7 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
     scope.ctx.steps[step.id]!.error = rec.error;
     engine.save();
   }
+  if (!rec.ok) dropOldRefusal(engine.summary, identity);
   engine.evidence?.stepEnded(rec);
   if (risky) finishRiskyStep(engine); // the note goes only once the end event is written
   if (!scope.prefix) deliveryAfterStep(engine);
@@ -431,9 +433,26 @@ export function beginStep(engine: Engine, scope: Scope, step: Pick<Step, "id" | 
   return engine.policy?.at("step.before", { repository: repositoryFact(scope.ctx.vars), step: step.id, sandboxed: shellSandboxed(engine, scope, step) }, identity);
 }
 
+const stepAt = (step: StepIdentity) => ({ step: `${step.parent ? `${step.parent}/` : ""}${step.id}`, visit: step.visit });
+const noteRefusal = (summary: RunSummary, record: RunSummary["refused"]): void => {
+  if (record) summary.refused = record;
+};
+
+/**
+ * A step that failed for another reason ends the refusal of an earlier step (its `on_failure` path went on and failed
+ * elsewhere): the run is then not a refused run.
+ */
+function dropOldRefusal(summary: RunSummary, step: StepIdentity): void {
+  const r = summary.refused;
+  if (!r) return;
+  const at = stepAt(step);
+  if (!(r.step === at.step && r.visit === at.visit) && !r.step?.startsWith(`${at.step}/`)) delete summary.refused;
+}
+
 /** A mandatory policy cannot be used at a privileged boundary: the step is refused and the run ends there (`on_failure` is not followed). */
 export function refuseByPolicy(engine: Engine, step: StepIdentity, denied: PolicyDenied): StepResult {
   engine.accessFailed = true;
+  if (engine.summary) noteRefusal(engine.summary, policyRecord(engine.summary, denied, engine.config, stepAt(step)));
   if (denied.denial) engine.evidence?.stepDenied(step, denied.denial);
   engine.log(`    ! ${denied.reason}`);
   return { ok: false, output: denied.reason, error: denied.reason };
@@ -451,12 +470,14 @@ export function autonomyStop(engine: Pick<Engine, "summary" | "log" | "evidence"
   const cmd = action === "push" || action === "pull-request" ? raiseCommand(engine.summary ?? {}) : undefined;
   const reason = cmd ? `${sentence}: ${cmd}, then approve it and resume this run` : sentence;
   engine.evidence?.stepDenied(step, { kind: "policy", policy: AUTONOMY_POLICY, reasonCode: AUTONOMY_DENIED });
+  if (engine.summary) noteRefusal(engine.summary, autonomyRecord(engine.summary, action, stepAt(step)));
   engine.log(`    ! ${reason}`);
   return { ok: false, output: reason, error: reason };
 }
 
 /** An enforced policy refused the run itself (run.start, run.complete): logged and recorded as a step.denied without a step. Returns the reason. */
-export function refuseRunByPolicy(to: Pick<Engine, "log" | "evidence">, denied: PolicyDenied): string {
+export function refuseRunByPolicy(to: Pick<Engine, "log" | "evidence">, denied: PolicyDenied, run?: { summary: RunSummary; config: Config }): string {
+  if (run) noteRefusal(run.summary, policyRecord(run.summary, denied, run.config));
   if (denied.denial) to.evidence?.runDenied(denied.denial);
   to.log(`! ${denied.reason}`);
   return denied.reason;

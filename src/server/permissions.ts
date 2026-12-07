@@ -229,7 +229,7 @@ export const RULES: Rule[] = [
   r("GET", "admin/data/selection", "no", "the saved choice of what a move or backup takes along (or the defaults), and the count and size of every option; no paths and no file contents"),
   r("PUT", "admin/data/selection", "no", "save the choice of what a move or backup takes along (`{ selection }`; unknown keys are refused with 400); nothing is exported"),
   r("GET", "admin/data/import", "no", "whether an imported bundle waits for the owner: when, from which computer and Foundry version, and what is still to do; or null"),
-  r("POST", "admin/data/import-confirm", "no", "confirm an import: the watchers, schedules and queued runs start; 409 when nothing waits; audited"),
+  r("POST", "admin/data/import-confirm", "no", "confirm an import: the watchers, schedules and queued runs start; 409 when nothing waits or a required item of the redo list is missing (override: true starts anyway); audited"),
   r("GET", "admin/data/export-hold", "no", "the export hold that drains the Foundry for `scf data export --out`, or null; run ids only"),
   r("POST", "admin/data/export-hold", "no", "start an export hold (`{ waitMinutes }`, 0 to 1440) or renew it (`{ id }`): no new run starts, and runs still active after the wait are stopped and resumed later; ends by itself after 10 minutes without renewal; 409 while a restart or a held start waits or another export holds; audited"),
   r("POST", "admin/data/export-release", "no", "end the export hold (`{ id }`): work starts again; audited"),

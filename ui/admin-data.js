@@ -131,16 +131,31 @@ export function importPausedNotice({ readOnly = false } = {}) {
     if (!paused) return void mount(box, []);
     const failed = h("div", {});
     const start = readOnly ? null : h("button", { type: "button", class: "primary" }, "Start watchers and schedules");
-    start?.addEventListener("click", async () => {
-      start.disabled = true;
-      mount(failed, []);
+    const startNow = async (button, override) => {
+      button.disabled = true;
       try {
-        await api.confirmImport();
+        await api.confirmImport(override);
         mount(box, h("p", { class: "status ok", role: "status" }, "Watchers, schedules and queued runs have started."));
       } catch (e) {
-        start.disabled = false;
+        button.disabled = false;
+        // a required item of the redo list is missing: say which, and let the owner start anyway
+        if (!override && e.data?.canOverride) {
+          const anyway = h("button", { type: "button" }, "Start anyway");
+          anyway.addEventListener("click", () => startNow(anyway, true));
+          const items = e.data.missing ?? [];
+          mount(failed, [
+            bad(items.length ? "They were not started. This computer still misses:" : "They were not started. The redo list cannot be read."),
+            items.length ? h("ul", {}, items.map((i) => h("li", {}, `${i.name}: ${i.how}`))) : null,
+            h("div", { class: "row" }, anyway),
+          ].filter(Boolean));
+          return;
+        }
         mount(failed, bad(explainError(e, { what: "They were not started." }).what));
       }
+    };
+    start?.addEventListener("click", () => {
+      mount(failed, []);
+      void startNow(start, false);
     });
     mount(box, h("div", { class: "card mb-14" }, h("h3", {}, "Imported: waiting for you"),
       h("p", { class: "flush" }, `This Foundry was imported${paused.host ? ` from ${paused.host}` : ""}. Watchers, schedules and queued runs wait until you start them. Stop the Foundry on the old computer first.`),

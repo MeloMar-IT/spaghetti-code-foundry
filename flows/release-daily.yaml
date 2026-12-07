@@ -34,6 +34,7 @@ vars:
   reuse_test_results: yes
   test_slots: "2"
   trigger_label: ""
+  release_pr_waits: 120 180
 var_info:
   github_repo:
     set_by_run: true
@@ -79,6 +80,10 @@ var_info:
   trigger_label:
     label: Trigger label
     help: "The label that starts the flow on an issue. Empty: the watcher decides."
+    kind: text
+  release_pr_waits:
+    label: Release pull request retry waits (seconds)
+    help: "When GitHub fails for a moment while the release pull request is made, the step waits this long, then tries again; one wait per extra try, separated by spaces. Default: 120 180."
     kind: text
 steps:
   - id: clone

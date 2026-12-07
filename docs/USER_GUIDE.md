@@ -2227,6 +2227,7 @@ Every status in the app has a **?** that shows the two sentences from this table
 | waiting — a bug story goes first | A story with a bug label is repaired before other work. Nothing to do — it goes on by itself after that. |
 | waiting — reliability work goes first | A reliability target has used its error budget, so bug stories and stories of a reliability epic are built before feature stories. Nothing to do — it starts by itself when the target is back within budget, or when an admin sets an override. |
 | waiting — fewer runs at once for now | A helper lowered the number of runs at the same time for a while, because the machine is busy or a usage limit is near. Nothing to do — it starts by itself when the cap is lifted. |
+| waits for your decision | Autonomy or a policy refused an action, and the next run would be refused the same way. Make the change shown on Your turn, or archive the refused runs, and the work goes on by itself. |
 | held, reason unknown | The Foundry keeps it back, but no known reason applies: no bug story, lock, limit, cap or restart. The monitor reports it — look at the queue on the Runs page. |
 | waiting — the base branch has failing tests | The tests on the base branch fail, so this story waits. Nothing to do — it starts by itself when a new commit lands. |
 | paused — usage limit | The usage limit of the AI account is reached. Nothing to do — the Foundry tries again after the limit resets. |
@@ -3365,6 +3366,31 @@ up again only through a new request and an approval, so every step can be undone
 
 The reason follows the break-glass rules: required, at most 200 characters, no control characters and no
 credential-like text. Requests waiting for approval are kept in `autonomy.json` next to the levels.
+
+### When a refusal would happen again
+
+When autonomy refuses an action, and the next run of the same repository and flow would be refused the same way,
+the Foundry asks you once. **Your turn** shows one item, "waits for your decision" (admins only), and you are told
+once, also when several runs were refused. The item names the action, the level, the change that allows it and the
+`scf autonomy promote` command when there is one. Its button opens that repository or flow on the Autonomy page.
+You still decide: the promotion goes through the gate and the approval as above, one level at a time. The item
+cannot be dismissed.
+
+Until you decide, watchers start no new run that would be refused again. Stories show "waits for your decision"
+with a link to Your turn, and the daily release is not started (it is not reported as late). Runs of other flows go
+on.
+
+After the change, the held work starts by itself at the watcher's next check. A refused story goes on from the
+refused step, at the new level. A scheduled run starts new, and the refused one does not count as that day's run.
+
+The same happens for two kinds of policy refusal: a mandatory policy pack that cannot be used, and the enforced
+baseline rules `workspace-admin-only` and `sandbox-required` (for runs that a watcher started). The button then
+opens the refused run, and the item names the file or config key to change. Other policy refusals fail the run as
+before.
+
+To start again without a change, archive the refused runs: an archived run holds nothing. This also helps when the
+gate cannot pass because no new runs were made for some time. When the Foundry cannot tell (for example
+`autonomy.json` cannot be read), nothing is held.
 
 ### The Autonomy page
 
@@ -6841,7 +6867,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/run-filters` | yes | yes | summary | the repositories and flows of the runs you can see, for the filter menus |
 | `GET /api/outcomes` | yes | yes | summary | the outcome measures of the runs you can see over the last `days` (1 to 90, default 30), with optional `repo` and `flow`, and for an admin `model` (`agent:provider:model`) and `policy` (`id@version`); a user sees no cost, no returning users and no model or policy values |
 | `GET /api/reliability` | yes | no | admin | the reliability targets over 7 and 30 days: for each of stories done without help, release installed in time, develop and main not red, fault found in time and the server answering, its objective, its value, the good and bad events (or minutes), the error budget (allowed, used, left) and whether it is met, with the definition and what is left out; read-only |
-| `GET /api/reliability/week` | yes | no |  | the weekly reliability report of this week (made on Monday and kept): each target over the last 7 days against the 7 days before, the incidents of the week with their postmortems and gap stories, the stories built for reliability, the slowest and most failing tests and the cost of a finished story, with the report as short `lines`; read-only |
+| `GET /api/reliability/week` | yes | no | admin | the weekly reliability report of this week (made on Monday and kept): each target over the last 7 days against the 7 days before, the incidents of the week with their postmortems and gap stories, the stories built for reliability, the slowest and most failing tests and the cost of a finished story, with the report as short `lines`; read-only |
 | `POST /api/reliability/override` | yes | no | admin | an admin sets the error budget override of one repository: `repo` (owner/name) and `hours` (0 to 168; 0 clears it); for that time the normal order of stories holds although a reliability target has used its error budget; one `budget-override` audit line says who, which repository and until when |
 | `GET /api/test-times` | yes | yes | summary | the slowest test files of the last 7 days per repository of the runs you can see: the median and latest time of each file from the runs' `test-times.json`, and whether it got slower (latest more than 2 × the median, from at least 3 runs); the 10 slowest files and every other file that got slower |
 | `GET /api/autonomy` | yes | no | secret | the autonomy level of every repository and flow and its promotion gate: whether it has earned the next level, with the checks evidence completeness, eval pass rate, policy conformance, operational SLOs and approval (pending), any waiting promotion request with its token, who asked and who may approve it, the level of the newest run, and the accountable owner; read-only, changes nothing |
@@ -6955,7 +6981,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/admin/data/selection` | yes | no | admin | the saved choice of what a move or backup takes along (or the defaults), and the count and size of every option; no paths and no file contents |
 | `PUT /api/admin/data/selection` | yes | no | admin | save the choice of what a move or backup takes along (`{ selection }`; unknown keys are refused with 400); nothing is exported |
 | `GET /api/admin/data/import` | yes | no | secret | whether an imported bundle waits for the owner: when, from which computer and Foundry version, and what is still to do; or null |
-| `POST /api/admin/data/import-confirm` | yes | no | secret | confirm an import: the watchers, schedules and queued runs start; 409 when nothing waits; audited |
+| `POST /api/admin/data/import-confirm` | yes | no | secret | confirm an import: the watchers, schedules and queued runs start; 409 when nothing waits or a required item of the redo list is missing (override: true starts anyway); audited |
 | `GET /api/admin/data/export-hold` | yes | no | secret | the export hold that drains the Foundry for `scf data export --out`, or null; run ids only |
 | `POST /api/admin/data/export-hold` | yes | no | secret | start an export hold (`{ waitMinutes }`, 0 to 1440) or renew it (`{ id }`): no new run starts, and runs still active after the wait are stopped and resumed later; ends by itself after 10 minutes without renewal; 409 while a restart or a held start waits or another export holds; audited |
 | `POST /api/admin/data/export-release` | yes | no | secret | end the export hold (`{ id }`): work starts again; audited |
@@ -10027,6 +10053,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf data inventory [--json]` | List what the data folder holds: each kind of item with its kind, scope, sensitivity, count, size and oldest and newest date, the total, and the paths the catalogue does not know. Read only; it never moves an old data folder. `--json` prints the whole result. The same as `GET /api/admin/data/inventory` (admins) |
 | `scf data export [--selection f] [--save f] [--out f [--encrypt [--passphrase-stdin]]] [--wait minutes] [--json]` | Choose what a move or backup takes along, and see the count and size of each choice; saves the choice as `data-selection.json` (or to `--save`). With `--out`, drains a running Foundry (see `--wait`, default 10 minutes), writes one checked bundle (a tar file; secrets are left out unless `--encrypt`, which asks for a passphrase) ([Choose what a move or backup takes along](#choose-what-a-move-or-backup-takes-along), [Write the export bundle](#write-the-export-bundle)) |
 | `scf data import <bundle> [--dry-run] [--map old=new] [--replace] [--passphrase-stdin] [--json]` | Bring a bundle into this install: version check, schema upgrades, new paths, all or nothing; watchers and schedules then wait for your confirmation ([Import a bundle](#import-a-bundle)) |
+| `scf doctor --new-machine [--json] [--port n] [--repo folder]` | Check the redo list after a move: done, missing or a different version; installs a login agent only after you type `yes` ([Set up what a bundle cannot carry](#set-up-what-a-bundle-cannot-carry)) |
 | `scf doctor keychain [--delete]` | Count the credential key items in the macOS Keychain and how many `credentials.json` uses; `--delete` removes the unused ones for good (keys of another data folder included). Prints no key values ([Setup check](#setup-check)) |
 | `scf run <flow> --task "…" [--var k=v] [--repo dir\|owner/name] [--ref ref]` | Run a flow. `--repo owner/name` is for flows that clone the repository themselves (`release-build`); `--ref` sets the variable `ref` |
 | `scf resume <run-id> [--from <step>] [--force]` | Continue a run. Refused when its issue is closed on GitHub; `--force` continues anyway |
@@ -10068,7 +10095,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf validate <flow or file>` | Check a flow without running it; prints its warnings too and exits 0 when there are only warnings |
 | `scf flow-guide` | Print the flow-writing guide for AI assistants ([Let any AI write a flow](#let-any-ai-write-a-flow)) |
 | `scf watch [flow] --var github_repo=o/r [--source …] [--once]` | Run one watcher from the terminal |
-| `scf admin import-status` / `scf admin import-confirm` | After an import: what is still to do, and start watchers, schedules and queued runs (admin) ([Import a bundle](#import-a-bundle)) |
+| `scf admin import-status` / `scf admin import-confirm [--override]` | After an import: what is still to do, and start watchers, schedules and queued runs (admin) ([Import a bundle](#import-a-bundle)) |
 | `scf plugins` (or `scf plugins list`) | List the plugins loaded at server start, with version, module and what each registered; needs a running, signed-in server (admin) ([Plugins](#plugins)) |
 | `scf services` (or `scf services list`) | List the managed services with their state, restarts, last exit and problem; needs a running, signed-in server (admin) ([Managed services](#managed-services)) |
 | `scf eval <suite.yaml> [--flows a,b] [--models …] [--claude-bin p] [--codex-bin p] [--gh-bin p]` | Run an eval suite; the `--…-bin` options use other programs ([Evals](#evals)) |
@@ -10146,7 +10173,7 @@ scf data export --out bundle.tar --encrypt   # asks for the passphrase twice
   - A file that is cut to nothing is left out, except when the choice is `all`.
   - A log line larger than 8 MiB, or a document (findings, run record, queue) larger than 64 MiB, cannot be cut exactly, so the export fails with a message. With `all` nothing is cut, and such files are copied as they are.
   - Items that are never taken, unknown paths and symbolic links are not written.
-- **Manifest.** It records the format (`1`), the Foundry version and commit, the source host name and data folder, the selection, and per item its catalogue id, schema version, count and size. It has one record per file (path, size and SHA-256), `encrypted` (`false`, or `true` with `encryption: { cipher: "aes-256-gcm", kdf: "scrypt" }`), and `leftOut`. Its `history` gives, per history type, the choice, the cut time, and the counts of records and files kept and dropped (a run folder or a digest counts as one record). A manifest from an older version has no `history`.
+- **Manifest.** It records the format (`1`), the Foundry version and commit, the source host name and data folder, the selection, and per item its catalogue id, schema version, count and size. It has one record per file (path, size and SHA-256), `encrypted` (`false`, or `true` with `encryption: { cipher: "aes-256-gcm", kdf: "scrypt" }`), and `leftOut`. Its `history` gives, per history type, the choice, the cut time, and the counts of records and files kept and dropped (a run folder or a digest counts as one record). A manifest from an older version has no `history`. Its `redo` is the [redo list](#set-up-what-a-bundle-cannot-carry), which the command also prints.
 - **Encryption.** `--encrypt` encrypts the whole tar with a passphrase you choose. On a terminal the passphrase is asked twice, and the two must match. With `--passphrase-stdin`, the first line of standard input is the passphrase. It must be 12 to 1024 characters. It is never stored, logged or shown in an error. The file starts with a short clear header (the format, the scrypt settings and a salt), then AES-256-GCM chunks of 64 KiB, each checked on its own, so a cut, reordered or changed part is detected. `--encrypt` needs `--out`. Without a terminal it needs `--passphrase-stdin`, and otherwise it fails before anything is written. Keep the passphrase safe: without it the bundle cannot be read.
 - **Secrets.** Without `--encrypt`, a secret item is never written in plain text. The command lists each one, and the manifest's `leftOut` gives it the reason `secret-not-encrypted`. Set these up again on the new computer. With `--encrypt` the secrets are included, because the whole bundle is encrypted.
 - **Check.** After writing, the bundle is read back (and decrypted, when encrypted). Every member must be in the manifest with the same size and SHA-256, and every manifest file must be in the bundle. A mismatch fails the export with a message that names the problems. A wrong passphrase or a changed byte gives "the bundle cannot be decrypted (wrong passphrase, or the file was changed)".
@@ -10180,7 +10207,36 @@ An encrypted bundle asks for its passphrase, or reads it from the first line of 
   Commands (`notify.command`, service arguments) are not rewritten: the list tells you to check them. Logs and evidence are not changed.
 - **Left out.** Files that belong to the old computer, files this Foundry does not know, git hooks (written again when needed), and secrets in a bundle that is not encrypted. A bundle without `--encrypt` has no settings and no accounts.
 - **Paused until you confirm.** After the import, watchers, schedules, the monitor and queued runs wait, so that two installs never work on the same repositories. Stop the Foundry on the old computer, start the server here, and confirm: **Your turn** shows the item, and **Settings** has **Start watchers and schedules** with the list of what is still to do. On the command line: `scf admin import-status` and `scf admin import-confirm`. `scf watch` refuses until then.
+- **Missing items.** The confirmation is refused while a required item of the [redo list](#set-up-what-a-bundle-cannot-carry) is missing on this computer. Set it up, or start anyway: **Start anyway** on **Settings**, or `scf admin import-confirm --override`. The override is written to the audit log.
 - **Trust.** A bundle holds settings and flows that run commands on this computer. Import only a bundle you made.
+
+### Set up what a bundle cannot carry
+
+A bundle holds data. It cannot hold what belongs to the old computer, so `scf data export --out` writes a **redo list** into the bundle and prints it:
+
+- tools with their versions: Node.js, Git, `gh`, Claude Code, Codex, `terminal-notifier`, and Docker, Xcode and simulators if a repository needs them;
+- sign-ins: GitHub, Claude Code, Codex, and the command line (`scf login`);
+- Keychain items: the Foundry's Claude token and the key of the stored credentials;
+- the login agents (LaunchAgents) of the server and its helpers;
+- the permission for notifications.
+
+The list holds names and version numbers only, never a secret. The import saves it as `redo-list.json`; for a bundle without a list it makes one from the imported data. On the new computer, check it:
+
+```bash
+scf doctor --new-machine          # each item: done, missing, or a different version
+scf doctor --new-machine --json
+```
+
+- It only looks whether something is set. It never reads or prints a secret.
+- You always sign in yourself; the command shows how.
+- For a missing login agent it says what installing it changes, and installs it only when you type `yes`. Without a terminal, or with `--json`, nothing is changed. The server's agent uses `--port` (4777) and `--repo` (the current folder).
+- Everything else (installing tools, adding credentials) is shown and left to you.
+- The Foundry cannot see the notification permission: it is marked **check yourself**.
+- The exit code is 1 while a required item is missing. Optional items (login agents, the command line sign-in, notifications) never block. A different version does not block either.
+- Docker or Xcode is required when your settings or flows use it, or a checkout has an Xcode project. A `Dockerfile` or a Swift package alone makes it optional.
+- The stored credentials cannot be read on another computer: remove them and add them again.
+
+Without an import, the command checks what the data folder here asks for.
 
 ### Environment variables
 

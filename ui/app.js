@@ -253,7 +253,7 @@ async function route() {
     }
     else if (section === "help") await renderInBox(renderSimpleHelp);
     else if (section === "audit") S.cleanup = await renderAudit(main);
-    else if (section === "autonomy") await renderInBox((box) => renderAutonomy(box, { readOnly }));
+    else if (section === "autonomy") await renderInBox((box) => renderAutonomy(box, { readOnly, focus: new URLSearchParams(splitHash(hash).query).get("focus") ?? undefined }));
     else if (section === "setup") {
       const box = h("div", {});
       mount(main, box);

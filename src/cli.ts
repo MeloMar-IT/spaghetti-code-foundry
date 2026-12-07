@@ -135,6 +135,7 @@ Usage:
   scf delivery verify <run-id> [--json] [--public-key f]   Check the delivery contracts of a run against the trusted key (offline)
   scf delivery public-key                        Print the configured signing key as an allowed_signers line
   scf doctor [--simple] [--need node] [--json]   Check what this computer needs; plain words with --simple
+  scf doctor --new-machine [--json]              Check the redo list after a move: done, missing or a different version
   scf doctor keychain [--delete]                 Count the credential key items; --delete removes the unused ones for good
   scf update retry [<commit>]                    Try a failed self-update again (clears the failed mark of that commit)
   scf update mark-bad <commit>                   Mark a commit bad, so that stable installs skip it
@@ -301,6 +302,7 @@ async function main(argv: string[]): Promise<number> {
       purge: { type: "boolean" },
       "include-paused": { type: "boolean" },
       "dry-run": { type: "boolean" },
+      "new-machine": { type: "boolean" },
       "local-test": { type: "boolean" },
       live: { type: "boolean" },
       report: { type: "string" },
@@ -971,6 +973,12 @@ async function main(argv: string[]): Promise<number> {
         return keychainDoctorCommand(positionals.slice(2), { delete: values.delete }, (s) => void process.stdout.write(s + "\n"), (s) => void process.stderr.write(s + "\n"));
       }
       if (values.delete) throw new Error("--delete only goes with scf doctor keychain");
+      if (values["new-machine"]) {
+        if (arg !== undefined || values.simple || values.need) throw new Error("usage: scf doctor --new-machine [--json] [--port n] [--repo folder]");
+        const { newMachineCommand } = await import("./data/machine-check.js");
+        const { terminalIo } = await import("./auth/cli.js");
+        return newMachineCommand({ home: FACTORY_HOME, json: values.json, io: terminalIo(), service: { cliPath: fileURLToPath(import.meta.url), port: Number(values.port ?? 4777), repo } });
+      }
       const { doctorCommand } = await import("./setup-check.js");
       return doctorCommand({ simple: values.simple, json: values.json, need: values.need }, { out: (s) => void process.stdout.write(s + "\n"), err: (s) => void process.stderr.write(s + "\n") });
     }
