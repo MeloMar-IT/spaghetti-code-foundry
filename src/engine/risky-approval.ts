@@ -11,6 +11,7 @@ import { lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { configAt, mergeAreas, parseRiskyPaths, planRiskyCheck, riskyGit, safePath, workingConfig, type RiskyArea } from "./risky-paths.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 export const RISKY_APPROVAL_FILE = "risky-approval.json";
 export const RISKY_STALE_FILE = "risky-stale";
@@ -120,7 +121,7 @@ export function markStale(cwd: string, runDir: string, source: StaleSource): str
   } else {
     names = (readSmall(join(runDir, MERGE_CONFLICTS_FILE)) ?? "").split("\n");
   }
-  const code = [...new Set(names.filter((n) => n && safePath(n, false) && isCodeFile(n, areas)))].sort();
+  const code = [...new Set(names.filter((n) => n && safePath(n, false) && isCodeFile(n, areas)))].sort(compareCodeUnits);
   if (!code.length) return [];
   const all = [...new Set([...readStale(runDir), ...code])];
   writeAtomic(join(runDir, RISKY_STALE_FILE), `${all.slice(0, MAX_STALE).join("\n")}\n`);

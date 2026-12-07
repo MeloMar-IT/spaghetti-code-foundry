@@ -16,6 +16,7 @@ import { heldWorkspace, noMachineSignIn } from "./isolation.js";
 import { sandboxAvailable, sandboxHomeEnv, sandboxProfile, stepSandboxPaths } from "./os-sandbox.js";
 import { shortEnv } from "./short-env.js";
 import type { RunSummary } from "./state.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 /**
  * Runs the approved commands of `workspace-fix` (#951): in the same OS sandbox as a step of a user's run, always (also
@@ -140,7 +141,7 @@ export function changedFiles(before: Snapshot, after: Snapshot): string[] {
   };
   compare(before.files, after.files, (p) => `${!before.files.has(p) ? "new" : !after.files.has(p) ? "deleted" : "changed"}: ${oneLine(p)}`);
   compare(before.index, after.index, (p) => `staged: ${oneLine(p)}`);
-  return out.sort();
+  return out.sort(compareCodeUnits);
 }
 
 /** The diff without files that may hold a secret by their name, with secrets taken out, cut to fit. */

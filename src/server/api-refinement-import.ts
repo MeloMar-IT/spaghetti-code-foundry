@@ -97,7 +97,7 @@ export async function importIssue(ctx: ApiContext, req: IncomingMessage, body: R
     if (!issue) throw new RefinementError("no-issue", `issue #${n} does not exist in ${repo}`);
     if (issue.pull_request) throw bad(`#${n} is a pull request, not an issue`);
     if (issue.state !== "open") throw new RefinementError("issue-closed", `issue #${n} is closed; reopen it on GitHub first`);
-    const updated = typeof issue.updated_at === "string" ? Date.parse(issue.updated_at) : NaN;
+    const updated = typeof issue.updated_at === "string" ? Date.parse(issue.updated_at) : Number.NaN;
     if (!Number.isFinite(updated)) throw new HttpError(502, "GitHub did not say when the issue was last changed; try again");
 
     const labels = labelsOf(issue);

@@ -94,7 +94,7 @@ export function decideWatchdog(o: { hb: Heartbeat | undefined; state: WatchdogSt
 export function agentPid(host: ServiceHost): number | undefined {
   if (host.platform !== "darwin") return undefined;
   try {
-    const m = /^\s*pid = (\d+)/m.exec(host.launchctl(["print", `${host.domain}/${SERVICE_LABEL}`]));
+    const m = /^[^\S\r\n\u2028\u2029]*pid = (\d+)/m.exec(host.launchctl(["print", `${host.domain}/${SERVICE_LABEL}`]));
     return m ? Number(m[1]) : undefined;
   } catch {
     return undefined;

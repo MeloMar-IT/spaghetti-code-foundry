@@ -485,7 +485,11 @@ function setSlot(file: string, slot: IndexSlot): IndexSlot {
 /** The entry of a run.json that was read (undefined when it has no runId or status). */
 export function indexEntryOf(s: RunSummary, dirName: string, mtimeMs: number): RunIndexEntry | undefined {
   if (!s || typeof s.runId !== "string" || typeof s.status !== "string") return undefined;
-  return { brief: briefFrom(s, dirName, mtimeMs), totalCostUsd: s.totalCostUsd, step: typeof s.state?.next === "string" ? s.state.next : null, slim: slimRunOf(s) };
+  // A cut of a long string can point into the whole string, which then stays in memory with it. The index lives as long
+  // as the server, so it keeps its own copies (#913): else every run keeps all the output its steps captured.
+  const entry = structuredClone({ brief: briefFrom(s, dirName, mtimeMs), totalCostUsd: s.totalCostUsd, step: typeof s.state?.next === "string" ? s.state.next : null, slim: slimRunOf(s) });
+  Object.defineProperty(entry.slim, SLIM_RUN, { value: true, enumerable: false }); // a copy loses the mark
+  return entry;
 }
 
 /** A brief of every run, newest first. A run.json is read again only when its time or size changed; broken files are skipped. */
@@ -565,8 +569,8 @@ export function noteRunWritten(runDir: string, run: object, o: { stat?: boolean 
   try {
     const file = runFile(runDir);
     const old = store.get(file);
-    let mtimeMs = old?.mtimeMs ?? NaN;
-    let size = old?.size ?? NaN;
+    let mtimeMs = old?.mtimeMs ?? Number.NaN;
+    let size = old?.size ?? Number.NaN;
     if (o.stat !== false) {
       const st = statSync(file);
       mtimeMs = st.mtimeMs;

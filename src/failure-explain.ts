@@ -48,8 +48,8 @@ export function explainPrompt(run: RunSummary): string {
 
 /** `KIND:` and `WHY:` lines (any case) → the parts; undefined when either is missing or the kind is unknown. */
 export function parseNote(text: string): { kind: FailureNote["kind"]; why: string } | undefined {
-  const kind = /^\s*kind:\s*(\S+)/im.exec(text)?.[1]?.toLowerCase();
-  const why = /^\s*why:\s*(.+)$/im.exec(text)?.[1];
+  const kind = /^[^\S\r\n\u2028\u2029]*kind:\s*(\S+)/im.exec(text)?.[1]?.toLowerCase();
+  const why = /^[^\S\r\n\u2028\u2029]*why:\s*(\S.*)$/im.exec(text)?.[1];
   if ((kind !== "code" && kind !== "environment") || !why?.trim()) return undefined;
   return { kind, why };
 }

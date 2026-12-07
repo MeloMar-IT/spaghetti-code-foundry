@@ -62,7 +62,8 @@ export function cleanViews(raw) {
 // An id is never reused, so a pending action of another tab cannot reach a newer view.
 const newId = (taken) => {
   for (;;) {
-    const r = typeof globalThis.crypto?.randomUUID === "function" ? globalThis.crypto.randomUUID().replace(/-/g, "").slice(0, 24) : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
+    // getRandomValues also works over plain http, where randomUUID does not exist.
+    const r = Array.from(globalThis.crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, "0")).join("");
     const id = `v${r}`;
     if (!taken.some((v) => v.id === id)) return id;
   }

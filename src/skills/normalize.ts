@@ -99,7 +99,7 @@ const has = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k)
 
 /** `source-name` cut to a readable prefix, then a hash of source, repository and name (so `a-b`+`c` and `a`+`b-c` differ). */
 export function sourceQualifiedId(origin: Pick<NormalizeOrigin, "source" | "repositoryKey">, name: string): string {
-  const readable = `${origin.source}-${name}`.slice(0, NORMALIZE_LIMITS.idReadable).replace(/-+$/, "");
+  const readable = `${origin.source}-${name}`.slice(0, NORMALIZE_LIMITS.idReadable).replace(/(?<!-)-+$/, "");
   const hash = createHash("sha256").update(`${NORMALIZE_ID_HEADER}${origin.source}\0${origin.repositoryKey}\0${name}`, "utf8").digest("hex").slice(0, NORMALIZE_LIMITS.idHash);
   return `${readable}-${hash}`;
 }
@@ -126,7 +126,7 @@ export function quarantineReport(origin: Pick<NormalizeOrigin, "source" | "repos
   return buildReport(origin, [], rejected);
 }
 
-export const slugify = (s: string): string => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+export const slugify = (s: string): string => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|(?<!-)-+$/g, "");
 
 /** Text or a list of text. A string is split at commas. Undefined when it is neither. */
 function textList(v: unknown): string[] | undefined {

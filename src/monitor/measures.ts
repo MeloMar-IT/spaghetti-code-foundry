@@ -84,8 +84,8 @@ const whole = (v: unknown): number | undefined => {
   return n === undefined ? undefined : Math.round(n);
 };
 const ms = (a: string | undefined, b: string | undefined): number | undefined => {
-  const x = typeof a === "string" ? Date.parse(a) : NaN;
-  const y = typeof b === "string" ? Date.parse(b) : NaN;
+  const x = typeof a === "string" ? Date.parse(a) : Number.NaN;
+  const y = typeof b === "string" ? Date.parse(b) : Number.NaN;
   return Number.isFinite(x) && Number.isFinite(y) && y >= x ? Math.round(y - x) : undefined;
 };
 const put = <T extends object>(o: T, k: keyof T, v: unknown): void => {

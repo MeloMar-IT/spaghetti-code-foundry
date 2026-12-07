@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 
 const seconds = (name, fallback, min) => {
   const v = process.env[name]?.trim();
-  const n = v ? Number(v) : NaN;
+  const n = v ? Number(v) : Number.NaN;
   return Number.isFinite(n) && n >= min ? n : fallback;
 };
 const settle = seconds("FACTORY_DEVELOP_SETTLE_SEC", 120, 0);

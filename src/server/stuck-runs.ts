@@ -44,7 +44,7 @@ export function lockWaiting(runDir: string, now: number): boolean {
 }
 
 const ms = (t: string | undefined): number => {
-  const n = t ? Date.parse(t) : NaN;
+  const n = t ? Date.parse(t) : Number.NaN;
   return Number.isNaN(n) ? 0 : n;
 };
 

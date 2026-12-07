@@ -19,6 +19,7 @@ import type { RepairClass } from "./repairs.js";
 import type { RepairSubject } from "./repair-state.js";
 import type { EvidenceState, MeasuredRun } from "./slo-input.js";
 import type { TestTimeSample } from "./test-times.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 export interface LogLine { at: string; text: string }
 
@@ -163,7 +164,7 @@ const restartLoop: Detector = {
       return log.length > resumes ? [{ run, log }] : [];
     });
     for (const { run, log } of hits) {
-      const steps = uniq(log.map((e) => e.from)).sort();
+      const steps = uniq(log.map((e) => e.from)).sort(compareCodeUnits);
       const key = `${run.flow}|${steps.join("+")}`;
       const g = groups.get(key) ?? { flow: run.flow, steps, runs: 0, max: 0, total: 0, times: [] };
       g.runs++;
@@ -207,7 +208,7 @@ const watcherError: Detector = {
       fingerprint: `watcher-error|${kind}`,
       severity: "major" as const,
       summary: `${plural(g.ids.length, "watcher")} failed ${g.checks} checks in a row: ${kind}.`,
-      evidence: { counts: { watchers: g.ids.length, failed_checks: g.checks }, times: latest(g.since), watchers: g.ids.sort(), lines: uniq(g.lines).slice(0, 5) },
+      evidence: { counts: { watchers: g.ids.length, failed_checks: g.checks }, times: latest(g.since), watchers: g.ids.sort(compareCodeUnits), lines: uniq(g.lines).slice(0, 5) },
       about: "foundry" as const,
     }));
   },

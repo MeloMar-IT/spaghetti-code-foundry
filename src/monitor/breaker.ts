@@ -98,7 +98,7 @@ export function failedFixes(findings: Finding[], storyRuns: RunBrief[]): { findi
     const since = f.fixFailed ? Date.parse(f.fixFailed.at) : -Infinity;
     const runs = storyRuns.filter((b) => failedRun(b) && isStoryRun(b, mine) && Date.parse(b.finishedAt) > since);
     if (!runs.length) return f;
-    const newest = runs.reduce((a, b) => (Date.parse(b.finishedAt!) > Date.parse(a.finishedAt!) ? b : a));
+    const newest = runs.reduce((a, b) => (Date.parse(b.finishedAt!) > Date.parse(a.finishedAt!) ? b : a), runs[0]!);
     const next = { ...f, fixFailed: { count: (f.fixFailed?.count ?? 0) + runs.length, at: newest.finishedAt! } };
     failed.push({ finding: next, repo: newest.githubRepo, issue: Number(newest.issue), count: next.fixFailed.count });
     return next;

@@ -11,6 +11,7 @@ import { gh, type RestIssue } from "./github.js";
 import type { NextData } from "./next-step.js";
 import { validCommit } from "./release/build-claims.js";
 import type { StoryStore } from "./stories/store.js";
+import { compareCodeUnits } from "./code-unit-order.js";
 
 export const NO_STORY_HOTFIX = "The trigger label is a hotfix label, so a fix story would skip the base branch. Fix the failing tests by hand, or list them in a story.";
 export const NO_STORY_AUTONOMY = "The autonomy level of this flow does not let a story push, so no fix story is made. Fix the failing tests by hand, or raise the level.";
@@ -148,14 +149,14 @@ export const labelNames = (issue: Pick<RestIssue, "labels">): string[] =>
 /** The tests a story names under "Failing tests to fix" (the same rules as tools/baseline-tests). */
 export function namedTests(body: string): string[] {
   const lines = String(body ?? "").replace(/\r\n?/g, "\n").split("\n");
-  const start = lines.findIndex((l) => /^#{1,6}\s*failing tests to fix\s*:?\s*$/i.test(l.trim()));
+  const start = lines.findIndex((l) => /^#{1,6}\s*failing tests to fix\s*(?::\s*)?$/i.test(l.trim()));
   if (start < 0) return [];
   const names: string[] = [];
   for (const raw of lines.slice(start + 1)) {
     if (/^#{1,6}\s/.test(raw)) break;
     let l = raw.trim();
     if (!l || l.startsWith("```") || l.startsWith("<!--")) continue;
-    l = l.replace(/^(?:[-*+]|\d+[.)])\s+/, "").trim().replace(/^`+|`+$/g, "").trim();
+    l = l.replace(/^(?:[-*+]|\d+[.)])\s+/, "").trim().replace(/^`+|(?<!`)`+$/g, "").trim();
     if (!l || l.length > 300 || names.includes(l)) continue;
     names.push(l);
     if (names.length >= 100) break;
@@ -168,7 +169,7 @@ export function namesAll(body: string, failing: string[]): boolean {
   return failing.length > 0 && failing.every((t) => names.some((n) => covers(n, t)));
 }
 
-const sameList = (a: string[], b: string[]) => a.length === b.length && [...a].sort().every((x, i) => x === [...b].sort()[i]);
+const sameList = (a: string[], b: string[]) => a.length === b.length && [...a].sort(compareCodeUnits).every((x, i) => x === [...b].sort(compareCodeUnits)[i]);
 const inside = (list: string[], set: string[]) => list.every((t) => set.includes(t));
 
 // ---- decisions

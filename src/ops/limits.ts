@@ -112,7 +112,7 @@ export function parseReset(text: string): number {
   if (!m) return Date.parse(text);
   const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4] ?? 0), Number(m[5] ?? 0), Number(m[6] ?? 0));
   // 2026-02-31 must not become a day in March
-  return d.getMonth() === Number(m[2]) - 1 && d.getDate() === Number(m[3]) ? d.getTime() : NaN;
+  return d.getMonth() === Number(m[2]) - 1 && d.getDate() === Number(m[3]) ? d.getTime() : Number.NaN;
 }
 
 /** A week resets within 7 days: a reset further ahead is a typing mistake, and would make every forecast wrong. */

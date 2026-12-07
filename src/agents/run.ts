@@ -817,7 +817,7 @@ export function testGateEnv(path: string | undefined, runDir: string, javaHome?:
 export function agentEnv(spec: string | undefined, isolated = false): Record<string, string> {
   const env: Record<string, string> = {};
   for (const part of (spec ?? "").split(/[\n;]/)) {
-    const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*?)\s*$/.exec(part);
+    const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)(?<!\s)\s*$/.exec(part);
     if (m && !/^(PATH|HOME|FACTORY_.*|SCF_.*|ANTHROPIC_.*|OPENAI_.*|GH_TOKEN|GITHUB_TOKEN)$/.test(m[1]!) && !(isolated && ISOLATED_AGENT_ENV.test(m[1]!))) env[m[1]!] = m[2]!;
   }
   return env;

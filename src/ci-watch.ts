@@ -184,7 +184,7 @@ export function workflowStates(runs: CiRun[]): Map<number, WorkflowState> {
 }
 
 export function isDue(cur: { checkedAt: string } | undefined, now: Date): boolean {
-  const since = cur ? now.getTime() - Date.parse(cur.checkedAt) : NaN;
+  const since = cur ? now.getTime() - Date.parse(cur.checkedAt) : Number.NaN;
   // A time that cannot be read, or that lies in the future (the clock was set back), does not stop the reads.
   return !(since >= 0 && since < CI_READ_EVERY_MS);
 }

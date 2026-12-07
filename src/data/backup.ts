@@ -109,7 +109,7 @@ function removeLeftovers(home: string, folder: string): void {
   }
 }
 
-const stampOf = (now: number) => new Date(now).toISOString().replace(/[-:]/g, "").replace(/\..*$/, "Z");
+const stampOf = (now: number) => new Date(now).toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
 
 async function write(o: BackupOptions, home: string, folder: string): Promise<BundleResult> {
   const passphrase = o.settings.passphrase_file ? passphraseOf(o.settings.passphrase_file, home, folder) : undefined;

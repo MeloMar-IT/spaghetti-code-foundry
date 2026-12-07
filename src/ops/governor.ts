@@ -175,7 +175,7 @@ export const DOWN_WINDOW_MS = 60 * 60_000;
 function recentDowns(list: unknown, t: number): string[] {
   if (!Array.isArray(list)) return [];
   return list.filter((d): d is string => {
-    const at = typeof d === "string" ? Date.parse(d) : NaN;
+    const at = typeof d === "string" ? Date.parse(d) : Number.NaN;
     return at <= t && t - at < DOWN_WINDOW_MS;
   });
 }
@@ -446,7 +446,7 @@ export const CAP_ENDED = "runs at once: back to the configured number";
 export function stateCap(dir: string): { runs: number; at: number; why?: string } | undefined {
   try {
     const s = JSON.parse(readFileSync(join(dir, "state.json"), "utf8")) as { runs?: unknown; at?: unknown; runsWhy?: unknown };
-    const at = typeof s.at === "string" ? Date.parse(s.at) : NaN;
+    const at = typeof s.at === "string" ? Date.parse(s.at) : Number.NaN;
     const runs = s.runs;
     return typeof runs === "number" && Number.isInteger(runs) && runs >= 0 && Number.isFinite(at)
       ? { runs, at, ...(typeof s.runsWhy === "string" && s.runsWhy ? { why: s.runsWhy } : {}) }

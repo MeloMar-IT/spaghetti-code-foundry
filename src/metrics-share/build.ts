@@ -58,12 +58,12 @@ export interface ShareInput {
 
 /** [from, to) of a UTC day. Throws DAY_TEXT for anything that is not a real YYYY-MM-DD date. */
 export function dayWindow(day: string): { from: Date; to: Date } {
-  const from = typeof day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(day) ? new Date(`${day}T00:00:00.000Z`) : new Date(NaN);
+  const from = typeof day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(day) ? new Date(`${day}T00:00:00.000Z`) : new Date(Number.NaN);
   if (!Number.isFinite(from.getTime()) || from.toISOString().slice(0, 10) !== day) throw new Error(DAY_TEXT);
   return { from, to: new Date(from.getTime() + DAY_MS) };
 }
 
-const stamp = (t: unknown): number => (typeof t === "string" ? Date.parse(t) : NaN);
+const stamp = (t: unknown): number => (typeof t === "string" ? Date.parse(t) : Number.NaN);
 const whole = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.round(v) : undefined);
 const QUESTION_ROUNDS_ANSWERED = "went_on";
 

@@ -48,6 +48,7 @@ describe("the choice", () => {
     [".claude-factory/config.yaml", "the test configuration"],
     ["tests/setup.ts", "a test setup file"],
     ["src/setupTests.ts", "a test setup file"],
+    ["src/global-setup.db_one.local.mts", "a test setup file"],
     ["tests/helpers/server.ts", "a test helper"],
     ["tests/fixtures/data.json", "a test helper"],
     ["assets/schema.json", "no rule says which tests read"],
@@ -64,6 +65,11 @@ describe("the choice", () => {
     expect(choose(["src/a.ts"], { related: ALL }).full).toContain("every test");
     expect(choose(["src/a.ts"], { related: ["tests/a.test.ts"], coverage: true }).full).toContain("coverage");
   });
+
+  it("reads a long file name that is almost a setup file at once", () => {
+    // the old pattern backtracked exponentially here: this name took about a minute
+    expect(choose([`src/setup${"-a".repeat(40)}!.ts`], { related: ["tests/a.test.ts"] }).picked).toEqual(["tests/a.test.ts"]);
+  }, 5000);
 
   it("always includes new and changed tests and the tests that failed earlier", () => {
     const r = choose(["src/a.ts", "tests/b.test.ts"], { related: ["tests/a.test.ts"], earlier: ["tests/other.test.ts"] });

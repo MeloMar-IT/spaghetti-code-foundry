@@ -337,7 +337,7 @@ function aloneRunner(cwd: string): (file: string) => Promise<AloneResult> {
 export async function observeRun(o: ObservedAttempt): Promise<void> {
   try {
     // 75: no test slot; 124: the time limit; above 128: a signal. Without vitest's summary the tests did not finish.
-    if (o.code === 75 || o.code === 124 || o.code > 128 || !/^\s*Test Files\s/m.test(plain(o.output))) return;
+    if (o.code === 75 || o.code === 124 || o.code > 128 || !/^[^\S\r\n\u2028\u2029]*Test Files\s/m.test(plain(o.output))) return;
     const data = dirname(realpathSync(o.watched.slotsDir));
     const commit = (await headOf(o.cwd)) ?? "";
     try {

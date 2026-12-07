@@ -5,6 +5,7 @@ import { EVALUATION_SUITE_LIMITS } from "../skills/evaluation-rules.js";
 import { instructionFixtureHash, type InstructionsSuite } from "../skills/evaluation-instructions.js";
 import { shownValue } from "../skills/sources.js";
 import { EvaluationInterrupted } from "./run.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 // The fixture snapshots of one evaluation: each fixture folder is copied under the temporary root, committed with a clean git
 // (no machine, repository or hook configuration), and checked against the suite's hash again after the commit. The fixture step of a
@@ -76,7 +77,7 @@ export async function snapshotFixtures(
     if (code !== 0) throw new Error("git failed");
   };
   let n = 0;
-  for (const repo of [...new Set(suite.scenarios.map((s) => s.repo))].sort()) {
+  for (const repo of [...new Set(suite.scenarios.map((s) => s.repo))].sort(compareCodeUnits)) {
     if (signal.aborted) throw new EvaluationInterrupted();
     const label = `instructions fixture ${shownValue(repo)}`;
     const want = expected.get(repo);

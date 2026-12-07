@@ -122,10 +122,10 @@ export function settingsDialog(repo, { only, title = "Repository settings", curr
     };
     const err = h("p", { class: "status bad flush", role: "alert" });
     const pairs = [
-      [/^kind|skill library/, "kind"],
+      [/(?:^kind)|(?:skill library)/, "kind"],
       [/^testCommand/, "testCommand"],
-      [/^docs|path inside the repository/, "docs"],
-      [/^protectedBranches|branch pattern/, "protectedBranches"],
+      [/(?:^docs)|(?:path inside the repository)/, "docs"],
+      [/(?:^protectedBranches)|(?:branch pattern)/, "protectedBranches"],
       [/^mainBranch/, "mainBranch"],
       [/^developBranch/, "developBranch"],
       [/^releaseRecipe/, "releaseRecipe"],

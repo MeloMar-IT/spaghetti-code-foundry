@@ -11,7 +11,7 @@ export const MIRROR_LIMITS = { recorded: 50 } as const;
 
 const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
 /** Any tag that looks like one of ours, in any case or spacing: its `<` is escaped so it cannot close or open a block. */
-const OWN_TAG = /<(\s*\/?\s*foundry-skill)/gi;
+const OWN_TAG = /<(\s*(?:\/\s*)?foundry-skill)/gi;
 
 export const safeSkillText = (s: string): string => s.replace(/\r\n?/g, "\n").replace(CONTROL, "").replace(OWN_TAG, "&lt;$1");
 export const oneLineSkillText = (s: string): string => safeSkillText(s).replace(/\s+/g, " ").trim();

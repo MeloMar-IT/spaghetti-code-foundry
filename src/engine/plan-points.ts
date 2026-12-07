@@ -14,7 +14,7 @@ export const PLAN_POINT_LIMITS = Object.freeze({ points: 100, text: 500 });
 
 const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/;
 const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
-const POINT = /^ {0,3}(?:[-*+][ \t]+)?(?:\*\*)?(ASKED|ASSUMED):(?:\*\*)?[ \t]*(.*)$/;
+const POINT = /^ {0,3}(?:[-*+][ \t]+)?(?:\*\*)?(ASKED|ASSUMED):(?:\*\*)?[ \t]*(?![ \t])(.*)$/;
 // eslint-disable-next-line no-control-regex
 const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g;
 

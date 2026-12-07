@@ -289,10 +289,10 @@ const CHORE_WAITS: Record<ChoreWait, { reason: string; who: NextWho; action?: st
 
 /** First sentence only, no amounts, one line. */
 function clean(t: string | undefined): string {
-  let s = (t ?? "").replace(/(?:\s+of)?\s*\$\s?\d+(?:\.\d+)?/g, "").replace(/\s+/g, " ").trim();
+  let s = (t ?? "").replace(/(?<!\s)(?:\s+of)?\s*\$\s?\d+(?:\.\d+)?/g, "").replace(/\s+/g, " ").trim();
   const m = /^(.*?[.!?])(?:\s|$)/.exec(s);
   if (m) s = m[1]!;
-  return s.replace(/[.!?:;,\s—-]+$/, "").trim();
+  return s.replace(/(?<![.!?:;,\s—-])[.!?:;,\s—-]+$/, "").trim();
 }
 
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;
@@ -316,7 +316,7 @@ export function countQuestions(body: string | undefined): number {
 
 /** The wait for the reset in a usage-limit message, e.g. "3:50pm (Europe/Amsterdam)". */
 function limitReset(reason: string | undefined): string | undefined {
-  const m = /resets?\s+(?:at\s+)?(.+?)\s*(?:—|$|\n)/i.exec(reason ?? "");
+  const m = /resets?\s+(?:at\s+)?(\S.*?)(?<!\s)\s*(?:—|$|\n)/i.exec(reason ?? "");
   return m?.[1]?.trim() || undefined;
 }
 
@@ -331,7 +331,7 @@ function limitRetry(d: NextData, retryMs: number): string {
 /** HH:MM of an ISO time. */
 function hhmm(iso: string | undefined, d: NextData): string {
   const t = new Date(iso ?? "");
-  if (!iso || isNaN(t.getTime())) return "an unknown time";
+  if (!iso || Number.isNaN(t.getTime())) return "an unknown time";
   return new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: d.timeZone }).format(t);
 }
 
@@ -482,7 +482,7 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       why = "A question needs something only you can do";
       action = d.ownerAction || "Do what the question on the issue asks";
       const files = d.ownerFiles?.paths ?? [];
-      const todo = lowerFirst(action.replace(/[.!?:;,\s]+$/, ""));
+      const todo = lowerFirst(action.replace(/(?<![.!?:;,\s])[.!?:;,\s]+$/, ""));
       say = `${todo}, then answer on the issue`;
       if (files.length && d.ownerFiles) {
         const list = files.map((p) => `\`${p}\``).join(", ");
@@ -740,7 +740,7 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       const scanStop = !!d.failure?.scanStop;
       if (scanStop) {
         // The fixed sentence, for admins and users: no step output, hint or model text.
-        why = d.failure!.why.replace(/[.!?]+$/, "");
+        why = d.failure!.why.replace(/(?<![.!?])[.!?]+$/, "");
       } else if (factory && d.forUser) {
         why = "The Foundry failed, not the code";
       } else if (factory) {
@@ -749,7 +749,7 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       } else {
         // A baseline stop has its own sentence (the failing tests); a model's sentence follows the step's name.
         // A time-out has its own sentence too: the step that timed out and how long it worked.
-        const told = d.failure?.why.replace(/[.!?]+$/, "") ?? "";
+        const told = d.failure?.why.replace(/(?<![.!?])[.!?]+$/, "") ?? "";
         why = timed ? `${timed.what}: ${lowerFirst(told)}`
           : d.failure?.baseline ? told
           : d.failure?.byModel ? `${e.what}: ${matchesRule(d.reason) ? lowerFirst(told) : told}` : `${e.what}: ${e.why}`;
@@ -1009,7 +1009,7 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
   return {
     kind, status: statusName(kind, facts), help: statusHelp(kind, facts), who, why, action, where: w, until,
     repo: base.repo ?? "", user: "", issue, title: base.title ?? "", runId: base.runId,
-    text: sentence(why.replace(/[.!?]+$/, ""), say.replace(/[.!?]+$/, "")),
+    text: sentence(why.replace(/(?<![.!?])[.!?]+$/, ""), say.replace(/(?<![.!?])[.!?]+$/, "")),
     ...(kind === "one_at_a_time" && d.blockingRun ? { afterRun: d.blockingRun } : {}),
     ...(kind === "area_lock" && d.areaWait?.runId ? { afterRun: d.areaWait.runId } : {}),
     ...(kind === "dependency" ? { blockers: (d.blockers ?? []).map(withBlockerUrl) } : {}),
@@ -1037,7 +1037,7 @@ export function briefFailure(n: NextStep): NextStep {
   if (n.kind !== "failed" || n.cause !== "factory") return n;
   const why = "The Foundry failed, not the code";
   const { failure: _failure, ...rest } = n;
-  return { ...rest, why, title: "", text: sentence(why, lowerFirst(n.action).replace(/[.!?]+$/, "")) };
+  return { ...rest, why, title: "", text: sentence(why, lowerFirst(n.action).replace(/(?<![.!?])[.!?]+$/, "")) };
 }
 
 /** The reasons a flow asks for in a comment on the issue. */
@@ -1054,7 +1054,7 @@ function commentRecord(kind: CommentKind, { autoDefaults = false }: { autoDefaul
 export function commentText(kind: CommentKind, o: { autoDefaults?: boolean } = {}): string { return commentRecord(kind, o).text; }
 
 /** One line, no end punctuation. */
-const tidy = (t: string) => t.replace(/\s+/g, " ").trim().replace(/[.!?]+$/, "");
+const tidy = (t: string) => t.replace(/\s+/g, " ").trim().replace(/(?<![.!?])[.!?]+$/, "");
 
 /**
  * The bold first line of a Foundry comment: what to do when the next move is yours or something

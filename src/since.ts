@@ -106,7 +106,7 @@ export function buildSince(o: SinceInput): SinceSummary {
   const from = o.since.getTime();
   const to = o.now.getTime();
   const inWindow = (iso: string | undefined) => {
-    const t = iso ? Date.parse(iso) : NaN;
+    const t = iso ? Date.parse(iso) : Number.NaN;
     return !Number.isNaN(t) && t > from && t <= to;
   };
   const newest = (a: SinceEntry, b: SinceEntry) => Date.parse(b.at) - Date.parse(a.at);

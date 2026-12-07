@@ -61,7 +61,7 @@ export function targetsFromLog(text) {
     } else if (/^ok\s+\S+/.test(line)) goTests = [];
     else if ((m = /^\s*--- FAIL:\s+(\S+)/.exec(line))) goTests.push(m[1]);
     else if ((m = JS_FAIL.exec(line))) out.push({ target: m[1], test: m[2] ?? "" });
-    else if ((m = /^FAILED\s+([^\s:]+\.py)::(.+?)(?:\s+-\s+.*)?$/.exec(line))) out.push({ target: m[1], test: m[2] });
+    else if ((m = /^FAILED\s+([^\s:]+\.py)::(.+?)(?:(?<!\s)\s+-\s+.*)?$/.exec(line))) out.push({ target: m[1], test: m[2] });
     else if ((m = /^((?:[\w$]+\.)*[A-Z][\w$]*)\s>\s(.+?)\sFAILED$/.exec(line))) out.push({ target: m[1], test: m[2] });
     else if ((m = /^\[ERROR\]\s+((?:[\w$]+\.)*[A-Z][\w$]*)\.([\w$]+)(?=[\s:([]|$)/.exec(line)) && m[2] !== "java") out.push({ target: m[1], test: m[2] });
   }

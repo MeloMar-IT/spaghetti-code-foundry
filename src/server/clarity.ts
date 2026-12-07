@@ -10,6 +10,7 @@ import { send } from "./http.js";
 import { indexReady, knownRuns, nextFor, watcherProblem } from "./next.js";
 import type { ApiContext, Route } from "./server.js";
 import { evalRunIds, turnFor, turnKey } from "./your-turn.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 const DAY = 86_400_000;
 /** A failed run started by hand is a candidate for this long (Your turn shows it longer; the edge is not a miss). */
@@ -114,7 +115,7 @@ export interface ClarityAnswer extends ClaritySummary {
 export function clarityFor(ctx: ApiContext, now = new Date()): ClarityAnswer {
   const state = readState() ?? emptyClarity();
   const turn = turnFor(ctx, now).data;
-  const since = turn.groups.flatMap((g) => g.items.map((i) => i.since)).filter((s): s is string => !!s && !Number.isNaN(Date.parse(s))).sort();
+  const since = turn.groups.flatMap((g) => g.items.map((i) => i.since)).filter((s): s is string => !!s && !Number.isNaN(Date.parse(s))).sort(compareCodeUnits);
   return { ...summarize(state, now), waitingNow: turn.count, ...(since[0] ? { oldestSince: since[0] } : {}), sampled: !!state.updatedAt };
 }
 

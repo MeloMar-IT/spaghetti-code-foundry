@@ -9,6 +9,7 @@ import {
 import { parseSkillKey } from "./lock.js";
 import type { SkillRegistry } from "./registry.js";
 import { readRunSkillLock, RUN_SKILL_LOCK_FILE } from "./run-lock.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 // `scf skills lifecycle` and `scf skills allow-run`. The apply functions return status unions and are shared with the admin API,
 // so both apply the same checks. The command functions print.
@@ -73,7 +74,7 @@ export function runsLocking(runsDir: string, key: string): { runs: string[]; unr
     const r = readRunSkillLock(dir);
     if (r.ok && r.lock.skills.some((s) => `${s.id}@${s.version}` === key)) runs.push(id);
   }
-  return { runs: runs.sort(), unreadable };
+  return { runs: runs.sort(compareCodeUnits), unreadable };
 }
 
 export type ApplyFail = {
@@ -176,7 +177,7 @@ export function lifecycleCommand(
 }
 
 function listLifecycle(reg: Reg, out: (line: string) => void): number {
-  const keys = [...new Set([...(reg.lifecycle?.keys() ?? []), ...(reg.revoked?.keys() ?? [])])].sort();
+  const keys = [...new Set([...(reg.lifecycle?.keys() ?? []), ...(reg.revoked?.keys() ?? [])])].sort(compareCodeUnits);
   let n = 0;
   for (const key of keys) {
     const e = effectiveLifecycle(reg, key);

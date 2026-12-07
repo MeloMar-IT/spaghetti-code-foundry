@@ -299,7 +299,7 @@ function measure({ runDir, slotsDir, cmd, focused, target, kind, index, limit, w
   if (kind !== "python") return { unmeasured: "no new report names this file" };
   if (cmd.includes(" && ")) return { unmeasured: "no report names this file, and the command does more than run tests" };
   // The started file holds whole seconds.
-  const at = isFile(started) ? Number(readFileSync(started, "utf8").trim()) : NaN;
+  const at = isFile(started) ? Number(readFileSync(started, "utf8").trim()) : Number.NaN;
   return at > 0 ? { seconds: Math.max(0, ended / 1000 - at - 0.5) } : { unmeasured: "no report names this file" };
 }
 
