@@ -30,6 +30,17 @@ const REFERENCE = [
 const DOC_URLS = { "USER_GUIDE.md": "/guide/", ...Object.fromEntries(REFERENCE.map((r) => [r.file, r.url])) };
 const HOWTO_GROUPS = ["Get started", "Daily work", "Configure and extend"];
 
+/** HTML with every tag replaced by a space. Splitting at ">" reads a "<" that is never closed only once. */
+export const stripTags = (html) =>
+  html
+    .split(">")
+    .map((part, i, parts) => {
+      if (i === parts.length - 1) return part;
+      const open = part.indexOf("<");
+      return open >= 0 && open < part.length - 1 ? `${part.slice(0, open)} ` : `${part}>`;
+    })
+    .join("");
+
 /** Build the site; returns { pages, problems, out }. */
 export function build({ out = join(HERE, "dist"), quiet = false, gitDates = true, metrics = undefined } = {}) {
   const problems = [];
@@ -217,7 +228,7 @@ export function build({ out = join(HERE, "dist"), quiet = false, gitDates = true
     const { html, toc } = md(h.body, ctx);
     // HowTo structured data: the steps are the ### headings under "## Steps"
     const steps = [];
-    const stepRe = /^###\s+\d+\.\s+(.+)$/gm;
+    const stepRe = /^###\s+\d+\.\s+(\S.*)$/gm;
     const stepsPart = /## Steps\n([\s\S]*?)(\n## |$)/.exec(h.body)?.[1] ?? "";
     let m;
     while ((m = stepRe.exec(stepsPart))) {
@@ -379,7 +390,7 @@ export function build({ out = join(HERE, "dist"), quiet = false, gitDates = true
       ],
       source: "website/content/home.html",
       sections: [],
-      text: plainText(body.replace(/<[^>]+>/g, " ")),
+      text: plainText(stripTags(body)),
     });
   }
 

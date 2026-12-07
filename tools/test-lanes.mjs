@@ -121,7 +121,7 @@ export function planLanes({ cmd, env, runDir, root = "." }) {
     for (const report of history.reports) for (const file of report.keys()) if (isFile(root, file)) names.add(file);
     if (!names.size) return { fallback: "no earlier test times are known" };
     const { rules } = parseRules(env.FACTORY_VAR_TEST_SIZE_RULES);
-    const sized = assignSizes([...names].sort().map((file) => ({ file })), { root, rules, reports: history.reports });
+    const sized = assignSizes([...names].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).map((file) => ({ file })), { root, rules, reports: history.reports });
     const large = sized.filter((e) => e.size === "large").map((e) => e.file);
     const rest = sized.filter((e) => e.size !== "large");
     if (!large.length) return { fallback: "no large test file is known" };
