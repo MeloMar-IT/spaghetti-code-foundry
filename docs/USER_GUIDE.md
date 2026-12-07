@@ -4130,7 +4130,34 @@ To list them, on the command line:
 - `scf incidents list --json`: the same records as JSON, with `version` and `incidents`. If the
   file cannot be read, the output says so and the command exits with code 1.
 
-This part only records incidents. It does not write a postmortem and does not file an issue.
+#### Postmortems of incidents
+
+Each incident gets a short, blameless write-up. The monitor's check writes it once the incident is
+an hour old, or ten minutes after the incident ended if that comes first. The file is
+`docs/postmortems/<date>-<kind>-<id>.md` in the data folder, where `<date>` is the day the incident
+started (UTC), `<kind>` its kind from the table above, and `<id>` its ID. Each file has four parts:
+
+- **Timeline:** the times, in UTC and in order, taken from the run records, the logs and the
+  monitor's findings. At most 30 lines; when there are more, the middle is left out and the line says how many.
+- **Impact:** what the kind of fault does, and the facts of the record (repository, branch, commit, failed steps, how long it lasted).
+- **Why it was not found sooner:** the delay of that kind of check, for example that a single failed run is not an incident.
+- **What helped:** how the incident ended, and the automatic repairs that belong to it.
+
+The text is a fixed template filled from the records. No agent writes it, and it names no person as the
+cause. Every value is cleaned first: tokens and secrets are removed, the names of this install and its repositories and the
+home folder are taken out, and a value that cannot be cleaned with certainty is shown as `(left out)`.
+Nothing of the text goes out that the cleaner would not have allowed.
+
+The same write-up is filed as one issue, labelled `postmortem`, in the repository of bug stories:
+`monitor.report_to`, or the Foundry's own connected repository when that is not set (see
+[Bug stories from the monitor](#bug-stories-from-the-monitor)). Each issue has a hidden marker. Before a
+new issue is made, the repository is searched for that marker, so an issue that was already made is
+taken up and nothing is filed twice. If there is no repository, or GitHub cannot be reached, the file
+is still written and the issue is tried again on later checks. An incident that has a postmortem is
+never written up again. The files are listed in the data catalogue.
+
+Each check writes at most three postmortems. The file is written first, so a crash leaves a file that
+the next check finds, not a second one.
 
 #### Bug stories from the monitor
 
