@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { glyph, h, mount } from "./dom.js";
+import { glyph, h, mount, showUnexpected } from "./dom.js";
 import { transcriptView } from "./run-output.js";
 import { loadInto } from "./run-states.js";
 import { noStepsText, secs, timeText } from "./run-tabs.js";
@@ -146,7 +146,7 @@ function entry(runId, s, i, { label, depth = 0, admin = true, a = api } = {}) {
     if (s.type !== "claude") return mount(out, h("pre", {}, s.output || "(no output)"));
     await loadInto(out, { loading: h("p", { class: "muted px-12" }, "Loading transcript…"), load: () => a.transcript(runId, i), draw: (t) => transcriptView(t.events), what: "Could not load the transcript.", focus: `step-${i}-retry` });
   };
-  const el = h("details", { class: cls, onToggle: (e) => { if (e.target.open) load(); } },
+  const el = h("details", { class: cls, onToggle: (e) => { if (e.target.open) load().catch(showUnexpected); } },
     h("summary", { "data-focus": `step-${i}` },
       stepMark(s.ok), title, visit,
       h("span", { class: "muted" }, s.agent ? s.agent : s.type),
@@ -161,7 +161,7 @@ function entry(runId, s, i, { label, depth = 0, admin = true, a = api } = {}) {
 /** One finished step: summary line, and when opened the refused commands, the raw error under "Details" and the output or transcript. `open`: shown opened. */
 export function stepEntry(runId, s, i, { open = false, label, depth = 0, admin = true, a = api } = {}) {
   const e = entry(runId, s, i, { label, depth, admin, a });
-  if (open) e.open?.();
+  if (open) e.open?.().catch(showUnexpected);
   return e.el;
 }
 

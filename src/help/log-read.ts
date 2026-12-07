@@ -152,7 +152,27 @@ function eventText(ev: Record<string, unknown>): string {
   return "";
 }
 
-const ANSI = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
+const ESC = "\x1b";
+const BEL = "\x07";
+/** A colour or cursor code without its escape character. */
+const CSI = /^\[[0-?]*[ -/]*[@-~]/;
+
+/** Removes colour codes and operating system codes (a title, a link). A code that does not end stays. */
+function stripAnsi(text: string): string {
+  const parts = text.split(ESC);
+  let out = parts[0]!;
+  for (let i = 1; i < parts.length; i++) {
+    const part = parts[i]!;
+    const csi = CSI.exec(part);
+    const bel = part.startsWith("]") ? part.indexOf(BEL) : -1;
+    if (csi) out += part.slice(csi[0].length);
+    else if (bel >= 0) out += part.slice(bel + 1);
+    // an operating system code may also end with escape + backslash: that is the start of the next part
+    else if (part.startsWith("]") && parts[i + 1]?.startsWith("\\")) out += parts[++i]!.slice(1);
+    else out += ESC + part;
+  }
+  return out;
+}
 
 /** One raw line as a person reads it: an agent event as short text, no colour codes or control characters. Line breaks stay. */
 export function readableLine(raw: string): string {
@@ -164,7 +184,7 @@ export function readableLine(raw: string): string {
       out = raw;
     }
   }
-  return out.replace(ANSI, "").replace(/\r\n|[\r\p{Zl}\p{Zp}]/gu, "\n").replace(/\t/g, " ").replace(/(?!\n)\p{Cc}/gu, "");
+  return stripAnsi(out).replace(/\r\n|[\r\p{Zl}\p{Zp}]/gu, "\n").replace(/\t/g, " ").replace(/(?!\n)\p{Cc}/gu, "");
 }
 
 const KEY_MARK = /-----(BEGIN|END) [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----/g;

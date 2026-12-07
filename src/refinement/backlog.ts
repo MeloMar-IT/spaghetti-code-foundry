@@ -1,4 +1,5 @@
 import { dependencies, dependencyText, type DepIssue } from "../queue/deps.js";
+import { headingText, LINE_END } from "../heading-text.js";
 import { cleanBody, parseStory } from "./issue-import.js";
 
 /**
@@ -28,16 +29,18 @@ export interface BacklogIssue {
 }
 
 const FENCE = /^\s{0,3}(```+|~~~+)/;
-const HEADING = /^\s{0,3}#{1,6}[ \t]+(.*?)[ \t]*#*[ \t]*$/;
+const HEADING = /^\s{0,3}#{1,6}[ \t]+(?![ \t])([^]*)$/;
 const BOLD_LINE = /^\s*\*\*([^*]+)\*\*\s*$/;
-const LABEL_LINE = /^\s*([A-Za-z][A-Za-z ]*?)[ \t]*:[ \t]*$/;
+const LABEL_LINE = /^\s*([A-Za-z](?:[A-Za-z ]*[A-Za-z])?)[ \t]*:[ \t]*$/;
 const LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])[ \t]+\S/;
 const NOTHING = /^(?:[-*+][ \t]+)?(?:none|n\/a|nothing|no open questions|-)\.?$/i;
 
 /** The heading name of a line: `## name`, `**name**`, `**name:**` or `name:`; undefined for any other line. */
 function headingName(line: string): string | undefined {
-  const h = HEADING.exec(line)?.[1] ?? BOLD_LINE.exec(line)?.[1] ?? LABEL_LINE.exec(line)?.[1];
-  return h?.replace(/[*_:\s]+$/g, "").replace(/^[*_\s]+/g, "").trim();
+  const rest = HEADING.exec(line)?.[1];
+  const hashed = rest === undefined || LINE_END.test(rest) ? undefined : headingText(rest, /(?<![ \t])[ \t]+$/);
+  const h = hashed ?? BOLD_LINE.exec(line)?.[1] ?? LABEL_LINE.exec(line)?.[1];
+  return h?.replace(/(?<![*_:\s])[*_:\s]+$/g, "").replace(/^[*_\s]+/g, "").trim();
 }
 
 /** The lines outside code fences, each with whether it is a heading line of any name. */
@@ -73,9 +76,22 @@ function sectionLines(text: string, name: RegExp): string[] | undefined {
   return found;
 }
 
-const PLACEHOLDER = /^[\s….]*$|^[<[({]\s*[….]*\s*[>\])}]$/;
+const PLACEHOLDER = /^[\s….]*$|^[<[({]\s*(?:[….]+\s*)?[>\])}]$/;
 const realPart = (t: string) => !PLACEHOLDER.test(t.trim());
-const SENTENCE = /^as\s+(.+?),?\s+i\s+want\s+(.+?),?\s+so\s+that\s+(.+)$/i;
+const WANT = /,? i want /i;
+const SO_THAT = /,? so that (?=.)/i;
+
+/** The three parts of "As …, I want …, so that …"; `text` has single spaces only. Each part has at least one character. */
+function sentenceParts(text: string): [string, string, string] | undefined {
+  if (!/^as /i.test(text)) return undefined;
+  const cut = (t: string, at: RegExp): [string, string] | undefined => {
+    const m = at.exec(t.slice(1));
+    return m ? [t.slice(0, m.index + 1), t.slice(m.index + 1 + m[0].length)] : undefined;
+  };
+  const who = cut(text.slice(3), WANT);
+  const rest = who && cut(who[1], SO_THAT);
+  return who && rest ? [who[0], ...rest] : undefined;
+}
 
 /** Whether a paragraph outside code fences is, as a whole, a sentence with three real parts. */
 function hasValueSentence(text: string): boolean {
@@ -95,8 +111,8 @@ function hasValueSentence(text: string): boolean {
   }
   flush();
   return paragraphs.some((p) => {
-    const m = SENTENCE.exec(p.replace(/[*_]/g, "").replace(/\s+/g, " ").trim());
-    return m !== null && [m[1]!, m[2]!, m[3]!.replace(/\.$/, "")].every(realPart);
+    const m = sentenceParts(p.replace(/[*_]/g, "").replace(/\s+/g, " ").trim());
+    return m !== undefined && [m[0], m[1], m[2].replace(/\.$/, "")].every(realPart);
   });
 }
 
@@ -136,7 +152,7 @@ export function quickChecks(issue: BacklogIssue, allNumbers: ReadonlySet<number>
 
   const lines = sectionLines(text, OPEN_QUESTIONS) ?? [];
   const noted = lines.some((l) => l.trim() !== "" && !NOTHING.test(l.trim()));
-  const unchecked = plainLines(text).some(({ line, head }) => head === undefined && /^\s*(?:[-*+]|\d+[.)])[ \t]+\[ \][ \t]+.*\?\s*$/.test(line));
+  const unchecked = plainLines(text).some(({ line, head }) => head === undefined && /^\s*(?:[-*+]|\d+[.)])[ \t]+\[ \][ \t].*\?\s*$/.test(line));
 
   return {
     criteria,

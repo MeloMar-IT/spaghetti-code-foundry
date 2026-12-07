@@ -91,7 +91,7 @@ function convert(name: string, f: Flag, v: string | boolean): unknown {
   if (typeof v === "boolean" || !f.as) return v;
   if (f.as === "number") {
     // Number("") is 0: an empty shell variable must not become a number
-    const n = /^-?\d+(\.\d+)?$/.test(v.trim()) ? Number(v) : NaN;
+    const n = /^-?\d+(\.\d+)?$/.test(v.trim()) ? Number(v) : Number.NaN;
     if (!Number.isFinite(n)) throw new Error(`--${name} must be a number`);
     return n;
   }

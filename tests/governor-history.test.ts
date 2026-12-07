@@ -127,6 +127,8 @@ describe("belowLine, durationText, reasonOf", () => {
     expect(reasonOf("throttled: CPU speed limit 80%")).toBe("throttled");
     expect(reasonOf("swapping: swap grew by 90 MB")).toBe("swapping");
     expect(reasonOf("load 3.0 per core for 3 checks, CPU 90% busy")).toBe("high load");
+    expect(reasonOf("load is high")).toBe("high load");
+    expect(reasonOf("the load is high")).toBe("the load is high");
     expect(reasonOf("the settings changed")).toBe("the settings changed");
   });
 });

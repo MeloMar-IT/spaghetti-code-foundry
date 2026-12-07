@@ -1,6 +1,6 @@
 import { api } from "./api.js";
 import { errorText, linkHash } from "./auth.js";
-import { fieldFor, h, modal, mount, showError, timeAgo, toast } from "./dom.js";
+import { fieldFor, h, modal, mount, showError, showUnexpected, timeAgo, toast } from "./dom.js";
 import { renderSimpleProjects } from "./admin-repos.js";
 import { defaultGo } from "./filters.js";
 import { statusPill } from "./icons.js";
@@ -416,12 +416,12 @@ export async function renderUsers(main, { me = "", notice, page = browserPage, d
 
   const add = async () => {
     await addDialog(null, { page });
-    reload();
+    reload().catch(showUnexpected);
   };
   const defaultLimits = async () => {
     const answer = await defaultLimitsDialog(null, { limits });
     if (answer) toast("Saved");
-    reload();
+    reload().catch(showUnexpected);
   };
   // The name opens the account's page, where all actions are. The shared table is drawn without `onRowOpen`, so the link stays a link.
   const columns = [
@@ -437,7 +437,7 @@ export async function renderUsers(main, { me = "", notice, page = browserPage, d
   const shown = simpleOnly ? users.filter(isSimple) : users;
   const toggle = () => {
     go(simpleOnly ? "#/users" : "#/users?view=simple");
-    renderUsers(main, { me, notice, page, data: [users, limits], readOnly, query: simpleOnly ? {} : { view: "simple" }, go, services });
+    renderUsers(main, { me, notice, page, data: [users, limits], readOnly, query: simpleOnly ? {} : { view: "simple" }, go, services }).catch(showUnexpected);
   };
   const filter = h("label", { class: "field-inline" }, h("input", { type: "checkbox", name: "simpleOnly", checked: simpleOnly, onChange: toggle }), " Only Simple accounts");
   const box = h("div", {});
@@ -458,6 +458,6 @@ export async function renderUsers(main, { me = "", notice, page = browserPage, d
   const stopServices = services ? services(serviceBox, { readOnly }) : undefined;
   return () => {
     generation++;
-    Promise.resolve(stopServices).then((stop) => stop?.());
+    Promise.resolve(stopServices).then((stop) => stop?.()).catch(showUnexpected);
   };
 }

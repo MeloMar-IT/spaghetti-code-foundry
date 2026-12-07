@@ -177,7 +177,7 @@ export async function checkOriginal(ctx: ApiContext, s: Session, timeout: number
   const monitor = isMonitorStory(s.repo, n, issue.body);
   if (issue.state !== "open") {
     if (!started) throw new HttpError(409, `issue #${n} is closed, so nothing was written; reopen it on GitHub and publish again`);
-    const at = typeof issue.closed_at === "string" ? Date.parse(issue.closed_at) : NaN;
+    const at = typeof issue.closed_at === "string" ? Date.parse(issue.closed_at) : Number.NaN;
     return { title, closed: true, monitor, ...(typeof issue.state_reason === "string" ? { reason: issue.state_reason } : {}), ...(Number.isFinite(at) ? { closedAt: new Date(at).toISOString() } : {}), labels };
   }
   let why: string | undefined;
@@ -378,7 +378,7 @@ export async function replaceOriginal(o: ReplaceInput): Promise<{ issue: number;
   } else if (announced && !keepOpen && !now.monitor) {
     const done = await github(`GitHub did not close issue #${n}`, () => storeFor(repo).close(n,"not_planned", timeout));
     o.wrote({ issue: n, what: "closed" });
-    const at = typeof done.closed_at === "string" ? Date.parse(done.closed_at) : NaN;
+    const at = typeof done.closed_at === "string" ? Date.parse(done.closed_at) : Number.NaN;
     result = { closed: "not_planned", closedAt: new Date(Number.isFinite(at) ? at : Date.now()).toISOString() };
   } else {
     result = { closed: "open" };

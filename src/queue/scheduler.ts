@@ -138,8 +138,6 @@ export interface SchedulerOptions {
   pathPrefix?: string[];
   /** Where pending jobs are saved so they survive restarts. */
   queueFile?: string;
-  /** While this promise is not settled nothing starts: the server confirms its own start first. */
-  held?: Promise<unknown>;
   /** True while an import waits for the owner (#1042) or the install is retired (#1044): nothing starts. */
   importPaused?: () => boolean;
   /** Test hook: milliseconds between two looks at the queue while a helper's cap holds new runs back. */
@@ -245,18 +243,6 @@ export class Scheduler {
 
   constructor(private o: SchedulerOptions) {
     this.readQueue();
-    if (o.held) {
-      this.holding = true;
-      const release = () => {
-        this.holding = false;
-        try {
-          this.pump();
-        } catch {
-          // the next queue change writes the file again
-        }
-      };
-      void o.held.then(release, release);
-    }
     queueMicrotask(() => {
       try {
         this.pump();
@@ -266,8 +252,22 @@ export class Scheduler {
     });
   }
 
-  /** Set until `held` settles. */
+  /** Set until the promise of holdUntil() settles. */
   private holding = false;
+
+  /** Starts nothing until `ready` settles: the server confirms its own start first. Call it right after the constructor. */
+  holdUntil(ready: Promise<unknown>): void {
+    this.holding = true;
+    const release = () => {
+      this.holding = false;
+      try {
+        this.pump();
+      } catch {
+        // the next queue change writes the file again
+      }
+    };
+    ready.then(release, release);
+  }
 
   /** The jobs of the queue file; no file means none. Throws when the file cannot be read or is not a list of jobs. */
   private queueFromFile(): QueuedJob[] {

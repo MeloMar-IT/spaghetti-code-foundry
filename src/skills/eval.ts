@@ -43,7 +43,7 @@ export interface SkillEvalResult {
 /** Stop reasons of a run that refused to use skills (integrity, blocked selection, not resolved). */
 export const SKILL_REFUSED_RE = /^(step "[^"]*" failed: )?(skill integrity: |skill selection is blocked: |skills not resolved: )/;
 
-const bare = (s: string) => s.replace(/@.*$/, "");
+const bare = (s: string) => s.replace(/@.*/, "");
 
 export function evaluateSkillRun(run: SkillEvalRun, expect: SkillExpect): SkillEvalResult {
   const planned = run.skillLock?.skills ?? run.skillPlan?.selected ?? [];

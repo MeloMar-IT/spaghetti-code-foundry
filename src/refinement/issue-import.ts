@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { headingText, LINE_END } from "../heading-text.js";
 import { DraftsSchema, EpicSchema, type Draft } from "./draft.js";
 
 /**
@@ -75,8 +76,9 @@ export function splitSections(text: string): { before: string[]; sections: Secti
       if (fence === undefined) fence = { ch: f[0]!, len: f.length };
       else if (f[0] === fence.ch && f.length >= fence.len && /^\s{0,3}(```+|~~~+)\s*$/.test(line)) fence = undefined;
     }
-    const h = fence === undefined && f === undefined ? /^### +(.*?)\s*#*\s*$/.exec(line) : null;
-    if (h) sections.push({ heading: h[1]!.trim(), lines: [] });
+    const h = fence === undefined && f === undefined ? /^### +(?! )([^]*)$/.exec(line) : null;
+    const heading = h ? headingText(h[1]!) : undefined;
+    if (heading !== undefined && !LINE_END.test(heading)) sections.push({ heading: heading.trim(), lines: [] });
     else (sections.length ? sections[sections.length - 1]!.lines : before).push(line);
   }
   return { before, sections };
@@ -86,7 +88,7 @@ const body = (lines: string[]) => lines.join("\n").trim();
 const kept = (heading: string, lines: string[]) => `### ${heading}\n${body(lines)}`.trim();
 const SENTENCE = /^As (.+?), I want (.+?), so that (.+)$/;
 const count = (s: string, part: string) => s.split(part).length - 1;
-const BULLET = /^[-*] +(?:\[[ xX]\] +)?(.*\S)\s*$/;
+const BULLET = /^[-*] +(?! )(?:\[[ xX]\] +(?! ))?(.*\S)\s*$/;
 const NONE = /^None \(can be built on its own\)\.?$/;
 const DEP = /^[-*] +#([1-9][0-9]*)$/;
 const EPIC = /^\*\*Epic:\*\* #([1-9][0-9]*)$/;

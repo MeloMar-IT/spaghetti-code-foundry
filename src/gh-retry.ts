@@ -57,7 +57,7 @@ export function ghReadOnly(args: readonly string[], input?: string): boolean {
 /** The waits before each retry (so also how many): `FACTORY_GH_RETRY_MS` ("1000,3000"); never more than 2 retries. */
 export function ghRetryDelays(): number[] {
   const raw = process.env.FACTORY_GH_RETRY_MS ?? "1000,3000";
-  return raw.split(",").map((s) => (s.trim() === "" ? NaN : Number(s))).filter((n) => Number.isFinite(n) && n >= 0).slice(0, 2);
+  return raw.split(",").map((s) => (s.trim() === "" ? Number.NaN : Number(s))).filter((n) => Number.isFinite(n) && n >= 0).slice(0, 2);
 }
 
 /** Is this a temporary error of a call that was not killed by its own time limit? */

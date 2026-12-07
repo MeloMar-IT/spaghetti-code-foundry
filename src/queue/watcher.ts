@@ -57,6 +57,7 @@ import { RELEASE_FLOWS } from "../next-step.js";
 import { interruptedLockKey } from "./interrupted-runs.js";
 import { isBusyLabel, jobLabel, labelFor, labelLies, labelNames, STATUS_LABELS, type JobState, type LabelKey, type LabelNames } from "./status-labels.js";
 import { holdsFeature, isReliabilityWork, reliabilityEpics, type RepoBudget } from "../reliability/budget.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 export { STATUS_LABELS, labelNames, labelLies };
 
@@ -79,10 +80,10 @@ export function failureComment(s: RunSummary, next: NextStep, appUrl?: string): 
     "",
     factory ? "🤖 **Spaghetti Code Foundry** itself failed on this issue, not the code." : "🤖 **Spaghetti Code Foundry** could not finish this issue.",
     "",
-    `- **What happened:** ${sum.what.replace(/[.!?]+$/, "")}.`,
+    `- **What happened:** ${sum.what.replace(/(?<![.!?])[.!?]+$/, "")}.`,
     `- **Why:** ${sum.why}`,
     `- **Kind of problem:** ${sum.kind}`,
-    `- **Already tried:** ${sum.tried.replace(/[.!?]+$/, "")}.`,
+    `- **Already tried:** ${sum.tried.replace(/(?<![.!?])[.!?]+$/, "")}.`,
     ...(runLink ? [`- **Run:** [run \`${s.runId}\`](${runLink}) in the Foundry app`] : []),
     ...(sum.byModel ? ["", "_(A model read the output of the failing step to write the Why line. It can be wrong; the raw text is under Details.)_"] : []),
     "",
@@ -215,7 +216,7 @@ export function goesFirst(issue: { labels: { name: string }[] }, labels: string[
 
 const firstMeta = (first?: { storyAt?: string }) => (first ? { priority: true, ...(first.storyAt ? { storyAt: first.storyAt } : {}) } : {});
 
-const APPROVE_RE = /^\s*\/(approve|reject)\b[ \t]*(.*)$/im;
+const APPROVE_RE = /^[^\S\r\n\u2028\u2029]*\/(approve|reject)\b[ \t]*(?![ \t])(.*)$/im;
 
 /** The hidden mark of a `/defaults` comment the watcher wrote itself (auto_defaults), and how many it writes per issue. */
 const AUTO_DEFAULTS_MARK = "<!-- spaghetti-code-foundry auto-defaults -->";
@@ -2416,7 +2417,7 @@ export class Watcher {
       // Bug stories are checked on their own and first; the others follow in a later check, so they never ride along at the front.
       const bugs = toCheck.filter(prio);
       if (bugs.length) {
-        const firstAt = bugs.map((i) => i.createdAt).filter((t): t is string => !!t).sort()[0];
+        const firstAt = bugs.map((i) => i.createdAt).filter((t): t is string => !!t).sort(compareCodeUnits)[0];
         const before = holds.length;
         await this.precheck(bugs, holds, budgetLeft, { storyAt: firstAt });
         // What holds the bug stories (the precheck lock, a limit) holds the others too; else "a bug story goes first" only while one is live.

@@ -37,7 +37,7 @@ export function findingId(rule: string, path: string, matched: string): string {
 const GLOBAL_TEXT_RULES: readonly (TextRule & { global: RegExp })[] = TEXT_RULES.map((r) => ({ ...r, global: new RegExp(r.re.source, r.re.flags + "g") }));
 const STRICT = new TextDecoder("utf-8", { fatal: true });
 const LOSSY = new TextDecoder("utf-8");
-const BIDI = /[‪-‮⁦-⁩‎‏؜]/u;
+const BIDI = /[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]/u;
 const INVISIBLE = /[\p{Cf}\p{Zl}\p{Zp}]/u;
 const CONTROL = /\p{Cc}/u;
 const PICTOGRAPH = /\p{Extended_Pictographic}/u;
@@ -120,7 +120,29 @@ function evidenceOf(rule: TextRule, matched: string, hasSecret: boolean): string
 }
 
 const SENTENCE_END = /[.!?](?=\s|$)/g;
-const QUOTED_SEGMENT = /"[^"\n]*"|`[^`\n]*`|“[^”\n]*”|‘[^’\n]*’|«[^»\n]*»/g;
+const QUOTES = new Map([['"', '"'], ["`", "`"], ["“", "”"], ["‘", "’"], ["«", "»"]]);
+
+/** The text with each quoted segment that closes on its own line replaced by a comma. */
+function withoutQuoted(text: string): string {
+  let out = "";
+  let from = 0;
+  // Per closing mark: up to here a search already found none, so it is not made again.
+  const none = new Map<string, number>();
+  for (let i = 0; i < text.length; i++) {
+    const close = QUOTES.get(text[i]!);
+    if (close === undefined || i < (none.get(close) ?? 0)) continue;
+    let j = i + 1;
+    while (j < text.length && text[j] !== close && text[j] !== "\n") j++;
+    if (text[j] !== close) {
+      none.set(close, j);
+      continue;
+    }
+    out += `${text.slice(from, i)},`;
+    from = j + 1;
+    i = j;
+  }
+  return out + text.slice(from);
+}
 
 /** The offset of the opening quote that holds the match on its line, or -1. Bounded by QUOTED_EXAMPLE_LIMITS. */
 function quoteOpening(line: string, start: number, end: number): number {
@@ -162,7 +184,7 @@ export function quotedExample(body: string, newlines: readonly number[], start: 
     const prev = body.slice(n >= 3 ? newlines[n - 3]! + 1 : 0, lineStart - 1).replace(/\r$/, "");
     if (prev.trim() !== "" && prev.length <= L.line) before = prev + "\n" + before;
   }
-  before = before.slice(-L.context).replace(QUOTED_SEGMENT, ",").replace(/\be\.g\./gi, "eg").replace(/\bi\.e\./gi, "ie");
+  before = withoutQuoted(before.slice(-L.context)).replace(/\be\.g\./gi, "eg").replace(/\bi\.e\./gi, "ie");
   let clauseAt = 0;
   for (const m of before.matchAll(SENTENCE_END)) clauseAt = m.index + 1;
   const clause = before.slice(clauseAt);

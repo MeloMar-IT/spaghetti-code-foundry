@@ -31,7 +31,7 @@ export function memoryFrom(ps: string): Memory {
   let fseventsd = 0;
   let server = 0;
   for (const line of ps.split("\n")) {
-    const m = /^\s*(\d+)\s+(.*)$/.exec(line);
+    const m = /^\s*(\d+)\s+(?!\s)(.*)$/.exec(line);
     if (!m) continue;
     const kb = Number(m[1]);
     const cmd = m[2]!;

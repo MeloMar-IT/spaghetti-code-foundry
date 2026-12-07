@@ -23,7 +23,7 @@ const LINE_BREAK = new RegExp(`[\\n${String.fromCharCode(0x2028, 0x2029)}]`);
 
 // The rules of tools/refine-round-check, so a forged or damaged answer cannot store what the tool would refuse.
 export const TIME = /(?:\d|\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|dozens?|half an?|a couple of|a few|several))[\s-]*(?:(?:man|person|working|work|business|calendar|elapsed|full|whole)[\s-]*)?(?:hours?|hrs?|days?|weeks?)\b/i;
-export const sentences = (t: string): number => t.split(/(?<=[.!?]["'”’)\]]*)\s+/).filter(Boolean).length;
+export const sentences = (t: string): number => t.split(/(?=\s)(?<=[.!?]["'”’)\]]*)\s+/).filter(Boolean).length;
 const sizeWord = (files: number, lines: number): (typeof SIZES)[number] => (files > 15 || lines > 800 ? "large" : files <= 5 && lines <= 200 ? "small" : "medium");
 const insideRepo = (p: string): boolean => !/^[/\\]|^[A-Za-z]:|(?:^|[/\\])\.\.(?:[/\\]|$)/.test(p);
 
@@ -40,7 +40,7 @@ const basis = z.enum(BASES);
 const count = z.number().int().min(0).max(IMPACT_SIZE_NUMBER_MAX);
 const issue = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
 
-export const normArea = (a: string): string => a.trim().replace(/^\.\//, "").replace(/\/+$/, "");
+export const normArea = (a: string): string => a.trim().replace(/^\.\//, "").replace(/(?<!\/)\/+$/, "");
 
 /** The rule of overlaps() in tools/area-lock (equal, or one is a path prefix of the other) — keep the two the same. */
 export function areaOverlaps(a: string, b: string): boolean {

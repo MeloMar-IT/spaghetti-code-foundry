@@ -8,6 +8,14 @@ export const DRAIN_WHAT: Record<Exclude<RestartState["why"], "health">, string> 
   settings: "a changed setting",
 };
 
+/**
+ * The restart that waits now that there is a (new) reason for it. New work has been held since the first reason came, so
+ * `since` stays: else every further reason would start the drain limit again (#913).
+ */
+export function waitingRestart(restart: RestartState | undefined, why: RestartState["why"], now: Date = new Date()): RestartState {
+  return { why, since: restart?.since ?? now.toISOString() };
+}
+
 /** The reason for the safe restart when this drain waited longer than the limit; undefined otherwise (also for limit 0, `health`, or a `since` that cannot be read). */
 export function drainOverLimit(restart: RestartState | undefined, limitMinutes: number, nowMs: number): string | undefined {
   if (!restart || restart.why === "health" || limitMinutes <= 0) return undefined;

@@ -49,7 +49,7 @@ export function pomTechnologies(file: string, ls: readonly string[]): RawFinding
         const m = p.re.exec(l);
         if (m && !props.has(p.n)) props.set(p.n, m[1]!);
       }
-      for (const t of l.matchAll(/<(\/?)([A-Za-z][\w.-]*)[^<>]*?(\/?)>([^<]*)/g)) {
+      for (const t of l.matchAll(/<(\/?)([A-Za-z][\w.-]*)(?![\w.-])[^<>]*?(\/?)>([^<]*)/g)) {
         const [, closing, name, selfClosing, after] = t as unknown as [string, string, string, string, string];
         if (!cur) {
           if (!closing && !selfClosing && (name === "parent" || name === "plugin")) cur = { section: name === "parent" ? "parent" : "plugins", name, depth: 1 };
@@ -84,9 +84,9 @@ export function pomTechnologies(file: string, ls: readonly string[]): RawFinding
 }
 
 const JAVA_TOOLCHAIN = /JavaLanguageVersion\.of\(\s*["']?(\d{1,2})["']?\s*\)/;
-const JAVA_SOURCE = /\bsourceCompatibility\s*=?\s*(?:JavaVersion\.VERSION_(\d{1,2}(?:_\d{1,2})?)|["']?(\d{1,2}(?:\.\d{1,2})?)["']?)\s*$/;
-const BOOT_PLUGIN = /\bid\s*\(?\s*["']org\.springframework\.boot["']\)?(?:\s+version\s+["']([^"']{1,60})["'])?/;
-const BOM = /^\s*(?:implementation|api|compileOnly|runtimeOnly|testImplementation|annotationProcessor|classpath)\s*\(?\s*(?:platform|enforcedPlatform)\s*\(\s*["']([^"':]{1,100}):([^"':]{1,100})(?::([^"']{1,60}))?["']\s*\)/;
+const JAVA_SOURCE = /\bsourceCompatibility\s*(?:=\s*)?(?:JavaVersion\.VERSION_(\d{1,2}(?:_\d{1,2})?)|["']?(\d{1,2}(?:\.\d{1,2})?)["']?)\s*$/;
+const BOOT_PLUGIN = /\bid\s*(?:\(\s*)?["']org\.springframework\.boot["']\)?(?:\s+version\s+["']([^"']{1,60})["'])?/;
+const BOM = /^\s*(?:implementation|api|compileOnly|runtimeOnly|testImplementation|annotationProcessor|classpath)\s*(?:\(\s*)?(?:platform|enforcedPlatform)\s*\(\s*["']([^"':]{1,100}):([^"':]{1,100})(?::([^"']{1,60}))?["']\s*\)/;
 
 /** Spring Boot (plugin or BOM), Spring Framework BOMs and the Java version of a build.gradle or build.gradle.kts. */
 export function gradleTechnologies(file: string, ls: readonly string[]): RawFinding[] {

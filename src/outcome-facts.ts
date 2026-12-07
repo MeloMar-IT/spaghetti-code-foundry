@@ -2,6 +2,7 @@ import type { RunSummary } from "./engine/state.js";
 import { TERMINAL_RUN_STATUSES, type EvidenceEvent } from "./evidence/schema.js";
 import { measureRun } from "./monitor/measures.js";
 import { evidenceFiles, MAX_EVIDENCE_BYTES, readEvidenceEvents, SETTLE_MS } from "./monitor/slo-input.js";
+import { compareCodeUnits } from "./code-unit-order.js";
 
 // What the outcome measures need to know about one run: a few small facts from its evidence, nothing else.
 // `outcomeFactsOf` is pure. `OutcomeFactsCache` reads evidence.jsonl (read-only, bounded, never through a link).
@@ -33,7 +34,7 @@ export interface OutcomeFacts {
   resumes: number;
 }
 
-const stamp = (t: unknown): number => (typeof t === "string" ? Date.parse(t) : NaN);
+const stamp = (t: unknown): number => (typeof t === "string" ? Date.parse(t) : Number.NaN);
 const nap = () => new Promise<void>((r) => setImmediate(r));
 
 /** A suite is a baseline when its own name (after the last "/") has the word "baseline" or "pretest" in it. */
@@ -82,8 +83,8 @@ export function outcomeFactsOf(run: RunSummary, events: readonly EvidenceEvent[]
       }
     }
     out.delivered = run.status === "succeeded" && allowedPush;
-    out.models = [...models].sort();
-    out.policies = [...policies].sort();
+    out.models = [...models].sort(compareCodeUnits);
+    out.policies = [...policies].sort(compareCodeUnits);
     const m = measureRun(run, evs);
     if (m.approvals) out.approvals = { decided: m.approvals.decided, totalMs: m.approvals.totalMs, maxMs: m.approvals.maxMs };
     out.resumes = m.resumes ?? 0;

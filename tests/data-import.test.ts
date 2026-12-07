@@ -155,6 +155,17 @@ describe("version check", () => {
     expect(leftovers()).toEqual([]);
   });
 
+  it.each([
+    ["manifest.json that is not first", [["data/repos.json", "{}"]], /manifest.json is not first/],
+    ["manifest.json that is not JSON", [[MANIFEST_NAME, "{ not json"]], /manifest.json is not valid JSON/],
+    ["nothing in it", [], /there is no manifest/],
+  ] as [string, [string, string][], RegExp][])("refuses a bundle with %s", async (_name, members, message) => {
+    const entries = members.map(([path, text]): TarEntry => ({ path, type: "file", size: Buffer.byteLength(text), content: Buffer.from(text) }));
+    await pipeline(Readable.from(writeTar(entries)), createWriteStream(bundle));
+    await expect(run({ passphrase: undefined })).rejects.toThrow(message);
+    expect(existsSync(target)).toBe(false);
+  });
+
   it("refuses a file that is newer than the manifest says", async () => {
     await craft({ "repos.json": '{"version":3,"repos":[]}' });
     await expect(run()).rejects.toThrow(/newer Foundry/);

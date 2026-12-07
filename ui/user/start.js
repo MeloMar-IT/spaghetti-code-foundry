@@ -7,7 +7,7 @@
 import { api, keepPage } from "../api.js";
 import { errorText } from "../auth.js";
 import { COMPOSER, advancedBox, composerBox } from "../composer.js";
-import { h, mount, toast } from "../dom.js";
+import { h, mount, showUnexpected, toast } from "../dom.js";
 import { clearInvalid, markInvalid } from "../fields.js";
 import { onWish, takeWish } from "../palette-data.js";
 import { connectionStatus, repoDialog } from "../repos.js";
@@ -576,7 +576,7 @@ export async function renderStart(main, { a = api, dialog = repoDialog, go = (ha
     adv.setAttribute("open", "");
     adv.open = true;
   }
-  const form = h("form", { class: "start-form", novalidate: true, onSubmit: (e) => { e?.preventDefault?.(); submit(); } },
+  const form = h("form", { class: "start-form", novalidate: true, onSubmit: (e) => { e?.preventDefault?.(); submit().catch(showUnexpected); } },
     draftBox, pointsSlot, textSlot, convSlot, lineSlot, failBox, err, rowSlot, adv);
   /** The palette chose a flow: Advanced opens, the radios follow; typed text is kept. */
   const pick = (name) => {
