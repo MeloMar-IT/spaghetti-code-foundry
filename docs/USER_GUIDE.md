@@ -1903,6 +1903,14 @@ lines and the reasons. A line that still matches is not removed: it gets the fix
 `— a person checks this`, the part keeps it as written, and the comment on the split issue lists these lines
 under "For a person to check". The coding agent does not try a marked line.
 
+**Plans and other stories are checked the same way (#1087).** The plan gate (`risk_gate`) checks the plan's
+"Acceptance criteria" and "Tests" lines. A match sends the plan back to the planner once (a new step,
+`plan_rewrite`) with the reason; a line that still matches is posted with the mark `— a person checks this`, and
+the coder gets it with the mark. A repository review marks such criteria in the stories it files and lists them in
+its summary under "For a person to check". The monitor marks them in its stories. In a refinement session, the
+review ("Ask for a review") reports such a criterion as an uncheckable remark, and publishing a draft marks the
+line in the issue.
+
 #### Checks to try
 
 A READY plan has a **Try it** section (`## Try it`) right after the acceptance criteria. It lists 2 to 4 things

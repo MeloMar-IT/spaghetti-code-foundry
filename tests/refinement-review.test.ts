@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { preview } from "../src/refinement/draft.js";
 import { reviewView } from "../src/refinement/draft-review.js";
 import {
   END_BAD_FORM,
@@ -89,6 +90,34 @@ const without = (d: object, key: string) => {
   const { [key]: _gone, ...rest } = d as Record<string, unknown>;
   return rest;
 };
+
+describe("a criterion that asks for a refused action (#1087)", () => {
+  it("is reported as an uncheckable remark even when the model said nothing about it, and a clean one is not", () => {
+    const { id, did } = setup();
+    saveDraft(ann, id, did, { criteria: [{ text: "With 16 busy CPU loops running, it exports a file" }, { text: "`npm test` passes" }] }, T);
+    const s = reviewed(id, did, [])!;
+    const remarks = s.drafts[0]!.review!.remarks;
+    expect(remarks).toHaveLength(1);
+    expect(remarks[0]).toMatchObject({ field: "criteria", item: crit(id, did, 0).id, kind: "uncheckable", about: "With 16 busy CPU loops running, it exports a file" });
+    expect(remarks[0]!.text).toContain("agents may never make CPU or memory load");
+  });
+
+  it("is marked for a person when the draft is published, a clean one is not", () => {
+    const { id, did } = setup();
+    saveDraft(ann, id, did, { criteria: [{ text: "With 16 busy CPU loops running, it exports a file" }, { text: "`npm test` passes" }] }, T);
+    const { body } = preview(draft(id, did), { drafts: [draft(id, did)] });
+    expect(body).toContain("- [ ] With 16 busy CPU loops running, it exports a file — a person checks this");
+    expect(body).toContain("- [ ] `npm test` passes\n");
+  });
+
+  it("does not add a second remark for a criterion the model already reported", () => {
+    const { id, did } = setup();
+    saveDraft(ann, id, did, { criteria: [{ text: "Run `stress -c 8` while it exports" }] }, T);
+    const s = reviewed(id, did, [remark("criteria", "uncheckable", "Nobody can check it.", "C1")])!;
+    expect(s.drafts[0]!.review!.remarks).toHaveLength(1);
+    expect(s.drafts[0]!.review!.remarks[0]!.text).toBe("Nobody can check it.");
+  });
+});
 
 describe("a stored review", () => {
   it("is stored with the draft, and no other key of the draft changes", () => {

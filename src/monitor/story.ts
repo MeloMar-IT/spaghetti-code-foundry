@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { markRefusedLines } from "../stories/refused-lines.js";
 import { isMemorySample, type Finding } from "./findings.js";
 import type { ShareDay } from "./test-times.js";
 
@@ -275,7 +276,7 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
   ].filter(Boolean).join(" ");
 
   const where = (flowName ? [`The detector watches flow ${flowName}${stepText ? `, ${stepText}` : ""}.`] : []).concat(t.where.map((w) => `Look at ${w}.`));
-  const body = [
+  let body = [
     "## What happened",
     o.previous !== undefined ? `**Came back after the fix.** An earlier story, #${o.previous}, was closed, and the problem occurs again.\n\n${t.happened}` : t.happened,
     "## Since when and how often",
@@ -296,6 +297,8 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
     "The monitor of the Foundry wrote this story from a fixed template. It checked its text and left out names of other repositories, people, folders and keys.",
     markerFor(f.fingerprint),
   ].join("\n\n");
+  // A criterion that asks for a refused action gets the person mark (#1087).
+  body = markRefusedLines(body).text;
   return { title: test ? `Speed up the test file ${test.file}` : t.title, body };
 }
 
