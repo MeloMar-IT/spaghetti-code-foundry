@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- SonarQube security findings (#1199, part of epic #1194). The Foundry now uses only the absolute folders of `PATH` (a leading `~` is written out): empty and relative entries are left out at start. The direction control characters in the skill scanner source are written as escapes; the rule is the same.
 - Long text from outside (issue text, comments, step output, model answers) can no longer stall the server in a slow regular expression (#1198, part of epic #1194). Some patterns took minutes on a few thousand spaces, and one never ended on a long run of dots in a failure reason.
 - Fixed SonarQube findings about regular expressions, number handling and code structure in `src/` (#1197, part of epic #1194). Behaviour is the same. In the code, `Scheduler.holdUntil()` replaces the `held` option.
 - Code quality: SonarQube findings in `src/` about arrays are fixed (#1196, part of epic #1194). Every `sort()` has a compare function that keeps the old order (UTF-16 code units, `src/code-unit-order.ts`), every `reduce()` has a start value and functions are no longer passed bare to `map` and `reduce`. Nothing changes for users.

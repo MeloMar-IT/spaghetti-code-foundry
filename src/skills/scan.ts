@@ -37,7 +37,7 @@ export function findingId(rule: string, path: string, matched: string): string {
 const GLOBAL_TEXT_RULES: readonly (TextRule & { global: RegExp })[] = TEXT_RULES.map((r) => ({ ...r, global: new RegExp(r.re.source, r.re.flags + "g") }));
 const STRICT = new TextDecoder("utf-8", { fatal: true });
 const LOSSY = new TextDecoder("utf-8");
-const BIDI = /[‪-‮⁦-⁩‎‏؜]/u;
+const BIDI = /[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]/u;
 const INVISIBLE = /[\p{Cf}\p{Zl}\p{Zp}]/u;
 const CONTROL = /\p{Cc}/u;
 const PICTOGRAPH = /\p{Extended_Pictographic}/u;

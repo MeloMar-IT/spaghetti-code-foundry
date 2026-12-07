@@ -10463,7 +10463,9 @@ Limits: a Foundry from before this feature writes no id and is not seen. A data 
 
 ### Environment variables
 
-Both names work; if both are set, `SCF_…` wins.
+`PATH`: only its absolute folders are used. A leading `~` is written out; empty and relative entries (such as `.` or `node_modules/.bin`) are left out, also for the steps of runs.
+
+For the variables below, both names work; if both are set, `SCF_…` wins.
 
 | Variable | Old name | What it does |
 |---|---|---|

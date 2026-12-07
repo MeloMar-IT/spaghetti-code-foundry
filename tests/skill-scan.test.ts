@@ -416,6 +416,11 @@ describe("characters", () => {
     const c = first("a\x07b");
     expect(c.map((f) => `${f.rule}:${f.severity}`)).toEqual(["obfuscation.control-chars:medium"]);
   });
+  it("finds every text direction control character", () => {
+    for (const code of [0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069, 0x200e, 0x200f, 0x061c]) {
+      expect(rules(scan({ "SKILL.md": `a${String.fromCodePoint(code)}b` })), code.toString(16)).toEqual(["obfuscation.bidi-chars"]);
+    }
+  });
   it("lets a BOM, an emoji sequence, tabs and CRLF pass", () => {
     expect(first("﻿hello")).toEqual([]);
     expect(first("a \u{1F468}‍\u{1F4BB} b")).toEqual([]);
