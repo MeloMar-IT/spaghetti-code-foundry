@@ -43,20 +43,33 @@ const untilFile = async (f: string) => {
 };
 
 describe("runProcess with groupKill", () => {
-  const dirs: string[] = [];
-  const watched = new Watched();
-  afterEach(() => {
-    watched.kill(); // before the folders go: it reads the pid files
-    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
-  });
-  const dir = () => {
-    const d = mkdtempSync(join(tmpdir(), "pgroup-"));
-    dirs.push(d);
-    return d;
-  };
+  // Each case cleans up in onTestFinished: the first seven run at the same time, so nothing is shared between them.
+  function setup(onTestFinished: (fn: () => void) => void) {
+    const dirs: string[] = [];
+    const watched = new Watched();
+    const spare: number[] = [];
+    onTestFinished(() => {
+      watched.kill(); // before the folders go: it reads the pid files
+      for (const p of spare.splice(0)) {
+        try {
+          process.kill(p, "SIGKILL");
+        } catch {
+          // gone
+        }
+      }
+      for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+    });
+    const dir = () => {
+      const d = mkdtempSync(join(tmpdir(), "pgroup-"));
+      dirs.push(d);
+      return d;
+    };
+    return { dir, watched, spare };
+  }
   const stubborn = (d: string, tail: string) => `trap "" TERM; echo $$ > ${join(d, "child.pid")}; sleep 60 >/dev/null 2>&1 & ${tail}`;
 
-  it("an abort stops the whole group, and the child is dead when the promise settles", async () => {
+  it.concurrent("an abort stops the whole group, and the child is dead when the promise settles", async ({ onTestFinished }) => {
+    const { dir, watched, spare } = setup(onTestFinished);
     const d = dir();
     const ctl = new AbortController();
     watched.file(join(d, "child.pid"));
@@ -68,7 +81,8 @@ describe("runProcess with groupKill", () => {
     expect(dead(pid)).toBe(true);
   }, 20_000);
 
-  it("a timeout stops the whole group too", async () => {
+  it.concurrent("a timeout stops the whole group too", async ({ onTestFinished }) => {
+    const { dir, watched, spare } = setup(onTestFinished);
     const d = dir();
     watched.file(join(d, "child.pid"));
     const p = runProcess("/bin/sh", ["-c", stubborn(d, "sleep 60")], { cwd: d, logFile: join(d, "log"), groupKill: true, timeoutMs: 2000, redactor: makeRedactor([]) });
@@ -77,7 +91,8 @@ describe("runProcess with groupKill", () => {
     expect(dead(await untilFile(join(d, "child.pid")))).toBe(true);
   }, 20_000);
 
-  it("a normal exit leaves a background child running", async () => {
+  it.concurrent("a normal exit leaves a background child running", async ({ onTestFinished }) => {
+    const { dir, watched, spare } = setup(onTestFinished);
     const d = dir();
     const res = await runProcess("/bin/sh", ["-c", `sleep 30 >/dev/null 2>&1 & echo $! > ${join(d, "bg.pid")}`], { cwd: d, logFile: join(d, "log"), groupKill: true, redactor: makeRedactor([]) });
     expect(res.exitCode).toBe(0);
@@ -90,7 +105,7 @@ describe("runProcess with groupKill", () => {
   const PARENT = `const {spawn}=require("child_process"),fs=require("fs");
 const c=spawn("/bin/sh",["-c",process.env.CHILD],{detached:true,stdio:"ignore"});c.unref();
 if(process.env.GO){const t=setInterval(()=>{if(fs.existsSync(process.env.GO)){clearInterval(t);process.exit(0)}},20)}else setInterval(()=>{},1000);`;
-  const detached = (d: string, trap: boolean, extraEnv: Record<string, string> = {}) => {
+  const detached = (watched: Watched, d: string, trap: boolean, extraEnv: Record<string, string> = {}) => {
     if (trap) watched.file(join(d, "ready.pid"));
     return {
       cwd: d,
@@ -101,20 +116,10 @@ if(process.env.GO){const t=setInterval(()=>{if(fs.existsSync(process.env.GO)){cl
       env: { CHILD: `${trap ? 'trap "" TERM; ' : ""}echo $$ > "$READY"; exec sleep 60`, READY: join(d, "ready.pid"), ...extraEnv },
     };
   };
-  const spare: number[] = [];
-  afterEach(() => {
-    for (const p of spare.splice(0)) {
-      try {
-        process.kill(p, "SIGKILL");
-      } catch {
-        // gone
-      }
-    }
-  });
-
-  it("a timeout stops a detached child whose parent still runs", async () => {
+  it.concurrent("a timeout stops a detached child whose parent still runs", async ({ onTestFinished }) => {
+    const { dir, watched, spare } = setup(onTestFinished);
     const d = dir();
-    const p = runProcess(process.execPath, ["-e", PARENT], { ...detached(d, false), timeoutMs: 1500 });
+    const p = runProcess(process.execPath, ["-e", PARENT], { ...detached(watched, d, false), timeoutMs: 1500 });
     const pid = await untilFile(join(d, "ready.pid"));
     spare.push(pid);
     const res = await p;
@@ -122,10 +127,11 @@ if(process.env.GO){const t=setInterval(()=>{if(fs.existsSync(process.env.GO)){cl
     expect(dead(pid)).toBe(true);
   }, 20_000);
 
-  it("an abort stops a detached child too", async () => {
+  it.concurrent("an abort stops a detached child too", async ({ onTestFinished }) => {
+    const { dir, watched, spare } = setup(onTestFinished);
     const d = dir();
     const ctl = new AbortController();
-    const p = runProcess(process.execPath, ["-e", PARENT], { ...detached(d, false), signal: ctl.signal });
+    const p = runProcess(process.execPath, ["-e", PARENT], { ...detached(watched, d, false), signal: ctl.signal });
     const pid = await untilFile(join(d, "ready.pid"));
     spare.push(pid);
     ctl.abort();
@@ -134,10 +140,11 @@ if(process.env.GO){const t=setInterval(()=>{if(fs.existsSync(process.env.GO)){cl
     expect(dead(pid)).toBe(true);
   }, 20_000);
 
-  it("a normal exit leaves a detached child running", async () => {
+  it.concurrent("a normal exit leaves a detached child running", async ({ onTestFinished }) => {
+    const { dir, watched, spare } = setup(onTestFinished);
     const d = dir();
     const go = join(d, "go");
-    const p = runProcess(process.execPath, ["-e", PARENT], detached(d, false, { GO: go }));
+    const p = runProcess(process.execPath, ["-e", PARENT], detached(watched, d, false, { GO: go }));
     const pid = await untilFile(join(d, "ready.pid"));
     spare.push(pid);
     await sleep(200); // a few polls of the tracker
@@ -147,10 +154,11 @@ if(process.env.GO){const t=setInterval(()=>{if(fs.existsSync(process.env.GO)){cl
     expect(dead(pid)).toBe(false);
   }, 20_000);
 
-  it("a detached child that ignores SIGTERM is killed within 6 s of the abort", async () => {
+  it.concurrent("a detached child that ignores SIGTERM is killed within 6 s of the abort", async ({ onTestFinished }) => {
+    const { dir, watched, spare } = setup(onTestFinished);
     const d = dir();
     const ctl = new AbortController();
-    const p = runProcess(process.execPath, ["-e", PARENT], { ...detached(d, true), signal: ctl.signal });
+    const p = runProcess(process.execPath, ["-e", PARENT], { ...detached(watched, d, true), signal: ctl.signal });
     const pid = await untilFile(join(d, "ready.pid")); // written after the trap is set
     spare.push(pid);
     const t0 = Date.now();
@@ -160,7 +168,8 @@ if(process.env.GO){const t=setInterval(()=>{if(fs.existsSync(process.env.GO)){cl
     expect(dead(pid)).toBe(true);
   }, 20_000);
 
-  it("a child that ignores SIGTERM is still SIGKILLed after a failed process-table read at the stop", async () => {
+  it("a child that ignores SIGTERM is still SIGKILLed after a failed process-table read at the stop", async ({ onTestFinished }) => {
+    const { dir, watched, spare } = setup(onTestFinished);
     const d = dir();
     const fake = join(d, "fake-ps");
     const down = join(d, "down");
@@ -172,7 +181,7 @@ if(process.env.GO){const t=setInterval(()=>{if(fs.existsSync(process.env.GO)){cl
     process.env.FACTORY_TEST_SLOT_PS = fake;
     try {
       const ctl = new AbortController();
-      const p = runProcess(process.execPath, ["-e", PARENT], { ...detached(d, true), signal: ctl.signal });
+      const p = runProcess(process.execPath, ["-e", PARENT], { ...detached(watched, d, true), signal: ctl.signal });
       const pid = await untilFile(join(d, "ready.pid"));
       spare.push(pid);
       await untilPath(ok, 2); // the tracker has read the table with the child in it
@@ -190,7 +199,8 @@ if(process.env.GO){const t=setInterval(()=>{if(fs.existsSync(process.env.GO)){cl
     }
   }, 20_000);
 
-  it("killLiveGroups also kills a command in a group of its own that is stopped (a paused test run below test-slot)", async () => {
+  it("killLiveGroups also kills a command in a group of its own that is stopped (a paused test run below test-slot)", async ({ onTestFinished }) => {
+    const { dir } = setup(onTestFinished);
     const d = dir();
     // the step's own group holds the shell; its child leaves the group (setsid-like, as test-slot's command does) and stops itself
     const script = `node -e 'const {spawn}=require("child_process");spawn("/bin/sh",["-c","echo $$ > ${join(d, "cmd.pid")}; kill -STOP $$"],{detached:true,stdio:"ignore"});setTimeout(()=>{},60000)'`;
@@ -203,7 +213,8 @@ if(process.env.GO){const t=setInterval(()=>{if(fs.existsSync(process.env.GO)){cl
     expect(dead(pid)).toBe(true);
   }, 20_000);
 
-  it("killLiveGroups kills the group of a running step", async () => {
+  it("killLiveGroups kills the group of a running step", async ({ onTestFinished }) => {
+    const { dir } = setup(onTestFinished);
     const d = dir();
     const p = runProcess("/bin/sh", ["-c", `echo $$ > ${join(d, "child.pid")}; sleep 60`], { cwd: d, logFile: join(d, "log"), groupKill: true, redactor: makeRedactor([]) });
     const pid = await untilFile(join(d, "child.pid"));

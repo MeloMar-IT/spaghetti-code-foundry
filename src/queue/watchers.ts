@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isLocalRepoName } from "../auth/local-name.js";
+import { botPrAsks, botPrsResolved } from "../bot-prs.js";
 import { ciReds, ciWatchFile, mainReds, readCi } from "../ci-watch.js";
 import { liveReds, redBranchOf, redFile } from "../red-base.js";
 import type { Config, WatcherConfig } from "../config.js";
@@ -205,7 +206,7 @@ export class WatcherManager {
     const reporter = this.makeReporter(cfg.id, (m) => monitor.act(m));
     // Only repositories that are still watched: an old red state of another one would stay forever.
     const ofWatched = <T extends { repo: string }>(list: T[]): T[] => {
-      const names = new Set(this.o.config().watchers.filter((w) => w.enabled && w.source === "issues").map((w) => w.github_repo.toLowerCase()));
+      const names = this.watchedRepos();
       return list.filter((r) => names.has(r.repo.toLowerCase()));
     };
     const monitor = new Monitor(cfg, {
@@ -223,6 +224,8 @@ export class WatcherManager {
         gapPolicy: (t) => this.gapPolicy(t),
         ...(identity ? { signIn: signInWith(identity) } : {}),
       },
+      botPrs: () => ofWatched(botPrAsks(ciWatchFile(this.o.runsDir))),
+      botPrsResolved: () => botPrsResolved(ciWatchFile(this.o.runsDir)),
       thresholds: () => this.o.config().monitor,
       autoDemote: () => this.o.config().governance.auto_demote,
       serverLog: this.o.serverLog,
@@ -244,6 +247,11 @@ export class WatcherManager {
     const flow = watchers.find((w) => w.enabled && w.source === "issues" && w.github_repo.toLowerCase() === repo.toLowerCase())?.flow ?? "default";
     const level = runAutonomyAtStart({ githubRepo: repo, flow }).autonomy.level;
     return gapPolicyFor(level, buildLabelFor(watchers, repo));
+  }
+
+  /** The repositories with an enabled issues watcher, in lower case. */
+  private watchedRepos(): Set<string> {
+    return new Set(this.o.config().watchers.filter((w) => w.enabled && w.source === "issues").map((w) => w.github_repo.toLowerCase()));
   }
 
   private repoIdentity(repoId: string): RepoGhIdentity {

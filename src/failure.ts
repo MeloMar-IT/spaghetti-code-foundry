@@ -140,6 +140,9 @@ export function timedOutWhy(rec: Pick<StepRecord, "error" | "durationMs" | "slot
   return why;
 }
 
+/** The start of the reason tools/load-check.mjs gives when tests twice failed by timeouts and passed alone. */
+export const TOO_BUSY = "the machine was too busy";
+
 function evidence(h: StepRecord[]): Failure | undefined {
   const idx = failedIndex(h);
   if (idx < 0) return undefined;
@@ -152,6 +155,8 @@ function evidence(h: StepRecord[]): Failure | undefined {
   }
   // The run's autonomy level did not allow the step: a limit that was set, not a fault.
   if (/^autonomy \S+ does not allow /.test(rec.error ?? "")) return { cause: "limit" };
+  // The test step's load check ended the run: the tests passed alone, so the code is not at fault.
+  if (rec.envFailed && rec.error?.startsWith(`${TOO_BUSY}:`)) return factory("the machine was too busy for the tests", "resume the run when the machine is calmer");
   if (rec.denied?.length) {
     return { cause: "factory", what: `the agent was not allowed to run ${shortDenied(rec.denied[0]!)}`, fix: "allow it in the flow (the step's allowed tools or permission mode)" };
   }

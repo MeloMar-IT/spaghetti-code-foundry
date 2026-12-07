@@ -211,6 +211,19 @@ export const ciStoryClosed = (r: CiStory): RepairInput => ({
   repair: "ci-bug-story", what: `bug story #${r.issue} closed: GitHub CI workflow ${r.name} is green again`, where: r.repo, result: "done", key: `ci-green|${r.repo}|${r.issue}`, subject: ciSubject(r),
 });
 
+/** The note comes before the title, so the cut of a long line keeps it. */
+export const botPrClosed = (r: { repo: string; number: number; title: string; unconfirmed?: boolean }): RepairInput => {
+  const repo = r.repo.toLowerCase();
+  return {
+    repair: "close-bot-pr",
+    what: `bot pull request #${r.number} closed${r.unconfirmed ? " (check that its branch was deleted)" : ""}: ${r.title}`,
+    where: r.repo,
+    result: "done",
+    key: `bot-pr|${repo}|${r.number}`,
+    subject: `bot-prs|${repo}`,
+  };
+};
+
 export const bugStoryFixFailed =(r: { detector: string; fingerprint: string; repo?: string; issue: number; count: number; at?: string }): RepairInput => ({
   repair: "bug-story",
   what: `the fix of bug story #${r.issue} for ${r.detector} failed (${r.count} ${r.count === 1 ? "time" : "times"})`,
@@ -385,4 +398,27 @@ export function developLoopRepair(r: { stepId: string; ok: boolean; output: stri
     key: `develop-moving|${r.runId}|${r.stepId}|${r.visit}|${r.at}`,
     subject: `develop-moving|${r.vars.github_repo || HERE}|${r.vars.issue || r.runId}`,
   };
+}
+
+/**
+ * The entries for a finished `release_gate` step of release-daily: one per `FIX_STORY: <tests|ci> <commit> <#n|-> <made|found|none>` line.
+ * The key names the repository, branch, check and commit, so a second run on the same red commit adds no second line.
+ */
+export function releaseHeldRepairs(r: { stepId: string; output: string; vars: Record<string, string> }): RepairInput[] {
+  if (r.stepId !== "release_gate") return [];
+  const repo = r.vars.github_repo || HERE;
+  const branch = r.vars.develop_branch || "develop";
+  const out: RepairInput[] = [];
+  for (const m of r.output.matchAll(/^FIX_STORY: (tests|ci) ([0-9a-f]{7,64}) (#\d+|-) (made|found|none)$/gm)) {
+    const [, kind, commit, story, how] = m as unknown as [string, "tests" | "ci", string, string, string];
+    out.push({
+      repair: "release-held",
+      what: `release to main held: ${kind === "ci" ? "CI" : "tests"} on ${branch} red at ${commit.slice(0, 7)}; ${how === "none" ? "no fix story" : `fix story ${story}`}`,
+      where: repo,
+      result: how === "none" ? "failed" : "done",
+      key: `release-held|${repo}|${branch}|${kind}|${commit}`,
+      subject: `release-held|${repo}|${branch}`,
+    });
+  }
+  return out;
 }

@@ -14,6 +14,7 @@ import { PATTERN_LIMIT, PATTERN_MAX, usablePattern } from "./help/patterns.js";
 import { ContextSettingsSchema } from "./context/settings.js";
 import { MAX_PLUGINS, pluginModuleProblem } from "./plugins/load.js";
 import { WorkspaceListSchema } from "./workspaces/list.js";
+import { STATUS_LABEL_NAMES } from "./words.js";
 import { CATALOGUE_COST, CATALOGUE_DEFAULTS, CATALOGUE_RANGE } from "./skills/catalogue-rules.js";
 import { CANONICAL_LIMITS } from "./skills/canonical-rules.js";
 import { RESOLVE_DEFAULTS, RESOLVE_RANGE } from "./skills/resolve-rules.js";
@@ -46,9 +47,16 @@ const watcherShape = {
     exclude_labels: z.array(z.string()).default([]),
     /** issues: your own names for the status labels (default factory:working, factory:done, …). */
     status_labels: z
-      .object({ working: z.string(), done: z.string(), needs_info: z.string(), waiting: z.string(), failed: z.string() })
+      .object({ working: z.string(), done: z.string(), needs_info: z.string(), waiting: z.string(), failed: z.string(), queued: z.string() })
       .partial()
       .strict()
+      .superRefine((o, ctx) => {
+        if (o.queued === undefined) return;
+        const norm = (s: string) => s.trim().toLowerCase(); // GitHub label names ignore case
+        const d = STATUS_LABEL_NAMES;
+        const others = [o.working ?? d.working, o.done ?? d.done, o.needs_info ?? d.needsInfo, o.waiting ?? d.waiting, o.failed ?? d.failed];
+        if (others.some((n) => norm(n) === norm(o.queued!))) ctx.addIssue({ code: "custom", path: ["queued"], message: "must differ from the other status labels" });
+      })
       .default({}),
     /** issues: don't start an issue while an issue named under "Depends on" / "Blocked by" is not done. */
     wait_for_dependencies: z.boolean().default(true),
@@ -958,6 +966,7 @@ export const ConfigSchema = z
      */
     auto_retry: z.object({ timeouts: z.number().int().min(0).default(2) }).strict().prefault({}),
     /** A restart that waits longer than this for active runs restarts at a safe moment instead (0: it waits for the runs). */
+    contracts: z.object({ enabled: z.boolean().default(true) }).strict().prefault({}),
     restarts: z.object({ drain_limit_minutes: z.number().int().min(0).max(10080).default(60) }).strict().prefault({}),
     /** Delivery contracts written at pull-request creation: the signing key and what a contract requires (installation-wide, then per repository). Read from issue 3 on. */
     delivery: z

@@ -150,6 +150,8 @@ export interface SchedulerOptions {
   spentTodayByProject?: (project: ProjectRef) => number;
   /** Spend of an account's runs that started today. Default: read from the run files. */
   spentTodayBy?: (accountId: string) => number;
+  /** Where a job whose checks fail is reported (once per job and message). Default: the server log. Test hook. */
+  onProblem?: (line: string) => void;
   /** The run index of the server (built at start). Without it the scheduler looks at the files. */
   runIndex?: RunIndex;
   /** The limits of a workspace (#819). Default: the workspace list. Never asked for "default" or in evals. Test hook. */
@@ -229,6 +231,13 @@ export class Scheduler {
   private unsavedResumes = new Map<string, QueuedJob>();
 
   private runIndex?: RunIndex;
+  private startListeners = new Set<(runId: string) => void>();
+
+  /** `fn` is called when a job starts, before the run emits anything. Returns an unsubscribe function. */
+  onStarted(fn: (runId: string) => void): () => void {
+    this.startListeners.add(fn);
+    return () => void this.startListeners.delete(fn);
+  }
 
   constructor(private o: SchedulerOptions) {
     this.readQueue();
@@ -244,7 +253,13 @@ export class Scheduler {
       };
       void o.held.then(release, release);
     }
-    queueMicrotask(() => this.pump());
+    queueMicrotask(() => {
+      try {
+        this.pump();
+      } catch (e) {
+        (this.o.onProblem ?? ((l) => console.error(l)))(`✘ the queue could not look for the next job: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    });
   }
 
   /** Set until `held` settles. */
@@ -973,6 +988,29 @@ export class Scheduler {
     return b.status === "running" && !this.active.has(b.runId) && !this.heldBy(b.dirName) ? { ...b, status: "failed" as const, finishedAt: b.finishedAt ?? b.updatedAt, interrupted: true } : b;
   }
 
+  /**
+   * Drops queued resumes (no `from`, no approval decision) of runs that ended in another process: a run that succeeded, or a
+   * run that failed, stopped or was cancelled after the watcher queued the resume. Never writes a run.json. Returns the runs.
+   */
+  dropEndedResumes(which: (b: RunBrief) => boolean = () => true, watcherOnly = false): RunBrief[] {
+    if (!this.pending.some((q) => q.job.kind === "resume")) return [];
+    const briefs = new Map(this.rawBriefs().map((b) => [b.runId, b]));
+    const dropped: RunBrief[] = [];
+    for (const q of [...this.pending]) {
+      if (q.job.kind !== "resume" || q.job.from || q.job.decision || this.active.has(q.runId) || (watcherOnly && !q.source?.startsWith("watcher "))) continue;
+      const b = briefs.get(q.runId);
+      if (!b || !which(b)) continue;
+      const later = !!b.finishedAt && Date.parse(b.finishedAt) > Date.parse(q.enqueuedAt);
+      const ended = b.status === "succeeded" || (["failed", "stopped", "cancelled"].includes(b.status) && !!q.source?.startsWith("watcher ") && later && !b.interrupted);
+      if (!ended) continue;
+      this.pending.splice(this.pending.indexOf(q), 1);
+      this.limited.delete(q.runId);
+      dropped.push(b);
+    }
+    if (dropped.length) this.persist();
+    return dropped;
+  }
+
   /** A "running" run.json with no live process was interrupted (e.g. the server died). */
   private markStale(s: RunSummary | undefined): RunSummary | undefined {
     if (s && s.status === "running" && !this.active.has(s.runId) && !runDriverHolder(s.runDir)) return { ...s, status: "failed", reason: "interrupted — resume it to continue", finishedAt: s.finishedAt ?? runUpdatedAt(s.runDir) ?? s.startedAt };
@@ -1066,6 +1104,18 @@ export class Scheduler {
     return this.paused;
   }
 
+  /** Problems already reported, so a job that fails its check at every pump is logged once. */
+  private reported = new Set<string>();
+
+  private problem(q: QueuedJob, e: unknown): void {
+    const msg = e instanceof Error ? e.message : String(e);
+    const key = `${q.runId} ${msg}`;
+    if (this.reported.has(key)) return;
+    if (this.reported.size > 1000) this.reported.clear();
+    this.reported.add(key);
+    (this.o.onProblem ?? ((l) => console.error(l)))(`✘ the queue holds job ${q.runId}: its checks failed: ${msg}`);
+  }
+
   private pump() {
     if (this.paused || this.closed || this.holding) return;
     // Helper processes (load governor, limit forecaster) may lower the number for a while. Their cap holds back new
@@ -1074,8 +1124,19 @@ export class Scheduler {
     // holds every new run, also architect runs and schedule chores; resumes go on.
     const limit = this.o.config().concurrency;
     const capped = runLimit(limit);
+    // A queued resume of a run that ended in another process is dropped; one whose run another process drives now waits.
+    const resumeHold = new Set<string>();
+    if (this.pending.some((q) => q.job.kind === "resume" && !q.job.from && !q.job.decision)) {
+      this.dropEndedResumes((b) => b.status === "succeeded", true);
+      const byId = new Map(this.rawBriefs().map((b) => [b.runId, b]));
+      for (const q of this.pending) {
+        const b = q.job.kind === "resume" && !q.job.from && !q.job.decision ? byId.get(q.runId) : undefined;
+        if (b && b.status === "running" && this.heldBy(b.dirName))resumeHold.add(q.runId);
+      }
+    }
     const states = new Map<string, boolean>();
     const held = (q: QueuedJob) => {
+      if (resumeHold.has(q.runId)) return true;
       const id = queuerOf(q);
       if (id === undefined || !this.o.accountActive) return false;
       let ok = states.get(id);
@@ -1302,6 +1363,15 @@ export class Scheduler {
       const active = [...this.active.values()].map((a) => a.queued);
       return !!((q.lockKey && active.some((a) => a.lockKey === q.lockKey)) || (q.repoLock && active.some((a) => a.repoLock === q.repoLock)));
     };
+    // One job whose check throws is held and reported once; it never stops the other jobs (#913).
+    const safely = <T>(q: QueuedJob, check: () => T, onError: T = false as T): T => {
+      try {
+        return check();
+      } catch (e) {
+        this.problem(q, e);
+        return onError;
+      }
+    };
     const keyOf = (q: QueuedJob): [number, number] => {
       const g = accountOf(q) ?? "";
       return [groupActive(g), this.lastStartOf.get(g) ?? 0];
@@ -1310,7 +1380,7 @@ export class Scheduler {
     // Architect runs first: they take no slot (see slotsInUse), only their lock, the account's state and its limits hold them
     // (and a cap of 0, for a new one).
     for (const q of this.pending.filter((p) => isRefinementRun(p.source))) {
-      if (locked(q) || held(q) || limitOf(q) || (capped < 1 && q.job.kind === "run")) continue;
+      if (!safely(q, () => !(locked(q) || held(q) || limitOf(q))) || (capped < 1 && q.job.kind === "run")) continue;
       const account = accountOf(q);
       const group = account ?? "";
       this.pending.splice(this.pending.indexOf(q), 1);
@@ -1322,7 +1392,7 @@ export class Scheduler {
     // takes no story slot and does not wait for stories or a helper's cap; only its lock, the account's state and the
     // account's daily budget hold it. A concurrency of 0 (nothing starts) holds it too, and so does a cap of 0 for a new one.
     if (limit >= 1 && ![...this.active.values()].some((a) => isChoreRun(a.queued.source))) {
-      const q = this.pending.find((p) => isChoreRun(p.source) && !(capped < 1 && p.job.kind === "run") && !locked(p) && !held(p) && !signInHold(p) && limitOf(p) !== "budget" && !wsHold(p) && !installOver() && !projectOver(p));
+      const q = this.pending.find((p) => isChoreRun(p.source) && !(capped < 1 && p.job.kind === "run") && safely(p, () => !locked(p) && !held(p) && !signInHold(p) && limitOf(p) !== "budget" && !wsHold(p) && !installOver() && !projectOver(p)));
       if (q) {
         const account = accountOf(q);
         this.pending.splice(this.pending.indexOf(q), 1);
@@ -1333,7 +1403,7 @@ export class Scheduler {
 
     while (this.slotsInUse() < limit) {
       const full = this.slotsInUse() >= capped;
-      const ready = this.pending.filter((q) => !ownLane(q.source) && !locked(q) && !held(q) && !limitOf(q) && !(full && (q.job.kind === "run" || q.asNewRun)));
+      const ready = this.pending.filter((q) => !ownLane(q.source) && !(full && (q.job.kind === "run" || q.asNewRun)) && safely(q, () => !locked(q) && !held(q) && !limitOf(q)));
       if (!ready.length) break;
       // The workspace whose last start is oldest has the turn (one that never started: 0; a tie goes to the earlier entry).
       // Inside it: priority block first, then the group with the fewest active runs, then the oldest last start, then queue order.
@@ -1377,8 +1447,7 @@ export class Scheduler {
     this.limited = new Map();
     if (this.o.userLimits || this.o.projectDailyBudget || this.o.workspaceLimits || installOver() || noSignIn() || this.pending.some((q) => queuedWorkspace(q) !== DEFAULT_WORKSPACE)) {
       for (const q of this.pending) {
-        if (held(q)) continue;
-        const l = limitOf(q);
+        const l = safely(q, () => (held(q) ? undefined : limitOf(q)), undefined);
         if (l) this.limited.set(q.runId, l);
       }
     }
@@ -1521,6 +1590,13 @@ export class Scheduler {
     };
     this.pendingListeners.delete(q.runId);
     this.active.set(q.runId, a);
+    for (const fn of [...this.startListeners]) {
+      try {
+        fn(q.runId);
+      } catch {
+        // a listener never breaks the queue
+      }
+    }
     const emit = (e: RunEvent) => a.listeners.forEach((l) => l(e));
     const common = {
       runsDir: this.o.runsDir,
@@ -1602,7 +1678,12 @@ export class Scheduler {
         if (a.requeue && ended?.status === "cancelled" && ended.reason === RESTART_INTERRUPTED) this.requeueInterrupted(q, common.log);
         this.recent.set(q.runId, a);
         setTimeout(() => this.recent.delete(q.runId), 10 * 60_000).unref();
-        this.pump();
+        try {
+          this.pump();
+        } catch (e) {
+          // a pump that fails (for example a queue file that cannot be written) is logged, never lost; the next event pumps again
+          (this.o.onProblem ?? ((l) => console.error(l)))(`✘ the queue could not look for the next job: ${e instanceof Error ? e.message : String(e)}`);
+        }
       });
     // After the cleanup above: the run is no longer active, so it can be archived. Neither a throwing hook nor a rejected `done` breaks anything.
     void a.done

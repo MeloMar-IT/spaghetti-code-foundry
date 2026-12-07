@@ -12,6 +12,7 @@ import type { IssueRecord } from "../src/queue/issue-list.js";
 import type { FindingInput } from "../src/monitor/findings.js";
 import { ALL_DETECTORS, detectorInfo, WORK_DETECTORS } from "../src/monitor/work-detectors.js";
 import { Scheduler } from "../src/queue/scheduler.js";
+import { labelFor } from "../src/queue/status-labels.js";
 import { labelLies, labelNames, toHold, Watcher } from "../src/queue/watcher.js";
 import { nextStep } from "../src/next-step.js";
 import { fakeGithub } from "./helpers/fake-github.js";
@@ -163,34 +164,68 @@ describe("label and run disagree", () => {
   const r = (status: RunSummary["status"], reason?: string) => run({ status, reason });
 
   it("lies exactly when the label does not fit the newest run", () => {
-    const table: [string, string | undefined, boolean, RunSummary | undefined, string | undefined][] = [
-      ["working with a running run", L.working, false, r("running"), undefined],
-      ["working with a succeeded run", L.working, false, r("succeeded"), "succeeded"],
-      ["working with a failed run", L.working, false, r("failed"), "failed"],
-      ["working with an interrupted run", L.working, false, r("failed", "interrupted — resume it"), undefined],
-      ["working with a run paused by a limit", L.working, false, r("stopped", "usage limit reached"), undefined],
-      ["working with a run that asks questions", L.working, false, r("stopped", "stopped at step ask"), "stopped"],
-      ["working with a cancelled run", L.working, false, r("cancelled"), undefined],
-      ["working with an overruled run", L.working, false, r("stopped", "overruled"), undefined],
-      ["needs-info with an overruled run", L.needsInfo, false, r("stopped", "overruled"), "stopped"],
-      ["failed with a failed run", L.failed, false, r("failed"), undefined],
-      ["failed with a cancelled run", L.failed, false, r("cancelled"), undefined],
-      ["waiting with a cancelled run", L.waiting, false, r("cancelled"), "cancelled"],
-      ["failed with a succeeded run", L.failed, false, r("succeeded"), "succeeded"],
-      ["waiting with a waiting run", L.waiting, false, r("waiting"), undefined],
-      ["waiting with a failed run", L.waiting, false, r("failed"), "failed"],
-      ["needs-info with a stopped run", L.needsInfo, false, r("stopped", "stopped at step ask"), undefined],
-      ["done with a failed run (left alone)", L.done, false, r("failed"), undefined],
-      ["done while busy (left alone)", L.done, true, r("running"), undefined],
-      ["no label", undefined, false, r("failed"), undefined],
-      ["a label that is not a status label", "bug", false, r("failed"), undefined],
-      ["no run", L.failed, false, undefined, undefined],
-      ["busy with working", L.working, true, r("failed"), undefined],
-      ["busy with failed", L.failed, true, r("failed"), "working"],
-      ["busy without a run file", L.waiting, true, undefined, "working"],
+    const table: [string, string | undefined, "active" | "queued" | undefined, RunSummary | undefined, string | undefined][] = [
+      ["working with a running run", L.working, undefined, r("running"), undefined],
+      ["working with a succeeded run", L.working, undefined, r("succeeded"), "succeeded"],
+      ["working with a failed run", L.working, undefined, r("failed"), "failed"],
+      ["working with an interrupted run", L.working, undefined, r("failed", "interrupted — resume it"), "failed"],
+      ["working with a run paused by a limit", L.working, undefined, r("stopped", "usage limit reached"), "stopped"],
+      ["working with a run that asks questions", L.working, undefined, r("stopped", "stopped at step ask"), "stopped"],
+      ["working with a cancelled run", L.working, undefined, r("cancelled"), "cancelled"],
+      ["working with an overruled run", L.working, undefined, r("stopped", "overruled"), "stopped"],
+      ["queued with an interrupted run", L.queued, undefined, r("failed", "interrupted — resume it"), undefined],
+      ["queued with a run paused by a limit", L.queued, undefined, r("stopped", "usage limit reached"), undefined],
+      ["queued with a cancelled run", L.queued, undefined, r("cancelled"), undefined],
+      ["queued with an overruled run", L.queued, undefined, r("stopped", "overruled"), undefined],
+      ["needs-info with an overruled run", L.needsInfo, undefined, r("stopped", "overruled"), "stopped"],
+      ["failed with a failed run", L.failed, undefined, r("failed"), undefined],
+      ["failed with a cancelled run", L.failed, undefined, r("cancelled"), undefined],
+      ["waiting with a cancelled run", L.waiting, undefined, r("cancelled"), "cancelled"],
+      ["failed with a succeeded run", L.failed, undefined, r("succeeded"), "succeeded"],
+      ["waiting with a waiting run", L.waiting, undefined, r("waiting"), undefined],
+      ["waiting with a failed run", L.waiting, undefined, r("failed"), "failed"],
+      ["needs-info with a stopped run", L.needsInfo, undefined, r("stopped", "stopped at step ask"), undefined],
+      ["done with a failed run (left alone)", L.done, undefined, r("failed"), undefined],
+      ["done while queued (left alone)", L.done, "queued", r("running"), undefined],
+      ["no label", undefined, undefined, r("failed"), undefined],
+      ["a label that is not a status label", "bug", undefined, r("failed"), undefined],
+      ["no run", L.failed, undefined, undefined, undefined],
+      ["active with working", L.working, "active", r("failed"), undefined],
+      ["queued job with working", L.working, "queued", r("failed"), "queued"],
+      ["active job with queued", L.queued, "active", r("failed"), "working"],
+      ["active with failed", L.failed, "active", r("failed"), "working"],
+      ["queued without a run file", L.waiting, "queued", undefined, "queued"],
     ];
-    for (const [name, status, busy, run_, want] of table) expect(labelLies(status, busy, run_, L)?.run, name).toBe(want);
-    expect(labelLies(L.failed, false, r("succeeded"), L)).toEqual({ label: "failed", run: "succeeded" });
+    for (const [name, status, job, run_, want] of table) expect(labelLies(status, job, run_, L)?.run, name).toBe(want);
+    expect(labelLies(L.failed, undefined, r("succeeded"), L)).toEqual({ label: "failed", run: "succeeded" });
+  });
+
+  it("names the queued label, and never twice the same name", () => {
+    const names = (status_labels: Record<string, string>) => labelNames({ status_labels });
+    expect(L.queued).toBe("factory:waiting");
+    expect(names({ queued: "Factory_queued" }).queued).toBe("Factory_queued");
+    expect(names({ waiting: "Factory:Waiting" }).queued).toBe("factory:queued");
+    expect(names({ waiting: "factory:waiting", failed: "factory:queued" }).queued).toBe("factory:queued-2");
+  });
+
+  it("says what a run without a job gets", () => {
+    expect(labelFor(r("running"), L)).toBe(L.working);
+    for (const s of [r("stopped", "usage limit reached"), r("stopped", "overruled"), r("failed", "interrupted — resume it")]) expect(labelFor(s, L)).toBe(L.queued);
+    expect(labelFor(r("stopped", "stopped at step ask"), L)).toBe(L.needsInfo);
+    expect(labelFor(r("cancelled", "cancelled by user while stopped"), L)).toBeUndefined();
+  });
+
+  it("accepts an older config and rejects a queued name another label has", () => {
+    const parse = (status_labels: Record<string, string>) => WatcherSchema.safeParse({ id: "w", github_repo: "o/r", status_labels });
+    expect(parse({ working: "Factory_working", waiting: "Factory_waiting" }).success).toBe(true);
+    for (const bad of [{ working: "Same", queued: "same" }, { queued: "factory:Working" }]) {
+      expect(parse(bad).error?.issues[0]?.path.join(".")).toBe("status_labels.queued");
+    }
+  });
+
+  it("words the queued label in the finding", () => {
+    const f = find("label-mismatch", { watchers: [{ cfg: WatcherSchema.parse({ id: "w", github_repo: "acme/app" }), status: { id: "w", lastActions: [] }, issues: [{ issue: 3, title: "t", labelOff: { checks: 4, label: "queued", run: "working" } }] }] });
+    expect(f[0]!.evidence.lines).toEqual(["#3: the label says waiting for its turn, the run is working"]);
   });
 
   const entry = (checks: number, over: Record<string, unknown> = {}) => ({
@@ -455,6 +490,19 @@ describe("slow step", () => {
     const f = find("slow-step", { runs: long(43), history: usual });
     expect(f).toHaveLength(1);
     expect(f[0]!.evidence.counts).toEqual({ slow_visits: 3, visits: 3, usual_slow_percent: 0, slowest_minutes: 60, usual_minutes: 5 });
+  });
+
+  it("does not report time a test run was paused while the machine was overloaded", () => {
+    // Made-up figures built from the report (91 min against a usual 14 min): how much was paused is assumed.
+    const usual = buildHistory(Array.from({ length: 10 }, () => done(14))); // the check needs 10 usual times
+    const long = (extra: Record<string, number>) =>
+      [10, 20, 30].map((end) =>
+        done(91, { history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "b", durationMs: 91 * MIN, ...extra, startedAt: ago((end + 91) * MIN) })] }));
+    expect(find("slow-step", { runs: long({ pausedMs: 60 * MIN }), history: usual })).toEqual([]);
+    const f = find("slow-step", { runs: long({ pausedMs: 20 * MIN }), history: usual });
+    expect(f).toHaveLength(1);
+    expect(f[0]!.evidence.counts).toEqual({ slow_visits: 3, visits: 3, usual_slow_percent: 0, slowest_minutes: 71, usual_minutes: 14 });
+    expect(find("slow-step", { runs: long({ slotWaitMs: 30 * MIN, pausedMs: 30 * MIN }), history: usual })).toEqual([]);
   });
 
   it("does not count a visit outside the window, and needs a history", () => {
@@ -823,15 +871,16 @@ describe("repair classes", () => {
 
   it("the ask detectors are exactly the five of the rule", () => {
     const info = detectorInfo();
-    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["ci-main-red", "dead-chain", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
+    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["bot-prs", "ci-main-red","dead-chain", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
     expect(info.find((d) => d.name === "detector-failed")!.repair).toBe("auto");
   });
 
   it("the repair list has unique names, one-sentence descriptions and sources that exist", () => {
-    expect(REPAIRS).toHaveLength(18);
-    expect(new Set(REPAIRS.map((r) => r.name)).size).toBe(18);
+    expect(REPAIRS).toHaveLength(19);
+    expect(new Set(REPAIRS.map((r) => r.name)).size).toBe(19);
     expect(REPAIRS.find((r) => r.name === "conflict-tree-clean")).toMatchObject({ repair: "auto", where: "scripts/build-flows.mjs" });
     expect(REPAIRS.find((r) => r.name === "conflict-tree-left")).toMatchObject({ repair: "ask", where: "scripts/build-flows.mjs" });
+    expect(REPAIRS.find((r) => r.name === "close-bot-pr")).toMatchObject({ repair: "auto", where: "src/bot-prs.ts" });
     expect(REPAIRS.find((r) => r.name === "unread-dependency")).toMatchObject({ repair: "auto", where: "src/queue/cross-deps.ts" });
     expect(REPAIRS.find((r) => r.name === "ci-bug-story")).toMatchObject({ repair: "auto", where: "src/ci-watch.ts" });
     expect(REPAIRS.find((r) => r.name === "develop-kept-moving")).toMatchObject({ repair: "ask", where: "scripts/build-flows.mjs" });
@@ -852,8 +901,8 @@ describe("repair classes", () => {
 describe("descriptions", () => {
   it("every detector has a unique name and a description of two sentences, at most 240 characters", () => {
     const info = detectorInfo();
-    expect(info).toHaveLength(33); // with the 5 SLO detectors, monitor-blind, the 2 about the own tests and ci-main-red
-    expect(new Set(info.map((d) => d.name)).size).toBe(33);
+    expect(info).toHaveLength(34); // with the 5 SLO detectors, monitor-blind, the 2 about the own tests, ci-main-red and bot-prs
+    expect(new Set(info.map((d) => d.name)).size).toBe(34);
     expect(info.find((d) => d.name === "monitor-blind")!.repair).toBe("auto");
     expect(info.map((d) => d.name)).toContain("skill-source-check");
     expect(info.map((d) => d.name)).toContain("detector-failed");
@@ -906,13 +955,13 @@ describe("what is normal is never a finding (real watcher, 5 checks)", () => {
   });
 
   it("a usage limit that resets by itself", async () => {
-    process.env.FAKE_GH_ISSUES = JSON.stringify([issue(3, "factory:working")]);
+    process.env.FAKE_GH_ISSUES = JSON.stringify([issue(3, "factory:waiting")]);
     save(3, { status: "stopped", reason: "usage limit reached — continues automatically after the limit resets (or resume it)", history: [rec({ id: "ask", ok: false, limited: true, error: "usage limit reached", durationMs: 4 * HOUR })], state: { next: "ask", steps: {}, visits: {} } });
     expect(await judge()).toEqual([]);
   });
 
   it("a sign-out", async () => {
-    process.env.FAKE_GH_ISSUES = JSON.stringify([issue(4, "factory:working")]);
+    process.env.FAKE_GH_ISSUES = JSON.stringify([issue(4, "factory:waiting")]);
     save(4, { status: "stopped", reason: "signed out — sign in again, then resume the run", history: [rec({ id: "ask", ok: false, limited: true, error: "signed out — sign in" })], state: { next: "ask", steps: {}, visits: {} } });
     expect(await judge()).toEqual([]);
   });
@@ -923,7 +972,7 @@ describe("what is normal is never a finding (real watcher, 5 checks)", () => {
   });
 
   it("a story held by an open release pull request, and a run stopped at wait_for_merge", async () => {
-    process.env.FAKE_GH_ISSUES = JSON.stringify([issue(7), issue(8, "factory:working")]);
+    process.env.FAKE_GH_ISSUES = JSON.stringify([issue(7), issue(8, "factory:waiting")]);
     process.env.FAKE_GH_PRS = JSON.stringify([{ number: 9, headRefName: "factory/release", state: "OPEN", title: "release" }]);
     save(8, { status: "stopped", reason: 'stopped at step "wait_for_merge"', state: { next: "wait_for_merge", steps: {}, visits: {} } });
     expect(await judge({ pause_while_pr_open: "factory/" })).toEqual([]);

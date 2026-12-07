@@ -62,7 +62,7 @@ describe("watcherOptions", () => {
     expect(groups.map((g) => walk(g).find((e) => e.tag === "summary")!.textContent)).toEqual(["Labels", "Dependencies", "Comments", "Reference repositories"]);
     expect(groups.some((g) => (g as any).open)).toBe(false);
     const helps = walk(x.el).filter((e) => e.tag === "small");
-    expect(helps).toHaveLength(17);
+    expect(helps).toHaveLength(18);
     for (const s of helps) expect(s.textContent).toContain("Default:");
     expect(helps.map((s) => s.textContent)).toContain("The Foundry answers its own questions with its recommendations, at most twice per GitHub issue; after that a person answers. Default: off.");
   });

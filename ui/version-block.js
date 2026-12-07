@@ -65,7 +65,8 @@ const BLOCKED = {
 function runningText(health) {
   const v = health.version;
   const date = v ? dayTime(v.date) : "";
-  const parts = [v ? `${short(v.commit)}${date ? ` (${date})` : ""}` : "", health.package ? `version ${health.package}` : ""].filter(Boolean);
+  const name = v ? (typeof v.tag === "string" && v.tag ? `${v.tag} (${short(v.commit)})` : short(v.commit)) : "";
+  const parts = [v ? `${name}${date ? ` (${date})` : ""}` : "", health.package ? `version ${health.package}` : ""].filter(Boolean);
   return parts.length ? `Running: ${parts.join(", ")}` : "The running version is not known.";
 }
 

@@ -29,6 +29,10 @@ describe("buildStory", () => {
     }
   });
 
+  it("leaves the criteria of every detector without the person mark (none asks for a refused action)", () => {
+    for (const d of DETECTORS) expect(buildStory(finding({ detector: d.name, fingerprint: `${d.name}|x` }), { lines: [], builtinSteps: steps }).body, d.name).not.toContain("a person checks this");
+  });
+
   it("names the symptom and keeps the raw fingerprint and summary out", () => {
     const { title, body } = buildStory(finding(), { lines: [], builtinSteps: steps });
     expect(title).toBe("Runs that step aside are restarted in a loop");

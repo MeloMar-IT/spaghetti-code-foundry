@@ -152,7 +152,7 @@ const sameStepFailing: Detector = {
   },
 };
 
-const LABEL_WORDS: Record<string, string> = { working: "working", done: "done", needsInfo: "needs-info", waiting: "waiting-approval", failed: "failed" };
+const LABEL_WORDS: Record<string, string> = { working: "working", done: "done", needsInfo: "needs-info", waiting: "waiting-approval", failed: "failed", queued: "waiting for its turn" };
 
 /** An issue's status label did not fit its newest run for several checks in a row. */
 const labelMismatch: Detector = {
@@ -496,7 +496,7 @@ const ROUNDING = 1e-9;
 const slowStep: Detector = {
   name: "slow-step",
   repair: "auto",
-  description: "A step took much longer than its usual time, more often than it usually does and several times in a day, not counting waits for a test slot. Something may have slowed down, such as a tool, the network or the machine.",
+  description: "A step took much longer than its usual time, several times in a day, not counting waits for a test slot or overload pauses. Something may have slowed down, such as a tool, the network or the machine.",
   run({ now, config, runs, history }) {
     if (!history?.size) return [];
     const { factor, times, within_hours } = config.slow_step;
