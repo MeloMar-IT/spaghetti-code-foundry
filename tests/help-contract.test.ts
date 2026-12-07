@@ -70,6 +70,7 @@ describe("the Ask Foundry contract", () => {
       ["go-story", "reversible", true, ["admin", "user"]],
       ["retry-hint", "reversible", true, ["admin", "user"]],
       ["answer-question", "reversible", true, ["admin", "user"]],
+      ["repo-change", "high", false, ["admin", "user"]],
       ["file-story", "reversible", true, ["admin", "user"]],
     ]);
     expect(actionAllowed("admin", "resume-from-step")).toBe(true);
@@ -258,6 +259,7 @@ describe("what a normal user never sees", () => {
       { id: "go-story", title: "Give the change the go" },
       { id: "retry-hint", title: "Retry the change with a hint" },
       { id: "answer-question", title: "Answer the question of the change" },
+      { id: "repo-change", title: "Make the repository change it asks for" },
       { id: "file-story", title: "File the draft as a new change" },
     ]);
     expect(contractFor("admin").pages.length).toBe(NAV_PAGES.length);

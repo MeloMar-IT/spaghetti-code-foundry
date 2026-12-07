@@ -224,6 +224,7 @@ const EXAMPLES: Record<string, Example> = {
   "POST your-turn/restore": no("your-turn/restore", 200, {}),
   "GET your-turn/detail": { path: "your-turn/detail", user: 400, admin: 400 },
   "POST your-turn/act": { path: "your-turn/act", body: {}, user: 400, admin: 400 },
+  "POST your-turn/change": { path: "your-turn/change", body: {}, user: 400, admin: 400 },
   "GET your-turn/mine": { path: "your-turn/mine", user: 200, admin: 200 },
   "GET clarity": no("clarity", 200),
   "GET credentials": { path: "credentials", user: 200, admin: 200 },
