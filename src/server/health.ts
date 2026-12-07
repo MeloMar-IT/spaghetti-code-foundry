@@ -6,6 +6,7 @@ import type { UpdateStatus } from "../self-update-status.js";
 import { supersededRuns } from "../stats.js";
 import { monitorAlarm } from "../monitor/builtin.js";
 import { isImportPaused } from "../data/import-pause.js";
+import { isOtherInstallPaused, otherInstall, retiredState, retiredText } from "../data/install.js";
 import { readFindings } from "../monitor/findings.js";
 import { loadGuard } from "../monitor/guard.js";
 import { activeMutes, muteFor } from "../monitor/mutes.js";
@@ -160,11 +161,17 @@ export function health(ctx: ApiContext, now = new Date()): Health {
     if (p) problems.push(p);
   }
 
-  const alarm = monitorAlarm({ config: cfg, watchersOn: ctx.opts?.watchers !== false && !isImportPaused(process.env.FACTORY_HOME ?? FACTORY_HOME), lastCheck: () => ctx.watchers.monitorLastCheck?.(), startedAt: ctx.watchers.startedAt, now });
+  const home = process.env.FACTORY_HOME ?? FACTORY_HOME;
+  const retired = retiredState(home);
+  if (retired) problems.unshift(nextStep("install_retired", {}, { retiredAs: retiredText(retired), keptUntil: retired.keepUntil.slice(0, 10) || undefined }));
+  else if (isOtherInstallPaused(home)) problems.unshift(nextStep("other_install", { repo: otherInstall(home)?.repo || undefined }));
+
+  const alarm = monitorAlarm({ config: cfg, watchersOn: ctx.opts?.watchers !== false && !isImportPaused(home) && !retired && !isOtherInstallPaused(home), lastCheck: () => ctx.watchers.monitorLastCheck?.(), startedAt: ctx.watchers.startedAt, now });
   if (alarm?.long) problems.push(nextStep("monitor_silent", { title: "Monitor" }, { lastCheck: alarm.lastCheck, now, ...(alarm.off ? { monitorOff: alarm.off } : {}) }));
 
   // The status of a watcher: `tracked()` still has it after stopAll(), `statuses()` does not.
-  problems.push(...lateChores({
+  // A retired install, or one that saw another, runs no schedule on purpose: nothing is late there.
+  if (!retired && !isOtherInstallPaused(home)) problems.push(...lateChores({
     watchers: ctx.watchers.statuses().map((w) => ({ ...w, status: tracked.find((x) => x.watcher.id === w.id)?.status ?? w.status })),
     pending: q.pending, active: q.active, briefs: () => (building ? [] : ctx.scheduler.briefs()),
     concurrency: cfg.concurrency, waitsToRestart: !!ctx.restart || !!ctx.scheduler.draining, dailyBudgetUsed: budgetUsed,
@@ -224,7 +231,7 @@ export function health(ctx: ApiContext, now = new Date()): Health {
   const pkg = packageVersion();
   return {
     ok: count === 0,
-    summary: count === 0 ? "All good" : count === 1 ? "1 problem" : `${count} problems`,
+    summary: retired ? `This Foundry is ${retiredText(retired)}` : count === 0 ? "All good" : count === 1 ? "1 problem" : `${count} problems`,
     problems: list,
     ...(building ? { runIndexBuilding: RUN_INDEX_BUILDING } : {}),
     repos,

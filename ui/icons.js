@@ -70,7 +70,7 @@ export const KIND_SEMANTIC = {
   usage_limit: "warning", daily_budget: "warning", user_limit: "warning", project_limit: "warning", capped: "warning", interrupted: "warning", restart: "warning", chore_late: "warning", closed_elsewhere: "warning",
   questions: "waiting", planner_questions: "waiting", owner_action: "waiting", approve_plan: "waiting", approve_split: "waiting", approval: "waiting",
   monitor_needs_you: "waiting", dependency: "waiting", red_base: "waiting", one_at_a_time: "waiting", area_lock: "waiting", queued: "waiting", release: "waiting",
-  stopped: "waiting", bug_first: "waiting", budget_first: "waiting", home_changed: "waiting", import_paused: "waiting", decision: "waiting",
+  stopped: "waiting", bug_first: "waiting", budget_first: "waiting", home_changed: "waiting", import_paused: "waiting", install_retired: "waiting", other_install: "waiting", decision: "waiting",
   cancelled: "disabled", superseded: "disabled", issue_closed: "disabled", parked: "disabled", epic: "disabled",
 };
 export const semanticOf = (kind) => (Object.hasOwn(KIND_SEMANTIC, kind) ? KIND_SEMANTIC[kind] : "neutral");
