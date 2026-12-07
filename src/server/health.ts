@@ -5,6 +5,7 @@ import type { UpdateView } from "../self-update.js";
 import type { UpdateStatus } from "../self-update-status.js";
 import { supersededRuns } from "../stats.js";
 import { monitorAlarm } from "../monitor/builtin.js";
+import { isImportPaused } from "../data/import-pause.js";
 import { readFindings } from "../monitor/findings.js";
 import { loadGuard } from "../monitor/guard.js";
 import { activeMutes, muteFor } from "../monitor/mutes.js";
@@ -159,7 +160,7 @@ export function health(ctx: ApiContext, now = new Date()): Health {
     if (p) problems.push(p);
   }
 
-  const alarm = monitorAlarm({ config: cfg, watchersOn: ctx.opts?.watchers !== false, lastCheck: () => ctx.watchers.monitorLastCheck?.(), startedAt: ctx.watchers.startedAt, now });
+  const alarm = monitorAlarm({ config: cfg, watchersOn: ctx.opts?.watchers !== false && !isImportPaused(process.env.FACTORY_HOME ?? FACTORY_HOME), lastCheck: () => ctx.watchers.monitorLastCheck?.(), startedAt: ctx.watchers.startedAt, now });
   if (alarm?.long) problems.push(nextStep("monitor_silent", { title: "Monitor" }, { lastCheck: alarm.lastCheck, now, ...(alarm.off ? { monitorOff: alarm.off } : {}) }));
 
   // The status of a watcher: `tracked()` still has it after stopAll(), `statuses()` does not.

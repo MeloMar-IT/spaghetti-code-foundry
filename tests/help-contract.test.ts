@@ -64,6 +64,7 @@ describe("the Ask Foundry contract", () => {
       ["resume-run", "reversible", true, ["admin", "user"]],
       ["cancel-run", "high", false, ["admin", "user"]],
       ["resume-from-step", "reversible", true, ["admin"]],
+      ["workspace-fix", "high", false, ["admin"]],
       ["restart-story", "reversible", true, ["admin", "user"]],
       ["go-story", "reversible", true, ["admin", "user"]],
       ["retry-hint", "reversible", true, ["admin", "user"]],

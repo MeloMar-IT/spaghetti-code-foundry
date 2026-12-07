@@ -188,7 +188,7 @@ export function nextFor(ctx: ApiContext, runs?: RunSummary[], forUser = false): 
     const rec = runNextStep(run, {
       budgetUsd,
       issueClosed: state === "closed",
-      queued: queued ? { waitingFor: queued.waitingFor, behindPriority: queued.behindPriority, limit: queued.limit, capped: queued.capped, draining: queued.draining } : undefined,
+      queued: queued ? { waitingFor: queued.waitingFor, behindPriority: queued.behindPriority, limit: queued.limit, capped: queued.capped, draining: queued.draining, stuck: queued.stuck } : undefined,
       superseded: superseded && !answerHere,
       answerHere,
       watched: !!w,

@@ -109,6 +109,9 @@ export const LOCAL_TEST_LINE = "local test: this run never counts as a promoted 
 /** One stop at a step's time limit that the Foundry answers with a retry (auto_retry.timeouts). Only an event with `startedAt` (the retry began) counts. */
 export interface TimeLimitEvent { at: string; step: string; attempt: number; of: number; startedAt?: string }
 
+/** The history entry of a workspace fix a person approved in Ask Foundry (#951). Not a step of any flow. */
+export const OWNER_FIX_STEP = "owner_fix";
+
 /** The folder in a run folder with the read-only reference copies (#878): the server alone writes it. */
 export const REFERENCE_DIR = "reference";
 

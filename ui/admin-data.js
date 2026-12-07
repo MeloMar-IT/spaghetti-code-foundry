@@ -118,6 +118,54 @@ function form(r, readOnly) {
   ].filter(Boolean);
 }
 
+/** What an import still waits for (#1042): shown only while it waits. Nothing is shown when the call fails. */
+export function importPausedNotice({ readOnly = false } = {}) {
+  const box = h("div", {});
+  const load = async () => {
+    let paused;
+    try {
+      paused = (await api.dataImport()).paused;
+    } catch {
+      return;
+    }
+    if (!paused) return void mount(box, []);
+    const failed = h("div", {});
+    const start = readOnly ? null : h("button", { type: "button", class: "primary" }, "Start watchers and schedules");
+    const startNow = async (button, override) => {
+      button.disabled = true;
+      try {
+        await api.confirmImport(override);
+        mount(box, h("p", { class: "status ok", role: "status" }, "Watchers, schedules and queued runs have started."));
+      } catch (e) {
+        button.disabled = false;
+        // a required item of the redo list is missing: say which, and let the owner start anyway
+        if (!override && e.data?.canOverride) {
+          const anyway = h("button", { type: "button" }, "Start anyway");
+          anyway.addEventListener("click", () => startNow(anyway, true));
+          const items = e.data.missing ?? [];
+          mount(failed, [
+            bad(items.length ? "They were not started. This computer still misses:" : "They were not started. The redo list cannot be read."),
+            items.length ? h("ul", {}, items.map((i) => h("li", {}, `${i.name}: ${i.how}`))) : null,
+            h("div", { class: "row" }, anyway),
+          ].filter(Boolean));
+          return;
+        }
+        mount(failed, bad(explainError(e, { what: "They were not started." }).what));
+      }
+    };
+    start?.addEventListener("click", () => {
+      mount(failed, []);
+      void startNow(start, false);
+    });
+    mount(box, h("div", { class: "card mb-14" }, h("h3", {}, "Imported: waiting for you"),
+      h("p", { class: "flush" }, `This Foundry was imported${paused.host ? ` from ${paused.host}` : ""}. Watchers, schedules and queued runs wait until you start them. Stop the Foundry on the old computer first.`),
+      paused.todo.length ? h("ul", {}, paused.todo.map((line) => h("li", {}, line))) : [],
+      start ? h("div", { class: "row" }, start) : [], failed));
+  };
+  void load();
+  return box;
+}
+
 /** The "Move or back up" card. It loads by itself and drops an answer that a newer load has replaced. */
 export function dataSelectionPanel({ readOnly = false } = {}) {
   const body = h("div", { class: "stack" });

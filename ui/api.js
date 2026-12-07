@@ -194,6 +194,8 @@ export const api = {
   plugins: () => req("GET", "/api/plugins"),
   pluginUi: () => req("GET", "/api/plugins/ui"),
   adminComponents:() => req("GET", "/api/admin/components"),
+  dataImport: () => req("GET", "/api/admin/data/import"),
+  confirmImport: (override = false) => req("POST", "/api/admin/data/import-confirm", override ? { override } : undefined),
   dataSelection: () => req("GET", "/api/admin/data/selection"),
   saveDataSelection: (selection) => req("PUT", "/api/admin/data/selection", { selection }),
   // `stay`: a 401 must not reload the page while a typed idea is kept in memory

@@ -51,7 +51,7 @@ function number(env: NodeJS.ProcessEnv, name: string, min: number, max: number, 
   return undefined;
 }
 
-/** The default steps with the named ones replaced, in the same order. A replaced step runs no file on its own (`alone`). */
+/** The default steps with the named ones replaced, in the same order. */
 function steps(env: NodeJS.ProcessEnv, problems: string[]): UpdateStep[] | undefined {
   const text = env[STEPS];
   if (!text) return undefined;

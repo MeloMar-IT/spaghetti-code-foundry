@@ -12,7 +12,7 @@
 import { createHash } from "node:crypto";
 import { constants, renameSync, rmSync, statSync } from "node:fs";
 import { open, realpath, type FileHandle } from "node:fs/promises";
-import { hostname } from "node:os";
+import { homedir, hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -21,6 +21,7 @@ import { encryptStream } from "./crypt.js";
 import { cutDocument, CutError, cutKindOf, cutLines, cutTimeOf, dayNameInRange, DOCUMENT_BYTES, runFolderOf, type CutCount } from "./cut.js";
 import { dataInventory, timeInRecord, type InventoryFile } from "./inventory.js";
 import { buildManifest, checkBundle, DATA_PREFIX, MANIFEST_NAME, type CheckResult, type HistoryCut, type LeftOut, type Manifest, type ManifestDrain, type TakenGroup } from "./manifest.js";
+import type { RedoEntry } from "./redo-list.js";
 import { groupOf, HISTORY_TYPES, type Selection } from "./selection.js";
 import { writeTar, type TarEntry } from "./tar.js";
 
@@ -41,8 +42,13 @@ export interface BundleOptions {
   passphrase?: string;
   foundry?: Manifest["foundry"];
   host?: string;
+  /** The home folder and runs folder of this computer, for the import's new paths (#1042). */
+  userHome?: string;
+  runsDir?: string;
   /** Recorded in the manifest (#1098). */
   drain?: ManifestDrain;
+  /** What the new computer needs that the bundle cannot carry (#1043), recorded in the manifest. */
+  redo?: RedoEntry[];
   /** Cancels the export: nothing is left behind and an existing `out` stays. */
   signal?: AbortSignal;
   /** Runs after the check, right before the bundle gets its name; a failure fails the export. */
@@ -399,12 +405,13 @@ async function write(o: BundleOptions, out: string, tmp: string, own: () => void
   const manifest = buildManifest({
     createdAt: new Date(o.now).toISOString(),
     foundry,
-    source: { host: o.host ?? hostname(), dataFolder: resolve(o.home) },
+    source: { host: o.host ?? hostname(), dataFolder: resolve(o.home), home: o.userHome ?? homedir(), runsDir: resolve(o.runsDir ?? join(o.home, "runs")) },
     selection: o.selection,
     files: sources.map((s) => ({ path: s.path, size: s.size, sha256: s.sha256, ...groupOfFile.get(s.path)! })),
     leftOut,
     history,
     drain: o.drain,
+    redo: o.redo,
     encrypted: withSecrets,
   });
   const manifestBytes = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);

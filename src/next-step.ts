@@ -13,7 +13,7 @@ export type NextKind =
   | "dependency" | "one_at_a_time" | "area_lock" | "usage_limit" | "daily_budget" | "release"
   | "failed" | "restart" | "watcher_error" | "monitor_stopped" | "monitor_needs_you" | "monitor_silent" | "watcher_stale" | "closed_elsewhere"
   | "running" | "queued" | "checking" | "starting" | "interrupted" | "cancelled" | "stopped" | "done"
-  | "red_base" | "superseded" | "bug_first" | "budget_first" | "issue_closed" | "user_limit" | "project_limit" | "parked" | "epic" | "owner_action" | "chore_late" | "sign_in" | "capped" | "held_unknown" | "home_changed" | "decision";
+  | "red_base" | "superseded" | "bug_first" | "budget_first" | "issue_closed" | "user_limit" | "project_limit" | "parked" | "epic" | "owner_action" | "chore_late" | "sign_in" | "capped" | "held_unknown" | "home_changed" | "import_paused" | "decision";
 
 /** Which limit holds a queued job; `sign_in`: the Foundry has no AI sign-in. */
 export type QueueLimit = "concurrent" | "per_day" | "budget" | "project" | "workspace" | "workspace_budget" | "install_budget" | "sign_in";
@@ -229,6 +229,8 @@ export interface NextData {
   ended?: boolean;
   /** `watcher_stale`: ISO time of the last finished check. */
   lastCheck?: string;
+  /** `import_paused`: the computer the bundle came from. */
+  importedFrom?: string;
   /** monitor_silent: why the monitor is off by choice; absent when it is on but silent. */
   monitorOff?: "setting" | "watcher";
   /** `restart`: runs the server still waits for (without it the text is the one issue records use). */
@@ -662,6 +664,14 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       action = `Sign in: ${SIGN_IN_STEPS}`;
       say = `${SIGN_IN_STEPS}. The AI jobs and the stopped runs then continue by themselves`;
       w = RUNS;
+      break;
+    }
+    case "import_paused": {
+      who = "You";
+      why = `This Foundry was imported${d.importedFrom ? ` from ${d.importedFrom}` : ""}, so watchers, schedules and queued runs are paused`;
+      action = "Stop the Foundry on the old computer, then start the watchers on the Settings page";
+      say = lowerFirst(action);
+      w = { label: "Settings page", url: "#/settings" };
       break;
     }
     case "chore_late": {
@@ -1100,14 +1110,15 @@ function stoppedStep(reason: string | undefined): string | undefined {
 }
 
 /** What the scheduler knows about a queued job (from Scheduler.queue()). */
-export interface QueuedFacts { waitingFor?: string; behindPriority?: boolean; limit?: QueueLimit; capped?: boolean; draining?: boolean }
+export interface QueuedFacts { waitingFor?: string; behindPriority?: boolean; limit?: QueueLimit; capped?: boolean; draining?: boolean; stuck?: boolean }
 
-/** Why a queued job waits: the drain, the run it waits for, a limit, a helper's cap, a bug story ahead, else a free slot. */
+/** Why a queued job waits: the drain, the run it waits for, a limit, a helper's cap, no known reason (the queue's watchdog), a bug story ahead, else a free slot. */
 export function queuedNext(q: QueuedFacts): { kind: NextKind; data: NextData } {
   if (q.draining) return { kind: "restart", data: { drain: true } };
   if (q.waitingFor) return { kind: "one_at_a_time", data: { blockingRun: q.waitingFor } };
   if (q.limit) return { kind: "user_limit", data: { userLimit: q.limit } };
   if (q.capped) return { kind: "capped", data: {} };
+  if (q.stuck) return { kind: "held_unknown", data: {} };
   return { kind: q.behindPriority ? "bug_first" : "queued", data: {} };
 }
 
