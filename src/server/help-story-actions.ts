@@ -14,6 +14,7 @@ import { isLocalRepoName, storeFor } from "../stories/store.js";
 import { ActionRefused, ConfirmBody, OUTCOME_WORDS, PrepareBody, asAsker, auditOf, bad, checkRole, checkSwitches, confirmAction, defOf, prepareAction, refusalOf, replyAction, type ActionDeps, type Preview, type StoryDetail } from "./help-actions.js";
 import { currentAccount } from "./help-context.js";
 import { confirmFileStory, prepareFileStory } from "./help-file-story.js";
+import { confirmWorkspaceFix, prepareWorkspaceFix } from "./help-workspace-fix.js";
 import { answerPreviewOf, answerRefusal, answerVersion, answerWords, checkAnswer, checkRecommendation, readQuestion, type OpenQuestion } from "./help-story-answer.js";
 import { checkGate, checkHint, claimStory,decideHint, hintPreviewOf, hintRefusal, hintWords, writeHint, type HintWrite } from "./help-story-hint.js";
 import { HttpError } from "./http.js";
@@ -222,7 +223,7 @@ export async function prepareStoryAction(ctx: ApiContext, user: User, conversati
   const grants = deps.grants ?? grantsOf(ctx);
   const fresh = checkSwitches(ctx, asAsker(user), deps);
   const parsed = PrepareBody.safeParse(body);
-  if (!parsed.success || parsed.data.step !== undefined) throw bad();
+  if (!parsed.success || parsed.data.step !== undefined || parsed.data.shown !== undefined) throw bad();
   const { message, index, text } = parsed.data;
   const proposed = replyAction(user.id, conversation, message, index);
   const def = defOf(proposed.id);
@@ -465,11 +466,13 @@ export async function prepareAnyAction(ctx: ApiContext, user: User, conversation
   const parsed = PrepareBody.safeParse(body);
   if (switchedOn(ctx) && parsed.success) {
     let kind: string | undefined;
+    let id: string | undefined;
     try {
-      kind = replyAction(user.id, conversation, parsed.data.message, parsed.data.index).about.kind;
+      ({ id, about: { kind } } = replyAction(user.id, conversation, parsed.data.message, parsed.data.index));
     } catch {
       kind = undefined; // refused with the same words below
     }
+    if (id === "workspace-fix") return prepareWorkspaceFix(ctx, user, conversation, body, deps);
     if (kind === "story") return prepareStoryAction(ctx, user, conversation, body, deps);
     if (kind === "repo") return prepareFileStory(ctx, user, conversation, body, deps);
   }
@@ -481,13 +484,15 @@ export async function confirmAnyAction(ctx: ApiContext, user: User, conversation
   if (!switchedOn(ctx)) return confirmAction(ctx, user, conversation, readBody, deps);
   let body: Promise<unknown> | undefined;
   const once = () => (body ??= readBody());
-  let kind: string | undefined;
+  let peeked: Grant | undefined;
   try {
     const parsed = ConfirmBody.safeParse(await once());
-    kind = parsed.success ? (deps.grants ?? grantsOf(ctx)).peek(parsed.data.token)?.about.kind : undefined;
+    peeked = parsed.success ? (deps.grants ?? grantsOf(ctx)).peek(parsed.data.token) : undefined;
   } catch {
-    kind = undefined; // the same rejection is met again below
+    peeked = undefined; // the same rejection is met again below
   }
+  if (peeked?.action === "workspace-fix") return confirmWorkspaceFix(ctx, user, conversation, once, deps);
+  const kind = peeked?.about.kind;
   if (kind === "repo") return confirmFileStory(ctx, user, conversation, once, deps);
   return kind === "story" ? confirmStoryAction(ctx, user, conversation, once, deps) : confirmAction(ctx, user, conversation, once, deps);
 }

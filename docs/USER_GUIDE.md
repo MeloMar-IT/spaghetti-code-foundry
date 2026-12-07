@@ -7014,8 +7014,8 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `POST /api/help/conversations/:id/messages` | yes | yes | inbox | ask the next question in one of your Ask Foundry conversations; the same answers as for a new one |
 | `POST /api/help/conversations/:id/retry` | yes | yes | inbox | try the failed or stopped last answer of one of your Ask Foundry conversations again; no message is added, and it counts as a turn of today |
 | `POST /api/help/conversations/:id/cancel` | yes | yes | inbox | stop the answer that is being written in one of your Ask Foundry conversations |
-| `POST /api/help/conversations/:id/actions` | yes | yes | inbox | follow an offer of an Ask Foundry reply (`message`, `offer`): the server checks again that you may open its page and answers `{type, to}`, or runs a read-only check (read it again, test the connection) and stores its result as a check message of the conversation, answering `{type, outcome, conversation}`; 404 when the thing is gone or you can no longer see it, 403 when you may not do it now, 409 when the conversation is not open, is waiting, is full, changed while the check ran, or already runs a check, 410 for a deleted conversation. Or see what an action Ask Foundry proposed in one of your answers would do (`message`, `index`): the server describes it in its own words and gives a confirmation token that works once for 5 minutes; nothing changes. 503 while Ask Foundry or its actions are switched off. An action about a story (restart it, give it the go) follows the owner rule of Your turn: 404 for a story you may not act on |
-| `POST /api/help/conversations/:id/actions/confirm` | yes | yes | inbox | carry out a previewed action with its token (`token`, `message`, `index`): the server checks the token, that the run did not change since the preview, the settings, your account and the rule of the same button on the run's page (your own runs only, an admin too; for a story action the owner rule of Your turn), then reads the result back from the run or the story and answers `{ outcome, stored }`; 409 for a token that is used, expired or does not fit, or a run or story that changed; writes an audit line |
+| `POST /api/help/conversations/:id/actions` | yes | yes | inbox | follow an offer of an Ask Foundry reply (`message`, `offer`): the server checks again that you may open its page and answers `{type, to}`, or runs a read-only check (read it again, test the connection) and stores its result as a check message of the conversation, answering `{type, outcome, conversation}`; 404 when the thing is gone or you can no longer see it, 403 when you may not do it now, 409 when the conversation is not open, is waiting, is full, changed while the check ran, or already runs a check, 410 for a deleted conversation. Or see what an action Ask Foundry proposed in one of your answers would do (`message`, `index`): the server describes it in its own words and gives a confirmation token that works once for 5 minutes; nothing changes. 503 while Ask Foundry or its actions are switched off. An action about a story (restart it, give it the go) follows the owner rule of Your turn: 404 for a story you may not act on. A workspace fix (administrators, own runs only) first answers with its commands; sent again with that answer's `shown` it runs them on a throwaway copy in a sandbox, writes an audit line and answers with the files they change and a token |
+| `POST /api/help/conversations/:id/actions/confirm` | yes | yes | inbox | carry out a previewed action with its token (`token`, `message`, `index`): the server checks the token, that the run did not change since the preview, the settings, your account and the rule of the same button on the run's page (your own runs only, an admin too; for a story action the owner rule of Your turn; for a workspace fix also that the workspace did not change, and it runs the shown commands in a sandbox, records them as the step `owner_fix` of the run and resumes it), then reads the result back from the run or the story and answers `{ outcome, stored }`; 409 for a token that is used, expired or does not fit, or a run or story that changed; writes an audit line |
 | `POST /api/help/conversations/:id/actions/cancel` | yes | yes | inbox | drop the confirmation token of a preview (`token`); nothing changes |
 | `GET /api/help/conversations/:id/handoffs` | yes | yes | inbox | the pages you may take one answer of your Ask Foundry conversation to (`?message=`), with what each would copy; checked again for your account now; nothing is written |
 | `POST /api/help/conversations/:id/handoffs` | yes | yes | inbox | record that you took an answer of your Ask Foundry conversation to another page (`message`, `offer`, and the `page` and `fill` you saw); only the conversation changes, never the target; 409 when the offer, its page or what it copies changed |
@@ -11762,6 +11762,39 @@ you. The run then goes on from the step you picked, and that step and the ones a
 is read back in one of these words: the run went on from that step, the resume waits in the queue, or the run
 did not start again from that step and is still as it was. Nothing is changed by picking a step; cancel the
 dialog to change nothing.
+
+**Fix a run's workspace.** Sometimes a run is stuck on a small thing it cannot do itself: images that are
+missing, a generated file that conflicts on every merge, or packages that are not installed. An administrator
+can let Ask Foundry fix this in one of their own runs, with the action **Fix the run's workspace**. The card
+shows the commands Ask Foundry proposes and the step the run goes on from. It is offered for a run that
+failed, stopped or was cancelled, and that works in a copy of its own (not in the server's folder or a branch
+of it, and not in a team's workspace).
+
+Only these commands are allowed. Everything else is refused, also a push or a reset:
+
+- `npm ci`, and `npm`, `pnpm` or `yarn` `install`, without package names.
+- `npm test` or `npm run <script>` (also `pnpm`, `yarn`) for the repository's `build`, `test` and `install`
+  scripts (also names such as `build:web`), and the run's own build and test commands.
+- `magick`, `sips` and `cwebp`, on files inside the workspace.
+- `git status`, `git diff`, `git add`, `git checkout --ours` or `--theirs`, and `git rm --cached`.
+
+You press three times, and nothing happens without a press:
+
+1. **Review the change** shows the commands, the scripts they run and the branch. Nothing has run.
+2. **Check it** runs exactly these commands on a throwaway copy of the workspace (the dry check) and then
+   shows the files they change, the diff and the output. The workspace of the run is not touched. If a
+   command fails here, there is nothing to run.
+3. **Run it** runs the same commands in the workspace of the run. It works once, for 5 minutes. If the run or
+   its workspace changed since you saw the commands, it is refused and nothing runs.
+
+Afterwards the run's history has a step `owner_fix`: who approved it, the commands, their output and the
+diff. Then the run resumes from the chosen step. It does not resume when a command fails, or when the commands
+change other files than the dry check showed. Files that git ignores, such as installed packages, are not
+listed.
+
+The commands run in the same sandbox as the steps of a user's run (macOS), also for an administrator's run,
+without any sign-in or key. Only an install reaches the network (port 443). A test that starts a local server
+does not work there. On a computer without the sandbox, Ask Foundry does not run the commands.
 
 **Story actions.** Ask Foundry can also act on a story (a GitHub issue, or a local story), with the actions **Restart the change**, **Give the change the go** and **Retry the change with a hint**. It offers them only for a story you may act on in **Your turn**: the owner of the story's watcher, or an administrator where the role allows it. Another account's story gets the answer "story not found", as for an unknown one.
 
