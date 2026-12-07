@@ -4220,6 +4220,13 @@ A marker is saved before a story is made, so a crash or a restart never leads to
 check finds the story by its marker and takes it up. If GitHub cannot be reached, the gaps stay pending
 and are tried again at the next check. At most one postmortem gets its stories in each check.
 
+The weekly reliability report has a section for the incidents. It lists each incident that began in the last 7 days,
+newest first: the kind, the repository, the time (and "still open" while it lasts), a link to the postmortem issue, and
+under it each gap with its story and the state of the story (open, closed, covered by an open story, waiting for you, or
+not filed yet). A week without incidents says "No incidents this week." in one line. Incidents from before the week are
+left out. At most 20 are listed; the rest are counted. A postmortem whose issue is not filed yet shows "postmortem
+written, issue not filed yet". Budget incidents get the gaps "detector" and "chain test".
+
 ```yaml
 monitor:
   gap_epic: 1038   # the epic issue in report_to; leave it out for no epic line
