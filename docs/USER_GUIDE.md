@@ -11243,6 +11243,7 @@ The automatic repairs the Foundry does today:
 | `conflict-tree-left` | asks you first | a gitflow run's conflict agent ended without a result and conflicts or conflict markers are left: the run stops, lists the files and asks you to resolve them |
 | `release-held` | fixes alone | the release to `main` is held because the tests or the GitHub CI on `develop` are red, and one fix story is filed for the red commit (see "The release gate" under Gitflow) |
 | `close-bot-pr` | fixes alone | a repository set to Close bot pull requests has an open pull request of a dependency-update bot, which is closed and its branch deleted (see [Dependency-update bot pull requests](#dependency-update-bot-pull-requests)) |
+| `ask-foundry-action` | fixes alone | with `help.act_alone` on, you asked Ask Foundry to fix your failed run or story, and it resumed or restarted it without a press (see "Act alone, then say so" under Ask Foundry) |
 
 **Test values after a blocked push.** Coding agents are told to use only `https://example.invalid/...`
 or clearly fake placeholders in tests. When an agent still writes a secret-shaped value into a test, the
@@ -11568,7 +11569,7 @@ and what would change something.
 | Navigation | A link to a page of the Foundry that you may open. Opening it is your click. | no |
 | Plan | Ordered steps to solve a problem. Nothing happens until you do a step yourself. | no |
 | Draft | A text for you to copy or change. It is not sent, saved or posted anywhere. | no |
-| Action | A change to the Foundry or to GitHub. Never done without your explicit approval. | yes, after your approval |
+| Action | A change to the Foundry or to GitHub. Never done without your explicit approval, or your request when acting alone is switched on. | yes, after your approval |
 
 A plan is a short list of steps, safest first. Each step says what kind it is: an explanation, a page
 to open, a read-only check, something only you can decide, a reversible change or a high-impact change.
@@ -11621,7 +11622,7 @@ An action runs only when all of this holds:
 
 1. The action is on the server's own list. Text from a model never names a command, a route or a tool.
 2. You see the exact effect before anything happens.
-3. You confirm it yourself, for this one action.
+3. You confirm it yourself, for this one action. The one exception, when an administrator switched on acting alone: a resume, restart or watch that you asked for is done without the preview and the press, and said.
 4. The server checks again that you may do it, as for the same click on its own page.
 5. The server reads the result back and tells you what changed.
 
@@ -11965,6 +11966,7 @@ help:
   enabled: true
   paused: false                 # true: the emergency stop, see "Pause" below
   actions: false                # Ask Foundry may propose a resume or cancel of a person's own run (below); default false
+  act_alone: false              # with actions on: do a resume, restart or watch you asked for without a press; see "Act alone, then say so"
   audience: everyone            # or admins, or pilot: administrators and pilot_accounts
   pilot_accounts: []            # account ids that may ask in the pilot stage, besides the administrators
   model: haiku                  # a model spec; without it, default_model
@@ -12032,6 +12034,43 @@ result back from the run before it answers. The answer is one of these, in fixed
 A result is never shown before it has been read back. The newest 10 results are kept on the answer they
 belong to. Each confirmation that runs, and each one that is refused, is written to the audit log
 (`help-action`).
+
+**Act alone, then say so (`help.act_alone`).** Off by default. Only an administrator can switch it on, on the
+**Ask Foundry** card (**Ask Foundry may act alone**) or in `config.yaml`. Ask Foundry itself has no way to
+change settings. It needs `help.actions` on too. With it, Ask Foundry does three things without a press, when
+you ask for them, and says in the answer that it did:
+
+| Action | Done without a press only when |
+|---|---|
+| **Resume the run** | the run **failed** |
+| **Restart the change** | the story is open, has the failed label and the build label, does not wait for an answer, and its newest run failed |
+| **Watch the run** | the run is queued, running or waiting |
+
+All of this must be true. Otherwise you get the usual **Review the change** button.
+
+- **You asked for it.** Your own question asks for it, for example "fix it", "resume it", "restart #12" or
+  "watch it". A question such as "why did it fail?" or "how do I resume it?" changes nothing.
+- **You pointed at it.** You asked on the run's page (with the page attached), or you named the run or the
+  story (`#12`) in your question.
+- **It is yours.** The same checks as the button apply. A run of another account is never touched, also not by
+  an administrator.
+- **It is story work.** The run uses an unchanged built-in story flow (`issue-gitflow`, `issue-code-daily`,
+  `issue-plan`, `daily-pr` or `repo-review`). Release flows, your own flows and changed copies keep the button.
+  So do runs that wait for you to approve content, and runs that a rule refused.
+- **Hotfixes are off.** While **Hotfixes** (`hotfix_to_main`) is on, a resume or restart keeps the button,
+  because it could reach `main`.
+- **Not too often.** One action per question. A run, and a story with all its runs, gets at most 2 resumes or
+  restarts without a press in 30 days. A watch changes nothing and does not count. The question Ask Foundry
+  asks by itself after a watched run failed never acts.
+
+A resume or restart starts the run again, so it costs what the run costs, within the same budgets. No budget
+or limit is raised. Everything else always needs your press: cancel, resume from a step, give a story the go,
+retry with a hint, answer a question, file a story, fix a workspace and change a repository.
+
+Each action without a press is written to the audit log twice (`help-action`, marked `alone`): when it starts
+and with its result. If the first line cannot be written, nothing is done. Resumes and restarts are also listed
+under **Automatic repairs** in the daily digest (`ask-foundry-action`). An older build refuses this key in
+`config.yaml`, so take it out before you go back.
 
 **Resume from a step.** An administrator can also resume one of their own runs from an earlier step, with
 the action **Resume the run from a step** (reversible: the run can be cancelled on its page afterwards, but

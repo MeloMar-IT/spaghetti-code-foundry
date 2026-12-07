@@ -598,6 +598,22 @@ Ask Foundry can follow a run and report its end in the conversation (`watch-run`
 - **Bounded.** At most 10 runs per conversation, each for at most 24 hours.
 - **Remaining risk.** A question can be asked, and its cost spent, up to 24 hours after the person confirmed the watch, while they are away. The confirmation says so, and the daily limits apply.
 
+## Ask Foundry acts alone, then says so (#955)
+
+With `help.act_alone` on, Ask Foundry carries out a resume of a failed run, a restart of a failed story or a watch without a press (`src/server/help-alone.ts`, `src/help/alone.ts`). **This removes the press, which was the main defence against a misled model**, so it is off by default and narrow.
+
+- **Prompt injection.** The model reads logs, issue text, comments and workspace files, all of which others can write. Assume such text can make the model propose any action on the list. Three things it cannot do:
+  - **Choose which action runs alone.** Only the actions with the repair class `auto` (#915) can: `resume-run`, `restart-story`, `watch-run`. Everything else keeps the press.
+  - **Start one nobody asked for.** The server reads the asker's own question, not the answer or anything the model saw: it must ask for that change (`asksFor`; a question, a "do not" or a quoted line is not a request).
+  - **Choose the target.** The run or story must be the one the question was asked about (its page) or names (`pointsAt`).
+- **The same checks as a press.** It goes through the preview and the confirmation: switches, account, role, ownership, state version, the closed-issue gate, the read-back and the audit line. A run of another account is never touched; for a story, an administrator acts alone only on their own runs, or on runs with no owner.
+- **Never over a person's decision.** Only a `failed` run: not a stopped, waiting or cancelled one. Not a run that holds content for approval (a resume by an account would approve it), and not one refused by autonomy or a policy. Not a story that waits for an answer or never had the build label.
+- **No new way to a repository's protected branches or to more spending.** Only unchanged built-in story flows, and nothing while Hotfixes are on. Budgets, autonomy levels and policies apply to the resumed run as always. Nothing here changes settings, permissions or limits, and no action of Ask Foundry can, so it cannot switch this on. Only an administrator can (`PUT /api/config`, never in a service account's scope).
+- **Not automated.** `go-story` (it approves an issue's text to be built, and starts new paid work), `retry-hint` and `answer-question` (they post text in the asker's name, which the model may never write), `file-story` (model-written text, possibly from untrusted input, would be published without anyone reading it, and cannot be deleted), `resume-from-step` (the asker picks the step, and side effects happen again), `workspace-fix`, `repo-change` and `cancel-run`.
+- **Bounded.** One action per question; at most 2 per run and per story in 30 days, kept in `help-alone.json` so a restart gives no new tries; the question after a watched run failed never acts, so a watch cannot loop.
+- **Recorded.** An audit line before the action (nothing happens if it cannot be written) and one with the result, both marked `alone`; the repair log for the daily digest; and the answer says so.
+- **Remaining risk.** The resumed run **does** what its flow does: it can push a branch, open or merge a pull request into `develop` and comment, as it would have before it failed, and it costs money. A run that failed because it did something harmful is started again, up to the cap. The request check is a word list: text a person pastes into their own question ("resume it") counts as their request. Injected text can still decide whether the model proposes the requested action, and what the answer says around it.
+
 ## Stories tested together before develop (#1001)
 
 - **What is new.** Waiting runs leave an offer (branch name and commit) in the lock folder of their repository, and the run that has the merge turn may push their commits to `develop`.

@@ -1,0 +1,153 @@
+import { writeAudit } from "../auth/audit.js";
+import type { User } from "../auth/users.js";
+import { isShippedFlow } from "../engine/guards.js";
+import type { RunSummary } from "../engine/state.js";
+import { asksFor, reserveAlone, type AloneAction } from "../help/alone.js";
+import { ACTIONS, type About, type RunAbout, type StoryAbout } from "../help/contract.js";
+import { grantsOf } from "../help/grants.js";
+import { getConversation, sayAlone, type Message } from "../help/store.js";
+import type { Asker } from "../help/turn.js";
+import { recordRepair } from "../monitor/repair-log.js";
+import { asAsker, auditOf, type ActionDeps } from "./help-actions.js";
+import { currentAccount } from "./help-context.js";
+import { confirmAnyAction, lookAtStory, prepareAnyAction, storyNames } from "./help-story-actions.js";
+import type { ApiContext } from "./server.js";
+
+/**
+ * "Act alone, then say so" (epic #955, `help.act_alone`, off by default). After an answer is stored, at most one of its
+ * actions is carried out without a press, through the same preview and confirmation as a press, so every check of the
+ * button applies. On top of those, all of this must hold:
+ *
+ * - the action has the repair class `auto` (#915): resume a run, restart a story, watch a run;
+ * - the person's own question asks for it, and points at that run or story (the page it was asked on, or its id).
+ *   Neither the model nor anything it read can choose that;
+ * - the run failed (never stopped, waiting or cancelled: those wait for a person), runs an unchanged built-in story
+ *   flow, holds no content for approval, was not refused, and Hotfixes are off (no way to `main`);
+ * - the run or story was not acted on twice already.
+ */
+
+/** The built-in flows whose runs are story work: none of them releases. Another or a changed flow keeps the button. */
+export const ALONE_FLOWS: readonly string[] = ["issue-gitflow", "issue-code-daily", "issue-plan", "daily-pr", "repo-review"];
+
+/** Whether a failed run is one that may be started again without a press. */
+export function runMayGoAlone(run: RunSummary | undefined, config: { hotfix_to_main?: boolean }, flows: (run: RunSummary) => boolean = storyFlow): boolean {
+  if (!run || run.status !== "failed" || run.waiting || run.heldContent || run.refused) return false;
+  return config.hotfix_to_main !== true && flows(run);
+}
+
+const storyFlow = (run: RunSummary): boolean => !!run.flowDef && ALONE_FLOWS.includes(run.flowDef.name) && isShippedFlow(run.flowDef);
+
+const RUN_PAGE = /^#\/runs\/([\w-]{1,128})$/;
+const escape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Whether the question itself names the run or story, or was asked on its page. */
+export function pointsAt(question: Pick<Message, "text" | "context">, about: About, run: (id: string) => RunSummary | undefined): boolean {
+  const c = question.context;
+  const things = [...(c?.kind !== undefined && c.id !== undefined ? [{ kind: c.kind, id: c.id }] : []), ...(c?.entities ?? [])];
+  const page = c ? RUN_PAGE.exec(c.page)?.[1] : undefined;
+  const runs = [...things.filter((t) => t.kind === "run").map((t) => t.id), ...(page ? [page] : [])];
+  const text = question.text.toLowerCase();
+  if (about.kind === "run") return runs.includes(about.id) || new RegExp(`(?<![\\w-])${escape(about.id.toLowerCase())}(?![\\w-])`).test(text);
+  if (about.kind !== "story") return false;
+  const name = `${about.repo}#${about.issue}`.toLowerCase();
+  // a bare #12, or the full name; never the #12 of another repository
+  if (new RegExp(`(?:(?<![\\w./-])#${about.issue}|(?<![\\w./-])${escape(name)})(?!\\d)`).test(text)) return true;
+  if (things.some((t) => t.kind === "issue" && t.id.toLowerCase() === name)) return true;
+  return runs.some((id) => {
+    const vars = run(id)?.vars;
+    return vars?.github_repo?.toLowerCase() === about.repo.toLowerCase() && vars.issue === String(about.issue);
+  });
+}
+
+export interface AloneDeps extends ActionDeps {
+  /** Which runs are story work; tests replace it. */
+  flows?: (run: RunSummary) => boolean;
+}
+
+const read = (ctx: ApiContext, id: string): RunSummary | undefined => {
+  try {
+    return ctx.scheduler.get(id);
+  } catch {
+    return undefined;
+  }
+};
+
+const runKey = (id: string): string => `run:${id}`;
+const storyKey = (repo: string, issue: string | number): string => `story:${repo.toLowerCase()}#${issue}`;
+
+/** What the action counts against when it may be done without a press; undefined when it keeps the button. A watch changes nothing and counts against nothing. */
+async function countsFor(ctx: ApiContext, account: User, action: AloneAction, about: About, deps: AloneDeps): Promise<string[] | undefined> {
+  if (action === "watch-run") return [];
+  const config = ctx.config();
+  if (action === "resume-run") {
+    const run = read(ctx, (about as RunAbout).id);
+    if (!runMayGoAlone(run, config, deps.flows)) return undefined;
+    const { github_repo: repo, issue } = run!.vars ?? {};
+    return [runKey(run!.runId), ...(repo && issue ? [storyKey(repo, issue)] : [])];
+  }
+  const story = about as StoryAbout;
+  const { cfg, facts } = await lookAtStory(ctx, account, story);
+  const has = (label: string) => facts.labels.some((l) => l.toLowerCase() === label.toLowerCase());
+  const { remove } = storyNames("restart-story", cfg);
+  const [failed, needsInfo] = [remove[0]!, remove[1]!];
+  // a story that waits for an answer waits for a person; one without the build label was never given the go
+  if (facts.state !== "open" || facts.epic || facts.pull || !has(failed) || has(needsInfo) || !has(storyNames("go-story", cfg).add!)) return undefined;
+  const runId = ctx.watchers.tracked().find((t) => t.watcher.id === cfg.id)?.issues?.find((i) => i.issue === story.issue)?.runId;
+  const run = runId ? read(ctx, runId) : undefined;
+  if (!runMayGoAlone(run, config, deps.flows)) return undefined;
+  const owner = ctx.scheduler.ownerOf(run!.runId);
+  if (owner ? owner !== account.id : account.role !== "admin") return undefined;
+  return [storyKey(story.repo, story.issue), runKey(run!.runId)];
+}
+
+/** Carries out, without a press, what the answer proposes and the rules above allow. Never throws. */
+export async function actAlone(ctx: ApiContext, done: { asker: Asker; conversation: string; message: string }, deps: AloneDeps): Promise<void> {
+  try {
+    await act(ctx, done, deps);
+  } catch (e) {
+    ctx.diagLog?.(`help: acting without a press was not possible (${e instanceof Error ? e.name : "error"})`);
+  }
+}
+
+async function act(ctx: ApiContext, done: { asker: Asker; conversation: string; message: string }, deps: AloneDeps): Promise<void> {
+  const help = ctx.config().help;
+  if (!help.enabled || help.paused === true || help.actions !== true || help.act_alone !== true) return;
+  const account = currentAccount(done.asker);
+  if (!account) return;
+  const { conversation, message } = done;
+  const messages = getConversation(account.id, conversation).messages;
+  const reply = messages.find((m) => m.id === message);
+  const question = messages.find((m) => m.id === reply?.replyTo);
+  // one per question: an answer that has a result already is left alone
+  if (!reply?.reply || !question || reply.outcomes?.length) return;
+  const index = reply.reply.actions.findIndex(
+    (a) => ACTIONS.some((d) => d.id === a.id && d.repair === "auto") && asksFor(a.id as AloneAction, question.text) && pointsAt(question, a.about, (id) => read(ctx, id)),
+  );
+  if (index < 0) return;
+  const { id, about } = reply.reply.actions[index]!;
+  const action = id as AloneAction;
+  const prepared = await prepareAnyAction(ctx, account, conversation, { message, index }, deps);
+  const { token } = prepared;
+  if (!token) return;
+  let confirmed = false;
+  try {
+    const keys = await countsFor(ctx, account, action, about, deps);
+    if (!keys || (keys.length > 0 && !reserveAlone(keys, deps.now?.()))) return;
+    const subject = about.kind === "run" ? `run ${about.id}` : about.kind === "story" ? `story ${about.repo}#${about.issue}` : "repository";
+    const write = deps.audit ?? ((by: string, e: Parameters<NonNullable<ActionDeps["audit"]>>[1]) => writeAudit(by, e, 0));
+    // no change without a record that nobody pressed for it
+    if (!auditOf(ctx, account, conversation, deps)("ok", `${action}; ${subject}; alone: started without a press`)) return;
+    confirmed = true;
+    let result: string | undefined;
+    try {
+      const { outcome } = await confirmAnyAction(ctx, account, conversation, async () => ({ token, message, index }), { ...deps, audit: (by, e) => write(by, { ...e, detail: `${e.detail}; alone` }) });
+      result = outcome.result;
+      sayAlone(asAsker(account).id, conversation, message, action);
+    } finally {
+      // the repair log of #915: the daily digest lists it, and one that keeps failing is asked about
+      if (keys.length) recordRepair({ repair: "ask-foundry-action", what: action === "resume-run" ? "Ask Foundry resumed a failed run" : "Ask Foundry restarted a failed story", where: subject, result: result === "done" || result === "queued" ? "done" : "failed", key: `${message}:${action}`, subject: keys[0]! });
+    }
+  } finally {
+    if (!confirmed) (deps.grants ?? grantsOf(ctx)).cancel(token, account.id, conversation);
+  }
+}

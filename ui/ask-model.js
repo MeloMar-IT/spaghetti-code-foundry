@@ -99,7 +99,8 @@ export const WATCH_POLL_MS = 10_000;
 /** How long to wait before the conversation is read again, in ms; null: do not read (closed drawer, no reply or watched run waited for). */
 export function pollDelay({ open, conversation, polls = 0 } = {}) {
   if (!open) return null;
-  if (!isWaiting(conversation)) return conversation?.watches?.length ? WATCH_POLL_MS : null;
+  // `acting`: the answer is there, and an action Ask Foundry does without a press may still add its result
+  if (!isWaiting(conversation) && !conversation?.acting) return conversation?.watches?.length ? WATCH_POLL_MS : null;
   return polls < 10 ? 1500 : 4000;
 }
 

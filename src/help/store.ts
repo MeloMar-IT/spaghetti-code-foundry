@@ -531,6 +531,23 @@ export function addOutcome(owner: string, id: string, message: string, outcome: 
   })!;
 }
 
+/** What an outcome of an action without a press starts with. */
+export const ALONE_PREFIX = "Ask Foundry did this without asking first, because you asked for it. ";
+
+/** Says in the answer that the newest outcome of this reply was done without a press: in the outcome and in the text. */
+export function sayAlone(owner: string, id: string, message: string, action: string, opts: StoreOptions = {}): void {
+  change(owner, id, opts, (c) => {
+    const m = c.messages.find((x) => x.id === message);
+    const last = m?.outcomes?.at(-1);
+    if (!m || !last || last.action !== action || last.words.startsWith(ALONE_PREFIX)) return undefined;
+    const words = `${ALONE_PREFIX}${last.words}`.slice(0, 500);
+    const outcomes = [...m.outcomes!.slice(0, -1), { ...last, words }];
+    const text = `${m.text}\n\n${words} ${last.recovery}`.slice(0, TEXT_MAX);
+    const next: Conversation = { ...c, messages: c.messages.map((x) => (x === m ? { ...m, outcomes, text } : x)) };
+    return { next, value: undefined };
+  });
+}
+
 // ---- filed drafts ----------------------------------------------------------------------------------
 
 const sameDraft = (f: Filed, conversation: string, message: string, draft: number): boolean => f.conversation === conversation && f.message === message && f.draft === draft;
