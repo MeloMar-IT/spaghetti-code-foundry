@@ -353,6 +353,8 @@ const EXAMPLES: Record<string, Example> = {
   "GET admin/data/inventory": no("admin/data/inventory", 200),
   "GET admin/data/selection": no("admin/data/selection", 200),
   "PUT admin/data/selection": no("admin/data/selection", 400, { selection: { version: 2 } }),
+  "GET admin/data/import": no("admin/data/import", 200),
+  "POST admin/data/import-confirm": no("admin/data/import-confirm", 409),
   "GET admin/data/export-hold": no("admin/data/export-hold", 200),
   "POST admin/data/export-hold": no("admin/data/export-hold", 400, { waitMinutes: -1 }),
   "POST admin/data/export-release": no("admin/data/export-release", 400, {}),

@@ -36,6 +36,7 @@ export const EVENT_ACTIONS = [
   "refinement-publish",
   "data-export-hold",
   "data-export-release",
+  "data-import-confirm",
   "repo-add",
   "repo-change",
   "repo-remove",

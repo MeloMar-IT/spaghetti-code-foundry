@@ -12,7 +12,7 @@
 import { createHash } from "node:crypto";
 import { constants, renameSync, rmSync, statSync } from "node:fs";
 import { open, realpath, type FileHandle } from "node:fs/promises";
-import { hostname } from "node:os";
+import { homedir, hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -41,6 +41,9 @@ export interface BundleOptions {
   passphrase?: string;
   foundry?: Manifest["foundry"];
   host?: string;
+  /** The home folder and runs folder of this computer, for the import's new paths (#1042). */
+  userHome?: string;
+  runsDir?: string;
   /** Recorded in the manifest (#1098). */
   drain?: ManifestDrain;
   /** Cancels the export: nothing is left behind and an existing `out` stays. */
@@ -399,7 +402,7 @@ async function write(o: BundleOptions, out: string, tmp: string, own: () => void
   const manifest = buildManifest({
     createdAt: new Date(o.now).toISOString(),
     foundry,
-    source: { host: o.host ?? hostname(), dataFolder: resolve(o.home) },
+    source: { host: o.host ?? hostname(), dataFolder: resolve(o.home), home: o.userHome ?? homedir(), runsDir: resolve(o.runsDir ?? join(o.home, "runs")) },
     selection: o.selection,
     files: sources.map((s) => ({ path: s.path, size: s.size, sha256: s.sha256, ...groupOfFile.get(s.path)! })),
     leftOut,
