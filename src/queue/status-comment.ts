@@ -60,6 +60,17 @@ export function statusBody(next: NextStep, issueUrl: string, appUrl?: string, no
   ].join("\n");
 }
 
+/** What push_develop said about the batch of a finished run (tools/develop-batch.mjs): which batch, and the commit that passed. */
+export function batchNote(run: RunSummary | undefined): string | undefined {
+  if (run?.status !== "succeeded") return undefined;
+  const output = (run.history ?? []).filter((h) => h.id === "push_develop").at(-1)?.output ?? "";
+  const line = output.split("\n").filter((l) => l.startsWith("BATCH: ")).at(-1) ?? "";
+  const passed = /^BATCH: ([\w.-]+) passed ([0-9a-f]{40}) stories (#\d+(?:,#\d+)*)\s*$/.exec(line);
+  if (passed) return `Tested in batch ${passed[1]} (${passed[3]!.split(",").join(", ")}): the full tests passed on commit ${passed[2]!.slice(0, 7)}.`;
+  const left = /^BATCH: ([\w.-]+) left-out\s*$/.exec(line);
+  return left ? `The tests failed with it in batch ${left[1]}, so it was tested and merged on its own.` : undefined;
+}
+
 /** The last text of an issue the watcher no longer follows. */
 export function leftBody(label: string, install?: string): string {
   return [
@@ -170,10 +181,10 @@ export function statusTargets(repo: string, views: StatusView[], known: Readonly
         const next = live && !run && !job
           ? nextStep("running", base, data) // a run that just started has no file yet
           : issueRecord({ base, data: job ? { ...data, forUser: true } : data, run, live, queuedJob: job, hold: hold && holdRecord(hold), done: t?.done, nextOf: runRecord }).next;
-        cand = { issue: n, body: statusBody(next, issueUrl, appUrl, t?.note, install), create: !!t, urgent: needsYou(next), final: false, rank: issueRank(live, !!t?.done) };
+        cand = { issue: n, body: statusBody(next, issueUrl, appUrl, t?.note ?? batchNote(run), install), create: !!t, urgent: needsYou(next), final: false, rank: issueRank(live, !!t?.done) };
       } else {
         const finished = run?.status === "succeeded" && run.history.at(-1)?.id !== "create_split";
-        cand = { issue: n, body: finished ? statusBody(nextStep("done", base, data), issueUrl, appUrl, undefined, install) : leftBody(v.label, install), create: false, urgent: false, final: true, rank: 3 };
+        cand = { issue: n, body: finished ? statusBody(nextStep("done", base, data), issueUrl, appUrl, batchNote(run), install) : leftBody(v.label, install), create: false, urgent: false, final: true, rank: 3 };
       }
       const have = best.get(n);
       if (!have || cand.rank < have.rank) best.set(n, cand);
