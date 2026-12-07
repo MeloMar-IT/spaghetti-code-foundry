@@ -17,7 +17,7 @@ const URL_CHANGEME = "https://user:changeme" + AT + "example.com/x";
 const URL_HUNTER = "https://user:" + PW + AT + "host.io/x";
 const DB_URL = "postgres" + "://user:" + PW + AT + "db/x";
 const ESC = "\u001b[2J";
-const RLO = "‮";
+const RLO = "\u202e";
 const SHIPPED = resolve(import.meta.dirname, "..", "skill-source-profiles.yaml");
 
 const skill = (o: Record<string, unknown> = {}): Record<string, unknown> => ({

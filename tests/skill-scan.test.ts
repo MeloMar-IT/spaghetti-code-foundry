@@ -330,9 +330,9 @@ describe("evidence", () => {
     expect(f.evidence.endsWith("…")).toBe(true);
   });
   it("shows a bidi character escaped", () => {
-    const f = find(scan({ "scripts/a.sh": "see http://x.corp.net/‮" }), "unsafe-network.plain-http")!;
+    const f = find(scan({ "scripts/a.sh": "see http://x.corp.net/\u202e" }), "unsafe-network.plain-http")!;
     expect(f.evidence).toContain("\\u{202e}");
-    expect(f.evidence).not.toContain("‮");
+    expect(f.evidence).not.toContain("\u202e");
   });
   it("shows the length of an encoded blob and no part of it", () => {
     const blob = "A1b2".repeat(60);
@@ -411,7 +411,7 @@ describe("order and determinism", () => {
 describe("characters", () => {
   const first = (text: string) => scan({ "SKILL.md": text }).findings;
   it("finds bidi, invisible and control characters", () => {
-    expect(rules(scan({ "SKILL.md": "a‮b" }))).toEqual(["obfuscation.bidi-chars"]);
+    expect(rules(scan({ "SKILL.md": "a\u202eb" }))).toEqual(["obfuscation.bidi-chars"]);
     expect(rules(scan({ "SKILL.md": "a​b" }))).toEqual(["obfuscation.invisible-chars"]);
     const c = first("a\x07b");
     expect(c.map((f) => `${f.rule}:${f.severity}`)).toEqual(["obfuscation.control-chars:medium"]);

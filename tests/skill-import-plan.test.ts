@@ -123,7 +123,7 @@ describe("planImport: path rules", () => {
     expect(roots(r)).toEqual(["skills/good"]);
     expect(r.rejected[0]!.root).toBe("skills/bad");
   });
-  it.each(["a/../b.md", "a\\b.md", "a:b.md", ".GIT/config", "a‮b.md", "a\x07b.md"])("rejects the path %j only", (p) => {
+  it.each(["a/../b.md", "a\\b.md", "a:b.md", ".GIT/config", "a\u202eb.md", "a\x07b.md"])("rejects the path %j only", (p) => {
     const r = plan(tree({ "skills/bad/SKILL.md": md("bad"), [`skills/bad/${p}`]: "x", ...good }));
     expect(roots(r)).toEqual(["skills/good"]);
     expect(r.rejected.map((x) => x.root)).toEqual(["skills/bad"]);

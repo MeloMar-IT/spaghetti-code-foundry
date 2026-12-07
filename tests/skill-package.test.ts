@@ -184,8 +184,8 @@ describe("parseSkillPackage: sizes", () => {
     has(issues(withEntries(...parts)), "(package)", "package is larger");
   });
   it("does not count ignored entries", () => {
-    parseSkillPackage(withEntries(big(".DS_Store", SKILL_LIMITS.totalBytes + 1), big("assets/.DS_Store", SKILL_LIMITS.totalBytes + 1)));
-    parseSkillPackage(withEntries(...Array.from({ length: 200 }, () => file(".DS_Store"))));
+    expect(() => parseSkillPackage(withEntries(big(".DS_Store", SKILL_LIMITS.totalBytes + 1), big("assets/.DS_Store", SKILL_LIMITS.totalBytes + 1)))).not.toThrow();
+    expect(() => parseSkillPackage(withEntries(...Array.from({ length: 200 }, () => file(".DS_Store"))))).not.toThrow();
   });
   it("names every unknown key", () => {
     const list = issues(replace("skill.yaml", "id: minimal\nversion: 1.0.0\nmodel: x\ntool_profile: {foo: 1}\n"));

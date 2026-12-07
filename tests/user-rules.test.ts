@@ -132,9 +132,9 @@ describe("the last admin", () => {
   it("a blocked admin can be demoted; unblock and promote always work", async () => {
     const bId = randomUUID();
     put([record({ email: "a@example.com" }), record({ id: bId, email: "b@example.com", status: "blocked" })]);
-    await updateUser(bId, { role: "user" });
-    await setStatus(bId, "active");
-    await updateUser(bId, { role: "admin" });
+    expect((await updateUser(bId, { role: "user" })).role).toBe("user");
+    expect((await setStatus(bId, "active")).status).toBe("active");
+    expect((await updateUser(bId, { role: "admin" })).role).toBe("admin");
   });
 
   it("a legacy file with only a blocked admin can unblock it", async () => {
