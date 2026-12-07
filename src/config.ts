@@ -7,6 +7,7 @@ import { parse } from "yaml";
 import { z } from "zod";
 import { editYamlText, removeYamlKey } from "./config-edit.js";
 import { validGithubName } from "./auth/repo-url.js";
+import { DEFAULT_NIGHTLY_TOOLS, TOOL_NAME } from "./contracts/config.js";
 import { FACTORY_HOME } from "./flow/load.js";
 import { isPublicUrl, PUBLIC_URL_MESSAGE } from "./public-url.js";
 import { BASELINE_POLICY_ID, BASELINE_RULE_IDS } from "./policy/baseline.js";
@@ -986,7 +987,14 @@ export const ConfigSchema = z
      */
     auto_retry: z.object({ timeouts: z.number().int().min(0).default(2) }).strict().prefault({}),
     /** A restart that waits longer than this for active runs restarts at a safe moment instead (0: it waits for the runs). */
-    contracts: z.object({ enabled: z.boolean().default(true) }).strict().prefault({}),
+    contracts: z
+      .object({
+        enabled: z.boolean().default(true),
+        /** The tools the flow contracts-nightly checks against the real tool. */
+        nightly_tools: z.array(z.string().regex(TOOL_NAME, "a tool name has lower-case letters, digits, - and _")).max(50).default([...DEFAULT_NIGHTLY_TOOLS]),
+      })
+      .strict()
+      .prefault({}),
     restarts: z.object({ drain_limit_minutes: z.number().int().min(0).max(10080).default(60) }).strict().prefault({}),
     /** Delivery contracts written at pull-request creation: the signing key and what a contract requires (installation-wide, then per repository). Read from issue 3 on. */
     delivery: z

@@ -1,0 +1,197 @@
+#!/usr/bin/env node
+// The steps of the contracts-nightly flow (#1064). The logic is dist/contracts/*.js (build first).
+// Usage:
+//   contracts-nightly check <run-dir>   in the workspace: runs `contracts run --side real` in repo/ once for each nightly tool; writes contracts.json; prints one line per tool; never fails
+//   contracts-nightly file <run-dir>    files one story per tool that differs (not while one is open) and then fails; without a difference it only says so
+// repo-access: remote for file
+// The suites run repository code, so check gives them an environment built from scratch: a HOME and temp folders in the run folder, no token
+// except FOUNDRY_CONTRACT_GH_TOKEN (a read-only token for gh), never FOUNDRY_CONTRACT_PAID. On macOS they can also write only in the run folder.
+// Env: FACTORY_CONTRACTS (on|off), FACTORY_CONTRACTS_NIGHTLY_TOOLS (comma list), FACTORY_OUT_CLONE (branch and commit),
+//      file: FACTORY_VAR_GITHUB_REPO, FOUNDRY_CONTRACTS_ISSUE_TOKEN (optional; the token that files, instead of the repository's sign-in).
+import { spawnSync } from "node:child_process";
+import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const env = process.env;
+const here = dirname(fileURLToPath(import.meta.url));
+const [cmd, runDir] = process.argv.slice(2);
+const say = (s) => process.stdout.write(`${s}\n`);
+function fail(msg) {
+  process.stderr.write(`contracts-nightly: ${msg}\n`);
+  process.exit(1);
+}
+if ((cmd !== "check" && cmd !== "file") || !runDir) fail("usage: contracts-nightly check|file <run-dir>");
+
+const dist = (p) => import(new URL(`../dist/${p}`, import.meta.url).href);
+let S;
+try {
+  S = await dist("contracts/stories.js");
+} catch (e) {
+  fail(`could not load the logic: ${String(e?.message || e).split("\n")[0]}`);
+}
+const reportFile = join(runDir, "contracts.json");
+
+// ── check ──
+const TOOL_MIN = 15;
+/** All tools together; the step's own limit is longer. */
+const ALL_MS = 70 * 60_000;
+const INSTALL_MS = 10 * 60_000;
+
+const readPlain = (rel, max) => {
+  const p = join("repo", rel);
+  try {
+    const st = lstatSync(p);
+    if (!st.isFile() || st.size > max) return undefined;
+    if (!realpathSync(p).startsWith(realpathSync("repo") + sep)) return undefined;
+    return readFileSync(p, "utf8");
+  } catch {
+    return undefined;
+  }
+};
+
+/** The environment of the suites: nothing of this process but the PATH, the language and the read-only gh token. */
+function sandboxEnv() {
+  const home = join(runDir, "contracts-home");
+  const tmp = join(runDir, "contracts-tmp");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(tmp, { recursive: true });
+  const out = { PATH: env.PATH ?? "", HOME: home, TMPDIR: tmp, TMP: tmp, TEMP: tmp, CI: "1", NO_COLOR: "1", GIT_TERMINAL_PROMPT: "0", npm_config_update_notifier: "false", FACTORY_CONTRACTS: "on", FACTORY_CONTRACTS_TIMEOUT_MIN: String(TOOL_MIN) };
+  for (const k of ["LANG", "LC_ALL", "TZ", "JAVA_HOME", "FOUNDRY_CONTRACT_GH_TOKEN"]) if (env[k]) out[k] = env[k];
+  return out;
+}
+
+/** macOS: no write outside the run folder, no read of the account's sign-in files. `ps` is setuid and cannot start inside a sandbox. */
+async function wrapper() {
+  const O = await dist("engine/os-sandbox.js");
+  if (!O.sandboxAvailable()) return (bin, args) => [bin, args];
+  const q = (p) => {
+    if (/[\n\r\0"\\]/.test(p)) fail("the run folder has a character that cannot be used in a sandbox profile");
+    return `"${p}"`;
+  };
+  const private_ = [".ssh", ".config/gh", ".netrc", ".git-credentials", ".npmrc", ".aws", ".claude", ".codex"].map((p) => join(homedir(), p));
+  const profile = [
+    "(version 1)", "(allow default)", "(deny file-write*)", `(allow file-write* (subpath ${q(realpathSync(runDir))}))`,
+    ...["/dev/null", "/dev/tty", "/dev/dtracehelper"].map((d) => `(allow file-write* (literal ${q(d)}))`),
+    ...private_.map((p) => `(deny file-read* (subpath ${q(p)}))`),
+    '(allow process-exec (literal "/bin/ps") (with no-sandbox))',
+  ].join("");
+  return (bin, args) => ["/usr/bin/sandbox-exec", ["-p", profile, bin, ...args]];
+}
+
+async function check() {
+  const clone = env.FACTORY_OUT_CLONE ?? "";
+  const report = { branch: /^branch: (\S+)$/m.exec(clone)?.[1], commit: /^BASE: ([0-9a-f]{40})$/m.exec(clone)?.[1], results: [] };
+  const done = (why) => {
+    if (why) report.why = why;
+    writeFileSync(`${reportFile}.tmp`, JSON.stringify(report));
+    renameSync(`${reportFile}.tmp`, reportFile);
+    for (const r of report.results) say(S.resultText(r));
+    if (why) say(why);
+  };
+
+  const C = await dist("contracts/config.js");
+  const section = C.parseContractsSection(readPlain(C.CONTRACTS_FILE, C.CONFIG_MAX_BYTES));
+  const state = C.contractsState(env.FACTORY_CONTRACTS !== "off", section);
+  if (state !== "on") return done(state);
+  const nightly = S.toolList(env.FACTORY_CONTRACTS_NIGHTLY_TOOLS ?? C.DEFAULT_NIGHTLY_TOOLS.join(","));
+  const tools = nightly.filter((t) => Object.hasOwn(section.contracts.tools, t));
+  if (!tools.length) return done(nightly.length ? `contracts: none of the nightly tools (${nightly.join(", ")}) is listed in contracts.tools of this repository` : "contracts: contracts.nightly_tools is empty in the Foundry settings");
+
+  const childEnv = sandboxEnv();
+  const wrap = await wrapper();
+  const run = (bin, args, ms) => {
+    const [b, a] = wrap(bin, args);
+    return spawnSync(b, a, { cwd: "repo", env: childEnv, encoding: "utf8", timeout: Math.max(1, ms), killSignal: "SIGKILL", maxBuffer: 32 * 1024 * 1024 });
+  };
+  const skipAll = (why) => {
+    report.results = tools.map((tool) => ({ tool, outcome: "skipped", why }));
+    done();
+  };
+  const started = Date.now();
+
+  // A fresh clone has no dependencies; without them a runner fails, which is not a difference.
+  if (readPlain("package.json", 1 << 20) !== undefined) {
+    const lock = readPlain("package-lock.json", 32 << 20) !== undefined;
+    const r = run("npm", [...(lock ? ["ci"] : ["install", "--no-package-lock"]), "--ignore-scripts", "--no-audit", "--no-fund"], INSTALL_MS);
+    if (r.status !== 0) return skipAll("the dependencies of the repository could not be installed");
+  }
+  const K = await dist("contracts/command.js");
+  const detect = spawnSync(join(here, "detect-commands"), ["test"], { cwd: "repo", env: childEnv, encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" });
+  const found = K.detectRunner(String(detect.stdout || "").split("\n")[0] ?? "", readPlain("package.json", 1 << 20));
+  if (!("runner" in found)) return done(K.unsupportedLine(found.reason));
+  if (found.runner === "pytest" && run("python3", ["-m", "pytest", "--version"], 60_000).status !== 0) return skipAll("pytest is not installed");
+
+  const G = await dist("help/guard.js");
+  const secrets = [env.FOUNDRY_CONTRACT_GH_TOKEN, env.FOUNDRY_CONTRACTS_ISSUE_TOKEN, env.GH_TOKEN, env.GITHUB_TOKEN].filter(Boolean);
+  const folders = [realpathSync("repo"), join(process.cwd(), "repo"), realpathSync(runDir), runDir];
+  for (const tool of tools) {
+    const left = ALL_MS - (Date.now() - started);
+    if (left < 60_000) {
+      report.results.push({ tool, outcome: "skipped", why: "the nightly run is out of time" });
+      continue;
+    }
+    const r = run(process.execPath, [join(here, "contracts"), "run", "--side", "real", "--only", tool], left);
+    const result = r.error ? { tool, outcome: "skipped", why: "the contract run was stopped or printed too much" } : S.parseResult(tool, String(r.stdout || ""));
+    if (result.outcome === "differs") {
+      const stdout = String(r.stdout || "").trimEnd().split("\n").slice(0, -1).join("\n");
+      result.difference = S.cleanDifference(`${stdout}\n${r.stderr || ""}`, { redact: (t) => G.scrub(t).text, secrets, folders });
+      say(`--- ${tool} ---\n${result.difference}`);
+    }
+    report.results.push(result);
+  }
+  done();
+}
+
+// ── file ──
+async function file() {
+  let report;
+  try {
+    report = S.validReport(JSON.parse(readFileSync(reportFile, "utf8")));
+  } catch {
+    report = undefined;
+  }
+  if (!report) fail("contracts.json is missing or not readable: run the check step first");
+  const differs = report.results.filter((r) => r.outcome === "differs");
+  if (!differs.length) {
+    if (report.why) return say(report.why);
+    const skipped = report.results.filter((r) => r.outcome === "skipped");
+    return say(skipped.length ? `contracts: no difference found; not checked: ${skipped.map((r) => `${r.tool} (${r.why})`).join(", ")}` : "contracts: every fake matches its tool");
+  }
+
+  if (env.FOUNDRY_CONTRACTS_ISSUE_TOKEN) {
+    env.GH_TOKEN = env.FOUNDRY_CONTRACTS_ISSUE_TOKEN;
+    delete env.GITHUB_TOKEN;
+  }
+  env.FACTORY_GH_BIN ||= "gh";
+  const repo = env.FACTORY_VAR_GITHUB_REPO ?? "";
+  let store;
+  try {
+    const M = await dist("stories/store.js");
+    if (!M.isStoryRepoName(repo)) fail("github_repo is not a repository name");
+    store = M.storeForTool(repo);
+  } catch (e) {
+    fail(`could not load the story store: ${String(e?.message || e).split("\n")[0]}`);
+  }
+  let open;
+  try {
+    open = await store.listOpen({ pages: 10 });
+  } catch (e) {
+    fail(`could not read the issues: ${String(e?.message || e).split("\n")[0]}; nothing was filed`);
+  }
+  if (open.cut) fail("the repository has more open issues than the Foundry reads, so it cannot tell what is already filed; nothing was filed");
+  const plan = S.planStories(differs, open.issues.map((i) => ({ number: i.number, body: String(i.body ?? "") })), report);
+  for (const s of plan.file) {
+    try {
+      const made = await store.create({ title: s.title, body: s.body, labels: [] });
+      say(`Filed #${made.number}: ${s.title}`);
+    } catch {
+      fail(`could not create the story "${s.title}"`);
+    }
+  }
+  for (const o of plan.open) say(`Already filed: ${o.tool} is in open #${o.issue}`);
+  fail(`a fake no longer matches its tool: ${differs.map((r) => r.tool).join(", ")}`);
+}
+
+await (cmd === "check" ? check() : file());
