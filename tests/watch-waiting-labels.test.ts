@@ -145,12 +145,12 @@ describe("a waiting label decides for the issue", () => {
       });
     }
     for (const labels of [[TRIGGER, DONE, ASKS], [TRIGGER, ASKS, DONE], [TRIGGER, WORKING, ASKS], [TRIGGER, ASKS, WORKING]]) {
-      it(`a queued job without a run file, ${labels.slice(1).join(", ")}: the label goes to working`, async () => {
+      it(`a queued job without a run file, ${labels.slice(1).join(", ")}: the label goes to queued`, async () => {
         issues([4, labels]); comments(question);
         vi.spyOn(scheduler, "queue").mockReturnValue({ pending: [{ runId: "q1", githubRepo: "acme/app", issue: "4", source: "watcher w issue #4" }], active: [] } as never);
         const w = watcher();
         await w.tick();
-        expect(log()).toContain(`--add-label ${WORKING}`);
+        expect(log()).toContain("--add-label factory:waiting");
         expect(hold4(w)).toBeUndefined();
       });
     }
@@ -192,7 +192,7 @@ describe("a waiting label decides for the issue", () => {
     it("a waiting run with /approve is resumed", async () => {
       plant("waiting"); issues([4, [TRIGGER, WAITING]]); comments(request, approve);
       await watcher().tick();
-      expect(log()).toContain(`--add-label ${WORKING}`);
+      expect(log()).toContain("--add-label factory:waiting"); // the job waits for its turn
       expect(submit).toHaveBeenCalledWith(expect.objectContaining({ kind: "resume" }), expect.anything());
     });
   });

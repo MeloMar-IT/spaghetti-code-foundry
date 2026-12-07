@@ -230,8 +230,19 @@ export function watcherState(name: WatcherStateName): WatcherState {
   return { name, ...WATCHER_STATES[name] };
 }
 
+/** The default names of the status labels. */
+export const STATUS_LABEL_NAMES = {
+  working: "factory:working",
+  done: "factory:done",
+  needsInfo: "factory:needs-info",
+  waiting: "factory:waiting-approval",
+  failed: "factory:failed",
+  queued: "factory:waiting",
+} as const;
+
 /** Descriptions of the labels on GitHub (at most 100 characters each). */
 export const LABEL_WORDS = {
+  queued: "Waiting for its turn — nothing to do. The Foundry starts or continues it by itself.",
   working: "The Foundry is working on this issue. Nothing to do — it continues by itself.",
   done: "Done — the Foundry finished this issue. Nothing to do.",
   needsInfo: "Waiting for you — questions. Answer the Foundry on the issue, or reply /defaults.",

@@ -105,7 +105,7 @@ describe("parking an issue with /park or a do-not-build answer", () => {
     await w.tick();
     expect(acts(w)).toContain("ignored /park from @stranger (no write access)");
     expect(parkedAt()).toBeUndefined();
-    expect(log()).toContain(`--add-label ${WORKING}`);
+    expect(log()).toContain("--add-label factory:waiting"); // the job waits for its turn
     expect(log()).not.toContain(`--remove-label ${TRIGGER}`);
     expect(submit).toHaveBeenCalledWith(expect.objectContaining({ kind: "resume" }), expect.anything());
   });
@@ -286,7 +286,7 @@ describe("parking an issue with /park or a do-not-build answer", () => {
     plant("NOT_CODE"); issues([TRIGGER, "Factory_needs_info"]); comments(question, said("Use Postgres"));
     const wait = vi.mocked(scheduler.wait).mockResolvedValue({ runId: "r1", status: "failed", reason: "boom", history: [], totalCostUsd: 0 } as unknown as RunSummary);
     await watcher({ status_labels }).tick();
-    expect(log()).toContain("--add-label Factory_working");
+    expect(log()).toContain("--add-label factory:waiting");
     expect(submit).toHaveBeenCalledWith(expect.objectContaining({ kind: "resume" }), expect.anything());
     await vi.waitFor(() => expect(log()).toContain("--add-label Factory_failed"));
     expect(wait).toHaveBeenCalled();

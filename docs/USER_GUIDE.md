@@ -4464,7 +4464,8 @@ in GitHub:
 
 | Label (default name) | Meaning |
 |---|---|
-| `factory:working` | Working — nothing to do, it continues by itself |
+| `factory:working` | Working — nothing to do, it continues by itself. Set only while the run is really active |
+| `factory:waiting` | Waiting for its turn — nothing to do. The run is queued, or waits for a slot, a dependency, a lock or a limit. It changes to `factory:working` when the run starts. Set with `status_labels.queued` (older configs without it get this default) |
 | `factory:needs-info` | Waiting for you — questions: reply on the issue, or reply `/defaults` |
 | `factory:waiting-approval` | Waiting for you — approval: reply `/approve` or `/reject` on the issue |
 | `factory:done` | Done — nothing to do |
@@ -4478,9 +4479,12 @@ Each watcher's card on the **Watchers** page lists the labelled issues it is *no
 right now under **What happens next**, with the same lines as the **Dashboard**. A watcher error is
 a line too; the raw error is under **Error details**.
 
-Every check also compares the label with the newest run and fixes what is safe to fix: a run that
-is working (for example approved or resumed on its page) gets `factory:working`, and a label that
-does not match the run (say `factory:failed` while the run waits for approval) is corrected. A
+Every check also compares the label with the job and the newest run and fixes what is safe to fix:
+a run that is active (for example approved or resumed on its page) gets `factory:working`; a run
+that is queued, or waits for its turn, a dependency, a lock or a limit, gets `factory:waiting`, never
+`factory:working`; and a label that does not match (say `factory:failed` while the run waits for
+approval, or `factory:working` on a queued issue) is corrected. Each correction is an automatic
+repair (`correct-labels`, see [Self-repair](#13-self-repair-for-admins)). A
 `factory:done` label is left alone, and an issue without a status label starts over. If you close
 an issue on GitHub while its run is still working or waits for approval, nothing is changed; the
 watcher says so (see [Why is nothing happening?](#why-is-nothing-happening)) and you decide
@@ -4492,10 +4496,11 @@ The labels follow the end of a run whoever drives it: the service, the interface
 The needs-info and waiting labels stay only while the Foundry really waits for you. Once you have
 answered the questions and the issue waits for something else (another story, the release pull
 request, the budget, the limit of new stories per check or a story that is running), the label is
-removed at the next check, so the issue looks like every other story that waits. When the release
-pull request holds it, the thing to do (merge it) is on that pull request. A run that asked, was
-answered and cannot continue yet shows `factory:working`. The label comes back only for new,
-unanswered questions. A waiting label on an issue that has no run, or next to another status label, is not changed; the
+replaced at the next check by `factory:waiting`, so the issue looks like every other story that
+waits for its turn. When the release pull request holds it, the thing to do (merge it) is on that
+pull request. A run that is answered and starts again shows `factory:working` once it runs, and
+`factory:waiting` while it is queued. The needs-info label comes back only for new, unanswered
+questions. A waiting label on an issue that has no run, or next to another status label, is not changed; the
 issue is listed under **Needs you** on **Today** as waiting for you. Remove the label to start it.
 
 **Something to do.** A question that needs something only you can do keeps the needs-info label, and `/defaults` does not answer it. The story waits with no run, no cost and no comment until someone answers on the issue, or the file the question names is on the develop branch (the default branch without gitflow). The Foundry checks for that file at each check: when it is there, it posts one note ("Nothing needed from you — …, so the Foundry goes on.") and resumes the story. It does this at most twice for one issue; after that the story waits for a person. A file path that is not a plain repository path is not checked. While every open question waits for a file, an answer that only takes the recommendation ("Go with the recommendation." or `/defaults`, with nothing else) does not resume the story: the run would only ask again. The story keeps waiting for the file, and the Your turn item says that going with the recommendation cannot do it. Any other answer, or an answer to a question that is not an owner action, resumes it as usual.

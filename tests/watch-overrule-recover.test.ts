@@ -1,7 +1,9 @@
 import { writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { ASKS, TRIGGER, WORKING, decided, said, setupOverrule } from "./helpers/overrule-setup.js";
+import { ASKS, TRIGGER, decided, said, setupOverrule } from "./helpers/overrule-setup.js";
+
+const QUEUED = "factory:waiting"; // written before the job is submitted
 
 describe("an accepted /overrule is never lost", () => {
   const s = setupOverrule();
@@ -14,12 +16,12 @@ describe("an accepted /overrule is never lost", () => {
     const hold = join(t.gh.tmp, "hold");
     writeFileSync(hold, "");
     process.env.FAKE_GH_HOLD = hold;
-    process.env.FAKE_GH_HOLD_ON = `--add-label ${WORKING}`;
+    process.env.FAKE_GH_HOLD_ON = `--add-label ${QUEUED}`;
     const w = watcher();
     // Long enough to reach the held label edit on a busy machine (a dozen fake gh calls first), then given up.
     w.checkTimeoutMs = 5000;
     await w.tick();
-    await vi.waitFor(() => expect(log()).toContain(`--add-label ${WORKING}`));
+    await vi.waitFor(() => expect(log()).toContain(`--add-label ${QUEUED}`));
     expect(acks()).toBe(1);
     expect(w.status.lastError).toMatch(/given up/);
     rmSync(hold);
@@ -73,9 +75,9 @@ describe("an accepted /overrule is never lost", () => {
     const hold = join(t.gh.tmp, "hold");
     writeFileSync(hold, "");
     process.env.FAKE_GH_HOLD = hold;
-    process.env.FAKE_GH_HOLD_ON = `--add-label ${WORKING}`;
+    process.env.FAKE_GH_HOLD_ON = `--add-label ${QUEUED}`;
     const tick = watcher().tick();
-    await vi.waitFor(() => expect(log()).toContain(`--add-label ${WORKING}`), { timeout: 15_000 });
+    await vi.waitFor(() => expect(log()).toContain(`--add-label ${QUEUED}`), { timeout: 15_000 });
     plant({ parkedAt: "2026-01-01T03:00:00.000Z" }); // parked by someone else while the label is edited
     rmSync(hold);
     await tick;

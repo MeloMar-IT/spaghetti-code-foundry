@@ -46,12 +46,12 @@ describe("answered questions of a stopped run, held by the per-check limit", () 
     const at = gh.ghLog().split("\n").length;
     await w.tick();
     expect(w.status.holds!.find((h) => h.issue === 4)?.next.kind).toBe("starting");
-    expect(edits(at).join("\n")).toContain("--add-label factory:working");
+    expect(edits(at).join("\n")).toContain("--add-label factory:waiting");
     expect(runFor("4").resumes ?? 0).toBe(0);
     await settle();
 
-    // Next check, the label shows working: no flip back to needs-info, and the run resumes.
-    issues([4, "factory:working"]);
+    // Next check, the label shows queued: no flip back to needs-info, and the run resumes.
+    issues([4, "factory:waiting"]);
     const at2 = gh.ghLog().split("\n").length;
     await w.tick();
     await settle();
@@ -87,10 +87,10 @@ steps:
     process.env.FAKE_GH_COMMENTS = JSON.stringify({ comments: [ask, { author: { login: "marcel" }, body: "Use Postgres", createdAt: "2026-01-01T01:00:00Z" }] });
     await w.tick();
     expect(w.status.holds!.find((h) => h.issue === 4)?.next.kind).toBe("one_at_a_time");
-    expect(edits(at).join("\n")).toContain("--add-label factory:working");
+    expect(edits(at).join("\n")).toContain("--add-label factory:waiting");
     expect(runFor("4").resumes ?? 0).toBe(0);
 
-    issues([4, "factory:working"]);
+    issues([4, "factory:waiting"]);
     const at2 = gh.ghLog().split("\n").length;
     await w.tick();
     expect(edits(at2)).toHaveLength(0);
@@ -116,10 +116,10 @@ steps:
     const at = gh.ghLog().split("\n").length;
     await w.tick();
     expect(w.status.holds!.find((h) => h.issue === 6)?.next.kind).toBe("one_at_a_time");
-    expect(gh.ghLog().split("\n").slice(at).filter((l) => l.includes("issue edit 6 ")).join("\n")).toContain("--add-label factory:working");
+    expect(gh.ghLog().split("\n").slice(at).filter((l) => l.includes("issue edit 6 ")).join("\n")).toContain("--add-label factory:waiting");
     expect(runFor("6").resumes ?? 0).toBe(0);
 
-    issues([6, "factory:working"]);
+    issues([6, "factory:waiting"]);
     await settle();
     await w.tick();
     await settle();
