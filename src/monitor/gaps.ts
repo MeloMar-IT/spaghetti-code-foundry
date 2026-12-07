@@ -13,6 +13,7 @@ export const GAPS_OF: Record<IncidentKind, readonly GapKind[]> = {
   "self-update": ["chain-test", "retry"],
   "watchdog-restart": ["detector", "chain-test"],
   budget: ["detector", "chain-test"],
+  "restore-drill": ["detector", "chain-test"],
 };
 
 interface GapText {

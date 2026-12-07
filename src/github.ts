@@ -242,6 +242,11 @@ export async function ghLogin(timeoutMs?: number): Promise<string> {
   return (await gh(["api", "user", "--jq", ".login"], undefined, timeoutMs)).trim();
 }
 
+/** The 100 comments of a repository edited last, since a time: as the REST call answers (#1044). */
+export async function recentRepoComments(repo: string, since: string, timeoutMs?: number): Promise<unknown> {
+  return ghJson<unknown>(["api", `repos/${repo}/issues/comments?sort=updated&direction=desc&per_page=100&since=${since}`], undefined, timeoutMs);
+}
+
 /** Posts a comment; the text goes through stdin (not a shell, not the process list). Returns the id of the new comment when gh prints its link. */
 export async function commentOnIssue(repo: string, issue: number, body: string, timeoutMs?: number): Promise<string | undefined> {
   const out = await gh(["issue", "comment", String(issue), "--repo", repo, "--body-file", "-"], undefined, timeoutMs, body);

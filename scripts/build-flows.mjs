@@ -45,7 +45,7 @@ const VAR_INFO = {
   max_files: { label: "Most files per issue", help: "A plan that changes more files than this is split instead of built.", kind: "number", min: 1 },
   max_code_lines: { label: "Most code lines per issue", help: "A plan with more lines of new or changed production code than this is split instead of built.", kind: "number", min: 1 },
   test_cmd: { label: "Test command", help: "Use auto to find the command from the project files, or type the command that builds and tests the project.", kind: "text" },
-  quick_test_cmd: { label: "Quick test command", help: "A faster command for the tests inside a story. Empty or off: the full test command. The full tests then normally run once, on the merge with develop; also before the change when this code was not tested yet, and when the quick tests cannot be used.", kind: "text" },
+  quick_test_cmd: { label: "Quick test command", help: "Tests inside a story. auto: only the tests the change affects (vitest, jest, pytest), all when in doubt. Or a faster command. Empty or off: the full test command. The full tests still run on the merge with develop.", kind: "text" },
   agent_quick_tests: { label: "Agents run the quick tests", help: "When an agent starts the full tests during a story, before the merge with develop, the quick tests (quick_test_cmd) run instead, without waiting for a test slot. The full tests still run once on the merge with develop. No: an agent's full test run waits for a test slot as before.", kind: "yes_no" },
   static_check_cmd: { label: "Static check command", help: "Type check, lint or schema checks that run after every agent change, before the tests. auto: found from the project files (lint or typecheck script, go vet, cargo clippy, Gradle check, Maven verify, ruff). Empty or off: no static checks.", kind: "text" },
   slow_test_cmd: { label: "Slow test command", help: "Large and slow tests (T4) that run in the daily release check after the full tests, and in the nightly slow-tests run. They never run in stories. Empty or off: none. auto: only a slow_test_cmd pinned in .claude-factory/config.yaml.", kind: "text" },
@@ -53,6 +53,8 @@ const VAR_INFO = {
   build_cmd: { label: "Build command", help: "The command that builds the project. Empty: no build.", kind: "text" },
   flow_check: { label: "Flow check", help: "When a story changes flow files (.claude-factory/flows, or flows/ and blocks/ of the Foundry itself), these flows are checked after each agent change and the warnings are listed. Warnings never stop a story. If the check cannot run, the full tests run. no = off.", kind: "yes_no" },
   test_silence_minutes: { label: "Test silence limit (minutes)", help: "A test run with no output for this long is stopped and run once more; a second silence fails the step. 0 = off.", kind: "number", min: 0, max: 720 },
+  quarantine_max: { label: "Quarantined tests at most", help: "A test that timed out and passed alone in 3 runs in a row no longer blocks a story's own test steps (the tests on the merge with develop still count it). It gets a repair story and ends with it, or after 14 days. At most this many per repository. 0 = off.", kind: "number", min: 0, max: 50 },
+  quarantine_protected: { label: "Never quarantine", help: "A test whose file path, class or package contains one of these words is never quarantined. Separate words with commas. Empty: the default list (security, sign-in, delivery and merge).", kind: "list", separator: "comma" },
   test_slots: { label: "Parallel test runs", help: "How many test runs may run at the same time on this machine.", kind: "number", min: 0 },
   test_activity: { label: "Test activity", help: "Let Node and pytest tests record which test files start processes, run git or open a port, so those files get a bigger test size.", kind: "yes_no" },
   test_sizes: { label: "Test sizes", help: "Give each test file a size (small, medium or large) after the tests: from a test-size marker in the file, the test size rules, or its earlier times.", kind: "yes_no" },
@@ -101,6 +103,7 @@ const describeVars = (vars, own = {}) => Object.fromEntries(Object.keys(vars).ma
 //                       refine-round — the architect asks the questions of a refinement round, answers one, suggests text for a draft, reviews a draft, says what a draft touches, judges its readiness, or proposes ways to split a draft (read-only)
 //   repository review — repo-review (reviews a whole repository, confirms each finding with a second agent, files the confirmed problems as stories)
 //   dependency check  — deps-weekly (lists outdated Maven, npm, Gradle, pip, Go and GitHub Actions dependencies of the develop branch and files them as stories)
+//   contract check    — contracts-nightly (runs the contract suites against the real tools and files one story per fake that differs)
 // Everything else is retired: still generated (the tests run on these flows), but not shipped.
 const RETIRED = new Set(["chore", "ci-fix", "github-auto", "github-issue", "github-pr", "jira-ticket", "linear-ticket", "pr-feedback", "issue-deliver"]);
 
@@ -125,7 +128,7 @@ ${header.lines.map((l) => `# ${l}`).join("\n")}
 `;
   // Flows that change code: one run per repository at a time. Planning / PR-only flows run in parallel.
   const { description, workspace, vars, var_info, steps: flowSteps, ...rest } = flow;
-  const coding = !["issue-plan", "daily-pr", "epic-questions", "release-daily", "release-build", "issue-gitflow", "refine-brief", "refine-round", "repo-review", "deps-weekly", "nightly-slow-tests"].includes(name);
+  const coding = !["issue-plan", "daily-pr", "epic-questions", "release-daily", "release-build", "issue-gitflow", "refine-brief", "refine-round", "repo-review", "deps-weekly", "nightly-slow-tests", "contracts-nightly"].includes(name);
   // Retired flows are no longer shipped; they stay as test material (tests/fixtures/flows) and get no var_info.
   const retired = RETIRED.has(name);
   const described = vars === undefined || retired ? {} : { var_info: describeVars(vars, var_info) };
@@ -1034,7 +1037,10 @@ write("issue-plan", {
     'all_cmd="$cmd"; q="$FACTORY_VAR_QUICK_TEST_CMD"',
     'case "$q" in',
     '  ""|off|no|none) q=""; echo "quick tests: none set (quick_test_cmd) — the full suite runs" ;;',
-    '  auto) q=""; echo "quick tests: quick_test_cmd is auto, but no way to pick the quick tests is known yet — the full suite runs" ;;',
+    // auto: the tests the change affects (tools/affected-tests.mjs writes no command when the full suite must run).
+    '  auto) q=""; picked="{{run.dir}}/affected-command"; rm -f "$picked"',
+    '    node "$FACTORY_TOOLS/affected-tests.mjs" select "{{run.dir}}" "$cmd" "$picked" || echo "affected tests: the selection could not run — the full suite runs"',
+    '    if [ -s "$picked" ]; then q=$(cat "$picked"); cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):"; fi ;;',
     '  *) cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):" ;;',
     'esac',
     // A package script that package.json does not have exits 1 like a failing test: it is not run, the full suite is.
@@ -1185,7 +1191,9 @@ write("issue-plan", {
   // alone, no fix step runs: the whole suite runs once more when the load governor says the machine is calmer, and a
   // second such failure ends the run ("the machine was too busy"; on_failure is not followed). Whatever the check cannot
   // do leaves the step as without it. load_check returns 0 (failed on load, passed alone; the wait is over), 1 (they fail
-  // alone too) or 2 (the check does not apply or could not run). The EXIT trap puts the output of a failing run alone at
+  // alone too), 2 (the check does not apply or could not run) or 3 (only quarantined tests failed, and they pass alone:
+  // tools/quarantine.mjs, only in a step that sets quarantine_ok). With `quarantine` as $2 nothing runs unless 3 is
+  // possible. The EXIT trap puts the output of a failing run alone at
   // the very end of the step output, where the fix step's prompt keeps it. The run alone comes after the full run's
   // reports were read (times, failed-tests.txt): it may overwrite them.
   const SHOW_ALONE = 'if [ -n "$alone_failed" ]; then echo; echo "load check: they fail alone too (exit $alone_failed) — the fix step gets the output of the run alone:"; tail -100 "{{run.dir}}/tests.alone.log"; fi';
@@ -1197,6 +1205,8 @@ write("issue-plan", {
     '  FACTORY_ENV_STOP_FILE=/dev/null node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" no-hung >/dev/null 2>&1 || return 2',
     // The command comes only from focusedCommand, which checks and quotes every test file.
     '  alone=$(node "$FACTORY_TOOLS/load-check.mjs" judge "$marker" "{{run.dir}}" "$1") && [ -n "$alone" ] || return 2',
+    '  excuse=""; if [ -n "$quarantine_ok" ] && node "$FACTORY_TOOLS/quarantine.mjs" check "{{run.dir}}" "$1"; then excuse=yes; fi',
+    '  [ "$2" != quarantine ] || [ -n "$excuse" ] || return 2',
     '  echo "load check: every failing test failed by a timeout — running only those test files, with one worker:"; echo "\\$ $alone"',
     '  adir="{{run.dir}}/load-alone"; rm -rf "$adir"; rm -f "{{run.dir}}/tests.alone.log"',
     '  mkdir -p "$adir" && node "$FACTORY_TOOLS/load-check.mjs" snapshot "$adir" || return 2',
@@ -1204,13 +1214,15 @@ write("issue-plan", {
     '  w=SCF; env "${w}_TEST_WORKERS=1" PYTEST_XDIST_AUTO_NUM_WORKERS=1 FACTORY_TEST_REPORT_DIR="$adir" node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$alone" > "{{run.dir}}/tests.alone.log" 2>&1; acode=$?',
     '  alone_left=yes',
     '  result=$(node "$FACTORY_TOOLS/load-check.mjs" alone "{{run.dir}}" "$adir" "{{run.dir}}/tests.alone.log" "$acode") || result=unproven',
-    '  if [ "$result" = failed ]; then alone_failed=$acode; return 1; fi',
+    '  if [ "$result" = failed ]; then alone_failed=$acode; node "$FACTORY_TOOLS/quarantine.mjs" real "{{run.dir}}" || true; return 1; fi',
     '  if [ "$result" != passed ]; then',
     '    if [ "$result" = unfinished ]; then echo "load check: the run alone did not finish or could not run (exit $acode) — the step goes on as without this check"',
     '    else echo "load check: cannot tell that the run alone ran the tests of every one of those files — the step goes on as without this check"; fi',
     '    echo "the end of the run alone:"; tail -15 "{{run.dir}}/tests.alone.log"',
     '    echo "load check: the end of the failed run:"; tail -60 "{{run.dir}}/tests.log"; return 2',
     '  fi',
+    '  node "$FACTORY_TOOLS/quarantine.mjs" note "{{run.dir}}" || true',
+    '  if [ -n "$excuse" ]; then alone_left=""; node "$FACTORY_TOOLS/quarantine.mjs" show "{{run.dir}}" || true; return 3; fi',
     '  loads=$((loads + 1)); alone_left=""',
     '  if [ "$loads" -ge 2 ]; then',
     // A step that holds the merge turn gives it up: the run ends here and no later step would.
@@ -1221,6 +1233,8 @@ write("issue-plan", {
     '  node "$FACTORY_TOOLS/load-check.mjs" calm "{{run.dir}}" || true',
     '  return 0',
     '}',
+    // The step goes on: only quarantined tests failed. The failure stays visible in the output and in last-tests.txt.
+    'pass_quarantined() { code=0; rm -f "{{run.dir}}/failed-tests.txt"; echo "result: PASSED except quarantined tests (they failed by a timeout and passed alone)" | tee -a "{{run.dir}}/last-tests.txt"; }',
   ].join("\n");
   const PURGE_AGAIN = 'if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi';
   // A step that follows a fix first runs only the test files that failed last time (tools/failed-first.mjs). One of them
@@ -1244,7 +1258,9 @@ write("issue-plan", {
     '    { "$FACTORY_TOOLS/test-summary" "$marker"; echo "result: FAILED (exit $code) — tests that failed before still fail; the whole suite did not run"; } | tee "{{run.dir}}/last-tests.txt"',
     // This run ends the step here, so its times are kept now (a passing one is followed by the whole suite).
     '    ' + TEST_TIMES,
-    '    if load_check "$cmd"; then loaded=yes',
+    // 3 (only quarantined tests): the whole suite runs, as after a pass.
+    '    load_check "$cmd"; lc=$?',
+    '    if [ "$lc" -eq 0 ] || [ "$lc" -eq 3 ]; then loaded=yes',
     '    else',
     '      ' + REALLY_RAN_LOAD,
     '      exit 1',
@@ -1262,6 +1278,18 @@ write("issue-plan", {
     '  touch "$marker"; ' + PURGE_AGAIN,
     'fi',
   ].join("\n");
+  // The tests before the change: a quarantined test that fails on load does not stop the story there either. Nothing is
+  // run again unless every failure is quarantined, such a pass is never remembered as a tested tree, and the baseline
+  // comparison is left alone after a run alone (the reports are no longer those of the whole suite).
+  const quarantineBaseline = (run) => {
+    const started = swap(run, "\n  " + DOCKER_UP, "\n  quarantine_ok=yes\n  " + LOAD_FUNCTIONS.split("\n").join("\n  ") + "\n  " + DOCKER_UP);
+    const checked = swap(started, "\n  # Remember a pass", [
+      "",
+      '  if [ "$code" -ne 0 ]; then load_check "$cmd" quarantine; [ $? -ne 3 ] || { pass_quarantined; key=""; excused_run=yes; }; fi',
+      "  # Remember a pass",
+    ].join("\n"));
+    return swap(checked, baselineCheck, 'if [ -z "$alone_left$excused_run" ]; then\n' + baselineCheck + "\nfi");
+  };
   // The load check of the step's own run. `retry`: the template ran failing tests once more (testsOnceMore). That second
   // run happens here instead: after a failure on load it is the calmer run, none follows tests that fail alone too, and
   // every other failure gets it as before.
@@ -1273,6 +1301,7 @@ write("issue-plan", {
     '  if [ "$lc" -eq 0 ]; then',
     '    again=load; cmd="$suite"; echo "\\$ $cmd"',
     '    ' + DOCKER_UP,
+    '  elif [ "$lc" -eq 3 ]; then pass_quarantined',
     ...(retry ? [
       '  elif [ "$lc" -eq 2 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then',
       '    again=once; echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"',
@@ -1290,8 +1319,13 @@ write("issue-plan", {
     // The log of the first run is kept only when the second run passes: it names the tests `scf flaky` reads.
     '    again=""',
     '    if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi',
-    '    if [ "$code" -ne 0 ] && load_check "$cmd"; then again=load; cmd="$suite"; echo "\\$ $cmd"; ' + DOCKER_UP + '; fi',
+    '    if [ "$code" -ne 0 ]; then',
+    '      load_check "$cmd"; lc=$?',
+    '      if [ "$lc" -eq 0 ]; then again=load; cmd="$suite"; echo "\\$ $cmd"; ' + DOCKER_UP + '; elif [ "$lc" -eq 3 ]; then pass_quarantined; fi',
+    '    fi',
     '  done',
+    // The whole suite passed at once: counts of load failures from earlier runs are no longer "in a row".
+    'elif [ "$cmd" = "$suite" ]; then node "$FACTORY_TOOLS/quarantine.mjs" clean "{{run.dir}}" || true',
     'fi',
   ].join("\n");
   // RECORD goes in first: after FAILED_FIRST the first REALLY_RAN would be the one of the first run.
@@ -3433,9 +3467,14 @@ write("issue-plan", {
     if (["run_tests", "run_tests_1", "run_tests_2", "run_tests_3", "fixed_tests"].includes(x.id)) {
       const run = swap(x.run, ADD_NEW, [ADD_NEW, FLOW_CHECK, staticGate()].join("\n"));
       const pick = ['if [ -n "$flow_unchecked" ]; then all_cmd="$cmd"; q=""', "else", QUICK_PICK, "fi"].join("\n");
-      gitflowSteps[i] = { ...x, run: swap(run, QUICK_PICK, pick) };
+      // Quarantine only eases the story's own test steps: the tests that gate a push (test_develop …) count every test.
+      gitflowSteps[i] = { ...x, run: (x.id === "fixed_tests" ? "" : "quarantine_ok=yes\n") + swap(run, QUICK_PICK, pick) };
     }
-    else if (["baseline_tests", "baseline_main"].includes(x.id)) gitflowSteps[i] = { ...x, run: swap(x.run, '\nexit "$code"', "\n" + STATIC_PROBE + '\nexit "$code"') };
+    else if (["baseline_tests", "baseline_main"].includes(x.id)) {
+      // A hotfix's tests on main (baseline_main) count every test.
+      const run = swap(x.run, '\nexit "$code"', "\n" + STATIC_PROBE + '\nexit "$code"');
+      gitflowSteps[i] = { ...x, run: x.id === "baseline_tests" ? quarantineBaseline(run) : run };
+    }
     else if (["fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_3"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: swap(x.prompt, FIX_TESTS, FIX_TESTS + " " + STATIC_NOTE) };
     else if (["fix_fixed_tests", "fix_develop", "fix_back"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: x.prompt + "\n\n" + STATIC_NOTE };
   }
@@ -3470,11 +3509,12 @@ write("issue-plan", {
       forbidden_paths: "", docs_required: "", union_merge_files: "", agent_env: "",
       risk_threshold: "75", review_plan_label: "Factory_review_plan", auto_split_max_risk: "50", split_family_gate: "ask", trigger_label: "",
       max_files: "15", max_code_lines: "800", delete_merged_branches: "yes", close_when_merged: "yes",
-      revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", static_check_cmd: "auto", flow_check: "yes", quick_test_cmd: "", agent_quick_tests: "yes", test_slots: "2", test_silence_minutes: "20",
+      revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", static_check_cmd: "auto", flow_check: "yes", quick_test_cmd: "auto", agent_quick_tests: "yes", test_slots: "2", test_silence_minutes: "20",
       test_sizes: "yes", test_activity: "yes", test_size_rules: "",
       test_lanes: "yes", large_test_slots: "1", test_limit_small_sec: "60", test_limit_medium_sec: "300", test_limit_large_sec: "900",
       hotfix_labels: "bug", hotfix_prefix: "hotfix/",
       test_rules: "yes", test_file_budget_sec: "20", propose_testing_doc: "yes",
+      quarantine_max: "5", quarantine_protected: "security, auth, login, signin, sign-in, sign_in, password, permission, deliver, merge",
     },
     // Each loop needs a step with its own limit (scf validate warns otherwise). 5 is the engine's default.
     steps: gitflowSteps.map((x) => (x.id === "pull_ticket" || x.id === "force_split" ? { ...x, max_visits: x.max_visits ?? 5 } : x)),
@@ -3621,6 +3661,7 @@ write("release-daily", {
     "                                   (the tests never run without a test slot: none after 90 min → postponed to the next daily run → end)",
     "                                   → slow tests (T4, slow_test_cmd) when set and all passed, within the same time limit; a failure blocks the release",
     "                                   → update rehearsal (rehearsal_cmd) when set and the checks passed; a failure stops the release (no pull request; an open one becomes a draft)",
+    "                                   → contract check against the real tools (repositories with release tools; never holds the release)",
     "                                   → open / update the PR develop → main",
     "                                   (lists and closes the merged issues; draft while red or not finished in time) → comment the checks",
     "                                   → handoff (check the contract, then ready or draft)",
@@ -3814,6 +3855,25 @@ write("release-daily", {
       ].join("\n"),
     },
     {
+      // The contract check of the release (#1065). It never holds the release: the tool ends green, and a step that is cut
+      // off goes on to release_pr. The suites run repository code, so only the second step may reach the repository.
+      id: "contracts",
+      type: "shell",
+      description: "Run the contract suites against the real tools, also the paid ones (contracts.release), in a copy of the code",
+      timeout_sec: 5400, // as check_contracts of contracts-nightly
+      on_failure: "release_pr",
+      run: 'node "$FACTORY_TOOLS/contracts-nightly" release-check "{{run.dir}}"',
+    },
+    {
+      id: "contracts_file",
+      type: "shell",
+      repo_access: true,
+      description: "File one story per fake that differs and keep one line about it for the release comment",
+      timeout_sec: 600,
+      on_failure: "release_pr",
+      run: 'node "$FACTORY_TOOLS/contracts-nightly" release-file "{{run.dir}}"',
+    },
+    {
       id: "release_pr",
       type: "shell",
       repo_access: true,
@@ -3839,7 +3899,7 @@ write("release-daily", {
         'case "$pr" in \'\'|*[!0-9]*) echo "the release pull request has no number — nothing was created"; exit 1;; esac',
         'node "$FACTORY_TOOLS/pr-output" "{{run.dir}}" "https://github.com/$FACTORY_VAR_GITHUB_REPO/pull/$pr" || true',
         '{ echo "$first"; echo',
-        '  echo "🤖 **Spaghetti Code Foundry daily release check** — $(date \'+%Y-%m-%d %H:%M\')"; echo; cat "{{run.dir}}/checks.md"; echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID daily -->"; } \\',
+        '  echo "🤖 **Spaghetti Code Foundry daily release check** — $(date \'+%Y-%m-%d %H:%M\')"; echo; cat "{{run.dir}}/checks.md"; echo; if [ -s "{{run.dir}}/contracts.md" ]; then cat "{{run.dir}}/contracts.md"; echo; fi; echo "<!-- claude-factory run=$FACTORY_RUN_ID daily -->"; } \\',
         '  | node "$FACTORY_TOOLS/story" pr-comment "$pr" >/dev/null',
         // ready or draft is decided by the handoff step, after the delivery contract is checked
         'echo "PR: $pr"; echo "TITLE: $title"',
@@ -4042,6 +4102,7 @@ write("release-daily", {
         'if printf \'%s\\n\' "$FACTORY_OUT_FINAL_FILES" | grep -q "^NO_FILES"; then echo "Release files: no release files"',
         'else printf \'%s\\n\' "$FACTORY_OUT_FINAL_FILES" | sed -n "s/^KEPT[^:]*: [0-9]* files in /Release files: /p"; fi',
         'if [ -s "{{run.dir}}/final-remote" ]; then echo "Remote: $(head -n 1 "{{run.dir}}/final-remote")"; fi',
+        'if [ -s "{{run.dir}}/contracts.md" ]; then cat "{{run.dir}}/contracts.md"; fi',
       ].join("\n"),
       on_success: "end",
     },
@@ -5028,6 +5089,47 @@ write("deps-weekly", {
       repo_access: true,
       description: "File the updates as stories (patch and minor together, each major alone, security as bug); only issues and labels are written; safe to run again",
       run: 'node "$FACTORY_TOOLS/deps-weekly" file "{{run.dir}}"',
+    },
+  ],
+});
+
+// ── contracts-nightly: check the fakes of a repository against the real tools (a schedule watcher starts it every night, #1064) ──
+// clone (the repo-review clone: no way back to the remote) → check_contracts (repository code, without a token; tools/contracts-nightly
+// gives the suites their own environment) → file_stories (issues only; fails when a fake differs). No agent.
+write("contracts-nightly", {
+  title: "Check the fakes of a repository against the real tools and file one story per fake that differs",
+  lines: [
+    "scf run contracts-nightly --var github_repo=owner/name [--var develop_branch=develop]",
+    "",
+    "clone → check_contracts (tools/contracts run --side real, for the tools of the setting contracts.nightly_tools) → file_stories",
+    "A fake that differs gets one story, without labels, and fails the run; while that story is open no other one is filed.",
+    "Skipped tools, no contracts section or contracts turned off: the run ends green and says why.",
+  ],
+}, {
+  description: "Runs the contract suites of the develop branch against the real tools, and files one story for each fake that no longer matches its tool",
+  workspace: "empty",
+  defaults: { timeout_sec: 600 },
+  vars: { github_repo: "owner/repo", develop_branch: "", chore_watcher: "" },
+  var_info: {
+    develop_branch: { label: "Branch to check", help: "The branch to clone. Empty: develop, else the default branch.", kind: "text" },
+    chore_watcher: RUN_SET,
+  },
+  steps: [
+    REVIEW_CLONE,
+    {
+      id: "check_contracts",
+      type: "shell",
+      description: "Run the contract suites against the real tools with a HOME of their own and no token (only a read-only one for gh) and write contracts.json",
+      // At most 70 min for all tools after 10 min of installing; 90 min leaves room for start-up.
+      timeout_sec: 5400,
+      run: 'node "$FACTORY_TOOLS/contracts-nightly" check "{{run.dir}}"',
+    },
+    {
+      id: "file_stories",
+      type: "shell",
+      repo_access: true,
+      description: "File one story per fake that differs (none while one is open) and fail the run; without a difference, say why and end green",
+      run: 'node "$FACTORY_TOOLS/contracts-nightly" file "{{run.dir}}"',
     },
   ],
 });

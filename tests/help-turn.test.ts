@@ -678,7 +678,7 @@ describe("actions in the prompt", () => {
   it("lists the action ids and the binding rule with actions on, for both roles", () => {
     for (const role of ["user", "admin"] as const) {
       const p = turnPrompt({ ...input, role }, [], [], undefined, { actions: true });
-      expect(p).toContain(role === "admin" ? '"id": one of ["resume-run","cancel-run","resume-from-step","workspace-fix","restart-story","go-story","retry-hint","answer-question","repo-change","file-story"]' : '"id": one of ["resume-run","cancel-run","restart-story","go-story","retry-hint","answer-question","repo-change","file-story"]');
+      expect(p).toContain(role === "admin" ? '"id": one of ["resume-run","cancel-run","resume-from-step","watch-run","workspace-fix","restart-story","go-story","retry-hint","answer-question","repo-change","file-story"]' : '"id": one of ["resume-run","cancel-run","watch-run","restart-story","go-story","retry-hint","answer-question","repo-change","file-story"]');
       expect(p).toContain("For `retry-hint` never write the hint");
       expect(p).toContain("For `answer-question` never write the answer");
       expect(p).toContain("a request to draft a story and file it is not this: answer it with the draft and the `file-story` action");
@@ -688,7 +688,7 @@ describe("actions in the prompt", () => {
       expect(p.includes('"commands": for `workspace-fix` only'), role).toBe(role === "admin");
       expect(p).toContain("put that source's id in `source`, and list it in `evidence` too");
       expect(p).toContain("it runs only after the person reads the server's preview and confirms it");
-      expect(p).toContain("to resume or cancel one of the person's own runs, or to restart a story or give it the go, answer and propose the action instead");
+      expect(p).toContain("to resume, cancel or watch one of the person's own runs, or to restart a story or give it the go, answer and propose the action instead");
       expect(p).not.toContain('"actions": [],');
       expect(p).not.toContain(OLD_LINE);
     }

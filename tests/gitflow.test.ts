@@ -78,7 +78,8 @@ describe("gitflow pipeline", () => {
     expect(ids).toEqual(TODAY_IDS);
     const said = (id: string) => run.history.find((h) => h.id === id)!.output;
     expect(said("run_tests")).toContain("static checks: none found for this project");
-    expect(said("run_tests")).toContain("quick tests: none set");
+    // quick_test_cmd is auto by default; this test command has no selection, so all of it runs and the step says so.
+    expect(said("run_tests")).toContain("affected tests: the full suite runs — there is no test selection for this test command");
     for (const id of ["baseline_tests", "run_tests", "pretest_tests"]) expect(said(id), id).toContain(`$ ${VARS.test_cmd}`);
     expect(run.history.find((h) => h.id === "feature_branch")!.output).toContain("BRANCH: feature/5-add-a-feature (new, from develop)");
     expect(gh.remoteGit("log", "--format=%s", "develop")).toMatch(/^Merge #5: Add a feature \(feature\/5-add-a-feature\)/);

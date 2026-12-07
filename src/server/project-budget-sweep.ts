@@ -9,6 +9,8 @@ export interface ProjectBudgetSweepDeps {
   runsDir: string;
   log: (msg: string) => void;
   now?: () => Date;
+  /** True: do nothing (a retired install, #1044). */
+  off?: () => boolean;
 }
 
 /**
@@ -47,6 +49,7 @@ export function resumeProjectStopped(deps: ProjectBudgetSweepDeps): string[] {
 export function startProjectBudgetSweep(deps: ProjectBudgetSweepDeps, everyMs = PROJECT_BUDGET_SWEEP_MS): () => void {
   let told = false;
   const tick = () => {
+    if (deps.off?.()) return;
     try {
       const queued = resumeProjectStopped(deps);
       if (queued.length) deps.log(`project limit: ${queued.length} stopped run(s) continue`);

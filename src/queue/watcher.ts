@@ -32,6 +32,7 @@ import { dependencyCountedDone, labelCorrected, recordRepair, unreadDependencyCo
 import { checkReleaseTags, releaseTagOf, type ReleaseTagEvent } from "./release-tags.js";
 import { checkReleaseBuild,inOrder, mainBranchOf, readMain, releaseCheckEvery } from "./release-trigger.js";
 import { dockerApiProblem, dockerApiStateFile, fileDockerApiStories } from "../test-env-story.js";
+import { quarantineProblem, upkeepQuarantines } from "../quarantine.js";
 import { NO_STORY_AUTONOMY, NO_STORY_HOTFIX, checkRed, greenOf, labelNames as issueLabelNames, readBaseStop, readCommits, redBaseFacts, redComment, redFile, redLine, readRed, runBody, writeRed, stoppedOnRed, storyHeld, judgeStops, type BaseGreen, type BaseStop, type RedResult } from "../red-base.js";
 import { hotfixState } from "../engine/guards.js";
 import { botPrsSettingOf, watchBotPrs } from "../bot-prs.js";
@@ -117,6 +118,8 @@ export interface WatcherDeps {
   log: (msg: string) => void;
   /** Shared by the watchers of one repository (the manager sets it). */
   statusComments?: StatusComments;
+  /** True: another install works on this repository, so this check does nothing (#1044). */
+  otherInstall?: () => Promise<boolean>;
   /** server.public_url, read at use; links in the failure comment. */
   publicUrl?: () => string | undefined;
   /** Every watcher's config, to find the scheduled release of a finished run. */
@@ -473,7 +476,9 @@ export class Watcher {
     let timer: NodeJS.Timeout | undefined;
     try {
       await Promise.race([
-        this.asRepo(() => this.check(token, checkStartedAt)),
+        this.asRepo(async () => {
+          if (!(await this.d.otherInstall?.())) await this.check(token, checkStartedAt);
+        }),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
             this.tickToken++; // the check that was given up must not write anything more
@@ -1604,6 +1609,13 @@ export class Watcher {
       await fileDockerApiStories({ repo: this.repo, runs: this.repoRuns().filter((r) => !r.localTest), store: this.store, stateFile: dockerApiStateFile(this.d.runsDir), log: (m) => this.act(m) });
     } catch (e) {
       this.d.log(`[${this.cfg.id}] ! ${dockerApiProblem(e)}`);
+    }
+    alive();
+    // Quarantined tests: file their repair stories and end the quarantines that are over (see src/quarantine.ts).
+    try {
+      await upkeepQuarantines({ repo: this.repo, runs: this.repoRuns().filter((r) => !r.localTest), runsDir: this.d.runsDir, store: this.store, log: (m) => this.act(m) });
+    } catch (e) {
+      this.d.log(`[${this.cfg.id}] ! ${quarantineProblem(e)}`);
     }
     alive();
     // GitHub CI on develop and main (see src/ci-watch.ts). A failure never fails the check.

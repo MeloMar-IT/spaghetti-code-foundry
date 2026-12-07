@@ -35,3 +35,18 @@ contracts:
     gh: nightly
     claude: release
     codex: release
+
+# Test selection (#1000, quick_test_cmd: auto): code is followed through its imports; these files are not imported, or
+# are in vitest's forceRerunTriggers, so they name their tests here.
+affected_tests:
+  map:
+    - files: [flows/*.yaml]
+      tests: [tests/schema.test.ts, tests/flow-check*.test.ts]
+      mentions: true
+    - files: [blocks/**, scripts/build-flows.mjs]
+      tests: [tests/schema.test.ts, tests/blocks.test.ts, tests/flow-check*.test.ts, tests/*-flow*.test.ts, tests/gitflow*.test.ts, "tests/*-step*.test.ts"]
+    - files: [tools/*, tools/**/*]
+      tests: ["tests/{name}*.test.ts"]
+      mentions: true
+    - files: [docs/USER_GUIDE.md, docs/FLOW_AUTHORING.md]
+      tests: [tests/guide*.test.ts]
