@@ -6737,6 +6737,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/run-owners` | yes | no | summary | the accounts that have runs, for the owner filter |
 | `GET /api/run-filters` | yes | yes | summary | the repositories and flows of the runs you can see, for the filter menus |
 | `GET /api/outcomes` | yes | yes | summary | the outcome measures of the runs you can see over the last `days` (1 to 90, default 30), with optional `repo` and `flow`, and for an admin `model` (`agent:provider:model`) and `policy` (`id@version`); a user sees no cost, no returning users and no model or policy values |
+| `GET /api/reliability` | yes | no | admin | the reliability targets over 7 and 30 days: for each of stories done without help, release installed in time, develop and main not red, fault found in time and the server answering, its objective, its value, the good and bad events (or minutes), the error budget (allowed, used, left) and whether it is met, with the definition and what is left out; read-only |
 | `GET /api/test-times` | yes | yes | summary | the slowest test files of the last 7 days per repository of the runs you can see: the median and latest time of each file from the runs' `test-times.json`, and whether it got slower (latest more than 2 × the median, from at least 3 runs); the 10 slowest files and every other file that got slower |
 | `GET /api/autonomy` | yes | no | secret | the autonomy level of every repository and flow and its promotion gate: whether it has earned the next level, with the checks evidence completeness, eval pass rate, policy conformance, operational SLOs and approval (pending), any waiting promotion request with its token, who asked and who may approve it, the level of the newest run, and the accountable owner; read-only, changes nothing |
 | `GET /api/autonomy/history` | yes | no | secret | the changes of the autonomy levels, newest first: every audit line whose action starts with `autonomy-` (at most 500, with `more` when older ones exist); `?target=repos:<id>` or `?target=flows:<name>` reads one component; read-only |
@@ -9253,7 +9254,7 @@ The default is `usage.prices: {}` (no entries; the built-in table applies). Up t
 
 To see what needs attention, switch to the Admin view and click **Administration** in the sidebar. It opens on
 **Overview**, the first page of the **Operations** section. The page shows four tiles (Problems, Queue, Watchers,
-Spent today) and eight cards. Each card has a link to its own page.
+Spent today) and nine cards. Each card has a link to its own page.
 
 ![The Overview page of Administration, with its tiles and cards](images/operations.png)
 
@@ -9264,9 +9265,40 @@ Spent today) and eight cards. Each card has a link to its own page.
 - **Watchers** shows how many are enabled, the ones with a problem, and the oldest successful check (Open Watchers).
 - **Limits** shows today's spending and the accounts at a limit (Open Settings, Open Users).
 - **Load governor** shows the runs at once now and why, the free capacity, the load of other programs with the top five programs by name, the Foundry's own load, and the changes of the last 24 hours as a small chart (Open Settings). It is described under "The load governor".
+- **Reliability** shows the five reliability targets with their value over 7 and 30 days and the error budget left, with a **Table view**. It is described under "Reliability targets".
 - **Recent audit** shows the newest entries (Open Audit).
 
 A part that cannot be loaded says "Not available" in its own card; the rest of the page still shows. The page does not refresh by itself: open it again to refresh.
+
+### Reliability targets
+
+"It feels unstable" becomes a number. The Foundry measures five targets itself, over the last 7 and the last 30 days, and
+shows them in the **Reliability** card of the Overview page (admins only). Each target is a share of good events with an
+objective. The **error budget** is how many bad events the objective still allows: with an objective of 90% and 20 stories
+counted, 2 may be bad; if 1 was, half of the budget is left. A target with no events in the window shows "no data", not 100%.
+
+| Target | What counts as good | Default objective |
+|---|---|---|
+| Stories done without help | A story (a GitHub issue) delivered by one run: no earlier run failed, and no resume or approval by a person. A story whose newest run failed is bad. | 90% |
+| Release installed in time | A commit of `main` that the self-update installed within 24 hours of first seeing it. An install holds every earlier commit, so it ends their wait too. | 95% |
+| develop and main not red | A minute in which no watched repository had a develop or main branch red for more than 1 hour. | 99% |
+| Fault found in time | A fault the monitor found within 60 minutes of its first evidence. | 90% |
+| Server answers its health route | A minute in which the server's heartbeat was written at least once. | 99.5% |
+
+The defaults are in `reliability` in `config.yaml` (and on the Settings page, under their own names): `stories_unaided`,
+`release_installed`, `branches_green`, `fault_found` and `health_up` are shares from 0 to 1; `release_hours` (24) and
+`found_minutes` (60) are the two limits. An admin can change them; they apply at once. The 1-hour limit of a red branch is fixed: the Foundry
+makes an incident for a red branch only after an hour.
+
+- **Where the numbers come from.** Stories come from the runs and their evidence; red branches from the incident record; faults
+  from the findings of the monitor; releases and up-minutes from two small files in the data folder, `reliability-releases.json`
+  and `reliability-up.json`, which the self-update and the heartbeat write from this version on. Minutes before the first record
+  are not counted, and the current minute is not counted. A restart that takes longer than a minute counts as down.
+- **What is left out.** Each target says in its definition what it does not count (stories still in progress, a commit still
+  within its limit, a fault with no time of evidence). The Table view has the definition of each target.
+- **The first evidence of a fault** is the earliest time the monitor noted when it first saw the fault. Faults seen before this
+  version have no such time and are not counted.
+- **Read-only.** The card reads `GET /api/reliability` and changes nothing.
 
 ### Dashboard
 
