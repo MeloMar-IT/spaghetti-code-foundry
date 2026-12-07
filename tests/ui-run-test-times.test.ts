@@ -47,6 +47,23 @@ describe("testTimesModel", () => {
     expect(mod.testTimesModel(v)).toEqual({ show: false });
   });
 
+  const sizes = { small: { files: 1, tests: 3, time: 0.42 }, medium: { files: 2, tests: 4, time: 65 }, large: { files: 0, tests: 0, time: 0 } };
+  it("makes three size rows, and none for bad input", () => {
+    expect(mod.sizeRows(sizes)).toEqual([
+      { size: "Small", files: "1", tests: "3", time: "0.42 s" },
+      { size: "Medium", files: "2", tests: "4", time: "1 min 5 s" },
+      { size: "Large", files: "0", tests: "0", time: "0.00 s" },
+    ]);
+    for (const bad of [undefined, null, "x", { ...sizes, large: undefined }, { ...sizes, small: { files: 1, tests: 1, time: Number.NaN } }, { ...sizes, small: { files: -1, tests: 1, time: 1 } }]) {
+      expect(mod.sizeRows(bad)).toEqual([]);
+    }
+  });
+
+  it("puts the size rows in the model only when there are sizes", () => {
+    expect(mod.testTimesModel(view(undefined, { sizes })).sizes).toHaveLength(3);
+    expect(mod.testTimesModel(view()).sizes).toEqual([]);
+  });
+
   it("words times on both sides of the limits", () => {
     expect([0, 9.999, 59.4, 59.97, 125].map(mod.secondsText)).toEqual(["0.00 s", "10.0 s", "59.4 s", "1 min 0 s", "2 min 5 s"]);
   });
@@ -73,6 +90,14 @@ describe("testTimesSection", () => {
     expect(node.all("tr")).toHaveLength(4);
     expect(node.all("th").map((n: any) => n.textContent)).toEqual(["File", "Time", "Tests", "Result"]);
     expect(node.textContent).toContain("Total: 412 tests");
+  });
+
+  it("draws a second table with a visible heading when the view has sizes, and none otherwise", async () => {
+    const withSizes = await built(async () => view(undefined, { sizes: { small: { files: 1, tests: 3, time: 1 }, medium: { files: 2, tests: 4, time: 2 }, large: { files: 0, tests: 0, time: 0 } } }));
+    expect(withSizes.node.all("table")).toHaveLength(2);
+    expect(withSizes.node.all("h4").map((n: any) => n.textContent)).toEqual(["Time per test size"]);
+    expect(withSizes.node.all("th").map((n: any) => n.textContent).slice(4)).toEqual(["Size", "Files", "Tests", "Time"]);
+    expect((await built(async () => view())).node.all("table")).toHaveLength(1);
   });
 
   it("shows only the reason for a file that cannot be read", async () => {

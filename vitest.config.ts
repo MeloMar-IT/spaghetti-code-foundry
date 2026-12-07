@@ -35,6 +35,9 @@ export function reportOptions(env: NodeJS.ProcessEnv = process.env): { reporters
 // Slow end-to-end tests: their own lane, outside `npm test`.
 export const LARGE_TESTS = "tests/large/**/*.test.ts";
 
+// Uses the real macOS `security` tool on a throw-away keychain: it runs in the large lane only, never in `npm test`.
+export const REAL_KEYCHAIN_TEST = "tests/keychain-real.test.ts";
+
 // Every groupOrder must be set and not 0 (vitest runs an order-0 group last when it has one worker). The large lane
 // is gated here because `vitest run` without `--project` runs every project that is defined.
 export function testProjects(env: NodeJS.ProcessEnv = process.env): TestProjectInlineConfiguration[] {
@@ -44,14 +47,14 @@ export function testProjects(env: NodeJS.ProcessEnv = process.env): TestProjectI
       test: {
         name: "main",
         include: ["tests/**/*.test.ts"],
-        exclude: [...configDefaults.exclude, "tests/index-scale.test.ts", LARGE_TESTS],
+        exclude: [...configDefaults.exclude, "tests/index-scale.test.ts", LARGE_TESTS, REAL_KEYCHAIN_TEST],
         sequence: { groupOrder: 1 },
       },
     },
     { extends: true, test: { name: "alone", include: ["tests/index-scale.test.ts"], sequence: { groupOrder: 2 } } },
   ];
   if (env.SCF_TEST_LARGE === "1") {
-    projects.push({ extends: true, test: { name: "large", include: [LARGE_TESTS], sequence: { groupOrder: 3 }, testTimeout: 600_000 } });
+    projects.push({ extends: true, test: { name: "large", include: [LARGE_TESTS, REAL_KEYCHAIN_TEST], sequence: { groupOrder: 3 }, testTimeout: 600_000 } });
   }
   return projects;
 }

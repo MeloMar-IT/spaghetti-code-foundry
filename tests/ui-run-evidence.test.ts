@@ -189,6 +189,10 @@ describe("evidenceRecordModel", () => {
     const c = mod.evidenceRecordModel(verified(true), { admin: true }).rows.find((r: any) => r.label === "Commits").lines;
     expect(c).toEqual(["Repository acme/app", "Branch feature/x", "Started from 1234567", "Ended at fedcba0"]);
     expect(mod.evidenceRecordModel(verified(true), { admin: true }).rows.find((r: any) => r.label === "Tests").lines).toEqual(["tests: failed (4 passed, 1 failed)"]);
+    // a commit with a tag shows it next to the hash (#1122); one without shows the hash alone
+    const tagged = { ...verified(true), tags: { ["fedcba0".padEnd(40, "0")]: "release-2026-12-02" } };
+    const full = { ...tagged, manifest: { ...tagged.manifest, git: { ...tagged.manifest.git, final: "fedcba0".padEnd(40, "0") } } };
+    expect(mod.evidenceRecordModel(full, { admin: false }).rows.find((r: any) => r.label === "Commits").lines.at(-1)).toBe("Ended at release-2026-12-02 (fedcba0)");
   });
   it("counts files for a user", () => {
     const files = (a: any[]) => mod.evidenceRecordModel(verified(false, { artifacts: a }), { admin: false }).rows.find((r: any) => r.label === "Files").lines;

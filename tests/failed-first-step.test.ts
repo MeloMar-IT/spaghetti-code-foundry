@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { parse as parseYaml } from "yaml";
 import { parseFlow } from "../src/flow/load.js";
 
 // The generated test steps that follow a fix, run for real with a fake `vitest`: the files that failed last time run
@@ -15,6 +16,7 @@ const script = (id: string): string => String((flow.steps.find((s) => s.id === i
 // fails in a full run), NOFILES (a run of chosen files finds none), HANG (a run of chosen files ends as the watchdog does).
 const FAKE_VITEST = `#!/bin/sh
 echo "$*" >> "$FAKE/calls.log"
+if [ -f "$FAKE/TOUCH" ]; then touch "$FACTORY_WATCH_HOME/.made-by-tests"; fi
 if [ "$#" -gt 1 ] && [ -f "$FAKE/NOFILES" ]; then echo "No test files found, exiting with code 1"; exit 1; fi
 if [ "$#" -gt 1 ] && [ -f "$FAKE/HANG" ]; then echo "test-silence: stopped — no output for 20 min, twice"; exit 125; fi
 if [ -f "$FAKE/BUG" ]; then echo " FAIL  tests/a.test.ts > a > works"; echo "AssertionError: x"; exit 1; fi
@@ -28,6 +30,8 @@ describe("a test step after a fix", () => {
     ...process.env, PATH: `${join(fake, "bin")}${delimiter}${process.env.PATH}`, FAKE: fake, FACTORY_TOOLS: TOOLS, FACTORY_RUN_ID: "r1",
     FACTORY_VAR_TEST_CMD: "vitest run", FACTORY_VAR_QUICK_TEST_CMD: "", FACTORY_VAR_TEST_SLOTS: "0", FACTORY_VAR_REUSE_TEST_RESULTS: "no",
     FACTORY_VAR_DEVELOP_BRANCH: "develop", FACTORY_ENV_STOP_FILE: join(fake, "env-stop"),
+    // the home folder check looks at a folder of this test and at the stand-in `security` of the test setup
+    FACTORY_WATCH_HOME: join(tmp, "home"), FACTORY_WATCH_SECURITY: process.env.SCF_SECURITY_BIN,
     GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t", ...extra,
   });
   const step = (id: string, extra: Record<string, string> = {}) => {
@@ -46,6 +50,7 @@ describe("a test step after a fix", () => {
     mkdirSync(join(work, "tests"), { recursive: true });
     mkdirSync(join(fake, "bin"), { recursive: true });
     mkdirSync(runDir, { recursive: true });
+    mkdirSync(join(tmp, "home"));
     writeFileSync(join(fake, "bin", "vitest"), FAKE_VITEST, { mode: 0o755 });
     writeFileSync(join(work, "tests", "a.test.ts"), "a\n");
     writeFileSync(join(work, "tests", "b.test.ts"), "b\n");
@@ -80,6 +85,32 @@ describe("a test step after a fix", () => {
     expect(list()).toBe("tests/a.test.ts\ta > works\n");
   });
 
+  const NEW_ENTRY = "home-watch: new in the home folder: ~/.made-by-tests";
+
+  it("says what the tests changed in the home folder and keeps the exit code, also when the failed files end the step", () => {
+    set("TOUCH");
+    const full = firstRun();
+    expect(full.status).toBe(1);
+    expect(full.out).toContain(NEW_ENTRY);
+    expect(JSON.parse(readFileSync(join(runDir, "home-changes.json"), "utf8"))).toMatchObject({ checks: 1, incomplete: 0 });
+    rmSync(join(tmp, "home", ".made-by-tests"));
+    const early = step("run_tests");
+    expect(early.status, early.out).toBe(1);
+    expect(early.out).toContain("the whole suite did not run");
+    expect(early.out).toContain(NEW_ENTRY);
+    expect(early.out.match(/^home-watch: /gm)).toHaveLength(1);
+    expect(existsSync(join(runDir, "home-before.json"))).toBe(false);
+  });
+
+  it("the run_tests block says it too, and keeps the exit code of the tests", () => {
+    const block = parseYaml(readFileSync(resolve("blocks/run-tests.yaml"), "utf8")) as { steps: { run: string }[] };
+    set("TOUCH");
+    set("BUG");
+    const r = spawnSync("sh", ["-c", block.steps[0]!.run.replaceAll("{{run.dir}}", runDir)], { cwd: work, encoding: "utf8", env: env({}) });
+    expect(r.status, r.stdout).toBe(1);
+    expect(r.stdout).toContain(NEW_ENTRY);
+  });
+
   it("after a fix that works, runs that file and then the whole suite", () => {
     firstRun();
     set("BUG", false);
@@ -105,8 +136,12 @@ describe("a test step after a fix", () => {
     firstRun();
     set("BUG", false);
     set("HANG");
+    set("TOUCH");
     const r = step("run_tests");
-    expect(r.status, r.out).not.toBe(0);
+    // the environment check ends the step here: the home folder was compared first
+    expect(r.out).toContain(NEW_ENTRY);
+    expect(existsSync(join(runDir, "home-before.json"))).toBe(false);
+    expect(r.status, r.out).toBe(1);
     expect(calls()).toEqual(["run tests/a.test.ts"]);
     expect(readFileSync(join(fake, "env-stop"), "utf8")).toContain("the tests hung");
     expect(readFileSync(join(runDir, "tests.log"), "utf8")).toContain("test-silence: stopped");

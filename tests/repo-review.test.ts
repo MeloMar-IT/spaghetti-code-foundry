@@ -239,6 +239,27 @@ describe("planStories", () => {
   });
 });
 
+describe("criteria that ask for a refused action (#1087)", () => {
+  it("get the person mark in the body, and the summary lists them", () => {
+    const p = plan({
+      findings: [finding("F1")],
+      stories: [story("Flaky under load", ["F1"], { criteria: ["With 16 busy CPU loops running, the test passes 10 times out of 10", "`npm test` passes"] })],
+    });
+    expect(p.stories).toHaveLength(1);
+    expect(p.stories[0]!.body).toContain("- [ ] With 16 busy CPU loops running, the test passes 10 times out of 10 — a person checks this");
+    expect(p.stories[0]!.body).toMatch(/- \[ \] npm test passes(?! — a person)/);
+    expect(p.stories[0]!.forPerson).toEqual(["- [ ] With 16 busy CPU loops running, the test passes 10 times out of 10"]);
+    expect(summaryText(p, {})).toMatch(/For a person to check[^\n]*:\n- Flaky under load: - \[ \] With 16 busy CPU loops/);
+  });
+
+  it("leave a clean story as it was", () => {
+    const p = plan({ findings: [finding("F1")], stories: [story("T", ["F1"])] });
+    expect(p.stories[0]!.forPerson).toBeUndefined();
+    expect(p.stories[0]!.body).not.toContain("a person checks this");
+    expect(summaryText(p, {})).not.toContain("For a person to check");
+  });
+});
+
 describe("story bodies", () => {
   it("has every section, and the owner section when the owner has to provide something", () => {
     const body = storyBody(story("T", ["F1"], { ownerNeeds: "An API key for the mail service." }), "r1", "2");
