@@ -360,7 +360,7 @@ const TITLE_LINE = /^# #\d+: /;
 const OUTPUT_MARKERS = [
   /^SPLIT_PARTS: /, /^#\d+ \S/, /^#{2,4}\s*ISSUE\s+\d+\s*:/i, /^PUSHED:/, /closed #\d+/, TITLE_LINE,
   // safe-points.ts: push_develop, verify and changes outputs.
-  /^COMMIT: /i, /^TESTED: /i, /^CHECKS: /i, /^\s*(?:Merge|Resolve) #\d+: /,
+  /^COMMIT: /i, /^BATCH: /, /^TESTED: /i, /^CHECKS: /i, /^\s*(?:Merge|Resolve) #\d+: /,
 ];
 /** A first or last output line longer than this is cut (first) or replaced (last), so memory stays small. */
 export const SLIM_LINE_MAX = 2000;

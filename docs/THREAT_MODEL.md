@@ -598,6 +598,12 @@ Ask Foundry can follow a run and report its end in the conversation (`watch-run`
 - **Bounded.** At most 10 runs per conversation, each for at most 24 hours.
 - **Remaining risk.** A question can be asked, and its cost spent, up to 24 hours after the person confirmed the watch, while they are away. The confirmation says so, and the daily limits apply.
 
+## Stories tested together before develop (#1001)
+
+- **What is new.** Waiting runs leave an offer (branch name and commit) in the lock folder of their repository, and the run that has the merge turn may push their commits to `develop`.
+- **Checks.** An offer counts only while its run waits for the merge turn, its branch has the feature prefix, and the branch on the remote is still at the offered commit. A story offers itself only with a current reliability approval. `develop` gets only a commit that `test_develop` passed. A story that stopped waiting is taken out before the push. A waiting run believes it is merged only when git shows its commit in `develop`.
+- **Remaining risk.** The lock folder is writable by the shell steps of other runs of this machine (as the locks themselves are). Code run by a test step could forge an offer for a branch that is already on the remote. `merge_batch_size: 1` turns batching off.
+
 ## Open findings
 
 Issues are filed without the label `Factory_go`. In this build `gh` was not available, so the

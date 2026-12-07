@@ -5326,6 +5326,23 @@ flowchart LR
     (the default) or `off` means none. `auto` finds no command from the project files: it uses only
     a `slow_test_cmd` pinned in `.claude-factory/config.yaml`. A failure blocks the release like a
     failed test.
+- **Stories tested together before the merge (`merge_batch_size`, #1001).** When more than one story
+  waits for its turn to merge into `develop`, the story that has the turn merges the others on top of
+  its own merge, one after the other, and runs the full tests once on the result. `develop` gets
+  exactly that commit. The setting is **Stories per develop merge** (default `4` in `issue-gitflow`;
+  `1` turns it off for a repository). It works with every test command.
+  - **When the batch fails,** it is tested in halves until the story that breaks it is found. A result
+    that is already known is not tested again. The other stories go on. The story that breaks it
+    takes its own turn, is not batched again with the same code, and is fixed as usual.
+  - **Never batched:** hotfixes, stories with merge conflicts, local projects, stories that started
+    with failing tests, stories whose merge was repaired, and runs with `reuse_test_results: no` or
+    another `test_cmd`. A story that conflicts with the batch is left out and merges on its own turn.
+  - **Nothing untested reaches `develop`.** Only `test_develop` marks a commit as tested, and
+    `push_develop` pushes only that commit. A story that is cancelled while the batch is tested is
+    taken out again before the push.
+  - **What you see.** The result comment and the status comment of each story name the batch and the
+    commit that passed. A batch is named after the run that led it. A story that waited does no test
+    run of its own: its run goes from the merge turn to the report.
 - **Only the affected tests (`quick_test_cmd: auto`, #1000).** Before the merge with `develop`, a
   step runs only the tests that the change affects. The change is everything since the story left
   `develop`, committed or not.
