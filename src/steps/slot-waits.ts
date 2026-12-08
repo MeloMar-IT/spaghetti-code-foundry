@@ -202,10 +202,10 @@ export interface SlotClock {
   pausedMs: number;
 }
 
-/** The longest time that is left out of a step's limit: FACTORY_TEST_SLOT_WAIT_SEC (digits only), default 5400 s. */
+/** The longest time that is left out of a step's limit: FACTORY_TEST_SLOT_WAIT_SEC (digits only), default 21600 s, the longest wait of tools/test-slot. */
 export function slotWaitLimitMs(env: NodeJS.ProcessEnv = process.env): number {
   const v = env.FACTORY_TEST_SLOT_WAIT_SEC;
-  return (/^\d+$/.test(v ?? "") ? Number(v) : 5400) * 1000;
+  return (/^\d+$/.test(v ?? "") ? Number(v) : 21_600) * 1000;
 }
 
 /**
