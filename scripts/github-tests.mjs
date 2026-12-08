@@ -4,13 +4,15 @@
 // It sends the committed code to a ci/ branch, waits for the "Tests" workflow, and then runs on this computer only the
 // tests that GitHub cannot run (they need macOS). Whenever GitHub cannot give an answer, `npm test` runs here instead.
 // A test that fails on GitHub (Linux) is run once more here: this computer's result counts.
+// In a flow that runs it without a test slot (test_slots 0), only the tests on this computer take a slot, so a run that
+// tests on GitHub waits for nobody. A flow that already holds a slot never asks for a second one.
 // Exit code: 0 the tests passed, 1 they failed.
 // Env: FACTORY_TEST_REPORT_DIR (the times of all test files go to test-report.json there), GITHUB_TESTS=off (run here),
 //      GITHUB_TESTS_WAIT_SEC (longest wait for GitHub; 1800), GITHUB_TESTS_POLL_MS (30000).
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** Test files with tests that are skipped on Linux. tests/github-tests.test.ts checks that the list is complete. */
@@ -117,8 +119,30 @@ export async function onGitHub(o) {
   }
 }
 
+/** The command with a test slot of its own, when the flow runs this script without one. */
+export function inSlot(command, args, env) {
+  const asIs = { command, args, env };
+  if (env.FACTORY_VAR_TEST_SLOTS !== "0" || !env.FACTORY_TOOLS || !env.FACTORY_TEST_REPORT_DIR) return asIs;
+  // The slots folder is in the data folder, above the run's folder.
+  let dir = env.FACTORY_TEST_REPORT_DIR;
+  while (!existsSync(join(dir, "test-slots"))) {
+    if (dirname(dir) === dir) return asIs;
+    dir = dirname(dir);
+  }
+  // The flow's own limit and start time are for the whole step, not for this part of it; the step is niced already.
+  const { FACTORY_TEST_SLOT_LIMIT_SEC: _limit, FACTORY_TEST_SLOT_STARTED_FILE: _started, ...rest } = env;
+  return {
+    command: process.execPath,
+    args: [join(env.FACTORY_TOOLS, "test-slot"), join(dir, "test-slots"), command, ...args],
+    env: { ...rest, FACTORY_VAR_TEST_SLOTS: "2", FACTORY_TEST_NICE: "0" },
+  };
+}
+
 export async function main(o) {
-  const local = (command, args) => (o.run(command, args, { stdio: "inherit", env: o.env }).status === 0 ? 0 : 1);
+  const local = (command, args, env = o.env) => {
+    const c = inSlot(command, args, env);
+    return o.run(c.command, c.args, { stdio: "inherit", env: c.env }).status === 0 ? 0 : 1;
+  };
   let failed;
   try {
     failed = await onGitHub(o);
@@ -136,7 +160,9 @@ export async function main(o) {
   if (o.platform !== "darwin" && again.length) return 1;
   if (!files.length) return 0;
   say(`running ${files.length} test files on this computer`);
-  return local("npx", ["vitest", "run", ...files]);
+  // These few files must not write their report over the one of the whole suite.
+  const { FACTORY_TEST_REPORT_DIR: _whole, ...env } = o.env;
+  return local("npx", ["vitest", "run", ...files], env);
 }
 
 const isMain = process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);

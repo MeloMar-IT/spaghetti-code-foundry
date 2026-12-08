@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 // @ts-expect-error a script without types
-import { MAC_TESTS, main } from "../scripts/github-tests.mjs";
+import { MAC_TESTS, inSlot, main } from "../scripts/github-tests.mjs";
 
 const ROOT = "/work/repo";
 const report = (file: string, status = "passed") => ({
@@ -36,7 +36,8 @@ function fake(o: { dirty?: string; workflow?: string; push?: number; conclusion?
   const go = (env: Record<string, string> = {}, platform = "darwin") =>
     main({ run, env, root: ROOT, platform, parts: 2, now: () => time, sleep: async (ms: number) => void (time += ms) });
   const here = () => calls.filter((c) => c.startsWith("np"));
-  return { go, calls, here };
+  const localEnv = () => (run.mock.calls.find((c) => c[0] === "npx") as unknown as [string, string[], { env: Record<string, string> }])[2].env;
+  return { go, calls, here, localEnv };
 }
 
 describe("scripts/github-tests.mjs", () => {
@@ -48,6 +49,7 @@ describe("scripts/github-tests.mjs", () => {
     expect(f.calls).toContain("git push --quiet origin abcdef0123456789:refs/heads/ci/abcdef012345-0");
     expect(f.calls).toContain("git push --quiet origin --delete ci/abcdef012345-0");
     expect(f.here()).toEqual([`npx vitest run ${MAC_TESTS.join(" ")}`]);
+    expect(f.localEnv()).not.toHaveProperty("FACTORY_TEST_REPORT_DIR");
     const written = JSON.parse(readFileSync(join(dir, "test-report.json"), "utf8"));
     expect(written.numTotalTests).toBe(2);
     expect(written.testResults[0].name).toBe(`${ROOT}/tests/x.test.ts`);
@@ -82,6 +84,21 @@ describe("scripts/github-tests.mjs", () => {
     const f = fake();
     await f.go({ GITHUB_TESTS: "off" });
     expect(f.calls).toEqual(["npm test"]);
+  });
+
+  it("takes a test slot for the tests here only when the flow took none", () => {
+    const data = mkdtempSync(join(tmpdir(), "gh-data-"));
+    const runDir = join(data, "runs", "r1");
+    mkdirSync(join(data, "test-slots"));
+    const env = { FACTORY_TOOLS: "/tools", FACTORY_TEST_REPORT_DIR: runDir, FACTORY_VAR_TEST_SLOTS: "0", FACTORY_TEST_SLOT_STARTED_FILE: "s", FACTORY_TEST_SLOT_WAIT_DIR: "w" };
+    const c = inSlot("npm", ["test"], env);
+    expect(c.args).toEqual(["/tools/test-slot", join(data, "test-slots"), "npm", "test"]);
+    // The wait stays on record, so it counts neither as silence nor against the step's time limit.
+    expect(c.env).toMatchObject({ FACTORY_VAR_TEST_SLOTS: "2", FACTORY_TEST_SLOT_WAIT_DIR: "w" });
+    expect(c.env).not.toHaveProperty("FACTORY_TEST_SLOT_STARTED_FILE");
+    // A second slot inside a held one could leave two runs waiting for each other.
+    expect(inSlot("npm", ["test"], { ...env, FACTORY_VAR_TEST_SLOTS: "2" }).command).toBe("npm");
+    expect(inSlot("npm", ["test"], {}).command).toBe("npm");
   });
 
   // keychain-real.test.ts is not part of `npm test` (the large lane).
