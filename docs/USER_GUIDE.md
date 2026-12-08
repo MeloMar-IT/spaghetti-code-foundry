@@ -5312,7 +5312,7 @@ flowchart LR
   - **Quick tests** (`quick_test_cmd`): the tests inside a story, in every fix loop, in the
     re-tests of fixed tests and before the merge (`pretest_tests`). The default in `issue-gitflow`
     is `auto`: only the tests the change affects (see **Only the affected tests** below). Or type a
-    faster command of your own. Empty or `off` uses the full `test_cmd`. When the quick command cannot run, the full suite runs instead, and the log says so.
+    faster command of your own. Empty or `off` uses the full `test_cmd`. When the quick command cannot run, the full suite runs instead, and the log says so. The Foundry's own repository caps a `vitest run --changed` at 150 test files, the closest to the change (`SCF_QUICK_CAP=0` turns that off).
     Before the merge with `develop` (`test_develop` not yet run in the run), a full test run that an
     agent starts itself is swapped for the quick command too (see **Tests an agent starts itself**
     below).

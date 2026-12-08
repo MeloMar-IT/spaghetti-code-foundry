@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- The Foundry's own quick tests (`vitest run --changed`) run at most 150 test files, the ones closest to the change. A change to a central file selected most of the suite, which runs anyway on the merge into `develop`.
 - When the server's memory climbs by 750 MB or more, its log says which parts of the code asked for the memory (function names, files and sizes only).
 - Tests: the full pipeline tests get 180 seconds instead of 60, so a busy machine no longer fails a run before it starts.
 - Bug stories take at most a third of the runs at the same time while other stories wait (`bug_slots_percent`, default 33; at least one bug; 100 is no limit). With nothing else waiting they use the free slots. The fix of a red base branch is not held, and bug stories no longer use up a watcher's stories per check.
