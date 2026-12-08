@@ -12,11 +12,13 @@ const report = (file: string, status = "passed") => ({
 });
 
 /** A fake git, gh, npm and npx: records every call and answers from `o`. */
-function fake(o: { dirty?: string; workflow?: string; push?: number; conclusion?: string; reports?: object[]; status?: string; local?: number } = {}) {
+function fake(o: { dirty?: string; workflow?: string; push?: number; conclusion?: string; reports?: object[]; status?: string; local?: number; lose?: { call: string; times: number } } = {}) {
   const calls: string[] = [];
+  let lost = 0;
   const run = vi.fn((command: string, args: string[]) => {
     calls.push(`${command} ${args.join(" ")}`);
     const ok = (stdout = "") => ({ status: 0, stdout, stderr: "" });
+    if (o.lose && calls.at(-1)!.startsWith(o.lose.call) && lost++ < o.lose.times) return { status: 1, stdout: "", stderr: "connection reset" };
     if (command === "npm" || command === "npx") return { status: o.local ?? 0, stdout: "", stderr: "" };
     if (command === "git") {
       if (args[0] === "status") return ok(o.dirty);
@@ -77,6 +79,21 @@ describe("scripts/github-tests.mjs", () => {
     const f = fake(o);
     expect(await f.go()).toBe(0);
     expect(f.here()).toEqual(["npm test"]);
+  });
+
+  it.each(["git push --quiet origin abc", "gh run list", "gh run download"])("tries `%s` again after a lost connection", async (call) => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const f = fake({ lose: { call, times: 3 } });
+    expect(await f.go()).toBe(0);
+    expect(f.here()).toEqual([`npx vitest run ${MAC_TESTS.join(" ")}`]);
+  });
+
+  it.each(["gh run list", "gh run download"])("gives up on `%s` when it keeps failing, and removes the branch", async (call) => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const f = fake({ lose: { call, times: 100 } });
+    await f.go();
+    expect(f.here()).toEqual(["npm test"]);
+    expect(f.calls).toContain("git push --quiet origin --delete ci/abcdef012345-0");
   });
 
   it("sends nothing when it is turned off", async () => {
