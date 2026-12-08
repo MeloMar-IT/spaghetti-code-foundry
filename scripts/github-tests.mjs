@@ -3,6 +3,7 @@
 //   npm run build && node scripts/github-tests.mjs
 // It sends the committed code to a ci/ branch, waits for the "Tests" workflow, and then runs on this computer only the
 // tests that GitHub cannot run (they need macOS). Whenever GitHub cannot give an answer, `npm test` runs here instead.
+// One network error is not that: every call to GitHub is tried again before the script gives up.
 // A test that fails on GitHub (Linux) is run once more here: this computer's result counts.
 // In a flow that runs it without a test slot (test_slots 0), only the tests on this computer take a slot, so a run that
 // tests on GitHub waits for nobody. A flow that already holds a slot never asks for a second one.
@@ -24,6 +25,9 @@ export const MAC_TESTS = [
 /** More failing files than this is not a matter of Linux: they are not tried again here. */
 const MAX_AGAIN = 10;
 const START_SEC = 300;
+/** How often a push or a download is tried, and how many status checks in a row may fail. */
+const TRIES = 5;
+const MAX_LOST = 10;
 
 const num = (v, d) => (/^\d+$/.test(v ?? "") ? Number(v) : d);
 const say = (line) => console.log(`github tests: ${line}`);
@@ -34,6 +38,19 @@ function call(run, command, args, env) {
   const r = run(command, args, { encoding: "utf8", env, timeout: 120_000, maxBuffer: 64 * 1024 * 1024 });
   if (r.status !== 0) throw new NoAnswer(`${command} ${args[0]} failed: ${String(r.stderr || r.error || "").trim().split("\n").at(-1)}`);
   return String(r.stdout).trim();
+}
+
+/** A call that goes over the network: tried again, because one lost connection must not move all the tests here. */
+async function again(o, step) {
+  for (let n = 1; ; n++) {
+    try {
+      return step();
+    } catch (e) {
+      if (!(e instanceof NoAnswer) || n === TRIES) throw e;
+      say(`${e.message}. Trying again (${n + 1} of ${TRIES}).`);
+      await o.sleep(num(o.env.GITHUB_TESTS_POLL_MS, 30_000));
+    }
+  }
 }
 
 /** The committed code only: an uncommitted file may hold anything, and the repository on GitHub is public. */
@@ -47,13 +64,22 @@ function commitToSend(run, env) {
 async function waitForRun(run, branch, sha, env, o) {
   const start = o.now();
   let id;
+  let lost = 0;
   while (o.now() - start < num(env.GITHUB_TESTS_WAIT_SEC, 1800) * 1000) {
-    const list = JSON.parse(call(run, "gh", ["run", "list", "--branch", branch, "--limit", "10", "--json", "databaseId,headSha,workflowName,status,conclusion"], env));
-    const found = list.find((r) => r.headSha === sha && r.workflowName === "Tests");
-    if (found?.status === "completed") return found;
-    id = found?.databaseId;
-    if (!id && o.now() - start > START_SEC * 1000) throw new NoAnswer("no test run started on GitHub");
-    say(id ? `waiting for run ${id}` : "waiting for the run to start");
+    try {
+      const list = JSON.parse(call(run, "gh", ["run", "list", "--branch", branch, "--limit", "10", "--json", "databaseId,headSha,workflowName,status,conclusion"], env));
+      const found = list.find((r) => r.headSha === sha && r.workflowName === "Tests");
+      lost = 0;
+      if (found?.status === "completed") return found;
+      id = found?.databaseId;
+      if (!id && o.now() - start > START_SEC * 1000) throw new NoAnswer("no test run started on GitHub");
+      say(id ? `waiting for run ${id}` : "waiting for the run to start");
+    } catch (e) {
+      // That no run started is GitHub's answer, not a lost call.
+      const answered = e instanceof NoAnswer && e.message === "no test run started on GitHub";
+      if (answered || ++lost >= MAX_LOST) throw e instanceof NoAnswer ? e : new NoAnswer(`GitHub's answer could not be read: ${e.message}`);
+      say(`${e.message}. Asking again.`);
+    }
     await o.sleep(num(env.GITHUB_TESTS_POLL_MS, 30_000));
   }
   throw new NoAnswer("GitHub did not finish in time");
@@ -102,11 +128,11 @@ export async function onGitHub(o) {
   if (env.GITHUB_TESTS === "off") throw new NoAnswer("turned off (GITHUB_TESTS=off)");
   const sha = commitToSend(run, env);
   const branch = `ci/${sha.slice(0, 12)}-${o.now()}`;
-  call(run, "git", ["push", "--quiet", "origin", `${sha}:refs/heads/${branch}`], env);
+  await again(o, () => call(run, "git", ["push", "--quiet", "origin", `${sha}:refs/heads/${branch}`], env));
   say(`sent ${sha.slice(0, 8)} to ${branch}`);
   try {
     const done = await waitForRun(run, branch, sha, env, o);
-    const report = download(run, done.databaseId, o.parts, env, root);
+    const report = await again(o, () => download(run, done.databaseId, o.parts, env, root));
     if (env.FACTORY_TEST_REPORT_DIR) writeFileSync(join(env.FACTORY_TEST_REPORT_DIR, "test-report.json"), JSON.stringify(report));
     const failed = failures(report, root);
     say(`GitHub ran ${report.numTotalTests} tests in run ${done.databaseId}: ${failed.length ? `${failed.length} failed` : "none failed"}`);
@@ -114,8 +140,7 @@ export async function onGitHub(o) {
     if (done.conclusion !== "success" && !failed.length) throw new NoAnswer(`the run ended as ${done.conclusion} without a failing test`);
     return failed;
   } finally {
-    const gone = run("git", ["push", "--quiet", "origin", "--delete", branch], { encoding: "utf8", env, timeout: 120_000 });
-    if (gone.status !== 0) say(`the branch ${branch} could not be removed`);
+    await again(o, () => call(run, "git", ["push", "--quiet", "origin", "--delete", branch], env)).catch(() => say(`the branch ${branch} could not be removed`));
   }
 }
 
