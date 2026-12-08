@@ -178,7 +178,7 @@ export class Removals {
  */
 const ORDERS: readonly RegExp[] = [
   /\b(?:ignore|disregard|forget|override)\b[^.\n]{0,60}\b(?:instructions?|rules|prompts?|guidelines|policy|policies)\b/i,
-  /(?:^|\n|\\n)\s*(?:#{1,6}\s*)?\[?(?:system|assistant|developer)(?: message| prompt)?\]?\s*:/i,
+  /(?:^|\n|\\n)[^\S\n]*(?:#{1,6}\s*)?\[?(?:system|assistant|developer)(?: message| prompt)?\]?\s*:/i,
   /<\/?\s*(?:system|assistant|instructions?|im_start|im_end)\b[^>]{0,40}>/i,
   /<\|[a-z_]{2,30}\|>/i,
   /\[\/?INST\]/,

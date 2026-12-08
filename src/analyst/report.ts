@@ -1,6 +1,7 @@
 import { MIN_VISITS, type Advice, type Verdict } from "./advise.js";
 import type { Collected } from "./collect.js";
 import { modelOf, trusted, type Reference } from "./reference.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 const HEAD: Record<Verdict, string> = {
   raise: "Try a higher level",
@@ -16,7 +17,7 @@ const day = (iso: string) => iso.slice(0, 10);
 const modelName = (agent: string) => (agent.split(":").length >= 3 ? modelOf(agent) : `${agent.split(":")[0]} (its own default)`);
 const pct = (n: number, of: number) => (of ? `${Math.round((100 * n) / of)}%` : "–");
 /** Text from outside (a model's answer, a flow file) on one line and safe in a table cell. */
-const cell = (s: string) => s.replace(/\s*[\r\n]+\s*/g, " ").replace(/\|/g, "\\|");
+const cell = (s: string) => s.replace(/\s+/g, (run) => (/[\r\n]/.test(run) ? " " : run)).replace(/\|/g, "\\|");
 /** Only a plain web address is printed as a source. */
 const isUrl = (s: string) => /^https?:\/\/\S+$/.test(s);
 
@@ -31,7 +32,7 @@ export function report(c: Collected, advice: Advice[], ref: Reference, note = ""
     out.push(`## ${HEAD[verdict]}`, "");
     for (const a of rows) {
       const on = `${modelName(a.agent)}${a.effort ? `, effort ${a.effort}` : ""}`;
-      out.push(`- **${a.flow} / ${a.step}** (${on}; ${(a.share * 100).toFixed(1)}% of all tokens)${a.to ? ` → **${a.to}**` : ""}. ${a.why.replace(/\s*[\r\n]+\s*/g, " ")}`);
+      out.push(`- **${a.flow} / ${a.step}** (${on}; ${(a.share * 100).toFixed(1)}% of all tokens)${a.to ? ` → **${a.to}**` : ""}. ${a.why.replace(/\s+/g, (run) => (/[\r\n]/.test(run) ? " " : run))}`);
     }
     out.push("");
   }
@@ -49,11 +50,11 @@ export function report(c: Collected, advice: Advice[], ref: Reference, note = ""
   if (!ref.figures.length) out.push(`None yet${note ? ` (${note})` : ""}. The advice above rests on your own runs only.`, "");
   else {
     out.push(`Checked ${day(ref.checkedAt)}${note ? ` (${note})` : ""}. Independent measurements are used when they exist. Makers' own figures and unattributed ones are lowered by a tenth and never outweigh your own runs.`, "", "| Model | Agentic coding | Test | Based on | Makers' figure above independent |", "|---|---|---|---|---|");
-    for (const model of [...new Set(ref.figures.map((f) => f.model))].sort()) {
+    for (const model of [...new Set(ref.figures.map((f) => f.model))].sort(compareCodeUnits)) {
       const t = trusted(ref, model, "agentic-coding");
       if (t) out.push(`| ${cell(model)} | ${t.value.toFixed(0)} | ${cell(t.test) || "–"} | ${t.basis === "independent" ? "independent runs" : "makers' figures, lowered"} (${t.figures}) | ${t.gap !== undefined ? `${(t.gap * 100).toFixed(0)}%` : "–"} |`);
     }
-    out.push("", "Sources:", ...[...new Set(ref.figures.map((f) => f.source.trim()).filter(isUrl))].sort().map((u) => `- ${cell(u)}`), "");
+    out.push("", "Sources:", ...[...new Set(ref.figures.map((f) => f.source.trim()).filter(isUrl))].sort(compareCodeUnits).map((u) => `- ${cell(u)}`), "");
   }
   return out.join("\n");
 }

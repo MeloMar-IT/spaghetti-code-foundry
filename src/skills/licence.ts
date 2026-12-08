@@ -243,7 +243,7 @@ const KNOWN = new Map(Object.keys(LICENCE_POLICY).map((id) => [id.toLowerCase(),
 function declaredProblem(declared: string, fileIds: ReadonlySet<string>, applicable: readonly LicenceEvidenceFile[]): { status: LicenceStatus; text: string } | undefined {
   const norm = " " + normalizeLicenceText(declared) + " ";
   if (REJECT_MARKERS.some((m) => norm.includes(" " + m + " "))) return { status: "rejected", text: "SKILL.md declares a source-available licence" };
-  const parts = declared.split(/\s+(?:and|or)\s+/i).map((p) => p.replace(/^\(+|\)+$/g, "").trim().toLowerCase());
+  const parts = declared.split(/(?<!\s)\s+(?:and|or)\s+/i).map((p) => p.replace(/^\(+|(?<!\))\)+$/g, "").trim().toLowerCase());
   if (parts.every((p) => KNOWN.has(p))) {
     const wrong = parts.map((p) => KNOWN.get(p)!).find((id) => !fileIds.has(id));
     return wrong ? { status: "ambiguous", text: `SKILL.md names ${wrong}, the licence files do not` } : undefined;

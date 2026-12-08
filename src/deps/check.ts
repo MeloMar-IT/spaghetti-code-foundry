@@ -55,8 +55,8 @@ interface Version { nums: [number, number, number]; pre: string[]; suffix: strin
 const PLAIN_TAG = /^(jre|android|final|release|ga|sp\d*)$/i;
 
 export function parseVersion(v: string): Version | undefined {
-  const s = String(v ?? "").trim().replace(/^[v=]+/, "").replace(/\+.*$/, "");
-  const m = /^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(.*)$/.exec(s);
+  const s = String(v ?? "").trim().replace(/^[v=]+/, "").replace(/\+.*/, "");
+  const m = /^(\d+)(?!\d)(?:\.(\d+)(?!\d))?(?:\.(\d+)(?!\d))?(?:-([0-9A-Za-z.-]+)(?![0-9A-Za-z.-]))?(.*)$/.exec(s);
   if (!m) return undefined;
   const tag = m[4] ?? "";
   const plain = tag !== "" && PLAIN_TAG.test(tag);
@@ -252,7 +252,7 @@ export function parseNpmAuditAll(text: string): AuditAll {
   for (const { entry, via, fix } of indirect) {
     const hits = direct.filter((a) => a.package === via);
     if (hits.length === 0) continue;
-    const worst = hits.reduce((a, b) => (rank[b.severity] > rank[a.severity] ? b : a));
+    const worst = hits.reduce((a, b) => (rank[b.severity] > rank[a.severity] ? b : a), hits[0]!);
     const key = `${entry}\u0000via ${via}`;
     if (found.has(key)) continue;
     found.set(key, { package: entry, severity: worst.severity, title: line(`depends on ${via}: ${worst.title}`), url: worst.url, fix: fix || hits.some((h) => h.fix) });

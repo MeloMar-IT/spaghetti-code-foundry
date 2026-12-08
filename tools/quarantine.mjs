@@ -34,7 +34,7 @@ const JAVA_CLASS = /^(?:[\w$]+\.)*[A-Z][\w$]*$/;
 /** One test, however the report or the log writes it. */
 export function testKey(target, test) {
   const file = JAVA_CLASS.test(target) ? target.split(".").at(-1) : target;
-  let name = String(test).replace(/\s+[>›]\s+/g, " ").replace(/\(\)$/, "").trim();
+  let name = String(test).replace(/(?<!\s)\s+[>›]\s+/g, " ").replace(/\(\)$/, "").trim();
   if (file.endsWith(".py")) name = name.split("::").at(-1);
   return `${file}\t${name}`;
 }
@@ -162,9 +162,9 @@ export function cutShort(log, cmd, { packageJson = "", gradleSettings = "" } = {
   if (/^test-silence: /m.test(log)) return "the tests were stopped for silence";
   if (/^test-slot: (?:stopped after |.*— not running)/m.test(log)) return "a part of the tests was stopped or did not run";
   if (/^test lanes: the large lane did not run/m.test(log)) return "the large tests did not run";
-  if (/^\[(?:INFO|ERROR)\].*\.{2,}\s*SKIPPED\s*$/m.test(log)) return "Maven skipped modules";
+  if (/^\[(?:INFO|ERROR)\].*\.\.\s*SKIPPED\s*$/m.test(log)) return "Maven skipped modules";
   if (/(?:^|\s)(?:--bail|--maxfail|--exitfirst|--failfast|-failfast|-x)(?=[\s=]|$)/.test(`${cmd}\n${packageJson}`)) return "the test command stops at the first failure";
-  if (/(?:^|[\s/])gradlew?(?:\s|$)/.test(cmd) && !/--continue\b/.test(cmd) && /^\s*include\b/m.test(gradleSettings)) return "Gradle may stop before other projects ran (add --continue to the test command)";
+  if (/(?:^|[\s/])gradlew?(?:\s|$)/.test(cmd) && !/--continue\b/.test(cmd) && /^[^\S\r\n\u2028\u2029]*include\b/m.test(gradleSettings)) return "Gradle may stop before other projects ran (add --continue to the test command)";
   return "";
 }
 

@@ -203,7 +203,7 @@ async function keepGithub(o: { s: Session; did: string; mine: IssueVersion; keep
   const changed = changeOf(s, did, before, o.mine);
   if (!changed) return answer(s.state);
   if (changed.seen !== keep.seen) throw asked(changed);
-  const updated = typeof before.updated_at === "string" ? Date.parse(before.updated_at) : NaN;
+  const updated = typeof before.updated_at === "string" ? Date.parse(before.updated_at) : Number.NaN;
   if (!Number.isFinite(updated)) throw new HttpError(502, "GitHub did not say when the issue was last changed; try again");
   refreshSource(o.actor, s.id, { ...changed.github, updatedAt: new Date(updated).toISOString() });
   return answer(getSession(s.id)?.state ?? s.state);

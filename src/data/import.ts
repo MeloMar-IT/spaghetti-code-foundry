@@ -122,11 +122,17 @@ const readProblem = (e: unknown) =>
  */
 async function checkVersion(file: string, passphrase: string | undefined, installed: string): Promise<void> {
   let raw: unknown;
+  const members = membersOf(file, passphrase, { keep: (x) => x.path === MANIFEST_NAME, keepBytes: KEEP_BYTES });
   try {
-    for await (const m of membersOf(file, passphrase, { keep: (x) => x.path === MANIFEST_NAME, keepBytes: KEEP_BYTES })) {
-      if (m.path !== MANIFEST_NAME) throw new ImportError("this is not a bundle: manifest.json is not first");
-      raw = JSON.parse(m.content!.toString("utf8"));
-      break;
+    // only the first member is read; return() closes the bundle again
+    try {
+      const first = await members.next();
+      if (!first.done) {
+        if (first.value.path !== MANIFEST_NAME) throw new ImportError("this is not a bundle: manifest.json is not first");
+        raw = JSON.parse(first.value.content!.toString("utf8"));
+      }
+    } finally {
+      await members.return(undefined);
     }
   } catch (e) {
     if (e instanceof SyntaxError) throw new ImportError("manifest.json is not valid JSON");
@@ -219,7 +225,7 @@ function writeFile(root: string, path: string, bytes: Buffer | undefined, mode: 
   return fd;
 }
 
-const stampOf = (now: number) => new Date(now).toISOString().replace(/[-:]/g, "").replace(/\..*$/, "Z");
+const stampOf = (now: number) => new Date(now).toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
 
 export async function importBundle(o: ImportOptions): Promise<ImportPlan> {
   const home = resolve(o.home);

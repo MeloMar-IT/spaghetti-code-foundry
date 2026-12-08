@@ -5,6 +5,7 @@ import type { FindingInput } from "./findings.js";
 import { recordRepair, rerunDetectorsRepair, subjectHash } from "./repair-log.js";
 import { readRepairSubjects, repairFailed } from "./repair-state.js";
 import { readyWork } from "./work-detectors.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 // The monitor checks itself: three measures should always move. When one stands still for its limit and no detector that
 // covers it reports anything, the monitor is blind and says so. The measuring is plain data in, findings out; only
@@ -79,8 +80,8 @@ export function stoppedMeasures(input: DetectorInput, o: BlindOptions): StoppedM
       if (t - since >= limit) stale.push({ id: cfg.id, since, limit });
     }
     if (stale.length) {
-      const worst = stale.reduce((a, b) => (b.since < a.since ? b : a));
-      out.push({ measure: "watcher-checks", since: iso(worst.since), minutes: Math.round((t - worst.since) / MIN), limitMinutes: Math.round(worst.limit / MIN), watchers: stale.map((s) => s.id).sort() });
+      const worst = stale.reduce((a, b) => (b.since < a.since ? b : a), stale[0]!);
+      out.push({ measure: "watcher-checks", since: iso(worst.since), minutes: Math.round((t - worst.since) / MIN), limitMinutes: Math.round(worst.limit / MIN), watchers: stale.map((s) => s.id).sort(compareCodeUnits) });
     }
   }
   // log lines: the newest line as seen when the check started

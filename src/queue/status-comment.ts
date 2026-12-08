@@ -41,7 +41,7 @@ function whereText(n: NextStep, issueUrl: string, appUrl?: string): string {
 export function statusBody(next: NextStep, issueUrl: string, appUrl?: string, note?: string, install?: string): string {
   let detail = plain(next.text);
   if (!needsYou(next)) {
-    const prefix = `${next.why.replace(/[.!?]+$/, "")} — `;
+    const prefix = `${next.why.replace(/(?<![.!?])[.!?]+$/, "")} — `;
     detail = upperFirst(plain(next.text.startsWith(prefix) ? next.text.slice(prefix.length) : next.text));
   }
   return [

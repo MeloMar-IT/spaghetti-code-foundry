@@ -22,6 +22,31 @@ afterEach(() => {
 });
 
 const id = () => randomUUID();
+
+// the lock cannot be removed from a folder that cannot be written (root can write anyway)
+describe.skipIf(process.getuid?.() === 0)("a lock that cannot be released", () => {
+  const stuck = <T>(fn: () => T): unknown => {
+    try {
+      return withAuthLock(() => {
+        chmodSync(home, 0o500);
+        return fn();
+      });
+    } catch (e) {
+      return e;
+    } finally {
+      chmodSync(home, 0o700);
+    }
+  };
+
+  it("is reported when the work went well", () => {
+    expect(stuck(() => 1)).toMatchObject({ kind: "cannot-write", message: expect.stringContaining("cannot be unlocked") });
+  });
+
+  it("does not hide the error of the work", () => {
+    const own = new Error("the work failed");
+    expect(stuck(() => { throw own; })).toBe(own);
+  });
+});
 const lines = () => readFileSync(auditPath(), "utf8").split("\n").filter(Boolean);
 const mode = (p: string) => statSync(p).mode & 0o777;
 const add = (by: string, event: AuditEvent) =>

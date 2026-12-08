@@ -23,6 +23,7 @@ import { HttpError } from "./http.js";
 import { authorize, findRule } from "./permissions.js";
 import type { ApiContext } from "./server.js";
 import { ownsWatcher } from "./turn-actions.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 /**
  * The actions of Ask Foundry about a story (a repository and an issue number): the counterpart of `help-actions.ts`,
@@ -177,7 +178,7 @@ export function storyNames(action: StoryAction, cfg: WatcherConfig): StoryNames 
 }
 
 export function storyVersion(cfg: WatcherConfig, f: StoryFacts): string {
-  const v = [cfg.id, cfg.label, labelNames(cfg), f.state, f.labels.map((l) => l.toLowerCase()).sort(), f.epic, f.pull];
+  const v = [cfg.id, cfg.label, labelNames(cfg), f.state, f.labels.map((l) => l.toLowerCase()).sort(compareCodeUnits), f.epic, f.pull];
   return createHash("sha256").update(JSON.stringify(v)).digest("hex");
 }
 

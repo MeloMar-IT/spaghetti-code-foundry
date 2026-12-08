@@ -9,9 +9,10 @@ describe("test wait loops end by themselves", () => {
   it("ends when the file appears, and at once when its folder is gone", () => {
     const dir = mkdtempSync(join(tmpdir(), "factory-gate-"));
     writeFileSync(join(dir, "go"), "");
-    execFileSync("sh", ["-c", waitForFile(dir, "go")], { timeout: 5_000 });
+    const wait = () => execFileSync("sh", ["-c", waitForFile(dir, "go")], { timeout: 5_000 });
+    expect(wait).not.toThrow();
     rmSync(dir, { recursive: true, force: true });
-    execFileSync("sh", ["-c", waitForFile(dir, "go")], { timeout: 5_000 });
+    expect(wait).not.toThrow();
   });
 
   it("no test waits for a file in a loop without an end", () => {

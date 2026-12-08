@@ -37,6 +37,14 @@ const attr = (s, name) => {
   return m ? unxml(m[1] ?? m[2] ?? "") : undefined;
 };
 
+/** A test name without the ` - message` pytest puts after it. The name has at least one character. */
+function withoutMessage(text) {
+  const dash = /(?<!\s)\s+-\s/g;
+  dash.lastIndex = 1;
+  const found = dash.exec(text);
+  return found ? text.slice(0, found.index) : text;
+}
+
 function dedupe(list) {
   const seen = new Set();
   return list.filter((x) => {
@@ -61,7 +69,7 @@ export function targetsFromLog(text) {
     } else if (/^ok\s+\S+/.test(line)) goTests = [];
     else if ((m = /^\s*--- FAIL:\s+(\S+)/.exec(line))) goTests.push(m[1]);
     else if ((m = JS_FAIL.exec(line))) out.push({ target: m[1], test: m[2] ?? "" });
-    else if ((m = /^FAILED\s+([^\s:]+\.py)::(.+?)(?:\s+-\s+.*)?$/.exec(line))) out.push({ target: m[1], test: m[2] });
+    else if ((m = /^FAILED\s+([^\s:]+\.py)::([^]+)$/.exec(line))) out.push({ target: m[1], test: withoutMessage(m[2]) });
     else if ((m = /^((?:[\w$]+\.)*[A-Z][\w$]*)\s>\s(.+?)\sFAILED$/.exec(line))) out.push({ target: m[1], test: m[2] });
     else if ((m = /^\[ERROR\]\s+((?:[\w$]+\.)*[A-Z][\w$]*)\.([\w$]+)(?=[\s:([]|$)/.exec(line)) && m[2] !== "java") out.push({ target: m[1], test: m[2] });
   }

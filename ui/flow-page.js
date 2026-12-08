@@ -1,5 +1,5 @@
 import YAML from "/vendor/yaml/index.js";
-import { confirmDialog, debounce, h, modal, mount, toast } from "./dom.js";
+import { confirmDialog, debounce, h, modal, mount, showUnexpected, toast } from "./dom.js";
 import { cleanFlow, editable, renderEditor } from "./editor.js";
 import { editorState, overviewStartsOpen, overviewStoreFor } from "./flow-state.js";
 import { renderHeader, renderNavigator } from "./flow-shell.js";
@@ -224,7 +224,7 @@ export function createFlowPage({ main, sidebar, state, api, onNavigate, storage 
     drawPromotion();
     drawBody();
     drawGraph();
-    validate();
+    validate().catch(showUnexpected);
   }
 
   /** Reads the choice of the current width (wide or narrow) when the width changed since the last time. */
@@ -304,7 +304,7 @@ export function createFlowPage({ main, sidebar, state, api, onNavigate, storage 
       mount(ui.body, h("textarea", { class: "yaml-editor", spellcheck: "false", "aria-label": "Flow YAML", value: c.yaml, ...edit }));
       return;
     }
-    const lostComments = /^\s*#/m.test(c.yaml);
+    const lostComments = /^[^\S\r\n\u2028\u2029]*#/m.test(c.yaml);
     mount(ui.body,
       lostComments && !ro ? h("p", { class: "muted mt-0" }, "Note: visual edits rewrite the YAML and drop its comments.") : null,
       renderEditor(c.obj, {

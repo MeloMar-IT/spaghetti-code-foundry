@@ -63,7 +63,7 @@ export interface Health {
   package?: string;
 }
 
-const PACKAGE_VERSION = /^\d+\.\d+\.\d+[0-9A-Za-z.+-]*$/;
+const PACKAGE_VERSION = /^\d+\.\d+\.\d+(?!\d)[0-9A-Za-z.+-]*$/;
 let packageCache: { value: string | undefined } | undefined;
 
 /** The version in the Foundry's own package.json, read once. Undefined when the file cannot be read or the version has an odd shape. */

@@ -316,7 +316,7 @@ describe("an audit log that cannot be opened", () => {
   it("does not matter without `by`", async () => {
     mkdirSync(auditPath());
     const r = await createUserWithLink(newcomer());
-    await newPasswordLink(r.user.id);
+    await expect(newPasswordLink(r.user.id)).resolves.toBeDefined();
   });
 });
 

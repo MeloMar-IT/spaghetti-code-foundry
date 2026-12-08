@@ -153,6 +153,8 @@ describe("context bundle: addresses and revisions", () => {
   it("refuses to build an address that leaves the repository or is not a number or an id", () => {
     for (const path of ["/etc/passwd", "../other/a.ts", "a/../b", "a//b", "./a", "C:/a", "a\\b", "", "a\nb", "a/\ud800"]) expect(() => repositoryFileUri(path), JSON.stringify(path)).toThrow(/inside the repository/);
     for (const n of [0, -1, 1.5, Number.NaN, 2 ** 60]) expect(() => issueUri(n), String(n)).toThrow(/whole number/);
+    expect(issueUri(Number.MAX_SAFE_INTEGER)).toBe(`issue:${Number.MAX_SAFE_INTEGER}`);
+    expect(() => issueUri(Number.MAX_SAFE_INTEGER + 1)).toThrow(/whole number/);
     expect(() => issueCommentUri(1, 0)).toThrow(/comment id/);
     expect(() => refinementUri("../x")).toThrow(/UUID/);
     expect(() => refinementUri(SESSION.toUpperCase())).toThrow(/UUID/);

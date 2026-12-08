@@ -44,11 +44,11 @@ export function oldWordsIn(text) {
   if (/\bGitHub\b/.test(t)) t = t.replace(/\bissues?\b/gi, " ");
   t = t.replace(/\bissues?(?=\s+#)/gi, " ").replace(/\bissues?\s+number\b/gi, " ").replace(/\bissues? and pull requests?\b/gi, " ");
   const kept = t.split(/\s+/).filter((raw) => {
-    const tok = raw.replace(/^[("'“‘]+/, "").replace(/[)"'”’.,;:!?…]+$/, "");
+    const tok = raw.replace(/^[("'“‘]+/, "").replace(/(?<![)"'”’.,;:!?…])[)"'”’.,;:!?…]+$/, "");
     if (tok.startsWith("http") || tok === "{}") return false;
     if (/^issue-gitflow$/.test(tok) || /^\.?[\w-]*\/?\.scf\/stories\/?$/.test(tok)) return false;
     if (/[_#=]/.test(tok)) return false;
-    if (/^\.?\w+[\w-]*\.(json|md|ya?ml|js)$/.test(tok) || tok.startsWith(".scf/")) return false;
+    if (/^\.?\w[\w-]*\.(json|md|ya?ml|js)$/.test(tok) || tok.startsWith(".scf/")) return false;
     // A slash joins words in a path or an API route (a/b/c), not in a label such as "story/issue".
     return !(tok.includes("/") && /^[\w.-]*\/[\w./-]+$/.test(tok) && !/^(stor(y|ies)|issues?)\/(stor(y|ies)|issues?)$/i.test(tok));
   });

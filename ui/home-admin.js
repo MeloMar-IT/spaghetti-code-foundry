@@ -2,7 +2,7 @@ import { api } from "./api.js";
 import { backupModel, backupView } from "./backup-block.js";
 import { ciModel, ciView } from "./ci-block.js";
 import { clarityCard } from "./dashboard.js";
-import { h, mount } from "./dom.js";
+import { h, mount, showUnexpected } from "./dom.js";
 import { withActive } from "./home.js";
 import { keepScroll, liveStates, poller } from "./live.js";
 import { mountSharingAsk } from "./metrics-sharing.js";
@@ -227,7 +227,7 @@ export async function renderAdminHome(main, { a = api, since = null } = {}) {
         versionFailed = !answer.ok;
         keepScroll(box, drawVersion);
       }).catch((e) => console.error(e));
-      loadCi();
+      loadCi().catch(showUnexpected);
       const [runs, queue, hl] = await Promise.all([a.runs(), a.queue(), asked]);
       return { runs: await withActive(a, runs, queue), pending: queue?.pending, health: hl };
     },

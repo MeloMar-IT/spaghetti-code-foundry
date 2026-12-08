@@ -14,7 +14,7 @@ export function closedNotPlanned(reason: string | null | undefined): boolean {
   return /^not[\s_]?planned$/i.test(String(reason ?? "").trim());
 }
 
-const HEADER = /^[ \t]*(?:#{1,6}[ \t]*|\*\*)?(?:depends[ \t]+on|blocked[ \t]+by)\b[*:\s]*(.*)$/im;
+const HEADER = /^[ \t]*(?:#{1,6}[ \t]*|\*\*)?(?:depends[ \t]+on|blocked[ \t]+by)\b[*:\s]*(?![*:\s])(.*)$/im;
 
 /** The text of the "Depends on" line or section (up to the next heading), or "". Exactly the piece of the body that dependencyRange names. */
 export function dependencyText(body: string): string {
@@ -90,7 +90,7 @@ export function dependencyRange(body: string): { start: number; end: number } | 
 }
 
 const norm =(s: string) =>
-  s.toLowerCase().replace(/\([^)]*\)/g, " ").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  s.toLowerCase().replace(/\([^)]*(\))?/g, (m, closed?: string) => (closed ? " " : m)).replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 
 /** The normalised titles of a list, as dependencies() uses them. A snapshot: build a new one when the list changes. */
 export type TitleIndex = readonly { n: number; t: string }[];

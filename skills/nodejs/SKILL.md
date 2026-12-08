@@ -33,7 +33,7 @@ metadata:
 
 ## Event loop and blocking work
 
-- Do not block the event loop on a request or message path: no `*Sync` calls from `fs`, `child_process`, `crypto` or `zlib` there, no long loop over large input, no `JSON.parse` or `JSON.stringify` of unbounded data, no regular expression that can backtrack badly on user input. Synchronous calls are fine at start-up and in command-line tools.
+- Do not block the event loop on a request or message path: no `*Sync` calls from `fs`, `child_process`, `crypto` or `zlib` there, no long loop over large input, no `JSON.parse` or `JSON.stringify` of unbounded data, no regular expression that can backtrack badly on user input (nested quantifiers, or neighbouring quantifiers that match the same characters). Synchronous calls are fine at start-up and in command-line tools.
 - Move heavy CPU work to `worker_threads` or a child process, or do it in chunks, in the way the repository already does.
 - Bound concurrency. Do not start one promise per item of an unbounded list with `Promise.all`; use a fixed pool or the queue the project has.
 - Do not start a child process with a shell string built from input. Use `execFile` or `spawn` with an argument array, and handle its `error` and `close` events and its exit code.

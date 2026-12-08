@@ -403,8 +403,8 @@ export interface ArchitectRequest {
  * lock, so one of them works and the others wait in the queue in the order they were asked. Returns the run id and whether it
  * was a resume.
  */
-export function askArchitect(deps: ArchitectDeps, actor: Actor, id: string, ask: ArchitectRequest = { kind: "brief" }): { runId: string; resumed: boolean } {
-  const kind = ask.kind;
+export function askArchitect(deps: ArchitectDeps, actor: Actor, id: string, ask: Partial<ArchitectRequest> = {}): { runId: string; resumed: boolean } {
+  const { kind = "brief" } = ask;
   const found = getSession(id);
   if (!found) throw new RefinementError("not-found", "no such refinement session");
   if (found.owner !== actor.id) throw actor.admin ? new RefinementError("not-owner", "only the owner can ask the architect") : new RefinementError("not-found", "no such refinement session");

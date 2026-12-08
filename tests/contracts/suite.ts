@@ -27,7 +27,7 @@ export function defineContractSuite(tool: string): void {
     const real = side === "real" ? realTool(tool) : undefined;
     if (real && "skip" in real) {
       console.warn(real.skip);
-      it.skip(real.skip, () => {});
+      it.skip(real.skip); // no body: the line only shows why in the report
       return;
     }
     for (const c of tc.cases) {

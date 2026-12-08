@@ -31,14 +31,14 @@ export const RISKY_WEIGHTS = { term: 20, path: 30 } as const;
 
 export interface RiskySignal { name: string; score: number; confidence: string; count: number; path: string }
 
-const PATH_TOKEN = /[A-Za-z0-9_.@-]*(?:\/[A-Za-z0-9_.@-]+)+\/?/g;
+const PATH_TOKEN = /(?<![A-Za-z0-9_.@-])[A-Za-z0-9_.@-]*(?:\/[A-Za-z0-9_.@-]+)+\/?/g;
 const MAX_TOKENS = 200;
 const MAX_TOKEN_CHARS = 200;
 
 /** The risky folder or file names in one path: lower-case, without the file extension. */
 function riskySegments(path: string): string[] {
   const parts = path.toLowerCase().split("/").filter(Boolean);
-  return parts.map((p) => p.replace(/\.+$/, "").replace(/\.[a-z0-9]+$/, "")).filter((p) => RISKY_SEGMENTS.has(p));
+  return parts.map((p) => p.replace(/(?<!\.)\.+$/, "").replace(/\.[a-z0-9]+$/, "")).filter((p) => RISKY_SEGMENTS.has(p));
 }
 
 /** `[]`, or one signal named by the reliability capability. `modules` are repository folders or files the work touches. */

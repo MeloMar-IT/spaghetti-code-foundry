@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { h, markInvalid, mount, table } from "./dom.js";
+import { h, markInvalid, mount, showUnexpected, table } from "./dom.js";
 import { statusPill } from "./icons.js";
 import { entityLink, pageHeader, statusSummary } from "./kit/product.js";
 import { emptyState, errorState, explainError, loadingState } from "./states.js";
@@ -202,7 +202,7 @@ export function renderAudit(main) {
     mount(user,h("option", { value: "" }, "All users"), userOptions(users).map((o) => h("option", { value: o.value }, o.label)));
     await load();
   };
-  start();
+  start().catch(showUnexpected);
 
   return () => {
     generation++;

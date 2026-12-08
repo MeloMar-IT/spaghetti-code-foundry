@@ -205,10 +205,14 @@ describe("the chain", () => {
     await flush();
     expect("disabled" in buttons(box, "Test Claude")[0]!.attrs).toBe(true);
     expect("disabled" in buttons(box, "Sign in to Claude")[0]!.attrs).toBe(true);
+    const doc = (globalThis as unknown as { document: { activeElement: FakeElement | null } }).document;
+    doc.activeElement = null; // a browser drops the focus of a button that is off
     fail(Object.assign(new Error("boom"), { status: 500 }));
     await flush();
     expect("disabled" in buttons(box, "Test Claude")[0]!.attrs).toBe(false);
     expect(box.textContent).toContain("The Claude Code test could not be made.");
+    expect(doc.activeElement?.getAttribute("data-focus")).toBe("test-claude");
+    doc.activeElement = null;
   });
 
   it("keeps a failed test in the summary after a later setup check says signed in", async () => {

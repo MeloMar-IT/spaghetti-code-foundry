@@ -63,7 +63,7 @@ const COMMANDS: Partial<Record<RedoId, [string, string[]]>> = {
 };
 
 export const versionIn = (out: string): string | undefined => {
-  const v = /\d+(\.\d+)+/.exec(out)?.[0];
+  const v = /(?<!\d)\d+(\.\d+)+/.exec(out)?.[0];
   return v && VERSION_TEXT.test(v) ? v : undefined;
 };
 

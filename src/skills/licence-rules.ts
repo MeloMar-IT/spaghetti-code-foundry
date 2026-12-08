@@ -23,7 +23,7 @@ export const COPYRIGHT_LINE_RE = /^\s*(?:copyright\s*(?:\(c\)|©|:|\d)|\(c\)|©)
  * An owner line: `Copyright (c) 2024 Example Person`. Only such a line is left out when a licence text is compared; any
  * other line that starts like one (a sentence, a restriction) stays in the text and so changes the result.
  */
-export const OWNER_LINE_RE = /^\s*(?:copyright\s*(?:\(c\)|©)?|\(c\)|©)\s*(?:\d{4}(?:\s*[-–,]\s*\d{4})*\s*[,.]?\s*)?(\S[^\n]{0,59})$/i;
+export const OWNER_LINE_RE = /^\s*(?:copyright(?:\s*(?:\(c\)|©))?|\(c\)|©)\s*(?:\d{4}(?:\s*[-–,]\s*\d{4})*(?:\s*[,.])?\s*)?(\S[^\n]{0,59})$/i;
 export const OWNER_MAX_WORDS = 7;
 /** Words that make the rest of an owner line a sentence, not a name. */
 export const OWNER_DENY_WORDS: readonly string[] = [

@@ -8,19 +8,39 @@ const TEST_FILE = /[._-](?:test|spec)\.[cm]?[jt]sx?$/i;
 const MAX_LINES = 5000;
 const GUARD = Symbol.for("claude-factory.test-activity");
 
+/** A path without a "?query" or "#part" behind the last separator, which is at index `slash`. */
+function withoutQuery(path, slash) {
+  const cut = path.slice(slash + 1).search(/[?#]/);
+  return cut < 0 ? path : path.slice(0, slash + 1 + cut);
+}
+
+/** What stands before the line and column of a stack frame, without `at`, `async` and the function name. */
+function placeOf(line) {
+  const text = line.trim();
+  if (!/^at\s/.test(text)) return undefined;
+  let body = text.slice(2).trimStart();
+  if (body.endsWith(")")) body = body.slice(0, -1);
+  const position = /:\d+:\d+$/.exec(body);
+  if (!position) return undefined;
+  body = body.slice(0, position.index);
+  if (/^async\s/.test(body)) body = body.slice(5).trimStart();
+  const open = /\s\(/.exec(body);
+  if (open && open.index + 2 < body.length) body = body.slice(open.index + 2);
+  return body || undefined;
+}
+
 /** The path of a stack frame's location: `at f (/p/a.js:1:2)`, `at /p/a.js:1:2`, `at async f (file:///p/a.js?x:1:2)`. */
 function locationOf(line) {
-  const m = /^\s*at\s+(?:async\s+)?(?:.*?\s\()?(.+?):\d+:\d+\)?\s*$/.exec(line);
-  if (!m) return undefined;
-  let loc = m[1];
+  let loc = placeOf(line);
+  if (!loc) return undefined;
   if (loc.startsWith("file://")) {
     try {
-      loc = require("node:url").fileURLToPath(loc.replace(/[?#][^/]*$/, ""));
+      loc = require("node:url").fileURLToPath(withoutQuery(loc, loc.lastIndexOf("/")));
     } catch {
       return undefined;
     }
   }
-  return loc.replace(/[?#][^/\\]*$/, "");
+  return withoutQuery(loc, Math.max(loc.lastIndexOf("/"), loc.lastIndexOf("\\")));
 }
 
 /** The absolute path of the first stack frame that names a test file; undefined when there is none. */

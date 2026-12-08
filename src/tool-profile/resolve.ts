@@ -174,16 +174,16 @@ export function resolveToolProfile(identity: ToolProfileIdentity, profiles: read
     if (!all.every((e): e is OperationGrant => e !== undefined)) continue;
     const targets = all.flatMap((e) => e.targets).filter((t) => all.every((e) => e.targets.some((p) => patternWithin(first.kind, t, p))));
     if (targets.length === 0) continue;
-    const pick = <T extends string>(order: readonly T[], of: (e: OperationGrant) => T): T => all.map(of).reduce((a, b) => stricter(order, a, b));
+    const pick = <T extends string>(order: readonly T[], of: (e: OperationGrant) => T): T => all.map(of).reduce((a, b) => stricter(order, a, b), of(first));
     out.push({
       kind: first.kind,
       operation: first.operation,
       targets,
       dataClassification: pick(DATA_CLASSES, (e) => e.dataClassification),
       credential: pick(CREDENTIAL_ORDER, (e) => e.credential),
-      timeoutMs: all.map((e) => e.timeoutMs).reduce(lower),
-      maxConcurrent: all.map((e) => e.maxConcurrent).reduce(lower),
-      outputCapBytes: all.map((e) => e.outputCapBytes).reduce(lower),
+      timeoutMs: all.map((e) => e.timeoutMs).reduce((a, b) => lower(a, b), first.timeoutMs),
+      maxConcurrent: all.map((e) => e.maxConcurrent).reduce((a, b) => lower(a, b), first.maxConcurrent),
+      outputCapBytes: all.map((e) => e.outputCapBytes).reduce((a, b) => lower(a, b), first.outputCapBytes),
       approval: all.some((e) => e.approval === "required") ? "required" : "none",
       ...(first.sandbox ? { sandbox: { filesystem: pick(SANDBOX_FILESYSTEM, (e) => e.sandbox!.filesystem), network: pick(SANDBOX_NETWORK, (e) => e.sandbox!.network) } } : {}),
     });

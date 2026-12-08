@@ -1,4 +1,5 @@
 import type { StoryView, ViewComment } from "./local-map.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 /**
  * The texts of the story steps, made from a `StoryView` the way gh and the jq programs of `github-store.ts` make them.
@@ -38,7 +39,7 @@ const FIELDS = new Set(["body", "closedAt", "comments", "createdAt", "labels", "
 /** The names of a `--json` field list, sorted. Throws for a bad list or an unknown field. */
 export function checkFields(fields: string): string[] {
   if (typeof fields !== "string" || !/^[A-Za-z]+(?:,[A-Za-z]+)*$/.test(fields)) throw new Error("not a field list");
-  const names = fields.split(",").sort();
+  const names = fields.split(",").sort(compareCodeUnits);
   for (const f of names) if (!FIELDS.has(f)) throw new Error(`Unknown JSON field: "${f}"`);
   return names;
 }

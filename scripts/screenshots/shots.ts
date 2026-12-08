@@ -40,7 +40,9 @@ export function validateManifest(shots: readonly Shot[], prepare: Prepare = {}):
 
 /** Replaces {key} with ids[key]. Throws `unknown placeholder {key} in <path>`. */
 export function fillPath(path: string, ids: Readonly<Record<string, string>>): string {
-  return path.replace(/\{([^}]+)\}/g, (_m, key: string) => {
+  // the "{…" is taken even without a "}", so that no part of it is read twice
+  return path.replace(/\{([^}]*)(\})?/g, (m: string, key: string, closed?: string) => {
+    if (!key || !closed) return m;
     const v = ids[key];
     if (v === undefined) throw new Error(`unknown placeholder {${key}} in ${path}`);
     return v;
@@ -53,7 +55,8 @@ export function splitPath(path: string): { display: string; hash: string } {
   return i < 0 ? { display: path, hash: "" } : { display: path.slice(0, i), hash: path.slice(i) };
 }
 
-const TMP = "[^\\s\"'<>]*ui-harness-[A-Za-z0-9]+";
+// the lookbehind: a match starts at the start of a word, so a long word is read only once
+const TMP = "(?<![^\\s\"'<>])[^\\s\"'<>]*ui-harness-[A-Za-z0-9]+";
 
 /** Rewrites host paths to demo paths so no image shows a private folder. */
 export function demoPath(text: string, root: string, home: string): string {

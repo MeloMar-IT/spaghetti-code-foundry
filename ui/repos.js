@@ -1,7 +1,7 @@
 import { api } from "./api.js";
 import { reposChanged } from "./context.js";
 import { defaultGo, filterBar, filterGone, matchesRepo, splitHash, without, withQuery } from "./filters.js";
-import { confirmDialog, h, modal, mount, table, timeAgo, toast } from "./dom.js";
+import { confirmDialog, h, modal, mount, showUnexpected, table, timeAgo, toast } from "./dom.js";
 import { statusPill } from "./icons.js";
 import { integrationBlock, integrationOf } from "./integration.js";
 import { pageHeader } from "./kit/product.js";
@@ -437,7 +437,7 @@ export async function renderRepos(main, { admin = false, notice, readOnly = fals
         const repo = state.repos.find((r) => r.id === td.getAttribute("data-runs"));
         if (repo) fillRuns(td, runs, repo);
       }
-    });
+    }).catch(showUnexpected);
   };
   const reload = async (next) => {
     state.notice = next;
@@ -493,7 +493,7 @@ export async function renderRepos(main, { admin = false, notice, readOnly = fals
     } }, failed ? "Test again" : "Test connection");
     const authBtn = h("button", { class: "small", "data-focus": `auth-${repo.id}`, onClick: async () => {
       await repoDialog({ admin, options: state.options, repo });
-      reload();
+      reload().catch(showUnexpected);
     } }, "Change authentication");
     const link = att.action === "install" ? installLink(state.options) : null;
     const testing = att.action === "test" || att.action === "install";
@@ -505,7 +505,7 @@ export async function renderRepos(main, { admin = false, notice, readOnly = fals
         const r = await moveDialog(repo, { repos: state.repos, errorText: plainError });
         if (r?.called) {
           void reposChanged();
-          reload();
+          reload().catch(showUnexpected);
         }
       } }, MOVE_TITLE)
       : null;

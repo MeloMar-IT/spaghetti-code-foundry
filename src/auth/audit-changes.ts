@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { DETAIL_MAX } from "./audit.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 /** Settings whose value never goes into the audit log: `agent_env` matches any path segment, the others the whole path. */
 export const MASKED_KEYS = ["notify.slack_webhook", "notify.command", "agent_env"] as const;
@@ -72,7 +73,7 @@ export function configChanges(before: Obj, after: Obj): SettingChange[] {
   diff(b, a, false, [], [], out);
   const olds = watcherList(bw);
   const news = watcherList(aw);
-  const ids = [...new Set([...olds, ...news].map((w) => String(w.id)))].sort();
+  const ids = [...new Set([...olds, ...news].map((w) => String(w.id)))].sort(compareCodeUnits);
   for (const id of ids) {
     const o = olds.filter((w) => String(w.id) === id);
     const n = news.filter((w) => String(w.id) === id);

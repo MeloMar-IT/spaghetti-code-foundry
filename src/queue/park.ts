@@ -14,7 +14,7 @@ export function wantsPark(body: string, notCode: boolean): boolean {
   if (!notCode) return false;
   for (const line of body.split(/\r?\n/)) {
     if (line.trimStart().startsWith(">")) continue;
-    const t = line.trim().toLowerCase().replace(/’/g, "'").replace(/[.!]+$/, "");
+    const t = line.trim().toLowerCase().replace(/’/g, "'").replace(/(?<![.!])[.!]+$/, "");
     if (t && PARK_PHRASES.includes(t)) return true;
   }
   return false;

@@ -127,10 +127,15 @@ export class LineSplitter {
   }
 }
 
-// eslint-disable-next-line no-control-regex
-const ANSI = /\x1b\[[0-9;?]*[ -\/]*[@-~]/g;
+/** A colour code without its escape character. */
+const CODE = /^\[[0-9;?]*[ -\/]*[@-~]/;
+
+function stripCodes(text: string): string {
+  const [first, ...rest] = text.split("\x1b");
+  return first + rest.map((part) => (CODE.test(part) ? part.replace(CODE, "") : `\x1b${part}`)).join("");
+}
 /** A colour code that is still unfinished at the end of a piece: what the next piece may complete. */
-const OPEN_ESCAPE = /^\x1b(?:\[[0-9;?]*[ -\/]*)?$/;
+const OPEN_CODE = /^(?:\[[0-9;?]*[ -\/]*)?$/;
 /** The longest unfinished code held back (characters). A longer one is not held: it is not a colour code in practice. */
 const HOLD_ESCAPE = 64;
 
@@ -141,17 +146,17 @@ export class AnsiStripper {
   write(s: string): string {
     const all = this.held + s;
     const from = all.lastIndexOf("\x1b");
-    const open = from >= 0 && all.length - from <= HOLD_ESCAPE && OPEN_ESCAPE.test(all.slice(from));
+    const open = from >= 0 && all.length - from <= HOLD_ESCAPE && OPEN_CODE.test(all.slice(from + 1));
     const at = open ? from : all.length;
     this.held = all.slice(at);
-    return all.slice(0, at).replace(ANSI, "");
+    return stripCodes(all.slice(0, at));
   }
 
   /** The text held back at the end, with the codes removed (a lone escape character stays as it is). */
   end(): string {
     const rest = this.held;
     this.held = "";
-    return rest.replace(ANSI, "");
+    return stripCodes(rest);
   }
 }
 

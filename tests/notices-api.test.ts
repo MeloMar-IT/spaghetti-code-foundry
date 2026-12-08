@@ -98,6 +98,7 @@ describe("GET /api/notices", () => {
     ctl.abort();
     await pending;
     await until(() => log().waiting() === 0);
+    expect(log().waiting()).toBe(0);
   });
 
   it("records the same ref once", async () => {

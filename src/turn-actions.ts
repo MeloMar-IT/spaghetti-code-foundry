@@ -54,7 +54,7 @@ export function visibleText(body: string): string {
   return lines.join("\n").trim();
 }
 
-const Q_HEAD = /^\*\*Q(\d+)\.\s*([^*\n]*)\*\*[ \t]*/;
+const Q_HEAD = /^\*\*Q(\d+)\.\s*(?!\s)([^*\n]*)\*\*[ \t]*/;
 const RECOMMENDATION = /\*\*Recommendation:?\*\*:?\s*/i;
 
 /** The numbered questions of a comment as `tools/post-questions` writes them; empty for free prose. */
@@ -98,8 +98,8 @@ export function parseProposal(body: string): Proposal {
   const p: Proposal = { text: "" };
   const keep: string[] = [];
   for (const line of visibleText(body).split("\n")) {
-    const risk = /^\*\*Risk: (\d+)\/100\*\*(?:\s*—\s*(.*))?$/.exec(line.trim());
-    const gate = /^✋ \*\*A human decides before coding starts:\*\*\s*(.*?)\.?$/.exec(line.trim()) ?? /^✋ \*\*You decide\*\*\s*\((.*)\)\.?$/.exec(line.trim());
+    const risk = /^\*\*Risk: (\d+)\/100\*\*(?:\s*—\s*(?!\s)(.*))?$/.exec(line.trim());
+    const gate = /^✋ \*\*A human decides before coding starts:\*\*\s*(?!\s)(.*?)\.?$/.exec(line.trim()) ?? /^✋ \*\*You decide\*\*\s*\((.*)\)\.?$/.exec(line.trim());
     if (risk) {
       p.risk = Number(risk[1]);
       if (risk[2]) p.reason = risk[2].trim();

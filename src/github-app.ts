@@ -132,7 +132,7 @@ export async function installationTokenInfo(app: AppCredentials, installationId:
   } catch {
     throw new GithubAppError("answer");
   }
-  const expires = typeof body?.expires_at === "string" ? new Date(body.expires_at).getTime() : NaN;
+  const expires = typeof body?.expires_at === "string" ? new Date(body.expires_at).getTime() : Number.NaN;
   if (typeof body?.token !== "string" || !body.token || !Number.isFinite(expires) || expires <= Date.now()) throw new GithubAppError("answer");
   if (!opts.fresh) cache.set(key, { token: body.token, expires });
   return { token: body.token, expires };

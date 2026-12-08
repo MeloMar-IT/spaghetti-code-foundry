@@ -183,7 +183,7 @@ export function withLoadSensitive(report: string, marks: readonly LoadMark[]): s
   const rest = at < 0 ? report : report.slice(0, at);
   if (!marks.length) return rest;
   return [
-    rest.replace(/\n*$/, "\n"), LOAD_HEADING, "", "Test files that failed in a full run of the Foundry's own suite and passed on their own.", "",
+    rest.replace(/(?<!\n)\n*$/, "\n"), LOAD_HEADING, "", "Test files that failed in a full run of the Foundry's own suite and passed on their own.", "",
     "| Test file | Seen | First | Last |", "|---|---|---|---|",
     ...marks.map((m) => `| ${m.file} | ${m.times} | ${m.first.slice(0, 10)} | ${m.last.slice(0, 10)} |`), "",
   ].join("\n");
