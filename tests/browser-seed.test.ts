@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { runDiff } from "../src/engine/diff.js";
 import { listRunIds, loadRun, readLiveLog } from "../src/engine/state.js";
+import { launch } from "./browser/global-setup.js";
 import { largeFromEnv, seedLarge, seedStress, startSeeded, STRESS_REPO, type Seeded } from "./browser/seed.js";
 import { WIDTHS, usesDrawer } from "./browser/widths.js";
 import { signInAs, type TestSession } from "./helpers/session.js";
@@ -223,6 +224,15 @@ describe("the harness wiring", () => {
     expect(existsSync("tests/browser/performance.spec.ts")).toBe(true);
     expect(readFileSync("tests/browser/playwright.config.ts", "utf8")).toContain('dependencies: ["chromium"]');
     expect(readFileSync("tests/browser/global-setup.ts", "utf8")).toContain("UI_TEST_SEED_LARGE");
+  });
+
+  // The browser lane starts the seeded server in plain Node: nothing it imports may need the Vitest runner.
+  it("starts the seeded server outside Vitest", async () => {
+    const env = { ...process.env };
+    for (const name of Object.keys(env)) if (name.startsWith("VITEST") || name === "NODE_ENV") delete env[name];
+    const server = await launch(env);
+    await server.stop();
+    expect(JSON.parse(server.seed).url).toMatch(/^http:/);
   });
 
   it("restores FACTORY_HOME", () => {

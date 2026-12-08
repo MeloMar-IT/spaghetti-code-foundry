@@ -8,7 +8,7 @@ const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 interface Launched { seed: string; stop(): Promise<void> }
 
 /** Starts one seeded server as a child process with `env` and resolves with its seed line and a teardown. */
-async function launch(env: NodeJS.ProcessEnv): Promise<Launched> {
+export async function launch(env: NodeJS.ProcessEnv): Promise<Launched> {
   const child = spawn(process.execPath, ["--import", "tsx", "tests/browser/server.ts"], { cwd: ROOT, env, stdio: ["ignore", "pipe", "inherit"] });
   const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
   const stop = async () => {

@@ -1,5 +1,9 @@
-import "../setup.js"; // must stay the first import: temporary FACTORY_HOME, cleaned environment
-import { guideFromEnv, largeFromEnv, startSeeded } from "./seed.js";
+import { isolateTestEnv } from "../helpers/test-env.js";
+
+// Before anything of the app is loaded (hence the dynamic import): temporary FACTORY_HOME, cleaned environment.
+isolateTestEnv();
+process.env.NODE_ENV = "test"; // the app refuses the real Keychain tool in a test run
+const { guideFromEnv, largeFromEnv, startSeeded } = await import("./seed.js");
 
 // The browser tests start this as a child process: it prints one line with the seed and runs until it is told to stop.
 try {

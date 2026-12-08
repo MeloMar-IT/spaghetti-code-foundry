@@ -1,4 +1,4 @@
-// The seeded server for layouts-compare.ts. tests/setup.ts needs the Vitest runner, so the same isolation is set here
+// The seeded server for layouts-compare.ts. The same kind of isolation as helpers/test-env.ts, set here
 // before anything of the app is loaded: a temporary data folder, a fake Keychain, no notifications, no real services.
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
