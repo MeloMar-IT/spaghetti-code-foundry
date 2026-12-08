@@ -145,6 +145,11 @@ describe("steps of runs", () => {
     admin = await createUser({ name: "Admin", email: "admin@example.com", password: TEST_PASSWORD, role: "admin" });
     user = await createUser({ name: "User", email: "user@example.com", password: TEST_PASSWORD, role: "user" });
     addRepo(user.id, { url: "acme/app", method: "none" });
+    // The file's own beforeEach removes CODEX_HOME: without a fake folder a Codex step would borrow the person's ~/.codex login.
+    const codex = join(gh.tmp, "codex-home");
+    mkdirSync(codex);
+    writeFileSync(join(codex, "auth.json"), JSON.stringify({ tokens: { access_token: "fake-test-token" } }));
+    process.env.CODEX_HOME = codex;
   });
   afterEach(() => {
     if (savedHome === undefined) delete process.env.FACTORY_HOME;

@@ -277,9 +277,11 @@ case "$1 $2" in
   # "api repos/R/contents/<path>[?ref=<branch>]": a file when $FAKE_GH_FILES (a JSON list of "<branch>:<path>", `default` without ?ref=) holds the decoded ref and path,
   # a directory (a JSON list, as the real API answers) when $FAKE_GH_DIRS holds it the same way, else 404.
   "api repos/"*"/contents/"*)
+    # Percent decoding in awk: sh on Linux (dash) has no ${x//a/b} and no \x in printf.
+    decode() { printf '%s' "$1" | LC_ALL=C awk '{ s=$0; o=""; h="0123456789abcdef"; while (match(s, /%[0-9A-Fa-f][0-9A-Fa-f]/)) { c=tolower(substr(s,RSTART+1,2)); o=o substr(s,1,RSTART-1) sprintf("%c", (index(h,substr(c,1,1))-1)*16 + index(h,substr(c,2,1))-1); s=substr(s,RSTART+3) } printf "%s%s", o, s }'; }
     url="${2#*/contents/}"; cpath="${url%%\?*}"; cref=default
     case "$url" in *"?ref="*) cref="${url#*\?ref=}" ;; esac
-    cpath=$(printf '%b' "${cpath//%/\\x}"); cref=$(printf '%b' "${cref//%/\\x}")
+    cpath=$(decode "$cpath"); cref=$(decode "$cref")
     case "${FAKE_GH_DIRS:-[]}" in
       *"\"$cref:$cpath\""*) echo '[{"type":"file","path":"x"}]'; exit 0 ;;
     esac
