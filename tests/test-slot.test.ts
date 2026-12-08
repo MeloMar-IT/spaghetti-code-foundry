@@ -164,6 +164,17 @@ describe.concurrent("tools/test-slot", () => {
     });
   });
 
+  it("waits 6 h by default before a story's test run starts without a slot, and says so", async () => {
+    const d = held();
+    const run = spawn(process.execPath, [tool, d, "sh", "-c", "echo ran"], { env: env({ FACTORY_VAR_TEST_SLOTS: "1", FACTORY_TEST_SLOT_WAIT_SEC: "" }) });
+    let out = "";
+    run.stdout.on("data", (c) => (out += c));
+    for (let i = 0; i < 200 && !out.includes("waiting for a free slot"); i++) await new Promise((r) => setTimeout(r, 25));
+    run.kill();
+    expect(out).toContain("(at most 360 min)");
+    expect(out).not.toContain("ran");
+  });
+
   it("with 0 slots there is no limit and no folder", async () => {
     const d = join(dir(), "none");
     const r = await runTool([d, "sh", "-c", "echo free"], { env: env({ FACTORY_VAR_TEST_SLOTS: "0" }), encoding: "utf8" });

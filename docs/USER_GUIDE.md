@@ -5312,7 +5312,7 @@ flowchart LR
   - **Quick tests** (`quick_test_cmd`): the tests inside a story, in every fix loop, in the
     re-tests of fixed tests and before the merge (`pretest_tests`). The default in `issue-gitflow`
     is `auto`: only the tests the change affects (see **Only the affected tests** below). Or type a
-    faster command of your own. Empty or `off` uses the full `test_cmd`. When the quick command cannot run, the full suite runs instead, and the log says so.
+    faster command of your own. Empty or `off` uses the full `test_cmd`. When the quick command cannot run, the full suite runs instead, and the log says so. The Foundry's own repository caps a `vitest run --changed` at 150 test files, the closest to the change (`SCF_QUICK_CAP=0` turns that off).
     Before the merge with `develop` (`test_develop` not yet run in the run), a full test run that an
     agent starts itself is swapped for the quick command too (see **Tests an agent starts itself**
     below).
@@ -5487,8 +5487,9 @@ flowchart LR
       without a watcher (no repair story, so nothing is excused), and in `issue-code-daily`.
 - **A wait for a slot does not use up a step's time limit.** While a step waits for a test slot, its
   time limit stops: the wait is moved back, at most `FACTORY_TEST_SLOT_WAIT_SEC` seconds (default
-  `5400`, 90 minutes). A step never runs longer than its limit plus that bound, so a step that waits
-  forever still ends. The step log and the run's page say how long it waited, for example `waited 18 min
+  `21600`, 6 hours). A step never runs longer than its limit plus that bound, so a step that waits
+  forever still ends. A story's test run starts without a slot only when none came free in that time.
+  The release checks, the self-update and an agent's own full run wait 90 minutes and then do not run. The step log and the run's page say how long it waited, for example `waited 18 min
   for a test slot`. If the step still ends on its limit, the message says that it waited, and whether
   the wait counted: `timed out (waited 18 min for a test slot, which did not count)`. A read-only Codex
   session cannot write the record of its wait, so its limit counts every second.

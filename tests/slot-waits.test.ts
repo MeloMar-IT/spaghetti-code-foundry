@@ -194,11 +194,11 @@ describe("readSlotWaits", () => {
 });
 
 describe("texts and settings", () => {
-  it("slotWaitLimitMs: 5400 s by default, digits only", () => {
-    expect(slotWaitLimitMs({})).toBe(5_400_000);
+  it("slotWaitLimitMs: 21600 s by default, digits only", () => {
+    expect(slotWaitLimitMs({})).toBe(21_600_000);
     expect(slotWaitLimitMs({ FACTORY_TEST_SLOT_WAIT_SEC: "120" })).toBe(120_000);
-    expect(slotWaitLimitMs({ FACTORY_TEST_SLOT_WAIT_SEC: "-5" })).toBe(5_400_000);
-    expect(slotWaitLimitMs({ FACTORY_TEST_SLOT_WAIT_SEC: "1e3" })).toBe(5_400_000);
+    expect(slotWaitLimitMs({ FACTORY_TEST_SLOT_WAIT_SEC: "-5" })).toBe(21_600_000);
+    expect(slotWaitLimitMs({ FACTORY_TEST_SLOT_WAIT_SEC: "1e3" })).toBe(21_600_000);
   });
 
   it("slotWaitText and timedOutError", () => {
