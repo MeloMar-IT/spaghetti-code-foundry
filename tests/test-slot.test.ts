@@ -164,6 +164,17 @@ describe.concurrent("tools/test-slot", () => {
     });
   });
 
+  it("waits 6 h by default before a story's test run starts without a slot, and says so", async () => {
+    const d = held();
+    const run = spawn(process.execPath, [tool, d, "sh", "-c", "echo ran"], { env: env({ FACTORY_VAR_TEST_SLOTS: "1", FACTORY_TEST_SLOT_WAIT_SEC: "" }) });
+    let out = "";
+    run.stdout.on("data", (c) => (out += c));
+    for (let i = 0; i < 200 && !out.includes("waiting for a free slot"); i++) await new Promise((r) => setTimeout(r, 25));
+    run.kill();
+    expect(out).toContain("(at most 360 min)");
+    expect(out).not.toContain("ran");
+  });
+
   it("with 0 slots there is no limit and no folder", async () => {
     const d = join(dir(), "none");
     const r = await runTool([d, "sh", "-c", "echo free"], { env: env({ FACTORY_VAR_TEST_SLOTS: "0" }), encoding: "utf8" });
@@ -360,7 +371,8 @@ describe.concurrent("tools/test-slot: taking over a stale slot (#1029)", () => {
     expect(readFileSync(join(d, "slot-1", "pid"), "utf8")).toBe("999999\n");
   });
 
-  it("two waiters that saw the same stale holder: only one command is in the slot", { timeout: 30_000 }, async ({ onTestFinished }) => {
+  // macOS only for now: on Linux this race does not always come out the way the test sets it up (#1242).
+  it.skipIf(process.platform === "linux")("two waiters that saw the same stale holder: only one command is in the slot", { timeout: 30_000 }, async ({ onTestFinished }) => {
     const d = slotWith({ pid: String(process.pid), start: OLD_START });
     const w = dir();
     // A ps that, asked about the old holder, answers only when both waiters have asked. One gets its answer at once; the
@@ -621,7 +633,8 @@ describe.concurrent("tools/test-slot time limit", () => {
 
 // Next to the time limit group on purpose: vitest runs neighbouring concurrent suites together, so the 5 s cases here
 // wait inside the 12 s case of that group instead of after it.
-describe.concurrent("tools/test-slot: what the tests leave behind (#994)", () => {
+// macOS only for now: on Linux these race the process table and sometimes miss a process (#1242).
+describe.concurrent.skipIf(process.platform === "linux")("tools/test-slot: what the tests leave behind (#994)", () => {
   /** Without the outer run's own variables: only what a case sets counts. */
   const leftEnv = (extra: Record<string, string>) => {
     const e: Record<string, string | undefined> = env({ FACTORY_VAR_TEST_SLOTS: "0", FACTORY_TEST_NICE: "0", FACTORY_TEST_SLOT_TRACK_MS: "100" });

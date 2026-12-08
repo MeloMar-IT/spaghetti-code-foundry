@@ -135,9 +135,10 @@ esac
 # $FAKE_GH_CLOSING (JSON {"owner/name#4": [references]}, default none): "issue view <n> --json closedByPullRequestsReferences"; an issue that is
 #   neither there nor in $FAKE_GH_ISSUE_VIEW is "Could not resolve to an Issue". $FAKE_GH_CLOSING_UNKNOWN=1: an old gh, "Unknown JSON field".
 # $FAKE_GH_TIMELINE (JSON {"owner/name#4": [events]}, default none): "api repos/o/n/issues/4/timeline?per_page=100&page=P --method GET", one page.
+# A value "@<file>" is read from that file (Linux limits one variable to 128 KiB).
 # $FAKE_GH_LOOKUP_PRS (JSON {"owner/name": [pull requests, newest first]}): "pr list --json …isCrossRepository" and "…statusCheckRollup". It
 #   honours --head, --limit and --state (without --state only open ones), answers only the asked fields, and fails on --search.
-LOOKUP_JS='const [what,...a]=process.argv.slice(1),e=process.env;const read=(n)=>JSON.parse(e[n]||"{}");const die=(m)=>{console.error(m);process.exit(1)};
+LOOKUP_JS='const [what,...a]=process.argv.slice(1),e=process.env;const read=(n)=>{const v=e[n]||"{}";return JSON.parse(v[0]==="@"?require("node:fs").readFileSync(v.slice(1),"utf8"):v)};const die=(m)=>{console.error(m);process.exit(1)};
 const opt=(n)=>{const i=a.indexOf(n);return i<0?undefined:a[i+1]};
 const none=(n)=>die("GraphQL: Could not resolve to an Issue with the number of "+n+". (repository.issue)");
 if(what==="view"){const k=opt("--repo")+"#"+a[2];const i=read("FAKE_GH_ISSUE_VIEW")[k];
@@ -277,9 +278,11 @@ case "$1 $2" in
   # "api repos/R/contents/<path>[?ref=<branch>]": a file when $FAKE_GH_FILES (a JSON list of "<branch>:<path>", `default` without ?ref=) holds the decoded ref and path,
   # a directory (a JSON list, as the real API answers) when $FAKE_GH_DIRS holds it the same way, else 404.
   "api repos/"*"/contents/"*)
+    # Percent decoding in awk: sh on Linux (dash) has no ${x//a/b} and no \x in printf.
+    decode() { printf '%s' "$1" | LC_ALL=C awk '{ s=$0; o=""; h="0123456789abcdef"; while (match(s, /%[0-9A-Fa-f][0-9A-Fa-f]/)) { c=tolower(substr(s,RSTART+1,2)); o=o substr(s,1,RSTART-1) sprintf("%c", (index(h,substr(c,1,1))-1)*16 + index(h,substr(c,2,1))-1); s=substr(s,RSTART+3) } printf "%s%s", o, s }'; }
     url="${2#*/contents/}"; cpath="${url%%\?*}"; cref=default
     case "$url" in *"?ref="*) cref="${url#*\?ref=}" ;; esac
-    cpath=$(printf '%b' "${cpath//%/\\x}"); cref=$(printf '%b' "${cref//%/\\x}")
+    cpath=$(decode "$cpath"); cref=$(decode "$cref")
     case "${FAKE_GH_DIRS:-[]}" in
       *"\"$cref:$cpath\""*) echo '[{"type":"file","path":"x"}]'; exit 0 ;;
     esac

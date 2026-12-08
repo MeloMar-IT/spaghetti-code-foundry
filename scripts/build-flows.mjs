@@ -1165,7 +1165,8 @@ write("issue-plan", {
     '      rm -f "{{run.dir}}/tests.log"; touch "{{run.dir}}/tests.marker"',
     '      echo; echo "=== summary ==="; echo "result: FAILED (static checks, exit $scode)" | tee "{{run.dir}}/last-tests.txt"',
   ]) + '\nrm -f "{{run.dir}}/static-due"\nfi';
-  const SET_STATIC_DUE = ': > "{{run.dir}}/static-due"';
+  // `true`, not `:`: when a redirect of `:` fails, sh on Linux (dash) ends the whole script, and the step says nothing.
+  const SET_STATIC_DUE = 'true > "{{run.dir}}/static-due"';
   // A story that fixes failing tests: when the tests fail before any change and every failing test is one the issue
   // names ("## Failing tests to fix"), the run goes on (tools/baseline-tests decides, from the JUnit reports).
   const BASELINE_CLEAN = 'rm -f "{{run.dir}}/baseline-red.json" "{{run.dir}}/baseline-note.md" "{{run.dir}}/baseline-verdict.txt" "{{run.dir}}/baseline-stop.json"';

@@ -123,6 +123,8 @@ const SERVER: CatalogueItem[] = [
   item("state", "red-base.json", "repositories whose base branch is red"),
   item("state", "reliability-budget.json", "the error budget of each repository and its overrides", VERSIONED),
   item("state", "reliability-week.json", "the weekly reliability report of this week", VERSIONED),
+  item("state", "reliability-up.json", "the minutes in which the server was up, for the reliability targets", VERSIONED),
+  item("state", "reliability-releases.json", "the releases of main with the time each was installed", VERSIONED),
   item("state", "reliability-alerts.json", "the urgent reliability alerts that were sent, so none is sent twice", VERSIONED),
   item("state", "ci-watch.json", "GitHub CI of the watched repositories and its bug stories"),
   item("state", "docker-api-stories.json", "stories made about the Docker API"),
