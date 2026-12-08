@@ -3,6 +3,7 @@ import { OFFER_MAX, OfferSchema, offerDef, type Subject } from "./actions.js";
 import { SIMPLE_DROPPED, simplePage, type SimpleProject } from "./simple.js";
 import { LOCAL_NAME_RE } from "../auth/local-name.js";
 import { FIX_COMMANDS_MAX, FIX_WORDS_MAX, FIX_WORD_MAX, commandLine, proposedCommands } from "./workspace-commands.js";
+import type { RepairClass } from "../monitor/repairs.js";
 import { PLAN_MAX,PlanStepSchema, STEP_KINDS, STEP_RULES, checkPlan, claimsResult, type Impact } from "./plan.js";
 
 /**
@@ -47,7 +48,7 @@ export const PART_RULES: Record<PartKind, { what: string; changesState: boolean;
   navigation: { what: "A link to a page of the Foundry that you may open. Opening it is your click.", changesState: false, needsConfirmation: false },
   plan: { what: "Ordered steps to solve a problem. Nothing happens until you do a step yourself.", changesState: false, needsConfirmation: false },
   draft: { what: "A text for you to copy or change. It is not sent, saved or posted anywhere.", changesState: false, needsConfirmation: false },
-  action: { what: "A change to the Foundry or to GitHub. Never done without your explicit approval.", changesState: true, needsConfirmation: true },
+  action: { what: "A change to the Foundry or to GitHub. Never done without your explicit approval, or your request when acting alone is switched on.", changesState: true, needsConfirmation: true },
 };
 
 /** Ask Foundry reads and explains unless every rule for an action below is met. */
@@ -57,7 +58,7 @@ export const READ_ONLY_BY_DEFAULT = true;
 export const ACTION_RULES = [
   "The action is on the server's own list. Text from a model never names a command, a route or a tool.",
   "You see the exact effect before anything happens.",
-  "You confirm it yourself, for this one action.",
+  "You confirm it yourself, for this one action. The one exception, when an administrator switched on acting alone: a resume, restart or watch that you asked for is done without the preview and the press, and said.",
   "The server checks again that you may do it, as for the same click on its own page.",
   "The server reads the result back and tells you what changed.",
 ] as const;
@@ -70,6 +71,8 @@ export interface ActionDef {
   impact: Impact;
   /** Whether the action can be taken back. */
   undoable: boolean;
+  /** The repair class of #915: `auto` may be done without a press when `help.act_alone` is on; `ask` always needs one. */
+  repair: RepairClass;
   /** What it acts on. */
   about: "run" | "story" | "repo";
   /** What it does, in the server's words: the only impact text a kept action shows. */
@@ -82,17 +85,17 @@ export interface ActionDef {
  * would happen, never what happened.
  */
 export const ACTIONS: readonly ActionDef[] = [
-  { id: "resume-run", title: "Resume the run", roles: AU, impact: "reversible", undoable: true, about: "run", effect: "The run goes on from the step where it stopped. It can be stopped again later." },
-  { id: "cancel-run", title: "Cancel the run", roles: AU, impact: "high", undoable: false, about: "run", effect: "The run stops and is marked as cancelled. Ask Foundry cannot undo this." },
-  { id: "resume-from-step", title: "Resume the run from a step", roles: A, impact: "reversible", undoable: true, about: "run", effect: "The run goes on from a step it did before, which you pick. That step and the ones after it run again. It can be stopped again later." },
-  { id: "watch-run", title: "Watch the run", roles: AU, impact: "reversible", undoable: true, about: "run", effect: "Ask Foundry follows the run and writes in this conversation how it ended. After a failure it looks into the cause, which counts as one of your questions of the day. The watch ends when the run ends, or after 24 hours." },
-  { id: "workspace-fix", title: "Fix the run's workspace", roles: A, impact: "high", undoable: false, about: "run", effect: "Commands from a short list run in the run's workspace, held in a sandbox, and the run goes on from a step it did before. You see the commands and the files they change first. Ask Foundry cannot undo what they change." },
-  { id: "restart-story", title: "Restart the change",roles: AU, impact: "reversible", undoable: true, about: "story", effect: "The labels that stopped the story (failed, needs more information) are removed, so the watcher starts it again. They can be added again later." },
-  { id: "go-story", title: "Give the change the go",roles: AU, impact: "reversible", undoable: true, about: "story", effect: "The build label is added to the story, so the watcher starts building it when a slot is free. It can be removed again; work that has started is not taken back." },
-  { id: "retry-hint", title: "Retry the change with a hint", roles: AU, impact: "reversible", undoable: true, about: "story", effect: "Your hint goes on the story as a comment, signed with your name (not a second time when it is there already). The failed label comes off, so the watcher starts the story again with the hint. You can delete the comment and add the label again; work that has started is not taken back." },
-  { id: "answer-question", title: "Answer the question of the change", roles: AU, impact: "reversible", undoable: true, about: "story", effect: "Your answer goes on the story as a comment, signed with your name. The label that says the story needs more information comes off, so the watcher starts the story again with your answer. You can delete the comment and add the label again; work that has started is not taken back." },
-  { id: "repo-change", title: "Make the repository change it asks for", roles: AU, impact: "high", undoable: false, about: "story", effect: "The commands the story's question names run in a fresh clone, as one commit that is pushed to the named branch (only the develop branch or a feature branch, never forced). Then the question is answered with the commit and the story starts again. You see the commands, the branch and the files first. Ask Foundry cannot undo a push." },
-  { id: "file-story", title: "File the draft as a new change", roles: AU, impact: "reversible", undoable: true, about: "repo", effect: "A new story is created in the repository from the draft shown in full. It gets no labels, so nothing is built until you give it the go. It can be closed again." },
+  { id: "resume-run", title: "Resume the run", repair: "auto", roles: AU, impact: "reversible", undoable: true, about: "run", effect: "The run goes on from the step where it stopped. It can be stopped again later." },
+  { id: "cancel-run", title: "Cancel the run", repair: "ask", roles: AU, impact: "high", undoable: false, about: "run", effect: "The run stops and is marked as cancelled. Ask Foundry cannot undo this." },
+  { id: "resume-from-step", title: "Resume the run from a step", repair: "ask", roles: A, impact: "reversible", undoable: true, about: "run", effect: "The run goes on from a step it did before, which you pick. That step and the ones after it run again. It can be stopped again later." },
+  { id: "watch-run", title: "Watch the run", repair: "auto", roles: AU, impact: "reversible", undoable: true, about: "run", effect: "Ask Foundry follows the run and writes in this conversation how it ended. After a failure it looks into the cause, which counts as one of your questions of the day. The watch ends when the run ends, or after 24 hours." },
+  { id: "workspace-fix", title: "Fix the run's workspace", repair: "ask", roles: A, impact: "high", undoable: false, about: "run", effect: "Commands from a short list run in the run's workspace, held in a sandbox, and the run goes on from a step it did before. You see the commands and the files they change first. Ask Foundry cannot undo what they change." },
+  { id: "restart-story", title: "Restart the change", repair: "auto", roles: AU, impact: "reversible", undoable: true, about: "story", effect: "The labels that stopped the story (failed, needs more information) are removed, so the watcher starts it again. They can be added again later." },
+  { id: "go-story", title: "Give the change the go", repair: "ask", roles: AU, impact: "reversible", undoable: true, about: "story", effect: "The build label is added to the story, so the watcher starts building it when a slot is free. It can be removed again; work that has started is not taken back." },
+  { id: "retry-hint", title: "Retry the change with a hint", repair: "ask", roles: AU, impact: "reversible", undoable: true, about: "story", effect: "Your hint goes on the story as a comment, signed with your name (not a second time when it is there already). The failed label comes off, so the watcher starts the story again with the hint. You can delete the comment and add the label again; work that has started is not taken back." },
+  { id: "answer-question", title: "Answer the question of the change", repair: "ask", roles: AU, impact: "reversible", undoable: true, about: "story", effect: "Your answer goes on the story as a comment, signed with your name. The label that says the story needs more information comes off, so the watcher starts the story again with your answer. You can delete the comment and add the label again; work that has started is not taken back." },
+  { id: "repo-change", title: "Make the repository change it asks for", repair: "ask", roles: AU, impact: "high", undoable: false, about: "story", effect: "The commands the story's question names run in a fresh clone, as one commit that is pushed to the named branch (only the develop branch or a feature branch, never forced). Then the question is answered with the commit and the story starts again. You see the commands, the branch and the files first. Ask Foundry cannot undo a push." },
+  { id: "file-story", title: "File the draft as a new change", repair: "ask", roles: AU, impact: "reversible", undoable: true, about: "repo", effect: "A new story is created in the repository from the draft shown in full. It gets no labels, so nothing is built until you give it the go. It can be closed again." },
 ];
 
 export const ABOUT_KINDS = ["run", "story", "repo"] as const;

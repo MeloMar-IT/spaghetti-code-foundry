@@ -680,6 +680,11 @@ export const ConfigSchema = z
         /** Lets Ask Foundry propose a resume or cancel of a person's own run (and, after #568, carry it out once they confirm). Off: every proposed action is dropped. */
         actions: z.boolean().default(false),
         /**
+         * "Act alone, then say so": with `actions` on, Ask Foundry carries out a resume of a failed run, a restart of a failed
+         * story or a watch that the person asked for, without a press (limits: src/server/help-alone.ts). Off by default.
+         */
+        act_alone: z.boolean().default(false),
+        /**
          * Emergency stop: nobody can ask, try again or check a page; an answer that is looking things up is stopped, other
          * running turns finish, and every account keeps reading, exporting and deleting its conversations.
          * `enabled: false` is "never set up" and shows no button.

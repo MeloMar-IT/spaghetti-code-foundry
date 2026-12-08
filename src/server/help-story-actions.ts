@@ -163,6 +163,13 @@ async function readForAction(about: StoryAbout, session: GhSession | undefined):
   return facts;
 }
 
+/** The watcher of a story and the story as it is now, for the account, read with the watcher's own sign-in. */
+export async function lookAtStory(ctx: ApiContext, account: User, about: StoryAbout): Promise<{ cfg: WatcherConfig; facts: StoryFacts }> {
+  const cfg = storyWatcherFor(ctx, account, about);
+  const session = await signIn(ctx, cfg, account.role === "admin");
+  return { cfg, facts: await readForAction(about, session) };
+}
+
 export function storyNames(action: StoryAction, cfg: WatcherConfig): StoryNames {
   if (action === "go-story") return { add: isLocalRepoName(cfg.github_repo) ? "go" : cfg.label, remove: [] };
   const names = labelNames(cfg);

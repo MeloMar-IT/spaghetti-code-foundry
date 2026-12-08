@@ -207,6 +207,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "help.paused": G("Pause Ask Foundry", "Emergency stop: nobody can ask, try again or check a page; an answer that is looking things up is stopped, other running answers finish and history stays readable."),
   "help.audience": G("Who may ask", "Every account, administrators only, or administrators and the pilot accounts; not set means every account."),
   "help.actions": G("Ask Foundry may propose actions", "Lets Ask Foundry propose to resume or cancel a person's own run, and later carry it out after they confirm; off, it only explains."),
+  "help.act_alone": G("Ask Foundry may act alone", "With actions on, Ask Foundry resumes a failed run, restarts a failed story or watches a run without asking first, when the person asks for it in the question, and says so; off, every action needs a press."),
   "help.keep_days": G("Keep conversations (days)", "A conversation nobody changed for this many days is deleted; not set means 90."),
   "help.model": G("Ask Foundry model", "The model that answers, a Claude Code target; not set means the default model."),
   "help.timeout_seconds": G("Time for one answer (seconds)", "One model call of an answer that takes longer is stopped."),

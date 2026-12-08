@@ -43,6 +43,7 @@ import { handoffsFor, recordHandoff } from "./help-handoff.js";
 import { CheckNotStored, liveEvidence, offerConversation, runOffer } from "./help-evidence.js";
 import { helpTools } from "./help-tools.js";
 import { ActionRefused, cancelAction, type ActionDeps } from "./help-actions.js";
+import { actAlone } from "./help-alone.js";
 import { confirmAnyAction, prepareAnyAction } from "./help-story-actions.js";
 import { FLOW_GUIDE_PATH } from "./generate.js";
 import { HttpError, readJson, send } from "./http.js";
@@ -138,6 +139,7 @@ export function helpTurnsOf(ctx: ApiContext): HelpTurns {
       allow: (asker) => helpAllowed(ctx, asker),
       projects: helpProjects,
       tools: helpTools(ctx),
+      after: (done) => actAlone(ctx, done, { allow: (a) => helpAllowed(ctx, a) }),
       accountBudget: (owner) => effectiveLimits(owner, ctx.diagLog).dailyBudgetUsd,
       evidence: (input) => {
         const guard = { patterns: ctx.config().help.sensitive_patterns ?? [] };
@@ -457,7 +459,8 @@ export const helpRoutes: Route = async (ctx, req, res, seg, method, user) => {
   if (seg.length === 3 && method === "GET") {
     const c = guardedHelp(ctx, () => getConversation(user.id, id));
     if (c.state === "deleted") throw new HttpError(410, "this conversation was deleted");
-    send(res, 200, conversationView(c, user));
+    // `acting`: an action without a press may still be added to the newest answer, so the page reads again
+    send(res, 200, { ...conversationView(c, user), ...(turns.acting(c.id) ? { acting: true } : {}) });
     return true;
   }
   if (seg.length === 3 && method === "DELETE") {
