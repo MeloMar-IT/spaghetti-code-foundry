@@ -20,10 +20,10 @@ import { warmUpFromEnv } from "./server/warm-up.js";
 import { startProgress } from "./start-progress.js";
 import { previewsOf } from "./server/api-preview.js";
 import { withServicesStopped } from "./services/supervisor.js";
-import { confirmHeldStart, recordSafeRestart, settingsRestartFor, START_HELD_LINE, type SettingsRestart } from "./server/api-restart.js";
+import { confirmHeldStart, recordSafeRestart, settingsRestartFor, START_HELD_LINE, stayAfterHandover, type SettingsRestart } from "./server/api-restart.js";
 import { otherRestartIdle, restartIdle, safeRestartFor, uncuttableRuns, watcherResumes, type SafeRestart } from "./safe-restart.js";
 import { createRestartHandover, pinLazyModules } from "./restart-handover.js";
-import { DrainLimit } from "./drain-limit.js";
+import { DrainLimit, waitingRestart } from "./drain-limit.js";
 import { memoryRestartGapMs, MemoryWatch, restartOnGrowth } from "./memory-watch.js";
 import { createRestartGate } from "./restart-gate.js";
 import { startHeartbeat } from "./heartbeat.js";
@@ -41,12 +41,16 @@ import { startSupervisor } from "./supervisor-start.js";
 import { confirmStart, startAwaitsConfirm } from "./self-update-state.js";
 import { SelfUpdater } from "./self-update.js";
 import { envSummary, selfUpdateEnv, updaterEnvOptions } from "./self-update-env.js";
-import { configuredTestSlots, watcherTestCmds } from "./self-update-tests.js";
+import { allTestSlots, configuredTestSlots, watcherTestCmds } from "./self-update-tests.js";
 import { stuckRuns } from "./server/stuck-runs.js";
 import { withSignal } from "./release/git.js";
 import { reportDockerApi } from "./test-env-report.js";
 import { configureTelemetry, exitAfterTelemetry } from "./telemetry/telemetry.js";
+import { isImportPaused } from "./data/import-pause.js";
+import { ensureInstall, retiredCommand } from "./data/install.js";
+import { StatusComments } from "./queue/status-comment.js";
 import { dataHomePending, dropEmptyHomeVars, prepareDataHome, watchDataHome } from "./home.js";
+import { keepAbsolutePath } from "./safe-path.js";
 
 const usage = () => `Spaghetti Code Foundry (scf) — run custom flows of headless Claude Code + shell steps
 ("factory" still works as an alias for "scf".)
@@ -134,6 +138,7 @@ Usage:
   scf delivery verify <run-id> [--json] [--public-key f]   Check the delivery contracts of a run against the trusted key (offline)
   scf delivery public-key                        Print the configured signing key as an allowed_signers line
   scf doctor [--simple] [--need node] [--json]   Check what this computer needs; plain words with --simple
+  scf doctor --new-machine [--json]              Check the redo list after a move: done, missing or a different version
   scf doctor keychain [--delete]                 Count the credential key items; --delete removes the unused ones for good
   scf update retry [<commit>]                    Try a failed self-update again (clears the failed mark of that commit)
   scf update mark-bad <commit>                   Mark a commit bad, so that stable installs skip it
@@ -143,6 +148,9 @@ Usage:
                                                  choice and saves it as a selection file; with --out, writes a checked
                                                  bundle (a tar file; secrets are left out unless --encrypt). A running
                                                  server is drained first: runs get --wait minutes (10), then are resumed later
+  scf data import <bundle> [--dry-run] [--map old=new] [--replace] [--passphrase-stdin] [--json]
+                                                 Bring a bundle into this install; --dry-run shows the plan and writes
+                                                 nothing. Watchers and schedules then wait until you confirm
   scf service install|uninstall|status        Keep \`scf serve\` running as a macOS login agent
   scf login | logout | whoami                    Sign the command line in to a running Foundry
   scf <area> <action> … [--json]                 Everything the web interface can do, as commands. Areas: runs, turn,
@@ -247,6 +255,7 @@ function report(s: RunSummary): number {
 }
 
 async function main(argv: string[]): Promise<number> {
+  keepAbsolutePath(); // before any program is started by its name
   dropEmptyHomeVars();
   mirrorEnvPrefixes();
   if (argv[0] === "delivery" && argv[1] === "validate") {
@@ -297,6 +306,7 @@ async function main(argv: string[]): Promise<number> {
       purge: { type: "boolean" },
       "include-paused": { type: "boolean" },
       "dry-run": { type: "boolean" },
+      "new-machine": { type: "boolean" },
       "local-test": { type: "boolean" },
       live: { type: "boolean" },
       report: { type: "string" },
@@ -334,6 +344,7 @@ async function main(argv: string[]): Promise<number> {
       wait: { type: "string" },
       encrypt: { type: "boolean" },
       "passphrase-stdin": { type: "boolean" },
+      map: { type: "string", multiple: true },
       simple: { type: "boolean" },
       need: { type: "string", multiple: true },
       day: { type: "string" },
@@ -361,8 +372,9 @@ async function main(argv: string[]): Promise<number> {
   // `scf promote` only reads; with `--report` it writes only promotions/records.json, the same way.
   // `scf delivery verify` and `public-key` only read: no migration, no config load before the command, no path in a message.
   // `scf data inventory` only reads: FACTORY_HOME already names the explicit, new or legacy folder without moving it.
+  // `scf data import` writes a folder next to the data folder and switches to it itself (a move first would make an empty install hold data).
   // `scf data export` only reads too; the selection file it may save goes through claimHomeWrite, and --out is written outside the data folder.
-  if (cmd !== "components" && cmd !== "promote" && cmd !== "delivery" && (cmd !== "doctor" || arg === "keychain") && !(cmd === "data" && (arg === "inventory" || arg === "export")) && !(cmd === "skills" && (arg === "review" || arg === "sources" || arg === "profiles" || arg === "selections" || arg === "scan" || arg === "assess" || arg === "compare" || arg === "overlap" || arg === "evaluate" || arg === "promote" || arg === "score" || arg === "effect" || arg === "gate" || arg === "release" || arg === "releases" || arg === "connectors"))) {
+  if (cmd !== "components" && cmd !== "promote" && cmd !== "delivery" && (cmd !== "doctor" || arg === "keychain") && !(cmd === "data" && (arg === "inventory" || arg === "export" || arg === "import")) && !(cmd === "skills" && (arg === "review" || arg === "sources" || arg === "profiles" || arg === "selections" || arg === "scan" || arg === "assess" || arg === "compare" || arg === "overlap" || arg === "evaluate" || arg === "promote" || arg === "score" || arg === "effect" || arg === "gate" || arg === "release" || arg === "releases" || arg === "connectors"))) {
     if (warmUp) {
       // moving or repairing the data folder writes, and the paths are loaded already: only a normal start does it
       const pending = dataHomePending();
@@ -373,8 +385,26 @@ async function main(argv: string[]): Promise<number> {
     }
   }
 
+  // A retired install (#1044) starts no run and watches nothing; its helpers say so and end.
+  const retired = retiredCommand(FACTORY_HOME, cmd, arg);
+  if (retired && "refuse" in retired) throw new Error(retired.refuse);
+  if (retired) {
+    process.stdout.write(`${retired.skip}\n`);
+    return 0;
+  }
+
   switch (cmd) {
     case "data": {
+      if (arg === "import") {
+        const bundle = positionals[2];
+        if (!bundle || positionals.length !== 3) throw new Error("usage: scf data import <bundle> [--dry-run] [--map old=new] [--replace]");
+        const { importCommand } = await import("./data/import-cli.js");
+        const { terminalIo } = await import("./auth/cli.js");
+        return withSignal((signal) => importCommand({
+          bundle, home: FACTORY_HOME, dryRun: values["dry-run"], replace: values.replace, json: values.json,
+          map: values.map, passphraseStdin: values["passphrase-stdin"], io: terminalIo(), signal,
+        }));
+      }
       if (arg === "export" && positionals.length === 2) {
         const { exportCommand } = await import("./data/export-cli.js");
         const { terminalIo } = await import("./auth/cli.js");
@@ -526,6 +556,7 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case "watch": {
+      if (isImportPaused(FACTORY_HOME)) throw new Error("this install was imported and is not confirmed yet: start the server and run `scf admin import-confirm`");
       if (values.source === "monitor") throw new Error("the monitor only runs inside the server (it runs there by default; monitor.enabled turns it off)");
       const vars = parseVars(values.var);
       const { github_repo, ...rest } = vars;
@@ -546,7 +577,8 @@ async function main(argv: string[]): Promise<number> {
       configureTelemetry(config, { log });
       const runsDir = resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs"));
       const scheduler = new Scheduler({ runsDir, config: () => config });
-      const watcher = new Watcher(cfg, { scheduler, runsDir, repo, dailyBudget: () => config.daily_budget_usd, publicUrl: () => config.server.public_url, log });
+      const statusComments = new StatusComments(cfg.github_repo, (m) => log(`[${cfg.id}] ${m}`), { publicUrl: () => config.server.public_url, installId: () => ensureInstall(FACTORY_HOME)?.id });
+      const watcher = new Watcher(cfg, { scheduler, runsDir, repo, dailyBudget: () => config.daily_budget_usd, publicUrl: () => config.server.public_url, log, statusComments });
       if (values.once) {
         await watcher.tick();
         if (watcher.status.lastError) throw new Error(watcher.status.lastError);
@@ -649,7 +681,7 @@ async function main(argv: string[]): Promise<number> {
       const queueIdle = () => restartIdle(ctx.scheduler);
       const drain = () => {
         // a health restart that waits keeps its reason: it is the one that stops runs
-        if (ctx.restart?.why !== "health") ctx.restart = { why: "new_version", since: new Date().toISOString() };
+        if (ctx.restart?.why !== "health") ctx.restart = waitingRestart(ctx.restart, "new_version");
         ctx.scheduler.drain();
         // the watchers keep running (holds stay fresh, Retry works); nothing they queue starts before the restart
       };
@@ -673,6 +705,7 @@ async function main(argv: string[]): Promise<number> {
         interrupt: (ids) => ctx.scheduler.interrupt(ids),
         fileStory: (s) => ctx.watchers.updateStory(s, suEnv.storyTo),
         testSlots: () => configuredTestSlots(ctx.config().watchers),
+        allTestSlots: () => allTestSlots(ctx.config().watchers),
         busyChanged: () => void gate.publish(),
         projectTestCmds: () => watcherTestCmds(ctx.config().watchers, ctx.config().self_update.repo),
         monitorOkAt: () => {
@@ -710,8 +743,7 @@ async function main(argv: string[]): Promise<number> {
         onStay: (updates) => {
           safeRestart.stop();
           memoryGrowth = undefined;
-          if (ctx.restart?.why === "new_version" || ctx.restart?.why === "health") ctx.restart = undefined;
-          if (!ctx.restart && !ctx.startHeld && !ctx.exportHold?.active()) ctx.scheduler.resume();
+          stayAfterHandover(ctx, updates);
           if (updates) updater.reopen();
         },
         beforeExit: () => beforeExit(),
@@ -732,12 +764,12 @@ async function main(argv: string[]): Promise<number> {
       });
       watchDataHome({ idle, beforeExit, log, busy: () => {
         // takes over a wait for a changed setting: it can no longer be cancelled, and this restart applies the settings too
-        if (!ctx.restart || ctx.restart.why === "settings") ctx.restart = { why: "data_folder", since: new Date().toISOString() };
+        if (!ctx.restart || ctx.restart.why === "settings") ctx.restart = waitingRestart(ctx.restart, "data_folder");
         ctx.scheduler.drain();
         ctx.watchers.stopAll(true); // drain, as for a new version: start nothing new while the restart waits; the monitor keeps watching the drain
       } });
       ctx.selfUpdate = updater;
-      const settingsRestart: SettingsRestart = settingsRestartFor(ctx, { idle, beforeExit: () => { settingsRestart.stop(); beforeExit(); }, log });
+      const settingsRestart: SettingsRestart = settingsRestartFor(ctx, { idle, broken: () => handover.broken(), beforeExit: () => { settingsRestart.stop(); beforeExit(); }, log });
       ctx.settingsRestart = settingsRestart;
       // waits only for push, merge and release steps and for the updater (this restart also installs a tested update); the health checks ask for it
       const safeRestart: SafeRestart = safeRestartFor(ctx, { busy: () => updater.busy(), blocked: () => handover.held(), refused: () => handover.broken(), handOff: () => updater.waitsToInstall(), hold: () => updater.holdsRestart(), onRequest: (r) => updater.restartDue(r), beforeExit: () => { safeRestart.stop(); settingsRestart.stop(); beforeExit(); }, log });
@@ -953,6 +985,12 @@ async function main(argv: string[]): Promise<number> {
         return keychainDoctorCommand(positionals.slice(2), { delete: values.delete }, (s) => void process.stdout.write(s + "\n"), (s) => void process.stderr.write(s + "\n"));
       }
       if (values.delete) throw new Error("--delete only goes with scf doctor keychain");
+      if (values["new-machine"]) {
+        if (arg !== undefined || values.simple || values.need) throw new Error("usage: scf doctor --new-machine [--json] [--port n] [--repo folder]");
+        const { newMachineCommand } = await import("./data/machine-check.js");
+        const { terminalIo } = await import("./auth/cli.js");
+        return newMachineCommand({ home: FACTORY_HOME, json: values.json, io: terminalIo(), service: { cliPath: fileURLToPath(import.meta.url), port: Number(values.port ?? 4777), repo } });
+      }
       const { doctorCommand } = await import("./setup-check.js");
       return doctorCommand({ simple: values.simple, json: values.json, need: values.need }, { out: (s) => void process.stdout.write(s + "\n"), err: (s) => void process.stderr.write(s + "\n") });
     }

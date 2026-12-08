@@ -8,6 +8,7 @@ import { OUTCOMES_KEPT, OutcomeSchema, type Outcome } from "./outcome.js";
 import { CONTEXT_KINDS, ContextError, ContextSchema, checkEnvelope, type PageContext } from "./context.js";
 import { HANDOFF_KEEP, HandoffRecordSchema, type HandoffRecord } from "./handoff.js";
 import { SECRET_CATEGORIES, type SecretCategory } from "./guard.js";
+import { WATCH_LIMIT, WatchSchema, WatchedSchema, watchText, type Watch, type Watched } from "./watch.js";
 
 export { CONTEXT_KINDS, type PageContext };
 
@@ -103,7 +104,7 @@ const FailureSchema = z.object({ code: z.enum(FAILURE_CODES), retry: z.boolean()
 const MessageSchema = z
   .object({
     id: z.uuid(),
-    role: z.enum(["user", "assistant", "check"]),
+    role: z.enum(["user", "assistant", "check", "watch"]),
     at: z.iso.datetime(),
     status: z.enum(MESSAGE_STATUS),
     /** What a person reads. For a reply the server wrote it from `reply`; it is never parsed back. */
@@ -127,20 +128,28 @@ const MessageSchema = z
     redacted: z.array(z.enum(SECRET_CATEGORIES)).min(1).max(SECRET_CATEGORIES.length).optional(),
     /** A check message: the server-written result of a read-only check the person asked for. */
     check: CheckSchema.optional(),
+    /** A watch message: how a watched run ended (`watch.ts`). */
+    watched: WatchedSchema.optional(),
   })
   .strict()
   .superRefine((m, ctx) => {
     const issue = (path: string) => ctx.addIssue({ code: "custom", message: "invalid", path: [path] });
     if (m.role === "user") {
       if (m.status !== "done") issue("status");
-      for (const k of ["replyTo", "reply", "failure", "feedback", "outcomes", "tries", "updated", "check"] as const) if (m[k] !== undefined) issue(k);
+      for (const k of ["replyTo", "reply", "failure", "feedback", "outcomes", "tries", "updated", "check", "watched"] as const) if (m[k] !== undefined) issue(k);
     } else if (m.role === "check") {
       if (m.status !== "done") issue("status");
       if (m.replyTo === undefined) issue("replyTo");
       if (m.check === undefined) issue("check");
-      for (const k of ["context", "reply", "failure", "tries", "updated", "feedback", "outcomes"] as const) if (m[k] !== undefined) issue(k);
+      for (const k of ["context", "reply", "failure", "tries", "updated", "feedback", "outcomes", "watched"] as const) if (m[k] !== undefined) issue(k);
+    } else if (m.role === "watch") {
+      if (m.status !== "done") issue("status");
+      if (m.replyTo === undefined) issue("replyTo");
+      if (m.watched === undefined) issue("watched");
+      for (const k of ["context", "reply", "failure", "tries", "updated", "feedback", "outcomes", "check"] as const) if (m[k] !== undefined) issue(k);
     } else {
       if (m.check !== undefined) issue("check");
+      if (m.watched !== undefined) issue("watched");
       if (m.replyTo === undefined) issue("replyTo");
       if (m.tries === undefined) issue("tries");
       if (m.context !== undefined) issue("context");
@@ -166,6 +175,8 @@ const ConversationSchema = z
     messages: z.array(MessageSchema).max(MESSAGE_LIMIT),
     /** The answers the owner took to another page (the last HANDOFF_KEEP). A file written before they existed has none. */
     handoffs: z.array(HandoffRecordSchema).max(HANDOFF_KEEP).optional(),
+    /** The runs this conversation watches now. A file written before they existed has none. */
+    watches: z.array(WatchSchema).min(1).max(WATCH_LIMIT).optional(),
     created: z.iso.datetime(),
     updated: z.iso.datetime(),
   })
@@ -180,6 +191,7 @@ const ConversationSchema = z
     if (c.state !== "deleted" && c.title === "") issue("title");
     const ids = new Set<string>();
     if (c.state === "deleted" && c.handoffs !== undefined) issue("handoffs");
+    if (c.state === "deleted" && c.watches !== undefined) issue("watches");
     c.handoffs?.forEach((h, i) => {
       if (!c.messages.some((m) => m.id === h.message && m.role === "assistant")) ctx.addIssue({ code: "custom", message: "invalid", path: ["handoffs", i, "message"] });
     });
@@ -188,8 +200,8 @@ const ConversationSchema = z
       ids.add(m.id);
       // a reply comes right after its question, and only the last reply can be unfinished
       if (m.role === "assistant" && c.messages[i - 1]?.id !== m.replyTo) ctx.addIssue({ code: "custom", message: "invalid", path: ["messages", i, "replyTo"] });
-      // a check answers an earlier reply of the assistant
-      if (m.role === "check" && !c.messages.slice(0, i).some((x) => x.role === "assistant" && x.id === m.replyTo)) ctx.addIssue({ code: "custom", message: "invalid", path: ["messages", i, "replyTo"] });
+      // a check and a watch result answer an earlier reply of the assistant
+      if ((m.role === "check" || m.role === "watch") && !c.messages.slice(0, i).some((x) => x.role === "assistant" && x.id === m.replyTo)) ctx.addIssue({ code: "custom", message: "invalid", path: ["messages", i, "replyTo"] });
       if (m.status === "pending" && i !== c.messages.length - 1) ctx.addIssue({ code: "custom", message: "invalid", path: ["messages", i, "status"] });
     });
   });
@@ -519,6 +531,23 @@ export function addOutcome(owner: string, id: string, message: string, outcome: 
   })!;
 }
 
+/** What an outcome of an action without a press starts with. */
+export const ALONE_PREFIX = "Ask Foundry did this without asking first, because you asked for it. ";
+
+/** Says in the answer that the newest outcome of this reply was done without a press: in the outcome and in the text. */
+export function sayAlone(owner: string, id: string, message: string, action: string, opts: StoreOptions = {}): void {
+  change(owner, id, opts, (c) => {
+    const m = c.messages.find((x) => x.id === message);
+    const last = m?.outcomes?.at(-1);
+    if (!m || !last || last.action !== action || last.words.startsWith(ALONE_PREFIX)) return undefined;
+    const words = `${ALONE_PREFIX}${last.words}`.slice(0, 500);
+    const outcomes = [...m.outcomes!.slice(0, -1), { ...last, words }];
+    const text = `${m.text}\n\n${words} ${last.recovery}`.slice(0, TEXT_MAX);
+    const next: Conversation = { ...c, messages: c.messages.map((x) => (x === m ? { ...m, outcomes, text } : x)) };
+    return { next, value: undefined };
+  });
+}
+
 // ---- filed drafts ----------------------------------------------------------------------------------
 
 const sameDraft = (f: Filed, conversation: string, message: string, draft: number): boolean => f.conversation === conversation && f.message === message && f.draft === draft;
@@ -668,6 +697,63 @@ export function addCheck(owner: string, id: string, replyTo: string, check: Chec
     const next: Conversation = { ...c, messages: [...c.messages, message], updated: at };
     return { next, value: copy(next) };
   })!;
+}
+
+// ---- watched runs ----------------------------------------------------------------------------------
+
+const withWatches = (c: Conversation, watches: Watch[]): Conversation => {
+  const { watches: _old, ...rest } = c;
+  return watches.length ? { ...rest, watches } : rest;
+};
+
+/**
+ * Starts to watch a run, from a finished reply of the owner. A run that is watched already stays as it is. At most
+ * WATCH_LIMIT runs at once; an archived conversation watches none.
+ */
+export function addWatch(owner: string, id: string, watch: { run: string; message: string }, opts: StoreOptions = {}): Conversation {
+  return change(owner, id, opts, (c, at) => {
+    if (c.state === "archived") throw new HelpError("bad-state", "restore the conversation first");
+    if (!c.messages.some((m) => m.id === watch.message && m.role === "assistant" && m.status === "done")) throw new HelpError("bad-state", "only a finished answer can start a watch");
+    const others = (c.watches ?? []).filter((w) => w.run !== watch.run);
+    if ((c.watches ?? []).some((w) => w.run === watch.run && !w.report)) return { next: c, value: copy(c) };
+    if (others.length >= WATCH_LIMIT) throw new HelpError("limit", `a conversation can watch at most ${WATCH_LIMIT} runs at once`);
+    const next = withWatches({ ...c, updated: at }, [...others, WatchSchema.parse({ run: watch.run, message: watch.message, since: at })]);
+    return { next, value: copy(next) };
+  })!;
+}
+
+/** Every watched run of every conversation that is not deleted, for the server's own look at them. */
+export function listWatches(opts: StoreOptions = {}): { owner: string; conversation: string; watch: Watch }[] {
+  return current(read().conversations, clock(opts)).flatMap((c) => (c.watches ?? []).map((w) => ({ owner: c.owner, conversation: c.id, watch: { ...w } })));
+}
+
+/**
+ * Writes the result of a watch into its conversation and ends the watch, or with `keep` leaves it for the
+ * investigation. Undefined (nothing written) when the watch is gone, or while a reply is being written: it is tried
+ * again then. A full conversation ends the watch without a message (`added` is false).
+ */
+export function reportWatch(id: string, watch: Watch, watched: Watched, keep: boolean, opts: StoreOptions = {}): { conversation: Conversation; added: boolean } | undefined {
+  const checked = WatchedSchema.parse(watched);
+  return change(undefined, id, opts, (c, at) => {
+    const found = (c.watches ?? []).find((w) => w.run === watch.run && w.since === watch.since);
+    if (!found || pendingOf(c)) return undefined;
+    const reply = c.messages.find((m) => m.id === found.message && m.role === "assistant");
+    const added = !!reply && c.messages.length < MESSAGE_LIMIT;
+    const message: Message = { id: randomUUID(), role: "watch", at, status: "done", text: watchText(checked), replyTo: found.message, watched: checked };
+    const rest = (c.watches ?? []).filter((w) => w !== found);
+    // a message after a failed or stopped answer ends the offer to try that one again
+    const state = added && (c.state === "failed" || c.state === "cancelled") ? "active" : c.state;
+    const next = withWatches({ ...c, state, messages: added ? [...c.messages, message] : c.messages, updated: at }, keep && added ? [...rest, { ...found, report: true }] : rest);
+    return { next, value: { conversation: copy(next), added } };
+  });
+}
+
+/** Ends a watch without a message. */
+export function dropWatch(id: string, watch: Watch, opts: StoreOptions = {}): void {
+  change(undefined, id, opts, (c) => {
+    const rest = (c.watches ?? []).filter((w) => !(w.run === watch.run && w.since === watch.since));
+    return rest.length === (c.watches ?? []).length ? undefined : { next: withWatches(c, rest), value: undefined };
+  });
 }
 
 // ---- the server's own housekeeping -----------------------------------------------------------------

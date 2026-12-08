@@ -1,5 +1,5 @@
 import { explainError, isTimedOut, matchesRule } from "./errors.js";
-import type { RunSummary, StepRecord } from "./engine/state.js";
+import { OWNER_FIX_STEP, type RunSummary, type StepRecord } from "./engine/state.js";
 
 /** Why a run did not finish: the code, the Foundry (or its environment), a limit, or a person's decision. */
 export type FailureCause = "code" | "factory" | "limit" | "decision";
@@ -84,7 +84,8 @@ const lastFailed =(h: StepRecord[], before: number, ok: (r: StepRecord) => boole
 /** The failed step that explains the run: a failed `flow` or `parallel` record points at its failed child. */
 export function failedIndex(h: StepRecord[]): number {
   // A failure that a later try of the same step got past (a retry, or a resume after a fix) does not explain how the run ended.
-  let idx = lastFailed(h, h.length, (r) => !h.slice(h.indexOf(r) + 1).some((l) => l.ok && l.id === r.id && l.parent === r.parent));
+  // a failed workspace fix of a person (owner_fix) is not why the run failed
+  let idx = lastFailed(h, h.length, (r) => r.id !== OWNER_FIX_STEP && !h.slice(h.indexOf(r) + 1).some((l) => l.ok && l.id === r.id && l.parent === r.parent));
   for (let depth = 0; idx >= 0 && depth < 8; depth++) {
     const rec = h[idx]!;
     let next = -1;
@@ -308,7 +309,7 @@ export function safeSentence(text: string, max = 240): string {
   return text
     .replace(/<!--[\s\S]*?(?:-->|$)/g, "")
     .replace(/<\/?[a-zA-Z][^>]*>/g, "")
-    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]*)(?:\](?:\([^)]*(\))?)?)?/g, (m, label: string, closed?: string) => (closed ? label : m))
     .replace(/(^|\s)#{1,6}\s+/g, "$1")
     .replace(/[`*]/g, "")
     .replace(/(^|[\s(])_+([^_\s](?:[^_]*[^_\s])?)_+(?=$|[\s).,;:!?])/g, "$1$2")
@@ -444,7 +445,7 @@ export function failureSummary(run: SummaryRun, o: SummaryOptions = {}): Failure
   const clean = (t: string) => safeSentence(hideFolders(t, folders));
   const sentence = (t: string) => {
     const s = clean(t);
-    return /^[a-z]+(?:[._][\w.]+)+\b/.test(s) ? s : upperFirst(s); // keeps names such as bot.gh_token_env
+    return /^[a-z]+[._][\w.]+\b/.test(s) ? s : upperFirst(s); // keeps names such as bot.gh_token_env
   };
   const timed = settledByRule(run);
   const slow = timed ? timedOutRecord(run) : undefined;
@@ -492,5 +493,5 @@ export function failureSummary(run: SummaryRun, o: SummaryOptions = {}): Failure
   }
   // A fix that changes the flow counts only for a new run: resuming keeps the used-up total.
   const options = optionsFor({ ...o, canResume: o.canResume !== false && !e.startOver, timedOut: timed });
-  return { cause: f.cause, kind: timed ? "The step took too long" : KIND_TEXT[f.cause], what, why: why.replace(/[.!?]+$/, "") + ".", tried: triedText(run, user), options, ...(byModel ? { byModel } : {}), ...(timed ? { timedOut: { what: plainWhat } } : {}), ...(isBaselineStop(h) && !timed ? { baseline: true as const } : {}), ...(f.scanStop ? { scanStop: true as const } : {}) };
+  return { cause: f.cause, kind: timed ? "The step took too long" : KIND_TEXT[f.cause], what, why: why.replace(/(?<![.!?])[.!?]+$/, "") + ".", tried: triedText(run, user), options, ...(byModel ? { byModel } : {}), ...(timed ? { timedOut: { what: plainWhat } } : {}), ...(isBaselineStop(h) && !timed ? { baseline: true as const } : {}), ...(f.scanStop ? { scanStop: true as const } : {}) };
 }

@@ -175,6 +175,15 @@ const DIGEST: Flag = { type: "string", required: true, help: "the digest that `s
 const act = (action: string, apiAction: string, help: string, more: Partial<Cmd> = {}): Cmd =>
   ({ area: "turn", action, method: "POST", path: "your-turn/act", args: ["key"], fixed: { action: apiAction }, locked: ["action", "key"], help, show: showTurn, ...more, flags: { stamp: STAMP, digest: DIGEST, ...more.flags } });
 
+function showChange(d: unknown): string {
+  const x = obj(d);
+  const o = x.outcome ? obj(x.outcome) : undefined;
+  if (o) return `${o.words}\n${o.recovery}`;
+  const v = obj(x.view);
+  const lines = (a: unknown, mark: string) => (Array.isArray(a) ? a.map((l) => `  ${mark}${l}`).join("\n") : "");
+  return `repository ${v.repo}, branch ${v.branch}\ncommands:\n${lines(v.commands, "$ ")}\nfiles they change:\n${lines(v.files, "")}\nshown ${v.shown}\nrun it with --shown ${v.shown}`;
+}
+
 /** Runs and the day-to-day work around them: your turn, the board, and search. */
 export const WORK: Cmd[] = [
   { area: "runs", action: "list", method: "GET", path: "runs", args: ["q"], optional: ["q"], show: showRuns,
@@ -227,6 +236,8 @@ export const WORK: Cmd[] = [
     show: (d) => fields({ repositories: (obj(d).repos ?? []).join(", ") || "none", flows: (obj(d).flows ?? []).join(", ") || "none" }) },
 
   { area: "turn", action: "list", method: "GET", path: "your-turn", show: showTurn, help: "what waits for you, with the key of each item" },
+  { area: "turn", action: "change", method: "POST", path: "your-turn/change", args: ["key"], locked: ["key"], show: showChange, flags: { stamp: STAMP, digest: DIGEST, shown: { type: "string", help: "run exactly the change that was shown; without it nothing runs" } },
+    help: "the repository change a question of an item names: show it first, then run it with --shown" },
   { area: "turn", action: "show", method: "GET", path: "your-turn/detail", args: ["key"], show: showTurnDetail, help: "the questions, plan or split of an item, and the stamp and digest an action needs" },
   { area: "turn", action: "dismiss", method: "POST", path: "your-turn/dismiss", args: ["key"], show: showTurn, help: "hide an item until it changes" },
   { area: "turn", action: "restore", method: "POST", path: "your-turn/restore", args: ["key"], optional: ["key"], show: showTurn, help: "bring dismissed items back: the one with [key], or all of them" },

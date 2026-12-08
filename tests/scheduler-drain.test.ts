@@ -75,7 +75,8 @@ describe("Scheduler held", () => {
     mkdirSync(repo);
     let end!: () => void;
     const held = new Promise<void>((ok, fail) => (end = how === "resolves" ? ok : () => fail(new Error("no"))));
-    const s = new Scheduler({ runsDir: join(tmp, "runs"), queueFile: join(tmp, "queue.json"), config: () => ConfigSchema.parse({}), held });
+    const s = new Scheduler({ runsDir: join(tmp, "runs"), queueFile: join(tmp, "queue.json"), config: () => ConfigSchema.parse({}) });
+    s.holdUntil(held);
     const id = s.submit({ kind: "run", flow: parseFlow('name: quick\nworkspace: inplace\nsteps:\n  - {id: a, type: shell, run: "true"}\n'), task: "t", repo, vars: {} }, { source: "ui" });
     expect(s.queue().pending.map((p) => p.runId)).toEqual([id]);
     end();

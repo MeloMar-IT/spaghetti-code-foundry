@@ -14,7 +14,7 @@ export interface OwnerAsk { actions: OwnerAction[]; questions: number; since?: s
 // These mirror tools/decide-questions.mjs readQuestions (a test keeps the kinds equal); src/ does not import from tools/.
 const HEAD = /^\*\*Q(\d+)\.(.*)$/;
 const KIND_MARK = /\*\*\s*kind\s*(?::\s*\*\*|\*\*\s*:?)/gi;
-const NEEDS_LINE = /^\s*\*\*\s*needs\s*(?::\s*\*\*|\*\*\s*:?)\s*(.*)$/gim;
+const NEEDS_LINE = /^[^\S\r\n\u2028\u2029]*\*\*\s*needs\s*(?::\s*\*\*|\*\*(?:\s*:)?)\s*(?!\s)(.*)$/gim;
 const KINDS: readonly string[] = ["technical", "product", "policy", "owner_action"];
 
 /** Every question of the open part: number, title, kind (as tools/decide-questions.mjs reads it), the raw Needs value (undefined: none, or more than one). */
@@ -70,13 +70,19 @@ export function openOwnerActions(comments: readonly Comment[]): OwnerAsk | undef
 }
 
 /** The signature the Your turn actions add to a comment (see composeComment in src/turn-actions.ts). */
-const SIGNATURE = /\n*\s*—[^\n]*, via Spaghetti Code Foundry\s*$/;
+const SIGNED = ", via Spaghetti Code Foundry";
+/** The text without that signature: from the first "—" of the last line, when the line ends with the signature. */
+function withoutSignature(text: string): string {
+  const t = text.trimEnd();
+  const dash = t.indexOf("—", t.lastIndexOf("\n") + 1);
+  return t.endsWith(SIGNED) && dash >= 0 && dash < t.length - SIGNED.length ? t.slice(0, dash).trimEnd() : text;
+}
 /** One answer that only takes the recommendation: what "Use recommendation" fills in, a few close wordings, or /defaults. */
 const TAKES_RECOMMENDATION = /^(?:\/defaults|(?:go with|use|take|accept)\s+(?:the|your)\s+recommendations?)\s*[.!]?$/i;
 
 /** A comment that only takes the recommendation (for every question it answers) and says nothing else. */
 export function takesRecommendationOnly(body: string): boolean {
-  const text = String(body ?? "").replace(/\r\n?/g, "\n").replace(SIGNATURE, "").trim();
+  const text = withoutSignature(String(body ?? "").replace(/\r\n?/g, "\n")).trim();
   if (!text) return false;
   return text.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean)
     .every((p) => TAKES_RECOMMENDATION.test(p.replace(/^\*\*Q\d+\.\*\*\s*/i, "").replace(/^Q\d+[.:]\s*/i, "").trim()));

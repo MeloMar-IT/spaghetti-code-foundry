@@ -12,6 +12,8 @@
 //   area-lock busy <run-id> <area>...
 //       does another run hold, or wait for, one of these areas? Prints "BUSY: run X holds …",
 //       "BUSY: run X waits for …" or "QUIET" (exit 0). A waiting acquire writes <lock folder>/<repo>/.waiting/<run>.json.
+//   area-lock waiting <run-id> <area>
+//       the other runs that wait in `acquire` for this area right now, one run id per line
 //
 // Areas are paths ("platform/src/main/java/…/update", "desktop-compose/…/Main.kt"); two areas
 // overlap when one is a prefix of the other. "*" overlaps every path. Areas starting with "@"
@@ -231,8 +233,12 @@ if (cmd === "acquire") {
     const waits = waiters().find(hits);
     return waits ? `BUSY: run ${waits.runId} waits for ${waits.areas.join(", ")}` : "QUIET";
   }));
+} else if (cmd === "waiting") {
+  const [runId, area] = rest;
+  if (!runId || !area) fail("usage: area-lock waiting <run-id> <area>");
+  for (const w of waiters()) if (w.runId !== runId && w.areas.some((x) => overlaps(norm(area), x))) console.log(w.runId);
 } else if (cmd === "list") {
   for (const l of locks()) console.log(`${l.runId}  ${l.areas.join(", ")}  since ${l.at}`);
 } else {
-  fail("usage: area-lock acquire <run-id> <run-dir> <area>... [--wait-sec N] | release <run-id> [area...] | busy <run-id> <area>... | list");
+  fail("usage: area-lock acquire <run-id> <run-dir> <area>... [--wait-sec N] | release <run-id> [area...] | busy <run-id> <area>... | waiting <run-id> <area> | list");
 }

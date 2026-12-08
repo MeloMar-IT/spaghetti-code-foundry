@@ -4,6 +4,7 @@ import { closeSync, copyFileSync, linkSync, mkdirSync, openSync, readdirSync, re
 import { dirname, join } from "node:path";
 import { isLocalRepoName } from "../auth/local-name.js";
 import { releaseMarker, tagPattern, type Recipe } from "./recipe.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 /** Runs `gh` with these arguments and returns its output. Rejects when gh fails. */
 export type GhRunner = (args: string[]) => Promise<string>;
@@ -58,7 +59,7 @@ function walk(root: string, rel = ""): string[] {
     if (e.isDirectory()) out.push(...walk(root, r));
     else if (e.isFile()) out.push(r);
   }
-  return out.sort();
+  return out.sort(compareCodeUnits);
 }
 
 /**
@@ -227,7 +228,7 @@ export async function uploadRelease(i: UploadInput): Promise<UploadResult> {
   i.log(`RELEASE: ${rel.tag} (draft, ${created ? "new" : "existing"}, id ${rel.id})`);
   i.log(`URL: ${rel.url}`);
 
-  const uploadBase = rel.uploadUrl.replace(/\{[^}]*\}$/, "");
+  const uploadBase = rel.uploadUrl.replace(/\{[^}]*(\}$)?/g, (m, end?: string) => (end ? "" : m));
   if (!uploadBase) throw new UploadError(`release ${rel.id} has no upload address`);
   for (const [n, f] of files.entries()) {
     if (n > 0) {

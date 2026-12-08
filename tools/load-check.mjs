@@ -138,26 +138,43 @@ export function failuresFromJson(report, root = ".") {
   return out;
 }
 
-const PY_LINE = /^(?:FAILED|ERROR)\s+([^\s:]+\.py)(?:::(.+?))?(?:\s+-\s+(.*))?$/;
+const PY_HEAD = /^(?:FAILED|ERROR)\s+([^\s:]+\.py)/;
+const PY_DASH = /(?<!\s)\s+-\s/g;
+
+/** A pytest summary line: `FAILED file.py`, then an optional `::name`, then an optional ` - message`. */
+function pyLine(line) {
+  const head = PY_HEAD.exec(line);
+  if (!head) return null;
+  const rest = line.slice(head[0].length);
+  const named = rest.startsWith("::") && rest.length > 2;
+  // A name has at least one character, so the message cannot start before the fourth one.
+  PY_DASH.lastIndex = named ? 3 : 0;
+  const dash = PY_DASH.exec(rest);
+  if (!named && rest !== "" && dash?.index !== 0) return null;
+  const test = named ? rest.slice(2, dash?.index) : "";
+  return { target: head[1], test, inline: dash ? rest.slice(dash.index + dash[0].length).trimStart() : undefined };
+}
 const GRADLE_LINE = /^((?:[\w$]+\.)*[A-Z][\w$]*)\s>\s(.+?)\sFAILED$/;
 const MAVEN_LINE = /^\[ERROR\]\s+((?:[\w$]+\.)*[A-Z][\w$]*)\.([\w$]+)(?=[\s:([]|$)(.*)$/;
-const JEST_HEAD = /^\s*●\s+(?!Console\b|Deprecation Warning|Validation Warning)(.+?)\s*$/;
+const JEST_HEAD = /^\s*●\s+(?!Console\b|Deprecation Warning|Validation Warning)(\S(?:.*\S)?)\s*$/;
 
 /** What a line of a test log starts: a failure, or nothing. */
 function headerOf(line) {
   let m;
   if ((m = JS_FAIL.exec(line))) return { kind: "js", target: m[1], test: m[2] ?? "", file: m[2] === undefined && !line.includes("[") };
   if ((m = JEST_HEAD.exec(line))) return { kind: "jest", target: "", test: m[1] };
-  if ((m = PY_LINE.exec(line))) return { kind: "python", target: m[1], test: m[2] ?? "", inline: m[3] };
+  const py = pyLine(line);
+  if (py) return { kind: "python", ...py };
   if ((m = /^\s*--- FAIL:\s+(\S+)/.exec(line))) return { kind: "go-test", target: "", test: m[1] };
-  if ((m = /^FAIL\t(\S+)(.*)$/.exec(line))) return { kind: "go-package", target: m[1], test: "", build: /\[(?:build|setup) failed\]/.test(m[2]) };
+  if ((m = /^FAIL\t(\S+)((?:\s.*)?)$/.exec(line))) return { kind: "go-package", target: m[1], test: "", build: /\[(?:build|setup) failed\]/.test(m[2]) };
   if (/^panic: /.test(line)) return { kind: "go-panic", target: "", test: "", inline: line };
   if ((m = GRADLE_LINE.exec(line))) return { kind: "gradle", target: m[1], test: m[2] };
   if ((m = /^> Task (\S+) FAILED$/.exec(line))) return /test$/i.test(m[1]) ? { kind: "stop" } : { kind: "other", target: "", test: m[1] };
   if (/^[^>\s].*\s>\s.+\sFAILED$/.test(line)) return { kind: "other", target: "", test: line };
   if ((m = MAVEN_LINE.exec(line)) && m[2] !== "java") {
     const rest = m[3].replace(/^(?::\d+)+/, "").replace(/^\([^)]*\)/, "").trim();
-    const summary = /(».*)$/.exec(rest)?.[1];
+    const mark = rest.indexOf("»");
+    const summary = mark < 0 ? undefined : rest.slice(mark);
     return { kind: "maven", target: m[1], test: m[2], inline: summary ?? (/^(?:--\s*)?(?:Time elapsed|$)/.test(rest) ? undefined : rest) };
   }
   if (/^\s*FAIL\s+\S/.test(line)) return { kind: "other", target: "", test: line.trim() };
@@ -220,19 +237,26 @@ const all = (text, re) => [...text.matchAll(re)];
 const most = (text, re) => Math.max(0, ...all(text, re).map((m) => Number(m[1])));
 const sum = (list) => list.reduce((a, b) => a + b, 0);
 
+/** The counts of pytest's summary lines ("1 failed, 2 passed in 0.5s"), without the time. */
+const pytestSummaries = (log) =>
+  all(log, /^(?:=+ )?(\d+ (?:failed|passed|errors?|skipped)\b.*)$/gm)
+    .map((m) => m[1].split(/ in [\d.]+s\b/))
+    .filter((parts) => parts.length > 1)
+    .map((parts) => parts[0]);
+
 /** How many tests and test files the runner's own summary lines count as failed (0: it says nothing). */
 function reported(text) {
   const log = plain(text);
   const tests = Math.max(
-    most(log, /^\s*Tests\s+(\d+) failed\b/gm),
+    most(log, /^[^\S\r\n\u2028\u2029]*Tests\s+(\d+) failed\b/gm),
     most(log, /^Tests:\s+(\d+) failed\b/gm),
     sum(all(log, /\b\d+ tests? completed, (\d+) failed/g).map((m) => Number(m[1]))),
     sum(all(log, /^(?:\[[A-Z]+\]\s+)?Tests run: \d+, Failures: (\d+), Errors: (\d+), Skipped: \d+\s*$/gm).map((m) => Number(m[1]) + Number(m[2]))),
-    ...all(log, /^(?:=+ )?(\d+ (?:failed|passed|errors?|skipped)\b.*?) in [\d.]+s\b/gm).map((m) => sum(all(m[1], /(\d+) (?:failed|errors?)\b/g).map((n) => Number(n[1])))),
+    ...pytestSummaries(log).map((counts) => sum(all(counts, /(?<!\d)(\d+) (?:failed|errors?)\b/g).map((n) => Number(n[1])))),
   );
-  const files = Math.max(most(log, /^\s*Test Files\s+(\d+) failed\b/gm), most(log, /^Test Suites:\s+(\d+) failed\b/gm));
+  const files = Math.max(most(log, /^[^\S\r\n\u2028\u2029]*Test Files\s+(\d+) failed\b/gm), most(log, /^Test Suites:\s+(\d+) failed\b/gm));
   // vitest: errors outside any test (an unhandled rejection)
-  const outside = /^\s*Errors\s+\d+ errors?\b/m.test(log);
+  const outside = /^[^\S\r\n\u2028\u2029]*Errors\s+\d+ errors?\b/m.test(log);
   return { tests, files, outside };
 }
 
@@ -276,13 +300,19 @@ function evidence(marker, runDir, root) {
   return { junit, json, logged: failuresFromLog(log), log };
 }
 
+/** A test name without the "(...)" at its end. */
+function withoutArguments(name) {
+  const open = name.indexOf("(", name.lastIndexOf("\n") + 1);
+  return open >= 0 && name.endsWith(")") ? name.slice(0, open) : name;
+}
+
 /** One test, whether its class is written with or without the package. */
-const testKey = (f) => `${/^(?:[\w$]+\.)*[A-Z][\w$]*$/.test(f.target) ? f.target.split(".").at(-1) : f.target}\t${f.test.replace(/\(.*\)$/, "")}`;
+const testKey = (f) => `${/^(?:[\w$]+\.)*[A-Z][\w$]*$/.test(f.target) ? f.target.split(".").at(-1) : f.target}\t${withoutArguments(f.test)}`;
 
 /**
  * Whether every failure of the last test run is a timeout (or the run was stopped for silence), and the command that
  * runs only those test files with one worker. All sources count: one failure that is not a timeout, or that cannot
- * be read or named, rules the check out.
+ * be read or named, rules the check out. With `o.anyFailure` (the self-update) a failure of any kind may be run again.
  */
 export function judge(marker, runDir, cmd, o = {}) {
   const root = o.root ?? ".";
@@ -295,7 +325,8 @@ export function judge(marker, runDir, cmd, o = {}) {
     return { ok: false, why: silent ? "the tests were stopped for silence and no test file can be named" : "no failing test could be named" };
   }
   const count = reported(log);
-  if (!failures.every(isTimeout) || count.outside) return { ok: false, why: "not every failing test failed by a timeout" };
+  if (o.anyFailure && count.outside) return { ok: false, why: "there are errors outside any test" };
+  if (!o.anyFailure && (!failures.every(isTimeout) || count.outside)) return { ok: false, why: "not every failing test failed by a timeout" };
   const named = Math.max(...[junit, json, logged].map((list) => new Set(list.map(testKey)).size));
   if (count.tests > named) return { ok: false, why: "not every failing test could be named" };
   const targets = [...new Set(failures.map((f) => f.target))];
@@ -311,7 +342,7 @@ export function judge(marker, runDir, cmd, o = {}) {
   }
   // pytest names the tests that passed only with -rA: that shows every file ran
   if (targets.every((t) => t.endsWith(".py"))) command += " -rA";
-  return { ok: true, command, targets };
+  return { ok: true, command, targets, failures: failures.map(({ target, test }) => ({ target, test })) };
 }
 
 // ── the run alone ──
@@ -363,13 +394,13 @@ function loggedPass(log, target) {
 
 /** Whether the summary lines count every one of the chosen files as passed. */
 function summaryPass(log, count) {
-  const files = [/^\s*Test Files\s+(\d+) passed \((\d+)\)/m, /^Test Suites:\s+(\d+) passed, (\d+) total/m];
+  const files = [/^[^\S\r\n\u2028\u2029]*Test Files\s+(\d+) passed \((\d+)\)/m, /^Test Suites:\s+(\d+) passed, (\d+) total/m];
   if (files.some((re) => {
     const m = re.exec(log);
     return m && m[1] === m[2] && Number(m[1]) >= count;
   })) return true;
   // with one file, any passed test is a test of that file
-  return count === 1 && [/^\s*Tests\s+[1-9]\d* passed\b/m, /^Tests:\s+(?:\d+ \w+, )*[1-9]\d* passed\b/m, /^(?:=+ )?(?:\d+ \w+, )*[1-9]\d* passed\b.* in [\d.]+s/m].some((re) => re.test(log));
+  return count === 1 && [/^[^\S\r\n\u2028\u2029]*Tests\s+[1-9]\d* passed\b/m, /^Tests:\s+(?:\d+ \w+, )*[1-9]\d* passed\b/m, /^(?:=+ )?(?:\d+ \w+, )*[1-9]\d* passed\b.* in [\d.]+s/m].some((re) => re.test(log));
 }
 
 /** How the run alone ended: "passed", "failed", "unfinished" (did not finish or could not run) or "unproven". */
@@ -461,6 +492,7 @@ async function main() {
       return;
     }
     writeFileSync(join(a[1], TARGETS), JSON.stringify(r.targets));
+    writeFileSync(join(a[1], "load-failures.json"), JSON.stringify(r.failures)); // read by tools/quarantine.mjs
     process.stdout.write(`${r.command}\n`);
   } else if (mode === "snapshot" && a.length === 1) snapshot(a[0]);
   else if (mode === "alone" && a.length === 4 && /^\d+$/.test(a[3])) {

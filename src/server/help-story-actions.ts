@@ -14,12 +14,16 @@ import { isLocalRepoName, storeFor } from "../stories/store.js";
 import { ActionRefused, ConfirmBody, OUTCOME_WORDS, PrepareBody, asAsker, auditOf, bad, checkRole, checkSwitches, confirmAction, defOf, prepareAction, refusalOf, replyAction, type ActionDeps, type Preview, type StoryDetail } from "./help-actions.js";
 import { currentAccount } from "./help-context.js";
 import { confirmFileStory, prepareFileStory } from "./help-file-story.js";
+import { confirmRepoChange, prepareRepoChange } from "./help-repo-change.js";
+import { confirmWorkspaceFix, prepareWorkspaceFix } from "./help-workspace-fix.js";
+import { confirmWatch, prepareWatch } from "./help-watch.js";
 import { answerPreviewOf, answerRefusal, answerVersion, answerWords, checkAnswer, checkRecommendation, readQuestion, type OpenQuestion } from "./help-story-answer.js";
 import { checkGate, checkHint, claimStory,decideHint, hintPreviewOf, hintRefusal, hintWords, writeHint, type HintWrite } from "./help-story-hint.js";
 import { HttpError } from "./http.js";
 import { authorize, findRule } from "./permissions.js";
 import type { ApiContext } from "./server.js";
 import { ownsWatcher } from "./turn-actions.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 /**
  * The actions of Ask Foundry about a story (a repository and an issue number): the counterpart of `help-actions.ts`,
@@ -159,6 +163,13 @@ async function readForAction(about: StoryAbout, session: GhSession | undefined):
   return facts;
 }
 
+/** The watcher of a story and the story as it is now, for the account, read with the watcher's own sign-in. */
+export async function lookAtStory(ctx: ApiContext, account: User, about: StoryAbout): Promise<{ cfg: WatcherConfig; facts: StoryFacts }> {
+  const cfg = storyWatcherFor(ctx, account, about);
+  const session = await signIn(ctx, cfg, account.role === "admin");
+  return { cfg, facts: await readForAction(about, session) };
+}
+
 export function storyNames(action: StoryAction, cfg: WatcherConfig): StoryNames {
   if (action === "go-story") return { add: isLocalRepoName(cfg.github_repo) ? "go" : cfg.label, remove: [] };
   const names = labelNames(cfg);
@@ -167,7 +178,7 @@ export function storyNames(action: StoryAction, cfg: WatcherConfig): StoryNames 
 }
 
 export function storyVersion(cfg: WatcherConfig, f: StoryFacts): string {
-  const v = [cfg.id, cfg.label, labelNames(cfg), f.state, f.labels.map((l) => l.toLowerCase()).sort(), f.epic, f.pull];
+  const v = [cfg.id, cfg.label, labelNames(cfg), f.state, f.labels.map((l) => l.toLowerCase()).sort(compareCodeUnits), f.epic, f.pull];
   return createHash("sha256").update(JSON.stringify(v)).digest("hex");
 }
 
@@ -222,7 +233,7 @@ export async function prepareStoryAction(ctx: ApiContext, user: User, conversati
   const grants = deps.grants ?? grantsOf(ctx);
   const fresh = checkSwitches(ctx, asAsker(user), deps);
   const parsed = PrepareBody.safeParse(body);
-  if (!parsed.success || parsed.data.step !== undefined) throw bad();
+  if (!parsed.success || parsed.data.step !== undefined || parsed.data.shown !== undefined) throw bad();
   const { message, index, text } = parsed.data;
   const proposed = replyAction(user.id, conversation, message, index);
   const def = defOf(proposed.id);
@@ -465,11 +476,15 @@ export async function prepareAnyAction(ctx: ApiContext, user: User, conversation
   const parsed = PrepareBody.safeParse(body);
   if (switchedOn(ctx) && parsed.success) {
     let kind: string | undefined;
+    let id: string | undefined;
     try {
-      kind = replyAction(user.id, conversation, parsed.data.message, parsed.data.index).about.kind;
+      ({ id, about: { kind } } = replyAction(user.id, conversation, parsed.data.message, parsed.data.index));
     } catch {
       kind = undefined; // refused with the same words below
     }
+    if (id === "watch-run") return prepareWatch(ctx, user, conversation, body, deps);
+    if (id === "workspace-fix") return prepareWorkspaceFix(ctx, user, conversation, body, deps);
+    if (id === "repo-change") return prepareRepoChange(ctx, user, conversation, body, deps);
     if (kind === "story") return prepareStoryAction(ctx, user, conversation, body, deps);
     if (kind === "repo") return prepareFileStory(ctx, user, conversation, body, deps);
   }
@@ -481,13 +496,17 @@ export async function confirmAnyAction(ctx: ApiContext, user: User, conversation
   if (!switchedOn(ctx)) return confirmAction(ctx, user, conversation, readBody, deps);
   let body: Promise<unknown> | undefined;
   const once = () => (body ??= readBody());
-  let kind: string | undefined;
+  let peeked: Grant | undefined;
   try {
     const parsed = ConfirmBody.safeParse(await once());
-    kind = parsed.success ? (deps.grants ?? grantsOf(ctx)).peek(parsed.data.token)?.about.kind : undefined;
+    peeked = parsed.success ? (deps.grants ?? grantsOf(ctx)).peek(parsed.data.token) : undefined;
   } catch {
-    kind = undefined; // the same rejection is met again below
+    peeked = undefined; // the same rejection is met again below
   }
+  if (peeked?.action === "watch-run") return confirmWatch(ctx, user, conversation, once, deps);
+  if (peeked?.action === "workspace-fix") return confirmWorkspaceFix(ctx, user, conversation, once, deps);
+  if (peeked?.action === "repo-change") return confirmRepoChange(ctx, user, conversation, once, deps);
+  const kind = peeked?.about.kind;
   if (kind === "repo") return confirmFileStory(ctx, user, conversation, once, deps);
   return kind === "story" ? confirmStoryAction(ctx, user, conversation, once, deps) : confirmAction(ctx, user, conversation, once, deps);
 }

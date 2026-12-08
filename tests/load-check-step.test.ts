@@ -218,8 +218,9 @@ describe("the load check of a test step", () => {
     expect(existsSync(join(runDir, "develop-tested"))).toBe(false);
   });
 
-  it("baseline_tests has no load check", () => {
-    for (const id of ["baseline_tests", "baseline_main", "pretest_tests", "test_main"]) expect(script(id), id).not.toContain("load-check.mjs");
+  it("baseline_tests has the load check only for quarantined tests", () => {
+    expect(script("baseline_tests").match(/^\s*if .*load_check "\$cmd".*$/gm)).toEqual([expect.stringContaining('load_check "$cmd" quarantine')]);
+    for (const id of ["baseline_main", "pretest_tests", "test_main"]) expect(script(id), id).not.toContain("load-check.mjs");
     for (const id of ["run_tests", "run_tests_1", "run_tests_2", "fixed_tests", "test_develop", "test_back"]) expect(script(id), id).toContain("load-check.mjs");
   });
 

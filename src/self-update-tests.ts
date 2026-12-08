@@ -11,7 +11,7 @@ import type { UpdateStep } from "./self-update-state.js";
 const ANSI =/\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 const FAIL = /^\s*FAIL\s+(?:\|[^|\s]+\|\s+|[\w-]+\s{2,})?(\S+\.(?:test|spec)\.\w+ > .+)$/;
 // A × line may hold a bare test name, so the `word  ` form of a project label counts only before a test file.
-const CROSS = /^\s*[×✗]\s+(?:\|[^|\s]+\|\s+|[\w-]+\s{2,}(?=\S+\.(?:test|spec)\.\w+))?(.+?)(?:\s+\d+\s?ms)?(?:\s+\(retry x\d+\))?\s*$/;
+const CROSS = /^\s*[×✗]\s+(?:\|[^|\s]+\|\s+|[\w-]+\s{2,}(?=\S+\.(?:test|spec)\.\w+))?(?!\s)(.+?)(?<!\s)(?:\s+\d+\s?ms)?(?:\s+\(retry x\d+\))?\s*$/;
 
 /** The names of the failing tests in the output of a vitest run: " FAIL  file > name" and "×" lines, with or without a project label (not part of the name). At most 20; [] when none. */
 export function failingTests(output: string): string[] {
@@ -356,6 +356,16 @@ export function configuredTestSlots(
     .map((w) => slotCount(w.vars?.test_slots))
     .filter((n): n is number => n !== undefined);
   return counts.length ? Math.min(...counts) : (slotCount(env.FACTORY_VAR_TEST_SLOTS) ?? DEFAULT_SLOTS);
+}
+
+/** Every test slot that may be in use: the largest `test_slots` of the enabled watchers, the server's variable or 2. For a run
+ *  that must have the machine to itself. Never throws. */
+export function allTestSlots(
+  watchers: ReadonlyArray<{ enabled?: boolean; vars?: Record<string, string> }>,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const counts = watchers.filter((w) => w.enabled).map((w) => slotCount(w.vars?.test_slots) ?? 0);
+  return Math.max(DEFAULT_SLOTS, slotCount(env.FACTORY_VAR_TEST_SLOTS) ?? 0, ...counts);
 }
 
 /** True when tools/test-slot gave no slot and so never started the command (exit 75 before the start mark). */

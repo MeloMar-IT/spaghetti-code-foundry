@@ -1,3 +1,4 @@
+import type { RunRefusal } from "../governance/refusals.js";
 import { randomBytes } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
@@ -108,6 +109,9 @@ export const LOCAL_TEST_LINE = "local test: this run never counts as a promoted 
 /** One stop at a step's time limit that the Foundry answers with a retry (auto_retry.timeouts). Only an event with `startedAt` (the retry began) counts. */
 export interface TimeLimitEvent { at: string; step: string; attempt: number; of: number; startedAt?: string }
 
+/** The history entry of a workspace fix a person approved in Ask Foundry (#951). Not a step of any flow. */
+export const OWNER_FIX_STEP = "owner_fix";
+
 /** The folder in a run folder with the read-only reference copies (#878): the server alone writes it. */
 export const REFERENCE_DIR = "reference";
 
@@ -197,6 +201,8 @@ export interface RunSummary {
   toolProfile?: unknown;
   /** True for a local test (`scf run --local-test`, evals): it is not checked against `promotion.enforce` and never counts as a promoted delivery (#740). Only evals skip governance (#665). */
   localTest?: true;
+  /** Set when autonomy or a policy refused a step and the next run would be refused too (#922); gone once the run is resumed. */
+  refused?: RunRefusal;
   /** The most autonomy the run may use, worked out at the start and again on each resume (#643, #905). Absent on older runs, which read as `delivery-handoff` through `autonomyOfRun`. The engine enforces it (#644). */
   autonomy?: RunAutonomy;
   /** The id of the custom flow as `scf promote` knows it (its file name), saved so a resume checks the same id (#665). Absent: the flow's name. */
@@ -354,7 +360,7 @@ const TITLE_LINE = /^# #\d+: /;
 const OUTPUT_MARKERS = [
   /^SPLIT_PARTS: /, /^#\d+ \S/, /^#{2,4}\s*ISSUE\s+\d+\s*:/i, /^PUSHED:/, /closed #\d+/, TITLE_LINE,
   // safe-points.ts: push_develop, verify and changes outputs.
-  /^COMMIT: /i, /^TESTED: /i, /^CHECKS: /i, /^\s*(?:Merge|Resolve) #\d+: /,
+  /^COMMIT: /i, /^BATCH: /, /^TESTED: /i, /^CHECKS: /i, /^\s*(?:Merge|Resolve) #\d+: /,
 ];
 /** A first or last output line longer than this is cut (first) or replaced (last), so memory stays small. */
 export const SLIM_LINE_MAX = 2000;
@@ -479,7 +485,11 @@ function setSlot(file: string, slot: IndexSlot): IndexSlot {
 /** The entry of a run.json that was read (undefined when it has no runId or status). */
 export function indexEntryOf(s: RunSummary, dirName: string, mtimeMs: number): RunIndexEntry | undefined {
   if (!s || typeof s.runId !== "string" || typeof s.status !== "string") return undefined;
-  return { brief: briefFrom(s, dirName, mtimeMs), totalCostUsd: s.totalCostUsd, step: typeof s.state?.next === "string" ? s.state.next : null, slim: slimRunOf(s) };
+  // A cut of a long string can point into the whole string, which then stays in memory with it. The index lives as long
+  // as the server, so it keeps its own copies (#913): else every run keeps all the output its steps captured.
+  const entry = structuredClone({ brief: briefFrom(s, dirName, mtimeMs), totalCostUsd: s.totalCostUsd, step: typeof s.state?.next === "string" ? s.state.next : null, slim: slimRunOf(s) });
+  Object.defineProperty(entry.slim, SLIM_RUN, { value: true, enumerable: false }); // a copy loses the mark
+  return entry;
 }
 
 /** A brief of every run, newest first. A run.json is read again only when its time or size changed; broken files are skipped. */
@@ -559,8 +569,8 @@ export function noteRunWritten(runDir: string, run: object, o: { stat?: boolean 
   try {
     const file = runFile(runDir);
     const old = store.get(file);
-    let mtimeMs = old?.mtimeMs ?? NaN;
-    let size = old?.size ?? NaN;
+    let mtimeMs = old?.mtimeMs ?? Number.NaN;
+    let size = old?.size ?? Number.NaN;
     if (o.stat !== false) {
       const st = statSync(file);
       mtimeMs = st.mtimeMs;

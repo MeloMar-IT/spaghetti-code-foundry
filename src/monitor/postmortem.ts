@@ -89,6 +89,13 @@ const KINDS: Record<IncidentKind, Kind> = {
     ended: "The error budget was back within its limit.",
     seen: "The error budget was spent.",
   },
+  "restore-drill": {
+    title: "A restore drill failed",
+    impact: "The newest backup could not be restored, so a broken disk or a bad change could lose data.",
+    late: "The restore drill runs once a week, so a bad backup can go unnoticed for up to a week.",
+    ended: "A later restore drill passed.",
+    seen: "The restore drill failed.",
+  },
   "watchdog-restart": {
     title: "The watchdog restarted the server",
     impact: "The server stalled and was restarted. Work that was running could be interrupted.",

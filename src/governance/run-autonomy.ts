@@ -106,11 +106,8 @@ export function recordRunAutonomy(r: RunAutonomyStart, log: (l: string) => void,
 
 const SAFE_FLOW = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 
-/**
- * The command that raises the level that limits a run, as advice. Undefined when there is none to name: at the top, no id,
- * a store that cannot be read, or a name that is not safe to print. Never throws.
- */
-export function raiseCommand(run: { flow?: string; vars?: Record<string, string> }): string | undefined {
+/** The repository or flow whose level limits a run. Undefined with no id, a store that cannot be read, or an unsafe name. Never throws. */
+export function limitingComponent(run: { flow?: string; vars?: Record<string, string> }): { kind: "repos" | "flows"; id: string; level: AutonomyLevel } | undefined {
   try {
     const flow = run.flow;
     if (flow !== undefined && !SAFE_FLOW.test(flow)) return undefined;
@@ -123,25 +120,21 @@ export function raiseCommand(run: { flow?: string; vars?: Record<string, string>
       if (!repo || rank(level) < rank(repo.level)) repo = { id, level };
     }
     const flowLevel = flow ? levelIn(store, "flows", flow) : undefined;
-    let kind: "repos" | "flows";
-    let id: string;
-    let level: AutonomyLevel;
     if (repo && (flowLevel === undefined || rank(repo.level) <= rank(flowLevel))) {
-      if (!z.uuid().safeParse(repo.id).success) return undefined;
-      kind = "repos";
-      id = repo.id;
-      level = repo.level;
-    } else if (flow && flowLevel !== undefined) {
-      kind = "flows";
-      id = flow;
-      level = flowLevel;
-    } else {
-      return undefined;
+      return z.uuid().safeParse(repo.id).success ? { kind: "repos", ...repo } : undefined;
     }
-    const next = nextLevel(level);
-    if (!next) return undefined;
-    return `scf autonomy promote ${kind} ${id} ${next} --reason "<why>"`;
+    return flow && flowLevel !== undefined ? { kind: "flows", id: flow, level: flowLevel } : undefined;
   } catch {
     return undefined;
   }
+}
+
+/**
+ * The command that raises the level that limits a run, as advice. Undefined when there is none to name: at the top, or no
+ * component (see `limitingComponent`). Never throws.
+ */
+export function raiseCommand(run: { flow?: string; vars?: Record<string, string> }): string | undefined {
+  const part = limitingComponent(run);
+  const next = part && nextLevel(part.level);
+  return next ? `scf autonomy promote ${part.kind} ${part.id} ${next} --reason "<why>"` : undefined;
 }

@@ -16,7 +16,10 @@ import { checkPassphrase } from "./crypt.js";
 import { drainState } from "./drain.js";
 import { holdForExport, serverOfHome, sessionHoldClient, type HeldExport, type HoldClient } from "./export-hold-client.js";
 import { dataInventory, sizeText } from "./inventory.js";
+import { thisMachine, type Machine } from "./machine.js";
 import { manifestSummary, printable, type Manifest, type ManifestDrain } from "./manifest.js";
+import { gatherRedoList } from "./redo-gather.js";
+import { redoLine } from "./redo-list.js";
 import {
   DEFAULT_SELECTION, drainText, HISTORY_LABELS, HISTORY_TYPES, KEEPS, readSelection, SELECTION_FILE, SelectionError, selectedSize, writeSelection, dataChoices,
   type DataChoices, type Keep, type Selection, type Sizes,
@@ -49,6 +52,8 @@ export interface ExportOptions {
   renewMs?: number;
   /** The server of the data folder; null: none. Default: looked up from its heartbeat and the saved sign-in. */
   server?: { pid?: number; client?: HoldClient } | null;
+  /** The computer the redo list is made on (#1043). Default: this one. */
+  machine?: Machine;
 }
 
 const KEEP_NAMES: Record<Keep, string> = { none: "none", "7d": "7 days", "30d": "30 days", "90d": "90 days", all: "all" };
@@ -73,7 +78,7 @@ async function askSelection(io: UserIo, c: DataChoices, start: Selection): Promi
     const current = history[h.type];
     const options = KEEPS.map((k) => option(k, h.options[k])).join(" · ");
     for (;;) {
-      const answer = (await io.ask(`${h.label}: ${options}  [${KEEP_NAMES[current]}]: `)).trim().toLowerCase().replace(/\s*days?$/, "");
+      const answer = (await io.ask(`${h.label}: ${options}  [${KEEP_NAMES[current]}]: `)).trim().toLowerCase().replace(/days?$/, "").trimEnd();
       if (!answer) break;
       if (Object.hasOwn(ANSWERS, answer)) {
         history[h.type] = ANSWERS[answer]!;
@@ -128,6 +133,10 @@ function bundleReport(m: Manifest): string[] {
   if (old.length) {
     lines.push("", "Left out, because they are older than the chosen range (kept records refer to them):");
     for (const l of old) lines.push(`  - ${printable(l.path)}`);
+  }
+  if (m.redo?.length) {
+    lines.push("", "Redo list: set these up on the new computer, then check with `scf doctor --new-machine`:");
+    for (const e of m.redo) lines.push(`  - ${redoLine(e)}`);
   }
   return lines;
 }
@@ -298,7 +307,12 @@ export async function exportCommand(o: ExportOptions): Promise<number> {
     if (before && !selected.stateIncluded) note(`The Foundry is no longer drained: state is left out of the bundle.`);
     if (held && !before && selected.stateIncluded) say("The Foundry is drained for the export: state is taken along.");
     record = held?.drain() ?? { server: false, at: new Date(now).toISOString(), drained: state.drained, finished: [], stopped: [] };
-    const result = await writeBundle({ home: o.home, out: o.out, selection, stateIncluded: selected.stateIncluded, now, drain: record, passphrase, signal: o.signal, beforeRename: held?.confirm });
+    // a redo list that cannot be made does not stop an export: the import then makes one from the data
+    const redo = await gatherRedoList(o.home, o.machine ?? thisMachine()).catch(() => {
+      note("The redo list could not be made.");
+      return undefined;
+    });
+    const result = await writeBundle({ home: o.home, out: o.out, selection, stateIncluded: selected.stateIncluded, now, runsDir: o.runsDir, drain: record, redo, passphrase, signal: o.signal, beforeRename: held?.confirm });
     const m = result.manifest;
     if (o.json) io.out(JSON.stringify({ selection, choices, selected, drain: record, bundle: { file: result.file, bytes: result.bytes, manifest: manifestSummary(m), check: result.check } }, null, 2));
     else {

@@ -66,7 +66,7 @@ export function cleanText(text: string, names: Names): string {
   }
   // Other links: only the target's stay.
   t = t.replace(/\bhttps?:\/\/[^\s)>\]"'`]+/gi, (m) => (names.target && lower(m).startsWith(`https://github.com/${lower(names.target)}`) ? m : "<url>"));
-  t = t.replace(/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g, "<email>");
+  t = t.replace(/[\w.+-]+(@[\w-]+(?:\.[\w-]+)+)?/g, (word, at?: string) => (at ? "<email>" : word));
   for (const e of names.emails) t = t.replace(new RegExp(esc(e), "gi"), "<email>");
   t = t.replace(/(?:\/Users|\/home)\/[^\s/"'`]+(?:\/[^\s"'`]*)?|[A-Za-z]:\\Users\\[^\s\\"'`]+(?:\\[^\s"'`]*)?|~\/[^\s"'`]*/g, "<path>");
   t = t.replace(/(?<![\w.])@[A-Za-z0-9][\w-]*/g, "<user>");
@@ -153,8 +153,8 @@ export function safeWords(line: string, blocked: ReadonlySet<string> = new Set()
       out.push(piece);
       continue;
     }
-    const m = /^([("'`[{]*)(.*?)([)"'`\]},.:;!?]*)$/.exec(piece)!;
-    const core = m[2]!;
+    const rest = piece.slice(/^[("'`[{]*/.exec(piece)![0].length);
+    const core = rest.replace(/(?<![)"'`\]},.:;!?])[)"'`\]},.:;!?]+$/, "");
     if (!core) {
       out.push(piece);
     } else if (known(core)) {
@@ -224,7 +224,7 @@ export async function cleanTestNames(tests: string[] | undefined, names: Names, 
 }
 
 /** Looks like something that must not be published, after all cleaning. */
-export const LEFTOVER: readonly RegExp[] = [/[\w.+-]+@[\w-]+\.[\w.-]+/, /\/(?:Users|home)\//, /\b(?:gh[pousr]_|github_pat_|sk-|AKIA|ASIA)[\w-]{8,}/, /-----BEGIN /, /https?:\/\//, /\b[0-9a-f]{32,}\b/i];
+export const LEFTOVER: readonly RegExp[] = [/[\w.+-]@[\w-]+\.[\w.-]/, /\/(?:Users|home)\//, /\b(?:gh[pousr]_|github_pat_|sk-|AKIA|ASIA)[\w-]{8,}/, /-----BEGIN /, /https?:\/\//, /\b[0-9a-f]{32,}\b/i];
 
 const MAX_VALUE_INPUT = 10_000;
 const MAX_VALUE = 200;

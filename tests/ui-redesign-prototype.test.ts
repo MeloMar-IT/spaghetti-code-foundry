@@ -504,10 +504,10 @@ describe("proto.js", () => {
     expect(Proto.carry("https://github.com/example/app", v)).toBe("https://github.com/example/app");
   });
 
-  it("focuses the autofocus box on open and the opener on close", () => {
+  it("focuses the marked box on open and the opener on close", () => {
     const panel = new FakeElement("div");
     const box = new FakeElement("input");
-    box.setAttribute("autofocus", "");
+    box.setAttribute("data-autofocus", "");
     panel.append(box);
     const opener = new FakeElement("button");
     const active = () => (globalThis as unknown as { document: { activeElement: unknown } }).document.activeElement;

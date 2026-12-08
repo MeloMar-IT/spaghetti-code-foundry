@@ -145,7 +145,7 @@ export function runFileOf(env: Env, id: string): string {
 }
 
 /** A finished reply that proposes one action about a run. */
-export function plantConversation(owner: string, runId: string, action: "resume-run" | "cancel-run" = "cancel-run"): { conversation: string; message: string } {
+export function plantConversation(owner: string, runId: string, action: "resume-run" | "cancel-run" | "watch-run" = "cancel-run"): { conversation: string; message: string } {
   const def = ACTIONS.find((a) => a.id === action)!;
   const turn = addQuestion(owner, { question: "What can I do about this run?" });
   const reply: Reply = {
@@ -164,7 +164,7 @@ export function plantConversation(owner: string, runId: string, action: "resume-
 }
 
 /** A finished reply that proposes one action about a story. */
-export function plantStoryConversation(owner: string, action: "restart-story" | "go-story" | "retry-hint" | "answer-question", repo: string, issue: number): { conversation: string; message: string } {
+export function plantStoryConversation(owner: string, action: "restart-story" | "go-story" | "retry-hint" | "answer-question" | "repo-change", repo: string, issue: number): { conversation: string; message: string } {
   const def = ACTIONS.find((a) => a.id === action)!;
   const turn = addQuestion(owner, { question: "What can I do about this story?" });
   const reply: Reply = {

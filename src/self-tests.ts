@@ -4,7 +4,7 @@ import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 import { redactText } from "./credentials/redact.js";
 import { FACTORY_HOME } from "./flow/load.js";
-import { foundryDir, git, headOf, isClean, runStep, type UpdateStep } from "./self-update-state.js";
+import { foundryDir, git, headOf, isClean, runStep } from "./self-update-state.js";
 import { failedFileCount, failingFiles, failingTests, failureLines, hasUnhandledErrors, hung, safeTestFile } from "./self-update-tests.js";
 import { readSlotWaits, slotClock } from "./steps/slot-waits.js";
 
@@ -287,11 +287,6 @@ export async function diagnose(o: DiagnoseOptions): Promise<Diagnosis> {
   }
 }
 
-/** The self-update's diagnosis: `<cmd> <alone…> <file>` in the stage folder, without a test slot or the watchdog. */
-export function diagnoseStep(step: UpdateStep & { alone: string[] }, cwd: string, o: Omit<DiagnoseOptions, "run">): Promise<Diagnosis> {
-  return diagnose({ ...o, run: (file) => runStep({ name: "test", cmd: step.cmd, args: [...step.alone, file], env: step.env, timeoutMs: ALONE_LIMIT_MS }, cwd) });
-}
-
 // ---- what the watchdog tells ----
 
 /** The time from `began` to `ended` without the waits for a test slot and the pauses test-slot recorded in `waitDir`. */
@@ -342,7 +337,7 @@ function aloneRunner(cwd: string): (file: string) => Promise<AloneResult> {
 export async function observeRun(o: ObservedAttempt): Promise<void> {
   try {
     // 75: no test slot; 124: the time limit; above 128: a signal. Without vitest's summary the tests did not finish.
-    if (o.code === 75 || o.code === 124 || o.code > 128 || !/^\s*Test Files\s/m.test(plain(o.output))) return;
+    if (o.code === 75 || o.code === 124 || o.code > 128 || !/^[^\S\r\n\u2028\u2029]*Test Files\s/m.test(plain(o.output))) return;
     const data = dirname(realpathSync(o.watched.slotsDir));
     const commit = (await headOf(o.cwd)) ?? "";
     try {

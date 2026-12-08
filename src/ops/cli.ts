@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { quarantineLines } from "../quarantine.js";
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { dirname, join } from "node:path";
@@ -21,6 +22,7 @@ import { measureUsage, measurement, readCpuTable, runRepos, usageLine, type Usag
 import { dataDir, installJob, jobDir, jobState, uninstallJob, type Job } from "./schedule.js";
 import { runWatchdog } from "./watchdog.js";
 import { backLines, budgetFile } from "../reliability/budget-record.js";
+import { weekDigestLines, weekFile } from "../reliability/week-record.js";
 
 export const JOBS: Record<string, Job> = {
   governor: { name: "governor", everySec: 60 },
@@ -308,9 +310,11 @@ export function runDigest(o: { runs: RunSummary[]; /** Runs of every folder; onl
         ...(load.length > MANY_CHANGES ? [`the governor changed the limits ${load.length} times in the last day (more than ${MANY_CHANGES}); last: ${load.at(-1)!.slice(25)}`] : []),
       ];
     }),
+    part("Quarantined tests", () => quarantineLines(o.home, o.now)),
     part("Unreliable tests", () => (latest<{ suspects: { test: string; failedIn: string[]; retriedIn?: string[] }[] }>("flaky").suspects ?? []).slice(0, 3).map((s) => `${s.test} — failed in ${s.failedIn.length} stories${s.retriedIn?.length ? `, passed only on a retry in ${s.retriedIn.length}` : ""}`)),
     part("Archived by itself", () => supersededLines(o.allRuns ?? o.runs, o.now)),
     part("Error budget", () => backLines(budgetFile(o.home), o.now)),
+    part("Weekly reliability report", () => weekDigestLines(weekFile(o.home), o.now)),
     part("Automatic repairs", () => digestRepairLines(repairsSince(o.now.getTime() - 86_400_000, { file: join(o.home, "monitor-repairs.jsonl") }))),
   ];
   const text = digestReport({ ...facts, extra }, o.now);

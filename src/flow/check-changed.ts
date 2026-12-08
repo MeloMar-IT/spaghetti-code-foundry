@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { checkFlow } from "./check.js";
 import { parseFlow } from "./load.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 /** The flow check of a story: the flows that the work changed, checked without running them (tools/flow-check). */
 
@@ -45,7 +46,7 @@ export function changedFiles(dir: string, developBranch: string): string[] {
   }
   const tracked = git(dir, ["diff", "--name-only", "--no-renames", "--no-relative", "-z", base, "--"]);
   const untracked = git(dir, ["ls-files", "--others", "--exclude-standard", "-z"]);
-  return [...new Set((tracked + untracked).split("\0").filter(Boolean))].sort();
+  return [...new Set((tracked + untracked).split("\0").filter(Boolean))].sort(compareCodeUnits);
 }
 
 /** The flow files among the changed paths that can be read safely, and those that cannot. */

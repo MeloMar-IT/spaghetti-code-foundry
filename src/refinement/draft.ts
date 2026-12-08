@@ -47,7 +47,7 @@ export const REMARK_SENTENCES = 2;
 /** How many sentences a text has: a stop, question mark or exclamation mark followed by a space starts the next one. */
 export const sentenceCount = (t: string): number => t.split(/(?<=[.!?])\s+/).filter(Boolean).length;
 /** The same, as `tools/refine-round-check` counts: closing quotes and brackets may sit between the mark and the space. */
-export const strictSentenceCount = (t: string): number => t.split(/(?<=[.!?]["'”’)\]]*)\s+/).filter(Boolean).length;
+export const strictSentenceCount = (t: string): number => t.split(/(?=\s)(?<=[.!?]["'”’)\]]*)\s+/).filter(Boolean).length;
 
 export const DRAFT_LOG_KINDS = [
   "draft-added",

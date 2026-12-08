@@ -247,7 +247,7 @@ export function checkUiSpec(spec: unknown, who: { label: string; name: string; b
     if (!isObj(s)) throw new Error("settings must be an object");
     onlyKeys(s, ["title", "fields"], "settings");
     if (!Array.isArray(s.fields) || s.fields.length < 1 || s.fields.length > MAX_FIELDS) throw new Error(`settings.fields must be a list of 1 to ${MAX_FIELDS}`);
-    const fields = s.fields.map(checkField);
+    const fields = s.fields.map((f, i) => checkField(f, i));
     if (new Set(fields.map((f) => f.key)).size !== fields.length) throw new Error("settings.fields names a key twice");
     settings = { title: text(s.title, "settings.title", 60), fields };
   }

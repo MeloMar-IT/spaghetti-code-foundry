@@ -63,7 +63,7 @@ function measurements(l: Record<string, unknown>, reserve: number): Pick<Governo
 export function governorView(o: { dir: string; capsFile: string; configured: number; reserve: number; now: Date }): GovernorView {
   const t = o.now.getTime();
   const latest = readLatest(o.dir);
-  const at = typeof latest?.at === "string" ? Date.parse(latest.at) : NaN;
+  const at = typeof latest?.at === "string" ? Date.parse(latest.at) : Number.NaN;
   const status = !latest ? "none" : t - at <= HOLD_MS ? "ok" : "old";
   const state = loadState(o.dir, o.now);
   const held = heldCap(o.dir, o.now);

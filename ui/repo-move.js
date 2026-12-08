@@ -17,8 +17,8 @@ export function moveTargets(repos) {
 
 /** A repository name from the last part of a folder or address. */
 export function suggestName(url) {
-  const last = String(url ?? "").replace(/[/\\]+$/, "").split(/[/\\:]/).pop() ?? "";
-  const n = last.replace(/\.git$/i, "").replace(/[^A-Za-z0-9._-]/g, "-").replace(/^-+|-+$/g, "").slice(0, 100).replace(/^-+|-+$/g, "");
+  const last = String(url ?? "").replace(/(?<![/\\])[/\\]+$/, "").split(/[/\\:]/).pop() ?? "";
+  const n = last.replace(/\.git$/i, "").replace(/[^A-Za-z0-9._-]/g, "-").replace(/^-+|(?<!-)-+$/g, "").slice(0, 100).replace(/^-+|(?<!-)-+$/g, "");
   return !n || n === "." || n === ".." ? "project" : n;
 }
 

@@ -333,6 +333,26 @@ describe("renderWork", () => {
     expect(calls).toHaveLength(0);
   });
 
+  it("says when an answer cannot be drawn, and does not repeat a failed request in a toast", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const box = document.getElementById("toast") as unknown as FakeElement;
+    box.replaceChildren();
+    const m = main();
+    const cleanup = ui.renderWork(m, undefined, { user: "u1", store: mem() });
+    calls.shift()!.answer({ error: "boom" }, false);
+    await flush();
+    expect(box.textContent).toBe(""); // the page itself shows this one
+    expect(log).not.toHaveBeenCalled();
+    focus(m, "work-retry").listeners.click![0]!();
+    calls.shift()!.answer({ repos: [{ repo: "acme/app", columns: 5 }] });
+    await flush();
+    expect(box.textContent).toContain("Something went wrong.");
+    expect(log).toHaveBeenCalledTimes(1);
+    box.replaceChildren();
+    log.mockRestore();
+    cleanup();
+  });
+
   it("shows an error with a Retry button, and keeps the rows after a later error", async () => {
     const m = main();
     const cleanup = ui.renderWork(m, undefined, { user: "u1", store: mem() });

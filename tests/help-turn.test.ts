@@ -319,7 +319,7 @@ describe("when a turn does not end with an answer", () => {
 
 describe("limits, fair use and separate accounts", () => {
   it("is off until an administrator switches it on, and then stores and calls nothing", () => {
-    expect(ConfigSchema.parse({}).help).toEqual({ enabled: false, paused: false, actions: false, timeout_seconds: 60, max_parallel: 1, max_queued: 10, turns_per_user_per_day: 30, max_cost_usd_per_turn: 0.1, investigate: { enabled: true, max_rounds: 3, max_seconds: 180, max_cost_usd: 0.5 } });
+    expect(ConfigSchema.parse({}).help).toEqual({ enabled: false, paused: false, actions: false, act_alone: false, timeout_seconds: 60, max_parallel: 1, max_queued: 10, turns_per_user_per_day: 30, max_cost_usd_per_turn: 0.1, investigate: { enabled: true, max_rounds: 3, max_seconds: 180, max_cost_usd: 0.5 } });
     expect(() => ConfigSchema.parse({ help: { tools: ["Bash"] } })).toThrow();
     config = ConfigSchema.parse({});
     const s = svc();
@@ -678,16 +678,17 @@ describe("actions in the prompt", () => {
   it("lists the action ids and the binding rule with actions on, for both roles", () => {
     for (const role of ["user", "admin"] as const) {
       const p = turnPrompt({ ...input, role }, [], [], undefined, { actions: true });
-      expect(p).toContain(role === "admin" ? '"id": one of ["resume-run","cancel-run","resume-from-step","restart-story","go-story","retry-hint","answer-question","file-story"]' : '"id": one of ["resume-run","cancel-run","restart-story","go-story","retry-hint","answer-question","file-story"]');
+      expect(p).toContain(role === "admin" ? '"id": one of ["resume-run","cancel-run","resume-from-step","watch-run","workspace-fix","restart-story","go-story","retry-hint","answer-question","repo-change","file-story"]' : '"id": one of ["resume-run","cancel-run","watch-run","restart-story","go-story","retry-hint","answer-question","repo-change","file-story"]');
       expect(p).toContain("For `retry-hint` never write the hint");
       expect(p).toContain("For `answer-question` never write the answer");
       expect(p).toContain("a request to draft a story and file it is not this: answer it with the draft and the `file-story` action");
       expect(p).toContain('"draft": for `file-story` only');
       expect(p.includes("resume-from-step"), role).toBe(role === "admin");
       expect(p.includes("never name a step"), role).toBe(role === "admin");
+      expect(p.includes('"commands": for `workspace-fix` only'), role).toBe(role === "admin");
       expect(p).toContain("put that source's id in `source`, and list it in `evidence` too");
       expect(p).toContain("it runs only after the person reads the server's preview and confirms it");
-      expect(p).toContain("to resume or cancel one of the person's own runs, or to restart a story or give it the go, answer and propose the action instead");
+      expect(p).toContain("to resume, cancel or watch one of the person's own runs, or to restart a story or give it the go, answer and propose the action instead");
       expect(p).not.toContain('"actions": [],');
       expect(p).not.toContain(OLD_LINE);
     }

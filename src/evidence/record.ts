@@ -19,6 +19,9 @@ import { emitTelemetry,telemetryEnabled } from "../telemetry/telemetry.js";
 import { telemetryFromEvidence } from "../telemetry/envelope.js";
 import { closeEvidenceStream, evidenceStream, hashPlainFile, type EvidenceEventBody, type EvidenceStream } from "./stream.js";
 
+/** Written by tools/affected-tests.mjs. */
+const AFFECTED_TESTS_FILE = "affected-tests.json";
+
 /**
  * What the engine tells the evidence stream. Every method takes what the engine already has and turns it into one
  * event (or none); none of them throws, and none of them reads a prompt, an output or another free text.
@@ -99,6 +102,8 @@ function headCommit(run: Pick<RunSummary, "workdir" | "baseSha">): string | unde
 export class RunRecorder {
   /** True while nothing may be written: another process drives the run now (see engine/run-driver.ts). */
   muted?: () => boolean;
+  /** Per report file, what it was like when a step last named it. */
+  private readonly named = new Map<string, string>();
 
   constructor(
     private readonly stream: EvidenceStream,
@@ -280,7 +285,7 @@ export class RunRecorder {
         ...(model ? { model } : {}),
         ...(typeof rec.exitCode === "number" && Number.isInteger(rec.exitCode) ? { exitCode: rec.exitCode } : {}),
         durationMs: Math.max(0, Math.round(rec.durationMs)),
-        artifacts: [...this.logOf(rec), ...this.homeReportOf(rec)],
+        artifacts: [...this.logOf(rec), ...this.reportOf(rec, HOME_REPORT_FILE, ["shell"]), ...this.reportOf(rec, AFFECTED_TESTS_FILE, ["shell", "claude"])],
         ...(test ? { test } : {}),
         ...(rec.leftovers && rec.leftovers.stopped > 0 ? { leftovers: { stopped: rec.leftovers.stopped, programs: rec.leftovers.programs } } : {}),
         ...reliabilityOf(rec),
@@ -290,20 +295,27 @@ export class RunRecorder {
   }
 
   /**
-   * What the tests changed on this computer (home-changes.json), named by the shell step during whose visit it was written.
-   * Optional: the file may be removed later.
+   * A report file of the run folder, named by the step during whose visit it was written: what the tests changed on this
+   * computer, and which tests were picked for a change. Optional: the file may be removed later.
    */
-  private homeReportOf(rec: StepRecord): ArtifactRef[] {
-    if (rec.type !== "shell") return [];
-    const path = join(this.runDir, HOME_REPORT_FILE);
+  private reportOf(rec: StepRecord, name: string, types: StepRecord["type"][]): ArtifactRef[] {
+    if (!types.includes(rec.type)) return [];
+    const path = join(this.runDir, name);
+    let written: string;
     try {
+      const st = lstatSync(path);
       // file times may lag the clock by a few milliseconds
-      if (!(lstatSync(path).mtimeMs >= Date.parse(rec.startedAt) - 10)) return [];
+      if (!(st.mtimeMs >= Date.parse(rec.startedAt) - 10)) return [];
+      written = `${st.ino}:${st.mtimeMs}:${st.size}`;
     } catch {
       return [];
     }
+    // that allowance also covers a step that starts right after the one that wrote the file: unchanged is not written again
+    if (this.named.get(name) === written) return [];
     const file = hashPlainFile(path);
-    return file ? [{ kind: "test-report", path: HOME_REPORT_FILE, ...file, required: false }] : [];
+    if (!file) return [];
+    this.named.set(name, written);
+    return [{ kind: "test-report", path: name, ...file, required: false }];
   }
 
   /** The log of a step as a reference: the transcript of an agent step, the output of a shell step. Named, never copied. */

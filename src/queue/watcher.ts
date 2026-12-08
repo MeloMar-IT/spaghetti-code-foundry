@@ -1,11 +1,12 @@
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { getRepo } from "../auth/repos.js";
 import { watcherOwner } from "../auth/run-owner.js";
-import type { WatcherConfig } from "../config.js";
+import type { Config, WatcherConfig } from "../config.js";
 import { isTimeLimitNote, retryComment, retryNoteMarker } from "../engine/auto-retry.js";
 import { OVERRULED_REASON, appendLiveLog, isOverruledStop, isStoppedCancel, isProjectBudgetStop, isTimeLimitStop, isUserBudgetStop, loadRun, readLiveLog, runDirOf, spentToday, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunSummary } from "../engine/state.js";
 import { errorLine, explainError, isRestartStop, isSignInStop } from "../errors.js";
+import { activeRefusals, refusalFor, refusalLifted, refusalOf, type ActiveRefusal, type RefusalCheck } from "../governance/refusals.js";
 import { signInRetry } from "../auth/ai-sign-in.js";
 import { ActorSchema, RepositorySchema } from "../evidence/identity.js";
 import { watcherRef } from "../telemetry/envelope.js";
@@ -31,6 +32,7 @@ import { dependencyCountedDone, labelCorrected, recordRepair, unreadDependencyCo
 import { checkReleaseTags, releaseTagOf, type ReleaseTagEvent } from "./release-tags.js";
 import { checkReleaseBuild,inOrder, mainBranchOf, readMain, releaseCheckEvery } from "./release-trigger.js";
 import { dockerApiProblem, dockerApiStateFile, fileDockerApiStories } from "../test-env-story.js";
+import { quarantineProblem, upkeepQuarantines } from "../quarantine.js";
 import { NO_STORY_AUTONOMY, NO_STORY_HOTFIX, checkRed, greenOf, labelNames as issueLabelNames, readBaseStop, readCommits, redBaseFacts, redComment, redFile, redLine, readRed, runBody, writeRed, stoppedOnRed, storyHeld, judgeStops, type BaseGreen, type BaseStop, type RedResult } from "../red-base.js";
 import { hotfixState } from "../engine/guards.js";
 import { botPrsSettingOf, watchBotPrs } from "../bot-prs.js";
@@ -55,6 +57,7 @@ import { RELEASE_FLOWS } from "../next-step.js";
 import { interruptedLockKey } from "./interrupted-runs.js";
 import { isBusyLabel, jobLabel, labelFor, labelLies, labelNames, STATUS_LABELS, type JobState, type LabelKey, type LabelNames } from "./status-labels.js";
 import { holdsFeature, isReliabilityWork, reliabilityEpics, type RepoBudget } from "../reliability/budget.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 export { STATUS_LABELS, labelNames, labelLies };
 
@@ -77,10 +80,10 @@ export function failureComment(s: RunSummary, next: NextStep, appUrl?: string): 
     "",
     factory ? "🤖 **Spaghetti Code Foundry** itself failed on this issue, not the code." : "🤖 **Spaghetti Code Foundry** could not finish this issue.",
     "",
-    `- **What happened:** ${sum.what.replace(/[.!?]+$/, "")}.`,
+    `- **What happened:** ${sum.what.replace(/(?<![.!?])[.!?]+$/, "")}.`,
     `- **Why:** ${sum.why}`,
     `- **Kind of problem:** ${sum.kind}`,
-    `- **Already tried:** ${sum.tried.replace(/[.!?]+$/, "")}.`,
+    `- **Already tried:** ${sum.tried.replace(/(?<![.!?])[.!?]+$/, "")}.`,
     ...(runLink ? [`- **Run:** [run \`${s.runId}\`](${runLink}) in the Foundry app`] : []),
     ...(sum.byModel ? ["", "_(A model read the output of the failing step to write the Why line. It can be wrong; the raw text is under Details.)_"] : []),
     "",
@@ -99,9 +102,19 @@ export const DEFAULT_FLOWS: Partial<Record<WatcherConfig["source"], string>> = {
   // pr-feedback and ci-failures have no shipped flow any more: such a watcher names its own.
 };
 
+/** The flow a watcher runs: the one it names, or the source's own for "default" (the schema default). */
+export function watcherFlowName(cfg: Pick<WatcherConfig, "flow" | "source">): string {
+  if (cfg.flow !== "default") return cfg.flow;
+  const f = DEFAULT_FLOWS[cfg.source];
+  if (!f) throw new Error(`a ${cfg.source} watcher must name its flow (there is no default for it)`);
+  return f;
+}
+
 export { parseInterval } from "./interval.js";
 
 export interface WatcherDeps {
+  /** The config, read at use (a policy refusal is checked against it). Default: the config file. */
+  config?: () => Config;
   /** Is the hotfix path switched on (hotfix_to_main)? Stories with a hotfix label are then not held by a red base branch. */
   hotfixToMain?: () => boolean;
   scheduler: Scheduler;
@@ -114,6 +127,8 @@ export interface WatcherDeps {
   log: (msg: string) => void;
   /** Shared by the watchers of one repository (the manager sets it). */
   statusComments?: StatusComments;
+  /** True: another install works on this repository, so this check does nothing (#1044). */
+  otherInstall?: () => Promise<boolean>;
   /** server.public_url, read at use; links in the failure comment. */
   publicUrl?: () => string | undefined;
   /** Every watcher's config, to find the scheduled release of a finished run. */
@@ -209,7 +224,7 @@ export function goesFirst(issue: { labels: { name: string }[] }, labels: string[
 
 const firstMeta = (first?: { storyAt?: string }) => (first ? { priority: true, ...(first.storyAt ? { storyAt: first.storyAt } : {}) } : {});
 
-const APPROVE_RE = /^\s*\/(approve|reject)\b[ \t]*(.*)$/im;
+const APPROVE_RE = /^[^\S\r\n\u2028\u2029]*\/(approve|reject)\b[ \t]*(?![ \t])(.*)$/im;
 
 /** The hidden mark of a `/defaults` comment the watcher wrote itself (auto_defaults), and how many it writes per issue. */
 const AUTO_DEFAULTS_MARK = "<!-- spaghetti-code-foundry auto-defaults -->";
@@ -279,6 +294,8 @@ export class Watcher {
   private labelOff = new Map<number, number>();
   private timer?: NodeJS.Timeout;
   private ticking = false;
+  /** Refused runs this process resumed after the refusal was lifted (#922). */
+  private readonly liftedTried = new Set<string>();
   private tickToken = 0;
   /** A check that takes longer is given up, so "Check now" and the next check work again (gh has no timeout). */
   checkTimeoutMs = 10 * 60_000;
@@ -351,11 +368,7 @@ export class Watcher {
   }
 
   private flowName() {
-    // "default" (the schema default) means the source's own flow.
-    if (this.cfg.flow !== "default") return this.cfg.flow;
-    const f = DEFAULT_FLOWS[this.cfg.source];
-    if (!f) throw new Error(`a ${this.cfg.source} watcher must name its flow (there is no default for it)`);
-    return f;
+    return watcherFlowName(this.cfg);
   }
 
   start() {
@@ -468,7 +481,9 @@ export class Watcher {
     let timer: NodeJS.Timeout | undefined;
     try {
       await Promise.race([
-        this.asRepo(() => this.check(token, checkStartedAt)),
+        this.asRepo(async () => {
+          if (!(await this.d.otherInstall?.())) await this.check(token, checkStartedAt);
+        }),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
             this.tickToken++; // the check that was given up must not write anything more
@@ -814,6 +829,7 @@ export class Watcher {
       const lockKey = `${this.repo}#ci:${r.workflowName}`;
       if (this.d.scheduler.isLocked(lockKey) || started >= this.cfg.max_per_tick || !this.budgetLeft() || !this.ownerBudgetLeft() || !this.projectLeftNow()) continue;
       const { flow } = loadFlow(this.flowName(), this.d.repo);
+      if (refusalFor(this.refusals(), this.repo, flow.name)) continue; // it would be refused again (#922)
       const runId = this.queue({
         kind: "run", flow, repo: this.d.repo,
         task: `Fix failing CI: ${r.workflowName} on ${branch} (${r.headSha.slice(0, 7)})`,
@@ -864,6 +880,9 @@ export class Watcher {
       else if (e.kind === "tagged") this.act(`release tag ${e.name} → ${sha}${pr}`);
       else if (e.kind === "found") this.act(`release tag ${e.name} on ${sha} was made before a stop; remembered`);
       else if (e.kind === "refused") this.act(`could not add the release tag ${e.name} to ${sha}${pr}: ${e.reason}`);
+      else if (e.kind === "released") this.act(`GitHub release (a draft) for the tag ${e.name}${pr}${e.latest ? "" : ", not marked as the latest"}`);
+      else if (e.kind === "release_left") this.act(`the tag ${e.name} has a GitHub release already (${e.draft ? "a draft" : "published"}): left as it is`);
+      else if (e.kind === "release_failed") this.act(`could not make the GitHub release for the tag ${e.name}${pr}: ${e.reason}. The tag stays; make the release by hand if you want one`);
       else if (e.kind === "noted") this.act(`said on pull request #${e.pr} that ${sha} has no release tag`);
       else if (e.kind === "note_failed") tell(`could not say on pull request #${e.pr} that ${sha} has no release tag: ${e.error}`);
     };
@@ -886,6 +905,7 @@ export class Watcher {
     };
     const branch = mainBranchOf(this.cfg);
     const { flow } = loadFlow(RELEASE_BUILD_FLOW, this.d.repo);
+    if (refusalFor(this.refusals(), this.repo, flow.name)) return; // it would be refused again (#922)
     const r = await checkReleaseBuild({
       repo: this.repo,
       branch,
@@ -913,9 +933,42 @@ export class Watcher {
     else if (r.kind === "no_recipe") this.act(`new commit ${sha} on ${branch} has no release-build recipe — nothing built`);
   }
 
+  private refusalCheck(): RefusalCheck {
+    return this.d.config ? { config: this.d.config } : {};
+  }
+
+  /** The refusals that hold now (#922). Fails open: when they cannot be read, nothing is held. */
+  private refusals(): ActiveRefusal[] {
+    try {
+      return activeRefusals(this.d.scheduler.refusedRuns(), this.refusalCheck());
+    } catch {
+      return [];
+    }
+  }
+
+  /** The refusal a new run of this watcher's flow would meet. */
+  private refusalNow(list = this.refusals()): ActiveRefusal | undefined {
+    if (!list.length) return undefined;
+    try {
+      return refusalFor(list, this.repo, loadFlow(this.flowName(), this.d.repo).flow.name);
+    } catch {
+      return undefined;
+    }
+  }
+
   /** Run the chore when the last one started at least `every` ago (survives restarts). */
   private async tickChore() {
-    const last = this.d.scheduler.list(1000).find((s) => s.vars?.chore_watcher === this.cfg.id);
+    // A run that autonomy or a policy would refuse again is not started (#922): the schedule waits for the admin's decision.
+    const refused = this.refusalNow();
+    this.status.holds = refused ? [this.held("decision", undefined, { refusal: refused.facts })] : undefined;
+    if (refused) {
+      const msg = `scheduled run waits for your decision: ${refused.facts.what} is refused by ${refused.facts.by}`;
+      if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
+      return;
+    }
+    let last: RunSummary | undefined = this.d.scheduler.list(1000).find((s) => s.vars?.chore_watcher === this.cfg.id);
+    // A refused run whose refusal is lifted does not use up its day or its interval.
+    if (last && refusalLifted(last, this.refusalCheck())) last = undefined;
     let choreDay: string | undefined;
     if (this.cfg.at) {
       // Once a day at `at` (caught up later that day if the Mac was off at that time). A chore belongs to the day it was
@@ -1563,6 +1616,13 @@ export class Watcher {
       this.d.log(`[${this.cfg.id}] ! ${dockerApiProblem(e)}`);
     }
     alive();
+    // Quarantined tests: file their repair stories and end the quarantines that are over (see src/quarantine.ts).
+    try {
+      await upkeepQuarantines({ repo: this.repo, runs: this.repoRuns().filter((r) => !r.localTest), runsDir: this.d.runsDir, store: this.store, log: (m) => this.act(m) });
+    } catch (e) {
+      this.d.log(`[${this.cfg.id}] ! ${quarantineProblem(e)}`);
+    }
+    alive();
     // GitHub CI on develop and main (see src/ci-watch.ts). A failure never fails the check.
     if (!this.access.local) {
       try {
@@ -1644,6 +1704,9 @@ export class Watcher {
     }
     const excluded = new Set(this.cfg.exclude_labels);
     const paused = await this.pausingPr();
+    // Refusals that would happen again (#922): no new run for them, and their stories wait for the admin's decision.
+    const refusals = this.refusals();
+    const refusedNew = this.refusalNow(refusals);
     const holds: Hold[] = [];
     const tracked: TrackedIssue[] = [];
     const offNow = new Map<number, number>(); // checks in a row that the label did not fit, per issue
@@ -2147,6 +2210,7 @@ export class Watcher {
         // No run yet — also when the working label is left over from a start that failed.
         // A held issue waits for its turn: it gets the queued label (acceptance criteria of #965).
         if (await holdForDeps(issue)) { await waitLabel(); continue; }
+        if (refusedNew) { holds.push(this.held("decision", issue, { refusal: refusedNew.facts })); await waitLabel(); continue; }
         if (paused) { holds.push(this.held("release", issue, { pr: paused })); await waitLabel(); continue; }
         if (!budgetLeft) { holds.push(this.held("daily_budget", issue)); await waitLabel(); continue; }
         if (!ownerLeft) { holds.push(this.held("user_limit", issue, { userLimit: "budget" })); await waitLabel(); continue; }
@@ -2321,14 +2385,43 @@ export class Watcher {
           holds.push(this.heldRun(issue, run));
         }
       } else if (status === this.L.failed) {
-        holds.push(this.failedHold(issue, run, run?.status === "failed" ? run.reason : undefined));
+        const refused = run && refusals.find((r) => r.runIds.includes(run.runId));
+        if (refused) {
+          holds.push(this.held("decision", issue, { refusal: refused.facts, runId: run!.runId }));
+        } else if (run && !this.liftedTried.has(run.runId) && !flowRetired(run) && refusalLifted(run, this.refusalCheck())) {
+          // The change that allows it was made: the refused story goes on by itself, at the new level.
+          if (holdForRed(issue, run.runId) || (await holdForDeps(issue, run.runId))) continue;
+          if (paused) { holds.push(this.held("release", issue, { pr: paused })); continue; }
+          if (!budgetLeft) { holds.push(this.held("daily_budget", issue, { runId: run.runId })); continue; }
+          if (!this.budgetLeftFor(run.owner)) { holds.push(this.held("user_limit", issue, { userLimit: "budget", runId: run.runId })); continue; }
+          if (!projectLeft) { holds.push(this.held("project_limit", issue, { runId: run.runId })); continue; }
+          if (overLimit(isFirst)) { holds.push(limited(issue, run.runId)); continue; }
+          alive();
+          // Once per run: a resume that cannot start must not be queued on every check.
+          this.liftedTried.add(run.runId);
+          await this.store.setLabels(n, this.L.queued, this.allStatus);
+          const from = refusalOf(run)?.step?.split("/")[0];
+          // Refused before its first step, or its workspace is gone: a new run.
+          if (from && run.workdir && existsSync(run.workdir)) {
+            if (!this.resume(n, run.runId, "the refusal is lifted", undefined, true, first, from)) continue;
+            await this.followJob(n, run.runId, this.L.queued);
+          } else {
+            const runId = this.startNew(issue, first);
+            track.runId = runId;
+            await this.followJob(n, runId, this.L.queued);
+          }
+          started++;
+          if (isFirst) firstStarted++;
+        } else {
+          holds.push(this.failedHold(issue, run, run?.status === "failed" ? run.reason : undefined));
+        }
       }
     }
     if (toCheck.length) {
       // Bug stories are checked on their own and first; the others follow in a later check, so they never ride along at the front.
       const bugs = toCheck.filter(prio);
       if (bugs.length) {
-        const firstAt = bugs.map((i) => i.createdAt).filter((t): t is string => !!t).sort()[0];
+        const firstAt = bugs.map((i) => i.createdAt).filter((t): t is string => !!t).sort(compareCodeUnits)[0];
         const before = holds.length;
         await this.precheck(bugs, holds, budgetLeft, { storyAt: firstAt });
         // What holds the bug stories (the precheck lock, a limit) holds the others too; else "a bug story goes first" only while one is live.
@@ -2712,6 +2805,7 @@ export class Watcher {
       );
       if (lastHuman > lastOurs) {
         const { flow } = loadFlow(this.flowName(), this.d.repo);
+        if (refusalFor(this.refusals(), this.repo, flow.name)) continue; // it would be refused again (#922)
         const runId = this.submit(pr.number, "pr", {
           kind: "run", flow, task: "", repo: this.d.repo,
           vars: { ...this.cfg.vars, github_repo: this.repo, pr: String(pr.number) },

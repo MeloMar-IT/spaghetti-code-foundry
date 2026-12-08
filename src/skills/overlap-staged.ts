@@ -8,6 +8,7 @@ import { applyExceptions, promotionBlockers, type ScanException } from "./scan-e
 import type { SkillLibrarySource } from "./sources.js";
 import { filesOf } from "./staged-import.js";
 import { effectiveSkill, type SelectionLike } from "./suite-checks.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 // The staged skills of an import as `overlapReport` wants them: normalized, with the licence verdict (the review gate applied)
 // and the scan verdict (exceptions applied). Shared by `scf skills overlap` and the change summary of `scf skills update`.
@@ -32,7 +33,7 @@ export interface OverlapStagedResult {
 
 /** `PROBLEM catalogue <source> <kind>` for every problem of the registry that is not of the repository, sorted. A catalogue that could not be read in full would show skills as new that are not. */
 export function catalogueProblems(reg: { problems: readonly { source: string; kind: string }[] }): string[] {
-  return [...new Set(reg.problems.filter((p) => p.source !== "repository").map((p) => `PROBLEM catalogue ${p.source} ${p.kind}`))].sort();
+  return [...new Set(reg.problems.filter((p) => p.source !== "repository").map((p) => `PROBLEM catalogue ${p.source} ${p.kind}`))].sort(compareCodeUnits);
 }
 
 export function overlapStagedSkills(

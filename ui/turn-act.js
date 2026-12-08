@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { aiProps, h, modal, mount, toast } from "./dom.js";
+import { aiProps, h, modal, mount, showUnexpected, toast } from "./dom.js";
 
 // The buttons and panels of Your turn that answer, approve, reject or retry an item. Every action is a normal
 // comment on the issue (the server posts it); the panels only collect the text.
@@ -66,7 +66,7 @@ export function openTurnItem(item, onAct) {
       return;
     }
     modal(label, (close) => build(detail, close));
-  })();
+  })().catch(showUnexpected);
   return true;
 }
 
@@ -106,6 +106,7 @@ export function questionsPanel(item, detail, { onAct, close }) {
             q.text ? h("div", { class: "turn-text" }, q.text) : null,
             q.recommendation ? h("div", {}, `Recommendation: ${q.recommendation}`) : null))
         : h("pre", { class: "turn-text", ...aiProps("questions") }, detail.text ?? ""),
+      detail.change ? changeSection(item, detail, close) : null,
       h("div", { class: "row" }, ...actions, h("button", { onClick: () => close() }, "Close")));
   };
   const form = () => {
@@ -120,7 +121,7 @@ export function questionsPanel(item, detail, { onAct, close }) {
         // Nothing is filled in for the user: every question needs its own answer (or a press on "Use recommendation").
         const answers = boxes.map(({ q, box }) => ({ n: q.n, text: String(box.value ?? "").trim() }));
         if (answers.some((a) => !a.text)) return toast(boxes.length > 1 ? "Answer every question" : "Write an answer", "error");
-        send({ key: item.key, action: "answer", stamp: detail.stamp, digest: detail.digest, answers: answers.map((a) => (a.n === undefined ? { text: a.text } : a)) });
+        send({ key: item.key, action: "answer", stamp: detail.stamp, digest: detail.digest, answers: answers.map((a) => (a.n === undefined ? { text: a.text } : a)) }).catch(showUnexpected);
       },
     }, "Post answers");
     const back = h("button", { onClick: show }, "Back");
@@ -139,6 +140,57 @@ export function questionsPanel(item, detail, { onAct, close }) {
   return panel;
 }
 
+/**
+ * The repository change a question names: the commands, the repository and the branch, with "Run it". The first press
+ * asks the server what the commands change; only the second press, on what is then shown, runs and pushes them.
+ */
+export function changeSection(item, detail, close) {
+  const change = detail.change;
+  const box = h("div", { class: "turn-q" });
+  const commands = (list) => h("pre", { class: "turn-text", ...aiProps("commands") }, list.map((c) => `$ ${c}`).join("\n"));
+  const head = [
+    h("b", {}, "Repository change"),
+    h("div", {}, `Repository: ${change.repo}`),
+    h("div", {}, `Branch: ${change.branch ?? "(not named)"}`),
+    commands(change.commands ?? []),
+  ];
+  const call = async (btn, extra) => {
+    btn.disabled = true;
+    try {
+      return await api.turnChange({ key: item.key, stamp: detail.stamp, digest: detail.digest, ...extra });
+    } catch (e) {
+      btn.disabled = false;
+      toast(e.message, "error");
+      return undefined;
+    }
+  };
+  const ask = () => {
+    if (change.refused) return mount(box, ...head, h("div", { class: "muted" }, `The Foundry cannot run this: ${change.refused}. Do it yourself, then answer.`));
+    if (!change.mine) return mount(box, ...head, h("div", { class: "muted" }, "Only the owner of this repository's watcher can run it here."));
+    const press = h("button", { onClick: async () => { const res = await call(press); if (res?.view) review(res.view); } }, "Run it…");
+    mount(box, ...head, press);
+  };
+  const review = (view) => {
+    const go = h("button", {
+      class: "danger",
+      onClick: async () => {
+        const res = await call(go, { shown: view.shown });
+        if (!res?.outcome) return;
+        mount(box, h("div", {}, res.outcome.words), h("div", { class: "muted" }, res.outcome.recovery));
+        if (res.outcome.result === "done") { close(); toast("Done — continuing"); }
+      },
+    }, "Run it");
+    mount(box, h("b", {}, "Run this change?"),
+      h("div", {}, `One commit is pushed to ${view.branch} of ${view.repo}. A push cannot be taken back here.`),
+      commands(view.commands),
+      h("div", {}, "Files they change:"),
+      h("pre", { class: "turn-text" }, view.files.join("\n")),
+      h("div", { class: "row" }, go, h("button", { onClick: ask }, "Back")));
+  };
+  ask();
+  return box;
+}
+
 export function proposalPanel(item, detail, { onAct, close }) {
   const p = detail.proposal ?? { text: detail.text ?? "" };
   const notes = h("textarea", { rows: 3, placeholder: "Notes — optional for Approve; for Reject, what to change", "aria-label": "Notes" });
@@ -150,7 +202,7 @@ export function proposalPanel(item, detail, { onAct, close }) {
     onClick: () => {
       const text = String(notes.value ?? "").trim();
       if (!text) return toast("Say what to change", "error");
-      send({ key: item.key, action: "reject", stamp: detail.stamp, digest: detail.digest, text });
+      send({ key: item.key, action: "reject", stamp: detail.stamp, digest: detail.digest, text }).catch(showUnexpected);
     },
   }, "Reject");
   const cancel = h("button", { onClick: () => close() }, "Cancel");
@@ -174,7 +226,7 @@ export function hintPanel(item, { onAct, close }) {
     onClick: () => {
       const text = String(hint.value ?? "").trim();
       if (!text) return toast("Write the hint", "error");
-      send({ key: item.key, action: "retry_hint", text, ...(item.stamp === undefined ? {} : { stamp: item.stamp }) });
+      send({ key: item.key, action: "retry_hint", text, ...(item.stamp === undefined ? {} : { stamp: item.stamp }) }).catch(showUnexpected);
     },
   }, "Retry");
   const cancel = h("button", { onClick: () => close() }, "Cancel");

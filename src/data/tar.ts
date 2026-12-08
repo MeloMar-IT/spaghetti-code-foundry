@@ -145,9 +145,9 @@ class Source {
 }
 
 function octal(b: Buffer, at: number, length: number): number {
-  const text = b.toString("latin1", at, at + length).replace(/[\0 ]+$/g, "").replace(/^ +/, "");
+  const text = b.toString("latin1", at, at + length).replace(/(?<![\0 ])[\0 ]+$/g, "").replace(/^ +/, "");
   if (!/^[0-7]+$/.test(text)) throw new TarError("a header field is not a number");
-  return parseInt(text, 8);
+  return Number.parseInt(text, 8);
 }
 const cString = (b: Buffer, at: number, length: number) => {
   const slice = b.subarray(at, at + length);
@@ -171,14 +171,19 @@ function parsePax(data: Buffer): Record<string, string> {
 }
 
 function safePath(path: string): string {
-  const segments = path.replace(/\/+$/, "").split("/");
+  const segments = path.replace(/(?<!\/)\/+$/, "").split("/");
   if (!path || path.includes("\0") || path.startsWith("/") || segments.some((s) => s === ".." || s === "")) throw new TarError("a member has an unsafe path");
-  return path.replace(/\/+$/, "");
+  return path.replace(/(?<!\/)\/+$/, "");
 }
 
 export async function* readTar(
   input: AsyncIterable<Buffer | Uint8Array>,
-  o: { keep?: (m: { path: string; type: string; size: number }) => boolean; keepBytes?: number } = {},
+  o: {
+    keep?: (m: { path: string; type: string; size: number }) => boolean;
+    keepBytes?: number;
+    /** Gets the bytes of a member as they are read (#1042), before the member is yielded. */
+    sink?: (m: { path: string; type: string; size: number }) => ((chunk: Buffer) => void) | undefined;
+  } = {},
 ): AsyncGenerator<TarMember> {
   const src = new Source(input);
   const keepBytes = o.keepBytes ?? KEEP_BYTES;
@@ -221,11 +226,13 @@ export async function* readTar(
     if (keep && size > keepBytes) throw new TarError(`${path}: too large to read into memory`);
     const hash = createHash("sha256");
     const kept: Buffer[] = [];
+    const sink = o.sink?.({ path, type, size });
     for (let left = size; left > 0; ) {
       const chunk = await src.some(Math.min(left, 1 << 20));
       left -= chunk.length;
       hash.update(chunk);
       if (keep) kept.push(Buffer.from(chunk));
+      sink?.(chunk);
     }
     await src.exact(pad(size));
     yield { path, type, size, mtime, mode, sha256: hash.digest("hex"), ...(keep ? { content: Buffer.concat(kept) } : {}) };

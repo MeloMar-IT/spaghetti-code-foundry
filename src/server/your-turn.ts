@@ -1,6 +1,8 @@
 import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { evalsDir } from "../evals.js";
 import { aiSignIn } from "../auth/ai-sign-in.js";
+import { importPause } from "../data/import-pause.js";
+import { otherInstall, retiredState, retiredText } from "../data/install.js";
 import { dirname, join } from "node:path";
 import type { RunSummary } from "../engine/state.js";
 import { FACTORY_HOME } from "../flow/load.js";
@@ -14,6 +16,7 @@ import { breakerNow, breakerWhy, loadGuard } from "../monitor/guard.js";
 import { activeMutes, muteFor } from "../monitor/mutes.js";
 import { markerHash } from "../monitor/story.js";
 import { askText, isAskDetector } from "../monitor/work-detectors.js";
+import { activeRefusals } from "../governance/refusals.js";
 import { isWatcherReleaseBuild } from "../release/auto-build.js";
 import { hiddenRuns } from "../release/superseded.js";
 import { nextStep, releaseWatchersFor, trackingWatcher, type NextData, type NextStep } from "../next-step.js";
@@ -22,6 +25,7 @@ import { buildTurn, runOrigin, soonest, type ReleaseTime, type TurnSource, type 
 import { HttpError, readJson, send, str } from "./http.js";
 import { collectNext, indexReady, knownRuns, ownerInfo, runSince, type Entry } from "./next.js";
 import type { ApiContext, Route } from "./server.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 const DAY = 86_400_000;
 /** Failed and stopped runs started by hand show for this long. Waiting runs show at any age. */
@@ -116,7 +120,7 @@ export function holdReason(n: NextStep): string {
   const parts = (n.blockers ?? [])
     .filter((b) => b.notPlanned || b.noSignIn)
     .map((b) => `${b.repo ?? ""}#${b.issue}:${b.noSignIn ? "nosignin" : "notplanned"}`)
-    .sort();
+    .sort(compareCodeUnits);
   return parts.length ? `hold:${parts.join(",")}` : "";
 }
 const stampOf = (since: string | undefined, n: NextStep) => [since ?? "", holdReason(n)].filter(Boolean).join("|");
@@ -206,7 +210,19 @@ export function turnFor(ctx: ApiContext, now = new Date()) {
       stamp: stampOf(e.since, e.next), dismissable: !error, watcher: e.watcher, prTitle: e.prTitle,
     };
   };
-  const sources: TurnSource[] = [...c.watchers.map(fromEntry), ...c.issues.map(fromEntry)];
+  // A refusal that would happen again is one item (#922): it speaks for its refused runs and for every story that waits for it.
+  const refusals = activeRefusals(ctx.scheduler.refusedRuns?.() ?? [], { config: () => cfg });
+  const refusedRuns = new Set(refusals.flatMap((r) => r.runIds));
+  const entries = [...c.watchers, ...c.issues];
+  const sources: TurnSource[] = entries
+    .filter((e) => e.next.kind !== "decision" && !(e.next.kind === "failed" && e.next.runId && refusedRuns.has(e.next.runId)))
+    .map(fromEntry);
+  for (const r of refusals) {
+    const held = entries.filter((e) => e.next.refusal === r.hash && e.next.issue !== undefined);
+    const members = [...held.map(({ next: n }) => ({ repo: n.repo, issue: n.issue, ...(n.runId ? { runId: n.runId } : {}) })), ...r.runIds.map((runId) => ({ repo: r.repo, runId }))];
+    const next = nextStep("decision", { repo: r.repo, title: `${r.flow} waits for your decision` }, { refusal: r.facts });
+    sources.push({ key: `refusal|${r.hash}`, next, since: r.since, stamp: r.since, dismissable: false, members });
+  }
 
   // The circuit breaker is open: one item for the admin that goes away when it is closed. The monitor is not a tracked watcher.
   const mon = ctx.watchers.statuses().find((w) => w.source === "monitor" && w.enabled);
@@ -215,14 +231,39 @@ export function turnFor(ctx: ApiContext, now = new Date()) {
     sources.push({ key: "monitor|breaker", next: nextStep("monitor_stopped", { title: "Monitor" }, { reason: breakerWhy(open) }), since: open.since, stamp: open.since, dismissable: false, watcher: mon.id });
   }
 
+  // An imported install waits for the owner (#1042): its monitor is paused too, which is no outage.
+  const imported = importPause(process.env.FACTORY_HOME ?? FACTORY_HOME);
+  if (imported) {
+    const next = nextStep("import_paused", { title: "Import" }, { importedFrom: imported.host || undefined });
+    sources.push({ key: "import|paused", next, since: imported.at || undefined, stamp: imported.at, dismissable: false });
+  }
+
+  // A retired install, or another install on the same repositories (#1044): the monitor is stopped on purpose.
+  const retired = retiredState(process.env.FACTORY_HOME ?? FACTORY_HOME);
+  const other = retired ? undefined : otherInstall(process.env.FACTORY_HOME ?? FACTORY_HOME);
+  if (retired) {
+    const next = nextStep("install_retired", { title: "This install" }, { retiredAs: retiredText(retired), keptUntil: retired.keepUntil.slice(0, 10) || undefined });
+    sources.push({ key: "install|retired", next, since: retired.at || undefined, stamp: retired.at, dismissable: false });
+  }
+  if (other) {
+    const next = nextStep("other_install", { repo: other.repo || undefined, title: "Another Foundry" });
+    sources.push({ key: "install|other", next, since: other.at || undefined, stamp: other.at, dismissable: false });
+  }
+
   // The monitor is off or silent: one item, told about once per outage. It can be dismissed only when it is off by choice.
-  const alarm = monitorAlarm({ config: cfg, watchersOn: ctx.opts?.watchers !== false, lastCheck: () => ctx.watchers.monitorLastCheck?.(), startedAt: ctx.watchers.startedAt, now });
+  const alarm = monitorAlarm({ config: cfg, watchersOn: !imported && !retired && !other && ctx.opts?.watchers !== false, lastCheck: () => ctx.watchers.monitorLastCheck?.(), startedAt: ctx.watchers.startedAt, now });
   if (alarm) {
     const next = nextStep("monitor_silent", { title: "Monitor" }, { lastCheck: alarm.lastCheck, now, ...(alarm.off ? { monitorOff: alarm.off } : {}) });
     sources.push({ key: "monitor|silent", next, since: alarm.since, stamp: `${alarm.off ? "off" : "silent"}|${alarm.since}`, dismissable: !!alarm.off, ...(mon ? { watcher: mon.id } : {}) });
   }
 
   if (mon) sources.push(...monitorFindings(cfg.monitor.report_to, mon.id, now), ...heldGapStories(mon.id));
+  // Jobs do not start although a slot is free, and no reason is known (the queue's watchdog, #913).
+  const stuck = ctx.queueWatch?.notice();
+  if (stuck) {
+    const next = nextStep("held_unknown", { title: `Queue: ${stuck.jobs === 1 ? "1 job does" : `${stuck.jobs} jobs do`} not start although a slot is free` });
+    sources.push({ key: "queue|stuck", next, since: stuck.since, stamp: stuck.since, dismissable: true });
+  }
   // Tests of a repository changed this computer in three runs in a row: one item for the admin, until a clean run ends it.
   for (const n of homeNotices()) {
     const next = nextStep("home_changed", { repo: n.repo, title: homeChangeTitle(n) }, { homeSummary: homeChangeSummary(n), evidence: n.changes.slice(0, 5).map(homeChangeLine), lastRun: n.lastRunId });
@@ -247,6 +288,7 @@ export function turnFor(ctx: ApiContext, now = new Date()) {
 
   // Runs that no tracked issue speaks for: by hand, or by a watcher that is not an issues watcher.
   const covered = new Set<string | undefined>([
+    ...refusedRuns,
     ...c.issues.map((i) => i.next.runId),
     ...tracked.flatMap((t) => [...t.issues.map((i) => i.runId), ...(t.status.holds ?? []).map((h) => h.next.runId)]),
   ]);

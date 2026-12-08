@@ -1,0 +1,87 @@
+{
+  "tool": "git",
+  "note": "Answers of git 2.x as the Foundry reads them (shapes and fixed texts only).",
+  "cases": {
+    "version": {
+      "exit": 0,
+      "stdout": {
+        "kind": "lines",
+        "patterns": [
+          "^git version \\d+\\.\\d+"
+        ]
+      },
+      "stderr": {
+        "kind": "empty"
+      }
+    },
+    "outside a repository": {
+      "exit": 128,
+      "stdout": {
+        "kind": "empty"
+      },
+      "stderr": {
+        "kind": "matches",
+        "pattern": "^fatal: not a git repository"
+      }
+    },
+    "new repository status": {
+      "exit": 0,
+      "stdout": {
+        "kind": "lines",
+        "patterns": [
+          "^## No commits yet on main$"
+        ]
+      },
+      "stderr": {
+        "kind": "empty"
+      }
+    },
+    "no commit yet": {
+      "exit": 128,
+      "stdout": {
+        "kind": "lines",
+        "patterns": [
+          "^HEAD$"
+        ]
+      },
+      "stderr": {
+        "kind": "matches",
+        "pattern": "unknown revision or path not in the working tree"
+      }
+    },
+    "unknown branch": {
+      "exit": 1,
+      "stdout": {
+        "kind": "empty"
+      },
+      "stderr": {
+        "kind": "matches",
+        "pattern": "^error: pathspec 'nope' did not match any file"
+      }
+    },
+    "current branch": {
+      "exit": 0,
+      "stdout": {
+        "kind": "lines",
+        "patterns": [
+          "^main$"
+        ]
+      },
+      "stderr": {
+        "kind": "empty"
+      }
+    },
+    "commit id": {
+      "exit": 0,
+      "stdout": {
+        "kind": "lines",
+        "patterns": [
+          "^[0-9a-f]{40}$"
+        ]
+      },
+      "stderr": {
+        "kind": "empty"
+      }
+    }
+  }
+}

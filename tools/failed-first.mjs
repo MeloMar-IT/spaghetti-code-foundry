@@ -21,7 +21,7 @@
 // targets: appending would still run everything under them. A flag whose meaning is not known, followed by a word,
 // could take that word as its value or not, so such a command gets no focused run. The command is built by
 // ./test-command.mjs.
-import { readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { reportFiles } from "./failing-tests.mjs";
@@ -36,6 +36,14 @@ const attr = (s, name) => {
   const m = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`).exec(s);
   return m ? unxml(m[1] ?? m[2] ?? "") : undefined;
 };
+
+/** A test name without the ` - message` pytest puts after it. The name has at least one character. */
+function withoutMessage(text) {
+  const dash = /(?<!\s)\s+-\s/g;
+  dash.lastIndex = 1;
+  const found = dash.exec(text);
+  return found ? text.slice(0, found.index) : text;
+}
 
 function dedupe(list) {
   const seen = new Set();
@@ -61,7 +69,7 @@ export function targetsFromLog(text) {
     } else if (/^ok\s+\S+/.test(line)) goTests = [];
     else if ((m = /^\s*--- FAIL:\s+(\S+)/.exec(line))) goTests.push(m[1]);
     else if ((m = JS_FAIL.exec(line))) out.push({ target: m[1], test: m[2] ?? "" });
-    else if ((m = /^FAILED\s+([^\s:]+\.py)::(.+?)(?:\s+-\s+.*)?$/.exec(line))) out.push({ target: m[1], test: m[2] });
+    else if ((m = /^FAILED\s+([^\s:]+\.py)::([^]+)$/.exec(line))) out.push({ target: m[1], test: withoutMessage(m[2]) });
     else if ((m = /^((?:[\w$]+\.)*[A-Z][\w$]*)\s>\s(.+?)\sFAILED$/.exec(line))) out.push({ target: m[1], test: m[2] });
     else if ((m = /^\[ERROR\]\s+((?:[\w$]+\.)*[A-Z][\w$]*)\.([\w$]+)(?=[\s:([]|$)/.exec(line)) && m[2] !== "java") out.push({ target: m[1], test: m[2] });
   }
@@ -140,6 +148,8 @@ export function record(marker, runDir, code, root = ".") {
   const list = dedupe([...targetsFromLog(log), ...targetsFromReports(marker, root)]);
   if (!list.length) return 1;
   writeList(runDir, list);
+  // Kept for the whole run, also after a pass: the test selection always includes them (tools/affected-tests.mjs).
+  appendFileSync(join(runDir, "failed-earlier.txt"), list.filter((x) => !/[\t\r\n]/.test(x.target)).slice(0, MAX_LINES).map((x) => `${x.target}\n`).join(""));
   return 0;
 }
 

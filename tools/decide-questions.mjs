@@ -398,7 +398,7 @@ export function postPlan(runDir, text, env = process.env, gh = defaultGh(env)) {
     if (!storeForTool) throw new Error(`the story store could not be loaded: ${storeProblem}`);
     const stories = storeForTool(repo, env).sync(gh);
     const n = Number(issue);
-    const body = text.replace(/\n+$/, "");
+    const body = text.replace(/(?<!\n)\n+$/, "");
     const post = (comment) => stories.comment(n, comment);
     const d = decideQuestions(text);
     if (env.FACTORY_DECIDE_TECHNICAL !== "1" || !d.decided.length) {

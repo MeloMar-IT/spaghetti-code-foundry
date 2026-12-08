@@ -43,7 +43,7 @@ if (authFile) {
   }
   if (args[0] === "login" && args[1] === "status") {
     const on = existsSync(authFile);
-    process.stdout.write(on ? "Logged in using ChatGPT\n" : "Not logged in\n");
+    process.stderr.write(on ? "Logged in using ChatGPT\n" : "Not logged in\n"); // the real tool prints it on stderr
     process.exit(on ? 0 : 1);
   }
   if (args.length === 1 && args[0] === "login") {

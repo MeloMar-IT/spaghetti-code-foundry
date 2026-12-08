@@ -876,8 +876,9 @@ describe("repair classes", () => {
   });
 
   it("the repair list has unique names, one-sentence descriptions and sources that exist", () => {
-    expect(REPAIRS).toHaveLength(19);
-    expect(new Set(REPAIRS.map((r) => r.name)).size).toBe(19);
+    expect(REPAIRS).toHaveLength(21);
+    expect(new Set(REPAIRS.map((r) => r.name)).size).toBe(21);
+    expect(REPAIRS.find((r) => r.name === "ask-foundry-action")).toMatchObject({ repair: "auto", where: "src/server/help-alone.ts" });
     expect(REPAIRS.find((r) => r.name === "conflict-tree-clean")).toMatchObject({ repair: "auto", where: "scripts/build-flows.mjs" });
     expect(REPAIRS.find((r) => r.name === "conflict-tree-left")).toMatchObject({ repair: "ask", where: "scripts/build-flows.mjs" });
     expect(REPAIRS.find((r) => r.name === "close-bot-pr")).toMatchObject({ repair: "auto", where: "src/bot-prs.ts" });

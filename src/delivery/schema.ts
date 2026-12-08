@@ -2,6 +2,7 @@ import { z } from "zod";
 import { canonicalHash } from "../evidence/canonical.js";
 import { CommitSchema, GitIdentitySchema, PullRequestIdentitySchema, RelativePathSchema, RepositorySchema, RunIdSchema, Sha256Schema } from "../evidence/identity.js";
 import { EVIDENCE_EVENTS_FILE } from "../evidence/version.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 /**
  * The delivery contract: what a pull request was handed over with, fixed at one moment. Like evidence, it holds
@@ -36,7 +37,7 @@ export const WorkflowFileSchema = z
 export const RequiredArtifactSchema = z.object({ name: NameSchema, sha256: Sha256Schema.optional() }).strict();
 
 /** Order by UTF-16 code unit: the order `canonicalJson` uses for names. */
-export const compareCodeUnits = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+export { compareCodeUnits };
 
 function sortedOnce(keys: readonly string[], ctx: z.RefinementCtx, at: string, what: string): void {
   for (let i = 1; i < keys.length; i++) {

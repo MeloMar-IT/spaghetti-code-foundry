@@ -317,6 +317,10 @@ export const KIND_WORDS = {
   release: { todo: "Check the result", line: "It is finished and waits for you." },
   failed: { todo: "See why it got stuck", line: "It got stuck." },
   monitor_needs_you: { todo: "Take a look", line: "Something needs a look from you." },
+  decision: { todo: "Decide", line: "Choose what the Foundry may do; then it goes on." },
+  import_paused: { todo: "Start the Foundry", line: "It was moved here and waits for your go-ahead." },
+  install_retired: { todo: "Use the new computer", line: "This Foundry moved. Nothing starts here." },
+  other_install: { todo: "Stop one Foundry", line: "Two Foundries work on the same projects." },
   home_changed: { todo: "Take a look", line: "Tests changed your home folder or Keychain." },
   red_base: { todo: "See what it needs", line: "It waits until the project's checks pass again." },
   queued: { line: "It starts soon." },
@@ -406,17 +410,37 @@ export function forbiddenIn(text) {
   return FORBIDDEN.flatMap((re) => { const m = re.exec(s); return m ? [m[0]] : []; });
 }
 
+/** A markdown link becomes its text. Written as a scan: a pattern for this slows down badly on many "[". */
+function dropLinks(s) {
+  let out = "";
+  let from = 0;
+  for (;;) {
+    const open = s.indexOf("[", from);
+    const close = open < 0 ? -1 : s.indexOf("]", open + 1);
+    if (close < 0) break;
+    if (s[close + 1] !== "(") { // no "[" before this "]" can start a link
+      out += s.slice(from, close + 1);
+      from = close + 1;
+      continue;
+    }
+    const end = s.indexOf(")", close + 2);
+    if (end < 0) break;
+    out += s.slice(from, open) + s.slice(open + 1, close);
+    from = end + 1;
+  }
+  return out + s.slice(from);
+}
+
 /** User content made plain: no #numbers, links or markdown; one line; cut at `max` characters with "…". */
 export function plainText(s, max = 140) {
-  const t = String(s ?? "")
-    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+  const t = dropLinks(String(s ?? ""))
     .replace(/https?:\/\/\S+/g, "")
     .replace(/#\d+/g, "")
-    .replace(/^\s*(#+\s+|[-*+]\s+|\d+[.)]\s+|>\s+)/gm, "")
+    .replace(/^[^\S\r\n\u2028\u2029]*(#+\s+|[-*+]\s+|\d+[.)]\s+|>\s+)/gm, "")
     .replace(/[*_`]/g, "")
     .replace(/\(\s*\)/g, "")
     .replace(/\s+/g, " ")
-    .replace(/\s+([.,;:!?)])/g, "$1")
+    .replace(/ ([.,;:!?)])/g, "$1")
     .trim();
   return t.length > max ? `${t.slice(0, max - 1).trimEnd()}…` : t;
 }

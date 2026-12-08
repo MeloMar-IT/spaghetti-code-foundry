@@ -600,7 +600,7 @@ describe("the page", () => {
     const at = app.indexOf('await enterDisplay("admin");');
     expect(at).toBeGreaterThan(0);
     expect(at).toBeLessThan(app.indexOf("S.info = await api.info();"));
-    expect(at).toBeLessThan(app.indexOf('window.addEventListener("hashchange", route);'));
+    expect(at).toBeLessThan(app.indexOf('window.addEventListener("hashchange", () => { route().catch(showUnexpected); });'));
   });
 
   it("app.js loads the page again for a set-password link before it picks a page", () => {

@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { confirmDialog, h, mount, toast } from "./dom.js";
+import { confirmDialog, h, mount, showUnexpected, toast } from "./dom.js";
 import { dialogOpen, poller } from "./live.js";
 import { nextParts } from "./next.js";
 import { lastOkText } from "./admin.js";
@@ -72,7 +72,7 @@ export const askCancelRun = () => confirmDialog({ title: "Cancel this run?", tex
 async function cancelRun(el, runId) {
   if (!(await askCancelRun())) return;
   await api.cancelRun(runId).catch((e) => toast(e.message, "error"));
-  loadHealth(el);
+  loadHealth(el).catch(showUnexpected);
 }
 
 /** Asks the server and draws the line. Through the poller while one is started (one request at a time); otherwise the newest request wins. Never rejects. */

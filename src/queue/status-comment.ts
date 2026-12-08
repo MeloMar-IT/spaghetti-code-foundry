@@ -12,6 +12,7 @@ import { firstLine, nextStep, runNextStep, type NextBase, type NextData, type Ne
 import type { RepoGhIdentity } from "./gh-identity.js";
 import type { Scheduler } from "./scheduler.js";
 import type { Hold, TrackedIssue } from "./watcher.js";
+import { installMarker } from "./other-install.js";
 
 /** Kinds whose record for a watcher holds the administrator's wording: a comment on GitHub builds them again for a user. */
 const LIMITED: readonly NextKind[] = ["daily_budget", "usage_limit", "failed", "user_limit"];
@@ -37,10 +38,10 @@ function whereText(n: NextStep, issueUrl: string, appUrl?: string): string {
 }
 
 /** The text of the status comment for a record. `issueUrl` is the issue's own address. */
-export function statusBody(next: NextStep, issueUrl: string, appUrl?: string, note?: string): string {
+export function statusBody(next: NextStep, issueUrl: string, appUrl?: string, note?: string, install?: string): string {
   let detail = plain(next.text);
   if (!needsYou(next)) {
-    const prefix = `${next.why.replace(/[.!?]+$/, "")} — `;
+    const prefix = `${next.why.replace(/(?<![.!?])[.!?]+$/, "")} — `;
     detail = upperFirst(plain(next.text.startsWith(prefix) ? next.text.slice(prefix.length) : next.text));
   }
   return [
@@ -54,12 +55,24 @@ export function statusBody(next: NextStep, issueUrl: string, appUrl?: string, no
     "",
     STATUS_NOTE,
     "",
+    ...(install ? [installMarker(install)] : []),
     STATUS_MARKER,
   ].join("\n");
 }
 
+/** What push_develop said about the batch of a finished run (tools/develop-batch.mjs): which batch, and the commit that passed. */
+export function batchNote(run: RunSummary | undefined): string | undefined {
+  if (run?.status !== "succeeded") return undefined;
+  const output = (run.history ?? []).filter((h) => h.id === "push_develop").at(-1)?.output ?? "";
+  const line = output.split("\n").filter((l) => l.startsWith("BATCH: ")).at(-1) ?? "";
+  const passed = /^BATCH: ([\w.-]+) passed ([0-9a-f]{40}) stories (#\d+(?:,#\d+)*)\s*$/.exec(line);
+  if (passed) return `Tested in batch ${passed[1]} (${passed[3]!.split(",").join(", ")}): the full tests passed on commit ${passed[2]!.slice(0, 7)}.`;
+  const left = /^BATCH: ([\w.-]+) left-out\s*$/.exec(line);
+  return left ? `The tests failed with it in batch ${left[1]}, so it was tested and merged on its own.` : undefined;
+}
+
 /** The last text of an issue the watcher no longer follows. */
-export function leftBody(label: string): string {
+export function leftBody(label: string, install?: string): string {
   return [
     firstLine({ who: "Foundry", action: "", why: "The Foundry no longer follows this issue" }),
     "",
@@ -67,6 +80,7 @@ export function leftBody(label: string): string {
     "",
     STATUS_NOTE,
     "",
+    ...(install ? [installMarker(install)] : []),
     STATUS_MARKER,
   ].join("\n");
 }
@@ -105,7 +119,7 @@ export interface StatusTarget {
 }
 
 /** The text every issue should have now: one per issue, from the view that knows the most. */
-export function statusTargets(repo: string, views: StatusView[], known: ReadonlyMap<number, { owners: string[] }>, all: boolean, appUrl?: string): StatusTarget[] {
+export function statusTargets(repo: string, views: StatusView[], known: ReadonlyMap<number, { owners: string[] }>, all: boolean, appUrl?: string, install?: string): StatusTarget[] {
   const best = new Map<number, StatusTarget>();
   const quiet = new Set(views.flatMap((v) => v.quiet ?? []));
   for (const v of views) {
@@ -167,10 +181,10 @@ export function statusTargets(repo: string, views: StatusView[], known: Readonly
         const next = live && !run && !job
           ? nextStep("running", base, data) // a run that just started has no file yet
           : issueRecord({ base, data: job ? { ...data, forUser: true } : data, run, live, queuedJob: job, hold: hold && holdRecord(hold), done: t?.done, nextOf: runRecord }).next;
-        cand = { issue: n, body: statusBody(next, issueUrl, appUrl, t?.note), create: !!t, urgent: needsYou(next), final: false, rank: issueRank(live, !!t?.done) };
+        cand = { issue: n, body: statusBody(next, issueUrl, appUrl, t?.note ?? batchNote(run), install), create: !!t, urgent: needsYou(next), final: false, rank: issueRank(live, !!t?.done) };
       } else {
         const finished = run?.status === "succeeded" && run.history.at(-1)?.id !== "create_split";
-        cand = { issue: n, body: finished ? statusBody(nextStep("done", base, data), issueUrl, appUrl) : leftBody(v.label), create: false, urgent: false, final: true, rank: 3 };
+        cand = { issue: n, body: finished ? statusBody(nextStep("done", base, data), issueUrl, appUrl, batchNote(run), install) : leftBody(v.label, install), create: false, urgent: false, final: true, rank: 3 };
       }
       const have = best.get(n);
       if (!have || cand.rank < have.rank) best.set(n, cand);
@@ -224,7 +238,7 @@ export class StatusComments {
   /** The stamp of the identity the cached ids and the login belong to. */
   private stamp?: string;
 
-  constructor(private repo: string, private log: (msg: string) => void, private o: { file?: string; maxMs?: number; gh?: RepoGhIdentity; key?: string; publicUrl?: () => string | undefined } = {}) {
+  constructor(private repo: string, private log: (msg: string) => void, private o: { file?: string; maxMs?: number; gh?: RepoGhIdentity; key?: string; publicUrl?: () => string | undefined; installId?: () => string | undefined } = {}) {
     this.maxMs = o.maxMs ?? MAX_MS;
     this.key = o.key ?? repo;
     if (o.file) {
@@ -324,7 +338,7 @@ export class StatusComments {
       if (!k.owners.length) this.known.delete(n);
     }
     const all = this.expected.every((id) => this.views.get(id)?.complete);
-    const targets = statusTargets(this.repo, views, this.known, all, appBase(this.o.publicUrl?.()));
+    const targets = statusTargets(this.repo, views, this.known, all, appBase(this.o.publicUrl?.()), this.o.installId?.());
     const work = targets
       .filter((t) => (this.known.has(t.issue) || t.create) && !sameBody(this.known.get(t.issue)?.body, t.body))
       .sort((a, b) => Number(b.urgent) - Number(a.urgent) || Number(a.final) - Number(b.final) || a.issue - b.issue);

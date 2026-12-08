@@ -4,10 +4,11 @@ import { getRepo } from "../auth/repos.js";
 import type { WatcherConfig } from "../config.js";
 import { GITHUB_LIMIT_RE, isTemporaryGitHubError } from "../errors.js";
 import { findOwnComment, gh } from "../github.js";
+import { firstTagNotes, makeTagRelease, storyNotes } from "../release/tag-release.js";
 import { validCommit } from "../release/build-claims.js";
 import { storeFor } from "../stories/store.js";
 import {
-  isTagHandled, markTagCommit, readTagObject, readTagState, writeTagObject, writeTagState, type ReleaseTagState, type TagWork,
+  isTagHandled, markTagCommit, readTagRelease, waitingReleases, writeTagRelease, readTagObject, readTagState, writeTagObject, writeTagState, type ReleaseTagState, type TagWork,
 } from "../release/tag-claims.js";
 import { dayIn, DEFAULT_RELEASE_TAG, nextTagName, releaseTagMatcher, releaseTagPrefix, releaseTagProblem } from "../release/tag-name.js";
 import { firstLine, GH_TIMEOUT_MS, inOrder, readMain } from "./release-trigger.js";
@@ -38,6 +39,10 @@ export type ReleaseTagEvent =
   /** "first": the first tag of the repository; "found": made before a stop and only remembered now. */
   | ({ kind: "first" | "tagged" | "found" } & TagWork)
   | ({ kind: "refused"; reason: string } & TagWork)
+  /** The GitHub release (a draft) of a new tag: made, or left alone because one exists; a failure is reported once. */
+  | ({ kind: "released"; url: string; latest: boolean } & TagWork)
+  | ({ kind: "release_left"; draft: boolean } & TagWork)
+  | ({ kind: "release_failed"; reason: string } & TagWork)
   | { kind: "noted"; sha: string; pr: number }
   | { kind: "note_failed"; sha: string; pr: number; error: string }
   /** The list is full: older release pull requests were not looked at. */
@@ -66,7 +71,7 @@ export interface ReleaseTagCheck {
 
 class OutOfTime extends Error {}
 
-interface MergedRelease { sha: string; pr: number; at: Date }
+interface MergedRelease { sha: string; pr: number; at: Date; body: string }
 interface Ref { name: string; type: string; sha: string }
 
 const errorText = (e: unknown): string => {
@@ -149,11 +154,11 @@ export async function checkReleaseTags(o: ReleaseTagCheck): Promise<void> {
     const out: MergedRelease[] = [];
     for (const p of Array.isArray(list) ? (list as Record<string, unknown>[]) : []) {
       const sha = (p.mergeCommit as { oid?: unknown } | null | undefined)?.oid;
-      const at = new Date(typeof p.mergedAt === "string" ? p.mergedAt : NaN);
+      const at = new Date(typeof p.mergedAt === "string" ? p.mergedAt : Number.NaN);
       // a fork's branch with the same name is not our develop branch
       if (p.headRefName !== develop || p.isCrossRepository === true || typeof p.body !== "string" || !isReleasePrBody(p.body)) continue;
       if (!validCommit(sha) || Number.isNaN(at.getTime()) || typeof p.number !== "number" || !Number.isInteger(p.number)) continue;
-      out.push({ sha, pr: p.number, at });
+      out.push({ sha, pr: p.number, at, body: p.body });
     }
     return out.sort((a, b) => a.at.getTime() - b.at.getTime());
   };
@@ -212,7 +217,28 @@ export async function checkReleaseTags(o: ReleaseTagCheck): Promise<void> {
       }
     };
 
+    /**
+     * The draft GitHub release of a tag made here, tried until it is answered for good: a passing error or a stop leaves it waiting
+     * for the next check. It never undoes the tag and never throws (but for the time and a stop).
+     */
+    const release = async (sha: string): Promise<void> => {
+      const rec = readTagRelease(repo, sha);
+      if (!rec || rec.state !== "wait") return;
+      const body = rec.first ? firstTagNotes(branch) : rec.pr ? storyNotes(rec.body ?? "", rec.pr) : "Tagged by the Spaghetti Code Foundry.";
+      const res = await makeTagRelease({ gh: (args) => gh(args, undefined, left()), repo, tag: rec.name, body, at: new Date(rec.at) });
+      alive();
+      if (res.kind === "failed") left(); // a call that failed because the time ran out or the check was given up is not a failure of GitHub
+      if (res.kind === "failed" && res.retry) return; // a passing error: the next check tries again
+      const done = res.kind === "created" ? "made" : res.kind === "left" ? "left" : "failed";
+      writeTagRelease(repo, sha, { state: done, name: rec.name, at: rec.at, ...(rec.pr ? { pr: rec.pr } : {}) });
+      const work = { sha, name: rec.name, ...(rec.pr ? { pr: rec.pr } : {}) };
+      if (res.kind === "created") report({ kind: "released", ...work, url: res.url, latest: res.latest });
+      else if (res.kind === "left") report({ kind: "release_left", ...work, draft: res.draft });
+      else report({ kind: "release_failed", ...work, reason: res.reason });
+    };
+
     await postNotes();
+    for (const w of waitingReleases(repo)) await release(w.sha);
     const releases = await listReleases();
 
     let refs: Ref[] | undefined;
@@ -244,16 +270,16 @@ export async function checkReleaseTags(o: ReleaseTagCheck): Promise<void> {
     }
 
     // What still needs a tag, oldest first; one entry per commit.
-    const work = new Map<string, { sha: string; pr?: number; day: string }>();
+    const work = new Map<string, { sha: string; pr?: number; day: string; at: Date; body?: string }>();
     for (const r of releases) {
-      if (!isTagHandled(repo, r.sha)) work.set(r.sha, { sha: r.sha, pr: r.pr, day: dayIn(o.timeZone, r.at) });
+      if (!isTagHandled(repo, r.sha)) work.set(r.sha, { sha: r.sha, pr: r.pr, day: dayIn(o.timeZone, r.at), at: r.at, body: r.body });
     }
     // still to do, also when the list does not show it
     const open = state.pending;
-    if (open && !work.has(open.sha) && !isTagHandled(repo, open.sha)) work.set(open.sha, { sha: open.sha, day: open.day, ...(open.pr ? { pr: open.pr } : {}) });
+    if (open && !work.has(open.sha) && !isTagHandled(repo, open.sha)) work.set(open.sha, { sha: open.sha, day: open.day, at: now(), ...(open.pr ? { pr: open.pr } : {}) });
     const initial = state.initial;
     if (initial && isTagHandled(repo, initial)) save((s) => { delete s.initial; });
-    else if (initial && !work.has(initial)) work.set(initial, { sha: initial, day: dayIn(o.timeZone, now()) });
+    else if (initial && !work.has(initial)) work.set(initial, { sha: initial, day: dayIn(o.timeZone, now()), at: now() });
 
     if (work.size) {
       // Commits that have a release tag already (made by hand, by another install, or before the state was lost).
@@ -262,7 +288,7 @@ export async function checkReleaseTags(o: ReleaseTagCheck): Promise<void> {
         if (!work.size) break;
         if (!matcher.test(r.name)) continue;
         const commit = await read(`cannot read the tag ${r.name} in ${repo}`, () => commitOf(r.type, r.sha));
-        if (commit && work.delete(commit)) settle(commit, `tagged ${r.name}`);
+        if (commit && work.delete(commit)) settle(commit, `tagged ${r.name}`); // made by someone else: no release is made for it
       }
     }
 
@@ -285,6 +311,8 @@ export async function checkReleaseTags(o: ReleaseTagCheck): Promise<void> {
           settle(item.sha, `tagged ${name}`);
           taken.add(name);
           report({ kind: first ? "first" : "tagged", sha: item.sha, name, ...pr });
+          writeTagRelease(repo, item.sha, { state: "wait", name, at: item.at.toISOString(), ...(item.pr ? { pr: item.pr } : {}), ...(item.body ? { body: item.body } : {}), ...(first ? { first } : {}) });
+          await release(item.sha);
         } catch (e) {
           if (e instanceof OutOfTime) throw e;
           alive();

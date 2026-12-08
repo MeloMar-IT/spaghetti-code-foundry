@@ -40,7 +40,7 @@ describe("judge", () => {
   it("only timeouts in a JSON report give the command for those files with one worker", () => {
     report([failedSuite("tests/a.test.ts", TIMED)]);
     log("some output with no failure lines");
-    expect(ask()).toEqual({ ok: true, command: ONE, targets: ["tests/a.test.ts"] });
+    expect(ask()).toEqual({ ok: true, command: ONE, targets: ["tests/a.test.ts"], failures: [expect.objectContaining({ target: "tests/a.test.ts" })] });
   });
 
   it("does not use the list of failed tests, which may be old", () => {

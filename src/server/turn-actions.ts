@@ -7,11 +7,13 @@ import { isLocalRepoName, isStoryRepoName, storeFor } from "../stories/store.js"
 import { StoryCommitError } from "../stories/local-store.js";
 import { countQuestions, type NextStep } from "../next-step.js";
 import { filesToCheck, idleAnswers, ownerActions, questionKinds, takesRecommendationOnly } from "../queue/owner-action.js";
+import { proposedChange } from "../queue/owner-change.js";
 import { labelNames } from "../queue/watcher.js";
 import { CLOSED_MESSAGE, gateRun } from "../run-gate.js";
 import { commentDigest, composeComment, findComment, parseProposal, parseQuestions, visibleText, type ComposeAction, type Proposal, type Question } from "../turn-actions.js";
 import type { TurnAct, TurnItem } from "../your-turn.js";
 import { HttpError, readJson, send, str } from "./http.js";
+import { mayPush } from "./repo-change.js";
 import type { ApiContext, Route } from "./server.js";
 import { MAX_TEXT, RetryPostError, badText, claimRetry, hintOnStory, retryWrites, signerOf, type RetryResult } from "./story-retry.js";
 import { markActed, turnFor, wasActed, yourTurn } from "./your-turn.js";
@@ -41,6 +43,8 @@ export interface TurnDetail {
   text: string;
   questions?: (Question & { ownerAction?: boolean })[];
   proposal?: Proposal;
+  /** The repository change an owner_action question names (#952). `mine`: this account may run it. */
+  change?: { repo: string; branch?: string; commands: string[]; refused?: string; mine: boolean };
 }
 
 export interface ActRequest {
@@ -85,7 +89,7 @@ export function ownsWatcher(ctx: ApiContext, cfg: WatcherConfig | undefined, use
   }
 }
 
-function findItem(ctx: ApiContext, key: string, user: Pick<User, "id">, admin: boolean, now: Date) {
+export function findItem(ctx: ApiContext, key: string, user: Pick<User, "id">, admin: boolean, now: Date) {
   const item = turnFor(ctx, now).all.find((i) => i.key === key || opaqueKey(i.key) === key);
   if (!item || !mayActOn(ctx, item, user, admin)) throw new HttpError(404, "no such item");
   return item;
@@ -182,7 +186,12 @@ export async function turnDetail(ctx: ApiContext, user: Pick<User, "id">, admin:
     // An owner_action question is marked: taking its recommendation cannot do it, so the panel offers no "Use recommendation".
     const owner = new Set(questionKinds(c.body).filter((q) => q.kind === "owner_action").map((q) => q.n));
     const questions = parseQuestions(c.body).map((q) => (owner.has(q.n) ? { ...q, ownerAction: true } : q));
-    return { ...base, digest: commentDigest(c), text: visibleText(c.body), questions };
+    const change = isLocalRepoName(repo) ? undefined : proposedChange(c.body);
+    const cfg = ctx.watchers.tracked().find((t) => t.watcher.id === item.watcher)?.watcher;
+    return {
+      ...base, digest: commentDigest(c), text: visibleText(c.body), questions,
+      ...(change && cfg ? { change: { repo, ...(change.branch ? { branch: change.branch } : {}), commands: change.lines, ...(change.refused ? { refused: change.refused } : {}), mine: mayPush(cfg, { id: user.id, role: admin ? "admin" : "user" }) } } : {}),
+    };
   }
   return { ...base, digest: commentDigest(c), text: visibleText(c.body), proposal: parseProposal(c.body) };
 }
@@ -280,13 +289,13 @@ export async function turnAct(ctx: ApiContext, user: Pick<User, "id" | "name">, 
         if (idleOnly) throw new HttpError(409, idleOnly);
         if (approval && !local) {
           // Like the watcher: a /approve or /reject only counts from someone with write access (the app's own comment: gh says it is its own).
-          later = later.filter((x) => /^\s*\/(approve|reject)\b/im.test(x.body));
+          later = later.filter((x) => /^[^\S\r\n\u2028\u2029]*\/(approve|reject)\b/im.test(x.body));
           const ok: typeof later = [];
           for (const x of later) if ((app && x.viewerDidAuthor === true) || (await canWrite(repo, x.author.login))) ok.push(x);
           later = ok;
         } else if (approval) {
           // On this machine its owner has write access: every later /approve or /reject counts.
-          later = later.filter((x) => /^\s*\/(approve|reject)\b/im.test(x.body));
+          later = later.filter((x) => /^[^\S\r\n\u2028\u2029]*\/(approve|reject)\b/im.test(x.body));
         }
         if (later.length) throw new HttpError(409, `${approval ? "this was decided" : "this was answered"} ${local ? "on the story" : "on GitHub"} already — look again in a moment`);
       }

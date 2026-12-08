@@ -3,6 +3,7 @@ import type { Denial } from "../evidence/schema.js";
 import { parsePolicyDecision, parsePolicyInput, parsePolicyPack } from "./parse.js";
 import type { Conditions, FactName, Facts, PolicyDecision, PolicyInput, PolicyPack, PolicyRule } from "./schema.js";
 import { POLICY_DECISION_VERSION, PolicySchemaError } from "./version.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 /**
  * Deciding: a pack, an input and a moment give one decision. Pure and deterministic: no file, no network, no model,
@@ -84,7 +85,7 @@ const TESTS: { [K in FactName]-?: (c: NonNullable<Conditions[K]>, fact: NonNulla
 };
 
 /** The facts a rule looks at, in the order of their names. */
-export const factsNeeded = (rule: Pick<PolicyRule, "when">): FactName[] => (Object.keys(rule.when) as FactName[]).filter((k) => rule.when[k] !== undefined).sort();
+export const factsNeeded = (rule: Pick<PolicyRule, "when">): FactName[] => (Object.keys(rule.when) as FactName[]).filter((k) => rule.when[k] !== undefined).sort(compareCodeUnits);
 
 type RuleResult = "applies" | "does-not-apply" | "fact-missing";
 

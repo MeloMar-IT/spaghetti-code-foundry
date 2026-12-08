@@ -5,6 +5,7 @@ import { ApiError, call, LOGIN_TIMEOUT_MS, type Fetch } from "./client.js";
 import { auto, cols, table } from "./render.js";
 import { clearSession, DEFAULT_SERVER, loadSession, saveSession, serverUrl, sessionFile, type CliSession } from "./session.js";
 import { DASH_HINT, dataOf, helpOf, parseCmd, usageOf, type Cmd } from "./spec.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 export interface RemoteDeps {
   io: UserIo;
@@ -34,7 +35,7 @@ export const LOCAL_ACTIONS: Record<string, string[]> = { monitor: ["on", "off", 
 /** Words that run an action when none is given. */
 export const DEFAULT_ACTIONS: Record<string, string> = { plugins: "list", services: "list" };
 
-const areasOf =(cmds: Cmd[]) => [...new Set(cmds.map((c) => c.area))].sort();
+const areasOf =(cmds: Cmd[]) => [...new Set(cmds.map((c) => c.area))].sort(compareCodeUnits);
 
 export function areaHelp(cmds: Cmd[], area: string): string {
   const mine = cmds.filter((c) => c.area === area);

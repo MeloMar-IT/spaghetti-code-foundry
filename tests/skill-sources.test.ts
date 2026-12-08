@@ -12,7 +12,7 @@ import { parseSources, readSources, shownValue, usableSources } from "../src/ski
 const TOKEN = "sk-" + "ant-" + "abcdefghijklmnopqrst";
 const LONG_TOKEN = "sk-" + "ant-" + "a".repeat(120);
 const ESC = "\u001b[2J";
-const RLO = "‮";
+const RLO = "\u202e";
 const UNSAFE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 const COMMIT = "0123456789abcdef0123456789abcdef01234567";
 

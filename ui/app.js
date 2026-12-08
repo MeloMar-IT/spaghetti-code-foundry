@@ -1,7 +1,7 @@
 import { api } from "./api.js";
 import { initAsk } from "./ask.js";
 import { enterDisplay, linkToken } from "./auth.js";
-import { h, mount } from "./dom.js";
+import { h, mount, showUnexpected } from "./dom.js";
 import { createFlowPage } from "./flow-page.js";
 import { resolve, splitHash } from "./ia.js";
 import { initContext } from "./context.js";
@@ -253,7 +253,7 @@ async function route() {
     }
     else if (section === "help") await renderInBox(renderSimpleHelp);
     else if (section === "audit") S.cleanup = await renderAudit(main);
-    else if (section === "autonomy") await renderInBox((box) => renderAutonomy(box, { readOnly }));
+    else if (section === "autonomy") await renderInBox((box) => renderAutonomy(box, { readOnly, focus: new URLSearchParams(splitHash(hash).query).get("focus") ?? undefined }));
     else if (section === "setup") {
       const box = h("div", {});
       mount(main, box);
@@ -328,7 +328,7 @@ void initAsk("admin");
 initPalette({ role: "admin", user: me });
 context = initContext("admin", me, { go: contextGo });
 // Only now: before the role is known, a hash change must not draw a page.
-window.addEventListener("hashchange", route);
+window.addEventListener("hashchange", () => { route().catch(showUnexpected); });
 
 /** The width crossed a breakpoint: redraw only when the level of the drawn page changed; wait for an open dialog. */
 function onWidth() {
@@ -338,7 +338,7 @@ function onWidth() {
   if (!drawn || levelOf(drawn.id) === drawn.level) { missed = false; return; }
   if (flowPage.dialogOpen()) { missed = true; return; }
   missed = false;
-  route();
+  route().catch(showUnexpected);
 }
 for (const name of ["compact", "wide"]) mediaFor(name)?.addEventListener?.("change", onWidth);
 // The dialog empties #modal-root before its promise settles, so the redraw waits one task: the action that opened the
@@ -362,6 +362,6 @@ async function startAdmin() {
   // The pages and links that plugins added; without plugins nothing is added.
   addPluginMenu((await loadPluginUi()).menu);
   booted = true;
-  route();
+  route().catch(showUnexpected);
   startSince(sinceEl);
 }

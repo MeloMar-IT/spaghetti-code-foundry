@@ -7,6 +7,7 @@ import { clearSkillRegistryCache, discoverSkills } from "../skills/registry.js";
 import { workspaceSkillsDir } from "../home.js";
 import { HttpError, readJson, send } from "./http.js";
 import type { Route } from "./server.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 // Admin routes for the skill lifecycle. The checks are the ones of `scf skills lifecycle` and `scf skills allow-run`.
 
@@ -48,7 +49,7 @@ export const skillRoutes: Route = async (ctx, req, res, seg, method, user) => {
   const reg = () => discoverSkills(ctx.config().skills);
   if (!seg[2] && method === "GET") {
     const r = reg();
-    const keys = [...new Set([...(r.lifecycle?.keys() ?? []), ...(r.revoked?.keys() ?? [])])].sort();
+    const keys = [...new Set([...(r.lifecycle?.keys() ?? []), ...(r.revoked?.keys() ?? [])])].sort(compareCodeUnits);
     const states = keys.flatMap((key) => {
       const e = effectiveLifecycle(r, key);
       return e ? [{ key, ...e }] : [];

@@ -139,7 +139,7 @@ describe("an action bound through a turn", () => {
       const on = await ask(true);
       expect(on.reply.actions).toEqual([{ id: "resume-run", title: "Resume the run", impact: ACTIONS[0]!.effect, source: source.id, about: { kind: "run", id: "run-7" } }]);
       expect(on.prompt).not.toContain('"actions": [],');
-      expect(on.prompt).toContain('"id": one of ["resume-run","cancel-run","restart-story","go-story","retry-hint","answer-question","file-story"]');
+      expect(on.prompt).toContain('"id": one of ["resume-run","cancel-run","watch-run","restart-story","go-story","retry-hint","answer-question","repo-change","file-story"]');
     });
   });
 });

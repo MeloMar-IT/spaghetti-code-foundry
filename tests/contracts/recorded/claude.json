@@ -1,0 +1,47 @@
+{
+  "tool": "claude",
+  "note": "Answers of the claude CLI 2.x. Real side only with FOUNDRY_CONTRACT_PAID=1, in a sandbox that is signed out.",
+  "cases": {
+    "version": {
+      "exit": 0,
+      "stdout": {
+        "kind": "lines",
+        "patterns": [
+          "^\\d+\\.\\d+\\.\\d+ \\(Claude Code\\)$"
+        ]
+      },
+      "stderr": {
+        "kind": "empty"
+      }
+    },
+    "auth status signed out": {
+      "exit": 1,
+      "stdout": {
+        "kind": "json",
+        "keys": [
+          "loggedIn"
+        ]
+      },
+      "stderr": {
+        "kind": "empty"
+      }
+    },
+    "prompt signed out": {
+      "exit": 1,
+      "stdout": {
+        "kind": "jsonl",
+        "keys": [
+          "type",
+          "subtype",
+          "is_error",
+          "result",
+          "session_id",
+          "total_cost_usd"
+        ]
+      },
+      "stderr": {
+        "kind": "empty"
+      }
+    }
+  }
+}

@@ -1,7 +1,7 @@
 import { api } from "./api.js";
 import { actorText, timeText } from "./audit.js";
 import { errorText } from "./auth.js";
-import { confirmDialog, h, modal, mount, table } from "./dom.js";
+import { confirmDialog, h, modal, mount, showUnexpected, table } from "./dom.js";
 import { statusPill } from "./icons.js";
 import { pageHeader } from "./kit/product.js";
 import { outcomeValueText } from "./outcomes.js";
@@ -140,14 +140,15 @@ const settle = (fn) => {
  * `note(what, error, retry)` draws a failure. `readOnly` draws no change control. Returns `el` and `ready`, the promise of the
  * latest load (it never rejects), and `stop()`, which drops the answers still on the way.
  */
-export function autonomySection({ load, history, calls, note = defaultNote, readOnly = false, dialog = changeDialog, ask = confirmDialog }) {
+export function autonomySection({ load, history, calls, note = defaultNote, readOnly = false, dialog = changeDialog, ask = confirmDialog, focus }) {
   let loads = 0;
   let latest = Promise.resolve();
   let acting = false;
   let status;
   let past = { entries: [], more: false };
   let failed = {};
-  const open = new Set(); // the components that are open, by `kind:id`
+  const open = new Set(focus ? [focus] : []); // the components that are open, by `kind:id`
+  let shownFocus = false; // the component named by the link is scrolled to once
   const full = new Map(); // the whole history of a component, when the shared page was cut
   const alert = h("p", { class: "status bad flush", role: "alert" });
   const message = h("p", { class: "status ok", role: "status" });
@@ -270,6 +271,10 @@ export function autonomySection({ load, history, calls, note = defaultNote, read
       if (d.open === true || d.getAttribute("open") !== null) open.add(key);
       else open.delete(key);
     });
+    if (key === focus && !shownFocus) {
+      shownFocus = true;
+      queueMicrotask(() => d.scrollIntoView?.({ block: "nearest" }));
+    }
     return d;
   }
 
@@ -326,13 +331,14 @@ export function autonomySection({ load, history, calls, note = defaultNote, read
     return latest;
   }
 
-  reload(true);
+  reload(true).catch(showUnexpected);
   return { el, get ready() { return latest; }, stop: () => { loads++; } };
 }
 
 /** The Autonomy page. Returns a function that drops the answers still on the way. */
-export function renderAutonomy(main, { readOnly = false } = {}) {
+export function renderAutonomy(main, { readOnly = false, focus } = {}) {
   const section = autonomySection({
+    focus,
     load: () => api.autonomy(),
     history: (target) => api.autonomyHistory(target),
     calls: { promote: api.promoteAutonomy, approve: api.approveAutonomy, demote: api.demoteAutonomy },

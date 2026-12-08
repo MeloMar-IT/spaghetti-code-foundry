@@ -8,7 +8,7 @@ export const REPAIR_RULE =
   "The Foundry fixes a problem alone when the fix can be undone and touches only its own work. It asks you first for governance, security, secrets, force pushes, deleting data, merging or releasing to main, spending limits and turning a check off, except where you already agreed by turning on Hotfixes, the daily release or automatic demotion. One exception to secrets and to rewriting commits: values shaped like secrets, only in test files of commits that are not pushed yet, are replaced by fake ones, once per run.";
 
 /** The names of the automatic repairs; each one writes a line to the repair log (repair-log.ts). */
-export const REPAIR_NAMES = ["retry-after-time-limit", "bug-story", "lower-autonomy", "start-service", "restart-wedged-server", "safe-restart", "correct-labels", "completed-dependency", "memory-restart", "hotfix-merge", "rerun-detectors", "retry-load-sensitive-test", "unread-dependency", "ci-bug-story", "test-values-faked", "develop-kept-moving", "conflict-tree-clean", "conflict-tree-left", "close-bot-pr", "release-held"] as const;
+export const REPAIR_NAMES = ["retry-after-time-limit", "bug-story", "lower-autonomy", "start-service", "restart-wedged-server", "safe-restart", "correct-labels", "completed-dependency", "memory-restart", "hotfix-merge", "rerun-detectors", "retry-load-sensitive-test", "unread-dependency", "ci-bug-story", "test-values-faked", "develop-kept-moving", "conflict-tree-clean", "conflict-tree-left", "close-bot-pr", "release-held", "ask-foundry-action"] as const;
 export type RepairName = (typeof REPAIR_NAMES)[number];
 
 export interface Repair { name: RepairName; repair: RepairClass; description: string; where: string }
@@ -26,7 +26,7 @@ export const REPAIRS: readonly Repair[] = [
   { name: "memory-restart", repair: "auto", where: "src/memory-watch.ts", description: "When the server's memory stays above its limit, it restarts at the next safe moment." },
   { name: "hotfix-merge", repair: "auto", where: "scripts/build-flows.mjs", description: "With Hotfixes on, a bug story is merged into main and then into develop." },
   { name: "rerun-detectors", repair: "auto", where: "src/monitor/blind.ts", description: "When a measure stands still and no detector reports it, the monitor logs the state of every detector and runs them again." },
-  { name: "retry-load-sensitive-test", repair: "auto", where: "src/self-tests.ts", description: "In a self-update, a failed test file runs again on its own, and a load-sensitive one does not fail the update." },
+  { name: "retry-load-sensitive-test", repair: "auto", where: "src/self-update-rerun.ts", description: "In a self-update, failed test files run again on their own, and load-sensitive ones do not fail the update." },
   { name: "unread-dependency", repair: "auto", where: "src/queue/cross-deps.ts", description: "A dependency on an issue of another repository that cannot be read, but is known to be closed, counts as done." },
   { name: "ci-bug-story", repair: "auto", where: "src/ci-watch.ts", description: "A GitHub CI workflow that fails twice in a row on develop or main gets one bug story, closed again when it is green." },
   { name: "test-values-faked", repair: "auto", where: "tools/secret-scan", description: "When the push scan blocks a run only for values in test files of commits not pushed yet, they are replaced by fake ones and pushed again, once per run." },
@@ -35,6 +35,7 @@ export const REPAIRS: readonly Repair[] = [
   { name: "conflict-tree-left", repair: "ask", where: "scripts/build-flows.mjs", description: "When the agent that resolves merge conflicts ends without a result and conflicts or conflict markers are left, the run stops and asks you." },
   { name: "close-bot-pr", repair: "auto", where: "src/bot-prs.ts", description: "A pull request of a dependency-update bot is closed and its branch deleted, in a repository set to close them." },
   { name: "release-held", repair: "auto", where: "scripts/build-flows.mjs", description: "When develop's tests or GitHub CI are red, the release to main is held and one fix story is filed for the red commit." },
+  { name: "ask-foundry-action", repair: "auto", where: "src/server/help-alone.ts", description: "With acting alone on, Ask Foundry resumes a failed run or restarts a failed story that a person asked it to, without a press." },
 ];
 
 export const isRepairName = (x: unknown): x is RepairName => REPAIRS.some((r) => r.name === x);

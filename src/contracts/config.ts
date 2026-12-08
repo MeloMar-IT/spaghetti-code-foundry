@@ -6,6 +6,11 @@ import { z } from "zod";
 export const CONTRACTS_FILE = ".claude-factory/config.yaml";
 export const CONFIG_MAX_BYTES = 64 * 1024;
 export const DEFAULT_SWITCH = "FOUNDRY_CONTRACT";
+/** The tools the nightly contract run checks (setting `contracts.nightly_tools`, #1064). */
+export const DEFAULT_NIGHTLY_TOOLS: readonly string[] = ["git", "npm", "security", "gh"];
+/** The tools the release run checks (setting `contracts.release_tools`, #1065): the paid ones and the nightly ones. */
+export const DEFAULT_RELEASE_TOOLS: readonly string[] = ["claude", "codex", ...DEFAULT_NIGHTLY_TOOLS];
+export const TOOL_NAME = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 
 const RESERVED = new Set(["PATH", "HOME", "SHELL", "USER", "TMPDIR", "CI", "NODE_OPTIONS", "NODE_PATH", "PYTHONPATH", "PYTHONHOME", "JAVA_HOME", "JAVA_TOOL_OPTIONS", "MAVEN_OPTS", "GRADLE_OPTS"]);
 const RESERVED_PREFIX = ["LD_", "DYLD_", "FACTORY_", "SCF_", "GIT_", "GH_", "NPM_"];
@@ -28,7 +33,7 @@ export const ContractsSectionSchema = z
       .refine((n) => !RESERVED.has(n) && !RESERVED_PREFIX.some((p) => n.startsWith(p)), "reserved")
       .default(DEFAULT_SWITCH),
     tools: z
-      .record(z.string().regex(/^[a-z0-9][a-z0-9_-]{0,39}$/), z.enum(["nightly", "release"]))
+      .record(z.string().regex(TOOL_NAME), z.enum(["nightly", "release"]))
       .refine((t) => Object.keys(t).length <= 50, "many")
       .default({}),
   })
@@ -76,5 +81,9 @@ export function contractsState(globalOn: boolean, section: ContractsSection): "o
   return "on";
 }
 
-/** The env of runs: FACTORY_CONTRACTS=on|off. */
-export const contractsEnv = (enabled: boolean): Record<string, string> => ({ FACTORY_CONTRACTS: enabled ? "on" : "off" });
+/** The env of runs: FACTORY_CONTRACTS=on|off and, when given, the nightly tools and the release setting and tools. */
+export const contractsEnv = (enabled: boolean, nightlyTools?: readonly string[], release?: { release: boolean; release_tools: readonly string[] }): Record<string, string> => ({
+  FACTORY_CONTRACTS: enabled ? "on" : "off",
+  ...(nightlyTools ? { FACTORY_CONTRACTS_NIGHTLY_TOOLS: nightlyTools.join(",") } : {}),
+  ...(release ? { FACTORY_CONTRACTS_RELEASE: release.release ? "on" : "off", FACTORY_CONTRACTS_RELEASE_TOOLS: release.release_tools.join(",") } : {}),
+});

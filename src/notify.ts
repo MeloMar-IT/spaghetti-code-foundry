@@ -190,6 +190,15 @@ export async function deliver(n: Notice, cfg: NotifyConfig): Promise<boolean> {
   return (await Promise.all(jobs)).some(Boolean);
 }
 
+/** Runs the notify command for an urgent alert (#1035): `FACTORY_EVENT=reliability.alert`, the alert in `FACTORY_MESSAGE`. Never throws. */
+export async function notifyAlertCommand(command: string, message: string): Promise<void> {
+  await new Promise((r) => {
+    const child = spawn("/bin/sh", ["-c", command], { stdio: "ignore", env: withScfAliases({ ...process.env, FACTORY_EVENT: "reliability.alert", FACTORY_MESSAGE: message }) });
+    child.on("close", r);
+    child.on("error", r);
+  });
+}
+
 /** Runs the notify command for a finished run. macOS and Slack are sent by the server (see TurnNotifier). Never throws. */
 export async function notifyRun(config: Config, s: RunSummary): Promise<void> {
   if (process.env.FACTORY_NO_NOTIFY === "1") return;

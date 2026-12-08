@@ -10,6 +10,9 @@ import { SKILL_UPDATE_TICK_MS, skillUpdateSweeper } from "./skill-update-sweep.j
 import { GAP_RUN_LIMIT, GAP_TICK_MS, skillGapSweeper, type SkillGapSweeper } from "./skill-gap-sweep.js";
 import { discoverSkills } from "../skills/registry.js";
 import { readFindings } from "../monitor/findings.js";
+import { isImportPaused } from "../data/import-pause.js";
+import { ensureInstall, isOtherInstallPaused, isRetired, retiredState, retiredText } from "../data/install.js";
+import { otherInstallDetector } from "../queue/other-install.js";
 import { allRunsDirs, loadRun, type RunSummary } from "../engine/state.js";
 import { hideKeyVars, redactText } from "../credentials/redact.js";
 import { providerKeyVars } from "../agents/targets.js";
@@ -36,6 +39,9 @@ import { adminRoutes } from "./api-admin.js";
 import { autonomyRoutes } from "./api-autonomy.js";
 import { outcomeRoutes } from "./api-outcomes.js";
 import { reliabilityRoutes } from "./api-reliability.js";
+import { alertsOfIncidents, sendAlerts } from "./alert-service.js";
+import { startWeekReport } from "./week-report-service.js";
+import { startBackups } from "./backup-service.js";
 import { budgetService } from "./budget-service.js";
 import { testTimeRoutes } from "./api-test-times.js";
 import { skillRoutes } from "./api-skills.js";
@@ -55,6 +61,7 @@ import { boardRoutes } from "./board.js";
 import { searchRoutes } from "./search.js";
 import { TurnNotifier } from "./notifier.js";
 import { FeedRecorder, feedRoutes } from "./feed.js";
+import { QueueWatch } from "../queue/queue-watch.js";
 import { NoticeLog, noticesRoutes, succeededRuns } from "./notices.js";
 import { ClarityRecorder, clarityRoutes } from "./clarity.js";
 import { busyRoutes } from "./api-busy.js";
@@ -93,6 +100,7 @@ import { REFINEMENT_SWEEP_MS, refinementRoutes, refinementSweeper } from "./api-
 import { startProjectBudgetSweep } from "./project-budget-sweep.js";
 import { refinementBacklogRoutes } from "./api-refinement-backlog.js";
 import { HELP_SWEEP_MS, helpRoutes, helpSweeper, helpTurnsOf } from "./api-help.js";
+import { RunWatches } from "./help-watch.js";
 import { previewsOf } from "./api-preview.js";
 import { refinementPublishRoutes } from "./api-refinement-publish.js";
 import { auditRoutes } from "./api-audit.js";
@@ -105,12 +113,13 @@ import { ServiceSupervisor, type ServicesHandle } from "../services/supervisor.j
 import { watchServiceConfig } from "../services/watch.js";
 import { auditNetworkRefusal, auditRefused, checkServiceRepos, clientLabel, newServiceCall, serviceBearer, serviceCaller, serviceOk, serviceStillAllowed, type ServiceCall } from "./service-requests.js";
 import { logRing } from "../monitor/monitor.js";
-import { authorize, findRule } from "./permissions.js";
+import { authorize, findRule, ruleKey } from "./permissions.js";
 import { sinceRoutes } from "./since.js";
 import { turnFor, yourTurnRoutes } from "./your-turn.js";
 import { listedIssues } from "../your-turn.js";
 import { USER_ERROR, movedText } from "./user-view.js";
 import { turnActionRoutes } from "./turn-actions.js";
+import { turnChangeRoutes } from "./turn-change.js";
 import { READ_ONLY, asParam, viewAsRoutes, viewRunning, viewedUser } from "./view-as.js";
 import { closeTelemetry, configureTelemetry } from "../telemetry/telemetry.js";
 import { usageIdle } from "../usage/hub.js";
@@ -208,6 +217,10 @@ export interface ApiContext {
   settingsRestart?: SettingsRestart;
   /** The restart at a safe moment, for the health checks; only on a server started by the CLI. */
   safeRestart?: SafeRestart;
+  /** After the owner confirmed an import (#1042): start the watchers and the queue. */
+  importConfirmed?: () => void;
+  /** The install was retired, made active again, or watches again after another one was seen (#1044). */
+  installChanged?: () => void;
   /** Set once an export held the runs (#1098). */
   exportHold?: ExportHold;
   /** config.yaml as it was when the server started (settings that apply after a restart). */
@@ -223,6 +236,8 @@ export interface ApiContext {
   diagLog?: (msg: string) => void;
   /** The change feed (#868); set by startServer. */
   feed?: FeedRecorder;
+  /** The queue's watchdog (#913); set by startServer. */
+  queueWatch?: QueueWatch;
   /** The notices for programs (#871); set by startServer. */
   notices?: NoticeLog;
 }
@@ -230,7 +245,9 @@ export interface ApiContext {
 /** A route handler: returns true when it handled the request. */
 export type Route = (ctx: ApiContext, req: IncomingMessage, res: ServerResponse, seg: string[], method: string, user: User) => Promise<boolean>;
 
-const ROUTES: Route[] = [passwordRoutes, meRoutes, metricsShareRoutes, monitorRoutes, credentialRoutes, repoRoutes, epicRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, adminRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
+/** The changes a retired install (#1044) still takes: the way back, and an export of its data. */
+const RETIRED_WRITES: ReadonlySet<string> = new Set(["POST admin/install/activate", "POST admin/data/export-hold", "POST admin/data/export-release"]);
+const ROUTES: Route[] = [passwordRoutes, meRoutes, metricsShareRoutes, monitorRoutes, credentialRoutes, repoRoutes, epicRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, adminRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
 
 /** One line at the start: the built-in monitor is in use, or the monitor is off. */
 function logMonitorStart(config: Config, log: (msg: string) => void) {
@@ -389,8 +406,13 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let holding = !!opts.afterListen || warming;
   let endHold: (() => void) | undefined;
   const held = holding ? new Promise<void>((r) => (endHold = r)) : undefined;
+  // After an import (#1042) nothing starts until the owner confirms.
+  const importWaits = () => isImportPaused(process.env.FACTORY_HOME ?? FACTORY_HOME);
+  // A retired install (#1044) starts nothing; after another install was seen only the watchers wait.
+  const retired = () => isRetired(process.env.FACTORY_HOME ?? FACTORY_HOME);
+  const queueWaits = () => importWaits() || retired();
   const scheduler = new Scheduler({
-    held,
+    importPaused: queueWaits,
     aiSignIn: { missing: () => aiSignIn().missing, recheck: () => void recheckAiSignIn() },
     runIndex,
     runsDir: opts.runsDir,
@@ -423,6 +445,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       if (s.vars?.github_repo && !steppedAsideFor(s)) watchers.kickRepo(s.vars.github_repo);
     },
   });
+  if (held) scheduler.holdUntil(held);
   // before the first pump (the constructor queues it)
   if (opts.startHeld) scheduler.drain();
   /**
@@ -467,7 +490,15 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     // Read on every monitor check; files only. It must never throw into the monitor, not even before ctx exists.
     needsYou: () => { try { return listedIssues(turnFor(ctx).all); } catch { return undefined; } },
     reliabilityBudget: (repo) => (budgetFor ??= budgetService(ctx))(repo),
-    startedAt: new Date(), beforeSync: refreshStored, held: () => holding || !!ctx.exportHold?.active() });
+    onIncidents: (fresh) => void sendAlerts(ctx, alertsOfIncidents(fresh)),
+    startedAt: new Date(), beforeSync: refreshStored, held: () => holding || importWaits() || !!ctx.exportHold?.active(),
+    stopped: () => retired() || isOtherInstallPaused(process.env.FACTORY_HOME ?? FACTORY_HOME),
+    otherInstall: otherInstallDetector({
+      home: () => process.env.FACTORY_HOME ?? FACTORY_HOME,
+      log,
+      // after the check that saw it has ended
+      found: () => void setImmediate(() => watchers.sync()),
+    }) });
   const ctx: ApiContext = {
     opts,
     diagLog: sink,
@@ -485,14 +516,33 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     plugins,
     ...(opts.startHeld ? { startHeld: { since: new Date().toISOString() } } : {}),
   };
+  ctx.importConfirmed = () => {
+    syncStored();
+    scheduler.kick();
+  };
+  /** The services that config.yaml asks for; a retired install runs none of them. */
+  let wantedServices: readonly (typeof config.services)[number][] = config.services;
+  ctx.installChanged = () => {
+    syncStored();
+    scheduler.kick();
+    void (ctx.services as ServiceSupervisor | undefined)?.update(retired() ? [] : wantedServices);
+  };
+  const gone = retiredState(process.env.FACTORY_HOME ?? FACTORY_HOME);
+  if (gone) log(`! this install is ${retiredText(gone)}: nothing starts and the data is read-only (\`scf admin activate\` is the way back)`);
+  if (isOtherInstallPaused(process.env.FACTORY_HOME ?? FACTORY_HOME)) log("! another Foundry was seen on the same repositories: the watchers are paused (Your turn)");
+  if (importWaits()) log("! this install was imported: watchers, schedules and queued runs wait until an administrator confirms (Your turn, or `scf admin import-confirm`)");
   let sweep: () => void = () => {};
   let refinementSweep: () => void = () => {};
   let helpSweep: () => void = () => {};
   let auditSweep: () => void = () => {};
   let stopProjectSweep: () => void = () => {};
   let stopSignInSweep: () => void = () => {};
+  const unlessRetired = (fn: () => void) => () => {
+    if (!retired()) fn();
+  };
   /** What a start writes and starts once the queue and the watchers exist. */
   const writeAfterQueue = () => {
+    ensureInstall(process.env.FACTORY_HOME ?? FACTORY_HOME);
     // a stored watcher without a repository is removed before the lists are built
     try {
       for (const w of removeOrphanWatchers(() => listAllRepos().map((r) => r.id))) {
@@ -510,19 +560,19 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     // the server was down does not reach a run that is adopted later.
     sweep = accountSweeper(scheduler, log, { changed: syncStored, stamp: repoWatchersMtime });
     sweep();
-    refinementSweep = refinementSweeper(log);
+    refinementSweep = unlessRetired(refinementSweeper(log));
     refinementSweep();
     // Ask Foundry: a reply that a stopped server left unfinished is marked as interrupted, and the retention policy is applied.
     // Stopped runs of a project at its daily cap go on by themselves the next day (#792): at start, then every few minutes.
-    stopProjectSweep = startProjectBudgetSweep({ scheduler, runsDir: opts.runsDir, log: sink }, opts.projectBudgetSweepMs);
+    stopProjectSweep = startProjectBudgetSweep({ scheduler, runsDir: opts.runsDir, log: sink, off: retired }, opts.projectBudgetSweepMs);
     // Runs that stopped for the AI sign-in and that no issues watcher handles go on by themselves once it is set.
     stopSignInSweep = startSignInSweep(
-      { scheduler, runsDir: opts.runsDir, watchers: () => ctx.config().watchers, log: sink, reprobe: probeSignIn },
+      { scheduler, runsDir: opts.runsDir, watchers: () => ctx.config().watchers, log: sink, reprobe: probeSignIn, off: retired },
       opts.signInSweepMs,
     );
-    helpSweep = helpSweeper(log, () => ctx.config().help.keep_days);
+    helpSweep = unlessRetired(helpSweeper(log, () => ctx.config().help.keep_days));
     helpSweep();
-    auditSweep = auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog);
+    auditSweep = unlessRetired(auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog));
     auditSweep();
   };
   if (!warming) writeAfterQueue();
@@ -607,6 +657,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       checkServiceRepos(ctx, user, rule, seg, new URL(req.url ?? "/", "http://x").searchParams);
       const moved = method === "GET" ? undefined : homeMoved();
       if (moved) throw new HttpError(503, movedText(moved, admin));
+      const old = method === "GET" || RETIRED_WRITES.has(ruleKey(rule)) ? undefined : retiredState(process.env.FACTORY_HOME ?? FACTORY_HOME);
+      if (old) throw new HttpError(409, `This Foundry is ${retiredText(old)}. Its data is read-only.`);
       if (call) serviceOk(ctx, call, res);
       for (const route of ROUTES) {
         if (await route(ctx, req, res, seg, method, user)) return watchSession(req, res, as, call);
@@ -695,6 +747,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   // The first look at every run waits for the run index, so the server answers (health, login) while a big folder is read.
   // Release runs that a later success replaced are archived once, in small batches, so a big backlog does not hold up the server.
   const tidyReleases = () => {
+    if (retired()) return;
     reconcileSupersededInBatches(scheduler, { log, retained: () => retainedSuccesses(opts.runsDir) }).catch((e: Error) => log(`! could not archive old release runs: ${e.message}`));
   };
   // Runs whose process is gone are saved as interrupted: those behind a freed marker at once, every other stored running
@@ -722,7 +775,10 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let servicesWatch: ReturnType<typeof watchServiceConfig> | undefined;
   let notices: NoticeLog | undefined;
   let clearTimer: NodeJS.Timeout | undefined;
+  let weekTimer: NodeJS.Timeout | undefined;
+  let stopBackups: (() => void) | undefined;
   let notifier: TurnNotifier | undefined;
+  let runWatches: RunWatches | undefined;
   let metrics: MetricsPusher | undefined;
   let clarity: ClarityRecorder | undefined;
   let feed: FeedRecorder | undefined;
@@ -738,9 +794,9 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     helpTimer.unref();
     auditTimer = setInterval(auditSweep, opts.auditSweepMs ?? AUDIT_SWEEP_MS);
     auditTimer.unref();
-    skillTimer = setInterval(() => void skillSweep.tick(), opts.skillUpdateTickMs ?? SKILL_UPDATE_TICK_MS);
+    skillTimer = setInterval(() => void (queueWaits() || skillSweep.tick()), opts.skillUpdateTickMs ?? SKILL_UPDATE_TICK_MS);
     skillTimer.unref();
-    gapTimer = setInterval(() => void gapSweep?.tick(), GAP_TICK_MS);
+    gapTimer = setInterval(() => void (queueWaits() || gapSweep?.tick()), GAP_TICK_MS);
     gapTimer.unref();
     const breakGlassTick = breakGlassWatch(log);
     breakGlassTick();
@@ -749,7 +805,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     // Managed services (#867): after the server listens and the watchers are in place; config.yaml as it was at start
     // always made, so services added to config.yaml later can start (#941); an empty supervisor creates no files
     const supervisor = new ServiceSupervisor({
-      services: ctx.started?.services ?? config.services,
+      services: retired() ? [] : (ctx.started?.services ?? config.services),
       home: process.env.FACTORY_HOME ?? FACTORY_HOME,
       runsDir: opts.runsDir,
       url: localUrl(listen, opts.port),
@@ -764,11 +820,15 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       },
     });
     ctx.services = supervisor;
+    wantedServices = ctx.started?.services ?? config.services;
     servicesWatch = watchServiceConfig({
       read: () => readConfigText(),
       parse: (t) => parseConfigTextStrict(t).services,
       initial: ctx.started?.services ?? config.services,
-      apply: (l) => void supervisor.update(l),
+      apply: (l) => {
+        wantedServices = l;
+        void supervisor.update(retired() ? [] : l);
+      },
       log,
       everyMs: opts.servicesWatchMs,
     });
@@ -825,6 +885,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       if (scheduler.runIndexReady()) settle();
     }, RUNNING_SWEEP_MS);
     staleTimer.unref();
+    ctx.queueWatch = new QueueWatch({ scheduler, log });
+    ctx.queueWatch.start();
     const record = new NoticeLog({ log });
     notices = record;
     ctx.notices = record;
@@ -845,7 +907,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     // Shared metrics (#889): the daily report goes to the receiver while sharing is active; a stop sends one delete.
     if (process.env.FACTORY_NO_METRICS_PUSH !== "1") {
       metrics = metricsPusher({
-        config: () => ctx.config().metrics_sharing,
+        config: () => (retired() ? { ...ctx.config().metrics_sharing, allowed: false } : ctx.config().metrics_sharing),
         accounts: () => sharingAccounts(true),
         build: (day, accounts, install) => buildShareReport(day, accounts, { ...defaultShareDeps(opts.runsDir), install }),
         version: foundryVersion(),
@@ -853,6 +915,11 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       });
       metrics.start(opts.metricsTickMs);
     }
+    // "Watch it" of Ask Foundry: tells a conversation how its watched run ended.
+    runWatches = new RunWatches(ctx, { turns: () => helpTurnsOf(ctx), baseUrl: localUrl(listen, opts.port) });
+    runWatches.start(undefined, retired);
+    weekTimer = startWeekReport(ctx, log);
+    stopBackups = startBackups(ctx, log);
     clarity = new ClarityRecorder(ctx, { log });
     clarity.start();
     feed = new FeedRecorder(ctx, { tickMs: opts.feedTickMs, log });
@@ -924,12 +991,15 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       stopProjectSweep();
       stopSignInSweep();
       clearInterval(helpTimer);
+      runWatches?.stop();
       helpTurnsOf(ctx).stopAll();
       void previewsOf(ctx).stopAll();
       servicesWatch?.stop();
       void ctx.services?.stop();
       clearInterval(auditTimer);
       clearInterval(clearTimer);
+      clearInterval(weekTimer);
+      stopBackups?.();
       clearInterval(skillTimer);
       clearInterval(gapTimer);
       gapSweep?.stop();
@@ -941,6 +1011,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       metrics?.stop();
       clearTimeout(retryTimer);
       scheduler.close();
+      ctx.queueWatch?.stop();
       runIndex.stop();
       notifier?.stop();
       notices?.stop();

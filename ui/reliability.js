@@ -1,8 +1,9 @@
 import { h, table } from "./dom.js";
+import { CHANGE_WORD } from "./change-words.js";
 
 // The Reliability card of the Overview page (#1031): the targets over 7 and 30 days with their error budget, and a table view.
 
-const COUNTS = { stories: ["story", "stories"], releases: ["release", "releases"], minutes: ["minute", "minutes"], faults: ["fault", "faults"] };
+const COUNTS = { stories: [CHANGE_WORD.one, CHANGE_WORD.many], releases: ["release", "releases"], minutes: ["minute", "minutes"], faults: ["fault", "faults"] };
 
 /** "99.5%"; "—" for no value. */
 export function shareText(v) {
@@ -61,7 +62,7 @@ export function budgetLines(answer) {
   return list.map((b) => {
     const targets = (b.targets ?? []).join(", ");
     if (b.override) return `${b.repo}: the error budget of ${targets || "a target"} is spent, but the normal order stays until ${String(b.override.until).slice(0, 16).replace("T", " ")} UTC (override).`;
-    return `${b.repo}: the error budget of ${targets} is spent. Bug stories and stories of a reliability epic go first, and no new feature story starts while they wait.`;
+    return `${b.repo}: the error budget of ${targets} is spent. Bug-fix changes and changes of a reliability epic go first, and no new feature change starts while they wait.`;
   });
 }
 
@@ -80,4 +81,31 @@ export function reliabilityBody(answer, onOverride) {
       return h("li", {}, h("b", {}, t.label), `: ${shareText(w7?.value)} over 7 days (${stateOf(w7)}), ${shareText(w30?.value)} over 30 days (${stateOf(w30)}); objective ${shareText(t.objective)}. Budget over 30 days: ${budgetText(w30, t.counts)}.`);
     })),
     h("details", {}, h("summary", {}, "Table view"), reliabilityTable(answer)));
+}
+
+const LINK = /\[([^\]]{1,200})\]\((https:\/\/[^\s()<>]{1,500})\)/g;
+
+/** A line of the report as nodes: a Markdown link to https becomes a link, all the rest stays text. */
+export function lineNodes(text) {
+  const out = [];
+  let at = 0;
+  const s = String(text ?? "");
+  for (const m of s.matchAll(LINK)) {
+    out.push(s.slice(at, m.index), h("a", { href: m[2], target: "_blank", rel: "noopener noreferrer" }, m[1]));
+    at = m.index + m[0].length;
+  }
+  out.push(s.slice(at));
+  return out;
+}
+
+/** The weekly reliability report (#1035): when it was made and its lines. `report` is GET /api/reliability/week. */
+export function weekReportBody(report) {
+  const lines = Array.isArray(report?.lines) ? report.lines.filter((l) => typeof l === "string") : [];
+  if (!lines.length) return h("p", { class: "muted" }, "No report yet.");
+  return h("div", {},
+    h("p", { class: "muted" }, `Week of ${String(report.day ?? "").slice(0, 10)}, made ${String(report.at ?? "").slice(0, 16).replace("T", " ")} UTC.`),
+    h("ul", { class: "holds" }, lines.map((l) => {
+      const nested = /^\s+-/.test(l);
+      return h("li", nested ? { class: "muted" } : {}, lineNodes(l.trim().replace(/^- /, "")));
+    })));
 }

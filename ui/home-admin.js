@@ -1,7 +1,8 @@
 import { api } from "./api.js";
+import { backupModel, backupView } from "./backup-block.js";
 import { ciModel, ciView } from "./ci-block.js";
 import { clarityCard } from "./dashboard.js";
-import { h, mount } from "./dom.js";
+import { h, mount, showUnexpected } from "./dom.js";
 import { withActive } from "./home.js";
 import { keepScroll, liveStates, poller } from "./live.js";
 import { mountSharingAsk } from "./metrics-sharing.js";
@@ -49,6 +50,9 @@ export async function renderAdminHome(main, { a = api, since = null } = {}) {
   let versionHealth = null; // the last good health answer
   let versionFailed = false;
   let versionDrawn = "";
+  // Backups and the restore drill (#1045), from the same health answer.
+  const backupBox = h("div");
+  let backupDrawn = "";
   // The red marks of GitHub CI (#1021): read from the stored state of each GitHub repository; a failure leaves the last marks.
   const ciBox = h("div");
   let ciDrawn = "";
@@ -66,15 +70,23 @@ export async function renderAdminHome(main, { a = api, since = null } = {}) {
   });
   // the sharing question (#887), above everything else; mounted below, disposed in the cleanup
   const askBox = h("div", { class: "today-ask-slot" });
-  const box = h("div", { class: "home" }, askBox, todayBox, states.alert, needsBox, since, problemsBox, ciBox, versionBox, states.note, metricsBox);
+  const box = h("div", { class: "home" }, askBox, todayBox, states.alert, needsBox, since, problemsBox, ciBox, backupBox, versionBox, states.note, metricsBox);
 
   /** Mounted only when a line changed, so an unchanged answer leaves the same nodes. */
   function drawVersion() {
+    drawBackup();
     const model = versionModel(versionHealth, { failed: versionFailed });
     const text = JSON.stringify(model);
     if (text === versionDrawn) return;
     versionDrawn = text;
     mount(versionBox, versionView(model, { focus: "home" }));
+  }
+  function drawBackup() {
+    const model = backupModel(versionHealth);
+    const text = JSON.stringify(model);
+    if (text === backupDrawn) return;
+    backupDrawn = text;
+    mount(backupBox, model ? backupView(model) : null);
   }
   drawVersion();
 
@@ -215,7 +227,7 @@ export async function renderAdminHome(main, { a = api, since = null } = {}) {
         versionFailed = !answer.ok;
         keepScroll(box, drawVersion);
       }).catch((e) => console.error(e));
-      loadCi();
+      loadCi().catch(showUnexpected);
       const [runs, queue, hl] = await Promise.all([a.runs(), a.queue(), asked]);
       return { runs: await withActive(a, runs, queue), pending: queue?.pending, health: hl };
     },

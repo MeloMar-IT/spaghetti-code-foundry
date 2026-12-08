@@ -14,6 +14,7 @@ import { isTimedOut } from "../errors.js";
 import { inheritedEnv } from "../steps/process.js";
 import { runShell } from "../steps/shell.js";
 import type { Flow, ShellStep } from "./schema.js";
+import { compareCodeUnits } from "../code-unit-order.js";
 
 export class StepHarnessError extends Error {}
 
@@ -97,7 +98,7 @@ export function listFiles(dir: string): string[] {
     }
   };
   walk("");
-  return out.sort();
+  return out.sort(compareCodeUnits);
 }
 
 function context(o: StepHarnessOptions): StepContext {

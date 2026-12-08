@@ -122,12 +122,17 @@ const SERVER: CatalogueItem[] = [
   item("state", "notifications.json", "notifications already sent"),
   item("state", "red-base.json", "repositories whose base branch is red"),
   item("state", "reliability-budget.json", "the error budget of each repository and its overrides", VERSIONED),
+  item("state", "reliability-week.json", "the weekly reliability report of this week", VERSIONED),
+  item("state", "reliability-alerts.json", "the urgent reliability alerts that were sent, so none is sent twice", VERSIONED),
   item("state", "ci-watch.json", "GitHub CI of the watched repositories and its bug stories"),
   item("state", "docker-api-stories.json", "stories made about the Docker API"),
+  item("state", "quarantine.json", "tests quarantined for failing only on a busy machine", { scope: "workspace", ...VERSIONED }),
+  tree("lock", "quarantine.json.lock", "held while the quarantined tests are changed", { scope: "workspace" }),
   item("state", "split-links.json", "links between split stories"),
   item("state", "issue-limits.json", "limits per issue", PERSONAL),
   item("essential", "refinements.json", "refinements", { ...PERSONAL, ...VERSIONED }),
   item("state", "help.json", "Ask Foundry conversations", { ...PERSONAL, ...VERSIONED }),
+  item("state", "help-alone.json", "which runs and changes Ask Foundry acted on without a press", VERSIONED),
   history("help-stats.json", "daily quality numbers of Ask Foundry", "telemetry", "day", VERSIONED),
   tree("state", "change-pictures", "pictures of change requests", PERSONAL),
   tree("state", "release-builds", "state of release builds"),
@@ -147,7 +152,14 @@ const SERVER: CatalogueItem[] = [
 ];
 
 const MACHINE: CatalogueItem[] = [
+  item("machine", "import-pause.json", "an import waits for the owner: watchers and schedules are paused", { ...PERSONAL, ...VERSIONED }),
+  item("machine", "redo-list.json", "what the owner sets up again after an import", VERSIONED),
+  item("machine", "install.json", "the id of this install, and the installs it knows about", VERSIONED),
+  item("machine", "retired.json", "this install is retired: the work moved to another computer", { ...PERSONAL, ...VERSIONED }),
+  item("machine", "other-install.json", "another install was seen on the same repositories: watchers are paused", VERSIONED),
+  item("machine", "handover.json", "the file that tells the old computer to retire", { ...PERSONAL, ...VERSIONED }),
   item("machine", "heartbeat.json", "the server's sign of life"),
+  item("machine", "backup-state.json", "when the last backup and restore drill were, and the backup files this install made", VERSIONED),
   item("machine", "restart-guard.json", "guard against restart loops"),
   item("machine", "restart-intent.json", "a restart that was asked for"),
   item("machine", "self-update.json", "state of the self-update"),
@@ -226,6 +238,7 @@ const RUN_DATA: CatalogueItem[] = [
   tree("state", "learnings", "what runs learned about repositories", { scope: "workspace" }),
   tree("cache", "agent-java", "the Java stand-in for agents", { scope: "workspace" }),
   tree("cache", "cache", "package caches of sandboxed steps", { scope: "workspace" }),
+  tree("cache", "ws-fix", "throwaway copies of workspaces for the dry check of a workspace fix"),
 ];
 
 /** The items of one run folder. A run folder is one record: flows may write any file into it. */

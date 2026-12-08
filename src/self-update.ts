@@ -1,4 +1,4 @@
-import { rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { githubKey, tryParseRepoUrl } from "./auth/repo-url.js";
 import { loadRepoVars, type SelfUpdateConfig } from "./config.js";
@@ -8,7 +8,7 @@ import { findingsFile } from "./monitor/findings.js";
 import { recordRelease, releasesFile } from "./reliability/record.js";
 import type { UpdateStoryResult } from "./monitor/update-story.js";
 import { loadSensitiveRetry, recordRepair } from "./monitor/repair-log.js";
-import { diagnoseStep, type Diagnosis } from "./self-tests.js";
+import { ALONE_LIMIT_MS, rerunAlone, type Rerun } from "./self-update-rerun.js";
 import {
   COUNT_EVERY_MS, ChannelResolver, NoteChecker, candidates, channelFileFor, ghChannel, isMarkedBad, loadChannelRecord, monitorFresh, observeFiles, publishVerdicts,
   type Channel, type ChannelGh,
@@ -25,6 +25,7 @@ import {
 import { aboutTime, laterDue, laterExpired, looksLikeLoad, scheduleLater, type TryOutcome } from "./self-update-later.js";
 import { calmLoad, loadPerCore } from "./ops/governor.js";
 import { buildStamp, RESTART_CODE } from "./supervise.js";
+import { compareCodeUnits } from "./code-unit-order.js";
 
 export const CHECK_EVERY_MS = 300_000;
 /** The longest a health restart waits for one new look at a saved tested update. */
@@ -79,6 +80,8 @@ export interface UpdaterOptions {
   projectTestCmds?: () => readonly string[];
   /** How many test slots the tests of an update share with the other test runs (1 or more). Default 2. */
   testSlots?: () => number;
+  /** Every test slot that may be in use: the failing tests run again alone hold them all. Default: `testSlots`. */
+  allTestSlots?: () => number;
   /** When the monitor's last good check ran. Without it, no running time counts for a good note. */
   monitorOkAt?: () => Date | undefined;
   // for tests:
@@ -904,19 +907,20 @@ export class SelfUpdater {
         if (s.retry?.commit !== commit) s.retry = undefined;
         if (s.later && s.later.commit !== commit) s.later = undefined;
       }, this.file);
-      const fail = (step: RetryStage, output: string, outOfTime?: number): "failed" | "retry" => {
+      const fail = (step: RetryStage, output: string, outOfTime?: number, alone?: string[]): "failed" | "retry" => {
         const stage: FailStage = step === "setup" ? "install" : step;
         // A step stopped at its time limit: say so, the last lines of its output alone look like passing tests.
         const lines = step === "setup" ? ["the worktree could not be set up", ...this.lines(output).slice(-4)]
           : outOfTime ? [`the ${step} step ran out of time after ${spell(outOfTime)}`, ...this.lines(output).slice(-2)] : this.lines(output);
-        const tests = step === "test" ? this.names(output) : [];
-        const names = tests.length ? ` — failing tests: ${tests.join(", ")}` : "";
+        // after a run alone, the tests that failed again there are the ones to name
+        const tests = alone?.length ? alone.slice(0, 20) : step === "test" ? this.names(output) : [];
+        const names = tests.length ? ` — ${alone?.length ? "failed again alone" : "failing tests"}: ${tests.join(", ")}` : "";
         const again = n < TEST_TRIES;
         updateState((s) => {
           const earlier = s.retry?.commit === commit && s.retry.mixed === true;
           // what every try ended in; unknown when earlier tries were counted by an older version
           const before = s.retry?.commit === commit ? s.retry : undefined;
-          const outcome: TryOutcome = { stage: step, ...(tests.length ? { tests: [...tests].sort() } : {}), ...(outOfTime ? { timedOut: true as const } : {}) };
+          const outcome: TryOutcome = { stage: step, ...(tests.length ? { tests: [...tests].sort(compareCodeUnits) } : {}), ...(outOfTime ? { timedOut: true as const } : {}) };
           const history = before ? (before.history ? [...before.history, outcome] : undefined) : n === 1 ? [outcome] : undefined;
           if (again) {
             s.retry = { commit, tries: n, at: new Date(this.now()).toISOString(), stage: step, ...(step !== "test" || earlier ? { mixed: true } : {}), ...(history ? { history } : {}) };
@@ -957,15 +961,13 @@ export class SelfUpdater {
           this.say(`self-update: ${short(commit)} runs its tests: ${this.safe(before.why).slice(0, 300)}`);
         }
         // the tests wait for a test slot, like the tests of stories; the tool is the running version's
-        const run = name === "test" && this.o.slot !== false
-          ? slotStep(step, {
-              tool: join(this.dir, "tools", "test-slot"), envTool: join(this.dir, "tools", "test-env"), slotsDir: join(dirname(this.file), "test-slots"), waitDir: join(dirname(this.file), "test-slot-waits"),
-              slots: this.testSlots(), waitSec: SELF_UPDATE_SLOT_WAIT_SEC, ...this.o.slot,
-            })
-          : step;
+        // the tests also write their JSON report, so that every failing test is known for the run alone
+        const reporting = name === "test" ? this.reporting(step) : step;
+        const slotted = name === "test" && this.o.slot !== false;
+        const run = slotted ? this.slotted(reporting, this.testSlots()) : reporting;
         const r = await runStep(run, this.stageDir(), name === "test" ? { onOutput: this.progress(this.stageDir()) } : {});
         if (r.killed || this.stopped) return "stopped";
-        if (run !== step) {
+        if (slotted) {
           if (slotPostponed(r)) return this.postpone(commit, r.output, r.waitedMs ?? 0);
           const waited = r.waitedMs ?? 0;
           if (r.started) this.say(`self-update: ${waited < 1000 ? "got a test slot at once" : `waited ${spell(waited)} for a test slot`}`);
@@ -973,12 +975,14 @@ export class SelfUpdater {
         if (r.ok) continue;
         // the watchdog may have run the tests twice: only the last attempt says what failed
         const output = name === "test" ? lastAttempt(r.output) : r.output;
+        let again: string[] | undefined;
         if (name === "test" && !r.timedOut && !hung(r.output)) {
           const alone = await this.alone(step, commit, output);
-          if (alone === "stopped" || this.stopped) return "stopped";
-          if (alone === "passed") continue;
+          if (alone.outcome === "stopped" || this.stopped) return "stopped";
+          if (alone.outcome === "passed") continue;
+          if (alone.outcome === "failed") again = alone.tests;
         }
-        return fail(name, output, r.timedOut ? (run.timeoutMs ?? 10 * 60_000) : undefined);
+        return fail(name, output, r.timedOut ? (run.timeoutMs ?? 10 * 60_000) : undefined, again);
       }
       updateState((s) => {
         s.tested = { commit, at: new Date().toISOString() };
@@ -991,6 +995,7 @@ export class SelfUpdater {
       return "ok";
     } finally {
       try {
+        rmSync(this.reportDir(), { recursive: true, force: true });
         await this.cleanStage();
       } catch {
         // the next staging removes what is left
@@ -1015,21 +1020,61 @@ export class SelfUpdater {
     return "postponed";
   }
 
-  /** Runs the failing test files of a failed test step on their own (see self-tests.ts). A step without `alone` never does. */
-  private async alone(step: UpdateStep, commit: string, output: string): Promise<Diagnosis["outcome"]> {
-    const { alone } = step;
-    if (!alone) return "failed";
-    const d = await diagnoseStep({ ...step, alone }, this.stageDir(), { output, data: dirname(this.file), commit, stopped: () => this.stopped, redact: this.o.redact });
-    if (d.marked.length) {
-      const then = d.outcome === "passed" ? "so the tests count as passed" : "the tests still count as failed";
-      this.say(`self-update: ${short(commit)}: failed in the full run and passed alone (load-sensitive): ${d.marked.join(", ")}; ${then}`);
-      // a stopped diagnosis repaired nothing yet: the next try says how it went
-      if (d.outcome !== "stopped") {
-        const entry = loadSensitiveRetry({ commit, files: d.marked, at: new Date(this.now()).toISOString() }, d.outcome === "passed");
-        recordRepair(entry, { file: join(dirname(this.file), "monitor-repairs.jsonl") });
-      }
+  /** Where the test step and the runs alone leave their reports; outside the stage folder. */
+  private reportDir(): string {
+    return join(dirname(this.file), "self-update-tests");
+  }
+
+  /** The test step with a fresh report folder and the marker that says which reports are of this run. */
+  private reporting(step: UpdateStep): UpdateStep {
+    try {
+      rmSync(this.reportDir(), { recursive: true, force: true });
+      mkdirSync(this.reportDir(), { recursive: true });
+      writeFileSync(join(this.reportDir(), "marker"), "");
+      return { ...step, env: { ...step.env, FACTORY_TEST_REPORT_DIR: this.reportDir() } };
+    } catch {
+      return step; // the tests run as before; nothing is run again alone
     }
-    return d.outcome;
+  }
+
+  private slotted(step: UpdateStep, slots: number): UpdateStep {
+    return slotStep(step, {
+      tool: join(this.dir, "tools", "test-slot"), envTool: join(this.dir, "tools", "test-env"), slotsDir: join(dirname(this.file), "test-slots"), waitDir: join(dirname(this.file), "test-slot-waits"),
+      slots, waitSec: SELF_UPDATE_SLOT_WAIT_SEC, ...(this.o.slot || {}),
+    });
+  }
+
+  /** Runs the failing test files of a failed test step again on their own, with no other suite next to them (see self-update-rerun.ts). */
+  private async alone(step: UpdateStep, commit: string, output: string): Promise<Rerun> {
+    const result = await rerunAlone({
+      output, cwd: this.stageDir(), runDir: this.reportDir(), cmd: updaterCmds(step)[0], data: dirname(this.file), commit,
+      stopped: () => this.stopped, redact: this.o.redact ?? redactText, now: () => this.now(),
+      run: async (command, reports) => {
+        const own: UpdateStep = { name: "test", cmd: "sh", args: ["-c", command], env: { ...step.env, FACTORY_TEST_REPORT_DIR: reports }, timeoutMs: ALONE_LIMIT_MS };
+        if (this.o.slot === false) return runStep(own, this.stageDir());
+        const slots = Math.max(this.o.allTestSlots?.() ?? 0, this.testSlots());
+        const run = this.slotted({ ...own, env: { ...own.env, FACTORY_TEST_SLOT_ALL: "1" } }, slots);
+        const r = await runStep(run, this.stageDir());
+        return { ...r, noSlot: slotPostponed(r) };
+      },
+    });
+    if (result.outcome === "stopped") return result;
+    if (result.outcome === "skipped") {
+      this.say(`self-update: ${short(commit)}: the failing tests are not run again alone: ${this.safe(result.why).slice(0, 300)}`);
+      return result;
+    }
+    const passed = result.outcome === "passed";
+    if (passed) {
+      updateState((s) => { s.underLoad = { commit, at: new Date(this.now()).toISOString(), tests: result.tests }; }, this.file);
+      this.say(`self-update: ${short(commit)}: failed in the full run and passed alone (load-sensitive), so the tests count as passed: ${result.tests.join(", ")}`);
+    } else if (result.marked.length) {
+      this.say(`self-update: ${short(commit)}: failed in the full run and passed alone (load-sensitive): ${result.marked.join(", ")}; the tests still count as failed`);
+    }
+    if (result.marked.length) {
+      const entry = loadSensitiveRetry({ commit, files: result.marked, at: new Date(this.now()).toISOString() }, passed);
+      recordRepair(entry, { file: join(dirname(this.file), "monitor-repairs.jsonl") });
+    }
+    return result;
   }
 
   /** Watches the test step's output and puts the count of finished test files into the status. Never throws. */

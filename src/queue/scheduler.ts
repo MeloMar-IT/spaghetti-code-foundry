@@ -120,6 +120,8 @@ interface Active {
 
 /** Which per-user limit holds a job back. */
 export type UserLimit = QueueLimit;
+/** Why a pending job is not started, as the queue's watchdog says it. */
+export type HoldReason = "lock" | "limit" | "cap" | "account" | "none";
 
 /** How often the queue looks again while a missing AI sign-in holds jobs back: a token set by another process sends no event. */
 const SIGN_IN_RECHECK_MS = 30_000;
@@ -136,8 +138,8 @@ export interface SchedulerOptions {
   pathPrefix?: string[];
   /** Where pending jobs are saved so they survive restarts. */
   queueFile?: string;
-  /** While this promise is not settled nothing starts: the server confirms its own start first. */
-  held?: Promise<unknown>;
+  /** True while an import waits for the owner (#1042) or the install is retired (#1044): nothing starts. */
+  importPaused?: () => boolean;
   /** Test hook: milliseconds between two looks at the queue while a helper's cap holds new runs back. */
   capRecheckMs?: number;
   /** False when the account is blocked or gone: the jobs it queued wait. Without it, no job is held. */
@@ -241,18 +243,6 @@ export class Scheduler {
 
   constructor(private o: SchedulerOptions) {
     this.readQueue();
-    if (o.held) {
-      this.holding = true;
-      const release = () => {
-        this.holding = false;
-        try {
-          this.pump();
-        } catch {
-          // the next queue change writes the file again
-        }
-      };
-      void o.held.then(release, release);
-    }
     queueMicrotask(() => {
       try {
         this.pump();
@@ -262,8 +252,22 @@ export class Scheduler {
     });
   }
 
-  /** Set until `held` settles. */
+  /** Set until the promise of holdUntil() settles. */
   private holding = false;
+
+  /** Starts nothing until `ready` settles: the server confirms its own start first. Call it right after the constructor. */
+  holdUntil(ready: Promise<unknown>): void {
+    this.holding = true;
+    const release = () => {
+      this.holding = false;
+      try {
+        this.pump();
+      } catch {
+        // the next queue change writes the file again
+      }
+    };
+    ready.then(release, release);
+  }
 
   /** The jobs of the queue file; no file means none. Throws when the file cannot be read or is not a list of jobs. */
   private queueFromFile(): QueuedJob[] {
@@ -811,6 +815,8 @@ export class Scheduler {
           // nothing but a helper's cap keeps this new run waiting: on purpose, not a queue that stands still
           ...(capFull && (job.kind === "run" || asNewRun) && (zero || !ownLane(source)) && !blocker && !limit ? { capped: true as const } : {}),
           ...(!priority && !limit && this.priorityAhead(i) ? { behindPriority: true as const } : {}),
+          // the queue's watchdog saw that it does not start, and no reason is known (#913)
+          ...(this.stuck.has(runId) && !this.paused && !blocker && !limit ? { stuck: true as const } : {}),
           ...(typeof vars?.chore_day === "string" ? { choreDay: vars.chore_day } : {}),
           githubRepo: vars?.github_repo, issue: vars?.issue,
           // a resume job carries no vars: the repository of the run it continues (kept apart from githubRepo, which marks a new run)
@@ -833,6 +839,36 @@ export class Scheduler {
       concurrency,
       ...(cap < concurrency ? { cap } : {}),
     };
+  }
+
+  private stuck = new Set<string>();
+
+  /** The jobs that do not start for no known reason; set by the queue's watchdog. */
+  setStuck(runIds: readonly string[]): void {
+    this.stuck = new Set(runIds);
+  }
+
+  /** Why each pending job is not started: what queue() names, the account, or a run another process drives. */
+  holdReasons(): Map<string, HoldReason> {
+    const chore = [...this.active.values()].some((a) => isChoreRun(a.queued.source));
+    const why = (p: ReturnType<Scheduler["queue"]>["pending"][number]): HoldReason => {
+      if (p.waitingFor || (chore && isChoreRun(p.source))) return "lock";
+      if (p.limit) return "limit";
+      if (p.capped) return "cap";
+      try {
+        const q = this.pending.find((x) => x.runId === p.runId)!;
+        const id = queuerOf(q);
+        if (id !== undefined && this.o.accountActive && !this.o.accountActive(id)) return "account";
+        if (q.job.kind === "resume" && !q.job.from && !q.job.decision) {
+          const b = this.rawBriefs().find((x) => x.runId === q.runId);
+          if (b?.status === "running" && this.heldBy(b.dirName)) return "lock";
+        }
+      } catch {
+        // a check that cannot be made names no reason
+      }
+      return "none";
+    };
+    return new Map(this.queue().pending.map((p) => [p.runId, why(p)]));
   }
 
   /** The repository of a run that a resume job continues, from the run index (no run file is read once it is ready). */
@@ -928,6 +964,13 @@ export class Scheduler {
     const i = this.idx();
     const entries = i.ready ? i.entries() : listAllRunIds(this.o.runsDir).flatMap((e) => readIndexSlot(e.runsDir, e.id)?.entry ?? []);
     return entries.slice(0, limit).map((e) => this.slimOfEntry(e));
+  }
+
+  /** Every run that keeps a refusal by autonomy or a policy (#922), however old. */
+  refusedRuns(): SlimRun[] {
+    const i = this.idx();
+    const entries = i.ready ? i.entries() : listAllRunIds(this.o.runsDir).flatMap((e) => readIndexSlot(e.runsDir, e.id)?.entry ?? []);
+    return entries.filter((e) => e.slim.refused).map((e) => this.slimOfEntry(e));
   }
 
   /** One run by folder name as a slim run, from the index. Before the index is ready it reads the file, as get() does. */
@@ -1100,8 +1143,9 @@ export class Scheduler {
     this.pump();
   }
 
+  /** True when nothing starts on purpose: a restart or export waits, or an import is not confirmed. */
   get draining(): boolean {
-    return this.paused;
+    return this.paused || !!this.o.importPaused?.();
   }
 
   /** Problems already reported, so a job that fails its check at every pump is logged once. */
@@ -1116,8 +1160,13 @@ export class Scheduler {
     (this.o.onProblem ?? ((l) => console.error(l)))(`✘ the queue holds job ${q.runId}: its checks failed: ${msg}`);
   }
 
+  /** Looks at the queue again, after something outside it stopped holding it. */
+  kick(): void {
+    this.pump();
+  }
+
   private pump() {
-    if (this.paused || this.closed || this.holding) return;
+    if (this.paused || this.closed || this.holding || this.o.importPaused?.()) return;
     // Helper processes (load governor, limit forecaster) may lower the number for a while. Their cap holds back new
     // runs only: a run that already started may hold the turn to merge or a file area that the others wait for, so
     // keeping it out of a slot would stop everything. Resumes are bound by the configured number alone. A cap of 0
@@ -1540,6 +1589,25 @@ export class Scheduler {
   /** Looks again at what can start, e.g. after a limit changed. */
   recheck(): void {
     this.pump();
+  }
+
+  /**
+   * The watchdog's new look at the queue. When nothing starts, the time of the last pump stays: the watchdog outside the
+   * server must still see a queue that does not move.
+   */
+  retry(): void {
+    const pumped = this.pumpedAt;
+    const starts = this.startSeq;
+    try {
+      this.pump();
+    } finally {
+      if (this.startSeq === starts) this.pumpedAt = pumped;
+    }
+  }
+
+  /** True while nothing starts on purpose: a drain, a warm-up, a shutdown or an import that is not confirmed. */
+  get onPurpose(): boolean {
+    return this.paused || this.closed || this.holding || !!this.o.importPaused?.();
   }
 
   /** When the queue was last pumped to the end (not while it drains or is closed). */

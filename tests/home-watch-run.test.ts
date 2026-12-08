@@ -37,7 +37,7 @@ describe("the home folder check in a run", () => {
     return [];
   };
 
-  const flow = (test: string, extra = "") => `
+  const flow = (test: string, extra = "", after = "") => `
 name: probe
 workspace: inplace
 steps:
@@ -47,17 +47,20 @@ steps:
       ${TOOL} before "{{run.dir}}"
       ${test}
       ${TOOL} after "{{run.dir}}"
+      ${after}
 ${extra}
   - {id: later, type: shell, run: "echo later"}
 `;
 
   it("names the report in the evidence of the step that wrote it, and of no later step", async () => {
-    // the pause makes sure the later step starts well after the report was written
-    const s = await start(flow('touch "$FACTORY_WATCH_HOME/.made-by-tests"', "  - {id: pause, type: shell, run: \"sleep 0.1\"}"), { github_repo: "acme/evidence" });
+    // A report dated in the future is newer than the start of every later step, as one is on a fast machine for a step
+    // that starts within milliseconds: those steps must still not name it.
+    const future = 'touch -m -t 209901010000 "{{run.dir}}/home-changes.json"';
+    const s = await start(flow('touch "$FACTORY_WATCH_HOME/.made-by-tests"', "  - {id: follow, type: shell, run: \"echo follow\"}", future), { github_repo: "acme/evidence" });
     expect(s.status).toBe("succeeded");
     expect(s.history[0]!.output).toContain("home-watch: new in the home folder: ~/.made-by-tests");
     expect(artifactsOf(s.runDir, "verify")).toContainEqual(expect.objectContaining({ kind: "test-report", path: "home-changes.json", required: false }));
-    for (const id of ["pause", "later"]) expect(artifactsOf(s.runDir, id).map((a) => a.path)).not.toContain("home-changes.json");
+    for (const id of ["follow", "later"]) expect(artifactsOf(s.runDir, id).map((a) => a.path)).not.toContain("home-changes.json");
   });
 
   it("names no report when there is none", async () => {

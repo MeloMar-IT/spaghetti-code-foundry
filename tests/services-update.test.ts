@@ -338,6 +338,7 @@ describe("update: stopping", () => {
         return true;
       }
     }, "the process is gone");
+    expect(() => process.kill(pid, 0)).toThrow();
     await upd;
   });
 });

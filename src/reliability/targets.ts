@@ -119,7 +119,7 @@ export interface ReliabilityInput {
   up: UpRecord;
 }
 
-const stamp = (t: string | undefined): number => (typeof t === "string" ? Date.parse(t) : NaN);
+const stamp = (t: string | undefined): number => (typeof t === "string" ? Date.parse(t) : Number.NaN);
 
 /** The stories of the runs, each with the time it was delivered or failed and whether it needed help. Pure. */
 export function storyEvents(runsIn: readonly RunSummary[], facts: ReadonlyMap<string, OutcomeFacts>): Counted {

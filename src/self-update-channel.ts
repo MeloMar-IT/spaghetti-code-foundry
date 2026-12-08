@@ -149,7 +149,7 @@ export function observe(record: ChannelRecord, o: Observation): ChannelRecord {
 /** Reads what `observe()` needs from disk, and saves the record when it changed. Synchronous: no other write can come between. */
 export function observeFiles(o: { file: string; findingsFile: string; commit: string; state: UpdateState; monitorOkAt?: Date; elapsedMs: number; now: number; early: boolean }): ChannelRecord {
   const record = loadChannelRecord(o.file);
-  const updated = o.state.updated?.to === o.commit ? Date.parse(o.state.updated.at) : NaN;
+  const updated = o.state.updated?.to === o.commit ? Date.parse(o.state.updated.at) : Number.NaN;
   // a new trial starts when the commit was installed by an update, or now (a fresh install)
   const startedAt = Number.isNaN(updated) || updated > o.now ? o.now : updated;
   const since = record.trial?.commit === o.commit ? Date.parse(record.trial.since) : startedAt;

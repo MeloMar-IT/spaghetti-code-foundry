@@ -142,7 +142,7 @@ async function readWhole(file: string, cap: number, ops: InventoryOps): Promise<
 }
 
 export function timeOf(value: unknown): number | undefined {
-  const t = typeof value === "string" ? Date.parse(value) : NaN;
+  const t = typeof value === "string" ? Date.parse(value) : Number.NaN;
   return Number.isNaN(t) ? undefined : t;
 }
 

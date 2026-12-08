@@ -27,6 +27,15 @@ const status = (components: any[], over: Record<string, unknown> = {}): any => (
 const line = (over: Record<string, unknown> = {}): any => ({ time: "2026-10-01T10:00:00.000Z", actor: { type: "account", id: "u1", name: "Ann" }, action: "autonomy-promote", target: { type: "text", text: "flows:delivery" }, result: "ok", detail: "observe→plan-only", ...over });
 const hist = (entries: any[] = [], more = false) => ({ entries, more });
 
+describe("a link to one component (#922)", () => {
+  it("opens that component", async () => {
+    const section = a.autonomySection({ load: async () => status([comp(), comp({ id: "other", name: "other" })]), history: async () => hist(), calls: {}, focus: "flows:other" });
+    await new Promise((r) => setImmediate(r));
+    const open = (section.el as FakeElement).all("details").map((d) => d.getAttribute("open") !== null);
+    expect(open).toEqual([false, true]);
+  });
+});
+
 const texts = (el: FakeElement, tag: string) => el.all(tag).map((x) => x.textContent);
 const buttons = (el: FakeElement) => el.all("button").map((b) => b.textContent);
 const button = (el: FakeElement, text: string): FakeElement => el.all("button").find((b) => b.textContent === text)!;

@@ -2,6 +2,8 @@
 // The name of the next release tag, for the clone in the current folder (the rules are in src/release/tag-name.ts).
 //   release-tag next            print the first free name
 //   release-tag on <commit>     print the tags on that commit that match the pattern (annotated or not), one per line, sorted
+//   release-tag release <tag> <issue>
+//                               make the draft GitHub release of a hotfix tag (#1121); prints RELEASE: … or RELEASE_FAILED: …, always exits 0
 // $FACTORY_RELEASE_TAG is the repository's release_tag pattern (empty: release-{date}). The day is today in
 // $FACTORY_VAR_CHORE_TIMEZONE (the watcher's time zone), else $FACTORY_VAR_TIMEZONE, else this machine's zone.
 import { execFileSync, spawnSync } from "node:child_process";
@@ -12,6 +14,25 @@ const fail = (msg, code = 1) => {
 };
 const USAGE = "usage: release-tag next | release-tag on <commit>";
 const mode = process.argv[2];
+if (mode === "release") {
+  // Never fails the step: a release that cannot be made is only reported, and the tag stays.
+  const [, , , tag, issue] = process.argv;
+  try {
+    if (process.argv.length !== 5 || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(tag) || !/^[0-9]{1,9}$/.test(issue)) throw new Error("usage: release-tag release <tag> <issue>");
+    const { makeTagRelease, hotfixNotes } = await import(new URL("../dist/release/tag-release.js", import.meta.url).href);
+    const { ghRunner } = await import(new URL("../dist/release/upload.js", import.meta.url).href);
+    const { validGithubName } = await import(new URL("../dist/auth/repo-url.js", import.meta.url).href);
+    const repo = process.env.FACTORY_VAR_GITHUB_REPO || "";
+    if (!validGithubName(repo)) throw new Error("this repository has no GitHub release");
+    const r = await makeTagRelease({ gh: ghRunner(), repo, tag, body: hotfixNotes(Number(issue)), at: new Date() });
+    if (r.kind === "created") console.log(`RELEASE: ${tag} (draft${r.latest ? "" : ", not the latest"}) ${r.url}`.trim());
+    else if (r.kind === "left") console.log(`RELEASE: ${tag} has a release already (${r.draft ? "draft" : "published"}); left as it is`);
+    else console.log(`RELEASE_FAILED: ${r.reason}`);
+  } catch (e) {
+    console.log(`RELEASE_FAILED: ${(e instanceof Error ? e.message : String(e)).split("\n")[0].replace(/[<>@`]/g, "").slice(0, 200)}`);
+  }
+  process.exit(0);
+}
 if (!((mode === "next" && process.argv.length === 3) || (mode === "on" && process.argv.length === 4 && /^[0-9a-f]{7,64}$/.test(process.argv[3])))) fail(USAGE, 2);
 
 try {

@@ -12,10 +12,11 @@ import type { CleanDeps, Names } from "./clean.js";
 import { failure } from "./detectors.js";
 import type { Finding } from "./findings.js";
 import type { GapPolicy } from "./gap-stories.js";
-import { detectIncidents, incidentLines, incidentsFile, loadIncidents, MAX_SUCCESSES, mergeIncidents, readIncidents, saveIncidents, type IncidentFile, type IncidentInput, type WorkflowProgress } from "./incidents.js";
+import { detectIncidents, incidentLines, incidentsFile, loadIncidents, MAX_SUCCESSES, mergeIncidents, readIncidents, saveIncidents, type Incident, type IncidentFile, type IncidentInput, type WorkflowProgress } from "./incidents.js";
 import { FACTORY_HOME } from "../home.js";
 import { repairsSince } from "./repair-log.js";
 import { budgetFile, readBudgetFile } from "../reliability/budget-record.js";
+import { backupStateFile, drillState } from "../data/backup-state.js";
 
 export const RELEASE_WORKFLOWS = ["publish.yml", "release-note.yml"] as const;
 export const RELEASE_READ_EVERY_MS = 15 * 60_000;
@@ -39,7 +40,7 @@ export function ghReleaseReader(): ReleaseReader {
 /** Due while catching up, and when the last read is missing, unreadable, in the future or 15 minutes old. */
 export function releaseDue(p: WorkflowProgress | undefined, now: Date): boolean {
   if (p?.page) return true;
-  const since = p?.readAt ? now.getTime() - Date.parse(p.readAt) : NaN;
+  const since = p?.readAt ? now.getTime() - Date.parse(p.readAt) : Number.NaN;
   return !(since >= 0 && since < RELEASE_READ_EVERY_MS);
 }
 
@@ -55,6 +56,8 @@ export interface IncidentSources {
   repairsFile?: string;
   /** The record of the error budget (#1032); the data folder's own when not set. */
   budgetFile?: string;
+  /** The record of backups and restore drills (#1045); the data folder's own when not set. */
+  backupFile?: string;
   limitMs?: number;
   /** The names of this install. Without it no postmortem is written (postmortem-check.ts). */
   names?: (target: string) => Names;
@@ -66,6 +69,8 @@ export interface IncidentSources {
   postmortemsDir?: string;
   /** The time limit of each GitHub call of a postmortem. */
   ghTimeoutMs?: number;
+  /** Told of the incidents recorded by this check, once each (urgent alerts, #1035). Never allowed to stop the check. */
+  fresh?: (incidents: Incident[]) => void;
 }
 
 export interface IncidentCheck {
@@ -173,12 +178,14 @@ async function check(o: IncidentCheck, counted: { calls: number }): Promise<void
     repairs: repairsSince(0, { file: s.repairsFile }),
     release: read?.release,
     budgets: budgetsSpent(s.budgetFile ?? budgetFile(process.env.FACTORY_HOME ?? FACTORY_HOME)),
+    drill: drillState(s.backupFile ?? backupStateFile(process.env.FACTORY_HOME ?? FACTORY_HOME)),
   });
   const merged = mergeIncidents(cur.incidents, results, o.now, cur.droppedBefore);
   const release = read?.progress ?? cur.release;
   const next: IncidentFile = { version: 1, incidents: merged.incidents, ...(release ? { release } : {}), ...(merged.droppedBefore ? { droppedBefore: merged.droppedBefore } : {}) };
   if (JSON.stringify(next) !== JSON.stringify(cur)) saveIncidents(next, file);
   for (const i of merged.fresh) o.act(`incident recorded (${i.kind}): ${i.summary}`);
+  if (merged.fresh.length) attempt(() => s.fresh?.(merged.fresh));
   for (const i of merged.ended) o.act(`incident over (${i.kind}): ${i.summary}`);
 }
 

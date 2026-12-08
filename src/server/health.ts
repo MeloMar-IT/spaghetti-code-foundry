@@ -1,3 +1,4 @@
+import { backupStatus, type BackupStatus } from "../data/backup-state.js";
 import type { RunSummary } from "../engine/state.js";
 import { AGENTS } from "../flow/schema.js";
 import { briefFailure, FAILURE_SHOWN_MS, LIMIT_SHOWN_MS, nextStep, type NextStep } from "../next-step.js";
@@ -5,6 +6,8 @@ import type { UpdateView } from "../self-update.js";
 import type { UpdateStatus } from "../self-update-status.js";
 import { supersededRuns } from "../stats.js";
 import { monitorAlarm } from "../monitor/builtin.js";
+import { isImportPaused } from "../data/import-pause.js";
+import { isOtherInstallPaused, otherInstall, retiredState, retiredText } from "../data/install.js";
 import { readFindings } from "../monitor/findings.js";
 import { loadGuard } from "../monitor/guard.js";
 import { activeMutes, muteFor } from "../monitor/mutes.js";
@@ -38,6 +41,8 @@ export interface Health {
   supervisor?: SupervisorView;
   /** The findings of the monitor: how many are open and how many are stored. Absent when none is stored. A count only, never a name. */
   monitorFindings?: { open: number; total: number; /** The findings file cannot be read. */ unreadable?: true };
+  /** The scheduled backups and their restore drill (#1045); absent while no backup folder is set. */
+  backup?: BackupStatus;
   /** "An update is waiting" or why self-update does nothing. Not a problem: it does not change `ok`. */
   update?: UpdateView["update"];
   /** What self-update knows and does, in fields (#1009). The `runs` of a tested update are the active runs it waits for. */
@@ -58,7 +63,7 @@ export interface Health {
   package?: string;
 }
 
-const PACKAGE_VERSION = /^\d+\.\d+\.\d+[0-9A-Za-z.+-]*$/;
+const PACKAGE_VERSION = /^\d+\.\d+\.\d+(?!\d)[0-9A-Za-z.+-]*$/;
 let packageCache: { value: string | undefined } | undefined;
 
 /** The version in the Foundry's own package.json, read once. Undefined when the file cannot be read or the version has an odd shape. */
@@ -159,11 +164,17 @@ export function health(ctx: ApiContext, now = new Date()): Health {
     if (p) problems.push(p);
   }
 
-  const alarm = monitorAlarm({ config: cfg, watchersOn: ctx.opts?.watchers !== false, lastCheck: () => ctx.watchers.monitorLastCheck?.(), startedAt: ctx.watchers.startedAt, now });
+  const home = process.env.FACTORY_HOME ?? FACTORY_HOME;
+  const retired = retiredState(home);
+  if (retired) problems.unshift(nextStep("install_retired", {}, { retiredAs: retiredText(retired), keptUntil: retired.keepUntil.slice(0, 10) || undefined }));
+  else if (isOtherInstallPaused(home)) problems.unshift(nextStep("other_install", { repo: otherInstall(home)?.repo || undefined }));
+
+  const alarm = monitorAlarm({ config: cfg, watchersOn: ctx.opts?.watchers !== false && !isImportPaused(home) && !retired && !isOtherInstallPaused(home), lastCheck: () => ctx.watchers.monitorLastCheck?.(), startedAt: ctx.watchers.startedAt, now });
   if (alarm?.long) problems.push(nextStep("monitor_silent", { title: "Monitor" }, { lastCheck: alarm.lastCheck, now, ...(alarm.off ? { monitorOff: alarm.off } : {}) }));
 
   // The status of a watcher: `tracked()` still has it after stopAll(), `statuses()` does not.
-  problems.push(...lateChores({
+  // A retired install, or one that saw another, runs no schedule on purpose: nothing is late there.
+  if (!retired && !isOtherInstallPaused(home)) problems.push(...lateChores({
     watchers: ctx.watchers.statuses().map((w) => ({ ...w, status: tracked.find((x) => x.watcher.id === w.id)?.status ?? w.status })),
     pending: q.pending, active: q.active, briefs: () => (building ? [] : ctx.scheduler.briefs()),
     concurrency: cfg.concurrency, waitsToRestart: !!ctx.restart || !!ctx.scheduler.draining, dailyBudgetUsed: budgetUsed,
@@ -219,11 +230,12 @@ export function health(ctx: ApiContext, now = new Date()): Health {
   const status = self?.status;
   const selfUpdate = status?.stage?.kind === "tested" ? { ...status, stage: { ...status.stage, runs: q.active.map((a) => a.runId) } } : status;
   const monitorFindings = findingsCount(cfg.monitor.report_to);
+  const backup = backupStatus(process.env.FACTORY_HOME ?? FACTORY_HOME, cfg.backup);
   const governorChanges = changesToday(join(process.env.FACTORY_HOME ?? FACTORY_HOME, "governor"), now);
   const pkg = packageVersion();
   return {
     ok: count === 0,
-    summary: count === 0 ? "All good" : count === 1 ? "1 problem" : `${count} problems`,
+    summary: retired ? `This Foundry is ${retiredText(retired)}` : count === 0 ? "All good" : count === 1 ? "1 problem" : `${count} problems`,
     problems: list,
     ...(building ? { runIndexBuilding: RUN_INDEX_BUILDING } : {}),
     repos,
@@ -232,6 +244,7 @@ export function health(ctx: ApiContext, now = new Date()): Health {
     ...(pluginAll.length ? { pluginProblems: pluginAll.slice(0, MAX_PLUGIN_PROBLEMS) } : {}),
     ...(services.length ? { services } : {}),
     ...(monitorFindings ? { monitorFindings } : {}),
+    ...(backup ? { backup } : {}),
     ...(governorChanges > 0 ? { governor: { changesToday: governorChanges } } : {}),
     ...(self?.version ? { version: self.version } : {}),
     ...(ctx.supervisor ? { supervisor: ctx.supervisor } : {}),

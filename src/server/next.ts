@@ -58,7 +58,7 @@ export function developWait(run: RunSummary, now = Date.now()): AreaWait | undef
     if (typeof w.waitingFor !== "string" || !/^[\w.-]{1,100}$/.test(w.waitingFor)) return undefined;
     if (!Array.isArray(w.areas) || !w.areas.includes("@develop")) return undefined;
     const issue = typeof w.issue === "number" && Number.isInteger(w.issue) && w.issue >= 1 && w.issue <= 1e9 ? w.issue : undefined;
-    const since = typeof w.since === "string" && !isNaN(Date.parse(w.since)) ? w.since : undefined;
+    const since = typeof w.since === "string" && !Number.isNaN(Date.parse(w.since)) ? w.since : undefined;
     return { runId: w.waitingFor, areas: "@develop", ...(issue ? { issue } : {}), ...(since ? { since } : {}) };
   } catch {
     return undefined;
@@ -188,7 +188,7 @@ export function nextFor(ctx: ApiContext, runs?: RunSummary[], forUser = false): 
     const rec = runNextStep(run, {
       budgetUsd,
       issueClosed: state === "closed",
-      queued: queued ? { waitingFor: queued.waitingFor, behindPriority: queued.behindPriority, limit: queued.limit, capped: queued.capped, draining: queued.draining } : undefined,
+      queued: queued ? { waitingFor: queued.waitingFor, behindPriority: queued.behindPriority, limit: queued.limit, capped: queued.capped, draining: queued.draining, stuck: queued.stuck } : undefined,
       superseded: superseded && !answerHere,
       answerHere,
       watched: !!w,
@@ -387,12 +387,13 @@ export interface Entry {
 }
 
 /** Kinds whose watcher hold has the administrator's wording. */
-const USER_REPLACES = new Set<NextStep["kind"]>(["usage_limit", "daily_budget", "user_limit", "failed"]);
+const USER_REPLACES = new Set<NextStep["kind"]>(["usage_limit", "daily_budget", "user_limit", "failed", "decision"]);
 
 /** A hold in the words of a user: the kind and the rest of the hold stay, the sentences are built again without admin facts. */
 export function userWords(n: NextStep): NextStep {
   const w = nextStep(n.kind, { repo: n.repo, issue: n.issue, title: n.title, runId: n.runId }, { forUser: true, cause: n.cause, ...(n.signIn ? { userLimit: "sign_in" as const } : {}) });
-  return { ...n, status: w.status, help: w.help, why: w.why, action: w.action, text: w.text };
+  const { change: _change, ...rest } = n;
+  return { ...(n.kind === "decision" ? rest : n), status: w.status, help: w.help, why: w.why, action: w.action, text: w.text };
 }
 
 /** The time a run's record is about: since when it waits, or when it ended. */
