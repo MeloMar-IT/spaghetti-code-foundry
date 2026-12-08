@@ -118,7 +118,7 @@ export async function onGitHub(o) {
 }
 
 export async function main(o) {
-  const local = (command, args) => (o.run(command, args, { stdio: "inherit", env: o.env }).status === 0 ? 0 : 1);
+  const local = (command, args, env = o.env) => (o.run(command, args, { stdio: "inherit", env }).status === 0 ? 0 : 1);
   let failed;
   try {
     failed = await onGitHub(o);
@@ -136,7 +136,9 @@ export async function main(o) {
   if (o.platform !== "darwin" && again.length) return 1;
   if (!files.length) return 0;
   say(`running ${files.length} test files on this computer`);
-  return local("npx", ["vitest", "run", ...files]);
+  // These few files must not write their report over the one of the whole suite.
+  const { FACTORY_TEST_REPORT_DIR: _whole, ...env } = o.env;
+  return local("npx", ["vitest", "run", ...files], env);
 }
 
 const isMain = process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);

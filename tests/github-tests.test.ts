@@ -36,7 +36,8 @@ function fake(o: { dirty?: string; workflow?: string; push?: number; conclusion?
   const go = (env: Record<string, string> = {}, platform = "darwin") =>
     main({ run, env, root: ROOT, platform, parts: 2, now: () => time, sleep: async (ms: number) => void (time += ms) });
   const here = () => calls.filter((c) => c.startsWith("np"));
-  return { go, calls, here };
+  const localEnv = () => (run.mock.calls.find((c) => c[0] === "npx") as unknown as [string, string[], { env: Record<string, string> }])[2].env;
+  return { go, calls, here, localEnv };
 }
 
 describe("scripts/github-tests.mjs", () => {
@@ -48,6 +49,7 @@ describe("scripts/github-tests.mjs", () => {
     expect(f.calls).toContain("git push --quiet origin abcdef0123456789:refs/heads/ci/abcdef012345-0");
     expect(f.calls).toContain("git push --quiet origin --delete ci/abcdef012345-0");
     expect(f.here()).toEqual([`npx vitest run ${MAC_TESTS.join(" ")}`]);
+    expect(f.localEnv()).not.toHaveProperty("FACTORY_TEST_REPORT_DIR");
     const written = JSON.parse(readFileSync(join(dir, "test-report.json"), "utf8"));
     expect(written.numTotalTests).toBe(2);
     expect(written.testResults[0].name).toBe(`${ROOT}/tests/x.test.ts`);
