@@ -938,6 +938,34 @@ export class Scheduler {
     return this.markStale(await loadRunAsync(this.o.runsDir, runId));
   }
 
+  /**
+   * Like `list(limit)` followed by a filter, but only the runs that match are read in full: a run.json is large, and a
+   * thousand of them at once cost over a gigabyte. `match` sees the summary of each run, the newest first.
+   */
+  listWhere(match: (b: RunBrief) => boolean, limit = 1000): RunSummary[] {
+    return this.newestWhere(match, limit).flatMap((b) => {
+      try {
+        return this.get(b.dirName) ?? [];
+      } catch {
+        return [];
+      }
+    });
+  }
+
+  /** The summaries of the newest `limit` runs that match, the newest first. Reads no run.json the run index holds. */
+  newestWhere(match: (b: RunBrief) => boolean, limit = 1000): RunBrief[] {
+    const briefs = new Map(this.rawBriefs().map((b) => [b.dirName, b]));
+    return listAllRunIds(this.o.runsDir)
+      .slice(0, limit)
+      .flatMap(({ id, runsDir }) => {
+        // a run the index has not seen yet (another process just made it) is read once, as the index would
+        const b = briefs.get(id) ?? readIndexSlot(runsDir, id)?.entry?.brief;
+        if (!b) return [];
+        const live = this.liveBrief(b);
+        return match(live) ? [live] : [];
+      });
+  }
+
   list(limit = 100): RunSummary[] {
     return listAllRunIds(this.o.runsDir)
       .slice(0, limit)

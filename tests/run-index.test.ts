@@ -250,6 +250,26 @@ describe("Scheduler with a built run index", () => {
     s.close();
   });
 
+  it("reads only the matching runs in full", async () => {
+    for (let i = 0; i < 30; i++) mk(runs, `r${String(i).padStart(2, "0")}`, { vars: { github_repo: i % 10 === 0 ? "o/wanted" : "o/other" } });
+    const idx = new RunIndex(runs);
+    await idx.build();
+    const s = sched(idx);
+    let reads = runReadCount();
+    expect(s.newestWhere((b) => b.githubRepo === "o/wanted").map((b) => b.dirName)).toEqual(["r20", "r10", "r00"]);
+    expect(runReadCount()).toBe(reads);
+    expect(s.listWhere((b) => b.githubRepo === "o/wanted").map((r) => r.runId)).toEqual(["r20", "r10", "r00"]);
+    expect(runReadCount()).toBe(reads + 3);
+    // the limit counts all runs, not the matches, as list() did
+    expect(s.listWhere((b) => b.githubRepo === "o/wanted", 20).map((r) => r.runId)).toEqual(["r20", "r10"]);
+    // a run the index has not seen yet is found too
+    raw(runs, "z00", JSON.stringify({ ...mk(ws, "z00", { vars: { github_repo: "o/wanted" } }), runDir: join(runs, "z00") }));
+    rmSync(join(ws, "z00"), { recursive: true });
+    reads = runReadCount();
+    expect(s.listWhere((b) => b.githubRepo === "o/wanted").map((r) => r.runId)[0]).toBe("z00");
+    s.close();
+  });
+
   it("shows the update of a run the scheduler runs, as the runner callback writes it", async () => {
     const a = mk(runs, "a", { status: "running" });
     const idx = new RunIndex(runs);
