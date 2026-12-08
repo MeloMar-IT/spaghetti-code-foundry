@@ -189,6 +189,17 @@ describe("acting alone", () => {
     untouched(own);
   });
 
+  it("does nothing when it is switched off while the confirmation waits", async () => {
+    const s = setup();
+    // the gate is the confirmation's wait: the start is on record by then
+    const gate: AloneDeps["gate"] = async () => (env.setConfig({ act_alone: false }, { concurrency: 0 }), { ok: true });
+    await alone(s, env.ann, deps({ gate }));
+    expect(env.audit[0]!.e.detail).toContain("started without a press");
+    expect(env.audit.at(-1)!.e.result).toBe("failed");
+    expect(queued(s.runId)).toBe(false);
+    expect(reply(s).outcomes).toBeUndefined();
+  });
+
   it("does nothing when the record cannot be written", async () => {
     const s = setup();
     await alone(s, env.ann, deps({ audit: () => { throw new Error("full"); } }));
@@ -344,10 +355,15 @@ describe("the rules of acting alone", () => {
     expect(asksFor("resume-run", q)).toBe(false);
   });
 
+  it("never takes \"resume it\" as a restart of the story", () => {
+    for (const q of ["resume it", "resume this"]) expect(asksFor("restart-story", q)).toBe(false);
+    for (const q of ["restart it", "resume the story", "resume #12"]) expect(asksFor("restart-story", q)).toBe(true);
+  });
+
   describe("what a question points at", () => {
     const about = { kind: "story" as const, repo: "acme/app", issue: 12 };
     const none = () => undefined;
-    const watched = (...repos: string[]) => () => repos.map((r) => ({ github_repo: r, repoId: `id-${r}`, source: "issues" as const }));
+    const watched = (...repos: string[]) => () => repos.map((r) => ({ id: `w-${r.replace("/", "-")}`, github_repo: r, repoId: `id-${r.replace("/", "-")}`, source: "issues" as const }));
     const at = (text: string, context?: object, w = watched("acme/app")) => pointsAt({ text, context: context as never }, about, none, w);
 
     it("takes a story named in full, or by its number when only one repository is watched", () => {
@@ -361,9 +377,24 @@ describe("the rules of acting alone", () => {
 
     it("ties a bare number to the repository of the page", () => {
       const two = watched("acme/app", "other/app");
-      expect(at("restart #12", { page: "#/repos", kind: "repository", id: "id-acme/app" }, two)).toBe(true);
-      expect(at("restart #12", { page: "#/repos", kind: "repository", id: "id-other/app" }, two)).toBe(false);
+      expect(at("restart #12", { page: "#/repos", kind: "repository", id: "id-acme-app" }, two)).toBe(true);
+      expect(at("restart #12", { page: "#/repos", kind: "repository", id: "id-other-app" }, two)).toBe(false);
       expect(at("restart #12", { page: "#/board", kind: "issue", id: "other/app#3" }, two)).toBe(false);
+    });
+
+    // the web page sends only the address
+    it("reads the repository from the address, also when only one repository is watched", () => {
+      for (const page of ["#/repos/id-acme-app", "#/board/id-acme-app", "#/watchers/w-acme-app", "#/runs", "#/board"]) expect(at("restart #12", { page }), page).toBe(true);
+      for (const page of ["#/repos/id-other-app", "#/board/id-other-app", "#/watchers/w-other-app", "#/epics/7"]) expect(at("restart #12", { page }), page).toBe(false);
+      const run = () => ({ vars: { github_repo: "other/app", issue: "12" } }) as never;
+      expect(pointsAt({ text: "restart #12", context: { page: "#/runs/r1/changes" } as never }, about, run, watched("acme/app"))).toBe(false);
+    });
+
+    it("keeps the button when \"it\" may mean the page and another run is named", () => {
+      const on = (text: string, page: string) => pointsAt({ text, context: { page } as never }, { kind: "run", id: "alone-2" }, none);
+      expect(on("resume it and watch alone-2", "#/runs/alone-1")).toBe(false);
+      expect(on("resume that run alone-2", "#/runs/alone-1")).toBe(true);
+      expect(on("resume alone-2 and watch it", "#/runs/alone-2")).toBe(true);
     });
 
     it("uses the page only when the words name nothing", () => {

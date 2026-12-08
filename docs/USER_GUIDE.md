@@ -12053,6 +12053,7 @@ All of this must be true. Otherwise you get the usual **Review the change** butt
 - **You gave a plain order.** Your whole message is a short order, for example "resume it", "please restart
   #12" or "retry the run and watch it". A question mark ("can you resume it?"), quoted text, other words
   ("find out why and resume it") or a loose word such as "fix it", "unstick it" or "continue" keep the button.
+  "Resume it" resumes the run and never restarts the story.
 - **You pointed at it.** If you named a run or a story, only that one counts. Otherwise it is the one of the
   page you asked on (with the page attached). A bare `#12` means the repository of that page, or your only
   watched repository.

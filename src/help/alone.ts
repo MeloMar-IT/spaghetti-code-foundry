@@ -31,10 +31,11 @@ export function ownWords(question: string): string {
 const ID = "(?=[a-z0-9_-]*\\d)[a-z0-9_]+(?:-[a-z0-9_]+)+";
 const RUN = `(?:it|this|that|(?:(?:the|this|that|my) )?(?:failed )?run(?: ${ID})?|${ID})`;
 const STORY_NUMBER = "(?:local:[\\w.-]+|[\\w.-]+/[\\w.-]+)?#\\d+";
-const STORY = `(?:it|this|that|(?:(?:the|this|that|my) )?(?:failed )?story(?: ${STORY_NUMBER})?|${STORY_NUMBER})`;
+const A_STORY = `(?:(?:(?:the|this|that|my) )?(?:failed )?story(?: ${STORY_NUMBER})?|${STORY_NUMBER})`;
 const REQUESTS: Record<AloneAction, string> = {
   "resume-run": `(?:resume|restart|retry|re-?run|continue) ${RUN}`,
-  "restart-story": `(?:restart|retry|re-?run|resume) ${STORY}`,
+  // "resume it" means the run, never a restart: a restart is a new run and does not keep the old one's work
+  "restart-story": `(?:(?:restart|retry|re-?run) (?:it|this|that|${A_STORY})|resume ${A_STORY})`,
   "watch-run": `(?:watch|follow|keep an eye on) ${RUN}`,
 };
 const BEFORE = "(?:(?:please|pls|ok|okay|yes|now|and|then|also) )*";

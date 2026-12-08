@@ -41,10 +41,24 @@ export function runMayGoAlone(run: RunSummary | undefined, config: { hotfix_to_m
 
 const storyFlow = (run: RunSummary): boolean => !!run.flowDef && ALONE_FLOWS.includes(run.flowDef.name) && isShippedFlow(run.flowDef);
 
-const RUN_PAGE = /^#\/runs\/([\w-]{1,128})$/;
+const RUN_PAGE = /^#\/runs\/([\w-]{1,128})(?:\/changes)?$/;
+/** A page of one thing: "#/repos/abc". What follows the second slash says which. */
+const ONE_THING_PAGE = /^#\/([\w-]+)\/([^/]+)/;
 const STORY_NAMED = /((?:local:)?[\w./-]*)#(\d+)/g;
+/** "it", "this" or "that" on its own, not "that run" or "this story". */
+const PRONOUN = /\b(?:it|this|that)\b(?! (?:failed )?(?:run|story)\b)/;
 
-type Watched = Pick<WatcherConfig, "github_repo" | "repoId" | "source">;
+type Watched = Pick<WatcherConfig, "id" | "github_repo" | "repoId" | "source">;
+
+/** The repository of a page of one thing that is not a run: "" when it cannot be told, nothing for any other page. */
+function repositoriesOfPage(page: string, watchers: () => readonly Watched[]): string[] {
+  const m = ONE_THING_PAGE.exec(page);
+  if (!m || m[1] === "runs") return [];
+  const [, kind, id] = m;
+  const known = kind === "repos" || kind === "board" || kind === "watchers";
+  const found = known ? watchers().find((w) => (kind === "watchers" ? w.id === id : w.repoId === id)) : undefined;
+  return [found?.github_repo.toLowerCase() ?? ""];
+}
 
 /**
  * Whether the question points at this run or story. A run or story named in the person's own words is the only thing that
@@ -68,6 +82,12 @@ export function pointsAt(question: Pick<Message, "text" | "context">, about: Abo
   // a word with a digit and a hyphen names a run, also one that does not exist: a wrong id must not fall back to the page
   const runs = (words.replace(STORY_NAMED, " ").match(/[\w-]+/g) ?? []).filter((w) => /\d/.test(w) && w.includes("-"));
   const named = runs.length > 0 || stories.length > 0;
+  // "resume it and watch run-2" on the page of run-1: "it" may mean the page's own, so the words mean two things
+  if (named && PRONOUN.test(words)) {
+    const mine = about.kind === "run" ? about.id : `${about.repo}#${about.issue}`.toLowerCase();
+    const here = about.kind === "run" ? pageRuns : [...pageStories, ...pageRuns.map((id) => storyOfRun(id) ?? "")];
+    if (here.some((t) => t !== mine)) return false;
+  }
 
   if (about.kind === "run") {
     if (named) return !stories.length && runs.every((r) => r === about.id.toLowerCase());
@@ -83,7 +103,7 @@ export function pointsAt(question: Pick<Message, "text" | "context">, about: Abo
   if (!runs.every((r) => storyOfRun(r) === name)) return false;
   const bare = (): boolean => {
     const repositories = things.filter((t) => t.kind === "repository").map((t) => watchers().find((w) => w.repoId === t.id)?.github_repo.toLowerCase() ?? "");
-    const onPage = [...pageStories.map((s) => s.slice(0, s.lastIndexOf("#"))), ...pageRuns.map((id) => storyOfRun(id)?.split("#")[0] ?? ""), ...repositories];
+    const onPage = [...pageStories.map((s) => s.slice(0, s.lastIndexOf("#"))), ...pageRuns.map((id) => storyOfRun(id)?.split("#")[0] ?? ""), ...repositories, ...(c ? repositoriesOfPage(c.page, watchers) : [])];
     const known = onPage.length ? onPage : watchers().filter((w) => w.source === "issues").map((w) => w.github_repo.toLowerCase());
     return known.length > 0 && known.every((r) => r === repo);
   };
@@ -190,7 +210,12 @@ async function act(ctx: ApiContext, done: { asker: Asker; conversation: string; 
     confirmed = true;
     let result: string | undefined;
     try {
-      const { outcome } = await confirmAnyAction(ctx, account, conversation, async () => ({ token, message, index }), { ...deps, audit: (by, e) => write(by, { ...e, detail: `${e.detail}; alone` }) });
+      const { outcome } = await confirmAnyAction(ctx, account, conversation, async () => ({ token, message, index }), {
+        ...deps,
+        // asked again after each wait of the confirmation, so switching it off still stops the change
+        allow: (a) => (on() ? deps.allow(a) : "not-allowed"),
+        audit: (by, e) => write(by, { ...e, detail: `${e.detail}; alone` }),
+      });
       result = outcome.result;
       sayAlone(asAsker(account).id, conversation, message, action);
     } finally {
