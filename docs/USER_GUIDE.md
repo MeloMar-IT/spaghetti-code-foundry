@@ -5487,8 +5487,9 @@ flowchart LR
       without a watcher (no repair story, so nothing is excused), and in `issue-code-daily`.
 - **A wait for a slot does not use up a step's time limit.** While a step waits for a test slot, its
   time limit stops: the wait is moved back, at most `FACTORY_TEST_SLOT_WAIT_SEC` seconds (default
-  `5400`, 90 minutes). A step never runs longer than its limit plus that bound, so a step that waits
-  forever still ends. The step log and the run's page say how long it waited, for example `waited 18 min
+  `21600`, 6 hours). A step never runs longer than its limit plus that bound, so a step that waits
+  forever still ends. A story's test run starts without a slot only when none came free in that time.
+  The release checks, the self-update and an agent's own full run wait 90 minutes and then do not run. The step log and the run's page say how long it waited, for example `waited 18 min
   for a test slot`. If the step still ends on its limit, the message says that it waited, and whether
   the wait counted: `timed out (waited 18 min for a test slot, which did not count)`. A read-only Codex
   session cannot write the record of its wait, so its limit counts every second.
