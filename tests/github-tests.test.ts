@@ -1,0 +1,93 @@
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it, vi } from "vitest";
+// @ts-expect-error a script without types
+import { MAC_TESTS, main } from "../scripts/github-tests.mjs";
+
+const ROOT = "/work/repo";
+const report = (file: string, status = "passed") => ({
+  startTime: 1, numTotalTests: 1, success: status === "passed",
+  testResults: [{ name: `/runner/repo/tests/${file}`, status, assertionResults: [{ status, ancestorTitles: ["a"], title: "b", failureMessages: status === "failed" ? ["boom"] : [] }] }],
+});
+
+/** A fake git, gh, npm and npx: records every call and answers from `o`. */
+function fake(o: { dirty?: string; workflow?: string; push?: number; conclusion?: string; reports?: object[]; status?: string; local?: number } = {}) {
+  const calls: string[] = [];
+  const run = vi.fn((command: string, args: string[]) => {
+    calls.push(`${command} ${args.join(" ")}`);
+    const ok = (stdout = "") => ({ status: 0, stdout, stderr: "" });
+    if (command === "npm" || command === "npx") return { status: o.local ?? 0, stdout: "", stderr: "" };
+    if (command === "git") {
+      if (args[0] === "status") return ok(o.dirty);
+      if (args[0] === "diff") return ok(o.workflow);
+      if (args[0] === "rev-parse") return ok("abcdef0123456789");
+      return args.includes("--delete") ? ok() : { status: o.push ?? 0, stdout: "", stderr: "refused" };
+    }
+    if (args[1] === "list") return ok(JSON.stringify([{ databaseId: 7, headSha: "abcdef0123456789", workflowName: "Tests", status: o.status ?? "completed", conclusion: o.conclusion ?? "success" }]));
+    const dir = args[args.indexOf("--dir") + 1]!;
+    (o.reports ?? [report("x.test.ts"), report("y.test.ts")]).forEach((r, i) => {
+      mkdirSync(join(dir, `report-${i}`));
+      writeFileSync(join(dir, `report-${i}`, "test-report.json"), JSON.stringify(r));
+    });
+    return ok();
+  });
+  let time = 0;
+  const go = (env: Record<string, string> = {}, platform = "darwin") =>
+    main({ run, env, root: ROOT, platform, parts: 2, now: () => time, sleep: async (ms: number) => void (time += ms) });
+  const here = () => calls.filter((c) => c.startsWith("np"));
+  return { go, calls, here };
+}
+
+describe("scripts/github-tests.mjs", () => {
+  it("sends the commit, removes the branch and runs only the macOS tests here", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const f = fake();
+    const dir = mkdtempSync(join(tmpdir(), "gh-report-"));
+    expect(await f.go({ FACTORY_TEST_REPORT_DIR: dir })).toBe(0);
+    expect(f.calls).toContain("git push --quiet origin abcdef0123456789:refs/heads/ci/abcdef012345-0");
+    expect(f.calls).toContain("git push --quiet origin --delete ci/abcdef012345-0");
+    expect(f.here()).toEqual([`npx vitest run ${MAC_TESTS.join(" ")}`]);
+    const written = JSON.parse(readFileSync(join(dir, "test-report.json"), "utf8"));
+    expect(written.numTotalTests).toBe(2);
+    expect(written.testResults[0].name).toBe(`${ROOT}/tests/x.test.ts`);
+  });
+
+  it("runs a failing file again here, and this computer's result counts", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const reports = [report("x.test.ts", "failed"), report("y.test.ts")];
+    const passes = fake({ conclusion: "failure", reports });
+    expect(await passes.go()).toBe(0);
+    expect(passes.here()[0]).toContain("npx vitest run tests/x.test.ts ");
+    expect(await fake({ conclusion: "failure", reports, local: 1 }).go()).toBe(1);
+    expect(await fake({ conclusion: "failure", reports }).go({}, "linux")).toBe(1);
+  });
+
+  it.each([
+    ["uncommitted changes", { dirty: " M src/a.ts" }],
+    ["a changed workflow", { workflow: ".github/workflows/tests.yml" }],
+    ["a refused push", { push: 1 }],
+    ["a run that never ends", { status: "in_progress" }],
+    ["a failed run without a failing test", { conclusion: "failure" }],
+    ["a part without a report", { reports: [report("x.test.ts")] }],
+  ])("runs all the tests here after %s", async (_name, o) => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const f = fake(o);
+    expect(await f.go()).toBe(0);
+    expect(f.here()).toEqual(["npm test"]);
+  });
+
+  it("sends nothing when it is turned off", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const f = fake();
+    await f.go({ GITHUB_TESTS: "off" });
+    expect(f.calls).toEqual(["npm test"]);
+  });
+
+  // keychain-real.test.ts is not part of `npm test` (the large lane).
+  it("lists every test file that skips tests on Linux", () => {
+    const skips = /(?:skipIf|runIf)\((?:!basic|process\.platform (?:!== "darwin"|=== "linux"))/;
+    const found = readdirSync("tests").filter((n) => n.endsWith(".test.ts") && !["github-tests.test.ts", "keychain-real.test.ts"].includes(n) && skips.test(readFileSync(join("tests", n), "utf8")));
+    expect(MAC_TESTS).toEqual(found.sort().map((n) => `tests/${n}`));
+  });
+});

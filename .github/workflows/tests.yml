@@ -1,8 +1,11 @@
 name: Tests
 
-# Builds the Foundry and runs all its tests on Linux, split over 8 machines, for every pull request (#1233).
+# Builds the Foundry and runs all its tests on Linux, split over 8 machines: for every pull request (#1233), and for
+# a ci/ branch that scripts/github-tests.mjs sends (the Foundry's own test runs).
 # The tests use only the fakes in tests/fixtures. No secrets, read-only access.
 on:
+  push:
+    branches: ["ci/**"]
   pull_request:
     branches: [develop, main]
   workflow_dispatch:
@@ -39,7 +42,13 @@ jobs:
           git config --global init.defaultBranch main
       - run: npm ci --no-audit --no-fund
       - run: npm run build
-      - run: npm test -- --shard=${{ matrix.shard }}/8
+      - run: npm test -- --shard=${{ matrix.shard }}/8 --reporter=default --reporter=json --outputFile.json=test-report.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report-${{ matrix.shard }}
+          path: test-report.json
+          retention-days: 7
 
   # One check with one name, whatever the number of machines.
   all:
