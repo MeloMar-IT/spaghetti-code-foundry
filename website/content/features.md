@@ -54,6 +54,15 @@ are split into smaller ones, and you can follow every step on the issue itself.
 How-to: [let the Foundry build your GitHub issues](/how-to/github-issues/) ·
 [answer questions and approve plans](/how-to/approve-and-answer/) · [hand it an epic](/how-to/split-epic/)
 
+## A repository change only you may make
+
+Sometimes a story needs something an agent may not do, such as taking a generated file out of git. Its question then
+names the exact commands. You see the repository, the branch, the commands and the files they change, and **Run it**
+makes one commit on `develop` or a feature branch and starts the story again. Only the owner of the repository's
+watcher can press it, and `main` is never touched.
+
+Guide: [a repository change a story needs](/guide/#a-repository-change-a-story-needs)
+
 ## A change, step by step
 
 A change in progress shows five phases: **Understand**, **Plan**, **Build**, **Check** and **Deliver**, with one
@@ -111,8 +120,17 @@ Guide: [Simple: My projects](/guide/#simple-my-projects-and-the-project-page) ·
 ## Ask Foundry
 
 **Ask Foundry** is the help assistant in the app. Ask in your own words how the Foundry works, what your work is
-doing or why something does not work. A reply names its sources and how sure it is. It reads and explains; nothing
-changes unless you review and confirm an action. An admin switches it on.
+doing or why something does not work. A reply names its sources and how sure it is. An admin switches it on, and by
+default it only reads and explains. With actions switched on too, it can propose a change, and nothing happens until
+you review and confirm it. For example:
+
+- **Watch a run.** When the run ends, the result appears in your conversation; after a failure it looks into the cause.
+- **Fix the workspace of a stuck run** (admins, on their own runs): install packages, make missing images or build
+  again. A short list of commands is allowed, they run in a sandbox, and you see what they change before they run.
+- **Make a one-off repository change** that a story asks for.
+
+An admin can also let it carry out a plain order such as "resume it" without the extra press. This is off by default,
+covers only resuming a failed run, restarting a failed story and watching a run, and is written to the audit log.
 
 ![The Ask Foundry panel, opened with Ask Foundry](../../docs/images/ask.png)
 
@@ -154,6 +172,19 @@ conflicts. Changes that depend on each other wait for each other. In the Admin v
 change is, who has the next move and why.
 
 ![The board of a repository](../../docs/images/board.png)
+
+## Less waiting for tests
+
+- **Only the affected tests.** Before a change is merged, the Foundry runs the tests the change affects (vitest, jest
+  and pytest). When in doubt, or with another test runner, it runs them all.
+- **Tested together.** Changes that wait to merge into `develop` at the same time are merged together and get one run
+  of the full tests. If that fails, the Foundry finds the change that breaks it and lets the others go on. Nothing
+  reaches `develop` without a full test run.
+- **Tests that fail only on a busy machine** are quarantined, with a limit, and get a repair story. They stop blocking
+  a story's own test steps for a while, but still count on the merge with `develop`. Security, sign-in, delivery and
+  merge tests are never quarantined.
+
+Guide: [how the gitflow pipeline tests](/guide/#branches-gitflow-recommended-or-one-rolling-pull-request)
 
 ## Two agents, any model
 
@@ -260,6 +291,35 @@ what needs attention on one page: problems, the queue, watchers, limits and the 
 
 How-to: [control costs](/how-to/costs/) · guide:
 [spending limits per issue and per month](/guide/#spending-limits-per-issue-and-per-month)
+
+## How reliable it was this week
+
+Every Monday the Foundry writes a short report for admins: each reliability target against the week before, the
+incidents, the slowest and most failing tests and the cost of a finished story. It shows on the **Overview** page and
+in the daily digest. A rollback, a server that did not answer, a red `main` or a target far out of budget is sent at
+once, on the channels you set up.
+
+Guide: [the weekly reliability report](/guide/#the-weekly-reliability-report-and-urgent-alerts)
+
+## Move and back up
+
+- **A new computer.** Export your data to one file and import it on the new one, with a dry run first. A check lists
+  what a file cannot carry, such as tools and sign-ins. Nothing starts until you confirm, and the old computer can be
+  retired so two Foundries do not work on the same repositories.
+- **Scheduled backups.** Set a folder, and the Foundry writes a backup there by itself. Secrets are left out unless
+  you give a passphrase file, which encrypts the backup.
+- **Restore drills.** Once a week it checks the newest backup with a trial import that writes nothing, and reports a
+  failure.
+
+Guide: [import a bundle](/guide/#import-a-bundle) · [scheduled backups](/guide/#scheduled-backups-and-the-restore-drill) ·
+[only one active install](/guide/#only-one-active-install)
+
+## How the Foundry's own code is checked
+
+The maintainers scan the Foundry's own code with SonarQube Community, run locally in Docker. The findings of a full
+scan were fixed, or reviewed and left on purpose, and the coding rules learned from them are given to the agents that
+work on the Foundry. The scan is run by hand: it is not part of CI, and the Foundry has no built-in SonarQube step
+yet, so it does not scan your projects.
 
 ## Everything from the command line
 

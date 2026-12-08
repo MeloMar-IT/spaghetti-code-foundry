@@ -27,10 +27,16 @@ issue that gets a label, a task you type, a red CI build, or a schedule.
 - **One web UI, three views.** A sidebar with Today, Changes, Ideas, Releases and Help, and
   **+ New change** to describe a change in your own words. **Simple** shows your projects in
   plain words, **Advanced** adds the runs, ideas, releases and repositories, and **Admin** adds
-  the board, flows and administration. **Ask Foundry** (when an admin switches it on) explains how it all works. Ten layouts
+  the board, flows and administration. Ten layouts
   (**Hearth** by default) and five looks (Calm, Midnight, Friendly, Editorial, Bento), light or dark.
+- **Ask Foundry** (when an admin switches it on) explains how it all works and why something failed.
+  With actions on, it can also watch a run, fix the workspace of a stuck run or make a one-off
+  repository change a story needs, each after you confirm.
 - **Several stories at once.** Runs lock the parts of the code they change, so stories in
   different areas are built in parallel without merge conflicts.
+- **Less waiting for tests.** Before the merge, a story runs the tests its change affects (vitest,
+  jest and pytest; all of them when in doubt). Stories that wait to merge at the same time are tested
+  together, with the full suite. A test that fails only on a busy machine is quarantined for a while.
 - **Gitflow.** Each story on its own feature branch, merged into `develop` when it is done;
   one pull request a day from `develop` to `main` for you to merge.
 - **Two agents, any model.** Steps run on Claude Code or Codex, on Anthropic, OpenAI or local
@@ -46,7 +52,9 @@ issue that gets a label, a task you type, a red CI build, or a schedule.
   branches and pushes that contain secrets are blocked. Approval steps, optional budgets,
   optional sandboxing (Claude Code's sandbox or Docker).
 - **See everything.** Live logs, readable transcripts of every agent step, diffs, a dashboard,
-  and resume, retry and approve buttons.
+  a weekly reliability report, and resume, retry and approve buttons.
+- **Move and back up.** Take your data to a new computer, schedule backups and let a weekly restore
+  drill check the newest one.
 
 ![The board: where every story is, and why](docs/images/board.png)
 
@@ -159,6 +167,12 @@ npm run dev -- run my-flow --task "…"   # run the CLI from source
 The shipped flows are generated: edit `blocks/*.yaml` or `scripts/build-flows.mjs`, then run
 `node scripts/build-flows.mjs`. Never edit `flows/*.yaml` by hand. See [CLAUDE.md](CLAUDE.md)
 for the rules coding agents follow in this repository.
+
+**Code quality with SonarQube.** The maintainers scan the Foundry's own code with SonarQube Community,
+run locally in Docker. The findings of a full scan were fixed, or reviewed and left on purpose. The
+coding rules learned from them are in [CLAUDE.md](CLAUDE.md) and in the `typescript` and `nodejs`
+skills, so agents follow them. The scan is run by hand: it is not part of CI, and the Foundry has no
+built-in SonarQube step yet. To set up your own server, see [SonarQube setup](docs/SONARQUBE_SETUP.md).
 
 ## License
 

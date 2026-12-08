@@ -32,6 +32,8 @@ A change with questions has the status "waiting for you — questions" and the l
 
 In the Simple view, press **Answer the questions** on the project page. Each question is a card in plain words; a button shows the suggestion, and a box takes your own answer. **Send my answers** sends them. On GitHub you can reply in your own words, or reply `/defaults`.
 
+Some questions ask for a change in the repository that only you can approve, and name the exact `git` commands. If you own the repository's watcher, press **Run it…** (**Show question** in Your turn): you see the branch, the commands and the changed files before **Run it** makes the commit and restarts the story. See [a repository change a story needs](/guide/#a-repository-change-a-story-needs).
+
 ### 3. Check what was asked and what was assumed
 
 Open the change and look at the **Your request** box on **Progress**. **You asked** lines come from the issue; **Assumed** lines are choices the planner made itself, with a dashed edge. Read the assumptions first. While the plan waits for a decision, **Change this** on an assumption opens a box; **Send correction** sends the plan back with your words, and the planner makes it again.

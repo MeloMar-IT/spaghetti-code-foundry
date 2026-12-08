@@ -7,7 +7,7 @@ group: "Daily work"
 time: "PT10M"
 ---
 
-This page is for admins who want to switch on the help assistant, and for everyone who uses it. **Ask Foundry** answers questions in your own words: how the Foundry works, what your work is doing, and how to solve a problem. It reads and explains. Nothing you ask changes the Foundry, a repository or GitHub, unless you review and confirm an action yourself.
+This page is for admins who want to switch on the help assistant, and for everyone who uses it. **Ask Foundry** answers questions in your own words: how the Foundry works, what your work is doing, and how to solve a problem. It reads and explains. Nothing you ask changes the Foundry, a repository or GitHub, unless you review and confirm an action yourself, or an admin has switched on acting alone (off by default).
 
 ![The Ask Foundry panel, opened from the top bar](../../docs/images/ask.png)
 
@@ -51,9 +51,20 @@ Then open **Sources and assumptions** and look at the places named there. A chan
 
 ### 5. Know what it does not do
 
-Ask Foundry does not start, stop, change, delete or send anything by itself. It sees only what your account can see, never another account's work. It does not read logs or transcripts. It sends you to the place that does the work: writing stories is done in **Ideas**, what happens next with a change is said on the change's own page, and the monitor's findings are on **Administration** → **Problems**. With `help.actions` on, an admin lets it propose to resume or cancel one of your own runs. Nothing happens until you press **Review the change** and then **Confirm the change**.
+By default, Ask Foundry does not start, stop, change, delete or send anything by itself. It sees only what your account can see, never another account's work. It can read parts of the logs of your own runs, never a whole log. It sends you to the place that does the work: writing stories is done in **Ideas**, what happens next with a change is said on the change's own page, and the monitor's findings are on **Administration** → **Problems**. 
 
-### 6. Rate the answer and keep your conversations
+### 6. Let it help with a run (optional)
+
+An admin switches on `help.actions`. Ask Foundry can then propose an action, and nothing happens until you press **Review the change** and confirm it. Among them:
+
+- **Resume or cancel** one of your own runs.
+- **Watch the run:** ask "watch it". When the run ends, the result appears in the same conversation; after a failure it also asks why, which counts as one of your questions of the day.
+- **Fix the run's workspace** (admins, own runs): a short list of commands, such as a package install or a build. **Check it** tries them on a copy first; **Run it** runs them and resumes the run.
+- **Make the repository change it asks for:** for a story whose question names exact `git` commands. Only the owner of the repository's watcher can run it.
+
+An admin can also tick **Ask Foundry may act alone** (off by default). Then a plain order such as "resume it" resumes a failed run, restarts a failed story or watches a run without the press, within strict limits, and the answer says so. See [Act alone, then say so](/guide/#14-ask-foundry).
+
+### 7. Rate the answer and keep your conversations
 
 Press **Helpful** or **Not helpful** under an answer; for **Not helpful**, tick what was wrong and press **Save reasons**. **This solved my problem** closes the conversation. **New conversation** starts an empty one; **History** shows your earlier ones. Only you can read your conversations. An untouched conversation is deleted after 90 days.
 

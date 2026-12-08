@@ -49,8 +49,10 @@ scf ui      # web UI at http://localhost:4777</code></pre>
       <li><h3>Plans you can check</h3><p>The plan keeps what you asked apart from what it assumed, and you can correct an assumption before anything is built. It writes checks you can try: Works, or Not quite to send it back.</p></li>
       <li><h3>Always clear what happens next</h3><p>Today shows what waits for you. Each change shows five phases: Understand, Plan, Build, Check and Deliver. Releases shows when each epic will be finished.</p></li>
       <li><h3>Not only for developers</h3><p>The Simple view shows your projects in plain words: questions as cards, results to check, and a guide that sets up a first project. No logs, branches or costs.</p></li>
-      <li><h3>Ask Foundry</h3><p>The help assistant in the app explains, in your own words, how the Foundry works and what your work is doing. It changes nothing unless you confirm.</p></li>
+      <li><h3>Ask Foundry</h3><p>The help assistant in the app explains, in your own words, how the Foundry works and what your work is doing. With actions switched on, it can watch a run or help a stuck one. By default it changes nothing unless you confirm.</p></li>
       <li><h3>Several changes at once</h3><p>Runs lock the parts of the code they change, so changes in different areas are built in parallel without merge conflicts.</p></li>
+      <li><h3>Less waiting for tests</h3><p>Before a merge it runs the tests a change affects (vitest, jest, pytest), and tests changes that wait together in one full run.</p></li>
+      <li><h3>Backups and moving</h3><p>Schedule backups, let a weekly restore drill check them, and move your data to a new computer.</p></li>
       <li><h3>Two agents, any model</h3><p>Steps run on Claude Code or the Codex CLI, on Anthropic, OpenAI or local models such as Ollama and LM Studio. One vendor's model reviews the other's work.</p></li>
       <li><h3>Your own flows</h3><p>Work is described as flows: YAML pipelines of agent steps, shell steps, approvals and branches. Edit them visually, reuse blocks, or let any AI assistant write one.</p></li>
       <li><h3>Safe by default</h3><p>Every run works in its own copy of the code. Pushes to protected branches and pushes that contain secrets are blocked. Safe points show the recent versions that worked, with Restore.</p></li>
@@ -58,6 +60,7 @@ scf ui      # web UI at http://localhost:4777</code></pre>
       <li><h3>Teams on one machine</h3><p>Users see only their own work. Workspaces keep teams apart on one shared Mac: every step sandboxed, with their own credentials.</p></li>
       <li><h3>Ten layouts</h3><p>Hearth is the default, with nine more to choose from, light or dark. Five looks can set the colours and type. Each person picks their own under Appearance.</p></li>
     </ul>
+    <p class="more">The maintainers also scan the Foundry's own code by hand with SonarQube Community, to make it better. <a href="/features/#how-the-foundrys-own-code-is-checked">How</a></p>
     <p class="more"><a href="/features/">All features, with screenshots</a></p>
   </div>
 </section>

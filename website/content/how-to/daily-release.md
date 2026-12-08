@@ -26,11 +26,16 @@ In the Admin view, open **Administration** → **Watchers** and press **+ Add wa
 
 You do nothing here. Every issue gets its own branch, `feature/<issue>-<title>`, from `develop`. When its tests and reviews pass, the Foundry merges it into `develop` itself, runs the tests on the merged `develop`, pushes, deletes the merged feature branch and closes the issue. If `develop` moved meanwhile, it merges again; an agent resolves conflicts and the tests run again. Stories that change different parts of the code are built at the same time.
 
+Two things keep the waiting short:
+
+- Before the merge, a story runs only the tests its change affects (vitest, jest and pytest; all tests when in doubt or with another runner).
+- Stories that wait to merge at the same time are tested together, with one run of the full tests (**Stories per develop merge**, default 4; 1 turns it off). Nothing reaches `develop` without a full test run.
+
 A finished story has the status "in develop (ships with the 17:00 release)" and, on GitHub, the label `Factory_done`.
 
 ### 3. Merge the release pull request
 
-Every day at the set time, `release-daily` runs the full tests and build on `develop` and opens (or updates) one pull request `develop` → `main`. It lists and closes the day's issues. When the checks pass, the pull request shows under **Needs you** on **Today**, and its comment starts with **What you need to do:** Merge the release pull request when you like. Merge it on GitHub.
+Every day at the set time, `release-daily` runs the full tests and build on `develop` and opens (or updates) one pull request `develop` → `main`. It lists and closes the day's issues. When the checks pass, the pull request shows under **Needs you** on **Today**, and its comment starts with **What you need to do:** Merge the release pull request when you like. Merge it on GitHub. The Foundry then tags the release and makes a **draft** GitHub release for the tag, with the list of stories. It never publishes it.
 
 A release run that has not started an hour after its time shows a late warning on **Today** and in the health line, with the reason it waits.
 
