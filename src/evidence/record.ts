@@ -102,6 +102,8 @@ function headCommit(run: Pick<RunSummary, "workdir" | "baseSha">): string | unde
 export class RunRecorder {
   /** True while nothing may be written: another process drives the run now (see engine/run-driver.ts). */
   muted?: () => boolean;
+  /** Per report file, what it was like when a step last named it. */
+  private readonly named = new Map<string, string>();
 
   constructor(
     private readonly stream: EvidenceStream,
@@ -299,14 +301,21 @@ export class RunRecorder {
   private reportOf(rec: StepRecord, name: string, types: StepRecord["type"][]): ArtifactRef[] {
     if (!types.includes(rec.type)) return [];
     const path = join(this.runDir, name);
+    let written: string;
     try {
+      const st = lstatSync(path);
       // file times may lag the clock by a few milliseconds
-      if (!(lstatSync(path).mtimeMs >= Date.parse(rec.startedAt) - 10)) return [];
+      if (!(st.mtimeMs >= Date.parse(rec.startedAt) - 10)) return [];
+      written = `${st.ino}:${st.mtimeMs}:${st.size}`;
     } catch {
       return [];
     }
+    // that allowance also covers a step that starts right after the one that wrote the file: unchanged is not written again
+    if (this.named.get(name) === written) return [];
     const file = hashPlainFile(path);
-    return file ? [{ kind: "test-report", path: name, ...file, required: false }] : [];
+    if (!file) return [];
+    this.named.set(name, written);
+    return [{ kind: "test-report", path: name, ...file, required: false }];
   }
 
   /** The log of a step as a reference: the transcript of an agent step, the output of a shell step. Named, never copied. */
