@@ -17,33 +17,50 @@ const KEYS_MAX = 5000;
 
 export type AloneAction = "resume-run" | "restart-story" | "watch-run";
 
-const VERBS: Record<AloneAction, string> = {
-  "resume-run": "resume|restart|retry|re-?run|continue|unstick|fix",
-  "restart-story": "restart|retry|re-?run|resume|unstick|fix",
-  "watch-run": "watch|follow|keep an eye on",
+/** Stands where quoted text was. No pattern below matches it, so a sentence with a quote in it is no request. */
+const QUOTE = "\u0000";
+const QUOTED = [/```[\s\S]*?(?:```|$)/g, /`[^`]*`?/g, /"[^"]*"?/g, /“[^”]*”?/g, /«[^»]*»?/g, /(?<!\w)['‘][^'’]*['’](?!\w)/g];
+
+/** The question in the person's own words: lower case, without quoted lines and quoted spans. */
+export function ownWords(question: string): string {
+  const lines = question.toLowerCase().split(/\r?\n/).filter((l) => !/^\s*>/.test(l)).join("\n");
+  return QUOTED.reduce((text, quoted) => text.replace(quoted, ` ${QUOTE} `), lines).replace(/’/g, "'").trim();
+}
+
+/** A run id: the Foundry's own form, or one word with a digit and a hyphen. */
+const ID = "(?=[a-z0-9_-]*\\d)[a-z0-9_]+(?:-[a-z0-9_]+)+";
+const RUN = `(?:it|this|that|(?:(?:the|this|that|my) )?(?:failed )?run(?: ${ID})?|${ID})`;
+const STORY_NUMBER = "(?:local:[\\w.-]+|[\\w.-]+/[\\w.-]+)?#\\d+";
+const STORY = `(?:it|this|that|(?:(?:the|this|that|my) )?(?:failed )?story(?: ${STORY_NUMBER})?|${STORY_NUMBER})`;
+const REQUESTS: Record<AloneAction, string> = {
+  "resume-run": `(?:resume|restart|retry|re-?run|continue) ${RUN}`,
+  "restart-story": `(?:restart|retry|re-?run|resume) ${STORY}`,
+  "watch-run": `(?:watch|follow|keep an eye on) ${RUN}`,
 };
-/** Polite words before the verb of a request. */
-const BEFORE = "(?:(?:please|pls|ok|okay|yes|now|just|so|also|then|can you|could you|will you|would you|go ahead|i want you to|i'd like you to)[\\s,]+)*";
-/** What may follow the verb: an object or nothing. "retry failed" and "resume button" are not requests. */
-const AFTER = "(?=$|\\s+(?:it|this|that|these|those|them|the|my|run|story|change|issue|#\\d|[\\w.-]+/[\\w.-]+#\\d|please|now|again|from|for me)\\b|\\s+#\\d)";
-/** A sentence that says not to, or only asks about it, is no request. */
-const NOT_A_REQUEST = /\b(?:not|never|no|without|dont|cannot)\b|n't\b|^(?:how|should|why|what|when|where|which|is|are|did|does|do i|can i|could i|may i|if)\b/;
+const BEFORE = "(?:(?:please|pls|ok|okay|yes|now|and|then|also) )*";
+const AFTER = "(?: (?:please|now|again|for me))*";
+/** A part that asks for nothing and changes nothing about the rest. */
+const FILLER = /^(?:please|pls|ok|okay|yes|go ahead|thanks|thank you)$/;
+const QUESTION_MAX = 200;
 
 /**
- * Whether the person's own question asks Ask Foundry to do this. Cautious on purpose: a request it does not recognise
- * keeps the button, which is the safe side.
+ * Whether the person's own question asks Ask Foundry to do this. An allow-list: the whole question must be short, plain
+ * orders about the run or story ("resume it", "retry the run and watch it"). A question mark, a quote, a second thought or
+ * any other word means nobody asked, and the button stays.
  */
 export function asksFor(action: AloneAction, question: string): boolean {
   // the question the server asks after a watched run failed is nobody's request
   if (question.startsWith("Watch it:")) return false;
-  const request = new RegExp(`^${BEFORE}(?:${VERBS[action]})${AFTER}`);
-  return question
-    .toLowerCase()
-    .replace(/’/g, "'")
-    .split(/[.!?;:\n]+(?=\s|$)|\n/)
-    .map((s) => s.trim())
-    .filter((s) => s && !s.startsWith(">") && !NOT_A_REQUEST.test(s))
-    .some((s) => s.split(/,\s*|\s+and\s+|\s+then\s+/).some((clause) => request.test(clause.trim())));
+  const text = ownWords(question);
+  if (!text || text.length > QUESTION_MAX || text.includes("?")) return false;
+  const parts = text
+    .split(/(?:[.!;]+(?=\s|$)|[,\n]|\s+(?:and|then)\s+)+/)
+    .map((p) => p.trim().replace(/[ \t]+/g, " "))
+    .filter(Boolean);
+  const is = (part: string, request: string) => new RegExp(`^${BEFORE}${request}${AFTER}$`).test(part);
+  return (
+    parts.every((p) => FILLER.test(p) || Object.values(REQUESTS).some((r) => is(p, r))) && parts.some((p) => is(p, REQUESTS[action]))
+  );
 }
 
 // ---- the cap per run and per story -----------------------------------------------------------------

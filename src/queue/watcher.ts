@@ -101,6 +101,14 @@ export const DEFAULT_FLOWS: Partial<Record<WatcherConfig["source"], string>> = {
   // pr-feedback and ci-failures have no shipped flow any more: such a watcher names its own.
 };
 
+/** The flow a watcher runs: the one it names, or the source's own for "default" (the schema default). */
+export function watcherFlowName(cfg: Pick<WatcherConfig, "flow" | "source">): string {
+  if (cfg.flow !== "default") return cfg.flow;
+  const f = DEFAULT_FLOWS[cfg.source];
+  if (!f) throw new Error(`a ${cfg.source} watcher must name its flow (there is no default for it)`);
+  return f;
+}
+
 export { parseInterval } from "./interval.js";
 
 export interface WatcherDeps {
@@ -359,11 +367,7 @@ export class Watcher {
   }
 
   private flowName() {
-    // "default" (the schema default) means the source's own flow.
-    if (this.cfg.flow !== "default") return this.cfg.flow;
-    const f = DEFAULT_FLOWS[this.cfg.source];
-    if (!f) throw new Error(`a ${this.cfg.source} watcher must name its flow (there is no default for it)`);
-    return f;
+    return watcherFlowName(this.cfg);
   }
 
   start() {

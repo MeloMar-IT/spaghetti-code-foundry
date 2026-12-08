@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -16,7 +16,7 @@ import { HelpTurns, turnPrompt } from "../src/help/turn.js";
 import { isRepairClass } from "../src/monitor/repairs.js";
 import { repairsSince } from "../src/monitor/repair-log.js";
 import { findRule, neverGranted } from "../src/server/permissions.js";
-import { actAlone, pointsAt, runMayGoAlone, type AloneDeps } from "../src/server/help-alone.js";
+import { actAlone, pointsAt, runMayGoAlone, watchersRunStoryFlows, type AloneDeps } from "../src/server/help-alone.js";
 import { makeEnv, makeUsers, plantRun, type Env, type Users } from "./helpers/help-actions.js";
 
 let saved: string | undefined;
@@ -131,10 +131,25 @@ describe("acting alone", () => {
     expect(reply(s).outcomes!.map((o) => o.action)).toEqual(["watch-run"]);
   });
 
+  // with the second question the words are a good order, so only the action itself can stop it
   it.each(["cancel-run", "resume-from-step"] as const)("never does %s", async (action) => {
-    const s = setup({ actions: [action], question: "Cancel it. Resume it. Fix it.", owner: env.admin.id });
-    await alone(s, env.admin);
-    untouched(s, env.admin);
+    for (const question of ["Cancel it. Resume it. Fix it.", "Resume it"]) {
+      const s = setup({ actions: [action], question, owner: env.admin.id });
+      await alone(s, env.admin);
+      untouched(s, env.admin);
+    }
+  });
+
+  it("does nothing when asked to cancel, resume and fix at once", async () => {
+    const s = setup({ question: "Cancel it. Resume it. Fix it." });
+    await alone(s);
+    untouched(s);
+  });
+
+  it("does nothing when it is switched off while it checks", async () => {
+    const s = setup();
+    await alone(s, env.ann, deps({ flows: () => (env.setConfig({ act_alone: false }, { concurrency: 0 }), true) }));
+    untouched(s);
   });
 
   it("is only for the asker's own run, an administrator too", async () => {
@@ -223,7 +238,7 @@ describe("restarting a failed story alone", () => {
     plantRun(env, runId, { owner: o.runOwner ?? env.ann.id, status: o.runStatus ?? "failed", extra: { vars: { github_repo: local, issue: String(issue) } } });
     const cfg = ConfigSchema.parse({ watchers: [{ id: "w", github_repo: "acme/app", every: "24h" }] }).watchers[0]!;
     env.config.watchers = [{ ...cfg, github_repo: local, label: "go", repoId, ownerId: env.ann.id }];
-    Object.assign(env.ctx, { watchers: { tracked: () => [{ watcher: env.config.watchers[0], issues: [{ issue, runId }] }], identityOf: () => undefined, kickRepo: () => {} } });
+    Object.assign(env.ctx, { opts: { repo: tmp }, watchers: { tracked: () => [{ watcher: env.config.watchers[0], issues: [{ issue, runId }] }], identityOf: () => undefined, kickRepo: () => {} } });
     const turn = addQuestion(asker.id, { question: `Restart #${issue}` });
     finishTurn(turn.conversation.id, { message: turn.reply.id, tries: 1 }, {
       type: "troubleshooting",
@@ -260,6 +275,32 @@ describe("restarting a failed story alone", () => {
     expect(reply(s).outcomes).toBeUndefined();
   });
 
+  // a restart is a new run of what the watcher loads now, not of the flow that failed
+  it("keeps the button when the repository now overrides the built-in flow", async () => {
+    const dir = join(tmp, ".claude-factory", "flows");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "issue-gitflow.yaml"), 'name: issue-gitflow\nworkspace: empty\nsteps:\n  - {id: a, type: shell, run: "true"}\n');
+    try {
+      const s = await story([FAILED, "go"]);
+      await alone(s, s.asker);
+      expect(await labels(s.issue)).toEqual([FAILED, "go"].sort());
+      expect(reply(s).outcomes).toBeUndefined();
+    } finally {
+      rmSync(join(tmp, ".claude-factory"), { recursive: true, force: true });
+    }
+  });
+
+  it("restarts only when every story watcher of the repository runs an unchanged built-in story flow", () => {
+    const watcher = (over: object = {}) => ConfigSchema.parse({ watchers: [{ id: "w", github_repo: "acme/app", every: "24h", ...over }] }).watchers[0]!;
+    const may = (...w: ReturnType<typeof watcher>[]) => watchersRunStoryFlows(w, "Acme/App", tmp);
+    expect(may(watcher())).toBe(true);
+    expect(may(watcher({ flow: "release-daily" }))).toBe(false);
+    expect(may(watcher({ flow: "no-such-flow" }))).toBe(false);
+    expect(may(watcher(), watcher({ id: "w2", flow: "release-daily" }))).toBe(false);
+    expect(may(watcher({ enabled: false }))).toBe(false);
+    expect(may()).toBe(false);
+  });
+
   it("keeps the button for an administrator on another account's story", async () => {
     const s = await story([FAILED, "go"], { asker: env.admin });
     await alone(s, env.admin);
@@ -286,23 +327,62 @@ describe("the rules of acting alone", () => {
     expect(runMayGoAlone(run("release-daily"), {})).toBe(false);
   });
 
-  it.each(["resume it", "Please retry the run.", "Can you fix it?", "Find out what went wrong and fix it", "ok, continue"])("takes %j as a request", (q) => {
+  it.each(["resume it", "Please retry the run.", "ok, resume it now", "continue the run", "retry run alone-1", "Resume it and watch it. Thanks"])("takes %j as a request", (q) => {
     expect(asksFor("resume-run", q)).toBe(true);
   });
-  it.each(["why did it fail?", "should I retry it?", "don't resume it", "the resume failed", "retry failed again", "what does resume do", "> resume it"])("does not take %j as a request", (q) => {
+  it.each([
+    "why did it fail?", "should I retry it?", "don't resume it", "the resume failed", "retry failed again", "what does resume do",
+    // these keep the button: a question, another word, or no run named
+    "Can you fix it?", "Find out what went wrong and fix it", "fix it", "unstick it", "ok, continue", "can you resume it?",
+    // a question or something else that only holds the words of an order
+    "Resume it?", "Retry it or leave it?", "Fix it or cancel it?", "Explain what happens when you cancel and restart it",
+    "Tell me whether I should wait and retry it", "Fix the typo in this draft", "Restart the server", "Wait, I want to look first. Resume it later",
+    // quoted text is not the person's own order
+    "> resume it", "> The log says: retry the run", "> error. fix it", 'The log says "tests broke, retry it" - what does that mean',
+    "`retry it`", "```\nresume it\n```", "it printed 'retry the run'",
+  ])("does not take %j as a request", (q) => {
     expect(asksFor("resume-run", q)).toBe(false);
   });
 
-  it("a story is pointed at by its number, its page or its run, never by another repository's number", () => {
+  describe("what a question points at", () => {
     const about = { kind: "story" as const, repo: "acme/app", issue: 12 };
     const none = () => undefined;
-    const at = (text: string, context?: object) => pointsAt({ text, context: context as never }, about, none);
-    expect(at("restart #12")).toBe(true);
-    expect(at("restart acme/app#12")).toBe(true);
-    expect(at("restart it", { page: "#/board", kind: "issue", id: "acme/app#12" })).toBe(true);
-    expect(at("restart other/app#12")).toBe(false);
-    expect(at("restart #123")).toBe(false);
-    expect(pointsAt({ text: "restart it", context: { page: "#/runs/r1" } as never }, about, () => ({ vars: { github_repo: "acme/app", issue: "12" } }) as never)).toBe(true);
+    const watched = (...repos: string[]) => () => repos.map((r) => ({ github_repo: r, repoId: `id-${r}`, source: "issues" as const }));
+    const at = (text: string, context?: object, w = watched("acme/app")) => pointsAt({ text, context: context as never }, about, none, w);
+
+    it("takes a story named in full, or by its number when only one repository is watched", () => {
+      expect(at("restart #12")).toBe(true);
+      expect(at("restart acme/app#12", undefined, watched("acme/app", "other/app"))).toBe(true);
+      expect(at("restart other/app#12")).toBe(false);
+      expect(at("restart #123")).toBe(false);
+      expect(at("restart #12", undefined, watched("acme/app", "other/app"))).toBe(false);
+      expect(at("restart #12", undefined, watched())).toBe(false);
+    });
+
+    it("ties a bare number to the repository of the page", () => {
+      const two = watched("acme/app", "other/app");
+      expect(at("restart #12", { page: "#/repos", kind: "repository", id: "id-acme/app" }, two)).toBe(true);
+      expect(at("restart #12", { page: "#/repos", kind: "repository", id: "id-other/app" }, two)).toBe(false);
+      expect(at("restart #12", { page: "#/board", kind: "issue", id: "other/app#3" }, two)).toBe(false);
+    });
+
+    it("uses the page only when the words name nothing", () => {
+      const page = { page: "#/board", kind: "issue", id: "acme/app#12" };
+      expect(at("restart it", page)).toBe(true);
+      expect(at("restart #99", page)).toBe(false);
+      expect(at("restart run alone-99", page)).toBe(false);
+      const run = () => ({ vars: { github_repo: "acme/app", issue: "12" } }) as never;
+      expect(pointsAt({ text: "restart it", context: { page: "#/runs/r1" } as never }, about, run)).toBe(true);
+    });
+
+    it("never resumes the run of the page when another run or a story is named", () => {
+      const run = { kind: "run" as const, id: "alone-1" };
+      const on = (text: string) => pointsAt({ text, context: { page: "#/runs/alone-1" } as never }, run, none);
+      expect(on("resume it")).toBe(true);
+      expect(on("resume run alone-1")).toBe(true);
+      expect(on("resume run alone-2")).toBe(false);
+      expect(on("restart #12")).toBe(false);
+    });
   });
 
   it("counts a run and its story together, or neither", () => {

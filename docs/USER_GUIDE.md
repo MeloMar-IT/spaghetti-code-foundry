@@ -11243,7 +11243,7 @@ The automatic repairs the Foundry does today:
 | `conflict-tree-left` | asks you first | a gitflow run's conflict agent ended without a result and conflicts or conflict markers are left: the run stops, lists the files and asks you to resolve them |
 | `release-held` | fixes alone | the release to `main` is held because the tests or the GitHub CI on `develop` are red, and one fix story is filed for the red commit (see "The release gate" under Gitflow) |
 | `close-bot-pr` | fixes alone | a repository set to Close bot pull requests has an open pull request of a dependency-update bot, which is closed and its branch deleted (see [Dependency-update bot pull requests](#dependency-update-bot-pull-requests)) |
-| `ask-foundry-action` | fixes alone | with `help.act_alone` on, you asked Ask Foundry to fix your failed run or story, and it resumed or restarted it without a press (see "Act alone, then say so" under Ask Foundry) |
+| `ask-foundry-action` | fixes alone | with `help.act_alone` on, you told Ask Foundry to resume your failed run or restart your story, and it did so without a press (see "Act alone, then say so" under Ask Foundry) |
 
 **Test values after a blocked push.** Coding agents are told to use only `https://example.invalid/...`
 or clearly fake placeholders in tests. When an agent still writes a secret-shaped value into a test, the
@@ -12048,15 +12048,18 @@ you ask for them, and says in the answer that it did:
 
 All of this must be true. Otherwise you get the usual **Review the change** button.
 
-- **You asked for it.** Your own question asks for it, for example "fix it", "resume it", "restart #12" or
-  "watch it". A question such as "why did it fail?" or "how do I resume it?" changes nothing.
-- **You pointed at it.** You asked on the run's page (with the page attached), or you named the run or the
-  story (`#12`) in your question.
+- **You gave a plain order.** Your whole message is a short order, for example "resume it", "please restart
+  #12" or "retry the run and watch it". A question mark ("can you resume it?"), quoted text, other words
+  ("find out why and resume it") or a loose word such as "fix it", "unstick it" or "continue" keep the button.
+- **You pointed at it.** If you named a run or a story, only that one counts. Otherwise it is the one of the
+  page you asked on (with the page attached). A bare `#12` means the repository of that page, or your only
+  watched repository.
 - **It is yours.** The same checks as the button apply. A run of another account is never touched, also not by
   an administrator.
 - **It is story work.** The run uses an unchanged built-in story flow (`issue-gitflow`, `issue-code-daily`,
   `issue-plan`, `daily-pr` or `repo-review`). Release flows, your own flows and changed copies keep the button.
-  So do runs that wait for you to approve content, and runs that a rule refused.
+  So do runs that wait for you to approve content, and runs that a rule refused. A restart is a new run, so
+  the flow your watcher would use now must also be an unchanged built-in story flow.
 - **Hotfixes are off.** While **Hotfixes** (`hotfix_to_main`) is on, a resume or restart keeps the button,
   because it could reach `main`.
 - **Not too often.** One action per question. A run, and a story with all its runs, gets at most 2 resumes or
