@@ -113,15 +113,88 @@ describe("scheduler priority", () => {
   });
 });
 
+describe("bug share of the slots", () => {
+  let tmp: string;
+  let concurrency = 4;
+  let percent = 33;
+  const cfg = (): Config => ({ ...ConfigSchema.parse({}), concurrency, bug_slots_percent: percent });
+  const job = (): Job => ({ kind: "run", flow: SLOW, task: "t", repo: tmp, vars: {} });
+  let scheduler: Scheduler;
+  let ids: string[] = [];
+  const add = (source: string, meta: Record<string, unknown> = {}) => ids.push(scheduler.submit(job(), { source, ...meta }));
+  /** Queues everything with no slots, then opens them, so all jobs compete at once. */
+  const startAll = (jobs: [string, Record<string, unknown>?][]) => {
+    const slots = concurrency;
+    concurrency = 0;
+    for (const [source, meta] of jobs.slice(0, -1)) add(source, meta);
+    concurrency = slots;
+    add(...jobs[jobs.length - 1]!); // submitting the last one fills the slots
+    return scheduler.queue().active.map((a) => a.source).sort();
+  };
+  const bug = { priority: true };
+
+  beforeEach(() => {
+    tmp = mkdtempSync(join(tmpdir(), "factory-share-"));
+    mkdirSync(join(tmp, "runs"));
+    concurrency = 4;
+    percent = 33;
+    ids = [];
+    scheduler = new Scheduler({ runsDir: join(tmp, "runs"), config: cfg });
+  });
+  afterEach(async () => {
+    concurrency = 0;
+    for (const id of ids) scheduler.cancel(id);
+    await Promise.all(ids.map((id) => scheduler.wait(id)));
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it("is 33 percent by default", () => {
+    expect(ConfigSchema.parse({}).bug_slots_percent).toBe(33);
+  });
+
+  it("gives bugs one of four slots while other work waits", () => {
+    expect(startAll([["b1", bug], ["b2", bug], ["b3", bug], ["s1"], ["s2"], ["s3"]])).toEqual(["b1", "s1", "s2", "s3"]);
+  });
+
+  it("lets bugs fill the slots nothing else wants", () => {
+    expect(startAll([["b1", bug], ["b2", bug], ["b3", bug], ["s1"]])).toEqual(["b1", "b2", "b3", "s1"].sort());
+  });
+
+  it("counts a third of more slots, rounded down", () => {
+    concurrency = 7;
+    expect(startAll([["b1", bug], ["b2", bug], ["b3", bug], ["s1"], ["s2"], ["s3"], ["s4"], ["s5"], ["s6"]])).toEqual(["b1", "b2", "s1", "s2", "s3", "s4", "s5"]);
+  });
+
+  it("does not hold the fix of a red base branch", () => {
+    concurrency = 2;
+    expect(startAll([["b1", bug], ["red", { ...bug, outsideShare: true }], ["s1"]])).toEqual(["b1", "red"]);
+  });
+
+  it("is off at 100 percent", () => {
+    percent = 100;
+    concurrency = 2;
+    expect(startAll([["b1", bug], ["b2", bug], ["s1"]])).toEqual(["b1", "b2"]);
+  });
+
+  it("does not say a story waits for a bug that has to wait itself", () => {
+    concurrency = 1;
+    add("b1", bug);
+    add("b2", bug);
+    add("s1");
+    expect(scheduler.queue().pending.find((p) => p.source === "s1")!.behindPriority).toBeUndefined();
+  });
+});
+
 describe("watcher priority", () => {
   let gh: ReturnType<typeof fakeGithub>;
   let scheduler: Scheduler;
   let concurrency = 0;
   const cfg = (): Config => ({ ...ConfigSchema.parse({ protected_branches: [] }), concurrency });
-  const watcher = (over: Record<string, unknown> = {}) =>
+  const watcher = (over: Record<string, unknown> = {}, config?: () => Config) =>
     new Watcher(WatcherSchema.parse({ id: "w", github_repo: "acme/app", vars: { test_cmd: "test -f feature.txt" }, ...over, flow: oldFlowFor(over) }), {
-      scheduler, runsDir: join(gh.tmp, "runs"), repo: gh.tmp, log: () => {},
+      scheduler, runsDir: join(gh.tmp, "runs"), repo: gh.tmp, log: () => {}, ...(config ? { config } : {}),
     });
+  const noShare = (): Config => ({ ...cfg(), bug_slots_percent: 100 });
   const issues = (...list: [number, string[]?, string?][]) => {
     process.env.FAKE_GH_ISSUES = JSON.stringify(list.map(([number, extra, createdAt]) => ({
       number, title: `issue ${number}`, createdAt: createdAt ?? `2026-01-${String(number).padStart(2, "0")}T00:00:00Z`,
@@ -136,9 +209,9 @@ describe("watcher priority", () => {
   });
   afterEach(() => gh.restore());
 
-  it("starts a bug story before older ones and past max_per_tick", async () => {
+  it("starts a bug story before older ones and past max_per_tick (no bug share)", async () => {
     issues([3], [5, ["Bug"]], [9]);
-    const w = watcher({ max_per_tick: 1 });
+    const w = watcher({ max_per_tick: 1 }, noShare);
     await w.tick();
     const pending = scheduler.queue().pending;
     expect(pending).toHaveLength(1);
@@ -151,9 +224,15 @@ describe("watcher priority", () => {
     expect(w.tracked.find((t) => t.issue === 3)!.priority).toBeUndefined();
   });
 
+  it("still queues other stories next to bug stories when bugs have a share of the slots", async () => {
+    issues([4, ["bug"]], [6, ["bug"]], [7], [8]);
+    await watcher({ max_per_tick: 1 }).tick();
+    expect(scheduler.queue().pending.map((p) => p.issue)).toEqual(["4", "6", "7"]);
+  });
+
   it("does not limit bug stories by max_per_tick", async () => {
     issues([4, ["bug"]], [6, ["bug"]], [7]);
-    const w = watcher({ max_per_tick: 1 });
+    const w = watcher({ max_per_tick: 1 }, noShare);
     await w.tick();
     expect(scheduler.queue().pending.map((p) => p.issue)).toEqual(["4", "6"]);
     expect(w.status.holds!.find((h) => h.issue === 7)!.next.kind).toBe("bug_first");

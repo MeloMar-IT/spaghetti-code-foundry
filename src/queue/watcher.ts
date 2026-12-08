@@ -222,7 +222,8 @@ export function goesFirst(issue: { labels: { name: string }[] }, labels: string[
   return want.size > 0 && issue.labels.some((l) => want.has(l.name.trim().toLowerCase()));
 }
 
-const firstMeta = (first?: { storyAt?: string }) => (first ? { priority: true, ...(first.storyAt ? { storyAt: first.storyAt } : {}) } : {});
+const firstMeta = (first?: { storyAt?: string; outsideShare?: boolean }) =>
+  first ? { priority: true, ...(first.storyAt ? { storyAt: first.storyAt } : {}), ...(first.outsideShare ? { outsideShare: true } : {}) } : {};
 
 const APPROVE_RE = /^[^\S\r\n\u2028\u2029]*\/(approve|reject)\b[ \t]*(?![ \t])(.*)$/im;
 
@@ -1734,11 +1735,13 @@ export class Watcher {
     const quietNow = new Set<number>(); // issues parked (or a park refused) in this check: no status comment change
     const questionCount = (comments: Comment[]) => countQuestions([...comments].reverse().find(asked)?.body);
 
-    const overLimit = (isFirst: boolean) => started >= this.cfg.max_per_tick && !isFirst;
+    // With a share of the slots for bugs, bug stories do not use up the per-check limit: the others must be queued to take their slots.
+    const shared = (this.d.config?.().bug_slots_percent ?? 33) < 100;
+    const overLimit = (isFirst: boolean) => !isFirst && started - (shared ? firstStarted : 0) >= this.cfg.max_per_tick;
     /** Why a story is not started: the per-check limit, or the bug stories that went first. */
     const limited = (issue: Issue, runId?: string) =>
       // The per-check limit holds it too: a bug story that finished meanwhile does not make the reason unknown.
-      firstStarted > 0 && bugStoryLive(this.d.scheduler.queue(), this.repo) ? this.held("bug_first", issue, { runId }) : this.held("starting", issue, { maxPerTick: this.cfg.max_per_tick, runId });
+      !shared && firstStarted > 0 && bugStoryLive(this.d.scheduler.queue(), this.repo) ? this.held("bug_first", issue, { runId }) : this.held("starting", issue, { maxPerTick: this.cfg.max_per_tick, runId });
 
     /** The gate let a story through: each dependency that counts as done because it is closed is one automatic repair. */
     const noteClosedDeps = async (issue: Issue) => {
@@ -1858,7 +1861,8 @@ export class Watcher {
         if (found && found.runId === dir) run = found;
       }
       const isFirst = prio(issue);
-      const first = isFirst ? { storyAt: issue.createdAt } : undefined;
+      const redFix = red?.state.fix?.label === this.cfg.label && red.state.fix.issue === n;
+      const first = isFirst ? { storyAt: issue.createdAt, ...(redFix ? { outsideShare: true } : {}) } : undefined;
       // A job that is still queued has no run file yet: take its id from the queue.
       // A queued job may be a fresh run next to an older run file: the queued one is the current work.
       const pending = this.d.scheduler.queue().pending;
@@ -1878,7 +1882,7 @@ export class Watcher {
       }
       // A job of this watcher that is queued follows the label: it goes first, or goes back when the label is gone.
       const own = pending.find((p) => p.runId === (queuedId ?? run?.runId) && (p.source === `watcher ${this.cfg.id} issue #${n}` || /^ui (resume|approve|reject|answer)$/.test(p.source ?? "")));
-      if (own) this.d.scheduler.setPriority(own.runId, isFirst, issue.createdAt);
+      if (own) this.d.scheduler.setPriority(own.runId, isFirst, issue.createdAt, redFix);
 
       // An epic: its stories are built one by one; the epic itself starts no run and asks nothing.
       // Work in any flow for this issue (running or queued) is left alone.

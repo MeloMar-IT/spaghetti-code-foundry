@@ -63,6 +63,8 @@ export interface QueuedJob {
   priority?: boolean;
   /** When the story's issue was created: among priority jobs, the oldest goes first. */
   storyAt?: string;
+  /** A priority job that does not count as a bug for `bug_slots_percent`: the fix of a red base branch. */
+  outsideShare?: boolean;
   /** The flow's id under `scf promote`, saved when the job was queued (see flowFileId). Absent: the flow's name, or for older jobs the file found when the run starts. */
   flowId?: string;
   /** A resume that is a retry after a time limit (auto_retry.timeouts): it waits for a helper's cap like a new run, it is not a run of the day, and a cancel ends the run. */
@@ -87,13 +89,16 @@ function levelAtQueue(job: Job): AutonomyLevel | undefined {
 /** The workspace of a queued job; "default" when it has none (also older entries). */
 export const queuedWorkspace = (q: Pick<QueuedJob, "workspace">): string => (validWorkspaceId(q.workspace) ? q.workspace : DEFAULT_WORKSPACE);
 
-export interface JobMeta { workspace?: string; lockKey?: string; source?: string; owner?: string; queuedBy?: string; priority?: boolean; storyAt?: string; asNewRun?: boolean }
+export interface JobMeta { workspace?: string; lockKey?: string; source?: string; owner?: string; queuedBy?: string; priority?: boolean; storyAt?: string; outsideShare?: boolean; asNewRun?: boolean }
 
 /** The time a priority job is ordered by: the issue's creation time, else when it was queued. */
 const storyTime = (q: QueuedJob): number => {
   const t = Date.parse(q.storyAt ?? q.enqueuedAt);
   return Number.isNaN(t) ? 0 : t;
 };
+
+/** A new run of a bug story: what `bug_slots_percent` limits. A resume is never held back (it may hold the turn to merge or a file area). */
+const newBug = (q: QueuedJob): boolean => !!q.priority && !q.outsideShare && (q.job.kind === "run" || !!q.asNewRun);
 
 export type RunEvent = { type: "log"; line: string } | { type: "update"; summary: RunSummary };
 
@@ -456,7 +461,7 @@ export class Scheduler {
     const holder = job.kind === "resume" ? this.heldBy(runId) : undefined;
     if (holder) throw new RunHeldError(holder);
     const repoLock = this.repoLockFor(job);
-    const { priority, storyAt, workspace: givenWorkspace, ...rest } = meta;
+    const { priority, storyAt, outsideShare, workspace: givenWorkspace, ...rest } = meta;
     const workspace = this.workspaceFor(job, givenWorkspace, meta.owner);
     // a workspace that is not in the list is read-only (#824)
     if (!knownWorkspace(workspace)) throw new Error(WORKSPACE_REMOVED);
@@ -472,7 +477,7 @@ export class Scheduler {
       ...(flowId ? { flowId } : {}),
       ...(workspace !== DEFAULT_WORKSPACE ? { workspace } : {}),
       enqueuedAt: new Date().toISOString(),
-      ...(priority ? { priority: true, ...(storyAt ? { storyAt } : {}) } : {}),
+      ...(priority ? { priority: true, ...(storyAt ? { storyAt } : {}), ...(outsideShare ? { outsideShare: true } : {}) } : {}),
     };
     this.enqueue(q);
     this.persist();
@@ -492,17 +497,19 @@ export class Scheduler {
   }
 
   /** Moves a queued job into the priority block, or back out of it. False when nothing changed or the job is not queued. */
-  setPriority(runId: string, priority: boolean, storyAt?: string): boolean {
+  setPriority(runId: string, priority: boolean, storyAt?: string, outsideShare = false): boolean {
     const i = this.pending.findIndex((p) => p.runId === runId);
     if (i < 0) return false;
     const q = this.pending[i]!;
-    if (!!q.priority === priority && (!priority || q.storyAt === storyAt)) return false;
+    if (!!q.priority === priority && (!priority || (q.storyAt === storyAt && !!q.outsideShare === outsideShare))) return false;
     this.pending.splice(i, 1);
     delete q.priority;
     delete q.storyAt;
+    delete q.outsideShare;
     if (priority) {
       q.priority = true;
       if (storyAt) q.storyAt = storyAt;
+      if (outsideShare) q.outsideShare = true;
     }
     this.enqueue(q);
     this.persist();
@@ -636,8 +643,8 @@ export class Scheduler {
       try {
         if (this.isQueued(runId)) this.persist(); // put() queues the job before it writes the file
         else {
-          const { lockKey, source, owner, queuedBy, priority, storyAt, asNewRun, workspace } = q;
-          this.put({ kind: "resume", runId }, { lockKey, source, owner, queuedBy, priority, storyAt, asNewRun, workspace });
+          const { lockKey, source, owner, queuedBy, priority, storyAt, outsideShare, asNewRun, workspace } = q;
+          this.put({ kind: "resume", runId }, { lockKey, source, owner, queuedBy, priority, storyAt, outsideShare, asNewRun, workspace });
         }
       } catch (e) {
         // another process drives the run now: it is left to that process, and the restart does not wait for it
@@ -800,6 +807,7 @@ export class Scheduler {
     const busy = this.slotsInUse();
     const capFull = busy >= cap && busy < concurrency;
     const zero = cap < 1 && concurrency >= 1;
+    const bugsFull = this.bugShareFull(Math.min(concurrency, cap));
     return {
       pending: this.pending.map(({ runId, lockKey, repoLock, source, enqueuedAt, job, priority, asNewRun }, i) => {
         const limit = this.limited.get(runId);
@@ -814,7 +822,7 @@ export class Scheduler {
           ...(limit ? { limit } : {}),
           // nothing but a helper's cap keeps this new run waiting: on purpose, not a queue that stands still
           ...(capFull && (job.kind === "run" || asNewRun) && (zero || !ownLane(source)) && !blocker && !limit ? { capped: true as const } : {}),
-          ...(!priority && !limit && this.priorityAhead(i) ? { behindPriority: true as const } : {}),
+          ...(!priority && !limit && this.priorityAhead(i, bugsFull) ? { behindPriority: true as const } : {}),
           // the queue's watchdog saw that it does not start, and no reason is known (#913)
           ...(this.stuck.has(runId) && !this.paused && !blocker && !limit ? { stuck: true as const } : {}),
           ...(typeof vars?.chore_day === "string" ? { choreDay: vars.chore_day } : {}),
@@ -892,11 +900,21 @@ export class Scheduler {
     return n;
   }
 
+  /** Do bug stories use their share of the slots (`bug_slots_percent`, at least one slot)? */
+  private bugShareFull(slots: number): boolean {
+    const percent = this.o.config().bug_slots_percent;
+    if (percent >= 100) return false;
+    const most = Math.max(1, Math.floor((slots * percent) / 100));
+    let bugs = 0;
+    for (const a of this.active.values()) if (a.queued.priority && !a.queued.outsideShare && !ownLane(a.queued.source)) bugs++;
+    return bugs >= most;
+  }
+
   /** Does a priority job in front of job `i` get the next free slot? One that waits for a busy lock does not hold anyone back. */
-  private priorityAhead(i: number): boolean {
+  private priorityAhead(i: number, full: boolean): boolean {
     const active = [...this.active.values()].map((a) => a.queued);
     const ws = queuedWorkspace(this.pending[i]!);
-    return this.pending.slice(0, i).some((p) => p.priority && queuedWorkspace(p) === ws && !this.limited.has(p.runId) && !((p.lockKey && active.some((a) => a.lockKey === p.lockKey)) || (p.repoLock && active.some((a) => a.repoLock === p.repoLock))));
+    return this.pending.slice(0, i).some((p) => p.priority && !(full && newBug(p)) && queuedWorkspace(p) === ws && !this.limited.has(p.runId) && !((p.lockKey && active.some((a) => a.lockKey === p.lockKey)) || (p.repoLock && active.some((a) => a.repoLock === p.repoLock))));
   }
 
   /** Wait for a run to finish (resolves immediately if it is not queued or running). */
@@ -1454,11 +1472,14 @@ export class Scheduler {
       const full = this.slotsInUse() >= capped;
       const ready = this.pending.filter((q) => !ownLane(q.source) && !(full && (q.job.kind === "run" || q.asNewRun)) && safely(q, () => !locked(q) && !held(q) && !limitOf(q)));
       if (!ready.length) break;
+      // Bug stories that have their share leave the slot to other work. With nothing else ready, a bug takes it.
+      const others = this.bugShareFull(Math.min(limit, capped)) ? ready.filter((q) => !newBug(q)) : [];
+      const open = others.length ? others : ready;
       // The workspace whose last start is oldest has the turn (one that never started: 0; a tie goes to the earlier entry).
       // Inside it: priority block first, then the group with the fewest active runs, then the oldest last start, then queue order.
-      let turn = queuedWorkspace(ready[0]!);
-      for (const q of ready) if ((this.lastStartOfWorkspace.get(queuedWorkspace(q)) ?? 0) < (this.lastStartOfWorkspace.get(turn) ?? 0)) turn = queuedWorkspace(q);
-      const mine = ready.filter((q) => queuedWorkspace(q) === turn);
+      let turn = queuedWorkspace(open[0]!);
+      for (const q of open) if ((this.lastStartOfWorkspace.get(queuedWorkspace(q)) ?? 0) < (this.lastStartOfWorkspace.get(turn) ?? 0)) turn = queuedWorkspace(q);
+      const mine = open.filter((q) => queuedWorkspace(q) === turn);
       const pool = mine.some((q) => q.priority) ? mine.filter((q) => q.priority) : mine;
       let best = pool[0]!;
       let bestKey = keyOf(best);

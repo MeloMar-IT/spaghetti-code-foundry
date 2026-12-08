@@ -107,6 +107,8 @@ export async function makeWorld(o: WorldOptions = {}): Promise<World> {
   const monitorCfg: WatcherConfig = ConfigSchema.parse({ watchers: [{ id: "monitor", source: "monitor", every: "1h" }] }).watchers[0]!;
   const config = ConfigSchema.parse({
     protected_branches: ["main"], concurrency: 1, hotfix_to_main: true,
+    // The fake GitHub keeps the build label of a finished issue: an ordinary story queued next to the bug story would run twice (see priority.test.ts for the share).
+    bug_slots_percent: 100,
     monitor: { ...(o.reportTo === false ? {} : { report_to: o.reportTo ?? REPO }), ...(o.monitor ?? {}) },
     watchers: [
       {
@@ -130,7 +132,7 @@ export async function makeWorld(o: WorldOptions = {}): Promise<World> {
     lineOffsets.set(`${last.at}|${last.text}`, offset);
   };
   const scheduler = new Scheduler({ runsDir, config: () => config, claudeBin });
-  const watcher = new Watcher(issueCfg, { scheduler, runsDir, repo: gh.tmp, log, watchers: () => config.watchers });
+  const watcher = new Watcher(issueCfg, { scheduler, runsDir, repo: gh.tmp, log, watchers: () => config.watchers, config: () => config });
 
   // The Foundry's own checkout of its repository.
   const folders: string[] = [];
