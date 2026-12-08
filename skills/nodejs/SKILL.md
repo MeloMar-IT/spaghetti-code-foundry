@@ -76,6 +76,13 @@ metadata:
 - Secrets come from the environment or the project's secret store: never from the code, never into logs, error messages or responses.
 - Do not change `process.env` or the working directory at runtime outside tests.
 
+## Security basics
+
+- New hashes use SHA-256 or stronger, not MD5 or SHA-1, unless a protocol or stored data requires the old one.
+- Tokens, ids and anything hard to guess come from `node:crypto`, never from `Math.random`.
+- Use `https` for anything that is not on this computer.
+- A program started by name must not depend on a relative folder in `PATH`.
+
 ## Dependency boundaries
 
 - Put a new package in the right group: `dependencies` for what runs in production, `devDependencies` for build and test tools. Change `package.json` and the lockfile together, with the package manager.

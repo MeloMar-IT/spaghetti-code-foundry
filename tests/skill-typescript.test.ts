@@ -66,7 +66,7 @@ const pkg = loadSkillPackage(join(BUILTIN_SKILLS, "typescript"));
 
 describe("typescript skill: schema", () => {
   it("is a coder and reviewer language skill with a review file", () => {
-    expect(pkg).toMatchObject({ id: "typescript", version: "1.1.0", category: "language", roles: ["coder", "reviewer"], risk: "low" });
+    expect(pkg).toMatchObject({ id: "typescript", version: "1.2.0", category: "language", roles: ["coder", "reviewer"], risk: "low" });
     expect(pkg.review).toBeDefined();
     expect(pkg.files.scripts).toEqual([]);
   });
@@ -130,7 +130,7 @@ describe("typescript skill: behaviour of the rendered text", () => {
   const payload = renderSkillPayload([{ ...coder, selection: "requested", requiredBy: [] }], { maxTokens: 2000 });
 
   it("loads within the budget", () => {
-    expect(payload.loaded).toEqual(["typescript@1.1.0"]);
+    expect(payload.loaded).toEqual(["typescript@1.2.0"]);
     expect(payload.omitted).toEqual([]);
     expect(payload.estimatedTokens).toBeLessThanOrEqual(2000);
   });
@@ -149,7 +149,7 @@ describe("typescript skill: behaviour of the rendered text", () => {
   });
   it("gives reviewers the runtime-validation check and not the coder text", () => {
     const r = renderReviewPayload([{ id: pkg.id, version: pkg.version, digest: pkg.digest, description: pkg.description, review: pkg.review! }], { maxTokens: 1500, maxSkillTokens: 800 });
-    expect(r.loaded).toEqual(["typescript@1.1.0"]);
+    expect(r.loaded).toEqual(["typescript@1.2.0"]);
     expect(r.text).toMatch(/checked at runtime/);
     expect(r.text).toContain("Untyped boundaries");
     expect(r.text).not.toContain("## Promises and cancellation");

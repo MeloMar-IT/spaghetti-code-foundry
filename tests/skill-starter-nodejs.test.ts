@@ -64,7 +64,7 @@ const npm = (deps: Record<string, string>, dev: Record<string, string> = {}, mor
 describe("nodejs skill: schema", () => {
   it("loads with the declared manifest", () => {
     expect(pkg.id).toBe(ID);
-    expect(pkg.version).toBe("1.1.0");
+    expect(pkg.version).toBe("1.2.0");
     expect(pkg.category).toBe("platform");
     expect([...pkg.roles].sort()).toEqual(["coder", "reviewer"]);
     expect(pkg.risk).toBe("low");
@@ -127,7 +127,7 @@ describe("nodejs skill: budgets", () => {
       [{ id: pkg.id, version: pkg.version, digest: pkg.digest, selection: "requested", requiredBy: [], description: pkg.description, instructions: pkg.instructions }],
       { maxTokens: b + 300 },
     );
-    expect(p.loaded).toEqual([`${ID}@1.1.0`]);
+    expect(p.loaded).toEqual([`${ID}@1.2.0`]);
     expect(p.estimatedTokens).toBeLessThanOrEqual(b + 300);
   });
 
@@ -138,7 +138,7 @@ describe("nodejs skill: budgets", () => {
       [{ id: pkg.id, version: pkg.version, digest: pkg.digest, description: pkg.description, review: pkg.review! }],
       { maxTokens: REVIEW_DEFAULTS.maxTokens, maxSkillTokens: b },
     );
-    expect(p.loaded).toEqual([`${ID}@1.1.0`]);
+    expect(p.loaded).toEqual([`${ID}@1.2.0`]);
     expect(p.omitted).toEqual([]);
   });
 
@@ -258,14 +258,14 @@ describe("nodejs skill: integrity and resolve", () => {
     appendFileSync(join(root, ID, "REVIEW.md"), "\n- extra\n");
     const reg = discoverSkills(skillsCfg, { env: {}, userHome: tmp(), builtinRoot: root });
     expect(findSkill(reg, ID)?.pin).toBe("mismatch");
-    expect(() => selectSkill(reg, ID, "1.1.0")).toThrow(SkillIntegrityError);
+    expect(() => selectSkill(reg, ID, "1.2.0")).toThrow(SkillIntegrityError);
     expect(resolveSkills(reg, [ID]).decisions.find((d) => d.id === ID)?.code).toBe("mismatch");
   });
 
   it("without a pin it is refused as unpinned", () => {
     const reg = discoverSkills(skillsCfg, { env: {}, userHome: tmp(), home: tmp() });
     try {
-      selectSkill(reg, ID, "1.1.0");
+      selectSkill(reg, ID, "1.2.0");
       expect.unreachable();
     } catch (e) {
       expect(e).toBeInstanceOf(SkillSelectError);
@@ -285,11 +285,11 @@ describe("nodejs skill: behaviour", () => {
   );
 
   it("the coder gets the instructions, the reviewer gets the checks only", () => {
-    expect(coder.loaded).toEqual([`${ID}@1.1.0`]);
+    expect(coder.loaded).toEqual([`${ID}@1.2.0`]);
     expect(coder.omitted).toEqual([]);
     expect(coder.text).toContain("Follow the repository first");
     expect(coder.text).not.toContain("# Node.js review checks");
-    expect(reviewer.loaded).toEqual([`${ID}@1.1.0`]);
+    expect(reviewer.loaded).toEqual([`${ID}@1.2.0`]);
     expect(reviewer.text).toContain(`role="reviewer"`);
     expect(reviewer.text).toContain("Asynchronous failure paths");
     expect(reviewer.text).toContain("Lifecycle");

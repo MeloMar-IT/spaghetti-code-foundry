@@ -64,7 +64,20 @@ npm run flows          # regenerate flows/*.yaml (node scripts/build-flows.mjs; 
   - `Number.parseInt` / `Number.parseFloat` / `Number.isNaN`, not the globals. No `return` or `throw` in `finally`.
   - Regular expressions stay fast on long input (issue text, logs): no nested or overlapping quantifiers; group
     alternatives before anchoring them.
-  - Every test has an assertion that can fail. Write invisible or text-direction characters as escapes.
+  - Every test has an assertion that can fail, written in the test itself, not only inside a helper. A `*.test.ts`
+    file declares at least one test of its own. Write invisible or text-direction characters as escapes, also in
+    regular expressions (no raw control characters).
+  - A `try` only catches a promise that is awaited inside it. No async work in a constructor.
+  - Pass a function only the arguments it takes. Do not export a `let`: export a function that reads the value.
+  - A loop's condition changes where the reader can see it, and a loop runs more than once or is not a loop.
+    A function does not return the same value on every path.
+  - `Math.trunc`, not `| 0` or `~~`. Use `in` only on a value checked to be an object. No object literal as a
+    default parameter value. No number literal that loses precision.
+  - New hashes use SHA-256, not MD5 or SHA-1. Anything secret or hard to guess uses `node:crypto`, not `Math.random`.
+    Only this computer is reached with plain `http`.
+  - In HTML and UI code: every input, select and textarea has a label, and no `autofocus` attribute.
+  - When you fix a finding of a rule that is not listed here, add the rule here (and to the `typescript` or `nodejs`
+    skill when it fits other repositories) in the same change.
 - Security rules: enforce permissions on the server; never put untrusted text (issue text, step
   output, task) into shell commands — use the `$FACTORY_…` environment variables; secrets never
   appear in API responses, logs or agent environments.

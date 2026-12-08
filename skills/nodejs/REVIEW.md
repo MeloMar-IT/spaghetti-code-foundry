@@ -13,4 +13,5 @@ Check the files of the change that run on Node.js, and the `package.json`, lockf
 - Streams: is backpressure respected, and is input of unknown size limited instead of collected in memory?
 - Configuration and logs: is `process.env` read and checked in one place? Can a secret reach a log, an error message or a response?
 - Child processes: is a shell command built from input?
+- Security basics: a new MD5 or SHA-1 hash, `Math.random` for something secret, or plain `http` to another computer?
 - Tests: do they cover a failure path (rejection, timeout, abort, shutdown), close what they open, and avoid fixed sleeps and fixed ports?
