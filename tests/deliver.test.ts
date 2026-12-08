@@ -25,7 +25,8 @@ beforeAll(() => {
   process.env.FACTORY_CODEX_BIN = resolve("tests/fixtures/fake-codex.mjs");
 });
 
-describe("deliver pipeline", () => {
+// Full pipeline runs: about 40 s alone, past the 60 s default on a busy machine.
+describe("deliver pipeline", { timeout: 180_000 }, () => {
   let gh: ReturnType<typeof fakeGithub>;
   let scheduler: Scheduler;
   const config = ConfigSchema.parse({ protected_branches: ["main"], concurrency: 2 });

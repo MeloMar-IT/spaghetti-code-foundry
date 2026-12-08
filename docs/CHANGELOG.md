@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Tests: the full pipeline tests get 180 seconds instead of 60, so a busy machine no longer fails a run before it starts.
 - Bug stories take at most a third of the runs at the same time while other stories wait (`bug_slots_percent`, default 33; at least one bug; 100 is no limit). With nothing else waiting they use the free slots. The fix of a red base branch is not held, and bug stories no longer use up a watcher's stories per check.
 - The `typescript` and `nodejs` skills (now 1.2.0) and `CLAUDE.md` cover every kind of finding of the first SonarQube scan, not only the most frequent ones, and `CLAUDE.md` says to add a rule when a new kind is fixed. An unfinished run that locked the 1.1.0 skills may stop.
 - Documentation and website brought up to date for the next release: Ask Foundry actions, moving and backups, affected tests and batched merges, quarantined tests, the weekly reliability report, and how the maintainers use SonarQube on the Foundry's own code.
