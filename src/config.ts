@@ -540,6 +540,8 @@ export const ConfigSchema = z
       .prefault({}),
     /** Max runs executing at the same time (across all repos). */
     concurrency: z.number().int().positive().default(2),
+    /** The most of the run slots new bug stories take while other work is ready to start, in percent (at least one slot). 100: no limit. */
+    bug_slots_percent: z.number().int().min(1).max(100).default(33),
     /** Pushes to these branches are refused (glob patterns). */
     protected_branches: z.array(z.string()).default(["main", "master", "develop", "release/*"]),
     /**

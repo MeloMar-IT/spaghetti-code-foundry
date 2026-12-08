@@ -40,6 +40,7 @@ description: TypeScript engineering - strict types, narrowing, safe async code a
 ## Promises and cancellation
 
 - Every promise is awaited, returned or handled. No floating promises, no `async` callback where the caller ignores the result (`forEach`, event handlers) without its own error handling.
+- A `try` only catches a promise that is awaited inside it. Start no async work in a constructor.
 - Use `Promise.all` for independent work and say what happens when one part fails.
 - Pass an existing `AbortSignal` or cancellation token through to the calls you make. Clear timers and listeners on every path, also on failure.
 
@@ -48,7 +49,11 @@ description: TypeScript engineering - strict types, narrowing, safe async code a
 - `sort()` and `toSorted()` always get a compare function: `localeCompare` for text a person reads, a `<` / `>` comparator where the order is stored, hashed or compared.
 - `reduce()` gets a start value, so an empty list does not throw.
 - Pass `map`, `filter` and the like an arrow function, not a function that would also receive the index and the array.
-- Write `Number.parseInt`, `Number.parseFloat` and `Number.isNaN`, not the globals.
+- Write `Number.parseInt`, `Number.parseFloat` and `Number.isNaN`, not the globals. Truncate with `Math.trunc`, not `| 0` or `~~`. No number literal that loses precision.
+- Pass a function only the arguments it takes. Use `in` only on a value checked to be an object.
+- No object literal as a default parameter value. Do not export a `let`.
+- A loop's condition changes where the reader can see it. A function does not return the same value on every path.
+- No raw control characters in a regular expression or a string: write escapes.
 - No `return`, `throw` or `break` inside `finally`.
 - A regular expression must stay fast on long input: no nested quantifiers, and no neighbouring quantifiers that can match the same characters (`\s*(.*?)\s*$`). Group alternatives before anchoring them (`^(?:a|b)$`). Use string methods where they are enough.
 
@@ -65,7 +70,7 @@ description: TypeScript engineering - strict types, narrowing, safe async code a
 ## Tests
 
 - Add or update tests in the repository's test framework for the behaviour you change.
-- Every test has an assertion that can fail.
+- Every test has an assertion that can fail, written in the test itself. A test file declares at least one test of its own.
 - Where the repository has type-level tests (`expectTypeOf`, `tsd`, `*.test-d.ts`), add one for a public type you change.
 - In a type-level test, `@ts-expect-error` is allowed only as an intentional negative assertion: put it directly above the one expression whose error is tested, and add a comment with the error you expect. Any other use follows the existing-boundary exception above.
 - Finish only when the type check, the linter and the tests pass. Report what you ran.

@@ -90,6 +90,8 @@ vars:
   test_cmd: ./gradlew test
 ```
 
+A test that only times out when the machine is busy is handled by `issue-gitflow` itself: after three such runs in a row it is quarantined for up to 14 days and gets a repair story. The tests on the merge with `develop` still count it.
+
 ## Locked out or forgot the password
 
 **Fix.** After many wrong tries, wait 30 minutes or ask an admin to press **Unlock** on the account's page under **Administration** → **Users**. For a lost password, ask an admin to use **Reset password**, or run this on the machine:

@@ -620,6 +620,15 @@ With `help.act_alone` on, Ask Foundry carries out a resume of a failed run, a re
 - **Checks.** An offer counts only while its run waits for the merge turn, its branch has the feature prefix, and the branch on the remote is still at the offered commit. A story offers itself only with a current reliability approval. `develop` gets only a commit that `test_develop` passed. A story that stopped waiting is taken out before the push. A waiting run believes it is merged only when git shows its commit in `develop`.
 - **Remaining risk.** The lock folder is writable by the shell steps of other runs of this machine (as the locks themselves are). Code run by a test step could forge an offer for a branch that is already on the remote. `merge_batch_size: 1` turns batching off.
 
+## Moving, backups and one active install (#1047)
+
+A bundle (`scf data export --out`, or a scheduled backup) is a copy of the data folder.
+
+- **Secrets.** They are left out unless the whole bundle is encrypted with a passphrase (`--encrypt`, or `backup.passphrase_file`, which only its owner may be able to read).
+- **Import.** A bundle holds settings and flows that run commands on the computer, so import only a bundle you made. A dry run writes nothing, and after an import the watchers, schedules and queued runs wait for an administrator's confirmation.
+- **Two Foundries.** A retired install does no work. Status comments carry an install id, and watchers pause when another one is seen. A data folder copied by hand has the same id and is not noticed.
+- **Remaining risk.** A bundle that is not encrypted can still hold private data, such as run history. Keep it as safe as the data folder itself.
+
 ## Open findings
 
 Issues are filed without the label `Factory_go`. In this build `gh` was not available, so the

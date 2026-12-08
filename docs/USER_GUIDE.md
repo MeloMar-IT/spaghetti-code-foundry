@@ -1047,7 +1047,7 @@ You can ask Claude Code or Codex to make a change while you watch. The same chan
 
 - **For you:** questions, a plan that needs approval, or a run that stopped and needs to be resumed. In your own session you answer at once.
 - **For the machine:** only a few test commands run at a time (`test_slots`, 2 by default), at a lower priority, so the computer stays usable.
-- **For other changes:** a change that touches the same part of the code as another one waits for it, and changes take turns to merge into `develop`.
+- **For other changes:** a change that touches the same part of the code as another one waits for it, and changes take turns to merge into `develop`. Changes that wait for their turn at the same time can be tested together (`merge_batch_size`).
 - **For limits:** the number of runs at once, the usage limit of a model and your spending limits can all hold work back.
 
 **What you get for the time.** The Foundry works while you do something else, runs changes in different parts of the code side by side, applies the same checks every time, and keeps a record of each step. A direct session can be quicker because it may skip checks: it often runs only some of the tests while working, and has no second review or merge gate unless you ask for them. Compare the two with that in mind.
@@ -1057,7 +1057,7 @@ You can ask Claude Code or Codex to make a change while you watch. The same chan
 **To make it quicker:**
 
 - **Find where the time goes.** A change's page shows how long each step took and how long it waited for a test slot. The run folder's `test-times.json` lists the test files, slowest first.
-- **Make the tests faster.** The watcher's `quick_test_cmd` can run only the tests a change touches inside a story, and the full test runs an agent starts before the merge use it too (`agent_quick_tests`); the full suite runs once, on the merge with `develop` (see **Test tiers** in the story section). Keep **reuse of test results** (`reuse_test_results`) on, so that code which already passed is not tested again.
+- **Make the tests faster.** By default (`quick_test_cmd: auto`) a story runs only the tests its change affects before the merge, for vitest, jest and pytest; for another runner you can set a faster command of your own. The full test runs an agent starts before the merge use it too (`agent_quick_tests`); the full suite runs once, on the merge with `develop` (see **Test tiers** in the story section). Keep **reuse of test results** (`reuse_test_results`) on, so that code which already passed is not tested again.
 - **Write the story so that nothing needs asking:** what you want, how you can tell it works, and your choices where there is more than one.
 - **Look at Needs you** on Today, so a question or approval does not sit unanswered.
 - **Leave the second review off** (`review_twice_above_risk`, off by default) unless you want it.
@@ -4676,9 +4676,10 @@ nothing twice. With the setting off, the check asks every question, as before.
 
 ### Bug stories go first
 
-A story with a bug label is repaired before the Foundry builds anything new. The watcher option `priority_labels` lists the labels (default `[bug]`, not case sensitive). Set `priority_labels: []` to turn it off for a watcher.
+A story with a bug label is repaired before the Foundry builds anything new, up to its share of the slots. The watcher option `priority_labels` lists the labels (default `[bug]`, not case sensitive). Set `priority_labels: []` to turn it off for a watcher.
 
-- **What goes first:** in every check the watcher handles bug stories before all others: questions up front, starting, resuming and answering. When a slot is free, a waiting bug story gets it before any other story, also before stories that were queued earlier and stories of other repositories. Among bug stories the oldest issue goes first.
+- **What goes first:** in every check the watcher handles bug stories before all others: questions up front, starting, resuming and answering. When a slot is free, a waiting bug story gets it before any other story, also before stories that were queued earlier and stories of other repositories, unless bug stories already have their share (below). Among bug stories the oldest issue goes first.
+- **At most a third of the slots:** while other stories are ready to start, new bug stories take at most 33% of the runs at the same time (rounded down, at least one). With 4 runs that is 1 bug story, with 7 it is 2. When nothing else is ready, bug stories use the free slots, and they are not stopped when other work arrives. The setting **Slots for bug fixes** (`bug_slots_percent`) changes the number; 100 means no limit. A run that is resumed and the fix of a red base branch are never held back.
 - **No per-check limit:** bug stories are not counted against `max_per_tick`. Concurrency, the daily budget and `one_at_a_time` still limit what runs.
 - **Code areas:** when several stories wait for the same code area, a bug story gets it first when it becomes free. The other stories wait up to one check longer.
 - **What a bug story still waits for:** its own "Depends on" stories, the answers to its own questions, a daily budget or usage limit, and an open release pull request (`pause_while_pr_open`). It goes first after that.
@@ -5598,7 +5599,9 @@ Two delivery pipelines, what supports them, and the standalone refinement flow: 
 `issue-gitflow` and `release-daily` (gitflow), `issue-plan`, `issue-code-daily` and `daily-pr`
 (human in the loop), and `refine-brief` (the architect's context brief, see
 [Refinement](#12-ideas-refinement); it can't be deleted, because Refinement uses it) and `refine-round`
-(the architect's question round, same section). Build anything else yourself in the editor, with **✨ Draft flow with Claude**, or with any
+(the architect's question round, same section). There are also flows for single jobs: `release-build`,
+`repo-review`, `nightly-slow-tests`, `deps-weekly`, `contracts-nightly` (see [Check the fakes every
+night](#check-the-fakes-every-night)) and `skill-write`. Build anything else yourself in the editor, with **✨ Draft flow with Claude**, or with any
 AI assistant ([Let any AI write a flow](#let-any-ai-write-a-flow)). **A flow that a watcher uses —
 enabled or disabled, or as its questions check — or that another flow runs as a step can't be
 deleted**; the Foundry says which watchers or flows use it.
@@ -9140,6 +9143,7 @@ server:
   `403 forbidden host`. A change applies at once.
 - `allow_insecure_http` is off by default. A change applies at once.
 - `memory_limit_mb` (default 2048, 0 turns it off) is the server's memory limit in MB. The server samples its own memory every minute and keeps the last 60 samples. When three samples in a row are above the limit, it saves the newest 12 to `memory-growth.json` in the data folder, asks for a restart at a safe moment, and the monitor files one bug story with the samples (the `memory-growth` finding). The same growth files no second story. When the memory crosses the limit, the server log also writes one `health:` line with the heap, the memory outside the heap and the buffers, so you can tell which part grows. A change applies at once.
+- **Memory spikes:** when the server's memory climbs by 750 MB or more, also below the limit, the server log gets one line that starts with `health: memory rose from` and names the parts of the code that asked for the most memory. It holds function names, code files and sizes, never data. There is nothing to set.
 - `public_url` is the https address people use to reach the Foundry, for example the one of your
   HTTPS proxy. It is optional and empty by default. The Foundry uses it for the links in macOS and
   Slack notifications and in its comments on issues (the **Where:** line of the status comment and
@@ -11286,7 +11290,8 @@ the code; Acceptance criteria; About this story.
 ### How bug stories go first
 
 A story with a `bug` label is built before all other work, and it does not count against
-`max_per_tick`. Other issues say "waiting — a bug story goes first". Details:
+`max_per_tick`. While other stories wait, bug stories take at most a third of the runs at the same
+time (`bug_slots_percent`). Other issues say "waiting — a bug story goes first". Details:
 [Bug stories go first](#bug-stories-go-first).
 
 ### The hotfix path
@@ -11369,10 +11374,11 @@ the monitor off nothing is created.
 You ask a question in your own words; it explains how the Foundry works, what your work is doing, and
 how to solve a problem. This chapter holds its rules.
 
-**It reads and explains. It acts only when you confirm.** Nothing you ask changes the Foundry, a
-repository or GitHub. A reply can only propose an action from the server's own list. A proposal changes
+**It reads and explains. It acts only when you confirm.** A question by itself changes nothing in the
+Foundry, a repository or GitHub. A reply can only propose an action from the server's own list. A proposal changes
 nothing, and an action runs only after you confirm it yourself (see **Approved actions** under
-"Ask Foundry for administrators").
+"Ask Foundry for administrators"). There is one exception, off by default: an administrator can let it
+carry out a plain order, such as "resume it", without that press (see **Act alone, then say so** there).
 
 ### Where you ask: the Ask Foundry drawer
 
@@ -11463,7 +11469,7 @@ Ask Foundry answers from three things, and nothing else:
 - **The current state your account can see**: the run, repository, refinement session, queue or server state that your question names or that the page you are on shows. An administrator also sees board issues, monitor findings and the server's health. Each piece says when it was read; a record that is known to be old says so.
 - **What you sent**: your question, the address of the page you were on, and the one thing you selected there, if you sent it.
 
-Apart from the log look-ups below, it does not read logs, transcripts or the output of a step, and it cannot see the work, the repositories or the conversations of another account. A secret that it finds in a text is taken out before anything is kept or sent. It cannot run a command or change anything. On the internet, it reads only the issues and pull requests on GitHub that you may see, and GitHub's public status page. While it answers, it can look up your runs, those issues and pull requests, and GitHub's status, read-only, as described in "Look-ups while it answers".
+Apart from the log look-ups below, it does not read logs, transcripts or the output of a step, and it cannot see the work, the repositories or the conversations of another account. A secret that it finds in a text is taken out before anything is kept or sent. The assistant that writes an answer cannot run a command or change anything; an action is carried out by the server (see **What a reply can hold**). On the internet, it reads only the issues and pull requests on GitHub that you may see, and GitHub's public status page. While it answers, it can look up your runs, those issues and pull requests, and GitHub's status, read-only, as described in "Look-ups while it answers".
 
 **To check an answer:**
 
@@ -11967,7 +11973,7 @@ not stored.
 help:
   enabled: true
   paused: false                 # true: the emergency stop, see "Pause" below
-  actions: false                # Ask Foundry may propose a resume or cancel of a person's own run (below); default false
+  actions: false                # Ask Foundry may propose actions, such as a resume or cancel of a run (below); default false
   act_alone: false              # with actions on: do a resume, restart or watch you asked for without a press; see "Act alone, then say so"
   audience: everyone            # or admins, or pilot: administrators and pilot_accounts
   pilot_accounts: []            # account ids that may ask in the pilot stage, besides the administrators
@@ -12015,7 +12021,9 @@ your own runs, for administrators and users alike: an administrator gets no exce
 account's run. The proposal shows a fixed text of what would happen, written by the server, and it is
 kept only when the run is current and the evidence agrees (a run that is out of date, or that the
 Foundry's own pages disagree about, is not offered). A proposal changes nothing. An older build refuses
-this key in `config.yaml`, so take it out before you go back.
+this key in `config.yaml`, so take it out before you go back. The other actions are described below:
+resume from a step, fix a run's workspace, the story actions, a repository change a story needs and
+filing a draft as a new story. Each says who may use it.
 
 **Approved actions.** With `help.actions` on, a proposed resume, cancel, restart of a story, go for a story or retry of a story with a hint can be carried out through the
 API (the rows of Ask Foundry in the permissions table in section 7). The server first makes a preview: the
@@ -12209,7 +12217,7 @@ run changed since the preview. Then review the change again to get a new preview
 no permissions, none of your personal setup and no GitHub token, in an empty temporary folder that
 is removed when the turn ends (its log with it). So it has no shell, cannot write to a repository,
 cannot read a credential and cannot fetch anything. Whatever the answer says, the server keeps only
-what the contract allows: text, fixed pages, and no action. For this reason only a **Claude Code**
+what the contract allows: text, fixed pages, and proposals from the server's own list of actions. The model carries out none of them. For this reason only a **Claude Code**
 model can answer; with a Codex model every turn ends with "Ask Foundry is not set up to answer here."
 A model on a local provider that Claude Code can reach (for example `ollama:<model>`) works.
 
@@ -12240,7 +12248,7 @@ admins, pilot or everyone).
 Before you move to the next stage, have evidence for each of these:
 
 1. **Evaluation.** `scf eval help` passes its fixed scenarios with no release blocked (see "Checking Ask
-   SCF before you switch it on"). Keep its report. Then read the quality numbers of the last 7 days with
+   Foundry before you switch it on"). Keep its report. Then read the quality numbers of the last 7 days with
    `scf ask usage`: the answers that were rated, the share of helpful ones, and the failures and refusals.
    Stop and look at the answers when most ratings are "not helpful" or the failures grow.
 2. **Permission.** From an account that is not allowed, a question gets 403 and nothing is stored. Check

@@ -26,7 +26,8 @@ let n = 0;
 /** A unique id per call: the pin lock lives in the shared test home. */
 const uid = (base = "skill") => `${base}-${++n}-x${process.pid}`.toLowerCase().replace(/[^a-z0-9-]/g, "");
 
-describe("skill catalogue in the shipped planners", () => {
+// Full pipeline runs: about 40 s alone, past the 60 s default on a busy machine.
+describe("skill catalogue in the shipped planners", { timeout: 180_000 }, () => {
   let gh: ReturnType<typeof fakeGithub>;
   let scheduler: Scheduler;
   let root: string;

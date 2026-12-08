@@ -35,7 +35,8 @@ const TODAY_IDS = [
 // test-budget: this file runs the whole story and release pipeline end to end with the fake gh and claude (about 9 s per run,
 // 60 s or more alone). It was over the 20 s budget before the update rehearsal case; the case adds three runs. Splitting it
 // would not make the runs shorter, so it keeps its one file.
-describe("gitflow pipeline", () => {
+// Full pipeline runs: about 40 s alone, past the 60 s default on a busy machine.
+describe("gitflow pipeline", { timeout: 180_000 }, () => {
   let gh: ReturnType<typeof fakeGithub>;
   let scheduler: Scheduler;
   // develop is not protected here: the factory merges into it itself.

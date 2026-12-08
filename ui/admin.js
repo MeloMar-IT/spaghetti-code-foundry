@@ -93,6 +93,7 @@ export async function renderSettings(main, { readOnly = false } = {}) {
   const projectBudget = input(c.simple_project_daily_budget_usd ? String(c.simple_project_daily_budget_usd) : "", { type: "number", step: "0.5", min: 0, placeholder: "no default" });
   const limits = check(c.cost_limits !== false, "Enforce cost limits (run, step and daily budgets)");
   const conc = input(String(c.concurrency), { type: "number", min: 1 });
+  const bugShare = input(String(c.bug_slots_percent ?? 33), { type: "number", min: 1, max: 100 });
   const protectedB = input(c.protected_branches.join(", "), { class: "mono" });
   const macos = check(c.notify.macos, "macOS notifications");
   let hookSet = c.notify.slack_webhook_set === true;
@@ -154,7 +155,7 @@ export async function renderSettings(main, { readOnly = false } = {}) {
   const saveBtn = h("button", { class: "primary", onClick: () => save() }, "Save");
   // the controls a server sentence can name, by the key of the setting
   const fields = {
-    allowed_hosts: hostsIn, public_url: publicIn, memory_limit_mb: memIn, listen: listenSel, daily_budget_usd: budget, simple_project_daily_budget_usd: projectBudget, concurrency: conc, protected_branches: protectedB, retention_days: auditDays,
+    allowed_hosts: hostsIn, public_url: publicIn, memory_limit_mb: memIn, listen: listenSel, daily_budget_usd: budget, simple_project_daily_budget_usd: projectBudget, concurrency: conc, bug_slots_percent: bugShare, protected_branches: protectedB, retention_days: auditDays,
     slack_webhook: slack, command: cmd, throttle_minutes: throttle, quiet_hours: quietFrom, daily_summary_at: summaryAt, gh_token_env: botToken,
     app_id: appId, slug: appSlug, installation_id: instId, private_key_path: keyPath, docker_image: sbxImage, repo: selfRepo, name: botName, email: botEmail,
   };
@@ -208,6 +209,7 @@ export async function renderSettings(main, { readOnly = false } = {}) {
       simple_project_daily_budget_usd: num(projectBudget) ?? 0,
       cost_limits: limits.el.checked,
       concurrency: Number(conc.value) || 1,
+      bug_slots_percent: Number(bugShare.value) || 33,
       protected_branches: protectedB.value.split(",").map((s) => s.trim()).filter(Boolean),
       secret_scan: secrets.el.checked,
       hotfix_to_main: hotfix.el.checked,
@@ -327,7 +329,8 @@ export async function renderSettings(main, { readOnly = false } = {}) {
       h("div", { class: "grid" },
         f("Daily budget ($)", budget, hint("daily_budget_usd", `Spent today: $${info.spentToday.toFixed(2)}.`)),
         f("Daily cap per Simple project ($)", projectBudget, hint("simple_project_daily_budget_usd")),
-        f("Runs at the same time", conc, hint("concurrency")))),
+        f("Runs at the same time", conc, hint("concurrency")),
+        f("Slots for bug fixes (%)", bugShare, hint("bug_slots_percent")))),
     ...(governorCard.card ? [governorCard.card] : []),
     section("Redesign",
       hinted(redesign.row, redesign.el, hint("ui.redesign", "Off by default. Applies after you reload the page."))),
