@@ -24,6 +24,7 @@ import { confirmHeldStart, recordSafeRestart, settingsRestartFor, START_HELD_LIN
 import { otherRestartIdle, restartIdle, safeRestartFor, uncuttableRuns, watcherResumes, type SafeRestart } from "./safe-restart.js";
 import { createRestartHandover, pinLazyModules } from "./restart-handover.js";
 import { DrainLimit, waitingRestart } from "./drain-limit.js";
+import { SpikeLog } from "./memory-spikes.js";
 import { memoryRestartGapMs, MemoryWatch, restartOnGrowth } from "./memory-watch.js";
 import { createRestartGate } from "./restart-gate.js";
 import { startHeartbeat } from "./heartbeat.js";
@@ -785,6 +786,8 @@ async function main(argv: string[]): Promise<number> {
         },
         log,
       }).start();
+      // says what asked for the memory when it climbs fast: a spike is over before anyone looks
+      void new SpikeLog({ log }).start();
       stopHeartbeat = startHeartbeat({
         dir: dataDir(),
         source: () => ({
