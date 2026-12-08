@@ -19,6 +19,24 @@
     **Not quite** sends the change back with your words. Each project lists its recent versions that worked, and
     **Restore** takes the code back to one of them as a normal, reviewed change. See [checks to try](/guide/#checks-to-try)
     and [safe points](/guide/#safe-points).
+- q: Can Ask Foundry change things by itself?
+  a: |
+    Not by default. It reads and explains. With actions switched on, it proposes a change, such as resuming or
+    watching a run, and you confirm it. An admin can also let it carry out a plain order such as "resume it" without
+    the extra press; that is off by default and limited to resuming a failed run, restarting a failed story and
+    watching a run. See [Ask Foundry](/guide/#14-ask-foundry).
+- q: Can I move it to a new computer, and back it up?
+  a: |
+    Yes. Export your data to one file and [import it](/guide/#import-a-bundle) on the new computer; tools and
+    sign-ins you set up again, and a check lists them. [Scheduled backups](/guide/#scheduled-backups-and-the-restore-drill)
+    write the same file to a folder you choose, and a weekly restore drill checks the newest one. Secrets are only
+    included when the file is encrypted.
+- q: How is the Foundry's own code checked?
+  a: |
+    Besides its tests, the maintainers scan it with SonarQube Community, run locally in Docker. The findings of a full
+    scan were fixed, or reviewed and left on purpose, and the coding rules learned from them are given to the agents
+    that work on the Foundry. The scan is run by hand: it is not part of CI, and the Foundry has no built-in SonarQube
+    step yet, so it does not scan your projects.
 - q: Which AI agents and models does it use?
   a: |
     Steps run on Claude Code or OpenAI's Codex CLI, on Anthropic, OpenAI or local models (Ollama, LM Studio).
@@ -48,7 +66,7 @@
 - q: Why is it slower than asking Claude Code or Codex myself?
   a: |
     It does more for each change, and it waits. The default flow plans before it codes, runs your tests at several
-    points, has Codex review the code, and merges only a version that passed. It also waits for your answers and
+    points (often only the affected ones before the merge), has Codex review the code, and merges only a version that passed. It also waits for your answers and
     approvals, for a free test slot, for other changes to the same code, and for usage and spending limits. A direct
     session can be quicker because you decide what to skip, and you answer at once. The Foundry is for work you do
     not want to watch. See [why a change takes longer, and how to make it quicker](/guide/#why-a-change-takes-longer-than-asking-an-assistant-yourself).

@@ -1893,8 +1893,8 @@ flowchart LR
   TD -->|red| RD["give up develop, move the merge<br/>onto the feature branch, fix there"] --> MD
 ```
 
-- **Risk score 0–100** from the plan. Above 75: a person approves. Above 50: the plan is revised
-  after review, and the code gets a second review.
+- **Risk score 0–100** from the plan. Above 75: a person approves, and the plan is revised after
+  review (`revise_above_risk`). A second code review is off by default (`review_twice_above_risk`).
 - **Size limit** (default 15 files, 800 lines). Over it, the story is split into smaller issues;
   a low-risk split happens by itself.
 - **Develop turn** (`issue-gitflow`). The merge into `develop` and its test hold the `@develop`
@@ -1907,6 +1907,12 @@ flowchart LR
   instead of counting again. `merge_develop` shows the wait as `area_lock` with the `@develop`
   holder, which the UI words as "waiting for develop". The hotfix path (`merge_back`, `fix_back`)
   keeps the lock through its fixes: there is no feature branch to carry the fix.
+- **Affected tests** (`quick_test_cmd: auto`, `tools/affected-tests.mjs`). Before the merge, a story
+  runs the tests its change affects (vitest, jest, pytest), and all of them when in doubt.
+  `test_develop` always runs the full suite.
+- **Batched merges** (`merge_batch_size`, `tools/develop-batch.mjs`). The run that has the develop turn
+  stacks the waiting stories on its own merge, tests the result once and pushes exactly that commit.
+  A failing batch is halved until the story that breaks it is found.
 - Supporting flows: `epic-questions` (questions up front) and `release-daily` (the daily pull
   request from `develop` to `main`).
 
@@ -2091,7 +2097,7 @@ say "nothing — it continues by itself" when that is true; use one vocabulary
 | A run acts with the admin's GitHub login | User runs, and admin runs on a repository with a stored sign-in, get no token, an empty `gh` folder, no machine git settings or ssh, and the bot or owner's commit name; environment only, not an OS sandbox |
 | An admin looks at a user's display unseen, or changes things through it | "View as user": an audit line (`view-as`) per start, written first (no line, no view); `as=` only on `GET`, only with a running view for that user, answered by the user's own rules and cut-down views; views in memory only, 30 minutes, keyed by a hash of the session, never the token |
 | Someone reads another person's Ask Foundry conversation | Conversations are read and changed by their owner only; another account's id answers like an unknown one, an admin has no extra access, and "View as user" shows none |
-| The help assistant is talked into doing something | A help turn has no tools, no MCP servers and no token; the server keeps only checked text and fixed pages from its answer, and the only actions are the server's two, and each is bound to a run the asker owns |
+| The help assistant is talked into doing something | A help turn has no tools, no MCP servers and no token; the server keeps only checked text and fixed pages from its answer, and the only actions are those on the server's own list, each bound to something the asker may act on. Each needs the person's press, unless an administrator switched on `help.act_alone` (see the [threat model](THREAT_MODEL.md)) |
 | Someone else on the network | Listens on this machine only, unless set otherwise |
 | Private data in a public place | Paths and titles are filtered from what leaves the server unasked |
 
@@ -2125,6 +2131,12 @@ Everything is in the data folder (`~/.spaghetti-code-foundry`):
 | `issue-lists/` | One file per watched repository: the last full issue list read by the watchers (number, title, state, labels, links, dependencies; no issue text), with `readAt` and `cut`. Written atomically; removed when no watcher is left for the repository |
 | `self-update.json` | The self-update record: `pending` (an install not confirmed yet), `tested`, `retry` (a staging failure waiting for the next try: commit, tries, time, and the optional `stage` (`setup`, `install`, `build` or `test`; no `stage` means the tests of older records) and `mixed`), `failed` (with `tries` and the failing `tests` after the last try, the optional `setup` and `mixed` flags), `updated`, `reports` (up to 20 commits given up after three tries with the last one failing in the tests, each kept until its bug story exists, with `mixed`, `errors`, `nextAt` and the `story` once filed), `underLoad` (the last commit whose failing tests passed when run again alone, with their names; `src/self-update-rerun.ts`, which uses `tools/load-check.mjs`) |
 | `flows/` | Your own flows (repository flows live in `<repo>/.claude-factory/flows`) |
+| `help-alone.json` | Which runs and stories Ask Foundry acted on without a press |
+| `quarantine.json` | Tests quarantined for failing only on a busy machine (per workspace) |
+| `reliability-week.json`, `reliability-alerts.json` | The weekly reliability report, and the urgent alerts already sent |
+| `backup-state.json` | The last backup and restore drill, and the backup files this install made |
+| `install.json`, `other-install.json`, `handover.json` | The install id, another install that was seen, and the file that retires the old computer |
+| `import-pause.json`, `redo-list.json` | An import that waits for its confirmation, and what to set up again after it |
 
 A save of `config.yaml` edits the file text in place (`src/config-edit.ts`, `editConfigText` in `src/config.ts`): comments and key order stay, only the changed keys are written, and the result is parsed again before it is written. The settings and watcher reads send `X-Config-Version`, the sha256 of the file text; a `PUT /api/config` with a stale version gets 409.
 
@@ -2551,9 +2563,10 @@ model can never widen what a reply holds.
   or `state` (what the asker may see now, with `observedAt`).
 - **Parts of a reply.** Five kinds (`PART_KINDS`, `PART_RULES`): answer, recommendation, navigation,
   draft and action. Only an action has `changesState` and `needsConfirmation`. `ACTIONS` is the
-  server's list of actions (`resume-run` and `cancel-run`, see "confirmed actions" below). Nothing
-  is carried out yet, and `ACTION_RULES` names the five conditions (server list, preview,
-  confirmation, a second permission check, read-back) that a later story must meet before one runs.
+  server's list of actions (`src/help/contract.ts`; see "confirmed actions" below), and
+  `ACTION_RULES` names the five conditions (server list, preview, confirmation, a second permission
+  check, read-back) that an action meets before it runs. With `help.act_alone` on, a few skip the
+  preview and the press (`src/help/alone.ts`, `src/server/help-alone.ts`).
 - **`checkReply(raw, { role, offered, uncertain, targets, clean })`** turns what a model answered into
   the `Reply` the server keeps (`ReplySchema`). Nothing is trusted: evidence must be one of `offered`
   (the model names ids only), a link must be a page in `NAV_PAGES` that the role has and gets the
@@ -2582,8 +2595,8 @@ drawer's review and confirm control is #568: `ui/api.js` (`prepareHelpAction`, `
 replace), `ui/ask-model.js` (`previewRows`, `outcomeOf`) and `ui/ask-view.js` (`reviewDialog`,
 `outcomeNodes`). The prompt lists the role's action ids only when `help.actions` is on (`turnPrompt`).
 
-- **The list.** `ACTIONS` has `resume-run` (`reversible`, `undoable: true`) and `cancel-run` (`high`,
-  `undoable: false`), both for `admin` and `user`. Each has a fixed `effect` text written by the
+- **The list.** `ACTIONS` started with `resume-run` (`reversible`, `undoable: true`) and `cancel-run`
+  (`high`, `undoable: false`), both for `admin` and `user`; later actions are in the same list. Each has a fixed `effect` text written by the
   server. A kept action stores `def.effect` as its `impact`; the model's text is never shown.
 - **The binding.** A source may carry `about` (`AboutSchema`: kind `run` and an id). Only the server
   sets it. `liveEvidence` sets it on a run snapshot that is fresh, whose run the asker owns
