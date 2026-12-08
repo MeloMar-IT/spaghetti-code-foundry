@@ -397,8 +397,10 @@ describe("what reaches the model", () => {
     const checks = [...Array.from({ length: 97 }, () => run(long("check", 20), "FAILURE")), ...Array.from({ length: 3 }, () => run("p", "SUCCESS"))];
     setPulls({ timeline: Array.from({ length: 300 }, () => ({ event: "commented" })), list: Array.from({ length: 100 }, (_, i) => pr(999999999 - i, `feature/12-${"branch-".repeat(20)}${i}`, long("title", 80), { statusCheckRollup: checks })) });
     process.env.FAKE_GH_CLOSING_UNKNOWN = "1";
-    // the checks of the 100 would not fit an environment variable: 6 of them have checks
-    process.env.FAKE_GH_LOOKUP_PRS = JSON.stringify({ "acme/app": (JSON.parse(process.env.FAKE_GH_LOOKUP_PRS!)["acme/app"] as object[]).map((p, i) => (i < 5 ? p : { ...p, statusCheckRollup: [] })) });
+    // 5 of the 100 have checks. The list goes in a file: on Linux one environment variable holds at most 128 KiB.
+    const prs = join(gh.tmp, "lookup-prs.json");
+    writeFileSync(prs, JSON.stringify({ "acme/app": (JSON.parse(process.env.FAKE_GH_LOOKUP_PRS!)["acme/app"] as object[]).map((p, i) => (i < 5 ? p : { ...p, statusCheckRollup: [] })) }));
+    process.env.FAKE_GH_LOOKUP_PRS = `@${prs}`;
     const { excerpts, log } = await secondPrompt({ tool: "issue_pulls", args: { repo: "acme/app", issue: 12 } });
     const lines = excerpts.flatMap((e) => e.text.split("\n")).filter((l) => l.startsWith("- #"));
     expect(lines).toHaveLength(5);

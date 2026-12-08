@@ -98,7 +98,8 @@ describe("a test step after a fix", () => {
     expect(early.status, early.out).toBe(1);
     expect(early.out).toContain("the whole suite did not run");
     expect(early.out).toContain(NEW_ENTRY);
-    expect(early.out.match(/^home-watch: /gm)).toHaveLength(1);
+    // Off macOS the check also says that it does not look at the Keychain.
+    expect(early.out.match(/^home-watch: (?!the Keychain is not checked)/gm)).toHaveLength(1);
     expect(existsSync(join(runDir, "home-before.json"))).toBe(false);
   });
 

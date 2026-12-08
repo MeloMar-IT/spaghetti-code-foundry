@@ -135,9 +135,10 @@ esac
 # $FAKE_GH_CLOSING (JSON {"owner/name#4": [references]}, default none): "issue view <n> --json closedByPullRequestsReferences"; an issue that is
 #   neither there nor in $FAKE_GH_ISSUE_VIEW is "Could not resolve to an Issue". $FAKE_GH_CLOSING_UNKNOWN=1: an old gh, "Unknown JSON field".
 # $FAKE_GH_TIMELINE (JSON {"owner/name#4": [events]}, default none): "api repos/o/n/issues/4/timeline?per_page=100&page=P --method GET", one page.
+# A value "@<file>" is read from that file (Linux limits one variable to 128 KiB).
 # $FAKE_GH_LOOKUP_PRS (JSON {"owner/name": [pull requests, newest first]}): "pr list --json …isCrossRepository" and "…statusCheckRollup". It
 #   honours --head, --limit and --state (without --state only open ones), answers only the asked fields, and fails on --search.
-LOOKUP_JS='const [what,...a]=process.argv.slice(1),e=process.env;const read=(n)=>JSON.parse(e[n]||"{}");const die=(m)=>{console.error(m);process.exit(1)};
+LOOKUP_JS='const [what,...a]=process.argv.slice(1),e=process.env;const read=(n)=>{const v=e[n]||"{}";return JSON.parse(v[0]==="@"?require("node:fs").readFileSync(v.slice(1),"utf8"):v)};const die=(m)=>{console.error(m);process.exit(1)};
 const opt=(n)=>{const i=a.indexOf(n);return i<0?undefined:a[i+1]};
 const none=(n)=>die("GraphQL: Could not resolve to an Issue with the number of "+n+". (repository.issue)");
 if(what==="view"){const k=opt("--repo")+"#"+a[2];const i=read("FAKE_GH_ISSUE_VIEW")[k];
