@@ -143,7 +143,7 @@ export function unsupportedSettings(): string[] {
 export function isCovered(key: string): boolean {
   // No generated control can edit these safely: src/settings/exceptions.ts says why.
   if (key === "help.disabled_accounts" || key === "help.pilot_accounts" || key === "help.sensitive_patterns" || key === "governance.owner" || key === "metrics_sharing.endpoint" || key === "metrics_sharing.timeout_ms" || key.startsWith("skills.releases.auto_key.")) return false;
-  if (["ui.redesign", "runs_archive_days", "default_model", "router.fallback", "router.fallback_on", "isolate_agents", "cost_limits", "daily_budget_usd", "simple_project_daily_budget_usd", "concurrency", "protected_branches", "hotfix_to_main", "secret_scan", "delivery.signing_key_path", "delivery.required_checks", "delivery.artifacts", "delivery.provenance", "policy.enforce", "promotion.enforce"].includes(key)) return true;
+  if (["ui.redesign", "runs_archive_days", "default_model", "router.fallback", "router.fallback_on", "isolate_agents", "cost_limits", "daily_budget_usd", "simple_project_daily_budget_usd", "concurrency", "bug_slots_percent", "protected_branches", "hotfix_to_main", "secret_scan", "delivery.signing_key_path", "delivery.required_checks", "delivery.artifacts", "delivery.provenance", "policy.enforce", "promotion.enforce"].includes(key)) return true;
   return ["limits.", "monitor.", "step_env.", "skills.", "sandbox.", "server.", "audit.", "notify.", "bot.", "github_app.", "self_update.", "failure_summary.", "help.", "governor.", "governance.", "auto_retry.", "restarts.", "contracts.", "simple.", "metrics_sharing.", "watchdog.", "reliability.", "backup."].some((p) => key.startsWith(p));
 }
 
@@ -314,6 +314,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "limits.monthly_budget_usd": G("Monthly budget ($)", "When this month's spending (UTC) of all runs reaches this, new runs wait until next month; empty means no limit."),
   simple_project_daily_budget_usd: A("Daily cap per Simple project ($)", "A project whose owner uses the Simple view pauses for the day when its runs of today reach this; empty means no default cap.", "now"),
   concurrency: A("Runs at the same time", "The most runs that work at the same time, over all repositories.", "now"),
+  bug_slots_percent: A("Slots for bug fixes", "The most of the runs at the same time, in percent, that bug stories take while other stories wait (at least one bug story; 100 is no limit).", "now"),
   "server.listen": A("Listen on", "The address the server answers on: 127.0.0.1 or ::1 for this computer only, 0.0.0.0 or :: for all networks.", "restart"),
   "server.allowed_hosts": A("Allowed host names", "Host names, besides localhost, that people may type to reach this page.", "now"),
   "server.public_url": A("Public address", "The https address of this server for links in notifications and in the Foundry's issue comments; empty uses this Mac's local address.", "now"),

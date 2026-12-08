@@ -4676,9 +4676,10 @@ nothing twice. With the setting off, the check asks every question, as before.
 
 ### Bug stories go first
 
-A story with a bug label is repaired before the Foundry builds anything new. The watcher option `priority_labels` lists the labels (default `[bug]`, not case sensitive). Set `priority_labels: []` to turn it off for a watcher.
+A story with a bug label is repaired before the Foundry builds anything new, up to its share of the slots. The watcher option `priority_labels` lists the labels (default `[bug]`, not case sensitive). Set `priority_labels: []` to turn it off for a watcher.
 
-- **What goes first:** in every check the watcher handles bug stories before all others: questions up front, starting, resuming and answering. When a slot is free, a waiting bug story gets it before any other story, also before stories that were queued earlier and stories of other repositories. Among bug stories the oldest issue goes first.
+- **What goes first:** in every check the watcher handles bug stories before all others: questions up front, starting, resuming and answering. When a slot is free, a waiting bug story gets it before any other story, also before stories that were queued earlier and stories of other repositories, unless bug stories already have their share (below). Among bug stories the oldest issue goes first.
+- **At most a third of the slots:** while other stories are ready to start, new bug stories take at most 33% of the runs at the same time (rounded down, at least one). With 4 runs that is 1 bug story, with 7 it is 2. When nothing else is ready, bug stories use the free slots, and they are not stopped when other work arrives. The setting **Slots for bug fixes** (`bug_slots_percent`) changes the number; 100 means no limit. A run that is resumed and the fix of a red base branch are never held back.
 - **No per-check limit:** bug stories are not counted against `max_per_tick`. Concurrency, the daily budget and `one_at_a_time` still limit what runs.
 - **Code areas:** when several stories wait for the same code area, a bug story gets it first when it becomes free. The other stories wait up to one check longer.
 - **What a bug story still waits for:** its own "Depends on" stories, the answers to its own questions, a daily budget or usage limit, and an open release pull request (`pause_while_pr_open`). It goes first after that.
@@ -11288,7 +11289,8 @@ the code; Acceptance criteria; About this story.
 ### How bug stories go first
 
 A story with a `bug` label is built before all other work, and it does not count against
-`max_per_tick`. Other issues say "waiting — a bug story goes first". Details:
+`max_per_tick`. While other stories wait, bug stories take at most a third of the runs at the same
+time (`bug_slots_percent`). Other issues say "waiting — a bug story goes first". Details:
 [Bug stories go first](#bug-stories-go-first).
 
 ### The hotfix path

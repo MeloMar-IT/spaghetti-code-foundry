@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Bug stories take at most a third of the runs at the same time while other stories wait (`bug_slots_percent`, default 33; at least one bug; 100 is no limit). With nothing else waiting they use the free slots. The fix of a red base branch is not held, and bug stories no longer use up a watcher's stories per check.
 - Documentation and website brought up to date for the next release: Ask Foundry actions, moving and backups, affected tests and batched merges, quarantined tests, the weekly reliability report, and how the maintainers use SonarQube on the Foundry's own code.
 - Fixed: in the run evidence, a step that started within milliseconds after a test report was written (what tests changed on this computer, or which tests were picked) could name that report too. A report is now named once for each time it is written. This also made `tests/home-watch-run.test.ts` fail on some runs.
 - Fixed: `npm run test:ui` did not start. The seeded server of the browser tests loaded `tests/setup.ts`, which needs the Vitest runner. The shared test environment is now in `tests/helpers/test-env.ts`, and a test starts the seeded server in plain Node.
