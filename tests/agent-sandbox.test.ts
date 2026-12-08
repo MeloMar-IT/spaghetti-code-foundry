@@ -145,6 +145,11 @@ describe("steps of runs", () => {
     admin = await createUser({ name: "Admin", email: "admin@example.com", password: TEST_PASSWORD, role: "admin" });
     user = await createUser({ name: "User", email: "user@example.com", password: TEST_PASSWORD, role: "user" });
     addRepo(user.id, { url: "acme/app", method: "none" });
+    // The file's own beforeEach removes CODEX_HOME: without a fake folder a Codex step would borrow the person's ~/.codex login.
+    const codex = join(gh.tmp, "codex-home");
+    mkdirSync(codex);
+    writeFileSync(join(codex, "auth.json"), JSON.stringify({ tokens: { access_token: "fake-test-token" } }));
+    process.env.CODEX_HOME = codex;
   });
   afterEach(() => {
     if (savedHome === undefined) delete process.env.FACTORY_HOME;
@@ -224,7 +229,8 @@ describe("steps of runs", () => {
     expect(out(s, "env")).toContain("CLAUDE_CODE_OAUTH_TOKEN");
   });
 
-  it("a user's boxed step whose token expired waits for the sign-in; a refused key still ends the run", async () => {
+  // macOS only: the step really runs inside sandbox-exec, which Linux does not have (#1236).
+  it.skipIf(process.platform !== "darwin")("a user's boxed step whose token expired waits for the sign-in; a refused key still ends the run", async () => {
     boxedOn();
     resetAiSignIn();
     process.env.CLAUDE_CODE_OAUTH_TOKEN = "t".repeat(20);
@@ -287,7 +293,8 @@ describe("steps of runs", () => {
       expect(process.env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
     });
 
-    it("goes to a user's run with the short environment", async () => {
+    // macOS only: the step really runs inside sandbox-exec, which Linux does not have (#1236).
+    it.skipIf(process.platform !== "darwin")("goes to a user's run with the short environment", async () => {
       seed(A);
       const s = await go(flowOf(agent("cl", SHOW)), user.id);
       expect(s.status, s.reason).toBe("succeeded");

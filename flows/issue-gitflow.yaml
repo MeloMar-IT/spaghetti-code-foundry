@@ -3113,7 +3113,7 @@ steps:
       markers=""; for f in $(git diff --cached --name-only); do [ -f "$f" ] && grep -qE "^(<<<<<<< |>>>>>>> )" "$f" && markers="$markers $f"; done
       [ -z "$markers" ] || { echo "conflict markers left in:$markers"; exit 1; }
       node "$FACTORY_TOOLS/risky-approval.mjs" mark-stale "{{run.dir}}" conflicts || { echo "cannot note the repair for the reliability check"; exit 1; }
-      git commit -q --no-edit && echo "merge committed after resolving conflicts" && : > "{{run.dir}}/static-due"
+      git commit -q --no-edit && echo "merge committed after resolving conflicts" && true > "{{run.dir}}/static-due"
     on_success: test_develop
     on_failure: resolve_conflicts
   - id: check_merge
@@ -3155,7 +3155,7 @@ steps:
       [ "$pending" = yes ] || git merge-base --is-ancestor "$m" HEAD || stop "no merge is pending, and $m is not in $dev" "no merge to check"
       # Every successful path schedules the static checks, and the note is written before the commit: a cut-off here is repeated.
       node "$FACTORY_TOOLS/risky-approval.mjs" mark-stale "{{run.dir}}" conflicts || stop "cannot note the repair for the reliability check" "state not written"
-      : > "{{run.dir}}/static-due" || stop "cannot note that the static checks are due" "state not written"
+      true > "{{run.dir}}/static-due" || stop "cannot note that the static checks are due" "state not written"
       if [ "$pending" = yes ]; then
         git commit -q --no-edit || stop "the merge could not be committed" "merge not committed"
         echo "merge committed after the conflict agent ended without a result"
@@ -3476,7 +3476,7 @@ steps:
       case "$f" in "$FACTORY_VAR_FEATURE_PREFIX"*) ;; *) echo "refusing to push $f: not a feature branch"; exit 1;; esac
       git add -A
       node "$FACTORY_TOOLS/risky-approval.mjs" mark-stale "{{run.dir}}" staged || { echo "cannot note the fix for the reliability check"; exit 1; }
-      : > "{{run.dir}}/static-due"
+      true > "{{run.dir}}/static-due"
       if git diff --cached --quiet; then echo "the fix changed nothing — merging with the newest develop and testing again"
       else git commit -q -m "Fix #$FACTORY_VAR_ISSUE after merging into develop" && git log --oneline -1 || exit 1; fi
       loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes ;; esac
@@ -3827,7 +3827,7 @@ steps:
       markers=""; for f in $(git diff --cached --name-only); do [ -f "$f" ] && grep -qE "^(<<<<<<< |>>>>>>> )" "$f" && markers="$markers $f"; done
       [ -z "$markers" ] || fail "conflict markers left in:$markers"
       node "$FACTORY_TOOLS/risky-approval.mjs" mark-stale "{{run.dir}}" conflicts || fail "cannot note the repair for the reliability check"
-      if git commit -q --no-edit; then : > "{{run.dir}}/static-due"; echo "merge committed after resolving conflicts"; else fail "the merge could not be committed"; fi
+      if git commit -q --no-edit; then true > "{{run.dir}}/static-due"; echo "merge committed after resolving conflicts"; else fail "the merge could not be committed"; fi
     routes:
       - if: "^DEVELOP_BEHIND:"
         goto: hotfix_done
@@ -3872,7 +3872,7 @@ steps:
       [ "$pending" = yes ] || git merge-base --is-ancestor "$m" HEAD || stop "no merge is pending, and $m is not in $dev" "no merge to check"
       # Every successful path schedules the static checks, and the note is written before the commit: a cut-off here is repeated.
       node "$FACTORY_TOOLS/risky-approval.mjs" mark-stale "{{run.dir}}" conflicts || stop "cannot note the repair for the reliability check" "state not written"
-      : > "{{run.dir}}/static-due" || stop "cannot note that the static checks are due" "state not written"
+      true > "{{run.dir}}/static-due" || stop "cannot note that the static checks are due" "state not written"
       if [ "$pending" = yes ]; then
         git commit -q --no-edit || stop "the merge could not be committed" "merge not committed"
         echo "merge committed after the conflict agent ended without a result"
@@ -4087,7 +4087,7 @@ steps:
     type: shell
     jump_only: true
     run: |-
-      : > "{{run.dir}}/static-due"
+      true > "{{run.dir}}/static-due"
       git add -A
       node "$FACTORY_TOOLS/risky-approval.mjs" mark-stale "{{run.dir}}" staged || { echo "cannot note the fix for the reliability check"; exit 1; }
       if git diff --cached --quiet; then echo "the fix changed nothing — testing again"; else git commit -q -m "Fix #$FACTORY_VAR_ISSUE after merging main into develop" && git log --oneline -1; fi

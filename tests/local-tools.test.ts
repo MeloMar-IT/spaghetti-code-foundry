@@ -25,6 +25,9 @@ beforeEach(() => {
   const gitPath = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
   symlinkSync(gitPath, join(bin, "git"));
   git(dir, "init", "-q", "-b", "main");
+  // The tools drop GIT_* variables and get no HOME: without these, git has to guess a name, and Linux cannot.
+  git(dir, "config", "user.name", "t");
+  git(dir, "config", "user.email", "t@t");
   writeFileSync(join(dir, "a.txt"), "a");
   git(dir, "add", ".");
   git(dir, "commit", "-q", "-m", "init");

@@ -2,6 +2,7 @@ import { availableParallelism } from "node:os";
 import { join } from "node:path";
 import { configDefaults, defineConfig, type TestProjectInlineConfiguration } from "vitest/config";
 import { JsonReporter, type Reporter, type Vitest } from "vitest/node";
+import { CappedSequencer } from "./tests/helpers/quick-cap.js";
 
 // Vitest's JSON reporter, but the run looks the same with it: it prints no "JSON report written" line, and a report
 // that cannot be written does not fail the run.
@@ -68,7 +69,8 @@ export default defineConfig({
     // defined only with SCF_TEST_LARGE=1 (`npm run test:large`), so `npm test` and `--changed` runs never see it.
     projects: testProjects(),
     setupFiles: ["tests/setup.ts", "tests/setup-keychain.ts", "tests/setup-data-catalogue.ts"],
-    sequence: { setupFiles: "list" }, // setup-keychain.ts reads what setup.ts sets
+    // setup-keychain.ts reads what setup.ts sets. The sequencer caps `--changed` runs (tests/helpers/quick-cap.ts).
+    sequence: { setupFiles: "list", sequencer: CappedSequencer },
     // Fails the run when a process the tests started is still alive at the end.
     globalSetup: ["tests/global-setup.ts"],
     // End-to-end flow tests spawn many processes; keep parallelism modest so they stay fast.
