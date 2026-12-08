@@ -35,7 +35,8 @@ describe("the shipped issue-code-daily flow", () => {
   });
 });
 
-describe("plan, then code, with skills", () => {
+// Full pipeline runs: about 40 s alone, past the 60 s default on a busy machine.
+describe("plan, then code, with skills", { timeout: 180_000 }, () => {
   let gh: ReturnType<typeof fakeGithub>;
   let scheduler: Scheduler;
   let root: string;
