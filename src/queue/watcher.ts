@@ -31,7 +31,7 @@ import { parseInterval } from "./interval.js";
 import { dependencyCountedDone, labelCorrected, recordRepair, unreadDependencyCountedDone } from "../monitor/repair-log.js";
 import { checkReleaseTags, releaseTagOf, type ReleaseTagEvent } from "./release-tags.js";
 import { checkReleaseBuild,inOrder, mainBranchOf, readMain, releaseCheckEvery } from "./release-trigger.js";
-import { dockerApiProblem, dockerApiStateFile, fileDockerApiStories } from "../test-env-story.js";
+import { dockerApiProblem, dockerApiStateFile, fileDockerApiStories, needsDockerApiStory } from "../test-env-story.js";
 import { quarantineProblem, upkeepQuarantines } from "../quarantine.js";
 import { NO_STORY_AUTONOMY, NO_STORY_HOTFIX, checkRed, greenOf, labelNames as issueLabelNames, readBaseStop, readCommits, redBaseFacts, redComment, redFile, redLine, readRed, runBody, writeRed, stoppedOnRed, storyHeld, judgeStops, type BaseGreen, type BaseStop, type RedResult } from "../red-base.js";
 import { hotfixState } from "../engine/guards.js";
@@ -111,6 +111,9 @@ export function watcherFlowName(cfg: Pick<WatcherConfig, "flow" | "source">): st
 }
 
 export { parseInterval } from "./interval.js";
+
+/** The newest run per issue or pull request number. */
+type LatestRuns = Pick<Map<string, RunSummary>, "get" | "has">;
 
 export interface WatcherDeps {
   /** The config, read at use (a policy refusal is checked against it). Default: the config file. */
@@ -646,19 +649,41 @@ export class Watcher {
     }
   }
 
-  /** Every run of this repository, whatever the flow, newest first. */
-  private repoRuns(): RunSummary[] {
-    return this.d.scheduler.list(1000).filter((s) => s.vars?.github_repo === this.repo);
+  /** The runs of this repository that match, whatever the flow, newest first. Only these are read in full. */
+  private repoRuns(match: (b: RunBrief) => boolean): RunSummary[] {
+    return this.d.scheduler.listWhere((b) => b.githubRepo === this.repo && match(b));
+  }
+
+  /** What each run says about a green base. Kept per written version of a run, so a run is read for it once. */
+  private greenSeen = new Map<string, BaseGreen | undefined>();
+
+  private baseGreens(branch: string): BaseGreen[] {
+    const seen = new Map<string, BaseGreen | undefined>();
+    const out = this.d.scheduler.newestWhere((b) => b.githubRepo === this.repo).flatMap((b) => {
+      const key = `${b.dirName}\n${b.updatedAt}\n${branch}`;
+      let green = this.greenSeen.get(key);
+      if (!this.greenSeen.has(key)) {
+        try {
+          const run = this.d.scheduler.get(b.dirName);
+          green = run && greenOf(run, branch);
+        } catch {
+          return [];
+        }
+      }
+      seen.set(key, green);
+      return green ?? [];
+    });
+    this.greenSeen = seen;
+    return out;
   }
 
   /** Baseline stops of the repository on one branch: the newest run of each issue, if it failed there. One per issue. */
   private baseStops(branch: string): BaseStop[] {
     const seen = new Set<string>();
     const out: BaseStop[] = [];
-    for (const s of this.repoRuns()) {
-      const n = s.vars.issue;
-      if (!n || seen.has(n)) continue;
-      seen.add(n);
+    // the newest run of each issue, and of those only the ones that failed
+    const failedNewest = (b: RunBrief) => !!b.issue && !seen.has(b.issue) && !!seen.add(b.issue) && b.status === "failed";
+    for (const s of this.repoRuns(failedNewest)) {
       if (s.status !== "failed" || this.d.scheduler.isActive(s.runId)) continue;
       const stop = readBaseStop(s);
       if (stop && stop.branch === branch) out.push(stop);
@@ -743,14 +768,26 @@ export class Watcher {
     return true;
   }
 
-  private latestRuns(key: "issue" | "pr", anyFlow = false): Map<string, RunSummary> {
-    const m = new Map<string, RunSummary>();
-    for (const s of this.d.scheduler.list(1000)) {
-      if (s.vars?.github_repo !== this.repo || !s.vars[key]) continue;
-      if (!anyFlow && s.flow !== this.flowName()) continue; // e.g. a plan watcher and a code watcher on the same issues
-      if (!m.has(s.vars[key]!)) m.set(s.vars[key]!, s);
+  /** The newest run per issue or pull request. A run is read in full only when it is asked for, and once. */
+  private latestRuns(key: "issue" | "pr", anyFlow = false): LatestRuns {
+    const ids = new Map<string, string>();
+    for (const b of this.d.scheduler.newestWhere((x) => x.githubRepo === this.repo && !!x[key])) {
+      if (!anyFlow && b.flow !== this.flowName()) continue; // e.g. a plan watcher and a code watcher on the same issues
+      if (!ids.has(b[key]!)) ids.set(b[key]!, b.dirName);
     }
-    return m;
+    const loaded = new Map<string, RunSummary | undefined>();
+    const get = (n: string): RunSummary | undefined => {
+      const id = ids.get(n);
+      if (id !== undefined && !loaded.has(n)) {
+        try {
+          loaded.set(n, this.d.scheduler.get(id));
+        } catch {
+          loaded.set(n, undefined);
+        }
+      }
+      return loaded.get(n);
+    };
+    return { get, has: (n) => get(n) !== undefined };
   }
 
   /**
@@ -807,11 +844,6 @@ export class Watcher {
     }
   }
 
-  /** Newest runs this watcher's repo has with var `key` set (newest first). */
-  private runsWith(key: string): RunSummary[] {
-    return this.d.scheduler.list(1000).filter((s) => s.vars?.github_repo === this.repo && s.vars[key]);
-  }
-
   /**
    * The latest finished run of each workflow on the watched branch; a failed one gets a
    * ci-fix run (once per CI run). A workflow that went green again is left alone.
@@ -820,7 +852,7 @@ export class Watcher {
     const branch = this.cfg.branch ?? (await ghJson<{ defaultBranchRef: { name: string } }>(["repo", "view", this.repo, "--json", "defaultBranchRef"])).defaultBranchRef.name;
     const ciRuns = await ghJson<{ databaseId: number; workflowName: string; status: string; conclusion: string; headSha: string; url: string }[]>(
       ["run", "list", "--repo", this.repo, "--branch", branch, "--limit", "40", "--json", "databaseId,workflowName,status,conclusion,headSha,url"]);
-    const handled = new Set(this.runsWith("ci_run").map((s) => s.vars.ci_run));
+    const handled = new Set(this.d.scheduler.newestWhere((b) => b.githubRepo === this.repo && !!b.ciRun).map((b) => b.ciRun!));
     const seen = new Set<string>();
     let started = 0;
     for (const r of ciRuns) {
@@ -917,7 +949,8 @@ export class Watcher {
           return [...q.pending, ...q.active].find((j) => j.lockKey === lock)?.runId;
         },
         // called only when no job with the lock key is queued or running: a job that got in has left a run behind
-        accepted: (submission) => this.d.scheduler.list(1000).some((s) => s.vars?.[RELEASE_BUILD_SUBMISSION_VAR] === submission),
+        accepted: (submission) =>
+          this.d.scheduler.listWhere((b) => b.source === `watcher ${this.cfg.id} release-build`).some((s) => s.vars?.[RELEASE_BUILD_SUBMISSION_VAR] === submission),
         queue: (lock, submission) =>
           this.queue(
             {
@@ -967,7 +1000,8 @@ export class Watcher {
       if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
       return;
     }
-    let last: RunSummary | undefined = this.d.scheduler.list(1000).find((s) => s.vars?.chore_watcher === this.cfg.id);
+    let found = false;
+    let last: RunSummary | undefined = this.d.scheduler.listWhere((b) => !found && b.choreWatcher === this.cfg.id && (found = true))[0];
     // A refused run whose refusal is lifted does not use up its day or its interval.
     if (last && refusalLifted(last, this.refusalCheck())) last = undefined;
     let choreDay: string | undefined;
@@ -1612,14 +1646,15 @@ export class Watcher {
     };
     // A Docker version story that could not be filed when its run ended is tried again here (see src/test-env-story.ts).
     try {
-      await fileDockerApiStories({ repo: this.repo, runs: this.repoRuns().filter((r) => !r.localTest), store: this.store, stateFile: dockerApiStateFile(this.d.runsDir), log: (m) => this.act(m) });
+      await fileDockerApiStories({ repo: this.repo, runs: this.repoRuns((b) => !b.localTest && needsDockerApiStory(b)), store: this.store, stateFile: dockerApiStateFile(this.d.runsDir), log: (m) => this.act(m) });
     } catch (e) {
       this.d.log(`[${this.cfg.id}] ! ${dockerApiProblem(e)}`);
     }
     alive();
     // Quarantined tests: file their repair stories and end the quarantines that are over (see src/quarantine.ts).
     try {
-      await upkeepQuarantines({ repo: this.repo, runs: this.repoRuns().filter((r) => !r.localTest), runsDir: this.d.runsDir, store: this.store, log: (m) => this.act(m) });
+      await upkeepQuarantines({ repo: this.repo, runs: this.d.scheduler.newestWhere((b) => b.githubRepo === this.repo && !b.localTest),
+        runsOf: (n) => this.repoRuns((b) => !b.localTest && b.issue === String(n) && b.status === "succeeded"), runsDir: this.d.runsDir, store: this.store, log: (m) => this.act(m) });
     } catch (e) {
       this.d.log(`[${this.cfg.id}] ! ${quarantineProblem(e)}`);
     }
@@ -1663,7 +1698,7 @@ export class Watcher {
           repo: this.repo, branch: redFlow.branch, label: this.cfg.label, file: redFile(this.d.runsDir),
           stops: this.baseStops(redFlow.branch),
           listed: new Map(issues.map((i) => [i.number, i.labels.map((l) => l.name)])),
-          greens: () => this.repoRuns().map((r) => greenOf(r, redFlow.branch)).filter((g): g is BaseGreen => !!g),
+          greens: () => this.baseGreens(redFlow.branch),
           head: () => readMain(this.repo, redFlow.branch, 30_000),
           commits: (from, to) => readCommits(this.repo, from, to, 20_000),
           store: this.store, alive, eligible,
@@ -1711,7 +1746,7 @@ export class Watcher {
     const holds: Hold[] = [];
     const tracked: TrackedIssue[] = [];
     const offNow = new Map<number, number>(); // checks in a row that the label did not fit, per issue
-    let anyRuns: Map<string, RunSummary> | undefined; // newest run per issue in any flow (to describe blockers)
+    let anyRuns: LatestRuns | undefined; // newest run per issue in any flow (to describe blockers)
     const checked = this.prechecked();
     const toCheck: Issue[] = [];
     // The status comment is ours too, and so is an overrule reply, but neither is a question or an approval request: they never end the wait.
@@ -2518,7 +2553,7 @@ export class Watcher {
   }
 
   /** Removes needs-info from issues without a run whose hold of this check says nothing is needed from the person. */
-  private async dropAnsweredLabels(issues: Issue[], runs: Map<string, RunSummary>, holds: Hold[], alive: () => void, keep: ReadonlySet<number> = new Set()) {
+  private async dropAnsweredLabels(issues: Issue[], runs: LatestRuns, holds: Hold[], alive: () => void, keep: ReadonlySet<number> = new Set()) {
     const notYours: NextKind[] = ["dependency", "red_base", "release", "daily_budget", "user_limit", "project_limit", "starting", "bug_first", "one_at_a_time"];
     const pending = this.d.scheduler.queue().pending;
     for (const issue of issues) {
@@ -2536,7 +2571,7 @@ export class Watcher {
   }
 
   /** Tells the shared writer what this check saw. Never throws, and does not touch Recent activity. */
-  private async reportStatus(runs: Map<string, RunSummary>, holds: Hold[], tracked: TrackedIssue[], closed: { issue: number; title: string }[], complete: boolean, alive: () => boolean, quiet: number[]) {
+  private async reportStatus(runs: LatestRuns, holds: Hold[], tracked: TrackedIssue[], closed: { issue: number; title: string }[], complete: boolean, alive: () => boolean, quiet: number[]) {
     try {
       let all: RunSummary[] | undefined; // loaded at most once per check
       await this.d.scheduler.whenIndexReady(); // the status text reads runs from the index, never every file
@@ -2557,7 +2592,7 @@ export class Watcher {
    * A run that waits for a person is kept as it is.
    * Fills `handled` with the closed issues it dealt with; returns true when GitHub's list was whole (not cut at its limit).
    */
-  private async tidyClosed(runs: Map<string, RunSummary>, holds: Hold[], handled: { issue: number; title: string }[], skip: ReadonlySet<number> = new Set()): Promise<boolean> {
+  private async tidyClosed(runs: LatestRuns, holds: Hold[], handled: { issue: number; title: string }[], skip: ReadonlySet<number> = new Set()): Promise<boolean> {
     const pending = this.d.scheduler.queue().pending;
     const stale = [this.L.working, this.L.queued, this.L.waiting, this.L.needsInfo, this.L.failed];
     const limit = 30;
@@ -2598,8 +2633,8 @@ export class Watcher {
   private prechecked(): Set<number> {
     const done = new Set<number>();
     if (!this.cfg.precheck_flow) return done;
-    for (const r of this.d.scheduler.list(1000)) {
-      if (r.flow !== this.cfg.precheck_flow || r.vars?.github_repo !== this.repo || !r.vars.issues) continue;
+    for (const r of this.repoRuns((b) => b.flow === this.cfg.precheck_flow)) {
+      if (!r.vars?.issues) continue;
       if (!["succeeded", "failed", "stopped", "cancelled"].includes(r.status)) continue;
       for (const x of r.vars.issues.split(/[\s,]+/)) if (/^\d+$/.test(x)) done.add(Number(x));
     }

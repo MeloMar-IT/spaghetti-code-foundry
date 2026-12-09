@@ -14,6 +14,7 @@ import { isImportPaused } from "../data/import-pause.js";
 import { ensureInstall, isOtherInstallPaused, isRetired, retiredState, retiredText } from "../data/install.js";
 import { otherInstallDetector } from "../queue/other-install.js";
 import { allRunsDirs, loadRun, type RunSummary } from "../engine/state.js";
+import { needsDockerApiStory } from "../test-env-story.js";
 import { hideKeyVars, redactText } from "../credentials/redact.js";
 import { providerKeyVars } from "../agents/targets.js";
 import { TOKEN_MIN } from "../credentials/store.js";
@@ -425,7 +426,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     // A refused Docker API version files a bug story in the repository, also when no watcher watches it.
     onSettled: (s) => {
       void releaseSettled(scheduler, s, log);
-      void reportDockerApi({ run: s, others: () => scheduler.list(1000), runsDir: opts.runsDir, config: () => effective, log });
+      void reportDockerApi({ run: s, others: () => scheduler.listWhere((b) => b.githubRepo === s.vars?.github_repo && needsDockerApiStory(b)), runsDir: opts.runsDir, config: () => effective, log });
     },
     onFinished: (s) => {
       // A new succeeded run is a new sample: the next estimate must see it.

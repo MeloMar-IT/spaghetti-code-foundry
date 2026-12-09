@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed: the server could use gigabytes of memory for a short while. Watchers read up to 1,000 complete run records to find a few; they now search the short run summaries and open only the runs they need.
 - Fixed: one network error with GitHub made the test run do all the tests on this computer. Calls to GitHub are now tried again first.
 - A test run on GitHub no longer waits for a test slot when "Parallel test runs" is 0: only the tests it runs on this computer take one.\n- Fixed: after a test run on GitHub, the report with the times of all test files was overwritten by the macOS-only tests.
 - New for the Foundry's own repository: `node scripts/github-tests.mjs` as the test command runs the full suite on GitHub's machines instead of this computer. Only the tests that need macOS still run here, and all of them do whenever GitHub cannot answer.

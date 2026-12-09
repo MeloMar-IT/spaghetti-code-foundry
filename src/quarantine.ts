@@ -99,7 +99,10 @@ function landed(runs: RunSummary[], issue: number, since: string): boolean {
 
 export interface QuarantineUpkeep {
   repo: string;
-  runs: RunSummary[];
+  /** The runs of the repository. Their folders say which quarantine files there are. */
+  runs: (Pick<RunSummary, "runDir"> | RunSummary)[];
+  /** The runs of one issue in full. Without it, `runs` must hold full runs. */
+  runsOf?: (issue: number) => RunSummary[];
   /** The runs folder of the caller: its quarantine file is read too, next to those of the runs' own folders. */
   runsDir: string;
   store: Pick<StoryStore, "listOpen" | "create" | "isClosed">;
@@ -123,7 +126,7 @@ export function upkeepQuarantines(o: QuarantineUpkeep): Promise<void> {
         if (!(Date.parse(e.until ?? "") > (o.now ?? Date.now()))) {
           end("14 days are over");
         } else if (e.issue) {
-          if (landed(o.runs, e.issue, e.since) || (await o.store.isClosed(e.issue, 20_000))) end(`the repair story #${e.issue} is done`);
+          if (landed(o.runsOf?.(e.issue) ?? (o.runs as RunSummary[]), e.issue, e.since) || (await o.store.isClosed(e.issue, 20_000))) end(`the repair story #${e.issue} is done`);
         } else {
           const story = quarantineStory(repo, e);
           const { issues, cut } = await o.store.listOpen({ pages: 10, timeoutMs: 20_000 });
