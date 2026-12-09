@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   IMAGE_TOOLS, commandParts, commandProgram, cutCommand, deniedProgram, excusedRefusal, findOnPath, gateDenied, imageToolRules, installedImageTools, projectScriptRules, readGateRefusals, refusedCommand, refusedCommandReason, refusedCommandStop, ruleAllows, stepCommands,
 } from "../src/agents/command-allow.js";
+import { allowedCommand } from "../src/agents/command-allow.js";
+import { readOnlyGitRules } from "../src/agents/read-only-set.js";
 import { mergeRules, writable } from "../src/agents/run.js";
 import { PERSON_MARK, lineForCommand } from "../src/stories/refused-lines.js";
 import { loadFlow, parseFlow } from "../src/flow/load.js";
@@ -407,6 +409,66 @@ describe("refusals", () => {
     }
     const aborted = { ...engine(), signal: AbortSignal.abort() };
     expect(refusedCommandStop(step(), aborted, res, "claude")).toBe(res);
+  });
+
+  describe("a marker naming an allowed command (#1326)", () => {
+    const ro = readOnlyGitRules();
+    const named = "REFUSED_COMMAND: git diff HEAD --name-only";
+
+    it("allowedCommand: only a plain command the rules let through", () => {
+      expect(allowedCommand("git diff HEAD --name-only", ro)).toBe(true);
+      expect(allowedCommand("git status", ro)).toBe(true);
+      expect(allowedCommand("git push", ro)).toBe(false);
+      expect(allowedCommand("git push", ["Bash"])).toBe(false);
+      expect(allowedCommand("cd /w && git diff HEAD", ro)).toBe(false);
+      expect(allowedCommand("git diff $(x)", ro)).toBe(false);
+      expect(allowedCommand("gh pr view 1", ["Bash(gh *)"])).toBe(false);
+      expect(allowedCommand("magick a b", ["Bash(magick *)"])).toBe(false);
+      expect(allowedCommand("git status", undefined)).toBe(false);
+      expect(allowedCommand("git status", [])).toBe(false);
+      expect(allowedCommand(`git diff ${"a".repeat(4000)}`, ro)).toBe(false);
+      expect(allowedCommand("git diff ../*", ro)).toBe(false);
+      expect(allowedCommand("git diff ~/x", ro)).toBe(false);
+    });
+
+    it("a glob or tilde the shell expands is not matched to the gate's expanded words (#1326 review)", () => {
+      const o = { agent: "claude" as const, allowRules: ro };
+      expect(refusedCommand({ output: "REFUSED_COMMAND: git diff ../*", refusals: [gate("git diff ../file")], ...o })).toBe("git diff ../file");
+      expect(refusedCommand({ output: "REFUSED_COMMAND: git diff ~/x", refusals: [gate("git diff /home/u/x")], ...o })).toBe("git diff /home/u/x");
+    });
+
+    it("is not matched to a refusal of another form or another git command", () => {
+      const o = { allowRules: ro };
+      for (const r of [claude("cd /w && git diff HEAD --name-only"), claude("git -C /w diff HEAD --name-only"), claude("git push"), gate("git diff --no-index a b")]) {
+        expect(refusedCommand({ output: named, agent: "claude", refusals: [r], ...o })).toBeUndefined();
+      }
+      expect(refusedCommand({ output: named, agent: "claude", refusals: [], ...o })).toBeUndefined();
+    });
+
+    it("still stops when that very command was refused", () => {
+      const o = { agent: "claude" as const, allowRules: ro };
+      expect(refusedCommand({ output: named, refusals: [claude("git diff HEAD --name-only")], ...o })).toBe("git diff HEAD --name-only");
+      expect(refusedCommand({ output: named, refusals: [gate("git diff HEAD --name-only")], ...o })).toBe("git diff HEAD --name-only");
+      expect(refusedCommand({ output: "REFUSED_COMMAND: `git log --format='%H %s'`", refusals: [gate("git log --format=%H %s")], ...o })).toBe("git log --format=%H %s");
+    });
+
+    it("sees through escapes and quotes the shell removes before the gate logs the command", () => {
+      const o = { agent: "claude" as const, allowRules: ro };
+      expect(refusedCommand({ output: "REFUSED_COMMAND: git diff --output=out\\ file HEAD", refusals: [gate("git diff --output=out file HEAD")], ...o })).toBe("git diff --output=out file HEAD");
+      expect(refusedCommand({ output: 'REFUSED_COMMAND: git diff "--output=a b" HEAD', refusals: [gate("git diff --output=a b HEAD")], ...o })).toBe("git diff --output=a b HEAD");
+      expect(refusedCommand({ output: "REFUSED_COMMAND: git diff 'a b", refusals: [gate("git diff a b")], ...o })).toBeUndefined();
+    });
+
+    it("keeps the program fallback without the rules or for a command that is not allowed", () => {
+      expect(refusedCommand({ output: "REFUSED_COMMAND: git diff y", agent: "claude", refusals: [claude("cd a && git diff x")] })).toBe("cd a && git diff x");
+      expect(refusedCommand({ output: "REFUSED_COMMAND: git push origin x", agent: "claude", refusals: [claude("cd a && git push origin x")], allowRules: ro })).toBe("cd a && git push origin x");
+    });
+
+    it("refusedCommandStop does not stop a review step on an allowed git diff", () => {
+      const s = { id: "address_review_1", type: "claude", prompt: "x", allow_commands: ["images", "project_scripts", "read_only"] } as unknown as ClaudeStep;
+      const res = { ok: true, output: `done\n${named}`, refusals: [claude("cd /w && git diff HEAD --name-only")], allowRules: ro };
+      expect(refusedCommandStop(s, engine(), res, "claude")).toBe(res);
+    });
   });
 });
 

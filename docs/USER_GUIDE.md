@@ -580,8 +580,10 @@ out after a workaround or when nothing was refused. A refused check, such as a l
 the agent goes on without it. Only the last such line counts. A value of `none`, `n/a`, `-`, `nothing` or an empty value
 means nothing was refused.
 
-- **Claude Code:** the line stops the run only when that command, or the same program, really was refused. A refused
-  image-tool call stops the run even without the line.
+- **Claude Code:** the line stops the run only when that command really was refused. When the named command is one the
+  step's own rules allow (such as `git diff HEAD --name-only` under the read-only set, which allows `git diff`), only a
+  refusal of that same command counts, not another command of the same program (#1326). A refused image-tool call stops
+  the run even without the line.
 - **Codex:** the line alone stops the run.
 - A refusal the agent worked around does not stop the run, also when it happens again in a later visit. It stays listed
   as blocked on the step.
