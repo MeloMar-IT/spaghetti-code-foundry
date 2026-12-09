@@ -7,7 +7,7 @@ export function explicitHome(env: NodeJS.ProcessEnv = process.env): string | und
   return env.SCF_HOME || env.FACTORY_HOME || undefined;
 }
 
-/** Removes empty home variables, so `process.env.FACTORY_HOME ?? FACTORY_HOME` readers agree with explicitHome. */
+/** Removes empty home variables, so `process.env.FACTORY_HOME ?? factoryHome()` readers agree with explicitHome. */
 export function dropEmptyHomeVars(env: NodeJS.ProcessEnv = process.env): void {
   for (const k of ["SCF_HOME", "FACTORY_HOME"]) if (env[k] === "") delete env[k];
 }

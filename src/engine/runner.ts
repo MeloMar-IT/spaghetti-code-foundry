@@ -12,7 +12,7 @@ import { decideTechnicalFor, skillLibraryFor, type RepoSettings } from "../auth/
 import { defaultOwner, isRefinementRun } from "../auth/run-owner.js";
 import { nextStepEnv } from "../next-step.js";
 import { loadConfig, loadRepoVars, type Config } from "../config.js";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../flow/load.js";
 import { claimRunStart, workspaceHome } from "../home.js";
 import { providerKeyVars } from "../agents/targets.js";
 import { CANNOT_READ, hideKeyVars, redactText, requireRedaction } from "../credentials/redact.js";
@@ -193,7 +193,7 @@ export function learningsFile(vars: Record<string, string>, repo: string, accoun
   const file = `${`${key}${suffix}`.replace(/[^\w.-]+/g, "__")}.md`;
   // a team's notes lie in the team's folder, so two teams on the same repository do not share them (#785); throws for a bad id
   if (heldWorkspace(workspace)) return join(workspaceHome(workspace!), "learnings", file);
-  return join(process.env.FACTORY_HOME ?? FACTORY_HOME, "learnings", file);
+  return join(process.env.FACTORY_HOME ?? factoryHome(), "learnings", file);
 }
 
 /** The variables of a run: the flow's defaults, then the folder's own settings (not for an empty workspace), then the given ones. */

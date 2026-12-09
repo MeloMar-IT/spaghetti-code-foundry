@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Config } from "../config.js";
 import { appBase } from "../public-url.js";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../home.js";
 import { clockMinutes, composeNotice, deliver, fit, hasChannel, inQuietHours, minutesNow, runMessage, summaryNotice, type Notice, type NoticeItem } from "../notify.js";
 import { refOf, type RaisedNotice } from "../notices.js";
 import { runOrigin } from "../your-turn.js";
@@ -40,7 +40,7 @@ interface State {
   lastSummaryAt?: string;
 }
 
-const stateFile = () => join(process.env.FACTORY_HOME ?? FACTORY_HOME, "notifications.json");
+const stateFile = () => join(process.env.FACTORY_HOME ?? factoryHome(), "notifications.json");
 
 const isStr = (v: unknown): v is string => typeof v === "string";
 

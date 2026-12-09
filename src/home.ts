@@ -20,11 +20,11 @@ function runningInAll(home: string): RunningRun[] {
 
 /** `<data>/workspaces/<id>`, the folder of a workspace other than `default` (#824). Throws for a bad id or a link that leaves the data folder. */
 export function workspaceHome(id: string): string {
-  return workspaceFolderIn(process.env.FACTORY_HOME ?? FACTORY_HOME, id);
+  return workspaceFolderIn(process.env.FACTORY_HOME ?? activeHome, id);
 }
 
 /** The administrator skills folder of a workspace (#825): `<data>/workspaces/<id>/skills`, or `<data>/skills` for `default`, none or a bad id. Throws when the folder is a link that leaves the data folder. */
-export function workspaceSkillsDir(ws?: string, data: string = process.env.FACTORY_HOME ?? FACTORY_HOME): string {
+export function workspaceSkillsDir(ws?: string, data: string = process.env.FACTORY_HOME ?? activeHome): string {
   return ws === undefined || ws === DEFAULT_WORKSPACE || !validWorkspaceId(ws) ? join(data, "skills") : workspaceSkillsFolderIn(data, ws);
 }
 
@@ -51,8 +51,13 @@ export function defaultHome(): string {
   return !existsSync(newHome) && existsSync(oldHome) && !existsSync(note) ? oldHome : newHome;
 }
 
-/** The data folder in use. Chosen at CLI start by prepareDataHome(); a live binding for every importer. */
-export let FACTORY_HOME: string = explicitHome(process.env) ?? defaultHome();
+/** The data folder in use. Chosen at CLI start by prepareDataHome(); read it with factoryHome(). */
+let activeHome: string = explicitHome(process.env) ?? defaultHome();
+
+/** The data folder in use now (it moves when prepareDataHome() or setFactoryHome() runs). */
+export function factoryHome(): string {
+  return activeHome;
+}
 
 export interface MigrateResult {
   status: "migrated" | "skipped" | "postponed" | "failed";
@@ -415,7 +420,7 @@ export function dataHomePending(): string | undefined {
 let last: MigrateResult | undefined;
 
 export function setFactoryHome(dir: string): void {
-  FACTORY_HOME = dir;
+  activeHome = dir;
 }
 
 /** Chooses the data folder at CLI start and moves the old one when it is safe. */
@@ -427,7 +432,7 @@ export function prepareDataHome(
   dropEmptyHomeVars(env);
   const explicit = explicitHome(env);
   if (explicit) {
-    FACTORY_HOME = explicit;
+    activeHome = explicit;
     return (last = result("skipped", explicit, "the data folder is set explicitly"));
   }
   const { oldHome, newHome, lock } = homePaths();
@@ -437,7 +442,7 @@ export function prepareDataHome(
     sleepSync(200);
   }
   const r = migrateDataHome({ from: oldHome, to: newHome, log, checkConfig: o.checkConfig, env, freeBytes: o.freeBytes, sizeBytes: o.sizeBytes });
-  FACTORY_HOME = r.home;
+  activeHome = r.home;
   last = r;
   if (r.status !== "skipped" && r.reason !== "moved-missing" && r.reason !== "incomplete") log(`note: ${r.message}`);
   for (const w of r.warnings) log(`warning: ${w}`);
@@ -448,7 +453,7 @@ export function prepareDataHome(
 export function homeMoved(): string | undefined {
   if (explicitHome(process.env)) return undefined;
   const { oldHome, newHome, note } = homePaths();
-  if (FACTORY_HOME !== oldHome) return undefined;
+  if (activeHome !== oldHome) return undefined;
   return existsSync(newHome) || existsSync(note) ? newHome : undefined;
 }
 
@@ -458,7 +463,7 @@ export function homeMoved(): string | undefined {
  */
 export function claimHomeWrite(path: string, write: () => void, waitMs: number, fail: (kind: "busy" | "moved", detail: string) => Error): void {
   const { oldHome, lock } = homePaths();
-  if (explicitHome(process.env) || FACTORY_HOME !== oldHome || !(resolve(path) + sep).startsWith(oldHome + sep)) return write();
+  if (explicitHome(process.env) || activeHome !== oldHome || !(resolve(path) + sep).startsWith(oldHome + sep)) return write();
   if (!acquireLock(lock, waitMs)) throw fail("busy", lock);
   try {
     const moved = homeMoved();
@@ -479,7 +484,7 @@ export function claimRunStart(runsDir: string, write: () => void, waitMs = 120_0
 export function homeRestartReason(o: { freeBytes?: (dir: string) => number } = {}): string | undefined {
   if (explicitHome(process.env)) return undefined;
   const { oldHome, newHome } = homePaths();
-  if (FACTORY_HOME !== oldHome) return undefined;
+  if (activeHome !== oldHome) return undefined;
   const moved = homeMoved();
   if (moved) return `the data folder moved to ${moved}`;
   if (last?.status !== "postponed" || (last.reason !== "running" && last.reason !== "busy" && last.reason !== "space")) return undefined;

@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../flow/load.js";
 
 /** The sign-in of the command line at one server: kept in <data folder>/cli-session.json, readable by this user only. */
 export interface CliSession {
@@ -14,7 +14,7 @@ export interface CliSession {
 }
 
 export const DEFAULT_SERVER = "http://localhost:4777";
-export const sessionFile = (home = process.env.FACTORY_HOME ?? FACTORY_HOME) => join(home, "cli-session.json");
+export const sessionFile = (home = process.env.FACTORY_HOME ?? factoryHome()) => join(home, "cli-session.json");
 
 export function loadSession(path = sessionFile()): CliSession | undefined {
   if (!existsSync(path)) return undefined;

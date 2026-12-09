@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../flow/load.js";
 import { acquireLock, releaseLock } from "../home-migrate.js";
 // Types only: detectors.ts imports queue/watcher.ts, which imports the repair log, which imports this file.
 import type { Detector } from "./detectors.js";
@@ -51,7 +51,7 @@ export interface Counted extends RepairFailure {
   key: string;
 }
 
-export const repairStateFile = (dir = process.env.FACTORY_HOME ?? FACTORY_HOME): string => join(dir, "monitor-repair-state.json");
+export const repairStateFile = (dir = process.env.FACTORY_HOME ?? factoryHome()): string => join(dir, "monitor-repair-state.json");
 
 const isTime = (x: unknown): x is string => typeof x === "string" && !Number.isNaN(Date.parse(x));
 const failureShape = (x: unknown, repairOk: (r: unknown) => boolean): x is RepairFailure => {

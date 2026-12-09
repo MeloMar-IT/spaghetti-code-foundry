@@ -17,7 +17,7 @@ import { cachedSkillRegistry } from "../skills/registry.js";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { foundryDir } from "../self-update-state.js";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../home.js";
 import { changesToday } from "../ops/governor.js";
 import { pluginProblems, readFilePlugins, type PluginProblem } from "../plugins/load.js";
 import type { ServiceView } from "../services/supervisor.js";
@@ -164,7 +164,7 @@ export function health(ctx: ApiContext, now = new Date()): Health {
     if (p) problems.push(p);
   }
 
-  const home = process.env.FACTORY_HOME ?? FACTORY_HOME;
+  const home = process.env.FACTORY_HOME ?? factoryHome();
   const retired = retiredState(home);
   if (retired) problems.unshift(nextStep("install_retired", {}, { retiredAs: retiredText(retired), keptUntil: retired.keepUntil.slice(0, 10) || undefined }));
   else if (isOtherInstallPaused(home)) problems.unshift(nextStep("other_install", { repo: otherInstall(home)?.repo || undefined }));
@@ -230,8 +230,8 @@ export function health(ctx: ApiContext, now = new Date()): Health {
   const status = self?.status;
   const selfUpdate = status?.stage?.kind === "tested" ? { ...status, stage: { ...status.stage, runs: q.active.map((a) => a.runId) } } : status;
   const monitorFindings = findingsCount(cfg.monitor.report_to);
-  const backup = backupStatus(process.env.FACTORY_HOME ?? FACTORY_HOME, cfg.backup);
-  const governorChanges = changesToday(join(process.env.FACTORY_HOME ?? FACTORY_HOME, "governor"), now);
+  const backup = backupStatus(process.env.FACTORY_HOME ?? factoryHome(), cfg.backup);
+  const governorChanges = changesToday(join(process.env.FACTORY_HOME ?? factoryHome(), "governor"), now);
   const pkg = packageVersion();
   return {
     ok: count === 0,
