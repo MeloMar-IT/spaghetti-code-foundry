@@ -5,7 +5,7 @@ import { validGithubName } from "../auth/repo-url.js";
 import { liveRedactor, redactText } from "../credentials/redact.js";
 import type { RunSummary } from "../engine/state.js";
 import { safeSentence } from "../failure.js";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../flow/load.js";
 import type { RestIssue } from "../github.js";
 import { inOrder } from "../queue/release-trigger.js";
 import { storeFor } from "../stories/store.js";
@@ -31,7 +31,7 @@ const MAX_PAGES = 64;
 const SEARCH_MARGIN_MS = 600_000;
 const CALL_TIMEOUT_MS = 20_000;
 
-export const postmortemsDir = (): string => join(process.env.FACTORY_HOME ?? FACTORY_HOME, "docs", "postmortems");
+export const postmortemsDir = (): string => join(process.env.FACTORY_HOME ?? factoryHome(), "docs", "postmortems");
 
 export interface PostmortemCheck {
   now: Date;

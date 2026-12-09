@@ -8,7 +8,7 @@ import { z } from "zod";
 import { editYamlText, removeYamlKey } from "./config-edit.js";
 import { validGithubName } from "./auth/repo-url.js";
 import { DEFAULT_NIGHTLY_TOOLS, DEFAULT_RELEASE_TOOLS, TOOL_NAME } from "./contracts/config.js";
-import { FACTORY_HOME } from "./flow/load.js";
+import { factoryHome } from "./flow/load.js";
 import { isPublicUrl, PUBLIC_URL_MESSAGE } from "./public-url.js";
 import { BASELINE_POLICY_ID, BASELINE_RULE_IDS } from "./policy/baseline.js";
 import { PATTERN_LIMIT, PATTERN_MAX, usablePattern } from "./help/patterns.js";
@@ -479,7 +479,7 @@ const ServiceSchema = z
     name: z.string().regex(SERVICE_NAME_RE, "use a-z, 0-9 and - only (1–40 characters, not starting with -)"),
     /** An absolute path to the program. Never run through a shell. */
     command: z.string().max(1024).superRefine((c, ctx) => {
-      const problem = serviceCommandProblem(c, process.env.FACTORY_HOME ?? FACTORY_HOME);
+      const problem = serviceCommandProblem(c, process.env.FACTORY_HOME ?? factoryHome());
       if (problem) ctx.addIssue({ code: "custom", message: `command ${problem}` });
     }),
     args: z.array(ServiceStringSchema).max(50, "at most 50 arguments").default([]),
@@ -571,7 +571,7 @@ export const ConfigSchema = z
         .refine((s) => isAbsolute(s), "must be an absolute path")
         .refine((s) => resolve(s) === s, "must be normalised (no .. or double slashes)")
         .refine((s) => {
-          const home = resolve(process.env.FACTORY_HOME ?? FACTORY_HOME);
+          const home = resolve(process.env.FACTORY_HOME ?? factoryHome());
           return s !== home && !s.startsWith(home.endsWith(sep) ? home : home + sep);
         }, "must not be inside the Foundry data folder").optional(),
     }).strict().prefault({}),
@@ -1108,7 +1108,7 @@ export type RouterConfig = z.infer<typeof RouterSchema>;
 export { WatcherSchema, RepoWatcherSchema };
 export type RepoWatcherOptions = z.infer<typeof RepoWatcherSchema>;
 
-export const CONFIG_PATH = () => join(process.env.FACTORY_HOME ?? FACTORY_HOME, "config.yaml");
+export const CONFIG_PATH = () => join(process.env.FACTORY_HOME ?? factoryHome(), "config.yaml");
 
 export const STALE_CONFIG = "the settings changed since you loaded them — reload first";
 

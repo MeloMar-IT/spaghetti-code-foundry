@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CONFIG_PATH } from "../src/config.js";
 import { runFlow } from "../src/engine/runner.js";
-import { FACTORY_HOME, parseFlow } from "../src/flow/load.js";
+import { factoryHome, parseFlow } from "../src/flow/load.js";
 import {
   claimRunStart, homeMoved, homePaths, homeRestartReason, migrateDataHome, NOTE_NAME, prepareDataHome, setFactoryHome, watchDataHome,
 } from "../src/home.js";
@@ -29,7 +29,7 @@ const fakeRun = (status: string, extra: Record<string, unknown> = {}) =>
   write(join(oldHome, "runs", "r1", "run.json"), JSON.stringify({ runId: "r1", status, runDir: join(oldHome, "runs", "r1"), ...extra }));
 
 beforeEach(() => {
-  saved = { HOME: process.env.HOME, FACTORY_HOME: process.env.FACTORY_HOME, SCF_HOME: process.env.SCF_HOME, SUP: process.env.FACTORY_SUPERVISED, binding: FACTORY_HOME };
+  saved = { HOME: process.env.HOME, FACTORY_HOME: process.env.FACTORY_HOME, SCF_HOME: process.env.SCF_HOME, SUP: process.env.FACTORY_SUPERVISED, binding: factoryHome() };
   tmp = mkdtempSync(join(tmpdir(), "home-proc-"));
   process.env.HOME = tmp;
   delete process.env.FACTORY_HOME;
@@ -51,7 +51,7 @@ describe("prepareDataHome", () => {
     const dir = join(tmp, "elsewhere");
     process.env.FACTORY_HOME = dir;
     expect(prepareDataHome({ log: quiet }).status).toBe("skipped");
-    expect(FACTORY_HOME).toBe(dir);
+    expect(factoryHome()).toBe(dir);
     expect(existsSync(newHome)).toBe(false);
   });
 
@@ -59,7 +59,7 @@ describe("prepareDataHome", () => {
     process.env.SCF_HOME = "";
     process.env.FACTORY_HOME = join(tmp, "b");
     prepareDataHome({ log: quiet });
-    expect(FACTORY_HOME).toBe(join(tmp, "b"));
+    expect(factoryHome()).toBe(join(tmp, "b"));
     expect(process.env.SCF_HOME).toBeUndefined();
   });
 
@@ -68,7 +68,7 @@ describe("prepareDataHome", () => {
     const lines: string[] = [];
     const r = prepareDataHome({ log: (m) => lines.push(m) });
     expect(r.status).toBe("migrated");
-    expect(FACTORY_HOME).toBe(newHome);
+    expect(factoryHome()).toBe(newHome);
     expect(CONFIG_PATH()).toBe(join(newHome, "config.yaml"));
     expect(readFileSync(join(newHome, "config.yaml"), "utf8")).toContain("~/.spaghetti-code-foundry/x");
     expect(lines.join("\n")).toContain("note: moved the data folder");
@@ -78,7 +78,7 @@ describe("prepareDataHome", () => {
   it("keeps the old folder while a run is running", () => {
     fakeRun("running", { pid: process.pid });
     expect(prepareDataHome({ log: quiet }).reason).toBe("running");
-    expect(FACTORY_HOME).toBe(oldHome);
+    expect(factoryHome()).toBe(oldHome);
   });
 
   it("throws when a live process holds the lock", () => {

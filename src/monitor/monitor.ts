@@ -5,7 +5,7 @@ import type { MonitorConfig, WatcherConfig } from "../config.js";
 import { pidAlive, runFile, type RunBrief, type RunSummary } from "../engine/state.js";
 import { errorLine, GITHUB_LIMIT_RE } from "../errors.js";
 import { buildHistory, type DurationHistory } from "../estimate.js";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../flow/load.js";
 import type { RateReading } from "../github.js";
 import { parseInterval, type TrackedIssue, type WatcherStatus } from "../queue/watcher.js";
 import type { Scheduler } from "../queue/scheduler.js";
@@ -139,7 +139,7 @@ export function memoryTakenOver(f: Pick<Finding, "due" | "needsYou" | "report">,
 }
 
 /** Where the lock tool keeps its locks (a folder per repository). */
-export const areaLockDir = (): string => process.env.SCF_LOCK_DIR || process.env.FACTORY_LOCK_DIR || join(process.env.FACTORY_HOME ?? FACTORY_HOME, "locks");
+export const areaLockDir = (): string => process.env.SCF_LOCK_DIR || process.env.FACTORY_LOCK_DIR || join(process.env.FACTORY_HOME ?? factoryHome(), "locks");
 
 export interface LockFile { key: string; repo: string; runId: string; runDir: string; areas: string[]; at: string }
 

@@ -45,12 +45,12 @@ try {
       console.log(`skipped: ${plan.skip}`);
       process.exit(0);
     }
-    const { FACTORY_HOME } = await import(new URL("../dist/flow/load.js", import.meta.url).href);
+    const { factoryHome } = await import(new URL("../dist/flow/load.js", import.meta.url).href);
     const res = keepReleaseFiles({
       repo,
       tag: localTag || plan.tag,
       outDir: join(runDir, "release", "out"),
-      releasesDir: join(process.env.FACTORY_HOME ?? FACTORY_HOME, "releases"),
+      releasesDir: join(process.env.FACTORY_HOME ?? factoryHome(), "releases"),
       runId: process.env.FACTORY_RUN_ID || "run",
     });
     console.log(`${res.reused ? "KEPT (already there)" : "KEPT"}: ${res.files.length} files in ${res.dir}`);

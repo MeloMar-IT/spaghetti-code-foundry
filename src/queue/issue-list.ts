@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../flow/load.js";
 import { currentGhSession, type RestIssue } from "../github.js";
 import { storeFor } from "../stories/store.js";
 import { DEP_REF_SOURCE, dependencies, titleIndex, type DepIssue, type TitleIndex } from "./deps.js";
@@ -35,7 +35,7 @@ export interface RecordContext { all: DepIssue[]; titles: TitleIndex; byTitle: M
 const MAX_NUMBER = 2147483647;
 
 /** One file per repository, so two repositories (or two processes) never overwrite each other. */
-export const issueListsDir = (): string => join(process.env.FACTORY_HOME ?? FACTORY_HOME, "issue-lists");
+export const issueListsDir = (): string => join(process.env.FACTORY_HOME ?? factoryHome(), "issue-lists");
 const fileOf = (repo: string) => join(issueListsDir(), `${encodeURIComponent(repo)}.json`);
 
 export function recordContext(all: DepIssue[]): RecordContext {

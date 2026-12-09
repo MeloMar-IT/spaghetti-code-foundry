@@ -11,7 +11,7 @@ import { runFlow } from "../src/engine/runner.js";
 import { loadRunPacks, runPolicy } from "../src/engine/policy-hooks.js";
 import { policyPackSha256 } from "../src/policy/evaluate.js";
 import { loadSuite, SAFETY_DIR } from "../src/evals.js";
-import { FACTORY_HOME, parseFlow } from "../src/flow/load.js";
+import { factoryHome, parseFlow } from "../src/flow/load.js";
 import { describeSettings } from "../src/settings/describe.js";
 import { flowFileId, Scheduler, type Job } from "../src/queue/scheduler.js";
 import { displayId, findingLine, promotionGate, runComponents, type GateInput } from "../src/promotion/gate.js";
@@ -72,7 +72,7 @@ const codes = (r: { findings: { kind: string; id: string; code: string }[] }) =>
 
 beforeEach(() => {
   base = mkdtempSync(join(tmpdir(), "gate-test-"));
-  home = FACTORY_HOME; // the flow folders read this constant: the folder tests/setup.ts made
+  home = factoryHome(); // the flow folders read this value: the folder tests/setup.ts made
   repo = join(base, "repo");
   evals = join(home, "evals");
   safety = join(base, "safety");
