@@ -198,7 +198,11 @@ export function repoWatcherDialog({ repos, flows, existing }) {
       if (state.busy || noRepo || waiting) return;
       waiting = true;
       try {
-        while (loading) await loading;
+        let p = loading;
+        while (p) {
+          await p;
+          p = loading;
+        }
       } finally {
         waiting = false;
       }

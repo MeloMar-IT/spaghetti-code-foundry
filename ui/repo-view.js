@@ -127,6 +127,12 @@ function danger(ctx) {
     h("button", { class: "danger", "data-action": "remove", onClick: ctx.act.remove }, "Remove"));
 }
 
+/** The `keys` of `old` that it has, as a new object; `{}` when `old` is not a non-null object. */
+export function keptFields(old, keys) {
+  if (old === null || typeof old !== "object") return {};
+  return Object.fromEntries((keys ?? []).filter((k) => k in old).map((k) => [k, old[k]]));
+}
+
 /** The lower-case GitHub "owner/name" of an address, read like the server does (https, ssh, "git@host:path", "owner/name"; repeated ".git" dropped); "" for another host. */
 export function githubOf(url) {
   const t = String(url ?? "").trim();
@@ -332,7 +338,7 @@ export async function renderRepo(main, { id, admin = false, readOnly = false, on
     newKey: once("newKey", (e) => newKey(e.currentTarget, state.repo, ({ repo, error }) => {
       state.notice = error ? { text: error } : null;
       // the answer is the public record: keep the admin fields it lacks
-      if (repo) state.repo = { ...Object.fromEntries((source.keep ?? []).filter((k) => k in state.repo).map((k) => [k, state.repo[k]])), ...repo };
+      if (repo) state.repo = { ...keptFields(state.repo, source.keep), ...repo };
       return reload();
     })),
     remove: once("remove", (e) => doRemove(e.currentTarget, false)),
