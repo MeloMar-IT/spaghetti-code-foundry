@@ -171,7 +171,7 @@ const GLOSSARY: Record<NextKind, Words> = {
       ? "The Foundry stopped the run to install an update or to restart. A watched issue goes on by itself after the restart, any other run you resume on its page if it did not go on."
       : f.ended
       ? "Someone cancelled the run while it was stopped, so nothing continues it. Nothing to do — resume it on its page if you still want the work."
-      : "Someone cancelled the run. A watched issue resumes by itself at the next check, any other run you resume on its page if you still want it."),
+      : "Someone cancelled the run. Nothing resumes it by itself, also on a watched issue (it gets the failed label): resume it on its page, or remove the failed label to start over."),
   },
   parked: { status: "parked — not tracked by a watcher", help: "The issue no longer has the trigger label, so no watcher follows it and nothing continues the run. Nothing to do — add the trigger label again and the story starts over with a new run." },
   epic: { status: "epic — its stories are built one by one", help: "The issue has the epic label or a list of stories, so the Foundry builds its stories and starts no run for the epic itself. Nothing to do — if it is not an epic, remove the epic label or the list of stories." },

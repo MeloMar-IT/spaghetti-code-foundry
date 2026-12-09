@@ -3,6 +3,8 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { setLevel } from "../src/governance/autonomy-store.js";
+import { noteSeenClosed } from "../src/queue/closed-seen.js";
+import { rmSync } from "node:fs";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { Watcher } from "../src/queue/watcher.js";
 import { claudeBin, fakeGithub, oldFlowFor } from "./helpers/fake-github.js";
@@ -62,6 +64,34 @@ describe("an issue watcher and a refusal", () => {
     await watcher.tick();
     expect(submit).toHaveBeenCalledWith(expect.objectContaining({ kind: "resume", runId: "r1", from: "push" }), expect.anything());
     expect(gh.ghLog()).toContain("--add-label factory:");
+  });
+
+  it("a close during the held label write of a lifted refusal with no workspace starts no new run (#1261)", async () => {
+    const runsDir = join(gh.tmp, "runs");
+    const flow = oldFlowFor({});
+    refusedRun(runsDir, "r1", {
+      flow, flowDef: { name: flow, steps: [{ id: "push" }] }, vars: { github_repo: "acme/app", issue: "4" }, repo: gh.tmp, workdir: join(gh.tmp, "gone"),
+      refused: { kind: "autonomy", action: "push", step: "push", visit: 1, at: "2026-01-01T00:00:00.000Z" },
+    });
+    setLevel("repos", repoId, "delivery-handoff", "system:admin");
+    const hold = join(gh.tmp, "hold");
+    writeFileSync(hold, "");
+    process.env.FAKE_GH_HOLD = hold;
+    process.env.FAKE_GH_HOLD_ON = "--add-label factory:waiting";
+    const tick = watcher.tick();
+    try {
+      await vi.waitFor(() => expect(gh.ghLog()).toContain("--add-label factory:waiting"), { timeout: 15_000 });
+      noteSeenClosed("acme/app", 4); // closed while the label write waits on GitHub
+    } finally {
+      rmSync(hold, { force: true });
+      delete process.env.FAKE_GH_HOLD;
+      delete process.env.FAKE_GH_HOLD_ON;
+      await tick;
+    }
+    // #5 is another issue of this fixture and may start; #4 must not get a resume or a new run.
+    const started = submit.mock.calls.map((c) => c[0] as { kind?: string; resumeOf?: string; vars?: { issue?: string } });
+    expect(started.filter((c) => c.kind === "resume" || c.vars?.issue === "4")).toEqual([]);
+    expect(watcher.status.lastActions.join("\n")).toContain("#4 was closed meanwhile → run r1 is not resumed");
   });
 
   it("neither holds nor resumes when the levels cannot be read", async () => {

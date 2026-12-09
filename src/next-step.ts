@@ -968,7 +968,7 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       if (restarted) why = RESTART_STOP_WHAT;
       if (d.ended) { why = "The run was cancelled while it was stopped"; action = "Nothing — it was cancelled"; say = "nothing to do"; }
       else if (d.retired) { who = "You"; action = "Start a new run if you want it"; say = "start a new run if you want it"; w = runWhere ?? where; }
-      else if (d.watched) say = restarted ? "nothing to do, it goes on after the restart" : "nothing to do, it resumes at the next check";
+      else if (d.watched && restarted) say = "nothing to do, it goes on after the restart";
       else { who = "You"; action = "Resume the run on its page if you want it"; say = "resume the run on its page if you want it"; w = runWhere ?? where; }
       break;
     }
