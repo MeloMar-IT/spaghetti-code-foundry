@@ -10,7 +10,7 @@
 //                                2  wrong usage
 //   repo-mirror path           prints the mirror folder (exit 3 when there is none)
 //
-// The mirror is <data>/mirrors/<owner>/<name>/<SCF_MIRROR_ID>/repo.git. The server makes the id from the run owner and the
+// The mirror is <data>/mirrors/<owner>/<name>/<FACTORY_MIRROR_ID>/repo.git. The server makes the id from the run owner and the
 // credential (a hash, never the token) and lets a sandboxed step use only that folder, so a run only reads a mirror that its
 // own credential filled. The mirror holds no remote and no URL: the fetch gets $FACTORY_REPO_URL on the command line, and the
 // credential comes from the step's environment only. An https address with a user name or password is refused.
@@ -18,7 +18,7 @@
 // full update; written only after the fetch worked and HEAD resolves to a commit).
 // A lock is stale only when its holder process is gone, or when it has no holder file and is older than 30 s. A live holder's
 // lock is never broken because of its age.
-// Env: SCF_HOME / FACTORY_HOME (the data folder, like area-lock), FACTORY_VAR_GITHUB_REPO, FACTORY_REPO_URL, SCF_MIRROR_ID,
+// Env: SCF_HOME / FACTORY_HOME (the data folder, like area-lock), FACTORY_VAR_GITHUB_REPO, FACTORY_REPO_URL, FACTORY_MIRROR_ID,
 // FACTORY_LOCAL_REPO_DIR (set: not used), FACTORY_MIRROR_WAIT_SEC (900), FACTORY_MIRROR_POLL_MS (200),
 // FACTORY_MIRROR_GIT_TIMEOUT_SEC (600).
 import { spawn } from "node:child_process";
@@ -59,7 +59,7 @@ function repoParts(github) {
 
 /** The folder of this mirror, or { why } when it cannot be used. */
 function locate() {
-  const id = process.env.SCF_MIRROR_ID ?? "";
+  const id = process.env.FACTORY_MIRROR_ID ?? "";
   if (!id) return { why: "", quiet: true };
   if (!/^[0-9a-f]{32}$/.test(id)) return { why: "bad mirror id" };
   const parts = repoParts(process.env.FACTORY_VAR_GITHUB_REPO);

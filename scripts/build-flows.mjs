@@ -506,10 +506,10 @@ const RETRY = '"$FACTORY_TOOLS/git-retry" ';
 const FETCH_ORIGIN = RETRY + 'git fetch -q origin';
 const FETCH_OR_FAIL = FETCH_ORIGIN + ' || { echo "could not fetch origin"; exit 1; }';
 const CLONE_ELSE = 'elif [ -n "$FACTORY_LOCAL_REPO_DIR" ]; then git clone -q -- "$FACTORY_LOCAL_REPO_DIR" .; elif [ -n "$FACTORY_REPO_URL" ]; then ' + RETRY + 'git clone -q -- "$FACTORY_REPO_URL" .; else ' + RETRY + 'gh repo clone "$FACTORY_VAR_GITHUB_REPO" . -- -q; fi';
-// feature_branch (#1325) clones from the local mirror of tools/repo-mirror first (SCF_MIRROR_ID is set by the engine for a step with a
+// feature_branch (#1325) clones from the local mirror of tools/repo-mirror first (FACTORY_MIRROR_ID is set by the engine for a step with a
 // stored credential): exit 0 = mir=yes (the clone is as fresh as the mirror), exit 10 = also off=yes (GitHub cannot be reached, the copy
 // may be old); anything else leaves the folder empty and clones from GitHub as before.
-const MIRROR_CLONE_ELSE = 'elif [ -n "$FACTORY_LOCAL_REPO_DIR" ]; then git clone -q -- "$FACTORY_LOCAL_REPO_DIR" .; else m=3; if [ -n "$SCF_MIRROR_ID" ]; then node "$FACTORY_TOOLS/repo-mirror" clone .; m=$?; fi; if [ "$m" -eq 0 ]; then mir=yes; elif [ "$m" -eq 10 ]; then mir=yes; off=yes; elif [ -n "$FACTORY_REPO_URL" ]; then ' + RETRY + 'git clone -q -- "$FACTORY_REPO_URL" .; else ' + RETRY + 'gh repo clone "$FACTORY_VAR_GITHUB_REPO" . -- -q; fi; fi';
+const MIRROR_CLONE_ELSE = 'elif [ -n "$FACTORY_LOCAL_REPO_DIR" ]; then git clone -q -- "$FACTORY_LOCAL_REPO_DIR" .; else m=3; if [ -n "$FACTORY_MIRROR_ID" ]; then node "$FACTORY_TOOLS/repo-mirror" clone .; m=$?; fi; if [ "$m" -eq 0 ]; then mir=yes; elif [ "$m" -eq 10 ]; then mir=yes; off=yes; elif [ -n "$FACTORY_REPO_URL" ]; then ' + RETRY + 'git clone -q -- "$FACTORY_REPO_URL" .; else ' + RETRY + 'gh repo clone "$FACTORY_VAR_GITHUB_REPO" . -- -q; fi; fi';
 const clone = {
   id: "clone",
   type: "shell",

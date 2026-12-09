@@ -580,8 +580,8 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       Object.assign(env, readEnv);
       // The local mirror of this repository for this owner and credential (#1325): an id the tool turns into a folder; undefined removes an inherited one.
       const mirror = stepMirror({ owner: engine.summary.owner, githubRepo: ctx.vars.github_repo, access, held, contained: Boolean(step.sandbox && image) });
-      delete env.SCF_MIRROR_ID;
-      if (mirror) env.SCF_MIRROR_ID = mirror.id;
+      delete env.FACTORY_MIRROR_ID;
+      if (mirror) env.FACTORY_MIRROR_ID = mirror.id;
       const readNames = Object.keys(readEnv).filter((k) => readEnv[k] !== undefined);
       // the git config entries stay whole in a container, and an isolated step keeps its commit name there
       const count = readNames.includes("GIT_CONFIG_COUNT") ? Number.parseInt(env.GIT_CONFIG_COUNT ?? "0", 10) || 0 : 0;

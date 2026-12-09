@@ -36,7 +36,7 @@ while :; do
   if [ "$i" -ge "$tries" ]; then echo "git-retry: network error, gave up after $i tries" >&2; exit "$code"; fi
   wait=0
   if [ "$base" -gt 0 ]; then
-    wait=$((pause + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 6))
+    wait=$((pause + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 5))
     grep -qi 'rate limit' "$err" && wait=60
   fi
   echo "git-retry: network error (try $i of $tries), trying again in ${wait}s" >&2

@@ -160,7 +160,7 @@ describe("tools/repo-mirror", () => {
 
   const idDir = () => join(home, "mirrors", "acme", "app", ID);
   const env = (extra: Record<string, string> = {}): NodeJS.ProcessEnv => ({
-    ...process.env, FACTORY_VAR_GITHUB_REPO: "acme/app", FACTORY_REPO_URL: URL, SCF_MIRROR_ID: ID, ...extra,
+    ...process.env, FACTORY_VAR_GITHUB_REPO: "acme/app", FACTORY_REPO_URL: URL, FACTORY_MIRROR_ID: ID, ...extra,
   });
   const dest = () => {
     const d = join(gh.tmp, `dest-${++n}`);
@@ -242,7 +242,7 @@ describe("tools/repo-mirror", () => {
     delete process.env.SCF_HOME;
     const b = await tool(["path"], env({ FACTORY_HOME: home }));
     expect(b.out.trim()).toBe(mirrorDir("acme/app", ID, home));
-    expect((await tool(["path"], env({ SCF_MIRROR_ID: "" }))).code).toBe(3);
+    expect((await tool(["path"], env({ FACTORY_MIRROR_ID: "" }))).code).toBe(3);
   });
 
   it("clones from a fresh mirror, sets origin to GitHub and keeps no remote or address in the mirror", async () => {
@@ -438,9 +438,9 @@ describe("tools/repo-mirror", () => {
 
   it("stays silent and makes no folder without a mirror id, with a local project or a bad usage", async () => {
     const d = dest();
-    const none = await clone(d, { SCF_MIRROR_ID: "" });
+    const none = await clone(d, { FACTORY_MIRROR_ID: "" });
     expect(none).toMatchObject({ code: 3, out: "" });
-    expect((await clone(d, { SCF_MIRROR_ID: "../x" })).code).toBe(3);
+    expect((await clone(d, { FACTORY_MIRROR_ID: "../x" })).code).toBe(3);
     expect((await clone(d, { FACTORY_LOCAL_REPO_DIR: gh.tmp })).code).toBe(3);
     expect((await tool(["clone"])).code).toBe(2);
     expect(existsSync(join(home, "mirrors"))).toBe(false);
@@ -473,7 +473,7 @@ describe("feature_branch with the mirror", () => {
     const r = await runShellStepAlone({
       flow, stepId: "feature_branch", workspace, runDir: gh.tmp, runId: `r-${n}`,
       vars: { github_repo: "acme/app", issue: "7", develop_branch: "develop", main_branch: "main", hotfix_labels: "", feature_prefix: "feature/" },
-      env: { SCF_HOME: home, SCF_MIRROR_ID: ID, FACTORY_REPO_URL: URL, FACTORY_GIT_RETRY_TRIES: "1", FACTORY_GIT_RETRY_PAUSE: "0", ...e },
+      env: { SCF_HOME: home, FACTORY_MIRROR_ID: ID, FACTORY_REPO_URL: URL, FACTORY_GIT_RETRY_TRIES: "1", FACTORY_GIT_RETRY_PAUSE: "0", ...e },
     });
     return { ...r, workspace };
   };
@@ -505,7 +505,7 @@ describe("feature_branch with the mirror", () => {
     gh.remoteGit("branch", "-D", "develop");
     // fill the mirror with the tool (the step would create develop on GitHub)
     mkdirSync(join(gh.tmp, "fill"));
-    const ok = spawnSync("node", [TOOL, "clone", join(gh.tmp, "fill")], { env: { ...process.env, SCF_HOME: home, SCF_MIRROR_ID: ID, FACTORY_VAR_GITHUB_REPO: "acme/app", FACTORY_REPO_URL: URL }, encoding: "utf8" });
+    const ok = spawnSync("node", [TOOL, "clone", join(gh.tmp, "fill")], { env: { ...process.env, SCF_HOME: home, FACTORY_MIRROR_ID: ID, FACTORY_VAR_GITHUB_REPO: "acme/app", FACTORY_REPO_URL: URL }, encoding: "utf8" });
     expect(ok.status, ok.stderr).toBe(0);
     const r = await step({ FAKE_GIT_OFFLINE: "1" });
     expect(r.exitCode).toBe(1);
@@ -514,7 +514,7 @@ describe("feature_branch with the mirror", () => {
   });
 
   it("clones from GitHub as before without a mirror id, or when the data folder cannot be used", async () => {
-    const a = await step({ SCF_MIRROR_ID: "" });
+    const a = await step({ FACTORY_MIRROR_ID: "" });
     expect(a.ok, a.output + a.stderr).toBe(true);
     expect(a.output).not.toContain("MIRROR:");
     const file = join(gh.tmp, "not-a-folder");
