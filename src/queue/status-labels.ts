@@ -1,5 +1,6 @@
 /** The status labels on issues, and which one fits what its job and newest run are doing. */
 import type { WatcherConfig } from "../config.js";
+import { isRestartStop } from "../errors.js";
 import { isOverruledStop, isStoppedCancel, type RunSummary } from "../engine/state.js";
 import { LABEL_WORDS, STATUS_LABEL_NAMES } from "../words.js";
 import { isPaused } from "./waiting-issues.js";
@@ -43,6 +44,9 @@ export function labelNames(cfg: Pick<WatcherConfig, "status_labels">): LabelName
   return { ...names, queued: o.queued ?? freeQueuedName(Object.values(names)) };
 }
 
+/** A cancel nothing resumes by itself: by a person, an account block, while stopped, or by an older version. Only a stop for a restart goes on (#1261). */
+export const cancelledForGood = (s: Pick<RunSummary, "status" | "reason">): boolean => s.status === "cancelled" && !isRestartStop(s.reason);
+
 /** The status label a run's issue should carry when no job of it is queued or active; none for a run cancelled while it was stopped. */
 export function labelFor(s: RunSummary, L: LabelNames): string | undefined {
   if (s.status === "cancelled" && isStoppedCancel(s.reason)) return undefined;
@@ -51,13 +55,13 @@ export function labelFor(s: RunSummary, L: LabelNames): string | undefined {
     case "waiting": return L.waiting;
     case "stopped": return isPaused(s) || isOverruledStop(s) ? L.queued : L.needsInfo;
     case "running": return L.working;
-    default: return /interrupted/.test(s.reason ?? "") ? L.queued : L.failed;
+    default: return /interrupted/.test(s.reason ?? "") && !cancelledForGood(s) ? L.queued : L.failed;
   }
 }
 
 /** While another story holds the watcher's one-at-a-time lock: done or failed when the worn status label lies about a finished run; else undefined. */
 export function lockedLabelFix(status: string | undefined, run: RunSummary | undefined, L: LabelNames): string | undefined {
-  if (!run || !status || status === L.done || run.status === "cancelled") return undefined;
+  if (!run || !status || status === L.done || (run.status === "cancelled" && !cancelledForGood(run))) return undefined;
   if (!labelLies(status, undefined, run, L)) return undefined;
   const want = labelFor(run, L);
   return want === L.done || want === L.failed ? want : undefined;
@@ -71,7 +75,7 @@ export const isBusyLabel = (status: string | undefined, L: LabelNames): boolean 
 /**
  * Does the issue's status label disagree with its job or newest run? Returns the label (its key) and what is true, or
  * undefined when they fit. A done label is left alone, as the watcher does; an issue without a run or a label fits.
- * A cancelled run fits the queued label too (the watcher resumes it).
+ * A run stopped for a restart fits the queued label too (the watcher resumes it).
  */
 export function labelLies(status: string | undefined, job: JobState | false, run: RunSummary | undefined, L: LabelNames): { label: string; run: string } | undefined {
   if (!status || status === L.done) return undefined;
@@ -79,6 +83,6 @@ export function labelLies(status: string | undefined, job: JobState | false, run
   if (!key) return undefined;
   if (job) return status === jobLabel(job, L) ? undefined : { label: key, run: job === "active" ? "working" : "queued" };
   if (!run) return undefined;
-  if (status === labelFor(run, L) || (run.status === "cancelled" && status === L.queued && !isStoppedCancel(run.reason))) return undefined;
+  if (status === labelFor(run, L) || (run.status === "cancelled" && status === L.queued && !cancelledForGood(run))) return undefined;
   return { label: key, run: run.status };
 }
