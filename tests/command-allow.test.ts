@@ -5,13 +5,13 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   IMAGE_TOOLS, commandParts, commandProgram, cutCommand, deniedProgram, excusedRefusal, findOnPath, gateDenied, imageToolRules, installedImageTools, projectScriptRules, readGateRefusals, refusedCommand, refusedCommandReason, refusedCommandStop, ruleAllows, stepCommands,
 } from "../src/agents/command-allow.js";
-import { allowedCommand } from "../src/agents/command-allow.js";
+import { allowedCommand, deliberateRefusal } from "../src/agents/command-allow.js";
 import { readOnlyGitRules } from "../src/agents/read-only-set.js";
 import { mergeRules, writable } from "../src/agents/run.js";
 import { PERSON_MARK, lineForCommand } from "../src/stories/refused-lines.js";
 import { loadFlow, parseFlow } from "../src/flow/load.js";
 import { ALLOW_COMMAND_SETS, type ClaudeStep } from "../src/flow/schema.js";
-import { buildClaudeArgs } from "../src/steps/claude.js";
+import { buildClaudeArgs, SESSION_DENY_RULES } from "../src/steps/claude.js";
 
 let tmp: string;
 let bin: string;
@@ -26,6 +26,33 @@ const tool = (name: string, mode = 0o755) => {
   writeFileSync(join(bin, name), "#!/bin/sh\n");
   chmodSync(join(bin, name), mode);
 };
+
+describe("deliberateRefusal", () => {
+  // strings only, built from the deny rules; nothing is run
+  const keychain = SESSION_DENY_RULES.filter((r) => r.startsWith("Bash(security ")).map((r) => `${r.slice("Bash(".length, -2)} -s x`);
+  it("accepts the commands the Foundry always refuses", () => {
+    for (const c of ["git push origin main", "cd x && git push", "FOO=1 git push", "/usr/bin/git push --force", ...keychain, ...keychain.map((k) => `/usr/bin/${k}`)]) {
+      expect(deliberateRefusal(c), c).toBe(true);
+    }
+    expect(keychain.length).toBeGreaterThan(0);
+  });
+  it("rejects other commands and ambiguous ones", () => {
+    for (const c of ["npm test", "git status", "echo git push", "security --help", `npm test # ; ${keychain[0]}`, ""]) {
+      expect(deliberateRefusal(c), c).toBe(false);
+    }
+  });
+  it("keeps a here-document's body from counting as a command", () => {
+    // the body line "git push" is text for cat, not a command that was refused
+    expect(deliberateRefusal("cat <<'EOF'\ngit push\nEOF")).toBe(false);
+    expect(deliberateRefusal("cat <<<git")).toBe(false);
+    expect(deliberateRefusal("echo $(git push)")).toBe(false);
+    expect(deliberateRefusal("npm test\ngit push")).toBe(true);
+  });
+  it("treats a comment right after an operator as ambiguous", () => {
+    expect(deliberateRefusal(`npm test;# comment;${keychain[0]}`)).toBe(false);
+    expect(deliberateRefusal(`npm test&&#x ${keychain[0]}`)).toBe(false);
+  });
+});
 
 describe("finding image tools", () => {
   it("finds executable files only, and skips folders", () => {
