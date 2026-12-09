@@ -14,13 +14,13 @@ afterAll(() => restore());
 
 const walk = (el: FakeElement): FakeElement[] => el.children.flatMap((c) => (c instanceof FakeElement ? [c, ...walk(c)] : []));
 const o = (over: object = {}) => ({
-  auto_defaults: false, wait_for_dependencies: true, comment_on_failure: true, status_comment: true, one_at_a_time: false,
+  auto_defaults: false, wait_for_dependencies: true, comment_on_failure: true, restart_on_environment_failure: true, status_comment: true, one_at_a_time: false,
   precheck_flow: "", pause_while_pr_open: "", priority_labels: "bug", dependency_done_labels: "", remove_on_done: "",
   status_labels: { working: "", done: "", needs_info: "", waiting: "", failed: "" }, ...over,
 });
 const FULL = {
   source: "issues", auto_defaults: true, precheck_flow: "epic-questions", priority_labels: ["urgent"], status_labels: { working: "W" },
-  wait_for_dependencies: false, dependency_done_labels: ["released"], remove_on_done: ["go"], comment_on_failure: false, status_comment: false,
+  wait_for_dependencies: false, dependency_done_labels: ["released"], remove_on_done: ["go"], comment_on_failure: false, restart_on_environment_failure: false, status_comment: false,
   one_at_a_time: true, pause_while_pr_open: "factory/daily-",
 };
 
@@ -62,14 +62,14 @@ describe("watcherOptions", () => {
     expect(groups.map((g) => walk(g).find((e) => e.tag === "summary")!.textContent)).toEqual(["Labels", "Dependencies", "Comments", "Reference repositories"]);
     expect(groups.some((g) => (g as any).open)).toBe(false);
     const helps = walk(x.el).filter((e) => e.tag === "small");
-    expect(helps).toHaveLength(18);
+    expect(helps).toHaveLength(19);
     for (const s of helps) expect(s.textContent).toContain("Default:");
     expect(helps.map((s) => s.textContent)).toContain("The Foundry answers its own questions with its recommendations, at most twice per GitHub issue; after that a person answers. Default: off.");
   });
   it("shows defaults for a watcher without the keys, and stored values otherwise", () => {
     const d = mod.watcherOptions({}, []);
     expect(d.controls.priority_labels.value).toBe("bug");
-    expect(["wait_for_dependencies", "comment_on_failure", "status_comment"].map((k) => d.controls[k].checked)).toEqual([true, true, true]);
+    expect(["wait_for_dependencies", "comment_on_failure", "restart_on_environment_failure", "status_comment"].map((k) => d.controls[k].checked)).toEqual([true, true, true, true]);
     expect(["auto_defaults", "one_at_a_time"].map((k) => d.controls[k].checked)).toEqual([false, false]);
     const x = mod.watcherOptions(FULL, [{ name: "epic-questions" }]);
     expect(x.controls.priority_labels.value).toBe("urgent");
@@ -166,7 +166,7 @@ describe("optionNotes", () => {
   it("names each option that is not at its default", () => {
     expect(mod.optionNotes(FULL)).toEqual([
       "answers its own questions (at most twice per GitHub issue)", "questions check: epic-questions", "labels that go first: urgent", "status labels: working → W",
-      "does not wait for dependencies", "labels that count as done: released", "removes on success: go", "no comment on failure", "no status comment", "one run at a time",
+      "does not wait for dependencies", "labels that count as done: released", "removes on success: go", "no comment on failure", "no restart after a network failure", "no status comment", "one run at a time",
     ]);
     expect(mod.optionNotes({ source: "issues", priority_labels: [] })).toEqual(["no label goes first"]);
   });
