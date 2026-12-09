@@ -4540,7 +4540,8 @@ that is queued, or waits for its turn, a dependency, a lock or a limit, gets `fa
 `factory:working`; and a label that does not match (say `factory:failed` while the run waits for
 approval, or `factory:working` on a queued issue) is corrected. Each correction is an automatic
 repair (`correct-labels`, see [Self-repair](#13-self-repair-for-admins)). A
-`factory:done` label is left alone, and an issue without a status label starts over. If you close
+`factory:done` label is kept: if another status label sits next to it, the watcher removes the other
+status labels, and `factory:done` stays. An issue without a status label starts over. If you close
 an issue on GitHub while its run is still working or waits for approval, nothing is changed; the
 watcher says so (see [Why is nothing happening?](#why-is-nothing-happening)) and you decide
 whether to cancel the run. Every label change is in the card's **Recent activity**. Next to the
