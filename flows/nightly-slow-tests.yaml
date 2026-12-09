@@ -51,8 +51,8 @@ steps:
       case "$r" in local:*) ok=no; s="${r#local:}"; case "$s" in [a-z0-9]*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) case "$s" in *[!a-z0-9._-]*) ;; *) [ "${#s}" -le 49 ] && { ok=yes; loc=yes; } ;; esac ;; esac ;; esac
       [ "$ok" = yes ] || { echo "set the variable github_repo to owner/name"; exit 1; }
       if [ "$loc" = yes ]; then [ -n "$FACTORY_LOCAL_REPO_DIR" ] || { echo "the folder of this local project is not known to the Foundry"; exit 1; }; git clone -q -- "$FACTORY_LOCAL_REPO_DIR" repo || { echo "could not clone $r"; exit 1; }
-      elif [ -n "$FACTORY_REPO_URL" ]; then git clone -q -- "$FACTORY_REPO_URL" repo || { echo "could not clone $r"; exit 1; }
-      else gh repo clone "https://github.com/$r" repo -- -q -c credential.helper= -c 'credential.helper=!gh auth git-credential' || { echo "could not clone $r"; exit 1; }; fi
+      elif [ -n "$FACTORY_REPO_URL" ]; then "$FACTORY_TOOLS/git-retry" git clone -q -- "$FACTORY_REPO_URL" repo || { echo "could not clone $r"; exit 1; }
+      else "$FACTORY_TOOLS/git-retry" gh repo clone "https://github.com/$r" repo -- -q -c credential.helper= -c 'credential.helper=!gh auth git-credential' || { echo "could not clone $r"; exit 1; }; fi
       dev="${FACTORY_VAR_DEVELOP_BRANCH:-develop}"
       git -C repo show-ref --verify --quiet "refs/remotes/origin/$dev" || { echo "there is no $dev branch in $r (the variable develop_branch) — nothing was tested"; exit 1; }
       branch=$dev
