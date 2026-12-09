@@ -8,6 +8,7 @@ import { promotionPanel } from "./promotions.js";
 import { componentsPanel } from "./admin-components.js";
 import { dataSelectionPanel, importPausedNotice } from "./admin-data.js";
 import { installPanel } from "./admin-install.js";
+import { sonarPanel } from "./sonar-panel.js";
 import { pluginsPanel } from "./admin-plugins.js";
 import { pluginSettingCards } from "./plugins.js";
 import { loadingState } from "./states.js";
@@ -365,6 +366,7 @@ export async function renderSettings(main, { readOnly = false } = {}) {
     ...(simpleCard.card ? [simpleCard.card] : []),
     ...(deliveryCard.card ? [deliveryCard.card] : []),
     ...(sonarCard.card ? [sonarCard.card] : []),
+    sonarPanel({ readOnly }),
     section("Notifications",
       hinted(macos.row, macos.el, hint("notify.macos")),
       h("p", { class: "muted text-sm mt-4 mb-10" },

@@ -1,0 +1,189 @@
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { KeyError, setKeychainBackendForTests } from "../src/credentials/keychain.js";
+import { redactText, resetRedactCache } from "../src/credentials/redact.js";
+import { TOKEN_MIN } from "../src/credentials/store.js";
+import {
+  SONAR_TOKEN_ACCOUNT,
+  SONAR_TOKEN_SERVICE,
+  checkSonarToken,
+  clearSonarToken,
+  hasSonarToken,
+  readSonarToken,
+  setSonarToken,
+  sonarTokenPath,
+  sonarTokenSetAt,
+} from "../src/sonar.js";
+import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
+
+const ANN = "5b1f0e9a-3c2d-4e6f-8a7b-9c0d1e2f3a4b";
+// Built at run time, so this file holds no token-shaped string.
+const A = "sq-" + "Aq7".repeat(10);
+const B = "sq-" + "Bw8".repeat(10);
+
+let kc: FakeKeychain;
+let home: string;
+let savedHome: string | undefined;
+
+beforeEach(() => {
+  savedHome = process.env.FACTORY_HOME;
+  home = mkdtempSync(join(tmpdir(), "sonar-token-"));
+  process.env.FACTORY_HOME = home;
+  kc = fakeKeychain();
+});
+afterEach(() => {
+  kc.remove();
+  if (savedHome === undefined) delete process.env.FACTORY_HOME;
+  else process.env.FACTORY_HOME = savedHome;
+  rmSync(home, { recursive: true, force: true });
+});
+
+const stored = () => kc.items()[`${SONAR_TOKEN_SERVICE}\0${SONAR_TOKEN_ACCOUNT}`];
+const auditText = () => (existsSync(join(home, "audit.jsonl")) ? readFileSync(join(home, "audit.jsonl"), "utf8") : "");
+const auditLines = () => auditText().split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
+/** A folder in place of the time file: it can be neither written nor removed. */
+const blockTimeFile = () => {
+  rmSync(sonarTokenPath(), { force: true });
+  mkdirSync(sonarTokenPath());
+};
+const message = (fn: () => unknown): string => {
+  try {
+    fn();
+  } catch (e) {
+    return (e as Error).message;
+  }
+  throw new Error("expected an error");
+};
+
+describe("checkSonarToken", () => {
+  it("refuses what cannot be a token, without echoing it", () => {
+    const bad: unknown[] = [undefined, 42, "a".repeat(TOKEN_MIN - 1), "a".repeat(4097), "ab cd" + "e".repeat(30), "ab\ncd" + "e".repeat(30)];
+    for (const value of bad) {
+      const text = message(() => checkSonarToken(value));
+      expect(text.length).toBeGreaterThan(0);
+      if (typeof value === "string") expect(text).not.toContain(value);
+    }
+    expect(() => checkSonarToken(A)).not.toThrow();
+  });
+});
+
+describe("the SonarQube token", () => {
+  it("stores, reads, reports the time and clears", () => {
+    expect(hasSonarToken()).toBe(false);
+    expect(readSonarToken()).toBeUndefined();
+    setSonarToken(A, ANN);
+    expect(stored()).toBe(A);
+    expect(readSonarToken()).toBe(A);
+    expect(hasSonarToken()).toBe(true);
+    expect(sonarTokenSetAt()).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/);
+    const file = JSON.parse(readFileSync(sonarTokenPath(), "utf8")) as Record<string, unknown>;
+    expect(Object.keys(file).sort()).toEqual(["setAt", "version"]);
+    expect(clearSonarToken(ANN)).toBe(true);
+    expect(clearSonarToken(ANN)).toBe(false);
+    expect(existsSync(sonarTokenPath())).toBe(false);
+    expect(readSonarToken()).toBeUndefined();
+    expect(hasSonarToken()).toBe(false);
+  });
+
+  it("replaces a token and hides both values", () => {
+    setSonarToken(A);
+    setSonarToken(B);
+    expect(readSonarToken()).toBe(B);
+    const text = redactText(`x ${A} y ${B} z`);
+    expect(text).not.toContain(A);
+    expect(text).not.toContain(B);
+  });
+
+  it("hides a value that was read after the redactor was reset", () => {
+    setSonarToken(A);
+    resetRedactCache();
+    expect(readSonarToken()).toBe(A);
+    expect(redactText(`x ${A} y`)).not.toContain(A);
+  });
+
+  it("audits the change with the target and never the token", () => {
+    setSonarToken(A, ANN);
+    clearSonarToken(ANN);
+    const lines = auditLines().filter((l) => String(l.action).startsWith("sonar-token"));
+    expect(lines.map((l) => [l.action, l.target, l.by, l.result])).toEqual([
+      ["sonar-token-set", "sonar-token", ANN, "ok"],
+      ["sonar-token-clear", "sonar-token", ANN, "ok"],
+    ]);
+    expect(auditText()).not.toContain(A);
+  });
+
+  it("writes nothing when the Keychain refuses, and the error does not hold the token", () => {
+    kc.fail("add");
+    const text = message(() => setSonarToken(A));
+    expect(text).not.toContain(A);
+    expect(existsSync(sonarTokenPath())).toBe(false);
+    expect(auditText()).not.toContain("sonar-token-set");
+  });
+
+  it("keeps the token hidden when the read-back fails", () => {
+    kc.fail("find");
+    const logs: string[] = [];
+    const text = message(() => setSonarToken(A, ANN, (m) => logs.push(m)));
+    expect(text).not.toContain(A);
+    expect(logs.join("\n")).not.toContain(A);
+    expect(redactText(`x ${A} y`)).not.toContain(A);
+  });
+
+  it("succeeds when the time cannot be saved, and does not show an old time", () => {
+    setSonarToken(A);
+    blockTimeFile();
+    const logs: string[] = [];
+    setSonarToken(B, "cli", (m) => logs.push(m));
+    expect(stored()).toBe(B);
+    expect(logs.join("\n")).toContain("sonar: time file not saved");
+    expect(sonarTokenSetAt()).toBeUndefined();
+  });
+
+  it("audits a removal whose clean-up failed, and a retry finishes it", () => {
+    setSonarToken(A);
+    blockTimeFile();
+    const logs: string[] = [];
+    expect(clearSonarToken(ANN, (m) => logs.push(m))).toBe(true);
+    expect(logs).toEqual(["sonar: time file not removed"]);
+    expect(auditLines().some((l) => l.action === "sonar-token-clear")).toBe(true);
+    expect(existsSync(sonarTokenPath())).toBe(true);
+    rmSync(sonarTokenPath(), { recursive: true }); // unblocked
+    writeFileSync(sonarTokenPath(), "{}"); // what the first call left behind
+    expect(clearSonarToken(ANN)).toBe(false);
+    expect(existsSync(sonarTokenPath())).toBe(false);
+  });
+
+  it("throws when the Keychain cannot delete", () => {
+    setSonarToken(A);
+    kc.fail("delete");
+    expect(() => clearSonarToken()).toThrow();
+  });
+
+  it("works without a Keychain: no token, and a fixed-word error on set", () => {
+    setKeychainBackendForTests({
+      bin: process.env.SCF_SECURITY_BIN as string,
+      run: () => {
+        throw new KeyError("unsupported", "no Keychain on this system");
+      },
+    });
+    expect(readSonarToken()).toBeUndefined();
+    expect(hasSonarToken()).toBe(false);
+    expect(clearSonarToken()).toBe(false);
+    expect(message(() => setSonarToken(A))).not.toContain(A);
+  });
+
+  it("is read by no other file of src/", () => {
+    const hits: string[] = [];
+    const walk = (dir: string) => {
+      for (const e of readdirSync(dir, { withFileTypes: true })) {
+        const path = join(dir, e.name);
+        if (e.isDirectory()) walk(path);
+        else if (e.name.endsWith(".ts") && readFileSync(path, "utf8").includes("readSonarToken(")) hits.push(path);
+      }
+    };
+    walk(join(process.cwd(), "src"));
+    expect(hits.map((p) => p.slice(process.cwd().length + 1))).toEqual(["src/sonar.ts"]);
+  });
+});
