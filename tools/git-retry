@@ -31,8 +31,9 @@ while :; do
   code=$?
   cat "$err" >&2
   [ "$code" -eq 0 ] && exit 0
-  [ "$i" -ge "$tries" ] && exit "$code"
   grep -Eqi "$NETWORK" "$err" || exit "$code"
+  # Callers (tools/repo-mirror) tell "gave up on the network" from a refusal by this line.
+  if [ "$i" -ge "$tries" ]; then echo "git-retry: network error, gave up after $i tries" >&2; exit "$code"; fi
   wait=0
   if [ "$base" -gt 0 ]; then
     wait=$((pause + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 6))
