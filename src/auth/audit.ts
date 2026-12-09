@@ -83,6 +83,8 @@ export const EVENT_ACTIONS = [
   "service-refuse",
   "ai-token-set",
   "ai-token-clear",
+  "sonar-token-set",
+  "sonar-token-clear",
   "budget-override",
 ] as const;
 export type EventAction = (typeof EVENT_ACTIONS)[number];
