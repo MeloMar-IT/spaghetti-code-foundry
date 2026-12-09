@@ -55,7 +55,7 @@ import { runDriverHolder } from "../engine/run-driver.js";
 import { releasedLater, retainedSuccesses, SUPERSEDED_BY } from "../release/superseded.js";
 import { RELEASE_FLOWS } from "../next-step.js";
 import { interruptedLockKey } from "./interrupted-runs.js";
-import { isBusyLabel, jobLabel, labelFor, labelLies, labelNames, STATUS_LABELS, type JobState, type LabelKey, type LabelNames } from "./status-labels.js";
+import { isBusyLabel, jobLabel, labelFor, labelLies, labelNames, lockedLabelFix, STATUS_LABELS, type JobState, type LabelKey, type LabelNames } from "./status-labels.js";
 import { holdsFeature, isReliabilityWork, reliabilityEpics, type RepoBudget } from "../reliability/budget.js";
 import { compareCodeUnits } from "../code-unit-order.js";
 
@@ -240,6 +240,8 @@ const FILE_CHECKS_PER_TICK = 20;
 const FILE_CHECK_MS = 30_000;
 /** Time limit of one permission lookup and of one ack or note post for an /overrule. */
 const OVERRULE_GH_MS = 30_000;
+/** The limit of the label write that corrects a finished run's label while another story holds the lock. */
+const LABEL_FIX_MS = 30_000;
 /** When the cap was reached at the last check, an issue checked within this time waits its turn, so later issues get checked too. */
 const FILE_RECHECK_MS = 5 * 60_000;
 
@@ -1544,12 +1546,20 @@ export class Watcher {
   }
 
   /** Sets a status label that did not match the newest run (no work starts), and logs the repair with its result. */
-  private async correctLabel(n: number, label: string | undefined, runId: string, remove: string[]) {
+  private async correctLabel(n: number, label: string | undefined, runId: string, remove: string[], o?: { timeoutMs?: number; alive?: () => void }) {
     const repair = { repo: this.repo, issue: n, label, runId, at: new Date().toISOString() };
+    let givenUp = false;
     try {
-      await inOrder(this.labelKey(n), () => this.store.setLabels(n, label, remove));
+      // Checked inside the issue's label order, and again under the story lock of a local store (the store's guard), right
+      // before the write: a check given up while it waited for the order or for the lock writes nothing.
+      const alive = o?.alive;
+      const checked = alive ? () => { try { alive(); } catch (e) { givenUp = true; throw e; } } : undefined;
+      await inOrder(this.labelKey(n), () => {
+        checked?.();
+        return this.store.setLabels(n, label, remove, o?.timeoutMs, checked);
+      });
     } catch (e) {
-      recordRepair(labelCorrected(repair, "failed"));
+      if (!givenUp) recordRepair(labelCorrected(repair, "failed"));
       throw e;
     }
     recordRepair(labelCorrected(repair, "done"));
@@ -2116,6 +2126,7 @@ export class Watcher {
         if (!comments) unknown.add(n);
         if (linked) holds.push({ ...this.heldRun(issue, linked, linked.status === "stopped" && comments ? { questions: questionCount(comments) } : {}), byLabel: true });
         else holds.push(this.labelHold(issue, comments && openQuestion(comments)));
+        offNow.delete(n); delete track.labelOff;
         continue;
       }
       // A waiting label alone on a run of a retired flow: nothing is changed or resumed (also when the run is parked).
@@ -2123,6 +2134,7 @@ export class Watcher {
         const comments = await reads.read(n);
         if (!comments) unknown.add(n);
         holds.push(this.labelHold(issue, comments && openQuestion(comments)));
+        offNow.delete(n); delete track.labelOff;
         continue;
       }
       // A waiting-approval label alone whose run does not wait: a label hold, before the parked cleanup can start replacement work.
@@ -2130,6 +2142,7 @@ export class Watcher {
         const comments = await reads.read(n);
         if (!comments) unknown.add(n);
         holds.push(this.labelHold(issue, comments && openQuestion(comments)));
+        offNow.delete(n); delete track.labelOff;
         continue;
       }
       // A run parked while the label was gone, or cancelled while it was stopped: nothing continues it, and a new run replaces it.
@@ -2169,6 +2182,7 @@ export class Watcher {
         const comments = await reads.read(n);
         if (!comments) unknown.add(n);
         holds.push(this.labelHold(issue, comments && openQuestion(comments)));
+        offNow.delete(n); delete track.labelOff;
         continue;
       }
       // A story that stopped on the red commit still carries a failed or working label: take it off. It stays held while the
@@ -2226,6 +2240,14 @@ export class Watcher {
             await inOrder(this.labelKey(n), () => this.store.setLabels(n, this.L.queued, this.allStatus));
             this.act(`#${n} label → ${this.L.queued} (it waits for its turn)`);
             status = this.L.queued;
+          }
+        } else if (this.cfg.one_at_a_time && run) {
+          // Another story holds the lock: a label that lies about a finished run is still corrected; nothing starts.
+          // The counter of the label check is not reset here: it clears when a later check sees a fitting label.
+          const fix = lockedLabelFix(status, run, this.L);
+          if (fix) {
+            await this.correctLabel(n, fix, run.runId, fix === this.L.done ? [...this.allStatus, ...this.cfg.remove_on_done] : this.allStatus, { timeoutMs: LABEL_FIX_MS, alive });
+            this.act(`#${n} label → ${fix} (another story has its turn)`);
           }
         }
         continue;

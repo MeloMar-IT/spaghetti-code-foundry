@@ -52,6 +52,14 @@ const TEMPLATES: Record<string, Template> = {
     reproduce: ["Run a watcher whose check fails with the kind of error in the evidence.", "Wait for several checks.", "The status of the watcher shows the same error, with a growing number of failed checks."],
     where: ["`src/queue/watcher.ts` (the check of a watcher)", "`src/queue/watchers.ts` (starting watchers)"],
   },
+  "label-mismatch": {
+    title: "A status label of an issue does not match its run",
+    happened: "An issue of a watched repository carried a status label that did not match its newest run, check after check, and the watcher did not correct it.",
+    effect: "People see the wrong state of the story, and the watcher may not move it on.",
+    expected: "The watcher sets the label that fits the newest run at its next check, or lists the issue under Needs you when a person must act.",
+    reproduce: ["Give an issue of a watched repository a status label that does not fit its newest run, for example the failed label on a run that succeeded.", "Wait for several checks of its watcher.", "The label stays, and the monitor reports that the label and the run disagree."],
+    where: ["`src/queue/watcher.ts` (the check of a watcher, where labels are corrected)", "`src/queue/status-labels.ts` (which label fits a run)", "`src/monitor/work-detectors.ts` (the `label-mismatch` detector)"],
+  },
   "github-limit": {
     title: "The Foundry uses up GitHub's request limit",
     happened: "GitHub's request limit was used up or nearly used up, and calls of the Foundry were refused.",

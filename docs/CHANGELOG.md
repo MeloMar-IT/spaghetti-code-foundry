@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#1253): the monitor no longer reports "Label and run disagree" for a waiting label that Needs you lists for a person. A watcher with "one at a time" now corrects the label of a finished run to done or failed while another story holds the lock; nothing starts for it. A label hold clears the mismatch count of its issue. `label-mismatch` stories have their own text.
 - Fixed: the server could use gigabytes of memory for a short while. Watchers read up to 1,000 complete run records to find a few; they now search the short run summaries and open only the runs they need.
 - Fixed: one network error with GitHub made the test run do all the tests on this computer. Calls to GitHub are now tried again first.
 - A test run on GitHub no longer waits for a test slot when "Parallel test runs" is 0: only the tests it runs on this computer take one.\n- Fixed: after a test run on GitHub, the report with the times of all test files was overwritten by the macOS-only tests.

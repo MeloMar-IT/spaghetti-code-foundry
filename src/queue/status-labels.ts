@@ -55,6 +55,14 @@ export function labelFor(s: RunSummary, L: LabelNames): string | undefined {
   }
 }
 
+/** While another story holds the watcher's one-at-a-time lock: done or failed when the worn status label lies about a finished run; else undefined. */
+export function lockedLabelFix(status: string | undefined, run: RunSummary | undefined, L: LabelNames): string | undefined {
+  if (!run || !status || status === L.done || run.status === "cancelled") return undefined;
+  if (!labelLies(status, undefined, run, L)) return undefined;
+  const want = labelFor(run, L);
+  return want === L.done || want === L.failed ? want : undefined;
+}
+
 export const jobLabel = (job: "active" | "queued", L: LabelNames): string => (job === "active" ? L.working : L.queued);
 
 /** Working or queued: the Foundry has the issue, nothing is needed from a person. */

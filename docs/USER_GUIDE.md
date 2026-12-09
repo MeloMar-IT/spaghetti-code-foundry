@@ -4089,7 +4089,7 @@ log; none calls an AI or GitHub.
 | Unexplained failure | a run failed with an error no rule of the Foundry explains | minor | 1 run in 24 hours |
 | Stuck run | a running run wrote nothing to its log for longer than its step's timeout plus a margin (no timeout: 120 minutes) | major | timeout + 10 minutes |
 | Same step keeps failing | the same step of the same flow ended runs as failed for different issues | major | 3 issues in 24 hours |
-| Label and run disagree | an issue's status label does not match its newest run | major | more than 3 checks |
+| Label and run disagree | an issue's status label does not match its newest run; a waiting label that Needs you lists for a person does not count | major | more than 3 checks |
 | Waiting label not listed | an open issue carries a waiting label (needs-info, waiting-approval) but Needs you does not list it; epics, excluded labels, the monitor's own bug stories are left out; a parked run is left out unless the issue has the trigger label, and an unreadable run is always left out | minor | longer than 2 checks of its watcher |
 | Lock without owner | a code-area lock or a run lock is held by a run that is not running | major | more than 10 minutes |
 | Queue not moving | jobs are queued, slots are free, and nothing started | critical | 15 minutes |
@@ -4630,7 +4630,7 @@ watchers:
 | `exclude_labels` | Never touch issues with any of these labels |
 | `status_labels` | Your own names for the status labels above |
 | `remove_on_done` | Labels to remove when a run succeeds (e.g. the trigger label) |
-| `one_at_a_time` | Never run two of this watcher's runs at once |
+| `one_at_a_time` | Never run two of this watcher's runs at once. While another story holds the lock, a status label that does not fit a finished run is still corrected to done or failed; nothing starts for it |
 | `wait_for_dependencies` | On by default: an issue with a **Depends on** / **Blocked by** section waits until those issues are done: closed (an issue closed as *not planned* is not done, so the story keeps waiting and Your turn shows it), a `dependency_done_labels` label, or in gitflow (a `develop_branch` is set) the done label (`Factory_done`, set when the run succeeds after the merge into develop; a hotfix can finish while develop is behind, so check the fix is there). This also holds a stopped run: it is not resumed and gets no auto `/defaults` until they are done. Off: only the Foundry's marked dependencies hold an issue. An `owner/name#N` in **Depends on** names an issue of another repository, which holds the story while it is open, as described under *It waits for another issue* |
 | `dependency_done_labels` | Labels that also count as "done" for dependencies, e.g. `Factory_done` |
 | `precheck_flow` | Run this flow once over all new labelled issues before any is started (`epic-questions` asks every owner decision up front) |
