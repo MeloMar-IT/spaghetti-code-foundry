@@ -132,6 +132,21 @@ describe("buildStory", () => {
     expect(hashIn(body)).toBe(markerHash("label-mismatch|w"));
   });
 
+  it("has its own text for repeated-tool-denial, for many refusals and for one", () => {
+    const fp = "repeated-tool-denial|acme/app|Bash";
+    for (const counts of [{ denials: 6, runs: 2 }, { denials: 1, runs: 1 }]) {
+      const { title, body } = buildStory(finding({ detector: "repeated-tool-denial", fingerprint: fp, evidence: { counts, lines: ["tool Bash"] } }), { lines: undefined, builtinSteps: steps });
+      expect(title).toBe("An agent is refused the same tool again and again");
+      expect(body).toContain("allowed_tools");
+      expect(body).toContain("src/monitor/slo-detectors.ts");
+      expect(body).toContain(`denials: ${counts.denials}`);
+      for (const h of HEADINGS) expect(body).toContain(`## ${h}`);
+      expect(body.match(/- \[ \]/g)).toHaveLength(2);
+      expect(hashIn(body)).toBe(markerHash(fp));
+      expect(body).not.toContain("acme/app");
+    }
+  });
+
   it("has its own text for develop-red, and names the step only for a built-in flow", () => {
     const build = (flows: string[] | undefined) => buildStory(
       finding({ detector: "develop-red", fingerprint: "develop-red|x", evidence: { counts: { failures_in_a_row: 2, stories: 2 }, steps: ["test_develop"], flows } }),

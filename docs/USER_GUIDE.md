@@ -4102,7 +4102,7 @@ log; none calls an AI or GitHub.
 | Policy service failed | policy decisions said the policy was unavailable or invalid (`policy.unavailable`, `policy.invalid`) | major | 1 decision in the last hour |
 | Evidence not finalized | a run ended more than 2 minutes ago with `evidence.jsonl` but no `evidence.json`, or its stream was marked incomplete. An interrupted run (failed, with a reason that starts with "interrupted") counts only when its stream is marked incomplete | major | 1 run in the last 24 hours |
 | Step latency p95 | the p95 of a step's durations, per repository, flow and step, is above the limit (approval and flow steps are not counted) | minor | p95 above 60 minutes, from at least 5 visits, in the last 24 hours |
-| Repeated tool denial | the same tool was refused again and again in one repository | minor | 3 times in the last 24 hours |
+| Repeated tool denial | the same tool was refused again and again in one repository, in at least 2 runs | minor | 3 times in at least 2 runs, in the last 24 hours |
 | Abnormal output | a step's output tokens are above 5 times the median of that flow and step, and above 20000 tokens (the median needs 5 visits) | minor | in the last 24 hours |
 | Self-update failed | an update failed and the old version keeps running (major); the new version did not start healthy, the Foundry could not go back, or `self-update.json` cannot be read (critical). After the third failed try of one commit, one finding per commit (major). When the last try failed in the tests, the self-update files its own bug story naming the failing tests (see [Self-update](#self-update)); the finding asks you first, and while it has no story, **Approve** in Your turn makes it. A set-up, install or build failure files no story by itself | major / critical | always (only when a self-update was tried) |
 | Repair failed twice | an automatic repair failed twice in a row for the same thing (a managed service, a label, an autonomy level, a retry, a hotfix merge). It asks you first; the finding goes when a later repair of that thing succeeds | major | 2 failures in a row |
@@ -4150,6 +4150,8 @@ Notes:
 - A run inside a sub-flow step is not checked for being stuck.
 - Same step keeps failing counts runs that ended failed, not steps that failed and were fixed in
   the same run. A step that only handles another step's failure is not named.
+- Repeated tool denial needs refusals from at least 2 different runs of the repository (with
+  `times: 1`, one run is enough). One agent that keeps trying in one run is not a finding.
 - Develop is red counts different stories, not test runs. A story is its issue (or its run, when it
   has no issue), so one story that fails its merge tests again and again is not a finding. It
   looks back `within_hours`.

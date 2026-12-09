@@ -203,7 +203,7 @@ const MonitorSchema = z
     evidence_finalization: z.object({ runs: z.number().int().min(1).max(1000).default(1), within_hours: z.number().int().min(1).max(720).default(24) }).strict().prefault({}),
     /** The p95 of a step's durations is above `minutes`, from at least `min_visits` visits within `within_hours`. */
     step_latency_p95: z.object({ minutes: z.number().min(1).max(10080).default(60), min_visits: z.number().int().min(1).max(1000).default(5), within_hours: z.number().int().min(1).max(720).default(24) }).strict().prefault({}),
-    /** The same tool was refused `times` times in one repository within `within_hours`. */
+    /** The same tool was refused `times` times in one repository within `within_hours`, in at least 2 runs (1 run when `times` is 1). */
     repeated_tool_denial: z.object({ times: z.number().int().min(1).max(1000).default(3), within_hours: z.number().int().min(1).max(720).default(24) }).strict().prefault({}),
     /** A step wrote more than `factor` times the median output of its flow + step, and more than `min_tokens`; the median needs `min_samples` visits. */
     abnormal_output: z.object({ factor: z.number().min(1.5).max(100).default(5), min_tokens: z.number().int().min(1).max(10_000_000).default(20000), min_samples: z.number().int().min(2).max(1000).default(5), within_hours: z.number().int().min(1).max(720).default(24) }).strict().prefault({}),
