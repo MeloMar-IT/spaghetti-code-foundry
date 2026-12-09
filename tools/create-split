@@ -154,20 +154,28 @@ const comment = [
   `${MARK} run=${process.env.FACTORY_RUN_ID ?? ""} -->`,
 ].join("\n");
 stories.comment(Number(parentNo), comment);
-// Issues that depended on the original now depend on its parts (else they'd start as soon as the
-// original is closed).
+// Issues that depended on the original now depend on its parts. The original is closed as "not planned", which never
+// counts as done, so its number must leave their "Depends on" text: the parts replace it where it stands.
 try {
-  const { dependencies } = await import(new URL("../dist/queue/deps.js", import.meta.url).href);
+  const dist = (file) => import(new URL(`../dist/${file}`, import.meta.url).href);
+  const { dependencies, foundryDependsOn, mergeDependsOn, removeFromDependsOn } = await dist("queue/deps.js");
+  const { rewriteDependsOn } = await dist("refinement/dependants.js");
   const open = JSON.parse(stories.openList(300, "number,title,body,labels,state"));
-  const all = [...open, { number: Number(parentNo), title: parent.title, state: "OPEN" }];
+  const all = [...open.filter((i) => String(i.number) !== parentNo), { number: Number(parentNo), title: parent.title, state: "OPEN" }];
+  const numbers = [...created.values()];
   for (const i of open) {
-    if (created.has(i.number) || [...created.values()].includes(i.number) || String(i.number) === parentNo) continue;
+    if (numbers.includes(i.number) || String(i.number) === parentNo) continue;
     if (!dependencies(i.body ?? "", i.number, all).includes(Number(parentNo))) continue;
-    const body = /^#{2,4}\s*Depends on\b.*$/im.test(i.body)
-      ? i.body.replace(/^(#{2,4}\s*Depends on\b.*\n)([\s\S]*?)(?=\n#{2,4}\s|$(?![\s\S]))/im, (_m, head, rest) => `${head}${rest.trimEnd()}${rest.trim() ? ", " : ""}${partRefs.join(", ")} (parts of #${parentNo})\n`)
-      : `${i.body}\n\n### Depends on\n${partRefs.join(", ")} (parts of #${parentNo})\n`;
+    let body = i.body ?? "";
+    const marked = foundryDependsOn(body).includes(Number(parentNo));
+    if (marked) body = removeFromDependsOn(body, [Number(parentNo)]);
+    const rewritten = rewriteDependsOn(body, Number(parentNo), numbers)?.body;
+    body = rewritten ?? body;
+    // Not written as a number (named by its title, or only in the Foundry's own part): add the parts to that part.
+    if (!rewritten) body = mergeDependsOn(body, numbers, `the parts of a split issue`);
     stories.setBody(i.number, body);
-    console.log(`#${i.number} now depends on ${partRefs.join(", ")} too`);
+    const left = dependencies(body, i.number, all).includes(Number(parentNo));
+    console.log(`#${i.number} now depends on ${partRefs.join(", ")}${left ? ` — it still names #${parentNo} by its title: change that by hand` : ""}`);
   }
 } catch (e) {
   console.log(`note: could not update issues that depend on #${parentNo}: ${e.message.split("\n")[0]}`);
