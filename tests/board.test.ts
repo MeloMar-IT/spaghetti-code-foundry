@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { buildBoard, columnOf, COLUMNS, EMPTY_BOARD, phasesOf, stepProgress, stepText, ticketTitle, type BoardCard, type BoardRun, type BoardSource, type Phase } from "../src/board.js";
 import { ticketTitleOf } from "../src/engine/state.js";
+import { RESTART_INTERRUPTED } from "../src/engine/running.js";
 import { ConfigSchema } from "../src/config.js";
 import { evalsDir } from "../src/evals.js";
 import { parseFlow } from "../src/flow/load.js";
@@ -149,7 +150,8 @@ describe("columnOf", () => {
     ["unwatched interrupted", rec("interrupted"), "your_turn"],
     ["watched interrupted", rec("interrupted", { watched: true }), "queued"],
     ["unwatched cancelled", rec("cancelled"), "your_turn"],
-    ["watched cancelled", rec("cancelled", { watched: true }), "queued"],
+    ["watched cancelled", rec("cancelled", { watched: true }), "your_turn"],
+    ["watched cancelled for a restart", rec("cancelled", { watched: true, reason: RESTART_INTERRUPTED }), "queued"],
     ["parked", rec("parked"), undefined],
     ["epic", rec("epic"), undefined],
     ["cancelled while stopped", rec("cancelled", { ended: true }), undefined],
