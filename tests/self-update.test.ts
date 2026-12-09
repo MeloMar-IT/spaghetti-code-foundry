@@ -16,7 +16,8 @@ import { fixture, git, installV2, removeFixtures, sha7, STEPS, updater, V1, type
 
 vi.setConfig({ testTimeout: 60_000 });
 
-const IN_PLACE_ONLY = 'case "$PWD" in *self-update-stage*) ;; *) %;; esac\n';
+// test-budget: this file runs real git checkouts and shell steps (updates, health waits, restarts) in 34 cases; it takes about 170 s on its own, so it is over the 20 s budget.
+const IN_PLACE_ONLY ='case "$PWD" in *self-update-stage*) ;; *) %;; esac\n';
 const NEVER = "setInterval(() => {}, 1000);\n";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -258,7 +259,7 @@ describe("self-update: the update path", () => {
 
 describe("self-update: going back", () => {
   const guard = (f: Fx, over: Partial<StartGuard> = {}): StartGuard => ({
-    ...startGuard(() => {}, { dir: f.install, file: f.file, steps: STEPS }),
+    ...startGuard(() => {}, { dir: f.install, file: f.file, steps: STEPS, stepRetryWaitMs: 0 }),
     pollMs: 20,
     ...over,
   });
@@ -425,7 +426,7 @@ describe("self-update: going back", () => {
       spoil(f, v1, v2);
       saveUpdateState({ pending: { from: v1, to: v2, phase: "installed", stamp: 1 } }, f.file);
       const logs: string[] = [];
-      const g = { ...guard(f), ...startGuard((m) => logs.push(m), { dir: f.install, file: f.file, steps: STEPS }), pollMs: 20 };
+      const g = { ...guard(f), ...startGuard((m) => logs.push(m), { dir: f.install, file: f.file, steps: STEPS, stepRetryWaitMs: 0 }), pollMs: 20 };
       expect(await supervise(server(f), [], () => {}, { ...g, healthMs: 100 }), name).toBe(0);
       expect(f.state().failed, name).toMatchObject({ commit: v2, stage: "start", back: v1, backOk: false });
       expect(f.state().pending, name).toBeUndefined();

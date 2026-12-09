@@ -15,7 +15,7 @@ export const RENEW_CODE = 76;
  * `flow/load.js` is left out on purpose: it pulls in much of the server, so almost every update would count.
  */
 export const SUPERVISOR_FILES: readonly string[] = [
-  "supervisor-start.js", "supervise.js", "supervise-side-by-side.js", "self-update-state.js", "self-update-claim.js", "self-update-later.js", "self-update-tests.js", "steps/proc-tree.js", "steps/slot-waits.js",
+  "supervisor-start.js", "supervise.js", "supervise-side-by-side.js", "self-update-state.js", "self-update-claim.js", "self-update-later.js", "self-update-step-tries.js","self-update-tests.js", "steps/proc-tree.js", "steps/slot-waits.js",
   "home-migrate.js", "auth/repo-url.js", "ops/load.js", "self-update-env.js", "auth/local-name.js", "release/commit-tag.js", "release/tag-name.js", "code-unit-order.js",
 ];
 
@@ -83,7 +83,7 @@ export interface StartGuard {
   /** An install that is not confirmed yet. "unknown": the record cannot be read (a call that throws counts the same). */
   pending: () => PendingUpdate | "unknown" | undefined;
   /** Puts the previous version back. Never throws. False: it could not. */
-  rollBack: (why: "exit" | "timeout" | "interrupted", p: PendingUpdate) => Promise<boolean>;
+  rollBack: (why: "exit" | "timeout" | "interrupted", p: PendingUpdate, stopped?: () => boolean) => Promise<boolean>;
   /** How long a new version that sends no progress has to confirm it is healthy on a machine that is not loaded (default 180 000). */
   healthMs?: number;
   /** How long a version that reports progress may stay silent (default 90 000). */
@@ -214,7 +214,7 @@ export async function supervise(cliPath: string, args: string[], log: (m: string
     tried.add(keyOf(p));
     let ok = false;
     try {
-      ok = await guard!.rollBack(why, p);
+      ok = await guard!.rollBack(why, p, () => stopping); // a shutdown ends the tries; the next start finishes going back
     } catch {
       // rollBack never throws; the record tells what happened
     }
