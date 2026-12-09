@@ -20,6 +20,7 @@ import { commentsAfter, ghActsAsApp, ghJson, isBot, isOverruleReply, isStatusCom
 import { storeFor, type StoryStore } from "../stories/store.js";
 import { knownIssueState, markIssueCheckFailed, noteIssueState, saveIssueStates } from "../issue-states.js";
 import { failedIndex, failureSummary } from "../failure.js";
+import { envRestart, envSpentSentence, githubReachable, type EnvRestart } from "./env-restart.js";
 import { asksQuestions, countQuestions, firstLine, releaseAtFor, runClosedIssue, LIMIT_RETRY_MS, nextStep, runNextStep, type NextData, type BlockerInfo, type NextKind, type NextStep } from "../next-step.js";
 import { flowRetired } from "../run-gate.js";
 import { LABEL_WORDS } from "../words.js";
@@ -150,6 +151,12 @@ export interface WatcherDeps {
   signInReady?: (run: RunSummary) => boolean;
   /** The error budget of this repository (#1032): when it is spent, reliability work goes first. No answer: the normal order. */
   budget?: (repo: string) => Promise<RepoBudget | undefined>;
+  /** The clock for the restart after a failure of the environment (ms). Default: Date.now. */
+  now?: () => number;
+  /** The waits before the restarts after a failure of the environment (ms). Default: 5, 15 and 45 minutes. */
+  envBackoffMs?: readonly number[];
+  /** Can GitHub be reached? Asked before a restart: when not, the restart waits and no try is used up. Default: a connection to github.com. */
+  reachable?: () => Promise<boolean>;
 }
 
 export interface WatcherStatus {
@@ -1150,7 +1157,10 @@ export class Watcher {
         const label = split ? undefined : labelFor(s, this.L);
         const remove = s.status === "succeeded" ? [...this.allStatus, ...this.cfg.remove_on_done] : this.allStatus;
         await setLabels(label, remove).catch(() => {});
-        if (label === this.L.failed && this.cfg.comment_on_failure) await this.commentFailure(issue, s).catch(() => {});
+        // A run that is restarted by itself after a network failure is not reported yet: the comment comes after the last try.
+        const restarts = label === this.L.failed && ["wait", "due"].includes(this.envPlan(s).kind);
+        if (restarts) this.act(`#${issue} failed because of the environment → it is restarted by itself`);
+        if (label === this.L.failed && this.cfg.comment_on_failure && !restarts) await this.commentFailure(issue, s).catch(() => {});
         const asks = s.status === "stopped" && asksQuestions(s);
         const why = !asks && s.reason && !isTimeLimitStop(s.reason) ? explainError(s.reason) : undefined;
         this.act(finishedLine(issue, s, label, asks ? "asks questions" : why ? `${why.what}: ${why.why}` : undefined));
@@ -1197,7 +1207,15 @@ export class Watcher {
   private async commentFailure(issue: number, s: RunSummary) {
     const next = this.failedHold({ number: issue, title: "" }, s, s.reason).next;
     const body = failureComment(s, next, appBase(this.d.publicUrl?.()));
-    await this.store.comment(issue, body);
+    await this.store.comment(issue, this.envPlan(s).kind === "spent" ? `${body}\n\n${envSpentSentence()}` : body);
+  }
+
+  /** What happens to this failed run after a failure of the environment: none when the setting is off or the run cannot be resumed. */
+  private envPlan(run: RunSummary): EnvRestart {
+    if (!this.cfg.restart_on_environment_failure || flowRetired(run)) return { kind: "none" };
+    const plan = envRestart(run, (this.d.now ?? Date.now)(), this.d.envBackoffMs);
+    if ((plan.kind === "wait" || plan.kind === "due") && (!run.workdir || !existsSync(run.workdir))) return { kind: "none" };
+    return plan;
   }
 
   /** Lock key for a run on this issue: per issue, or per watcher when runs share a branch. */
@@ -1232,12 +1250,12 @@ export class Watcher {
   }
 
   /** Queues the resume. False, and nothing queued, when another process drives the run: it is left to that process. */
-  private resume(issue: number, runId: string, why: string, decision?: { approved: boolean; by: string; note?: string }, labelled = false, first?: { storyAt?: string }, from?: string, asNewRun = false): boolean {
+  private resume(issue: number, runId: string, why: string, decision?: { approved: boolean; by: string; note?: string }, labelled = false, first?: { storyAt?: string }, from?: string, asNewRun = false, envRestartTry = false): boolean {
     if (this.drivenElsewhere(runId)) {
       this.act(`#${issue} run ${runId} is driven by another process → left to it`);
       return false;
     }
-    this.submit(issue, "issue", { kind: "resume", runId, ...(from ? { from } : {}), decision }, first, asNewRun);
+    this.submit(issue, "issue", { kind: "resume", runId, ...(from ? { from } : {}), decision, ...(envRestartTry ? { envRestart: true as const } : {}) }, first, asNewRun);
     this.act(`#${issue} ${why} → resuming run ${runId}${labelled ? ` · label → ${jobLabel(this.d.scheduler.isActive(runId) ? "active" : "queued", this.L)}` : ""}`);
     return true;
   }
@@ -2494,6 +2512,29 @@ export class Watcher {
             track.runId = runId;
             await this.followJob(n, runId, this.L.queued);
           }
+          started++;
+          if (isFirst) firstStarted++;
+        } else if (run && this.envPlan(run).kind === "due") {
+          // The network failed, not the code: the story goes on by itself, after the wait and when GitHub can be reached.
+          const plan = this.envPlan(run) as Extract<EnvRestart, { kind: "due" }>;
+          if (holdForRed(issue, run.runId) || (await holdForDeps(issue, run.runId))) continue;
+          if (paused) { holds.push(this.held("release", issue, { pr: paused })); continue; }
+          if (!budgetLeft) { holds.push(this.held("daily_budget", issue, { runId: run.runId })); continue; }
+          if (!this.budgetLeftFor(run.owner)) { holds.push(this.held("user_limit", issue, { userLimit: "budget", runId: run.runId })); continue; }
+          if (!projectLeft) { holds.push(this.held("project_limit", issue, { runId: run.runId })); continue; }
+          if (overLimit(isFirst)) { holds.push(limited(issue, run.runId)); continue; }
+          alive();
+          // A cause that is still there does not use up a try: the next check asks again.
+          const up = await (this.d.reachable ?? githubReachable)().catch(() => false);
+          alive();
+          if (!up) {
+            this.act(`#${n} restart ${plan.tries + 1} of 3 waits: GitHub cannot be reached yet`);
+            holds.push(this.failedHold(issue, run, run.reason));
+            continue;
+          }
+          await this.store.setLabels(n, this.L.queued, this.allStatus);
+          if (!this.resume(n, run.runId, `the network failed, not the code: restart ${plan.tries + 1} of 3`, undefined, true, first, undefined, false, true)) continue;
+          await this.followJob(n, run.runId, this.L.queued);
           started++;
           if (isFirst) firstStarted++;
         } else {

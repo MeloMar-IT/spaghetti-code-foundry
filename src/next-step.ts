@@ -3,7 +3,7 @@ import { validGithubName } from "./auth/repo-url.js";
 import type { WatcherConfig } from "./config.js";
 import { explainError, isRestartStop, isSignInStop, matchesRule, NO_AI_SIGN_IN, RESTART_STOP_WHAT, SIGN_IN_STEPS } from "./errors.js";
 import { isIssueLimitStop, isProjectBudgetStop, isStoppedCancel, isTimeLimitStop, isUserBudgetStop, type RunSummary } from "./engine/state.js";
-import { classifyFailure, failureSummary, type FailureCause, type FailureSummary } from "./failure.js";
+import { classifyFailure, failureSummary, isEnvironmentFailure, type FailureCause, type FailureSummary } from "./failure.js";
 import { parseWaitsFor } from "./queue/waits-for.js";
 import { statusHelp, statusName } from "./words.js";
 
@@ -242,6 +242,8 @@ export interface NextData {
   limitAgent?: string;
   /** `failed`: why the run did not finish; the factory wording is used for "factory". */
   cause?: FailureCause;
+  /** The network, a tool or the machine failed, not the code. */
+  environment?: boolean;
   /** The record is for a user: no money, no setup, no agent, no command, no raw reason. */
   forUser?: boolean;
   /** `usage_limit`: the AI service could not be reached. */
@@ -742,10 +744,10 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
         // The fixed sentence, for admins and users: no step output, hint or model text.
         why = d.failure!.why.replace(/(?<![.!?])[.!?]+$/, "");
       } else if (factory && d.forUser) {
-        why = "The Foundry failed, not the code";
+        why = d.environment ? "The network failed, not the code" : "The Foundry failed, not the code";
       } else if (factory) {
         const what = clean(d.what) || clean(d.reason);
-        why = `The Foundry failed, not the code${what ? `: ${what}` : ""}`;
+        why = `${d.environment ? "The network failed, not the code" : "The Foundry failed, not the code"}${what ? `: ${what}` : ""}`;
       } else {
         // A baseline stop has its own sentence (the failing tests); a model's sentence follows the step's name.
         // A time-out has its own sentence too: the step that timed out and how long it worked.
@@ -1202,7 +1204,7 @@ export function runNextStep(run: RunSummary, o: RunNextOptions = {}): NextStep {
       const made = splitMade(run);
       const canResume = o.retired || made ? false : o.canResume ?? (run.state ? run.state.next != null : undefined);
       const failure = failureSummary(run, { watched: o.watched, failedLabel: o.failedLabel, canResume, forUser: o.forUser });
-      return make("failed", { ...f, canResume, failure, splitMade: made });
+      return make("failed", { ...f, canResume, failure, splitMade: made, ...(isEnvironmentFailure(run) ? { environment: true } : {}) });
     }
   }
 }
