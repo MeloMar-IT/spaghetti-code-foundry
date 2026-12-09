@@ -1805,6 +1805,13 @@ them with `tools/area-lock`. If another run holds one, the run **steps aside**: 
 frees its slot, and continues when the holding run has stopped working. Documents, Markdown
 files and whole test folders are not locked.
 
+**Network calls of git.** The clone and fetch steps of the flows call `tools/git-retry` instead of
+`git` or `gh` directly. A network error (cut connection, timeout, HTTP 5xx) is tried again up to three
+times, after about 5, 15 and 45 seconds plus up to 5 seconds at random; a rate limit waits a minute;
+anything else (wrong login, missing branch, rejected push) fails at once. The script sets
+`http.lowSpeedLimit` and `http.lowSpeedTime` so git ends a stalled transfer itself; it starts no timer and
+kills no process. After the last try a failed fetch fails the step.
+
 ---
 
 ## 7. Watchers: from GitHub issue to merged code

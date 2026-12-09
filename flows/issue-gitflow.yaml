@@ -328,7 +328,7 @@ steps:
     description: Clone, make sure develop exists, and start (or continue) this issue's feature branch from develop
     run: |-
       loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes; [ -n "$FACTORY_LOCAL_REPO_DIR" ] || { echo "the folder of this local project is not known to the Foundry"; exit 1; } ;; esac
-      if [ -d .git ]; then git reset -q --hard && git clean -qfd && git fetch -q origin; elif [ -n "$FACTORY_LOCAL_REPO_DIR" ]; then git clone -q -- "$FACTORY_LOCAL_REPO_DIR" .; elif [ -n "$FACTORY_REPO_URL" ]; then git clone -q -- "$FACTORY_REPO_URL" .; else gh repo clone "$FACTORY_VAR_GITHUB_REPO" . -- -q; fi
+      if [ -d .git ]; then git reset -q --hard && git clean -qfd; "$FACTORY_TOOLS/git-retry" git fetch -q origin || { echo "could not fetch origin"; exit 1; }; elif [ -n "$FACTORY_LOCAL_REPO_DIR" ]; then git clone -q -- "$FACTORY_LOCAL_REPO_DIR" .; elif [ -n "$FACTORY_REPO_URL" ]; then "$FACTORY_TOOLS/git-retry" git clone -q -- "$FACTORY_REPO_URL" .; else "$FACTORY_TOOLS/git-retry" gh repo clone "$FACTORY_VAR_GITHUB_REPO" . -- -q; fi
       dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"
       if ! git ls-remote --exit-code --heads origin "$dev" >/dev/null 2>&1; then
         # From main — or, when switching over from the rolling pull request, from its unmerged branch.

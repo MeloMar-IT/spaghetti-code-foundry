@@ -42,7 +42,7 @@ steps:
       keep=$(printf '%s\n' "$FACTORY_OUT_PICK" | sed -n 's/^SKILL_NAME: *//p' | head -n 1)
       if ! printf '%s\n' "$keep" | grep -Eq '^[a-z0-9]+(-[a-z0-9]+)*$' || [ "${#keep}" -gt 64 ] || [ ! -d .git ] || [ ! -d "skills/$keep" ]; then keep=""; fi
       if [ -n "$keep" ]; then rm -f .git/scf-draft.tar; tar -cf .git/scf-draft.tar "skills/$keep" || { echo "could not keep the draft"; exit 1; }; fi
-      if [ -d .git ]; then git fetch -q origin || { echo "could not fetch origin"; exit 1; }; elif [ -n "$FACTORY_LOCAL_REPO_DIR" ]; then git clone -q -- "$FACTORY_LOCAL_REPO_DIR" .; elif [ -n "$FACTORY_REPO_URL" ]; then git clone -q -- "$FACTORY_REPO_URL" .; else gh repo clone "$FACTORY_VAR_GITHUB_REPO" . -- -q; fi
+      if [ -d .git ]; then "$FACTORY_TOOLS/git-retry" git fetch -q origin || { echo "could not fetch origin"; exit 1; }; elif [ -n "$FACTORY_LOCAL_REPO_DIR" ]; then git clone -q -- "$FACTORY_LOCAL_REPO_DIR" .; elif [ -n "$FACTORY_REPO_URL" ]; then "$FACTORY_TOOLS/git-retry" git clone -q -- "$FACTORY_REPO_URL" .; else "$FACTORY_TOOLS/git-retry" gh repo clone "$FACTORY_VAR_GITHUB_REPO" . -- -q; fi
       git log --oneline -1
       git checkout -q -f --detach "origin/$FACTORY_VAR_MAIN_BRANCH" || { echo "could not check out $FACTORY_VAR_MAIN_BRANCH"; exit 1; }
       git clean -fdxq
