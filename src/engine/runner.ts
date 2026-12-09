@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, delimiter, join } from "node:path";
 import { endedWithoutResult } from "../errors.js";
+import { noRetryLeftLine, pause, shellRetryAction, shellRetryLine } from "./transient-retry.js";
 import { stepAfterPaths } from "./step-facts.js";
 import { clearRiskyAttempt, hasRiskyEnd, recoverRiskyStep, removeRiskyReport } from "./risky-step.js";
 import { gitflowRefusal, upgradeGitflowSteps } from "./gitflow-upgrade.js";
@@ -952,6 +953,7 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     const logFile = newLogFile(engine, scope.prefix + step.id);
     const meter: ProcessMeter = {};
     let res: StepResult;
+    let ranAndFailed = false;
     if (top && step.type !== "approval") {
       summary.stepStartedAt = startedAt.toISOString();
       engine.save();
@@ -991,6 +993,7 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
         } catch (e) {
           res = { ok: false, output: "", error: (e as Error).message };
         }
+        ranAndFailed = !res.ok; // before the checks: a command that ran fine is never run again for a failed check
         // a step with repo_ops was checked before its requests ran (repo-requests.ts)
         if (!(step.type === "claude" && stepRepoOps(step))) res = applyChecks(step, res);
       }
@@ -1003,6 +1006,8 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     const rec = recordStep(step, scope, engine, res, startedAt, logFile, visit, meter, paths);
     res = { ...res, ok: rec.ok, error: rec.error, held: rec.held, limited: rec.limited };
     lastOutput = res.output;
+    const retryKey = scope.prefix + step.id;
+    const tries = summary.shellRetry?.step === retryKey ? summary.shellRetry.tries : 0;
     if (res.held && top) {
       // Content waits for a person: stop here, keep the hold in run.json, and run this step again on resume.
       summary.heldContent = { step: step.id, sha256: res.held };
@@ -1035,6 +1040,23 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
       setNext(step.id);
       return { outcome: "stopped", reason, next: step.id, lastOutput };
     }
+
+    if (!res.ok) {
+      const again = shellRetryAction({ stepType: step.type, ownFailurePath: step.on_failure !== undefined, error: res.error, output: res.output, accessFailed: engine.accessFailed, envFailed: res.envFailed, ranAndFailed, tries });
+      if (again) {
+        engine.log(shellRetryLine(scope.prefix + step.id, res.error, res.output, again));
+        engine.evidence?.stepRetried(identity, "outage");
+        // saved before the wait: a restart during it resumes this step with the retries already used
+        summary.shellRetry = { step: retryKey, tries: tries + 1 };
+        setNext(step.id);
+        engine.save();
+        if (!(await pause(again.waitMs, engine.signal))) return { outcome: "cancelled", reason: stopReason(`cancelled during step "${step.id}"`), ...here() };
+        if (engine.lost?.()) return lostResult();
+        visits[step.id] = visit - 1; // a try again is not a new visit
+        continue;
+        } else if (tries > 0 && step.type === "shell" && ranAndFailed) engine.log(noRetryLeftLine(scope.prefix + step.id, tries));
+    }
+    if (summary.shellRetry?.step === retryKey) summary.shellRetry = undefined; // no try again is pending for this step
 
     const routed = res.ok ? step.routes?.find((r) => new RegExp(r.if, "m").test(res.output))?.goto : undefined;
     // A story handed over for being too big: only a real split or a real question goes on.
