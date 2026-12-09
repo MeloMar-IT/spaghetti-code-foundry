@@ -1,7 +1,40 @@
 import { createHash } from "node:crypto";
 import { markRefusedLines } from "../stories/refused-lines.js";
 import { isMemorySample, type Finding } from "./findings.js";
+import type { DeadReason } from "./chains.js";
 import type { ShareDay } from "./test-times.js";
+
+/** `#120 → #118 → #7`; a chain of more than 6 issues keeps the first 2 and the last 3. */
+export function chainLine(c: number[]): string {
+  const at = (n: number) => `#${n}`;
+  return (c.length > 6 ? [...c.slice(0, 2).map(at), "…", ...c.slice(-3).map(at)] : c.map(at)).join(" → ");
+}
+
+/** Does the finding explicitly belong to the story's repository? Needs its `repo` or `repos`, and every name present must match (case-insensitive). */
+export function explicitlyOwn(f: { repo?: string; evidence?: { repos?: string[] } }, target: string): boolean {
+  const repos = f.evidence?.repos ?? [];
+  const named = f.repo !== undefined ? [f.repo, ...repos] : repos;
+  return named.length > 0 && named.every((r) => r.toLowerCase() === target.toLowerCase());
+}
+
+const REASON_TEXT: Record<DeadReason, string> = {
+  "no-label": "has no trigger label",
+  "not-planned": "was closed as not planned",
+  parked: "is parked (its run stopped and waits for a person)",
+};
+
+const issueNo = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 1e9;
+
+/** The dead end of a `dead-chain` finding, checked value by value; undefined when the issue or the reason is not usable. */
+function safeDeadEnd(v: unknown): { issue: number; reason: DeadReason; chains: number[][] } | undefined {
+  if (!v || typeof v !== "object") return undefined;
+  const d = v as { issue?: unknown; reason?: unknown; chains?: unknown };
+  const { issue, reason } = d;
+  if (!issueNo(issue) || typeof reason !== "string" || !Object.hasOwn(REASON_TEXT, reason)) return undefined;
+  const chains = (Array.isArray(d.chains) ? d.chains.slice(0, 5) : [])
+    .filter((c): c is number[] => Array.isArray(c) && c.length > 0 && c.every(issueNo) && c.at(-1) === issue);
+  return { issue, reason: reason as DeadReason, chains };
+}
 
 /** The hidden marker in a bug story: a hash of the fingerprint (the fingerprint itself may name things of this install). */
 export const markerHash = (fingerprint: string): string => createHash("sha256").update(fingerprint).digest("hex").slice(0, 16);
@@ -22,6 +55,8 @@ export interface StoryOptions {
   tests?: string[];
   /** Cleaned "file (N s)" lines of the slowest test files; undefined when they could not be cleaned with certainty. */
   slowest?: string[];
+  /** True only when the finding explicitly belongs to the story's own repository: then issue numbers may be printed. Default false. */
+  localIssues?: boolean;
 }
 
 interface Template {
@@ -165,6 +200,15 @@ const TEMPLATES: Record<string, Template> = {
     reproduce: ["Check out the commit named in the evidence.", "Run `npm ci`, then `npm run build`, then `npm test` while the machine is busy: the tests named in the evidence fail.", "Run the test file alone with `npm test -- <file>`: it passes."],
     where: ["The tests named in the evidence, and the code they cover.", "Look for a shared port, a fixed wait, a tight time limit or state shared between tests.", "`src/self-tests.ts` (how a test is found to be load-sensitive)"],
   },
+  "dead-chain": {
+    title: "Stories wait for an issue that will never be built",
+    happened: "Open stories with the trigger label wait, directly or through other issues, for an issue that will never be built: it has no trigger label, it was closed as not planned, or its run is parked. The whole chain stands still.",
+    effect: "The waiting stories never start, and the work behind them stands still until a person acts.",
+    expected: "No story waits for an issue that will never be built: that issue is built, labelled or closed, or the waiting stories no longer depend on it.",
+    reproduce: ["Open the issue that the chains in the evidence wait for.", "Look at its labels and its state.", "Open the waiting stories: their dependencies name that issue."],
+    where: ["the issue the chains wait for, and the dependencies of the waiting stories", "`src/monitor/chains.ts` (`deadChains`)", "`src/monitor/work-detectors.ts` (the `dead-chain` detector)"],
+    criteria: ["No story waits any more for the issue in the evidence, or the detector shows that the issue is not a dead end.", "A test covers the situation."],
+  },
   "detector-failed": {
     title: "A detector of the monitor crashes",
     happened: "A detector of the monitor threw an error, so the problems it looks for are not checked.",
@@ -268,13 +312,19 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
   const slowText = !rawSlow ? ""
     : o.slowest === undefined || !o.slowest.length ? "The slowest test files are left out: they could not be cleaned with certainty."
     : `Slowest test files:\n\n${fenced(o.slowest)}${rawSlow > o.slowest.length ? `\n\n${rawSlow - o.slowest.length} more file${rawSlow - o.slowest.length === 1 ? " is" : "s are"} left out.` : ""}`;
+  const dead = f.detector === "dead-chain" ? safeDeadEnd(ev.deadEnd) : undefined;
+  if (dead && o.localIssues) {
+    evidence.push(`Waits for: #${dead.issue}, which ${REASON_TEXT[dead.reason]}.`);
+    for (const c of dead.chains) evidence.push(`Chain: ${chainLine(c)}`);
+  }
   const evidenceText = [
     evidence.length ? list(evidence) : "No numbers were recorded.",
     slowFile ? testFileEvidence(test) : "",
     memoryText,
     testsText,
     slowText,
-    o.lines === undefined ? "The log lines are left out: they could not be cleaned with certainty." : o.lines.length ? fenced(o.lines) : "",
+    dead && !o.localIssues ? "The issue numbers are left out: the chain is in another repository." : "",
+    dead ? "" : o.lines === undefined ? "The log lines are left out: they could not be cleaned with certainty." : o.lines.length ? fenced(o.lines) : "",
   ].filter(Boolean).join("\n\n");
 
   const since = [

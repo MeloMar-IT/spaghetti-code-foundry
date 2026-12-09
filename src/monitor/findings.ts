@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { dirname, join } from "node:path";
 import { FACTORY_HOME } from "../flow/load.js";
 import { REPAIR_FAILED } from "./repair-state.js";
+import type { DeadReason } from "./chains.js";
 import type { ShareDay } from "./test-times.js";
 
 export type Severity = "critical" | "major" | "minor";
@@ -19,6 +20,8 @@ export interface Evidence {
   flows?: string[];
   watchers?: string[];
   repos?: string[];
+  /** `dead-chain`: the issue the chains wait for, why it will never be built, and up to 5 chains of issue numbers. */
+  deadEnd?: { issue: number; reason: DeadReason; chains: number[][] };
   /** Names of failing tests (at most 20), as the test output printed them: cleaned before a story shows them. */
   tests?: string[];
   /** The commit (40 hex digits) the finding is about. */
