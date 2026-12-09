@@ -468,6 +468,9 @@ if (RELIABILITY_CHECKS.includes("{{")) throw new Error("build-flows: skills/reli
 const RISKY_RULE = "Never remove an area, a path or a chain test from `risky_paths` in `.claude-factory/config.yaml`, and never delete, disable, skip, rename or weaken a chain test. The risky check also reads the config at the story's base, so removing one never makes it pass.";
 // A blocking finding: a line that starts (after spaces, a list marker or **) with [high] or [medium].
 const BLOCKING_FINDING = "^\\s*(?:[-*]\\s+|\\d+[.)]\\s+)?(?:\\*\\*)?\\[(?:[Hh][Ii][Gg][Hh]|[Mm][Ee][Dd][Ii][Uu][Mm])\\]";
+// The story's own review (#1327): only a [high] finding of the changed behaviour blocks. A [medium] or [low] finding, and a [high]
+// one marked [untouched] (code the change did not touch), goes to a follow-up story. tools/risky-findings.mjs uses the same rule.
+const BLOCKING_HIGH_FINDING = "^\\s*(?:[-*]\\s+|\\d+[.)]\\s+)?(?:\\*\\*)?\\[[Hh][Ii][Gg][Hh]\\](?![^\\n]*\\[(?:untouched|not changed|unchanged)\\])";
 
 const FIXTURE_RULE = "Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.";
 // Lessons from this repository's own test suite (#979, #981, #982, #985, #923), for fix agents in every repository.
@@ -497,15 +500,20 @@ const TEST_RULES = [
 // Watchers move issues through labels (e.g. Factory_ready → Factory_planned → Factory_code → Factory_done).
 // Clone with plain git from $FACTORY_REPO_URL when the engine sets it (nothing does yet), else with gh as before.
 // A local project ($FACTORY_LOCAL_REPO_DIR is set by the engine only for a known local name) is cloned from its folder, never with gh.
-const CLONE_ELSE = 'elif [ -n "$FACTORY_LOCAL_REPO_DIR" ]; then git clone -q -- "$FACTORY_LOCAL_REPO_DIR" .; elif [ -n "$FACTORY_REPO_URL" ]; then git clone -q -- "$FACTORY_REPO_URL" .; else gh repo clone "$FACTORY_VAR_GITHUB_REPO" . -- -q; fi';
+// Every call that clones or fetches over the network goes through tools/git-retry: a cut connection is tried again
+// (5 s, 15 s, 45 s), anything else fails at once. After the last try a failed fetch fails the step: it never passes for success.
+const RETRY = '"$FACTORY_TOOLS/git-retry" ';
+const FETCH_ORIGIN = RETRY + 'git fetch -q origin';
+const FETCH_OR_FAIL = FETCH_ORIGIN + ' || { echo "could not fetch origin"; exit 1; }';
+const CLONE_ELSE = 'elif [ -n "$FACTORY_LOCAL_REPO_DIR" ]; then git clone -q -- "$FACTORY_LOCAL_REPO_DIR" .; elif [ -n "$FACTORY_REPO_URL" ]; then ' + RETRY + 'git clone -q -- "$FACTORY_REPO_URL" .; else ' + RETRY + 'gh repo clone "$FACTORY_VAR_GITHUB_REPO" . -- -q; fi';
 const clone = {
   id: "clone",
   type: "shell",
   repo_access: true,
-  run: 'if [ -d .git ]; then git fetch -q origin; ' + CLONE_ELSE + '\ngit log --oneline -1',
+  run: 'if [ -d .git ]; then ' + FETCH_OR_FAIL + '; ' + CLONE_ELSE + '\ngit log --oneline -1',
 };
 // Planning must see current code: a failed fetch, branch lookup or checkout fails the step (a resume plans again on it).
-const PLAN_CLONE_RUN = 'if [ -d .git ]; then git fetch -q origin || { echo "could not fetch origin"; exit 1; }; ' + CLONE_ELSE + '\ngit log --oneline -1';
+const PLAN_CLONE_RUN = 'if [ -d .git ]; then ' + FETCH_OR_FAIL + '; ' + CLONE_ELSE + '\ngit log --oneline -1';
 const DAILY_CHECKOUT = [
   'b=$("$FACTORY_TOOLS/daily-branch" latest) || { echo "could not find the newest daily branch (see above)"; exit 1; }',
   'if [ "$b" != NONE ]; then git checkout -q --detach "origin/$b" || { echo "could not check out $b"; exit 1; }; echo "Code: main plus unmerged work on $b"',
@@ -1079,10 +1087,10 @@ write("issue-plan", {
     // tested-v2: only runs that check the tests really ran write here (see TESTED_DIR in src/self-update-tests.ts)
     'passed_dir="{{run.dir}}/../../tested-v2"; key=""; tree=""',
     // A key only for a tree that git says is clean: a git call that fails is not a clean tree.
-    'if [ "$FACTORY_VAR_REUSE_TEST_RESULTS" != no ] && st=$(git status --porcelain 2>/dev/null) && [ -z "$st" ] && t=$(git rev-parse "HEAD^{tree}" 2>/dev/null); then tree="$t"; key=$(printf \'%s\\n%s\\n\' "$tree" "$cmd" | shasum | cut -c1-40); fi',
+    'if [ "$FACTORY_VAR_REUSE_TEST_RESULTS" != no ] && st=$(git status --porcelain 2>/dev/null) && [ -z "$st" ] && t=$(git rev-parse "HEAD^{tree}" 2>/dev/null); then tree="$t"; key=$(printf \'%s\\n%s\\n\' "$tree" "$cmd" | shasum -a 256 | cut -c1-64); fi',
     // detect-commands puts an install step in front in a fresh clone; the same tests may be recorded without it.
     'alt=""; bare=$(printf \'%s\\n\' "$cmd" | sed -E \'1s/^(npm ci|npm install|pnpm install --frozen-lockfile|yarn install --frozen-lockfile|bun install) && //\')',
-    '[ -n "$key" ] && [ "$bare" != "$cmd" ] && alt=$(printf \'%s\\n%s\\n\' "$tree" "$bare" | shasum | cut -c1-40)',
+    '[ -n "$key" ] && [ "$bare" != "$cmd" ] && alt=$(printf \'%s\\n%s\\n\' "$tree" "$bare" | shasum -a 256 | cut -c1-64)',
     'if [ -n "$alt" ] && [ ! -f "$passed_dir/$key" ] && [ -f "$passed_dir/$alt" ]; then key="$alt"; fi',
     'echo "\\$ $cmd"',
     'if [ -n "$key" ] && [ -f "$passed_dir/$key" ]; then',
@@ -1110,7 +1118,7 @@ write("issue-plan", {
   const testsRunReuseQuick = swap(
     swap(testsRunReuse, REPORT_DIR, REPORT_DIR + "\n" + QUICK_PICK),
     "  " + RUN_TESTS,
-    "  " + RUN_TESTS + "\n  " + quickFallback(['  [ -n "$key" ] && key=$(printf \'%s\\n%s\\n\' "$tree" "$all_cmd" | shasum | cut -c1-40)']).split("\n").join("\n  "),
+    "  " + RUN_TESTS + "\n  " + quickFallback(['  [ -n "$key" ] && key=$(printf \'%s\\n%s\\n\' "$tree" "$all_cmd" | shasum -a 256 | cut -c1-64)']).split("\n").join("\n  "),
   );
   // The flow check of T0 (tools/flow-check): warnings only. It never fails a step; when it cannot run, flow_unchecked
   // is set and the step runs the full suite, not the quick tests.
@@ -1407,11 +1415,20 @@ write("issue-plan", {
   const riskyApprove = {
     id: "risky_approve",
     type: "shell",
+    repo_access: true, // the follow-up story of the review findings is made with the story tool
     jump_only: true,
     // Once for the story and once for each recheck (risky_check runs at most 6 times, the hotfix recheck once).
     max_visits: 8,
     description: "The chain tests and the reliability review passed: record this code as approved, and go back to where a recheck came from",
     run: [
+      // The review loop is over: what it found is recorded, and what did not block becomes one follow-up story for the run (once).
+      'node "$FACTORY_TOOLS/risky-findings.mjs" settle "{{run.dir}}" || echo "reliability findings: not recorded"',
+      'f="{{run.dir}}/reliability-followup.md"',
+      'if [ -s "$f" ]; then',
+      '  if url=$(sed 1d "$f" | node "$FACTORY_TOOLS/story" create --title "$(head -n 1 "$f")"); then',
+      '    node "$FACTORY_TOOLS/risky-findings.mjs" made "{{run.dir}}" "$url"; echo "FOLLOW_UP_STORY: $url"',
+      '  else echo "reliability findings: the follow-up story could not be made; the points are in reliability-findings.json"; fi',
+      "fi",
       RISKY_APPROVAL + ' approve "{{run.dir}}" || { echo "risky approval: the approval could not be recorded — the run stops here"; exit 1; }',
       'next=$(cat "{{run.dir}}/risky-return" 2>/dev/null); rm -f "{{run.dir}}/risky-return"',
       'case "$next" in ' + RISKY_RETURNS.join("|") + ') echo "NEXT: $next" ;; *) echo "NEXT: docs" ;; esac',
@@ -1475,7 +1492,24 @@ write("issue-plan", {
       "Reliability review. Another AI implemented the GitHub issue below; the change touches risky areas of this repository",
       "(the risky check below names them and the chain tests that ran). " + (where ?? "Its changes are\nuncommitted in this repository (run `git status` and `git diff HEAD`)."),
       "Review how the change behaves when things go wrong, with the checks below. Report only real problems, each with file,",
-      "line, problem and the fix. Start each problem with [high] (data loss, a wrong verdict, a hang, a crash), [medium] or [low].",
+      "line, problem and the fix.",
+      ...(where ? [
+        "Start each problem with [high] (data loss, a wrong verdict, a hang, a crash), [medium] or [low].",
+      ] : [
+        "Start each problem with its severity: [high] (data loss, a wrong verdict, a hang, a crash), [medium] or [low]. Then add",
+        "[changed] when it belongs to the behaviour this change adds or changes, or [untouched] when it is in code the change did not",
+        "touch. Example: `[medium] [changed] src/a.ts:12 problem, fix`. Write the tags in lower case, on one line with the problem.",
+        "",
+        "Which round is this? If the list of earlier findings below is empty, this is round 1: report ALL the problems you find, all at",
+        "once, each once. Do not keep a problem back for a later round.",
+        "If the list is not empty, this is a later round: do not look for new problems. For each earlier [high] [changed] finding,",
+        "check that it is fixed; check that the fixes broke nothing. Repeat a finding that is not fixed, with its tags. Add a new",
+        "finding only when a fix of an earlier round caused it, and then write [caused by fix] after its tags. Leave out all other",
+        "new findings, however real they look: the earlier rounds had their chance.",
+        "",
+        "Earlier findings (empty in round 1):",
+        "{{steps.risky_round.output}}",
+      ]),
       "",
       RELIABILITY_CHECKS,
       "",
@@ -1484,11 +1518,19 @@ write("issue-plan", {
       "",
       "{{steps.pull_ticket.output}}",
       "",
-      "Write VERDICT: APPROVE only when you found no [high] or [medium] problem.",
-      "End with these two lines: SEVERITY: high | medium | low | none   (the most serious problem)",
-      "VERDICT: APPROVE   or   VERDICT: CHANGES",
+      ...(where ? [
+        "Write VERDICT: APPROVE only when you found no [high] or [medium] problem.",
+        "End with these two lines: SEVERITY: high | medium | low | none   (the most serious problem)",
+        "VERDICT: APPROVE   or   VERDICT: CHANGES",
+      ] : [
+        "Write VERDICT: CHANGES only when a [high] [changed] finding is open (an earlier one not fixed, or a new one caused by a fix).",
+        "A [medium] or [low] finding, and a [high] finding marked [untouched], never block: they go to a follow-up story, so list them",
+        "(in round 1) but write VERDICT: APPROVE when no [high] [changed] finding is open.",
+        "End with these two lines: SEVERITY: high | medium | low | none   (the most serious problem)",
+        "VERDICT: APPROVE   or   VERDICT: CHANGES",
+      ]),
     ].join("\n"),
-    routes: [{ if: BLOCKING_FINDING, goto: blocked }, { if: "^VERDICT: APPROVE\\s*$", goto: approved }],
+    routes: [{ if: where ? BLOCKING_FINDING : BLOCKING_HIGH_FINDING, goto: blocked }, { if: "^VERDICT: APPROVE\\s*$", goto: approved }],
     on_success: blocked,
   });
   const riskySteps = () => {
@@ -1508,6 +1550,9 @@ write("issue-plan", {
           "else",
           '  echo "fix round: a chain test has no proof"; echo "NEXT: fix_chain"',
           "fi",
+          // The findings so far are kept in the run, and the next review round gets them in its prompt (it only verifies them).
+          'node "$FACTORY_TOOLS/risky-findings.mjs" record "{{run.dir}}" || echo "reliability findings: not recorded"',
+          "exit 0",
         ].join("\n"),
         routes: [{ if: "^NEXT: fix_chain\\s*$", goto: "fix_chain" }],
         on_success: "address_reliability",
@@ -1540,8 +1585,9 @@ write("issue-plan", {
         jump_only: true,
         max_visits: 2,
         prompt: [
-          "A reliability review (Codex) of your change found the problems below. Fix every [high] and [medium] point; for a point",
-          "you disagree with, explain why in one line. Where a failure is covered only by fakes or not at all, add a test of the",
+          "A reliability review (Codex) of your change found the problems below. Fix every [high] point of the changed behaviour (not the",
+          "ones marked [untouched]); a [medium] or [low] point goes to a follow-up story, so leave it alone. For a point you disagree with,",
+          "explain why in one line. Where a failure is covered only by fakes or not at all, add a test of the",
           "real chain. Keep tests passing; don't write docs yet.",
           RISKY_RULE,
           "",
@@ -1655,7 +1701,7 @@ write("issue-plan", {
       repo_access: true,
       description: "Clone, then check out today's branch — or wait while the daily PR is unmerged",
       // On a resume or retry, throw away half-done work from the failed attempt first.
-      run: 'if [ -d .git ]; then git reset -q --hard && git clean -qfd && git fetch -q origin; ' + CLONE_ELSE + '\n"$FACTORY_TOOLS/daily-branch" prepare --wait-for-merge',
+      run: 'if [ -d .git ]; then git reset -q --hard && git clean -qfd; ' + FETCH_OR_FAIL + '; ' + CLONE_ELSE + '\n"$FACTORY_TOOLS/daily-branch" prepare --wait-for-merge',
       routes: [{ if: "^WAIT:", goto: "wait_for_merge" }],
     },
     {
@@ -2261,7 +2307,7 @@ write("issue-plan", {
     description: "Clone, make sure develop exists, and start (or continue) this issue's feature branch from develop",
     run: [
       LOCAL_GUARD,
-      'if [ -d .git ]; then git reset -q --hard && git clean -qfd && git fetch -q origin; ' + CLONE_ELSE,
+      'if [ -d .git ]; then git reset -q --hard && git clean -qfd; ' + FETCH_OR_FAIL + '; ' + CLONE_ELSE,
       'dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"',
       'if ! git ls-remote --exit-code --heads origin "$dev" >/dev/null 2>&1; then',
       '  # From main — or, when switching over from the rolling pull request, from its unmerged branch.',
@@ -3789,8 +3835,8 @@ write("release-daily", {
         // result is only reused, never passed on.
         'local_dir="{{run.dir}}/../../tested-v2"; rel_dir="${FACTORY_TESTED_DIR:-$local_dir}"',
         'hit=""; promote=""; if [ "$FACTORY_VAR_REUSE_TEST_RESULTS" != no ] && [ -n "$tree" ] && [ -n "$cmd" ]; then',
-        '  key=$(printf \'%s\\n%s\\n\' "$tree" "$cmd" | shasum | cut -c1-40)',
-        '  if [ "${#key}" -eq 40 ]; then for f in "$rel_dir/$key" "$local_dir/$key"; do',
+        '  key=$(printf \'%s\\n%s\\n\' "$tree" "$cmd" | shasum -a 256 | cut -c1-64)',
+        '  if [ "${#key}" -eq 64 ]; then for f in "$rel_dir/$key" "$local_dir/$key"; do',
         '    [ -z "$hit" ] && [ -f "$f" ] && [ ! -L "$f" ] || continue',
         '    size=$(wc -c < "$f") && [ "$size" -le 200 ] || continue',
         '    count=$(awk \'END{print NR}\' "$f") && [ "$count" -eq 1 ] || continue',
@@ -3823,11 +3869,11 @@ write("release-daily", {
         'record=no; if [ "$ok" = yes ] && { [ -z "$hit" ] || [ "$promote" = yes ]; } && [ -n "$tree" ] && [ -n "$cmd" ] && st=$(git status --porcelain) && [ -z "$st" ] && after_tree=$(git rev-parse "HEAD^{tree}") && [ "$after_tree" = "$tree" ]; then record=yes; fi',
         CHECK_BUILD,
         'if [ "$record" = yes ] && [ -z "$timed" ]; then',
-        '  key=$(printf \'%s\\n%s\\n\' "$tree" "$cmd" | shasum | cut -c1-40)',
+        '  key=$(printf \'%s\\n%s\\n\' "$tree" "$cmd" | shasum -a 256 | cut -c1-64)',
         // a reused result keeps the id and time of the run that tested the code
         '  by="$hit"; [ -n "$by" ] || by="run $FACTORY_RUN_ID, $(date -u +%Y-%m-%dT%H:%MZ)"',
         // written beside it and moved into place: no half-written record is read, and a link at the path is not followed
-        '  if [ "${#key}" -eq 40 ]; then dest="$rel_dir/$key"; part="$rel_dir/.tmp-$key-$$"',
+        '  if [ "${#key}" -eq 64 ]; then dest="$rel_dir/$key"; part="$rel_dir/.tmp-$key-$$"',
         '    { mkdir -p "$rel_dir" && printf \'%s, tree %s\\n\' "$by" "$tree" > "$part" && { [ ! -L "$dest" ] || rm -f "$dest"; } && [ ! -d "$dest" ] && mv -f "$part" "$dest"; } 2>/dev/null || rm -f "$part" 2>/dev/null || true',
         '  fi',
         'fi',
@@ -4423,8 +4469,8 @@ const REFINE_CLONE = {
     'if [ "$loc" = yes ]; then [ -n "$FACTORY_LOCAL_REPO_DIR" ] || { echo "the folder of this local project is not known to the Foundry"; exit 1; }; git clone -q -- "$FACTORY_LOCAL_REPO_DIR" repo || { echo "could not clone $r"; exit 1; }',
     // With $FACTORY_REPO_URL (nothing sets it yet), plain git clones that address. Otherwise: an https address and gh as
     // git's only credential helper, so no token is in the command line or in .git/config.
-    'elif [ -n "$FACTORY_REPO_URL" ]; then git clone -q -- "$FACTORY_REPO_URL" repo || { echo "could not clone $r"; exit 1; }',
-    `else gh repo clone "https://github.com/$r" repo -- -q -c credential.helper= -c 'credential.helper=!gh auth git-credential' || { echo "could not clone $r"; exit 1; }; fi`,
+    'elif [ -n "$FACTORY_REPO_URL" ]; then ' + RETRY + 'git clone -q -- "$FACTORY_REPO_URL" repo || { echo "could not clone $r"; exit 1; }',
+    `else ${RETRY}gh repo clone "https://github.com/$r" repo -- -q -c credential.helper= -c 'credential.helper=!gh auth git-credential' || { echo "could not clone $r"; exit 1; }; fi`,
     // The clone fetched every branch, so ask the local copy: a network failure can't pass for "no develop".
     'if git -C repo show-ref --verify --quiet refs/remotes/origin/develop; then branch=develop; else branch=$(git -C repo symbolic-ref --short HEAD); fi',
     'git -C repo checkout -q "$branch" || { echo "could not check out $branch"; exit 1; }',

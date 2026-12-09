@@ -5,7 +5,7 @@ import { basename, delimiter, dirname, isAbsolute, join, sep } from "node:path";
 import type { Config } from "../config.js";
 import { CONTEXT_ATTEMPT_FILE, CONTEXT_BUNDLE_FILE, CONTEXT_SOURCES_DIR } from "../context/version.js";
 import { EVIDENCE_DIFF_FILE, EVIDENCE_EVENTS_FILE, EVIDENCE_INCOMPLETE_FILE, EVIDENCE_MANIFEST_FILE } from "../evidence/version.js";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../flow/load.js";
 import { checkOutbound, evaluationLimits, READ_DENY_REFUSED } from "./eval-limits.js";
 import { toolDependencyDirs, TOOLS_DIR as TOOLS } from "./guards.js";
 import { heldWorkspace, userAccount } from "./isolation.js";
@@ -295,7 +295,7 @@ function onPath(name: string, path = process.env.PATH ?? ""): string | undefined
 
 /** The profile paths of one step of a run (see the notes in `sandboxProfile`). */
 export function stepSandboxPaths(o: { runDir: string; learnings: string; ghDir?: string; claudeBin?: string; codexBin?: string; userRead?: string[]; agentBin?: string; workspaceReadOnly?: boolean; requestsDir?: string; pushLogDir?: string; runsDir?: string; lockDir?: string; network?: SandboxPaths["network"]; shared?: string[]; readOnly?: string[]; slots?: SandboxPaths["slots"] }): SandboxPaths {
-  const data = process.env.FACTORY_HOME ?? FACTORY_HOME;
+  const data = process.env.FACTORY_HOME ?? factoryHome();
   const programs = [process.execPath, onPath("git"), o.claudeBin ? (isAbsolute(o.claudeBin) ? o.claudeBin : onPath(o.claudeBin)) : onPath("claude"), o.codexBin ? (isAbsolute(o.codexBin) ? o.codexBin : onPath(o.codexBin)) : onPath("codex")];
   const limit = evaluationLimits();
   return {
@@ -368,7 +368,7 @@ export function readPlainFile(path: string, maxBytes = 1_000_000): string {
 
 /** The cache folder of a workspace and the variables that point package tools at it (#785). The folder is made on an open handle, so a planted link is replaced. */
 export function workspaceCacheEnv(ws: string, env: Record<string, string | undefined> = {}): { dir: string; env: Record<string, string> } {
-  const home = workspaceFolderIn(process.env.FACTORY_HOME ?? FACTORY_HOME, ws);
+  const home = workspaceFolderIn(process.env.FACTORY_HOME ?? factoryHome(), ws);
   mkdirSync(home, { recursive: true });
   const dir = join(home, "cache");
   ownDir(dir);
@@ -389,7 +389,7 @@ export function workspaceCacheEnv(ws: string, env: Record<string, string | undef
 
 /** The folder with the Java stand-in of a team's run: the server makes it, the step only reads it (#785). */
 export function workspaceJavaDir(ws: string): string {
-  const home = workspaceFolderIn(process.env.FACTORY_HOME ?? FACTORY_HOME, ws);
+  const home = workspaceFolderIn(process.env.FACTORY_HOME ?? factoryHome(), ws);
   mkdirSync(home, { recursive: true });
   const dir = join(home, "agent-java");
   ownDir(dir);
@@ -401,7 +401,7 @@ export function workspaceJavaDir(ws: string): string {
  * workspace's own slot folder is made here. `link` is the `test-slots` link in the workspace folder that flows and the gate follow.
  */
 export function workspaceSlotsDir(runsDir: string | undefined, ws: string): { root: string; workspace: string; link: string } {
-  const data = runsDir ? dirname(runsDir) : (process.env.FACTORY_HOME ?? FACTORY_HOME);
+  const data = runsDir ? dirname(runsDir) : (process.env.FACTORY_HOME ?? factoryHome());
   const rd = runsDir ?? join(data, "runs");
   mkdirSync(join(data, "test-slots", "workspaces", ws), { recursive: true });
   mkdirSync(join(data, "test-slots", "large"), { recursive: true });

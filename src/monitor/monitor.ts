@@ -1,11 +1,12 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { isRefinementRun } from "../auth/run-owner.js";
+import type { DiskInput } from "../disk.js";
 import type { MonitorConfig, WatcherConfig } from "../config.js";
 import { pidAlive, runFile, type RunBrief, type RunSummary } from "../engine/state.js";
 import { errorLine, GITHUB_LIMIT_RE } from "../errors.js";
 import { buildHistory, type DurationHistory } from "../estimate.js";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../flow/load.js";
 import type { RateReading } from "../github.js";
 import { parseInterval, type TrackedIssue, type WatcherStatus } from "../queue/watcher.js";
 import type { Scheduler } from "../queue/scheduler.js";
@@ -70,6 +71,8 @@ export interface MonitorDeps {
   /** The saved memory growth, and marking it as taken over by the bug stories. */
   memory?: () => MemoryRecord | undefined;
   memoryHanded?: (at: string, now: Date) => void;
+  /** The free space of the data folder's disk; with sizes while it is under `percent` (see diskWatch in disk.ts). Without it, no disk is judged. */
+  disk?: (percent: number) => Promise<DiskInput | undefined>;
   /** The times of the Foundry's own test runs and its load-sensitive tests (default: read from the data folder). */
   selfTests?: () => SelfTests;
   /** The guard rails: without it there is no circuit breaker and no counting of failed fixes. `beforeOpen` is for tests. */
@@ -139,7 +142,7 @@ export function memoryTakenOver(f: Pick<Finding, "due" | "needsYou" | "report">,
 }
 
 /** Where the lock tool keeps its locks (a folder per repository). */
-export const areaLockDir = (): string => process.env.SCF_LOCK_DIR || process.env.FACTORY_LOCK_DIR || join(process.env.FACTORY_HOME ?? FACTORY_HOME, "locks");
+export const areaLockDir = (): string => process.env.SCF_LOCK_DIR || process.env.FACTORY_LOCK_DIR || join(process.env.FACTORY_HOME ?? factoryHome(), "locks");
 
 export interface LockFile { key: string; repo: string; runId: string; runDir: string; areas: string[]; at: string }
 
@@ -362,6 +365,7 @@ export class Monitor {
     );
     const sloIn = await this.slo.build(seen.runs, new Map(briefs.map((b) => [b.runDir, b.updatedAt])), start, config);
     const memory = (this.d.memory ?? loadMemoryRecord)();
+    const disk = await this.d.disk?.(config.disk_low.percent).catch(() => undefined);
     const update = (this.d.selfUpdate ?? loadUpdateState)();
     // The occurrences the repair state could not take are counted now, from the log; then the state is read.
     reconcileRepairs(repairStateFile(), repairsSince(start.getTime() - REPAIR_WINDOW_MS));
@@ -373,7 +377,7 @@ export class Monitor {
       queue: noStories(queue), liveQueue: queue, monitorId: this.cfg.id,
       ...(this.wokeAt ? { wokeAt: this.wokeAt } : {}),
       active: seen.active, areaLocks: this.areaLocks(start, activeIds, seen.locks), unlisted: this.waitingUnlisted(start, briefs, seen.watchers, stories), issueLists: this.issueLists(briefs, seen.watchers, stories), lastStart: this.d.scheduler.lastStart?.(), restart: this.d.restart?.(), history,
-      update, memory, repairs: readRepairSubjects(), measures: sloIn.measures, evidence: sloIn.evidence, testTimes, selfTests: (this.d.selfTests ?? loadSelfTests)(),
+      update, memory, disk, repairs: readRepairSubjects(), measures: sloIn.measures, evidence: sloIn.evidence, testTimes, selfTests: (this.d.selfTests ?? loadSelfTests)(),
       testRuns: testRunsOf(briefs.filter((b) => !isStoryRun(b, stories))),
       ciWatch: this.d.ciWatch?.(),
       botPrs: this.d.botPrs?.(),

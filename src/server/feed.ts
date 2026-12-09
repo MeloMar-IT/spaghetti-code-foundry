@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "n
 import { dirname, join } from "node:path";
 import { findOwnedProject, getRepo, listAllRepos } from "../auth/repos.js";
 import type { User } from "../auth/users.js";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../home.js";
 import {
   diffFeed, emptyFeed, feedAnswer, FeedQueryError, parseFeed, parseFeedQuery, pruneFeed,
   type FeedAnswer, type FeedEntry, type FeedKind, type FeedReader, type FeedState,
@@ -116,7 +116,7 @@ export function readerOf(user: User): FeedReader {
   return reader;
 }
 
-const feedFile = () => join(process.env.FACTORY_HOME ?? FACTORY_HOME, "feed.json");
+const feedFile = () => join(process.env.FACTORY_HOME ?? factoryHome(), "feed.json");
 
 interface Waiter {
   wake: () => void;

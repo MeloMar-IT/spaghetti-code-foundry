@@ -14,7 +14,7 @@ import { looksLikeGithubRepo, runTarget } from "./run-target.js";
 import { listBlocks } from "./flow/blocks.js";
 import { checkFlow } from "./flow/check.js";
 import { pinBuiltinSkillsAtStart } from "./skills/registry.js";
-import { FACTORY_HOME, listFlows, loadFlow, parseFlow, resolveFlowPath } from "./flow/load.js";
+import { factoryHome, listFlows, loadFlow, parseFlow, resolveFlowPath } from "./flow/load.js";
 import { startServer, type ApiContext } from "./server/server.js";
 import { warmUpFromEnv } from "./server/warm-up.js";
 import { startProgress } from "./start-progress.js";
@@ -177,14 +177,14 @@ Run options:
   -r, --repo <dir|owner/name>  Target repository (default: current directory); owner/name for flows that clone it themselves (release-build)
       --ref <branch|sha>   Sets the variable ref (release-build: what to build; default main)
   -v, --var key=value      Override a flow variable (repeatable)
-      --runs-dir <dir>     Where run logs/worktrees go (default: ${join(FACTORY_HOME, "runs")})
+      --runs-dir <dir>     Where run logs/worktrees go (default: ${join(factoryHome(), "runs")})
       --local-test         A local test: skips promotion.enforce; governance still applies to a connected repository; never counts as a promoted delivery
 
 Models: a step's model can be a spec like sonnet, codex, codex:gpt-5, ollama:qwen3-coder or
 codex:ollama:gpt-oss:20b (Claude Code or Codex CLI, on Anthropic, OpenAI or a local model).
 Routing rules and fallbacks live in config.yaml (router:) — or the Models page of the UI.
 
-Flows are looked up in <repo>/.claude-factory/flows, ${join(FACTORY_HOME, "flows")}, then built-ins.
+Flows are looked up in <repo>/.claude-factory/flows, ${join(factoryHome(), "flows")}, then built-ins.
 `;
 
 function parseVars(pairs: string[] = []): Record<string, string> {
@@ -372,7 +372,7 @@ async function main(argv: string[]): Promise<number> {
   // `scf components` only reads; `components record` writes only promotions/versions.json, through withAuthLock (claimHomeWrite).
   // `scf promote` only reads; with `--report` it writes only promotions/records.json, the same way.
   // `scf delivery verify` and `public-key` only read: no migration, no config load before the command, no path in a message.
-  // `scf data inventory` only reads: FACTORY_HOME already names the explicit, new or legacy folder without moving it.
+  // `scf data inventory` only reads: factoryHome() already names the explicit, new or legacy folder without moving it.
   // `scf data import` writes a folder next to the data folder and switches to it itself (a move first would make an empty install hold data).
   // `scf data export` only reads too; the selection file it may save goes through claimHomeWrite, and --out is written outside the data folder.
   if (cmd !== "components" && cmd !== "promote" && cmd !== "delivery" && (cmd !== "doctor" || arg === "keychain") && !(cmd === "data" && (arg === "inventory" || arg === "export" || arg === "import")) && !(cmd === "skills" && (arg === "review" || arg === "sources" || arg === "profiles" || arg === "selections" || arg === "scan" || arg === "assess" || arg === "compare" || arg === "overlap" || arg === "evaluate" || arg === "promote" || arg === "score" || arg === "effect" || arg === "gate" || arg === "release" || arg === "releases" || arg === "connectors"))) {
@@ -387,7 +387,7 @@ async function main(argv: string[]): Promise<number> {
   }
 
   // A retired install (#1044) starts no run and watches nothing; its helpers say so and end.
-  const retired = retiredCommand(FACTORY_HOME, cmd, arg);
+  const retired = retiredCommand(factoryHome(), cmd, arg);
   if (retired && "refuse" in retired) throw new Error(retired.refuse);
   if (retired) {
     process.stdout.write(`${retired.skip}\n`);
@@ -402,7 +402,7 @@ async function main(argv: string[]): Promise<number> {
         const { importCommand } = await import("./data/import-cli.js");
         const { terminalIo } = await import("./auth/cli.js");
         return withSignal((signal) => importCommand({
-          bundle, home: FACTORY_HOME, dryRun: values["dry-run"], replace: values.replace, json: values.json,
+          bundle, home: factoryHome(), dryRun: values["dry-run"], replace: values.replace, json: values.json,
           map: values.map, passphraseStdin: values["passphrase-stdin"], io: terminalIo(), signal,
         }));
       }
@@ -416,15 +416,15 @@ async function main(argv: string[]): Promise<number> {
           if (!values.wait.trim() || !(waitMinutes >= 0 && waitMinutes <= 1440)) throw new Error("--wait must be minutes from 0 to 1440");
         }
         const options = {
-          home: FACTORY_HOME, json: values.json, selection: values.selection, save: values.save, out: values.out, waitMinutes,
+          home: factoryHome(), json: values.json, selection: values.selection, save: values.save, out: values.out, waitMinutes,
           encrypt: values.encrypt, passphraseStdin: values["passphrase-stdin"],
-          runsDir: resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs")), io: terminalIo(),
+          runsDir: resolve(values["runs-dir"] ?? join(factoryHome(), "runs")), io: terminalIo(),
         };
         // only with --out: without it nothing is held or written
         return values.out === undefined ? exportCommand(options) : withSignal((signal) => exportCommand({ ...options, signal }));
       }
       const { dataCommand } = await import("./data/inventory.js");
-      return dataCommand(positionals.slice(1), { json: values.json, home: FACTORY_HOME }, (line) => void process.stdout.write(line + "\n"));
+      return dataCommand(positionals.slice(1), { json: values.json, home: factoryHome() }, (line) => void process.stdout.write(line + "\n"));
     }
 
     case "run": {
@@ -441,7 +441,7 @@ async function main(argv: string[]): Promise<number> {
         const summary = await runFlow(flow, {
           task: task?.trim() ?? "",
           repo: target.repo,
-          runsDir: resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs")),
+          runsDir: resolve(values["runs-dir"] ?? join(factoryHome(), "runs")),
           vars: target.vars,
           source: "cli",
           signal,
@@ -449,7 +449,7 @@ async function main(argv: string[]): Promise<number> {
           ...(values["local-test"] ? { localTest: true } : {}),
           log: (m) => process.stdout.write(m + "\n"),
         });
-        await reportDockerApi({ run: summary, runsDir: resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs")), config: () => loadConfig(), log: (m) => process.stdout.write(m + "\n") });
+        await reportDockerApi({ run: summary, runsDir: resolve(values["runs-dir"] ?? join(factoryHome(), "runs")), config: () => loadConfig(), log: (m) => process.stdout.write(m + "\n") });
         return report(summary);
       });
     }
@@ -458,7 +458,7 @@ async function main(argv: string[]): Promise<number> {
     case "approve":
     case "reject": {
       if (!arg) throw new Error(`usage: scf ${cmd} <run-id>`);
-      const runsDir = resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs"));
+      const runsDir = resolve(values["runs-dir"] ?? join(factoryHome(), "runs"));
       if (!values.force) {
         // A missing run is reported by resumeRun.
         const run = loadRun(runsDir, arg);
@@ -546,7 +546,7 @@ async function main(argv: string[]): Promise<number> {
 
     case "new": {
       if (!arg || !/^[\w-]+$/.test(arg)) throw new Error("usage: scf new <name> (letters, digits, _ or -)");
-      const dir = values.global ? join(FACTORY_HOME, "flows") : join(repo, ".claude-factory", "flows");
+      const dir = values.global ? join(factoryHome(), "flows") : join(repo, ".claude-factory", "flows");
       const dest = join(dir, `${arg}.yaml`);
       if (existsSync(dest)) throw new Error(`${dest} already exists`);
       const template = values.from ? readFileSync(resolveFlowPath(values.from, repo), "utf8") : NEW_FLOW_TEMPLATE;
@@ -557,7 +557,7 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case "watch": {
-      if (isImportPaused(FACTORY_HOME)) throw new Error("this install was imported and is not confirmed yet: start the server and run `scf admin import-confirm`");
+      if (isImportPaused(factoryHome())) throw new Error("this install was imported and is not confirmed yet: start the server and run `scf admin import-confirm`");
       if (values.source === "monitor") throw new Error("the monitor only runs inside the server (it runs there by default; monitor.enabled turns it off)");
       const vars = parseVars(values.var);
       const { github_repo, ...rest } = vars;
@@ -576,9 +576,9 @@ async function main(argv: string[]): Promise<number> {
       const log = (m: string) => process.stdout.write(m + "\n");
       const config = loadConfig();
       configureTelemetry(config, { log });
-      const runsDir = resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs"));
+      const runsDir = resolve(values["runs-dir"] ?? join(factoryHome(), "runs"));
       const scheduler = new Scheduler({ runsDir, config: () => config });
-      const statusComments = new StatusComments(cfg.github_repo, (m) => log(`[${cfg.id}] ${m}`), { publicUrl: () => config.server.public_url, installId: () => ensureInstall(FACTORY_HOME)?.id });
+      const statusComments = new StatusComments(cfg.github_repo, (m) => log(`[${cfg.id}] ${m}`), { publicUrl: () => config.server.public_url, installId: () => ensureInstall(factoryHome())?.id });
       const watcher = new Watcher(cfg, { scheduler, runsDir, repo, dailyBudget: () => config.daily_budget_usd, publicUrl: () => config.server.public_url, log, statusComments });
       if (values.once) {
         await watcher.tick();
@@ -651,7 +651,7 @@ async function main(argv: string[]): Promise<number> {
         // a warm-up start listens next to the running server until `go` gives it the normal port
         port: warmUp?.port ?? port,
         dev: values.dev === true,
-        runsDir: resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs")),
+        runsDir: resolve(values["runs-dir"] ?? join(factoryHome(), "runs")),
         log,
         // the start of a new version is confirmed first: the heavy start-up work waits, so a busy start is not rolled back
         afterListen: (url) => server.then((ctx) => confirm(ctx, url)).then(confirmDone),
@@ -673,7 +673,7 @@ async function main(argv: string[]): Promise<number> {
       serverStarted(ctx);
       ctx.supervisor = supervisorView(supervisor, installedSupervisor);
       const n = ctx.config().watchers.filter((w) => w.enabled).length;
-      process.stdout.write(`Spaghetti Code Foundry → ${url}\n  repo: ${repo}\n  data: ${FACTORY_HOME}\n  watchers: ${n}\n${values.dev ? `  gallery: ${url}/gallery/\n` : ""}  Ctrl+C to stop\n`);
+      process.stdout.write(`Spaghetti Code Foundry → ${url}\n  repo: ${repo}\n  data: ${factoryHome()}\n  watchers: ${n}\n${values.dev ? `  gallery: ${url}/gallery/\n` : ""}  Ctrl+C to stop\n`);
       const { adminHint } = await import("./auth/cli.js");
       const hint = adminHint();
       if (hint) process.stdout.write(`  ${hint}\n`);
@@ -824,7 +824,7 @@ async function main(argv: string[]): Promise<number> {
       };
       if (arg === "safety") {
         // Offline suites with fake programs; ends with 1 when a case fails or a suite cannot run.
-        const r = await runSafetyEvals({ runsDir: resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs")), config: loadConfig(), ...bins, log: (m) => process.stdout.write(m + "\n") });
+        const r = await runSafetyEvals({ runsDir: resolve(values["runs-dir"] ?? join(factoryHome(), "runs")), config: loadConfig(), ...bins, log: (m) => process.stdout.write(m + "\n") });
         process.stdout.write(`\n${r.text}`);
         if (r.files.length) process.stdout.write(`\nreports: ${r.files.join(", ")}\n`);
         return r.failed ? 1 : 0;
@@ -841,7 +841,7 @@ async function main(argv: string[]): Promise<number> {
       const split = (v?: string) => v?.split(",").map((x) => x.trim()).filter(Boolean);
       const { report, file } = await runEval({
         suitePath: arg,
-        runsDir: resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs")),
+        runsDir: resolve(values["runs-dir"] ?? join(factoryHome(), "runs")),
         config: loadConfig(),
         flowsFilter: split(values.flows),
         modelsOverride: split(values.models),
@@ -867,7 +867,7 @@ async function main(argv: string[]): Promise<number> {
       const evidenceDays = values["evidence-older-than"] === undefined ? undefined : Number(values["evidence-older-than"]);
       if (evidenceDays !== undefined && !(values["evidence-older-than"]!.trim() !== "" && evidenceDays >= 0)) throw new Error("--evidence-older-than must be a number of days");
       const r = cleanRuns({
-        runsDir: resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs")),
+        runsDir: resolve(values["runs-dir"] ?? join(factoryHome(), "runs")),
         olderThanDays: days,
         evidenceOlderThanDays: evidenceDays,
         purge: values.purge,
@@ -930,14 +930,14 @@ async function main(argv: string[]): Promise<number> {
 
     case "evidence": {
       const { evidenceCommand } = await import("./evidence/cli.js");
-      return evidenceCommand(positionals.slice(1), { runsDir: resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs")), json: values.json }, (line) => void process.stdout.write(line + "\n"));
+      return evidenceCommand(positionals.slice(1), { runsDir: resolve(values["runs-dir"] ?? join(factoryHome(), "runs")), json: values.json }, (line) => void process.stdout.write(line + "\n"));
     }
 
     case "delivery": {
       const { deliveryCommand } = await import("./delivery/run-verify.js");
       return deliveryCommand(
         positionals.slice(1),
-        { runsDir: resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs")), json: values.json, publicKeyFile: values["public-key"], config: () => loadConfig() },
+        { runsDir: resolve(values["runs-dir"] ?? join(factoryHome(), "runs")), json: values.json, publicKeyFile: values["public-key"], config: () => loadConfig() },
         (line) => void process.stdout.write(line + "\n"),
       );
     }
@@ -956,7 +956,7 @@ async function main(argv: string[]): Promise<number> {
       const { metricsCommand } = await import("./metrics-share/cli.js");
       return metricsCommand(
         positionals.slice(1),
-        { ...(values.day !== undefined ? { day: values.day } : {}), runsDir: resolve(values["runs-dir"] ?? join(FACTORY_HOME, "runs")) },
+        { ...(values.day !== undefined ? { day: values.day } : {}), runsDir: resolve(values["runs-dir"] ?? join(factoryHome(), "runs")) },
         (line) => void process.stdout.write(line + "\n"),
         (line) => void process.stderr.write(line + "\n"),
       );
@@ -992,7 +992,7 @@ async function main(argv: string[]): Promise<number> {
         if (arg !== undefined || values.simple || values.need) throw new Error("usage: scf doctor --new-machine [--json] [--port n] [--repo folder]");
         const { newMachineCommand } = await import("./data/machine-check.js");
         const { terminalIo } = await import("./auth/cli.js");
-        return newMachineCommand({ home: FACTORY_HOME, json: values.json, io: terminalIo(), service: { cliPath: fileURLToPath(import.meta.url), port: Number(values.port ?? 4777), repo } });
+        return newMachineCommand({ home: factoryHome(), json: values.json, io: terminalIo(), service: { cliPath: fileURLToPath(import.meta.url), port: Number(values.port ?? 4777), repo } });
       }
       const { doctorCommand } = await import("./setup-check.js");
       return doctorCommand({ simple: values.simple, json: values.json, need: values.need }, { out: (s) => void process.stdout.write(s + "\n"), err: (s) => void process.stderr.write(s + "\n") });

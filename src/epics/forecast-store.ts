@@ -1,7 +1,7 @@
 import { closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../flow/load.js";
 import type { Forecast } from "./forecast.js";
 
 // One forecast per epic per UTC day, kept per repository. History starts on the day of the first save and is never
@@ -17,7 +17,7 @@ export interface StoredForecast {
 }
 export interface RepoForecasts { version: 1; repo: string; epics: Record<string, StoredForecast[]> } // days ascending
 
-export const epicForecastsDir = (): string => join(process.env.FACTORY_HOME ?? FACTORY_HOME, "epic-forecasts");
+export const epicForecastsDir = (): string => join(process.env.FACTORY_HOME ?? factoryHome(), "epic-forecasts");
 const fileOf = (repo: string) => join(epicForecastsDir(), `${encodeURIComponent(repo)}.json`);
 
 const isTime = (v: unknown): v is string => typeof v === "string" && !Number.isNaN(Date.parse(v));

@@ -1,7 +1,7 @@
 import { backupTick } from "../data/backup-schedule.js";
 import { isImportPaused } from "../data/import-pause.js";
 import { isRetired } from "../data/install.js";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../home.js";
 import type { ApiContext } from "./server.js";
 
 /** How often the server looks whether a backup or a restore drill is due (#1045). */
@@ -15,7 +15,7 @@ export function startBackups(ctx: ApiContext, log: (line: string) => void, every
   const stop = new AbortController();
   let busy = false;
   const tick = async (): Promise<void> => {
-    const home = process.env.FACTORY_HOME ?? FACTORY_HOME;
+    const home = process.env.FACTORY_HOME ?? factoryHome();
     if (busy || isRetired(home) || isImportPaused(home)) return;
     busy = true;
     try {

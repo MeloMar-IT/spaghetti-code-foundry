@@ -43,7 +43,7 @@ const CAP_RECHECK_MS = 30_000;
 
 export type Job =
   | { kind: "run"; flow: Flow; task: string; repo: string; vars: Record<string, string>; /** `vars` is final: the folder's settings were applied when it was queued. */ frozenVars?: boolean; /** Files copied into the workspace (server code only). */ files?: RunInputFile[]; /** The watcher's reference repositories (#878); checked again by runFlow. */ references?: RunReferences }
-  | { kind: "resume"; runId: string; from?: string; decision?: ApprovalDecision };
+  | { kind: "resume"; runId: string; from?: string; decision?: ApprovalDecision; /** A watcher restarts a run that failed because of its environment: the run counts it. */ envRestart?: true };
 
 export interface QueuedJob {
   runId: string;
@@ -130,6 +130,7 @@ export type HoldReason = "lock" | "limit" | "cap" | "account" | "none";
 
 /** How often the queue looks again while a missing AI sign-in holds jobs back: a token set by another process sends no event. */
 const SIGN_IN_RECHECK_MS = 30_000;
+const DISK_RECHECK_MS = 60_000;
 
 export interface SchedulerOptions {
   runsDir: string;
@@ -175,6 +176,13 @@ export interface SchedulerOptions {
   startedToday?: (accountId: string) => number;
   /** The AI sign-in of the server: while it is missing, jobs that need Claude wait. `missing` must not block (cached state). Without it (CLI, tests), no job is held. */
   aiSignIn?: { missing: () => boolean; recheck: () => void };
+  /**
+   * Why no new run may start now: the free space of the data folder's disk is under the limit. Undefined: free enough.
+   * Only new runs wait; a resume, a run that works and a stopped run go on. Without it (CLI, tests), nothing is held. Must not block.
+   */
+  lowDisk?: () => string | undefined;
+  /** Test hook: milliseconds between two looks while a low disk holds new runs back. */
+  diskRecheckMs?: number;
   /** Test hook: milliseconds between two looks while a missing sign-in holds jobs back. */
   signInRecheckMs?: number;
   onFinished?: (summary: RunSummary, job: QueuedJob) => void;
@@ -1158,6 +1166,9 @@ export class Scheduler {
   private capTimer?: NodeJS.Timeout;
   private monthTimer?: NodeJS.Timeout;
   private signInTimer?: NodeJS.Timeout;
+  private diskTimer?: NodeJS.Timeout;
+  /** The last reason a low disk held new runs, so the server log says it once per change. */
+  private diskSaid?: string;
 
   /** The server shuts down: nothing starts from now on, and no timer is left. Active jobs and the queue file are not touched. */
   close(): void {
@@ -1170,6 +1181,8 @@ export class Scheduler {
     this.capTimer = undefined;
     this.stopMonthTimer();
     this.stopSignInTimer();
+    if (this.diskTimer) clearTimeout(this.diskTimer);
+    this.diskTimer = undefined;
   }
 
   private stopSignInTimer(): void {
@@ -1442,7 +1455,20 @@ export class Scheduler {
       }
       return needs;
     };
+    // Low disk space: a new run does not start (it would clone a repository and write logs). Asked once per pump.
+    let diskWhy: string | undefined | null = null;
+    const lowDisk = (): string | undefined => {
+      if (diskWhy !== null) return diskWhy;
+      try {
+        diskWhy = this.o.localTest ? undefined : this.o.lowDisk?.();
+      } catch {
+        diskWhy = undefined;
+      }
+      return diskWhy;
+    };
+    const diskHold = (q: QueuedJob): boolean => q.job.kind === "run" && !!lowDisk();
     const limitOf = (q: QueuedJob): UserLimit | undefined => {
+      if (diskHold(q)) return "disk";
       if (signInHold(q)) return "sign_in";
       const acc = accountOf(q);
       if (acc && this.o.userLimits) {
@@ -1487,7 +1513,7 @@ export class Scheduler {
     // takes no story slot and does not wait for stories or a helper's cap; only its lock, the account's state and the
     // account's daily budget hold it. A concurrency of 0 (nothing starts) holds it too, and so does a cap of 0 for a new one.
     if (limit >= 1 && ![...this.active.values()].some((a) => isChoreRun(a.queued.source))) {
-      const q = this.pending.find((p) => isChoreRun(p.source) && !(capped < 1 && p.job.kind === "run") && safely(p, () => !locked(p) && !held(p) && !signInHold(p) && limitOf(p) !== "budget" && !wsHold(p) && !installOver() && !projectOver(p)));
+      const q = this.pending.find((p) => isChoreRun(p.source) && !(capped < 1 && p.job.kind === "run") && safely(p, () => !locked(p) && !held(p) && !signInHold(p) && limitOf(p) !== "budget" && !diskHold(p) && !wsHold(p) && !installOver() && !projectOver(p)));
       if (q) {
         const account = accountOf(q);
         this.pending.splice(this.pending.indexOf(q), 1);
@@ -1543,7 +1569,7 @@ export class Scheduler {
       }
     }
     this.limited = new Map();
-    if (this.o.userLimits || this.o.projectDailyBudget || this.o.workspaceLimits || installOver() || noSignIn() || this.pending.some((q) => queuedWorkspace(q) !== DEFAULT_WORKSPACE)) {
+    if (this.o.userLimits || this.o.projectDailyBudget || this.o.workspaceLimits || installOver() || noSignIn() || (this.pending.length > 0 && !!lowDisk()) || this.pending.some((q) => queuedWorkspace(q) !== DEFAULT_WORKSPACE)) {
       for (const q of this.pending) {
         const l = safely(q, () => (held(q) ? undefined : limitOf(q)), undefined);
         if (l) this.limited.set(q.runId, l);
@@ -1603,6 +1629,28 @@ export class Scheduler {
         this.signInTimer.unref();
       }
     } else this.stopSignInTimer();
+    // Free space comes back without an event of the queue (a clean-up, a person): look again from time to time.
+    const why = this.pending.length ? lowDisk() : undefined;
+    if (why !== this.diskSaid) {
+      this.diskSaid = why;
+      if (why) (this.o.onProblem ?? ((l) => console.error(l)))(`✘ no new run starts: ${why}`);
+    }
+    if ([...this.limited.values()].includes("disk")) {
+      if (!this.diskTimer) {
+        this.diskTimer = setTimeout(() => {
+          this.diskTimer = undefined;
+          try {
+            this.pump();
+          } catch {
+            // the next queue change writes the file again
+          }
+        }, this.o.diskRecheckMs ?? DISK_RECHECK_MS);
+        this.diskTimer.unref();
+      }
+    } else if (this.diskTimer) {
+      clearTimeout(this.diskTimer);
+      this.diskTimer = undefined;
+    }
     this.pumpedAt = new Date().toISOString();
     this.persist();
   }
@@ -1775,7 +1823,7 @@ export class Scheduler {
             ...(q.autonomy !== undefined ? { queuedAutonomy: q.autonomy } : {}),
             ...(this.o.localTest ? { localTest: true } : { flowId: q.flowId ?? flowFileId(j.flow, j.repo) }),
           })
-        : resumeRun({ ...common, runId: j.runId, from: j.from, decision: j.decision });
+        : resumeRun({ ...common, runId: j.runId, from: j.from, decision: j.decision, ...(j.envRestart ? { envRestart: true } : {}) });
     let ended: RunSummary | undefined;
     a.done = promise
       .then((summary) => {

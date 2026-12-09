@@ -72,7 +72,7 @@ export async function renderEpics(box, { admin = false, me, readOnly = false, qu
   let list = null; // the last good answer for `choice`; never kept across a change of repository
   let at = null;
   let notice = null;
-  let bodyOf = () => loadingState("Loading epics", { shape: "table", rows: 4 });
+  let bodyOf = (_vp) => loadingState("Loading epics", { shape: "table", rows: 4 });
 
   const filtersOf = () => (choice ? { repo: choice.name } : want ? { repo: want } : {});
   const setRepo = (value) => {
@@ -113,14 +113,14 @@ export async function renderEpics(box, { admin = false, me, readOnly = false, qu
   const load = async () => {
     const n = ++seq;
     if (!choices) {
-      bodyOf = () => loadingState("Loading epics", { shape: "table", rows: 4 });
+      bodyOf = (_vp) => loadingState("Loading epics", { shape: "table", rows: 4 });
       draw();
       let rows;
       try {
         rows = await (admin ? a.allRepos() : a.repos());
       } catch (e) {
         if (closed || n !== seq) return;
-        bodyOf = () => (e?.status === 403
+        bodyOf = (_vp) => (e?.status === 403
           ? permission()
           : errorState(explainError(e, { what: "Could not load your repositories." }), { onRetry: () => void load() }));
         draw();
@@ -146,7 +146,7 @@ export async function renderEpics(box, { admin = false, me, readOnly = false, qu
     }
     const mine = choice;
     if (!list) {
-      bodyOf = () => loadingState("Loading epics", { shape: "table", rows: 4 });
+      bodyOf = (_vp) => loadingState("Loading epics", { shape: "table", rows: 4 });
       draw();
     }
     let got;
@@ -157,11 +157,11 @@ export async function renderEpics(box, { admin = false, me, readOnly = false, qu
       if (e?.status === 403 || e?.status === 404) {
         list = null;
         notice = null;
-        bodyOf = permission;
+        bodyOf = (_vp) => permission();
       } else if (list) {
         notice = staleNote(at, { failed: true, onRetry: () => void load() });
       } else {
-        bodyOf = () => errorState(explainError(e, { what: "Could not load the epics." }), { onRetry: () => void load() });
+        bodyOf = (_vp) => errorState(explainError(e, { what: "Could not load the epics." }), { onRetry: () => void load() });
       }
       draw();
       return;
@@ -170,7 +170,7 @@ export async function renderEpics(box, { admin = false, me, readOnly = false, qu
     list = got;
     at = Date.now();
     notice = null;
-    bodyOf = () => {
+    bodyOf = (_vp) => {
       if (got.data?.state === "no-data") return emptyState(got.data.text);
       if (!got.epics?.length && !got.noEpic) return emptyState("No epics yet in this repository.");
       return epicsTable(got, { timeZone, now: now() });

@@ -8,7 +8,7 @@ import { z } from "zod";
 import { editYamlText, removeYamlKey } from "./config-edit.js";
 import { validGithubName } from "./auth/repo-url.js";
 import { DEFAULT_NIGHTLY_TOOLS, DEFAULT_RELEASE_TOOLS, TOOL_NAME } from "./contracts/config.js";
-import { FACTORY_HOME } from "./flow/load.js";
+import { factoryHome } from "./flow/load.js";
 import { isPublicUrl, PUBLIC_URL_MESSAGE } from "./public-url.js";
 import { BASELINE_POLICY_ID, BASELINE_RULE_IDS } from "./policy/baseline.js";
 import { PATTERN_LIMIT, PATTERN_MAX, usablePattern } from "./help/patterns.js";
@@ -77,6 +77,8 @@ const watcherShape = {
     remove_on_done: z.array(z.string()).default([]),
     /** issues: post the failure reason and the failing step's output on the issue. */
     comment_on_failure: z.boolean().default(true),
+    /** issues: restart a run by itself (after 5, 15 and 45 minutes, at most 3 times) when it failed because of the network or the machine, not the code. */
+    restart_on_environment_failure: z.boolean().default(true),
     /** issues: keep one status comment on every issue the watcher follows (edited, never a second one). */
     status_comment: z.boolean().default(true),
     /** Start nothing while an open PR's head branch starts with this (e.g. factory/daily-). */
@@ -183,6 +185,8 @@ const MonitorSchema = z
     label_mismatch: z.object({ checks: z.number().int().min(1).max(1000).default(3) }).strict().prefault({}),
     /** A lock is held by a run that is not running for more than `minutes`. */
     orphan_lock: z.object({ minutes: z.number().int().min(1).max(1440).default(10) }).strict().prefault({}),
+    /** Less than `percent` of the disk of the data folder is free (0 turns it off). */
+    disk_low: z.object({ percent: z.number().min(0).max(100).default(10) }).strict().prefault({}),
     /** Jobs are queued, slots are free and nothing started for `minutes`. */
     queue_stalled: z.object({ minutes: z.number().int().min(1).max(1440).default(15) }).strict().prefault({}),
     /** A new version is installed and the server waited more than `hours` to restart. */
@@ -479,7 +483,7 @@ const ServiceSchema = z
     name: z.string().regex(SERVICE_NAME_RE, "use a-z, 0-9 and - only (1–40 characters, not starting with -)"),
     /** An absolute path to the program. Never run through a shell. */
     command: z.string().max(1024).superRefine((c, ctx) => {
-      const problem = serviceCommandProblem(c, process.env.FACTORY_HOME ?? FACTORY_HOME);
+      const problem = serviceCommandProblem(c, process.env.FACTORY_HOME ?? factoryHome());
       if (problem) ctx.addIssue({ code: "custom", message: `command ${problem}` });
     }),
     args: z.array(ServiceStringSchema).max(50, "at most 50 arguments").default([]),
@@ -535,6 +539,10 @@ export const ConfigSchema = z
       .object({
         issue_cost_usd: z.number().positive().finite().optional(),
         monthly_budget_usd: z.number().positive().finite().optional(),
+        /** An ended run keeps its `workspace/` folder this many days; then it is removed (the record, logs and evidence stay). 0: never removed. */
+        workspace_keep_days: z.number().int().min(0).max(3650).default(3),
+        /** No new run starts while less than this many GB are free on the disk of the data folder. 0: no check. */
+        min_free_gb: z.number().min(0).max(100_000).finite().default(3),
       })
       .strict()
       .prefault({}),
@@ -571,7 +579,7 @@ export const ConfigSchema = z
         .refine((s) => isAbsolute(s), "must be an absolute path")
         .refine((s) => resolve(s) === s, "must be normalised (no .. or double slashes)")
         .refine((s) => {
-          const home = resolve(process.env.FACTORY_HOME ?? FACTORY_HOME);
+          const home = resolve(process.env.FACTORY_HOME ?? factoryHome());
           return s !== home && !s.startsWith(home.endsWith(sep) ? home : home + sep);
         }, "must not be inside the Foundry data folder").optional(),
     }).strict().prefault({}),
@@ -1108,7 +1116,7 @@ export type RouterConfig = z.infer<typeof RouterSchema>;
 export { WatcherSchema, RepoWatcherSchema };
 export type RepoWatcherOptions = z.infer<typeof RepoWatcherSchema>;
 
-export const CONFIG_PATH = () => join(process.env.FACTORY_HOME ?? FACTORY_HOME, "config.yaml");
+export const CONFIG_PATH = () => join(process.env.FACTORY_HOME ?? factoryHome(), "config.yaml");
 
 export const STALE_CONFIG = "the settings changed since you loaded them — reload first";
 

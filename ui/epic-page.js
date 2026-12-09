@@ -110,7 +110,7 @@ export async function renderEpic(box, { id, admin = false, me, query = {}, a = a
   let at = null;
   let notice = null;
   let title = "Epic";
-  let bodyOf = () => loadingState("Loading the epic", { shape: "detail", rows: 6 });
+  let bodyOf = (_opts) => loadingState("Loading the epic", { shape: "detail", rows: 6 });
   const wanted = typeof query.repo === "string" ? query.repo : "";
 
   const draw = () => {
@@ -143,14 +143,14 @@ export async function renderEpic(box, { id, admin = false, me, query = {}, a = a
   const load = async () => {
     const n = ++seq;
     if (!choices) {
-      bodyOf = () => loadingState("Loading the epic", { shape: "detail", rows: 6 });
+      bodyOf = (_opts) => loadingState("Loading the epic", { shape: "detail", rows: 6 });
       draw();
       let rows;
       try {
         rows = await (admin ? a.allRepos() : a.repos());
       } catch (e) {
         if (closed || n !== seq) return;
-        bodyOf = () => (e?.status === 403 ? gone() : errorState(explainError(e, { what: "Could not load your repositories." }), { onRetry: () => void load() }));
+        bodyOf = (_opts) => (e?.status === 403 ? gone() : errorState(explainError(e, { what: "Could not load your repositories." }), { onRetry: () => void load() }));
         draw();
         return;
       }
@@ -159,14 +159,14 @@ export async function renderEpic(box, { id, admin = false, me, query = {}, a = a
     }
     const pick = pickRepo(choices, wanted);
     if (!pick.choice) {
-      bodyOf = () => (pick.gone ? gone()
+      bodyOf = (_opts) => (pick.gone ? gone()
         : [emptyState("Open this epic from the Epics page, so the repository is known."), h("p", {}, h("a", { href: "#/epics" }, "Go to Epics"))]);
       draw();
       return;
     }
     choice = pick.choice;
     if (!detail) {
-      bodyOf = () => loadingState("Loading the epic", { shape: "detail", rows: 6 });
+      bodyOf = (_opts) => loadingState("Loading the epic", { shape: "detail", rows: 6 });
       draw();
     }
     let got;
@@ -177,11 +177,11 @@ export async function renderEpic(box, { id, admin = false, me, query = {}, a = a
       if (e?.status === 403 || e?.status === 404) {
         detail = null;
         notice = null;
-        bodyOf = gone;
+        bodyOf = (_opts) => gone();
       } else if (detail) {
         notice = staleNote(at, { failed: true, onRetry: () => void load() });
       } else {
-        bodyOf = () => errorState(explainError(e, { what: "Could not load the epic." }), { onRetry: () => void load() });
+        bodyOf = (_opts) => errorState(explainError(e, { what: "Could not load the epic." }), { onRetry: () => void load() });
       }
       draw();
       return;
@@ -192,9 +192,9 @@ export async function renderEpic(box, { id, admin = false, me, query = {}, a = a
     notice = null;
     const repo = choice.name;
     if (got.data?.state === "no-data") {
-      bodyOf = () => emptyState(got.data.text);
+      bodyOf = (_opts) => emptyState(got.data.text);
     } else if (!got.epic) {
-      bodyOf = gone;
+      bodyOf = (_opts) => gone();
     } else {
       const e = got.epic;
       title = e.issue != null ? `#${e.issue} ${e.title}` : e.title;

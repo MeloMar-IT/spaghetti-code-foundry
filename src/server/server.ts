@@ -21,7 +21,7 @@ import { TOKEN_MIN } from "../credentials/store.js";
 import { aiTokenStartLine, hideAiToken } from "../auth/ai-token.js";
 import { aiSignIn, probeAiSignIn, recheckAiSignIn } from "../auth/ai-sign-in.js";
 import { startSignInSweep } from "./sign-in-sweep.js";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../home.js";
 import { homeMoved } from "../home.js";
 import { sweepSignInDirs } from "../engine/repo-access.js";
 import { RUNNING_SWEEP_MS, sweepStaleRunning, type StaleSweep } from "../engine/running.js";
@@ -113,7 +113,9 @@ import { serviceAccountRoutes, checkServiceScope } from "./api-service-accounts.
 import { ServiceSupervisor, type ServicesHandle } from "../services/supervisor.js";
 import { watchServiceConfig } from "../services/watch.js";
 import { auditNetworkRefusal, auditRefused, checkServiceRepos, clientLabel, newServiceCall, serviceBearer, serviceCaller, serviceOk, serviceStillAllowed, type ServiceCall } from "./service-requests.js";
-import { logRing } from "../monitor/monitor.js";
+import { logRing, readAllAreaLocks } from "../monitor/monitor.js";
+import { diskWatch, gbText, readFreeSpace, underGb, type FreeSpace } from "../disk.js";
+import { WorkspaceCleaner } from "../engine/workspace-cleanup.js";
 import { authorize, findRule, ruleKey } from "./permissions.js";
 import { sinceRoutes } from "./since.js";
 import { turnFor, yourTurnRoutes } from "./your-turn.js";
@@ -180,6 +182,10 @@ export interface ServerOptions {
   afterListen?: (url: string) => unknown;
   /** The longest the start-up work waits for `afterListen`, in ms (default 60000). */
   afterListenMaxMs?: number;
+  /** Reads the free space of a disk (default: the real one; off when FACTORY_NO_DISK_CHECK=1). A test passes its own. */
+  freeSpace?: FreeSpace;
+  /** The clock of the workspace clean-up (default: the real one; the clean-up is off when FACTORY_NO_WORKSPACE_CLEANUP=1 unless a clock is given). A test passes its own. */
+  cleanupNow?: () => number;
   /**
    * Start read-only: load, build the run index and listen, but write nothing and start no work or timers until `begin()`.
    * The API answers only /api/ready until then.
@@ -345,7 +351,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   opts.onStartStage?.("plugins");
   try {
     plugins = await loadPlugins(config.plugins, {
-      blockedDirs: pluginBlockedDirs(opts.runsDir, process.env.FACTORY_HOME ?? FACTORY_HOME, opts.repo),
+      blockedDirs: pluginBlockedDirs(opts.runsDir, process.env.FACTORY_HOME ?? factoryHome(), opts.repo),
       log,
       pluginSettings: () => config.plugin_settings,
     });
@@ -408,18 +414,28 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let endHold: (() => void) | undefined;
   const held = holding ? new Promise<void>((r) => (endHold = r)) : undefined;
   // After an import (#1042) nothing starts until the owner confirms.
-  const importWaits = () => isImportPaused(process.env.FACTORY_HOME ?? FACTORY_HOME);
+  const importWaits = () => isImportPaused(process.env.FACTORY_HOME ?? factoryHome());
   // A retired install (#1044) starts nothing; after another install was seen only the watchers wait.
-  const retired = () => isRetired(process.env.FACTORY_HOME ?? FACTORY_HOME);
+  const retired = () => isRetired(process.env.FACTORY_HOME ?? factoryHome());
   const queueWaits = () => importWaits() || retired();
+  // Free space: the monitor warns under `monitor.disk_low.percent`, and no new run starts under `limits.min_free_gb`.
+  const freeSpace: FreeSpace | undefined = opts.freeSpace ?? (process.env.FACTORY_NO_DISK_CHECK === "1" ? undefined : readFreeSpace);
+  const dataDir = process.env.FACTORY_HOME ?? factoryHome();
   const scheduler = new Scheduler({
     importPaused: queueWaits,
+    lowDisk: freeSpace
+      ? () => {
+          const gb = effective.limits.min_free_gb;
+          const d = gb > 0 ? freeSpace(dataDir) : undefined;
+          return d && underGb(d, gb) ? `only ${gbText(d.freeBytes)} are free on the disk of the data folder, under the limit of ${gb} GB (limits.min_free_gb)` : undefined;
+        }
+      : undefined,
     aiSignIn: { missing: () => aiSignIn().missing, recheck: () => void recheckAiSignIn() },
     runIndex,
     runsDir: opts.runsDir,
     claudeBin: opts.claudeBin,
     config: () => effective,
-    queueFile: join(process.env.FACTORY_HOME ?? FACTORY_HOME, "queue.json"),
+    queueFile: join(process.env.FACTORY_HOME ?? factoryHome(), "queue.json"),
     accountActive,
     userLimits: (id) => effectiveLimits(id, log),
     // The run has left the active list: a release run can be archived (a later success replaces older failures).
@@ -447,6 +463,19 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     },
   });
   if (held) scheduler.holdUntil(held);
+  // Ended runs lose their workspace folder after `limits.workspace_keep_days`: once at start, then at most once an hour.
+  const workspaceCleaner = process.env.FACTORY_NO_WORKSPACE_CLEANUP === "1" && !opts.cleanupNow
+    ? undefined
+    : new WorkspaceCleaner({
+        runsDir: opts.runsDir,
+        days: () => effective.limits.workspace_keep_days,
+        candidates: (match) => scheduler.newestWhere(match, Number.MAX_SAFE_INTEGER),
+        isBusy: (id) => scheduler.isActive(id) || scheduler.isQueued(id) || !!scheduler.heldBy(id),
+        holders: () => new Set(readAllAreaLocks().flatMap((l) => [l.runId, resolve(l.runDir)])),
+        ready: () => runIndex.whenReady(),
+        now: opts.cleanupNow,
+        log: (m) => log(`[clean-up] ${m}`),
+      });
   // before the first pump (the constructor queues it)
   if (opts.startHeld) scheduler.drain();
   /**
@@ -490,12 +519,13 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   const watchers = new WatcherManager({ scheduler, runsDir: opts.runsDir, repo: opts.repo, config: () => effective, areaWait, log, serverLog: ring.lines, restart: () => ctx.restart, hold: () => !!ctx.startHeld,
     // Read on every monitor check; files only. It must never throw into the monitor, not even before ctx exists.
     needsYou: () => { try { return listedIssues(turnFor(ctx).all); } catch { return undefined; } },
+    disk: freeSpace ? diskWatch({ dataDir, runsDir: opts.runsDir, freeSpace }) : undefined,
     reliabilityBudget: (repo) => (budgetFor ??= budgetService(ctx))(repo),
     onIncidents: (fresh) => void sendAlerts(ctx, alertsOfIncidents(fresh)),
     startedAt: new Date(), beforeSync: refreshStored, held: () => holding || importWaits() || !!ctx.exportHold?.active(),
-    stopped: () => retired() || isOtherInstallPaused(process.env.FACTORY_HOME ?? FACTORY_HOME),
+    stopped: () => retired() || isOtherInstallPaused(process.env.FACTORY_HOME ?? factoryHome()),
     otherInstall: otherInstallDetector({
-      home: () => process.env.FACTORY_HOME ?? FACTORY_HOME,
+      home: () => process.env.FACTORY_HOME ?? factoryHome(),
       log,
       // after the check that saw it has ended
       found: () => void setImmediate(() => watchers.sync()),
@@ -528,9 +558,9 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     scheduler.kick();
     void (ctx.services as ServiceSupervisor | undefined)?.update(retired() ? [] : wantedServices);
   };
-  const gone = retiredState(process.env.FACTORY_HOME ?? FACTORY_HOME);
+  const gone = retiredState(process.env.FACTORY_HOME ?? factoryHome());
   if (gone) log(`! this install is ${retiredText(gone)}: nothing starts and the data is read-only (\`scf admin activate\` is the way back)`);
-  if (isOtherInstallPaused(process.env.FACTORY_HOME ?? FACTORY_HOME)) log("! another Foundry was seen on the same repositories: the watchers are paused (Your turn)");
+  if (isOtherInstallPaused(process.env.FACTORY_HOME ?? factoryHome())) log("! another Foundry was seen on the same repositories: the watchers are paused (Your turn)");
   if (importWaits()) log("! this install was imported: watchers, schedules and queued runs wait until an administrator confirms (Your turn, or `scf admin import-confirm`)");
   let sweep: () => void = () => {};
   let refinementSweep: () => void = () => {};
@@ -543,7 +573,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   };
   /** What a start writes and starts once the queue and the watchers exist. */
   const writeAfterQueue = () => {
-    ensureInstall(process.env.FACTORY_HOME ?? FACTORY_HOME);
+    ensureInstall(process.env.FACTORY_HOME ?? factoryHome());
     // a stored watcher without a repository is removed before the lists are built
     try {
       for (const w of removeOrphanWatchers(() => listAllRepos().map((r) => r.id))) {
@@ -658,7 +688,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       checkServiceRepos(ctx, user, rule, seg, new URL(req.url ?? "/", "http://x").searchParams);
       const moved = method === "GET" ? undefined : homeMoved();
       if (moved) throw new HttpError(503, movedText(moved, admin));
-      const old = method === "GET" || RETIRED_WRITES.has(ruleKey(rule)) ? undefined : retiredState(process.env.FACTORY_HOME ?? FACTORY_HOME);
+      const old = method === "GET" || RETIRED_WRITES.has(ruleKey(rule)) ? undefined : retiredState(process.env.FACTORY_HOME ?? factoryHome());
       if (old) throw new HttpError(409, `This Foundry is ${retiredText(old)}. Its data is read-only.`);
       if (call) serviceOk(ctx, call, res);
       for (const route of ROUTES) {
@@ -807,7 +837,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     // always made, so services added to config.yaml later can start (#941); an empty supervisor creates no files
     const supervisor = new ServiceSupervisor({
       services: retired() ? [] : (ctx.started?.services ?? config.services),
-      home: process.env.FACTORY_HOME ?? FACTORY_HOME,
+      home: process.env.FACTORY_HOME ?? factoryHome(),
       runsDir: opts.runsDir,
       url: localUrl(listen, opts.port),
       log,
@@ -857,6 +887,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       if (runIndex.ready) firstLook();
       else void runIndex.build().then(firstLook);
       if (opts.watchers !== false) watchers.sync();
+      workspaceCleaner?.start();
       supervisor.start();
       servicesWatch?.start();
       reportFreed(startSweep, true);
@@ -1012,6 +1043,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       metrics?.stop();
       clearTimeout(retryTimer);
       scheduler.close();
+      workspaceCleaner?.stop();
       ctx.queueWatch?.stop();
       runIndex.stop();
       notifier?.stop();

@@ -1,4 +1,4 @@
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../home.js";
 import { readFindings } from "../monitor/findings.js";
 import { readIncidents } from "../monitor/incidents.js";
 import type { OutcomeWindow } from "../outcomes.js";
@@ -29,7 +29,7 @@ export interface ReliabilityAnswer {
 
 /** The records the targets are worked out from, as of `now`. Never throws for one unreadable record: that record counts as empty. */
 export async function reliabilityInputFor(ctx: ApiContext, now: Date): Promise<ReliabilityInput> {
-  const dir = process.env.FACTORY_HOME ?? FACTORY_HOME;
+  const dir = process.env.FACTORY_HOME ?? factoryHome();
   const days = Math.max(...WINDOW_DAYS);
   const from = new Date(now.getTime() - days * DAY_MS);
   const window: OutcomeWindow = { from, to: now, previousFrom: from };
@@ -50,7 +50,7 @@ export async function reliabilityInputFor(ctx: ApiContext, now: Date): Promise<R
 export async function reliabilityFor(ctx: ApiContext, now: Date): Promise<ReliabilityAnswer> {
   const settings: ReliabilitySettings = ctx.config().reliability;
   const input = await reliabilityInputFor(ctx, now);
-  const dir = process.env.FACTORY_HOME ?? FACTORY_HOME;
+  const dir = process.env.FACTORY_HOME ?? factoryHome();
   const file = readBudgetFile(budgetFile(dir));
   return {
     at: now.toISOString(),
@@ -84,7 +84,7 @@ export const reliabilityRoutes: Route = async (ctx, req, res, seg, method, user)
     const hours = body.hours;
     if (typeof hours !== "number" || !Number.isFinite(hours) || hours < 0 || hours > MAX_OVERRIDE_HOURS) throw new HttpError(400, `"hours" must be a number from 0 (clear the override) to ${MAX_OVERRIDE_HOURS}`);
     const now = new Date();
-    const override = setOverride(budgetFile(process.env.FACTORY_HOME ?? FACTORY_HOME), repo, user.id, hours, now);
+    const override = setOverride(budgetFile(process.env.FACTORY_HOME ?? factoryHome()), repo, user.id, hours, now);
     // The audit line says who, for which repository and until when (or that it was cleared).
     auditAction(ctx.diagLog, user.id, "budget-override", repo, override ? `normal order until ${override.until}` : "override cleared");
     send(res, 200, { repo, override: override ?? null });

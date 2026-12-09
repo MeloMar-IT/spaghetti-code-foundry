@@ -4,7 +4,7 @@ import type { Config } from "../config.js";
 import { stepFinishedEvent } from "../usage/events.js";
 import { emitUsage } from "../usage/hub.js";
 import { deliveryAfterStep, deliveryKeyEnv } from "../delivery/write.js";
-import { FACTORY_HOME } from "../home.js";
+import { factoryHome } from "../home.js";
 import { loadFlow } from "../flow/load.js";
 import type { Flow, Step } from "../flow/schema.js";
 import { refusedCommandReason } from "../agents/command-allow.js";
@@ -211,7 +211,7 @@ export function stepEnv(scope: Scope, engine: StepEnvEngine, step?: Pick<Step, "
   if ((step?.id === "baseline_tests" || step?.id === "release_gate") && engine.summary) Object.assign(env, redBaseEnv(engine.runsDir ?? dirname(engine.summary.runDir), scope.ctx.vars));
   const scrubbed = boundEnv(env, { stepTypes: stepTypesOf(scope.flow), patterns: engine.config.help.sensitive_patterns });
   // The trusted public key comes only from the engine, never from the server's own environment: a missing value is blank.
-  const keyEnv = { FACTORY_DELIVERY_PUBLIC_KEY: "", ...deliveryKeyEnv((engine.deliverySettings ?? (() => engine.config?.delivery))(), process.env.FACTORY_HOME ?? FACTORY_HOME) };
+  const keyEnv = { FACTORY_DELIVERY_PUBLIC_KEY: "", ...deliveryKeyEnv((engine.deliverySettings ?? (() => engine.config?.delivery))(), process.env.FACTORY_HOME ?? factoryHome()) };
   return withScfAliases({ ...(o.bound ? o.bound(scrubbed) : scrubbed), ...keyEnv });
 }
 

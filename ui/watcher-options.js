@@ -17,12 +17,12 @@ export const STATUS_DEFAULTS = {
   queued: "factory:waiting",
 };
 const STATUS_WORDS = { working: "working", done: "done", needs_info: "needs info", waiting: "waiting", failed: "failed", queued: "queued (waits for its turn)" };
-const SWITCHES = ["auto_defaults", "wait_for_dependencies", "comment_on_failure", "status_comment", "one_at_a_time"];
+const SWITCHES = ["auto_defaults", "wait_for_dependencies", "comment_on_failure", "restart_on_environment_failure", "status_comment", "one_at_a_time"];
 const LISTS = ["priority_labels", "dependency_done_labels", "remove_on_done"];
 // the API name of the questions check, built in two parts so the words test does not read it as shown text
 const CHECK = "pre" + "check_flow";
 const TEXTS = [CHECK,"pause_while_pr_open"];
-const SWITCH_DEFAULTS = { auto_defaults: false, wait_for_dependencies: true, comment_on_failure: true, status_comment: true, one_at_a_time: false };
+const SWITCH_DEFAULTS = { auto_defaults: false, wait_for_dependencies: true, comment_on_failure: true, restart_on_environment_failure: true, status_comment: true, one_at_a_time: false };
 const LIST_DEFAULTS = { priority_labels: ["bug"], dependency_done_labels: [], remove_on_done: [] };
 // for every source (#878): sent only when set; a cleared one is null on an edit
 const REFERENCE_KEYS = ["reference_repos", "reference_private_ok"];
@@ -109,6 +109,7 @@ export function watcherOptions(w, flows) {
     group("Comments",
       sw1("status_comment", "Keep a status comment", "Keeps one status comment on every GitHub issue the watcher follows. Default: on"),
       sw1("comment_on_failure", "Comment when a run fails", "Posts the reason and the failing step's output on the GitHub issue. Default: on"),
+      sw1("restart_on_environment_failure", "Restart after a network failure", "Starts a run again by itself after 5, 15 and 45 minutes when it failed because of the network or the machine, not the code: at most 3 times. Default: on"),
       f("Questions check", select, "Runs this flow once over all new GitHub issues before any starts, e.g. epic-questions. Default: none"),
       sw1("auto_defaults", "Answer questions automatically", AUTO_HELP)));
   const el = h("div", { class: "stack" },
@@ -171,6 +172,7 @@ export function optionNotes(w) {
   if (w.dependency_done_labels?.length) notes.push(`labels that count as done: ${w.dependency_done_labels.join(", ")}`);
   if (w.remove_on_done?.length) notes.push(`removes on success: ${w.remove_on_done.join(", ")}`);
   if (w.comment_on_failure === false) notes.push("no comment on failure");
+  if (w.restart_on_environment_failure === false) notes.push("no restart after a network failure");
   if (w.status_comment === false) notes.push("no status comment");
   if (w.one_at_a_time) notes.push("one run at a time");
   return [...notes, ...refs];

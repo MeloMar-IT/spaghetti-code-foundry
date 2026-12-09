@@ -30,7 +30,8 @@ import type { RepoBudget } from "../reliability/budget.js";
 import type { Scheduler } from "./scheduler.js";
 import { StatusComments, statusFile } from "./status-comment.js";
 import { ensureInstall } from "../data/install.js";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../flow/load.js";
+import type { DiskInput } from "../disk.js";
 import { Watcher, type WatcherStatus } from "./watcher.js";
 
 export interface WatcherManagerOptions {
@@ -48,6 +49,8 @@ export interface WatcherManagerOptions {
   hold?: () => boolean;
   /** The issues Needs you lists, for the monitor. */
   needsYou?: () => readonly { repo: string; issue: number }[] | undefined;
+  /** The free space of the data folder's disk for the monitor (the server sets it; without it no disk is judged). */
+  disk?: (percent: number) => Promise<DiskInput | undefined>;
   /** When the server started (the monitor's quiet time counts from here; the Monitor object is made again when its config changes). */
   startedAt?: Date;
   /** Called at the start of every sync(): the server reads the stored watchers again here. */
@@ -124,7 +127,7 @@ export class WatcherManager {
     let b = this.boards.get(key);
     if (!b) {
       // a local project's comments live in its story files: no install id there
-      const installId = isLocalRepoName(repo) ? undefined : () => ensureInstall(process.env.FACTORY_HOME ?? FACTORY_HOME)?.id;
+      const installId = isLocalRepoName(repo) ? undefined : () => ensureInstall(process.env.FACTORY_HOME ?? factoryHome())?.id;
       const shared = { file: statusFile(), publicUrl: () => this.o.config().server.public_url, installId };
       b = new StatusComments(repo, (m) => this.o.log(`[${repo}] ${m}`), key === repo ? shared : { ...shared, key, gh: this.identityOf(cfg) });
       this.boards.set(key, b);
@@ -247,6 +250,7 @@ export class WatcherManager {
       botPrs: () => ofWatched(botPrAsks(ciWatchFile(this.o.runsDir))),
       botPrsResolved: () => botPrsResolved(ciWatchFile(this.o.runsDir)),
       thresholds: () => this.o.config().monitor,
+      disk: this.o.disk,
       autoDemote: () => this.o.config().governance.auto_demote,
       serverLog: this.o.serverLog,
       rateLimit: () => this.rate,

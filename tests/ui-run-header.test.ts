@@ -78,6 +78,11 @@ describe("pure helpers", () => {
     expect(rh.headerFacts(base({}), { now: NOW }).some((f: any) => f.key === "retries")).toBe(false);
   });
 
+  it("headerFacts: the restarts after a network failure", () => {
+    expect(rh.headerFacts(base({ envRestarts: 2 }), { now: NOW }).find((f: any) => f.key === "envRestarts").text).toBe("restarted by itself 2 of 3 times after a network failure");
+    expect(rh.headerFacts(base({}), { now: NOW }).some((f: any) => f.key === "envRestarts")).toBe(false);
+  });
+
   it("headerFacts: the keys per role", () => {
     const s = base({ resumes: 2, owner: "u1", totalCostUsd: 1.5, workdir: "/w" });
     expect(rh.headerFacts(s, { now: NOW }).map((f: any) => f.key)).toEqual(["work", "branch", "started", "duration", "resumes"]);

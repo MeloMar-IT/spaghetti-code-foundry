@@ -798,6 +798,32 @@ describe("the dialog", () => {
       expect(sent[0]!.body.vars).toEqual({ typed: "1" });
     });
 
+    it("Save waits for a reload that starts while it waits, and sends the reloaded flow's variables", async () => {
+      const slow1 = defer();
+      const slow2 = defer();
+      const started2 = defer();
+      flowReplies["issue-gitflow"] = async () => (await slow1.wait, gitflow);
+      flowReplies["release-daily"] = async () => {
+        started2.release();
+        await slow2.wait;
+        return daily;
+      };
+      const done = open({ existing: stored({ vars: {} }) });
+      save(); // waits for the first load
+      const flowInput = walk(root()).find((e) => e.attrs.list === "watcher-flows")!;
+      flowInput.value = "release-daily";
+      flowInput.fire("change");
+      await started2.wait;
+      slow1.release();
+      await new Promise((r) => setImmediate(r)); // the first load is over; Save still waits for the second
+      expect(sent).toEqual([]);
+      slow2.release();
+      expect(await done).toBe(true);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.body.flow).toBe("release-daily");
+      expect(sent[0]!.body.vars).not.toHaveProperty("risk");
+    });
+
     it("a failed load leaves the box, and Save still works", async () => {
       flowReplies["issue-gitflow"] = () => Promise.reject(new Error("down"));
       void open({ existing: stored({ vars: { risk: "5" } }) });

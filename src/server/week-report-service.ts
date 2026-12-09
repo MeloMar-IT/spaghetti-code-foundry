@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { runDirOf } from "../engine/state.js";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../home.js";
 import { knownIssueState } from "../issue-states.js";
 import { readFindings } from "../monitor/findings.js";
 import { readIncidents } from "../monitor/incidents.js";
@@ -11,7 +11,7 @@ import { mondayOf, reportDue, weekReport, type FailingTest, type SlowTest, type 
 import { reliabilityInputFor } from "./api-reliability.js";
 import type { ApiContext } from "./server.js";
 
-const dataDir = (): string => process.env.FACTORY_HOME ?? FACTORY_HOME;
+const dataDir = (): string => process.env.FACTORY_HOME ?? factoryHome();
 /** How often the server looks whether the report of the week is due. */
 export const WEEK_CHECK_MS = 10 * 60_000;
 const DAY_MS = 86_400_000;

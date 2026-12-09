@@ -376,7 +376,7 @@ export const INCIDENTS: Incident[] = [
     realCase: "An issue kept the working label while its run had failed; nobody looked at it.",
     fingerprint: `label-mismatch|${WATCHER_ID}`,
     severity: "major",
-    title: GENERAL_TITLE,
+    title: "A status label of an issue does not match its run",
     async stage(w) {
       w.seedRun({
         status: "failed", reason: 'step "run_tests" failed: exit code 1', vars: { github_repo: REPO, issue: "21" },
