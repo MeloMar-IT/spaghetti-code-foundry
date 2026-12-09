@@ -43,7 +43,7 @@ const CAP_RECHECK_MS = 30_000;
 
 export type Job =
   | { kind: "run"; flow: Flow; task: string; repo: string; vars: Record<string, string>; /** `vars` is final: the folder's settings were applied when it was queued. */ frozenVars?: boolean; /** Files copied into the workspace (server code only). */ files?: RunInputFile[]; /** The watcher's reference repositories (#878); checked again by runFlow. */ references?: RunReferences }
-  | { kind: "resume"; runId: string; from?: string; decision?: ApprovalDecision };
+  | { kind: "resume"; runId: string; from?: string; decision?: ApprovalDecision; /** A watcher restarts a run that failed because of its environment: the run counts it. */ envRestart?: true };
 
 export interface QueuedJob {
   runId: string;
@@ -1823,7 +1823,7 @@ export class Scheduler {
             ...(q.autonomy !== undefined ? { queuedAutonomy: q.autonomy } : {}),
             ...(this.o.localTest ? { localTest: true } : { flowId: q.flowId ?? flowFileId(j.flow, j.repo) }),
           })
-        : resumeRun({ ...common, runId: j.runId, from: j.from, decision: j.decision });
+        : resumeRun({ ...common, runId: j.runId, from: j.from, decision: j.decision, ...(j.envRestart ? { envRestart: true } : {}) });
     let ended: RunSummary | undefined;
     a.done = promise
       .then((summary) => {

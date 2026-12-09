@@ -152,6 +152,8 @@ export interface ResumeOptions extends CommonOptions {
   from?: string;
   /** Decision for a run waiting at an approval step. */
   decision?: ApprovalDecision;
+  /** A watcher restarts a run that failed because of its environment: the run counts the restart. */
+  envRestart?: boolean;
 }
 
 export function newRunId(now = new Date()): string {
@@ -441,7 +443,7 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   const retry = pendingRetry(summary, from, summary.state.next);
   const retryOver = retry && timeLimitsUsed(summary, listRunBriefs(opts.runsDir)) >= retry.of ? retry : undefined;
   if (!retryOver) markRetryStart(summary, from, new Date().toISOString());
-  Object.assign(summary, { status: "running" as RunStatus, reason: undefined, failureNote: undefined, finishedAt: undefined, archivedAt: undefined, archivedBy: undefined, parkedAt: undefined, resumes: (summary.resumes ?? 0) + 1, resumeLog: [...(summary.resumeLog ?? []), { at: new Date().toISOString(), from }].slice(-50) });
+  Object.assign(summary, { status: "running" as RunStatus, reason: undefined, failureNote: undefined, finishedAt: undefined, archivedAt: undefined, archivedBy: undefined, parkedAt: undefined, resumes: (summary.resumes ?? 0) + 1, ...(opts.envRestart ? { envRestarts: (summary.envRestarts ?? 0) + 1 } : {}), resumeLog: [...(summary.resumeLog ?? []), { at: new Date().toISOString(), from }].slice(-50) });
   summary.pid = process.pid;
   summary.stepStartedAt = undefined; // an old step time must not show on the resumed run
   claimRunStart(opts.runsDir, () => saveResumedRun(summary));

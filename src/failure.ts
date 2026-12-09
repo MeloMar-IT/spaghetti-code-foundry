@@ -66,14 +66,16 @@ const SETUP_ERRORS: { re: RegExp; what: string; fix: string }[] = [
 ];
 const LOGIN_FIX = "log in again with `gh auth login`, or check the token the Foundry uses";
 const NETWORK_FIX = "check the network connection of the computer that runs the Foundry";
+/** What the fixed rule says for a cut or missing network connection. */
+export const NETWORK_WHAT = "the network was not reachable";
 const NET_LINES: { re: RegExp; what: string; fix: string }[] = [
   { re: /^fatal: Authentication failed for /, what: "git could not log in to the remote", fix: LOGIN_FIX },
   { re: /^remote: (?:Invalid username or password|Permission to \S+ denied|Support for password authentication was removed)/, what: "git could not log in to the remote", fix: LOGIN_FIX },
   { re: /^fatal: could not read (?:Username|Password) for /, what: "git could not log in to the remote", fix: LOGIN_FIX },
   { re: /^(?:gh: )?To get started with GitHub CLI, please run:/, what: "gh is not logged in", fix: LOGIN_FIX },
   { re: /^gh: .*\(HTTP 401\)$/, what: "gh is not logged in", fix: LOGIN_FIX },
-  { re: /^fatal: unable to access .*: (?:Could not resolve host|Failed to connect|Connection (?:timed out|refused))/i, what: "the network was not reachable", fix: NETWORK_FIX },
-  { re: /^(?:error connecting to |ssh: Could not resolve hostname )/, what: "the network was not reachable", fix: NETWORK_FIX },
+  { re: /^fatal: unable to access .*: (?:Could not resolve host|Failed to connect|Connection (?:timed out|refused))/i, what: NETWORK_WHAT, fix: NETWORK_FIX },
+  { re: /^(?:error connecting to |ssh: Could not resolve hostname )/, what: NETWORK_WHAT, fix: NETWORK_FIX },
 ];
 
 const lastFailed =(h: StepRecord[], before: number, ok: (r: StepRecord) => boolean = () => true): number => {
@@ -253,6 +255,17 @@ export function classifyFailure(run: Pick<RunSummary, "status" | "reason" | "his
     return { cause: "factory", what: note.why, fix: f.fix ?? "fix what the reason says, then retry" };
   }
   return f;
+}
+
+/**
+ * Did the network, a tool or the machine fail, not the code? True when a fixed rule says the network was not reachable, or
+ * when the model's reading of the failure is `environment` and no fixed rule decided. Pure.
+ */
+export function isEnvironmentFailure(run: Pick<RunSummary, "status" | "reason" | "history" | "failureNote">): boolean {
+  if (run.status !== "failed") return false;
+  const f = classifyFailure(run);
+  if (f.cause !== "factory") return false;
+  return f.what === NETWORK_WHAT || (run.failureNote?.kind === "environment" && f.what === run.failureNote.why);
 }
 
 function rulesFailure(run: Pick<RunSummary, "status" | "reason" | "history">): Failure {

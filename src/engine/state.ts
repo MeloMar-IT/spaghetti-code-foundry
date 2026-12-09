@@ -177,6 +177,8 @@ export interface RunSummary {
   failureNote?: FailureNote;
   /** How many times the run was resumed. */
   resumes?: number;
+  /** How many times a watcher restarted the run by itself after a failure of the environment (a cut network). At most 3 (see queue/env-restart.ts). */
+  envRestarts?: number;
   /** The stops at a time limit that were answered with a retry, oldest first (watcher story runs). Absent on older runs. */
   timeLimits?: TimeLimitEvent[];
   /** How often `implement` was handed to the planner after its retries (the next count goes on from there). */

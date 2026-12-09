@@ -57,7 +57,7 @@ export interface UserRun {
   /** Checks a person can try, their marks and the revision of the check set (sent back with a mark); no account ids. */
   checks?: { id: string; try: string; expect: string; source: "plan" | "person"; worked?: string }[]; checksRev?: string; checkMarks?: Record<string, { mark: "works" | "not-quite"; at: string }>;
   runId: string; flow: string; task: string; status: RunStatus; startedAt: string; finishedAt?: string;
-  branch?: string; resumes?: number; owner?: string; superseded?: boolean;
+  branch?: string; resumes?: number; envRestarts?: number; owner?: string; superseded?: boolean;
   /** When the run was archived; absent when it is not. */
   archivedAt?: string;
   /** When the clean-up removed the run's workspace folder, and what that means (a resume clones again). Absent: not removed. */
@@ -243,6 +243,7 @@ export function userRun(s: RunSummary & { next?: NextStep; superseded?: boolean;
     ...(s.finishedAt !== undefined ? { finishedAt: s.finishedAt } : {}),
     ...(s.branch !== undefined ? { branch: s.branch } : {}),
     ...(s.resumes !== undefined ? { resumes: s.resumes } : {}),
+    ...(s.envRestarts ? { envRestarts: s.envRestarts } : {}),
     ...(retriesOf(s) ? { retries: retriesOf(s) } : {}),
     ...(s.owner !== undefined ? { owner: s.owner } : {}),
     ...(tests ? { tests } : {}),

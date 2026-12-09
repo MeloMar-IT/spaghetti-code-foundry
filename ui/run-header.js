@@ -169,6 +169,7 @@ export function headerFacts(s, { admin = false, names = null, now = Date.now() }
     { key: "duration", label: t.live ? "Running for" : "Ran for", text: t.duration },
   ];
   if (s?.resumes) out.push({ key: "resumes", label: "", text: `resumed ${s.resumes}×` });
+  if (s?.envRestarts) out.push({ key: "envRestarts", label: "", text: `restarted by itself ${s.envRestarts} of 3 times after a network failure` });
   if (s?.retries) out.push({ key: "retries", label: "", text: retryText(s.retries) });
   if (admin) {
     const owner = ownerText(s?.owner, names);
