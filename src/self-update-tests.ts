@@ -223,9 +223,9 @@ export function testedDir(): string {
   return join(process.env.FACTORY_HOME ?? FACTORY_HOME, TESTED_DIR);
 }
 
-/** The key of a test record: as the flows compute it, `printf '%s\n%s\n' tree cmd | shasum | cut -c1-40`. */
+/** The key of a test record: as the flows compute it, `printf '%s\n%s\n' tree cmd | shasum -a 256 | cut -c1-64`. */
 export function testedKey(tree: string, cmd: string): string {
-  return createHash("sha1").update(`${tree}\n${cmd}\n`).digest("hex");
+  return createHash("sha256").update(`${tree}\n${cmd}\n`).digest("hex");
 }
 
 const RECORD = /^run ([A-Za-z0-9_-]{1,64}), (\d{4}-\d\d-\d\dT\d\d:\d\dZ), tree ([0-9a-f]{40})\n?$/;
