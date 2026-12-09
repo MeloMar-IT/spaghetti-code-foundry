@@ -225,6 +225,14 @@ const TEMPLATES: Record<string, Template> = {
     reproduce: ["Run the monitor for one check.", "A detector throws while it looks at the state of the Foundry.", "A finding \"detector failed\" appears."],
     where: ["`src/monitor/detectors.ts` (the detectors)"],
   },
+  "repeated-tool-denial": {
+    title: "An agent is refused the same tool again and again",
+    happened: "An agent of the Foundry was refused a tool in a repository, and the monitor saw it as a problem.",
+    effect: "The steps may miss a tool they need and work around it, or fail; or their prompt asks for a tool they should not use.",
+    expected: "A step has the tools it needs in `allowed_tools`, and its prompt does not ask for tools it may not use.",
+    reproduce: ["Open the Problems page and read which tool was refused, and in which repository.", "Open the newest runs of that repository and look for the refused calls in the step logs.", "Run the same step again: the tool is refused again."],
+    where: ["the `allowed_tools` of the step, or the defaults of its flow (for a built-in flow: `scripts/build-flows.mjs`)", "the prompt of the step", "`src/monitor/slo-detectors.ts` (the `repeated-tool-denial` detector)"],
+  },
 };
 
 const GENERIC: Template = {

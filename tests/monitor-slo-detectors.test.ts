@@ -131,11 +131,30 @@ describe("repeated-tool-denial", () => {
     const f = find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial({ count: 2 })] }), measured({ toolDenials: [denial()] })] });
     expect(f).toHaveLength(1);
     expect(f[0]).toMatchObject({ fingerprint: "repeated-tool-denial|acme/app|Bash", severity: "minor", about: "project", repo: "acme/app", evidence: { counts: { denials: 3, runs: 2 }, lines: ["tool Bash"] } });
+    expect(f[0]!.summary).toContain("3 times in 2 runs of acme/app");
+    expect(find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial()] }), measured({ toolDenials: [denial()] })] })).toEqual([]);
   });
   it("does not add different tools or repositories, and leaves out old denials", () => {
-    expect(find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial({ count: 2 }), denial({ tool: "Read" })] })] })).toEqual([]);
-    expect(find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial({ count: 2 }), denial({ repo: "acme/other" })] })] })).toEqual([]);
-    expect(find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial({ count: 2 }), denial({ at: at(25 * HOUR) })] })] })).toEqual([]);
+    const second = (over: Partial<ToolDenial>) => find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial({ count: 2 })] }), measured({ toolDenials: [denial(over)] })] });
+    expect(second({ tool: "Read" })).toEqual([]);
+    expect(second({ repo: "acme/other" })).toEqual([]);
+    expect(second({ at: at(25 * HOUR) })).toEqual([]);
+    expect(second({})).toHaveLength(1);
+  });
+  it("needs refusals from at least 2 runs, unless times is 1", () => {
+    expect(find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial({ count: 6 })] })] })).toEqual([]);
+    const one = find("repeated-tool-denial", { config: withConfig({ repeated_tool_denial: { times: 1 } }), measures: [measured({ toolDenials: [denial()] })] });
+    expect(one).toHaveLength(1);
+    expect(one[0]).toMatchObject({ evidence: { counts: { denials: 1, runs: 1 } } });
+    const two = withConfig({ repeated_tool_denial: { times: 2 } });
+    expect(find("repeated-tool-denial", { config: two, measures: [measured({ toolDenials: [denial({ count: 5 })] })] })).toEqual([]);
+    const f = find("repeated-tool-denial", { config: two, measures: [measured({ toolDenials: [denial()] }), measured({ toolDenials: [denial()] })] });
+    expect(f).toHaveLength(1);
+    expect(f[0]).toMatchObject({ evidence: { counts: { denials: 2, runs: 2 } } });
+  });
+  it("keeps its settings, so a saved config stays readable for the previous version", () => {
+    expect(ConfigSchema.parse({}).monitor.repeated_tool_denial).toEqual({ times: 3, within_hours: 24 });
+    expect(ConfigSchema.safeParse({ monitor: { repeated_tool_denial: { runs: 2 } } }).success).toBe(false);
   });
   it("makes nothing from missing data", () => {
     expect(find("repeated-tool-denial")).toEqual([]);
@@ -196,6 +215,8 @@ describe("detector info", () => {
     const info = detectorInfo(withConfig({ step_latency_p95: { minutes: 90 }, abnormal_output: { within_hours: 48 } }));
     expect(info.find((d) => d.name === "step-latency-p95")!.slo!.threshold).toContain("90");
     expect(info.find((d) => d.name === "abnormal-output")!.slo!.window).toContain("48");
+    expect(detectorInfo(withConfig({ repeated_tool_denial: { times: 1 } })).find((d) => d.name === "repeated-tool-denial")!.slo!.threshold).not.toContain("run");
+    expect(detectorInfo(config).find((d) => d.name === "repeated-tool-denial")!.slo!.threshold).toContain("at least 2 runs");
     expect(detectorInfo().some((d) => d.slo)).toBe(false);
     expect(sloLookbackHours(withConfig({ abnormal_output: { within_hours: 48 } }))).toBe(48);
   });
@@ -408,7 +429,7 @@ describe("files", () => {
       } as unknown as RunSummary);
       writeFileSync(join(runDir, "evidence.jsonl"), `${line(0, "run.started", 25, id)}\n`);
       const file = join(dir, "monitor-findings.json");
-      const cfg = ConfigSchema.parse({ protected_branches: [] });
+      const cfg = ConfigSchema.parse({ protected_branches: [], monitor: { repeated_tool_denial: { times: 1 } } });
       const scheduler = new Scheduler({ runsDir, config: () => cfg });
       const m = new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "5m" }), { scheduler, watchers: () => [], thresholds: () => cfg.monitor, log: () => {}, file });
       await m.tick();

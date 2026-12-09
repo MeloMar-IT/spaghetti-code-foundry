@@ -138,6 +138,9 @@ const stepLatencyP95: Detector = {
   },
 };
 
+/** Policy: refusals from one run alone are one agent that keeps trying. `times: 1` reports every refusal. */
+const MIN_RUNS = 2;
+
 const repeatedToolDenial: Detector = {
   name: "repeated-tool-denial",
   repair: "ask",
@@ -145,7 +148,7 @@ const repeatedToolDenial: Detector = {
   description: "The agent was refused the same tool again and again in one repository. Its steps may lack a tool they need, or ask for one they should not use.",
   slo: {
     owner: "repository owner",
-    threshold: (c) => `the same tool refused ${plural(c.repeated_tool_denial.times, "time")} in one repository`,
+    threshold: (c) => `the same tool refused ${plural(c.repeated_tool_denial.times, "time")} in one repository${Math.min(c.repeated_tool_denial.times, MIN_RUNS) > 1 ? `, in at least ${plural(MIN_RUNS, "run")}` : ""}`,
     window: (c) => hours(c.repeated_tool_denial.within_hours),
     action: "Add the tool to `allowed_tools` of the step or the flow's defaults if the step needs it; otherwise change the prompt so the agent does not ask for it.",
   },
@@ -164,11 +167,12 @@ const repeatedToolDenial: Detector = {
         groups.set(key, g);
       }
     }
-    return [...groups].filter(([, g]) => g.count >= times).map(([key, g]) => ({
+    const needRuns = Math.min(times, MIN_RUNS);
+    return [...groups].filter(([, g]) => g.count >= times && g.runs.size >= needRuns).map(([key, g]) => ({
       detector: "repeated-tool-denial",
       fingerprint: `repeated-tool-denial|${key}`,
       severity: "minor" as const,
-      summary: `The tool ${cleanLine(g.tool).slice(0, 100)} was refused ${g.count} times${g.repo ? ` in ${g.repo}` : ""} in the last ${plural(within_hours, "hour")}.`,
+      summary: `The tool ${cleanLine(g.tool).slice(0, 100)} was refused ${plural(g.count, "time")} in ${plural(g.runs.size, "run")}${g.repo ? ` of ${g.repo}` : ""} in the last ${plural(within_hours, "hour")}.`,
       evidence: { counts: { denials: g.count, runs: g.runs.size }, times: latest(g.at), lines: [`tool ${cleanLine(g.tool).slice(0, 100)}`], ...(g.repo ? { repos: [g.repo] } : {}) },
       about: "project" as const,
       ...(g.repo ? { repo: g.repo } : {}),
