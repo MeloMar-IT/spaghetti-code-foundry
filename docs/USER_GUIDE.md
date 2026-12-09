@@ -4102,7 +4102,7 @@ log; none calls an AI or GitHub.
 | Policy service failed | policy decisions said the policy was unavailable or invalid (`policy.unavailable`, `policy.invalid`) | major | 1 decision in the last hour |
 | Evidence not finalized | a run ended more than 2 minutes ago with `evidence.jsonl` but no `evidence.json`, or its stream was marked incomplete. An interrupted run (failed, with a reason that starts with "interrupted") counts only when its stream is marked incomplete | major | 1 run in the last 24 hours |
 | Step latency p95 | the p95 of a step's durations, per repository, flow and step, is above the limit (approval and flow steps are not counted) | minor | p95 above 60 minutes, from at least 5 visits, in the last 24 hours |
-| Repeated tool denial | the same tool was refused again and again in one repository | minor | 3 times in the last 24 hours |
+| Repeated tool denial | the same tool was refused again and again in one repository (refused `Bash` commands do not count, see the notes below) | minor | 3 times in the last 24 hours |
 | Abnormal output | a step's output tokens are above 5 times the median of that flow and step, and above 20000 tokens (the median needs 5 visits) | minor | in the last 24 hours |
 | Self-update failed | an update failed and the old version keeps running (major); the new version did not start healthy, the Foundry could not go back, or `self-update.json` cannot be read (critical). After the third failed try of one commit, one finding per commit (major). When the last try failed in the tests, the self-update files its own bug story naming the failing tests (see [Self-update](#self-update)); the finding asks you first, and while it has no story, **Approve** in Your turn makes it. A set-up, install or build failure files no story by itself | major / critical | always (only when a self-update was tried) |
 | Repair failed twice | an automatic repair failed twice in a row for the same thing (a managed service, a label, an autonomy level, a retry, a hotfix merge). It asks you first; the finding goes when a later repair of that thing succeeds | major | 2 failures in a row |
@@ -4155,6 +4155,13 @@ Notes:
   looks back `within_hours`.
 - A lock without owner is counted from the check that first saw it. A lock whose owner's `run.json`
   cannot be read is counted the same way.
+- Repeated tool denial does not count refused shell commands (`Bash`) that the command rules of a
+  step refuse on purpose. Such a command is not counted when it is a command the Foundry always
+  refuses (`git push`, Keychain reads and deletes), or when it was refused in a step that finished
+  with `ok: true`. A refused shell command in a failed step, or one known only from the evidence,
+  still counts. Refusals of other tools always count. A step that is refused a command it needs but
+  still finishes is not reported here. The fix for a reported `Bash` refusal is to allow only that
+  command (for example with `allow_commands`), not all of Bash.
 - Slow step compares with the newest 500 succeeded runs that finished before the last
   `within_hours`, rebuilt about once an hour. Both sides leave out the time a step waited for a test
   slot and the time its test runs were paused while the machine was overloaded (`pausedMs`, recorded
@@ -11266,7 +11273,7 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `policy-service-failure` | fixes alone | policy decisions said the policy was unavailable or invalid (major) |
 | `evidence-finalization` | fixes alone | a run ended but its evidence has no `evidence.json`, or its stream stopped (major) |
 | `step-latency-p95` | fixes alone | the p95 of a step's durations is above the limit (minor) |
-| `repeated-tool-denial` | asks you first | the same tool was refused again and again; the fix is a change to `allowed_tools` (minor) |
+| `repeated-tool-denial` | asks you first | the same tool was refused again and again (refused `Bash` commands do not count, see the notes under the detector table in [The monitor](#the-monitor-the-foundry-checks-itself)); the fix is a change to `allowed_tools`, or allowing only the one command (minor) |
 | `abnormal-output` | fixes alone | a step wrote far more output than is usual for that step (minor) |
 | `self-update` | asks you first | an update failed; the checkout may need repairing by hand (major or critical). After the third failed try of one commit, when the last try failed in the tests, the self-update files its own bug story for that commit, naming the failing tests. The monitor's finding asks you first: while it has no story, **Approve** in Your turn makes it |
 | `memory-growth` | fixes alone | the server's memory stayed above `server.memory_limit_mb`; it restarts at the next safe moment (major) |
