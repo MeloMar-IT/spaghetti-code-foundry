@@ -79,6 +79,8 @@ describe("the watcher acts on /overrule", () => {
     vi.spyOn(t.scheduler, "isQueued").mockReturnValue(true);
     await watcher().tick();
     untouched();
+    expect(t.submit).not.toHaveBeenCalled();
+    expect(acks()).toBe(0);
   });
 
   it("restarts a finished plan-only run: ack, done label removed, new run", async () => {
@@ -109,6 +111,8 @@ describe("the watcher acts on /overrule", () => {
     plant(over); issues([TRIGGER, DONE]); comments(decided, overrule);
     await watcher().tick();
     untouched();
+    expect(t.submit).not.toHaveBeenCalled();
+    expect(acks()).toBe(0);
   });
 
   it("does not take an /overrule as the answer to the questions of a stopped run", async () => {
@@ -116,6 +120,8 @@ describe("the watcher acts on /overrule", () => {
     comments({ author: { login: "bot" }, body: "**Q1.** Which database? <!-- claude-factory run=r1 -->", createdAt: "2026-01-01T00:00:00Z" }, overrule);
     await watcher().tick();
     untouched();
+    expect(t.submit).not.toHaveBeenCalled();
+    expect(acks()).toBe(0);
   });
 
   it("an up-front needs-info issue (no run yet) takes the overrule as an answer: ack, then a new run", async () => {
@@ -130,5 +136,7 @@ describe("the watcher acts on /overrule", () => {
     issues([TRIGGER, ASKS]); comments({ author: { login: "bot" }, body: "**Q1.** Which database? <!-- claude-factory run=pre1 questions -->", createdAt: "2026-01-01T00:00:00Z" }, overrule);
     await watcher().tick();
     untouched();
+    expect(t.submit).not.toHaveBeenCalled();
+    expect(acks()).toBe(0);
   });
 });
