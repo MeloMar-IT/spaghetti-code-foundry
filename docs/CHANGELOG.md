@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Tests: a new test runs the whole chain after an error budget is used up (#1275, from postmortem #1273) with the fakes of `tests/fixtures/`: a red branch goes through the real incident check, budget service, watcher and scheduler, and the test checks the hold, the priority and the queue order at each step. A control case with budget to spare checks that nothing is held. No product change.
 - Tests: the tests SonarQube flagged as having no assertion (S2699) now check their own results, and each contract test file declares its own tests (S2187) (#1293, part of #1221).
 - Changed: the key of a test record (`tested-v2/`) is a SHA-256 hash now, not SHA-1. The flows and self-update compute the same key. Records with the old key are not found, so after the update each code version is tested once more.
 - Fixed: the server could use gigabytes of memory for a short while. Watchers read up to 1,000 complete run records to find a few; they now search the short run summaries and open only the runs they need.
