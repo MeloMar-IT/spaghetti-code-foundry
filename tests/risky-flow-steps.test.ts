@@ -62,10 +62,10 @@ describe("the risky-area steps in the story flows", () => {
     for (const name of FLOWS) expect((stepOf(name, "reliability_review") as ClaudeStep).prompt).toContain(checklist);
   });
 
-  it("only a [high] or [medium] line blocks, and only a VERDICT: APPROVE line passes", () => {
+  it("only a [high] line of the changed behaviour blocks, and only a VERDICT: APPROVE line passes", () => {
     const [block, pass] = (stepOf("issue-gitflow", "reliability_review") as ClaudeStep).routes!.map((r) => new RegExp(r.if, "m"));
-    for (const yes of ["[high] a.ts:1 x", "  [Medium] x", "- [HIGH] x", "**[medium]** x", "1. [high] x", "ok\n[medium] x"]) expect(block!.test(yes), yes).toBe(true);
-    for (const no of ["[low] x", "no [high] problems", "SEVERITY: high", "VERDICT: APPROVE"]) expect(block!.test(no), no).toBe(false);
+    for (const yes of ["[high] a.ts:1 x", "  [High] [changed] x", "- [HIGH] x", "**[high]** x", "1. [high] x", "ok\n[high] x"]) expect(block!.test(yes), yes).toBe(true);
+    for (const no of ["[medium] x", "[high] [untouched] x", "[low] x", "no [high] problems", "SEVERITY: high", "VERDICT: APPROVE"]) expect(block!.test(no), no).toBe(false);
     expect(pass!.test("text\nVERDICT: APPROVE")).toBe(true);
     expect(pass!.test("VERDICT: CHANGES")).toBe(false);
   });
