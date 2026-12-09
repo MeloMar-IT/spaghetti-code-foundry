@@ -107,6 +107,16 @@ function problem(s: Supplier, reason: string): void {
   }
 }
 
+/** A value with a callable `then`. A `then` getter that throws counts as a thenable. Holds no promise. */
+function isThenable(value: unknown): boolean {
+  if (!value || (typeof value !== "object" && typeof value !== "function")) return false;
+  try {
+    return typeof (value as { then?: unknown }).then === "function";
+  } catch {
+    return true;
+  }
+}
+
 /** undefined: there is no supplier. Never throws. */
 export function suppliedWorkspaces(): { ok: true; list: Workspace[] } | { ok: false } | undefined {
   const s = supplier;
@@ -118,17 +128,9 @@ export function suppliedWorkspaces(): { ok: true; list: Workspace[] } | { ok: fa
     problem(s, REASON_LIST_THREW);
     return { ok: false };
   }
-  try {
-    if (value && (typeof value === "object" || typeof value === "function") && typeof (value as { then?: unknown }).then === "function") {
-      try {
-        (value as PromiseLike<unknown>).then(undefined, () => {});
-      } catch {
-        /* a thenable that throws */
-      }
-      problem(s, REASON_LIST_ASYNC);
-      return { ok: false };
-    }
-  } catch {
+  if (isThenable(value)) {
+    // resolve() reads `then` itself and turns a throwing getter or `then` call into a rejection; nothing throws here
+    void new Promise((resolve) => resolve(value)).catch(() => {});
     problem(s, REASON_LIST_ASYNC);
     return { ok: false };
   }

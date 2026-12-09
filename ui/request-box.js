@@ -38,7 +38,7 @@ export function requestView(points, { heading = "h2", focus = "request", fix = n
   };
   return h("section", { class: "card mb-16 request-box", "aria-label": REQUEST.title },
     h(heading, {}, REQUEST.title),
-    h("ul", { class: "request-points" }, points.map(item)),
+    h("ul", { class: "request-points" }, points.map((p, i) => item(p, i))),
     note ? h("p", { class: "muted", "aria-live": "polite" }, note) : null,
     retry ? h("button", { type: "button", "data-focus": `${focus}-again`, onClick: retry }, REQUEST.again) : null);
 }
