@@ -11206,7 +11206,7 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `waiting-unlisted` | fixes alone | an open issue has a waiting label, but Needs you does not list it (minor) |
 | `held-unknown` | fixes alone | a watcher keeps a story back for no known reason (major) |
 | `long-wait` | fixes alone | a story waited longer than `wait_hours` (6) without starting; time spent waiting for a person does not count; the finding names what it waits for (minor) |
-| `dead-chain` | asks you first | open stories wait for an issue that will never be built; the owner decides (minor) |
+| `dead-chain` | asks you first | open stories wait for an issue that will never be built; the owner decides (minor). Its bug story names that issue and lists the chains when they are in the watched repository; otherwise it leaves the numbers out |
 | `orphan-lock` | fixes alone | a lock is held by a run that is not running (major). The server frees such markers and locks itself, at start and every minute |
 | `queue-stalled` | fixes alone | jobs are queued, slots are free, and nothing starts (critical). It stays quiet while a restart or drain holds new work back on purpose; `restart-overdue` reports that wait instead |
 | `restart-overdue` | fixes alone | a restart or drain waits too long: a new version is installed, or the server drains for a moved data folder, a changed setting or its health while ready work is held back. It names the run it waits for (major) |

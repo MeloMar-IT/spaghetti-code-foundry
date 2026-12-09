@@ -873,6 +873,15 @@ describe("a chain that can never start", () => {
     });
   });
 
+  it("records the dead end as checked data: the issue, the reason and at most 5 chains", () => {
+    const first = go(L([issue(120, [118]), issue(118, [7]), bare(7)]))[0]!;
+    expect(first.evidence.deadEnd).toEqual({ issue: 7, reason: "no-label", chains: [[118, 7], [120, 118, 7]] });
+    const many = go(L([...[1, 2, 3, 4, 5, 6, 8].map((n) => issue(n, [7])), bare(7)]))[0]!;
+    expect(many.evidence.deadEnd!.chains).toHaveLength(5);
+    expect(go(L([issue(1, [7]), bare(7, { state: "closed", stateReason: "not_planned" })]))[0]!.evidence.deadEnd!.reason).toBe("not-planned");
+    expect(go(L([issue(1, [7]), issue(7)], { parked: [7] }))[0]!.evidence.deadEnd!.reason).toBe("parked");
+  });
+
   it("reports a blocker closed as not planned, and a parked one", () => {
     expect(go(L([issue(1, [7]), bare(7, { state: "closed", stateReason: "not_planned" })]))[0]!.summary).toBe("1 story waits for #7, which was closed as not planned.");
     expect(go(L([issue(1, [7]), issue(7)], { parked: [7] }))[0]!.summary).toBe("1 story waits for #7, which is parked.");

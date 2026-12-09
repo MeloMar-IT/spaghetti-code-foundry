@@ -10,7 +10,7 @@ import { cameBack as fixCameBack, fixState, forgetFix, MAX_TRIES, mayFollow, tri
 import type { LogEntry, Mute, Verdict } from "./guard.js";
 import { muteFor } from "./mutes.js";
 import { bugStoryMade, recordRepair } from "./repair-log.js";
-import { buildStory, fixedComment, hashIn, isFixedComment, markerHash, seenAgainComment, type BuiltinSteps } from "./story.js";
+import { buildStory, explicitlyOwn, fixedComment, hashIn, isFixedComment, markerHash, seenAgainComment, type BuiltinSteps } from "./story.js";
 import { withStoryLock } from "./story-lock.js";
 import { buildLabelFor } from "./build-label.js";
 import { isAskDetector } from "./work-detectors.js";
@@ -169,12 +169,14 @@ const slowFiles = (list: Finding["evidence"]["slowest"]): string[] =>
   (Array.isArray(list) ? list : []).filter((s) => safeTestFile(s?.file) && Number.isFinite(s.seconds) && s.seconds >= 0).map((s) => `${s.file} (${s.seconds} s)`);
 
 /** The cleaned log lines, test names and slow files of a finding for its story; undefined when they cannot be cleaned (or the finding is about another repository). */
-async function storyEvidence(f: Finding, target: string, names: Names, deps?: CleanDeps): Promise<{ lines: string[] | undefined; tests: string[] | undefined; slowest: string[] | undefined }> {
+async function storyEvidence(f: Finding, target: string, names: Names, deps?: CleanDeps): Promise<{ lines: string[] | undefined; tests: string[] | undefined; slowest: string[] | undefined; localIssues: boolean }> {
   const foreign = (f.repo !== undefined && !same(f.repo, target)) || (f.evidence?.repos ?? []).some((r) => !same(r, target));
+  const localIssues = explicitlyOwn(f, target);
   const raw = f.evidence?.lines ?? [];
   const tests = f.evidence?.tests ?? [];
   const slow = slowFiles(f.evidence?.slowest);
   return {
+    localIssues,
     lines: raw.length === 0 ? [] : foreign ? undefined : await cleanLines(raw, names, deps),
     tests: tests.length === 0 ? [] : foreign ? undefined : await cleanTestNames(tests, names, deps),
     slowest: slow.length === 0 ? [] : foreign ? undefined : await cleanTestNames(slow, names, deps),
