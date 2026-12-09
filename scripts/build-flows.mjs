@@ -500,15 +500,20 @@ const TEST_RULES = [
 // Watchers move issues through labels (e.g. Factory_ready → Factory_planned → Factory_code → Factory_done).
 // Clone with plain git from $FACTORY_REPO_URL when the engine sets it (nothing does yet), else with gh as before.
 // A local project ($FACTORY_LOCAL_REPO_DIR is set by the engine only for a known local name) is cloned from its folder, never with gh.
-const CLONE_ELSE = 'elif [ -n "$FACTORY_LOCAL_REPO_DIR" ]; then git clone -q -- "$FACTORY_LOCAL_REPO_DIR" .; elif [ -n "$FACTORY_REPO_URL" ]; then git clone -q -- "$FACTORY_REPO_URL" .; else gh repo clone "$FACTORY_VAR_GITHUB_REPO" . -- -q; fi';
+// Every call that clones or fetches over the network goes through tools/git-retry: a cut connection is tried again
+// (5 s, 15 s, 45 s), anything else fails at once. After the last try a failed fetch fails the step: it never passes for success.
+const RETRY = '"$FACTORY_TOOLS/git-retry" ';
+const FETCH_ORIGIN = RETRY + 'git fetch -q origin';
+const FETCH_OR_FAIL = FETCH_ORIGIN + ' || { echo "could not fetch origin"; exit 1; }';
+const CLONE_ELSE = 'elif [ -n "$FACTORY_LOCAL_REPO_DIR" ]; then git clone -q -- "$FACTORY_LOCAL_REPO_DIR" .; elif [ -n "$FACTORY_REPO_URL" ]; then ' + RETRY + 'git clone -q -- "$FACTORY_REPO_URL" .; else ' + RETRY + 'gh repo clone "$FACTORY_VAR_GITHUB_REPO" . -- -q; fi';
 const clone = {
   id: "clone",
   type: "shell",
   repo_access: true,
-  run: 'if [ -d .git ]; then git fetch -q origin; ' + CLONE_ELSE + '\ngit log --oneline -1',
+  run: 'if [ -d .git ]; then ' + FETCH_OR_FAIL + '; ' + CLONE_ELSE + '\ngit log --oneline -1',
 };
 // Planning must see current code: a failed fetch, branch lookup or checkout fails the step (a resume plans again on it).
-const PLAN_CLONE_RUN = 'if [ -d .git ]; then git fetch -q origin || { echo "could not fetch origin"; exit 1; }; ' + CLONE_ELSE + '\ngit log --oneline -1';
+const PLAN_CLONE_RUN = 'if [ -d .git ]; then ' + FETCH_OR_FAIL + '; ' + CLONE_ELSE + '\ngit log --oneline -1';
 const DAILY_CHECKOUT = [
   'b=$("$FACTORY_TOOLS/daily-branch" latest) || { echo "could not find the newest daily branch (see above)"; exit 1; }',
   'if [ "$b" != NONE ]; then git checkout -q --detach "origin/$b" || { echo "could not check out $b"; exit 1; }; echo "Code: main plus unmerged work on $b"',
@@ -1696,7 +1701,7 @@ write("issue-plan", {
       repo_access: true,
       description: "Clone, then check out today's branch — or wait while the daily PR is unmerged",
       // On a resume or retry, throw away half-done work from the failed attempt first.
-      run: 'if [ -d .git ]; then git reset -q --hard && git clean -qfd && git fetch -q origin; ' + CLONE_ELSE + '\n"$FACTORY_TOOLS/daily-branch" prepare --wait-for-merge',
+      run: 'if [ -d .git ]; then git reset -q --hard && git clean -qfd; ' + FETCH_OR_FAIL + '; ' + CLONE_ELSE + '\n"$FACTORY_TOOLS/daily-branch" prepare --wait-for-merge',
       routes: [{ if: "^WAIT:", goto: "wait_for_merge" }],
     },
     {
@@ -2302,7 +2307,7 @@ write("issue-plan", {
     description: "Clone, make sure develop exists, and start (or continue) this issue's feature branch from develop",
     run: [
       LOCAL_GUARD,
-      'if [ -d .git ]; then git reset -q --hard && git clean -qfd && git fetch -q origin; ' + CLONE_ELSE,
+      'if [ -d .git ]; then git reset -q --hard && git clean -qfd; ' + FETCH_OR_FAIL + '; ' + CLONE_ELSE,
       'dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"',
       'if ! git ls-remote --exit-code --heads origin "$dev" >/dev/null 2>&1; then',
       '  # From main — or, when switching over from the rolling pull request, from its unmerged branch.',
@@ -4464,8 +4469,8 @@ const REFINE_CLONE = {
     'if [ "$loc" = yes ]; then [ -n "$FACTORY_LOCAL_REPO_DIR" ] || { echo "the folder of this local project is not known to the Foundry"; exit 1; }; git clone -q -- "$FACTORY_LOCAL_REPO_DIR" repo || { echo "could not clone $r"; exit 1; }',
     // With $FACTORY_REPO_URL (nothing sets it yet), plain git clones that address. Otherwise: an https address and gh as
     // git's only credential helper, so no token is in the command line or in .git/config.
-    'elif [ -n "$FACTORY_REPO_URL" ]; then git clone -q -- "$FACTORY_REPO_URL" repo || { echo "could not clone $r"; exit 1; }',
-    `else gh repo clone "https://github.com/$r" repo -- -q -c credential.helper= -c 'credential.helper=!gh auth git-credential' || { echo "could not clone $r"; exit 1; }; fi`,
+    'elif [ -n "$FACTORY_REPO_URL" ]; then ' + RETRY + 'git clone -q -- "$FACTORY_REPO_URL" repo || { echo "could not clone $r"; exit 1; }',
+    `else ${RETRY}gh repo clone "https://github.com/$r" repo -- -q -c credential.helper= -c 'credential.helper=!gh auth git-credential' || { echo "could not clone $r"; exit 1; }; fi`,
     // The clone fetched every branch, so ask the local copy: a network failure can't pass for "no develop".
     'if git -C repo show-ref --verify --quiet refs/remotes/origin/develop; then branch=develop; else branch=$(git -C repo symbolic-ref --short HEAD); fi',
     'git -C repo checkout -q "$branch" || { echo "could not check out $branch"; exit 1; }',
