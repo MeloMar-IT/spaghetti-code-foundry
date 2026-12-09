@@ -1,0 +1,153 @@
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { render } from "../src/engine/template.js";
+import { loadFlow } from "../src/flow/load.js";
+import type { ClaudeStep } from "../src/flow/schema.js";
+import { runShellStepAlone } from "../src/flow/step-harness.js";
+import { cleanupStory, story } from "./helpers/risky-story.js";
+
+// The reliability review settles (#1327): round 1 lists every finding, later rounds only verify, and only a [high] finding of the
+// changed behaviour blocks; the rest goes to one follow-up story. The steps run alone (risky_round, risky_approve) with the fake gh.
+const flow = loadFlow("issue-gitflow", process.cwd()).flow;
+const review = flow.steps.find((s) => s.id === "reliability_review") as ClaudeStep;
+const blocks = (text: string) => new RegExp(review.routes![0]!.if, "m").test(text);
+
+const ROUND1 = [
+  "[high] [changed] src/queue.ts:10 a crash loses the queue; write the file first",
+  "[medium] [changed] src/queue.ts:40 a second run repeats the send; make it idempotent",
+  "[low] [untouched] src/old.ts:3 the old helper has no timeout",
+  "SEVERITY: high",
+  "VERDICT: CHANGES",
+].join("\n");
+const UNRELATED_MEDIUM = ["[medium] [untouched] src/deep.ts:77 a deeper edge case in old code", "SEVERITY: medium", "VERDICT: APPROVE"].join("\n");
+
+let bin: string;
+let tmp: string;
+beforeAll(() => {
+  tmp = mkdtempSync(join(tmpdir(), "risky-findings-"));
+  bin = join(tmp, "bin");
+  mkdirSync(bin);
+  copyFileSync(resolve("tests/fixtures/fake-gh.sh"), join(bin, "gh"));
+  chmodSync(join(bin, "gh"), 0o755);
+  process.env.FAKE_GH_LOG = join(tmp, "gh.log");
+  process.env.FAKE_GH_CLI_ISSUES = "1";
+  writeFileSync(process.env.FAKE_GH_LOG, "");
+});
+afterAll(() => {
+  delete process.env.FAKE_GH_LOG;
+  delete process.env.FAKE_GH_CLI_ISSUES;
+  rmSync(tmp, { recursive: true, force: true });
+  cleanupStory();
+});
+
+type Story = ReturnType<typeof story>;
+const step = (id: string, st: Story, outputs: Array<[string, string]>) =>
+  runShellStepAlone({
+    flow, stepId: id, workspace: st.dir, runDir: st.runDir, runId: "r1", fakeTools: bin, outputs,
+    vars: { develop_branch: "develop", main_branch: "main", feature_prefix: "feature/", github_repo: "o/r", issue: "6", test_slots: "0" },
+  });
+const issueFile = () => `${process.env.FAKE_GH_LOG}.cli-issues.json`;
+const issues = () => (existsSync(issueFile()) ? (JSON.parse(readFileSync(issueFile(), "utf8")) as Array<{ title: string; body: string; labels: unknown[] }>) : []);
+
+describe("what blocks", () => {
+  it("only a [high] finding of the changed behaviour does", () => {
+    expect(blocks("[high] [changed] a.ts:1 x")).toBe(true);
+    expect(blocks("- [High] a.ts:1 x (no scope tag: it counts as changed)")).toBe(true);
+    expect(blocks("[high] [changed] a.ts:2 [caused by fix] x")).toBe(true);
+    for (const no of ["[medium] [changed] a.ts:1 x", "[low] [changed] x", "[high] [untouched] a.ts:1 x", "[medium] [untouched] x", "no [high] findings"]) expect(blocks(no), no).toBe(false);
+  });
+
+  it("a review with only a [medium] finding and VERDICT: APPROVE goes on", () => {
+    const pass = new RegExp(review.routes![1]!.if, "m");
+    expect(blocks(UNRELATED_MEDIUM)).toBe(false);
+    expect(pass.test(UNRELATED_MEDIUM)).toBe(true);
+  });
+
+  it("the hotfix recheck keeps its old rule: [medium] blocks there", () => {
+    const back = flow.steps.find((s) => s.id === "reliability_review_back") as ClaudeStep;
+    expect(new RegExp(back.routes![0]!.if, "m").test("[medium] x")).toBe(true);
+  });
+});
+
+describe("the prompt of a later round", () => {
+  it("holds the findings of round 1, and says to verify only", async () => {
+    const st = story();
+    const r1 = await step("risky_round", st, [["reliability_review", ROUND1]]);
+    expect(r1.ok).toBe(true);
+    expect(r1.output).toContain("NEXT: address_reliability");
+    const prompt = render(review.prompt, { steps: { risky_round: { output: r1.output } }, vars: { github_repo: "o/r", develop_branch: "develop" } });
+    expect(prompt).toContain("Round 1:");
+    expect(prompt).toContain("[high] [changed] src/queue.ts:10 a crash loses the queue; write the file first  <- blocks");
+    expect(prompt).toContain("[medium] [changed] src/queue.ts:40 a second run repeats the send");
+    expect(prompt).toContain("does not block");
+    expect(prompt).toContain("report ALL the problems you find, all at");
+    expect(prompt).toContain("do not look for new problems");
+    expect(prompt).toContain("[caused by fix]");
+  });
+
+  it("has an empty list in round 1", () => {
+    const prompt = render(review.prompt, { steps: {}, vars: { github_repo: "o/r", develop_branch: "develop" } });
+    expect(prompt).toContain("Earlier findings (empty in round 1):\n\n");
+  });
+});
+
+describe("a loop that settles", () => {
+  it("a new unrelated medium finding in round 2 does not stop the run, and one follow-up story is made", async () => {
+    const st = story();
+    await step("risky_round", st, [["reliability_review", ROUND1]]);
+    const r = await step("risky_approve", st, [["reliability_review", ROUND1], ["reliability_review", UNRELATED_MEDIUM]]);
+    expect(r.ok, r.output).toBe(true);
+    expect(r.output).toMatch(/^RELIABILITY_FINDINGS: 1 fixed, 3 to a follow-up story, 2 review round\(s\)$/m);
+    expect(r.output).toMatch(/^FOLLOW_UP_STORY: https:\/\/github\.com\/o\/r\/issues\/\d+$/m);
+    expect(r.output).toMatch(/^NEXT: docs$/m);
+    const made = issues().at(-1)!;
+    expect(made.title).toBe("Follow-up: findings of the reliability review of #6");
+    expect(made.labels).toEqual([]);
+    expect(made.body).toContain("a deeper edge case in old code");
+    expect(made.body).toContain("a second run repeats the send");
+    expect(made.body).toContain("the old helper has no timeout");
+    expect(made.body).not.toContain("a crash loses the queue");
+    const record = JSON.parse(readFileSync(st.file("reliability-findings.json"), "utf8"));
+    expect(record.rounds).toHaveLength(2);
+    expect(record.followup).toMatch(/issues\//);
+  });
+
+  it("makes the follow-up once per run", async () => {
+    const st = story();
+    const outputs: Array<[string, string]> = [["reliability_review", UNRELATED_MEDIUM]];
+    await step("risky_approve", st, outputs);
+    const count = issues().length;
+    const again = await step("risky_approve", st, outputs);
+    expect(issues()).toHaveLength(count);
+    expect(again.output).toMatch(/^FOLLOW_UP_STORY: /m);
+  });
+
+  it("makes no story when what blocked was fixed and nothing else was found", async () => {
+    const st = story();
+    const count = issues().length;
+    const first: Array<[string, string]> = [["reliability_review", "[high] [changed] a.ts:1 x\nVERDICT: CHANGES"]];
+    await step("risky_round", st, first);
+    const r = await step("risky_approve", st, [...first, ["reliability_review", "No problems.\nVERDICT: APPROVE"]]);
+    expect(r.output).toContain("RELIABILITY_FINDINGS: 1 fixed, 0 to a follow-up story");
+    expect(issues()).toHaveLength(count);
+    expect(existsSync(st.file("reliability-followup.md"))).toBe(false);
+  });
+
+  it("a new [high] finding caused by the fix still returns CHANGES, and is kept for the next round", async () => {
+    const st = story();
+    const round2 = "[high] [changed] [caused by fix] src/queue.ts:12 the new write is not atomic\nSEVERITY: high\nVERDICT: CHANGES";
+    expect(blocks(round2)).toBe(true);
+    await step("risky_round", st, [["reliability_review", ROUND1]]);
+    const r = await step("risky_round", st, [["reliability_review", ROUND1], ["reliability_review", round2]]);
+    expect(r.output).toContain("Round 2:");
+    expect(r.output).toContain("the new write is not atomic  <- blocks");
+  });
+
+  it("a review without a finding line is read by its verdict", async () => {
+    const st = story();
+    const r = await step("risky_approve", st, [["reliability_review", "Nothing found.\nSEVERITY: none\nVERDICT: APPROVE"]]);
+    expect(r.output).toContain("RELIABILITY_FINDINGS: 0 fixed, 0 to a follow-up story, 1 review round(s)");
+  });
+});

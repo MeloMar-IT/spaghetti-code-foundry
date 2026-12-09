@@ -7217,13 +7217,31 @@ the code reviews and before `docs`. Where it goes next:
 
 - `RISKY: none` goes on to `docs` (through `risky_approve`, which records the approval).
 - `RISKY: ok` goes to `reliability_review`: a read-only Codex review that holds the checks of the reliability
-  skill (`skills/reliability-checklist/REVIEW.md`). Only `VERDICT: APPROVE` with no `[high]` or `[medium]`
-  finding passes, and then the story goes on to `risky_approve` and `docs`.
+  skill (`skills/reliability-checklist/REVIEW.md`). Only a `[high]` finding of the behaviour the change adds or
+  changes blocks (see "How the review settles" below). Without one, `VERDICT: APPROVE` passes, and then the
+  story goes on to `risky_approve` and `docs`.
 - `RISKY: missing`, or a blocking finding, starts a fix round: `fix_chain` (a chain test has no proof) or
   `address_reliability` (the review found problems). After it the full tests and static checks run
   (`run_tests_3`, `fix_tests_3`), and then `risky_check` runs again. A fix never goes straight back to the check.
 - `RISKY: cannot-check`, no test slot, a tool error, or a failed review fails the run. The run page shows
   the step and its reason.
+
+**How the review settles.** A review that finds a new, deeper edge case after each fix would never end, so it has fixed rules:
+
+- Round 1 lists all findings at once. Each starts with a severity (`[high]`, `[medium]` or `[low]`) and a scope:
+  `[changed]` (the behaviour the change adds or changes) or `[untouched]` (code the change did not touch).
+- Later rounds get the findings of the earlier rounds in their prompt. They only check that each one is fixed and that
+  the fixes broke nothing. A new finding is allowed only when a fix caused it, and it is marked `[caused by fix]`.
+- Only a `[high]` `[changed]` finding returns `VERDICT: CHANGES` and starts a fix round. A `[medium]` or `[low]`
+  finding, and a `[high]` one in untouched code, never blocks.
+- When the review approves, the findings that did not block are written to **one follow-up story for the run**: a GitHub
+  issue titled "Follow-up: findings of the reliability review of #N", made with the story tool and **without** the
+  `Factory_go` label, so a person decides if and when it is built.
+- The run records this in `reliability-findings.json` in its folder, and the step `risky_approve` prints a line such as
+  `RELIABILITY_FINDINGS: 1 fixed, 2 to a follow-up story, 2 review round(s), the review loop cost $0.45` and
+  `FOLLOW_UP_STORY: <address>`. The cost is left out when the run has not recorded one.
+
+The hotfix recheck (`reliability_review_back`) keeps its stricter rule: there a `[medium]` finding also blocks.
 
 A story gets at most two fix rounds, chain rounds and review rounds together. A third one fails the run
 with `risky_round exceeded max_visits (2)`. The coder is told never to remove an area, a path or a chain

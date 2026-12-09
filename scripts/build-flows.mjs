@@ -468,6 +468,9 @@ if (RELIABILITY_CHECKS.includes("{{")) throw new Error("build-flows: skills/reli
 const RISKY_RULE = "Never remove an area, a path or a chain test from `risky_paths` in `.claude-factory/config.yaml`, and never delete, disable, skip, rename or weaken a chain test. The risky check also reads the config at the story's base, so removing one never makes it pass.";
 // A blocking finding: a line that starts (after spaces, a list marker or **) with [high] or [medium].
 const BLOCKING_FINDING = "^\\s*(?:[-*]\\s+|\\d+[.)]\\s+)?(?:\\*\\*)?\\[(?:[Hh][Ii][Gg][Hh]|[Mm][Ee][Dd][Ii][Uu][Mm])\\]";
+// The story's own review (#1327): only a [high] finding of the changed behaviour blocks. A [medium] or [low] finding, and a [high]
+// one marked [untouched] (code the change did not touch), goes to a follow-up story. tools/risky-findings.mjs uses the same rule.
+const BLOCKING_HIGH_FINDING = "^\\s*(?:[-*]\\s+|\\d+[.)]\\s+)?(?:\\*\\*)?\\[[Hh][Ii][Gg][Hh]\\](?![^\\n]*\\[(?:untouched|not changed|unchanged)\\])";
 
 const FIXTURE_RULE = "Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.";
 // Lessons from this repository's own test suite (#979, #981, #982, #985, #923), for fix agents in every repository.
@@ -1412,6 +1415,14 @@ write("issue-plan", {
     max_visits: 8,
     description: "The chain tests and the reliability review passed: record this code as approved, and go back to where a recheck came from",
     run: [
+      // The review loop is over: what it found is recorded, and what did not block becomes one follow-up story for the run (once).
+      'node "$FACTORY_TOOLS/risky-findings.mjs" settle "{{run.dir}}" || echo "reliability findings: not recorded"',
+      'f="{{run.dir}}/reliability-followup.md"',
+      'if [ -s "$f" ]; then',
+      '  if url=$(sed 1d "$f" | node "$FACTORY_TOOLS/story" create --title "$(head -n 1 "$f")"); then',
+      '    node "$FACTORY_TOOLS/risky-findings.mjs" made "{{run.dir}}" "$url"; echo "FOLLOW_UP_STORY: $url"',
+      '  else echo "reliability findings: the follow-up story could not be made; the points are in reliability-findings.json"; fi',
+      "fi",
       RISKY_APPROVAL + ' approve "{{run.dir}}" || { echo "risky approval: the approval could not be recorded — the run stops here"; exit 1; }',
       'next=$(cat "{{run.dir}}/risky-return" 2>/dev/null); rm -f "{{run.dir}}/risky-return"',
       'case "$next" in ' + RISKY_RETURNS.join("|") + ') echo "NEXT: $next" ;; *) echo "NEXT: docs" ;; esac',
@@ -1475,7 +1486,24 @@ write("issue-plan", {
       "Reliability review. Another AI implemented the GitHub issue below; the change touches risky areas of this repository",
       "(the risky check below names them and the chain tests that ran). " + (where ?? "Its changes are\nuncommitted in this repository (run `git status` and `git diff HEAD`)."),
       "Review how the change behaves when things go wrong, with the checks below. Report only real problems, each with file,",
-      "line, problem and the fix. Start each problem with [high] (data loss, a wrong verdict, a hang, a crash), [medium] or [low].",
+      "line, problem and the fix.",
+      ...(where ? [
+        "Start each problem with [high] (data loss, a wrong verdict, a hang, a crash), [medium] or [low].",
+      ] : [
+        "Start each problem with its severity: [high] (data loss, a wrong verdict, a hang, a crash), [medium] or [low]. Then add",
+        "[changed] when it belongs to the behaviour this change adds or changes, or [untouched] when it is in code the change did not",
+        "touch. Example: `[medium] [changed] src/a.ts:12 problem, fix`. Write the tags in lower case, on one line with the problem.",
+        "",
+        "Which round is this? If the list of earlier findings below is empty, this is round 1: report ALL the problems you find, all at",
+        "once, each once. Do not keep a problem back for a later round.",
+        "If the list is not empty, this is a later round: do not look for new problems. For each earlier [high] [changed] finding,",
+        "check that it is fixed; check that the fixes broke nothing. Repeat a finding that is not fixed, with its tags. Add a new",
+        "finding only when a fix of an earlier round caused it, and then write [caused by fix] after its tags. Leave out all other",
+        "new findings, however real they look: the earlier rounds had their chance.",
+        "",
+        "Earlier findings (empty in round 1):",
+        "{{steps.risky_round.output}}",
+      ]),
       "",
       RELIABILITY_CHECKS,
       "",
@@ -1484,11 +1512,19 @@ write("issue-plan", {
       "",
       "{{steps.pull_ticket.output}}",
       "",
-      "Write VERDICT: APPROVE only when you found no [high] or [medium] problem.",
-      "End with these two lines: SEVERITY: high | medium | low | none   (the most serious problem)",
-      "VERDICT: APPROVE   or   VERDICT: CHANGES",
+      ...(where ? [
+        "Write VERDICT: APPROVE only when you found no [high] or [medium] problem.",
+        "End with these two lines: SEVERITY: high | medium | low | none   (the most serious problem)",
+        "VERDICT: APPROVE   or   VERDICT: CHANGES",
+      ] : [
+        "Write VERDICT: CHANGES only when a [high] [changed] finding is open (an earlier one not fixed, or a new one caused by a fix).",
+        "A [medium] or [low] finding, and a [high] finding marked [untouched], never block: they go to a follow-up story, so list them",
+        "(in round 1) but write VERDICT: APPROVE when no [high] [changed] finding is open.",
+        "End with these two lines: SEVERITY: high | medium | low | none   (the most serious problem)",
+        "VERDICT: APPROVE   or   VERDICT: CHANGES",
+      ]),
     ].join("\n"),
-    routes: [{ if: BLOCKING_FINDING, goto: blocked }, { if: "^VERDICT: APPROVE\\s*$", goto: approved }],
+    routes: [{ if: where ? BLOCKING_FINDING : BLOCKING_HIGH_FINDING, goto: blocked }, { if: "^VERDICT: APPROVE\\s*$", goto: approved }],
     on_success: blocked,
   });
   const riskySteps = () => {
@@ -1508,6 +1544,9 @@ write("issue-plan", {
           "else",
           '  echo "fix round: a chain test has no proof"; echo "NEXT: fix_chain"',
           "fi",
+          // The findings so far are kept in the run, and the next review round gets them in its prompt (it only verifies them).
+          'node "$FACTORY_TOOLS/risky-findings.mjs" record "{{run.dir}}" || echo "reliability findings: not recorded"',
+          "exit 0",
         ].join("\n"),
         routes: [{ if: "^NEXT: fix_chain\\s*$", goto: "fix_chain" }],
         on_success: "address_reliability",
@@ -1540,8 +1579,9 @@ write("issue-plan", {
         jump_only: true,
         max_visits: 2,
         prompt: [
-          "A reliability review (Codex) of your change found the problems below. Fix every [high] and [medium] point; for a point",
-          "you disagree with, explain why in one line. Where a failure is covered only by fakes or not at all, add a test of the",
+          "A reliability review (Codex) of your change found the problems below. Fix every [high] point of the changed behaviour (not the",
+          "ones marked [untouched]); a [medium] or [low] point goes to a follow-up story, so leave it alone. For a point you disagree with,",
+          "explain why in one line. Where a failure is covered only by fakes or not at all, add a test of the",
           "real chain. Keep tests passing; don't write docs yet.",
           RISKY_RULE,
           "",
