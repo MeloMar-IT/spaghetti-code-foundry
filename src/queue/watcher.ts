@@ -1618,10 +1618,12 @@ export class Watcher {
   }
 
   /** A status label write in the issue's label order, skipped when the issue was seen closed since `mark` (#1261). */
-  private labelUnlessClosed(n: number, label: string | undefined, remove: string[], mark: number): Promise<void> {
+  private labelUnlessClosed(n: number, label: string | undefined, remove: string[], mark: number, alive: () => void): Promise<void> {
     return inOrder(this.labelKey(n), async () => {
+      // A check given up while it waited in the order writes nothing; the write is bounded, so a hung gh cannot hold the order.
+      alive();
       if (seenClosedAfter(this.repo, n, mark)) return;
-      await this.store.setLabels(n, label, remove);
+      await this.store.setLabels(n, label, remove, LABEL_FIX_MS, alive);
     });
   }
 
@@ -2111,7 +2113,7 @@ export class Watcher {
               if (overLimit(isFirst)) { holds.push(limited(issue, run.runId)); continue; }
               if (!recheck(action) || !(await this.ackOverrules(n, accepted, alive))) continue;
               alive();
-              await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom);
+              await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
               alive();
               if (!recheck(action)) continue;
               if (action === "restart") {
@@ -2304,7 +2306,7 @@ export class Watcher {
           const answered = askedRun ? answersOf(comments).length > 0 : !!(await this.findDecision(run.runId, comments));
           if (answered) {
             if (status !== this.L.queued) {
-              await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom);
+              await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
               this.act(`#${n} label → ${this.L.queued} (answered, waits for its turn)`);
             }
             offNow.delete(n); delete track.labelOff;
@@ -2327,7 +2329,7 @@ export class Watcher {
           holds.push(this.held("one_at_a_time", issue, { blockingRun }));
           // the lock holds it: it waits for its turn, the label says so
           if (status !== this.L.queued) {
-            await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom);
+            await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
             this.act(`#${n} label → ${this.L.queued} (it waits for its turn)`);
             status = this.L.queued;
           }
@@ -2348,7 +2350,7 @@ export class Watcher {
         const waitLabel = async () => {
           // an answered question keeps its own rule (dropAnsweredLabels removes needs-info): only fresh issues get the label
           if (status === this.L.queued || answeredEarly) return;
-          await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom);
+          await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
           this.act(`#${n} label → ${this.L.queued} (it waits for its turn)`);
           status = this.L.queued;
         };
@@ -2488,7 +2490,7 @@ export class Watcher {
         if (owner && "hold" in owner) { holds.push(owner.hold); continue; }
         if ((answers.length || owner || (!notCodeStop(run) && this.canTakeDefaults(comments))) && (await holdForDeps(issue, run.runId))) {
           if (answers.length) {
-            await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom);
+            await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
             this.act(`#${n} label → ${this.L.queued} (answered by @${answers[0]!.author.login}, waits for its dependencies)`);
             offNow.delete(n); delete track.labelOff;
           } else keepAsking.add(n);
@@ -2500,7 +2502,7 @@ export class Watcher {
         if ((answers.length || auto || owner) && !overLimit(isFirst)) {
           // The file a question waited for is there: say so once (the mark limits it), then go on.
           if (!this.stillResumable(n, run, closedFrom)) continue;
-          await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom);
+          await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
           if (!this.stillResumable(n, run, closedFrom)) continue;
           if (!this.resume(n, run.runId, why(n, owner ? owner.met : auto ? "answered with the recommendations (auto_defaults)" : `answered by @${answers[0]!.author.login}`), undefined, true, first)) continue;
           await this.followJob(n, run.runId, this.L.queued);
@@ -2518,7 +2520,7 @@ export class Watcher {
           holds.push(this.heldRun(issue, run, { questions: questionCount(comments) }));
         } else {
           // Answered; waits for the per-check limit. Nothing is needed from the person: the label says working.
-          await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom);
+          await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
           this.act(`#${n} label → ${this.L.queued} (answered by @${answers[0]!.author.login}, waits for its turn)`);
           offNow.delete(n); delete track.labelOff;
           holds.push(limited(issue, run.runId));
@@ -2528,14 +2530,14 @@ export class Watcher {
         if (!comments) { unknown.add(n); holds.push({ ...this.heldRun(issue, run), byLabel: true }); continue; }
         const decision = await this.findDecision(run.runId, comments);
         if (decision && (await holdForDeps(issue, run.runId))) {
-          await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom);
+          await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
           this.act(`#${n} label → ${this.L.queued} (${decision.approved ? "approved" : "rejected"} by @${decision.by}, waits for its dependencies)`);
           offNow.delete(n); delete track.labelOff;
           continue;
         }
         if (decision) {
           if (!this.stillResumable(n, run, closedFrom)) continue;
-          await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom);
+          await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
           if (!this.stillResumable(n, run, closedFrom)) continue;
           if (!this.resume(n, run.runId, why(n, `${decision.approved ? "approved" : "rejected"} by @${decision.by}`), decision, true, first)) continue;
           await this.followJob(n, run.runId, this.L.queued);
@@ -2558,7 +2560,7 @@ export class Watcher {
           if (!this.stillResumable(n, run, closedFrom)) continue;
           // Once per run: a resume that cannot start must not be queued on every check.
           this.liftedTried.add(run.runId);
-          await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom);
+          await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
           // The label write waited: the run is read again before a resume or a new run (#1261).
           if (!this.stillResumable(n, run, closedFrom)) continue;
           const from = refusalOf(run)?.step?.split("/")[0];
@@ -2592,7 +2594,7 @@ export class Watcher {
             continue;
           }
           if (!this.stillResumable(n, run, closedFrom)) continue;
-          await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom);
+          await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
           if (!this.stillResumable(n, run, closedFrom)) continue;
           if (!this.resume(n, run.runId, `the network failed, not the code: restart ${plan.tries + 1} of 3`, undefined, true, first, undefined, false, true)) continue;
           await this.followJob(n, run.runId, this.L.queued);

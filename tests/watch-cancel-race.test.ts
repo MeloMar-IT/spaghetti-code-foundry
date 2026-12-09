@@ -5,7 +5,7 @@ import { RESTART_INTERRUPTED } from "../src/engine/running.js";
 import { closedMark, noteSeenClosed, seenClosedAfter } from "../src/queue/closed-seen.js";
 import { inOrder } from "../src/queue/release-trigger.js";
 import type { Watcher } from "../src/queue/watcher.js";
-import { setupOverrule, TRIGGER, WORKING, said } from "./helpers/overrule-setup.js";
+import { setupOverrule, ASKS, TRIGGER, WORKING, decided, said } from "./helpers/overrule-setup.js";
 
 const QUEUED = "factory:waiting";
 const FAILED_LABEL = "factory:failed";
@@ -113,6 +113,25 @@ describe("a watcher check and a cancel + close that land while it runs (#1261)",
       await blocker;
     }
     expect(log().split("\n").filter((l) => l.includes("issue edit 4 ") && l.includes("--add-label"))).toEqual([]);
+    expect(resumes()).toBe(0);
+  });
+
+  it("a check given up while its queued-label write waits in the label order writes nothing when the order frees", async () => {
+    plant({ flowDef: { name: "f", steps: STEPS } });
+    issues([TRIGGER, ASKS]);
+    comments(decided, said("/overrule Q1 use sqlite"));
+    const w = watcher();
+    w.checkTimeoutMs = 3000;
+    const gate: { open?: () => void } = {};
+    const blocker = inOrder("labels:acme/app#4", () => new Promise<void>((r) => { gate.open = r; }));
+    try {
+      await w.tick(); // the label write waits behind the blocker until the check is given up
+    } finally {
+      gate.open?.();
+      await blocker;
+    }
+    await inOrder("labels:acme/app#4", async () => undefined); // the queued writes have run (or been refused)
+    expect(log()).not.toContain(`--add-label ${QUEUED}`);
     expect(resumes()).toBe(0);
   });
 
