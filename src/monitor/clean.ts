@@ -111,6 +111,7 @@ temporary test tests text threshold time timed timeout times token tokens tool t
 upload url user valid value values version wait waiting want warning watcher watchers work working write written wrong yaml
 pass_if pass if ok eof dns tcp tls ssh sha url uri utf json http https api cli gh
 bad gateway service unavailable too many requests internal server not modified forbidden unauthorized conflict unprocessable entity gone found moved
+bash edit multiedit glob grep webfetch websearch notebookedit todowrite
 enoent eacces eperm eexist enotdir eisdir econnreset econnrefused etimedout enotfound epipe emfile enospc eai_again eaddrinuse enomem ebusy enotempty exdev eio`.split(/\s+/));
 
 /** The only placeholders a text may hold: the ones this cleaner and `cleanLine` write themselves. */

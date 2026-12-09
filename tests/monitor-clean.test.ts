@@ -46,6 +46,12 @@ describe("cutLine", () => {
 });
 
 describe("safeWords", () => {
+  it("keeps the names of Claude Code's own tools", () => {
+    expect(safeWords("tool Bash")).toBe("tool Bash");
+    expect(safeWords("tool WebFetch")).toBe("tool WebFetch");
+    expect(safeWords("tool mcp__private__thing")).toBe("tool …");
+    expect(safeWords("tool Grep", new Set(["grep"]))).toBe("tool …");
+  });
   it("keeps words of the list and hides every other word", () => {
     expect(safeWords("exit code 1")).toBe("exit code 1");
     expect(safeWords("ENOENT: file not found")).toBe("ENOENT: file not found");

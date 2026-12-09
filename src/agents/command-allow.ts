@@ -313,6 +313,21 @@ export function excusedRefusal(r: CommandRefusal, allowRules: readonly string[] 
   return allowRules.some((rule) => ruleAllows(rule, rest));
 }
 
+/**
+ * A command the Foundry always refuses on purpose (SESSION_DENY_RULES: git push, Keychain reads and deletes): one of its simple commands matches a deny rule.
+ * Ambiguous commands are false: any `#` (a comment can start right after an operator, as in `a;# b`), a here-document or here-string (`<<`; its body would be read as commands), and command substitution (`$(`, `<(`, backquotes).
+ */
+export function deliberateRefusal(command: string): boolean {
+  if (typeof command !== "string" || !command.trim() || /#|<<|<\(|\$\(|`/.test(command)) return false;
+  return commandParts(command).some((p) => {
+    const rest = p.replace(LEADING_ASSIGNMENTS, "").replace(/^[\s({]+/, "");
+    const space = rest.search(/\s/);
+    const first = space < 0 ? rest : rest.slice(0, space);
+    const normal = first.includes("/") ? `${basename(first)}${space < 0 ? "" : rest.slice(space)}` : rest;
+    return SESSION_DENY_RULES.some((r) => ruleAllows(r, normal));
+  });
+}
+
 /** Is `command` one simple command the session's rules let through (no shell syntax, not gated, not denied)? */
 export function allowedCommand(command: string, allowRules: readonly string[] | undefined): boolean {
   // globs and `~` expand before the gate sees the argv, so the logged words would differ (#1326 review)

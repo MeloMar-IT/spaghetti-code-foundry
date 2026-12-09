@@ -156,6 +156,27 @@ describe("repeated-tool-denial", () => {
     expect(ConfigSchema.parse({}).monitor.repeated_tool_denial).toEqual({ times: 3, within_hours: 24 });
     expect(ConfigSchema.safeParse({ monitor: { repeated_tool_denial: { runs: 2 } } }).success).toBe(false);
   });
+  it("leaves out shell commands the Foundry expects", () => {
+    const runs = [1, 2, 3].map(() => measured({ toolDenials: [denial({ count: 4, expected: 4 })] }));
+    expect(find("repeated-tool-denial", { measures: runs })).toEqual([]);
+    const f = find("repeated-tool-denial", { measures: [1, 2].map(() => measured({ toolDenials: [denial({ tool: "Bash", count: 3, expected: 3 }), denial({ tool: "WebFetch", count: 2 })] })) });
+    expect(f.map((x) => x.fingerprint)).toEqual(["repeated-tool-denial|acme/app|WebFetch"]);
+  });
+  it("keeps shell commands refused in steps that failed or are unknown", () => {
+    const f = find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial({ count: 2 })] }), measured({ toolDenials: [denial({ count: 1 })] })] });
+    expect(f).toHaveLength(1);
+    expect(f[0]).toMatchObject({ fingerprint: "repeated-tool-denial|acme/app|Bash", evidence: { counts: { denials: 3, runs: 2 }, lines: ["tool Bash"] } });
+    expect(f[0]!.summary).toContain("failed or whose outcome is unknown");
+  });
+  it("counts only the part that was not expected", () => {
+    const f = find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial({ count: 3, expected: 1 })] }), measured({ toolDenials: [denial({ count: 1 })] }), measured({ toolDenials: [denial({ count: 2, expected: 2 })] })] });
+    expect(f[0]).toMatchObject({ evidence: { counts: { denials: 3, runs: 2 } } });
+  });
+  it("keeps the description at two sentences of at most 240 characters", () => {
+    const d = SLO_DETECTORS.find((x) => x.name === "repeated-tool-denial")!.description;
+    expect(d.length).toBeLessThanOrEqual(240);
+    expect(d.split(/\. /)).toHaveLength(2);
+  });
   it("makes nothing from missing data", () => {
     expect(find("repeated-tool-denial")).toEqual([]);
   });
@@ -310,7 +331,63 @@ describe("files", () => {
       expect(find("policy-service-failure", { measures: [{ ...out.measures[0]!, policyFailures: [at(90 * MIN)] }] })).toEqual([]);
     });
 
-    it("reconciles tool denials per visit and tool: complementary data across visits adds up, the same refusal is not counted twice", async () => {
+    const denialsOf = async (records: object[], events?: string[]) => {
+      const runs = records.map((h, i) => {
+        const id = `20261001-12${String(i).padStart(2, "0")}${String(++k).padStart(2, "0")}-abcd`;
+        return makeRun({ runId: id, history: [h] as never }, events?.length ? [started(0, 20, id), toolDenied(1, 19, id, "Bash", "build")] : undefined);
+      });
+      return new SloInputCache().build(runs, stamps(runs), NOW, config);
+    };
+    const KEYCHAIN = "security find-generic-password -s x";
+
+    it("marks Bash refusals in a step that ended ok as expected, other tools not", async () => {
+      const out = await denialsOf([rec({ ok: true, denied: ["Bash: rm -rf x", "Bash: sed -n 1p f", "Read: q"] })]);
+      const byTool = new Map(out.measures[0]!.toolDenials.map((d) => [d.tool, d]));
+      expect(byTool.get("Bash")).toMatchObject({ count: 2, expected: 2 });
+      expect(byTool.get("Read")!.expected).toBeUndefined();
+    });
+
+    it("marks only the always-refused commands in a failed step", async () => {
+      const out = await denialsOf([rec({ ok: false, denied: ["Bash: git push origin x", "Bash: npm test"] })]);
+      expect(out.measures[0]!.toolDenials[0]).toMatchObject({ tool: "Bash", count: 2, expected: 1 });
+    });
+
+    it("does not trust a command with a comment word", async () => {
+      const out = await denialsOf([rec({ ok: false, denied: [`Bash: npm test # ; ${KEYCHAIN}`] })]);
+      expect(out.measures[0]!.toolDenials[0]!.expected).toBeUndefined();
+      const runs = await denialsOf([1, 2, 3].map(() => rec({ ok: false, denied: [`Bash: npm test # ; ${KEYCHAIN}`] })));
+      expect(find("repeated-tool-denial", { measures: runs.measures })).toHaveLength(1);
+    });
+
+    it("keeps a refusal counted when a comment follows an operator directly", async () => {
+      const cmd = `Bash: npm test;# comment;${KEYCHAIN}`;
+      const out = await denialsOf([1, 2, 3].map(() => rec({ ok: false, denied: [cmd] })));
+      expect(out.measures[0]!.toolDenials[0]!.expected).toBeUndefined();
+      expect(find("repeated-tool-denial", { measures: out.measures })).toHaveLength(1);
+    });
+
+    it("keeps a refusal whose command has a here-document counted", async () => {
+      const out = await denialsOf([rec({ ok: false, denied: ["Bash: cat <<'EOF'\ngit push\nEOF"] })]);
+      expect(out.measures[0]!.toolDenials[0]!.expected).toBeUndefined();
+    });
+
+    it("keeps refusals only the evidence knows", async () => {
+      const ids = [1, 2, 3].map(() => `20261001-13${String(++k).padStart(4, "0")}-abcd`);
+      const runs = ids.map((id) => makeRun({ runId: id }, [started(0, 20, id), toolDenied(1, 19, id, "Bash", "build")]));
+      const out = await new SloInputCache().build(runs, stamps(runs), NOW, config);
+      expect(out.measures.every((m) => m.toolDenials.every((d) => d.expected === undefined))).toBe(true);
+      expect(find("repeated-tool-denial", { measures: out.measures })).toHaveLength(1);
+    });
+
+    it("reports refused commands of failed steps and not of steps that ended ok", async () => {
+      const failed = () => rec({ ok: false, error: 'step "build" is blocked by a refused command: npm test.', denied: ["Bash: npm test"] });
+      const bad = await denialsOf([failed(), failed(), failed()]);
+      expect(find("repeated-tool-denial", { measures: bad.measures })).toHaveLength(1);
+      const good = await denialsOf([1, 2, 3].map(() => rec({ ok: true, denied: ["Bash: npm test"] })));
+      expect(find("repeated-tool-denial", { measures: good.measures })).toEqual([]);
+    });
+
+    it("reconciles tool denials per visit and tool:complementary data across visits adds up, the same refusal is not counted twice", async () => {
       const id = "20261001-110001-abcd";
       const r = makeRun({
         runId: id,
@@ -424,7 +501,8 @@ describe("files", () => {
       const fin = Date.now() - 10 * MIN;
       saveRun({
         runId: id, flow: "issue-gitflow", task: "t", status: "succeeded", startedAt: new Date(fin - 20 * MIN).toISOString(), finishedAt: new Date(fin).toISOString(), vars: { github_repo: "acme/app" }, totalCostUsd: 0,
-        history: [{ id: "build", type: "shell", visit: 1, ok: true, output: "", startedAt: new Date(fin - 5 * MIN).toISOString(), durationMs: MIN, logFile: "x", denied: ["Bash: a", "Bash: b", "Bash: c"] }],
+        // a failed step, so its refusals count
+        history: [{ id: "build", type: "shell", visit: 1, ok: false, output: "", startedAt: new Date(fin - 5 * MIN).toISOString(), durationMs: MIN, logFile: "x", denied: ["Bash: a", "Bash: b", "Bash: c"] }],
         state: { next: null, steps: {}, visits: {} }, runDir,
       } as unknown as RunSummary);
       writeFileSync(join(runDir, "evidence.jsonl"), `${line(0, "run.started", 25, id)}\n`);
