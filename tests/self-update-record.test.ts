@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -24,9 +24,29 @@ describe("testedKey", () => {
   it("is what the flows compute with printf and shasum", () => {
     const tree = "0123456789abcdef0123456789abcdef01234567";
     for (const cmd of ["npm ci && npm test", `sh -c 'echo "$HOME"'`]) {
-      const sh = execFileSync("sh", ["-c", "printf '%s\\n%s\\n' \"$1\" \"$2\" | shasum | cut -c1-40", "sh", tree, cmd], { encoding: "utf8" }).trim();
+      const sh = execFileSync("sh", ["-c", "printf '%s\\n%s\\n' \"$1\" \"$2\" | shasum -a 256 | cut -c1-64", "sh", tree, cmd], { encoding: "utf8" }).trim();
       expect(testedKey(tree, cmd)).toBe(sh);
+      expect(testedKey(tree, cmd)).toMatch(/^[0-9a-f]{64}$/);
     }
+  });
+
+  it("is computed with shasum -a 256 in every flow", () => {
+    const keyLine = /"\$tree" "\$\w+" \| shasum/;
+    const counts = new Map<string, number>();
+    for (const f of readdirSync("flows").filter((n) => n.endsWith(".yaml"))) {
+      const text = readFileSync(join("flows", f), "utf8");
+      expect(text).not.toContain("shasum | cut -c1-40");
+      const lines = text.split("\n").filter((l) => keyLine.test(l));
+      for (const l of lines) expect(l).toContain("shasum -a 256 | cut -c1-64");
+      counts.set(f, lines.length);
+    }
+    for (const f of ["issue-code-daily.yaml", "issue-gitflow.yaml", "release-daily.yaml"]) {
+      expect(counts.get(f) ?? 0).toBeGreaterThan(0);
+    }
+    const release = readFileSync(join("flows", "release-daily.yaml"), "utf8");
+    expect(release).toContain('"${#key}" -eq 64');
+    expect(release).not.toContain('"${#key}" -eq 40');
+    expect(release).toContain("(tree|checked) [0-9a-f]{40}");
   });
 });
 
