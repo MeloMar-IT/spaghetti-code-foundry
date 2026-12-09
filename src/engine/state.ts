@@ -237,6 +237,8 @@ export interface RunSummary {
   planPoints?: PlanPoint[];
   /** The run stopped at this step because content it reads needs a person's approval (sha256 of each content). Only a resume by a person from that step approves it. Absent on older runs and when nothing is held. */
   heldContent?: { step: string; sha256: string[] };
+  /** A shell step that hit a brief outage and is tried again: its key (scope prefix + step id) and the retries used so far. Kept across a restart so the limit holds. Absent on older runs and when no retry is pending. */
+  shellRetry?: { step: string; tries: number };
   /** Content hashes a person approved on resume (the newest 200). Absent on older runs. */
   approvedContent?: string[];
   /** When the run was archived (taken out of the default list). Absent: not archived. */
