@@ -108,7 +108,8 @@ export function techRows(s, { admin = false, job = null } = {}) {
       const about = step?.description || (step?.type === "agent" ? "Agent" : STEP_TYPES[step?.type]?.label) || "";
       add("step", s.status === "running" ? "Current step" : "Resumes at step", about ? `${id} — ${about}` : id);
     }
-    if (admin) add("workspace", "Workspace", s.workdir);
+    if (s.workspaceRemovedAt) add("workspace", "Workspace", `${s.workspaceNote ?? "The workspace of this run was removed to free disk space. A resume clones the repository again."} (${new Date(s.workspaceRemovedAt).toLocaleDateString()})`);
+    else if (admin) add("workspace", "Workspace", s.workdir);
     add("reason", "Reason", s.reason && !(s.status === "failed" && s.next?.failure) ? s.reason : "");
   }
   return out;

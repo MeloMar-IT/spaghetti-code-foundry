@@ -27,6 +27,9 @@ export function isolateTestEnv(): void {
   process.env.FACTORY_NO_BUILTIN_MONITOR = "1";
   // No server of a test pushes shared metrics; the pusher tests drive their own pusher against a fake receiver.
   process.env.FACTORY_NO_METRICS_PUSH = "1";
+  // No server of a test looks at the real disk or removes workspaces of old runs; the tests for these pass their own free space and clock.
+  process.env.FACTORY_NO_DISK_CHECK = "1";
+  process.env.FACTORY_NO_WORKSPACE_CLEANUP = "1";
   // Servers of tests check the run files on every read (no background run index): many tests write run.json directly.
   process.env.FACTORY_RUN_INDEX_SYNC = "1";
   // Suites that start failing runs without a fake `claude` must never reach a real one for the failure summary.

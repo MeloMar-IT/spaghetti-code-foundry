@@ -206,7 +206,9 @@ describe("the effect and the read-back", () => {
     env.setConfig({}, { concurrency: 1 });
     const s = setup();
     const token = prep(s, "a").token!;
-    rmSync(join(env.runsDir, s.runId, "workspace"), { recursive: true, force: true });
+    // a workspace that is not the run's own folder cannot be made again (the clean-up only removes the run's own folder)
+    const stored = loadRun(env.runsDir, s.runId)!;
+    saveRun({ ...stored, workdir: join(env.runsDir, "gone-elsewhere") });
     const { outcome } = await confirm(s, token, "a");
     expect(outcome.result).toBe("start-failed");
     expect(outcome.words).toContain('step "a"');

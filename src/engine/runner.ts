@@ -53,7 +53,7 @@ import { isPersonActor, type OutputClassifier } from "./untrusted.js";
 import { carryRunSkills, markPlanCheckFailed } from "./plan-carry.js";
 import { endCheckRound, recordPlanChecks } from "./plan-checks.js";
 import { flowSkillSource, planRunSkills, recheckRunSkills, startRunSkills } from "../skills/run-plan.js";
-import { copyInputFiles, prepareWorkspace, type RunInputFile } from "./workspace.js";
+import { cloneStepBefore, copyInputFiles, prepareWorkspace, restoreWorkspace, type RunInputFile } from "./workspace.js";
 import { contextBeforeStep } from "./run-context.js";
 import { checkedReferences, prepareReferences, referenceHold, removeReferences } from "./reference-repos.js";
 import type { Actor } from "../evidence/identity.js";
@@ -408,6 +408,8 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   if (opts.decision && summary.status !== "waiting") throw new Error(`run ${opts.runId} is not waiting for approval`);
   if (summary.status === "waiting" && !opts.decision && !opts.from) throw new Error("run is waiting for approval: approve or reject it");
   if (summary.status === "succeeded" && !opts.from) throw new Error("run already succeeded (pass a step to re-run from)");
+  // The clean-up removes the workspace folder of an old run: make it again (empty, or a worktree on the kept branch).
+  const restored = restoreWorkspace(summary);
   if (!summary.workdir || !existsSync(summary.workdir)) throw new Error("the run's workspace no longer exists");
   // an empty-workspace run that has a checkout but no recorded base cannot get one later: the base would move forward
   if (summary.pathsTracked && summary.flowDef.workspace === "empty" && !summary.pathsBaseSha && existsSync(join(summary.workdir, ".git"))) summary.pathsBaseLost = true;
@@ -422,6 +424,9 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   const from = opts.from ?? summary.state.next;
   if (!from) throw new Error("nothing to resume");
   if (!summary.flowDef.steps.some((s) => s.id === from)) throw new Error(`unknown step "${from}"`);
+  // With no checkout left, the run goes back to the step that clones: later steps need the files. Only for the usual resume.
+  const cloneFrom = restored && !opts.from && !opts.decision && summary.flowDef.workspace === "empty" ? cloneStepBefore(summary.flowDef.steps, from) : undefined;
+  if (restored) delete summary.workspaceRemovedAt;
 
   // Only a person (an account or the command line) resuming from the held step approves the content it waits for; any other resume holds it again.
   if (summary.heldContent && summary.heldContent.step === from && isPersonActor(opts.actor)) {
@@ -456,6 +461,7 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   }
   clearRiskyAttempt(summary.runDir);
   const resumeLog = liveLog(summary, opts);
+  if (restored) resumeLog(`the workspace of this run was removed to free disk space: it is made again${cloneFrom && cloneFrom !== from ? `, and the run goes back to step "${cloneFrom}" to clone the repository again` : ""}`);
   const gone = opts.driver?.tookOver;
   if (gone) resumeLog(`! took over the run of process ${gone.pid} (since ${gone.startedAt}): that process is gone`);
   if (autonomy.changed) recordRunAutonomy(autonomy, resumeLog, evidence, { resumed: true, was: autonomy.was });
@@ -466,7 +472,7 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
     summary.retryStep = undefined;
     return finish(summary, opts, config, { outcome: "failed", reason: `step "${retryOver.step}" failed: timed out`, next: summary.state.next, lastOutput: "" });
   }
-  return drive(summary, opts, config, { startAt: from, decision });
+  return drive(summary, opts, config, { startAt: cloneFrom ?? from, decision });
 }
 
 /** The log of a run: redacted, in the live log and to the caller. A driver that lost its lock writes no more to the run. */

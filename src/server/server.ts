@@ -113,7 +113,9 @@ import { serviceAccountRoutes, checkServiceScope } from "./api-service-accounts.
 import { ServiceSupervisor, type ServicesHandle } from "../services/supervisor.js";
 import { watchServiceConfig } from "../services/watch.js";
 import { auditNetworkRefusal, auditRefused, checkServiceRepos, clientLabel, newServiceCall, serviceBearer, serviceCaller, serviceOk, serviceStillAllowed, type ServiceCall } from "./service-requests.js";
-import { logRing } from "../monitor/monitor.js";
+import { logRing, readAllAreaLocks } from "../monitor/monitor.js";
+import { diskWatch, gbText, readFreeSpace, underGb, type FreeSpace } from "../disk.js";
+import { WorkspaceCleaner } from "../engine/workspace-cleanup.js";
 import { authorize, findRule, ruleKey } from "./permissions.js";
 import { sinceRoutes } from "./since.js";
 import { turnFor, yourTurnRoutes } from "./your-turn.js";
@@ -180,6 +182,10 @@ export interface ServerOptions {
   afterListen?: (url: string) => unknown;
   /** The longest the start-up work waits for `afterListen`, in ms (default 60000). */
   afterListenMaxMs?: number;
+  /** Reads the free space of a disk (default: the real one; off when FACTORY_NO_DISK_CHECK=1). A test passes its own. */
+  freeSpace?: FreeSpace;
+  /** The clock of the workspace clean-up (default: the real one; the clean-up is off when FACTORY_NO_WORKSPACE_CLEANUP=1 unless a clock is given). A test passes its own. */
+  cleanupNow?: () => number;
   /**
    * Start read-only: load, build the run index and listen, but write nothing and start no work or timers until `begin()`.
    * The API answers only /api/ready until then.
@@ -412,8 +418,18 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   // A retired install (#1044) starts nothing; after another install was seen only the watchers wait.
   const retired = () => isRetired(process.env.FACTORY_HOME ?? factoryHome());
   const queueWaits = () => importWaits() || retired();
+  // Free space: the monitor warns under `monitor.disk_low.percent`, and no new run starts under `limits.min_free_gb`.
+  const freeSpace: FreeSpace | undefined = opts.freeSpace ?? (process.env.FACTORY_NO_DISK_CHECK === "1" ? undefined : readFreeSpace);
+  const dataDir = process.env.FACTORY_HOME ?? factoryHome();
   const scheduler = new Scheduler({
     importPaused: queueWaits,
+    lowDisk: freeSpace
+      ? () => {
+          const gb = effective.limits.min_free_gb;
+          const d = gb > 0 ? freeSpace(dataDir) : undefined;
+          return d && underGb(d, gb) ? `only ${gbText(d.freeBytes)} are free on the disk of the data folder, under the limit of ${gb} GB (limits.min_free_gb)` : undefined;
+        }
+      : undefined,
     aiSignIn: { missing: () => aiSignIn().missing, recheck: () => void recheckAiSignIn() },
     runIndex,
     runsDir: opts.runsDir,
@@ -447,6 +463,19 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     },
   });
   if (held) scheduler.holdUntil(held);
+  // Ended runs lose their workspace folder after `limits.workspace_keep_days`: once at start, then at most once an hour.
+  const workspaceCleaner = process.env.FACTORY_NO_WORKSPACE_CLEANUP === "1" && !opts.cleanupNow
+    ? undefined
+    : new WorkspaceCleaner({
+        runsDir: opts.runsDir,
+        days: () => effective.limits.workspace_keep_days,
+        candidates: (match) => scheduler.newestWhere(match, Number.MAX_SAFE_INTEGER),
+        isBusy: (id) => scheduler.isActive(id) || scheduler.isQueued(id) || !!scheduler.heldBy(id),
+        holders: () => new Set(readAllAreaLocks().flatMap((l) => [l.runId, resolve(l.runDir)])),
+        ready: () => runIndex.whenReady(),
+        now: opts.cleanupNow,
+        log: (m) => log(`[clean-up] ${m}`),
+      });
   // before the first pump (the constructor queues it)
   if (opts.startHeld) scheduler.drain();
   /**
@@ -490,6 +519,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   const watchers = new WatcherManager({ scheduler, runsDir: opts.runsDir, repo: opts.repo, config: () => effective, areaWait, log, serverLog: ring.lines, restart: () => ctx.restart, hold: () => !!ctx.startHeld,
     // Read on every monitor check; files only. It must never throw into the monitor, not even before ctx exists.
     needsYou: () => { try { return listedIssues(turnFor(ctx).all); } catch { return undefined; } },
+    disk: freeSpace ? diskWatch({ dataDir, runsDir: opts.runsDir, freeSpace }) : undefined,
     reliabilityBudget: (repo) => (budgetFor ??= budgetService(ctx))(repo),
     onIncidents: (fresh) => void sendAlerts(ctx, alertsOfIncidents(fresh)),
     startedAt: new Date(), beforeSync: refreshStored, held: () => holding || importWaits() || !!ctx.exportHold?.active(),
@@ -857,6 +887,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       if (runIndex.ready) firstLook();
       else void runIndex.build().then(firstLook);
       if (opts.watchers !== false) watchers.sync();
+      workspaceCleaner?.start();
       supervisor.start();
       servicesWatch?.start();
       reportFreed(startSweep, true);
@@ -1012,6 +1043,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       metrics?.stop();
       clearTimeout(retryTimer);
       scheduler.close();
+      workspaceCleaner?.stop();
       ctx.queueWatch?.stop();
       runIndex.stop();
       notifier?.stop();

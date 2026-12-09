@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, rmSync } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { cleanEnv } from "./diff.js";
 
 export interface Workspace {
@@ -82,4 +82,34 @@ export function prepareWorkspace(
   const workdir = join(runDir, "workspace");
   git(root, ["worktree", "add", "-b", branch, workdir, "HEAD"]);
   return { workdir, branch };
+}
+
+/**
+ * Makes the `workspace/` folder of a run again after the clean-up removed it (see workspace-cleanup.ts). An empty
+ * workspace is an empty folder: the clone steps of the flow clone again, because there is no `.git`. A worktree is added
+ * again on the run's branch (the branch was kept). Returns true when the folder was made. False: the folder is there, or
+ * the run's workspace is not its own `workspace/` folder (then the caller keeps its old error). Throws when a worktree
+ * cannot be made.
+ */
+export function restoreWorkspace(s: { workdir?: string; runDir: string; branch?: string; repo?: string; flowDef?: { workspace?: string } }): boolean {
+  if (!s.workdir || existsSync(s.workdir) || resolve(s.workdir) !== resolve(join(s.runDir, "workspace"))) return false;
+  const root = s.flowDef?.workspace === "worktree" && s.branch && s.repo ? repoRoot(s.repo) : undefined;
+  if (!root) {
+    mkdirSync(s.workdir, { recursive: true });
+    return true;
+  }
+  try {
+    git(root, ["worktree", "prune"]);
+    git(root, ["worktree", "add", s.workdir, s.branch!]);
+  } catch (e) {
+    throw new Error(`the run's workspace was removed and could not be made again: ${(e as Error).message.split("\n")[0]}`);
+  }
+  return true;
+}
+
+/** The first step of the flow, at or before `from`, that clones the repository (a shell step with `git clone` or `gh repo clone`). */
+export function cloneStepBefore(steps: readonly { id: string; type?: string; run?: unknown }[], from: string): string | undefined {
+  const end = steps.findIndex((s) => s.id === from);
+  if (end < 0) return undefined;
+  return steps.slice(0, end + 1).find((s) => s.type === "shell" && typeof s.run === "string" && /\b(git clone|gh repo clone)\b/.test(s.run))?.id;
 }

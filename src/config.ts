@@ -185,6 +185,8 @@ const MonitorSchema = z
     label_mismatch: z.object({ checks: z.number().int().min(1).max(1000).default(3) }).strict().prefault({}),
     /** A lock is held by a run that is not running for more than `minutes`. */
     orphan_lock: z.object({ minutes: z.number().int().min(1).max(1440).default(10) }).strict().prefault({}),
+    /** Less than `percent` of the disk of the data folder is free (0 turns it off). */
+    disk_low: z.object({ percent: z.number().min(0).max(100).default(10) }).strict().prefault({}),
     /** Jobs are queued, slots are free and nothing started for `minutes`. */
     queue_stalled: z.object({ minutes: z.number().int().min(1).max(1440).default(15) }).strict().prefault({}),
     /** A new version is installed and the server waited more than `hours` to restart. */
@@ -537,6 +539,10 @@ export const ConfigSchema = z
       .object({
         issue_cost_usd: z.number().positive().finite().optional(),
         monthly_budget_usd: z.number().positive().finite().optional(),
+        /** An ended run keeps its `workspace/` folder this many days; then it is removed (the record, logs and evidence stay). 0: never removed. */
+        workspace_keep_days: z.number().int().min(0).max(3650).default(3),
+        /** No new run starts while less than this many GB are free on the disk of the data folder. 0: no check. */
+        min_free_gb: z.number().min(0).max(100_000).finite().default(3),
       })
       .strict()
       .prefault({}),

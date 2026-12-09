@@ -13,6 +13,7 @@ import { REFINE_ROUND_FLOW } from "../flow/usage.js";
 import { beforeDecided, trackingWatcher, type NextStep } from "../next-step.js";
 import { runOrigin } from "../your-turn.js";
 import type { RunSkillView } from "./skill-view.js";
+import { WORKSPACE_REMOVED_NOTE } from "../engine/workspace-cleanup.js";
 
 /**
  * What a user may see of a run. Everything is built from a list of fields (never "all fields except"), so a field added
@@ -59,6 +60,8 @@ export interface UserRun {
   branch?: string; resumes?: number; envRestarts?: number; owner?: string; superseded?: boolean;
   /** When the run was archived; absent when it is not. */
   archivedAt?: string;
+  /** When the clean-up removed the run's workspace folder, and what that means (a resume clones again). Absent: not removed. */
+  workspaceRemovedAt?: string; workspaceNote?: string;
   /** The id of the refinement session the run reads for (an architect run). */
   refinement?: string;
   /** Automatic retries after a time limit, worked out on the server (numbers, a flag and a fixed word: no reason, no output). */
@@ -179,7 +182,7 @@ export function adminRun<T extends RunSummary>(r: T) {
   // The revision the page sends back with a mark (see userRun): a stale administrator page is refused too.
   const rev = Array.isArray(r.checks) && r.checks.length ? { checksRev: checksRevision(r.checks) } : {};
   const tests = testCountsOf(r);
-  return { ...r, ...(refinement ? { refinement } : {}), ...(retries ? { retries } : {}), ...(tests ? { tests } : {}), ...rev };
+  return { ...r, ...(typeof r.workspaceRemovedAt === "string" ? { workspaceNote: WORKSPACE_REMOVED_NOTE } : {}), ...(refinement ? { refinement } : {}), ...(retries ? { retries } : {}), ...(tests ? { tests } : {}), ...rev };
 }
 
 /**
@@ -246,6 +249,7 @@ export function userRun(s: RunSummary & { next?: NextStep; superseded?: boolean;
     ...(tests ? { tests } : {}),
     ...(s.superseded ? { superseded: true } : {}),
     ...(typeof s.archivedAt === "string" ? { archivedAt: s.archivedAt } : {}),
+    ...(typeof s.workspaceRemovedAt === "string" ? { workspaceRemovedAt: s.workspaceRemovedAt, workspaceNote: WORKSPACE_REMOVED_NOTE } : {}),
     ...(refinementSessionOf(s.source) ? { refinement: refinementSessionOf(s.source) } : {}),
     vars,
     flowDef: {
