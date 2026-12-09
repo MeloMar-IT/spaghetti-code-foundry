@@ -1327,6 +1327,7 @@ steps:
       - read_only
   - id: risky_approve
     type: shell
+    repo_access: true
     jump_only: true
     max_visits: 8
     description: "The chain tests and the reliability review passed: record this code as approved, and go back to where a recheck came from"

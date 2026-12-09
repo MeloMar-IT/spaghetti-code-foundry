@@ -1410,6 +1410,7 @@ write("issue-plan", {
   const riskyApprove = {
     id: "risky_approve",
     type: "shell",
+    repo_access: true, // the follow-up story of the review findings is made with the story tool
     jump_only: true,
     // Once for the story and once for each recheck (risky_check runs at most 6 times, the hotfix recheck once).
     max_visits: 8,
