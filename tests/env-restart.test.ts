@@ -1,0 +1,149 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { ConfigSchema, WatcherSchema } from "../src/config.js";
+import { saveRun, type RunSummary } from "../src/engine/state.js";
+import { isEnvironmentFailure } from "../src/failure.js";
+import { runNextStep } from "../src/next-step.js";
+import { ENV_BACKOFF_MS, envRestart } from "../src/queue/env-restart.js";
+import { Scheduler } from "../src/queue/scheduler.js";
+import { Watcher } from "../src/queue/watcher.js";
+import { claudeBin, fakeGithub } from "./helpers/fake-github.js";
+
+const MIN = 60_000;
+const END = "2030-01-01T00:00:00.000Z";
+const endMs = Date.parse(END);
+const rec = (over: object = {}) => ({ id: "work", type: "shell", visit: 1, ok: false, error: "exit 1", output: "", startedAt: END, durationMs: 1, costUsd: 0, ...over });
+const failed = (over: Partial<RunSummary> = {}) => ({
+  status: "failed", reason: 'step "work" failed: exit 1', history: [rec()], finishedAt: END,
+  failureNote: { kind: "environment", why: "the network was cut", by: "m" }, ...over,
+}) as RunSummary;
+
+describe("envRestart (pure)", () => {
+  it("waits 5, 15 and 45 minutes for the first, second and third restart", () => {
+    expect(ENV_BACKOFF_MS).toEqual([5 * MIN, 15 * MIN, 45 * MIN]);
+    expect(envRestart(failed(), endMs + 4 * MIN)).toEqual({ kind: "wait", at: endMs + 5 * MIN, tries: 0 });
+    expect(envRestart(failed(), endMs + 5 * MIN)).toEqual({ kind: "due", tries: 0 });
+    expect(envRestart(failed({ envRestarts: 1 }), endMs + 14 * MIN)).toMatchObject({ kind: "wait", tries: 1 });
+    expect(envRestart(failed({ envRestarts: 1 }), endMs + 15 * MIN)).toEqual({ kind: "due", tries: 1 });
+    expect(envRestart(failed({ envRestarts: 2 }), endMs + 44 * MIN)).toMatchObject({ kind: "wait", tries: 2 });
+    expect(envRestart(failed({ envRestarts: 2 }), endMs + 45 * MIN)).toEqual({ kind: "due", tries: 2 });
+  });
+
+  it("stops after 3 restarts, and takes an injected backoff", () => {
+    expect(envRestart(failed({ envRestarts: 3 }), endMs + 999 * MIN)).toEqual({ kind: "spent", tries: 3 });
+    expect(envRestart(failed(), endMs, [0, 0, 0])).toEqual({ kind: "due", tries: 0 });
+  });
+
+  it("never restarts a failure of the code, a run that did not fail or a decision", () => {
+    expect(envRestart(failed({ failureNote: { kind: "code", why: "a test fails", by: "m" } }), endMs + 999 * MIN).kind).toBe("none");
+    expect(envRestart(failed({ failureNote: undefined }), endMs + 999 * MIN).kind).toBe("none");
+    expect(envRestart(failed({ status: "stopped" }), endMs + 999 * MIN).kind).toBe("none");
+    expect(envRestart(failed({ status: "cancelled" }), endMs + 999 * MIN).kind).toBe("none");
+  });
+
+  it("a fixed rule for a cut network counts too, without a model's note", () => {
+    const net = failed({ failureNote: undefined, history: [rec({ output: "fatal: unable to access 'https://github.com/a/b.git/': Failed to connect to github.com port 443" })] });
+    expect(isEnvironmentFailure(net)).toBe(true);
+    // a failed login is not a network failure
+    const login = failed({ failureNote: undefined, history: [rec({ output: "fatal: Authentication failed for 'https://github.com/a/b.git/'" })] });
+    expect(isEnvironmentFailure(login)).toBe(false);
+  });
+
+  it("the failure message names the network", () => {
+    expect(runNextStep(failed(), { watched: true }).why).toBe("The network failed, not the code: the network was cut");
+    expect(runNextStep(failed(), { watched: true, forUser: true }).why).toBe("The network failed, not the code");
+    expect(runNextStep(failed({ failureNote: { kind: "code", why: "x", by: "m" } }), { watched: true }).why).not.toMatch(/network/);
+  });
+});
+
+describe("a watcher restarts a run that failed because of the environment", () => {
+  let gh: ReturnType<typeof fakeGithub>;
+  let scheduler: Scheduler;
+  const config = ConfigSchema.parse({ protected_branches: [], concurrency: 2 });
+  beforeEach(() => {
+    gh = fakeGithub();
+    scheduler = new Scheduler({ runsDir: join(gh.tmp, "runs"), config: () => config, claudeBin });
+  });
+  afterEach(() => gh.restore());
+
+  const issues = (status?: string) => {
+    process.env.FAKE_GH_ISSUES = JSON.stringify([{ number: 8, title: "issue 8", labels: [{ name: "claude-factory" }, ...(status ? [{ name: status }] : [])] }]);
+  };
+  const settle = async () => { await scheduler.idle(); await new Promise((r) => setTimeout(r, 300)); };
+  const runsOf = () => scheduler.list().filter((s) => s.vars.issue === "8");
+  const watcher = (now: () => number, over: Record<string, unknown> = {}, reachable: () => Promise<boolean> = async () => true) => {
+    const dir = join(gh.tmp, ".claude-factory", "flows");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "quick.yaml"), "name: quick\nworkspace: inplace\nsteps:\n  - {id: work, type: shell, run: 'true'}\n");
+    return new Watcher(WatcherSchema.parse({ id: "w", github_repo: "acme/app", flow: "quick", ...over }), {
+      scheduler, runsDir: join(gh.tmp, "runs"), repo: gh.tmp, log: () => {}, now, envBackoffMs: ENV_BACKOFF_MS, reachable,
+    });
+  };
+  /** The story ran once, and then failed because of the network at `END`. */
+  const fail = async (w: Watcher, over: Partial<RunSummary> = {}) => {
+    issues();
+    await w.tick();
+    await settle();
+    const run = runsOf()[0]!;
+    saveRun({ ...run, ...failed(over), state: { ...run.state, next: "work" } });
+    issues("factory:failed");
+    return run;
+  };
+
+  it("waits for the backoff, then resumes the same run and counts it", async () => {
+    let now = endMs + 1 * MIN;
+    const w = watcher(() => now);
+    const run = await fail(w);
+    await w.tick();
+    await settle();
+    expect(runsOf()).toHaveLength(1);
+    expect(runsOf()[0]!.status).toBe("failed");
+    expect(runsOf()[0]!.envRestarts).toBeUndefined();
+    now = endMs + 5 * MIN;
+    await w.tick();
+    await settle();
+    expect(runsOf()).toHaveLength(1);
+    expect(runsOf()[0]).toMatchObject({ runId: run.runId, status: "succeeded", envRestarts: 1 });
+  });
+
+  it("does not use up a try while GitHub cannot be reached", async () => {
+    let up = false;
+    const w = watcher(() => endMs + 6 * MIN, {}, async () => up);
+    await fail(w);
+    await w.tick();
+    await settle();
+    expect(runsOf()[0]).toMatchObject({ status: "failed" });
+    expect(runsOf()[0]!.envRestarts).toBeUndefined();
+    up = true;
+    await w.tick();
+    await settle();
+    expect(runsOf()[0]).toMatchObject({ status: "succeeded", envRestarts: 1 });
+  });
+
+  it("restarts nothing after the third try, nor a failure of the code, nor when the setting is off", async () => {
+    const now = () => endMs + 999 * MIN;
+    const spent = watcher(now);
+    await fail(spent, { envRestarts: 3 });
+    await spent.tick();
+    await settle();
+    expect(runsOf()[0]).toMatchObject({ status: "failed", envRestarts: 3 });
+  });
+
+  it("a failure of the code is never restarted", async () => {
+    const w = watcher(() => endMs + 999 * MIN);
+    await fail(w, { failureNote: { kind: "code", why: "a test fails", by: "m" } });
+    await w.tick();
+    await settle();
+    expect(runsOf()[0]).toMatchObject({ status: "failed" });
+  });
+
+  it("the setting turns it off", async () => {
+    expect(WatcherSchema.parse({ id: "w", github_repo: "acme/app" }).restart_on_environment_failure).toBe(true);
+    const w = watcher(() => endMs + 999 * MIN, { restart_on_environment_failure: false });
+    await fail(w);
+    await w.tick();
+    await settle();
+    expect(runsOf()[0]).toMatchObject({ status: "failed" });
+  });
+});

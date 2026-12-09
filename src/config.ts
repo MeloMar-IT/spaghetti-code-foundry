@@ -77,6 +77,8 @@ const watcherShape = {
     remove_on_done: z.array(z.string()).default([]),
     /** issues: post the failure reason and the failing step's output on the issue. */
     comment_on_failure: z.boolean().default(true),
+    /** issues: restart a run by itself (after 5, 15 and 45 minutes, at most 3 times) when it failed because of the network or the machine, not the code. */
+    restart_on_environment_failure: z.boolean().default(true),
     /** issues: keep one status comment on every issue the watcher follows (edited, never a second one). */
     status_comment: z.boolean().default(true),
     /** Start nothing while an open PR's head branch starts with this (e.g. factory/daily-). */
