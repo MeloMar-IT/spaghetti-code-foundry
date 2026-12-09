@@ -392,6 +392,19 @@ export function isShareEndpoint(s: string): boolean {
   return u.protocol === "http:" && (u.hostname === "localhost" || u.hostname === "127.0.0.1");
 }
 
+export const SONAR_URL_MESSAGE = "must be an https address without user, password, ? or #; plain http only for this computer (localhost, 127.x.x.x or [::1])";
+/** The SonarQube server address: https, or plain http only for this computer; no user, password, ? or #, no whitespace or control characters. */
+export function isSonarUrl(s: string): boolean {
+  if (typeof s !== "string" || s.length > 2048 || /[\s\p{Cc}]/u.test(s) || s.includes("?") || s.includes("#")) return false;
+  if (!URL.canParse(s)) return false;
+  const u = new URL(s);
+  if (u.username !== "" || u.password !== "" || u.hostname === "") return false;
+  if (u.protocol === "https:") return true;
+  return u.protocol === "http:" && LOOPBACK.test(u.hostname);
+}
+/** A Docker image reference: lower case name, optional :tag, optional @sha256: digest. */
+export const SCANNER_IMAGE_RE = /^[a-z0-9][a-z0-9._/-]{0,199}(?::\w[\w.-]{0,127})?(?:@sha256:[a-f0-9]{64})?$/;
+
 export const OtlpSchema = z
   .object({
     /** Send the telemetry events to an OpenTelemetry collector (OTLP/HTTP, JSON logs). */
@@ -631,6 +644,15 @@ export const ConfigSchema = z
       every_hours: z.number().int().min(1).max(720).default(24),
       keep: z.number().int().min(1).max(365).default(14),
       passphrase_file: z.string().max(1000).refine((p) => p.startsWith("/"), "must be an absolute path").optional(),
+    }).strict().prefault({}),
+    /**
+     * SonarQube server (#1321): the address (not set: none), how the scanner starts (`docker` or `local`) and the scanner image.
+     * Nothing reads these yet.
+     */
+    sonar: z.object({
+      url: z.string().max(2048).refine((s) => s === "" || isSonarUrl(s), SONAR_URL_MESSAGE).optional(),
+      scanner: z.enum(["docker", "local"]).default("docker"),
+      scanner_image: z.string().max(400).regex(SCANNER_IMAGE_RE, "not a Docker image name (lower case, optional :tag or @sha256:…)").default("sonarsource/sonar-scanner-cli"),
     }).strict().prefault({}),
     /**
      * Governance (#645): what a component must show before it earns the next autonomy level. `min_runs`: the fewest runs in the
@@ -1107,6 +1129,11 @@ export type WatcherConfig = z.infer<typeof WatcherSchema> & {
   reportRepoId?: string;
 };
 export type Config = Omit<z.infer<typeof ConfigSchema>, "watchers"> & { watchers: WatcherConfig[] };
+
+/** The SonarQube server address, or undefined when none is set. */
+export function sonarUrl(config: Pick<Config, "sonar">): string | undefined {
+  return config.sonar.url || undefined;
+}
 export type ServerConfig = z.infer<typeof ServerSchema>;
 export type SkillsConfig = Config["skills"];
 export type SelfUpdateConfig = z.infer<typeof SelfUpdateSchema>;
