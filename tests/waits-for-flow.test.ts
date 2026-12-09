@@ -69,11 +69,10 @@ describe("WAITS_FOR in the planning flows (structure)", () => {
     }
   });
 
-  it("the clone of the release flows and daily-pr is unchanged", () => {
+  it("the clone of the release flows and daily-pr retries a cut connection and fails after the last try", () => {
     for (const f of ["release-daily", "release-build", "daily-pr"]) {
       const run = byId(stepsOf(f), "clone").run!;
-      expect(run, f).toContain("git fetch -q origin; ");
-      expect(run, f).not.toContain("could not fetch origin");
+      expect(run, f).toContain('"$FACTORY_TOOLS/git-retry" git fetch -q origin || { echo "could not fetch origin"; exit 1; }; ');
     }
   });
 });
