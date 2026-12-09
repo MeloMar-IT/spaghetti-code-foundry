@@ -250,7 +250,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "monitor.step_latency_p95.minutes": M("Step latency p95 (minutes)", "A report is made when the p95 of a step's durations is above this many minutes."),
   "monitor.step_latency_p95.min_visits": M("Step latency: least visits", "The fewest visits of a step needed before its p95 is judged."),
   "monitor.step_latency_p95.within_hours": M("Step latency window (hours)", "The time in which step visits are counted."),
-  "monitor.repeated_tool_denial.times": M("Repeated tool denial: times", "A report is made when the same tool was refused this many times in one repository, in at least 2 runs. With 1, a single refusal is reported."),
+  "monitor.repeated_tool_denial.times": M("Repeated tool denial: times", "A report is made when the same tool was refused this many times in one repository, in at least 2 runs (with 1, a single refusal is reported)."),
   "monitor.repeated_tool_denial.within_hours": M("Repeated tool denial window (hours)", "The time in which refused tool calls are counted."),
   "monitor.abnormal_output.factor": M("Abnormal output: factor", "A step whose output is more than this many times the median of its flow and step counts as abnormal."),
   "monitor.abnormal_output.min_tokens": M("Abnormal output: least tokens", "Output below this many tokens is never reported as abnormal."),
