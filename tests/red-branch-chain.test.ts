@@ -11,13 +11,14 @@ import { ConfigSchema, WatcherSchema, type Config } from "../src/config.js";
 import { saveRun } from "../src/engine/state.js";
 import { FlowSchema } from "../src/flow/schema.js";
 import { NO_NAMES } from "../src/monitor/clean.js";
-import { checkIncidents, type IncidentSources } from "../src/monitor/incident-check.js";
+import { checkIncidents, redBranchSources, type IncidentSources } from "../src/monitor/incident-check.js";
 import { readIncidents, type Incident } from "../src/monitor/incidents.js";
 import { checkPostmortems } from "../src/monitor/postmortem-check.js";
 import { resetIssueListReads } from "../src/queue/issue-list.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { Watcher } from "../src/queue/watcher.js";
-import { liveReds, readRed, redBranchOf, redFile } from "../src/red-base.js";
+import { ciReds, ciWatchFile, readCi, writeCi } from "../src/ci-watch.js";
+import { liveReds, readRed, redFile } from "../src/red-base.js";
 import { alertsOfIncidents } from "../src/server/alert-service.js";
 import { claudeBin, fakeGithub } from "./helpers/fake-github.js";
 
@@ -75,8 +76,7 @@ describe("the red branch chain, from two baseline stops to the end of the incide
   const file = () => join(dir, "monitor-incidents.json");
   const sources = (): IncidentSources => ({
     file: file(), repairsFile: join(dir, "repairs.json"), postmortemsDir: join(dir, "postmortems"),
-    baseReds: () => liveReds(redFile(runsDir())), ciReds: () => [],
-    developBranch: (r) => redBranchOf(redFile(runsDir()), r),
+    ...redBranchSources(runsDir(), () => new Set([REPO])),
     fresh: (list) => fresh.push(...list),
     names: () => ({ ...NO_NAMES, repos: [REPO] }),
     gapPolicy: () => ({ allowed: true, buildLabel: "claude-factory" }),
@@ -101,6 +101,7 @@ describe("the red branch chain, from two baseline stops to the end of the incide
   beforeEach(() => {
     rmSync(runsDir(), { recursive: true, force: true });
     rmSync(redFile(runsDir()), { force: true });
+    rmSync(ciWatchFile(runsDir()), { force: true });
     mkdirSync(runsDir(), { recursive: true });
     dir = mkdtempSync(join(gh.tmp, "case-"));
     gh.setBugIssues([]);
@@ -115,6 +116,7 @@ describe("the red branch chain, from two baseline stops to the end of the incide
   afterEach(() => {
     delete process.env.FAKE_GH_MAIN_SHA;
     delete process.env.FAKE_GH_ISSUES;
+    for (const key of ["FAKE_GH_ACTION_RUNS", "FAKE_GH_ACTION_JOBS", "FAKE_GH_JOB_LOG", "FAKE_GH_STORIES", "FAKE_GH_COMMENTS_FROM_LOG"]) delete process.env[key];
   });
   afterAll(() => {
     gh.restore();
@@ -189,5 +191,50 @@ describe("the red branch chain, from two baseline stops to the end of the incide
     await check(over);
     expect(incidents()[0]?.end, "step 5: the incident ends").toBe(over.toISOString());
     expect(acts.some((a) => a.startsWith("incident over (red-branch)")), "step 5: the end is announced").toBe(true);
+  });
+
+  it("base red and CI red on the same develop make one incident; it stays open while the base is red, and ends when both are green", async () => {
+    const t0 = Date.now() - 5 * MIN;
+    const ciRun = (id: number, conclusion: string, when: number) =>
+      ({ id, workflow_id: 7, name: "Build", path: ".github/workflows/build.yml", event: "push", conclusion, created_at: new Date(when).toISOString() });
+    stopRun(3, C1);
+    stopRun(4, C1);
+    scheduler = new Scheduler({ runsDir: runsDir(), config: cfg, claudeBin });
+    process.env.FAKE_GH_STORIES = "1";
+    process.env.FAKE_GH_COMMENTS_FROM_LOG = "1";
+    process.env.FAKE_GH_ACTION_RUNS = JSON.stringify({ develop: [ciRun(2, "failure", t0 + MIN), ciRun(1, "failure", t0)] });
+    process.env.FAKE_GH_ACTION_JOBS = JSON.stringify({ jobs: [{ id: 5, name: "unit", conclusion: "failure", steps: [{ name: "npm test", conclusion: "failure" }] }] });
+    process.env.FAKE_GH_JOB_LOG = "expected 2, got 3";
+    head(C1);
+
+    const w = watcher();
+    await w.tick();
+    expect(w.status.lastError, "step 1: the watcher check ends without an error").toBeUndefined();
+    expect(red()?.commit, "step 1: the base is red at C1").toBe(C1);
+    expect(ciReds(ciWatchFile(runsDir())), "step 1: CI is red on develop").toHaveLength(1);
+
+    const start = Math.min(t0, Date.parse(red()!.since));
+    await check(at(new Date(start).toISOString(), 61));
+    expect(incidents().map((i) => i.end), "step 2: one open incident for the two sources").toEqual([undefined]);
+    expect(incidents()[0]?.evidence.workflowRuns, "step 2: it names the CI run").toContain(2);
+
+    // CI turns green; the next CI read is due after 15 minutes: move the last read back instead of waiting.
+    const stored = readCi(ciWatchFile(runsDir()), REPO)!;
+    writeCi(ciWatchFile(runsDir()), REPO, { ...stored, checkedAt: new Date(Date.parse(stored.checkedAt) - 16 * MIN).toISOString() });
+    process.env.FAKE_GH_ACTION_RUNS = JSON.stringify({ develop: [ciRun(3, "success", t0 + 6 * MIN), ciRun(2, "failure", t0 + MIN)] });
+    await w.tick();
+    expect(ciReds(ciWatchFile(runsDir())), "step 3: CI is green").toEqual([]);
+    expect(red()?.cleared, "step 3: the base is still red").toBeFalsy();
+    await check(at(new Date(start).toISOString(), 62));
+    expect(incidents(), "step 3: still one incident").toHaveLength(1);
+    expect(incidents()[0]?.end, "step 3: the incident stays open while the base is red").toBeUndefined();
+
+    head(C2);
+    await w.tick();
+    expect(red()?.cleared, "step 4: a new commit clears the base red").toBeTruthy();
+    const over = at(new Date(start).toISOString(), 63);
+    await check(over);
+    expect(incidents(), "step 4: still one incident").toHaveLength(1);
+    expect(incidents()[0]?.end, "step 4: the incident ends when both are green").toBe(over.toISOString());
   });
 });

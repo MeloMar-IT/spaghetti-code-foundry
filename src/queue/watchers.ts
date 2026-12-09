@@ -2,8 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isLocalRepoName } from "../auth/local-name.js";
 import { botPrAsks, botPrsResolved } from "../bot-prs.js";
-import { ciReds, ciWatchFile, mainReds, readCi } from "../ci-watch.js";
-import { liveReds, redBranchOf, redFile } from "../red-base.js";
+import { ciWatchFile, mainReds } from "../ci-watch.js";
 import type { Config, WatcherConfig } from "../config.js";
 import { selfBuild, selfContains } from "../engine/guards.js";
 import { flowDir, parseFlow } from "../flow/load.js";
@@ -13,6 +12,7 @@ import { dropIssueList, storedIssueListRepos } from "./issue-list.js";
 import { signInWith, withRepoSignIn } from "../monitor/builtin.js";
 import { collectNames } from "../monitor/clean.js";
 import type { DetectorInput, LogLine } from "../monitor/detectors.js";
+import { redBranchSources } from "../monitor/incident-check.js";
 import { describeEntry, loadGuard, storiesVerdict, writeLog } from "../monitor/guard.js";
 import { activeMutes } from "../monitor/mutes.js";
 import { Monitor, type MonitorStoryResult } from "../monitor/monitor.js";
@@ -238,9 +238,7 @@ export class WatcherManager {
       needsYou: this.o.needsYou,
       ciWatch: () => ofWatched(mainReds(ciWatchFile(this.o.runsDir))),
       incidents: {
-        baseReds: () => ofWatched(liveReds(redFile(this.o.runsDir))),
-        ciReds: () => ofWatched(ciReds(ciWatchFile(this.o.runsDir))),
-        developBranch: (repo) => readCi(ciWatchFile(this.o.runsDir), repo)?.develop ?? redBranchOf(redFile(this.o.runsDir), repo),
+        ...redBranchSources(this.o.runsDir, () => this.watchedRepos()),
         releaseRepo: () => this.o.config().self_update.repo,
         names: (t) => collectNames(t, this.o.config()),
         gapPolicy: (t) => this.gapPolicy(t),
