@@ -245,6 +245,8 @@ export interface RunSummary {
   archivedAt?: string;
   /** The id of the account that archived it. Never shown to a user. */
   archivedBy?: string;
+  /** When the clean-up removed the run's `workspace/` folder (the record, logs and evidence stay). A resume clones again and clears it. Absent: not removed. */
+  workspaceRemovedAt?: string;
 }
 
 /** An answer a person gave on the run page to the questions a run stopped with. */

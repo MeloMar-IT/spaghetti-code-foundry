@@ -143,6 +143,14 @@ const TEMPLATES: Record<string, Template> = {
     reproduce: ["Run the server under the supervisor with a low `server.memory_limit_mb`.", "Wait for a few memory samples: the server asks for a restart.", "With the usual limit, watch which work makes the memory grow and not come down again."],
     where: ["`src/memory-watch.ts` (the memory samples and the limit)", "`src/safe-restart.ts` (the restart at a safe moment)", "what the server keeps in memory for as long as it runs (caches, lists, timers, listeners)"],
   },
+  "disk-low": {
+    title: "The disk of the data folder is nearly full",
+    happened: "The free space on the disk of the data folder fell under the limit of `monitor.disk_low.percent`. The evidence lists the size of the runs folder and the biggest folders.",
+    effect: "Under `limits.min_free_gb` no new run starts. When the disk is full, runs fail and the Foundry cannot write its files.",
+    expected: "The Foundry keeps the disk of its data folder from filling up: it removes what it no longer needs, and the biggest folders stay small.",
+    reproduce: ["Look at the sizes in the evidence: the runs folder and the biggest folders of the data folder.", "Look at how many runs ended more than `limits.workspace_keep_days` days ago and still have a `workspace/` folder."],
+    where: ["`src/engine/workspace-cleanup.ts` (the clean-up of old workspaces)", "`src/disk.ts` (the free space and the sizes)", "the folders that the evidence names as the biggest"],
+  },
   "ci-main-red": {
     title: "GitHub CI fails on the main branch",
     happened: "A GitHub CI workflow failed twice in a row on the main branch of a watched repository.",
