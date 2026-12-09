@@ -6151,6 +6151,8 @@ To change a setting, open **Administration** in the sidebar, then **Settings** u
 
 **Start-up settings.** The data folder, the port, the repository and the program paths are read only when the server starts, so they are not changed on this page. To change one, stop the server, change it where it is set, and start the server again; the **Set at start-up** card shows the values in use. Two things are set up once, not in settings: the first admin is made on the setup page when the server starts for the first time, and the login service is installed with `scf service install` (see [Upgrading](#11-upgrading-from-claude-factory)).
 
+**SonarQube server.** The **SonarQube** card on the Settings page (admins only) sets the SonarQube server for the whole Foundry, in the optional block `sonar` of `config.yaml`. `sonar.url` is the address, for example `https://sonar.example.org/sq`; it is empty by default, which means not set. Plain `http` is accepted only for this computer (`localhost`, `127.0.0.x` or `[::1]`); any other address must use `https`, and an address with a user name, a password, `?` or `#` is refused. `sonar.scanner` is `docker` (default: the scanner image runs in Docker) or `local` (`sonar-scanner` from PATH). `sonar.scanner_image` is the Docker image, default `sonarsource/sonar-scanner-cli`; a tag such as `:11` or an `@sha256:` digest is accepted. Nothing scans yet: the setting only records the server for later steps. With no address, nothing changes.
+
 **Budget & capacity** — the daily budget stops new work when today's (estimated) spend reaches
 it; paused runs continue the next day. An admin can also set a daily budget per user (Administration › People and access › **Users**). Flows can also cap one run (`limits.max_cost_usd`).
 
