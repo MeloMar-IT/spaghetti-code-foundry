@@ -1,3 +1,4 @@
+// test-budget: every case runs a real watcher check against the fake gh (about 0.7 s each); the file was over 20 s before #1255.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -126,6 +127,14 @@ describe("a waiting label decides for the issue", () => {
       expect(hold4(w)).toMatchObject({ byLabel: true, next: { kind: "planner_questions", runId: "r1" } });
       untouched();
     });
+    it("[T, needs-info, failed] with a failed run: a label hold that is not counted as a wrong label, even after 5 checks (#1255)", async () => {
+      plant("failed", { reason: "boom" }); issues([4, [TRIGGER, ASKS, FAILED]]); comments(question);
+      const w = watcher();
+      for (let i = 0; i < 5; i++) await w.tick();
+      labelHold(w);
+      expect(w.tracked.find((t) => t.issue === 4)?.labelOff).toBeUndefined();
+      untouched();
+    });
     it("a waiting run with /approve next to done: the approval hold, no resume", async () => {
       plant("waiting"); issues([4, [TRIGGER, "factory:done", WAITING]]); comments(request, approve);
       const w = watcher();
@@ -184,8 +193,9 @@ describe("a waiting label decides for the issue", () => {
       it(`a ${status} run: a label hold, no relabel`, async () => {
         plant(status, { reason: status === "failed" ? "boom" : undefined }); issues([4, [TRIGGER, WAITING]]); comments(request);
         const w = watcher();
-        await w.tick();
+        for (let i = 0; i < 5; i++) await w.tick();
         labelHold(w);
+        expect(w.tracked.find((t) => t.issue === 4)?.labelOff).toBeUndefined(); // #1255: left for a person on purpose
         untouched();
       });
     }
@@ -234,6 +244,15 @@ describe("a waiting label decides for the issue", () => {
       const w = watcher({ flow: "gone" });
       await w.tick();
       labelHold(w);
+      untouched();
+    });
+    it("a waiting-approval label alone on a failed run of a retired flow: a label hold, not counted as a wrong label (#1255)", async () => {
+      plant("failed", { reason: "boom" }, true); issues([4, [TRIGGER, WAITING]]); comments(request);
+      const w = watcher({ flow: "gone" });
+      for (let i = 0; i < 5; i++) await w.tick();
+      labelHold(w);
+      expect(w.tracked.find((t) => t.issue === 4)).toMatchObject({ runId: "r1" });
+      expect(w.tracked.find((t) => t.issue === 4)?.labelOff).toBeUndefined();
       untouched();
     });
     it("a working label with a retired asking run and an answer, lock held: no label edit", async () => {

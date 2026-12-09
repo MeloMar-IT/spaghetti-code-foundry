@@ -4089,7 +4089,7 @@ log; none calls an AI or GitHub.
 | Unexplained failure | a run failed with an error no rule of the Foundry explains | minor | 1 run in 24 hours |
 | Stuck run | a running run wrote nothing to its log for longer than its step's timeout plus a margin (no timeout: 120 minutes) | major | timeout + 10 minutes |
 | Same step keeps failing | the same step of the same flow ended runs as failed for different issues | major | 3 issues in 24 hours |
-| Label and run disagree | an issue's status label does not match its newest run | major | more than 3 checks |
+| Label and run disagree | an issue's status label does not match its newest run and the watcher cannot correct it; a waiting label left for you in Needs you does not count | major | more than 3 checks |
 | Waiting label not listed | an open issue carries a waiting label (needs-info, waiting-approval) but Needs you does not list it; epics, excluded labels, the monitor's own bug stories are left out; a parked run is left out unless the issue has the trigger label, and an unreadable run is always left out | minor | longer than 2 checks of its watcher |
 | Lock without owner | a code-area lock or a run lock is held by a run that is not running | major | more than 10 minutes |
 | Queue not moving | jobs are queued, slots are free, and nothing started | critical | 15 minutes |
@@ -4539,7 +4539,8 @@ that is queued, or waits for its turn, a dependency, a lock or a limit, gets `fa
 `factory:working`; and a label that does not match (say `factory:failed` while the run waits for
 approval, or `factory:working` on a queued issue) is corrected. Each correction is an automatic
 repair (`correct-labels`, see [Self-repair](#13-self-repair-for-admins)). A
-`factory:done` label is left alone, and an issue without a status label starts over. If you close
+`factory:done` label is kept: if another status label sits next to it, the watcher removes the other
+status labels, and `factory:done` stays. An issue without a status label starts over. If you close
 an issue on GitHub while its run is still working or waits for approval, nothing is changed; the
 watcher says so (see [Why is nothing happening?](#why-is-nothing-happening)) and you decide
 whether to cancel the run. Every label change is in the card's **Recent activity**. Next to the

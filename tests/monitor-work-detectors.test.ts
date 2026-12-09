@@ -262,7 +262,7 @@ describe("label and run disagree", () => {
     const at = (w: Watcher) => find("label-mismatch", { watchers: [{ cfg: w.cfg, status: w.status, issues: w.tracked }] });
 
     it("4 checks with a label that never changes give the finding; a fitting label clears it", async () => {
-      issue("factory:waiting-approval"); // the fake gh never changes labels
+      issue("factory:failed"); // the watcher corrects it, but the fake gh never changes labels
       const w = make();
       for (let i = 0; i < 3; i++) await w.tick();
       expect(at(w)).toEqual([]);
@@ -271,6 +271,14 @@ describe("label and run disagree", () => {
       issue("factory:done");
       await w.tick();
       expect(at(w)).toEqual([]);
+    });
+
+    it("a waiting-approval label left for a person on a succeeded run is never a finding (#1255)", async () => {
+      issue("factory:waiting-approval");
+      const w = make();
+      for (let i = 0; i < 5; i++) await w.tick();
+      expect(at(w)).toEqual([]);
+      expect(w.tracked.some((t) => t.labelOff)).toBe(false);
     });
   });
 });

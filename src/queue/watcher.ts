@@ -305,6 +305,8 @@ export class Watcher {
   checkTimeoutMs = 10 * 60_000;
   /** Time limit of one comment read. */
   commentReadMs = 15_000;
+  /** Time limit of a label correction the check makes on its own (#1255). */
+  labelFixMs = 30_000;
   /** Time all comment reads of one check share. */
   commentBudgetMs = 120_000;
   /** Issues whose comment read used its whole time limit, and until when they are not read again. */
@@ -805,6 +807,14 @@ export class Watcher {
       ...q.pending.map((p) => p.runId), ...q.active.map((a) => a.runId),
     ];
     return ids.some((id) => sch.isActive(id) || sch.isQueued(id));
+  }
+
+  /** Work for this issue only (any flow, queued or running); a job of another issue does not count (unlike issueBusy). */
+  private issueHasWork(n: number, run?: RunSummary): boolean {
+    const sch = this.d.scheduler;
+    if (run && (sch.isActive(run.runId) || sch.isQueued(run.runId))) return true;
+    if (sch.queue().pending.some((p) => p.githubRepo === this.repo && p.issue === String(n))) return true;
+    return sch.briefs().some((b) => b.githubRepo === this.repo && b.issue === String(n) && (sch.isActive(b.dirName) || sch.isQueued(b.dirName)));
   }
 
   /** The folder of the newest run of this watcher's flow per issue, found without a cap (the brief index covers every run). */
@@ -1544,14 +1554,20 @@ export class Watcher {
   }
 
   /** Sets a status label that did not match the newest run (no work starts), and logs the repair with its result. */
-  private async correctLabel(n: number, label: string | undefined, runId: string, remove: string[]) {
+  private async correctLabel(n: number, label: string | undefined, runId: string, remove: string[], guard?: { alive: () => void; timeoutMs: number }) {
     const repair = { repo: this.repo, issue: n, label, runId, at: new Date().toISOString() };
+    let givenUp: unknown;
     try {
-      await inOrder(this.labelKey(n), () => this.store.setLabels(n, label, remove));
+      await inOrder(this.labelKey(n), async () => {
+        // The edit may have waited behind another edit: a check that was given up meanwhile writes nothing.
+        try { guard?.alive(); } catch (e) { givenUp = e; return; }
+        await this.store.setLabels(n, label, remove, guard?.timeoutMs);
+      });
     } catch (e) {
       recordRepair(labelCorrected(repair, "failed"));
       throw e;
     }
+    if (givenUp) throw givenUp; // not a failed repair: nothing was written
     recordRepair(labelCorrected(repair, "done"));
   }
 
@@ -1886,6 +1902,7 @@ export class Watcher {
       const names = issue.labels.map((l) => l.name);
       const worn = names.filter((l) => this.allStatus.includes(l));
       let status = worn[0];
+      let fixedToQueued = false;
       const wl = waitingLabelOf(names, this.L);
       const mixed = !!wl && names.some((l) => l !== wl && this.allStatus.includes(l));
       // The newest run may be older than the cap of latestRuns(): then the uncapped index finds it.
@@ -1946,7 +1963,19 @@ export class Watcher {
         await this.correctLabel(n, this.L.queued, run?.runId ?? "none", this.allStatus);
         alive();
         status = this.L.queued;
+        fixedToQueued = true;
         this.act(`#${n} label → ${this.L.queued} (its run waits for its turn)`);
+      }
+
+      // The done label next to another status label that does not fit the run: done wins, wherever it sits in the list (#1255).
+      // Not while work for this issue exists or a run is stored as running (those rules set the label), and not for a waiting label.
+      if (run && off && !fixedToQueued && !wl && worn.length > 1 && worn.includes(this.L.done)
+        && !job && queuedId === undefined && run.status !== "running" && !this.issueHasWork(n, run)) {
+        const remove = [...this.allStatus.filter((l) => l !== this.L.done), ...(run.status === "succeeded" ? this.cfg.remove_on_done : [])];
+        await this.correctLabel(n, this.L.done, run.runId, remove, { alive, timeoutMs: this.labelFixMs });
+        alive();
+        this.act(`#${n} label → ${this.L.done} (a second status label removed)`);
+        continue;
       }
 
       // /overrule: a person with write access replaces a question the Foundry decided itself, and the work is planned again.
@@ -2116,6 +2145,7 @@ export class Watcher {
         if (!comments) unknown.add(n);
         if (linked) holds.push({ ...this.heldRun(issue, linked, linked.status === "stopped" && comments ? { questions: questionCount(comments) } : {}), byLabel: true });
         else holds.push(this.labelHold(issue, comments && openQuestion(comments)));
+        offNow.delete(n); delete track.labelOff; // left for a person on purpose: not a label the watcher fails to correct
         continue;
       }
       // A waiting label alone on a run of a retired flow: nothing is changed or resumed (also when the run is parked).
@@ -2123,6 +2153,7 @@ export class Watcher {
         const comments = await reads.read(n);
         if (!comments) unknown.add(n);
         holds.push(this.labelHold(issue, comments && openQuestion(comments)));
+        offNow.delete(n); delete track.labelOff;
         continue;
       }
       // A waiting-approval label alone whose run does not wait: a label hold, before the parked cleanup can start replacement work.
@@ -2130,6 +2161,7 @@ export class Watcher {
         const comments = await reads.read(n);
         if (!comments) unknown.add(n);
         holds.push(this.labelHold(issue, comments && openQuestion(comments)));
+        offNow.delete(n); delete track.labelOff;
         continue;
       }
       // A run parked while the label was gone, or cancelled while it was stopped: nothing continues it, and a new run replaces it.
@@ -2226,6 +2258,14 @@ export class Watcher {
             await inOrder(this.labelKey(n), () => this.store.setLabels(n, this.L.queued, this.allStatus));
             this.act(`#${n} label → ${this.L.queued} (it waits for its turn)`);
             status = this.L.queued;
+          }
+        } else if (this.cfg.one_at_a_time && off && !fixedToQueued && run && run.status !== "running" && !flowRetired(run) && !worn.includes(this.L.done)) {
+          // A wrong label while another story holds the turn: no rule above applies, so the run's label is set (as without the lock).
+          const label = labelFor(run, this.L);
+          if (label) {
+            await this.correctLabel(n, label, run.runId, run.status === "succeeded" ? [...this.allStatus, ...this.cfg.remove_on_done] : this.allStatus, { alive, timeoutMs: this.labelFixMs });
+            alive();
+            this.act(`#${n} label → ${label}`);
           }
         }
         continue;
