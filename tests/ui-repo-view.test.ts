@@ -472,6 +472,37 @@ describe("the questions", () => {
   });
 });
 
+describe("keeping the fields of the old record", () => {
+  it("keptFields keeps the listed keys of an object and nothing for a non-object", () => {
+    expect(view.keptFields(null, ["a"])).toEqual({});
+    expect(view.keptFields(undefined, ["a"])).toEqual({});
+    expect(view.keptFields("x", ["length"])).toEqual({});
+    expect(view.keptFields({ a: 1, b: 2 }, ["a", "c"])).toEqual({ a: 1 });
+    expect(view.keptFields({ a: 1 }, undefined)).toEqual({});
+  });
+
+  it("a new key still completes when a reload left no record while the key was being made", async () => {
+    const r = deployRec();
+    repos = [r];
+    let answer: any = { repo: r };
+    let ctx: any;
+    const source = { keep: ["account"], load: async () => answer };
+    const sections = [{ id: "danger", title: "Danger", show: () => true, draw: (c: any) => { ctx = c; return null; } }];
+    await view.renderRepo(main(), { id: r.id, nav: () => {}, source, sections });
+    const g: (() => void)[] = [];
+    gates.put = g;
+    const done = ctx.act.newKey({ currentTarget: new FakeElement("button") });
+    await flush();
+    press(button(root(), "Generate a new key"));
+    await flush();
+    expect(sent).toEqual([`PUT /api/repos/${r.id}/auth`]); // the key is being made
+    answer = { repo: null };
+    await ctx.reload(); // state.repo is now null
+    g.forEach((release) => release());
+    await expect(done).resolves.toBeUndefined();
+  });
+});
+
 describe("one action at a time", () => {
   it("keeps every action button disabled while a new key is made, also when the runs answer arrives", async () => {
     const r = deployRec();

@@ -262,7 +262,16 @@ interface Case {
 }
 const eventsOf = (c: Case): string => c.eventsText ?? c.lines.map((l) => `${l}\n`).join("") + (c.tail ?? "");
 
-async function compare(c: Case): Promise<void> {
+/** What one side said about a case: ok, or the fault it stopped on. */
+interface Verdict {
+  name: string;
+  ok: boolean;
+  fault?: string;
+}
+/** The verdicts the cases declare (the default fault is evidence-head-mismatch). */
+const declared = (cases: Case[]): Verdict[] => cases.map((c): Verdict => (c.ok ? { name: c.name, ok: true } : { name: c.name, ok: false, fault: c.fault ?? "evidence-head-mismatch" }));
+
+async function compare(c: Case): Promise<Verdict> {
   const count = c.count ?? c.lines.length;
   const { text, sig } = contractFor(count, c.terminalHash ?? hashOf(c.lines[count - 1]));
   const events = eventsOf(c);
@@ -282,10 +291,13 @@ async function compare(c: Case): Promise<void> {
     expect(got, c.name).toEqual({ check: "evidence", status: "stop", condition: "evidence-unverified", fault: lib.fault, reason: lib.message });
     expect(r.code, c.name).toBe(1);
   }
+  return got.status === "ok" ? { name: c.name, ok: true } : { name: c.name, ok: false, fault: got.fault };
 }
-/** Runs the cases in groups, so a few dozen processes are not started at once. */
-async function all(cases: Case[]): Promise<void> {
-  for (let i = 0; i < cases.length; i += 16) await Promise.all(cases.slice(i, i + 16).map(compare));
+/** Runs the cases in groups, so a few dozen processes are not started at once. Returns the verdicts in case order. */
+async function all(cases: Case[]): Promise<Verdict[]> {
+  const verdicts: Verdict[] = [];
+  for (let i = 0; i < cases.length; i += 16) verdicts.push(...(await Promise.all(cases.slice(i, i + 16).map((c) => compare(c)))));
+  return verdicts;
 }
 
 describe("drift guard: the copied lists and the event schema", () => {
@@ -320,10 +332,12 @@ describe("drift guard: the copied lists and the event schema", () => {
   it("accepts one valid event of every type and of every enum value, as the library does", async () => {
     const lines = chain(GEN);
     expect(readEvidenceChain(lines, "run-1")).toMatchObject({ ok: true });
-    await compare({ name: "every value", lines, ok: true });
+    const c: Case = { name: "every value", lines, ok: true };
+    expect(await compare(c)).toEqual(declared([c])[0]);
   });
   it("refuses a version above its own, as the library does", async () => {
-    await compare({ name: "version + 1", lines: chain([{ type: "run.queued", version: EVIDENCE_EVENT_VERSION + 1 }]), ok: false });
+    const c: Case = { name: "version + 1", lines: chain([{ type: "run.queued", version: EVIDENCE_EVENT_VERSION + 1 }]), ok: false };
+    expect(await compare(c)).toEqual(declared([c])[0]);
   });
 });
 
@@ -336,7 +350,7 @@ describe("parity: the chain", () => {
     const crooked = JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(g[1]!)).reverse()));
     const suffix = `${"\n".repeat(8 * 1024 * 1024)}garbage`;
     const deep = `{"x":${"[".repeat(100000)}${"]".repeat(100000)}}`;
-    await all([
+    const cases: Case[] = [
       { name: "exactly count", lines: g, ok: true },
       { name: "more events", lines: five, count: 3, ok: true },
       { name: "a trailing partial line", lines: g, tail: '{"partial', ok: true },
@@ -357,7 +371,8 @@ describe("parity: the chain", () => {
       { name: "a gap in seq", lines: chain([BASE["run.queued"]!, BASE["run.queued"]!], { mutate: (e, i) => void (i === 1 && (e.seq = 5)) }), ok: false },
       { name: "a terminalHash from another index", lines: g, terminalHash: hashOf(g[1]), ok: false },
       { name: "a large ignored suffix", lines: g, eventsText: g.map((l) => `${l}\n`).join("") + suffix, ok: true },
-    ]);
+    ];
+    expect(await all(cases)).toEqual(declared(cases));
   });
 });
 
@@ -365,20 +380,23 @@ describe("parity: the local-test marker", () => {
   const marked = { ...BASE["run.created"]!, localTest: true };
   const lt = (name: string, bodies: Rec[], extra: Partial<Case> = {}): Case => ({ name, lines: chain(bodies), ok: false, fault: "local-test", ...extra });
   it("refuses a valid chain with the marker, as the library does", async () => {
-    await all([
+    const cases: Case[] = [
       lt("the marker alone", [marked]),
       lt("the marker and later events", [marked, BASE["run.queued"]!, BASE["run.stopped"]!, BASE["run.resumed"]!, BASE["step.started"]!]),
       lt("a version 7 line with the marker", [{ ...marked, version: 7 }, BASE["run.queued"]!]),
       // a marker beyond count is not read
       { name: "a marker beyond count", lines: chain([BASE["run.created"]!, BASE["run.queued"]!, { ...BASE["run.created"]!, localTest: true }]), count: 2, ok: true },
-    ]);
+    ];
+    expect(await all(cases)).toEqual(declared(cases));
   });
   it("reports a broken chain that holds the marker as a head mismatch", async () => {
     const g = chain([marked, BASE["run.queued"]!, BASE["run.started"]!]);
-    await all([{ name: "a marked chain with a changed body", lines: [g[0]!, g[1]!.replace("ev-1", "ev-9"), g[2]!], ok: false }]);
+    const cases: Case[] = [{ name: "a marked chain with a changed body", lines: [g[0]!, g[1]!.replace("ev-1", "ev-9"), g[2]!], ok: false }];
+    expect(await all(cases)).toEqual(declared(cases));
   });
   it("refuses a marker that is not true on both sides", async () => {
-    await all([false, "true", 1, null].map((v) => ({ name: `localTest ${JSON.stringify(v)}`, lines: chain([{ ...BASE["run.created"]!, localTest: v }]), ok: false }) as Case));
+    const cases = [false, "true", 1, null].map((v) => ({ name: `localTest ${JSON.stringify(v)}`, lines: chain([{ ...BASE["run.created"]!, localTest: v }]), ok: false }) as Case);
+    expect(await all(cases)).toEqual(declared(cases));
   });
   it("shows the reason in the text output", async () => {
     const lines = chain([marked]);
@@ -400,7 +418,7 @@ describe("parity: events that are hashed and anchored but break the schema", () 
 
   it("refuses the envelope the same way", async () => {
     const times = ["2026-01-31T12:00:00+01:00", "2026-02-30T12:00:00Z", "2100-02-29T00:00:00Z", "2026-01-31T23:59:60Z", "2026-01-31T12:00:00z", "2026-01-31 12:00:00Z", "2026-01-31T12:00Z", ""];
-    await all([
+    const cases: Case[] = [
       one("missing time", (e) => delete e.time),
       ...times.map((t) => one(`time ${t}`, (e) => (e.time = t))),
       one("unknown top field", (e) => (e.extra = 1)),
@@ -413,11 +431,12 @@ describe("parity: events that are hashed and anchored but break the schema", () 
       one("version 0", (e) => (e.version = 0)),
       one("version 1.5", (e) => (e.version = 1.5)),
       one("a bad run id", (e) => (e.runId = "a/b")),
-    ]);
+    ];
+    expect(await all(cases)).toEqual(declared(cases));
   });
   it("refuses bad enums, numbers and lengths the same way", async () => {
     const prof = (fn: (e: Rec) => void): ((e: Rec) => void) => fn;
-    await all([
+    const cases: Case[] = [
       one("bad profiled source", prof((e) => (e.source = "made-up")), "step.profiled"),
       one("bad profiled outcome", prof((e) => (e.outcome = "nope")), "step.profiled"),
       one("bad gap restriction", prof((e) => (e.gaps[0].restriction = "nope")), "step.profiled"),
@@ -461,12 +480,13 @@ describe("parity: events that are hashed and anchored but break the schema", () 
       one("a null where a step is optional", (e) => (e.step = null), "run.failed"),
       one("an unsafe artifact path", (e) => (e.artifacts[0].path = "../x"), "step.failed"),
       one("a bad commit", (e) => (e.final.commit = "abc"), "run.completed"),
-    ]);
+    ];
+    expect(await all(cases)).toEqual(declared(cases));
   });
   it("refuses every cross-field rule the same way", async () => {
     const prof = (fn: (e: Rec) => void): ((e: Rec) => void) => fn;
     const dec = (fn: (d: Rec) => void) => (e: Rec) => fn(e.decision);
-    await all([
+    const cases: Case[] = [
       second("hash without prevHash", (e) => void delete e.prevHash),
       second("prevHash null at seq 1", (e) => void (e.prevHash = null)),
       one("a hash as prevHash at seq 0", (e) => (e.prevHash = H("1"))),
@@ -515,12 +535,13 @@ describe("parity: events that are hashed and anchored but break the schema", () 
       withBody("an approval denial without a step", { type: "step.denied", denial: { kind: "approval", by: user } }),
       withBody("a bad pack hash on a policy denial", { type: "step.denied", step: shell, denial: { kind: "policy", policy: { id: "p", version: "1" }, packSha256: "ABC", reasonCode: "x.y" } }),
       withBody("a pack hash on a tool denial", { type: "step.denied", step: shell, denial: { kind: "tool", tool: { name: "Bash" }, packSha256: H("1") } }),
-    ]);
+    ];
+    expect(await all(cases)).toEqual(declared(cases));
   });
   it("refuses bad identities the same way", async () => {
     const uuid = (name: string, id: string): Case => withBody(name, { type: "run.cancelled", by: { kind: "user", id } });
     const url = (name: string, u: string): Case => withBody(name, { type: "run.completed", pullRequest: { ...pr, url: u } });
-    await all([
+    const cases: Case[] = [
       uuid("uuid version digit 0", "0b8f6a0e-5a52-0a4e-9a57-0f2f3f1f7c11"),
       uuid("uuid variant c", "0b8f6a0e-5a52-4a4e-ca57-0f2f3f1f7c11"),
       uuid("uuid FFFF…", "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF"),
@@ -531,7 +552,8 @@ describe("parity: events that are hashed and anchored but break the schema", () 
       url("url with a user part", "https://me@github.com/acme/shop/pull/7"),
       withBody("a watcher id with a space", { type: "run.cancelled", by: { kind: "watcher", id: "a b" } }),
       withBody("a tool name with a space", { type: "step.denied", step: shell, denial: { kind: "tool", tool: { name: "a b" } } }),
-    ]);
+    ];
+    expect(await all(cases)).toEqual(declared(cases));
   });
 });
 

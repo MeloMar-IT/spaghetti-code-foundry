@@ -3,6 +3,7 @@ import { delimiter, dirname, join } from "node:path";
 import { isTimedOut, SIGN_IN_REASON } from "../errors.js";
 import { noteSignInError } from "../auth/ai-sign-in.js";
 import type { StepRecord } from "../engine/state.js";
+import { pause, transientWaits } from "../engine/transient-retry.js";
 import { readOnlyStep, reviewerStepProblem, type ClaudeStep, type Flow } from "../flow/schema.js";
 import { MAX_REFUSALS, resolveClaudeBinAsync, runClaude } from "../steps/claude.js";
 import { resolveCodexBin, runCodex, type CodexSandbox } from "../steps/codex.js";
@@ -579,6 +580,7 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
   const fallbacks = config.router.fallback_on.includes("rate_limit") ? fallbackTargets(config) : [];
   const tried = new Set<string>();
   let blips = 0;
+  const waits = transientWaits();
   let models = 0;
   // Tool times and context size over every try: a retry must not hide a slower call or a larger context of an earlier one.
   let toolTimes: StepResult["tools"];
@@ -732,8 +734,8 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
     }
     // The service was briefly unavailable (overloaded, "at capacity", a network blip): wait and try
     // the same step again a few times before treating it as a limit.
-    if (isTransientError(r.error, r.output) && !isAuthError(r.error, r.output) && blips < TRANSIENT_RETRIES.length) {
-      const wait = TRANSIENT_RETRIES[blips++]!;
+    if (isTransientError(r.error, r.output) && !isAuthError(r.error, r.output) && blips < waits.length) {
+      const wait = waits[blips++]!;
       engine.log(`    ↻ ${target.label}: ${(r.error || r.output).trim().split("\n")[0]!.slice(0, 120)} — trying again in ${Math.round(wait / 1000)}s`);
       // cancelled during the wait: the failed try is the step's own result, and recordStep adds its cost
       if (!(await pause(wait, engine.signal))) return { ...r, ...tries() };
@@ -823,14 +825,3 @@ export function agentEnv(spec: string | undefined, isolated = false): Record<str
   return env;
 }
 
-/** Waits before each retry of a briefly unavailable service (1 and 3 minutes; tests set them short). */
-const TRANSIENT_RETRIES = (process.env.FACTORY_TRANSIENT_RETRY_MS ?? "60000,180000").split(",").map(Number);
-
-/** Sleeps, unless the run is cancelled meanwhile (then false). */
-function pause(ms: number, signal?: AbortSignal): Promise<boolean> {
-  return new Promise((resolve) => {
-    if (signal?.aborted) return resolve(false);
-    const t = setTimeout(() => resolve(true), ms);
-    signal?.addEventListener("abort", () => (clearTimeout(t), resolve(false)), { once: true });
-  });
-}

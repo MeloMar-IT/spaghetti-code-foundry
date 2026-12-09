@@ -1079,10 +1079,10 @@ write("issue-plan", {
     // tested-v2: only runs that check the tests really ran write here (see TESTED_DIR in src/self-update-tests.ts)
     'passed_dir="{{run.dir}}/../../tested-v2"; key=""; tree=""',
     // A key only for a tree that git says is clean: a git call that fails is not a clean tree.
-    'if [ "$FACTORY_VAR_REUSE_TEST_RESULTS" != no ] && st=$(git status --porcelain 2>/dev/null) && [ -z "$st" ] && t=$(git rev-parse "HEAD^{tree}" 2>/dev/null); then tree="$t"; key=$(printf \'%s\\n%s\\n\' "$tree" "$cmd" | shasum | cut -c1-40); fi',
+    'if [ "$FACTORY_VAR_REUSE_TEST_RESULTS" != no ] && st=$(git status --porcelain 2>/dev/null) && [ -z "$st" ] && t=$(git rev-parse "HEAD^{tree}" 2>/dev/null); then tree="$t"; key=$(printf \'%s\\n%s\\n\' "$tree" "$cmd" | shasum -a 256 | cut -c1-64); fi',
     // detect-commands puts an install step in front in a fresh clone; the same tests may be recorded without it.
     'alt=""; bare=$(printf \'%s\\n\' "$cmd" | sed -E \'1s/^(npm ci|npm install|pnpm install --frozen-lockfile|yarn install --frozen-lockfile|bun install) && //\')',
-    '[ -n "$key" ] && [ "$bare" != "$cmd" ] && alt=$(printf \'%s\\n%s\\n\' "$tree" "$bare" | shasum | cut -c1-40)',
+    '[ -n "$key" ] && [ "$bare" != "$cmd" ] && alt=$(printf \'%s\\n%s\\n\' "$tree" "$bare" | shasum -a 256 | cut -c1-64)',
     'if [ -n "$alt" ] && [ ! -f "$passed_dir/$key" ] && [ -f "$passed_dir/$alt" ]; then key="$alt"; fi',
     'echo "\\$ $cmd"',
     'if [ -n "$key" ] && [ -f "$passed_dir/$key" ]; then',
@@ -1110,7 +1110,7 @@ write("issue-plan", {
   const testsRunReuseQuick = swap(
     swap(testsRunReuse, REPORT_DIR, REPORT_DIR + "\n" + QUICK_PICK),
     "  " + RUN_TESTS,
-    "  " + RUN_TESTS + "\n  " + quickFallback(['  [ -n "$key" ] && key=$(printf \'%s\\n%s\\n\' "$tree" "$all_cmd" | shasum | cut -c1-40)']).split("\n").join("\n  "),
+    "  " + RUN_TESTS + "\n  " + quickFallback(['  [ -n "$key" ] && key=$(printf \'%s\\n%s\\n\' "$tree" "$all_cmd" | shasum -a 256 | cut -c1-64)']).split("\n").join("\n  "),
   );
   // The flow check of T0 (tools/flow-check): warnings only. It never fails a step; when it cannot run, flow_unchecked
   // is set and the step runs the full suite, not the quick tests.
@@ -3789,8 +3789,8 @@ write("release-daily", {
         // result is only reused, never passed on.
         'local_dir="{{run.dir}}/../../tested-v2"; rel_dir="${FACTORY_TESTED_DIR:-$local_dir}"',
         'hit=""; promote=""; if [ "$FACTORY_VAR_REUSE_TEST_RESULTS" != no ] && [ -n "$tree" ] && [ -n "$cmd" ]; then',
-        '  key=$(printf \'%s\\n%s\\n\' "$tree" "$cmd" | shasum | cut -c1-40)',
-        '  if [ "${#key}" -eq 40 ]; then for f in "$rel_dir/$key" "$local_dir/$key"; do',
+        '  key=$(printf \'%s\\n%s\\n\' "$tree" "$cmd" | shasum -a 256 | cut -c1-64)',
+        '  if [ "${#key}" -eq 64 ]; then for f in "$rel_dir/$key" "$local_dir/$key"; do',
         '    [ -z "$hit" ] && [ -f "$f" ] && [ ! -L "$f" ] || continue',
         '    size=$(wc -c < "$f") && [ "$size" -le 200 ] || continue',
         '    count=$(awk \'END{print NR}\' "$f") && [ "$count" -eq 1 ] || continue',
@@ -3823,11 +3823,11 @@ write("release-daily", {
         'record=no; if [ "$ok" = yes ] && { [ -z "$hit" ] || [ "$promote" = yes ]; } && [ -n "$tree" ] && [ -n "$cmd" ] && st=$(git status --porcelain) && [ -z "$st" ] && after_tree=$(git rev-parse "HEAD^{tree}") && [ "$after_tree" = "$tree" ]; then record=yes; fi',
         CHECK_BUILD,
         'if [ "$record" = yes ] && [ -z "$timed" ]; then',
-        '  key=$(printf \'%s\\n%s\\n\' "$tree" "$cmd" | shasum | cut -c1-40)',
+        '  key=$(printf \'%s\\n%s\\n\' "$tree" "$cmd" | shasum -a 256 | cut -c1-64)',
         // a reused result keeps the id and time of the run that tested the code
         '  by="$hit"; [ -n "$by" ] || by="run $FACTORY_RUN_ID, $(date -u +%Y-%m-%dT%H:%MZ)"',
         // written beside it and moved into place: no half-written record is read, and a link at the path is not followed
-        '  if [ "${#key}" -eq 40 ]; then dest="$rel_dir/$key"; part="$rel_dir/.tmp-$key-$$"',
+        '  if [ "${#key}" -eq 64 ]; then dest="$rel_dir/$key"; part="$rel_dir/.tmp-$key-$$"',
         '    { mkdir -p "$rel_dir" && printf \'%s, tree %s\\n\' "$by" "$tree" > "$part" && { [ ! -L "$dest" ] || rm -f "$dest"; } && [ ! -d "$dest" ] && mv -f "$part" "$dest"; } 2>/dev/null || rm -f "$part" 2>/dev/null || true',
         '  fi',
         'fi',

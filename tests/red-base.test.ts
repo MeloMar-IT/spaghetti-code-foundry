@@ -31,6 +31,8 @@ describe("judgeStops", () => {
     expect(judgeStops([stop(1), stop(1)], C1)).toBeUndefined();
     expect(judgeStops([stop(1), stop(2, { failing: ["x.Y.z"] })], C1)).toBeUndefined();
     expect(judgeStops([stop(1, { clean: true })], C1)).toBeDefined();
+    // One unclean stop is not proof of a red branch: no red state, no fix story, no hold.
+    expect(judgeStops([stop(1)], C1)).toBeUndefined();
     expect(judgeStops([stop(1, { gate: true }), stop(2, { gate: true })], C1)).toBeUndefined();
     expect(judgeStops([stop(1), stop(2)], C2)).toBeUndefined();
   });

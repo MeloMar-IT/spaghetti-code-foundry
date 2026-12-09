@@ -79,6 +79,7 @@ describe("a waiting label decides for the issue", () => {
   const labelHold = (w: Watcher) => {
     expect(hold4(w)).toMatchObject({ byLabel: true, next: { kind: "questions" } });
     expect(hold4(w)?.next.runId).toBeUndefined();
+    expect(w.tracked.find((t) => t.issue === 4)?.labelOff).toBeUndefined();
   };
   /** Nothing changed on GitHub or in the queue. */
   const untouched = () => {

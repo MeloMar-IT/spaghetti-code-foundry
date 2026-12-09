@@ -53,6 +53,16 @@ describe("buildStory", () => {
     expect(shadow).not.toContain("own_step");
   });
 
+  it("has its own text for label-mismatch", () => {
+    const { title, body } = buildStory(finding({ detector: "label-mismatch", fingerprint: "label-mismatch|w", evidence: { counts: { issues: 1, checks: 30 } } }), { lines: undefined, builtinSteps: steps });
+    expect(title).toBe("A status label of an issue does not match its run");
+    expect(body).toContain("src/queue/watcher.ts");
+    for (const h of HEADINGS) expect(body).toContain(`## ${h}`);
+    expect(body).toContain("issues: 1");
+    expect(body.match(/- \[ \]/g)).toHaveLength(2);
+    expect(hashIn(body)).toBe(markerHash("label-mismatch|w"));
+  });
+
   it("has its own text for develop-red, and names the step only for a built-in flow", () => {
     const build = (flows: string[] | undefined) => buildStory(
       finding({ detector: "develop-red", fingerprint: "develop-red|x", evidence: { counts: { failures_in_a_row: 2, stories: 2 }, steps: ["test_develop"], flows } }),

@@ -1,4 +1,15 @@
 // Contract suite of npm (#1063). The cases are in tools.ts, the recorded answers in recorded/npm.json.
-import { defineContractSuite } from "./suite.js";
+import { describe, expect, it } from "vitest";
+import { contractRun } from "./suite.js";
 
-defineContractSuite("npm");
+const run = contractRun("npm");
+describe(run.title, () => {
+  run.hooks();
+  run.reportSkip();
+  for (const c of run.skip ? [] : run.cases) {
+    it(c.name, (ctx) => {
+      expect(run.recorded(c), `no recorded answer for "${c.name}"`).toBeDefined();
+      expect(run.differences(c, ctx)).toEqual([]);
+    });
+  }
+});

@@ -1,6 +1,6 @@
 import { expect, test, type Browser, type Locator, type Page } from "@playwright/test";
 import {
-  apiAs, boardJson, card, clipped, expectBoardFits, expectNoSidewaysScroll, expectReadable, expectUsable, lengthen, openAs, seed, type Role,
+  apiAs, boardJson, card, clipped, expectBoardFits, expectNoSidewaysScroll as checkNoSidewaysScroll, expectReadable, expectUsable, lengthen, openAs, seed, type Role,
 } from "./helpers.js";
 import { STRESS, type StressName } from "./widths.js";
 
@@ -9,6 +9,14 @@ import { STRESS, type StressName } from "./widths.js";
 
 const WIDTH = 360;
 const TOUCH = { touch: true } as const;
+
+/** The page URLs where a state of the running test was proved (no sideways scroll); the test asserts on it. */
+const proved: string[] = [];
+/** Every state of an item ends here: the check, then a note of where it held. */
+async function expectNoSidewaysScroll(page: Page): Promise<void> {
+  await checkNoSidewaysScroll(page);
+  proved.push(page.url());
+}
 
 const use = (page: Page, control: Locator) => expectUsable(page, control, TOUCH);
 
@@ -326,6 +334,8 @@ const ITEMS: Record<StressName, (browser: Browser) => Promise<void>> = {
 
 STRESS.forEach((name, i) => {
   test(`${i + 1} ${name} at 360 touch`, async ({ browser }) => {
+    proved.length = 0;
     await ITEMS[name](browser);
+    expect(proved.length, `${name} proved where it arrived`).toBeGreaterThan(0);
   });
 });

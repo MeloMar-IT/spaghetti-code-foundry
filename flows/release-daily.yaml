@@ -150,8 +150,8 @@ steps:
       sha0=""; if [ -n "$tree" ]; then sha0=$(git rev-parse HEAD 2>/dev/null) || sha0=""; fi
       local_dir="{{run.dir}}/../../tested-v2"; rel_dir="${FACTORY_TESTED_DIR:-$local_dir}"
       hit=""; promote=""; if [ "$FACTORY_VAR_REUSE_TEST_RESULTS" != no ] && [ -n "$tree" ] && [ -n "$cmd" ]; then
-        key=$(printf '%s\n%s\n' "$tree" "$cmd" | shasum | cut -c1-40)
-        if [ "${#key}" -eq 40 ]; then for f in "$rel_dir/$key" "$local_dir/$key"; do
+        key=$(printf '%s\n%s\n' "$tree" "$cmd" | shasum -a 256 | cut -c1-64)
+        if [ "${#key}" -eq 64 ]; then for f in "$rel_dir/$key" "$local_dir/$key"; do
           [ -z "$hit" ] && [ -f "$f" ] && [ ! -L "$f" ] || continue
           size=$(wc -c < "$f") && [ "$size" -le 200 ] || continue
           count=$(awk 'END{print NR}' "$f") && [ "$count" -eq 1 ] || continue
@@ -199,9 +199,9 @@ steps:
         fi
       fi
       if [ "$record" = yes ] && [ -z "$timed" ]; then
-        key=$(printf '%s\n%s\n' "$tree" "$cmd" | shasum | cut -c1-40)
+        key=$(printf '%s\n%s\n' "$tree" "$cmd" | shasum -a 256 | cut -c1-64)
         by="$hit"; [ -n "$by" ] || by="run $FACTORY_RUN_ID, $(date -u +%Y-%m-%dT%H:%MZ)"
-        if [ "${#key}" -eq 40 ]; then dest="$rel_dir/$key"; part="$rel_dir/.tmp-$key-$$"
+        if [ "${#key}" -eq 64 ]; then dest="$rel_dir/$key"; part="$rel_dir/.tmp-$key-$$"
           { mkdir -p "$rel_dir" && printf '%s, tree %s\n' "$by" "$tree" > "$part" && { [ ! -L "$dest" ] || rm -f "$dest"; } && [ ! -d "$dest" ] && mv -f "$part" "$dest"; } 2>/dev/null || rm -f "$part" 2>/dev/null || true
         fi
       fi
