@@ -1,6 +1,6 @@
 import { expect, test, type Browser, type Locator, type Page, type Response } from "@playwright/test";
 import {
-  apiAs, boardJson, card, cancelRuns, displayPath, expectBoardFits, expectNoSidewaysScroll, expectReadable, expectUsable, isStart, onlyNote, openAs,
+  apiAs, boardJson, card, cancelRuns, displayPath, expectBoardFits, expectNoSidewaysScroll as checkNoSidewaysScroll, expectReadable, expectUsable, isStart, onlyNote, openAs,
   openUrl, seed, startedId, startRun, type Role,
 } from "./helpers.js";
 import { ESSENTIAL, usesDrawer, VARIANTS, type EssentialName, type Variant } from "./widths.js";
@@ -8,6 +8,14 @@ import { ESSENTIAL, usesDrawer, VARIANTS, type EssentialName, type Variant } fro
 // The eight essential journeys at 360 and 768 px (touch) and at 1024 and 1440 px. Each step proves the control with
 // expectUsable, acts, then proves the arrival: the expected state, expectReadable on the content, no sideways scroll.
 // The results are copied to "## Responsive results" in docs/ui-redesign/measurement.md.
+
+/** The page URLs where a state of the running test was proved (no sideways scroll); the test asserts on it. */
+const proved: string[] = [];
+/** Every state of a journey ends here: the check, then a note of where it held. */
+async function expectNoSidewaysScroll(page: Page): Promise<void> {
+  await checkNoSidewaysScroll(page);
+  proved.push(page.url());
+}
 
 const use = (page: Page, v: Variant, control: Locator) => expectUsable(page, control, { touch: v.touch });
 
@@ -301,7 +309,9 @@ const JOURNEYS: Record<EssentialName, (browser: Browser, v: Variant) => Promise<
 ESSENTIAL.forEach((name, i) => {
   for (const v of VARIANTS) {
     test(`${i + 1} ${name} at ${v.label}`, async ({ browser }) => {
+      proved.length = 0;
       await JOURNEYS[name](browser, v);
+      expect(proved.length, `${name} proved where it arrived`).toBeGreaterThan(0);
     });
   }
 });
