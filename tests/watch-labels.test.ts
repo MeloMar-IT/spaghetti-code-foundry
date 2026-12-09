@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { takeRunDriver } from "../src/engine/run-driver.js";
+import { RESTART_INTERRUPTED } from "../src/engine/running.js";
 import { saveRun, type RunSummary } from "../src/engine/state.js";
 import { recordRepair, repairFile, repairsSince, resetRepairMemory } from "../src/monitor/repair-log.js";
 import { Scheduler } from "../src/queue/scheduler.js";
@@ -435,7 +436,7 @@ describe("a wrong status label the watcher corrects (#1255)", () => {
       expect(edits()[0]).not.toContain("--add-label Factory_ERROR");
     });
     it(`${labels.join(", ")} on an interrupted run: the label goes to queued, as before`, async () => {
-      plant(labels, "cancelled");
+      plant(labels, "cancelled", RESTART_INTERRUPTED);
       vi.spyOn(scheduler, "submit").mockReturnValue("queued-1");
       vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
       await watcher().tick();
@@ -472,14 +473,22 @@ describe("a wrong status label the watcher corrects (#1255)", () => {
       expect(edits()[0]).toContain("--add-label Factory_ERROR");
       expect(w.status.lastActions.join("\n")).toContain("label → Factory_ERROR");
     });
-    it("a working label on a cancelled run goes to queued once and stays there (not overwritten with failed)", async () => {
-      plant([LABELS.working], "cancelled", "cancelled by a person"); lockHeld();
+    it("a working label on a run stopped for a restart goes to queued once and stays there (not overwritten with failed)", async () => {
+      plant([LABELS.working], "cancelled", RESTART_INTERRUPTED); lockHeld();
       const w = watcher({ one_at_a_time: true });
       await w.tick();
       await w.tick();
       const all = edits().join("\n");
       expect(all).toContain("--add-label factory:waiting");
       expect(all).not.toContain("--add-label Factory_ERROR");
+    });
+    it("a working label on a run a person cancelled goes to failed, not to queued (#1261)", async () => {
+      plant([LABELS.working], "cancelled", "cancelled by a person"); lockHeld();
+      const w = watcher({ one_at_a_time: true });
+      await w.tick();
+      const all = edits().join("\n");
+      expect(all).toContain("--add-label Factory_ERROR");
+      expect(all).not.toContain("--add-label factory:waiting");
     });
     it("the right label is left alone", async () => {
       plant([LABELS.failed], "failed", "boom"); lockHeld();

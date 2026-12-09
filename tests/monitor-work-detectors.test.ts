@@ -19,6 +19,7 @@ import { Scheduler } from "../src/queue/scheduler.js";
 import { labelFor, lockedLabelFix } from "../src/queue/status-labels.js";
 import { labelLies, labelNames, toHold, Watcher } from "../src/queue/watcher.js";
 import { nextStep } from "../src/next-step.js";
+import { RESTART_INTERRUPTED } from "../src/engine/running.js";
 import { fakeGithub } from "./helpers/fake-github.js";
 
 const NOW = new Date("2026-10-01T12:00:00Z");
@@ -179,7 +180,8 @@ describe("label and run disagree", () => {
       ["working with an overruled run", L.working, undefined, r("stopped", "overruled"), "stopped"],
       ["queued with an interrupted run", L.queued, undefined, r("failed", "interrupted — resume it"), undefined],
       ["queued with a run paused by a limit", L.queued, undefined, r("stopped", "usage limit reached"), undefined],
-      ["queued with a cancelled run", L.queued, undefined, r("cancelled"), undefined],
+      ["queued with a run stopped for a restart", L.queued, undefined, r("cancelled", RESTART_INTERRUPTED), undefined],
+      ["queued with a run cancelled by a person", L.queued, undefined, r("cancelled", "cancelled by user"), "cancelled"],
       ["queued with an overruled run", L.queued, undefined, r("stopped", "overruled"), undefined],
       ["needs-info with an overruled run", L.needsInfo, undefined, r("stopped", "overruled"), "stopped"],
       ["failed with a failed run", L.failed, undefined, r("failed"), undefined],
@@ -259,8 +261,10 @@ describe("label and run disagree", () => {
       ["failed + succeeded", L.failed, r("succeeded"), L.done],
       ["queued + failed", L.queued, r("failed"), L.failed],
       ["working + interrupted", L.working, r("failed", "interrupted — resume it"), undefined],
-      ["working + cancelled", L.working, r("cancelled"), undefined],
-      ["queued + cancelled", L.queued, r("cancelled"), undefined],
+      ["working + cancelled for a restart", L.working, r("cancelled", RESTART_INTERRUPTED), undefined],
+      ["queued + cancelled for a restart", L.queued, r("cancelled", RESTART_INTERRUPTED), undefined],
+      ["working + cancelled by a person", L.working, r("cancelled", "cancelled by user"), L.failed],
+      ["queued + cancelled by a person", L.queued, r("cancelled", "cancelled by user"), L.failed],
       ["working + asking", L.working, r("stopped", "stopped at step ask"), undefined],
       ["working + usage limit", L.working, r("stopped", "usage limit reached"), undefined],
       ["waiting + waiting", L.waiting, r("waiting"), undefined],
