@@ -1,4 +1,4 @@
-import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
+import { spawn, spawnSync, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { appendFileSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, relative, resolve, sep } from "node:path";
@@ -33,6 +33,7 @@ function fileBackend(): FileBackend {
 
 export const KEYCHAIN_SERVICE = "claude-factory-credential-key";
 const TIMEOUT_MS = 10_000;
+const ASYNC_MAX_BUFFER = 1024 * 1024;
 const REAL_TOOL = "/usr/bin/security";
 
 const inTestRun = (env: NodeJS.ProcessEnv): boolean => !!env.VITEST || env.NODE_ENV === "test";
@@ -118,6 +119,8 @@ export interface KeychainTestBackend {
   /** The SCF_SECURITY_BIN path this backend stands in for. */
   bin: string;
   run(args: string[], input?: string): SecurityResult;
+  /** Answers `securityAsync`; without it `run` does. */
+  runAsync?(args: string[]): Promise<SecurityResult>;
 }
 
 let testBackend: KeychainTestBackend | undefined;
@@ -140,23 +143,72 @@ export function setKeychainSpawnObserverForTests(observer: ((bin: string) => voi
   spawnObserver = observer;
 }
 
-/**
- * Runs the tool. `detached` gives it no controlling terminal, so a password prompt reads stdin.
- * The arguments never hold the key (it goes through stdin). `SCF_KEYCHAIN` names the keychain file to
- * find, delete or dump in; storing is refused while it is set.
- */
-export function security(args: string[], input?: string, opts: SecurityOptions = {}): SecurityResult {
+/** The checks and the arguments of a call. `SCF_KEYCHAIN` names the keychain file to find, delete or dump in. */
+function prepareCall(args: string[]): { bin: string; full: string[] } {
   const op = args[0] ?? "";
   const keychain = process.env.SCF_KEYCHAIN;
   if (keychain && op === "add-generic-password") refuse(op, "SCF_KEYCHAIN cannot be used to store an item: -w must be the last argument");
   const bin = securityBin(op);
-  const full = keychain && KEYCHAIN_LAST.has(op) ? [...args, keychain] : args;
+  return { bin, full: keychain && KEYCHAIN_LAST.has(op) ? [...args, keychain] : args };
+}
+
+const cannotRun = (code: string) => new KeyError("failed", `the Keychain tool could not run (${code})`);
+
+/** A call of a test backend, with the same time limit as the real tool. */
+function limited(call: Promise<SecurityResult>, timeoutMs: number): Promise<SecurityResult> {
+  return new Promise((done, fail) => {
+    const timer = setTimeout(() => fail(cannotRun("ETIMEDOUT")), timeoutMs);
+    void call.then(done, fail).finally(() => clearTimeout(timer));
+  });
+}
+
+/** Like `security()` without input, but it does not block the event loop. The tool is killed after the time limit. */
+export async function securityAsync(args: string[], opts: SecurityOptions = {}): Promise<SecurityResult> {
+  const { bin, full } = prepareCall(args);
+  const timeoutMs = opts.timeoutMs ?? TIMEOUT_MS;
+  if (testBackend?.bin === bin) return testBackend.runAsync ? limited(testBackend.runAsync(full), timeoutMs) : testBackend.run(full);
+  spawnObserver?.(bin);
+  const maxBuffer = opts.maxBuffer ?? ASYNC_MAX_BUFFER;
+  return new Promise((done, fail) => {
+    const child = spawn(bin, full, { detached: true, stdio: ["ignore", "pipe", "ignore"] });
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let problem: string | undefined;
+    const stop = (code: string) => {
+      problem ??= code;
+      child.kill("SIGKILL");
+      child.stdout.destroy(); // a grandchild may hold the pipe open
+    };
+    const timer = setTimeout(() => stop("ETIMEDOUT"), timeoutMs);
+    child.stdout.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > maxBuffer) stop("ENOBUFS");
+      else chunks.push(chunk);
+    });
+    child.on("error", (e: NodeJS.ErrnoException) => {
+      clearTimeout(timer);
+      fail(cannotRun(e.code ?? "error"));
+    });
+    child.on("close", (status) => {
+      clearTimeout(timer);
+      if (problem) fail(cannotRun(problem));
+      else done({ status, stdout: Buffer.concat(chunks).toString("utf8") });
+    });
+  });
+}
+
+/**
+ * Runs the tool. `detached` gives it no controlling terminal, so a password prompt reads stdin.
+ * The arguments never hold the key (it goes through stdin). Storing is refused while `SCF_KEYCHAIN` is set.
+ */
+export function security(args: string[], input?: string, opts: SecurityOptions = {}): SecurityResult {
+  const { bin, full } = prepareCall(args);
   if (testBackend?.bin === bin) return testBackend.run(full, input);
   spawnObserver?.(bin);
   // `detached` is honoured by spawnSync but missing from its type
   const options = { input, encoding: "utf8", detached: true, timeout: opts.timeoutMs ?? TIMEOUT_MS, ...(opts.maxBuffer !== undefined && { maxBuffer: opts.maxBuffer }), stdio: ["pipe", "pipe", "pipe"] } as SpawnSyncOptionsWithStringEncoding;
   const r = spawnSync(bin, full, options);
-  if (r.error) throw new KeyError("failed", `the Keychain tool could not run (${(r.error as NodeJS.ErrnoException).code ?? "error"})`);
+  if (r.error) throw cannotRun((r.error as NodeJS.ErrnoException).code ?? "error");
   return r;
 }
 
@@ -174,11 +226,19 @@ export const secretStoreName = (): string => (secretBackend() === "keychain" ? "
 
 /** What the tool prints for an item (with its newline), or undefined when there is no such item. */
 function readItem(service: string, account: string, problem: string): string | undefined {
-  if (secretBackend() === "file") {
-    const value = fileBackend().find(service, account);
-    return value === undefined ? undefined : `${value}\n`;
-  }
-  const r = security(["find-generic-password", "-s", service, "-a", account, "-w"]);
+  if (secretBackend() === "file") return readFileItem(service, account);
+  return itemOutput(security(findArgs(service, account)), problem);
+}
+
+const findArgs = (service: string, account: string) => ["find-generic-password", "-s", service, "-a", account, "-w"];
+
+/** The encrypted file's item, in the form the tool prints it. */
+function readFileItem(service: string, account: string): string | undefined {
+  const value = fileBackend().find(service, account);
+  return value === undefined ? undefined : `${value}\n`;
+}
+
+function itemOutput(r: SecurityResult, problem: string): string | undefined {
   if (r.status === NOT_FOUND) return undefined;
   if (r.status !== 0) throw new KeyError("failed", problem);
   return r.stdout ?? "";
@@ -213,7 +273,16 @@ export function hasItem(service: string, account: string): boolean {
 
 /** The value of a generic password item, or undefined when there is no such item. */
 export function findItem(service: string, account: string): string | undefined {
-  const out = readItem(service, account, UNREADABLE);
+  return itemValue(readItem(service, account, UNREADABLE));
+}
+
+/** Like `findItem`, but the call to the tool does not block the event loop (the encrypted file is read at once). */
+export async function findItemAsync(service: string, account: string, opts: SecurityOptions = {}): Promise<string | undefined> {
+  if (secretBackend() === "file") return itemValue(readFileItem(service, account));
+  return itemValue(itemOutput(await securityAsync(findArgs(service, account), opts), UNREADABLE));
+}
+
+function itemValue(out: string | undefined): string | undefined {
   if (out === undefined) return undefined;
   const value = out.replace(/\n$/, "");
   if (!value) throw new KeyError("failed", UNREADABLE);
