@@ -203,6 +203,35 @@ export function isBaselineStop(history: StepRecord[] | undefined): boolean {
   return idx >= 0 && typeof history[idx]!.id === "string" && history[idx]!.id.split("/").at(-1) === BASELINE_STEP;
 }
 
+/**
+ * The last `BASELINE: stopped …` line of the output of `baseline_failed` (printed by tools/baseline-tests, after the
+ * tail of the test log, so only the last such line is the verdict). Undefined for another run or when there is none.
+ */
+export function baselineVerdict(history: StepRecord[] | undefined): string | undefined {
+  if (!isBaselineStop(history)) return undefined;
+  const output = history![failedIndex(history!)]!.output;
+  if (typeof output !== "string") return undefined;
+  let verdict: string | undefined;
+  for (const raw of output.split("\n")) {
+    const line = raw.trim();
+    if (line.length <= 500 && line.startsWith("BASELINE: stopped")) verdict = line;
+  }
+  return verdict;
+}
+
+/** The run was stopped on purpose because the base branch is already recorded as red (`tools/baseline-tests known-red`). */
+export function isKnownRedStop(history: StepRecord[] | undefined): boolean {
+  const v = baselineVerdict(history);
+  return v !== undefined && /^BASELINE: stopped — .+ has failing tests at [0-9a-f]{7}$/.test(v);
+}
+
+/** The reason part of a verdict line: the text up to the first `:` after the dash, or the whole line. */
+export function baselineReason(verdict: string): string {
+  const dash = verdict.indexOf("—");
+  const colon = verdict.indexOf(":", dash < 0 ? 0 : dash);
+  return colon < 0 ? verdict : verdict.slice(0, colon);
+}
+
 export interface BaselineFacts { failing: string[]; unexpected: string[]; moreFailing: number; moreUnexpected: number }
 
 /** The test lists in the output of `baseline_failed` (printed by tools/baseline-tests). */

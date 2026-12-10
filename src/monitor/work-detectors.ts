@@ -2,7 +2,7 @@ import type { MonitorConfig } from "../config.js";
 import type { RepairClass } from "./repairs.js";
 import { cleanLine } from "../errors.js";
 import { stepVisits } from "../estimate.js";
-import { failedIndex } from "../failure.js";
+import { failedIndex, baselineVerdict, baselineReason, isKnownRedStop } from "../failure.js";
 import type { RunSummary } from "../engine/state.js";
 import { parseInterval } from "../queue/watcher.js";
 import { bugStoryLive, honestHold } from "../queue/wait-reason.js";
@@ -117,7 +117,7 @@ const stuckRun: Detector = {
 const sameStepFailing: Detector = {
   name: "same-step-failing",
   repair: "auto",
-  description: "The same step of a flow failed the run for several different issues in a short time. The cause is probably not the issues but the step or the project.",
+  description: "The same step of a flow failed the run for several different issues in a short time, so the cause is probably the step or the project. A run stopped because the base branch is already known to be red is not counted.",
   run({ now, config, runs }) {
     const { issues, within_hours } = config.same_step_failing;
     const from = now.getTime() - within_hours * HOUR;
@@ -127,9 +127,12 @@ const sameStepFailing: Detector = {
       const reason = run.reason ?? "";
       // A person's "no", the run's own budget and an interrupted run say nothing about the step.
       if (/interrupted/.test(reason) || /^run budget of /.test(reason) || /^rejected\b/.test(failure(run).error)) continue;
+      // The base branch is already known to be red: the red-base fix story and `branch-red` report it.
+      if (isKnownRedStop(run.history)) continue;
       const issue = run.vars?.issue;
       if (!issue) continue;
       const { step, error } = rootFailure(run);
+      const verdict = baselineVerdict(run.history);
       if (!step) continue;
       const repo = repoOf(run);
       const key = `${repo}|${run.flow}|${step}`;
@@ -139,7 +142,7 @@ const sameStepFailing: Detector = {
       g.times.push(when(run));
       if (when(run) >= g.newest) {
         g.newest = when(run);
-        g.line = cleanLine(error.split("\n").find((l) => l.trim()) ?? "").slice(0, 160);
+        g.line = cleanLine(verdict ? baselineReason(verdict) : (error.split("\n").find((l) => l.trim()) ?? "")).slice(0, 160);
       }
       groups.set(key, g);
     }

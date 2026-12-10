@@ -17,7 +17,9 @@ export function explicitlyOwn(f: { repo?: string; evidence?: { repos?: string[] 
   return named.length > 0 && named.every((r) => r.toLowerCase() === target.toLowerCase());
 }
 
-const REASON_TEXT: Record<DeadReason, string> = {
+export const NO_FILE_TIMES = "The times of the test files were not recorded for this run.";
+
+const REASON_TEXT:Record<DeadReason, string> = {
   "no-label": "has no trigger label",
   "not-planned": "was closed as not planned",
   parked: "is parked (its run stopped and waits for a person)",
@@ -233,6 +235,22 @@ const TEMPLATES: Record<string, Template> = {
     where: ["the issue the chains wait for, and the dependencies of the waiting stories", "`src/monitor/chains.ts` (`deadChains`)", "`src/monitor/work-detectors.ts` (the `dead-chain` detector)"],
     criteria: ["No story waits any more for the issue in the evidence, or the detector shows that the issue is not a dead end.", "A test covers the situation."],
   },
+  "same-step-failing": {
+    title: "The same step fails the runs of several stories",
+    happened: "The same step ended the runs of several different issues as failed within a short time, so the cause is probably the step, the flow or the project, not the issues.",
+    effect: "Every story that reaches the step fails until the cause is fixed.",
+    expected: "The step passes for a correct story, or fails only for a fault of the story itself.",
+    reproduce: ["Open the failed runs of the repository on the Problems page and read the output of the step.", "Compare the errors of the runs.", "Run the step again after the fix."],
+    where: ["the step in the flow's definition (for a built-in flow: `scripts/build-flows.mjs`)", "`src/monitor/work-detectors.ts` (the `same-step-failing` detector)"],
+  },
+  "same-step-failing-baseline": {
+    title: "The tests fail before any change, story after story",
+    happened: "Runs of several different issues stopped at the tests before any change (`baseline_failed`), because the tests of the base branch failed before the story changed anything. A base branch already known to be red is not counted, since it has its own fix story.",
+    effect: "Every new story of the repository stops before it starts its work until the tests of the base branch pass again.",
+    expected: "The tests pass on the base branch, or the failing tests are named so the Foundry records the red branch and makes one fix story.",
+    reproduce: ["Check out the newest commit of the base branch of the repository on the Problems page.", "Run the watcher's test command the way `baseline_tests` does.", "Read the `baseline_failed` output of a failed run: it names the failing tests or says why they could not be named."],
+    where: ["the tests that fail on the base branch, and the code they cover", "the watcher's test command (it must write JUnit XML reports so failing tests can be named)", "`tools/baseline-tests`"],
+  },
   "detector-failed": {
     title: "A detector of the monitor crashes",
     happened: "A detector of the monitor threw an error, so the problems it looks for are not checked.",
@@ -311,8 +329,9 @@ function fenced(lines: string[]): string {
  * (a name, a count, a time) and left out when they are not what they should be; the raw summary and fingerprint never appear.
  */
 export function buildStory(f: Finding, o: StoryOptions): { title: string; body: string } {
-  const t = TEMPLATES[f.detector === "self-update" && f.fingerprint.startsWith("self-update|test|") ? "self-update-tests" : f.detector] ?? GENERIC;
   const ev = f.evidence ?? {};
+  const baselineStep = f.detector === "same-step-failing" && Array.isArray(ev.steps) && (ev.steps[0] === "baseline_tests" || ev.steps[0] === "baseline_main");
+  const t = TEMPLATES[f.detector === "self-update" && f.fingerprint.startsWith("self-update|test|") ? "self-update-tests" : baselineStep ? "same-step-failing-baseline" : f.detector] ?? GENERIC;
   const flows = (Array.isArray(ev.flows) ? ev.flows : []).map((x) => safeId(x)).filter((x): x is string => !!x && x in o.builtinSteps);
   const customFlow = Array.isArray(ev.flows) && ev.flows.length > flows.length;
   const flowName = flows.length ? flows.join(", ") : customFlow ? "a custom flow" : undefined;
@@ -341,7 +360,7 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
   const test = slowFile ? safeTestFile(ev.testFile) : undefined;
   if (test) evidence.unshift(`Test file: \`${test.file}\``);
   const rawSlow = Array.isArray(ev.slowest) ? ev.slowest.length : 0;
-  const slowText = !rawSlow ? ""
+  const slowText = !rawSlow ? (f.detector === "test-suite-slow" ? NO_FILE_TIMES : "")
     : o.slowest === undefined || !o.slowest.length ? "The slowest test files are left out: they could not be cleaned with certainty."
     : `Slowest test files:\n\n${fenced(o.slowest)}${rawSlow > o.slowest.length ? `\n\n${rawSlow - o.slowest.length} more file${rawSlow - o.slowest.length === 1 ? " is" : "s are"} left out.` : ""}`;
   const dead = f.detector === "dead-chain" ? safeDeadEnd(ev.deadEnd) : undefined;
