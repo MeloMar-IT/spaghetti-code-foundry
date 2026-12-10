@@ -1,5 +1,5 @@
 // #1274: the error-budget readings, from the budget service through the manager to the monitor's finding.
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -8,13 +8,14 @@ import type { ErrorBudgetReading } from "../src/monitor/detectors.js";
 import { findingsFile, loadFindings } from "../src/monitor/findings.js";
 import { incidentsFile, loadIncidents, saveIncidents } from "../src/monitor/incidents.js";
 import { Monitor } from "../src/monitor/monitor.js";
-import { SLO_DETECTORS } from "../src/monitor/slo-detectors.js";
+import { checkFixes } from "../src/monitor/fix.js";
+import { errorBudgetResolved, keptSeverity, SLO_DETECTORS } from "../src/monitor/slo-detectors.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { WatcherManager } from "../src/queue/watchers.js";
 import { untilAborted, type LowTarget, type RepoBudget } from "../src/reliability/budget.js";
 import { budgetFile, readBudgetFile } from "../src/reliability/budget-record.js";
-import { recordDamaged, releasesFile, upFile } from "../src/reliability/record.js";
-import { budgetService, sourcesDamaged } from "../src/server/budget-service.js";
+import { recordDamaged, recordRelease, releasesFile, upFile, UpRecorder } from "../src/reliability/record.js";
+import { budgetService, damagedTargets } from "../src/server/budget-service.js";
 import type { ApiContext } from "../src/server/server.js";
 
 let tmp: string;
@@ -135,52 +136,131 @@ describe("a stalled budget read", () => {
   });
 });
 
-describe("damaged records", () => {
-  it.each([["releases", "monitor-releases.json"], ["days", "monitor-up.json"]] as const)("sourcesDamaged sees a damaged %s record, and not a missing one", (field, _name) => {
-    const file = field === "releases" ? releasesFile(tmp) : upFile(tmp);
-    expect(recordDamaged(file, field)).toBe(false); // no file: no damage
-    writeFileSync(file, JSON.stringify(field === "releases" ? { version: 1, releases: [] } : { version: 1, days: {} }));
-    expect(recordDamaged(file, field)).toBe(false);
-    writeFileSync(file, "{ \"version\": 1, ");
-    expect(recordDamaged(file, field)).toBe(true);
-    writeFileSync(file, JSON.stringify({ version: 2 }));
-    expect(recordDamaged(file, field)).toBe(true);
-    expect(sourcesDamaged()).toBe(true);
-    rmSync(file);
-    expect(sourcesDamaged()).toBe(false);
+const ownConfig = ConfigSchema.parse({ self_update: { repo: "acme/app" }, watchers: [{ id: "mon", source: "monitor", every: "5m" }, { id: "w", github_repo: "acme/app" }] });
+const DAY = 24 * HOUR;
+const sha = (c: string) => c.repeat(40);
+const emptyScheduler = { whenIndexReady: async () => {}, briefsAsync: async () => [] };
+const ctxOf = (scheduler: unknown = emptyScheduler) => ({ config: () => ownConfig, scheduler }) as unknown as ApiContext;
+const redSince = (start: string) => ({ version: 1, incidents: [{ id: "i1", kind: "red-branch", repo: "acme/app", subject: "develop", key: "k", start, seenAt: start, summary: "red", evidence: {} }] }) as never;
+
+describe("each record is judged on its own", () => {
+  const sources = [
+    ["release_installed", () => releasesFile(tmp), JSON.stringify({ version: 1, releases: [] }), JSON.stringify({ version: 1, releases: [{ commit: "nonsense" }] })],
+    ["health_up", () => upFile(tmp), JSON.stringify({ version: 1, days: {} }), JSON.stringify({ version: 1, days: { "2026-12-01": "AA==" } })],
+    ["branches_green", () => incidentsFile(), JSON.stringify({ version: 1, incidents: [] }), JSON.stringify({ version: 1, incidents: [{ kind: "red-branch" }] })],
+    ["fault_found", () => findingsFile(), JSON.stringify({ findings: [] }), JSON.stringify({ findings: [{}] })],
+  ] as const;
+
+  it.each(sources)("%s: only this target is uncertain when its file is cut off, partly unusable or not readable", (id, file, sound, partly) => {
+    expect(damagedTargets()).toEqual([]); // no file: no damage
+    writeFileSync(file(), sound);
+    expect(damagedTargets()).toEqual([]);
+    for (const bad of ["{", partly]) {
+      writeFileSync(file(), bad);
+      expect(damagedTargets()).toEqual([id]);
+    }
+    writeFileSync(file(), sound);
+    if (process.getuid?.() === 0) return; // root reads every file
+    chmodSync(file(), 0);
+    expect(damagedTargets()).toEqual([id]);
   });
 
-  it.each(["releases", "up"] as const)("a damaged %s file does not end a budget finding, in the whole chain", async (which) => {
-    const now = { t: new Date("2026-12-06T12:00:00.000Z") };
-    const ctx = { config: () => config, scheduler: { whenIndexReady: async () => {}, briefsAsync: async () => [] } } as unknown as ApiContext;
-    const start = new Date(now.t.getTime() - 140 * 60_000).toISOString();
-    saveIncidents({ version: 1, incidents: [{ id: "i1", kind: "red-branch", repo: "acme/app", subject: "develop", key: "k", start, seenAt: start, summary: "red", evidence: {} }] } as never);
-    const service = budgetService(ctx, () => now.t);
-    const { deps, stop } = await manager(service);
-    const mon = new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "5m" }), {
-      scheduler: new Scheduler({ runsDir, config: () => config }), watchers: () => [{ cfg: config.watchers[1]!, status: { id: "w" } }] as never, thresholds: () => config.monitor, log: () => {},
-      file: findingsFile(), detectors: SLO_DETECTORS.filter((d) => d.name === "error-budget-low"), now: () => now.t,
-      errorBudgets: () => deps.errorBudgets(),
-    });
-    try {
-      await mon.tick(true);
-      expect(loadFindings(findingsFile()).findings[0]).toMatchObject({ gone: false });
-      // the incident that made the finding is lost with the damaged file: the answer must not look healthy
-      saveIncidents({ version: 1, incidents: [] });
-      writeFileSync(which === "releases" ? releasesFile(tmp) : upFile(tmp), "not json");
-      now.t = new Date(now.t.getTime() + 6 * 60_000); // past the 5 minutes the budget service keeps its records
-      await mon.tick(true);
-      expect(loadFindings(findingsFile()).findings[0]).toMatchObject({ gone: false });
-      // with the file sound again, the same empty incidents are a fresh healthy reading
-      rmSync(which === "releases" ? releasesFile(tmp) : upFile(tmp));
-      now.t = new Date(now.t.getTime() + 6 * 60_000);
-      await mon.tick(true);
-      expect(loadFindings(findingsFile()).findings[0]).toMatchObject({ gone: true });
-    } finally {
-      mon.stop();
-      await mon.busy();
-      await stop();
-    }
+  it("the writer of the minutes notes the loss before it replaces damaged data, once, and not for sound data", () => {
+    new UpRecorder(upFile(tmp)).mark(new Date());
+    new UpRecorder(upFile(tmp)).mark(new Date(Date.now() + 60_000));
+    expect(damagedTargets()).toEqual([]);
+    writeFileSync(upFile(tmp), "{");
+    new UpRecorder(upFile(tmp)).mark(new Date());
+    expect(recordDamaged(upFile(tmp), "days")).toBe(false); // replaced
+    expect(damagedTargets()).toEqual(["health_up"]);
+  });
+
+  it("the writer of the releases notes the loss before it replaces a partly unusable file", () => {
+    recordRelease(releasesFile(tmp), { main: sha("a"), now: new Date() });
+    expect(damagedTargets()).toEqual([]);
+    writeFileSync(releasesFile(tmp), JSON.stringify({ version: 1, releases: [{ commit: 5 }] }));
+    recordRelease(releasesFile(tmp), { main: sha("b"), now: new Date() });
+    expect(recordDamaged(releasesFile(tmp), "releases")).toBe(false);
+    expect(damagedTargets()).toEqual(["release_installed"]);
+  });
+
+  it("the incident check notes an incident record it leaves out, before the next save drops it", () => {
+    writeFileSync(incidentsFile(), JSON.stringify({ version: 1, incidents: [{ kind: "red-branch" }] }));
+    saveIncidents(loadIncidents().file);
+    expect(damagedTargets()).toEqual(["branches_green"]);
+  });
+});
+
+describe("what a budget answer cannot judge", () => {
+  const answerFor = async (scheduler?: unknown) => (await budgetService(ctxOf(scheduler))("acme/app"))!;
+
+  it("the minutes of the server while none was counted", async () => {
+    expect((await answerFor()).unknown).toEqual(["health_up"]);
+    new UpRecorder(upFile(tmp)).mark(new Date(Date.now() - HOUR));
+    expect((await answerFor()).unknown).toBeUndefined();
+  });
+
+  it.skipIf(process.getuid?.() === 0)("the incidents when their file cannot be read at all: the other targets still answer, and nothing is saved", async () => {
+    saveIncidents({ version: 1, incidents: [] });
+    chmodSync(incidentsFile(), 0);
+    recordRelease(releasesFile(tmp), { main: sha("a"), now: new Date(Date.now() - 2 * DAY) });
+    const b = await answerFor();
+    expect(b.unknown).toContain("branches_green");
+    expect(b.low!.map((t) => t.id)).toContain("release_installed");
+    expect(existsSync(budgetFile(tmp))).toBe(false);
+  });
+
+  const run = (over: Record<string, unknown> = {}) => {
+    const dir = join(runsDir, "r1");
+    mkdirSync(dir, { recursive: true });
+    const at = new Date(Date.now() - HOUR).toISOString();
+    writeFileSync(join(dir, "run.json"), JSON.stringify({ runId: "r1", flow: "default", status: "succeeded", startedAt: at, finishedAt: at, totalCostUsd: 0, vars: { github_repo: "acme/app", issue_number: "1" }, history: [], runDir: dir, ...over }));
+  };
+
+  it("the stories while a finished run has no readable evidence", async () => {
+    run();
+    expect((await answerFor(new Scheduler({ runsDir, config: () => ownConfig }))).unknown).toContain("stories_unaided");
+  });
+
+  it("the stories while a run file cannot be used", async () => {
+    run({ runId: undefined });
+    const scheduler = new Scheduler({ runsDir, config: () => ownConfig });
+    expect((await answerFor(scheduler)).unknown).toContain("stories_unaided");
+    expect(scheduler.unreadableRunSince(Date.now() + HOUR)).toBe(false); // an old broken file does not count for ever
+  });
+
+  it("the stories while a run cannot be loaded", async () => {
+    run();
+    const real = new Scheduler({ runsDir, config: () => ownConfig });
+    const lost = { whenIndexReady: async () => {}, briefsAsync: () => real.briefsAsync(), slimOf: () => undefined };
+    expect((await answerFor(lost)).unknown).toContain("stories_unaided");
+  });
+});
+
+describe("an uncertain target is neither over nor better", () => {
+  const stored = [{ detector: "error-budget-low", fingerprint: "error-budget-low|acme/app|branches_green", repo: "acme/app", severity: "major", gone: false }] as never;
+  const reading = (unknown: ErrorBudgetReading["unknown"]) => [{ repo: "acme/app", at: new Date().toISOString(), low: [], unknown }];
+  const watched = new Set(["acme/app"]);
+
+  it("ends only with a fresh reading that judged its own target", () => {
+    expect(errorBudgetResolved(stored, reading(["branches_green"]), watched, new Date())).toEqual([]);
+    expect(errorBudgetResolved(stored, reading(["health_up"]), watched, new Date())).toEqual(["error-budget-low|acme/app|branches_green"]);
+  });
+
+  it("does not drop from major to minor", () => {
+    const minor = [{ fingerprint: "error-budget-low|acme/app|branches_green", severity: "minor" }] as never;
+    expect(keptSeverity(minor, stored, reading(["branches_green"]))).toEqual([]);
+    expect(keptSeverity(minor, stored, reading(undefined))).toEqual(minor);
+    expect(keptSeverity(minor, [], reading(["branches_green"]))).toEqual(minor);
+  });
+
+  it("is no proof that a fix of its bug story worked while it is not seen", () => {
+    const now = new Date("2026-12-20T12:00:00.000Z");
+    const report = { repo: "acme/app", issue: 1, url: "u", at: "2026-12-01T00:00:00.000Z", seen: 1, closedAt: "2026-12-10T00:00:00.000Z", clockAt: "2026-12-11T00:00:00.000Z" };
+    const open = { detector: "error-budget-low", fingerprint: "f", lastSeen: "2026-12-09T00:00:00.000Z", gone: false, report };
+    const o = { target: "acme/app", now, waitDays: 7, worked: 30 * DAY } as never;
+    expect(checkFixes([open] as never, o).events).toEqual([]);
+    expect(checkFixes([{ ...open, gone: true }] as never, o).events.map((e) => e.event)).toEqual(["fixed"]);
   });
 });
 
@@ -213,7 +293,7 @@ describe("a damaged record that the monitor put aside", () => {
       // a restart: the marker is a file, so it stays
       const again = await manager(service);
       try {
-        expect(sourcesDamaged(now.t)).toBe(true);
+        expect(damagedTargets(now.t)).toContain("branches_green");
       } finally {
         await again.stop();
       }
@@ -225,6 +305,50 @@ describe("a damaged record that the monitor put aside", () => {
       mon.stop();
       await mon.busy();
       await stop();
+    }
+  });
+});
+
+describe("lost history, in the whole chain with the real writers", () => {
+  it("keeps the finding of the lost record, also after a restart, while another target still ends, until the lost days leave the window", async () => {
+    const now = { t: new Date() };
+    const ago = (ms: number) => new Date(now.t.getTime() - ms);
+    // a release that is not installed after 2 days, and a red branch since 5 hours: both budgets are used up
+    recordRelease(releasesFile(tmp), { main: sha("a"), now: ago(2 * DAY) });
+    saveIncidents(redSince(ago(5 * HOUR).toISOString()));
+    const service = budgetService(ctxOf(), () => now.t);
+    const open = () => loadFindings(findingsFile()).findings.map((f) => [f.fingerprint.split("|")[2], f.gone] as const).sort((a, b) => a[0]!.localeCompare(b[0]!));
+    const start = async () => {
+      const { deps, stop } = await manager(service, ownConfig);
+      const mon = new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "5m" }), {
+        scheduler: new Scheduler({ runsDir, config: () => ownConfig }), watchers: () => [], budgetRepos: () => new Set(["acme/app"]),
+        thresholds: () => ownConfig.monitor, log: () => {}, file: findingsFile(), detectors: SLO_DETECTORS.filter((d) => d.name === "error-budget-low"),
+        now: () => now.t, errorBudgets: () => deps.errorBudgets(),
+      });
+      return { mon, stop: async () => { mon.stop(); await mon.busy(); await stop(); } };
+    };
+    let running = await start();
+    try {
+      await running.mon.tick(true);
+      expect(open()).toEqual([["branches_green", false], ["release_installed", false]]);
+
+      // the releases file is damaged, and the self-update writes the next release over it
+      writeFileSync(releasesFile(tmp), "{");
+      recordRelease(releasesFile(tmp), { main: sha("b"), now: now.t });
+      saveIncidents({ version: 1, incidents: [] }); // the branch was green again all along
+      await running.stop();
+      running = await start(); // a restart: no readings, no memory of the damage but the files
+      now.t = new Date(now.t.getTime() + 6 * 60_000);
+      await running.mon.tick(true);
+      expect(open()).toEqual([["branches_green", true], ["release_installed", false]]);
+
+      // 8 days after the loss the record is complete again: the new release, installed in time, is a healthy reading
+      now.t = new Date(statSync(`${releasesFile(tmp)}.lost`).ctimeMs + 8 * DAY);
+      recordRelease(releasesFile(tmp), { running: sha("b"), installedAt: now.t.toISOString(), now: now.t });
+      await running.mon.tick(true);
+      expect(open()).toEqual([["branches_green", true], ["release_installed", true]]);
+    } finally {
+      await running.stop();
     }
   });
 });

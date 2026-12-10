@@ -1,0 +1,45 @@
+#!/bin/sh
+# Run a git or gh command, and run it again when it failed because of the network.
+# Usage: "$FACTORY_TOOLS/git-retry" git fetch -q origin
+#        "$FACTORY_TOOLS/git-retry" gh repo clone owner/name . -- -q
+# Only network errors are tried again (cut connection, timeout, HTTP 5xx, rate limit). A wrong password, a missing
+# branch or a rejected push fails at once: waiting does not help there.
+# Waits 5 s, 15 s, 45 s (plus up to 5 s at random, so runs that started together do not come back together).
+# A transfer that stalls is ended by git itself (http.lowSpeedLimit/Time), so there is no timer and no process to kill.
+# FACTORY_GIT_RETRY_TRIES (default 4 = the first try and 3 more), FACTORY_GIT_RETRY_PAUSE (default 5; 0 for tests),
+# FACTORY_GIT_STALL_SEC (default 60).
+[ "$#" -gt 0 ] || { echo "usage: git-retry <git or gh command…>" >&2; exit 2; }
+
+num() { case "$1" in ''|*[!0-9]*) echo "$2" ;; *) echo "$1" ;; esac; }
+tries=$(num "$FACTORY_GIT_RETRY_TRIES" 4); [ "$tries" -ge 1 ] || tries=1
+base=$(num "$FACTORY_GIT_RETRY_PAUSE" 5)
+stall=$(num "$FACTORY_GIT_STALL_SEC" 60)
+
+# Git (also the git that gh starts) gives up on a transfer slower than 1 kB/s for $stall seconds.
+n=$(num "$GIT_CONFIG_COUNT" 0)
+eval "export GIT_CONFIG_COUNT=$((n + 2)) GIT_CONFIG_KEY_$n=http.lowSpeedLimit GIT_CONFIG_VALUE_$n=1000 GIT_CONFIG_KEY_$((n + 1))=http.lowSpeedTime GIT_CONFIG_VALUE_$((n + 1))=$stall"
+
+NETWORK='early EOF|RPC failed|unexpected disconnect|remote end hung up|fetch-pack: invalid index-pack|stream [0-9]+ was not closed|TLS handshake timeout|Could not resolve host|Failed to connect|Connection (reset|timed out|refused)|Operation timed out|Empty reply from server|i/o timeout|net/http: |returned error: 5[0-9][0-9]|HTTP 5[0-9][0-9]|The remote end|Recv failure|SSL_ERROR_SYSCALL|rate limit'
+
+err=$(mktemp "${TMPDIR:-/tmp}/git-retry.XXXXXX") || exit 1
+trap 'rm -f "$err"' EXIT
+
+i=1
+pause=$base
+while :; do
+  "$@" 2>"$err"
+  code=$?
+  cat "$err" >&2
+  [ "$code" -eq 0 ] && exit 0
+  [ "$i" -ge "$tries" ] && exit "$code"
+  grep -Eqi "$NETWORK" "$err" || exit "$code"
+  wait=0
+  if [ "$base" -gt 0 ]; then
+    wait=$((pause + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 6))
+    grep -qi 'rate limit' "$err" && wait=60
+  fi
+  echo "git-retry: network error (try $i of $tries), trying again in ${wait}s" >&2
+  sleep "$wait"
+  pause=$((pause * 3))
+  i=$((i + 1))
+done

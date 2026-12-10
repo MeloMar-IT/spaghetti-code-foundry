@@ -2,7 +2,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { FACTORY_HOME } from "../src/flow/load.js";
+import { factoryHome } from "../src/flow/load.js";
 import { homePaths, migrateDataHome, setFactoryHome } from "../src/home.js";
 import { acquireLock, jsonFiles, lockPath, releaseLock, VERBATIM_DIRS } from "../src/home-migrate.js";
 import { prepareImport, SkillImportError, type SourceTree, type TreeEntry } from "../src/skills/import-plan.js";
@@ -322,7 +322,7 @@ describe("stageImport: moved data folder", () => {
   let binding: string;
   beforeEach(() => {
     savedEnv = { HOME: process.env.HOME, FACTORY_HOME: process.env.FACTORY_HOME, SCF_HOME: process.env.SCF_HOME };
-    binding = FACTORY_HOME;
+    binding = factoryHome();
     process.env.HOME = home;
     delete process.env.FACTORY_HOME;
     delete process.env.SCF_HOME;

@@ -313,10 +313,79 @@ export function excusedRefusal(r: CommandRefusal, allowRules: readonly string[] 
   return allowRules.some((rule) => ruleAllows(rule, rest));
 }
 
-/** The Bash refusal a marker names: the same command first (spaces kept, so quoted spaces differ), then one with a part of the same program. */
-function matchingRefusal(bash: readonly CommandRefusal[], named: string): string | undefined {
+/**
+ * A command the Foundry always refuses on purpose (SESSION_DENY_RULES: git push, Keychain reads and deletes): one of its simple commands matches a deny rule.
+ * Ambiguous commands are false: any `#` (a comment can start right after an operator, as in `a;# b`), a here-document or here-string (`<<`; its body would be read as commands), and command substitution (`$(`, `<(`, backquotes).
+ */
+export function deliberateRefusal(command: string): boolean {
+  if (typeof command !== "string" || !command.trim() || /#|<<|<\(|\$\(|`/.test(command)) return false;
+  return commandParts(command).some((p) => {
+    const rest = p.replace(LEADING_ASSIGNMENTS, "").replace(/^[\s({]+/, "");
+    const space = rest.search(/\s/);
+    const first = space < 0 ? rest : rest.slice(0, space);
+    const normal = first.includes("/") ? `${basename(first)}${space < 0 ? "" : rest.slice(space)}` : rest;
+    return SESSION_DENY_RULES.some((r) => ruleAllows(r, normal));
+  });
+}
+
+/** Is `command` one simple command the session's rules let through (no shell syntax, not gated, not denied)? */
+export function allowedCommand(command: string, allowRules: readonly string[] | undefined): boolean {
+  // globs and `~` expand before the gate sees the argv, so the logged words would differ (#1326 review)
+  if (!allowRules?.length || command.length >= MAX_REFUSAL_CHARS || SHELL_SYNTAX.test(command) || /[*?[\]{}~]/.test(command)) return false;
+  const program = commandProgram(command);
+  if (!program || GATED_PROGRAMS.includes(program)) return false;
+  if (SESSION_DENY_RULES.some((d) => ruleAllows(d, command))) return false;
+  return allowRules.some((r) => ruleAllows(r, command));
+}
+
+/** The words of a simple command as the shell sees them (quotes and backslashes resolved); undefined when a quote is open. */
+function shellWords(command: string): string[] | undefined {
+  const words: string[] = [];
+  let cur = "";
+  let has = false;
+  let q = "";
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i]!;
+    if (q === "'") {
+      if (c === "'") q = "";
+      else cur += c;
+    } else if (q === '"') {
+      if (c === '"') q = "";
+      else if (c === "\\" && i + 1 < command.length && '"\\'.includes(command[i + 1]!)) cur += command[++i];
+      else cur += c;
+    } else if (c === "'" || c === '"') {
+      q = c;
+      has = true;
+    } else if (c === "\\" && i + 1 < command.length) {
+      cur += command[++i];
+      has = true;
+    } else if (c === " " || c === "\t") {
+      if (has || cur) words.push(cur);
+      cur = "";
+      has = false;
+    } else {
+      cur += c;
+    }
+  }
+  if (q) return undefined;
+  if (has || cur) words.push(cur);
+  return words;
+}
+
+/** Same words once the shell's quotes and escapes are resolved (the gate logs its argv, space separated). */
+function sameWords(a: string, b: string): boolean {
+  const wa = shellWords(a);
+  if (!wa) return false;
+  const nb = b.split(/\s+/).filter(Boolean).join(" ");
+  return wa.join(" ").split(/\s+/).filter(Boolean).join(" ") === nb;
+}
+
+/** The Bash refusal a marker names: the same command first (spaces kept, so quoted spaces differ), then one with a part of the same program.
+ * For a command the rules allow: only a gate refusal with the same words (#1326), no program fallback. */
+function matchingRefusal(bash: readonly CommandRefusal[], named: string, allowed = false): string | undefined {
   const exact = bash.find((r) => r.command.trim() === named);
   if (exact) return exact.command;
+  if (allowed) return bash.find((r) => r.source === "gate" && (sameWords(named, r.command) || sameWords(named, r.command.replace(LEADING_ASSIGNMENTS, ""))))?.command;
   const program = commandProgram(commandParts(named)[0] ?? "");
   if (!program) return undefined;
   return bash.find((r) => commandParts(r.command).some((p) => commandProgram(p) === program))?.command;
@@ -341,7 +410,7 @@ export function refusedCommand(o: { output: string; refusals?: readonly CommandR
   const bash = (o.refusals ?? []).filter((r) => r.tool === "Bash" && !excusedRefusal(r, o.allowRules));
   const named = markedCommand(o.output);
   if (named) {
-    const found = matchingRefusal(bash, named);
+    const found = matchingRefusal(bash, named, o.agent === "claude" && allowedCommand(named, o.allowRules));
     if (found) return found;
     if (o.agent === "codex") return named;
   }

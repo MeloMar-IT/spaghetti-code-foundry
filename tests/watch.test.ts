@@ -70,6 +70,7 @@ describe("monitor entries in the config", () => {
       same_step_failing: { issues: 3, within_hours: 24 },
       label_mismatch: { checks: 3 },
       orphan_lock: { minutes: 10 },
+      disk_low: { percent: 10 },
       queue_stalled: { minutes: 15 },
       restart_overdue: { hours: 2 },
       monitor_blind: { minutes: 60 },

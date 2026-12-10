@@ -1,7 +1,11 @@
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { invalidRepairClasses, isRepairClass, REPAIRS } from "../src/monitor/repairs.js";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { LocalStore } from "../src/stories/local-store.js";
+import { storeFor } from "../src/stories/store.js";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { repairsSince } from "../src/monitor/repair-log.js";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { saveRun, testLeftoversOf, type RunBrief, type RunSummary, type StepRecord } from "../src/engine/state.js";
 import { testRunsOf } from "../src/monitor/monitor.js";
@@ -12,9 +16,10 @@ import type { IssueRecord } from "../src/queue/issue-list.js";
 import type { FindingInput } from "../src/monitor/findings.js";
 import { ALL_DETECTORS, detectorInfo, WORK_DETECTORS } from "../src/monitor/work-detectors.js";
 import { Scheduler } from "../src/queue/scheduler.js";
-import { labelFor } from "../src/queue/status-labels.js";
+import { labelFor, lockedLabelFix } from "../src/queue/status-labels.js";
 import { labelLies, labelNames, toHold, Watcher } from "../src/queue/watcher.js";
 import { nextStep } from "../src/next-step.js";
+import { RESTART_INTERRUPTED } from "../src/engine/running.js";
 import { fakeGithub } from "./helpers/fake-github.js";
 
 const NOW = new Date("2026-10-01T12:00:00Z");
@@ -175,7 +180,8 @@ describe("label and run disagree", () => {
       ["working with an overruled run", L.working, undefined, r("stopped", "overruled"), "stopped"],
       ["queued with an interrupted run", L.queued, undefined, r("failed", "interrupted — resume it"), undefined],
       ["queued with a run paused by a limit", L.queued, undefined, r("stopped", "usage limit reached"), undefined],
-      ["queued with a cancelled run", L.queued, undefined, r("cancelled"), undefined],
+      ["queued with a run stopped for a restart", L.queued, undefined, r("cancelled", RESTART_INTERRUPTED), undefined],
+      ["queued with a run cancelled by a person", L.queued, undefined, r("cancelled", "cancelled by user"), "cancelled"],
       ["queued with an overruled run", L.queued, undefined, r("stopped", "overruled"), undefined],
       ["needs-info with an overruled run", L.needsInfo, undefined, r("stopped", "overruled"), "stopped"],
       ["failed with a failed run", L.failed, undefined, r("failed"), undefined],
@@ -246,31 +252,162 @@ describe("label and run disagree", () => {
     expect(find("label-mismatch", { watchers: [entry(9, { lastError: "boom" })] })).toEqual([]);
   });
 
+  it("corrects only done or failed while another story holds the lock", () => {
+    const custom = labelNames(WatcherSchema.parse({ id: "w", github_repo: "acme/app", status_labels: { working: "Factory_working", failed: "Factory_ERROR" } }));
+    const table: [string, string | undefined, RunSummary | undefined, string | undefined][] = [
+      ["working + failed", L.working, r("failed"), L.failed],
+      ["working + succeeded", L.working, r("succeeded"), L.done],
+      ["needs-info + succeeded", L.needsInfo, r("succeeded"), L.done],
+      ["failed + succeeded", L.failed, r("succeeded"), L.done],
+      ["queued + failed", L.queued, r("failed"), L.failed],
+      ["working + interrupted", L.working, r("failed", "interrupted — resume it"), undefined],
+      ["working + cancelled for a restart", L.working, r("cancelled", RESTART_INTERRUPTED), undefined],
+      ["queued + cancelled for a restart", L.queued, r("cancelled", RESTART_INTERRUPTED), undefined],
+      ["working + cancelled by a person", L.working, r("cancelled", "cancelled by user"), L.failed],
+      ["queued + cancelled by a person", L.queued, r("cancelled", "cancelled by user"), L.failed],
+      ["working + asking", L.working, r("stopped", "stopped at step ask"), undefined],
+      ["working + usage limit", L.working, r("stopped", "usage limit reached"), undefined],
+      ["waiting + waiting", L.waiting, r("waiting"), undefined],
+      ["failed + failed", L.failed, r("failed"), undefined],
+      ["done + failed", L.done, r("failed"), undefined],
+      ["no label + failed", undefined, r("failed"), undefined],
+      ["working + no run", L.working, undefined, undefined],
+    ];
+    for (const [name, status, run_, want] of table) expect(lockedLabelFix(status, run_, L), name).toBe(want);
+    expect(lockedLabelFix("Factory_working", r("failed"), custom)).toBe("Factory_ERROR");
+  });
+
+  it("a label fix of a given-up check writes nothing, a live one writes with the limit", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "label-fix-"));
+    try {
+      const runsDir = join(dir, "runs");
+      const w = new Watcher(WatcherSchema.parse({ id: "wu", github_repo: "acme/app" }), { scheduler: new Scheduler({ runsDir, config: () => ConfigSchema.parse({}) }), runsDir, repo: dir, log: () => {} });
+      // the store is an in-process fake: no gh, no repository
+      const set = vi.spyOn(storeFor("acme/app"), "setLabels").mockResolvedValue(undefined);
+      const before = repairsSince(0).length;
+      await expect(w["correctLabel"](7, "factory:failed", "r1", ["factory:working"], { timeoutMs: 30_000, alive: () => { throw new Error("this check was given up"); } })).rejects.toThrow("given up");
+      expect(set).not.toHaveBeenCalled();
+      expect(repairsSince(0)).toHaveLength(before);
+      await w["correctLabel"](7, "factory:failed", "r1", ["factory:working"], { timeoutMs: 30_000, alive: () => {} });
+      expect(set).toHaveBeenCalledWith(7, "factory:failed", ["factory:working"], 30_000, expect.any(Function));
+      const added = repairsSince(0).slice(before);
+      expect(added).toHaveLength(1);
+      expect(added[0]!.result).toBe("done");
+      // a refused write is reported as failed, and the next correction works
+      set.mockRejectedValueOnce(new Error("gh refused"));
+      await expect(w["correctLabel"](8, "factory:failed", "r2", ["factory:working"], { timeoutMs: 30_000, alive: () => {} })).rejects.toThrow("gh refused");
+      expect(repairsSince(0).slice(before).map((e) => e.result)).toEqual(["done", "failed"]);
+      await w["correctLabel"](8, "factory:failed", "r2", ["factory:working"], { timeoutMs: 30_000, alive: () => {} });
+      expect(set).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.restoreAllMocks();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a label fix of a check given up while it waits for the story lock writes nothing", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "label-lock-"));
+    try {
+      const folder = join(dir, ".scf", "stories");
+      mkdirSync(folder, { recursive: true });
+      const local = new LocalStore(dir, "local/x", { commit: false, lockPollMs: 5 });
+      const issue = (await local.create({ title: "Story", body: "b", labels: ["factory:working"] })).number;
+      const runsDir = join(dir, "runs");
+      const w = new Watcher(WatcherSchema.parse({ id: "wl", github_repo: "acme/app" }), { scheduler: new Scheduler({ runsDir, config: () => ConfigSchema.parse({}) }), runsDir, repo: dir, log: () => {} });
+      // the watcher's store writes into the real local store, with its real lock
+      const set = vi.spyOn(storeFor("acme/app"), "setLabels").mockImplementation((n, add, remove, ms, guard) => local.setLabels(n, add, remove, ms, guard));
+      const labels = async () => (await local.stateAndLabels(issue)).labels.map((l) => l.name);
+      const before = repairsSince(0).length;
+      let live = true;
+      const alive = () => { if (!live) throw new Error("this check was given up"); };
+      writeFileSync(join(folder, ".lock"), `${process.pid} other\n`); // another writer holds the story lock
+      const fix = w["correctLabel"](issue, "factory:failed", "r1", ["factory:working"], { timeoutMs: 30_000, alive });
+      const outcome = fix.then(() => "written", (e: unknown) => (e instanceof Error ? e.message : String(e)));
+      await vi.waitFor(() => expect(set).toHaveBeenCalled()); // it passed the first check and now waits for the lock
+      live = false; // the check is given up while it waits
+      rmSync(join(folder, ".lock"));
+      expect(await outcome).toContain("given up");
+      expect(await labels()).toEqual(["factory:working"]);
+      expect(repairsSince(0)).toHaveLength(before);
+      live = true; // a live check writes once the lock is free
+      await w["correctLabel"](issue, "factory:failed", "r1", ["factory:working"], { timeoutMs: 30_000, alive });
+      expect(await labels()).toEqual(["factory:failed"]);
+    } finally {
+      vi.restoreAllMocks();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   describe("with a real watcher", () => {
     let gh: ReturnType<typeof fakeGithub>;
-    beforeEach(() => (gh = fakeGithub()));
-    afterEach(() => gh.restore());
-    const issue = (label: string) => (process.env.FAKE_GH_ISSUES = JSON.stringify([{ number: 7, title: "seven", state: "OPEN", labels: [{ name: "claude-factory" }, { name: label }] }]));
-    const make = () => {
-      const runsDir = join(gh.tmp, "runs");
-      const s = run({ status: "succeeded", reason: undefined, vars: { github_repo: "acme/app", issue: "7" }, runDir: join(runsDir, "r7"), finishedAt: new Date().toISOString() });
-      mkdirSync(s.runDir, { recursive: true });
-      saveRun(s);
-      const w = new Watcher(WatcherSchema.parse({ id: "w", github_repo: "acme/app", flow: "issue-gitflow" }), { scheduler: new Scheduler({ runsDir, config: () => ConfigSchema.parse({}) }), runsDir, repo: gh.tmp, log: () => {} });
-      return w;
+    beforeAll(() => (gh = fakeGithub()));
+    afterAll(() => gh.restore());
+    afterEach(() => vi.restoreAllMocks());
+    const issues = (list: [number, string[]][]) => (process.env.FAKE_GH_ISSUES = JSON.stringify(list.map(([number, labels]) => ({ number, title: `issue ${number}`, state: "OPEN", labels: [{ name: "claude-factory" }, ...labels.map((name) => ({ name }))] }))));
+    const make = (id: string, plants: [number, RunSummary["status"], string?][], cfg?: Record<string, unknown>) => {
+      const runsDir = join(gh.tmp, `runs-${id}`);
+      for (const [n, status, reason] of plants) {
+        const s = run({ status, reason, vars: { github_repo: "acme/app", issue: String(n) }, runDir: join(runsDir, `r${n}`), finishedAt: new Date().toISOString() });
+        mkdirSync(s.runDir, { recursive: true });
+        saveRun(s);
+      }
+      const scheduler = new Scheduler({ runsDir, config: () => ConfigSchema.parse({}) });
+      const w = new Watcher(WatcherSchema.parse({ id, github_repo: "acme/app", flow: "issue-gitflow", ...(cfg ?? {}) }), { scheduler, runsDir, repo: gh.tmp, log: () => {} });
+      return { w, scheduler };
     };
     const at = (w: Watcher) => find("label-mismatch", { watchers: [{ cfg: w.cfg, status: w.status, issues: w.tracked }] });
 
-    it("4 checks with a label that never changes give the finding; a fitting label clears it", async () => {
-      issue("factory:waiting-approval"); // the fake gh never changes labels
-      const w = make();
+    it("4 checks with a wrong label give the finding; a label hold does not count; a fitting label clears it", async () => {
+      // the fake gh never changes labels; #8 and #10 are deliberate label holds (waiting alone, and waiting next to failed)
+      issues([[7, ["factory:failed"]], [8, ["factory:waiting-approval"]], [10, ["factory:failed", "factory:waiting-approval"]]]);
+      const { w } = make("w1", [[7, "succeeded"], [8, "succeeded"], [10, "succeeded"]]);
       for (let i = 0; i < 3; i++) await w.tick();
       expect(at(w)).toEqual([]);
       await w.tick();
-      expect(at(w)).toHaveLength(1);
-      issue("factory:done");
+      const f = at(w);
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence.counts).toMatchObject({ issues: 1 });
+      expect(f[0]!.evidence.lines).toEqual(["#7: the label says failed, the run is succeeded"]);
+      expect(w.status.holds).toEqual(expect.arrayContaining([expect.objectContaining({ issue: 8, byLabel: true }), expect.objectContaining({ issue: 10, byLabel: true })]));
+      for (const n of [8, 10]) expect(w.tracked.find((t) => t.issue === n)?.labelOff).toBeUndefined();
+      issues([[7, ["factory:done"]], [8, ["factory:waiting-approval"]], [10, ["factory:failed", "factory:waiting-approval"]]]);
       await w.tick();
       expect(at(w)).toEqual([]);
+    });
+
+    it("a label hold does not count either when its comments cannot be read", async () => {
+      issues([[8, ["factory:waiting-approval"]], [10, ["factory:failed", "factory:waiting-approval"]]]);
+      const { w } = make("w3", [[8, "succeeded"], [10, "succeeded"]]);
+      process.env.FAKE_GH_FAIL = "issue view"; // every comment read fails
+      try {
+        for (let i = 0; i < 5; i++) await w.tick();
+      } finally {
+        delete process.env.FAKE_GH_FAIL;
+      }
+      expect(w.status.holds).toEqual(expect.arrayContaining([expect.objectContaining({ issue: 8 }), expect.objectContaining({ issue: 10 })]));
+      for (const n of [8, 10]) expect(w.tracked.find((t) => t.issue === n)?.labelOff).toBeUndefined();
+      expect(at(w)).toEqual([]);
+    });
+
+    it("with one at a time, a wrong label of a failed run is corrected while another story holds the lock", async () => {
+      issues([[9, ["factory:working"]]]);
+      const { w, scheduler } = make("w2", [[9, "failed", 'step "build" failed: exit code 1']], { one_at_a_time: true });
+      scheduler.drain();
+      scheduler.submit({ kind: "resume", runId: "other-run" }, { lockKey: "acme/app#watcher:w2", source: "ui" });
+      const submit = vi.spyOn(scheduler, "submit");
+      const from = gh.ghLog().length;
+      await w.tick();
+      expect(gh.ghLog().slice(from)).toContain("--add-label factory:failed");
+      expect(submit).not.toHaveBeenCalled();
+      // writes that do not change the observed label keep the evidence
+      await w.tick();
+      expect(w.tracked.find((t) => t.issue === 9)?.labelOff?.checks).toBe(2);
+      // a fitting label clears it, and nothing is written
+      issues([[9, ["factory:failed"]]]);
+      const mid = gh.ghLog().length;
+      await w.tick();
+      expect(gh.ghLog().slice(mid)).not.toContain("--add-label");
+      expect(w.tracked.find((t) => t.issue === 9)?.labelOff).toBeUndefined();
     });
   });
 });
@@ -740,6 +877,15 @@ describe("a chain that can never start", () => {
     });
   });
 
+  it("records the dead end as checked data: the issue, the reason and at most 5 chains", () => {
+    const first = go(L([issue(120, [118]), issue(118, [7]), bare(7)]))[0]!;
+    expect(first.evidence.deadEnd).toEqual({ issue: 7, reason: "no-label", chains: [[118, 7], [120, 118, 7]] });
+    const many = go(L([...[1, 2, 3, 4, 5, 6, 8].map((n) => issue(n, [7])), bare(7)]))[0]!;
+    expect(many.evidence.deadEnd!.chains).toHaveLength(5);
+    expect(go(L([issue(1, [7]), bare(7, { state: "closed", stateReason: "not_planned" })]))[0]!.evidence.deadEnd!.reason).toBe("not-planned");
+    expect(go(L([issue(1, [7]), issue(7)], { parked: [7] }))[0]!.evidence.deadEnd!.reason).toBe("parked");
+  });
+
   it("reports a blocker closed as not planned, and a parked one", () => {
     expect(go(L([issue(1, [7]), bare(7, { state: "closed", stateReason: "not_planned" })]))[0]!.summary).toBe("1 story waits for #7, which was closed as not planned.");
     expect(go(L([issue(1, [7]), issue(7)], { parked: [7] }))[0]!.summary).toBe("1 story waits for #7, which is parked.");
@@ -902,8 +1048,8 @@ describe("repair classes", () => {
 describe("descriptions", () => {
   it("every detector has a unique name and a description of two sentences, at most 240 characters", () => {
     const info = detectorInfo();
-    expect(info).toHaveLength(35); // with the 6 SLO detectors, monitor-blind, the 2 about the own tests, ci-main-red and bot-prs
-    expect(new Set(info.map((d) => d.name)).size).toBe(35);
+    expect(info).toHaveLength(36); // with the 6 SLO detectors, monitor-blind, the 2 about the own tests, ci-main-red, bot-prs and disk-low
+    expect(new Set(info.map((d) => d.name)).size).toBe(36);
     expect(info.find((d) => d.name === "monitor-blind")!.repair).toBe("auto");
     expect(info.map((d) => d.name)).toContain("skill-source-check");
     expect(info.map((d) => d.name)).toContain("detector-failed");

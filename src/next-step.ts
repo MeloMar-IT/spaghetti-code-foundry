@@ -3,7 +3,7 @@ import { validGithubName } from "./auth/repo-url.js";
 import type { WatcherConfig } from "./config.js";
 import { explainError, isRestartStop, isSignInStop, matchesRule, NO_AI_SIGN_IN, RESTART_STOP_WHAT, SIGN_IN_STEPS } from "./errors.js";
 import { isIssueLimitStop, isProjectBudgetStop, isStoppedCancel, isTimeLimitStop, isUserBudgetStop, type RunSummary } from "./engine/state.js";
-import { classifyFailure, failureSummary, type FailureCause, type FailureSummary } from "./failure.js";
+import { classifyFailure, failureSummary, isEnvironmentFailure, type FailureCause, type FailureSummary } from "./failure.js";
 import { parseWaitsFor } from "./queue/waits-for.js";
 import { statusHelp, statusName } from "./words.js";
 
@@ -16,7 +16,7 @@ export type NextKind =
   | "red_base" | "superseded" | "bug_first" | "budget_first" | "issue_closed" | "user_limit" | "project_limit" | "parked" | "epic" | "owner_action" | "chore_late" | "sign_in" | "capped" | "held_unknown" | "home_changed" | "import_paused" | "decision" | "install_retired" | "other_install";
 
 /** Which limit holds a queued job; `sign_in`: the Foundry has no AI sign-in. */
-export type QueueLimit = "concurrent" | "per_day" | "budget" | "project" | "workspace" | "workspace_budget" | "install_budget" | "sign_in";
+export type QueueLimit = "concurrent" | "per_day" | "budget" | "project" | "workspace" | "workspace_budget" | "install_budget" | "sign_in" | "disk";
 
 /** A run waits for a lock: the run that holds it, the areas (`@develop` is the merge turn), and for develop the holder's issue and lock time. */
 export interface AreaWait { runId: string; areas: string; issue?: number; since?: string }
@@ -242,6 +242,8 @@ export interface NextData {
   limitAgent?: string;
   /** `failed`: why the run did not finish; the factory wording is used for "factory". */
   cause?: FailureCause;
+  /** The network, a tool or the machine failed, not the code. */
+  environment?: boolean;
   /** The record is for a user: no money, no setup, no agent, no command, no raw reason. */
   forUser?: boolean;
   /** `usage_limit`: the AI service could not be reached. */
@@ -742,10 +744,10 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
         // The fixed sentence, for admins and users: no step output, hint or model text.
         why = d.failure!.why.replace(/(?<![.!?])[.!?]+$/, "");
       } else if (factory && d.forUser) {
-        why = "The Foundry failed, not the code";
+        why = d.environment ? "The network failed, not the code" : "The Foundry failed, not the code";
       } else if (factory) {
         const what = clean(d.what) || clean(d.reason);
-        why = `The Foundry failed, not the code${what ? `: ${what}` : ""}`;
+        why = `${d.environment ? "The network failed, not the code" : "The Foundry failed, not the code"}${what ? `: ${what}` : ""}`;
       } else {
         // A baseline stop has its own sentence (the failing tests); a model's sentence follows the step's name.
         // A time-out has its own sentence too: the step that timed out and how long it worked.
@@ -889,7 +891,11 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       who = "A time limit";
       const perDay = d.userLimit === "per_day";
       if (perDay) until = "tomorrow";
-      if (d.userLimit === "install_budget") {
+      if (d.userLimit === "disk") {
+        who = "Foundry";
+        why = "The disk of the data folder is nearly full, so no new run starts";
+        say = "free some disk space; it starts by itself when there is enough";
+      } else if (d.userLimit === "install_budget") {
         until = "next month";
         say = "nothing to do, it goes on next month";
         why = d.forUser ? "The limit for this month is reached" : "This month's budget is used up";
@@ -962,7 +968,7 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       if (restarted) why = RESTART_STOP_WHAT;
       if (d.ended) { why = "The run was cancelled while it was stopped"; action = "Nothing — it was cancelled"; say = "nothing to do"; }
       else if (d.retired) { who = "You"; action = "Start a new run if you want it"; say = "start a new run if you want it"; w = runWhere ?? where; }
-      else if (d.watched) say = restarted ? "nothing to do, it goes on after the restart" : "nothing to do, it resumes at the next check";
+      else if (d.watched && restarted) say = "nothing to do, it goes on after the restart";
       else { who = "You"; action = "Resume the run on its page if you want it"; say = "resume the run on its page if you want it"; w = runWhere ?? where; }
       break;
     }
@@ -1005,7 +1011,7 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       break;
   }
 
-  const facts = { ask: kind === "monitor_needs_you" && d.monitor?.act === "approve", gap: kind === "monitor_needs_you" && d.monitor?.act === "gap", releaseAt: kind === "release" && !d.pr ? d.releaseAt : undefined, blockers: (d.blockers ?? []).map((b) => (b.repo ? refOf(b) : b.issue)), dropped: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.notPlanned).map(refOf) : undefined, unread: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.noSignIn).map(refOf) : undefined, factory: kind === "failed" && d.cause === "factory", user: d.forUser, redProblem: kind === "red_base" && !issue, ended: kind === "cancelled" && !!d.ended, limit, perDay: kind === "user_limit" && d.userLimit === "per_day", budget: kind === "user_limit" && (d.userLimit === "budget" || d.userLimit === "workspace_budget" || d.userLimit === "install_budget"), month: kind === "user_limit" && d.userLimit === "install_budget", workspace: kind === "user_limit" && /^workspace/.test(d.userLimit ?? ""),signIn, signedOut: kind === "usage_limit" && !d.unreachable && /signed out/.test(d.reason ?? ""), unreachable: kind === "usage_limit" && d.unreachable, develop: kind === "area_lock" && d.areaWait?.areas === "@develop", restart: restartStopped(kind, d) };
+  const facts = { ask: kind === "monitor_needs_you" && d.monitor?.act === "approve", gap: kind === "monitor_needs_you" && d.monitor?.act === "gap", releaseAt: kind === "release" && !d.pr ? d.releaseAt : undefined, blockers: (d.blockers ?? []).map((b) => (b.repo ? refOf(b) : b.issue)), dropped: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.notPlanned).map(refOf) : undefined, unread: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.noSignIn).map(refOf) : undefined, factory: kind === "failed" && d.cause === "factory", user: d.forUser, redProblem: kind === "red_base" && !issue, ended: kind === "cancelled" && !!d.ended, limit, perDay: kind === "user_limit" && d.userLimit === "per_day", budget: kind === "user_limit" && (d.userLimit === "budget" || d.userLimit === "workspace_budget" || d.userLimit === "install_budget"), month: kind === "user_limit" && d.userLimit === "install_budget", disk: kind === "user_limit" && d.userLimit === "disk", workspace: kind === "user_limit" && /^workspace/.test(d.userLimit ?? ""),signIn, signedOut: kind === "usage_limit" && !d.unreachable && /signed out/.test(d.reason ?? ""), unreachable: kind === "usage_limit" && d.unreachable, develop: kind === "area_lock" && d.areaWait?.areas === "@develop", restart: restartStopped(kind, d) };
   return {
     kind, status: statusName(kind, facts), help: statusHelp(kind, facts), who, why, action, where: w, until,
     repo: base.repo ?? "", user: "", issue, title: base.title ?? "", runId: base.runId,
@@ -1202,7 +1208,7 @@ export function runNextStep(run: RunSummary, o: RunNextOptions = {}): NextStep {
       const made = splitMade(run);
       const canResume = o.retired || made ? false : o.canResume ?? (run.state ? run.state.next != null : undefined);
       const failure = failureSummary(run, { watched: o.watched, failedLabel: o.failedLabel, canResume, forUser: o.forUser });
-      return make("failed", { ...f, canResume, failure, splitMade: made });
+      return make("failed", { ...f, canResume, failure, splitMade: made, ...(isEnvironmentFailure(run) ? { environment: true } : {}) });
     }
   }
 }

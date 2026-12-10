@@ -1,13 +1,15 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import type { Names } from "../src/monitor/clean.js";
+import { WORK_DETECTORS } from "../src/monitor/work-detectors.js";
 import { loadFindings, saveFindings, type Finding } from "../src/monitor/findings.js";
 import type { LogEntry, Mute, Verdict } from "../src/monitor/guard.js";
 import { Monitor } from "../src/monitor/monitor.js";
 import { Reporter } from "../src/monitor/report.js";
 import { markerFor, markerHash } from "../src/monitor/story.js";
+import { issueListsDir, saveIssueList } from "../src/queue/issue-list.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { fakeGithub, type FakeIssue } from "./helpers/fake-github.js";
 
@@ -192,6 +194,25 @@ describe("make a story now", () => {
     });
   });
 
+  describe("a dead-chain story", () => {
+    const deadEnd = { issue: 7, reason: "no-label" as const, chains: [[118, 7], [120, 118, 7]] };
+    const body = async (over: Partial<Finding>, repos?: string[]): Promise<string> => {
+      found = [finding("a", { detector: "dead-chain", tries: 0, evidence: { counts: { stories: 2 }, deadEnd, ...(repos ? { repos } : {}) }, ...over })];
+      expect(await press(reporter())).toMatchObject({ ok: true, made: true });
+      return gh.createdBodies()[0]!.body;
+    };
+
+    it("lists the chains when the finding belongs to the target", async () => {
+      expect(await body({ repo: TARGET }, [TARGET])).toContain("#120 → #118 → #7");
+    });
+
+    it("prints no issue numbers for another repository", async () => {
+      const b = await body({ repo: "other/x" });
+      expect(b).not.toContain("#118");
+      expect(b).toContain("The issue numbers are left out");
+    });
+  });
+
   it("takes up a story whose save was lost: no new story, one more try", async () => {
     for (const [over, check] of [
       [{}, (f: Finding) => expect(f.report?.closedAt).toBeUndefined()],
@@ -267,6 +288,34 @@ describe("Monitor.storyNow", () => {
     expect(byFp.get("restart-loop|b")!.report).toBeUndefined();
     expect(m.status.notes).toBeUndefined();
     expect(m.status.lastActions[0]).toContain("an admin asked for it");
+  });
+
+  it("real chain: an issue list becomes a dead-chain finding, is saved and reloaded, and its story names the blocker, the reason and the chains", async () => {
+    const rec = (number: number, labels: string[], dependsOn: number[] = []) => ({ number, title: `t${number}`, state: "open" as const, labels, createdAt: T0.toISOString(), dependsOn });
+    saveIssueList(TARGET, [rec(12, ["claude-factory"], [13]), rec(13, ["claude-factory"], [7]), rec(7, [])], T0, false);
+    try {
+      const detector = WORK_DETECTORS.find((d) => d.name === "dead-chain");
+      if (!detector) throw new Error("missing: the dead-chain detector");
+      const scheduler = new Scheduler({ runsDir: join(gh.tmp, "runs"), config: () => ConfigSchema.parse({}) });
+      const rep = new Reporter({ config, buildLabel: () => "go", names: () => NAMES, builtinSteps: () => ({}), log: () => {} });
+      const watcher = { cfg: WatcherSchema.parse({ id: "w", github_repo: TARGET, every: "5m" }), status: { id: "w", lastActions: [], lastOk: T0.toISOString() } as never };
+      const m = new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "1h" }), {
+        scheduler, watchers: () => [watcher], thresholds: config, log: () => {}, file, reporter: rep, now: () => T0, detectors: [detector],
+      });
+      await m.tick(true);
+      const stored = loadFindings(file).findings.find((f) => f.fingerprint === `dead-chain|${TARGET}#7`);
+      expect(stored?.evidence.deadEnd).toEqual({ issue: 7, reason: "no-label", chains: [[12, 13, 7], [13, 7]] });
+      expect(await m.storyNow(markerHash(`dead-chain|${TARGET}#7`), "admin-1")).toMatchObject({ ok: true, made: true });
+      const made = gh.createdBodies();
+      expect(made).toHaveLength(1);
+      expect(made[0]!.title).toBe("Stories wait for an issue that will never be built");
+      expect(made[0]!.body).toContain("- Waits for: #7, which has no trigger label.");
+      expect(made[0]!.body).toContain("- Chain: #13 → #7");
+      expect(made[0]!.body).toContain("- Chain: #12 → #13 → #7");
+      expect(made[0]!.body).not.toContain("The log lines are left out");
+    } finally {
+      rmSync(issueListsDir(), { recursive: true, force: true });
+    }
   });
 
   it("answers unknown for an unknown finding and failed when the check fails", async () => {

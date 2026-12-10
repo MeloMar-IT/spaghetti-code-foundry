@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, delimiter, join } from "node:path";
 import { endedWithoutResult } from "../errors.js";
+import { noRetryLeftLine, pause, shellRetryAction, shellRetryLine } from "./transient-retry.js";
 import { stepAfterPaths } from "./step-facts.js";
 import { clearRiskyAttempt, hasRiskyEnd, recoverRiskyStep, removeRiskyReport } from "./risky-step.js";
 import { gitflowRefusal, upgradeGitflowSteps } from "./gitflow-upgrade.js";
@@ -11,7 +12,7 @@ import { decideTechnicalFor, skillLibraryFor, type RepoSettings } from "../auth/
 import { defaultOwner, isRefinementRun } from "../auth/run-owner.js";
 import { nextStepEnv } from "../next-step.js";
 import { loadConfig, loadRepoVars, type Config } from "../config.js";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../flow/load.js";
 import { claimRunStart, workspaceHome } from "../home.js";
 import { providerKeyVars } from "../agents/targets.js";
 import { CANNOT_READ, hideKeyVars, redactText, requireRedaction } from "../credentials/redact.js";
@@ -52,7 +53,7 @@ import { isPersonActor, type OutputClassifier } from "./untrusted.js";
 import { carryRunSkills, markPlanCheckFailed } from "./plan-carry.js";
 import { endCheckRound, recordPlanChecks } from "./plan-checks.js";
 import { flowSkillSource, planRunSkills, recheckRunSkills, startRunSkills } from "../skills/run-plan.js";
-import { copyInputFiles, prepareWorkspace, type RunInputFile } from "./workspace.js";
+import { cloneStepBefore, copyInputFiles, prepareWorkspace, restoreWorkspace, type RunInputFile } from "./workspace.js";
 import { contextBeforeStep } from "./run-context.js";
 import { checkedReferences, prepareReferences, referenceHold, removeReferences } from "./reference-repos.js";
 import type { Actor } from "../evidence/identity.js";
@@ -151,6 +152,8 @@ export interface ResumeOptions extends CommonOptions {
   from?: string;
   /** Decision for a run waiting at an approval step. */
   decision?: ApprovalDecision;
+  /** A watcher restarts a run that failed because of its environment: the run counts the restart. */
+  envRestart?: boolean;
 }
 
 export function newRunId(now = new Date()): string {
@@ -192,7 +195,7 @@ export function learningsFile(vars: Record<string, string>, repo: string, accoun
   const file = `${`${key}${suffix}`.replace(/[^\w.-]+/g, "__")}.md`;
   // a team's notes lie in the team's folder, so two teams on the same repository do not share them (#785); throws for a bad id
   if (heldWorkspace(workspace)) return join(workspaceHome(workspace!), "learnings", file);
-  return join(process.env.FACTORY_HOME ?? FACTORY_HOME, "learnings", file);
+  return join(process.env.FACTORY_HOME ?? factoryHome(), "learnings", file);
 }
 
 /** The variables of a run: the flow's defaults, then the folder's own settings (not for an empty workspace), then the given ones. */
@@ -405,6 +408,8 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   if (opts.decision && summary.status !== "waiting") throw new Error(`run ${opts.runId} is not waiting for approval`);
   if (summary.status === "waiting" && !opts.decision && !opts.from) throw new Error("run is waiting for approval: approve or reject it");
   if (summary.status === "succeeded" && !opts.from) throw new Error("run already succeeded (pass a step to re-run from)");
+  // The clean-up removes the workspace folder of an old run: make it again (empty, or a worktree on the kept branch).
+  const restored = restoreWorkspace(summary);
   if (!summary.workdir || !existsSync(summary.workdir)) throw new Error("the run's workspace no longer exists");
   // an empty-workspace run that has a checkout but no recorded base cannot get one later: the base would move forward
   if (summary.pathsTracked && summary.flowDef.workspace === "empty" && !summary.pathsBaseSha && existsSync(join(summary.workdir, ".git"))) summary.pathsBaseLost = true;
@@ -419,6 +424,9 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   const from = opts.from ?? summary.state.next;
   if (!from) throw new Error("nothing to resume");
   if (!summary.flowDef.steps.some((s) => s.id === from)) throw new Error(`unknown step "${from}"`);
+  // With no checkout left, the run goes back to the step that clones: later steps need the files. Only for the usual resume.
+  const cloneFrom = restored && !opts.from && !opts.decision && summary.flowDef.workspace === "empty" ? cloneStepBefore(summary.flowDef.steps, from) : undefined;
+  if (restored) delete summary.workspaceRemovedAt;
 
   // Only a person (an account or the command line) resuming from the held step approves the content it waits for; any other resume holds it again.
   if (summary.heldContent && summary.heldContent.step === from && isPersonActor(opts.actor)) {
@@ -435,7 +443,7 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   const retry = pendingRetry(summary, from, summary.state.next);
   const retryOver = retry && timeLimitsUsed(summary, listRunBriefs(opts.runsDir)) >= retry.of ? retry : undefined;
   if (!retryOver) markRetryStart(summary, from, new Date().toISOString());
-  Object.assign(summary, { status: "running" as RunStatus, reason: undefined, failureNote: undefined, finishedAt: undefined, archivedAt: undefined, archivedBy: undefined, parkedAt: undefined, resumes: (summary.resumes ?? 0) + 1, resumeLog: [...(summary.resumeLog ?? []), { at: new Date().toISOString(), from }].slice(-50) });
+  Object.assign(summary, { status: "running" as RunStatus, reason: undefined, failureNote: undefined, finishedAt: undefined, archivedAt: undefined, archivedBy: undefined, parkedAt: undefined, resumes: (summary.resumes ?? 0) + 1, ...(opts.envRestart ? { envRestarts: (summary.envRestarts ?? 0) + 1 } : {}), resumeLog: [...(summary.resumeLog ?? []), { at: new Date().toISOString(), from }].slice(-50) });
   summary.pid = process.pid;
   summary.stepStartedAt = undefined; // an old step time must not show on the resumed run
   claimRunStart(opts.runsDir, () => saveResumedRun(summary));
@@ -453,6 +461,7 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   }
   clearRiskyAttempt(summary.runDir);
   const resumeLog = liveLog(summary, opts);
+  if (restored) resumeLog(`the workspace of this run was removed to free disk space: it is made again${cloneFrom && cloneFrom !== from ? `, and the run goes back to step "${cloneFrom}" to clone the repository again` : ""}`);
   const gone = opts.driver?.tookOver;
   if (gone) resumeLog(`! took over the run of process ${gone.pid} (since ${gone.startedAt}): that process is gone`);
   if (autonomy.changed) recordRunAutonomy(autonomy, resumeLog, evidence, { resumed: true, was: autonomy.was });
@@ -463,7 +472,7 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
     summary.retryStep = undefined;
     return finish(summary, opts, config, { outcome: "failed", reason: `step "${retryOver.step}" failed: timed out`, next: summary.state.next, lastOutput: "" });
   }
-  return drive(summary, opts, config, { startAt: from, decision });
+  return drive(summary, opts, config, { startAt: cloneFrom ?? from, decision });
 }
 
 /** The log of a run: redacted, in the live log and to the caller. A driver that lost its lock writes no more to the run. */
@@ -952,6 +961,7 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     const logFile = newLogFile(engine, scope.prefix + step.id);
     const meter: ProcessMeter = {};
     let res: StepResult;
+    let ranAndFailed = false;
     if (top && step.type !== "approval") {
       summary.stepStartedAt = startedAt.toISOString();
       engine.save();
@@ -991,6 +1001,7 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
         } catch (e) {
           res = { ok: false, output: "", error: (e as Error).message };
         }
+        ranAndFailed = !res.ok; // before the checks: a command that ran fine is never run again for a failed check
         // a step with repo_ops was checked before its requests ran (repo-requests.ts)
         if (!(step.type === "claude" && stepRepoOps(step))) res = applyChecks(step, res);
       }
@@ -1003,6 +1014,8 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     const rec = recordStep(step, scope, engine, res, startedAt, logFile, visit, meter, paths);
     res = { ...res, ok: rec.ok, error: rec.error, held: rec.held, limited: rec.limited };
     lastOutput = res.output;
+    const retryKey = scope.prefix + step.id;
+    const tries = summary.shellRetry?.step === retryKey ? summary.shellRetry.tries : 0;
     if (res.held && top) {
       // Content waits for a person: stop here, keep the hold in run.json, and run this step again on resume.
       summary.heldContent = { step: step.id, sha256: res.held };
@@ -1035,6 +1048,23 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
       setNext(step.id);
       return { outcome: "stopped", reason, next: step.id, lastOutput };
     }
+
+    if (!res.ok) {
+      const again = shellRetryAction({ stepType: step.type, ownFailurePath: step.on_failure !== undefined, error: res.error, output: res.output, accessFailed: engine.accessFailed, envFailed: res.envFailed, ranAndFailed, tries });
+      if (again) {
+        engine.log(shellRetryLine(scope.prefix + step.id, res.error, res.output, again));
+        engine.evidence?.stepRetried(identity, "outage");
+        // saved before the wait: a restart during it resumes this step with the retries already used
+        summary.shellRetry = { step: retryKey, tries: tries + 1 };
+        setNext(step.id);
+        engine.save();
+        if (!(await pause(again.waitMs, engine.signal))) return { outcome: "cancelled", reason: stopReason(`cancelled during step "${step.id}"`), ...here() };
+        if (engine.lost?.()) return lostResult();
+        visits[step.id] = visit - 1; // a try again is not a new visit
+        continue;
+        } else if (tries > 0 && step.type === "shell" && ranAndFailed) engine.log(noRetryLeftLine(scope.prefix + step.id, tries));
+    }
+    if (summary.shellRetry?.step === retryKey) summary.shellRetry = undefined; // no try again is pending for this step
 
     const routed = res.ok ? step.routes?.find((r) => new RegExp(r.if, "m").test(res.output))?.goto : undefined;
     // A story handed over for being too big: only a real split or a real question goes on.

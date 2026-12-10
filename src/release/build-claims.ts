@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { githubKey } from "../auth/repo-url.js";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../flow/load.js";
 
 /**
  * What the automatic release build remembers per repository and branch, in <data folder>/release-builds/<hash>/:
@@ -20,7 +20,7 @@ export interface ReleaseBuildState {
   pending?: { runId?: string; submission?: string; head: string; at: string };
 }
 
-export const releaseBuildsDir = (): string => join(process.env.FACTORY_HOME ?? FACTORY_HOME, "release-builds");
+export const releaseBuildsDir = (): string => join(process.env.FACTORY_HOME ?? factoryHome(), "release-builds");
 const SHA = /^[0-9a-f]{40,64}$/;
 export const validCommit = (sha: unknown): sha is string => typeof sha === "string" && SHA.test(sha);
 const identity = (repo: string, branch: string) => `${githubKey(repo)}#${branch}`;

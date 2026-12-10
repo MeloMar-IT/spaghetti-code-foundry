@@ -36,6 +36,8 @@ export interface WordFacts {
   workspace?: boolean;
   /** `user_limit`: the monthly budget of the whole install (#786). */
   month?: boolean;
+  /** `user_limit`: the disk of the data folder is nearly full. */
+  disk?: boolean;
   /** `cancelled`: cancelled while stopped, so nothing continues the run. */
   ended?: boolean;
   /** `cancelled`: the Foundry stopped the run for an update or a restart. */
@@ -116,7 +118,9 @@ const GLOSSARY: Record<NextKind, Words> = {
     help: "This project did as much work today as its daily limit allows. Nothing to do — it goes on by itself tomorrow.",
   },
   user_limit: {
-    status: (f) => (f.month
+    status: (f) => (f.disk
+      ? "waiting — the disk is nearly full"
+      : f.month
       ? (f.user ? "waiting — the limit for this month is reached" : "waiting — this month's budget")
       : f.workspace
       ? (f.user
@@ -125,7 +129,9 @@ const GLOSSARY: Record<NextKind, Words> = {
       : f.user
       ? (f.budget || f.perDay ? "waiting — your limit for today is reached" : "waiting — your limit of runs at the same time is reached")
       : (f.budget ? "waiting — the owner's daily budget" : f.perDay ? "waiting — the owner's limit of runs per day" : "waiting — the owner's limit of runs at the same time")),
-    help: (f) => (f.month
+    help: (f) => (f.disk
+      ? "The disk of the data folder has less free space than the limit allows, so no new run starts. Free some disk space — the run then starts by itself."
+      : f.month
       ? (f.user
         ? "The administrator's limit for this month is reached. Nothing to do — it goes on by itself next month."
         : "This month's budget is used up. Nothing to do — it goes on next month, or sooner when the limit is raised.")
@@ -165,7 +171,7 @@ const GLOSSARY: Record<NextKind, Words> = {
       ? "The Foundry stopped the run to install an update or to restart. A watched issue goes on by itself after the restart, any other run you resume on its page if it did not go on."
       : f.ended
       ? "Someone cancelled the run while it was stopped, so nothing continues it. Nothing to do — resume it on its page if you still want the work."
-      : "Someone cancelled the run. A watched issue resumes by itself at the next check, any other run you resume on its page if you still want it."),
+      : "Someone cancelled the run. Nothing resumes it by itself, also on a watched issue (it gets the failed label): resume it on its page, or remove the failed label to start over."),
   },
   parked: { status: "parked — not tracked by a watcher", help: "The issue no longer has the trigger label, so no watcher follows it and nothing continues the run. Nothing to do — add the trigger label again and the story starts over with a new run." },
   epic: { status: "epic — its stories are built one by one", help: "The issue has the epic label or a list of stories, so the Foundry builds its stories and starts no run for the epic itself. Nothing to do — if it is not an epic, remove the epic label or the list of stories." },

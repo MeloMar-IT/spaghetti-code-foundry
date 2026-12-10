@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
-import { defaultHome, MARKER_NAME, migrateDataHome, NOTE_NAME, type MigrateOptions } from "../src/home.js";
+import { defaultHome, factoryHome, MARKER_NAME, migrateDataHome, NOTE_NAME, setFactoryHome, type MigrateOptions } from "../src/home.js";
 import { acquireLock, breakStaleLock, explicitHome, lockHolder, lockPath, releaseLock, replacePath, runningRuns, snapshot } from "../src/home-migrate.js";
 
 let tmp: string;
@@ -389,6 +389,53 @@ describe("migrateDataHome", () => {
     expect(again).toMatchObject({ status: "failed", reason: "moved-missing", home: from });
     expect(again.message).toContain("SCF_HOME");
     expect(existsSync(to)).toBe(false);
+  });
+});
+
+describe("factoryHome (#1296)", () => {
+  const root = join(import.meta.dirname, "..");
+  const sourceFiles = (dir: string): string[] =>
+    (readdirSync(join(root, dir), { recursive: true, encoding: "utf8" }) as string[])
+      .filter((f) => !f.split(/[\\/]/).includes("node_modules"))
+      .filter((f) => /\.(?:ts|js|mjs)$/.test(f) || (dir === "tools" && !f.includes(".")))
+      .map((f) => join(dir, f))
+      .filter((f) => lstatSync(join(root, f)).isFile());
+
+  it("follows setFactoryHome", () => {
+    const saved = factoryHome();
+    try {
+      setFactoryHome(join(tmp, "x"));
+      expect(factoryHome()).toBe(join(tmp, "x"));
+    } finally {
+      setFactoryHome(saved);
+    }
+    expect(factoryHome()).toBe(saved);
+  });
+
+  it("flow/load re-exports the same function and no binding", async () => {
+    const load = await import("../src/flow/load.js");
+    const home = await import("../src/home.js");
+    expect(load.factoryHome).toBe(factoryHome);
+    expect(Object.keys(load)).not.toContain("FACTORY_HOME");
+    expect(Object.keys(home)).not.toContain("FACTORY_HOME");
+  });
+
+  it("no file imports or exports a FACTORY_HOME binding", () => {
+    const offenders: string[] = [];
+    for (const f of ["src", "ui", "tools", "scripts", "tests"].flatMap((d) => sourceFiles(d))) {
+      const text = readFileSync(join(root, f), "utf8");
+      for (const m of text.matchAll(/(?:import|export|const)\s*\{([^}]*)\}/g)) {
+        const names = (m[1] ?? "").split(",").map((n) => n.trim().replace(/^type\s+/, "").replace(/\s+as\s+\w+$/, ""));
+        if (names.includes("FACTORY_HOME")) offenders.push(f);
+      }
+    }
+    expect(offenders).toEqual([]);
+  });
+
+  it("no module exports a let or var", () => {
+    const offenders = ["src", "ui", "tools", "scripts"].flatMap((d) => sourceFiles(d))
+      .filter((f) => /^export\s+(?:let|var)\b/m.test(readFileSync(join(root, f), "utf8")));
+    expect(offenders).toEqual([]);
   });
 });
 

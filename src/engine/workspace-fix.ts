@@ -5,7 +5,7 @@ import { copyFile, cp, mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writ
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { Config } from "../config.js";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../flow/load.js";
 import { guardExcerpt, type GuardOptions } from "../help/guard.js";
 import type { FixKind } from "../help/workspace-commands.js";
 import { isSecretName, patchSections } from "../help/workspace-paths.js";
@@ -282,7 +282,7 @@ async function removeOldChecks(root: string): Promise<void> {
 
 /** Runs the commands on a throwaway copy of the workspace and says what changed there. The copy is removed. */
 export async function dryCheck(o: { workdir: string; commands: readonly FixCommand[]; config: Config; guard: GuardOptions; runner?: Runner }): Promise<DryCheck> {
-  const root = join(process.env.FACTORY_HOME ?? FACTORY_HOME, "ws-fix");
+  const root = join(process.env.FACTORY_HOME ?? factoryHome(), "ws-fix");
   mkdirSync(root, { recursive: true });
   await removeOldChecks(root);
   const scratch = await mkdtemp(join(root, "check-"));

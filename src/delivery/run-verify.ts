@@ -4,7 +4,7 @@ import { ConfigIssuesError, type Config } from "../config.js";
 import { readEvidenceChain, splitEvidenceLines } from "../evidence/chain.js";
 import { evidenceIncomplete } from "../evidence/stream.js";
 import { EVIDENCE_EVENTS_FILE } from "../evidence/version.js";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../flow/load.js";
 import { contractDigest, deliveryEvidenceProblem, LOCAL_TEST_INELIGIBLE, verifyDeliveryContract } from "./contract.js";
 import { DeliveryContractSchema } from "./schema.js";
 import { parseKeyLine, publicKeyLine } from "./sshsig.js";
@@ -259,7 +259,7 @@ function configuredPublicKey(o: CommandOptions): string {
   const keyPath = config.delivery.signing_key_path;
   if (keyPath === undefined) throw new Error("no trusted key: set delivery.signing_key_path in the settings, or give --public-key <file>");
   try {
-    return publicKeyLine(readConfiguredSigningKey(keyPath, o.dataDir ?? process.env.FACTORY_HOME ?? FACTORY_HOME));
+    return publicKeyLine(readConfiguredSigningKey(keyPath, o.dataDir ?? process.env.FACTORY_HOME ?? factoryHome()));
   } catch (e) {
     throw new Error(e instanceof DeliveryWriteError && e.fault === "keyPlace" ? "the signing key is not in the delivery-keys folder of the data folder" : "the signing key cannot be used");
   }

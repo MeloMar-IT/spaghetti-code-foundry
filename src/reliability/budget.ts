@@ -165,7 +165,9 @@ export interface RepoBudget {
   notice?: string;
   /** Targets that used at least LOW_SHARE of their 7-day budget, or all of it (#1274). */
   low?: LowTarget[];
-  /** When the answer was worked out (ISO); a later answer is newer (#1274). */
+  /** Targets whose records could not be read in full: that such a target is not in `low` says nothing (#1274). */
+  unknown?: TargetId[];
+  /** When the records were read (ISO); a later answer is newer (#1274). */
   readAt?: string;
 }
 

@@ -1805,6 +1805,13 @@ them with `tools/area-lock`. If another run holds one, the run **steps aside**: 
 frees its slot, and continues when the holding run has stopped working. Documents, Markdown
 files and whole test folders are not locked.
 
+**Network calls of git.** The clone and fetch steps of the flows call `tools/git-retry` instead of
+`git` or `gh` directly. A network error (cut connection, timeout, HTTP 5xx) is tried again up to three
+times, after about 5, 15 and 45 seconds plus up to 5 seconds at random; a rate limit waits a minute;
+anything else (wrong login, missing branch, rejected push) fails at once. The script sets
+`http.lowSpeedLimit` and `http.lowSpeedTime` so git ends a stalled transfer itself; it starts no timer and
+kills no process. After the last try a failed fetch fails the step.
+
 ---
 
 ## 7. Watchers: from GitHub issue to merged code
@@ -1895,6 +1902,18 @@ flowchart LR
 
 - **Risk score 0–100** from the plan. Above 75: a person approves, and the plan is revised after
   review (`revise_above_risk`). A second code review is off by default (`review_twice_above_risk`).
+- **The risky review settles** (#1327). A story that touches a risky area runs `risky_check`, then the Codex
+  `reliability_review`, and fixes in `risky_round` (two rounds for the run). A loop in which each fix finds a deeper
+  edge case never ends, so the rules are fixed: round 1 lists all findings at once, each with a severity and a scope
+  (`[changed]` for the behaviour the change adds or changes, `[untouched]` for other code). A later round gets the
+  findings of the earlier ones in its prompt (the output of `risky_round`) and only checks that each is fixed and that
+  the fixes broke nothing; it may add a finding only when a fix caused it (`[caused by fix]`). Only a `[high]` finding
+  of the changed behaviour blocks (`BLOCKING_HIGH_FINDING` in `scripts/build-flows.mjs`); the rest never block. The
+  tool `tools/risky-findings.mjs` keeps the findings of every round in `reliability-findings.json` in the run folder
+  (`record` in `risky_round`, `settle` in `risky_approve`). When the review approves, `risky_approve` makes one
+  follow-up story for the run (`story create`, no `Factory_go` label) with the points that did not block, and prints
+  how many findings were fixed, how many went to the follow-up and what the review loop cost (from `run.json`). The
+  hotfix recheck (`reliability_review_back`) keeps the old rule: a `[medium]` finding blocks there.
 - **Size limit** (default 15 files, 800 lines). Over it, the story is split into smaller issues;
   a low-risk split happens by itself.
 - **Develop turn** (`issue-gitflow`). The merge into `develop` and its test hold the `@develop`

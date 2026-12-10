@@ -3,9 +3,11 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { takeRunDriver } from "../src/engine/run-driver.js";
+import { RESTART_INTERRUPTED } from "../src/engine/running.js";
 import { saveRun, type RunSummary } from "../src/engine/state.js";
 import { recordRepair, repairFile, repairsSince, resetRepairMemory } from "../src/monitor/repair-log.js";
 import { Scheduler } from "../src/queue/scheduler.js";
+import { inOrder } from "../src/queue/release-trigger.js";
 import { Watcher } from "../src/queue/watcher.js";
 import { claudeBin, fakeGithub } from "./helpers/fake-github.js";
 
@@ -374,5 +376,192 @@ describe("the repair log of a watcher", () => {
     await w.tick();
     expect(submit).toHaveBeenCalled();
     expect(logged()).toEqual([`completed-dependency done ${REPO}: dependency #4 of #6 is closed and counted as done`]);
+  });
+});
+
+describe("a wrong status label the watcher corrects (#1255)", () => {
+  let gh: ReturnType<typeof fakeGithub>;
+  let scheduler: Scheduler;
+  const config = ConfigSchema.parse({ protected_branches: ["main"], concurrency: 2 });
+  const runsDir = () => join(gh.tmp, "runs");
+  beforeEach(() => {
+    gh = fakeGithub();
+    scheduler = new Scheduler({ runsDir: runsDir(), config: () => config, claudeBin });
+    for (const k of FAKES) delete process.env[k];
+    rmSync(repairFile(), { recursive: true, force: true });
+    resetRepairMemory();
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    for (const k of ["FAKE_GH_FAIL", "FAKE_GH_HOLD", "FAKE_GH_HOLD_ON"]) delete process.env[k];
+    rmSync(repairFile(), { recursive: true, force: true });
+    gh.restore();
+  });
+
+  const watcher = (extra: Record<string, unknown> = {}) => new Watcher(WatcherSchema.parse({
+    id: "go", github_repo: REPO, label: "Factory_go", flow: "issue-deliver", status_labels: LABELS, remove_on_done: ["Factory_go"], ...extra,
+  }), { scheduler, runsDir: runsDir(), repo: gh.tmp, log: () => {} });
+  /** Issue 6 wears `labels` (and the trigger label); its newest run has `status`. */
+  const plant = (labels: string[], status: RunSummary["status"], reason?: string) => {
+    process.env.FAKE_GH_ISSUES = JSON.stringify([{ number: 6, title: "issue 6", state: "OPEN", labels: ["Factory_go", ...labels].map((name) => ({ name })), body: "" }]);
+    const runDir = join(runsDir(), "r6");
+    mkdirSync(runDir, { recursive: true });
+    saveRun({
+      runId: "r6", flow: "issue-deliver", flowDef: { name: "issue-deliver", steps: [] }, task: "t", vars: { github_repo: REPO, issue: "6" }, repo: gh.tmp, status, reason, runDir,
+      startedAt: "2026-01-01T00:00:00.000Z", finishedAt: "2026-01-01T00:01:00.000Z", totalCostUsd: 0, history: [], state: { next: null, steps: {}, visits: {} },
+    } as unknown as RunSummary);
+  };
+  const edits = () => gh.ghLog().split("\n").filter((l) => l.includes("issue edit 6 "));
+  const logged = () => repairsSince(0).map((e) => `${e.repair} ${e.result}`);
+  const orders = [[LABELS.done, LABELS.working], [LABELS.working, LABELS.done]];
+
+  for (const labels of orders) {
+    it(`${labels.join(", ")} on a succeeded run: done stays, working goes`, async () => {
+      plant(labels, "succeeded");
+      const w = watcher();
+      await w.tick();
+      expect(edits()).toHaveLength(1);
+      expect(edits()[0]).toContain("--add-label Factory_done");
+      expect(edits()[0]).toContain("--remove-label Factory_working");
+      expect(edits()[0]).not.toContain("--remove-label Factory_done");
+      expect(w.status.lastActions.join("\n")).toContain("label → Factory_done");
+    });
+    it(`${labels.join(", ")} on a failed run: done stays, working goes, no failed label`, async () => {
+      plant(labels, "failed", "boom");
+      await watcher().tick();
+      expect(edits()).toHaveLength(1);
+      expect(edits()[0]).toContain("--add-label Factory_done");
+      expect(edits()[0]).toContain("--remove-label Factory_working");
+      expect(edits()[0]).not.toContain("--remove-label Factory_done");
+      expect(edits()[0]).not.toContain("--add-label Factory_ERROR");
+    });
+    it(`${labels.join(", ")} on an interrupted run: the label goes to queued, as before`, async () => {
+      plant(labels, "cancelled", RESTART_INTERRUPTED);
+      vi.spyOn(scheduler, "submit").mockReturnValue("queued-1");
+      vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+      await watcher().tick();
+      expect(edits().join("\n")).toContain("--add-label factory:waiting");
+      expect(edits().join("\n")).not.toContain("--add-label Factory_done");
+    });
+    it(`${labels.join(", ")} on a run stored as running: working stays authoritative`, async () => {
+      plant(labels, "running");
+      await watcher().tick();
+      expect(edits().join("\n")).toContain("--add-label Factory_working");
+      expect(edits().join("\n")).not.toContain("--add-label Factory_done");
+    });
+  }
+  for (const labels of [[LABELS.done, LABELS.failed], [LABELS.failed, LABELS.done]]) {
+    it(`${labels.join(", ")} on a failed run: nothing is wrong, no edit`, async () => {
+      plant(labels, "failed", "boom");
+      await watcher().tick();
+      expect(edits()).toHaveLength(0);
+    });
+  }
+
+  describe("with one_at_a_time and the turn held by another issue", () => {
+    /** A job of another issue holds the lock and is active. */
+    const lockHeld = () => {
+      vi.spyOn(scheduler, "isLocked").mockReturnValue(true);
+      vi.spyOn(scheduler, "queue").mockReturnValue({ pending: [], active: [{ runId: "other", githubRepo: REPO, issue: "9", lockKey: "other" }] } as never);
+      vi.spyOn(scheduler, "isActive").mockImplementation((id: string) => id === "other");
+    };
+    it("a working label on a failed run is corrected", async () => {
+      plant([LABELS.working], "failed", "boom"); lockHeld();
+      const w = watcher({ one_at_a_time: true });
+      await w.tick();
+      expect(edits()).toHaveLength(1);
+      expect(edits()[0]).toContain("--add-label Factory_ERROR");
+      expect(w.status.lastActions.join("\n")).toContain("label → Factory_ERROR");
+    });
+    it("a working label on a run stopped for a restart goes to queued once and stays there (not overwritten with failed)", async () => {
+      plant([LABELS.working], "cancelled", RESTART_INTERRUPTED); lockHeld();
+      const w = watcher({ one_at_a_time: true });
+      await w.tick();
+      await w.tick();
+      const all = edits().join("\n");
+      expect(all).toContain("--add-label factory:waiting");
+      expect(all).not.toContain("--add-label Factory_ERROR");
+    });
+    it("a working label on a run a person cancelled goes to failed, not to queued (#1261)", async () => {
+      plant([LABELS.working], "cancelled", "cancelled by a person"); lockHeld();
+      const w = watcher({ one_at_a_time: true });
+      await w.tick();
+      const all = edits().join("\n");
+      expect(all).toContain("--add-label Factory_ERROR");
+      expect(all).not.toContain("--add-label factory:waiting");
+    });
+    it("the right label is left alone", async () => {
+      plant([LABELS.failed], "failed", "boom"); lockHeld();
+      await watcher({ one_at_a_time: true }).tick();
+      expect(edits()).toHaveLength(0);
+    });
+    for (const labels of orders) {
+      it(`${labels.join(", ")} on a failed run: done stays, the other label goes`, async () => {
+        plant(labels, "failed", "boom"); lockHeld();
+        await watcher({ one_at_a_time: true }).tick();
+        expect(edits()).toHaveLength(1);
+        expect(edits()[0]).toContain("--add-label Factory_done");
+        expect(edits()[0]).not.toContain("--remove-label Factory_done");
+      });
+    }
+  });
+
+  it("a failed edit is the check's error and logged; the next check makes it", async () => {
+    plant([LABELS.done, LABELS.working], "succeeded");
+    process.env.FAKE_GH_FAIL = "issue edit";
+    const w = watcher();
+    await w.tick().catch(() => {});
+    expect(w.status.lastError).toBeTruthy();
+    expect(logged()).toEqual(["correct-labels failed"]);
+    delete process.env.FAKE_GH_FAIL;
+    await w.tick();
+    expect(w.status.lastError).toBeUndefined();
+    expect(logged()).toEqual(["correct-labels failed", "correct-labels done"]);
+    expect(edits().join("\n")).toContain("--add-label Factory_done");
+  });
+
+  it("a stalled edit ends in the check's error; after it is released the next check corrects the label", async () => {
+    plant([LABELS.done, LABELS.working], "succeeded");
+    const release = gh.hold("issue edit 6");
+    const w = watcher();
+    w.labelFixMs = 1000; // the time limit of the edit itself; the test starts it only once the edit is running
+    const tick = w.tick().catch(() => {});
+    try {
+      await vi.waitFor(() => expect(gh.ghLog()).toContain("issue edit 6"), { timeout: 20_000 });
+      await tick;
+      expect(w.status.lastError).toBeTruthy();
+      expect(logged()).toEqual(["correct-labels failed"]);
+    } finally {
+      release();
+    }
+    delete process.env.FAKE_GH_HOLD;
+    delete process.env.FAKE_GH_HOLD_ON;
+    await w.tick();
+    expect(w.status.lastError).toBeUndefined();
+    expect(logged()).toEqual(["correct-labels failed", "correct-labels done"]);
+  });
+
+  it("an edit that waited behind another edit while its check was given up writes nothing and logs nothing", async () => {
+    plant([LABELS.done, LABELS.working], "succeeded");
+    const key = `labels:${REPO}#6`;
+    let free!: () => void;
+    const blocker = inOrder(key, () => new Promise<void>((r) => { free = r; }));
+    const w = watcher();
+    // correctLabel queues its edit synchronously; once it is called, the edit waits behind the blocker.
+    const queued = vi.spyOn(w as unknown as { correctLabel: (...a: unknown[]) => Promise<void> }, "correctLabel");
+    const tick = w.tick().catch(() => {});
+    await vi.waitFor(() => expect(queued).toHaveBeenCalled(), { timeout: 20_000 });
+    // Give the check up the way its timeout does (watcher.ts: `this.tickToken++`), while the edit still waits.
+    (w as unknown as { tickToken: number }).tickToken++;
+    free();
+    await tick;
+    expect(w.status.lastError).toBeTruthy(); // the given-up check reports it, and it writes nothing
+    await blocker;
+    await inOrder(key, async () => {}); // the waiting edit has run (or skipped) before this one
+    expect(edits()).toHaveLength(0);
+    expect(logged()).toEqual([]);
+    await w.tick();
+    expect(edits()).toHaveLength(1);
+    expect(logged()).toEqual(["correct-labels done"]);
   });
 });

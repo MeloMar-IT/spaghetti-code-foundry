@@ -1,5 +1,6 @@
 import type { BotPrsAsk } from "../bot-prs.js";
 import type { LowTarget } from "../reliability/budget.js";
+import type { TargetId } from "../reliability/targets.js";
 import type { CiMainRed } from "../ci-watch.js";
 import type { MonitorConfig, WatcherConfig } from "../config.js";
 import type { DurationHistory } from "../estimate.js";
@@ -8,6 +9,7 @@ import { cleanLine, errorKind, explainError, GITHUB_LIMIT_RE, NOT_EXPLAINED } fr
 import { classifyFailure, failedIndex, safeSentence } from "../failure.js";
 import type { RateReading } from "../github.js";
 import { MEMORY_FUTURE_MS, type MemoryRecord } from "../memory-watch.js";
+import { freePercent, gbText, underPercent, type DiskInput } from "../disk.js";
 import type { IssueRecord } from "../queue/issue-list.js";
 import type { Scheduler } from "../queue/scheduler.js";
 import { parseInterval } from "../queue/interval.js";
@@ -69,6 +71,8 @@ export interface DetectorInput {
   update?: { state: UpdateState; broken: boolean };
   /** The saved memory growth of the server (undefined: none, or the record cannot be read). */
   memory?: MemoryRecord;
+  /** The free space of the disk of the data folder, with sizes when it is low (undefined: not known, then nothing is judged). */
+  disk?: DiskInput;
   /** Observations of runs within the SLO windows (from run.json and evidence.jsonl only; never telemetry). */
   measures?: MeasuredRun[];
   /** The evidence files of the runs that ended within the SLO windows. */
@@ -93,6 +97,8 @@ export interface ErrorBudgetReading {
   /** When the answer was worked out (ISO). */
   at: string;
   low: LowTarget[];
+  /** Targets whose records could not be read in full: that such a target is not in `low` says nothing. */
+  unknown?: TargetId[];
 }
 
 /** A saved issue list of a repository that enabled issue watchers check (for `dead-chain`). */
@@ -442,6 +448,28 @@ const memoryGrowth: Detector = {
   },
 };
 
+/** The disk of the data folder is nearly full: the old workspaces are cleaned up (workspace-cleanup.ts), and new runs wait under a lower limit. */
+const diskLow: Detector = {
+  name: "disk-low",
+  repair: "auto",
+  description: "The disk of the data folder has little free space left. When it is full, runs fail and the Foundry cannot write its files.",
+  run({ disk, config }) {
+    if (!disk || !underPercent(disk, config.disk_low.percent)) return [];
+    const lines = [
+      ...(disk.runsBytes !== undefined ? [`runs/: ${gbText(disk.runsBytes)}`] : []),
+      ...(disk.biggest ?? []).map((b) => `${b.name.slice(0, 80)}: ${gbText(b.bytes)}`),
+    ];
+    return [{
+      detector: "disk-low",
+      fingerprint: "disk-low",
+      severity: "major",
+      summary: `Only ${freePercent(disk).toFixed(1)}% (${gbText(disk.freeBytes)}) of the disk of the data folder is free, under the limit of ${config.disk_low.percent}%.`,
+      evidence: { counts: { free_mb: Math.round(disk.freeBytes / 1048576), total_mb: Math.round(disk.totalBytes / 1048576), limit_percent: config.disk_low.percent }, lines },
+      about: "foundry",
+    }];
+  },
+};
+
 /** A GitHub CI workflow is red on main (see ci-watch.ts, which makes the bug story). */
 const ciMainRed: Detector = {
   name: "ci-main-red",
@@ -480,7 +508,7 @@ const botPrsOpen: Detector = {
   },
 };
 
-export const DETECTORS: Detector[] = [restartLoop, watcherError, githubLimit, watcherSilent, unexplainedFailure, selfUpdate, memoryGrowth, ciMainRed, botPrsOpen];
+export const DETECTORS: Detector[] = [restartLoop, watcherError, githubLimit, watcherSilent, unexplainedFailure, selfUpdate, memoryGrowth, diskLow, ciMainRed, botPrsOpen];
 
 /** Hides what an error message of a crashed detector may hold: folders and long numbers. */
 const safeMessage = (e: unknown) => cleanLine(String((e as Error)?.message ?? e)).slice(0, 200);

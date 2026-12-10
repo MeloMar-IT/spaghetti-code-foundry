@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { cleanLine } from "../errors.js";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../flow/load.js";
 import { appendCapped } from "./guard.js";
 import { countRepair, repairStateFile } from "./repair-state.js";
 import { isRepairClass, isRepairName, REPAIRS, type RepairClass, type RepairName } from "./repairs.js";
@@ -44,7 +44,7 @@ export interface RepairOptions {
 export const MAX_REPAIR_BYTES = 256 * 1024;
 const MAX_REMEMBERED = 500;
 
-export const repairFile = (): string => join(process.env.FACTORY_HOME ?? FACTORY_HOME, "monitor-repairs.jsonl");
+export const repairFile = (): string => join(process.env.FACTORY_HOME ?? factoryHome(), "monitor-repairs.jsonl");
 export const olderRepairFile = (file = repairFile()): string => join(dirname(file), "monitor-repairs.1.jsonl");
 
 /** A cache of what this process wrote, so a repeat check skips the file read. The files stay the record: see alreadyWritten. */

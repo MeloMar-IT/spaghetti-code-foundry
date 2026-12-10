@@ -5,7 +5,7 @@ import { validGithubName } from "../auth/repo-url.js";
 import { liveRedactor, redactText } from "../credentials/redact.js";
 import type { RunSummary } from "../engine/state.js";
 import { safeSentence } from "../failure.js";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../flow/load.js";
 import type { RestIssue } from "../github.js";
 import { inOrder } from "../queue/release-trigger.js";
 import { storeFor } from "../stories/store.js";
@@ -14,6 +14,7 @@ import { failure, ownerRepo } from "./detectors.js";
 import type { Finding } from "./findings.js";
 import type { IncidentSources } from "./incident-check.js";
 import { fileGaps } from "./gap-stories.js";
+import { markLost } from "../reliability/record.js";
 import { incidentsFile, readIncidents, saveIncidents, type Incident, type PostmortemRef } from "./incidents.js";
 import {
   buildPostmortem, isPostmortemFileName, POSTMORTEM_LABEL, postmortemDue, postmortemFileName, postmortemHash,
@@ -31,7 +32,7 @@ const MAX_PAGES = 64;
 const SEARCH_MARGIN_MS = 600_000;
 const CALL_TIMEOUT_MS = 20_000;
 
-export const postmortemsDir = (): string => join(process.env.FACTORY_HOME ?? FACTORY_HOME, "docs", "postmortems");
+export const postmortemsDir = (): string => join(process.env.FACTORY_HOME ?? factoryHome(), "docs", "postmortems");
 
 export interface PostmortemCheck {
   now: Date;
@@ -297,6 +298,7 @@ export async function checkPostmortems(o: PostmortemCheck): Promise<void> {
     await inOrder(`incidents:${file}`, async () => {
       const read = readIncidents(file);
       if (read.broken) return;
+      if (read.partial) markLost(file); // the records left out are lost at the next save
       const c: Context = { ...o, names, dir: o.sources.postmortemsDir ?? postmortemsDir(), save: () => saveIncidents(read.file, file) };
       await write(c, read.file.incidents);
       await publish(c, read.file.incidents);

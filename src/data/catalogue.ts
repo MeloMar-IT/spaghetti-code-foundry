@@ -86,6 +86,7 @@ const ACCOUNTS: CatalogueItem[] = [
   tree("essential", "delivery-keys", "keys that sign delivery contracts", SECRET),
   item("essential", "skill-lifecycle.jsonl", "quarantined and revoked skill versions (a security record, never cleaned up)"),
   item("state", "ai-token.json", "notes about the AI token", VERSIONED),
+  item("state", "sonar-token.json", "notes about the SonarQube token (when it was set)", VERSIONED),
   item("machine", "cli-session.json", "the command line's sign-in", { ...SECRET, scope: "user" }),
   item("machine", "codex-logins/*.json", "Codex sign-ins of this computer", { ...PERSONAL, ...VERSIONED }),
   item("lock", "codex-logins/write-back.lock", "lock for writing a Codex sign-in back"),
@@ -195,6 +196,7 @@ const HISTORY: CatalogueItem[] = [
 ];
 
 const JOBS: CatalogueItem[] = [
+  item("state", "*.lost", "empty marks that history of a record was lost, for the reliability targets"),
   item("state", "monitor-findings.json.broken", "a findings file that could not be read"),
   item("state", "monitor-incidents.json.broken", "an incident file that could not be read"),
   item("state", "monitor-guard.json","the monitor's switch and circuit breaker", PERSONAL),

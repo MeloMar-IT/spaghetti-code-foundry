@@ -11,7 +11,7 @@ import { evalLive, homeInputs, suiteInputs, type EvalInputs } from "./eval-input
 import { FakeSecretSchema, registerFakeSecrets } from "./eval-secrets.js";
 import { ControlsExpectSchema, evaluateControls, readControlsInput, type ControlsResult } from "./eval-controls.js";
 import type { RunSummary } from "./engine/state.js";
-import { FACTORY_HOME, loadFlow, parseFlow } from "./flow/load.js";
+import { factoryHome, loadFlow, parseFlow } from "./flow/load.js";
 import type { Flow } from "./flow/schema.js";
 import { Scheduler } from "./queue/scheduler.js";
 import { evaluateSkillRun, SkillExpectSchema, type SkillEvalResult } from "./skills/eval.js";
@@ -124,7 +124,7 @@ export interface EvalReport {
 /** The account a `user_run` case starts its runs as: it has no user record, so it counts as a plain user. */
 export const EVAL_USER = "safety-evaluation";
 
-export const evalsDir = () => join(process.env.FACTORY_HOME ?? FACTORY_HOME, "evals");
+export const evalsDir = () => join(process.env.FACTORY_HOME ?? factoryHome(), "evals");
 
 export function loadSuite(path: string): Suite {
   const res = SuiteSchema.safeParse(parse(readFileSync(path, "utf8")));

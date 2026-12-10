@@ -144,7 +144,7 @@ export function isCovered(key: string): boolean {
   // No generated control can edit these safely: src/settings/exceptions.ts says why.
   if (key === "help.disabled_accounts" || key === "help.pilot_accounts" || key === "help.sensitive_patterns" || key === "governance.owner" || key === "metrics_sharing.endpoint" || key === "metrics_sharing.timeout_ms" || key.startsWith("skills.releases.auto_key.")) return false;
   if (["ui.redesign", "runs_archive_days", "default_model", "router.fallback", "router.fallback_on", "isolate_agents", "cost_limits", "daily_budget_usd", "simple_project_daily_budget_usd", "concurrency", "bug_slots_percent", "protected_branches", "hotfix_to_main", "secret_scan", "delivery.signing_key_path", "delivery.required_checks", "delivery.artifacts", "delivery.provenance", "policy.enforce", "promotion.enforce"].includes(key)) return true;
-  return ["limits.", "monitor.", "step_env.", "skills.", "sandbox.", "server.", "audit.", "notify.", "bot.", "github_app.", "self_update.", "failure_summary.", "help.", "governor.", "governance.", "auto_retry.", "restarts.", "contracts.", "simple.", "metrics_sharing.", "watchdog.", "reliability.", "backup."].some((p) => key.startsWith(p));
+  return ["limits.", "monitor.", "step_env.", "skills.", "sandbox.", "server.", "audit.", "notify.", "bot.", "github_app.", "self_update.", "failure_summary.", "help.", "governor.", "governance.", "auto_retry.", "restarts.", "contracts.", "simple.", "metrics_sharing.", "watchdog.", "reliability.", "backup.", "sonar."].some((p) => key.startsWith(p));
 }
 
 type Text = { label: string; help: string; effect: SettingEffect; control?: string };
@@ -165,6 +165,9 @@ export const SETTING_TEXTS: Record<string, Text> = {
   runs_archive_days: A("Move old runs to the archive after (days)", "Housekeeping moves runs that ended this many days ago (failed and stopped ones after at least 90) to runs-archive once a night; they still open by their address but are in no list.", "now"),
   "backup.folder": G("Backup folder", "The full path of an existing folder outside the data folder for scheduled backups of what is chosen under Move or back up; empty means no backups."),
   "backup.every_hours": G("Back up every (hours)", "How often a backup is made (24 is daily); a failed backup is tried again after an hour."),
+  "sonar.url": G("SonarQube server", "The address of the SonarQube server, for example https://sonar.example.org; plain http only for this computer (localhost, 127.0.0.1 or [::1]); empty means not set, and nothing scans yet."),
+  "sonar.scanner": G("How the scanner starts", "docker runs the scanner image; local runs sonar-scanner from PATH."),
+  "sonar.scanner_image": G("Scanner image", "The Docker image of the scanner when it starts with docker, for example sonarsource/sonar-scanner-cli:11 or an @sha256: reference."),
   "backup.keep": G("Backups to keep", "How many of the newest backups stay; older ones that this Foundry made are deleted, and other files in the folder are never touched."),
   "backup.passphrase_file": G("Backup passphrase file", "The full path of a file only you can read with a passphrase on its first line, to encrypt the backups and take the secrets along; empty leaves the secrets out."),
   "reliability.stories_unaided": G("Target: stories done without help", "The share of stories (0 to 1) that should reach done with no failed run, resume or approval by a person; what it leaves is the error budget."),
@@ -233,6 +236,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "monitor.same_step_failing.issues": M("Same step failing: issues", "The same step of the same flow ending a run as failed for this many different issues is reported."),
   "monitor.same_step_failing.within_hours": M("Same step failing window (hours)", "The time in which the failures of the same step are counted."),
   "monitor.label_mismatch.checks": M("Label mismatch (checks)", "An issue label that did not match its newest run for more than this many checks is reported."),
+  "monitor.disk_low.percent": M("Disk nearly full (percent free)", "A problem is reported when less than this share of the disk of the data folder is free; 0 turns it off."),
   "monitor.orphan_lock.minutes": M("Orphan lock (minutes)", "A lock held by a run that is not running for longer than this is reported."),
   "monitor.queue_stalled.minutes": M("Queue stalled (minutes)", "Queued jobs with free slots and nothing started for this long are reported."),
   "monitor.monitor_blind.minutes": M("Blind monitor (minutes)", "A measure that should move (runs started, watcher checks, log lines) that stands still this long, with no detector reporting it, is reported."),
@@ -249,7 +253,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "monitor.step_latency_p95.minutes": M("Step latency p95 (minutes)", "A report is made when the p95 of a step's durations is above this many minutes."),
   "monitor.step_latency_p95.min_visits": M("Step latency: least visits", "The fewest visits of a step needed before its p95 is judged."),
   "monitor.step_latency_p95.within_hours": M("Step latency window (hours)", "The time in which step visits are counted."),
-  "monitor.repeated_tool_denial.times": M("Repeated tool denial: times", "A report is made when the same tool was refused this many times in one repository."),
+  "monitor.repeated_tool_denial.times": M("Repeated tool denial: times", "A report is made when the same tool was refused this many times in one repository, in at least 2 runs (with 1, a single refusal is reported); a refused shell command counts only in a step that failed or whose outcome is unknown, and git push and Keychain reads and deletes never count."),
   "monitor.repeated_tool_denial.within_hours": M("Repeated tool denial window (hours)", "The time in which refused tool calls are counted."),
   "monitor.abnormal_output.factor": M("Abnormal output: factor", "A step whose output is more than this many times the median of its flow and step counts as abnormal."),
   "monitor.abnormal_output.min_tokens": M("Abnormal output: least tokens", "Output below this many tokens is never reported as abnormal."),
@@ -311,6 +315,8 @@ export const SETTING_TEXTS: Record<string, Text> = {
   cost_limits: A("Enforce cost limits", "Stop runs at the run, step and daily budgets; off still records costs but never stops a run because of money.", "new-runs"),
   daily_budget_usd: A("Daily budget ($)", "When today's spending reaches this, runs pause and resume the next day.", "new-runs"),
   "limits.issue_cost_usd": N("Spending limit per issue ($)", "The most one issue may cost, with its split parts and retries, after which the run stops and waits for a person; empty means no limit."),
+  "limits.workspace_keep_days": G("Keep a run's workspace (days)", "A run that ended keeps its workspace folder this many days, then the folder is removed to free disk space; the record, logs and evidence stay, and a resume clones again; 0 never removes it."),
+  "limits.min_free_gb": G("Least free disk space (GB)", "No new run starts while less than this much disk space is free on the disk of the data folder; runs that work go on; 0 turns the check off."),
   "limits.monthly_budget_usd": G("Monthly budget ($)", "When this month's spending (UTC) of all runs reaches this, new runs wait until next month; empty means no limit."),
   simple_project_daily_budget_usd: A("Daily cap per Simple project ($)", "A project whose owner uses the Simple view pauses for the day when its runs of today reach this; empty means no default cap.", "now"),
   concurrency: A("Runs at the same time", "The most runs that work at the same time, over all repositories.", "now"),
@@ -372,7 +378,7 @@ export const ITEM_SETTINGS: Record<string, ItemSettingText> = {
       ...on("watcher-form.js", ["id", "enabled", "source", "flow", "github_repo", "label", "every", "max_per_tick", "vars", "task", "branch", "exclude_labels", "at", "timezone", "owner", "release_build"]),
       ...on("watcher-options.js", [
         "priority_labels", "status_labels.working", "status_labels.done", "status_labels.needs_info", "status_labels.waiting", "status_labels.failed", "status_labels.queued",
-        "wait_for_dependencies", "dependency_done_labels", "precheck_flow", "auto_defaults", "remove_on_done", "comment_on_failure", "status_comment",
+        "wait_for_dependencies", "dependency_done_labels", "precheck_flow", "auto_defaults", "remove_on_done", "comment_on_failure", "restart_on_environment_failure", "status_comment",
         "pause_while_pr_open", "one_at_a_time", "reference_repos", "reference_private_ok",
       ]),
     },

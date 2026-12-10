@@ -1,19 +1,19 @@
 // The incident check of the monitor: reads the sources, records what incidents.ts detects. Also `scf incidents list`.
 import { validGithubName } from "../auth/repo-url.js";
-import { countedRuns, type CiRed, type CiRun } from "../ci-watch.js";
+import { ciReds, ciWatchFile, countedRuns, readCi, type CiRed, type CiRun } from "../ci-watch.js";
 import { redactText } from "../credentials/redact.js";
 import type { RunBrief, RunSummary } from "../engine/state.js";
 import { safeSentence } from "../failure.js";
 import { gh } from "../github.js";
 import { inOrder } from "../queue/release-trigger.js";
-import type { LiveRed } from "../red-base.js";
+import { liveReds, redBranchOf, redFile, type LiveRed } from "../red-base.js";
 import type { UpdateState } from "../self-update-state.js";
 import type { CleanDeps, Names } from "./clean.js";
 import { failure } from "./detectors.js";
 import type { Finding } from "./findings.js";
 import type { GapPolicy } from "./gap-stories.js";
 import { detectIncidents, incidentLines, incidentsFile, loadIncidents, MAX_SUCCESSES, mergeIncidents, readIncidents, saveIncidents, type Incident, type IncidentFile, type IncidentInput, type WorkflowProgress } from "./incidents.js";
-import { FACTORY_HOME } from "../home.js";
+import { factoryHome } from "../home.js";
 import { repairsSince } from "./repair-log.js";
 import { budgetFile, readBudgetFile } from "../reliability/budget-record.js";
 import { backupStateFile, drillState } from "../data/backup-state.js";
@@ -71,6 +71,22 @@ export interface IncidentSources {
   ghTimeoutMs?: number;
   /** Told of the incidents recorded by this check, once each (urgent alerts, #1035). Never allowed to stop the check. */
   fresh?: (incidents: Incident[]) => void;
+}
+
+/**
+ * The red-branch sources of the monitor, read from the files next to `runsDir`; only repositories in `watched()` (lower case).
+ * The watchers and the chain tests use this one function. A file that cannot be read throws: the source is "not known".
+ */
+export function redBranchSources(runsDir: string, watched: () => ReadonlySet<string>): Pick<IncidentSources, "baseReds" | "ciReds" | "developBranch"> {
+  const keep = <T extends { repo: string }>(list: T[]): T[] => {
+    const names = watched();
+    return list.filter((r) => names.has(r.repo.toLowerCase()));
+  };
+  return {
+    baseReds: () => keep(liveReds(redFile(runsDir))),
+    ciReds: () => keep(ciReds(ciWatchFile(runsDir))),
+    developBranch: (repo) => readCi(ciWatchFile(runsDir), repo)?.develop ?? redBranchOf(redFile(runsDir), repo),
+  };
 }
 
 export interface IncidentCheck {
@@ -177,8 +193,8 @@ async function check(o: IncidentCheck, counted: { calls: number }): Promise<void
     baseReds: attempt(s.baseReds), ciReds: attempt(s.ciReds), developBranch: s.developBranch,
     repairs: repairsSince(0, { file: s.repairsFile }),
     release: read?.release,
-    budgets: budgetsSpent(s.budgetFile ?? budgetFile(process.env.FACTORY_HOME ?? FACTORY_HOME)),
-    drill: drillState(s.backupFile ?? backupStateFile(process.env.FACTORY_HOME ?? FACTORY_HOME)),
+    budgets: budgetsSpent(s.budgetFile ?? budgetFile(process.env.FACTORY_HOME ?? factoryHome())),
+    drill: drillState(s.backupFile ?? backupStateFile(process.env.FACTORY_HOME ?? factoryHome())),
   });
   const merged = mergeIncidents(cur.incidents, results, o.now, cur.droppedBefore);
   const release = read?.progress ?? cur.release;
