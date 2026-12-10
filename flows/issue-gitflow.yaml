@@ -329,6 +329,8 @@ steps:
     run: |-
       loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes; [ -n "$FACTORY_LOCAL_REPO_DIR" ] || { echo "the folder of this local project is not known to the Foundry"; exit 1; } ;; esac
       mir=no; off=no
+      # A clone from the mirror that was cut off is removed first, so that .git is never one that still points at the mirror.
+      if [ -n "$FACTORY_MIRROR_ID" ]; then node "$FACTORY_TOOLS/repo-mirror" recover . || { echo "could not clean up a clone that was cut off"; exit 1; }; fi
       if [ -d .git ]; then git reset -q --hard && git clean -qfd; "$FACTORY_TOOLS/git-retry" git fetch -q origin || { echo "could not fetch origin"; exit 1; }; elif [ -n "$FACTORY_LOCAL_REPO_DIR" ]; then git clone -q -- "$FACTORY_LOCAL_REPO_DIR" .; else m=3; if [ -n "$FACTORY_MIRROR_ID" ]; then node "$FACTORY_TOOLS/repo-mirror" clone .; m=$?; fi; if [ "$m" -eq 0 ]; then mir=yes; elif [ "$m" -eq 10 ]; then mir=yes; off=yes; elif [ -n "$FACTORY_REPO_URL" ]; then "$FACTORY_TOOLS/git-retry" git clone -q -- "$FACTORY_REPO_URL" .; else "$FACTORY_TOOLS/git-retry" gh repo clone "$FACTORY_VAR_GITHUB_REPO" . -- -q; fi; fi
       # After a clone from the mirror the refs of origin are as fresh as the mirror: no second download. Offline (off=yes) there is no GitHub to ask.
       has_remote() { if [ "$mir" = yes ]; then git rev-parse -q --verify "refs/remotes/origin/$1" >/dev/null 2>&1; else git ls-remote --exit-code --heads origin "$1" >/dev/null 2>&1; fi; }
