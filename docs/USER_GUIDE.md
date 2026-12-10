@@ -9746,6 +9746,11 @@ features do not pile on top of an unstable base. This applies to each repository
 - **Which repository.** Stories, red branches and faults count for the repository they belong to. What belongs to the Foundry
   itself counts only for the Foundry's own repository: updates, the health route, and an incident or fault that names no
   repository. Another repository is never held back for a slow update.
+- **Early warning.** When a target has used 75% of its budget, the monitor's `error-budget-low` detector shows it on the
+  Problems page, before reliability work goes first. Records that cannot be read never end such a finding: when a record
+  of a target is damaged or not readable, lost history in the last 7 days (a damaged file that was replaced; the data
+  folder then has an empty `<name>.lost` or a `<name>.broken` file beside it), or a finished run has no readable evidence,
+  that target keeps its open finding. The other targets are judged as usual.
 - **What goes first.** The queue builds the *reliability work* of that repository before feature stories: a story with a
   priority label (`bug` by default, see "Bug stories go first"), a story with the label `reliability`, and a story of a
   reliability epic. A reliability epic is an epic whose title says "reliability" (or that has the label `reliability`); a story
@@ -11288,6 +11293,7 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `step-latency-p95` | fixes alone | the p95 of a step's durations is above the limit (minor) |
 | `repeated-tool-denial` | asks you first | the same tool was refused again and again (refused `Bash` commands do not count, see the notes under the detector table in [The monitor](#the-monitor-the-foundry-checks-itself)); the fix is a change to `allowed_tools`, or allowing only the one command (minor) |
 | `abnormal-output` | fixes alone | a step wrote far more output than is usual for that step (minor) |
+| `error-budget-low` | fixes alone | a reliability target of a watched repository used at least 75% of its 7-day error budget (minor), or all of it (major); it names the target, its bad events and what is allowed. The finding ends only when the target was read again, in full, and is below 75% (see "The error budget changes what is built first") |
 | `self-update` | asks you first | an update failed; the checkout may need repairing by hand (major or critical). After the third failed try of one commit, when the last try failed in the tests, the self-update files its own bug story for that commit, naming the failing tests. The monitor's finding asks you first: while it has no story, **Approve** in Your turn makes it |
 | `memory-growth` | fixes alone | the server's memory stayed above `server.memory_limit_mb`; it restarts at the next safe moment (major) |
 | `disk-low` | fixes alone | less than `monitor.disk_low.percent` (10) of the disk of the data folder is free; the finding names the free space, the size of `runs/` and the biggest folders. The server removes old workspaces by itself (see Housekeeping) (major) |

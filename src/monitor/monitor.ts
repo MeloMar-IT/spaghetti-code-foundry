@@ -30,6 +30,7 @@ import { bugStoryFixFailed, recordRepair, repairsSince } from "./repair-log.js";
 import { openRepairSubjects, pruneRepairSubjects, reconcileRepairs, readRepairSubjects, REPAIR_FAILED, repairedSubjects, repairStateFile } from "./repair-state.js";
 import type { Reporter, StoryNowResult } from "./report.js";
 import { withStory } from "./state.js";
+import { errorBudgetResolved, keptSeverity } from "./slo-detectors.js";
 import { SloInputCache, sloLookbackHours } from "./slo-input.js";
 import { markerHash } from "./story.js";
 import { adoptUpdateStories } from "./update-story.js";
@@ -64,6 +65,10 @@ export interface MonitorDeps {
   /** Open bot pull requests to ask about, and the fingerprints that are known to be over (see bot-prs.ts). */
   botPrs?: () => DetectorInput["botPrs"];
   botPrsResolved?: () => string[];
+  /** The newest error-budget answers of the watched repositories (#1274). */
+  errorBudgets?: () => DetectorInput["errorBudgets"] | Promise<DetectorInput["errorBudgets"]>;
+  /** The repositories whose budget is watched, in lower case; without it, those of the enabled issue watchers of `watchers`. */
+  budgetRepos?: () => ReadonlySet<string>;
   /** For tests. */
   file?: string;
   detectors?: DetectorLike[];
@@ -385,6 +390,7 @@ export class Monitor {
       ciWatch: this.d.ciWatch?.(),
       baseReds: this.readReds("red base branch state", this.d.incidents?.baseReds), ciReds: this.readReds("GitHub CI state", this.d.incidents?.ciReds),
       botPrs: this.d.botPrs?.(),
+      errorBudgets: await Promise.resolve(this.d.errorBudgets?.()).catch(() => undefined), // no answer: nothing is judged, and nothing is closed
     };
     // The monitor checks itself (blind.ts): a measure that stands still while no detector speaks is a finding of its own.
     const detectors = this.d.detectors ?? ALL_DETECTORS;
@@ -400,10 +406,11 @@ export class Monitor {
       ...[...freedNow.keys()].map((r) => `orphan-lock|area|${r}`),
       ...repairedSubjects(repairs).map((s) => `${REPAIR_FAILED}|${s}`),
       ...(this.d.botPrsResolved?.() ?? []),
+      ...errorBudgetResolved(stored.findings, input.errorBudgets, this.d.budgetRepos?.() ?? new Set(seen.watchers.filter((w) => w.cfg.enabled && w.cfg.source === "issues").map((w) => w.cfg.github_repo.toLowerCase())), start),
     ]);
     const unsure = this.d.incidents?.redUnsure;
     const reds = { baseReds: input.baseReds, ciReds: input.ciReds, ...(unsure ? { unsure: (...a: Parameters<RedUnsure>) => unsure(...a, start) } : {}) };
-    const merged = mergeKeepingUnknown(stored.findings, found, reds, start, resolved);
+    const merged = mergeKeepingUnknown(stored.findings, keptSeverity(found, stored.findings, input.errorBudgets), reds, start, resolved);
     let findings = merged.findings;
     // Only findings that appear now can lower a level; a broken file makes every finding look new, so nothing is marked then.
     const autoDemote = this.autoDemoteOn();

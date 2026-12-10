@@ -27,8 +27,16 @@ export interface ReliabilityAnswer {
   budgets: { repo: string; spent: boolean; since?: string; targets: string[]; override?: { until: string; by: string; at: string } }[];
 }
 
+/** The input, and what could not be read of it. */
+export type ReadInput = ReliabilityInput & {
+  /** The repository of each run that could not be loaded. */
+  unloaded: (string | undefined)[];
+  /** The incident file could not be read at all. */
+  unreadable: boolean;
+};
+
 /** The records the targets are worked out from, as of `now`. Never throws for one unreadable record: that record counts as empty. */
-export async function reliabilityInputFor(ctx: ApiContext, now: Date): Promise<ReliabilityInput> {
+export async function reliabilityInputFor(ctx: ApiContext, now: Date): Promise<ReadInput> {
   const dir = process.env.FACTORY_HOME ?? factoryHome();
   const days = Math.max(...WINDOW_DAYS);
   const from = new Date(now.getTime() - days * DAY_MS);
@@ -36,11 +44,18 @@ export async function reliabilityInputFor(ctx: ApiContext, now: Date): Promise<R
   await ctx.scheduler.whenIndexReady();
   const visible = visibleBriefs(await ctx.scheduler.briefsAsync(), {});
   const briefs = narrowBriefs(visible, {}, window);
-  const { runs, facts } = await loadWithFacts(briefs, window, { load: async (b) => slimRow(ctx.scheduler, b.dirName, undefined), cache: factsCacheOf(ctx) });
+  const { runs, facts, failed } = await loadWithFacts(briefs, window, { load: async (b) => slimRow(ctx.scheduler, b.dirName, undefined), cache: factsCacheOf(ctx) });
+  let incidents: ReliabilityInput["incidents"] = [];
+  let unreadable = false;
+  try {
+    incidents = readIncidents().file.incidents;
+  } catch {
+    unreadable = true;
+  }
   return {
-    now, runs, facts,
+    now, runs, facts, unloaded: failed.map((b) => b.githubRepo), unreadable,
     releases: readReleases(releasesFile(dir)).releases,
-    incidents: readIncidents().file.incidents,
+    incidents,
     findings: readFindings().findings,
     up: readUpFile(dir),
   };

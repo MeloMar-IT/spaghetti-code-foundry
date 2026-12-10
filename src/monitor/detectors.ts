@@ -1,6 +1,8 @@
 import type { BotPrsAsk } from "../bot-prs.js";
 import type { CiMainRed, CiRed } from "../ci-watch.js";
 import type { LiveRed } from "../red-base.js";
+import type { LowTarget } from "../reliability/budget.js";
+import type { TargetId } from "../reliability/targets.js";
 import type { MonitorConfig, WatcherConfig } from "../config.js";
 import type { DurationHistory } from "../estimate.js";
 import type { RunLeftovers, RunSummary } from "../engine/state.js";
@@ -88,6 +90,18 @@ export interface DetectorInput {
   baseReds?: LiveRed[]; ciReds?: CiRed[];
   /** Repositories set to Ask that have open pull requests of dependency-update bots (see bot-prs.ts). */
   botPrs?: BotPrsAsk[];
+  /** The newest error-budget answers of the watched repositories; undefined: not known (then nothing is judged). */
+  errorBudgets?: ErrorBudgetReading[];
+}
+
+/** The newest error-budget answer of a watched repository (#1274). */
+export interface ErrorBudgetReading {
+  repo: string;
+  /** When the answer was worked out (ISO). */
+  at: string;
+  low: LowTarget[];
+  /** Targets whose records could not be read in full: that such a target is not in `low` says nothing. */
+  unknown?: TargetId[];
 }
 
 /** A saved issue list of a repository that enabled issue watchers check (for `dead-chain`). */

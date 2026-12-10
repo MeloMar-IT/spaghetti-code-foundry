@@ -196,6 +196,7 @@ const HISTORY: CatalogueItem[] = [
 ];
 
 const JOBS: CatalogueItem[] = [
+  item("state", "*.lost", "empty marks that history of a record was lost, for the reliability targets"),
   item("state", "monitor-findings.json.broken", "a findings file that could not be read"),
   item("state", "monitor-incidents.json.broken", "an incident file that could not be read"),
   item("state", "monitor-guard.json","the monitor's switch and circuit breaker", PERSONAL),
