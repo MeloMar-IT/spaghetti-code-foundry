@@ -4,29 +4,37 @@ import { join, resolve } from "node:path";
 import { makeRedactor, redactStream } from "./credentials/redact.js";
 import { checkSonar } from "./sonar-check.js";
 import {
+  ALL_MAX,
   analysisSettled,
+  findingsFileContent,
   NOT_SCANNED_CHANGED,
   NOT_SCANNED_CHECKOUT,
   NOT_SCANNED_PARTIAL,
   NOT_SCANNED_UNFINISHED,
   parseReportTask,
+  readAllSonarFindings,
   readSonarFindings,
   renderNotScanned,
   renderSonarReport,
   scannerUrl,
   waitForAnalysis,
+  type AllFindingsResult,
   type CallOptions,
+  type SonarListedFinding,
+  type SonarSeverity,
 } from "./sonar-scan.js";
 
 /**
  * The scan of develop (#1224), as the step `sonar_scan` of release-daily runs it. It never throws and never holds the release:
  * whatever goes wrong, `sonar.md` says the code was not scanned, with a fixed reason. The token is only in the child's environment
  * and in memory; scanner output goes through a redactor before it reaches the log. Output lines hold numbers and fixed text only.
+ * After a finished scan it also writes the full list of open findings (#1402); a problem there never changes `sonar.md`.
  */
 export const SCAN_LIMIT_MS = 30 * 60_000;
 export const WAIT_LIMIT_MS = 10 * 60_000;
 export const POLL_MS = 3000;
 const KILL_GRACE_MS = 5000;
+export const FINDINGS_FILE = "sonar-findings.json";
 
 export interface ScanInput {
   /** The run folder: `sonar.md` and `sonar-scan.log` go here. */
@@ -185,6 +193,55 @@ export function testedCheckout(dir: string, sha: string | undefined, headOf: (di
   return sha !== undefined && /^[0-9a-f]{40}$/.test(sha) && headOf(dir) === sha ? dir : undefined;
 }
 
+/** What the list step needs: the reads (asked once each), the settled check, the cancel signal and the file's content. */
+export interface FindingsListSource {
+  read: () => Promise<AllFindingsResult>;
+  settled: () => Promise<boolean>;
+  signal?: AbortSignal;
+  content: (findings: SonarListedFinding[]) => string;
+}
+
+/**
+ * Writes the list of open findings whole or not at all, and returns one output line. Nothing is written unless the read is
+ * complete, the analysis is still settled and the scan was not cancelled. It never throws: the report is already written,
+ * and nothing here may change it.
+ */
+export async function publishFindingsList(file: string, src: FindingsListSource): Promise<string> {
+  const none = (why: string) => `sonar: no findings list — ${why}`;
+  const cancelled = "the scan was cancelled";
+  try {
+    const read = await src.read();
+    if (src.signal?.aborted) return none(cancelled);
+    if (!read.ok) return none(read.why === "too-many" ? `more than ${ALL_MAX} open findings` : "could not be read in full");
+    const settled = await src.settled();
+    if (src.signal?.aborted) return none(cancelled);
+    if (!settled) return none("the analysis changed");
+    writeAtomic(file, src.content(read.findings));
+    const of = (s: SonarSeverity) => `${s} ${read.findings.filter((f) => f.severity === s).length}`;
+    return `sonar: findings list — ${read.findings.length} open findings (${of("Blocker")}, ${of("High")}, ${of("Medium")}, ${of("Low")})`;
+  } catch {
+    for (const left of [`${file}.tmp`, file]) {
+      try {
+        rmSync(left, { force: true });
+      } catch {
+        // it cannot be removed (such as a folder in its place); the line below says that there is no list
+      }
+    }
+    return none("it could not be written");
+  }
+}
+
+/** The list of the finished analysis `task`, read and written through `publishFindingsList`. */
+function writeFindingsList(i: ScanInput, task: string): Promise<string> {
+  const call: CallOptions = { ...i.call, ...(i.signal ? { signal: i.signal } : {}) };
+  return publishFindingsList(join(i.runDir, FINDINGS_FILE), {
+    read: () => readAllSonarFindings(i.url, i.token, i.projectKey, call),
+    settled: () => analysisSettled(i.url, i.token, i.projectKey, task, call),
+    signal: i.signal,
+    content: (findings) => findingsFileContent(findings, i.projectKey, i.branch, task, { token: i.token, url: i.url }),
+  });
+}
+
 /** Runs the whole step. Returns the lines for the step output. */
 export async function runSonarScan(i: ScanInput): Promise<string[]> {
   const report = join(i.runDir, "sonar.md");
@@ -192,8 +249,14 @@ export async function runSonarScan(i: ScanInput): Promise<string[]> {
   const work = i.projectDir ? join(i.projectDir, ".scannerwork") : undefined;
   const lines: string[] = [];
   const log = (s: string) => lines.push(s);
+  // a list of an earlier attempt must never be read
+  try {
+    rmSync(join(i.runDir, FINDINGS_FILE), { force: true });
+  } catch {
+    log("sonar: could not remove the old findings list");
+  }
   if (i.state !== "on" && i.state !== "fail") {
-    return [`sonar: off — ${fixedNote(i.note)}; the release runs as before`];
+    return [...lines, `sonar: off — ${fixedNote(i.note)}; the release runs as before`];
   }
   const finish = (reason: string): string[] => {
     try {
@@ -238,6 +301,7 @@ export async function runSonarScan(i: ScanInput): Promise<string[]> {
     if (!read.ok) return finish(NOT_SCANNED_PARTIAL);
     if (!(await analysisSettled(i.url, i.token, i.projectKey, task, i.call))) return finish(NOT_SCANNED_CHANGED);
     writeAtomic(report, renderSonarReport(read.findings, i.projectKey, i.branch, makeRedactor([i.token])));
+    log(await writeFindingsList(i, task));
     const c = read.findings.counts;
     return [...lines, `sonar: scanned — ${read.findings.total} open findings (Blocker ${c.Blocker}, High ${c.High}, Medium ${c.Medium}, Low ${c.Low}, Info ${c.Info})`];
   } catch {
