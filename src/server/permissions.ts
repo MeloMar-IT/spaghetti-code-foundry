@@ -236,6 +236,7 @@ export const RULES: Rule[] = [
   r("GET", "admin/sonar", "no", "the SonarQube address, scanner and scanner image, and whether a token is stored and when it was set; never the token"),
   r("PUT", "admin/sonar/token", "no", "store or replace the Foundry-wide SonarQube token in the Keychain (`{ token }`); never shown again; audited"),
   r("DELETE", "admin/sonar/token", "no", "remove the SonarQube token from the Keychain; audited"),
+  r("POST", "admin/sonar/check", "no", "check the saved SonarQube address and the stored token without a scan: `{ state, message, version?, missing? }` (`reachable`, `wrong-token`, `missing-rights` or `unreachable`); 400 when no address is set; never the token"),
   r("POST", "admin/data/import-confirm", "no", "confirm an import: the watchers, schedules and queued runs start; 409 when nothing waits or a required item of the redo list is missing (override: true starts anyway); audited"),
   r("GET", "admin/data/export-hold", "no", "the export hold that drains the Foundry for `scf data export --out`, or null; run ids only"),
   r("POST", "admin/data/export-hold", "no", "start an export hold (`{ waitMinutes }`, 0 to 1440) or renew it (`{ id }`): no new run starts, and runs still active after the wait are stopped and resumed later; ends by itself after 10 minutes without renewal; 409 while a restart or a held start waits or another export holds; audited"),

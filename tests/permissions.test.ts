@@ -363,6 +363,7 @@ const EXAMPLES: Record<string, Example> = {
   "GET admin/sonar": no("admin/sonar", 200),
   "PUT admin/sonar/token": no("admin/sonar/token", 400, { token: "" }),
   "DELETE admin/sonar/token": no("admin/sonar/token", 200),
+  "POST admin/sonar/check": no("admin/sonar/check", 400),
   "GET admin/data/export-hold": no("admin/data/export-hold", 200),
   "POST admin/data/export-hold": no("admin/data/export-hold", 400, { waitMinutes: -1 }),
   "POST admin/data/export-release": no("admin/data/export-release", 400, {}),
