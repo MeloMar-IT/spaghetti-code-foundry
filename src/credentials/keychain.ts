@@ -2,6 +2,7 @@ import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from "node:child_p
 import { appendFileSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, relative, resolve, sep } from "node:path";
+import { hasPart } from "../platform/setup.js";
 
 export const KEYCHAIN_SERVICE = "claude-factory-credential-key";
 const TIMEOUT_MS = 10_000;
@@ -79,7 +80,7 @@ function refuse(op: string, message: string): never {
 /** `SCF_SECURITY_BIN` replaces the macOS tool (for tests). Without it only macOS is supported. */
 function securityBin(op: string): string {
   const set = process.env.SCF_SECURITY_BIN;
-  if (!set && process.platform !== "darwin") throw new KeyError("unsupported", "stored credentials need the macOS Keychain; other systems are not supported yet");
+  if (!set && !hasPart(process.platform, "secrets")) throw new KeyError("unsupported", "stored credentials need the macOS Keychain; other systems are not supported yet");
   const bin = set || REAL_TOOL;
   const refusal = realKeychainRefusal(bin);
   if (refusal) refuse(op, refusal);

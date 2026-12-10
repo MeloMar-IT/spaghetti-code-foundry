@@ -2,6 +2,7 @@ import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { factoryHome } from "../flow/load.js";
+import { hasPart, requirePart } from "../platform/setup.js";
 import { macHost, type ServiceHost } from "../service.js";
 
 /** A helper process of the Foundry that launchd starts by itself: every so many seconds, or once a day at a time. */
@@ -83,7 +84,7 @@ export function loadAgent(host: ServiceHost, label: string, path: string, pause:
 }
 
 export function installJob(job: Job, cliPath: string, host: ServiceHost = macHost(), pause?: (ms: number) => void): string {
-  if (host.platform !== "darwin") throw new Error(`scf ${job.name} install supports macOS (launchd) only; elsewhere run \`scf ${job.name} run\` from cron`);
+  requirePart(host.platform, "schedules", `scf ${job.name} install supports macOS (launchd) only; elsewhere run \`scf ${job.name} run\` from cron`);
   mkdirSync(host.agentsDir, { recursive: true });
   mkdirSync(jobDir(job.name), { recursive: true });
   const path = plistPath(host, job.name);
@@ -108,7 +109,7 @@ export function uninstallJob(name: string, host: ServiceHost = macHost()): strin
  */
 export function jobState(name: string, host: ServiceHost = macHost()): "loaded" | "not loaded" | "not installed" {
   const file = existsSync(plistPath(host, name));
-  if (host.platform === "darwin") {
+  if (hasPart(host.platform, "schedules")) {
     try {
       host.launchctl(["print", `${host.domain}/${labelOf(name)}`]);
       return "loaded";

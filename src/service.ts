@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { homedir } from "node:os";
 import { join, sep } from "node:path";
 import { factoryHome } from "./flow/load.js";
+import { requirePart } from "./platform/setup.js";
 
 /** macOS login agent that keeps `scf serve` (UI + watchers + queue) running. */
 export const SERVICE_LABEL = "com.spaghetti-code-foundry.server";
@@ -63,7 +64,7 @@ ${args.map((a) => `    <string>${esc(a)}</string>`).join("\n")}
 }
 
 function requireMac(host: ServiceHost) {
-  if (host.platform !== "darwin") throw new Error("the service command supports macOS (launchd) only; on Linux run `scf serve` under systemd");
+  requirePart(host.platform, "services", "the service command supports macOS (launchd) only; on Linux run `scf serve` under systemd");
 }
 
 const plistPath = (host: ServiceHost, label: string) => join(host.agentsDir, `${label}.plist`);

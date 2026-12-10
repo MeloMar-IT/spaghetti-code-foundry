@@ -7,6 +7,7 @@ import type { UserIo } from "../auth/cli.js";
 import { installAnalyst } from "../analyst/cli.js";
 import { JOBS } from "../ops/cli.js";
 import { installJob } from "../ops/schedule.js";
+import { hasPart } from "../platform/setup.js";
 import { installService } from "../service.js";
 import { agentLoaded, agentName, cliSignedIn, findTool, hasAiToken, hasCredentialKey, signedIn, thisMachine, type Machine } from "./machine.js";
 import { listFromData } from "./redo-gather.js";
@@ -47,7 +48,7 @@ async function stateOf(home: string, m: Machine, e: RedoEntry): Promise<Pick<Che
     case "cli-session":
       return from(cliSignedIn(home));
     case "agent":
-      return m.host.platform === "darwin" ? from(agentLoaded(m, e.id)) : { state: "by-hand" };
+      return hasPart(m.host.platform, "services") ? from(agentLoaded(m, e.id)) : { state: "by-hand" };
     case "notifications":
       return { state: "by-hand" };
   }

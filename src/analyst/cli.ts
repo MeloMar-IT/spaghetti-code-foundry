@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { listRunIds, loadRun, type RunSummary } from "../engine/state.js";
 import { factoryHome } from "../flow/load.js";
+import { hasPart, requirePart, setupName, setupOf } from "../platform/setup.js";
 import { macHost, type ServiceHost } from "../service.js";
 import { advise, type Advice } from "./advise.js";
 import { collect } from "./collect.js";
@@ -54,7 +55,7 @@ ${[process.execPath, o.cliPath, "analyst", "run"].map((a) => `    <string>${esc(
 const plistPath = (host: ServiceHost) => join(host.agentsDir, `${ANALYST_LABEL}.plist`);
 
 function requireMac(host: ServiceHost) {
-  if (host.platform !== "darwin") throw new Error("scf analyst install supports macOS (launchd) only; elsewhere run `scf analyst run` from cron every 6 hours");
+  requirePart(host.platform, "schedules", "scf analyst install supports macOS (launchd) only; elsewhere run `scf analyst run` from cron every 6 hours");
 }
 
 function bootout(host: ServiceHost) {
@@ -163,9 +164,12 @@ export async function analystCommand(positionals: string[], o: { cliPath: string
     case "install":
       out(installAnalyst(o.cliPath));
       return 0;
-    case "uninstall":
-      out(uninstallAnalyst());
+    case "uninstall": {
+      const platform = macHost().platform;
+      if (!hasPart(platform, "schedules")) out(`schedules are not available on ${setupName(setupOf(platform))}: run \`scf analyst run\` from cron every 6 hours`);
+      else out(uninstallAnalyst());
       return 0;
+    }
     case "reset":
       saveOverrides({}, overridesPath(dataDir()));
       saveTuning(tuningFile, resetTuning(loadTuning(tuningFile), new Date()));
@@ -173,7 +177,8 @@ export async function analystCommand(positionals: string[], o: { cliPath: string
       return 0;
     case "status": {
       const host = macHost();
-      out(existsSync(plistPath(host)) ? `the analyst is installed: every ${EVERY_HOURS} hours` : "the analyst is not installed (scf analyst install)");
+      if (!hasPart(host.platform, "schedules")) out(`schedules are not available on ${setupName(setupOf(host.platform))}: run \`scf analyst run\` from cron every 6 hours`);
+      else out(existsSync(plistPath(host)) ? `the analyst is installed: every ${EVERY_HOURS} hours` : "the analyst is not installed (scf analyst install)");
       const latest = join(analystDir(), "latest.json");
       const t = loadTuning(tuningFile);
       out(`self-tuning: ${t.auto ? "on" : "off"} · running trials: ${t.trials.filter((x) => x.status === "running").length} · steps set: ${Object.values(loadOverrides(overridesPath(dataDir()))).reduce((n, s) => n + Object.keys(s).length, 0)}`);

@@ -6,6 +6,7 @@ import type { Config } from "../config.js";
 import { CONTEXT_ATTEMPT_FILE, CONTEXT_BUNDLE_FILE, CONTEXT_SOURCES_DIR } from "../context/version.js";
 import { EVIDENCE_DIFF_FILE, EVIDENCE_EVENTS_FILE, EVIDENCE_INCOMPLETE_FILE, EVIDENCE_MANIFEST_FILE } from "../evidence/version.js";
 import { factoryHome } from "../flow/load.js";
+import { hasPart } from "../platform/setup.js";
 import { checkOutbound, evaluationLimits, READ_DENY_REFUSED } from "./eval-limits.js";
 import { toolDependencyDirs, TOOLS_DIR as TOOLS } from "./guards.js";
 import { heldWorkspace, userAccount } from "./isolation.js";
@@ -39,7 +40,7 @@ export function resetSandboxCache(value?: boolean): void {
 export function sandboxAvailable(): boolean {
   if (cached !== undefined) return cached;
   let ok = false;
-  if (process.platform === "darwin" && existsSync(SANDBOX_EXEC)) {
+  if (hasPart(process.platform, "sandbox") && existsSync(SANDBOX_EXEC)) {
     try {
       ok = spawnSync(SANDBOX_EXEC, ["-p", "(version 1)(allow default)", "/usr/bin/true"], { stdio: "ignore", timeout: 10_000 }).status === 0;
     } catch {
