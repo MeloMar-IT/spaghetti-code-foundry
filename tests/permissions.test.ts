@@ -376,6 +376,8 @@ const EXAMPLES: Record<string, Example> = {
   "POST admin/repos/:id/watchers": no(`admin/repos/${UNKNOWN}/watchers`, 404, {}),
   "PUT admin/repos/:id/watchers/:wid": no(`admin/repos/${UNKNOWN}/watchers/x`, 404, {}),
   "DELETE admin/repos/:id/watchers/:wid": no(`admin/repos/${UNKNOWN}/watchers/x`, 404),
+  "POST admin/repos/:id/watchers/preview": no(`admin/repos/${UNKNOWN}/watchers/preview`, 404, {}),
+  "POST admin/repos/:id/watchers/:wid/preview": no(`admin/repos/${UNKNOWN}/watchers/x/preview`, 404, {}),
   "POST admin/view-as": no("admin/view-as", 400, {}),
   "DELETE admin/view-as": no("admin/view-as", 200),
 };
@@ -394,6 +396,7 @@ describe("the table", () => {
     expect(findRule("PUT", ["users", "limits"])?.path).toBe("users/limits");
     expect(findRule("POST", ["admin", "repos", UNKNOWN, "watchers"])?.path).toBe("admin/repos/:id/watchers");
     expect(findRule("DELETE", ["admin", "repos", UNKNOWN, "watchers", "w"])?.path).toBe("admin/repos/:id/watchers/:wid");
+    expect(findRule("POST", ["admin", "repos", UNKNOWN, "watchers", "x", "preview"])?.path).toBe("admin/repos/:id/watchers/:wid/preview");
     expect(findRule("GET", ["admin", "credentials"])?.path).toBe("admin/credentials");
     expect(findRule("POST", ["admin", "credentials"])).toBeUndefined();
     expect(findRule("GET", ["admin", "components"])?.path).toBe("admin/components");

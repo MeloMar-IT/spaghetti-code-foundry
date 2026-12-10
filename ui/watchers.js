@@ -9,6 +9,7 @@ import { statusPill, watcherSemanticOf } from "./icons.js";
 import { nextList, statusMark, watcherNext } from "./next.js";
 import { optionNotes } from "./watcher-options.js";
 import { monitorDialog, repoWatcherDialog } from "./watcher-form.js";
+import { toggleWatcher } from "./watcher-preview.js";
 
 /** The notes of a watcher's status (what waits or is wrong with the monitor's bug stories) as a list, or null when there are none. */
 export const watcherNotes = (st) => (st?.notes?.length ? h("ul", { class: "holds" }, st.notes.map((n) => h("li", {}, n))) : null);
@@ -290,7 +291,7 @@ export async function renderWatcherDetail(main, id, { data, readOnly = false } =
     if (kind === "repo") {
       actions = [w.enabled && !w.problem ? checkNow() : null,
         edit(() => repoWatcherDialog({ repos, flows, existing: w })),
-        h("button", { class: "small", onClick: () => act(() => api.saveRepoWatcher(w.repoId, w.id, { enabled: !w.enabled })) }, w.enabled ? "Disable" : "Enable")];
+        h("button", { class: "small", onClick: () => act(() => toggleWatcher(api, w.repoId, w)) }, w.enabled ? "Disable" : "Enable")];
     }
     del = remove(() => api.removeRepoWatcher(w.repoId, w.id));
   }

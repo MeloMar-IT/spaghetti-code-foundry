@@ -4,7 +4,9 @@ import { basename, extname, join, resolve } from "node:path";
 import { execFile } from "node:child_process";
 import { parseArgs } from "node:util";
 import { mirrorEnvPrefixes } from "./engine/template.js";
-import { resumeRun, runFlow, type RunSummary } from "./engine/runner.js";
+import { effectiveVars, resumeRun, runFlow, type RunSummary } from "./engine/runner.js";
+import { previewFlowVars, watchPreviewText } from "./repos/watcher-preview.js";
+import { loadSettingsRules } from "./repos/settings-rules.js";
 import { loadRun } from "./engine/state.js";
 import { getRepo, listAllRepos } from "./auth/repos.js";
 import { getUser } from "./auth/users.js";
@@ -172,6 +174,8 @@ Usage:
                                                  --source pr-feedback: review comments on factory PRs
                                                  --source ci-failures: CI red on the default branch (name a flow)
                                                  --source schedule --every 7d --task "…": chore → PR
+                                                 [--preview]: only print the settings against the flow's
+                                                 defaults and every problem; starts and saves nothing
 
 Run options:
   -t, --task <text>        Task description (or --task-file <path>); optional for ticket flows
@@ -317,6 +321,7 @@ async function main(argv: string[]): Promise<number> {
       label: { type: "string" },
       max: { type: "string" },
       once: { type: "boolean" },
+      preview: { type: "boolean" },
       from: { type: "string" },
       note: { type: "string" },
       "no-open": { type: "boolean" },
@@ -376,7 +381,8 @@ async function main(argv: string[]): Promise<number> {
   // `scf data inventory` only reads: factoryHome() already names the explicit, new or legacy folder without moving it.
   // `scf data import` writes a folder next to the data folder and switches to it itself (a move first would make an empty install hold data).
   // `scf data export` only reads too; the selection file it may save goes through claimHomeWrite, and --out is written outside the data folder.
-  if (cmd !== "components" && cmd !== "promote" && cmd !== "delivery" && (cmd !== "doctor" || arg === "keychain") && !(cmd === "data" && (arg === "inventory" || arg === "export" || arg === "import")) && !(cmd === "skills" && (arg === "review" || arg === "sources" || arg === "profiles" || arg === "selections" || arg === "scan" || arg === "assess" || arg === "compare" || arg === "overlap" || arg === "evaluate" || arg === "promote" || arg === "score" || arg === "effect" || arg === "gate" || arg === "release" || arg === "releases" || arg === "connectors"))) {
+  // `scf watch --preview` only reads: it saves nothing and starts nothing.
+  if (!(cmd === "watch" && values.preview) && cmd !== "components" && cmd !== "promote" && cmd !== "delivery" &&(cmd !== "doctor" || arg === "keychain") && !(cmd === "data" && (arg === "inventory" || arg === "export" || arg === "import")) && !(cmd === "skills" && (arg === "review" || arg === "sources" || arg === "profiles" || arg === "selections" || arg === "scan" || arg === "assess" || arg === "compare" || arg === "overlap" || arg === "evaluate" || arg === "promote" || arg === "score" || arg === "effect" || arg === "gate" || arg === "release" || arg === "releases" || arg === "connectors"))) {
     if (warmUp) {
       // moving or repairing the data folder writes, and the paths are loaded already: only a normal start does it
       const pending = dataHomePending();
@@ -563,7 +569,15 @@ async function main(argv: string[]): Promise<number> {
       const vars = parseVars(values.var);
       const { github_repo, ...rest } = vars;
       if (!github_repo || github_repo === "owner/repo") throw new Error("set the GitHub repo: --var github_repo=owner/repo");
-      const checked = validateWatcherSettings({
+      // the preview gives the verdict the save would give, so it applies the rules between settings too (the flow's variables first)
+      const rules = values.preview ? await loadSettingsRules((w) => {
+        try {
+          return effectiveVars(loadFlow(w.flow, repo).flow, repo);
+        } catch {
+          return undefined;
+        }
+      }) : undefined;
+      const settings = {
         id: "cli",
         source: values.source ?? "issues",
         flow: arg ?? DEFAULT_FLOWS[(values.source ?? "issues") as keyof typeof DEFAULT_FLOWS] ?? (() => { throw new Error(`--source ${values.source}: name the flow to run (there is no default for it)`); })(),
@@ -574,7 +588,9 @@ async function main(argv: string[]): Promise<number> {
         max_per_tick: values.max === undefined ? 1 : /^\d+$/.test(values.max) ? Number(values.max) : values.max,
         vars: rest,
         task: values.task,
-      }, "file", {
+      };
+      const checked = validateWatcherSettings(settings, "file", {
+        rules,
         describe: (w) => {
           try {
             return loadFlow(w.flow, repo).flow.var_info;
@@ -583,6 +599,12 @@ async function main(argv: string[]): Promise<number> {
           }
         },
       });
+      if (values.preview) {
+        const flow = previewFlowVars(() => effectiveVars(loadFlow(settings.flow, repo).flow, repo));
+        const problems = [...(checked.ok ? [] : checked.problems), ...(flow.problem ? [flow.problem] : [])];
+        process.stdout.write(watchPreviewText(settings, flow.vars, problems));
+        return problems.length ? 1 : 0;
+      }
       if (!checked.ok) throw new Error(`invalid watcher settings:\n${checked.problems.map((p) => `  ${problemText(p)}`).join("\n")}`);
       const cfg = checked.watcher;
       const log = (m: string) => process.stdout.write(m + "\n");

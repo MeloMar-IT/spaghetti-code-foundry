@@ -221,6 +221,8 @@ export const RULES: Rule[] = [
   r("POST", "admin/repos/:id/watchers", "no", "add a watcher to a repository (GitHub, with a sign-in that can call the GitHub API)"),
   r("PUT", "admin/repos/:id/watchers/:wid", "no", "change a watcher of a repository, or enable or disable it"),
   r("DELETE", "admin/repos/:id/watchers/:wid", "no", "delete a watcher of a repository"),
+  r("POST", "admin/repos/:id/watchers/preview", "no", "show what adding a watcher would do: the settings, the diff and every problem; saves nothing"),
+  r("POST", "admin/repos/:id/watchers/:wid/preview", "no", "show what a change of a watcher would do: before, after, the diff and every problem; saves nothing; send its `shown` as X-Watcher-Preview with the save to have a stale one refused with 409"),
   r("POST", "admin/view-as", "no", "start a read-only view of one user's display for 30 minutes (GET calls with ?as=<id> are then answered as for that user); writes an audit line"),
   r("DELETE", "admin/view-as", "no", "end the view of a user's display"),
   r("GET", "admin/credentials", "no", "the stored credentials of all accounts, without any secret"),
