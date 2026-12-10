@@ -11,11 +11,13 @@ import { Scheduler, type QueuedJob } from "../src/queue/scheduler.js";
 const engine = vi.hoisted(() => ({ runs: new Map<string, any>(), resumed: [] as string[], endOnAbort: true }));
 vi.mock("../src/engine/runner.js", async (original) => {
   const start = (opts: any, runId: string) =>
-    new Promise((resolve) => {
+    new Promise((resolve, reject) => {
       let reason: unknown;
       const end = () => resolve({ runId, status: "cancelled", reason, state: {}, vars: {} });
       engine.runs.set(runId, {
         end,
+        /** The engine fails without an outcome, as when its state cannot be written. */
+        fail: (e: unknown) => reject(e),
         started: [] as string[],
         /** What stopBefore answers for a step: a reason ends the run before it. */
         refusal: (id: string): string | undefined => opts.stopBefore(id),
@@ -155,6 +157,101 @@ describe("Scheduler: steps and interrupted runs", () => {
     expect(s.retryResumes()).toBe(true);
     expect(s.retryResumes()).toBe(true);
     expect(saved().map((q) => q.runId)).toEqual([id]);
+  });
+
+  it("with saveFirst saves the resume before the run ends, once, and starts nothing after close()", async () => {
+    const { s, submit, saved } = setup();
+    const id = submit("ui");
+    engine.endOnAbort = false;
+    s.drain();
+    s.close();
+    expect(await s.interrupt([id], 1, { resume: () => true, saveFirst: true })).toBe(false);
+    expect(saved().map((q) => `${q.job.kind} ${q.runId}`)).toEqual([`resume ${id}`]);
+    engine.runs.get(id).end();
+    await vi.waitFor(() => expect(s.isActive(id)).toBe(false));
+    s.resume(); // an export that ends during the stop
+    expect(engine.resumed).toEqual([]);
+    expect(saved()).toHaveLength(1);
+  });
+
+  it("with saveFirst keeps a failed save for retryResumes()", async () => {
+    const { s, submit, saved, queueFile } = setup();
+    const id = submit("ui");
+    engine.endOnAbort = false;
+    s.drain();
+    s.close();
+    rmSync(queueFile, { force: true });
+    mkdirSync(queueFile);
+    expect(await s.interrupt([id], 1, { resume: () => true, saveFirst: true })).toBe(false);
+    expect(s.retryResumes()).toBe(false);
+    rmSync(queueFile, { recursive: true });
+    expect(s.retryResumes()).toBe(true);
+    expect(saved().map((q) => q.runId)).toEqual([id]);
+    engine.runs.get(id).end();
+    await vi.waitFor(() => expect(s.isActive(id)).toBe(false));
+  });
+
+  it("takes a resume saved ahead out again when a person cancels the run", async () => {
+    const { s, submit, saved } = setup();
+    const id = submit("ui");
+    engine.endOnAbort = false;
+    s.drain();
+    s.close();
+    await s.interrupt([id], 1, { resume: () => true, saveFirst: true });
+    expect(s.cancel(id)).toBe(true);
+    expect(saved()).toEqual([]);
+    engine.runs.get(id).end();
+    await vi.waitFor(() => expect(s.isActive(id)).toBe(false));
+    expect(saved()).toEqual([]);
+  });
+
+  it("keeps the removal of a cancelled resume until the queue file takes it, and a reload does not resume it", async () => {
+    const { s, submit, saved, queueFile, make } = setup();
+    const id = submit("ui");
+    engine.endOnAbort = false;
+    s.drain();
+    s.close();
+    await s.interrupt([id], 1, { resume: () => true, saveFirst: true });
+    expect(saved().map((q) => q.runId)).toEqual([id]);
+    rmSync(queueFile, { force: true });
+    mkdirSync(queueFile); // the file cannot be replaced: the removal of the cancel does not reach it
+    expect(s.cancel(id)).toBe(true);
+    expect(s.retryResumes()).toBe(false);
+    rmSync(queueFile, { recursive: true });
+    expect(s.retryResumes()).toBe(true);
+    expect(saved()).toEqual([]);
+    engine.runs.get(id).end();
+    await vi.waitFor(() => expect(s.isActive(id)).toBe(false));
+    expect(make().queue().pending).toEqual([]);
+    expect(saved()).toEqual([]);
+  });
+
+  it("saves a resume before a stop waits, and takes it out when the run ends with an outcome", async () => {
+    const { s, submit, saved } = setup();
+    const id = submit("ui");
+    expect(s.reserveResumes(() => true)).toEqual([id]);
+    expect(saved().map((q) => `${q.job.kind} ${q.runId}`)).toEqual([`resume ${id}`]);
+    s.drain();
+    s.close();
+    engine.runs.get(id).end(); // the run finishes on its own during the grace time
+    await vi.waitFor(() => expect(s.isActive(id)).toBe(false));
+    expect(saved()).toEqual([]);
+  });
+
+  it("keeps a resume saved ahead when the engine fails without an outcome, and a restart resumes it", async () => {
+    const { s, submit, saved, make } = setup();
+    const id = submit("ui");
+    engine.endOnAbort = false;
+    s.drain();
+    s.close();
+    expect(await s.interrupt([id], 1, { resume: () => true, saveFirst: true })).toBe(false);
+    engine.runs.get(id).fail(new Error("the run state could not be written"));
+    await vi.waitFor(() => expect(s.isActive(id)).toBe(false));
+    expect(saved().map((q) => q.runId)).toEqual([id]);
+    const next = make();
+    await Promise.resolve();
+    expect(next.queue().active.map((a) => a.runId)).toEqual([id]);
+    expect(engine.resumed).toEqual([id]);
   });
 
   it("does not resume a run that a person cancelled, before or during the interrupt", async () => {

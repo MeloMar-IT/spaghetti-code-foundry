@@ -12,7 +12,7 @@ import { hasAdmin } from "../auth/users.js";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { KeyError } from "../credentials/keychain.js";
-import { checkSonarConnection, checkSonarToken, clearSonarToken, hasSonarToken, setSonarToken, sonarTokenSetAt } from "../sonar.js";
+import { checkSonarConnection, checkSonarToken, clearSonarToken, hasSonarToken, setSonarToken, SonarTokenUnconfirmed, sonarTokenSetAt } from "../sonar.js";
 import { CONFIG_PATH, ConfigSchema, sonarUrl, STALE_CONFIG, configVersion, editConfigText, parseConfigText, readConfigText, resetConfigText, type Config } from "../config.js";
 import { spentToday } from "../engine/state.js";
 import { cleanRuns } from "../clean.js";
@@ -101,13 +101,13 @@ class PluginSettingsIssue extends Error {
 }
 
 /** Logs a SonarQube token failure in fixed words (never the error text, which could hold a value) and returns the answer. */
-function sonarFailure(ctx: Parameters<Route>[0], e: unknown, message: string): HttpError {
+function sonarFailure(ctx: Parameters<Route>[0], e: unknown, message: string, extra?: Record<string, unknown>): HttpError {
   try {
-    ctx.diagLog?.(e instanceof KeyError ? `sonar: keychain ${e.code}` : e instanceof StoreError ? `sonar: ${basename(e.file)} ${e.kind}` : "sonar: unexpected error");
+    ctx.diagLog?.(e instanceof SonarTokenUnconfirmed ? "sonar: keychain write not confirmed" : e instanceof KeyError ? `sonar: keychain ${e.code}` : e instanceof StoreError ? `sonar: ${basename(e.file)} ${e.kind}` : "sonar: unexpected error");
   } catch {
     // the log must not hide the answer
   }
-  return new HttpError(500, message);
+  return new HttpError(500, message, undefined, extra);
 }
 
 export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
@@ -380,6 +380,9 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
       try {
         setSonarToken(body.token, user.id, ctx.diagLog);
       } catch (e) {
+        if (e instanceof SonarTokenUnconfirmed) {
+          throw sonarFailure(ctx, e, "the Keychain may have stored the token but could not confirm it; refresh the status before you try again; see the server log", { stored: "unknown" });
+        }
         throw sonarFailure(ctx, e, "the token was not stored; see the server log");
       }
       const at = sonarTokenSetAt();

@@ -94,7 +94,7 @@ function stageLines(stage) {
       return [{ key: "stage", text: `Tests failed (try ${stage.tries} of ${stage.of})${next ? `; next try at ${next}` : ""}` }];
     }
     case "restarting": return [{ key: "stage", text: "Restarting" }];
-    case "off": return [{ key: "stage", text: "Self-update is off." }];
+    case "off": return [{ key: "stage", text: stage.reason === "container" ? "Updates come from the image: change the image tag." : "Self-update is off." }];
     case "blocked": return [{ key: "stage", text: own(BLOCKED, stage.reason)?.(stage) ?? `${CANNOT}.` }];
     default: return [];
   }

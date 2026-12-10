@@ -352,9 +352,11 @@ async function setup(ctx: ApiContext, req: IncomingMessage, res: ServerResponse)
   });
 }
 
-/** The routes that need no session: GET/POST/DELETE /api/session, POST /api/setup and POST /api/set-password. */
+/** The routes that need no session: GET /api/live and /api/ready, GET/POST/DELETE /api/session, POST /api/setup and POST /api/set-password. */
 export async function authRoutes(ctx: ApiContext, req: IncomingMessage, res: ServerResponse, seg: string[], method: string): Promise<boolean> {
   if (seg.length !== 1) return false;
+  // Liveness for a container's health check (#1369): no session, from anywhere, says nothing.
+  if (seg[0] === "live" && method === "GET") return send(res, 200, { ok: true }), true;
   // Readiness for the supervisor after an update: no session, answered only to a program on this machine, says nothing.
   if (seg[0] === "ready" && method === "GET") {
     if (!isLoopback(req.socket.remoteAddress) || req.headers["x-forwarded-for"] !== undefined) throw new HttpError(404, "not found");

@@ -25,6 +25,8 @@ import { withServicesStopped } from "./services/supervisor.js";
 import { confirmHeldStart, recordSafeRestart, settingsRestartFor, START_HELD_LINE, stayAfterHandover, type SettingsRestart } from "./server/api-restart.js";
 import { otherRestartIdle, restartIdle, safeRestartFor, uncuttableRuns, watcherResumes, type SafeRestart } from "./safe-restart.js";
 import { createRestartHandover, pinLazyModules } from "./restart-handover.js";
+import { stopForContainer, stopGrace, stopsInContainer } from "./container.js";
+import { inContainer } from "./platform/setup.js";
 import { DrainLimit, waitingRestart } from "./drain-limit.js";
 import { SpikeLog } from "./memory-spikes.js";
 import { memoryRestartGapMs, MemoryWatch, restartOnGrowth } from "./memory-watch.js";
@@ -116,6 +118,7 @@ Usage:
   scf ui [--port 4777] [--no-open] [--dev]       Web UI + queue + watchers from config.yaml
   scf serve [--port 4777] [--dev]                Same without opening a browser (for services)
                                                  --dev also serves the component gallery at /gallery/
+  scf live [--port 4777]                         Exit 0 when the server on this computer answers (container health check)
   scf user create [--admin] [--name n] [--email e]
                                                  Create an account (the first one: --admin)
   scf user list                                  List accounts
@@ -267,6 +270,11 @@ async function main(argv: string[]): Promise<number> {
   if (argv[0] === "delivery" && argv[1] === "validate") {
     const { deliveryCommand } = await import("./delivery/cli.js");
     return deliveryCommand(argv.slice(1), { out: (s) => void process.stdout.write(s), err: (s) => void process.stderr.write(s) });
+  }
+  // A container's health check: reads and moves nothing in the data folder.
+  if (argv[0] === "live") {
+    const { liveCommand } = await import("./container.js");
+    return liveCommand(argv.slice(1), { out: (s) => void process.stdout.write(s), err: (s) => void process.stderr.write(s) });
   }
   // Commands that talk to a running Foundry (scf login, scf runs list, …) take their own options; the rest work on files.
   {
@@ -725,8 +733,15 @@ async function main(argv: string[]): Promise<number> {
       for (const problem of suEnv.problems) log(`self-update: ${problem}`);
       const suSummary = envSummary(suEnv);
       if (suSummary) log(`self-update: ${suSummary}`);
+      const container = inContainer();
+      const grace = stopGrace();
+      if (container) {
+        log(`container: SCF_CONTAINER=1 — self-update is off; SIGTERM stops the runs cleanly (grace ${grace.ms / 1000} s)`);
+        if (grace.problem) log(`container: ${grace.problem}`);
+      }
       const updater = new SelfUpdater({
         ...updaterEnvOptions(suEnv, () => ctx.config().self_update.repo),
+        ...(container ? { offBecause: "container" as const } : {}),
         config: () => ctx.config().self_update,
         idle: queueIdle,
         drain,
@@ -763,7 +778,22 @@ async function main(argv: string[]): Promise<number> {
       }, ctx.services);
       // a step of the updater runs in its own process group: it must not outlive the server
       // (the groups of shell steps are killed by the exit hook in steps/process.ts)
-      for (const [sig, code] of [["SIGTERM", 143], ["SIGINT", 130]] as const) process.on(sig, () => { updater.stop(); void Promise.all([previewsOf(ctx).stopAll(), ctx.services?.stop()]).finally(() => exitAfterTelemetry(code)); });
+      const quickStop = (code: number) => { updater.stop(); void Promise.all([previewsOf(ctx).stopAll(), ctx.services?.stop()]).finally(() => exitAfterTelemetry(code)); };
+      for (const [sig, code] of [["SIGTERM", 143], ["SIGINT", 130]] as const) process.on(sig, () => {
+        if (!stopsInContainer(sig, container)) return quickStop(code);
+        if (ctx.stopping) return; // a second SIGTERM: the stop is on its way
+        // from here on nothing starts and no other restart exits
+        ctx.stopping = true;
+        ctx.safeRestart?.stop();
+        ctx.settingsRestart?.stop();
+        ctx.watchers.stopAll();
+        void stopForContainer({
+          scheduler: ctx.scheduler,
+          graceMs: grace.ms,
+          watcherResumes: (source) => ctx.opts.watchers !== false && watcherResumes(source, ctx.config().watchers),
+          log: ctx.opts.log ?? log,
+        }).finally(() => quickStop(code));
+      });
       // a restart for a new version: the supervisor starts it next to this server first (#1112)
       const handover = createRestartHandover({
         port,
@@ -782,11 +812,14 @@ async function main(argv: string[]): Promise<number> {
           if (updates) updater.reopen();
         },
         beforeExit: () => beforeExit(),
+        // a container that is being stopped ends with its own exit, not with one that asks for a new start
+        exit: (code) => { if (!ctx.stopping) process.exit(code); },
         log: ctx.opts.log ?? log,
       });
       // other restarts wait while the updater installs (not while it builds and tests), and while a health restart waits:
       // that one may wait for build and tests, or hand over to the updater. The updater's own idle is queueIdle alone.
-      const idle = otherRestartIdle(queueIdle, () => updater.busy() || handover.held(), () =>!!ctx.safeRestart?.waiting());
+      const restartsIdle = otherRestartIdle(queueIdle, () => updater.busy() || handover.held(), () =>!!ctx.safeRestart?.waiting());
+      const idle = () => !ctx.stopping && restartsIdle();
       restartOnNewBuild({
         distDir: dirname(fileURLToPath(import.meta.url)),
         idle,
@@ -807,7 +840,7 @@ async function main(argv: string[]): Promise<number> {
       const settingsRestart: SettingsRestart = settingsRestartFor(ctx, { idle, broken: () => handover.broken(), beforeExit: () => { settingsRestart.stop(); beforeExit(); }, log });
       ctx.settingsRestart = settingsRestart;
       // waits only for push, merge and release steps and for the updater (this restart also installs a tested update); the health checks ask for it
-      const safeRestart: SafeRestart = safeRestartFor(ctx, { busy: () => updater.busy(), blocked: () => handover.held(), refused: () => handover.broken(), handOff: () => updater.waitsToInstall(), hold: () => updater.holdsRestart(), onRequest: (r) => updater.restartDue(r), beforeExit: () => { safeRestart.stop(); settingsRestart.stop(); beforeExit(); }, log });
+      const safeRestart: SafeRestart = safeRestartFor(ctx, { busy: () => updater.busy(), blocked: () => handover.held(), refused: () => handover.broken() || !!ctx.stopping, handOff: () => updater.waitsToInstall(), hold: () => updater.holdsRestart(), onRequest: (r) => updater.restartDue(r), beforeExit: () => { safeRestart.stop(); settingsRestart.stop(); beforeExit(); }, log });
       ctx.safeRestart = safeRestart;
       // a restart that waits too long for the runs switches to the safe restart (#963)
       new DrainLimit({ restart: () => ctx.restart, limitMinutes: () => ctx.config().restarts.drain_limit_minutes, safeRestart, log }).start();

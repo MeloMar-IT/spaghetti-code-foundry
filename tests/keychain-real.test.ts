@@ -11,6 +11,7 @@ import { basename, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { keychainDoctorCommand } from "../src/credentials/doctor.js";
 import { KEYCHAIN_SERVICE, findKey, listKeyItems } from "../src/credentials/keychain.js";
+import { SONAR_TOKEN_ACCOUNT, SONAR_TOKEN_SERVICE, clearSonarToken, hasSonarToken, readSonarToken } from "../src/sonar.js";
 import { allowToolBin, takeToolSpawns } from "./helpers/keychain-spawns.js";
 import { useDefaultKeychain } from "./helpers/default-keychain.js";
 
@@ -37,27 +38,77 @@ exec '${REAL}' "$@"
   return { bin, log };
 }
 
-describe.skipIf(process.platform !== "darwin")("the real security tool on a throw-away keychain", () => {
-  it("finds, lists and removes items, and never uses another keychain", () => {
-    const saved = {
-      FACTORY_HOME: process.env.FACTORY_HOME,
-      SCF_KEYCHAIN: process.env.SCF_KEYCHAIN,
-      SCF_TEST_REAL_KEYCHAIN: process.env.SCF_TEST_REAL_KEYCHAIN,
-    };
-    let dir: string | undefined;
-    let home: string | undefined;
-    let path: string | undefined;
-    let file: string | undefined;
+/**
+ * Runs `use` with a new keychain file in a temp folder and a temp data folder, then removes both and restores the
+ * environment. `sec` and the wrapper are the only ways to the tool, and both name that file.
+ */
+async function withThrowAwayKeychain(use: (ctx: { dir: string; home: string; keychain: string }) => void | Promise<void>): Promise<void> {
+  const saved = {
+    FACTORY_HOME: process.env.FACTORY_HOME,
+    SCF_KEYCHAIN: process.env.SCF_KEYCHAIN,
+    SCF_TEST_REAL_KEYCHAIN: process.env.SCF_TEST_REAL_KEYCHAIN,
+  };
+  let dir: string | undefined;
+  let home: string | undefined;
+  let path: string | undefined;
+  let file: string | undefined;
+  try {
+    dir = mkdtempSync(join(tmpdir(), "scf-real-keychain-"));
+    home = mkdtempSync(join(tmpdir(), "scf-real-keychain-home-"));
+    path = join(dir, "scf-test.keychain");
+    const made = sec(["create-keychain", "-p", randomBytes(16).toString("hex"), path]);
+    expect(made.status, made.stderr).toBe(0);
+    file = existsSync(`${path}-db`) ? `${path}-db` : path;
+    expect(existsSync(file)).toBe(true);
+    await use({ dir, home, keychain: file });
+  } finally {
+    const problems: string[] = [];
     try {
-      dir = mkdtempSync(join(tmpdir(), "scf-real-keychain-"));
-      home = mkdtempSync(join(tmpdir(), "scf-real-keychain-home-"));
-      path = join(dir, "scf-test.keychain");
-      const made = sec(["create-keychain", "-p", randomBytes(16).toString("hex"), path]);
-      expect(made.status, made.stderr).toBe(0);
-      file = existsSync(`${path}-db`) ? `${path}-db` : path;
-      expect(existsSync(file)).toBe(true);
-      const keychain = file;
+      if (path) {
+        const gone = sec(["delete-keychain", path]);
+        if (gone.status !== 0) problems.push(`delete-keychain exited ${gone.status}: ${gone.stderr}`);
+      }
+      for (const folder of [dir, home]) {
+        if (!folder) continue;
+        try {
+          rmSync(folder, { recursive: true, force: true });
+        } catch (e) {
+          problems.push(`could not remove ${folder}: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
+    } finally {
+      useDefaultKeychain();
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+    if (path && dir) {
+      const listed = sec(["list-keychains", "-d", "user"]);
+      if (listed.status !== 0) problems.push(`list-keychains exited ${listed.status}`);
+      else if (listed.stdout.includes(basename(dir))) problems.push("the throw-away keychain is still in the user search list");
+      if (existsSync(dir)) problems.push("the temp folder is still there");
+      if (file && existsSync(file)) problems.push("the keychain file is still there");
+    }
+    if (problems.length) throw new Error(`cleanup failed: ${problems.join("; ")}`);
+  }
+}
 
+/** Points the production code at the throw-away keychain, through the wrapper. */
+function useWrapper(dir: string, home: string, keychain: string): { bin: string; log: string } {
+  const w = wrapper(dir, keychain);
+  allowToolBin(w.bin);
+  takeToolSpawns();
+  process.env.SCF_TEST_REAL_KEYCHAIN = "1";
+  process.env.SCF_KEYCHAIN = keychain;
+  process.env.SCF_SECURITY_BIN = w.bin;
+  process.env.FACTORY_HOME = home;
+  return w;
+}
+
+describe.skipIf(process.platform !== "darwin")("the real security tool on a throw-away keychain", () => {
+  it("finds, lists and removes items, and never uses another keychain", async () => {
+    await withThrowAwayKeychain(({ dir, home, keychain }) => {
       const items = [0, 1, 2].map(() => ({ id: randomUUID(), value: randomBytes(32).toString("hex") }));
       for (const { id, value } of items) {
         const added = sec(["add-generic-password", "-s", KEYCHAIN_SERVICE, "-a", id, "-w", value, keychain]);
@@ -65,13 +116,8 @@ describe.skipIf(process.platform !== "darwin")("the real security tool on a thro
       }
       const [a, b, c] = items as [(typeof items)[0], (typeof items)[0], (typeof items)[0]];
 
-      const w = wrapper(dir, keychain);
-      allowToolBin(w.bin);
-      takeToolSpawns();
-      process.env.SCF_TEST_REAL_KEYCHAIN = "1";
+      const w = useWrapper(dir, home, keychain);
       process.env.SCF_KEYCHAIN = keychain;
-      process.env.SCF_SECURITY_BIN = w.bin;
-      process.env.FACTORY_HOME = home;
 
       expect(findKey(a.id)).toBe(a.value);
       expect(sorted(listKeyItems())).toEqual(sorted(items.map((i) => i.id)));
@@ -105,36 +151,35 @@ describe.skipIf(process.platform !== "darwin")("the real security tool on a thro
         const mine = readFileSync(refusals, "utf8").split("\n").filter((l) => l.includes(`"pid":${process.pid},`));
         expect(mine).toEqual([]);
       }
-    } finally {
-      const problems: string[] = [];
-      try {
-        if (path) {
-          const gone = sec(["delete-keychain", path]);
-          if (gone.status !== 0) problems.push(`delete-keychain exited ${gone.status}: ${gone.stderr}`);
-        }
-        for (const folder of [dir, home]) {
-          if (!folder) continue;
-          try {
-            rmSync(folder, { recursive: true, force: true });
-          } catch (e) {
-            problems.push(`could not remove ${folder}: ${e instanceof Error ? e.message : String(e)}`);
-          }
-        }
-      } finally {
-        useDefaultKeychain();
-        for (const [key, value] of Object.entries(saved)) {
-          if (value === undefined) delete process.env[key];
-          else process.env[key] = value;
-        }
-      }
-      if (path && dir) {
-        const listed = sec(["list-keychains", "-d", "user"]);
-        if (listed.status !== 0) problems.push(`list-keychains exited ${listed.status}`);
-        else if (listed.stdout.includes(basename(dir))) problems.push("the throw-away keychain is still in the user search list");
-        if (existsSync(dir)) problems.push("the temp folder is still there");
-        if (file && existsSync(file)) problems.push("the keychain file is still there");
-      }
-      if (problems.length) throw new Error(`cleanup failed: ${problems.join("; ")}`);
-    }
+    });
+  });
+
+  // The seed and the replace use the tool with the password as an argument: the tool cannot take the keychain path
+  // in front of a password read from stdin (it prints its usage), and a keychain after `-w` would be the password.
+  // The production store on stdin is not run here; the fake tool chain in tests/sonar-api.test.ts covers it.
+  it("reads, sees a replace of and removes the SonarQube token item", async () => {
+    await withThrowAwayKeychain(async ({ dir, home, keychain }) => {
+      // built at run time, so this file holds no token-shaped string
+      const first = randomBytes(20).toString("hex");
+      const second = randomBytes(20).toString("hex");
+      const put = (value: string) => {
+        const added = sec(["add-generic-password", "-U", "-s", SONAR_TOKEN_SERVICE, "-a", SONAR_TOKEN_ACCOUNT, "-w", value, keychain]);
+        expect(added.status, added.stderr).toBe(0);
+      };
+      put(first);
+      const w = useWrapper(dir, home, keychain);
+
+      expect(await readSonarToken()).toBe(first);
+      expect(hasSonarToken()).toBe(true);
+      put(second);
+      expect(await readSonarToken()).toBe(second);
+      expect(clearSonarToken()).toBe(true);
+      expect(hasSonarToken()).toBe(false);
+      expect(clearSonarToken()).toBe(false);
+
+      const ops = ["find", "find", "find", "delete", "find", "delete"].map((op) => `${op}-generic-password`);
+      expect(readFileSync(w.log, "utf8").split("\n").filter(Boolean)).toEqual(ops.map((op) => `${op} ${keychain}`));
+      expect(takeToolSpawns()).toEqual(ops.map(() => w.bin));
+    });
   });
 });

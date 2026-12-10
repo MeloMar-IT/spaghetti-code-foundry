@@ -5,7 +5,8 @@
 //   FOUNDRY_SONAR_PROJECT, FOUNDRY_SONAR_SCANNER (docker|local), FOUNDRY_SONAR_IMAGE, FOUNDRY_SONAR_TOKEN;
 //   FACTORY_OUT_VERIFY, FACTORY_VAR_DEVELOP_BRANCH, FACTORY_RUN_ID. FOUNDRY_SONAR_SCAN_MS, FOUNDRY_SONAR_WAIT_MS and FOUNDRY_SONAR_POLL_MS
 //   can only make the limits shorter.
-import { resolve } from "node:path";
+import { rmSync } from "node:fs";
+import { join, resolve } from "node:path";
 
 const env = process.env;
 const runDir = process.argv[2];
@@ -18,6 +19,12 @@ const shorter = (name, max) => {
   const n = Number.parseInt(env[name] ?? "", 10);
   return Number.isSafeInteger(n) && n > 0 && n < max ? n : undefined;
 };
+// A findings list of an earlier attempt must never be read, also when the scan tool cannot be loaded.
+try {
+  rmSync(join(resolve(runDir), "sonar-findings.json"), { force: true });
+} catch {
+  say("sonar: could not remove the old findings list");
+}
 let mod;
 try {
   mod = await import(new URL("../dist/sonar-run.js", import.meta.url).href);
