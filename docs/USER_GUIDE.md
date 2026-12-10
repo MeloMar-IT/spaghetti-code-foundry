@@ -9786,7 +9786,7 @@ features do not pile on top of an unstable base. This applies to each repository
   reliability epic. A reliability epic is an epic whose title says "reliability" (or that has the label `reliability`); a story
   belongs to it with a line `**Epic:** #N`, `Parent: #N` or `Part of #N`.
 - **What waits.** While such work is open, no new feature story of that repository starts. They show
-  "waiting — reliability work goes first". Stories that already run or are queued go on. Work that is done or failed does not
+  "waiting — reliability work goes first". Stories that already run or are queued go on. Work that is done, failed or waiting for its owner's answer does not
   hold anything back. When no reliability work is open, feature stories start as usual.
 - **The notice.** When a budget is spent, the owner gets one notice (the notices for programs, kind `budget`, and a line in the
   server log): which target, by how much it is over, and what is now built first. It is not repeated while the budget stays

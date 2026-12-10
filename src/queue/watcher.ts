@@ -1917,7 +1917,8 @@ export class Watcher {
       const waiting = issues.some((i) => {
         if (!reliabilityWork(i)) return false;
         const names = i.labels.map((l) => l.name);
-        return !names.includes(this.L.done) && !names.includes(this.L.failed);
+        // A story that asks its owner is not work the queue can do now: it must not hold the others.
+        return ![this.L.done, this.L.failed, this.L.needsInfo].some((l) => names.includes(l!));
       });
       if (!holdsFeature(budget, waiting)) return false;
       holds.push(this.held("budget_first", issue, { ...(runId ? { runId } : {}), budgetFirst: { line: budget.notice ?? "" } }));
