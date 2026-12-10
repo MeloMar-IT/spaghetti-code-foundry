@@ -78,6 +78,7 @@ const ACCOUNTS: CatalogueItem[] = [
   item("essential", "credentials.json", "stored credentials", { ...SECRET, ...VERSIONED }),
   item("essential", "secrets.json", "encrypted tokens and credential keys (systems without the Keychain)", { ...SECRET, ...VERSIONED }),
   item("essential", "repos.json", "connected repositories", { ...PERSONAL, v: 2, field: "version" }),
+  item("essential", "sonar-off.json", "repositories kept out of SonarQube", VERSIONED),
   item("essential", "app-repos.json", "repositories of the GitHub App", { ...PERSONAL, ...VERSIONED }),
   item("essential", "limits.json", "limits per account", { ...PERSONAL, ...VERSIONED }),
   item("essential", "services-accounts.json", "the accounts of managed services", { ...PERSONAL, ...VERSIONED }),

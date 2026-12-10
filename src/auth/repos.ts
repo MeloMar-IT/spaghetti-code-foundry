@@ -10,6 +10,7 @@ import { DETAIL_MAX, changedKeys } from "./audit.js";
 import { ConnectionSchema, type ConnectionResult, readRepoSecret, repoSecretName } from "./repo-connection.js";
 import { ReadyListSchema, checkReadyList, readyListOf } from "../refinement/ready-list.js";
 import { RepoSettingsSchema, checkRepoSettings } from "./repo-settings.js";
+import { readSonarOff, writeSonarOffLocked } from "./sonar-switch.js";
 import { checkLocalPath, isLocalRepoName, localPathProblem, localRepoName } from "./local-repo.js";
 import { type ParsedRepoUrl, RepoError, type RepoErrorCode, githubKey, parseRepoUrl, tryParseRepoUrl, validGithubName } from "./repo-url.js";
 import { DEFAULT_WORKSPACE, WORKSPACE_ID_RE, validWorkspaceId } from "../workspaces/list.js";
@@ -146,8 +147,16 @@ function legacyId(owner: string, name: string): string {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
 
-/** Reads the file. Version 1 (a list of names per account) becomes records with the method "none". */
+/** The records, with the SonarQube switch of `sonar-off.json` added to their settings (#1350). */
 function read(): RepoFile {
+  const file = readStored();
+  const off = readSonarOff();
+  if (!off.size) return file;
+  return { ...file, repos: file.repos.map((r) => (off.has(r.id) ? { ...r, settings: { ...r.settings, sonar: "off" as const } } : r)) };
+}
+
+/** Reads `repos.json`. Version 1 (a list of names per account) becomes records with the method "none". */
+function readStored(): RepoFile {
   const f = readJsonFile(reposPath(), z.union([FileV2, FileV1]), { version: 2, repos: [] } as z.infer<typeof FileV2> | z.infer<typeof FileV1>);
   if (f.version === 2) return f;
   let added = new Date(0).toISOString();
@@ -171,7 +180,32 @@ export function upgradeReposV1(f: z.infer<typeof FileV1>, added: string): RepoFi
 /** The shape of version 1 of repos.json. */
 export const ReposFileV1Schema = FileV1;
 
-const save = (repos: RepoRecord[]) => writeJsonFile(reposPath(), { version: 2, repos });
+/** A record as `repos.json` holds it: without the SonarQube switch, which an older version could not read. */
+function withoutSonar(r: RepoRecord): RepoRecord {
+  if (r.settings?.sonar === undefined) return r;
+  const { settings, ...rest } = r;
+  const { sonar: _s, ...others } = settings;
+  return Object.keys(others).length ? { ...rest, settings: others } : rest;
+}
+
+/**
+ * Writes the records and the SonarQube switch (two files). Only inside withAuthLock. First the switch file gets the new ids
+ * and keeps its old ones, then the records are written, then the old ids are dropped. So a stop or a failed write between
+ * the files never turns SonarQube on.
+ */
+function save(repos: RepoRecord[]): void {
+  const off = repos.filter((r) => r.settings?.sonar === "off").map((r) => r.id);
+  const before = readSonarOff();
+  writeSonarOffLocked([...before, ...off]);
+  writeJsonFile(reposPath(), { version: 2, repos: repos.map(withoutSonar) });
+  try {
+    writeSonarOffLocked(off);
+  } catch (e) {
+    // a switch turned back on is still off: the change failed. Ids of removed repositories are harmless.
+    if (repos.some((r) => before.has(r.id) && !off.includes(r.id))) throw e;
+    console.error("sonar: sonar-off.json not cleaned up");
+  }
+}
 const keyOfRecord = (r: RepoRecord) => tryParseRepoUrl(r.url)?.key ?? r.url;
 const pathOfRecord = (r: RepoRecord) => r.url.replace(/^https:\/\/github\.com\//, "");
 
