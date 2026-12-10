@@ -4,9 +4,10 @@
  * own that `writeBundle` reads. Without a passphrase a secret is never copied: an empty file stands in for it, so that
  * the manifest still lists it as left out. Links are never followed.
  */
-import { constants } from "node:fs";
+import { constants, copyFileSync, lstatSync, mkdirSync, rmSync, utimesSync, writeFileSync as writeFileSyncNode } from "node:fs";
 import { copyFile, lstat, mkdir, readFile, realpath, rm, truncate, utimes, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { withAuthLock } from "../auth/store.js";
 import { pidAlive } from "../home-migrate.js";
 import { BundleError, takenItem } from "./bundle.js";
 import { matchItem, type CatalogueItem } from "./catalogue.js";
@@ -20,6 +21,8 @@ export const RUNNING_REASON = "interrupted: it was still running when the backup
 /** How often what changed is copied again. */
 const ROUNDS = 3;
 const MAX_LISTED = 50;
+/** Files that are copied together, under the auth lock (the data keys of the credentials are in the secret file). */
+const PAIR = ["credentials.json", "secrets.json"];
 const RUN_JSON_BYTES = 4_000_000;
 
 export interface SnapshotOptions {
@@ -74,7 +77,45 @@ export async function snapshotData(o: SnapshotOptions): Promise<ManifestSnapshot
     return known;
   };
 
+  /**
+   * `credentials.json` and `secrets.json` belong together (the data keys of the credentials are in the secret file), so both
+   * are copied inside one auth lock: a key change cannot land between the two copies.
+   */
+  const copyPair = (item: CatalogueItem): void => {
+    withAuthLock(() => {
+      for (const name of PAIR) {
+        const from = join(home, name);
+        const to = join(o.to, name);
+        let st;
+        try {
+          st = lstatSync(from);
+        } catch (e) {
+          if (gone(e)) {
+            rmSync(to, { force: true });
+            copied.delete(name);
+            continue;
+          }
+          throw new BundleError(`a file cannot be read (${codeOf(e)})`);
+        }
+        if (!st.isFile()) continue;
+        mkdirSync(dirname(to), { recursive: true, mode: 0o700 });
+        rmSync(to, { force: true });
+        if (item.sensitivity === "secret" && !o.secrets) writeFileSyncNode(to, "", { mode: 0o600 });
+        else {
+          try {
+            copyFileSync(from, to, constants.COPYFILE_FICLONE);
+          } catch (e) {
+            throw new BundleError(`${name} cannot be copied (${codeOf(e)})`);
+          }
+          utimesSync(to, st.atime, st.mtime);
+        }
+        copied.set(name, `${st.ino}:${st.size}:${st.mtimeMs}:${st.mode}`);
+      }
+    });
+  };
+
   const copy = async (path: string, item: CatalogueItem, found: { stamp: string; atime: Date; mtime: Date }) => {
+    if (PAIR.includes(path)) return copyPair(item);
     const from = join(home, path);
     const to = join(o.to, path);
     await mkdir(dirname(to), { recursive: true, mode: 0o700 });

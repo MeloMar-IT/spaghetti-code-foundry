@@ -82,6 +82,15 @@ describe("the error budget in the queue", () => {
     expect(queued()).toEqual(["3"]);
   });
 
+  it("does not count reliability work that waits for its owner's answer", async () => {
+    budget = spent();
+    issues([4, ["bug", "factory:needs-info"]], [3]);
+    const w = watcher({ max_per_tick: 5 });
+    await w.tick();
+    expect(queued()).toContain("3");
+    expect(w.status.holds?.some((h) => h.issue === 3)).toBeFalsy();
+  });
+
   it("builds in the normal order while an admin override holds", async () => {
     budget = spent({ until: new Date(Date.now() + 3_600_000).toISOString(), by: "admin", at: new Date().toISOString() });
     issues([3], [5, ["reliability"]]);

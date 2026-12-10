@@ -14,6 +14,9 @@ const STATUS = { "bad-type": 400, "bad-name": 400, "bad-secret": 400, duplicate:
 /** The rest of the answer when an old key is still in the Keychain after a wipe (admin text). */
 export const OLD_KEY_LEFT = "an old key is still in the Keychain, so older copies of the data could be read; try again, or run scf credential rotate-key";
 
+/** The answer when there is no credential key (503). It holds nothing secret, so every user gets the same text. */
+export const NO_KEY_ANSWER = "secrets cannot be stored: an administrator must set up a credential key (see the user guide)";
+
 /** Runs store code. Input errors become 4xx; everything else is logged (file and kind, never a value) and answered with a plain 500. */
 function guarded<T>(log: ((m: string) => void) | undefined, fn: () => T): T {
   try {
@@ -21,8 +24,13 @@ function guarded<T>(log: ((m: string) => void) | undefined, fn: () => T): T {
   } catch (e) {
     if (e instanceof CredentialError) throw new HttpError(STATUS[e.code], e.message);
     if (e instanceof StoreError) log?.(`credentials: ${basename(e.file)} ${e.kind}`);
-    else if (e instanceof KeyError) log?.(`credentials: keychain ${e.code === "wrong-key" ? "wrong-key" : "failed"}`);
-    else log?.(`credentials: unexpected ${e instanceof Error ? e.name : "error"}`);
+    else if (e instanceof KeyError) {
+      if (e.code === "no-key") {
+        log?.("credentials: no credential key");
+        throw new HttpError(503, NO_KEY_ANSWER);
+      }
+      log?.(`credentials: keychain ${e.code === "wrong-key" ? "wrong-key" : "failed"}`);
+    } else log?.(`credentials: unexpected ${e instanceof Error ? e.name : "error"}`);
     throw new HttpError(500, INTERNAL);
   }
 }

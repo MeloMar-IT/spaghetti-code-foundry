@@ -29,7 +29,8 @@ import { memoryRestartGapMs, MemoryWatch, restartOnGrowth } from "./memory-watch
 import { createRestartGate } from "./restart-gate.js";
 import { startHeartbeat } from "./heartbeat.js";
 import { dataDir } from "./ops/schedule.js";
-import { loadConfig, WatcherSchema } from "./config.js";
+import { loadConfig } from "./config.js";
+import { problemText, validateWatcherSettings } from "./repos/watcher-settings.js";
 import { cleanRuns } from "./clean.js";
 import { controlsReportText, runEval, runSafetyEvals } from "./evals.js";
 import { Scheduler } from "./queue/scheduler.js";
@@ -121,8 +122,8 @@ Usage:
   scf user break-glass <e-mail> on|off           Mark the emergency local admin
   scf user block <e-mail> [--stop-work] | unblock <e-mail>   Block or unblock an account
   scf user delete <e-mail>                       Delete an account and wipe its stored credentials
-  scf credential rotate-key | check              Re-encrypt stored credentials; check the macOS Keychain
-  scf auth set-token | status | clear-token      Keep the Claude token in the macOS Keychain (set-token takes no option)
+  scf credential rotate-key | check              Re-encrypt stored credentials; check the secret store
+  scf auth set-token | status | clear-token      Keep the Claude token in the secret store (set-token takes no option)
   scf monitor off|on|status                      Stop or allow the monitor's bug stories; print the state
   scf incidents list [--json]                    List the incidents the Foundry recorded by itself
   scf metrics preview [--day YYYY-MM-DD]         Print the numbers-only shared metrics report of a day (default yesterday); nothing is sent
@@ -562,17 +563,28 @@ async function main(argv: string[]): Promise<number> {
       const vars = parseVars(values.var);
       const { github_repo, ...rest } = vars;
       if (!github_repo || github_repo === "owner/repo") throw new Error("set the GitHub repo: --var github_repo=owner/repo");
-      const cfg = WatcherSchema.parse({
+      const checked = validateWatcherSettings({
         id: "cli",
         source: values.source ?? "issues",
         flow: arg ?? DEFAULT_FLOWS[(values.source ?? "issues") as keyof typeof DEFAULT_FLOWS] ?? (() => { throw new Error(`--source ${values.source}: name the flow to run (there is no default for it)`); })(),
         github_repo,
         label: values.label ?? "claude-factory",
         every: values.every ?? "5m",
-        max_per_tick: Number(values.max ?? 1),
+        // a whole number is sent as a number; any other text goes to the validator, which names the problem
+        max_per_tick: values.max === undefined ? 1 : /^\d+$/.test(values.max) ? Number(values.max) : values.max,
         vars: rest,
         task: values.task,
+      }, "file", {
+        describe: (w) => {
+          try {
+            return loadFlow(w.flow, repo).flow.var_info;
+          } catch {
+            return undefined; // the run reports a flow that cannot be loaded, as before
+          }
+        },
       });
+      if (!checked.ok) throw new Error(`invalid watcher settings:\n${checked.problems.map((p) => `  ${problemText(p)}`).join("\n")}`);
+      const cfg = checked.watcher;
       const log = (m: string) => process.stdout.write(m + "\n");
       const config = loadConfig();
       configureTelemetry(config, { log });

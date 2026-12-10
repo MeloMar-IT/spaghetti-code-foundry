@@ -14,6 +14,9 @@ export function isolateTestEnv(): void {
   for (const k of Object.keys(process.env)) {
     if (/^(FACTORY_|SCF_|GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+)$|GH_TOKEN$|GH_CONFIG_DIR$|GITHUB_TOKEN$|CODEX_API_KEY$|CODEX_HOME$)/.test(k)) delete process.env[k];
   }
+  // No test finds a credential key of this computer: no systemd credentials folder, and the Docker secrets folder is an empty one.
+  delete process.env.CREDENTIALS_DIRECTORY;
+  process.env.SCF_DOCKER_SECRETS_DIR = mkdtempSync(join(tmpdir(), "docker-secrets-"));
   // No test may reach the real Keychain: a default fake `security` with its own, empty items file (`fakeKeychain()` replaces it
   // where a test looks at the items).
   useDefaultKeychain();

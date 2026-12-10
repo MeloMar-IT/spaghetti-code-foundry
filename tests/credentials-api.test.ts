@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { deleteUser } from "../src/auth/users.js";
+import { NO_KEY_ANSWER } from "../src/server/api-credentials.js";
 import { CredentialError, addCredential, credentialsPath, listCredentials, readSecret, removeCredential } from "../src/credentials/store.js";
 import { fakeKeychain, fakeToken, type FakeKeychain } from "./helpers/keychain.js";
 import { startTestServer } from "./helpers/port.js";
@@ -268,5 +269,27 @@ describe("credentials API", () => {
     expect((await call(bob, "GET", "/api/credentials")).status).toBe(401);
     expect(() => addCredential({ userId: bob.user.id, type: "token", name: "x", secret: fakeToken("Tt1") }, { ownerOk: () => false })).toThrow(CredentialError);
     mkdirSync(tmp, { recursive: true });
+  });
+});
+
+describe("without a credential key (encrypted file backend)", () => {
+  it("answers 503 with a fixed text, and the log holds no secret", async () => {
+    const savedBin = process.env.SCF_SECURITY_BIN;
+    const orig = Object.getOwnPropertyDescriptor(process, "platform")!;
+    delete process.env.SCF_SECURITY_BIN;
+    Object.defineProperty(process, "platform", { value: "linux" });
+    const secret = fakeToken("Uu2");
+    const before = logs.length;
+    try {
+      const r = await call(ann, "POST", "/api/credentials", { type: "token", name: "nokey", secret });
+      expect(r.status).toBe(503);
+      expect(r.json().error).toBe(NO_KEY_ANSWER);
+      expect(logs.slice(before)).toEqual(["credentials: no credential key"]);
+    } finally {
+      Object.defineProperty(process, "platform", orig);
+      process.env.SCF_SECURITY_BIN = savedBin;
+    }
+    expect(logs.join("\n")).not.toContain(secret);
+    expect(seen.join("\n")).not.toContain(secret);
   });
 });

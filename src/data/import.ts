@@ -11,6 +11,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseConfigTextStrict } from "../config.js";
+import { secretBackend } from "../credentials/keychain.js";
 import { allRunsDirs } from "../engine/state.js";
 import { acquireLock, lockPath, releaseLock, removeTree, runningRuns, VERBATIM_FILES } from "../home-migrate.js";
 import { CATALOGUE, matchItem, type CatalogueItem } from "./catalogue.js";
@@ -491,7 +492,13 @@ function todoOf(m: Manifest, taken: ReadonlySet<string>, report: PathReport, kep
     todo.push(`Set up again, it was not in the bundle: ${what ?? "a secret"} (${shown(String(l.path))}).`);
   }
   if (!taken.has("users.json")) todo.push("Create an administrator account: scf user create --admin.");
-  if (taken.has("credentials.json")) todo.push("Add the stored credentials again: their key stayed in the Keychain of the old computer.");
+  if (taken.has("credentials.json")) {
+    todo.push(
+      secretBackend() === "file"
+        ? "Give this computer the same credential key as the old one (SCF_CREDENTIAL_KEY_FILE, a systemd credential or a Docker secret), or add the stored credentials again."
+        : "Add the stored credentials again: their key stayed in the Keychain of the old computer.",
+    );
+  }
   if ([...taken].some((p) => /(^|\/)runs(-archive)?\/[^/]+\/workspace\//.test(p))) todo.push("Run workspaces came along: link them to their repository with `git worktree repair` before you resume such a run.");
   if (report.unmapped.length) todo.push("Some paths could not be mapped: add those again, or import again with --map old=new.");
   for (const line of report.check) todo.push(`Check by hand: ${line}.`);

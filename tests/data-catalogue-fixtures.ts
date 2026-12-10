@@ -18,6 +18,8 @@ const wrongKind: Record<string, string[]> = {
   "notices-api": ["notices.json"],
   "run-gate": ["issue-states"],
   "service-accounts-api": ["audit.jsonl"],
+  // A file where the folder of the saved copies belongs, to make the copy fail.
+  service: ["service-backup"],
   "skill-auto-approve": ["audit.jsonl"],
   "user-delete": ["audit.jsonl"],
   "user-view": ["queue.json"],

@@ -192,6 +192,12 @@ describe("the form body", () => {
     expect(form.repoWatcherBody({ ...v, source: "schedule" }, false).auto_defaults).toBeUndefined();
   });
 
+  it("repoWatcherBody sends a wrong max as typed, so the server can name it", () => {
+    const v = { id: "w", source: "issues", flow: "f", label: "go", every: "5m", enabled: true, vars: {}, exclude: "", options: o() };
+    const max = (x: string) => form.repoWatcherBody({ ...v, max: x }, false).max_per_tick;
+    expect([max(""), max(" 3 "), max("0"), max("abc"), max("1.5")]).toEqual([1, 3, 0, "abc", "1.5"]);
+  });
+
   it("repoWatcherBody sends release_build for a schedule watcher only", () => {
     const v = { id: "w", source: "schedule", flow: "f", label: "go", every: "7d", max: "1", enabled: true, vars: {}, exclude: "", options: o() };
     expect(form.repoWatcherBody({ ...v, releaseBuild: true }, false).release_build).toBe(true);

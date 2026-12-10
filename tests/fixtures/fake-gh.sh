@@ -265,8 +265,13 @@ const dir=q.get("direction")==="desc"?-1:1;l=l.slice().sort((x,y)=>dir*(((x&&x.n
 esac
 # Main branch: "api repos/R/git/ref/heads/<branch>" answers $FAKE_GH_MAIN_SHA as the commit (404 when it is unset).
 # "api repos/R/contents/.factory/release-build.yaml?ref=<sha>" answers a file when $FAKE_GH_RECIPE=1, else 404.
+# $FAKE_GH_REF_FROM_REMOTE=1: instead of $FAKE_GH_MAIN_SHA, the head of that branch in $FAKE_GH_REMOTE (404 when it is not there).
 case "$1 $2" in
   "api repos/"*"/git/ref/heads/"*)
+    if [ -n "$FAKE_GH_REF_FROM_REMOTE" ]; then
+      ref_sha=$(git --git-dir="$FAKE_GH_REMOTE" rev-parse -q --verify "refs/heads/${2##*/git/ref/heads/}^{commit}") || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+      printf '{"ref":"refs/heads/x","object":{"sha":"%s","type":"commit"}}\n' "$ref_sha"; exit 0
+    fi
     if [ -z "$FAKE_GH_MAIN_SHA" ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
     printf '{"ref":"refs/heads/x","object":{"sha":"%s","type":"commit"}}\n' "$FAKE_GH_MAIN_SHA"; exit 0 ;;
   "api repos/"*"/compare/"*)
@@ -378,6 +383,7 @@ if(mode==="list"){const base=JSON.parse(process.env.FAKE_GH_ISSUES||"[]");const 
 if(mode==="labels")console.log(i.labels.map(y=>y.name).join("\n"));
 if(mode==="title")console.log(i.title);
 if(mode==="text")console.log("# #"+i.number+": "+i.title+"\n"+i.html_url+"\nLabels: "+i.labels.map(y=>y.name).join(", ")+"\n\n"+i.body);
+if(mode==="body")console.log(i.body);
 if(mode==="close"){i.state="closed";i.state_reason=a[1]||"completed";i.closed_at=new Date().toISOString();fs.writeFileSync(f,JSON.stringify(l))}'
 story() { node -e "$STORY_JS" "$FAKE_GH_LOG.issues.json" "$@"; }
 if [ -n "$FAKE_GH_STORIES" ]; then
@@ -388,6 +394,7 @@ if [ -n "$FAKE_GH_STORIES" ]; then
     "issue view") if story has "$3" 2>/dev/null; then
       case "$*" in *"--json labels --jq"*) story labels "$3"; exit 0 ;; *"-q .title"*) story title "$3"; exit 0 ;;
         *"--json number,title,body"*) story text "$3"; exit 0 ;; # pull_ticket (its jq would build this text)
+        *"--json body --jq .body"*) story body "$3"; exit 0 ;;
         *"--json"*) ;; *) story text "$3"; exit 0 ;; esac; fi ;;
     "issue close") if story has "$3" 2>/dev/null; then
       reason=completed; prev=""; for a in "$@"; do [ "$prev" = "--reason" ] && reason="$a"; prev="$a"; done

@@ -554,21 +554,24 @@ describe("files", () => {
     });
 
     /** A run with three refusals of Bash and an evidence stream with no manifest, as found by a monitor with its own files. */
-    async function check(name: string): Promise<string[]> {
-      const dir = join(tmp, name);
-      mkdirSync(dir, { recursive: true });
-      const runsDir = join(dir, "runs");
-      const id = "20261001-115000-abcd";
+    function writeDeniedRun(runsDir: string, id: string, denied: string[]): void {
       const runDir = join(runsDir, id);
       mkdirSync(runDir, { recursive: true });
       const fin = Date.now() - 10 * MIN;
       saveRun({
         runId: id, flow: "issue-gitflow", task: "t", status: "succeeded", startedAt: new Date(fin - 20 * MIN).toISOString(), finishedAt: new Date(fin).toISOString(), vars: { github_repo: "acme/app" }, totalCostUsd: 0,
         // a failed step, so its refusals count
-        history: [{ id: "build", type: "shell", visit: 1, ok: false, output: "", startedAt: new Date(fin - 5 * MIN).toISOString(), durationMs: MIN, logFile: "x", denied: ["Bash: a", "Bash: b", "Bash: c"] }],
+        history: [{ id: "build", type: "shell", visit: 1, ok: false, output: "", startedAt: new Date(fin - 5 * MIN).toISOString(), durationMs: MIN, logFile: "x", denied }],
         state: { next: null, steps: {}, visits: {} }, runDir,
       } as unknown as RunSummary);
       writeFileSync(join(runDir, "evidence.jsonl"), `${line(0, "run.started", 25, id)}\n`);
+    }
+
+    async function check(name: string): Promise<string[]> {
+      const dir = join(tmp, name);
+      mkdirSync(dir, { recursive: true });
+      const runsDir = join(dir, "runs");
+      writeDeniedRun(runsDir, "20261001-115000-abcd", ["Bash: a", "Bash: b", "Bash: c"]);
       const file = join(dir, "monitor-findings.json");
       const cfg = ConfigSchema.parse({ protected_branches: [], monitor: { repeated_tool_denial: { times: 1 } } });
       const scheduler = new Scheduler({ runsDir, config: () => cfg });
@@ -577,6 +580,31 @@ describe("files", () => {
       expect(m.status.lastError).toBeUndefined();
       return loadFindings(file).findings.map((f) => f.fingerprint).sort();
     }
+
+    it("needs refusals from two runs with the default settings, from the run files to the stored finding", async () => {
+      const dir = join(tmp, "two-runs");
+      const runsDir = join(dir, "runs");
+      mkdirSync(runsDir, { recursive: true });
+      const file = join(dir, "monitor-findings.json");
+      const cfg = ConfigSchema.parse({ protected_branches: [] });
+      expect(cfg.monitor.repeated_tool_denial.times).toBe(3);
+      const scheduler = new Scheduler({ runsDir, config: () => cfg });
+      const m = new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "5m" }), { scheduler, watchers: () => [], thresholds: () => cfg.monitor, log: () => {}, file });
+      const fp = "repeated-tool-denial|acme/app|Bash";
+
+      writeDeniedRun(runsDir, "20261001-115000-abcd", [1, 2, 3, 4, 5, 6].map((i) => `Bash: cmd${i}`));
+      await m.tick();
+      expect(m.status.lastError).toBeUndefined();
+      expect(loadFindings(file).findings.map((f) => f.fingerprint)).not.toContain(fp);
+
+      writeDeniedRun(runsDir, "20261001-115100-abcd", ["Bash: other"]);
+      await m.tick();
+      expect(m.status.lastError).toBeUndefined();
+      const found = loadFindings(file).findings.filter((f) => f.detector === "repeated-tool-denial");
+      expect(found).toHaveLength(1);
+      expect(found[0]?.fingerprint).toBe(fp);
+      expect(found[0]?.evidence.counts).toEqual({ denials: 7, runs: 2 });
+    });
 
     it("gives the same findings with telemetry off and with a collector that cannot be reached", async () => {
       resetTelemetry();

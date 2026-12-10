@@ -26,6 +26,7 @@ import { raiseCommand } from "../governance/run-autonomy.js";
 import { autonomyRecord, policyRecord } from "../governance/refusals.js";
 import { AUTONOMY_DENIED, AUTONOMY_POLICY, autonomyOfRun, autonomyRefusal, autonomyRefuses, type AutonomyAction } from "../governance/autonomy.js";
 import { lockRoot } from "./running.js";
+import { sonarStepEnv } from "./sonar-step.js";
 import { ownDir, runSandbox, sandboxHomeEnv, sandboxProfile, stepSandboxPaths, workspaceCacheEnv, workspaceSlotsDir, wrapsStep, type SandboxPaths } from "./os-sandbox.js";
 import { clearForNewTry, readLeftovers, readTestRuns, removeLeftovers, removeTestRuns, SLOT_WAITS_DIR, slotWaitDirOf, slotWaitLimitMs, TRACK_FILE_NAME, uncheckedLeftoversLine, waitedLine, type SlotWaitWatch } from "../steps/slot-waits.js";
 import { isTimedOut } from "../errors.js";
@@ -551,6 +552,9 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       const pushLog = pushLogFor(engine, scope, step, scope.visits[step.id] ?? 1);
       if (pushLog) env.FACTORY_PUSH_LOG = pushLog;
       if (!iso) Object.assign(env, await engine.botEnv()); // nothing is made yet, so a throw leaves nothing behind
+      // The SonarQube grant (#1224): only the step sonar_scan of the unchanged built-in release-daily, at the top level.
+      const sonar = await sonarStepEnv(step, scope.depth, scope.flow, engine.summary, engine.config, engine.log);
+      if (sonar) Object.assign(env, sonar);
       // The GitHub App: a new token limited to this repository, for this step only (never stored).
       let tokenAccess = access?.kind === "token" ? access : undefined;
       let appExpires: number | undefined;

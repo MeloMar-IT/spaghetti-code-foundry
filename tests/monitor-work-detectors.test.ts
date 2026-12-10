@@ -121,6 +121,25 @@ describe("same step failing", () => {
   const failedAt = (step: string, issue: string, over: Partial<RunSummary> = {}) =>
     run({ reason: `step "${step}" failed: boom`, vars: { github_repo: "acme/app", issue }, flowDef: flowDef(steps), history: [rec({ id: step, ok: false, error: "boom" })], ...over });
 
+  describe("error lines of the step's output", () => {
+    const withOutput = (type: string, output: string, issue: string) =>
+      run({ reason: 'step "build" failed: exit code 1', vars: { github_repo: "acme/app", issue }, flowDef: flowDef(steps), history: [rec({ id: "build", type: type as never, ok: false, error: "exit code 1", output })] });
+    const out = "ok\nAssertionError: expected 2 to be 3\nnoise\n";
+
+    it("adds them after the first error line of a shell step; the fingerprint does not change", () => {
+      const f = find("same-step-failing", { runs: ["1", "2", "3"].map((i) => withOutput("shell", out, i)) });
+      expect(f[0]!.evidence.lines).toEqual(["exit code 1", "AssertionError: expected 2 to be 3"]);
+      const plain = find("same-step-failing", { runs: ["1", "2", "3"].map((i) => withOutput("shell", "", i)) });
+      expect(plain[0]!.evidence.lines).toEqual(["exit code 1"]);
+      expect(plain[0]!.fingerprint).toBe(f[0]!.fingerprint);
+    });
+
+    it("never takes the output of an agent step", () => {
+      const f = find("same-step-failing", { runs: ["1", "2", "3"].map((i) => withOutput("claude", out, i)) });
+      expect(f[0]!.evidence.lines).toEqual(["exit code 1"]);
+    });
+  });
+
   it("finds 3 issues, not 2, and not 3 runs of one issue", () => {
     expect(find("same-step-failing", { runs: [failedAt("build", "1"), failedAt("build", "2")] })).toEqual([]);
     expect(find("same-step-failing", { runs: [failedAt("build", "1"), failedAt("build", "1"), failedAt("build", "1")] })).toEqual([]);
@@ -145,6 +164,36 @@ describe("same step failing", () => {
     const f = find("same-step-failing", { runs: ["1", "2", "3"].map(viaHandler) });
     expect(f).toHaveLength(1);
     expect(f[0]!.fingerprint).toBe("same-step-failing|acme/app|issue-gitflow|baseline_tests");
+    expect(f[0]!.evidence.lines).toEqual(["boom"]);
+  });
+
+  describe("a stop at the tests before any change", () => {
+    const stopOf = (i: string, output: string) =>
+      run({ reason: 'step "baseline_failed" failed: exit code 1', vars: { github_repo: "acme/app", issue: i }, flowDef: flowDef(steps), history: [rec({ id: "baseline_tests", ok: false, error: "exit code 1" }), rec({ id: "baseline_failed", ok: false, error: "exit code 1", output })] });
+    const GATE = "The tests already fail on develop before any change — not starting.\n\nBASELINE: stopped — develop has failing tests at abc1234\nfailing before the change:\n  - a.B.c\n";
+    const UNNAMED = "BASELINE: stopped — the failing tests could not be named: the test command wrote no JUnit XML reports.\n";
+    const ids = ["1", "2", "3"];
+
+    it("does not count runs the known-red gate stopped", () => {
+      expect(find("same-step-failing", { runs: ids.map((i) => stopOf(i, GATE)) })).toEqual([]);
+      expect(find("same-step-failing", { runs: [stopOf("1", GATE), stopOf("2", GATE), stopOf("3", UNNAMED)] })).toEqual([]);
+    });
+
+    it("counts a stop whose tests could not be named, with the reason as evidence", () => {
+      const f = find("same-step-failing", { runs: ids.map((i) => stopOf(i, UNNAMED)) });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.fingerprint).toBe("same-step-failing|acme/app|issue-gitflow|baseline_tests");
+      expect(f[0]!.evidence.lines).toEqual(["BASELINE: stopped — the failing tests could not be named"]);
+    });
+
+    it("lets the last verdict win over a gate-looking line in the test log", () => {
+      const out = `tail of the log\nBASELINE: stopped — develop has failing tests at abc1234\n\n${UNNAMED}`;
+      expect(find("same-step-failing", { runs: ids.map((i) => stopOf(i, out)) })).toHaveLength(1);
+    });
+
+    it("still counts a stop of red mode", () => {
+      expect(find("same-step-failing", { runs: ids.map((i) => stopOf(i, "BASELINE: stopped — the issue names no failing tests to fix\n")) })).toHaveLength(1);
+    });
   });
 
   it("does not count a step that failed and was fixed", () => {

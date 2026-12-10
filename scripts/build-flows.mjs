@@ -3761,6 +3761,15 @@ const RELEASE_PR_CREATE = [
   '  done',
 ].join("\n");
 
+// The SonarQube section of the release pull request and of the daily comment (#1224). Nothing at all unless the scan step said it was on
+// (sonar.on): then sonar.md, or a fixed line when the tool left no report. With the scan off the text of the pull request does not change.
+const SONAR_INSERT = [
+  '  if [ -e "{{run.dir}}/sonar.on" ]; then',
+  '    if [ -s "{{run.dir}}/sonar.md" ]; then cat "{{run.dir}}/sonar.md"; else printf \'%s\\n\' "### SonarQube on \\`$dev\\`" "" "**Not scanned** — the scan did not produce a report."; fi',
+  "    echo",
+  "  fi",
+].join("\n");
+
 // ── release-daily: develop → main once a day (gitflow) ──
 write("release-daily", {
   title: "Daily release pull request develop → main (gitflow)",
@@ -3775,6 +3784,7 @@ write("release-daily", {
     "                                   (the tests never run without a test slot: none after 90 min → postponed to the next daily run → end)",
     "                                   → slow tests (T4, slow_test_cmd) when set and all passed, within the same time limit; a failure blocks the release",
     "                                   → update rehearsal (rehearsal_cmd) when set and the checks passed; a failure stops the release (no pull request; an open one becomes a draft)",
+    "                                   → SonarQube scan of develop (when on; never holds the release; the PR says when it was not scanned)",
     "                                   → contract check against the real tools (repositories with release tools; never holds the release)",
     "                                   → open / update the PR develop → main",
     "                                   (lists and closes the merged issues; draft while red or not finished in time) → comment the checks",
@@ -3969,6 +3979,20 @@ write("release-daily", {
       ].join("\n"),
     },
     {
+      // The SonarQube scan of develop (#1224). It never holds the release: the tool always ends green, and a step that is cut off goes on
+      // to contracts. Only the engine gives this one step the server, the project and the token (FOUNDRY_SONAR*), and only for the
+      // unchanged built-in flow. sonar.on says that the scan was meant to run, so release_pr can tell "off" from "no report".
+      id: "sonar_scan",
+      type: "shell",
+      description: "Scan develop with SonarQube after green checks; never holds the release",
+      timeout_sec: 3600,
+      on_failure: "contracts",
+      run: [
+        'case "$FOUNDRY_SONAR" in on|fail) : > "{{run.dir}}/sonar.on"; rm -f "{{run.dir}}/sonar.md" ;; *) rm -f "{{run.dir}}/sonar.on" "{{run.dir}}/sonar.md" ;; esac',
+        'node "$FACTORY_TOOLS/sonar-scan" "{{run.dir}}"',
+      ].join("\n"),
+    },
+    {
       // The contract check of the release (#1065). It never holds the release: the tool ends green, and a step that is cut
       // off goes on to release_pr. The suites run repository code, so only the second step may reach the repository.
       id: "contracts",
@@ -3998,7 +4022,9 @@ write("release-daily", {
         'case "$FACTORY_VAR_GITHUB_REPO" in local:*) echo "LOCAL"; exit 0;; esac',
         'dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"; day=$(date +%Y-%m-%d)',
         'nums=$(git log --format="%s" "origin/$main..origin/$dev" | sed -nE "s/^(Merge|Resolve) #([0-9]+).*/\\2/p" | sort -un)',
-        '{ echo "Everything merged into \\`$dev\\` since the last release. Merge this to bring it to \\`$main\\`."; echo; echo "### Issues"',
+        '{ echo "Everything merged into \\`$dev\\` since the last release. Merge this to bring it to \\`$main\\`."; echo',
+        SONAR_INSERT,
+        '  echo "### Issues"',
         '  for n in $nums; do echo "- #$n $(git log --format=%s "origin/$main..origin/$dev" | grep -m1 -E "^(Merge|Resolve) #$n:" | sed "s/^[^:]*: *//")"; done',
         '  echo; for n in $nums; do echo "Closes #$n"; done; echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID release -->"; } > "{{run.dir}}/pr.md"',
         'title="Release $day: $(for n in $nums; do printf \'#%s \' "$n"; done | sed \'s/ $//; s/ /, /g\')"',
@@ -4013,7 +4039,9 @@ write("release-daily", {
         'case "$pr" in \'\'|*[!0-9]*) echo "the release pull request has no number — nothing was created"; exit 1;; esac',
         'node "$FACTORY_TOOLS/pr-output" "{{run.dir}}" "https://github.com/$FACTORY_VAR_GITHUB_REPO/pull/$pr" || true',
         '{ echo "$first"; echo',
-        '  echo "🤖 **Spaghetti Code Foundry daily release check** — $(date \'+%Y-%m-%d %H:%M\')"; echo; cat "{{run.dir}}/checks.md"; echo; if [ -s "{{run.dir}}/contracts.md" ]; then cat "{{run.dir}}/contracts.md"; echo; fi; echo "<!-- claude-factory run=$FACTORY_RUN_ID daily -->"; } \\',
+        '  echo "🤖 **Spaghetti Code Foundry daily release check** — $(date \'+%Y-%m-%d %H:%M\')"; echo; cat "{{run.dir}}/checks.md"; echo',
+        SONAR_INSERT,
+        '  if [ -s "{{run.dir}}/contracts.md" ]; then cat "{{run.dir}}/contracts.md"; echo; fi; echo "<!-- claude-factory run=$FACTORY_RUN_ID daily -->"; } \\',
         '  | node "$FACTORY_TOOLS/story" pr-comment "$pr" >/dev/null',
         // ready or draft is decided by the handoff step, after the delivery contract is checked
         'echo "PR: $pr"; echo "TITLE: $title"',

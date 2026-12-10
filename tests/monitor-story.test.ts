@@ -4,7 +4,7 @@ import { DETECTORS } from "../src/monitor/detectors.js";
 import { evidenceLines, type Finding } from "../src/monitor/findings.js";
 import { cleanLines, type Names } from "../src/monitor/clean.js";
 import { makeRedactor } from "../src/credentials/redact.js";
-import { buildStory, chainLine, explicitlyOwn, FIXED_MARKER, fixedComment, hashIn, isFixedComment, markerHash, seenAgainComment } from "../src/monitor/story.js";
+import { buildStory, LINES_LEFT_OUT, moreLinesLeftOut, NO_FILE_TIMES, chainLine, explicitlyOwn, FIXED_MARKER, fixedComment, hashIn, isFixedComment, markerHash, seenAgainComment } from "../src/monitor/story.js";
 
 const TOKEN = "ghp_" + "a1B2c3D4e5".repeat(4);
 const steps = { "issue-gitflow": ["claim_areas", "build"], daily: ["go"] };
@@ -237,10 +237,99 @@ describe("buildStory", () => {
   it("proves the cleaning: a private repository, an e-mail address, a path with a user name and a token do not get into a story", async () => {
     const names: Names = { target: "melo/foundry", users: ["Jane Doe"], emails: ["jane@acme.example"], repos: ["acme/secret-app"], watchers: [], complete: true };
     const raw = [`cannot push to acme/secret-app: jane@acme.example denied`, `cannot read /Users/jane/work/file with ${TOKEN}`];
-    const lines = await cleanLines(raw, names, { redactor: () => makeRedactor([]) });
-    const { title, body } = buildStory(finding({ evidence: { lines: raw } }), { lines, builtinSteps: steps });
+    const cleaned = await cleanLines(raw, names, { redactor: () => makeRedactor([]) });
+    const { title, body } = buildStory(finding({ evidence: { lines: raw } }), { lines: cleaned?.lines, linesLeftOut: cleaned?.leftOut, builtinSteps: steps });
     for (const bad of ["secret-app", "acme", "jane", "/Users", "ghp_", TOKEN]) expect(title + body).not.toContain(bad);
     expect(body).toContain("cannot");
+  });
+
+  it("shows the kept lines and says how many were left out", () => {
+    const f = finding({ evidence: { lines: ["exit code 1"] } });
+    const one = buildStory(f, { lines: ["exit code 1", "expected 2 to be 3"], linesLeftOut: 1, builtinSteps: steps }).body;
+    expect(one).toContain("expected 2 to be 3");
+    expect(one).toContain(moreLinesLeftOut(1));
+    expect(moreLinesLeftOut(1)).toBe("1 more log line is left out: it could not be cleaned with certainty.");
+    expect(buildStory(f, { lines: ["exit code 1"], linesLeftOut: 2, builtinSteps: steps }).body).toContain("2 more log lines are left out: they could not be cleaned with certainty.");
+    const none = buildStory(f, { lines: [], linesLeftOut: 1, builtinSteps: steps }).body;
+    expect(none).toContain(LINES_LEFT_OUT);
+    expect(none).not.toContain("more log line");
+    const quiet = buildStory(f, { lines: [], builtinSteps: steps }).body;
+    expect(quiet).not.toContain(LINES_LEFT_OUT);
+    expect(quiet).not.toContain("more log line");
+    expect(buildStory(f, { lines: undefined, builtinSteps: steps }).body).toContain(LINES_LEFT_OUT);
+  });
+
+  it("chain: the cleaning keeps the error line of a failed step and drops only what is unsafe", async () => {
+    const names: Names = { target: "melo/foundry", users: [], emails: [], repos: ["acme/secret-app"], watchers: [], complete: true };
+    const raw = ["exit code 1", "AssertionError: expected 2 to be 3", "failed C:\\Users2\\x\\y", "cannot push to acme/secret-app"];
+    const cleaned = await cleanLines(raw, names, { redactor: () => makeRedactor([]), scan: async (t) => t });
+    const { body } = buildStory(finding({ evidence: { lines: raw } }), { lines: cleaned?.lines, linesLeftOut: cleaned?.leftOut, builtinSteps: steps });
+    expect(body).toContain("expected 2 to be 3");
+    expect(body).toContain(moreLinesLeftOut(1));
+    for (const bad of ["secret-app", "acme", "Users2"]) expect(body).not.toContain(bad);
+  });
+});
+
+describe("the story of same-step-failing", () => {
+  const sf = (stepsEv: unknown, lines?: string[]) => {
+    const fp = "same-step-failing|acme/app|issue-gitflow|x";
+    const b = { "issue-gitflow": ["baseline_tests", "build"] };
+    const out = buildStory(finding({ detector: "same-step-failing", fingerprint: fp, evidence: { counts: { issues: 3 }, steps: stepsEv as string[], flows: ["issue-gitflow"] } }), { lines: lines ?? [], builtinSteps: b });
+    return { ...out, fp };
+  };
+
+  it("has its own text, and a variant for the tests before any change", () => {
+    const base = sf(["baseline_tests"]);
+    expect(base.title).toBe("The tests fail before any change, story after story");
+    expect(base.body).toContain("tools/baseline-tests");
+    expect(base.body).toContain("- Step: `baseline_tests`");
+    expect(sf(["baseline_main"]).title).toBe(base.title);
+    const other = sf(["build"]);
+    expect(other.title).toBe("The same step fails the runs of several stories");
+    for (const r of [base, other]) {
+      for (const h of HEADINGS) expect(r.body).toContain(`## ${h}`);
+      expect(r.body.match(/- \[ \]/g)).toHaveLength(2);
+      expect(hashIn(r.body)).toBe(markerHash(r.fp));
+      expect(r.body).not.toContain(r.fp);
+    }
+  });
+
+  it("uses the general text when the steps are missing or not a list", () => {
+    expect(sf(undefined).title).toBe("The same step fails the runs of several stories");
+    expect(sf("baseline_tests").title).toBe("The same step fails the runs of several stories");
+  });
+
+  it("keeps the reason of the verdict after the cleaning and redacts a private name", async () => {
+    const names: Names = { target: "melo/foundry", users: [], emails: [], repos: ["acme/secret-app"], watchers: [], complete: true };
+    const raw = ["BASELINE: stopped — the failing tests could not be named", "cannot push to acme/secret-app"];
+    const lines = (await cleanLines(raw, names, { redactor: () => makeRedactor([]) }))?.lines;
+    const { body } = sf(["baseline_tests"], lines);
+    expect(body).toContain("could not be named");
+    expect(body).not.toContain("secret-app");
+  });
+});
+
+describe("buildStory of a test-suite-slow finding", () => {
+  const slow = (slowest: { file: string; seconds: number }[]) => finding({
+    detector: "test-suite-slow", fingerprint: "test-suite-slow|foundry",
+    evidence: { counts: { minutes: 62.6, median_minutes: 26.2, runs: 6 }, slowest },
+  });
+
+  it("says when no file times were recorded", () => {
+    const r = buildStory(slow([]), { builtinSteps: steps, lines: [] });
+    expect(r.title).toBe("A full test run of the Foundry is much slower than usual");
+    expect(r.body).toContain(NO_FILE_TIMES);
+    for (const h of HEADINGS) expect(r.body).toContain(h);
+  });
+
+  it("shows the files when there are some", () => {
+    const r = buildStory(slow([{ file: "tests/a.test.ts", seconds: 9 }]), { builtinSteps: steps, lines: [], slowest: ["tests/a.test.ts (9 s)"] });
+    expect(r.body).toContain("Slowest test files:");
+    expect(r.body).not.toContain(NO_FILE_TIMES);
+  });
+
+  it("does not say it for other detectors", () => {
+    expect(buildStory(finding(), { builtinSteps: steps, lines: [] }).body).not.toContain(NO_FILE_TIMES);
   });
 });
 

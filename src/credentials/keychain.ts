@@ -2,24 +2,38 @@ import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from "node:child_p
 import { appendFileSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, relative, resolve, sep } from "node:path";
-import { hasPart } from "../platform/setup.js";
+import { setupOf } from "../platform/setup.js";
+import { KeyError, type KeyErrorCode } from "./key-error.js";
+
+export { KeyError, type KeyErrorCode };
+
+/**
+ * The encrypted file backend (secret-file.ts). It registers itself when that module is loaded, so this module does not
+ * import the data folder code: tests/setup-keychain.ts loads this module for every test file, and the code of the data folder
+ * must stay free to be loaded later (a test may wrap its file functions first).
+ */
+export interface FileBackend {
+  has(service: string, account: string): boolean;
+  find(service: string, account: string): string | undefined;
+  add(service: string, account: string, value: string): void;
+  remove(service: string, account: string): boolean;
+  accounts(service: string): string[];
+}
+
+let fileImpl: FileBackend | undefined;
+
+export function registerFileBackend(backend: FileBackend): void {
+  fileImpl = backend;
+}
+
+function fileBackend(): FileBackend {
+  if (!fileImpl) throw new KeyError("failed", "the secret file is not available in this process");
+  return fileImpl;
+}
 
 export const KEYCHAIN_SERVICE = "claude-factory-credential-key";
 const TIMEOUT_MS = 10_000;
 const REAL_TOOL = "/usr/bin/security";
-
-export type KeyErrorCode = "missing" | "failed" | "unsupported" | "wrong-key";
-
-/** A problem with the master key. The message never holds the key or a secret. */
-export class KeyError extends Error {
-  constructor(
-    public code: KeyErrorCode,
-    message: string,
-  ) {
-    super(message);
-    this.name = "KeyError";
-  }
-}
 
 const inTestRun = (env: NodeJS.ProcessEnv): boolean => !!env.VITEST || env.NODE_ENV === "test";
 
@@ -80,7 +94,7 @@ function refuse(op: string, message: string): never {
 /** `SCF_SECURITY_BIN` replaces the macOS tool (for tests). Without it only macOS is supported. */
 function securityBin(op: string): string {
   const set = process.env.SCF_SECURITY_BIN;
-  if (!set && !hasPart(process.platform, "secrets")) throw new KeyError("unsupported", "stored credentials need the macOS Keychain; other systems are not supported yet");
+  if (!set && setupOf(process.platform) !== "macos") throw new KeyError("unsupported", "stored credentials need the macOS Keychain; other systems are not supported yet");
   const bin = set || REAL_TOOL;
   const refusal = realKeychainRefusal(bin);
   if (refusal) refuse(op, refusal);
@@ -148,8 +162,22 @@ export function security(args: string[], input?: string, opts: SecurityOptions =
 
 const NOT_FOUND = 44;
 
+export type SecretBackend = "keychain" | "file";
+
+/** The macOS Keychain on a Mac, and always where `SCF_SECURITY_BIN` names a tool (tests); the encrypted file elsewhere (#1234). */
+export function secretBackend(p: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): SecretBackend {
+  return env.SCF_SECURITY_BIN || setupOf(p) === "macos" ? "keychain" : "file";
+}
+
+/** What the secret store is called in a message. */
+export const secretStoreName = (): string => (secretBackend() === "keychain" ? "Keychain" : "secret file");
+
 /** What the tool prints for an item (with its newline), or undefined when there is no such item. */
 function readItem(service: string, account: string, problem: string): string | undefined {
+  if (secretBackend() === "file") {
+    const value = fileBackend().find(service, account);
+    return value === undefined ? undefined : `${value}\n`;
+  }
   const r = security(["find-generic-password", "-s", service, "-a", account, "-w"]);
   if (r.status === NOT_FOUND) return undefined;
   if (r.status !== 0) throw new KeyError("failed", problem);
@@ -158,12 +186,14 @@ function readItem(service: string, account: string, problem: string): string | u
 
 /** Adds or replaces an item. `-w` is last, so the tool asks for the value (twice) and reads it from stdin. */
 function writeItem(service: string, account: string, value: string, problem: string): void {
+  if (secretBackend() === "file") return fileBackend().add(service, account, value);
   const r = security(["add-generic-password", "-U", "-s", service, "-a", account, "-w"], `${value}\n${value}\n`);
   if (r.status !== 0) throw new KeyError("failed", problem);
 }
 
 /** True when an item was removed, false when there was none. */
 function removeItem(service: string, account: string, problem: string): boolean {
+  if (secretBackend() === "file") return fileBackend().remove(service, account);
   const r = security(["delete-generic-password", "-s", service, "-a", account]);
   if (r.status === NOT_FOUND) return false;
   if (r.status !== 0) throw new KeyError("failed", problem);
@@ -174,6 +204,7 @@ const UNREADABLE = "the Keychain could not be read (is the login keychain locked
 
 /** Whether a generic password item is there. Asks for its attributes only (no `-w`), so no value is read. */
 export function hasItem(service: string, account: string): boolean {
+  if (secretBackend() === "file") return fileBackend().has(service, account);
   const r = security(["find-generic-password", "-s", service, "-a", account]);
   if (r.status === NOT_FOUND) return false;
   if (r.status !== 0) throw new KeyError("failed", UNREADABLE);
@@ -254,6 +285,7 @@ export function parseKeyItems(dump: string): string[] {
 
 /** The accounts of all credential key items. Lists attributes only (no `-d`), so no key is read. */
 export function listKeyItems(): string[] {
+  if (secretBackend() === "file") return fileBackend().accounts(KEYCHAIN_SERVICE);
   // a large keychain can take minutes to list and prints a lot
   const r = security(["dump-keychain"], undefined, { timeoutMs: 600_000, maxBuffer: 512 * 1024 * 1024 });
   if (r.status !== 0) throw new KeyError("failed", "the Keychain could not be listed (is the login keychain locked?)");

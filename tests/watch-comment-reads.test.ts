@@ -1,3 +1,5 @@
+// test-budget: each case runs a real watcher check through the fake gh (about 1.2 s a case), and two give-up cases wait
+// for the check timeout (about 4.5 s each). The file was already over the 20 s budget before the #1337 cases (four, ~5 s).
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -6,6 +8,7 @@ import { saveRun, type RunSummary } from "../src/engine/state.js";
 import { mergeDependsOn } from "../src/queue/deps.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { StatusComments, type StatusView } from "../src/queue/status-comment.js";
+import { noteSeenClosed } from "../src/queue/closed-seen.js";
 import { Watcher } from "../src/queue/watcher.js";
 import { claudeBin, fakeGithub, oldFlowFor } from "./helpers/fake-github.js";
 
@@ -135,6 +138,37 @@ describe("a comment read that does not work changes nothing", () => {
       await w.tick();
       expectUntouched(w);
       expect(hold4(w)).toMatchObject({ byLabel: true, next: { kind: "approval", runId: "r1" } });
+    });
+
+    /** Runs a check that holds on the comment read of #4; `close` says whether the issue is noted closed meanwhile. */
+    const readHeld = async (close: boolean) => {
+      const release = gh.hold("issue view 4");
+      const w = locked();
+      const ticking = w.tick();
+      await vi.waitFor(() => expect(log()).toContain("issue view 4"));
+      if (close) noteSeenClosed("acme/app", 4);
+      release();
+      await ticking;
+    };
+    it("stopped run, unanswered: control writes the needs-info label", async () => {
+      plant("stopped"); issues([4, [TRIGGER, WORKING]]); comments(question);
+      await readHeld(false);
+      expect(log()).toContain(`--add-label ${ASKS}`);
+    });
+    it("stopped run, unanswered: closed during the comment read writes no label (#1337)", async () => {
+      plant("stopped"); issues([4, [TRIGGER, WORKING]]); comments(question);
+      await readHeld(true);
+      expect(log()).not.toContain(`--add-label ${ASKS}`);
+    });
+    it("waiting run, not approved: control writes the waiting label", async () => {
+      plant("waiting"); issues([4, [TRIGGER, WORKING]]); comments(request);
+      await readHeld(false);
+      expect(log()).toContain(`--add-label ${WAITING}`);
+    });
+    it("waiting run, not approved: closed during the comment read writes no label (#1337)", async () => {
+      plant("waiting"); issues([4, [TRIGGER, WORKING]]); comments(request);
+      await readHeld(true);
+      expect(log()).not.toContain(`--add-label ${WAITING}`);
     });
   });
 

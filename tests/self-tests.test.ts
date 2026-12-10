@@ -58,6 +58,26 @@ describe("the output parsers", () => {
     expect(fileTimes(out)).toEqual([{ file: B, ms: 1500 }, { file: "tests/c.test.ts", ms: 900 }, { file: A, ms: 12 }]);
     expect(fileTimes(out, 1)).toHaveLength(1);
   });
+
+  it("reads the file times also when vitest prints the project as a label", () => {
+    const out = [
+      " \x1b[32m✓\x1b[39m \x1b[30m\x1b[46m main \x1b[49m\x1b[39m tests/a.test.ts \x1b[2m(4 tests)\x1b[22m\x1b[32m 12\x1b[2mms\x1b[22m\x1b[39m",
+      " ✓ |main| tests/b.test.ts (3 tests) 1500ms",
+      " ✓  alone  tests/index-scale.test.ts (2 tests) 900ms",
+      " ×  main  tests/c.test.ts (2 tests | 1 failed) 300ms",
+      " ✓  main  ../d.test.ts (1 test) 99999ms",
+    ].join("\n");
+    const r = fileTimes(out);
+    expect(r).toEqual([
+      { file: "tests/b.test.ts", ms: 1500 }, { file: "tests/index-scale.test.ts", ms: 900 },
+      { file: "tests/c.test.ts", ms: 300 }, { file: "tests/a.test.ts", ms: 12 },
+    ]);
+    expect(r.some((e) => e.file === "main" || e.file === "alone")).toBe(false);
+  });
+
+  it("is not fooled by a long line", () => {
+    expect(fileTimes(" ✓ " + "ab  ".repeat(50_000))).toEqual([]);
+  });
 });
 
 const NOW = new Date("2026-03-10T12:00:00Z");
@@ -270,7 +290,7 @@ describe("observeRun", () => {
     expect(r.marks).toEqual([A]);
   });
 
-  it.each([{ code: 75 }, { code: 124 }, { code: 143 }, { output: "npm ERR! build failed\n" }])("records nothing for a run that was cut off or never started: %j", async (over) => {
+  it.each([{ code: 75 }, { code: 124 },{ code: 143 }, { output: "npm ERR! build failed\n" }])("records nothing for a run that was cut off or never started: %j", async (over) => {
     setup();
     expect(await observe(over)).toEqual({ ran: [], runs: [], marks: [] });
   });
