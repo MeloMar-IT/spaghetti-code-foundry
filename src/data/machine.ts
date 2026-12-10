@@ -152,6 +152,8 @@ export const cliSignedIn = (home: string) => regularFile(join(home, "cli-session
 
 export const agentName = (id: RedoId) => id.slice("agent-".length);
 
-export function agentLoaded(m: Machine, id: RedoId): boolean {
-  return jobState(agentName(id), m.host) === "loaded";
+/** `undefined` when launchd could not be asked. */
+export function agentLoaded(m: Machine, id: RedoId): boolean | undefined {
+  const s = jobState(agentName(id), m.host);
+  return s === "unknown" ? undefined : s === "loaded";
 }
