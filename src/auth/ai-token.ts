@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { Target } from "../agents/targets.js";
 import { addItem, deleteItem, findItem, KeyError } from "../credentials/keychain.js";
 import { hideValueSource } from "../credentials/redact.js";
+import "../credentials/secret-file.js"; // registers the encrypted file backend of keychain.ts
 import { TOKEN_MIN } from "../credentials/store.js";
 import { inheritedEnv } from "../steps/process.js";
 import { appendAuditLocked, type EventAction, prepareAuditLocked } from "./audit.js";

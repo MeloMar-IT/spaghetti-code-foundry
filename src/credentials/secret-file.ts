@@ -5,6 +5,7 @@ import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes } f
 import { join } from "node:path";
 import { z } from "zod";
 import { authLockHeld, dataHome, readJsonFile, writeJsonFile } from "../auth/store.js";
+import { registerFileBackend } from "./keychain.js";
 import { KeyError, NO_KEY_HELP, findMasterKeys, originText, type KeySourceOptions, type MasterKey } from "./key-source.js";
 
 export const secretFilePath = () => join(dataHome(), "secrets.json");
@@ -192,3 +193,12 @@ export function checkSecretFile(o: KeySourceOptions = {}): FileCheck {
   for (const it of v.items) open(m.key, it);
   return { ok: true, lines: [...lines, `secret file: ${v.items.length} item(s) can be decrypted`] };
 }
+
+// keychain.ts reaches this file through this registration (it does not import it)
+registerFileBackend({
+  has: fileHas,
+  find: (service, account) => fileFind(service, account),
+  add: (service, account, value) => fileAdd(service, account, value),
+  remove: fileRemove,
+  accounts: fileAccounts,
+});

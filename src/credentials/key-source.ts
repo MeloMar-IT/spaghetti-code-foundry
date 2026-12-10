@@ -4,19 +4,9 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { dataHome } from "../auth/store.js";
+import { KeyError, type KeyErrorCode } from "./key-error.js";
 
-export type KeyErrorCode = "missing" | "failed" | "unsupported" | "wrong-key" | "no-key";
-
-/** A problem with the master key. The message never holds the key or a secret. */
-export class KeyError extends Error {
-  constructor(
-    public code: KeyErrorCode,
-    message: string,
-  ) {
-    super(message);
-    this.name = "KeyError";
-  }
-}
+export { KeyError, type KeyErrorCode };
 
 export const KEY_NAME = "scf-credential-key";
 export const OLD_KEY_NAME = `${KEY_NAME}.old`;

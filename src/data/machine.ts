@@ -7,6 +7,7 @@ import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { AI_TOKEN_ACCOUNT, AI_TOKEN_SERVICE, envAiTokenVar } from "../auth/ai-token.js";
 import { hasItem, KEYCHAIN_SERVICE } from "../credentials/keychain.js";
+import "../credentials/secret-file.js"; // registers the encrypted file backend of keychain.ts
 import { jobState } from "../ops/schedule.js";
 import { macHost, type ServiceHost } from "../service.js";
 import { claudeSignInState, createProbe, type Probe } from "../setup-check.js";

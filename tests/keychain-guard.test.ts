@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { KeyError, addItem, addKey, deleteKey, findKey, realKeychainRefusal, secretBackend, security } from "../src/credentials/keychain.js";
+import "../src/credentials/secret-file.js"; // the encrypted file backend of keychain.ts registers itself here
 import { refusalReport, useDefaultKeychain } from "./helpers/default-keychain.js";
 import { allowToolBin, takeToolSpawns } from "./helpers/keychain-spawns.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
