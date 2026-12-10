@@ -17,7 +17,7 @@ export function mirrorIdentity(owner: string, access: MirrorAccess): string {
   return createHash("sha256").update(`scf-mirror-v1\0${owner}\0${access.kind}\0${part}`).digest("hex").slice(0, 32);
 }
 
-/** The lowercase owner and name of a GitHub repository, or undefined (a local project, a path, an odd name). Same rule as tools/repo-mirror. */
+/** The lowercase owner and name of a GitHub repository, or undefined (a local project, a path, an odd name). Same rule as tools/repo-mirror-names.mjs. */
 export function mirrorRepoParts(githubRepo: string): [owner: string, name: string] | undefined {
   const m = /^([a-z0-9][a-z0-9-]*)\/([a-z0-9_-][a-z0-9_.-]*)$/.exec(githubRepo.toLowerCase());
   if (!m) return undefined;

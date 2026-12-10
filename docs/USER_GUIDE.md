@@ -561,6 +561,7 @@ The tool `tools/repo-mirror` updates it with one fetch, under a lock. A run that
 mirror fetched since it started does not fetch again, so runs that start together fetch once. The clone then points
 `origin` at the real GitHub address, so pushes still go to GitHub. When a run is killed during a fetch, the next run
 ends the git it left behind before it uses the mirror. A lock is never taken from a run that is still alive.
+A clone that was cut off (the run stopped before `origin` was set) is emptied before the next run uses its folder.
 
 - **Who reads it.** Only runs whose owner and stored credential (token, GitHub App or deploy key) made the mirror
   read it. The id is a hash of them, never the token, and a step can read and write only its own mirror folder.
@@ -568,7 +569,10 @@ ends the git it left behind before it uses the mirror. A lock is never taken fro
 - **No token in the mirror.** The mirror holds no address with a sign-in. The fetch gets the address on the command
   line, and the credential comes only from the step's environment.
 - **GitHub unreachable.** When the mirror was filled earlier, `feature_branch` continues from that copy and prints
-  that the copy may be old. It skips the develop sync, and the first push still needs GitHub.
+  that the copy may be old. It skips the develop sync, and the first push still needs GitHub. A fetch that stalls
+  until the tool's time limit (`FACTORY_MIRROR_GIT_TIMEOUT_SEC`, 600 s) counts as unreachable too.
+- **A failed update keeps the old copy.** The mirror's default branch moves only after a fetch that worked, so a
+  fetch that loses the connection leaves the copy usable as it was.
 - **Otherwise the old clone.** A run with no mirror yet, a local project (`local:…`), a step with no stored
   credential, a step in a container, or a mirror that cannot be used clones from GitHub as before.
 
