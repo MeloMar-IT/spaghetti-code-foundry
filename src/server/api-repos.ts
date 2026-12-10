@@ -25,6 +25,8 @@ import { KeygenError } from "../credentials/ssh-keygen.js";
 import { AutonomyError, connectLevel, levelIn, readAutonomy } from "../governance/autonomy-store.js";
 import { AutonomyLevelSchema, type AutonomyLevel } from "../governance/autonomy.js";
 import { AutonomyRefused, checkReason, initialLevelNeedsAdmin, setInitialLevelLocked } from "../governance/autonomy-change.js";
+import { type FlowVarsOf, loadSettingsRules } from "../repos/settings-rules.js";
+import { effectiveVars } from "../engine/runner.js";
 import { type DescribeVars, RepoWatcherError, addRepoWatcher, listRepoWatchers, removeRepoWatcher,updateRepoWatcher, watcherRepoProblem } from "../repos/watchers.js";
 import { readFileSync } from "node:fs";
 import { parseFlow, resolveFlowPath } from "../flow/load.js";
@@ -334,17 +336,32 @@ async function adminRepos(ctx: ApiContext, req: IncomingMessage, res: ServerResp
   return false;
 }
 
-/** The `var_info` of the flow a watcher runs ("default" is the flow of its source). Undefined, so no check, when the flow is not found. */
-function describeVars(ctx: ApiContext): DescribeVars {
-  return (w) => {
+/** The flow a watcher runs ("default" is the flow of its source). Undefined when the flow is not found. */
+function readFlowOf(ctx: ApiContext) {
+  return (w: { flow: string; source: string }) => {
     const name = !w.flow || w.flow === "default" ? DEFAULT_FLOWS[w.source as keyof typeof DEFAULT_FLOWS] : w.flow;
     if (!name) return undefined;
     try {
       // The resolver a run uses, so a flow given as a path to a YAML file is checked too.
-      return parseFlow(readFileSync(resolveFlowPath(name, ctx.opts.repo), "utf8")).var_info;
+      return parseFlow(readFileSync(resolveFlowPath(name, ctx.opts.repo), "utf8"));
     } catch {
       return undefined;
     }
+  };
+}
+
+/** The `var_info` of the flow a watcher runs; without a flow nothing is checked. */
+function describeVars(ctx: ApiContext): DescribeVars {
+  const read = readFlowOf(ctx);
+  return (w) => read(w)?.var_info;
+}
+
+/** The variables a run of the watcher starts with before its own: those of the flow and of the server folder, as a run merges them. */
+function flowVarsOf(ctx: ApiContext): FlowVarsOf {
+  const read = readFlowOf(ctx);
+  return (w) => {
+    const flow = read(w);
+    return flow && effectiveVars(flow, ctx.opts.repo, {}, ctx.diagLog);
   };
 }
 
@@ -379,7 +396,8 @@ async function adminWatchers(ctx: ApiContext, req: IncomingMessage, res: ServerR
     const rec = known();
     const problem = guardedRepos(ctx, () => watcherRepoProblem(rec, getUser(rec.owner)));
     if (problem) throw new HttpError(400, problem);
-    const w = guardedWatchers(ctx, () => addRepoWatcher(repoId, body, { taken: ctx.fileConfig().watchers.map((x) => x.id), describe: describeVars(ctx), local: rec.method === "local", references: (names) => referenceProblem(rec, names) }));
+    const rules = await loadSettingsRules(flowVarsOf(ctx), ctx.diagLog);
+    const w = guardedWatchers(ctx, () => addRepoWatcher(repoId, body, { taken: ctx.fileConfig().watchers.map((x) => x.id), describe: describeVars(ctx), rules, local: rec.method === "local", references: (names) => referenceProblem(rec, names) }));
     audit(`watcher ${w.id}: added`);
     ctx.watchers.sync();
     return send(res, 201, rowOf(w.id, w)), true;
@@ -387,7 +405,8 @@ async function adminWatchers(ctx: ApiContext, req: IncomingMessage, res: ServerR
   if (seg.length === 5 && method === "PUT") {
     const body = await readJson(req);
     const rec = known();
-    const r = guardedWatchers(ctx, () => updateRepoWatcher(repoId, wid!, body, { describe: describeVars(ctx), local: rec.method === "local", references: (names) => referenceProblem(rec, names) }));
+    const rules = await loadSettingsRules(flowVarsOf(ctx), ctx.diagLog);
+    const r = guardedWatchers(ctx, () => updateRepoWatcher(repoId, wid!, body, { describe: describeVars(ctx), rules, local: rec.method === "local", references: (names) => referenceProblem(rec, names) }));
     if (r.changed.length) {
       auditActions(ctx.diagLog, by, "repo-change", repoId, watcherChanges(r.before, r.after).map((c) => changeDetail(c, `watcher ${wid}: `)));
       ctx.watchers.sync();
