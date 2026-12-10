@@ -253,7 +253,7 @@ export function exportHoldFor(ctx: ApiContext): ExportHold {
       if (watchersOn()) ctx.watchers.stopAll();
     },
     release: () => {
-      if (ctx.startHeld) return; // the held start owns the drain
+      if (ctx.startHeld || ctx.stopping) return; // the held start owns the drain; a stopping server starts nothing
       if (!ctx.restart) ctx.scheduler.resume(); // a restart that waits keeps its drain
       if (watchersOn()) ctx.watchers.sync();
     },

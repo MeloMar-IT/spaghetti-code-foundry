@@ -6155,6 +6155,15 @@ To try a blocked commit again, run `scf update retry` (or `scf update retry <com
 
 When the health line says "Self-update is stopped", the checkout needs a person: run `git status`, `npm ci`, `npm run build`, then delete `self-update.json` in the data folder. Going back does not undo changes the bad version made in the data folder.
 
+### Running in a container
+
+The Foundry can run in a container. The image sets `SCF_CONTAINER=1`; on macOS and Linux nothing changes when it is not set. `scf doctor` says "(in a container)" after the setup name when it is set.
+
+- **Health check.** `GET /api/live` needs no session and answers `{"ok":true}` once the server listens; it returns nothing else. `scf live [--port 4777]` calls it on this computer and exits 0 when the server answers, 1 when not. It uses no shell, curl or wget, so the image needs none of them. A container's HEALTHCHECK can run `scf live`.
+- **Stop.** On SIGTERM in a container, no new run starts. A run in a step that must not be cut (a push, a merge, a release pull request or a publish step) gets the grace time, `SCF_STOP_GRACE_SECONDS` (default `20`, from 0 to 3600). After that, the other active runs are interrupted and saved, and the server exits. The runs resume when the server starts again. Ctrl-C stops the server as before.
+- **Give Docker time.** Docker's default stop timeout is 10 seconds, shorter than the grace time. Set the timeout above the grace time, for example `docker stop -t 40` with the default grace time.
+- **No self-update.** In a container, self-update never runs, even when `self_update.enabled` is set. The health line and the Version block say so: "Updates come from the image: change the image tag." To update, start the image with a new tag.
+
 ---
 
 ## 7. Settings and safety
@@ -7072,6 +7081,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/runs/:id/transcript/:n` | yes | no | log | the transcript of a step |
 | `GET /api/next` | yes | no | summary | what happens next, for all runs |
 | `GET /api/health` | yes | no | admin | server health, with the package version (`package`) |
+| `GET /api/live` | yes | yes | summary | liveness check of a container (`scf live` calls it): needs no session, answers only `{"ok":true}`; a service token is refused |
 | `GET /api/board` | yes | no | summary | the board of all work |
 | `GET /api/search` | yes | yes | summary | find runs, repositories, refinement sessions and flows by text or id (a user: their own and the flows they can start; an admin: all accounts and the board's issues) |
 | `GET /api/since` | yes | no | summary | what changed since a time |
