@@ -561,6 +561,7 @@ The tool `tools/repo-mirror` updates it with one fetch, under a lock. A run that
 mirror fetched since it started does not fetch again, so runs that start together fetch once. The clone then points
 `origin` at the real GitHub address, so pushes still go to GitHub. When a run is killed during a fetch, the next run
 ends the git it left behind before it uses the mirror. A lock is never taken from a run that is still alive.
+A clone that was cut off (the run stopped before `origin` was set) is emptied before the next run uses its folder.
 
 - **Who reads it.** Only runs whose owner and stored credential (token, GitHub App or deploy key) made the mirror
   read it. The id is a hash of them, never the token, and a step can read and write only its own mirror folder.
@@ -568,7 +569,10 @@ ends the git it left behind before it uses the mirror. A lock is never taken fro
 - **No token in the mirror.** The mirror holds no address with a sign-in. The fetch gets the address on the command
   line, and the credential comes only from the step's environment.
 - **GitHub unreachable.** When the mirror was filled earlier, `feature_branch` continues from that copy and prints
-  that the copy may be old. It skips the develop sync, and the first push still needs GitHub.
+  that the copy may be old. It skips the develop sync, and the first push still needs GitHub. A fetch that stalls
+  until the tool's time limit (`FACTORY_MIRROR_GIT_TIMEOUT_SEC`, 600 s) counts as unreachable too.
+- **A failed update keeps the old copy.** The mirror's default branch moves only after a fetch that worked, so a
+  fetch that loses the connection leaves the copy usable as it was.
 - **Otherwise the old clone.** A run with no mirror yet, a local project (`local:…`), a step with no stored
   credential, a step in a container, or a mirror that cannot be used clones from GitHub as before.
 
@@ -6194,6 +6198,15 @@ To try a blocked commit again, run `scf update retry` (or `scf update retry <com
 
 When the health line says "Self-update is stopped", the checkout needs a person: run `git status`, `npm ci`, `npm run build`, then delete `self-update.json` in the data folder. Going back does not undo changes the bad version made in the data folder.
 
+### Running in a container
+
+The Foundry can run in a container. The image sets `SCF_CONTAINER=1`; on macOS and Linux nothing changes when it is not set. `scf doctor` says "(in a container)" after the setup name when it is set.
+
+- **Health check.** `GET /api/live` needs no session and answers `{"ok":true}` once the server listens; it returns nothing else. `scf live [--port 4777]` calls it on this computer and exits 0 when the server answers, 1 when not. It uses no shell, curl or wget, so the image needs none of them. A container's HEALTHCHECK can run `scf live`.
+- **Stop.** On SIGTERM in a container, no new run starts. A run in a step that must not be cut (a push, a merge, a release pull request or a publish step) gets the grace time, `SCF_STOP_GRACE_SECONDS` (default `20`, from 0 to 3600). After that, the other active runs are interrupted and saved, and the server exits. The runs resume when the server starts again. Ctrl-C stops the server as before.
+- **Give Docker time.** Docker's default stop timeout is 10 seconds, shorter than the grace time. Set the timeout above the grace time, for example `docker stop -t 40` with the default grace time.
+- **No self-update.** In a container, self-update never runs, even when `self_update.enabled` is set. The health line and the Version block say so: "Updates come from the image: change the image tag." To update, start the image with a new tag.
+
 ---
 
 ## 7. Settings and safety
@@ -6242,9 +6255,9 @@ Make a key with `openssl rand -hex 32`. Without a key the Foundry refuses to sto
 
 The check answers only with these fixed texts and the server's version; nothing else the server sends is shown, and never the token.
 
-**SonarQube projects.** Once a SonarQube server is set and a token is stored, every repository gets its own private project on that server. The project key is `scf-repo-<id>`, built from the Foundry's record of the repository, so two repositories never share a project. The project is made in the background when a repository is added, when a starter connects it, after **Move to GitHub** succeeds, and when the repository's switch is turned on. A repository that existed before, or was set up while the server was down, gets its project at its first scan. Making a project a second time is harmless. Each repository has a **Scan with SonarQube** switch in the **Run settings** section of its page (**Edit**), on by default once a server is set. Off means no project is made and nothing is scanned. The line **SonarQube** in Run settings shows the state: "Project made (key)", "Not made yet: made at the next scan", "Off" or "No server set in Settings". If the project could not be made, the line says "Not made: …" with the reason in plain words, and the repository is still set up. Removing a repository does not delete its project on the server; delete it in SonarQube by hand if you no longer need it.
+**SonarQube projects.** Once a SonarQube server is set and a token is stored, every repository gets its own private project on that server. The project key is `scf-repo-<id>`, built from the Foundry's record of the repository, so two repositories never share a project. The project is made in the background when a repository is added, when a starter connects it, after **Move to GitHub** succeeds, and when the repository's switch is turned on. A repository that existed before, or was set up while the server was down, gets its project at its first scan. Making a project a second time is harmless. Each repository has a **Scan with SonarQube** switch in the **Run settings** section of its page (**Edit**), on by default once a server is set. Off means no project is made and nothing is scanned. The line **SonarQube** in Run settings shows the state: "Project made (key)", "Not made yet: made at the next scan", "Off" or "No server set in Settings". If the project could not be made, the line says "Not made: …" with the reason in plain words, and the repository is still set up. Removing a repository does not delete its project on the server; delete it in SonarQube by hand if you no longer need it. A recorded project is checked on the server before the Foundry relies on it, and is made again if SonarQube says it is gone (for example after the project was deleted, or the server was restored without it). If the Foundry cannot save its record of a project (a full disk, or a busy lock), the answer of that call is still shown, and the next call tries to save it again. The switch is kept in `sonar-off.json` in the data folder, so switched-off repositories stay off after an upgrade. Going back to the version of #1223 reads only `repos.json`, where the switch is not stored, so those repositories are on again.
 
-**SonarQube scan of develop.** When a repository's **Scan with SonarQube** switch is on and a server is set, the daily release check (`release-daily`) scans `develop` after its tests and build pass, and before the release pull request develop → main is opened or updated. So you see the state of `develop` before it reaches `main`. The pull request, and the daily check comment, get a section "SonarQube on `develop`": the open findings per severity, then the open Blockers and Highs at the top (up to 20 of them; the rest are counted, "… and N more on the server"). The scanner runs with Docker or locally, as set in Settings; its output is kept in the run folder (`sonar-scan.log`), with the token removed. If the server is down, the scanner is missing, the analysis fails, or the findings cannot be read in full, the release still goes on, and its section says **Not scanned** with the reason. A repository with the switch off, or a Foundry without a SonarQube server, runs as before, and its pull request has no SonarQube section. Only the checkout that passed the tests is scanned; if it was changed since, the section says **Not scanned**. The token does not need project admin rights to follow the analysis.
+**SonarQube scan of develop.** When a repository's **Scan with SonarQube** switch is on and a server is set, the daily release check (`release-daily`) scans `develop` after its tests and build pass, and before the release pull request develop → main is opened or updated. So you see the state of `develop` before it reaches `main`. The pull request, and the daily check comment, get a section "SonarQube on `develop`": the open findings per severity, then the open Blockers and Highs at the top (up to 20 of them; the rest are counted, "… and N more on the server"). The scanner runs with Docker or locally, as set in Settings; its output is kept in the run folder (`sonar-scan.log`), with the token removed. After a finished scan, the run folder also gets `sonar-findings.json`: the full list of open Blocker, High, Medium and Low findings (no Info), highest severity first, for a later fix step. It is written only when every page was read, and it is removed when the next scan starts; if it cannot be written in full, the run log says why and the report is unchanged. If the server is down, the scanner is missing, the analysis fails, or the findings cannot be read in full, the release still goes on, and its section says **Not scanned** with the reason. A repository with the switch off, or a Foundry without a SonarQube server, runs as before, and its pull request has no SonarQube section. Only the checkout that passed the tests is scanned; if it was changed since, the section says **Not scanned**. The token does not need project admin rights to follow the analysis.
 
 **Budget & capacity** — the daily budget stops new work when today's (estimated) spend reaches
 it; paused runs continue the next day. An admin can also set a daily budget per user (Administration › People and access › **Users**). Flows can also cap one run (`limits.max_cost_usd`).
@@ -7111,6 +7124,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/runs/:id/transcript/:n` | yes | no | log | the transcript of a step |
 | `GET /api/next` | yes | no | summary | what happens next, for all runs |
 | `GET /api/health` | yes | no | admin | server health, with the package version (`package`) |
+| `GET /api/live` | yes | yes | summary | liveness check of a container (`scf live` calls it): needs no session, answers only `{"ok":true}`; a service token is refused |
 | `GET /api/board` | yes | no | summary | the board of all work |
 | `GET /api/search` | yes | yes | summary | find runs, repositories, refinement sessions and flows by text or id (a user: their own and the flows they can start; an admin: all accounts and the board's issues) |
 | `GET /api/since` | yes | no | summary | what changed since a time |

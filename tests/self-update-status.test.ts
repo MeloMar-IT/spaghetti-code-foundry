@@ -42,6 +42,12 @@ describe("UpdateStatusTracker", () => {
     t.off();
     expect(t.view({ from: A, to: B, at: "x" })).toEqual({ stage: { kind: "off" }, last: { from: A, to: B, at: "x" } });
   });
+
+  it("names the reason when it is off because of the container", () => {
+    const t = new UpdateStatusTracker(() => 0);
+    t.off("container");
+    expect(t.view()).toEqual({ stage: { kind: "off", reason: "container" } });
+  });
 });
 
 describe("testProgress", () => {

@@ -48,7 +48,10 @@ describe("scf serve in warm-up", () => {
     const w = await warm({ FACTORY_HOME: home });
     await w.ready();
     expect((await fetch(`http://127.0.0.1:${w.port}/api/ready`)).status).toBe(200);
-    for (const f of ["heartbeat.json", "restart-guard.json", "self-update.json"]) expect(existsSync(join(home, f))).toBe(false);
+    // the liveness check answers too, also to a (fake) service token: warm-up looks at no token, as that would write
+    const live = await fetch(`http://127.0.0.1:${w.port}/api/live`, { headers: { authorization: "Bearer scf_svc_fake" } });
+    expect([live.status, await live.text()]).toEqual([200, '{"ok":true}']);
+    for(const f of ["heartbeat.json", "restart-guard.json", "self-update.json"]) expect(existsSync(join(home, f))).toBe(false);
     w.c.disconnect();
     expect(await w.exit).toBe(0);
     expect(folderSnapshot(home)).toEqual(before);

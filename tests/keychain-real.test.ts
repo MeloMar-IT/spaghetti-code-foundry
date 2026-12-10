@@ -42,7 +42,7 @@ exec '${REAL}' "$@"
  * Runs `use` with a new keychain file in a temp folder and a temp data folder, then removes both and restores the
  * environment. `sec` and the wrapper are the only ways to the tool, and both name that file.
  */
-function withThrowAwayKeychain(use: (ctx: { dir: string; home: string; keychain: string }) => void): void {
+async function withThrowAwayKeychain(use: (ctx: { dir: string; home: string; keychain: string }) => void | Promise<void>): Promise<void> {
   const saved = {
     FACTORY_HOME: process.env.FACTORY_HOME,
     SCF_KEYCHAIN: process.env.SCF_KEYCHAIN,
@@ -60,7 +60,7 @@ function withThrowAwayKeychain(use: (ctx: { dir: string; home: string; keychain:
     expect(made.status, made.stderr).toBe(0);
     file = existsSync(`${path}-db`) ? `${path}-db` : path;
     expect(existsSync(file)).toBe(true);
-    use({ dir, home, keychain: file });
+    await use({ dir, home, keychain: file });
   } finally {
     const problems: string[] = [];
     try {
@@ -107,8 +107,8 @@ function useWrapper(dir: string, home: string, keychain: string): { bin: string;
 }
 
 describe.skipIf(process.platform !== "darwin")("the real security tool on a throw-away keychain", () => {
-  it("finds, lists and removes items, and never uses another keychain", () => {
-    withThrowAwayKeychain(({ dir, home, keychain }) => {
+  it("finds, lists and removes items, and never uses another keychain", async () => {
+    await withThrowAwayKeychain(({ dir, home, keychain }) => {
       const items = [0, 1, 2].map(() => ({ id: randomUUID(), value: randomBytes(32).toString("hex") }));
       for (const { id, value } of items) {
         const added = sec(["add-generic-password", "-s", KEYCHAIN_SERVICE, "-a", id, "-w", value, keychain]);
@@ -157,8 +157,8 @@ describe.skipIf(process.platform !== "darwin")("the real security tool on a thro
   // The seed and the replace use the tool with the password as an argument: the tool cannot take the keychain path
   // in front of a password read from stdin (it prints its usage), and a keychain after `-w` would be the password.
   // The production store on stdin is not run here; the fake tool chain in tests/sonar-api.test.ts covers it.
-  it("reads, sees a replace of and removes the SonarQube token item", () => {
-    withThrowAwayKeychain(({ dir, home, keychain }) => {
+  it("reads, sees a replace of and removes the SonarQube token item", async () => {
+    await withThrowAwayKeychain(async ({ dir, home, keychain }) => {
       // built at run time, so this file holds no token-shaped string
       const first = randomBytes(20).toString("hex");
       const second = randomBytes(20).toString("hex");
@@ -169,10 +169,10 @@ describe.skipIf(process.platform !== "darwin")("the real security tool on a thro
       put(first);
       const w = useWrapper(dir, home, keychain);
 
-      expect(readSonarToken()).toBe(first);
+      expect(await readSonarToken()).toBe(first);
       expect(hasSonarToken()).toBe(true);
       put(second);
-      expect(readSonarToken()).toBe(second);
+      expect(await readSonarToken()).toBe(second);
       expect(clearSonarToken()).toBe(true);
       expect(hasSonarToken()).toBe(false);
       expect(clearSonarToken()).toBe(false);
