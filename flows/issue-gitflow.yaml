@@ -1295,7 +1295,12 @@ steps:
       chk=$(printf '%s\n' "$out" | node "$FACTORY_TOOLS/refused-lines" check)
       if [ "$rw" = 0 ] && printf '%s\n' "$chk" | grep -q "^REFUSED: [1-9]"; then printf 'PLAN_REFUSED\n%s\n=== THE PLAN ===\n%s\n' "$chk" "$out"; exit 0; fi
       out=$(printf '%s\n' "$out" | node "$FACTORY_TOOLS/refused-lines" mark)
-      req=$(printf '%s\n' "$out" | node "$FACTORY_TOOLS/skill-request") || { printf '%s\n' "$req"; exit 1; }
+      if ! req=$(printf '%s\n' "$out" | node "$FACTORY_TOOLS/skill-request"); then
+        draft=${FACTORY_OUT_PLAN:-}
+        if printf '%s\n' "$draft" | grep -q "^SKILL_REQUEST: " && kept=$(printf '%s\n' "$draft" | node "$FACTORY_TOOLS/skill-request"); then
+          printf '%s\n' "$req" | head -1 | sed "s/$/ (in the revised plan; the skill line of the draft is used)/" >&2; req=$kept
+        else printf '%s\n' "$req"; exit 1; fi
+      fi
       skills=$(printf '%s\n' "$req" | sed '$d'); skill_line=$(printf '%s\n' "$req" | tail -1)
       out=$(printf '%s\n' "$out" | sed '/^SKILL_REQUEST:/d')
       score() { printf '%s\n' "$1" | sed -n 's/^RISK_SCORE: *\([0-9][0-9]*\).*/\1/p' | tail -1; }

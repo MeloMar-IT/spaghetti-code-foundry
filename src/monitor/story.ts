@@ -71,6 +71,14 @@ interface Template {
 }
 
 const TEMPLATES: Record<string, Template> = {
+  "error-budget-low": {
+    title: "A reliability target has used most of its error budget",
+    happened: "A reliability target of a repository used most or all of its error budget over the last 7 days.",
+    effect: "When the budget is used up, the repository builds reliability work first and no new feature story starts while it waits.",
+    expected: "Each reliability target stays within its error budget, with room to spare.",
+    reproduce: ["Open the Reliability card (or `GET /api/reliability`) as an admin.", "Look at the 7-day error budget of the target named in the evidence.", "Look at its bad events: stories that needed help, red branches, late releases or faults found late."],
+    where: ["`src/reliability/targets.ts` (how the targets and their budgets are counted)", "the code behind the bad events of the target named in the evidence"],
+  },
   "restart-loop": {
     title: "Runs that step aside are restarted in a loop",
     happened: "The same run was resumed again and again within a few minutes. It steps aside (it waits or stops) and is started again at once, and again.",
@@ -159,6 +167,14 @@ const TEMPLATES: Record<string, Template> = {
     reproduce: ["Open the GitHub Actions page of the repository named on the Problems page.", "Look at the newest runs of the workflow on the main branch.", "Run the failing step on the same commit."],
     where: ["the workflow files of the repository under `.github/workflows/`", "the code or tests that the failing step runs"],
   },
+  "branch-red": {
+    title: "A branch of a watched repository stays red",
+    happened: "A develop or main branch of a watched repository was red for at least 30 minutes, in GitHub CI or in the Foundry's own baseline tests.",
+    effect: "Stories of the repository wait or fail while the branch is red. After an hour the Foundry records an incident.",
+    expected: "A red branch is green again within 30 minutes, through its fix story or a new commit.",
+    reproduce: ["Open the GitHub CI section of the repository named on the Problems page.", "Look at the newest runs of the branch, and at the fix story of the red base branch if there is one.", "Run the failing tests on the newest commit of the branch."],
+    where: ["the workflow files of the repository under `.github/workflows/`", "the code or tests that fail on the branch", "`src/ci-watch.ts` and `src/red-base.ts` (the stories that fix a red branch)"],
+  },
   "bot-prs": {
     title: "Pull requests of dependency-update bots are open",
     happened: "Dependency-update bots have open pull requests on a watched repository whose Bot pull requests setting is Ask.",
@@ -224,6 +240,14 @@ const TEMPLATES: Record<string, Template> = {
     expected: "Every detector finishes a check without an error.",
     reproduce: ["Run the monitor for one check.", "A detector throws while it looks at the state of the Foundry.", "A finding \"detector failed\" appears."],
     where: ["`src/monitor/detectors.ts` (the detectors)"],
+  },
+  "repeated-tool-denial": {
+    title: "An agent is refused the same tool again and again",
+    happened: "An agent of the Foundry was refused a tool in a repository, and the monitor saw it as a problem.",
+    effect: "The steps may miss a tool they need and work around it, or fail; or their prompt asks for a tool they should not use.",
+    expected: "A step has the tools it needs in `allowed_tools`, and its prompt does not ask for tools it may not use.",
+    reproduce: ["Open the Problems page and read which tool was refused, and in which repository.", "Open the newest runs of that repository and look for the refused calls in the step logs.", "Run the same step again: the tool is refused again."],
+    where: ["the `allowed_tools` of the step, or the defaults of its flow (for a built-in flow: `scripts/build-flows.mjs`)", "the prompt of the step", "`src/monitor/slo-detectors.ts` (the `repeated-tool-denial` detector)"],
   },
 };
 

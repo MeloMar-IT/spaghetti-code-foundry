@@ -12,7 +12,7 @@ import { AnswerRefused, cancelStoppedRun, cancelWaitingRun, effectiveVars, newRu
 import { markRunInterrupted, RESTART_INTERRUPT, RESTART_INTERRUPTED } from "../engine/running.js";
 import { runDriverHolder, RunHeldError, withRunStateLock, type DriverHolder } from "../engine/run-driver.js";
 import { RunIndex } from "../engine/run-index.js";
-import { listAllRunIds, listRunBriefs, listRunBriefsAsync, loadRun, loadRunAsync, noteRunWritten, projectOfVars, readIndexSlot, slimRunOf, spentToday, type SlimRun, type RunIndexEntry, readLiveLog, runDirOf, runIdTaken, runUpdatedAt, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, setRunArchived, setRunParked, clearRunParked, spentThisMonth, spentThisMonthByWorkspace, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunReferences, type RunSummary } from "../engine/state.js";
+import { listAllRunIds, listRunBriefs, listRunBriefsAsync, loadRun, loadRunAsync, noteRunWritten, projectOfVars, readIndexSlot, slimRunOf, spentToday, type SlimRun, type RunIndexEntry, readLiveLog, runDirOf, runIdTaken, runUpdatedAt, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, setRunArchived, setRunParked, clearRunParked, spentThisMonth, spentThisMonthByWorkspace, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunReferences, type RunSummary, allRunsDirs, indexSlots } from "../engine/state.js";
 import type { Flow } from "../flow/schema.js";
 import { redactText } from "../credentials/redact.js";
 import { withGhEnv } from "../github.js";
@@ -1033,6 +1033,13 @@ export class Scheduler {
     if (!i.ready) return this.get(dirName);
     const e = i.entryOf(dirName);
     return e ? this.slimOfEntry(e) : undefined;
+  }
+
+  /** True when a run.json changed since `since` (ms) cannot be used: that run is missing from every list (#1274). */
+  unreadableRunSince(since: number): boolean {
+    const dirs = new Set(allRunsDirs(this.o.runsDir));
+    for (const s of indexSlots()) if (!s.entry && s.mtimeMs >= since && dirs.has(s.runsDir)) return true;
+    return false;
   }
 
   /** Resolves when the run index is built (at once without a live index). Request handlers wait here instead of reading files. */

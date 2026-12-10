@@ -3,6 +3,7 @@ import { auditActions, prepareAuditLocked, type PreparedAudit } from "../auth/au
 import { changeDetail, configChanges, type SettingChange } from "../auth/audit-changes.js";
 import { StoreError, withAuthLock } from "../auth/store.js";
 import { basename } from "node:path";
+import { partLevel } from "../platform/setup.js";
 import { emptyRegistry, pluginsView, readFilePlugins } from "../plugins/load.js";
 import { pluginSettingsProblem, settingSections, uiView } from "../plugins/ui.js";
 import { configIssues, configView, storedConfigProblem, withStoredPlugins, withStoredServices, withStoredWebhook } from "./config-view.js";
@@ -10,7 +11,9 @@ import { hasIdentityProvider } from "../auth/identity.js";
 import { hasAdmin } from "../auth/users.js";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { CONFIG_PATH, ConfigSchema, STALE_CONFIG, configVersion, editConfigText, parseConfigText, readConfigText, resetConfigText, type Config } from "../config.js";
+import { KeyError } from "../credentials/keychain.js";
+import { checkSonarConnection, checkSonarToken, clearSonarToken, hasSonarToken, setSonarToken, sonarTokenSetAt } from "../sonar.js";
+import { CONFIG_PATH, ConfigSchema, sonarUrl, STALE_CONFIG, configVersion, editConfigText, parseConfigText, readConfigText, resetConfigText, type Config } from "../config.js";
 import { spentToday } from "../engine/state.js";
 import { cleanRuns } from "../clean.js";
 import { listEvalReports } from "../evals.js";
@@ -89,6 +92,16 @@ class PluginSettingsIssue extends Error {
   }
 }
 
+/** Logs a SonarQube token failure in fixed words (never the error text, which could hold a value) and returns the answer. */
+function sonarFailure(ctx: Parameters<Route>[0], e: unknown, message: string): HttpError {
+  try {
+    ctx.diagLog?.(e instanceof KeyError ? `sonar: keychain ${e.code}` : e instanceof StoreError ? `sonar: ${basename(e.file)} ${e.kind}` : "sonar: unexpected error");
+  } catch {
+    // the log must not hide the answer
+  }
+  return new HttpError(500, message);
+}
+
 export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
   const { opts, scheduler, watchers } = ctx;
 
@@ -103,7 +116,7 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
       costLimits: config.cost_limits,
       redesign: config.ui.redesign,
       listening: ctx.listen,
-      clickThrough: process.platform === "darwin" ? clickThrough() : undefined,
+      clickThrough: partLevel(process.platform, "notifications") === "full" ? clickThrough() : undefined,
     }), true;
   }
 
@@ -324,6 +337,50 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
     const home = process.env.FACTORY_HOME ?? factoryHome();
     if (method === "GET") return send(res, 200, await selectionView(home, opts.runsDir)), true;
     return send(res, 200, saveSelection(home, (await readJson(req)).selection)), true;
+  }
+  if (seg[0] === "admin" && seg[1] === "sonar" && seg.length === 2 && method === "GET") {
+    const cfg = ctx.config();
+    let tokenSet: boolean;
+    try {
+      tokenSet = hasSonarToken();
+    } catch (e) {
+      throw sonarFailure(ctx, e, "the Keychain could not be read; see the server log");
+    }
+    const at = tokenSet ? sonarTokenSetAt() : undefined;
+    return send(res, 200, {
+      url: sonarUrl(cfg) ?? null,
+      scanner: cfg.sonar.scanner,
+      scannerImage: cfg.sonar.scanner_image,
+      tokenSet,
+      ...(at ? { tokenSetAt: at } : {}),
+    }), true;
+  }
+  if (seg[0] === "admin" && seg[1] === "sonar" && seg[2] === "token" && seg.length === 3 && (method === "PUT" || method === "DELETE")) {
+    if (method === "PUT") {
+      const body = await readJson(req);
+      try {
+        checkSonarToken(body.token);
+      } catch (e) {
+        throw new HttpError(400, (e as Error).message);
+      }
+      try {
+        setSonarToken(body.token, user.id, ctx.diagLog);
+      } catch (e) {
+        throw sonarFailure(ctx, e, "the token was not stored; see the server log");
+      }
+      const at = sonarTokenSetAt();
+      return send(res, 200, { tokenSet: true, ...(at ? { tokenSetAt: at } : {}) }), true;
+    }
+    try {
+      return send(res, 200, { removed: clearSonarToken(user.id, ctx.diagLog) }), true;
+    } catch (e) {
+      throw sonarFailure(ctx, e, "the token was not removed; see the server log");
+    }
+  }
+  if (seg[0] === "admin" && seg[1] === "sonar" && seg[2] === "check" && seg.length === 3 && method === "POST") {
+    const url = sonarUrl(ctx.config());
+    if (!url) throw new HttpError(400, "set the SonarQube server address in Settings first");
+    return send(res, 200, await checkSonarConnection(url, ctx.diagLog)), true;
   }
   if (seg[0] === "admin" && seg[1] === "install" && seg.length <= 3) {
     return installRoute(ctx, req, res, process.env.FACTORY_HOME ?? factoryHome(), seg[2], method, user);

@@ -137,7 +137,8 @@ describe("Settings → Ask Foundry", () => {
     expect(t.indexOf("Ask Foundry")).toBe(t.indexOf("User runs") + 1);
     expect(t.indexOf("Simple view")).toBe(t.indexOf("Ask Foundry") + 1);
     expect(t.indexOf("Delivery")).toBe(t.indexOf("Simple view") + 1);
-    expect(t.indexOf("Notifications")).toBe(t.indexOf("Delivery") + 1);
+    expect(t.indexOf("SonarQube")).toBe(t.indexOf("Delivery") + 1);
+    expect(t.indexOf("Notifications")).toBe(t.indexOf("SonarQube") + 1);
   });
 
   it("has a Simple view card whose first text input is the help contact (the starters settings follow it)", async () => {
@@ -972,5 +973,38 @@ describe("Settings → Skills", () => {
     save(main);
     await flush();
     expect(puts[0].skills).toEqual(skills);
+  });
+});
+
+describe("Settings → SonarQube", () => {
+  const sonar = (main: FakeElement) => main.all("div").find((d) => (d.attrs.class ?? "").split(" ").includes("card") && d.all("h3")[0]?.textContent === "SonarQube")!;
+  const edit = (el: any, value: string) => { el.value = value; el.fire("input", { target: el }); el.fire("change", { target: el }); };
+
+  it("sits after Delivery, with the three controls and their defaults", async () => {
+    const { main } = await render({});
+    const titles = main.all("div").filter((d) => (d.attrs.class ?? "").split(" ").includes("card")).map((c) => c.all("h3")[0]?.textContent);
+    expect(titles.indexOf("SonarQube")).toBeGreaterThan(titles.indexOf("Delivery"));
+    const card = sonar(main);
+    expect(card.textContent).toContain("SonarQube server");
+    expect(card.textContent).toContain("How the scanner starts");
+    expect(card.textContent).toContain("Scanner image");
+    expect(String((card.all("input")[0] as any).value)).toBe("");
+    expect(String((card.all("input")[1] as any).value)).toBe("sonarsource/sonar-scanner-cli");
+  });
+
+  it("saves the three values, and leaves the address out when it is cleared", async () => {
+    const { main, puts } = await render({});
+    const card = sonar(main);
+    const [url, image] = card.all("input") as any[];
+    edit(url, "https://sonar.example.invalid/sq");
+    edit(image, "sonarsource/sonar-scanner-cli:11");
+    edit(card.all("select")[0], "local");
+    main.all("button").find((b) => b.textContent === "Save")!.click();
+    await flush();
+    expect(puts[0].sonar).toEqual({ url: "https://sonar.example.invalid/sq", scanner: "local", scanner_image: "sonarsource/sonar-scanner-cli:11" });
+    edit(url, "");
+    main.all("button").find((b) => b.textContent === "Save")!.click();
+    await flush();
+    expect(puts[1].sonar).not.toHaveProperty("url");
   });
 });

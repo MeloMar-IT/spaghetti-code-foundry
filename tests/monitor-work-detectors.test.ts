@@ -19,6 +19,7 @@ import { Scheduler } from "../src/queue/scheduler.js";
 import { labelFor, lockedLabelFix } from "../src/queue/status-labels.js";
 import { labelLies, labelNames, toHold, Watcher } from "../src/queue/watcher.js";
 import { nextStep } from "../src/next-step.js";
+import { RESTART_INTERRUPTED } from "../src/engine/running.js";
 import { fakeGithub } from "./helpers/fake-github.js";
 
 const NOW = new Date("2026-10-01T12:00:00Z");
@@ -179,7 +180,8 @@ describe("label and run disagree", () => {
       ["working with an overruled run", L.working, undefined, r("stopped", "overruled"), "stopped"],
       ["queued with an interrupted run", L.queued, undefined, r("failed", "interrupted — resume it"), undefined],
       ["queued with a run paused by a limit", L.queued, undefined, r("stopped", "usage limit reached"), undefined],
-      ["queued with a cancelled run", L.queued, undefined, r("cancelled"), undefined],
+      ["queued with a run stopped for a restart", L.queued, undefined, r("cancelled", RESTART_INTERRUPTED), undefined],
+      ["queued with a run cancelled by a person", L.queued, undefined, r("cancelled", "cancelled by user"), "cancelled"],
       ["queued with an overruled run", L.queued, undefined, r("stopped", "overruled"), undefined],
       ["needs-info with an overruled run", L.needsInfo, undefined, r("stopped", "overruled"), "stopped"],
       ["failed with a failed run", L.failed, undefined, r("failed"), undefined],
@@ -259,8 +261,10 @@ describe("label and run disagree", () => {
       ["failed + succeeded", L.failed, r("succeeded"), L.done],
       ["queued + failed", L.queued, r("failed"), L.failed],
       ["working + interrupted", L.working, r("failed", "interrupted — resume it"), undefined],
-      ["working + cancelled", L.working, r("cancelled"), undefined],
-      ["queued + cancelled", L.queued, r("cancelled"), undefined],
+      ["working + cancelled for a restart", L.working, r("cancelled", RESTART_INTERRUPTED), undefined],
+      ["queued + cancelled for a restart", L.queued, r("cancelled", RESTART_INTERRUPTED), undefined],
+      ["working + cancelled by a person", L.working, r("cancelled", "cancelled by user"), L.failed],
+      ["queued + cancelled by a person", L.queued, r("cancelled", "cancelled by user"), L.failed],
       ["working + asking", L.working, r("stopped", "stopped at step ask"), undefined],
       ["working + usage limit", L.working, r("stopped", "usage limit reached"), undefined],
       ["waiting + waiting", L.waiting, r("waiting"), undefined],
@@ -1013,7 +1017,7 @@ describe("repair classes", () => {
 
   it("the ask detectors are exactly the five of the rule", () => {
     const info = detectorInfo();
-    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["bot-prs", "ci-main-red","dead-chain", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
+    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["bot-prs", "branch-red", "ci-main-red","dead-chain", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
     expect(info.find((d) => d.name === "detector-failed")!.repair).toBe("auto");
   });
 
@@ -1044,8 +1048,8 @@ describe("repair classes", () => {
 describe("descriptions", () => {
   it("every detector has a unique name and a description of two sentences, at most 240 characters", () => {
     const info = detectorInfo();
-    expect(info).toHaveLength(35); // with the 5 SLO detectors, monitor-blind, the 2 about the own tests, ci-main-red, bot-prs and disk-low
-    expect(new Set(info.map((d) => d.name)).size).toBe(35);
+    expect(info).toHaveLength(37); // with the 6 SLO detectors, monitor-blind, the 2 about the own tests, ci-main-red, bot-prs, branch-red and disk-low
+    expect(new Set(info.map((d) => d.name)).size).toBe(37);
     expect(info.find((d) => d.name === "monitor-blind")!.repair).toBe("auto");
     expect(info.map((d) => d.name)).toContain("skill-source-check");
     expect(info.map((d) => d.name)).toContain("detector-failed");

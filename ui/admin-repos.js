@@ -32,6 +32,8 @@ export function settingsBody(values = {}) {
     ...(values.servicesNone === true ? { services: "none" } : {}),
     // "ask" is the default and is not stored
     ...(values.botPrs === "close" || values.botPrs === "keep" ? { bot_prs: values.botPrs } : {}),
+    // only "off" is stored (no SonarQube project); a missing value means on
+    ...(values.sonar === false ? { sonar: "off" } : {}),
   };
 }
 
@@ -71,9 +73,9 @@ function sendFrom({ button, err, send, done, close, state, mark }) {
 }
 
 const formShape = (s = {}) => ({
-  ...s, docs: (s.docs ?? []).join("\n"), protectedBranches: (s.protectedBranches ?? []).join("\n"), decideTechnical: s.questions?.decide_technical !== false, pushRemote: s.pushRemote === true, servicesNone: s.services === "none", botPrs: s.bot_prs ?? "ask",
+  ...s, docs: (s.docs ?? []).join("\n"), protectedBranches: (s.protectedBranches ?? []).join("\n"), decideTechnical: s.questions?.decide_technical !== false, pushRemote: s.pushRemote === true, servicesNone: s.services === "none", botPrs: s.bot_prs ?? "ask", sonar: s.sonar !== "off",
 });
-const CHECKS = new Set(["decideTechnical", "pushRemote", "servicesNone"]);
+const CHECKS = new Set(["decideTechnical", "pushRemote", "servicesNone", "sonar"]);
 
 /**
  * Edits the settings of one repository. Resolves with the server's row once the dialog is closed after a save (else undefined).
@@ -97,10 +99,12 @@ export function settingsDialog(repo, { only, title = "Repository settings", curr
       decideTechnical: h("input", { type: "checkbox", name: "decideTechnical" }),
       pushRemote: h("input", { type: "checkbox", name: "pushRemote" }),
       servicesNone: h("input", { type: "checkbox", name: "servicesNone" }),
+      sonar: h("input", { type: "checkbox", name: "sonar" }),
       botPrs: h("select", { name: "botPrs" }, h("option", { value: "ask" }, "Ask me once (default)"), h("option", { value: "close" }, "Close them"), h("option", { value: "keep" }, "Keep them")),
     };
     all.botPrs.value = s.bot_prs ?? "ask";
     all.servicesNone.checked = s.services === "none";
+    all.sonar.checked = s.sonar !== "off";
     // the push setting is only for a local repository that has a git remote
     if (!(repo.method === "local" && repo.hasRemote === true)) delete all.pushRemote;
     else all.pushRemote.checked = s.pushRemote === true;
@@ -118,6 +122,7 @@ export function settingsDialog(repo, { only, title = "Repository settings", curr
       decideTechnical: ["Decide technical questions itself", "The Foundry takes its own recommendation on technical questions and says so on the GitHub issue. Off: you are asked every question."],
       pushRemote: ["Also push to the remote", "After each merge into develop, the Foundry pushes develop to your folder's remote with plain git. A failed push is reported; the merge stays."],
       servicesNone: ["Closed to service accounts", "No program with a service token can read or change anything about this repository."],
+      sonar: ["Scan with SonarQube", "On: the Foundry makes a private project for this repository on the SonarQube server of Settings. Off: no project and no scan. A project already made is not deleted."],
       botPrs: ["Bot pull requests", "Open pull requests of dependency-update bots (Dependabot, Renovate and the like) on GitHub. Close them also deletes their branches."],
     };
     const err = h("p", { class: "status bad flush", role: "alert" });
@@ -134,6 +139,7 @@ export function settingsDialog(repo, { only, title = "Repository settings", curr
       [/^pushRemote/, "pushRemote"],
       [/^services/, "servicesNone"],
       [/^bot_prs/, "botPrs"],
+      [/^sonar/, "sonar"],
     ];
     const mark = (m) => showError(err, m, { fields: Object.values(els), field: els[fieldFor(m, pairs)] });
     const typed = () => Object.fromEntries(Object.entries(els).map(([k, el]) => [k, CHECKS.has(k) ? el.checked === true : el.value]));

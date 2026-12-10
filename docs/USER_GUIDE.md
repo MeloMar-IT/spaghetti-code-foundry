@@ -286,6 +286,10 @@ The same check runs in a terminal: `scf doctor --simple` prints the items with t
 versions, and `--json` prints the report. `--need node` adds Node.js. The command exits with 0 only when everything
 needed is ready, so it can be used in a script. It does not need the data folder to be set up.
 
+The first lines of `scf doctor` name this computer's setup (macOS, Linux, Windows or other) and list each part of the
+Foundry as available, partly available (for example no desktop notices outside macOS) or not available here, with a
+short reason. `--json` has the same list as `parts`. These lines do not change whether the check passes.
+
 **Clean up the credential key items (`scf doctor keychain`).** This command checks the macOS Keychain items of the
 credential key (service `claude-factory-credential-key`) against the data folder's `credentials.json`. It prints the
 data folder, whether `credentials.json` was found, the number of key items, how many are in use (the current key and
@@ -2248,7 +2252,7 @@ Every status in the app has a **?** that shows the two sentences from this table
 | queued | It waits in the queue until a run finishes. Nothing to do — it starts by itself. |
 | working | The Foundry is working on it right now. Nothing to do — you can follow it on the run page. |
 | interrupted | The run was cut off, for example by a restart of the server. A watched issue, and a chore, CI, pull request, release-build or pre-check run that a watcher started, resumes by itself at the next check; any other run you resume on its page. The exception: after a restart at a safe moment, the other runs it stopped are queued to resume by themselves. |
-| cancelled | Someone cancelled the run. A watched issue resumes by itself at the next check, any other run you resume on its page if you still want it. |
+| cancelled | Someone cancelled the run. Nothing resumes it by itself, also on a watched issue (it gets the failed label): resume it on its page, or remove the failed label to start over. |
 | cancelled — nothing to do | Someone cancelled the run while it was stopped, so nothing continues it. Nothing to do — resume it on its page if you still want the work. |
 | parked — not tracked by a watcher | The issue no longer has the trigger label, so no watcher follows it and nothing continues the run. Nothing to do — add the trigger label again and the story starts over with a new run. |
 | epic — its stories are built one by one | The issue has the epic label or a list of stories, so the Foundry builds its stories and starts no run for the epic itself. Nothing to do — if it is not an epic, remove the epic label or the list of stories. |
@@ -4102,7 +4106,7 @@ log; none calls an AI or GitHub.
 | Policy service failed | policy decisions said the policy was unavailable or invalid (`policy.unavailable`, `policy.invalid`) | major | 1 decision in the last hour |
 | Evidence not finalized | a run ended more than 2 minutes ago with `evidence.jsonl` but no `evidence.json`, or its stream was marked incomplete. An interrupted run (failed, with a reason that starts with "interrupted") counts only when its stream is marked incomplete | major | 1 run in the last 24 hours |
 | Step latency p95 | the p95 of a step's durations, per repository, flow and step, is above the limit (approval and flow steps are not counted) | minor | p95 above 60 minutes, from at least 5 visits, in the last 24 hours |
-| Repeated tool denial | the same tool was refused again and again in one repository | minor | 3 times in the last 24 hours |
+| Repeated tool denial | the same tool was refused again and again in one repository, in at least 2 runs (a refused `Bash` command counts only in some cases, see the notes below) | minor | 3 times in at least 2 runs, in the last 24 hours |
 | Abnormal output | a step's output tokens are above 5 times the median of that flow and step, and above 20000 tokens (the median needs 5 visits) | minor | in the last 24 hours |
 | Self-update failed | an update failed and the old version keeps running (major); the new version did not start healthy, the Foundry could not go back, or `self-update.json` cannot be read (critical). After the third failed try of one commit, one finding per commit (major). When the last try failed in the tests, the self-update files its own bug story naming the failing tests (see [Self-update](#self-update)); the finding asks you first, and while it has no story, **Approve** in Your turn makes it. A set-up, install or build failure files no story by itself | major / critical | always (only when a self-update was tried) |
 | Repair failed twice | an automatic repair failed twice in a row for the same thing (a managed service, a label, an autonomy level, a retry, a hotfix merge). It asks you first; the finding goes when a later repair of that thing succeeds | major | 2 failures in a row |
@@ -4150,11 +4154,20 @@ Notes:
 - A run inside a sub-flow step is not checked for being stuck.
 - Same step keeps failing counts runs that ended failed, not steps that failed and were fixed in
   the same run. A step that only handles another step's failure is not named.
+- Repeated tool denial needs refusals from at least 2 different runs of the repository (with
+  `times: 1`, one run is enough). One agent that keeps trying in one run is not a finding.
 - Develop is red counts different stories, not test runs. A story is its issue (or its run, when it
   has no issue), so one story that fails its merge tests again and again is not a finding. It
   looks back `within_hours`.
 - A lock without owner is counted from the check that first saw it. A lock whose owner's `run.json`
   cannot be read is counted the same way.
+- Repeated tool denial does not count refused shell commands (`Bash`) that the command rules of a
+  step refuse on purpose. Such a command is not counted when it is a command the Foundry always
+  refuses (`git push`, Keychain reads and deletes), or when it was refused in a step that finished
+  with `ok: true`. A refused shell command in a failed step, or one known only from the evidence,
+  still counts. Refusals of other tools always count. A step that is refused a command it needs but
+  still finishes is not reported here. The fix for a reported `Bash` refusal is to allow only that
+  command (for example with `allow_commands`), not all of Bash.
 - Slow step compares with the newest 500 succeeded runs that finished before the last
   `within_hours`, rebuilt about once an hour. Both sides leave out the time a step waited for a test
   slot and the time its test runs were paused while the machine was overloaded (`pausedMs`, recorded
@@ -4196,6 +4209,10 @@ separate faults of the same kind make two records. The seven kinds:
 | `watchdog-restart` | the watchdog restarts the server | at once: the record has its end time from the start |
 | `budget` | a repository's reliability target has used its error budget (see "The error budget changes what is built first") | the budget is back |
 | `restore-drill` | the weekly restore drill of the backups fails (see [Scheduled backups and the restore drill](#scheduled-backups-and-the-restore-drill)) | a later drill passes |
+
+The `branch-red` finding comes half an hour before the `red-branch` incident. A `branch-red` finding
+is kept, and its fix is not counted as working, while its source cannot be read, or the GitHub CI
+state is older than 2 hours or its last read failed.
 
 Cancelled, stopped and interrupted runs neither count as failures nor end a streak. A record has a
 kind, the repository (or none for the Foundry itself), the start time, the end time once known, a
@@ -5624,6 +5641,9 @@ also after a restart of your Mac:
 scf service install     # uninstall | status
 ```
 
+On Linux and Windows the Foundry has no service command: `scf service install` says so. Run `scf serve` under
+your own service manager (for example systemd on Linux) instead.
+
 If you installed the service before, run `scf service install` once. It replaces the old
 `com.claude-factory.server` agent with `com.spaghetti-code-foundry.server`, and puts the old one
 back if the new one can't start.
@@ -6141,6 +6161,21 @@ To change a setting, open **Administration** in the sidebar, then **Settings** u
 **Every setting has a control.** Each setting that you can change in the interface has a control here, with its default, its help and when it takes effect. The few settings without one stay in `config.yaml`: the lists of accounts that may not ask Ask Foundry or may ask in the pilot stage (`help.disabled_accounts`, `help.pilot_accounts`), the list of texts Ask Foundry keeps out (`help.sensitive_patterns`), and the prices of a provider that reports tokens but no cost.
 
 **Start-up settings.** The data folder, the port, the repository and the program paths are read only when the server starts, so they are not changed on this page. To change one, stop the server, change it where it is set, and start the server again; the **Set at start-up** card shows the values in use. Two things are set up once, not in settings: the first admin is made on the setup page when the server starts for the first time, and the login service is installed with `scf service install` (see [Upgrading](#11-upgrading-from-claude-factory)).
+
+**SonarQube server.** The **SonarQube** card on the Settings page (admins only) sets the SonarQube server for the whole Foundry, in the optional block `sonar` of `config.yaml`. `sonar.url` is the address, for example `https://sonar.example.org/sq`; it is empty by default, which means not set. Plain `http` is accepted only for this computer (`localhost`, `127.0.0.x` or `[::1]`); any other address must use `https`, and an address with a user name, a password, `?` or `#` is refused. `sonar.scanner` is `docker` (default: the scanner image runs in Docker) or `local` (`sonar-scanner` from PATH). `sonar.scanner_image` is the Docker image, default `sonarsource/sonar-scanner-cli`; a tag such as `:11` or an `@sha256:` digest is accepted. Nothing scans yet: the setting only records the server for later steps. With no address, nothing changes.
+
+**SonarQube token.** An admin stores the SonarQube token once for the whole Foundry, in the same way as the Claude token: in the macOS Keychain, as the item `spaghetti-code-foundry` / `sonar-token`. On the Settings page, in the panel under the **SonarQube** card, the line says "Token: set on …" (the day it was set) or "Token: not set". To store or replace it, type it in the **New token** field and choose **Save token**; the field is cleared after saving and the token is never shown again. To remove it, choose **Remove token** and confirm. The token must be 8 to 4096 characters long and hold no spaces, line breaks or control characters. Only the time it was set is kept, in `sonar-token.json` in the data folder; the token is never written to `config.yaml`, an answer, a log, the audit log, a run, a flow or an agent's environment. Storing and removing are written to the audit log as `sonar-token-set` and `sonar-token-clear`. Only the connection check reads it; no scan does yet. Service accounts cannot use these routes.
+
+**SonarQube connection check.** An admin can check the SonarQube server and the stored token without a scan: on the Settings page, choose **Check connection** under the **SonarQube** card. The check uses the saved address and the stored token, so save both first. It asks the server for its status and for the user of the token, and changes nothing on the server. It never follows a redirect, waits at most 10 seconds and reads at most 1 MB. The line under the button starts with one of four answers:
+
+- **Reachable.** The server is up, the token logs in, and its user has Execute Analysis and Create Projects. A scan can work.
+- **Wrong token.** "the server does not accept the token", "the token does not log in", or "no token is stored". Store a user token of the scanner user in the **New token** field and choose **Save token**, then check again.
+- **Missing rights.** "the token's user lacks: …" names the missing right (Execute Analysis or Create Projects). Give the user the right in SonarQube, then check again. "use a user token … not an analysis token" means the token is an analysis token: create a user token of the scanner user instead.
+- **Not reachable.** The server could not be reached, did not answer within 10 seconds, sent a redirect (not followed), answered with an HTTP error, did not answer as SonarQube does, or reports a status other than `UP` (the word is in the line). Check the address and that the server runs. A server on another computer needs `https://`.
+
+The check answers only with these fixed texts and the server's version; nothing else the server sends is shown, and never the token.
+
+**SonarQube projects.** Once a SonarQube server is set and a token is stored, every repository gets its own private project on that server. The project key is `scf-repo-<id>`, built from the Foundry's record of the repository, so two repositories never share a project. The project is made in the background when a repository is added, when a starter connects it, after **Move to GitHub** succeeds, and when the repository's switch is turned on. A repository that existed before, or was set up while the server was down, gets its project at its first scan. Making a project a second time is harmless. Each repository has a **Scan with SonarQube** switch in the **Run settings** section of its page (**Edit**), on by default once a server is set. Off means no project is made and nothing is scanned. The line **SonarQube** in Run settings shows the state: "Project made (key)", "Not made yet: made at the next scan", "Off" or "No server set in Settings". If the project could not be made, the line says "Not made: …" with the reason in plain words, and the repository is still set up. Removing a repository does not delete its project on the server; delete it in SonarQube by hand if you no longer need it.
 
 **Budget & capacity** — the daily budget stops new work when today's (estimated) spend reaches
 it; paused runs continue the next day. An admin can also set a daily budget per user (Administration › People and access › **Users**). Flows can also cap one run (`limits.max_cost_usd`).
@@ -7095,6 +7130,10 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `POST /api/admin/install/retire` | yes | no | secret | retire this install: watchers, schedules, queued runs and helpers stop and the data is read-only; send `to` (the name of the new computer) or the content of its hand-over file; audited |
 | `POST /api/admin/install/activate` | yes | no | secret | make a retired install active again (the way back); audited |
 | `POST /api/admin/install/resume` | yes | no | secret | start the watchers again after another install was seen; audited |
+| `GET /api/admin/sonar` | yes | no | secret | the SonarQube address, scanner and scanner image, and whether a token is stored and when it was set; never the token |
+| `PUT /api/admin/sonar/token` | yes | no | secret | store or replace the Foundry-wide SonarQube token in the Keychain (`{ token }`); never shown again; audited |
+| `DELETE /api/admin/sonar/token` | yes | no | secret | remove the SonarQube token from the Keychain; audited |
+| `POST /api/admin/sonar/check` | yes | no | secret | check the saved SonarQube address and the stored token without a scan: `{ state, message, version?, missing? }` (`reachable`, `wrong-token`, `missing-rights` or `unreachable`); 400 when no address is set; never the token |
 | `POST /api/admin/data/import-confirm` | yes | no | secret | confirm an import: the watchers, schedules and queued runs start; 409 when nothing waits or a required item of the redo list is missing (override: true starts anyway); audited |
 | `GET /api/admin/data/export-hold` | yes | no | secret | the export hold that drains the Foundry for `scf data export --out`, or null; run ids only |
 | `POST /api/admin/data/export-hold` | yes | no | secret | start an export hold (`{ waitMinutes }`, 0 to 1440) or renew it (`{ id }`): no new run starts, and runs still active after the wait are stopped and resumed later; ends by itself after 10 minutes without renewal; 409 while a restart or a held start waits or another export holds; audited |
@@ -9726,6 +9765,11 @@ features do not pile on top of an unstable base. This applies to each repository
 - **Which repository.** Stories, red branches and faults count for the repository they belong to. What belongs to the Foundry
   itself counts only for the Foundry's own repository: updates, the health route, and an incident or fault that names no
   repository. Another repository is never held back for a slow update.
+- **Early warning.** When a target has used 75% of its budget, the monitor's `error-budget-low` detector shows it on the
+  Problems page, before reliability work goes first. Records that cannot be read never end such a finding: when a record
+  of a target is damaged or not readable, lost history in the last 7 days (a damaged file that was replaced; the data
+  folder then has an empty `<name>.lost` or a `<name>.broken` file beside it), or a finished run has no readable evidence,
+  that target keeps its open finding. The other targets are judged as usual.
 - **What goes first.** The queue builds the *reliability work* of that repository before feature stories: a story with a
   priority label (`bug` by default, see "Bug stories go first"), a story with the label `reliability`, and a story of a
   reliability epic. A reliability epic is an epic whose title says "reliability" (or that has the label `reliability`); a story
@@ -11266,8 +11310,9 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `policy-service-failure` | fixes alone | policy decisions said the policy was unavailable or invalid (major) |
 | `evidence-finalization` | fixes alone | a run ended but its evidence has no `evidence.json`, or its stream stopped (major) |
 | `step-latency-p95` | fixes alone | the p95 of a step's durations is above the limit (minor) |
-| `repeated-tool-denial` | asks you first | the same tool was refused again and again; the fix is a change to `allowed_tools` (minor) |
+| `repeated-tool-denial` | asks you first | the same tool was refused again and again (refused `Bash` commands do not count, see the notes under the detector table in [The monitor](#the-monitor-the-foundry-checks-itself)); the fix is a change to `allowed_tools`, or allowing only the one command (minor) |
 | `abnormal-output` | fixes alone | a step wrote far more output than is usual for that step (minor) |
+| `error-budget-low` | fixes alone | a reliability target of a watched repository used at least 75% of its 7-day error budget (minor), or all of it (major); it names the target, its bad events and what is allowed. The finding ends only when the target was read again, in full, and is below 75% (see "The error budget changes what is built first") |
 | `self-update` | asks you first | an update failed; the checkout may need repairing by hand (major or critical). After the third failed try of one commit, when the last try failed in the tests, the self-update files its own bug story for that commit, naming the failing tests. The monitor's finding asks you first: while it has no story, **Approve** in Your turn makes it |
 | `memory-growth` | fixes alone | the server's memory stayed above `server.memory_limit_mb`; it restarts at the next safe moment (major) |
 | `disk-low` | fixes alone | less than `monitor.disk_low.percent` (10) of the disk of the data folder is free; the finding names the free space, the size of `runs/` and the biggest folders. The server removes old workspaces by itself (see Housekeeping) (major) |
@@ -11277,6 +11322,7 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `load-sensitive-test` | fixes alone | a test file of the Foundry failed in a full run and passed on its own (major) |
 | `detector-failed` | fixes alone | a detector crashed, so its problem is not checked (the monitor needs a fix) |
 | `ci-main-red` | asks you first | a GitHub CI workflow failed twice in a row on `main` of a watched repository (major) |
+| `branch-red` | asks you first | `develop` or `main` of a watched repository has been red for 30 minutes, in GitHub CI or the Foundry's baseline tests; names the failing workflow or commit. A workflow that `ci-main-red` reports is left out (major) |
 | `bot-prs` | asks you first | dependency-update bots have open pull requests on a watched repository whose Bot pull requests setting is Ask (minor) |
 
 The automatic repairs the Foundry does today:

@@ -6,6 +6,7 @@ import type { RunSummary, StepRecord } from "../engine/state.js";
 import { parseEvidenceEventLine } from "../evidence/parse.js";
 import { TERMINAL_RUN_STATUSES, type EvidenceEvent } from "../evidence/schema.js";
 import { EVIDENCE_EVENTS_FILE, EVIDENCE_INCOMPLETE_FILE, EVIDENCE_MANIFEST_FILE } from "../evidence/version.js";
+import { deliberateRefusal } from "../agents/command-allow.js";
 import { ownerRepo } from "./detectors.js";
 
 // The input of the SLO detectors: plain data from the run.json and the evidence files of the runs, nothing else.
@@ -25,7 +26,14 @@ const HOUR = 3_600_000;
 /** One finished visit of a step. `at` is when it ended (ms). */
 export interface StepVisit { flow: string; step: string; type: StepRecord["type"]; repo?: string; at: number; durationMs?: number; tokensOut?: number }
 /** The refusals of one tool in one visit of a step (the larger of the run record and the evidence, never their sum). */
-export interface ToolDenial { tool: string; repo?: string; count: number; at: number }
+export interface ToolDenial {
+  tool: string;
+  repo?: string;
+  count: number;
+  at: number;
+  /** Of `count`, the refusals the Foundry expects (Bash only): a command it always refuses, or any shell command in a visit whose record has ok: true. Absent when 0. */
+  expected?: number;
+}
 export interface MeasuredRun {
   runId: string;
   flow: string;
@@ -203,7 +211,11 @@ function measure(run: RunSummary, facts: EventFacts | undefined): MeasuredRun {
       if (tool) fromRecord.set(tool, { count: (fromRecord.get(tool)?.count ?? 0) + 1, at: 0 });
     }
     const at = Number.isFinite(end) ? end : runEnd;
-    out.toolDenials.push(...reconcile(fromRecord, facts?.segments.get(key)?.[n]?.tools, at).map((d) => ({ ...d, ...(repo ? { repo } : {}) })));
+    const deliberate = (Array.isArray(rec.denied) ? rec.denied : []).filter((d) => deniedTool(d) === "Bash" && deliberateRefusal(d.slice(d.indexOf(":") + 1).trim())).length;
+    out.toolDenials.push(...reconcile(fromRecord, facts?.segments.get(key)?.[n]?.tools, at).map((d) => {
+      const exp = d.tool === "Bash" ? (rec.ok === true ? d.count : Math.min(d.count, deliberate)) : 0;
+      return { ...d, ...(exp > 0 ? { expected: exp } : {}), ...(repo ? { repo } : {}) };
+    }));
   }
   // visits that only the evidence knows (the record was lost or cut)
   for (const [key, segs] of facts?.segments ?? []) {

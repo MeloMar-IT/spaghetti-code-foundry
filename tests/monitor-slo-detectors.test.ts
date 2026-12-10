@@ -5,10 +5,11 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { RESTART_INTERRUPTED } from "../src/engine/running.js";
 import { saveRun, type RunSummary } from "../src/engine/state.js";
-import { runDetectors, type DetectorInput } from "../src/monitor/detectors.js";
-import { loadFindings, type FindingInput } from "../src/monitor/findings.js";
+import { runDetectors, type DetectorInput, type ErrorBudgetReading } from "../src/monitor/detectors.js";
+import type { LowTarget } from "../src/reliability/budget.js";
+import { loadFindings, mergeFindings, type FindingInput } from "../src/monitor/findings.js";
 import { Monitor } from "../src/monitor/monitor.js";
-import { median, p95, SLO_DETECTORS } from "../src/monitor/slo-detectors.js";
+import { BUDGET_READING_MS, errorBudgetResolved, median, p95, SLO_DETECTORS } from "../src/monitor/slo-detectors.js";
 import { deniedTool, interruptedBeforeEnd, MAX_EVIDENCE_BYTES, SETTLE_MS, SloInputCache, sloLookbackHours, type EvidenceState, type MeasuredRun, type StepVisit, type ToolDenial } from "../src/monitor/slo-input.js";
 import { ALL_DETECTORS, detectorInfo } from "../src/monitor/work-detectors.js";
 import { Scheduler } from "../src/queue/scheduler.js";
@@ -131,11 +132,51 @@ describe("repeated-tool-denial", () => {
     const f = find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial({ count: 2 })] }), measured({ toolDenials: [denial()] })] });
     expect(f).toHaveLength(1);
     expect(f[0]).toMatchObject({ fingerprint: "repeated-tool-denial|acme/app|Bash", severity: "minor", about: "project", repo: "acme/app", evidence: { counts: { denials: 3, runs: 2 }, lines: ["tool Bash"] } });
+    expect(f[0]!.summary).toContain("3 times in 2 runs of acme/app");
+    expect(find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial()] }), measured({ toolDenials: [denial()] })] })).toEqual([]);
   });
   it("does not add different tools or repositories, and leaves out old denials", () => {
-    expect(find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial({ count: 2 }), denial({ tool: "Read" })] })] })).toEqual([]);
-    expect(find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial({ count: 2 }), denial({ repo: "acme/other" })] })] })).toEqual([]);
-    expect(find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial({ count: 2 }), denial({ at: at(25 * HOUR) })] })] })).toEqual([]);
+    const second = (over: Partial<ToolDenial>) => find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial({ count: 2 })] }), measured({ toolDenials: [denial(over)] })] });
+    expect(second({ tool: "Read" })).toEqual([]);
+    expect(second({ repo: "acme/other" })).toEqual([]);
+    expect(second({ at: at(25 * HOUR) })).toEqual([]);
+    expect(second({})).toHaveLength(1);
+  });
+  it("needs refusals from at least 2 runs, unless times is 1", () => {
+    expect(find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial({ count: 6 })] })] })).toEqual([]);
+    const one = find("repeated-tool-denial", { config: withConfig({ repeated_tool_denial: { times: 1 } }), measures: [measured({ toolDenials: [denial()] })] });
+    expect(one).toHaveLength(1);
+    expect(one[0]).toMatchObject({ evidence: { counts: { denials: 1, runs: 1 } } });
+    const two = withConfig({ repeated_tool_denial: { times: 2 } });
+    expect(find("repeated-tool-denial", { config: two, measures: [measured({ toolDenials: [denial({ count: 5 })] })] })).toEqual([]);
+    const f = find("repeated-tool-denial", { config: two, measures: [measured({ toolDenials: [denial()] }), measured({ toolDenials: [denial()] })] });
+    expect(f).toHaveLength(1);
+    expect(f[0]).toMatchObject({ evidence: { counts: { denials: 2, runs: 2 } } });
+  });
+  it("keeps its settings, so a saved config stays readable for the previous version", () => {
+    expect(ConfigSchema.parse({}).monitor.repeated_tool_denial).toEqual({ times: 3, within_hours: 24 });
+    expect(ConfigSchema.safeParse({ monitor: { repeated_tool_denial: { runs: 2 } } }).success).toBe(false);
+  });
+  it("leaves out shell commands the Foundry expects", () => {
+    const runs = [1, 2, 3].map(() => measured({ toolDenials: [denial({ count: 4, expected: 4 })] }));
+    expect(find("repeated-tool-denial", { measures: runs })).toEqual([]);
+    const f = find("repeated-tool-denial", { measures: [1, 2].map(() => measured({ toolDenials: [denial({ tool: "Bash", count: 3, expected: 3 }), denial({ tool: "WebFetch", count: 2 })] })) });
+    expect(f.map((x) => x.fingerprint)).toEqual(["repeated-tool-denial|acme/app|WebFetch"]);
+  });
+  it("keeps shell commands refused in steps that failed or are unknown", () => {
+    const f = find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial({ count: 2 })] }), measured({ toolDenials: [denial({ count: 1 })] })] });
+    expect(f).toHaveLength(1);
+    expect(f[0]).toMatchObject({ fingerprint: "repeated-tool-denial|acme/app|Bash", evidence: { counts: { denials: 3, runs: 2 }, lines: ["tool Bash"] } });
+    expect(f[0]!.summary).toContain("failed or whose outcome is unknown");
+  });
+  it("counts only the part that was not expected", () => {
+    const f = find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial({ count: 3, expected: 1 })] }), measured({ toolDenials: [denial({ count: 1 })] }), measured({ toolDenials: [denial({ count: 2, expected: 2 })] })] });
+    expect(f[0]).toMatchObject({ evidence: { counts: { denials: 3, runs: 2 } } });
+  });
+  it("keeps the description at two sentences of at most 240 characters", () => {
+    const d = SLO_DETECTORS.find((x) => x.name === "repeated-tool-denial")!.description;
+    expect(d.length).toBeLessThanOrEqual(240);
+    expect(d.split(/\. /)).toHaveLength(2);
   });
   it("makes nothing from missing data", () => {
     expect(find("repeated-tool-denial")).toEqual([]);
@@ -177,10 +218,70 @@ describe("abnormal-output", () => {
   });
 });
 
+describe("error-budget-low", () => {
+  const low = (over: Partial<LowTarget> = {}): LowTarget => ({ id: "branches_green", label: "develop and main not red", counts: "minutes", used: 80, allowed: 100.8, left: 20.8, spent: false, ...over });
+  const reading = (over: Partial<ErrorBudgetReading> = {}): ErrorBudgetReading => ({ repo: "Acme/App", at: iso(at(MIN)), low: [low()], ...over });
+
+  it("gives one minor finding for a target that used 79% of its budget", () => {
+    const r = reading();
+    const found = find("error-budget-low", { errorBudgets: [r] });
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ detector: "error-budget-low", fingerprint: "error-budget-low|acme/app|branches_green", severity: "minor", about: "foundry", repo: "Acme/App" });
+    expect(found[0]!.summary).toContain("79%");
+    expect(found[0]!.evidence).toMatchObject({ counts: { bad: 80, allowed: 100.8, used_percent: 79 }, repos: ["Acme/App"], times: [r.at] });
+    expect(found[0]!.evidence.lines).toHaveLength(1);
+  });
+
+  it("gives a major finding with the same fingerprint when the budget is used up", () => {
+    const found = find("error-budget-low", { errorBudgets: [reading({ low: [low({ used: 240, left: -139.2, spent: true })] })] });
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ severity: "major", fingerprint: "error-budget-low|acme/app|branches_green" });
+    expect(found[0]!.summary).toContain("used up");
+  });
+
+  it("gives one finding for each target", () => {
+    const found = find("error-budget-low", { errorBudgets: [reading({ low: [low(), low({ id: "stories_unaided", label: "Stories done without help", counts: "stories" })] })] });
+    expect(new Set(found.map((f) => f.fingerprint)).size).toBe(2);
+  });
+
+  describe("ending the finding", () => {
+    const open = () => mergeFindings([], find("error-budget-low", { errorBudgets: [reading()] }), NOW).fresh;
+    const later = new Date(NOW.getTime() + 48 * HOUR);
+    const watched = new Set(["acme/app"]);
+    const resolvedAt = (readings: ErrorBudgetReading[] | undefined, w = watched) => errorBudgetResolved(open(), readings, w, later);
+
+    it("stays open while no reading comes, however long, unless a fresh reading says it is over", () => {
+      const stored = open();
+      expect(stored).toHaveLength(1);
+      const held = mergeFindings(stored, [], later, new Set(errorBudgetResolved(stored, undefined, watched, later)));
+      expect(held.findings[0]).toMatchObject({ gone: false, streak: 0 });
+      const ended = mergeFindings(stored, [], later, new Set(errorBudgetResolved(stored, [reading({ at: iso(later.getTime() - MIN), low: [] })], watched, later)));
+      expect(ended.findings[0]).toMatchObject({ gone: true });
+    });
+
+    it("is over for a fresh reading without the target, or when the repository is not watched any more", () => {
+      const fp = "error-budget-low|acme/app|branches_green";
+      expect(resolvedAt([reading({ at: iso(later.getTime() - MIN), low: [] })])).toEqual([fp]);
+      expect(resolvedAt([reading({ at: iso(later.getTime() - MIN) })])).toEqual([]); // still low
+      expect(resolvedAt([reading({ low: [] })])).toEqual([]); // a reading of 48 hours ago says nothing about now
+      expect(resolvedAt(undefined)).toEqual([]);
+      expect(resolvedAt([], new Set())).toEqual([fp]);
+    });
+  });
+
+  it("says nothing without readings, without a low target, or for a reading that is stale or has no readable time", () => {
+    expect(find("error-budget-low")).toEqual([]);
+    expect(find("error-budget-low", { errorBudgets: [] })).toEqual([]);
+    expect(find("error-budget-low", { errorBudgets: [reading({ low: [] })] })).toEqual([]);
+    expect(find("error-budget-low", { errorBudgets: [reading({ at: iso(at(BUDGET_READING_MS + MIN)) })] })).toEqual([]);
+    expect(find("error-budget-low", { errorBudgets: [reading({ at: "not a time" })] })).toEqual([]);
+  });
+});
+
 describe("detector info", () => {
-  it("names the six detectors with owner, threshold, window and next action", () => {
+  it("names the seven detectors with owner, threshold, window and next action", () => {
     const info = detectorInfo(config);
-    const owners: Record<string, string> = { "policy-service-failure": "admin", "evidence-finalization": "admin", "step-latency-p95": "admin", "repeated-tool-denial": "repository owner", "abnormal-output": "repository owner", "waiting-unlisted": "admin" };
+    const owners: Record<string, string> = { "policy-service-failure": "admin", "evidence-finalization": "admin", "step-latency-p95": "admin", "repeated-tool-denial": "repository owner", "abnormal-output": "repository owner", "waiting-unlisted": "admin", "error-budget-low": "admin" };
     for (const [name, owner] of Object.entries(owners)) {
       const d = info.find((x) => x.name === name)!;
       expect(d.slo, name).toMatchObject({ owner });
@@ -189,13 +290,17 @@ describe("detector info", () => {
       expect(d.slo!.action.length, name).toBeGreaterThan(0);
       expect(ALL_DETECTORS.map((x) => x.name)).toContain(name);
     }
-    expect(info.filter((d) => d.slo)).toHaveLength(6);
+    expect(info.filter((d) => d.slo)).toHaveLength(7);
+    expect(info.find((d) => d.name === "error-budget-low")!.slo!.threshold).toContain("75%");
+    expect(info.find((d) => d.name === "error-budget-low")!.slo!.window).toBe("last 7 days");
     expect(info.find((d) => d.name === "waiting-unlisted")!.slo!.window).toContain("2 checks");
   });
   it("follows the settings, and is absent without a config", () => {
     const info = detectorInfo(withConfig({ step_latency_p95: { minutes: 90 }, abnormal_output: { within_hours: 48 } }));
     expect(info.find((d) => d.name === "step-latency-p95")!.slo!.threshold).toContain("90");
     expect(info.find((d) => d.name === "abnormal-output")!.slo!.window).toContain("48");
+    expect(detectorInfo(withConfig({ repeated_tool_denial: { times: 1 } })).find((d) => d.name === "repeated-tool-denial")!.slo!.threshold).not.toContain("run");
+    expect(detectorInfo(config).find((d) => d.name === "repeated-tool-denial")!.slo!.threshold).toContain("at least 2 runs");
     expect(detectorInfo().some((d) => d.slo)).toBe(false);
     expect(sloLookbackHours(withConfig({ abnormal_output: { within_hours: 48 } }))).toBe(48);
   });
@@ -289,7 +394,63 @@ describe("files", () => {
       expect(find("policy-service-failure", { measures: [{ ...out.measures[0]!, policyFailures: [at(90 * MIN)] }] })).toEqual([]);
     });
 
-    it("reconciles tool denials per visit and tool: complementary data across visits adds up, the same refusal is not counted twice", async () => {
+    const denialsOf = async (records: object[], events?: string[]) => {
+      const runs = records.map((h, i) => {
+        const id = `20261001-12${String(i).padStart(2, "0")}${String(++k).padStart(2, "0")}-abcd`;
+        return makeRun({ runId: id, history: [h] as never }, events?.length ? [started(0, 20, id), toolDenied(1, 19, id, "Bash", "build")] : undefined);
+      });
+      return new SloInputCache().build(runs, stamps(runs), NOW, config);
+    };
+    const KEYCHAIN = "security find-generic-password -s x";
+
+    it("marks Bash refusals in a step that ended ok as expected, other tools not", async () => {
+      const out = await denialsOf([rec({ ok: true, denied: ["Bash: rm -rf x", "Bash: sed -n 1p f", "Read: q"] })]);
+      const byTool = new Map(out.measures[0]!.toolDenials.map((d) => [d.tool, d]));
+      expect(byTool.get("Bash")).toMatchObject({ count: 2, expected: 2 });
+      expect(byTool.get("Read")!.expected).toBeUndefined();
+    });
+
+    it("marks only the always-refused commands in a failed step", async () => {
+      const out = await denialsOf([rec({ ok: false, denied: ["Bash: git push origin x", "Bash: npm test"] })]);
+      expect(out.measures[0]!.toolDenials[0]).toMatchObject({ tool: "Bash", count: 2, expected: 1 });
+    });
+
+    it("does not trust a command with a comment word", async () => {
+      const out = await denialsOf([rec({ ok: false, denied: [`Bash: npm test # ; ${KEYCHAIN}`] })]);
+      expect(out.measures[0]!.toolDenials[0]!.expected).toBeUndefined();
+      const runs = await denialsOf([1, 2, 3].map(() => rec({ ok: false, denied: [`Bash: npm test # ; ${KEYCHAIN}`] })));
+      expect(find("repeated-tool-denial", { measures: runs.measures })).toHaveLength(1);
+    });
+
+    it("keeps a refusal counted when a comment follows an operator directly", async () => {
+      const cmd = `Bash: npm test;# comment;${KEYCHAIN}`;
+      const out = await denialsOf([1, 2, 3].map(() => rec({ ok: false, denied: [cmd] })));
+      expect(out.measures[0]!.toolDenials[0]!.expected).toBeUndefined();
+      expect(find("repeated-tool-denial", { measures: out.measures })).toHaveLength(1);
+    });
+
+    it("keeps a refusal whose command has a here-document counted", async () => {
+      const out = await denialsOf([rec({ ok: false, denied: ["Bash: cat <<'EOF'\ngit push\nEOF"] })]);
+      expect(out.measures[0]!.toolDenials[0]!.expected).toBeUndefined();
+    });
+
+    it("keeps refusals only the evidence knows", async () => {
+      const ids = [1, 2, 3].map(() => `20261001-13${String(++k).padStart(4, "0")}-abcd`);
+      const runs = ids.map((id) => makeRun({ runId: id }, [started(0, 20, id), toolDenied(1, 19, id, "Bash", "build")]));
+      const out = await new SloInputCache().build(runs, stamps(runs), NOW, config);
+      expect(out.measures.every((m) => m.toolDenials.every((d) => d.expected === undefined))).toBe(true);
+      expect(find("repeated-tool-denial", { measures: out.measures })).toHaveLength(1);
+    });
+
+    it("reports refused commands of failed steps and not of steps that ended ok", async () => {
+      const failed = () => rec({ ok: false, error: 'step "build" is blocked by a refused command: npm test.', denied: ["Bash: npm test"] });
+      const bad = await denialsOf([failed(), failed(), failed()]);
+      expect(find("repeated-tool-denial", { measures: bad.measures })).toHaveLength(1);
+      const good = await denialsOf([1, 2, 3].map(() => rec({ ok: true, denied: ["Bash: npm test"] })));
+      expect(find("repeated-tool-denial", { measures: good.measures })).toEqual([]);
+    });
+
+    it("reconciles tool denials per visit and tool:complementary data across visits adds up, the same refusal is not counted twice", async () => {
       const id = "20261001-110001-abcd";
       const r = makeRun({
         runId: id,
@@ -403,12 +564,13 @@ describe("files", () => {
       const fin = Date.now() - 10 * MIN;
       saveRun({
         runId: id, flow: "issue-gitflow", task: "t", status: "succeeded", startedAt: new Date(fin - 20 * MIN).toISOString(), finishedAt: new Date(fin).toISOString(), vars: { github_repo: "acme/app" }, totalCostUsd: 0,
-        history: [{ id: "build", type: "shell", visit: 1, ok: true, output: "", startedAt: new Date(fin - 5 * MIN).toISOString(), durationMs: MIN, logFile: "x", denied: ["Bash: a", "Bash: b", "Bash: c"] }],
+        // a failed step, so its refusals count
+        history: [{ id: "build", type: "shell", visit: 1, ok: false, output: "", startedAt: new Date(fin - 5 * MIN).toISOString(), durationMs: MIN, logFile: "x", denied: ["Bash: a", "Bash: b", "Bash: c"] }],
         state: { next: null, steps: {}, visits: {} }, runDir,
       } as unknown as RunSummary);
       writeFileSync(join(runDir, "evidence.jsonl"), `${line(0, "run.started", 25, id)}\n`);
       const file = join(dir, "monitor-findings.json");
-      const cfg = ConfigSchema.parse({ protected_branches: [] });
+      const cfg = ConfigSchema.parse({ protected_branches: [], monitor: { repeated_tool_denial: { times: 1 } } });
       const scheduler = new Scheduler({ runsDir, config: () => cfg });
       const m = new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "5m" }), { scheduler, watchers: () => [], thresholds: () => cfg.monitor, log: () => {}, file });
       await m.tick();

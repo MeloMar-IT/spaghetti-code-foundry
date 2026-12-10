@@ -1,8 +1,8 @@
 # Set up SonarQube Community for the Foundry
 
 This guide starts a SonarQube Community server in Docker, outside the Foundry, and scans a project by hand. The
-Foundry step that uses it is **not built yet**: see [the design](design/sonarqube/PLAN.md). Everything up to "Try it by
-hand" works today. Version details change between SonarQube releases, so check the
+Foundry step that scans with it is **not built yet**: see [the design](design/sonarqube/PLAN.md). Everything up to "Try it by
+hand" works today, and section 5 checks the Foundry's connection to the server. Version details change between SonarQube releases, so check the
 [official documentation](https://docs.sonarsource.com/sonarqube-community-build/) for the version you run.
 
 ## What you need
@@ -87,10 +87,12 @@ database (H2) is not used here: SonarQube says it is for trials only and cannot 
 1. **Administration → Security → Users → Create user.** Name it `scf-scanner`.
 2. **Administration → Security → Global Permissions.** Give that user **Execute Analysis** and **Create Projects**.
    Nothing more. The user who creates a project can administer it, which lets the Foundry delete its own throwaway projects.
-3. Sign in as `scf-scanner` (a private window helps), open **My Account → Security** and generate a token. Choose a
-   token type that can analyse and name it `scf`. Copy it at once, because the server shows it only one time.
-4. Keep the token in your password manager. When the Foundry step exists it is stored with the other credentials
-   (Keychain). Do not put it in a repository, a flow, an issue or a chat.
+3. Sign in as `scf-scanner` (a private window helps), open **My Account → Security** and generate a **User token**
+   (not a global analysis token, and not a token of `admin`). Give it only the rights of `scf-scanner`: Execute
+   Analysis and Create Projects. Name it `scf`. Copy it at once, because the server shows it only one time.
+4. Keep the token in your password manager. Then enter it in the Foundry: **Settings › SonarQube**, in the **New token**
+   field, and choose **Save token**. The Foundry keeps it in the Keychain, next to the Claude token. Do not put it in a
+   repository, a flow, an issue or a chat.
 
 ## 4. Try it by hand
 
@@ -153,9 +155,16 @@ Foundry design works around this by looking only at findings on the lines a stor
 | `Not authorized` from the scanner | A wrong or expired token, or the user lacks Execute Analysis. |
 | The scan says it found no sources | `sonar.sources` points to a folder that does not exist in the repository. |
 | Java files are skipped | `sonar.java.binaries` is missing or the code was not compiled. |
+| Check connection says **Wrong token** | No token is stored, or the token is revoked, mistyped or from another server. Create a user token of `scf-scanner` (section 3) and save it. |
+| Check connection says **Missing rights** | The token is an analysis token, or its user lacks Execute Analysis or Create Projects. Use a user token of `scf-scanner` with both rights. |
+| Check connection says **Not reachable** | The address is wrong, the server is down or still starting, it did not answer within 10 seconds, or it sent a redirect (not followed: use the final address). Run the `curl` of section 1 against the same address. |
 
-## When the Foundry step exists
+## 5. Connect the Foundry
 
-The design plans a per-repository setting `sonar` (off by default), the server address, and the token in the Foundry's
-credential store. This guide will then get a section with the exact settings. Until then nothing in the Foundry
-reads this server.
+1. Sign in to the Foundry as an admin and open **Settings › SonarQube**.
+2. Enter the server address and save. A server on another computer needs `https://`. Plain `http://` is accepted only
+   for this computer, for example `http://127.0.0.1:9000`; the Foundry refuses other addresses.
+3. Save the token (section 3, step 4), if it is not stored yet.
+4. Choose **Check connection**. It asks the server for its status and for the user of the token, and runs no scan. It
+   uses the saved address and the stored token. **Reachable** means a scan can work. For the other answers, see
+   [Problems](#problems).

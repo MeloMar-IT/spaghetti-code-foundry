@@ -8,6 +8,7 @@ import { findingsFile } from "./monitor/findings.js";
 import { recordRelease, releasesFile } from "./reliability/record.js";
 import type { UpdateStoryResult } from "./monitor/update-story.js";
 import { loadSensitiveRetry, recordRepair } from "./monitor/repair-log.js";
+import { runWithTries } from "./self-update-step-tries.js";
 import { ALONE_LIMIT_MS, rerunAlone, type Rerun } from "./self-update-rerun.js";
 import {
   COUNT_EVERY_MS, ChannelResolver, NoteChecker, candidates, channelFileFor, ghChannel, isMarkedBad, loadChannelRecord, monitorFresh, observeFiles, publishVerdicts,
@@ -59,6 +60,8 @@ export interface UpdateView {
 }
 
 export interface UpdaterOptions {
+  /** For tests: the wait between two tries of a step of the in-place install. */
+  stepRetryWaitMs?: number;
   config: () => SelfUpdateConfig;
   /** The queue only. */
   idle: () => boolean;
@@ -1160,7 +1163,7 @@ export class SelfUpdater {
       this.tracker.stage({ kind: "restarting", commit });
       const pending = { from, to: commit, phase: "apply" as const };
       const back = async (lines?: string[]) => {
-        await rollBack({ why: "apply", pending, log: (m) => this.say(`self-update: ${m}`), lines, dir: this.dir, file: this.file, steps: this.steps });
+        await rollBack({ why: "apply", pending, log: (m) => this.say(`self-update: ${m}`), lines, dir: this.dir, file: this.file, steps: this.steps, stepRetryWaitMs: this.o.stepRetryWaitMs, stopped: () => this.stopped });
         this.leave();
       };
       const merged = await git(this.dir, ["merge", "--ff-only", "--quiet", commit]);
@@ -1169,7 +1172,7 @@ export class SelfUpdater {
       for (const name of differs ? (["install", "build"] as const) : (["build"] as const)) {
         const step = this.steps.find((s) => s.name === name);
         if (!step) continue;
-        const r = await runStep(step, this.dir);
+        const r = await runWithTries(() => runStep(step, this.dir), { what: `the ${name} of ${short(commit)}`, log: (m) => this.say(`self-update: ${m}`), stopped: () => this.stopped, waitMs: this.o.stepRetryWaitMs });
         if (r.killed || this.stopped) return; // cut off: the supervisor finishes going back at the next start
         if (!r.ok) return back(this.lines(r.output));
       }

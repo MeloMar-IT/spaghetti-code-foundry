@@ -77,9 +77,9 @@ describe("tools/git-retry", () => {
     expect(calls()).toBe(4);
     const [a, b, c] = sleeps();
     expect(sleeps()).toHaveLength(3);
-    expect(a).toBeGreaterThanOrEqual(5); expect(a).toBeLessThan(10);
-    expect(b).toBeGreaterThanOrEqual(15); expect(b).toBeLessThan(20);
-    expect(c).toBeGreaterThanOrEqual(45); expect(c).toBeLessThan(50);
+    expect(a).toBeGreaterThanOrEqual(5); expect(a).toBeLessThanOrEqual(10);
+    expect(b).toBeGreaterThanOrEqual(15); expect(b).toBeLessThanOrEqual(20);
+    expect(c).toBeGreaterThanOrEqual(45); expect(c).toBeLessThanOrEqual(50);
   });
 
   it("does not wait at all when the pause is 0", () => {

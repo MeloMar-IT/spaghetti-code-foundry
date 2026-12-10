@@ -2,8 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isLocalRepoName } from "../auth/local-name.js";
 import { botPrAsks, botPrsResolved } from "../bot-prs.js";
-import { ciReds, ciWatchFile, mainReds, readCi } from "../ci-watch.js";
-import { liveReds, redBranchOf, redFile } from "../red-base.js";
+import { ciWatchFile, mainReds } from "../ci-watch.js";
 import type { Config, WatcherConfig } from "../config.js";
 import { selfBuild, selfContains } from "../engine/guards.js";
 import { flowDir, parseFlow } from "../flow/load.js";
@@ -12,7 +11,8 @@ import { dropIssueStates, storedIssueRepos } from "../issue-states.js";
 import { dropIssueList, storedIssueListRepos } from "./issue-list.js";
 import { signInWith, withRepoSignIn } from "../monitor/builtin.js";
 import { collectNames } from "../monitor/clean.js";
-import type { DetectorInput, LogLine } from "../monitor/detectors.js";
+import type { DetectorInput, ErrorBudgetReading, LogLine } from "../monitor/detectors.js";
+import { redBranchSources } from "../monitor/incident-check.js";
 import { describeEntry, loadGuard, storiesVerdict, writeLog } from "../monitor/guard.js";
 import { activeMutes } from "../monitor/mutes.js";
 import { Monitor, type MonitorStoryResult } from "../monitor/monitor.js";
@@ -26,13 +26,18 @@ import type { UpdateState } from "../self-update-state.js";
 import type { RunSummary } from "../engine/state.js";
 import { type RepoGhIdentity, repoGhIdentity } from "./gh-identity.js";
 import { skillGapReady } from "../skills/gap-issues.js";
-import type { RepoBudget } from "../reliability/budget.js";
+import { untilAborted, type RepoBudget } from "../reliability/budget.js";
 import type { Scheduler } from "./scheduler.js";
 import { StatusComments, statusFile } from "./status-comment.js";
 import { ensureInstall } from "../data/install.js";
 import { factoryHome } from "../flow/load.js";
 import type { DiskInput } from "../disk.js";
 import { Watcher, type WatcherStatus } from "./watcher.js";
+
+/** The monitor waits at most this long for the budget of one repository. */
+const BUDGET_REFRESH_MS = 30_000;
+/** A budget request that has run this long is given up and asked again. */
+const BUDGET_STALL_MS = 5 * 60_000;
 
 export interface WatcherManagerOptions {
   scheduler: Scheduler;
@@ -64,7 +69,7 @@ export interface WatcherManagerOptions {
   /** The GitHub sign-in of a stored repository (tests replace it). */
   ghIdentity?: (repoId: string) => RepoGhIdentity;
   /** The error budget of a repository (#1032); without it, or without an answer, the normal order holds. */
-  reliabilityBudget?: (repo: string) => Promise<RepoBudget | undefined>;
+  reliabilityBudget?: (repo: string, signal?: AbortSignal) => Promise<RepoBudget | undefined>;
   /** Told of the incidents the monitor recorded in a check, once each: the urgent alerts (#1035). */
   onIncidents?: (fresh: Incident[]) => void;
 }
@@ -79,6 +84,61 @@ export interface TrackedWatcher {
 /** Keeps running watchers in line with config.watchers (start, stop, restart on change). */
 export class WatcherManager {
   private running = new Map<string, { watcher: Watcher; key: string; board: string }>();
+  /** The newest error-budget answer of each repository (lower-case name), in memory only (#1274). */
+  private readonly budgetReadings = new Map<string, ErrorBudgetReading>();
+
+  /** The budget request of each repository (lower case) that is still running: at most one, so none piles up. */
+  private readonly budgetPending = new Map<string, Promise<void>>();
+
+  /**
+   * Asks for the budget of every repository with an issue watcher, all at once (the service shares one read of the records),
+   * and waits at most BUDGET_REFRESH_MS in all. A repository is not asked again while its request runs. A request that runs
+   * longer than BUDGET_STALL_MS is aborted: it ends at once for its caller, and the service stops before it saves or tells
+   * anything. Then the next check asks again. A stalled repository never holds back the others. A failure keeps the earlier reading.
+   */
+  private async refreshBudgets(): Promise<void> {
+    if (!this.o.reliabilityBudget) return;
+    const repos = new Map(this.o.config().watchers.filter((w) => w.enabled && w.source === "issues").map((w) => [w.github_repo.toLowerCase(), w.github_repo] as const));
+    const waiting: Promise<void>[] = [];
+    for (const [key, repo] of repos) {
+      let pending = this.budgetPending.get(key);
+      if (!pending) {
+        const ctl = new AbortController();
+        const stall = setTimeout(() => ctl.abort(new Error("the budget request took too long")), BUDGET_STALL_MS);
+        stall.unref?.();
+        const mine: Promise<void> = this.budgetFor(repo, ctl.signal).then(() => undefined, () => undefined).finally(() => {
+          clearTimeout(stall);
+          if (this.budgetPending.get(key) === mine) this.budgetPending.delete(key);
+        });
+        this.budgetPending.set(key, mine);
+        pending = mine;
+      }
+      waiting.push(pending);
+    }
+    let timer: NodeJS.Timeout | undefined;
+    const limit = new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), BUDGET_REFRESH_MS); });
+    try {
+      await Promise.race([Promise.all(waiting), limit]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * The error-budget answer for a watcher, remembered for the monitor. An answer worked out earlier than the one kept
+   * is not kept (checks that time out can finish late); no answer keeps the earlier reading.
+   */
+  async budgetFor(repo: string, signal?: AbortSignal): Promise<RepoBudget | undefined> {
+    const asked = this.o.reliabilityBudget?.(repo, signal);
+    const b = asked ? await untilAborted(asked, signal) : undefined;
+    // An answer without `readAt` was not worked out from sound records: it is no reading.
+    if (!b?.readAt) return b;
+    const at = b.readAt;
+    const key = repo.toLowerCase();
+    const kept = this.budgetReadings.get(key);
+    if (!kept || !(Date.parse(at) < Date.parse(kept.at))) this.budgetReadings.set(key, { repo, at, low: b.low ?? [], ...(b.unknown ? { unknown: b.unknown } : {}) });
+    return b;
+  }
   /** The GitHub sign-in of each stored repository that has a running watcher. */
   private identities = new Map<string, RepoGhIdentity>();
   /** Watchers stopped by stopAll() (a drain); read live so a tick still in flight shows up. */
@@ -188,7 +248,7 @@ export class WatcherManager {
         // the watcher's own copy: it removes it when it stops
         repoGh: (repoId) => (this.o.ghIdentity ? this.o.ghIdentity(repoId) : repoGhIdentity(repoId, { config: this.o.config, log: this.o.log })),
         skillReady: (run) => skillGapReady(run, this.o.config().skills),
-        budget: this.o.reliabilityBudget,
+        budget: this.o.reliabilityBudget ? (repo) => this.budgetFor(repo) : undefined,
       });
       this.running.set(id, { watcher, key: JSON.stringify(cfg), board });
       watcher.start();
@@ -238,9 +298,7 @@ export class WatcherManager {
       needsYou: this.o.needsYou,
       ciWatch: () => ofWatched(mainReds(ciWatchFile(this.o.runsDir))),
       incidents: {
-        baseReds: () => ofWatched(liveReds(redFile(this.o.runsDir))),
-        ciReds: () => ofWatched(ciReds(ciWatchFile(this.o.runsDir))),
-        developBranch: (repo) => readCi(ciWatchFile(this.o.runsDir), repo)?.develop ?? redBranchOf(redFile(this.o.runsDir), repo),
+        ...redBranchSources(this.o.runsDir, () => this.watchedRepos()),
         releaseRepo: () => this.o.config().self_update.repo,
         names: (t) => collectNames(t, this.o.config()),
         gapPolicy: (t) => this.gapPolicy(t),
@@ -248,6 +306,9 @@ export class WatcherManager {
         ...(identity ? { signIn: signInWith(identity) } : {}),
       },
       botPrs: () => ofWatched(botPrAsks(ciWatchFile(this.o.runsDir))),
+      // Asked at every check, not only when an issue watcher reads its issues: the records are local, so a GitHub failure must not hide a spent budget.
+      errorBudgets: async () => { await this.refreshBudgets(); return ofWatched([...this.budgetReadings.values()]); },
+      budgetRepos: () => this.watchedRepos(), // from the config: a watcher that did not start is still watched
       botPrsResolved: () => botPrsResolved(ciWatchFile(this.o.runsDir)),
       thresholds: () => this.o.config().monitor,
       disk: this.o.disk,

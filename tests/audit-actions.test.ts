@@ -278,6 +278,9 @@ describe("audit log: actions in the web interface", () => {
     expect(r.json().issues).toContainEqual({ path: "skills.selection.include.0", message: '"x" is also in exclude' });
     expect(r.json().issues.length).toBeLessThanOrEqual(50);
     expect(r.text).not.toContain("SECRET-HOOK");
+    const sq = await call(s, admin, "PUT", "/api/config", { ...get, sonar: { url: "http://nas.local:9000" } });
+    expect(sq.status).toBe(400);
+    expect(sq.json().issues.map((i) => i.path)).toContain("sonar.url");
     const host = await call(s, admin, "PUT", "/api/config", { ...get, server: { ...get.server, listen: "::1" } });
     expect(host.status).toBe(400);
     expect(host.json()).not.toHaveProperty("issues");

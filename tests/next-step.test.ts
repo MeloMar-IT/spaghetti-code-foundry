@@ -13,6 +13,7 @@ import { blockerUrl, briefFailure, COMMENT_KINDS, REPORT_KINDS, reportFirst, com
 import { needsUser } from "../src/your-turn.js";
 import { RESTART_INTERRUPTED } from "../src/engine/running.js";
 import { failureComment, finishedLine, labelLies } from "../src/queue/watcher.js";
+import { cancelledForGood, labelFor } from "../src/queue/status-labels.js";
 
 const run = (over: Partial<RunSummary> = {}) =>
   ({
@@ -195,7 +196,7 @@ describe("next-step records, one per kind", () => {
     ["checking", data, "Foundry", "Nothing — it continues by itself", ISSUE],
     ["starting", data, "Foundry", "Nothing — it continues by itself", ISSUE],
     ["interrupted", data, "Foundry", "Nothing — it continues by itself", ISSUE],
-    ["cancelled", data, "Foundry", "Nothing — it continues by itself", ISSUE],
+    ["cancelled", data, "You", "Resume the run on its page if you want it", "#/runs/r1"],
     ["stopped", {}, "You", "Look at the run and resume it", "#/runs/r1"],
     ["superseded", {}, "Foundry", "Nothing — a newer run took over", "#/runs/r1"],
     ["issue_closed", data, "Foundry", "Nothing — the issue is closed", ISSUE],
@@ -754,7 +755,15 @@ describe("a run the Foundry stopped for an update or a restart", () => {
   });
 
   it("leaves other cancels as they were", () => {
-    expect(runNextStep(run({ status: "cancelled" }), watched).text).toBe("The run was cancelled — nothing to do, it resumes at the next check.");
+    expect(runNextStep(run({ status: "cancelled" }), watched)).toMatchObject({ who: "You", text: "The run was cancelled — resume the run on its page if you want it." });
+    expect(cancelledForGood({ status: "cancelled", reason: "cancelled by user" })).toBe(true);
+    expect(cancelledForGood({ status: "cancelled", reason: 'cancelled during step "recover_interrupted"' })).toBe(true);
+    expect(cancelledForGood({ status: "cancelled", reason: STOPPED_CANCEL_REASON })).toBe(true);
+    expect(cancelledForGood({ status: "cancelled" })).toBe(true);
+    expect(cancelledForGood({ status: "cancelled", reason: RESTART_INTERRUPTED })).toBe(false);
+    expect(cancelledForGood({ status: "failed", reason: "cancelled by user" })).toBe(false);
+    expect(labelFor(run({ status: "cancelled", reason: 'cancelled during step "recover_interrupted"' }), labels)).toBe("factory:failed");
+    expect(labelLies(labels.queued, undefined, run({ status: "cancelled", reason: "cancelled by user" }), labels)).toMatchObject({ run: "cancelled" });
     expect(runNextStep(stopped, { ...watched, retired: true })).toMatchObject({ why: "The run was cancelled", status: "cancelled" });
   });
 

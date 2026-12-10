@@ -8,6 +8,7 @@ import { tagOfCommit } from "./release/commit-tag.js";
 import { acquireLock, releaseLock } from "./home-migrate.js";
 import { claimStart, clearClaims, releaseClaim } from "./self-update-claim.js";
 import { scheduleLater } from "./self-update-later.js";
+import { runWithTries } from "./self-update-step-tries.js";
 import { markFinder } from "./self-update-tests.js";
 import { descendants, processTable, signalRows, type ProcRow } from "./steps/proc-tree.js";
 import { readSlotWaits, slotClock, slotWaitLimitMs } from "./steps/slot-waits.js";
@@ -405,6 +406,10 @@ export interface RollBackOptions {
   dir?: string;
   file?: string;
   steps?: UpdateStep[];
+  /** For tests: the wait between two tries of the install and build. */
+  stepRetryWaitMs?: number;
+  /** True: stop trying; the go-back is left for the next start. */
+  stopped?: () => boolean;
 }
 
 const CAUSE: Record<RollBackOptions["why"], string> = {
@@ -451,8 +456,11 @@ export async function rollBack(o: RollBackOptions): Promise<boolean> {
       const differs = !(await git(dir, ["diff", "--quiet", from, to, "--", "package.json", "package-lock.json"])).ok;
       const install = stepOf(steps, "install");
       const build = stepOf(steps, "build");
-      if (differs && install && !(await runStep(install, dir)).ok) refused = "the previous version could not be installed";
-      else if (!build || !(await runStep(build, dir)).ok) refused = "the previous version could not be built";
+      const tried = (step: UpdateStep, what: string) => runWithTries(() => runStep(step, dir), { what: `the ${what} of the previous version`, log: o.log, waitMs: o.stepRetryWaitMs, stopped: o.stopped });
+      if (differs && install && !(await tried(install, "install")).ok) refused = "the previous version could not be installed";
+      else if (!build || !(await tried(build, "build")).ok) refused = "the previous version could not be built";
+      // stopped while trying: leave `pending.phase = "apply"`; the next start finishes going back
+      if (refused && o.stopped?.()) return false;
     }
     if (refused) o.log(refused);
     else o.log(`went back to ${short(from)}`);
@@ -620,7 +628,7 @@ export async function confirmStart(url: string, o: ConfirmOptions): Promise<bool
 }
 
 /** What the supervisor uses to guard the start of a new version. */
-export function startGuard(log: (m: string) => void, o: { dir?: string; file?: string; steps?: UpdateStep[] } & Pick<StartGuard, "healthMs" | "pollMs" | "graceMs" | "load" | "loadStepMs" | "maxHealthMs" | "stallMs"> = {}): StartGuard {
+export function startGuard(log: (m: string) => void, o: { dir?: string; file?: string; steps?: UpdateStep[]; stepRetryWaitMs?: number } & Pick<StartGuard, "healthMs" | "pollMs" | "graceMs" | "load" | "loadStepMs" | "maxHealthMs" | "stallMs"> = {}): StartGuard {
   let warned = false;
   return {
     pending: () => {
@@ -632,7 +640,7 @@ export function startGuard(log: (m: string) => void, o: { dir?: string; file?: s
       }
       return state.pending;
     },
-    rollBack: (why, p) => rollBack({ why, pending: p, log, dir: o.dir, file: o.file, steps: o.steps }),
+    rollBack: (why, p, stopped) => rollBack({ why, pending: p, log, dir: o.dir, file: o.file, steps: o.steps, stepRetryWaitMs: o.stepRetryWaitMs, stopped }),
     claimTimeout: (p) => claimStart(o.file ?? updateFile(), p, "timeout"),
     reset: () => clearClaims(o.file ?? updateFile()),
     ...(o.graceMs !== undefined ? { graceMs: o.graceMs } : {}),

@@ -326,6 +326,22 @@ export function ciReds(file: string): CiRed[] {
   });
 }
 
+/** A repository's state that was not read from GitHub for this long says nothing about a branch being green. */
+export const CI_STALE_MS = 2 * 3_600_000;
+
+/**
+ * Is the stored state of a repository unable to say that its branches are green: an unusable entry or workflow, a last
+ * read that failed, or one that is old? No entry at all is not unsure (as for `ciReds`). Throws as `ciReds` does.
+ */
+export function ciUnsure(file: string, repo: string, now: Date): boolean {
+  const raw: unknown = readFile(file).repos[githubKey(repo)];
+  if (raw === undefined) return false;
+  const s = usable(raw);
+  if (!s || s.error !== undefined) return true;
+  if (Object.keys(s.workflows).length < Object.keys((raw as CiRepo).workflows).length) return true;
+  return !(now.getTime() - Date.parse(s.readAt ?? "") < CI_STALE_MS);
+}
+
 /** The stored state of one repository for the app (`key` as githubKey gives it). No GitHub call, no log text. */
 export function ciView(file: string, key: string): CiView {
   const s = usable(readFileOrNone(file).repos[key]);

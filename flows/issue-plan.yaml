@@ -406,7 +406,12 @@ steps:
       out="$FACTORY_OUT_PLAN"; notes=""
       if printf '%s\n' "$FACTORY_OUT_REVISE_PLAN" | grep -q "^PLAN_STATUS: READY"; then out="$FACTORY_OUT_REVISE_PLAN"
       elif [ -n "$FACTORY_OUT_PLAN_REVIEW" ]; then notes="$FACTORY_OUT_PLAN_REVIEW"; fi
-      req=$(printf '%s\n' "$out" | node "$FACTORY_TOOLS/skill-request") || { printf '%s\n' "$req"; exit 1; }
+      if ! req=$(printf '%s\n' "$out" | node "$FACTORY_TOOLS/skill-request"); then
+        draft=${FACTORY_OUT_PLAN:-}
+        if printf '%s\n' "$draft" | grep -q "^SKILL_REQUEST: " && kept=$(printf '%s\n' "$draft" | node "$FACTORY_TOOLS/skill-request"); then
+          printf '%s\n' "$req" | head -1 | sed "s/$/ (in the revised plan; the skill line of the draft is used)/" >&2; req=$kept
+        else printf '%s\n' "$req"; exit 1; fi
+      fi
       skills=$(printf '%s\n' "$req" | sed '$d'); skill_line=$(printf '%s\n' "$req" | tail -1)
       out=$(printf '%s\n' "$out" | sed '/^SKILL_REQUEST:/d')
       reviewed=""; [ -n "$FACTORY_OUT_PLAN_REVIEW" ] && reviewed=" (checked against the code by Codex)"
