@@ -250,6 +250,10 @@ const FILE_CHECK_MS = 30_000;
 const OVERRULE_GH_MS = 30_000;
 /** The limit of the label write that corrects a finished run's label while another story holds the lock. */
 const LABEL_FIX_MS = 30_000;
+/** Thrown by the guard of a label write when the issue was seen closed while the write waited (#1337); never leaves the watcher. */
+class ClosedMeanwhile extends Error {
+  constructor() { super("the issue was closed meanwhile"); }
+}
 /** When the cap was reached at the last check, an issue checked within this time waits its turn, so later issues get checked too. */
 const FILE_RECHECK_MS = 5 * 60_000;
 
@@ -1604,27 +1608,43 @@ export class Watcher {
       // before the write: a check given up while it waited for the order or for the lock writes nothing.
       const alive = o?.alive;
       const checked = alive ? () => { try { alive(); } catch (e) { givenUp = true; throw e; } } : undefined;
+      const guard = () => {
+        checked?.();
+        if (o?.skipIf?.()) throw new ClosedMeanwhile(); // closed while the write waited for the story lock (#1337)
+      };
       await inOrder(this.labelKey(n), () => {
         checked?.();
         if (o?.skipIf?.()) { skipped = true; return Promise.resolve(); } // the issue was seen closed while this waited: no write (#1261)
-        return this.store.setLabels(n, label, remove, o?.timeoutMs, checked);
+        return this.store.setLabels(n, label, remove, o?.timeoutMs, guard);
       });
     } catch (e) {
-      if (!givenUp) recordRepair(labelCorrected(repair, "failed"));
-      throw e;
+      if (e instanceof ClosedMeanwhile) skipped = true;
+      else {
+        if (!givenUp) recordRepair(labelCorrected(repair, "failed"));
+        throw e;
+      }
     }
     if (skipped) return; // nothing was written, so nothing is recorded as done
     recordRepair(labelCorrected(repair, "done"));
   }
 
-  /** A status label write in the issue's label order, skipped when the issue was seen closed since `mark` (#1261). */
-  private labelUnlessClosed(n: number, label: string | undefined, remove: string[], mark: number, alive: () => void): Promise<void> {
-    return inOrder(this.labelKey(n), async () => {
-      // A check given up while it waited in the order writes nothing; the write is bounded, so a hung gh cannot hold the order.
-      alive();
-      if (seenClosedAfter(this.repo, n, mark)) return;
-      await this.store.setLabels(n, label, remove, LABEL_FIX_MS, alive);
-    });
+  /** A status label write in the issue's label order, skipped when the issue was seen closed since `mark` (#1261, #1337). True when written. */
+  private async labelUnlessClosed(n: number, label: string | undefined, remove: string[], mark: number, alive: () => void): Promise<boolean> {
+    try {
+      return await inOrder(this.labelKey(n), async () => {
+        // A check given up while it waited in the order writes nothing; the write is bounded, so a hung gh cannot hold the order.
+        alive();
+        if (seenClosedAfter(this.repo, n, mark)) return false;
+        await this.store.setLabels(n, label, remove, LABEL_FIX_MS, () => {
+          alive();
+          if (seenClosedAfter(this.repo, n, mark)) throw new ClosedMeanwhile();
+        });
+        return true;
+      });
+    } catch (e) {
+      if (e instanceof ClosedMeanwhile) return false;
+      throw e;
+    }
   }
 
   private async tickIssues(mine: number, checkStartedAt: number) {
@@ -2314,15 +2334,13 @@ export class Watcher {
             holds.push(this.held("one_at_a_time", issue, { blockingRun, runId: run.runId }));
           } else if (askedRun) {
             if (status !== this.L.needsInfo) {
-              await this.store.setLabels(n, this.L.needsInfo, this.allStatus);
-              this.act(`#${n} label → ${this.L.needsInfo}`);
+              if (await this.labelUnlessClosed(n, this.L.needsInfo, this.allStatus, closedFrom, alive)) this.act(`#${n} label → ${this.L.needsInfo}`);
             }
             const ask = openOwnerAsk(comments);
             holds.push(ask ? { ...this.held("owner_action", issue, { runId: run.runId, ownerAction: ask.actions[0]!.action, ...(ask.idle ? { ownerIdle: true } : {}) }), since: ask.since } : this.heldRun(issue, run, { questions: questionCount(comments) }));
           } else {
             if (status !== this.L.waiting) {
-              await this.store.setLabels(n, this.L.waiting, this.allStatus);
-              this.act(`#${n} label → ${this.L.waiting}`);
+              if (await this.labelUnlessClosed(n, this.L.waiting, this.allStatus, closedFrom, alive)) this.act(`#${n} label → ${this.L.waiting}`);
             }
             holds.push(this.heldRun(issue, run));
           }
