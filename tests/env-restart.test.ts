@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { vi, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { saveRun, type RunSummary } from "../src/engine/state.js";
 import { isEnvironmentFailure } from "../src/failure.js";
@@ -194,13 +194,20 @@ describe("a watcher restarts a run that failed because of the environment", () =
   });
 
   it("a workspace that was never made gets a new run that keeps the count, at most 3 times", async () => {
-    const { clock, tick } = real("  - {id: work, type: shell, run: 'true'}", "workspace: worktree");
-    await tick(); // the folder is no git repository: no worktree can be made
-    expect(runsOf()[0]).toMatchObject({ status: "failed" });
-    expect(runsOf()[0]!.workdir).toBeFalsy();
-    for (const min of [60, 120, 180, 240]) {
-      clock.ahead = min * MIN;
-      await tick("factory:failed");
+    const { tick } = real("  - {id: work, type: shell, run: 'true'}", "workspace: worktree");
+    // Run ids sort by their second: the clock moves on between the runs, as the restart waits make it in real use.
+    const base = Date.now();
+    vi.useFakeTimers({ toFake: ["Date"], now: base });
+    try {
+      await tick(); // the folder is no git repository: no worktree can be made
+      expect(runsOf()[0]).toMatchObject({ status: "failed" });
+      expect(runsOf()[0]!.workdir).toBeFalsy();
+      for (const min of [60, 120, 180, 240]) {
+        vi.setSystemTime(base + min * MIN);
+        await tick("factory:failed");
+      }
+    } finally {
+      vi.useRealTimers();
     }
     expect(runsOf()).toHaveLength(4);
     expect(newest().map((r) => r.envRestarts ?? 0).sort((a, b) => a - b)).toEqual([0, 1, 2, 3]);
