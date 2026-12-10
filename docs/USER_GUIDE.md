@@ -4154,6 +4154,10 @@ Notes:
 - A run inside a sub-flow step is not checked for being stuck.
 - Same step keeps failing counts runs that ended failed, not steps that failed and were fixed in
   the same run. A step that only handles another step's failure is not named.
+- Same step keeps failing leaves out runs that stopped because the base branch is already known to be
+  red; the red-base fix story and the Develop is red check report those. When the step is
+  `baseline_tests` or `baseline_main`, the story is titled "The tests fail before any change, story
+  after story", and its evidence names the reason of the stop (or says the failing tests could not be named).
 - Repeated tool denial needs refusals from at least 2 different runs of the repository (with
   `times: 1`, one run is enough). One agent that keeps trying in one run is not a finding.
 - Develop is red counts different stories, not test runs. A story is its issue (or its run, when it

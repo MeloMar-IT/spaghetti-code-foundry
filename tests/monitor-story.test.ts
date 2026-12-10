@@ -244,6 +244,45 @@ describe("buildStory", () => {
   });
 });
 
+describe("the story of same-step-failing", () => {
+  const sf = (stepsEv: unknown, lines?: string[]) => {
+    const fp = "same-step-failing|acme/app|issue-gitflow|x";
+    const b = { "issue-gitflow": ["baseline_tests", "build"] };
+    const out = buildStory(finding({ detector: "same-step-failing", fingerprint: fp, evidence: { counts: { issues: 3 }, steps: stepsEv as string[], flows: ["issue-gitflow"] } }), { lines: lines ?? [], builtinSteps: b });
+    return { ...out, fp };
+  };
+
+  it("has its own text, and a variant for the tests before any change", () => {
+    const base = sf(["baseline_tests"]);
+    expect(base.title).toBe("The tests fail before any change, story after story");
+    expect(base.body).toContain("tools/baseline-tests");
+    expect(base.body).toContain("- Step: `baseline_tests`");
+    expect(sf(["baseline_main"]).title).toBe(base.title);
+    const other = sf(["build"]);
+    expect(other.title).toBe("The same step fails the runs of several stories");
+    for (const r of [base, other]) {
+      for (const h of HEADINGS) expect(r.body).toContain(`## ${h}`);
+      expect(r.body.match(/- \[ \]/g)).toHaveLength(2);
+      expect(hashIn(r.body)).toBe(markerHash(r.fp));
+      expect(r.body).not.toContain(r.fp);
+    }
+  });
+
+  it("uses the general text when the steps are missing or not a list", () => {
+    expect(sf(undefined).title).toBe("The same step fails the runs of several stories");
+    expect(sf("baseline_tests").title).toBe("The same step fails the runs of several stories");
+  });
+
+  it("keeps the reason of the verdict after the cleaning and redacts a private name", async () => {
+    const names: Names = { target: "melo/foundry", users: [], emails: [], repos: ["acme/secret-app"], watchers: [], complete: true };
+    const raw = ["BASELINE: stopped — the failing tests could not be named", "cannot push to acme/secret-app"];
+    const lines = await cleanLines(raw, names, { redactor: () => makeRedactor([]) });
+    const { body } = sf(["baseline_tests"], lines);
+    expect(body).toContain("could not be named");
+    expect(body).not.toContain("secret-app");
+  });
+});
+
 describe("buildStory of a test-suite-slow finding", () => {
   const slow = (slowest: { file: string; seconds: number }[]) => finding({
     detector: "test-suite-slow", fingerprint: "test-suite-slow|foundry",
