@@ -527,7 +527,14 @@ function same(r: Incident, s: Signal): boolean {
   // It is the same fault when a source streak has the same start as the record's: the streak went on. A streak that began again
   // (a new start for every source it still has) is a new fault, and the old record ends. The record's evidence is not used:
   // it keeps what was red earlier, so it cannot tell a streak that went on from one that began again.
-  if (s.kind === "red-branch") return !r.end && !!r.streaks && !!s.streaks && Object.entries(s.streaks).some(([k, t]) => r.streaks?.[k] === t);
+  // A record from before #1328 has no streaks (#1343). Its sources cannot be told apart, and a start after its seenAt does not prove
+  // a recovery (seenAt moves only when the evidence changes), so it goes on with any red signal of the same branch. It ends through
+  // presence when none is left. It takes the streaks of the signal once every source was read (see mergeIncidents).
+  if (s.kind === "red-branch") {
+    if (r.end || !s.streaks) return false;
+    if (!r.streaks) return true;
+    return Object.entries(s.streaks).some(([k, t]) => r.streaks?.[k] === t);
+  }
   if (s.kind !== "failed-runs") return false;
   if (s.endKey && r.endKey === s.endKey) return true;
   // The same streak only when they share a run: an old open record never takes over a new fault.
@@ -547,7 +554,8 @@ export function mergeIncidents(cur: Incident[], results: KindResult[], now: Date
         matched.add(r);
         if (r.end) continue;
         // The sources the signal has now are the streaks that are red: the record takes their starts (the others keep theirs).
-        if (s.streaks) r.streaks = { ...r.streaks, ...s.streaks };
+        // A legacy record (no streaks) waits for a check that read every source, so a source that could not be read is not lost (#1343).
+        if (s.streaks && (r.streaks || result.presence)) r.streaks = { ...r.streaks, ...s.streaks };
         const evidence = union(r.evidence, s.evidence);
         if (!s.onlyKeep && (r.summary !== s.summary || JSON.stringify(evidence) !== JSON.stringify(r.evidence))) {
           r.summary = s.summary;
