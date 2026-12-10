@@ -6,7 +6,7 @@ import type { TargetId } from "../reliability/targets.js";
 import type { MonitorConfig, WatcherConfig } from "../config.js";
 import type { DurationHistory } from "../estimate.js";
 import type { RunLeftovers, RunSummary } from "../engine/state.js";
-import { cleanLine, errorKind, explainError, GITHUB_LIMIT_RE, NOT_EXPLAINED } from "../errors.js";
+import { cleanLine, errorKind, explainError, GITHUB_LIMIT_RE, NOT_EXPLAINED, outputErrorLines } from "../errors.js";
 import { classifyFailure, failedIndex, safeSentence } from "../failure.js";
 import type { RateReading } from "../github.js";
 import { MEMORY_FUTURE_MS, type MemoryRecord } from "../memory-watch.js";
@@ -345,18 +345,23 @@ const unexplainedFailure: Detector = {
   description: "A run failed with an error that no rule of the Foundry explains. It may be a bug that needs a fix.",
   run({ now, config, runs }) {
     const from = now.getTime() - config.unexplained_failure.within_hours * HOUR;
-    const groups = new Map<string, { flow: string; step: string; line: string; repo?: string; times: number[] }>();
+    const groups = new Map<string, { flow: string; step: string; line: string; more: string[]; newest: number; repo?: string; times: number[] }>();
     for (const run of runs) {
       if (run.status !== "failed" || when(run) < from) continue;
-      const { step, error } = failure(run);
+      const { step, error, record } = failure(run);
       if (explainError(error, "run").why !== NOT_EXPLAINED) continue;
       // The model's note is not a rule: it is left out, so the run counts as before.
       if (classifyFailure({ status: run.status, reason: run.reason, history: run.history, failureNote: undefined }).cause !== "code") continue;
       const line = cleanLine(error.split("\n").find((l) => l.trim()) ?? "").slice(0, 160);
       const repo = ownerRepo(run);
       const key = `${run.flow}|${step}|${line}|${repo ?? ""}`;
-      const g = groups.get(key) ?? { flow: run.flow, step, line, repo, times: [] };
+      const g = groups.get(key) ?? { flow: run.flow, step, line, more: [], newest: -1, repo, times: [] };
       g.times.push(when(run));
+      // The error lines of the newest run's output. Only a shell step's output counts: an agent's output is model text.
+      if (when(run) >= g.newest) {
+        g.newest = when(run);
+        g.more = record?.type === "shell" ? outputErrorLines(record.output).filter((l) => l !== line) : [];
+      }
       groups.set(key, g);
     }
     return [...groups.values()].filter((g) => g.times.length >= config.unexplained_failure.runs).map((g) => ({
@@ -364,7 +369,7 @@ const unexplainedFailure: Detector = {
       fingerprint: `unexplained-failure|${g.repo ?? ""}|${g.flow}|${g.step}|${g.line}`,
       severity: "minor" as const,
       summary: `A run of flow ${g.flow} failed${g.step ? ` at step ${g.step}` : ""} with an error the Foundry cannot explain.`,
-      evidence: { counts: { failures: g.times.length }, times: latest(g.times), steps: g.step ? [g.step] : [], lines: g.line ? [g.line] : [], flows: [g.flow], ...(g.repo ? { repos: [g.repo] } : {}) },
+      evidence: { counts: { failures: g.times.length }, times: latest(g.times), steps: g.step ? [g.step] : [], lines: [...new Set([g.line, ...g.more].filter(Boolean))].slice(0, 5), flows: [g.flow], ...(g.repo ? { repos: [g.repo] } : {}) },
       about: "project" as const,
       ...(g.repo ? { repo: g.repo } : {}),
     }));
