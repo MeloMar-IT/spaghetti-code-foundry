@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#1343, follow-up of #1328): a red-branch incident saved before #1328 has no per-source start times. After the upgrade, a green source no longer opens a second incident, postmortem and gap stories for the same red branch while another source is still red. The old record goes on with any red signal of its branch, takes the start times once a check has read every source, and ends when no source is red. A record that has already ended is not continued. Code: `src/monitor/incidents.ts` (`same()`, `mergeIncidents()`). Tests: `tests/monitor-incidents.test.ts` (legacy record, late-starting streak, short younger streak, ended record, partial read, persisted file across a read, merge and save).
 - Fixed (#1339): the test of the monitor's "Repeated tool denial" check now runs the real monitor with the default settings and the run files on disk. One run with six refusals gives no finding; a second run gives one finding with 7 refusals from 2 runs. The two-run rule was already in the code (#1301); only the test for it was missing. The `times: 1` exception (one run is enough) is now named in the detector table of `docs/USER_GUIDE.md`. Tests: `tests/monitor-slo-detectors.test.ts`. Docs: `docs/USER_GUIDE.md` (the monitor's detector table).
 - A reliability story that waits for its owner's answer no longer holds back feature stories while the error budget is spent. One open question could stop the whole queue.
 
