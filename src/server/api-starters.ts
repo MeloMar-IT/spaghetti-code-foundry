@@ -3,6 +3,7 @@ import { addRepo, getRepo, removeRepo, setRepoBudget, setRepoSettings } from "..
 import { StoreError } from "../auth/store.js";
 import type { User } from "../auth/users.js";
 import { ProgressError, beginGuideProject, guideGeneration, guideIdea, readProgress, recordCreatingLocked, recordGuideProject, recordGuideSession } from "../onboarding/progress-store.js";
+import { startSonarProject } from "../sonar-project.js";
 import { localRepoName } from "../auth/local-name.js";
 import { createSession, dropSession, getSession, type Session } from "../refinement/store.js";
 import { connectLevel, forgetLevel } from "../governance/autonomy-store.js";
@@ -189,6 +190,7 @@ async function makeProject(ctx: ApiContext, user: User, starterId: string, body:
     });
     const { repo } = made.result;
     auditAction(ctx.diagLog, user.id, "repo-add", repo.id, repo.url);
+    startSonarProject(ctx.config, repo.id, ctx.diagLog);
     if (budgetSet !== undefined) auditAction(ctx.diagLog, user.id, "repo-change", repo.id, `daily budget: $${budgetSet}`);
     return made.result;
   });

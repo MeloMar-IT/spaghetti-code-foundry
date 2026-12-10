@@ -26,8 +26,20 @@ export const adminSource = (me) => ({
   foreign: (repo) => repo.owner !== me,
   back: (repo) => (repo.owner !== me ? { label: "Repositories", href: "#/all-repos" } : undefined),
   // the answer of "Generate a new key" is the public record: these keys are kept from the admin record
-  keep: ["owner", "settings", "ready", "account", "watcherProblem", "offAppList"],
+  keep: ["owner", "settings", "ready", "account", "watcherProblem", "offAppList", "sonar"],
 });
+
+/** The SonarQube status of a repository (#1223) in plain words. `view` is the `sonar` of the admin row. */
+export function sonarText(view) {
+  switch (view?.state) {
+    case "created": return `Project made (${view.key})`;
+    case "failed": return `Not made: ${view.message}`;
+    case "not-made": return "Not made yet: made at the next scan";
+    case "off": return "Off";
+    case "no-server": return "No server set in Settings";
+    default: return "—";
+  }
+}
 
 const list = (a) => (Array.isArray(a) && a.length ? a.join(", ") : "—");
 const text = (s) => (String(s ?? "").trim() || "—");
@@ -78,9 +90,10 @@ function runSettings(ctx) {
           ...(pushable ? [{ label: "Also push to the remote", value: s.pushRemote === true ? "Yes" : "No" }] : []),
           { label: "Service accounts", value: s.services === "none" ? "Closed" : "Allowed" },
           { label: "Bot pull requests", value: s.bot_prs === "close" ? "Close" : s.bot_prs === "keep" ? "Keep" : "Ask" },
+          { label: "SonarQube", value: sonarText(repo.sonar), ...(repo.sonar?.state === "failed" ? { tone: "warn" } : {}) },
         ] }),
         readOnly ? null : h("div", { class: "row" },
-          h("button", { "data-action": "run-settings", onClick: editSettings(ctx, "run-settings", ["kind", "testCommand", "docs", "decideTechnical", "servicesNone", "botPrs", ...(pushable ? ["pushRemote"] : [])], "Run settings") }, "Edit")),
+          h("button", { "data-action": "run-settings", onClick: editSettings(ctx, "run-settings", ["kind", "testCommand", "docs", "decideTechnical", "servicesNone", "botPrs", "sonar", ...(pushable ? ["pushRemote"] : [])], "Run settings") }, "Edit")),
       ]
       : unavailable("The settings"),
     h("div", { class: "field mt-6" },
