@@ -559,7 +559,8 @@ Runs that start together would each download the same repository from GitHub (ab
 folder, one per repository, per run owner and per stored credential (`<data folder>/mirrors/<owner>/<name>/<id>/repo.git`).
 The tool `tools/repo-mirror` updates it with one fetch, under a lock. A run that waited for the lock and finds the
 mirror fetched since it started does not fetch again, so runs that start together fetch once. The clone then points
-`origin` at the real GitHub address, so pushes still go to GitHub.
+`origin` at the real GitHub address, so pushes still go to GitHub. When a run is killed during a fetch, the next run
+ends the git it left behind before it uses the mirror. A lock is never taken from a run that is still alive.
 
 - **Who reads it.** Only runs whose owner and stored credential (token, GitHub App or deploy key) made the mirror
   read it. The id is a hash of them, never the token, and a step can read and write only its own mirror folder.

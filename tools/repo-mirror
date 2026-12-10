@@ -173,7 +173,6 @@ function run(cmd, args, { env, cwd, echo = true } = {}) {
     child.stdin.end("go\n");
   });
 }
-
 const retry = join(dirname(fileURLToPath(import.meta.url)), "git-retry");
 /** A network call: through git-retry, which says "gave up" only when the last failure was a network error. */
 const net = (args, o) => run("sh", [retry, "git", ...args], o);
