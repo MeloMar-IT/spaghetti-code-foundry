@@ -3,6 +3,7 @@
 //   onlyCommand(cmd, targets, opts)    the command with its path selectors replaced by the targets
 //   exceptCommand(cmd, targets, opts)  the command with the targets left out (its path selectors stay)
 //   testRunner(cmd, opts)              { name, kind } of the runner, or null
+//   commandReading(cmd)                for a settings check before a run: readable, unknown (shows at run time) or unreadable
 //
 // Runners: vitest, jest, pytest, Maven, Gradle (both directions) and Go ("only" only: `go test` cannot leave
 // packages out). "All but": vitest `--exclude`, jest `--testPathIgnorePatterns`, pytest `--ignore`, Gradle the init
@@ -382,4 +383,35 @@ export function testRunner(cmd, { packageJson = null } = {}) {
   if (!SAFE_COMMAND.test(part)) return null;
   const r = runnerOf(part, "except", { packageJson, strict: true });
   return r && { name: r.name, kind: r.kind };
+}
+
+/** The runner these words name, from the first of them only: no flag is read. */
+function namedRunner(tokens) {
+  let i = 0;
+  if (tokens[0] === "npx") {
+    i = 1;
+    while (tokens[i]?.startsWith("-")) i++;
+  } else if (tokens[0] === "pnpm" && tokens[1] === "exec") i = 2;
+  const js = /^(?:(?:\.\/)?node_modules\/\.bin\/)?(vitest|jest)$/.exec(tokens[i] ?? "")?.[1];
+  if (js) return js;
+  if (/^(?:pytest|py\.test|python[\d.]* -m pytest)(?= |$)/.test(tokens.join(" "))) return "pytest";
+  if (tokens[0] === "go" && tokens[1] === "test") return "go";
+  if (/^(?:\.\/gradlew|gradle)$/.test(tokens[0] ?? "")) return "gradle";
+  if (/^(?:\.\/mvnw|mvn)$/.test(tokens[0] ?? "")) return "maven";
+  return [2, 3].some((n) => Object.hasOwn(PACKAGE_SCRIPT, tokens.slice(0, n).join(" "))) ? "package script" : undefined;
+}
+
+/**
+ * What can be said about a test command before a run, without the repository's files:
+ * "readable" (testRunner reads it), "unknown" (a package test script, or a runner without a reader here: it shows at run
+ * time) or "unreadable" (it names a runner, but testRunner cannot read it). `shellSigns`: the reason is a shell sign.
+ */
+export function commandReading(cmd) {
+  const { part } = split(cmd);
+  if (Object.hasOwn(PACKAGE_SCRIPT, words(part).join(" "))) return { reading: "unknown" };
+  // shell operators also end a word here, so `pytest; true` still names pytest
+  const runner = namedRunner(part.split(/[\s;|&<>()]+/).filter(Boolean));
+  if (!runner) return { reading: "unknown" };
+  if (testRunner(cmd)) return { reading: "readable", runner };
+  return { reading: "unreadable", runner, shellSigns: !SAFE_COMMAND.test(part) };
 }

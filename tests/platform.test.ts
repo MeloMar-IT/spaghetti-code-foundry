@@ -49,7 +49,7 @@ describe("platform layer", () => {
       domain: "gui/501",
       launchctl(args) {
         calls.push(args);
-        if (args[0] === "print") throw new Error("not loaded");
+        if (args[0] === "print") throw Object.assign(new Error("Could not find service"), { status: 113 });
         return "";
       },
       writeFile: (path, data) => writeFileSync(path, data),

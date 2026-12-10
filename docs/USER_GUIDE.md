@@ -552,6 +552,26 @@ that, open **Flows** in the sidebar (Admin view), choose a flow and press **Test
 
 When a run finishes, its branch stays in your repository. Review it, merge it, or delete it.
 
+### A local copy of GitHub repositories for clones
+
+Runs that start together would each download the same repository from GitHub (about 63 MB of git data). So the
+`feature_branch` step of `issue-gitflow` clones from a local mirror first. The mirror is a bare copy in the data
+folder, one per repository, per run owner and per stored credential (`<data folder>/mirrors/<owner>/<name>/<id>/repo.git`).
+The tool `tools/repo-mirror` updates it with one fetch, under a lock. A run that waited for the lock and finds the
+mirror fetched since it started does not fetch again, so runs that start together fetch once. The clone then points
+`origin` at the real GitHub address, so pushes still go to GitHub. When a run is killed during a fetch, the next run
+ends the git it left behind before it uses the mirror. A lock is never taken from a run that is still alive.
+
+- **Who reads it.** Only runs whose owner and stored credential (token, GitHub App or deploy key) made the mirror
+  read it. The id is a hash of them, never the token, and a step can read and write only its own mirror folder.
+  A run never gets code its own credential could not fetch.
+- **No token in the mirror.** The mirror holds no address with a sign-in. The fetch gets the address on the command
+  line, and the credential comes only from the step's environment.
+- **GitHub unreachable.** When the mirror was filled earlier, `feature_branch` continues from that copy and prints
+  that the copy may be old. It skips the develop sync, and the first push still needs GitHub.
+- **Otherwise the old clone.** A run with no mirror yet, a local project (`local:…`), a step with no stored
+  credential, a step in a container, or a mirror that cannot be used clones from GitHub as before.
+
 ### What agent steps may run
 
 An agent step (Claude Code or Codex) may run only the commands its tools allow. A step in a code flow can also ask for
@@ -3928,6 +3948,8 @@ then the repository) has a **Watchers** section too.
 For a **schedule**, the text becomes the run's task. Intervals: `30s`, `5m`, `1h`, `7d`; or set
 **Once a day at** `17:00` with a time zone.
 
+**Checked when you save.** The Foundry checks the watcher's settings before it saves them: the type, the range and the format of every option, the check interval and the variables the flow asks for. All problems are listed at once, each with a fix (for example "every: use e.g. 30s, 5m, 1h or 7d"). **Max new runs per check** takes whole numbers of 1 or more; any other text is refused with a message and the field is marked. The same rules apply on the command line (`scf watch` prints every problem before it asks GitHub anything) and in the monitor's settings in `config.yaml`. A watcher saved earlier with a value that is now refused still loads and runs; change it to a valid value when you next edit it.
+
 **Schedule runs have their own lane.** A run a schedule watcher starts (the daily release, the daily report) uses no story slot and goes before queued stories, also when a helper's cap or the usage limit holds back new stories: these runs use no agent, so they cost nothing; their only load is one test run, which still waits for a free test slot. One schedule run works at a time on the whole machine, in the order they were queued. A spent daily budget of the watcher's owner still holds them. A daily run belongs to the day it was queued for: a release that waited in the queue past midnight still counts for the day before, so the next day gets its own release. A schedule run that has not started an hour after its time shows a late warning on **Today** and in the [health line](#the-health-line), with the reason it waits; the warning goes away when the run starts. A run that was never queued keeps its warning until the next day's time.
 
 **Build release files after each release.** A schedule watcher has the checkbox **Build release files after each release** (option `release_build`, default off). When it is on, the watcher looks at the head of main at every check, and at least every 5 minutes. A new commit that has a recipe (the file `.factory/release-build.yaml` at the commit, or the recipe stored in the Foundry settings) gives one `release-build` run of the newest commit on main, which then uploads the files to a draft release (see [Build release files on this machine](#build-release-files-on-this-machine)). A new commit without a recipe is only recorded: nothing is built. The first check after you switch the option on only remembers the current commit, so nothing is built for it. Several moves before a build starts give one build, of the newest commit; a queued build is never cancelled. A commit is never built twice, also after a restart: the record is in `release-builds/` in the data folder. A failed build is not retried; start it by hand. A build you start by hand does not count as recorded, so the watcher may build that commit once more. Switching the option off and on keeps the record, so a commit pushed meanwhile is built at the next check.
@@ -3970,7 +3992,7 @@ A run sees only its own checkout. When an issue depends on routes, file formats 
 
 Only admins see the Watchers page. No watcher name or status shows anywhere else. A user sees the runs a watcher started on their repository under **Changes**, without the watcher's name.
 
-- **From the repository.** The heading of each repository group is a link to the repository view (`#/repos/<id>`). Its **Watchers** section lists the watchers of that repository, with **+ Add watcher** and, per watcher, **Enable** or **Disable**, **Edit** and **Delete** (**Delete** asks first). If the server refuses a change, its sentence is shown.
+- **From the repository.** The heading of each repository group is a link to the repository view (`#/repos/<id>`). Its **Watchers** section lists the watchers of that repository, with **+ Add watcher** and, per watcher, **Enable** or **Disable**, **Edit** and **Delete** (**Delete** asks first). If the server refuses a change, its sentence is shown. A save that sets the test command (`test_cmd`) is refused when the Foundry cannot read that command and a setting that depends on it is on: `quick_test_cmd: auto`, or test lanes (`test_lanes`, on by default). The sentence says why (a flag the Foundry does not know, or shell signs such as `|`, `;`, `>` or `$`) and how to switch each setting off. Enabling or disabling a watcher is never refused for this.
 - **By repository.** Watchers are grouped by connected repository. Each group shows the repository's owner (with a "blocked" mark when the owner is blocked). Runs of a watcher belong to that owner.
 - **+ Add watcher.** Choose the repository from a list, then the flow, the labels and the other options. There is no `owner` field: the repository's owner is used. Repositories that cannot have a watcher (a deploy key, or not on GitHub) are listed as not available, with the reason.
 - **Variables.** The form shows one field per variable the chosen flow describes, with its label, help and default (as the placeholder): a number field with its range, a switch, a text box, a list or a choice. Changing the flow changes the fields. A field left at its default is not stored. Variables the flow does not describe go in the box "Variables for each run", one `name=value` per line; a described variable typed there moves to its field when the form opens. `agent_env` is a list of `KEY=value` pairs and may hold secrets.
@@ -4329,8 +4351,11 @@ monitor:
   what should happen, how to see it again, where to look, acceptance criteria. A `slow-test-file`
   story names the test file and gives its share and time per day.
 - **Cleaning.** Other repositories, people, e-mail addresses, folders, links and keys are removed.
-  In log lines only words of a fixed list stay. If a line cannot be cleaned with certainty, the
-  story says the evidence is left out.
+  In log lines only words of a fixed list stay. The evidence of a failed step is its error lines
+  (the last few lines of its output that look like an error; the last two lines when none do), not
+  only the exit code. Each line is cleaned on its own: a line that cannot be cleaned with certainty
+  is left out alone, the other lines stay, and the story says how many lines were left out. If no
+  line can be cleaned, the story says the log lines are left out.
 - **Only once.** A hidden marker in the story tells the monitor it exists. While it is open, a
   comment "Seen again: N times since …" is added at most every 6 hours.
 - **Only once, for a test file.** Before a `slow-test-file` story is made, the monitor searches the
@@ -5652,6 +5677,15 @@ If you installed the service before, run `scf service install` once. It replaces
 `com.claude-factory.server` agent with `com.spaghetti-code-foundry.server`, and puts the old one
 back if the new one can't start.
 
+Before it changes anything, `scf service install` saves a copy of the installed service in
+`service-backup/` in the data folder. A copy is removed when the install succeeds or when the old
+service is back in place. If a copy stays, the message names the folder. `scf service uninstall`
+stops the service only when launchd confirms the change; if launchd does not answer within 60 seconds,
+the command fails and the plist stays, so nothing is lost. Run it again.
+
+`scf service status` says `installed · launchd could not be asked (…)` when launchd does not answer
+clearly. The service may still be running: run `status` again.
+
 #### The model analyst
 
 A separate process that reads your own runs every 6 hours and says, per step, how the model does
@@ -5844,7 +5878,8 @@ scf governor status     # uninstall removes it and what it set
 ```
 
 `status` says "installed" only when macOS really runs the helper. "Installed but not loaded" means
-the file is there and nothing runs: run `install` again.
+the file is there and nothing runs: run `install` again. If macOS does not answer in time, the file
+is kept and `status` says that launchd could not be asked: run `status` again, or `install`.
 
 | Helper | Runs | What it does |
 |---|---|---|
@@ -6189,6 +6224,8 @@ Make a key with `openssl rand -hex 32`. Without a key the Foundry refuses to sto
 The check answers only with these fixed texts and the server's version; nothing else the server sends is shown, and never the token.
 
 **SonarQube projects.** Once a SonarQube server is set and a token is stored, every repository gets its own private project on that server. The project key is `scf-repo-<id>`, built from the Foundry's record of the repository, so two repositories never share a project. The project is made in the background when a repository is added, when a starter connects it, after **Move to GitHub** succeeds, and when the repository's switch is turned on. A repository that existed before, or was set up while the server was down, gets its project at its first scan. Making a project a second time is harmless. Each repository has a **Scan with SonarQube** switch in the **Run settings** section of its page (**Edit**), on by default once a server is set. Off means no project is made and nothing is scanned. The line **SonarQube** in Run settings shows the state: "Project made (key)", "Not made yet: made at the next scan", "Off" or "No server set in Settings". If the project could not be made, the line says "Not made: …" with the reason in plain words, and the repository is still set up. Removing a repository does not delete its project on the server; delete it in SonarQube by hand if you no longer need it.
+
+**SonarQube scan of develop.** When a repository's **Scan with SonarQube** switch is on and a server is set, the daily release check (`release-daily`) scans `develop` after its tests and build pass, and before the release pull request develop → main is opened or updated. So you see the state of `develop` before it reaches `main`. The pull request, and the daily check comment, get a section "SonarQube on `develop`": the open findings per severity, then the open Blockers and Highs at the top (up to 20 of them; the rest are counted, "… and N more on the server"). The scanner runs with Docker or locally, as set in Settings; its output is kept in the run folder (`sonar-scan.log`), with the token removed. If the server is down, the scanner is missing, the analysis fails, or the findings cannot be read in full, the release still goes on, and its section says **Not scanned** with the reason. A repository with the switch off, or a Foundry without a SonarQube server, runs as before, and its pull request has no SonarQube section. Only the checkout that passed the tests is scanned; if it was changed since, the section says **Not scanned**. The token does not need project admin rights to follow the analysis.
 
 **Budget & capacity** — the daily budget stops new work when today's (estimated) spend reaches
 it; paused runs continue the next day. An admin can also set a daily budget per user (Administration › People and access › **Users**). Flows can also cap one run (`limits.max_cost_usd`).

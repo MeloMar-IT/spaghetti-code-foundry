@@ -728,7 +728,7 @@ describe("watcher dialogs", () => {
       ['a watcher with the id "w" exists already; choose another id', id],
       ["every: not an interval", withPlaceholder(modalRoot(), "5m")],
       ["flow: unknown flow", controls(modalRoot()).find((c) => c.attrs.list === "watcher-flows")!],
-      ["max_per_tick: too big", controls(modalRoot()).find((c) => c.attrs.type === "number")!],
+      ["max_per_tick: too big", controls(modalRoot()).find((c) => c.attrs.inputmode === "numeric")!],
     ];
     for (const [message, field] of cases) {
       fail("POST", "/api/admin/repos/r1/watchers", 400, message);
@@ -744,12 +744,13 @@ describe("watcher dialogs", () => {
       .mockRejectedValueOnce(new Error('a watcher "monitor" already exists'))
       .mockRejectedValueOnce(new Error('invalid config: {"path": ["watchers", 0, "id"]}'))
       .mockRejectedValueOnce(new Error("the watcher id monitor is used by a repository"))
+      .mockRejectedValueOnce(new Error('invalid config: watcher "monitor": every: invalid interval "5x" (use e.g. 30s, 5m, 1h, 7d)'))
       .mockRejectedValueOnce(new Error("something else"));
     void m.watcherForm.monitorDialog(null, save);
     await dialogUp();
     const [id, every] = controls(modalRoot());
     for (const [message, field] of [["every: not an interval", every], ['a watcher "monitor" already exists', id], ['invalid config: {"path": ["watchers", 0, "id"]}', id],
-      ["the watcher id monitor is used by a repository", id], ["something else", undefined]] as const) {
+      ["the watcher id monitor is used by a repository", id], ['invalid config: watcher "monitor": every: invalid interval "5x" (use e.g. 30s, 5m, 1h, 7d)', every], ["something else", undefined]] as const) {
       press(button(modalRoot(), "Save watcher"));
       await vi.waitFor(() => expect(alerts(modalRoot())[0]!.textContent).toBe(message));
       expect(invalid(modalRoot())).toEqual(field ? [field] : []);

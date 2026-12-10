@@ -1,3 +1,4 @@
+// test-budget: 46 s alone under a load average of 43; the file starts one real test server (the API is the thing under test) and most of the time is module transform. Not split: the server is shared by all its cases.
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -371,8 +372,8 @@ describe("watchers of a repository: the routes", () => {
 
     it("refuses a value that does not fit, with the variable named; accepts the rest", async () => {
       const r = await post({ id: "dv1", flow: "described", vars: { risk_threshold: "150" } });
-      expect([r.status, r.error()]).toEqual([400, "vars.risk_threshold: 150 is above max 100"]);
-      expect((await post({ id: "dv1", flow: "described", vars: { risk_threshold: "abc" } })).error()).toBe('vars.risk_threshold: "abc" is not a number');
+      expect([r.status, r.error()]).toEqual([400, "vars.risk_threshold: 150 is above max 100; use a number from 0 to 100"]);
+      expect((await post({ id: "dv1", flow: "described", vars: { risk_threshold: "abc" } })).error()).toMatch(/^vars\.risk_threshold: "abc" is not a number; use a number/);
       expect((await post({ id: "dv1", flow: "described", vars: { other: "anything", run_id: "x", note: "" } })).status).toBe(201);
       expect((await post({ id: "dv2", flow: "nope", vars: { risk_threshold: "abc" } })).status).toBe(201);
       expect((await post({ id: "dv3", flow: "../x.yaml", vars: { risk_threshold: "abc" } })).status).toBe(201);
@@ -381,7 +382,8 @@ describe("watchers of a repository: the routes", () => {
 
     it("checks a flow given as the path of an existing YAML file, as a run resolves it", async () => {
       const r = await post({ id: "dv6", flow: flowFile("described"), vars: { risk_threshold: "abc" } });
-      expect([r.status, r.error()]).toEqual([400, 'vars.risk_threshold: "abc" is not a number']);
+      expect(r.status).toBe(400);
+      expect(r.error()).toMatch(/^vars\.risk_threshold: "abc" is not a number; use a number/);
       expect((await post({ id: "dv6", flow: flowFile("described"), vars: { risk_threshold: "9" } })).status).toBe(201);
       await clean("dv6");
     });
@@ -401,6 +403,29 @@ describe("watchers of a repository: the routes", () => {
       expect((await call(admin, "PUT", path(annRepo, "dv5"), { vars: { risk_threshold: "500" } })).error()).toMatch(/^vars\.risk_threshold: 500 is above max 100/);
       expect((await call(admin, "PUT", path(annRepo, "dv5"), { vars: { risk_threshold: "50" } })).status).toBe(200);
       await clean("dv5");
+    });
+
+    it("refuses a test command that cannot be read when a setting needs it, with the folder's own variables over the flow's", async () => {
+      writeFileSync(flowFile("quick"), `name: quick\nvars:\n  test_cmd: auto\n  quick_test_cmd: auto\n  test_lanes: "no"\nsteps:\n  - {id: a, type: shell, run: echo}\n`);
+      const repoConfig = join(tmp, ".claude-factory", "config.yaml");
+      const unreadable = { test_cmd: "npx vitest --watch" };
+      try {
+        const r = await post({ id: "dv7", flow: "quick", vars: unreadable });
+        expect([r.status, (r.json() as { issues: { path: string }[] }).issues[0]!.path]).toEqual([400, "vars.test_cmd"]);
+        expect((await post({ id: "dv7", flow: "quick", vars: { ...unreadable, quick_test_cmd: "off" } })).status).toBe(201);
+        expect((await call(admin, "PUT", path(annRepo, "dv7"), { vars: unreadable })).status).toBe(400);
+        await clean("dv7");
+        writeFileSync(repoConfig, "vars:\n  quick_test_cmd: off\n");
+        expect((await post({ id: "dv7", flow: "quick", vars: unreadable })).status).toBe(201);
+        await clean("dv7");
+        // the flow "described" has no quick tests, and its lanes default to yes; the folder switches quick tests on
+        writeFileSync(repoConfig, "vars:\n  quick_test_cmd: auto\n");
+        expect((await post({ id: "dv7", flow: "described", vars: unreadable })).status).toBe(400);
+      } finally {
+        rmSync(repoConfig, { force: true });
+        rmSync(flowFile("quick"), { force: true });
+        await clean("dv7");
+      }
     });
 
     it("answers GET /api/flows/<name> with the variables and their descriptions", async () => {

@@ -1,6 +1,6 @@
 import type { MonitorConfig } from "../config.js";
 import type { RepairClass } from "./repairs.js";
-import { cleanLine } from "../errors.js";
+import { cleanLine, outputErrorLines } from "../errors.js";
 import { stepVisits } from "../estimate.js";
 import { failedIndex, baselineVerdict, baselineReason, isKnownRedStop } from "../failure.js";
 import type { RunSummary } from "../engine/state.js";
@@ -31,7 +31,7 @@ const num = (text: string | undefined): number => {
 };
 
 /** The failed step that started the trouble: a step that only handles another step's failure (`on_failure`) steps back to it. */
-function rootFailure(run: RunSummary): { step: string; error: string } {
+function rootFailure(run: RunSummary): { step: string; error: string; type?: string; output?: string } {
   const f = failure(run);
   const history = Array.isArray(run.history) ? run.history : [];
   let idx = failedIndex(history);
@@ -43,7 +43,7 @@ function rootFailure(run: RunSummary): { step: string; error: string } {
     idx--;
     record = prev;
   }
-  return { step: record?.id ?? f.step, error: (record?.error ?? f.error).trim() };
+  return { step: record?.id ?? f.step, error: (record?.error ?? f.error).trim(), type: record?.type, output: record?.output };
 }
 
 /** The step a running run is at, or the first one of a run that has not recorded a step yet. */
@@ -121,7 +121,7 @@ const sameStepFailing: Detector = {
   run({ now, config, runs }) {
     const { issues, within_hours } = config.same_step_failing;
     const from = now.getTime() - within_hours * HOUR;
-    const groups = new Map<string, { flow: string; step: string; repo: string; issues: Set<string>; runs: number; times: number[]; line: string; newest: number }>();
+    const groups = new Map<string, { flow: string; step: string; repo: string; issues: Set<string>; runs: number; times: number[]; line: string; more: string[]; newest: number }>();
     for (const run of runs) {
       if (run.status !== "failed" || when(run) < from || when(run) > now.getTime()) continue;
       const reason = run.reason ?? "";
@@ -131,18 +131,20 @@ const sameStepFailing: Detector = {
       if (isKnownRedStop(run.history)) continue;
       const issue = run.vars?.issue;
       if (!issue) continue;
-      const { step, error } = rootFailure(run);
+      const { step, error, type, output } = rootFailure(run);
       const verdict = baselineVerdict(run.history);
       if (!step) continue;
       const repo = repoOf(run);
       const key = `${repo}|${run.flow}|${step}`;
-      const g = groups.get(key) ?? { flow: run.flow, step, repo, issues: new Set(), runs: 0, times: [], line: "", newest: 0 };
+      const g = groups.get(key) ?? { flow: run.flow, step, repo, issues: new Set(), runs: 0, times: [], line: "", more: [], newest: 0 };
       g.issues.add(issue);
       g.runs++;
       g.times.push(when(run));
       if (when(run) >= g.newest) {
         g.newest = when(run);
         g.line = cleanLine(verdict ? baselineReason(verdict) : (error.split("\n").find((l) => l.trim()) ?? "")).slice(0, 160);
+        // Only a shell step's output counts (an agent's output is model text); a baseline stop keeps its verdict line alone.
+        g.more = !verdict && type === "shell" ? outputErrorLines(output).filter((l) => l !== g.line) : [];
       }
       groups.set(key, g);
     }
@@ -151,7 +153,7 @@ const sameStepFailing: Detector = {
       fingerprint: `same-step-failing|${key}`,
       severity: "major" as const,
       summary: `Step ${g.step} of flow ${g.flow} failed the run for ${g.issues.size} different issues in ${within_hours} hours.`,
-      evidence: { counts: { issues: g.issues.size, runs: g.runs, within_hours }, times: latest(g.times), steps: [g.step], flows: [g.flow], ...(g.line ? { lines: [g.line] } : {}), ...(g.repo ? { repos: [g.repo] } : {}) },
+      evidence: { counts: { issues: g.issues.size, runs: g.runs, within_hours }, times: latest(g.times), steps: [g.step], flows: [g.flow], ...(g.line ? { lines: [...new Set([g.line, ...g.more])].slice(0, 5) } : {}), ...(g.repo ? { repos: [g.repo] } : {}) },
       about: "project" as const,
       ...(g.repo ? { repo: g.repo } : {}),
     }));

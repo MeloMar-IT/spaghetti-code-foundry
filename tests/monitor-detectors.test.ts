@@ -221,6 +221,15 @@ describe("unexplained failure", () => {
     expect(f[0]!.evidence).toMatchObject({ steps: ["build"], flows: ["issue-gitflow"], repos: ["acme/app"] });
   });
 
+  it("adds the error lines of a shell step's output, never an agent's, and keeps the fingerprint", () => {
+    const output = "ok\nAssertionError: expected 2 to be 3\nnoise\n";
+    const withOut = (type: string) => failed("output did not match pass_if /ok/", { history: [rec({ type: type as never, error: "output did not match pass_if /ok/", output })] });
+    const shell = find("unexplained-failure", { runs: [withOut("shell")] })[0]!;
+    expect(shell.evidence.lines).toEqual(["output did not match pass_if /ok/", "AssertionError: expected 2 to be 3"]);
+    expect(shell.fingerprint).toBe(find("unexplained-failure", { runs: [pass()] })[0]!.fingerprint);
+    expect(find("unexplained-failure", { runs: [withOut("claude")] })[0]!.evidence.lines).toEqual(["output did not match pass_if /ok/"]);
+  });
+
   it("does not find what a rule explains", () => {
     for (const error of ["exit code 3", "timed out after 60s", "internal error: boom"]) expect(find("unexplained-failure", { runs: [failed(error)] })).toEqual([]);
     const auth = failed("exit code 1", { history: [rec({ error: "exit code 1", output: "fatal: Authentication failed for 'https://github.com/a/b'" })] });

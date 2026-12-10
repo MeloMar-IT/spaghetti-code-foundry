@@ -25,6 +25,7 @@ import { userUsage } from "./usage-view.js";
 import { HttpError, readJson, send } from "./http.js";
 import { hostAllowed, listenCovers, listenProblem } from "./net.js";
 import { configIdProblem, fileWatcherProblem } from "../repos/watchers.js";
+import { changedWatcherProblems, problemsSummary, type WatcherProblem } from "../repos/watcher-settings.js";
 import { watcherRows } from "./api-repos.js";
 import { setWatcherEnabled } from "./watcher-pause.js";
 import { factoryHome } from "../home.js";
@@ -83,6 +84,13 @@ function writeConfig(ctx: Parameters<Route>[0], by: string, text: string, change
     throw new HttpError(500, AUDIT_REQUIRED_FAILED);
   }
   return changes.filter((c) => !AUDIT_REQUIRED.has(c.path)).map((c) => changeDetail(c));
+}
+
+/** A watcher setting (the monitor) that PUT /api/config refuses: the watcher's id and all problems. */
+class WatcherSettingsIssue extends Error {
+  constructor(readonly id: string, readonly problems: WatcherProblem[]) {
+    super(problemsSummary(problems));
+  }
 }
 
 /** A plugin setting that PUT /api/config refuses: the dotted key path and the reason. */
@@ -206,6 +214,9 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
       const merged = withStoredServices(withStoredPlugins(withStoredWebhook(body, before.notify.slack_webhook), before.plugins), before.services);
       try {
         // Do not let a change shut out the browser that sends it (or the proxy it comes through).
+        // The monitor goes through the one watcher validator first: plain messages, and only what changed is checked.
+        const watcherBad = changedWatcherProblems(typeof merged === "object" && merged !== null ? (merged as { watchers?: unknown }).watchers : undefined, before.watchers);
+        if (watcherBad) throw new WatcherSettingsIssue(watcherBad.id, watcherBad.problems);
         const parsed = ConfigSchema.parse(merged);
         const next = parsed.server;
         if (!hostAllowed(req.headers.host, next.allowed_hosts, opts.port)) {
@@ -236,6 +247,9 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
         out = edited;
         saved = edited.config;
       } catch (e) {
+        if (e instanceof WatcherSettingsIssue) {
+          throw new HttpError(400, `invalid config: watcher "${e.id}": ${problemsSummary(e.problems)}`, undefined, { issues: e.problems });
+        }
         if (e instanceof PluginSettingsIssue) {
           throw new HttpError(400, `invalid config: ${e.path}: ${e.message}`, undefined, { issues: [{ path: e.path, message: e.message }] });
         }

@@ -73,20 +73,56 @@ describe("cleanLines", () => {
   it("cleans lines", async () => {
     const out = await cleanLines([`step "x" failed: cannot read /Users/jane/a.txt of acme/secret-app ${TOKEN}`], names, ok);
     expect(out).toBeDefined();
-    const text = out!.join("\n");
+    const text = out!.lines.join("\n");
     for (const bad of ["jane", "secret-app", "ghp_", "/Users"]) expect(text).not.toContain(bad);
     expect(text).toContain("cannot");
+  });
+
+  it("keeps a line that cleaning made safe and leaves out only what stays unsafe", async () => {
+    // These are made safe by the first passes: they stay, with the private part gone.
+    const cleanable = ["cannot read /Users/jane/x", "denied for jane@acme.example", "failed for Jane Doe", "failed in jane-issues", "failed in acme/secret-app"];
+    const out = await cleanLines(["exit code 1", ...cleanable], names, ok);
+    expect(out?.leftOut).toBe(0);
+    for (const bad of ["jane", "acme", "secret-app", "/Users", "Doe"]) expect(out!.lines.join("\n")).not.toContain(bad);
+    // These keep a hazard after the first passes: only they are left out.
+    const hazards = ["failed C:\\x\\y", "cannot open /etc/passwd", `denied npm_${"A1b2C3d4E5f6"}`, "failed 0123456789abcdef0123456789abcdef", "error key -----BEGIN X"];
+    const mixed = await cleanLines(["exit code 1", hazards[0]!, "cannot find file", hazards[1]!, hazards[3]!], names, ok);
+    expect(mixed?.lines).toEqual(["exit code 1", "cannot find file"]);
+    expect(mixed?.leftOut).toBe(3);
+    for (const h of [hazards[2]!, hazards[4]!]) {
+      const one = await cleanLines(["exit code 1", h], names, ok);
+      expect(one).toEqual({ lines: ["exit code 1"], leftOut: 1 });
+    }
+  });
+
+  it("drops a key header before the scan, so the lines around it survive", async () => {
+    const seen: string[] = [];
+    const out = await cleanLines(["exit code 1", "-----BEGIN PRIVATE KEY-----", "cannot find file"], names, { ...ok, scan: async (t) => { seen.push(t); return t; } });
+    expect(out).toEqual({ lines: ["exit code 1", "cannot find file"], leftOut: 1 });
+    expect(seen.join("")).not.toContain("BEGIN");
+  });
+
+  it("drops only the line a scan changes into something unsafe", async () => {
+    const scanMail = async (t: string) => t.split("\n").map((l, i) => (i === 1 ? "failed bob@x.example" : l)).join("\n");
+    const out = await cleanLines(["exit code 1", "cannot find file", "permission denied"], names, { ...ok, scan: scanMail });
+    expect(out).toEqual({ lines: ["exit code 1", "permission denied"], leftOut: 1 });
+  });
+
+  it("reads at most 5 lines and does not count the rest as left out", async () => {
+    const out = await cleanLines(Array.from({ length: 7 }, (_, i) => `cannot find file ${i}`), names, ok);
+    expect(out?.lines).toHaveLength(5);
+    expect(out?.leftOut).toBe(0);
   });
 
   it("is not certain when the names are incomplete, the redactor is blocked, the scan fails, something is left or no line is left", async () => {
     expect(await cleanLines(["exit code 1"], { ...names, complete: false }, ok)).toBeUndefined();
     expect(await cleanLines(["exit code 1"], names, { ...ok, redactor: () => BLOCKED })).toBeUndefined();
     expect(await cleanLines(["exit code 1"], names, { ...ok, scan: () => Promise.reject(new Error("no")) })).toBeUndefined();
-    // a scan that brings a mail back
-    expect(await cleanLines(["exit code 1"], names, { ...ok, scan: async () => "exit code bob@x.example" })).toBeUndefined();
+    // a scan that brings a mail back: that one line is left out
+    expect(await cleanLines(["exit code 1"], names, { ...ok, scan: async () => "exit code bob@x.example" })).toEqual({ lines: [], leftOut: 1 });
     // a scan that changes the number of lines
     expect(await cleanLines(["exit code 1"], names, { ...ok, scan: async () => "a\nb" })).toBeUndefined();
-    expect(await cleanLines(["qwerty plugh"], names, ok)).toBeUndefined();
+    expect(await cleanLines(["qwerty plugh"], names, ok)).toEqual({ lines: [], leftOut: 1 });
     expect(await cleanLines([], names, ok)).toBeUndefined();
     expect(await cleanLines(undefined, names, ok)).toBeUndefined();
     expect(await cleanLines(["exit code 1"], names, { ...ok, redactor: () => { throw new Error("x"); } })).toBeUndefined();
@@ -95,7 +131,7 @@ describe("cleanLines", () => {
   it("hides a short registered name, the basename and owner of another repository, and an invented placeholder", async () => {
     const n: Names = { ...names, users: ["An"], repos: ["acme/secret", "melo/foundry"], emails: [] };
     const out = await cleanLines(["An said cannot read repository secret of acme because <privatecustomer> failed with error"], n, ok);
-    const text = out!.join(" ");
+    const text = out!.lines.join(" ");
     for (const bad of [/\ban\b/i, /secret/, /acme/, /privatecustomer/]) expect(text).not.toMatch(bad);
     expect(text).toContain("cannot");
     expect(cleanText("An wrote this", n)).toBe("<user> wrote this");
@@ -108,12 +144,12 @@ describe("cleanLines", () => {
 
   it("hides stored secrets with the redactor", async () => {
     const out = await cleanLines(["cannot use sekrit-value-1234 here"], names, { redactor: () => makeRedactor(["sekrit-value-1234"]), scan });
-    expect(out?.join(" ")).not.toContain("sekrit");
+    expect(out?.lines.join(" ")).not.toContain("sekrit");
   });
 
   it("works with the real secret scan", async () => {
     const out = await cleanLines([`token ${TOKEN} denied`], names, { redactor: () => makeRedactor([]) });
-    expect(out?.join(" ")).not.toContain("ghp_");
+    expect(out?.lines.join(" ")).not.toContain("ghp_");
   });
 });
 

@@ -8,7 +8,7 @@ import { fileAdd, fileFind, fileHas, fileRemove } from "../credentials/secret-fi
 import { sandboxAvailable } from "../engine/os-sandbox.js";
 import { clickThrough, sendDesktop, type Notice } from "../notify.js";
 import { sample, type Sample } from "../ops/governor.js";
-import { installJob, jobState, uninstallJob, type Job } from "../ops/schedule.js";
+import { installJob, jobState, uninstallJob, type Job, type JobState } from "../ops/schedule.js";
 import { agentPid, restartAgent } from "../ops/watchdog.js";
 import { installService, macHost, serviceStatus, uninstallService, type ServiceHost } from "../service.js";
 import { setupCheck, type SetupCheckOptions, type SetupReport } from "../setup-check.js";
@@ -34,7 +34,7 @@ export interface Platform {
   schedules: {
     install(job: Job, cliPath: string): string;
     uninstall(name: string): string;
-    state(name: string): "loaded" | "not loaded" | "not installed";
+    state(name: string): JobState;
   };
   watchdog: { serverPid(): number | undefined; restartServer(): void };
   sandbox: { available(): boolean };

@@ -4,7 +4,7 @@ import { DETECTORS } from "../src/monitor/detectors.js";
 import { evidenceLines, type Finding } from "../src/monitor/findings.js";
 import { cleanLines, type Names } from "../src/monitor/clean.js";
 import { makeRedactor } from "../src/credentials/redact.js";
-import { buildStory, NO_FILE_TIMES, chainLine, explicitlyOwn, FIXED_MARKER, fixedComment, hashIn, isFixedComment, markerHash, seenAgainComment } from "../src/monitor/story.js";
+import { buildStory, LINES_LEFT_OUT, moreLinesLeftOut, NO_FILE_TIMES, chainLine, explicitlyOwn, FIXED_MARKER, fixedComment, hashIn, isFixedComment, markerHash, seenAgainComment } from "../src/monitor/story.js";
 
 const TOKEN = "ghp_" + "a1B2c3D4e5".repeat(4);
 const steps = { "issue-gitflow": ["claim_areas", "build"], daily: ["go"] };
@@ -237,10 +237,36 @@ describe("buildStory", () => {
   it("proves the cleaning: a private repository, an e-mail address, a path with a user name and a token do not get into a story", async () => {
     const names: Names = { target: "melo/foundry", users: ["Jane Doe"], emails: ["jane@acme.example"], repos: ["acme/secret-app"], watchers: [], complete: true };
     const raw = [`cannot push to acme/secret-app: jane@acme.example denied`, `cannot read /Users/jane/work/file with ${TOKEN}`];
-    const lines = await cleanLines(raw, names, { redactor: () => makeRedactor([]) });
-    const { title, body } = buildStory(finding({ evidence: { lines: raw } }), { lines, builtinSteps: steps });
+    const cleaned = await cleanLines(raw, names, { redactor: () => makeRedactor([]) });
+    const { title, body } = buildStory(finding({ evidence: { lines: raw } }), { lines: cleaned?.lines, linesLeftOut: cleaned?.leftOut, builtinSteps: steps });
     for (const bad of ["secret-app", "acme", "jane", "/Users", "ghp_", TOKEN]) expect(title + body).not.toContain(bad);
     expect(body).toContain("cannot");
+  });
+
+  it("shows the kept lines and says how many were left out", () => {
+    const f = finding({ evidence: { lines: ["exit code 1"] } });
+    const one = buildStory(f, { lines: ["exit code 1", "expected 2 to be 3"], linesLeftOut: 1, builtinSteps: steps }).body;
+    expect(one).toContain("expected 2 to be 3");
+    expect(one).toContain(moreLinesLeftOut(1));
+    expect(moreLinesLeftOut(1)).toBe("1 more log line is left out: it could not be cleaned with certainty.");
+    expect(buildStory(f, { lines: ["exit code 1"], linesLeftOut: 2, builtinSteps: steps }).body).toContain("2 more log lines are left out: they could not be cleaned with certainty.");
+    const none = buildStory(f, { lines: [], linesLeftOut: 1, builtinSteps: steps }).body;
+    expect(none).toContain(LINES_LEFT_OUT);
+    expect(none).not.toContain("more log line");
+    const quiet = buildStory(f, { lines: [], builtinSteps: steps }).body;
+    expect(quiet).not.toContain(LINES_LEFT_OUT);
+    expect(quiet).not.toContain("more log line");
+    expect(buildStory(f, { lines: undefined, builtinSteps: steps }).body).toContain(LINES_LEFT_OUT);
+  });
+
+  it("chain: the cleaning keeps the error line of a failed step and drops only what is unsafe", async () => {
+    const names: Names = { target: "melo/foundry", users: [], emails: [], repos: ["acme/secret-app"], watchers: [], complete: true };
+    const raw = ["exit code 1", "AssertionError: expected 2 to be 3", "failed C:\\Users2\\x\\y", "cannot push to acme/secret-app"];
+    const cleaned = await cleanLines(raw, names, { redactor: () => makeRedactor([]), scan: async (t) => t });
+    const { body } = buildStory(finding({ evidence: { lines: raw } }), { lines: cleaned?.lines, linesLeftOut: cleaned?.leftOut, builtinSteps: steps });
+    expect(body).toContain("expected 2 to be 3");
+    expect(body).toContain(moreLinesLeftOut(1));
+    for (const bad of ["secret-app", "acme", "Users2"]) expect(body).not.toContain(bad);
   });
 });
 
@@ -276,7 +302,7 @@ describe("the story of same-step-failing", () => {
   it("keeps the reason of the verdict after the cleaning and redacts a private name", async () => {
     const names: Names = { target: "melo/foundry", users: [], emails: [], repos: ["acme/secret-app"], watchers: [], complete: true };
     const raw = ["BASELINE: stopped — the failing tests could not be named", "cannot push to acme/secret-app"];
-    const lines = await cleanLines(raw, names, { redactor: () => makeRedactor([]) });
+    const lines = (await cleanLines(raw, names, { redactor: () => makeRedactor([]) }))?.lines;
     const { body } = sf(["baseline_tests"], lines);
     expect(body).toContain("could not be named");
     expect(body).not.toContain("secret-app");
