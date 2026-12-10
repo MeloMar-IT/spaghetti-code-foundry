@@ -23,6 +23,8 @@ export interface FakeSonar {
   /** The project keys the fake holds (made by `POST /api/projects/create`). */
   projects: Set<string>;
   headers: Record<string, IncomingHttpHeaders>;
+  /** What `GET /api/issues/search` holds, by upper-case impact severity (BLOCKER, HIGH, …): the server total and the issues it lists. `ALL` is the unfiltered total. */
+  findings: Record<string, { total?: number; issues: unknown[] }>;
   /** `path` is the full URL (with query) or the path alone; the full URL wins. */
   set(path: string, answer: FakeAnswer): void;
   /** Back to the start: default answers, no requests, no projects. */
@@ -32,6 +34,7 @@ export interface FakeSonar {
 
 const DEFAULTS: Record<string, FakeAnswer> = {
   "/api/system/status": { body: '{"status":"UP","version":"10.7.0.96327"}' },
+  "/api/ce/task": { body: '{"task":{"status":"SUCCESS"}}' },
   "/api/users/current": { body: '{"isLoggedIn":true,"permissions":{"global":["scan","provisioning"]}}' },
 };
 
@@ -42,6 +45,7 @@ export async function startFakeSonar(): Promise<FakeSonar> {
   const headers: Record<string, IncomingHttpHeaders> = {};
   const requests: FakeSonar["requests"] = [];
   const projects = new Set<string>();
+  const findings: FakeSonar["findings"] = {};
   /** Project creation and lookup, unless a test set the path. */
   const stateful = (method: string, bare: string, path: string, body: string): FakeAnswer | undefined => {
     if (method === "POST" && bare === "/api/projects/create") {
@@ -53,6 +57,20 @@ export async function startFakeSonar(): Promise<FakeSonar> {
     if (method === "GET" && bare === "/api/components/show") {
       const key = new URLSearchParams(path.split("?")[1] ?? "").get("component") ?? "";
       return projects.has(key) ? { body: JSON.stringify({ component: { key } }) } : { status: 404, body: "{}" };
+    }
+    if (method === "GET" && bare === "/api/issues/search") {
+      // Like the server: a filter with several severities matches a finding with any of them; each finding counts once.
+      const q = new URLSearchParams(path.split("?")[1] ?? "");
+      const legacy: Record<string, string> = { CRITICAL: "HIGH", MAJOR: "MEDIUM", MINOR: "LOW" };
+      const filter = q.get("impactSeverities") ?? q.get("severities");
+      const sevs = filter === null ? undefined : filter.split(",").map((s) => legacy[s] ?? s);
+      const names = sevs ?? Object.keys(findings).filter((k) => k !== "ALL");
+      const distinct = new Map<string, unknown>();
+      for (const s of names) for (const issue of findings[s]?.issues ?? []) distinct.set(String((issue as { key?: unknown }).key ?? ""), issue);
+      const unique = [...distinct.values()];
+      const explicit = sevs === undefined ? findings.ALL?.total : sevs.length === 1 ? findings[sevs[0]!]?.total : undefined;
+      const ps = Number.parseInt(q.get("ps") ?? "100", 10);
+      return { body: JSON.stringify({ paging: { total: explicit ?? unique.length }, issues: unique.slice(0, ps) }) };
     }
     return undefined;
   };
@@ -105,6 +123,7 @@ export async function startFakeSonar(): Promise<FakeSonar> {
     requests,
     projects,
     headers,
+    findings,
     set: (path, answer) => void (answers[path] = answer),
     reset: () => {
       for (const k of Object.keys(answers)) delete answers[k];
@@ -112,6 +131,7 @@ export async function startFakeSonar(): Promise<FakeSonar> {
       for (const k of Object.keys(hits)) delete hits[k];
       requests.length = 0;
       projects.clear();
+      for (const k of Object.keys(findings)) delete findings[k];
     },
     close: () =>
       new Promise<void>((ok) => {
