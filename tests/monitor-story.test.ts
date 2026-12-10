@@ -4,7 +4,7 @@ import { DETECTORS } from "../src/monitor/detectors.js";
 import { evidenceLines, type Finding } from "../src/monitor/findings.js";
 import { cleanLines, type Names } from "../src/monitor/clean.js";
 import { makeRedactor } from "../src/credentials/redact.js";
-import { buildStory, chainLine, explicitlyOwn, FIXED_MARKER, fixedComment, hashIn, isFixedComment, markerHash, seenAgainComment } from "../src/monitor/story.js";
+import { buildStory, NO_FILE_TIMES, chainLine, explicitlyOwn, FIXED_MARKER, fixedComment, hashIn, isFixedComment, markerHash, seenAgainComment } from "../src/monitor/story.js";
 
 const TOKEN = "ghp_" + "a1B2c3D4e5".repeat(4);
 const steps = { "issue-gitflow": ["claim_areas", "build"], daily: ["go"] };
@@ -280,6 +280,30 @@ describe("the story of same-step-failing", () => {
     const { body } = sf(["baseline_tests"], lines);
     expect(body).toContain("could not be named");
     expect(body).not.toContain("secret-app");
+  });
+});
+
+describe("buildStory of a test-suite-slow finding", () => {
+  const slow = (slowest: { file: string; seconds: number }[]) => finding({
+    detector: "test-suite-slow", fingerprint: "test-suite-slow|foundry",
+    evidence: { counts: { minutes: 62.6, median_minutes: 26.2, runs: 6 }, slowest },
+  });
+
+  it("says when no file times were recorded", () => {
+    const r = buildStory(slow([]), { builtinSteps: steps, lines: [] });
+    expect(r.title).toBe("A full test run of the Foundry is much slower than usual");
+    expect(r.body).toContain(NO_FILE_TIMES);
+    for (const h of HEADINGS) expect(r.body).toContain(h);
+  });
+
+  it("shows the files when there are some", () => {
+    const r = buildStory(slow([{ file: "tests/a.test.ts", seconds: 9 }]), { builtinSteps: steps, lines: [], slowest: ["tests/a.test.ts (9 s)"] });
+    expect(r.body).toContain("Slowest test files:");
+    expect(r.body).not.toContain(NO_FILE_TIMES);
+  });
+
+  it("does not say it for other detectors", () => {
+    expect(buildStory(finding(), { builtinSteps: steps, lines: [] }).body).not.toContain(NO_FILE_TIMES);
   });
 });
 
