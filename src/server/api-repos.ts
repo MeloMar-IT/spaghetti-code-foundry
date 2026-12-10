@@ -8,7 +8,7 @@ import { checkRepoSettings } from "../auth/repo-settings.js";
 import { localHasRemote, localRepoName } from "../auth/local-repo.js";
 import { RecipeError, parseRecipe } from "../release/recipe.js";
 import { readyView } from "../refinement/ready-list.js";
-import { githubKey, githubNameOf, tryParseRepoUrl, validGithubName } from "../auth/repo-url.js";
+import { githubKey, githubNameOf, tryParseRepoUrl } from "../auth/repo-url.js";
 import { type InstallProblem, type RepoApp, installUrl, repoApp, repoInstallation } from "../github-app.js";
 import { type Code, ConnectError, TEST_TIMEOUT_MS, blockedResult, testConnection } from "../repos/connect.js";
 import { StoreError } from "../auth/store.js";
@@ -20,6 +20,7 @@ import { MoveError } from "../stories/move-to-github.js";
 import { allAppRepos, appRepoAllowed, getAppRepos, onAppList } from "../auth/app-repos.js";
 import { type User, getUser, listUsers } from "../auth/users.js";
 import { KeyError } from "../credentials/keychain.js";
+import { NO_KEY_ANSWER } from "./api-credentials.js";
 import { KeygenError } from "../credentials/ssh-keygen.js";
 import { AutonomyError, connectLevel, levelIn, readAutonomy } from "../governance/autonomy-store.js";
 import { AutonomyLevelSchema, type AutonomyLevel } from "../governance/autonomy.js";
@@ -57,8 +58,13 @@ export function guardedRepos<T>(ctx: ApiContext, fn: () => T): T {
       throw new HttpError(500, "the SSH key could not be made; see the server log");
     }
     if (e instanceof StoreError) log?.(`repos: ${basename(e.file)} ${e.kind}`);
-    else if (e instanceof KeyError) log?.(`repos: keychain ${e.code === "wrong-key" ? "wrong-key" : "failed"}`);
-    else log?.(`repos: unexpected ${e instanceof Error ? e.name : "error"}`);
+    else if (e instanceof KeyError) {
+      if (e.code === "no-key") {
+        log?.("repos: no credential key");
+        throw new HttpError(503, NO_KEY_ANSWER);
+      }
+      log?.(`repos: keychain ${e.code === "wrong-key" ? "wrong-key" : "failed"}`);
+    } else log?.(`repos: unexpected ${e instanceof Error ? e.name : "error"}`);
     throw new HttpError(500, INTERNAL);
   }
 }
@@ -70,7 +76,7 @@ export function guardedWatchers<T>(ctx: ApiContext, fn: () => T): T {
   try {
     return fn();
   } catch (e) {
-    if (e instanceof RepoWatcherError) throw new HttpError(WATCHER_STATUS[e.code], e.message);
+    if (e instanceof RepoWatcherError) throw new HttpError(WATCHER_STATUS[e.code], e.message, undefined, e.problems ? { issues: e.problems } : undefined);
     return guardedRepos(ctx, () => {
       throw e;
     });
@@ -331,7 +337,7 @@ async function adminRepos(ctx: ApiContext, req: IncomingMessage, res: ServerResp
 /** The `var_info` of the flow a watcher runs ("default" is the flow of its source). Undefined, so no check, when the flow is not found. */
 function describeVars(ctx: ApiContext): DescribeVars {
   return (w) => {
-    const name = !w.flow || w.flow === "default" ? DEFAULT_FLOWS[w.source] : w.flow;
+    const name = !w.flow || w.flow === "default" ? DEFAULT_FLOWS[w.source as keyof typeof DEFAULT_FLOWS] : w.flow;
     if (!name) return undefined;
     try {
       // The resolver a run uses, so a flow given as a path to a YAML file is checked too.
@@ -346,7 +352,6 @@ function describeVars(ctx: ApiContext): DescribeVars {
 export function referenceProblem(rec: Pick<RepoRecord, "owner" | "url">, names: string[], owns: (owner: string, name: string) => boolean = ownsRepo): string | undefined {
   const own = githubNameOf(rec.url);
   for (const n of names) {
-    if (!validGithubName(n)) return `"${n}" is not a GitHub repository name (owner/name)`;
     if (own !== undefined && githubKey(n) === githubKey(own)) return `"${n}" is the watcher's own repository`;
     if (!owns(rec.owner, n)) return `"${n}" is not one of the repositories of this repository's owner; add it first`;
   }

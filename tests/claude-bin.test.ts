@@ -163,4 +163,11 @@ describe("environment for steps", () => {
     // Not inside a host session: a base URL the owner set (e.g. a proxy) stays.
     expect(inheritedEnv({ PATH: "/bin", ANTHROPIC_BASE_URL: "http://proxy" })).toEqual({ PATH: "/bin", ANTHROPIC_BASE_URL: "http://proxy" });
   });
+
+  it("never hands the credential key variables to a step", async () => {
+    const { inheritedEnv } = await import("../src/steps/process.js");
+    const keys = { SCF_CREDENTIAL_KEY_FILE: "/k", SCF_CREDENTIAL_OLD_KEY_FILE: "/o", SCF_CREDENTIAL_KEY_ACL_CHECKED: "1", CREDENTIALS_DIRECTORY: "/c" };
+    expect(inheritedEnv({ PATH: "/bin", ...keys })).toEqual({ PATH: "/bin" });
+    expect(inheritedEnv({ PATH: "/bin", CLAUDECODE: "1", ...keys })).toEqual({ PATH: "/bin" });
+  });
 });

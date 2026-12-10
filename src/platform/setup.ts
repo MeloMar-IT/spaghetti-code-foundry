@@ -64,7 +64,7 @@ const MACOS: Record<PartId, Row> = {
 };
 
 const OTHER: Record<PartId, Row> = {
-  secrets: ["none", "stored credentials need the macOS Keychain; other systems are not supported yet"],
+  secrets: ["full", "encrypted file in the data folder; key from SCF_CREDENTIAL_KEY_FILE, a systemd credential or a Docker secret"],
   services: ["none", "run `scf serve` yourself and keep it running"],
   schedules: ["none", "run `scf <helper> run` from cron"],
   watchdog: ["none", "it can only restart a launchd login agent; restart the server with your service manager"],

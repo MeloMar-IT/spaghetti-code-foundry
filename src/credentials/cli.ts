@@ -1,22 +1,29 @@
-import { checkKeychain, rotateKey } from "./store.js";
+import { withAuthLock } from "../auth/store.js";
+import { secretBackend, secretStoreName } from "./keychain.js";
+import { rewrapSecretFile } from "./secret-file.js";
+import { checkSecretStore, rotateKey } from "./store.js";
 
-export const CREDENTIAL_USAGE = `usage: scf credential rotate-key   Re-encrypt every stored credential under a new key
-       scf credential check        Check that the macOS Keychain works for the credential key`;
+export const CREDENTIAL_USAGE = `usage: scf credential rotate-key   Re-encrypt every stored credential under a new key (and, without the Keychain, the secret file under the current key)
+       scf credential check        Check the secret store: the macOS Keychain, or the credential key and the encrypted file`;
 
 /** `scf credential …`. Prints through `out`; returns the exit code. */
 export function credentialCommand(positionals: string[], out: (line: string) => void): number {
   const [sub, ...rest] = positionals;
   if ((sub !== "rotate-key" && sub !== "check") || rest.length) throw new Error(CREDENTIAL_USAGE);
   if (sub === "check") {
-    checkKeychain();
-    out("Keychain works: the credential key can be stored, read and removed");
-    return 0;
+    const r = checkSecretStore();
+    for (const line of r.lines) out(line);
+    return r.ok ? 0 : 1;
+  }
+  if (secretBackend() === "file") {
+    const w = withAuthLock(() => rewrapSecretFile());
+    if (w.from === "old") out(`the secret file (${w.count} item(s)) now uses the current credential key`);
   }
   const r = rotateKey();
   if (!r.rotated && !r.oldKeysLeft) out("no credential key yet");
   else if (r.rotated) out(`re-encrypted ${r.count} credential(s) under a new key`);
   if (r.oldKeysLeft) {
-    out(`${r.oldKeysLeft} old key(s) are still in the Keychain; run this command again once the Keychain works`);
+    out(`${r.oldKeysLeft} old key(s) are still in the ${secretStoreName()}; run this command again once the ${secretStoreName()} works`);
     return 1;
   }
   return 0;

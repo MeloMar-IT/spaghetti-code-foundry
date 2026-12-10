@@ -371,8 +371,8 @@ describe("watchers of a repository: the routes", () => {
 
     it("refuses a value that does not fit, with the variable named; accepts the rest", async () => {
       const r = await post({ id: "dv1", flow: "described", vars: { risk_threshold: "150" } });
-      expect([r.status, r.error()]).toEqual([400, "vars.risk_threshold: 150 is above max 100"]);
-      expect((await post({ id: "dv1", flow: "described", vars: { risk_threshold: "abc" } })).error()).toBe('vars.risk_threshold: "abc" is not a number');
+      expect([r.status, r.error()]).toEqual([400, "vars.risk_threshold: 150 is above max 100; use a number from 0 to 100"]);
+      expect((await post({ id: "dv1", flow: "described", vars: { risk_threshold: "abc" } })).error()).toMatch(/^vars\.risk_threshold: "abc" is not a number; use a number/);
       expect((await post({ id: "dv1", flow: "described", vars: { other: "anything", run_id: "x", note: "" } })).status).toBe(201);
       expect((await post({ id: "dv2", flow: "nope", vars: { risk_threshold: "abc" } })).status).toBe(201);
       expect((await post({ id: "dv3", flow: "../x.yaml", vars: { risk_threshold: "abc" } })).status).toBe(201);
@@ -381,7 +381,8 @@ describe("watchers of a repository: the routes", () => {
 
     it("checks a flow given as the path of an existing YAML file, as a run resolves it", async () => {
       const r = await post({ id: "dv6", flow: flowFile("described"), vars: { risk_threshold: "abc" } });
-      expect([r.status, r.error()]).toEqual([400, 'vars.risk_threshold: "abc" is not a number']);
+      expect(r.status).toBe(400);
+      expect(r.error()).toMatch(/^vars\.risk_threshold: "abc" is not a number; use a number/);
       expect((await post({ id: "dv6", flow: flowFile("described"), vars: { risk_threshold: "9" } })).status).toBe(201);
       await clean("dv6");
     });

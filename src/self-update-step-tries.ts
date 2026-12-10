@@ -16,7 +16,7 @@ export interface StepTriesOptions {
   waitMs?: number;
   /** Default: a referenced timer (the supervisor may have nothing else keeping it alive), polled so `stopped` ends it early. */
   sleep?: (ms: number) => Promise<void>;
-  /** True: no further try. */
+  /** True: no further try, also not the first. */
   stopped?: () => boolean;
 }
 
@@ -33,7 +33,7 @@ async function waitFor(ms: number, stopped: (() => boolean) | undefined): Promis
 }
 
 /**
- * Runs a step, and runs it again when it fails, up to `tries` times in all. Never retries a killed step or after a stop.
+ * Runs a step, and runs it again when it fails, up to `tries` times in all. Never starts a try after a stop (checked before each try, also the first); never retries a killed step.
  * Returns the last result.
  */
 export async function runWithTries(run: () => Promise<StepResult>, o: StepTriesOptions): Promise<StepResult> {
@@ -41,6 +41,7 @@ export async function runWithTries(run: () => Promise<StepResult>, o: StepTriesO
   const waitMs = Math.max(0, o.waitMs ?? STEP_RETRY_WAIT_MS);
   let r: StepResult = { ok: false, output: "" };
   for (let n = 1; n <= tries; n++) {
+    if (o.stopped?.()) return r;
     if (n > 1) o.log(`${o.what}: try ${n} of ${tries}`);
     r = await run();
     if (r.ok) return r;

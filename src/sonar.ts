@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { auditAction } from "./auth/audit.js";
 import { dataHome, withAuthLock, writeJsonFile } from "./auth/store.js";
 import { addItem, deleteItem, findItem, hasItem, KeyError } from "./credentials/keychain.js";
+import "./credentials/secret-file.js"; // registers the encrypted file backend of keychain.ts
 import { hideValueSource } from "./credentials/redact.js";
 import { TOKEN_MIN } from "./credentials/store.js";
 import { createSonarProject, type SonarCreateResult, type SonarProjectSpec } from "./sonar-create.js";

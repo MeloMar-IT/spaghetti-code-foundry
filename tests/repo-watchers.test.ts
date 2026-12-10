@@ -43,6 +43,24 @@ describe("the store", () => {
     expect(() => addRepoWatcher(repo, "x")).toThrow(/object/);
   });
 
+  it("refuses a wrong interval and names it in the problems", () => {
+    let thrown: unknown;
+    try {
+      addRepoWatcher(repo, { id: "w", every: "5x", max_per_tick: 0 });
+    } catch (e) {
+      thrown = e;
+    }
+    expect(thrown).toMatchObject({ code: "bad-watcher", problems: [{ path: "max_per_tick" }, { path: "every" }] });
+    expect((thrown as Error).message).toMatch(/\(and 1 more\)$/);
+  });
+
+  it("keeps a stored wrong interval loadable, and changeable by other options", () => {
+    writeFileSync(repoWatchersPath(), JSON.stringify({ version: 1, watchers: [{ repoId: repo, id: "old", every: "5x" }] }));
+    expect(listRepoWatchers()[0]!.every).toBe("5x");
+    expect(updateRepoWatcher(repo, "old", { enabled: false }).watcher.enabled).toBe(false);
+    refused(() => updateRepoWatcher(repo, "old", { every: "6x" }), "bad-watcher");
+  });
+
   it("keeps ids unique on the install", () => {
     addRepoWatcher(repo, { id: "w1" });
     refused(() => addRepoWatcher(repo, { id: "w1" }), "duplicate");
@@ -84,7 +102,7 @@ describe("the store", () => {
       expect(seen).toEqual([]);
       refused(() => updateRepoWatcher(repo, "w1", { vars: { risk_threshold: "150" } }, { describe }), "bad-watcher");
       refused(() => updateRepoWatcher(repo, "w1", { flow: "other" }, { describe }), "bad-watcher");
-      expect(seen[1]).toMatchObject({ flow: "other", enabled: false, vars: { risk_threshold: "150" } });
+      expect(seen[1]).toEqual({ flow: "other", source: "issues" });
       expect(updateRepoWatcher(repo, "w1", { vars: { risk_threshold: "50" } }, { describe }).watcher.vars).toEqual({ risk_threshold: "50" });
     });
   });

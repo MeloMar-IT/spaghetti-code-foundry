@@ -2,6 +2,7 @@
 // Only the account names are listed; no key is ever read or printed.
 import { StoreError, dataHome, withAuthLock } from "../auth/store.js";
 import { KeyError, deleteKey, listKeyItems } from "./keychain.js";
+import "./secret-file.js"; // registers the encrypted file backend of keychain.ts
 import { keyIdsInUse } from "./store.js";
 
 export const KEYCHAIN_DOCTOR_USAGE = "usage: scf doctor keychain [--delete]";

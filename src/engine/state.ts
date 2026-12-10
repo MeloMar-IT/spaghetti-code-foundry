@@ -629,8 +629,26 @@ export const liveLogFile = (runDir: string) => join(runDir, "live.log");
 
 export function saveRun(s: RunSummary) {
   if ((s as unknown as Record<symbol, unknown>)[SLIM_RUN]) throw new Error("a slim run cannot be saved");
-  writeFileSync(runFile(s.runDir), JSON.stringify(s, null, 2));
+  replaceRunFile(runFile(s.runDir), JSON.stringify(s, null, 2));
   noteRunWritten(s.runDir, s);
+}
+
+/** Writes beside run.json and renames over it: a full disk or a kill leaves the old file whole (#1337). Keeps the old mode. */
+function replaceRunFile(file: string, text: string): void {
+  let mode: number | undefined;
+  try {
+    mode = statSync(file).mode & 0o777;
+  } catch {
+    mode = undefined; // a new run
+  }
+  const tmp = `${file}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    writeFileSync(tmp, text, mode === undefined ? { flag: "wx" } : { mode, flag: "wx" });
+    if (mode !== undefined) chmodSync(tmp, mode);
+    renameSync(tmp, file);
+  } finally {
+    try { rmSync(tmp, { force: true }); } catch { /* nothing more to do */ }
+  }
 }
 
 export const pidAlive = (pid: unknown): boolean => {

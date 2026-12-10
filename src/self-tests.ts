@@ -147,7 +147,10 @@ export function slowRun(runs: readonly RunRecord[], now: Date): { run: RunRecord
   return undefined;
 }
 
-const FILE_LINE = /^\s*[✓✗×❯↓]\s+(?:\|[^|]*\|\s+)?(\S+)\s+\(\d+ tests?\b[^)]*\)\s+(\d+(?:\.\d+)?)\s*(ms|s)\b/;
+// The project label is `|main|` without colour, or `main` plus two spaces once colour codes are
+// removed (the self-update runs with CI=1, which turns colours on). Same alternative as in
+// src/self-update-tests.ts.
+const FILE_LINE = /^\s*[✓✔✗×❯↓]\s+(?:\|[^|\s]+\|\s+|[\w-]+\s{2,})?(\S+)\s+\(\d+ tests?\b[^)]*\)\s+(\d+(?:\.\d+)?)\s*(ms|s)\b/;
 
 /** The slowest test files in vitest's output, slowest first. */
 export function fileTimes(output: string, max = SLOWEST): RunRecord["slowest"] {

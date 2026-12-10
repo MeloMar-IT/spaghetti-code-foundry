@@ -118,6 +118,57 @@ describe("incident kinds", () => {
     expect(step(second.incidents, { ciReds: [], baseReds: [] }).incidents[0]!.end, "it ends when the last workflow is green").toBe(NOW.toISOString());
   });
 
+  describe("a red-branch record from before #1328 (#1343)", () => {
+    const ci = (workflow: number, runId: number, min: number) => ({ repo: "acme/app", branch: "develop", workflow, name: `W${workflow}`, runId, since: ago(min) });
+    const legacy = (over: Partial<Incident> = {}): Incident => ({
+      id: "old", kind: "red-branch", subject: "acme/app|develop", key: `acme/app|develop|${ago(90)}`, start: ago(90), seenAt: ago(60), repo: "acme/app",
+      summary: "The branch develop of acme/app was red for more than an hour.",
+      evidence: { branch: "develop", workflowRuns: [10, 20], times: [ago(90)] }, ...over,
+    });
+
+    it("goes on when its oldest source recovers before the first check", () => {
+      const first = step([legacy()], { ciReds: [ci(2, 20, 70)], baseReds: [] });
+      expect(first.incidents, "no second incident").toHaveLength(1);
+      expect(first.fresh).toEqual([]);
+      expect(first.incidents[0]!.end).toBeUndefined();
+      expect(first.incidents[0]!.streaks).toEqual({ "ci:2": ago(70) });
+      const last = step(first.incidents, { ciReds: [], baseReds: [] });
+      expect(last.incidents).toHaveLength(1);
+      expect(last.incidents[0]!.end).toBe(NOW.toISOString());
+    });
+
+    it("goes on with a streak that started after it was seen last (that does not prove a recovery)", () => {
+      const r = step([legacy({ start: ago(200), seenAt: ago(120) })], { ciReds: [ci(2, 21, 90)], baseReds: [] });
+      expect(r.incidents).toHaveLength(1);
+      expect(r.fresh).toEqual([]);
+      expect(r.incidents[0]!.end).toBeUndefined();
+    });
+
+    it("keeps a legacy record open for a short younger streak", () => {
+      const r = step([legacy({ seenAt: ago(40) })], { ciReds: [ci(2, 20, 50)], baseReds: [] });
+      expect(r.incidents).toHaveLength(1);
+      expect(r.incidents[0]!.end).toBeUndefined();
+      expect(r.incidents[0]!.streaks).toEqual({ "ci:2": ago(50) });
+    });
+
+    it("does not continue an ended record", () => {
+      const r = step([legacy({ end: ago(30) })], { ciReds: [ci(2, 20, 70)], baseReds: [] });
+      expect(r.incidents[0]!.end).toBe(ago(30));
+      expect(r.fresh).toHaveLength(1);
+      expect(r.fresh[0]!.start).toBe(ago(70));
+    });
+
+    it("still matches after a check that could not read every source", () => {
+      const base = [{ repo: "acme/app", branch: "develop", commit: "a".repeat(40), since: ago(90) }];
+      const partial = step([legacy()], { ciReds: undefined, baseReds: base });
+      expect(partial.incidents[0]!.streaks, "streaks wait for a check that read every source").toBeUndefined();
+      const next = step(partial.incidents, { ciReds: [ci(2, 20, 70)], baseReds: [] });
+      expect(next.fresh, "no second incident").toEqual([]);
+      expect(next.incidents).toHaveLength(1);
+      expect(next.incidents[0]!.streaks).toEqual({ "ci:2": ago(70) });
+    });
+  });
+
   it("release: one incident per failed execution, ended by the next success", () => {
     expect(one({ release: release([ciRun(1, "failure", 60)]) })).toMatchObject([{ kind: "release", evidence: { workflowRuns: [1] } }]);
     expect(one({ release: release([ciRun(2, "success", 30), ciRun(1, "failure", 60)]) })).toMatchObject([{ end: ago(30) }]);
@@ -203,6 +254,27 @@ const rawRun = (id: number, conclusion = "success") => ({ id, workflow_id: 7, na
 const releaseRepo = () => "acme/foundry";
 
 describe("incident file and check", () => {
+  it("a stored legacy red-branch record goes on after an upgrade and gets its streaks (#1343)", () => {
+    const file = tmp();
+    const old = {
+      id: "old", kind: "red-branch", subject: "acme/app|develop", key: `acme/app|develop|${ago(90)}`, start: ago(90), seenAt: ago(60), repo: "acme/app",
+      summary: "The branch develop of acme/app was red for more than an hour.",
+      evidence: { branch: "develop", workflowRuns: [10, 20], times: [ago(90)] },
+    };
+    writeFileSync(file, JSON.stringify({ version: 1, incidents: [old] }));
+    const read = readIncidents(file);
+    expect(read.partial).toBeUndefined();
+    expect(read.file.incidents[0]!.streaks).toBeUndefined();
+    const ci = { repo: "acme/app", branch: "develop", workflow: 2, name: "W2", runId: 20, since: ago(70) };
+    const merged = mergeIncidents(read.file.incidents, detectIncidents(input({ ciReds: [ci], baseReds: [] })), NOW);
+    expect(merged.fresh).toEqual([]);
+    saveIncidents({ version: 1, incidents: merged.incidents }, file);
+    const after = readIncidents(file).file.incidents;
+    expect(after).toHaveLength(1);
+    expect(after[0]).toMatchObject({ id: "old", streaks: { "ci:2": ago(70) } });
+    expect(after[0]!.end).toBeUndefined();
+  });
+
   it("reads a missing or damaged file as empty and keeps the damaged one", () => {
     const file = tmp();
     expect(loadIncidents(file)).toMatchObject({ broken: false, file: { incidents: [] } });
