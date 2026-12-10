@@ -4220,6 +4220,11 @@ The `branch-red` finding comes half an hour before the `red-branch` incident. A 
 is kept, and its fix is not counted as working, while its source cannot be read, or the GitHub CI
 state is older than 2 hours or its last read failed.
 
+The `red-fix-blocked` finding does not wait for the half hour. It is made at the first check that
+finds a red `develop` or `main` whose latest attempt to make or start its fix story was blocked, and
+its summary gives the stored reason, for example that a person closed the bug story while GitHub CI
+is still red. It is kept in the same cases as `branch-red`. Once the reason is gone, the finding ends.
+
 Cancelled, stopped and interrupted runs neither count as failures nor end a streak. A record has a
 kind, the repository (or none for the Foundry itself), the start time, the end time once known, a
 one-sentence summary and links to the evidence: run IDs, GitHub run numbers, log times and the
@@ -11338,6 +11343,7 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `detector-failed` | fixes alone | a detector crashed, so its problem is not checked (the monitor needs a fix) |
 | `ci-main-red` | asks you first | a GitHub CI workflow failed twice in a row on `main` of a watched repository (major) |
 | `branch-red` | asks you first | `develop` or `main` of a watched repository has been red for 30 minutes, in GitHub CI or the Foundry's baseline tests; names the failing workflow or commit. A workflow that `ci-main-red` reports is left out (major) |
+| `red-fix-blocked` | asks you first | `develop` or `main` of a watched repository is red and the latest attempt to make or start its fix story was blocked (for example a hotfix label, the autonomy level, or a fix story closed while the tests still fail); reported at once, with the reason (major) |
 | `bot-prs` | asks you first | dependency-update bots have open pull requests on a watched repository whose Bot pull requests setting is Ask (minor) |
 
 The automatic repairs the Foundry does today:

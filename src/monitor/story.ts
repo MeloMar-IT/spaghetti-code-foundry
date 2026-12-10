@@ -177,6 +177,14 @@ const TEMPLATES: Record<string, Template> = {
     reproduce: ["Open the GitHub CI section of the repository named on the Problems page.", "Look at the newest runs of the branch, and at the fix story of the red base branch if there is one.", "Run the failing tests on the newest commit of the branch."],
     where: ["the workflow files of the repository under `.github/workflows/`", "the code or tests that fail on the branch", "`src/ci-watch.ts` and `src/red-base.ts` (the stories that fix a red branch)"],
   },
+  "red-fix-blocked": {
+    title: "A red branch cannot get its fix story",
+    happened: "A develop or main branch of a watched repository is red, and the latest attempt to make or start the story that would fix it was blocked. The evidence names the reason.",
+    effect: "The branch stays red until the reason is gone, and the stories of the repository wait or fail meanwhile. After an hour the Foundry records an incident.",
+    expected: "Every red branch gets a fix story that can start, or the owner is told at once why not.",
+    reproduce: ["Open the red base branch or GitHub CI section of the repository named on the Problems page.", "Read the stored reason why no fix story was made or started.", "Check the labels of the trigger, the autonomy level of the flow, and whether the fix story was closed while the branch is still red."],
+    where: ["`src/red-base.ts` and `src/ci-watch.ts` (where the reason is set)", "the run settings and labels of the repository"],
+  },
   "bot-prs": {
     title: "Pull requests of dependency-update bots are open",
     happened: "Dependency-update bots have open pull requests on a watched repository whose Bot pull requests setting is Ask.",
