@@ -107,6 +107,7 @@ export function updater(f: Fx, over: Partial<UpdaterOptions> = {}) {
     dir: f.install, file: f.file, steps: STEPS,
     originRepo: () => "acme/foundry",
     guarded: true,
+    stepRetryWaitMs: 0,
     exit: (c) => t.exits.push(c),
     slot: { waitSec: 0, pollMs: 50 },
     // set here, so a test that runs inside a Foundry takes nothing from its environment or its load

@@ -87,10 +87,12 @@ database (H2) is not used here: SonarQube says it is for trials only and cannot 
 1. **Administration → Security → Users → Create user.** Name it `scf-scanner`.
 2. **Administration → Security → Global Permissions.** Give that user **Execute Analysis** and **Create Projects**.
    Nothing more. The user who creates a project can administer it, which lets the Foundry delete its own throwaway projects.
-3. Sign in as `scf-scanner` (a private window helps), open **My Account → Security** and generate a token. Choose a
-   token type that can analyse and name it `scf`. Copy it at once, because the server shows it only one time.
-4. Keep the token in your password manager. When the Foundry step exists it is stored with the other credentials
-   (Keychain). Do not put it in a repository, a flow, an issue or a chat.
+3. Sign in as `scf-scanner` (a private window helps), open **My Account → Security** and generate a **User token**
+   (not a global analysis token, and not a token of `admin`). Give it only the rights of `scf-scanner`: Execute
+   Analysis and Create Projects. Name it `scf`. Copy it at once, because the server shows it only one time.
+4. Keep the token in your password manager. Then enter it in the Foundry: **Settings › SonarQube**, in the **New token**
+   field, and choose **Save token**. The Foundry keeps it in the Keychain, next to the Claude token. Do not put it in a
+   repository, a flow, an issue or a chat.
 
 ## 4. Try it by hand
 

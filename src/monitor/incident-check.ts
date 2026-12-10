@@ -1,12 +1,12 @@
 // The incident check of the monitor: reads the sources, records what incidents.ts detects. Also `scf incidents list`.
 import { validGithubName } from "../auth/repo-url.js";
-import { countedRuns, type CiRed, type CiRun } from "../ci-watch.js";
+import { ciReds, ciWatchFile, countedRuns, readCi, type CiRed, type CiRun } from "../ci-watch.js";
 import { redactText } from "../credentials/redact.js";
 import type { RunBrief, RunSummary } from "../engine/state.js";
 import { safeSentence } from "../failure.js";
 import { gh } from "../github.js";
 import { inOrder } from "../queue/release-trigger.js";
-import type { LiveRed } from "../red-base.js";
+import { liveReds, redBranchOf, redFile, type LiveRed } from "../red-base.js";
 import type { UpdateState } from "../self-update-state.js";
 import type { CleanDeps, Names } from "./clean.js";
 import { failure } from "./detectors.js";
@@ -71,6 +71,22 @@ export interface IncidentSources {
   ghTimeoutMs?: number;
   /** Told of the incidents recorded by this check, once each (urgent alerts, #1035). Never allowed to stop the check. */
   fresh?: (incidents: Incident[]) => void;
+}
+
+/**
+ * The red-branch sources of the monitor, read from the files next to `runsDir`; only repositories in `watched()` (lower case).
+ * The watchers and the chain tests use this one function. A file that cannot be read throws: the source is "not known".
+ */
+export function redBranchSources(runsDir: string, watched: () => ReadonlySet<string>): Pick<IncidentSources, "baseReds" | "ciReds" | "developBranch"> {
+  const keep = <T extends { repo: string }>(list: T[]): T[] => {
+    const names = watched();
+    return list.filter((r) => names.has(r.repo.toLowerCase()));
+  };
+  return {
+    baseReds: () => keep(liveReds(redFile(runsDir))),
+    ciReds: () => keep(ciReds(ciWatchFile(runsDir))),
+    developBranch: (repo) => readCi(ciWatchFile(runsDir), repo)?.develop ?? redBranchOf(redFile(runsDir), repo),
+  };
 }
 
 export interface IncidentCheck {

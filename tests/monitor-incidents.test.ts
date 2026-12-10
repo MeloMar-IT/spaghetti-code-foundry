@@ -1,16 +1,16 @@
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { ciReds, planCi, writeCi, type CiRun } from "../src/ci-watch.js";
+import { ciReds, ciWatchFile, planCi, writeCi, type CiRun } from "../src/ci-watch.js";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import type { RunBrief } from "../src/engine/state.js";
 import type { Finding } from "../src/monitor/findings.js";
-import { checkIncidents, incidentsCommand, releaseDue, type IncidentCheck, type ReleaseReader } from "../src/monitor/incident-check.js";
+import { checkIncidents, incidentsCommand, redBranchSources, releaseDue, type IncidentCheck, type ReleaseReader } from "../src/monitor/incident-check.js";
 import { detectIncidents, loadIncidents, MAX_INCIDENTS, mergeIncidents, readIncidents, saveIncidents, type Incident, type IncidentInput } from "../src/monitor/incidents.js";
 import { Monitor } from "../src/monitor/monitor.js";
 import { recordRepair, wedgedServerRestart, type RepairEntry } from "../src/monitor/repair-log.js";
-import { liveReds } from "../src/red-base.js";
+import { liveReds, redFile, writeRed } from "../src/red-base.js";
 
 const NOW = new Date("2026-06-10T12:00:00.000Z");
 const MIN = 60_000;
@@ -76,6 +76,46 @@ describe("incident kinds", () => {
     const third = step(second.incidents, { now: later, baseReds: [{ ...branch, since: ago(30) }] });
     expect(third.incidents).toHaveLength(2);
     expect(third.incidents.filter((i) => !i.end)).toMatchObject([{ start: ago(30) }]);
+  });
+
+  it("red-branch: when one of two overlapping sources turns green the incident goes on; it ends when the last one does (#1328)", () => {
+    const base = { repo: "acme/app", branch: "develop", commit: SHA };
+    const ci = { repo: "acme/app", branch: "develop", workflow: 7, name: "Build", runId: 2 };
+    const both = one({ ciReds: [{ ...ci, since: ago(90) }], baseReds: [{ ...base, since: ago(80) }] });
+    expect(both, "one incident for two sources").toHaveLength(1);
+    const baseOnly = step(both, { ciReds: [], baseReds: [{ ...base, since: ago(80) }] });
+    expect(baseOnly.incidents, "base red alone keeps the incident").toHaveLength(1);
+    expect(baseOnly.incidents[0]!.end).toBeUndefined();
+    const ciOnly = step(both, { ciReds: [{ ...ci, since: ago(90) }], baseReds: [] });
+    expect(ciOnly.incidents[0]!.end, "CI red alone keeps the incident").toBeUndefined();
+    const green = step(baseOnly.incidents, { ciReds: [], baseReds: [] });
+    expect(green.incidents[0]!.end, "both green ends it").toBe(NOW.toISOString());
+    expect(step(baseOnly.incidents, { ciReds: undefined, baseReds: [] }).incidents[0]!.end, "an unknown source ends nothing").toBeUndefined();
+  });
+
+  it("red-branch: overlapping sources, then base only, then base recovers and is red again at the same commit between checks: a new record (#1328)", () => {
+    const base = { repo: "acme/app", branch: "develop", commit: SHA };
+    const ci = { repo: "acme/app", branch: "develop", workflow: 7, name: "Build", runId: 2 };
+    const both = one({ ciReds: [{ ...ci, since: ago(90) }], baseReds: [{ ...base, since: ago(80) }] });
+    const baseOnly = step(both, { ciReds: [], baseReds: [{ ...base, since: ago(80) }] });
+    expect(baseOnly.incidents, "CI green: the same streak of the base goes on").toHaveLength(1);
+    expect(baseOnly.incidents[0]!.end).toBeUndefined();
+    // base green and red again at the same commit, all between two checks: only CI is seen red, base starts again
+    const again = step(baseOnly.incidents, { ciReds: [], baseReds: [{ ...base, since: ago(70) }] });
+    expect(again.incidents, "the old record ends, the new streak is its own record").toHaveLength(2);
+    expect(again.incidents[0]!.end, "the old record ends").toBe(NOW.toISOString());
+    expect(again.incidents[1]!.start, "the new record starts with the new streak").toBe(ago(70));
+    expect(again.incidents[1]!.end, "the new record is open").toBeUndefined();
+  });
+
+  it("red-branch: the oldest CI workflow recovers first while a younger one stays red: the incident goes on (#1328)", () => {
+    const ci = (workflow: number, runId: number, min: number) => ({ repo: "acme/app", branch: "develop", workflow, name: `W${workflow}`, runId, since: ago(min) });
+    const both = one({ ciReds: [ci(1, 10, 90), ci(2, 20, 30)] });
+    expect(both, "one incident for two workflows").toHaveLength(1);
+    const second = step(both, { ciReds: [ci(2, 20, 30)], baseReds: [] });
+    expect(second.incidents, "no second incident").toHaveLength(1);
+    expect(second.incidents[0]!.end, "the younger workflow keeps it open").toBeUndefined();
+    expect(step(second.incidents, { ciReds: [], baseReds: [] }).incidents[0]!.end, "it ends when the last workflow is green").toBe(NOW.toISOString());
   });
 
   it("release: one incident per failed execution, ended by the next success", () => {
@@ -300,5 +340,23 @@ describe("incident file and check", () => {
     const out: string[] = [];
     expect(incidentsCommand(["list"], { file }, (l) => out.push(l))).toBe(0);
     expect(out.join("\n")).toContain("watchdog-restart");
+  });
+
+  it("redBranchSources reads both state files, only for watched repositories", () => {
+    const runsDir = join(mkdtempSync(join(tmpdir(), "inc-src-")), "runs");
+    mkdirSync(runsDir);
+    const failing = { name: "Build", runId: 2, since: ago(90) };
+    for (const repo of ["acme/app", "other/x"]) {
+      writeCi(ciWatchFile(runsDir), repo, { repo, main: "main", develop: "dev", checkedAt: ago(1), workflows: {}, failing: { dev: { 7: failing } } });
+      writeRed(redFile(runsDir), repo, "develop", { branch: "develop", commit: SHA, failing: ["a.B.c"], assertions: [], since: ago(80), held: true });
+    }
+    const src = redBranchSources(runsDir, () => new Set(["acme/app"]));
+    expect(src.ciReds?.()?.map((r) => r.repo), "ciReds: only the watched repository").toEqual(["acme/app"]);
+    expect(src.baseReds?.()?.map((r) => r.repo), "baseReds: only the watched repository").toEqual(["acme/app"]);
+    expect(src.developBranch?.("acme/app"), "ci-watch names the develop branch first").toBe("dev");
+    rmSync(ciWatchFile(runsDir));
+    expect(src.developBranch?.("acme/app"), "red-base is the fallback").toBe("develop");
+    writeFileSync(ciWatchFile(runsDir), "{not json");
+    expect(() => src.ciReds?.(), "a broken file is not known").toThrow();
   });
 });

@@ -144,7 +144,7 @@ export function isCovered(key: string): boolean {
   // No generated control can edit these safely: src/settings/exceptions.ts says why.
   if (key === "help.disabled_accounts" || key === "help.pilot_accounts" || key === "help.sensitive_patterns" || key === "governance.owner" || key === "metrics_sharing.endpoint" || key === "metrics_sharing.timeout_ms" || key.startsWith("skills.releases.auto_key.")) return false;
   if (["ui.redesign", "runs_archive_days", "default_model", "router.fallback", "router.fallback_on", "isolate_agents", "cost_limits", "daily_budget_usd", "simple_project_daily_budget_usd", "concurrency", "bug_slots_percent", "protected_branches", "hotfix_to_main", "secret_scan", "delivery.signing_key_path", "delivery.required_checks", "delivery.artifacts", "delivery.provenance", "policy.enforce", "promotion.enforce"].includes(key)) return true;
-  return ["limits.", "monitor.", "step_env.", "skills.", "sandbox.", "server.", "audit.", "notify.", "bot.", "github_app.", "self_update.", "failure_summary.", "help.", "governor.", "governance.", "auto_retry.", "restarts.", "contracts.", "simple.", "metrics_sharing.", "watchdog.", "reliability.", "backup."].some((p) => key.startsWith(p));
+  return ["limits.", "monitor.", "step_env.", "skills.", "sandbox.", "server.", "audit.", "notify.", "bot.", "github_app.", "self_update.", "failure_summary.", "help.", "governor.", "governance.", "auto_retry.", "restarts.", "contracts.", "simple.", "metrics_sharing.", "watchdog.", "reliability.", "backup.", "sonar."].some((p) => key.startsWith(p));
 }
 
 type Text = { label: string; help: string; effect: SettingEffect; control?: string };
@@ -165,6 +165,9 @@ export const SETTING_TEXTS: Record<string, Text> = {
   runs_archive_days: A("Move old runs to the archive after (days)", "Housekeeping moves runs that ended this many days ago (failed and stopped ones after at least 90) to runs-archive once a night; they still open by their address but are in no list.", "now"),
   "backup.folder": G("Backup folder", "The full path of an existing folder outside the data folder for scheduled backups of what is chosen under Move or back up; empty means no backups."),
   "backup.every_hours": G("Back up every (hours)", "How often a backup is made (24 is daily); a failed backup is tried again after an hour."),
+  "sonar.url": G("SonarQube server", "The address of the SonarQube server, for example https://sonar.example.org; plain http only for this computer (localhost, 127.0.0.1 or [::1]); empty means not set, and nothing scans yet."),
+  "sonar.scanner": G("How the scanner starts", "docker runs the scanner image; local runs sonar-scanner from PATH."),
+  "sonar.scanner_image": G("Scanner image", "The Docker image of the scanner when it starts with docker, for example sonarsource/sonar-scanner-cli:11 or an @sha256: reference."),
   "backup.keep": G("Backups to keep", "How many of the newest backups stay; older ones that this Foundry made are deleted, and other files in the folder are never touched."),
   "backup.passphrase_file": G("Backup passphrase file", "The full path of a file only you can read with a passphrase on its first line, to encrypt the backups and take the secrets along; empty leaves the secrets out."),
   "reliability.stories_unaided": G("Target: stories done without help", "The share of stories (0 to 1) that should reach done with no failed run, resume or approval by a person; what it leaves is the error budget."),
