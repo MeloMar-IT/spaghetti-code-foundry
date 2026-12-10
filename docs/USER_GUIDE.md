@@ -4358,6 +4358,7 @@ monitor:
   line can be cleaned, the story says the log lines are left out.
 - **Only once.** A hidden marker in the story tells the monitor it exists. While it is open, a
   comment "Seen again: N times since …" is added at most every 6 hours.
+- **One story per cause.** Findings from the detectors `unexplained-failure` and `same-step-failing` that have the same cause (same repository, flow, step and first error line) share one story. A finding that is waiting joins an open story with its cause, once GitHub confirms that the story is still open, and it does not count toward the day or check limits. Each finding is still marked *fixed* on its own. The "Seen again" comment is written once per shared story, and "Not seen since the fix." is not written when a finding of the story came back. A `same-step-failing` story made before this change has no recorded cause, so no finding joins it. The log line is `story-shared`.
 - **Only once, for a test file.** Before a `slow-test-file` story is made, the monitor searches the
   open `enhancement` issues for the marker: up to 3 pages of 100 in a check, and up to 10 pages for
   **Make a story now**. If it cannot read all of them, it makes no story and says so (in
@@ -4441,7 +4442,7 @@ One switch stops the monitor from making bug stories. It needs no GitHub.
   …), starts a fresh file and switches on. Later parts add other state to this file; it is reset
   too (the mutes as well), and the card and the log say so. "Off" does nothing on an unreadable file.
 - **The log.** `monitor-log.jsonl` in the data folder has one JSON line per event: `off`, `on`,
-  `story-made`, `story-skipped`, `breaker-open`, `breaker-closed`, `fix-failed`, `clock-started` (reason `update`, `restart` or `waited`), `fixed`,
+  `story-made`, `story-shared` (a finding joined a story with the same cause), `story-skipped`, `breaker-open`, `breaker-closed`, `fix-failed`, `clock-started` (reason `update`, `restart` or `waited`), `fixed`,
   `came-back`, `try-again` (with `by`, the account id), `mute-made` and `mute-ended`, with the reason for a skipped story (`off`, `cooldown`, `unreadable`, `breaker`,
   `muted`, `two_tries`, `day_limit`, `check_limit`, `request_limit`, `github`). A story skipped because of a
   mute also has the mute's id and its reason text. A skipped story is written once per finding and reason, not at every

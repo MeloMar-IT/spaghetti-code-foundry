@@ -13,7 +13,7 @@ import { signInWith, withRepoSignIn } from "../monitor/builtin.js";
 import { collectNames } from "../monitor/clean.js";
 import type { DetectorInput, ErrorBudgetReading, LogLine } from "../monitor/detectors.js";
 import { redBranchSources } from "../monitor/incident-check.js";
-import { describeEntry, loadGuard, storiesVerdict, writeLog } from "../monitor/guard.js";
+import { describeEntry, loadGuard, reachesActivity, storiesVerdict, writeLog } from "../monitor/guard.js";
 import { activeMutes } from "../monitor/mutes.js";
 import { Monitor, type MonitorStoryResult } from "../monitor/monitor.js";
 import { runAutonomyAtStart } from "../governance/run-autonomy.js";
@@ -363,8 +363,7 @@ export class WatcherManager {
       mutes: (now) => activeMutes(loadGuard(), now),
       record: (e) => {
         writeLog(e, { onError: (m) => this.o.log(`[${id}] ${m}`) });
-        // A made story reaches the activity through the check's actions; only the log gets this line.
-        if (e.event !== "story-made") act(describeEntry(e));
+        if (reachesActivity(e)) act(describeEntry(e));
       },
       log: this.o.log,
     });
