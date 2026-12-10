@@ -7,6 +7,7 @@ import { busyHolds } from "../ops/busy.js";
 import { collected, LineSplitter, MAX_LINE, outputSink, pacedWriter, TailText } from "./output-tail.js";
 import { anyPidAlive, markStep, ProcessTracker, processTable, processTableAsync, signalRows, type ProcRow } from "./proc-tree.js";
 import { pausedLine, readSlotWaits, slotClock, waitedLine, type SlotWaitWatch } from "./slot-waits.js";
+import { KEY_VARS } from "../credentials/key-source.js";
 import { combineRedactors, liveRedactor, makeRedactor, redactStream, requireRedaction, type Redactor } from "../credentials/redact.js";
 
 export interface ProcessResult {
@@ -171,8 +172,10 @@ const HOST_SESSION_VAR = /^(CLAUDECODE$|CLAUDE_CODE_|CLAUDE_AGENT_SDK_|CLAUDE_PI
 const KEEP_VAR = /^(CLAUDE_CODE_OAUTH_TOKEN|CLAUDE_CODE_USE_[A-Z]+)$/; // set on purpose by the owner
 
 export function inheritedEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  if (!base.CLAUDECODE && !base.CLAUDE_CODE_HOST_SESSION_ID && !base.CLAUDE_CODE_ENTRYPOINT) return { ...base };
-  return Object.fromEntries(Object.entries(base).filter(([k]) => !HOST_SESSION_VAR.test(k) || KEEP_VAR.test(k)));
+  // the variables that name the credential key file never reach a step (#1234)
+  const env = Object.fromEntries(Object.entries(base).filter(([k]) => !KEY_VARS.includes(k)));
+  if (!base.CLAUDECODE && !base.CLAUDE_CODE_HOST_SESSION_ID && !base.CLAUDE_CODE_ENTRYPOINT) return env;
+  return Object.fromEntries(Object.entries(env).filter(([k]) => !HOST_SESSION_VAR.test(k) || KEEP_VAR.test(k)));
 }
 
 /** process.env (without a Claude host session's variables) + overrides; an override of `undefined` removes the variable. */

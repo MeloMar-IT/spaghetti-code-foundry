@@ -1,7 +1,8 @@
 import { statSync } from "node:fs";
 import { basename } from "node:path";
 import { StoreError } from "../auth/store.js";
-import { KeyError } from "./keychain.js";
+import { KeyError, secretBackend } from "./keychain.js";
+import { findMasterKeys, knownKeyValues } from "./key-source.js";
 import { PUBLIC_KEY_RE } from "./ssh-keygen.js";
 import { allSecrets, credentialsPath, TOKEN_MIN } from "./store.js";
 
@@ -193,6 +194,8 @@ export function hideValueSource(name: string, values: () => Iterable<string>): v
 
 function keyVarValues(): string[] {
   const out = new Set<string>();
+  // the master key of the secret file (hex), as far as this process has read it
+  for (const v of knownKeyValues()) out.add(v);
   for (const values of valueSources.values()) {
     for (const v of values()) if (v.length >= TOKEN_MIN) out.add(v);
   }
@@ -204,12 +207,28 @@ function keyVarValues(): string[] {
 }
 
 /** The redactor for every stored secret. One `stat` while the file is unchanged. Throws StoreError or KeyError. */
+/**
+ * Reads the master key sources again (file backend), so a key that was replaced or made readable since the last call is
+ * hidden too. Keys read earlier stay hidden (`knownKeyValues` only grows). A key source that cannot be read now hides nothing new.
+ */
+function refreshMasterKeys(): void {
+  if (secretBackend() !== "file") return;
+  try {
+    findMasterKeys();
+  } catch {
+    // the keys read before are still hidden; the store read below reports a key that is not usable
+  }
+}
+
 export function secretRedactor(): Redactor {
+  refreshMasterKeys();
+  const fileSig = signature();
+  if (cache?.sig === `${fileSig}|${keyVarValues().join("\0")}`) return cache.redactor;
+  const secrets = allSecrets();
+  // listed after allSecrets: reading the stored secrets may have loaded the master key
   const values = keyVarValues();
-  const sig = `${signature()}|${values.join("\0")}`;
-  if (cache?.sig === sig) return cache.redactor;
-  const redactor = makeRedactor([...allSecrets(), ...values]);
-  cache = { sig, redactor };
+  const redactor = makeRedactor([...secrets, ...values]);
+  cache = { sig: `${fileSig}|${values.join("\0")}`, redactor };
   return redactor;
 }
 

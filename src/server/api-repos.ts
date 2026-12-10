@@ -20,6 +20,7 @@ import { MoveError } from "../stories/move-to-github.js";
 import { allAppRepos, appRepoAllowed, getAppRepos, onAppList } from "../auth/app-repos.js";
 import { type User, getUser, listUsers } from "../auth/users.js";
 import { KeyError } from "../credentials/keychain.js";
+import { NO_KEY_ANSWER } from "./api-credentials.js";
 import { KeygenError } from "../credentials/ssh-keygen.js";
 import { AutonomyError, connectLevel, levelIn, readAutonomy } from "../governance/autonomy-store.js";
 import { AutonomyLevelSchema, type AutonomyLevel } from "../governance/autonomy.js";
@@ -57,8 +58,13 @@ export function guardedRepos<T>(ctx: ApiContext, fn: () => T): T {
       throw new HttpError(500, "the SSH key could not be made; see the server log");
     }
     if (e instanceof StoreError) log?.(`repos: ${basename(e.file)} ${e.kind}`);
-    else if (e instanceof KeyError) log?.(`repos: keychain ${e.code === "wrong-key" ? "wrong-key" : "failed"}`);
-    else log?.(`repos: unexpected ${e instanceof Error ? e.name : "error"}`);
+    else if (e instanceof KeyError) {
+      if (e.code === "no-key") {
+        log?.("repos: no credential key");
+        throw new HttpError(503, NO_KEY_ANSWER);
+      }
+      log?.(`repos: keychain ${e.code === "wrong-key" ? "wrong-key" : "failed"}`);
+    } else log?.(`repos: unexpected ${e instanceof Error ? e.name : "error"}`);
     throw new HttpError(500, INTERNAL);
   }
 }

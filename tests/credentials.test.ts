@@ -344,16 +344,17 @@ describe("keychain problems", () => {
     expect(existsSync(credentialsPath())).toBe(false);
   });
 
-  it("is unsupported off macOS without a replacement tool", () => {
+  it("stores nothing off macOS without a replacement tool and without a credential key", () => {
     delete process.env.SCF_SECURITY_BIN;
     const orig = Object.getOwnPropertyDescriptor(process, "platform")!;
     Object.defineProperty(process, "platform", { value: "linux" });
     kc.clearLog();
     try {
-      expect(code(() => add(A, "one", fakeToken()))).toBe("unsupported");
+      expect(code(() => add(A, "one", fakeToken()))).toBe("no-key");
     } finally {
       Object.defineProperty(process, "platform", orig);
     }
+    expect(existsSync(credentialsPath())).toBe(false);
     expect(kc.calls()).toEqual([]);
   });
 
