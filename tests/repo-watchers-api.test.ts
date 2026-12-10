@@ -1,3 +1,4 @@
+// test-budget: 46 s alone under a load average of 43; the file starts one real test server (the API is the thing under test) and most of the time is module transform. Not split: the server is shared by all its cases.
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -402,6 +403,29 @@ describe("watchers of a repository: the routes", () => {
       expect((await call(admin, "PUT", path(annRepo, "dv5"), { vars: { risk_threshold: "500" } })).error()).toMatch(/^vars\.risk_threshold: 500 is above max 100/);
       expect((await call(admin, "PUT", path(annRepo, "dv5"), { vars: { risk_threshold: "50" } })).status).toBe(200);
       await clean("dv5");
+    });
+
+    it("refuses a test command that cannot be read when a setting needs it, with the folder's own variables over the flow's", async () => {
+      writeFileSync(flowFile("quick"), `name: quick\nvars:\n  test_cmd: auto\n  quick_test_cmd: auto\n  test_lanes: "no"\nsteps:\n  - {id: a, type: shell, run: echo}\n`);
+      const repoConfig = join(tmp, ".claude-factory", "config.yaml");
+      const unreadable = { test_cmd: "npx vitest --watch" };
+      try {
+        const r = await post({ id: "dv7", flow: "quick", vars: unreadable });
+        expect([r.status, (r.json() as { issues: { path: string }[] }).issues[0]!.path]).toEqual([400, "vars.test_cmd"]);
+        expect((await post({ id: "dv7", flow: "quick", vars: { ...unreadable, quick_test_cmd: "off" } })).status).toBe(201);
+        expect((await call(admin, "PUT", path(annRepo, "dv7"), { vars: unreadable })).status).toBe(400);
+        await clean("dv7");
+        writeFileSync(repoConfig, "vars:\n  quick_test_cmd: off\n");
+        expect((await post({ id: "dv7", flow: "quick", vars: unreadable })).status).toBe(201);
+        await clean("dv7");
+        // the flow "described" has no quick tests, and its lanes default to yes; the folder switches quick tests on
+        writeFileSync(repoConfig, "vars:\n  quick_test_cmd: auto\n");
+        expect((await post({ id: "dv7", flow: "described", vars: unreadable })).status).toBe(400);
+      } finally {
+        rmSync(repoConfig, { force: true });
+        rmSync(flowFile("quick"), { force: true });
+        await clean("dv7");
+      }
     });
 
     it("answers GET /api/flows/<name> with the variables and their descriptions", async () => {
