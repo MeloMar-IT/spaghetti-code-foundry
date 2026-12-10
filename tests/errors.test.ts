@@ -6,7 +6,7 @@ import {
   DEPLOY_KEY_NO_GH, KEY_NOT_READY, KEY_REFUSED_RUN, NO_COMMIT_IDENTITY, SIGN_IN_NOT_REMOVED,
 } from "../src/engine/guards.js";
 import { RESTART_INTERRUPTED } from "../src/engine/running.js";
-import { errorLine, explainError, isCantReachGitHub, isRestartStop, isTemporaryGitHubError, isTimedOut, matchesRule, type ErrorAbout } from "../src/errors.js";
+import { errorLine, explainError, isCantReachGitHub, isRestartStop, isTemporaryGitHubError, isTimedOut, matchesRule, outputErrorLines, type ErrorAbout } from "../src/errors.js";
 
 type Row = [string, string, ErrorAbout, string, boolean?];
 const WHY_GENERAL = "the error is not one the Foundry can explain";
@@ -36,6 +36,44 @@ describe("a start-of-text pattern among others", () => {
     expect(explainError("signed out — the Claude Code login has expired").why).toBe("the Foundry has no AI sign-in");
     expect(explainError("was signed out — the Claude Code login has expired").why).toBe(WHY_GENERAL);
     expect(explainError("x: OAuth token has expired").why).toBe("the Foundry has no AI sign-in");
+  });
+});
+
+describe("outputErrorLines", () => {
+  const noise = Array.from({ length: 6 }, (_, i) => `step ${i} ok`).join("\n");
+
+  it("picks error-class names and npm ERR! lines, also when plain lines follow", () => {
+    expect(outputErrorLines(`start\nAssertionError: expected 2 to be 3\n${noise}\n`)).toEqual(["AssertionError: expected 2 to be 3"]);
+    expect(outputErrorLines(`npm ERR! Missing script: build\n${noise}\n`)).toEqual(["npm ERR! Missing script: build"]);
+    expect(outputErrorLines("x\ncannot find module\nfatal: not found\nmore\n")).toEqual(["cannot find module", "fatal: not found"]);
+  });
+
+  it("keeps output order, at most max lines (the last ones), and no repeats", () => {
+    const out = "error one\nerror two\nerror two\nerror three\nerror four\nerror five\n";
+    expect(outputErrorLines(out)).toEqual(["error two", "error three", "error four", "error five"]);
+    expect(outputErrorLines(out, 2)).toEqual(["error four", "error five"]);
+  });
+
+  it("drops repeats before the cap, so a repeated line does not hide a distinct cause", () => {
+    const out = "cannot find module\nnpm ERR! failed\nnpm ERR! failed\nnpm ERR! failed\nnpm ERR! failed\n";
+    expect(outputErrorLines(out)).toEqual(["cannot find module", "npm ERR! failed"]);
+  });
+
+  it("falls back to the last 2 non-empty lines, and gives nothing for no output", () => {
+    expect(outputErrorLines("a\n\nb\n\nc\n")).toEqual(["b", "c"]);
+    expect(outputErrorLines("")).toEqual([]);
+    expect(outputErrorLines(undefined)).toEqual([]);
+  });
+
+  it("masks run ids and paths and cuts long lines", () => {
+    expect(outputErrorLines("error in /a/b/c at run 20261001-120000-abcd")).toEqual(["error in <path> at run <run>"]);
+    expect(outputErrorLines(`error ${"x".repeat(10_000)}`)[0]).toHaveLength(160);
+  });
+
+  it("reads only the last 200 lines", () => {
+    const big = Array.from({ length: 5000 }, (_, i) => `line ${i}`).join("\n");
+    expect(outputErrorLines(big)).toEqual(outputErrorLines(big.split("\n").slice(-200).join("\n")));
+    expect(outputErrorLines(`error first\n${big}`)).not.toContain("error first");
   });
 });
 

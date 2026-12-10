@@ -112,6 +112,7 @@ upload url user valid value values version wait waiting want warning watcher wat
 pass_if pass if ok eof dns tcp tls ssh sha url uri utf json http https api cli gh
 bad gateway service unavailable too many requests internal server not modified forbidden unauthorized conflict unprocessable entity gone found moved
 bash edit multiedit glob grep webfetch websearch notebookedit todowrite
+assertion received undefined null property reading npm tsc vitest passed equal deep
 enoent eacces eperm eexist enotdir eisdir econnreset econnrefused etimedout enotfound epipe emfile enospc eai_again eaddrinuse enomem ebusy enotempty exdev eio`.split(/\s+/));
 
 /** The only placeholders a text may hold: the ones this cleaner and `cleanLine` write themselves. */
@@ -266,32 +267,47 @@ export async function cleanValues(values: readonly string[], names: Names, deps:
   }
 }
 
+/** Cleaned log lines, and how many lines were left out because they could not be cleaned with certainty. */
+export interface CleanedLines {
+  lines: string[];
+  leftOut: number;
+}
+
+const MAX_LINES = 5;
+
 /**
  * Cleans log lines for a bug story: cut, names removed, stored secrets and the secret scan applied, only known words kept.
- * Returns undefined when it cannot be sure (the story then leaves the evidence out). Never throws.
+ * Every line is judged on its own: one that cannot be cleaned with certainty is left out alone and counted. Undefined when
+ * no line can be judged at all (names incomplete, credentials unreadable, the secret scan failed or changed the number
+ * of lines, no input). Lines after the fifth are not read and not counted. Never throws.
  */
-export async function cleanLines(lines: string[] | undefined, names: Names, deps: CleanDeps = {}): Promise<string[] | undefined> {
+export async function cleanLines(lines: string[] | undefined, names: Names, deps: CleanDeps = {}): Promise<CleanedLines | undefined> {
   try {
-    if (!names.complete || !lines) return undefined;
+    if (!names.complete || !Array.isArray(lines) || !lines.length) return undefined;
     const redactor = (deps.redactor ?? liveRedactor)();
     if (redactor === BLOCKED) return undefined;
-    const cut = lines.slice(0, 5).map((l) => redactor.redact(cutLine(l))).map((l) => cleanText(l, names)).filter(Boolean);
-    if (!cut.length) return undefined;
+    let leftOut = 0;
+    const cut: string[] = [];
+    for (const raw of lines.slice(0, MAX_LINES)) {
+      // A key header would make the scan swallow the lines after it: such a line is dropped before the scan.
+      if (typeof raw !== "string" || raw.includes("-----BEGIN ")) { leftOut++; continue; }
+      const l = cleanText(redactor.redact(cutLine(raw)), names);
+      if (l) cut.push(l);
+    }
+    if (!cut.length) return leftOut ? { lines: [], leftOut } : undefined;
     const scanned = (await (deps.scan ?? scanText)(cut.join("\n"))).split("\n");
     if (scanned.length !== cut.length) return undefined;
-    // Nothing may be left after the first passes: a leftover means a pass missed something, so the evidence is dropped.
-    const after = scanned.join("\n");
-    if (LEFTOVER.some((re) => re.test(after.replace(/<url>/g, ""))) || cleanText(after, names) !== after) return undefined;
-    const out: string[] = [];
     const blocked = blockedWords(names);
-    for (const l of scanned) {
-      const words = safeWords(l.replace(/\[removed\]/g, "<token>"), blocked);
-      if (words) out.push(words);
+    const out: string[] = [];
+    for (const raw of scanned) {
+      const l = raw.replace(/\[removed\]/g, "<token>");
+      // Nothing may be left after the first passes: a leftover means a pass missed something, so the line is dropped.
+      if (LEFTOVER.some((re) => re.test(l.replace(/<url>/g, ""))) || EXTRA_PATHS.some((re) => re.test(l)) || /npm_[A-Za-z0-9]{8,}/.test(l) || cleanText(l, names) !== l) { leftOut++; continue; }
+      const w = safeWords(l, blocked);
+      if (!w || LEFTOVER.some((re) => re.test(w)) || cleanText(w, names) !== w || redactor.redact(w) !== w) { leftOut++; continue; }
+      out.push(w);
     }
-    if (!out.length) return undefined;
-    const joined = out.join("\n");
-    if (LEFTOVER.some((re) => re.test(joined)) || cleanText(joined, names) !== joined || redactor.redact(joined) !== joined) return undefined;
-    return [...new Set(out)];
+    return { lines: [...new Set(out)], leftOut };
   } catch {
     return undefined;
   }

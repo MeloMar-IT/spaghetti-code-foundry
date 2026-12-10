@@ -169,15 +169,17 @@ const slowFiles = (list: Finding["evidence"]["slowest"]): string[] =>
   (Array.isArray(list) ? list : []).filter((s) => safeTestFile(s?.file) && Number.isFinite(s.seconds) && s.seconds >= 0).map((s) => `${s.file} (${s.seconds} s)`);
 
 /** The cleaned log lines, test names and slow files of a finding for its story; undefined when they cannot be cleaned (or the finding is about another repository). */
-async function storyEvidence(f: Finding, target: string, names: Names, deps?: CleanDeps): Promise<{ lines: string[] | undefined; tests: string[] | undefined; slowest: string[] | undefined; localIssues: boolean }> {
+async function storyEvidence(f: Finding, target: string, names: Names, deps?: CleanDeps): Promise<{ lines: string[] | undefined; linesLeftOut: number; tests: string[] | undefined; slowest: string[] | undefined; localIssues: boolean }> {
   const foreign = (f.repo !== undefined && !same(f.repo, target)) || (f.evidence?.repos ?? []).some((r) => !same(r, target));
   const localIssues = explicitlyOwn(f, target);
   const raw = f.evidence?.lines ?? [];
   const tests = f.evidence?.tests ?? [];
   const slow = slowFiles(f.evidence?.slowest);
+  const cleaned = raw.length === 0 ? { lines: [], leftOut: 0 } : foreign ? undefined : await cleanLines(raw, names, deps);
   return {
     localIssues,
-    lines: raw.length === 0 ? [] : foreign ? undefined : await cleanLines(raw, names, deps),
+    lines: cleaned?.lines,
+    linesLeftOut: cleaned?.leftOut ?? 0,
     tests: tests.length === 0 ? [] : foreign ? undefined : await cleanTestNames(tests, names, deps),
     slowest: slow.length === 0 ? [] : foreign ? undefined : await cleanTestNames(slow, names, deps),
   };

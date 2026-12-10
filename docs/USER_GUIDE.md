@@ -4331,8 +4331,11 @@ monitor:
   what should happen, how to see it again, where to look, acceptance criteria. A `slow-test-file`
   story names the test file and gives its share and time per day.
 - **Cleaning.** Other repositories, people, e-mail addresses, folders, links and keys are removed.
-  In log lines only words of a fixed list stay. If a line cannot be cleaned with certainty, the
-  story says the evidence is left out.
+  In log lines only words of a fixed list stay. The evidence of a failed step is its error lines
+  (the last few lines of its output that look like an error; the last two lines when none do), not
+  only the exit code. Each line is cleaned on its own: a line that cannot be cleaned with certainty
+  is left out alone, the other lines stay, and the story says how many lines were left out. If no
+  line can be cleaned, the story says the log lines are left out.
 - **Only once.** A hidden marker in the story tells the monitor it exists. While it is open, a
   comment "Seen again: N times since …" is added at most every 6 hours.
 - **Only once, for a test file.** Before a `slow-test-file` story is made, the monitor searches the
