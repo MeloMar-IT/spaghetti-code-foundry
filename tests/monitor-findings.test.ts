@@ -112,6 +112,21 @@ describe("bug story state in findings", () => {
     expect(back.days!.length).toBeGreaterThanOrEqual(1);
   });
 
+  it("the fields of a shared story are kept; a bad one is dropped and the story stays", () => {
+    const shared = { ...report, cause: "a|b|c|d", shares: "x", noNote: true };
+    expect(mergeFindings([{ ...base()[0]!, report: shared }], [input("x")], at(HOUR)).findings[0]!.report).toEqual(shared);
+    const dir = mkdtempSync(join(tmpdir(), "monitor-findings-"));
+    try {
+      const file = join(dir, "f.json");
+      const bad = { ...report, cause: "", shares: 5, noNote: "yes" };
+      const long = { ...report, shares: "x".repeat(1001) };
+      writeFileSync(file, JSON.stringify({ version: 1, findings: [shared, bad, long].map((r, i) => ({ ...base()[0]!, fingerprint: `f${i}`, report: r })) }));
+      expect(loadFindings(file).findings.map((x) => x.report)).toEqual([shared, report, report]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("skipped survives a re-sighting; one that is not a list of short strings is dropped on load", () => {
     const f = [{ ...base()[0]!, skipped: ["off"] }];
     expect(mergeFindings(f, [input("x")], at(HOUR)).findings[0]!.skipped).toEqual(["off"]);
