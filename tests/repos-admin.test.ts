@@ -114,6 +114,15 @@ describe("checkRepoSettings", () => {
     expect(closedToServices(undefined)).toBe(false);
   });
 
+  it("stores sonar only as off (#1223)", () => {
+    expect(checkRepoSettings({ sonar: "off" })).toEqual({ sonar: "off" });
+    expect(checkRepoSettings({ sonar: "on" })).toEqual({});
+    expect(checkRepoSettings({ sonar: null })).toEqual({});
+    expect(() => checkRepoSettings({ sonar: "maybe" })).toThrowError(expect.objectContaining({ code: "bad-settings" }));
+    expect(RepoSettingsSchema.safeParse({ sonar: "off" }).success).toBe(true);
+    expect(RepoSettingsSchema.safeParse({ sonar: "on" }).success).toBe(false);
+  });
+
   it("keeps services none in the record, and clears it with all", () => {
     const id = addRepo(ANN, "acme/svc", OK).id;
     setRepoSettings(id, { services: "none", mainBranch: "main" });

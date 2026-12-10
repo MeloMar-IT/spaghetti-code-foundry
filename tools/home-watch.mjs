@@ -32,7 +32,9 @@ export const BACKGROUND_HOME = new Set([
   ".claude", ".claude.json", ".claude.json.backup", ".codex", ".docker", ".CFUserTextEncoding",
   ".zsh_history", ".zsh_sessions", ".bash_history", ".bash_sessions", ".lesshst", ".viminfo", ".python_history", ".node_repl_history",
 ]);
-export const isBackgroundPreference = (name) => /^(com\.apple\.|com\.docker\.|\.GlobalPreferences)/.test(name) || name === "ByHost";
+// macOS services whose preference files have no com.apple. prefix.
+const SYSTEM_PREFERENCES = new Set(["ContextStoreAgent.plist", "TokenBucketRateLimiter.plist"]);
+export const isBackgroundPreference = (name) => /^(com\.apple\.|com\.docker\.|\.GlobalPreferences)/.test(name) || name === "ByHost" || SYSTEM_PREFERENCES.has(name);
 const BACKGROUND_NOTE = " (other programs often write this; not counted for the notice)";
 
 /** A name as it is printed and saved: one line, no control or direction characters, at most 200 characters. */

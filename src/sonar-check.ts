@@ -18,7 +18,7 @@ export interface SonarCheck {
 }
 export type SonarFetch = (
   url: string,
-  init: { method: "GET"; headers: Record<string, string>; redirect: "manual"; signal: AbortSignal },
+  init: { method: "GET" | "POST"; headers: Record<string, string>; body?: string; redirect: "manual"; signal: AbortSignal },
 ) => Promise<Response>;
 export interface SonarCheckOptions {
   timeoutMs?: number;
@@ -26,9 +26,9 @@ export interface SonarCheckOptions {
 }
 
 type Why = "refused" | "timeout" | "redirect" | "http" | "not-json" | "too-large";
-type Got = { ok: true; data: unknown } | { ok: false; why: Why; status?: number };
+export type SonarGot = { ok: true; data: unknown } | { ok: false; why: Why; status?: number };
 
-const NOT_SONAR = "the answer is not SonarQube's";
+export const NOT_SONAR = "the answer is not SonarQube's";
 const VERSION_RE = /^[\w.-]{1,40}$/;
 const STATUS_RE = /^[A-Z_]{1,40}$/;
 
@@ -42,7 +42,7 @@ export function cleanStatus(v: unknown): string | undefined {
   return typeof v === "string" && STATUS_RE.test(v) ? v : undefined;
 }
 
-const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+export const isSonarObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 /** Reads at most `max` bytes. Returns undefined when the answer is bigger. */
 async function readCapped(res: Response, max: number): Promise<string | undefined> {
@@ -72,10 +72,16 @@ async function readCapped(res: Response, max: number): Promise<string | undefine
   return Buffer.concat(chunks).toString("utf8");
 }
 
-async function getJson(doFetch: SonarFetch, url: string, headers: Record<string, string>, signal: AbortSignal): Promise<Got> {
+/** One call (GET or POST) with the same rules for both: no redirect, a size cap, the caller's signal. */
+export async function sonarCall(
+  doFetch: SonarFetch,
+  url: string,
+  req: { method: "GET" | "POST"; headers: Record<string, string>; body?: string },
+  signal: AbortSignal,
+): Promise<SonarGot> {
   let res: Response;
   try {
-    res = await doFetch(url, { method: "GET", headers, redirect: "manual", signal });
+    res = await doFetch(url, { method: req.method, headers: req.headers, ...(req.body === undefined ? {} : { body: req.body }), redirect: "manual", signal });
   } catch {
     return { ok: false, why: signal.aborted ? "timeout" : "refused" };
   }
@@ -101,7 +107,7 @@ async function getJson(doFetch: SonarFetch, url: string, headers: Record<string,
   }
 }
 
-function whyMessage(g: Extract<Got, { ok: false }>, timeoutMs: number): string {
+export function sonarWhyMessage(g: Extract<SonarGot, { ok: false }>, timeoutMs: number): string {
   switch (g.why) {
     case "refused":
       return "could not connect to the server";
@@ -134,9 +140,9 @@ export async function checkSonar(url: string, token: string | undefined, opts: S
   const doFetch: SonarFetch = opts.fetch ?? ((u, init) => fetch(u, init));
   const signal = AbortSignal.timeout(timeoutMs);
 
-  const status = await getJson(doFetch, `${base}/api/system/status`, { accept: "application/json" }, signal);
-  if (!status.ok) return { state: "unreachable", message: whyMessage(status, timeoutMs) };
-  if (!isObject(status.data)) return { state: "unreachable", message: NOT_SONAR };
+  const status = await sonarCall(doFetch, `${base}/api/system/status`, { method: "GET", headers: { accept: "application/json" } }, signal);
+  if (!status.ok) return { state: "unreachable", message: sonarWhyMessage(status, timeoutMs) };
+  if (!isSonarObject(status.data)) return { state: "unreachable", message: NOT_SONAR };
   const version = cleanVersion(status.data.version);
   const withVersion = <T extends SonarCheck>(c: T): T => (version === undefined ? c : { ...c, version });
   const word = cleanStatus(status.data.status);
@@ -146,7 +152,7 @@ export async function checkSonar(url: string, token: string | undefined, opts: S
   if (token === undefined) return withVersion({ state: "wrong-token", message: "no token is stored" });
 
   const basic = Buffer.from(`${token}:`).toString("base64");
-  const users = await getJson(doFetch, `${base}/api/users/current`, { accept: "application/json", authorization: `Basic ${basic}` }, signal);
+  const users = await sonarCall(doFetch, `${base}/api/users/current`, { method: "GET", headers: { accept: "application/json", authorization: `Basic ${basic}` } }, signal);
   if (!users.ok) {
     if (users.why === "http" && users.status === 401) return withVersion({ state: "wrong-token", message: "the server does not accept the token" });
     if (users.why === "http" && users.status === 403) {
@@ -155,13 +161,13 @@ export async function checkSonar(url: string, token: string | undefined, opts: S
         message: "the token may not read its user: use a user token of the scanner user, not an analysis token",
       });
     }
-    return withVersion({ state: "unreachable", message: whyMessage(users, timeoutMs) });
+    return withVersion({ state: "unreachable", message: sonarWhyMessage(users, timeoutMs) });
   }
   const data = users.data;
-  if (!isObject(data) || typeof data.isLoggedIn !== "boolean") return withVersion({ state: "unreachable", message: NOT_SONAR });
+  if (!isSonarObject(data) || typeof data.isLoggedIn !== "boolean") return withVersion({ state: "unreachable", message: NOT_SONAR });
   if (!data.isLoggedIn) return withVersion({ state: "wrong-token", message: "the token does not log in" });
   const perms = data.permissions;
-  const global = isObject(perms) ? perms.global : undefined;
+  const global = isSonarObject(perms) ? perms.global : undefined;
   if (!Array.isArray(global)) return withVersion({ state: "unreachable", message: NOT_SONAR });
   const have = new Set(global.filter((x): x is string => typeof x === "string"));
   const missing = RIGHTS.filter((r) => !have.has(r.key)).map((r) => r.name);
