@@ -177,6 +177,7 @@ const MACHINE: CatalogueItem[] = [
   tree("lock", "home-watch.lock", "lock for changing the home-watch state"),
   item("machine", "memory-growth.json", "memory measurements of the server"),
   item("machine", "service.log", "the log of the login service"),
+  tree("state", "service-backup", "copies of the installed service, kept while an install runs"),
   tree("machine", "services", "logs of managed services"),
   item("machine", ".migrated-from", "where this data folder was moved from"),
   item("machine", "MOVED-TO-SPAGHETTI-CODE-FOUNDRY.txt", "the note in an old data folder that was moved"),

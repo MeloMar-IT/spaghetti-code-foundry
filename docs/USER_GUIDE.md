@@ -5657,6 +5657,15 @@ If you installed the service before, run `scf service install` once. It replaces
 `com.claude-factory.server` agent with `com.spaghetti-code-foundry.server`, and puts the old one
 back if the new one can't start.
 
+Before it changes anything, `scf service install` saves a copy of the installed service in
+`service-backup/` in the data folder. A copy is removed when the install succeeds or when the old
+service is back in place. If a copy stays, the message names the folder. `scf service uninstall`
+stops the service only when launchd confirms the change; if launchd does not answer within 60 seconds,
+the command fails and the plist stays, so nothing is lost. Run it again.
+
+`scf service status` says `installed · launchd could not be asked (…)` when launchd does not answer
+clearly. The service may still be running: run `status` again.
+
 #### The model analyst
 
 A separate process that reads your own runs every 6 hours and says, per step, how the model does
@@ -5849,7 +5858,8 @@ scf governor status     # uninstall removes it and what it set
 ```
 
 `status` says "installed" only when macOS really runs the helper. "Installed but not loaded" means
-the file is there and nothing runs: run `install` again.
+the file is there and nothing runs: run `install` again. If macOS does not answer in time, the file
+is kept and `status` says that launchd could not be asked: run `status` again, or `install`.
 
 | Helper | Runs | What it does |
 |---|---|---|
