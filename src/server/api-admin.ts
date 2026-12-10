@@ -11,7 +11,7 @@ import { hasAdmin } from "../auth/users.js";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { KeyError } from "../credentials/keychain.js";
-import { checkSonarToken, clearSonarToken, hasSonarToken, setSonarToken, sonarTokenSetAt } from "../sonar.js";
+import { checkSonarConnection, checkSonarToken, clearSonarToken, hasSonarToken, setSonarToken, sonarTokenSetAt } from "../sonar.js";
 import { CONFIG_PATH, ConfigSchema, sonarUrl, STALE_CONFIG, configVersion, editConfigText, parseConfigText, readConfigText, resetConfigText, type Config } from "../config.js";
 import { spentToday } from "../engine/state.js";
 import { cleanRuns } from "../clean.js";
@@ -375,6 +375,11 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
     } catch (e) {
       throw sonarFailure(ctx, e, "the token was not removed; see the server log");
     }
+  }
+  if (seg[0] === "admin" && seg[1] === "sonar" && seg[2] === "check" && seg.length === 3 && method === "POST") {
+    const url = sonarUrl(ctx.config());
+    if (!url) throw new HttpError(400, "set the SonarQube server address in Settings first");
+    return send(res, 200, await checkSonarConnection(url, ctx.diagLog)), true;
   }
   if (seg[0] === "admin" && seg[1] === "install" && seg.length <= 3) {
     return installRoute(ctx, req, res, process.env.FACTORY_HOME ?? factoryHome(), seg[2], method, user);

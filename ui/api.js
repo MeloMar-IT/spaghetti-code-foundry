@@ -202,6 +202,7 @@ export const api = {
   sonar: () => req("GET", "/api/admin/sonar"),
   setSonarToken: (token) => req("PUT", "/api/admin/sonar/token", { token }),
   clearSonarToken: () => req("DELETE", "/api/admin/sonar/token"),
+  checkSonar: () => req("POST", "/api/admin/sonar/check"),
   confirmImport: (override = false) => req("POST", "/api/admin/data/import-confirm", override ? { override } : undefined),
   dataSelection: () => req("GET", "/api/admin/data/selection"),
   saveDataSelection: (selection) => req("PUT", "/api/admin/data/selection", { selection }),

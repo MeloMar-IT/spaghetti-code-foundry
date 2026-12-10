@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { neverGranted } from "../src/server/permissions.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
 import { startTestServer } from "./helpers/port.js";
+import { startFakeSonar } from "./helpers/fake-sonar.js";
 import { signInAs, type TestSession } from "./helpers/session.js";
 
 let base: string;
@@ -91,12 +92,32 @@ describe("the SonarQube token routes", () => {
     expect((await call(ann, "GET", "/api/admin/sonar")).json().tokenSet).toBe(false);
   });
 
+  it("checks the connection with the saved address and the stored token", async () => {
+    const none = await call(ann, "POST", "/api/admin/sonar/check");
+    expect(none.status).toBe(400);
+    expect(none.json().error).toBe("set the SonarQube server address in Settings first");
+    await call(ann, "PUT", "/api/admin/sonar/token", { token });
+    const fake = await startFakeSonar();
+    try {
+      const cfg = (await call(ann, "GET", "/api/config")).json() as { sonar: Record<string, unknown> };
+      const put = await call(ann, "PUT", "/api/config", { ...cfg, sonar: { ...cfg.sonar, url: fake.base } });
+      expect(put.status).toBe(200);
+      const r = await call(ann, "POST", "/api/admin/sonar/check");
+      expect(r.status).toBe(200);
+      expect(r.json().state).toBe("reachable");
+      expect(fake.headers["/api/users/current"]?.authorization).toBe(`Basic ${Buffer.from(`${token}:`).toString("base64")}`);
+    } finally {
+      await fake.close();
+    }
+  });
+
   it("is for admins only and can never be granted", async () => {
-    for (const [method, path, body] of [["GET", "/api/admin/sonar"], ["PUT", "/api/admin/sonar/token", { token }], ["DELETE", "/api/admin/sonar/token"]] as const) {
+    for (const [method, path, body] of [["GET", "/api/admin/sonar"], ["PUT", "/api/admin/sonar/token", { token }], ["DELETE", "/api/admin/sonar/token"], ["POST", "/api/admin/sonar/check"]] as const) {
       expect((await call(bob, method, path, body)).status).toBe(403);
     }
     expect(neverGranted("admin/sonar")).toBe(true);
     expect(neverGranted("admin/sonar/token")).toBe(true);
+    expect(neverGranted("admin/sonar/check")).toBe(true);
   });
 
   it("leaves the token in no answer, file or log", async () => {
