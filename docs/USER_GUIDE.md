@@ -286,6 +286,10 @@ The same check runs in a terminal: `scf doctor --simple` prints the items with t
 versions, and `--json` prints the report. `--need node` adds Node.js. The command exits with 0 only when everything
 needed is ready, so it can be used in a script. It does not need the data folder to be set up.
 
+The first lines of `scf doctor` name this computer's setup (macOS, Linux, Windows or other) and list each part of the
+Foundry as available, partly available (for example no desktop notices outside macOS) or not available here, with a
+short reason. `--json` has the same list as `parts`. These lines do not change whether the check passes.
+
 **Clean up the credential key items (`scf doctor keychain`).** This command checks the macOS Keychain items of the
 credential key (service `claude-factory-credential-key`) against the data folder's `credentials.json`. It prints the
 data folder, whether `credentials.json` was found, the number of key items, how many are in use (the current key and
@@ -5636,6 +5640,9 @@ also after a restart of your Mac:
 ```bash
 scf service install     # uninstall | status
 ```
+
+On Linux and Windows the Foundry has no service command: `scf service install` says so. Run `scf serve` under
+your own service manager (for example systemd on Linux) instead.
 
 If you installed the service before, run `scf service install` once. It replaces the old
 `com.claude-factory.server` agent with `com.spaghetti-code-foundry.server`, and puts the old one

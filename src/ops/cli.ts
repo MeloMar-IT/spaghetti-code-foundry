@@ -8,6 +8,7 @@ import { listAllRunIds, listRunIds, loadRun, pidAlive, runsArchiveDir, type RunS
 import { digestRepairLines, repairsSince } from "../monitor/repair-log.js";
 import { sendDesktop } from "../notify.js";
 import { storeFor } from "../stories/store.js";
+import { hasPart, setupName, setupOf } from "../platform/setup.js";
 import { macHost, type ServiceHost } from "../service.js";
 import { blockageReport, blockers, dependencyWaits, fileWaits, watcherRepos } from "./blockage.js";
 import { governorBusyApps } from "./busy.js";
@@ -337,6 +338,10 @@ export function limitsSet(rest: string[], out: Out, now = new Date()) {
   out(`${family}: ${p}% used now; the week resets ${new Date(at).toISOString().slice(0, 16).replace("T", " ")} UTC`);
 }
 
+/** One line for a helper's uninstall or status on a setup without schedules (#1232). */
+const unavailableLine = (name: string, platform: NodeJS.Platform): string =>
+  `schedules are not available on ${setupName(setupOf(platform))}: run \`scf ${name} run\` from cron`;
+
 /**
  * `scf governor|flaky|limits|blockage|digest …`. Each reads the data folder and writes in its own folder. Outside it:
  * the two that limit runs write their cap in governor/caps/, and the governor writes test-slots/cap.
@@ -411,6 +416,10 @@ export async function opsCommand(name: string, positionals: string[], cliPath: s
       out(installJob(job, cliPath, host));
       return 0;
     case "uninstall":
+      if (!hasPart((host ?? macHost()).platform, "schedules")) {
+        out(unavailableLine(name, (host ?? macHost()).platform));
+        return 0;
+      }
       // stop the helper first: a check that still runs could write its cap again after it was cleared
       out(uninstallJob(name, host));
       if (name === "governor") clearGovernor(dir, join(dataDir(), "test-slots"), capsPath(dataDir()));
@@ -422,8 +431,11 @@ export async function opsCommand(name: string, positionals: string[], cliPath: s
       out("the governor's limits are taken away");
       return 0;
     case "status": {
-      const state = jobState(name, host);
-      out(state === "loaded" ? `${name} is installed` : state === "not loaded" ? `${name} is installed but not loaded: nothing runs (scf ${name} install)` : `${name} is not installed (scf ${name} install)`);
+      const platform = (host ?? macHost()).platform;
+      if (hasPart(platform, "schedules")) {
+        const state = jobState(name, host);
+        out(state === "loaded" ? `${name} is installed` : state === "not loaded" ? `${name} is installed but not loaded: nothing runs (scf ${name} install)` : `${name} is not installed (scf ${name} install)`);
+      } else out(unavailableLine(name, platform));
       if (name === "governor" || name === "limits") {
         const caps = Object.entries(loadCaps(capsPath(dataDir()))).filter(([, c]) => Date.parse(c.until) > Date.now());
         out(caps.length ? caps.map(([who, c]) => `cap by ${who}: ${atOnce(c.runs)} (${c.why})`).join("\n") : "no cap on runs at once");

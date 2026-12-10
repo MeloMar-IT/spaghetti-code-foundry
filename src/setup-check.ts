@@ -3,6 +3,7 @@ import { IMAGE_TOOLS, installedImageTools } from "./agents/command-allow.js";
 import { resolveClaudeBinAsync } from "./steps/claude.js";
 import { resolveCodexBin } from "./steps/codex.js";
 import { compareCodeUnits } from "./code-unit-order.js";
+import { setupName, setupOf, setupParts, type PartSupport, type SetupId } from "./platform/setup.js";
 
 // The setup check: is what the Foundry needs on this computer, in plain words. The API, `scf doctor` and the page all show this report.
 // It only runs fixed programs with fixed arguments (--version, --help, auth status, login status). It never reads a secret.
@@ -24,7 +25,7 @@ export interface SetupItem {
 }
 
 export interface SetupReport {
-  platform: "macos" | "linux" | "windows" | "other";
+  platform: SetupId;
   items: SetupItem[];
   /** Every needed item is ok. */
   ready: boolean;
@@ -35,6 +36,8 @@ export interface SetupReport {
   checkedAt: string;
   /** The image tools agent steps may use (allow_commands: images). Missing ones never make the check fail. */
   imageTools?: { name: string; installed: boolean }[];
+  /** What each part of the Foundry can do on this setup (#1232). Never changes `ready`. */
+  parts?: PartSupport[];
 }
 
 export interface ProbeResult {
@@ -142,7 +145,6 @@ export function parseNeeds(v: string | string[] | undefined): ExtraTool[] {
   return out;
 }
 
-const platformOf = (p: NodeJS.Platform): SetupReport["platform"] => (p === "darwin" ? "macos" : p === "linux" ? "linux" : p === "win32" ? "windows" : "other");
 
 /** A program name for a terminal: quoted with single quotes when it has characters a shell would read. */
 const shellWord = (s: string) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`);
@@ -157,7 +159,7 @@ function presence(r: ProbeResult): "ok" | "missing" | "unknown" {
 
 export async function setupCheck(o: SetupCheckOptions = {}): Promise<SetupReport> {
   const probe = o.probe ?? createProbe();
-  const platform = platformOf(o.platform ?? process.platform);
+  const platform = setupOf(o.platform ?? process.platform);
   const claudeBin =
     o.claudeBin ??
     (await resolveClaudeBinAsync(async () => {
@@ -258,6 +260,7 @@ export async function setupCheck(o: SetupCheckOptions = {}): Promise<SetupReport
     unchecked: needed.filter((i) => i.state === "unknown").length,
     checkedAt: (o.now ?? new Date()).toISOString(),
     imageTools: imageToolReport(platform, o.path ?? process.env.PATH),
+    parts: setupParts(platform),
   };
 }
 
@@ -283,6 +286,14 @@ export function summaryLine(r: SetupReport): string {
 
 export function setupText(r: SetupReport, o: { simple: boolean }): string {
   const lines: string[] = [];
+  if (r.parts) {
+    const where = setupName(r.platform);
+    lines.push(`This computer: ${where}`);
+    for (const p of r.parts) {
+      lines.push(p.level === "full" ? `✔ ${p.name}: ${p.how}` : p.level === "partial" ? `✔ ${p.name} (partly): ${p.how}` : `✘ ${p.name}: not on ${where}: ${p.how}`);
+    }
+    lines.push("");
+  }
   for (const i of r.items) {
     const mark = i.state === "ok" ? "✔" : i.state === "unknown" ? "?" : "✘";
     const tag = !i.needed && i.state !== "ok" ? " (optional)" : "";

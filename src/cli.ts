@@ -34,7 +34,7 @@ import { cleanRuns } from "./clean.js";
 import { controlsReportText, runEval, runSafetyEvals } from "./evals.js";
 import { Scheduler } from "./queue/scheduler.js";
 import { DEFAULT_FLOWS, Watcher } from "./queue/watcher.js";
-import { installService, serviceStatus, uninstallService } from "./service.js";
+import { currentPlatform } from "./platform/index.js";
 import { fileURLToPath } from "node:url";
 import { dirname } from "node:path";
 import { buildStamp, restartForNewSupervisor, restartOnNewBuild, supervisorCode, supervisorFromEnv, supervisorView } from "./supervise.js";
@@ -887,9 +887,9 @@ async function main(argv: string[]): Promise<number> {
       const sub = arg ?? "status";
       if (sub === "install") {
         const port = Number(values.port ?? 4777);
-        process.stdout.write(installService({ cliPath: fileURLToPath(import.meta.url), port, repo }) + "\n");
-      } else if (sub === "uninstall") process.stdout.write(uninstallService() + "\n");
-      else if (sub === "status") process.stdout.write(serviceStatus() + "\n");
+        process.stdout.write(currentPlatform().services.install({ cliPath: fileURLToPath(import.meta.url), port, repo }) + "\n");
+      } else if (sub === "uninstall") process.stdout.write(currentPlatform().services.uninstall() + "\n");
+      else if (sub === "status") process.stdout.write(currentPlatform().services.status() + "\n");
       else throw new Error("usage: scf service install|uninstall|status");
       return 0;
     }

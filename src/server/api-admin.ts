@@ -3,6 +3,7 @@ import { auditActions, prepareAuditLocked, type PreparedAudit } from "../auth/au
 import { changeDetail, configChanges, type SettingChange } from "../auth/audit-changes.js";
 import { StoreError, withAuthLock } from "../auth/store.js";
 import { basename } from "node:path";
+import { partLevel } from "../platform/setup.js";
 import { emptyRegistry, pluginsView, readFilePlugins } from "../plugins/load.js";
 import { pluginSettingsProblem, settingSections, uiView } from "../plugins/ui.js";
 import { configIssues, configView, storedConfigProblem, withStoredPlugins, withStoredServices, withStoredWebhook } from "./config-view.js";
@@ -115,7 +116,7 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
       costLimits: config.cost_limits,
       redesign: config.ui.redesign,
       listening: ctx.listen,
-      clickThrough: process.platform === "darwin" ? clickThrough() : undefined,
+      clickThrough: partLevel(process.platform, "notifications") === "full" ? clickThrough() : undefined,
     }), true;
   }
 

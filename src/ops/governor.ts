@@ -300,16 +300,21 @@ export function decide(prev: GovernorState, s: Sample, configured: number, now: 
 /** Is the machine calm by its load: the 1- and 5-minute load per core both at or below `low`. */
 export const calmLoad = (l: Pick<Sample, "load1" | "load5">, set: Settings = DEFAULTS): boolean => l.load1 <= set.low && l.load5 <= set.low;
 
-export function sample(): Sample {
+/**
+ * The portable part is the load per core and the CPU times. Memory pressure, swap and thermal state come from macOS
+ * tools; `macProbes: false` skips them (pressure stays 1, no swap, no throttle) where the setup has none.
+ */
+export function sample(o: { macProbes?: boolean } = {}): Sample {
   const cores = availableParallelism();
   const load = loadPerCore();
+  const cpu = cpuTimes(cpus());
+  if (o.macProbes === false) return { ...load, pressure: 1, cores, ...(cpu ? { cpu } : {}) };
   let pressure = 1;
   try {
     pressure = Number(execFileSync("/usr/sbin/sysctl", ["-n", "kern.memorystatus_vm_pressure_level"], { encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "ignore"] }).trim()) || 1;
   } catch {
     // not macOS
   }
-  const cpu = cpuTimes(cpus());
   const run = (cmd: string, args: string[]) => execFileSync(cmd, args, { encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "ignore"] });
   let swapMb: number | undefined;
   try {

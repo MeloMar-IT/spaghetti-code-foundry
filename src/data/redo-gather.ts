@@ -4,6 +4,7 @@
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
+import { partLevel } from "../platform/setup.js";
 import { OLD_SERVICE_LABEL } from "../service.js";
 import { labelOf } from "../ops/schedule.js";
 import { agentName, cliSignedIn, credentialKeyId, findTool, hasStoredAiToken, signedIn, type Machine } from "./machine.js";
@@ -164,7 +165,7 @@ export async function gatherRedoList(home: string, m: Machine): Promise<RedoEntr
     if (labels.some((l) => existsSync(join(m.host.agentsDir, `${l}.plist`)))) add(id, "optional");
   }
 
-  if (uses.macosNotices && m.host.platform === "darwin") {
+  if (uses.macosNotices && partLevel(m.host.platform, "notifications") === "full") {
     add("notifications", "optional");
     const notifier = await findTool(m, "terminal-notifier");
     if (notifier.found) add("terminal-notifier", "optional", notifier.version);

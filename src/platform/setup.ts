@@ -1,0 +1,113 @@
+// The one place that knows which setup (operating system) this computer is and what the Foundry can do on it (#1232).
+// A leaf module: it imports only `node:` modules, so every feature module can ask it without an import cycle.
+
+export type SetupId = "macos" | "linux" | "windows" | "other";
+export type PartId = "secrets" | "services" | "schedules" | "watchdog" | "sandbox" | "notifications" | "load" | "setup-check";
+export type PartLevel = "full" | "partial" | "none";
+
+export const PART_IDS: readonly PartId[] = ["secrets", "services", "schedules", "watchdog", "sandbox", "notifications", "load", "setup-check"];
+
+export interface PartSupport {
+  part: PartId;
+  name: string;
+  level: PartLevel;
+  /** What it uses, or (level none) what to do instead. One line. */
+  how: string;
+}
+
+export function setupOf(p: NodeJS.Platform = process.platform): SetupId {
+  if (p === "darwin") return "macos";
+  if (p === "linux") return "linux";
+  if (p === "win32") return "windows";
+  return "other";
+}
+
+export function setupName(id: SetupId): string {
+  switch (id) {
+    case "macos":
+      return "macOS";
+    case "linux":
+      return "Linux";
+    case "windows":
+      return "Windows";
+    case "other":
+      return "this system";
+    default: {
+      const never: never = id;
+      return never;
+    }
+  }
+}
+
+const NAMES: Record<PartId, string> = {
+  secrets: "Secret store",
+  services: "Service",
+  schedules: "Schedules",
+  watchdog: "Watchdog",
+  sandbox: "Run sandbox",
+  notifications: "Notifications",
+  load: "Machine load",
+  "setup-check": "Setup check",
+};
+
+type Row = readonly [PartLevel, string];
+
+const MACOS: Record<PartId, Row> = {
+  secrets: ["full", "macOS Keychain (`security`)"],
+  services: ["full", "launchd login agent"],
+  schedules: ["full", "launchd agents for the helpers"],
+  watchdog: ["full", "restarts the server's launchd login agent"],
+  sandbox: ["full", "`sandbox-exec` holds user and team runs"],
+  notifications: ["full", "desktop notices (terminal-notifier or osascript), Slack, notify command"],
+  load: ["full", "load, CPU, memory pressure, swap and thermal state"],
+  "setup-check": ["full", "with macOS install hints"],
+};
+
+const OTHER: Record<PartId, Row> = {
+  secrets: ["none", "stored credentials need the macOS Keychain; other systems are not supported yet"],
+  services: ["none", "run `scf serve` yourself and keep it running"],
+  schedules: ["none", "run `scf <helper> run` from cron"],
+  watchdog: ["none", "it can only restart a launchd login agent; restart the server with your service manager"],
+  sandbox: ["none", "user and team runs are not started; an admin can allow user runs without it in Settings"],
+  notifications: ["partial", "Slack and the notify command; no desktop notices"],
+  load: ["partial", "load and CPU only; no memory pressure, swap or thermal state"],
+  "setup-check": ["full", "with install links"],
+};
+
+const LINUX: Record<PartId, Row> = {
+  ...OTHER,
+  services: ["none", "run `scf serve` under systemd"],
+  "setup-check": ["full", "with Linux install hints"],
+};
+
+export function partSupport(id: SetupId, part: PartId): PartSupport {
+  const table = id === "macos" ? MACOS : id === "linux" ? LINUX : OTHER;
+  const [level, how] = table[part];
+  return { part, name: NAMES[part], level, how };
+}
+
+export function setupParts(id: SetupId): PartSupport[] {
+  return PART_IDS.map((p) => partSupport(id, p));
+}
+
+export const partLevel = (p: NodeJS.Platform, part: PartId): PartLevel => partSupport(setupOf(p), part).level;
+
+export const hasPart = (p: NodeJS.Platform, part: PartId): boolean => partLevel(p, part) !== "none";
+
+/** A part this setup does not have. */
+export class PartUnavailableError extends Error {
+  readonly code = "part-unavailable";
+  constructor(
+    readonly setup: SetupId,
+    readonly part: PartId,
+    message?: string,
+  ) {
+    super(message ?? `${NAMES[part]} is not available on ${setupName(setup)}: ${partSupport(setup, part).how}`);
+    this.name = "PartUnavailableError";
+  }
+}
+
+/** Throws a PartUnavailableError when the setup of `p` does not have the part. */
+export function requirePart(p: NodeJS.Platform, part: PartId, message?: string): void {
+  if (!hasPart(p, part)) throw new PartUnavailableError(setupOf(p), part, message);
+}

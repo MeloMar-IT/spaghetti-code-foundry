@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { readHeartbeat, type Heartbeat } from "../heartbeat.js";
 import { recordRepair, wedgedServerRestart } from "../monitor/repair-log.js";
 import { announceRestart, readGuard, withdrawRestart, writeAtomic, type Guard } from "../restart-gate.js";
+import { hasPart, partSupport, setupName, setupOf } from "../platform/setup.js";
 import { SERVICE_LABEL, type ServiceHost } from "../service.js";
 import { pidAlive, withStoryLockSync } from "../stories/story-lock.js";
 
@@ -69,13 +70,14 @@ function blockers(hb: Heartbeat, guard: Guard | undefined): { key: string; text:
   return out;
 }
 
-export function decideWatchdog(o: { hb: Heartbeat | undefined; state: WatchdogState; guard: Guard | undefined; isServerAgent: boolean; now: Date; settings: WatchdogSettings }): Decision {
+export function decideWatchdog(o: { hb: Heartbeat | undefined; state: WatchdogState; guard: Guard | undefined; isServerAgent: boolean; now: Date; settings: WatchdogSettings; cannotRestart?: string }): Decision {
   const none = (why: string): Decision => ({ action: "none", why, keys: [] });
   const { hb, now } = o;
   if (!hb) return none("there is no usable heartbeat: nothing to do");
   if (hb.draining) return none("the server waits to restart or starts nothing new: nothing to do");
   const stalled = stalledReason(hb, now, o.state.wokeAt, o.settings);
   if (!stalled) return none("no restart needed: the queue and watchers are fine");
+  if (o.cannotRestart) return none(`${stalled}, but ${o.cannotRestart}: nothing to do`);
   if (!o.isServerAgent) return none(`${stalled}, but the process of the heartbeat is not the server's login agent: nothing to do`);
   const held = blockers(hb, o.guard);
   if (held.length) {
@@ -99,6 +101,11 @@ export function agentPid(host: ServiceHost): number | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** Restart the server's login agent (`kickstart -k`). Throws when launchctl fails. */
+export function restartAgent(host: ServiceHost): void {
+  host.launchctl(["kickstart", "-k", `${host.domain}/${SERVICE_LABEL}`]);
 }
 
 /** The live parent of a process; undefined when it cannot be told. */
@@ -208,7 +215,9 @@ function check(o: WatchdogOptions, clock: () => Date, held: () => boolean): Watc
   const stalled = !!hb && !hb.draining && !!stalledReason(hb, now, state.wokeAt, o.settings);
   // launchd and ps are asked only when it matters
   const ours = stalled && isServerAgent(hb!, agentPid(o.host), o.parentOf ?? parentOf);
-  const decide = () => decideWatchdog({ hb, state, guard: readGuard(o.dataDir), isServerAgent: ours, now, settings: o.settings });
+  const setup = setupOf(o.host.platform);
+  const cannotRestart = hasPart(o.host.platform, "watchdog") ? undefined : `this setup (${setupName(setup)}) has no watchdog: ${partSupport(setup, "watchdog").how}`;
+  const decide = () => decideWatchdog({ hb, state, guard: readGuard(o.dataDir), isServerAgent: ours, now, settings: o.settings, cannotRestart });
 
   let decision = decide();
   let restarted: string | undefined;
@@ -242,7 +251,7 @@ function check(o: WatchdogOptions, clock: () => Date, held: () => boolean): Watc
     }
     if (decision.action === "restart") {
       try {
-        o.host.launchctl(["kickstart", "-k", `${o.host.domain}/${SERVICE_LABEL}`]);
+        restartAgent(o.host);
         // the announcement stays until it expires: the old server may still be shutting down
         restarted = `restarted the server: ${stall}`;
       } catch (e) {
