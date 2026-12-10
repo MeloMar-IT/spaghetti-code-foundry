@@ -2,11 +2,14 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ciReds, planCi, writeCi, type CiRun } from "../src/ci-watch.js";
+import { planCi, writeCi, type CiRun } from "../src/ci-watch.js";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
-import { readFindings } from "../src/monitor/findings.js";
+import { readFindings, saveFindings } from "../src/monitor/findings.js";
+import { checkFixes } from "../src/monitor/fix.js";
+import { mergeKeepingUnknown } from "../src/monitor/branch-red.js";
+import { redBranchSources } from "../src/monitor/incident-check.js";
 import { Monitor } from "../src/monitor/monitor.js";
-import { liveReds, writeRed, type RedState } from "../src/red-base.js";
+import { writeRed, type RedState } from "../src/red-base.js";
 
 // The real chain of the branch-red detector: state files written by the real writers -> the real readers (as the watchers
 // wire them) -> the registered detectors (no override) -> the findings file. Only the clock and the scheduler are fakes.
@@ -28,7 +31,7 @@ const monitor = (): Monitor => {
   const scheduler = { briefs: () => [], get: () => undefined, queue: () => ({ active: [], pending: [] }) } as unknown as ConstructorParameters<typeof Monitor>[1]["scheduler"];
   return new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "5m" }), {
     scheduler, watchers: () => [], thresholds: () => ConfigSchema.parse({}).monitor, log: (l) => logs.push(l), file: file("findings.json"), now: () => clock,
-    incidents: { file: file("incidents.json"), baseReds: () => liveReds(file("red-base.json")), ciReds: () => ciReds(file("ci-watch.json")) },
+    incidents: { file: file("incidents.json"), ...redBranchSources(file("runs"), () => new Set(["acme/app"])) },
   });
 };
 const mine = () => readFindings(file("findings.json")).findings.filter((f) => f.detector === "branch-red");
@@ -136,6 +139,44 @@ describe("branch-red, from the state files to the saved finding", () => {
     expect(m.status.lastError).toBeUndefined();
     expect(open()[FP]).toMatchObject({ gone: false, count: 1, lastSeen: at(45 * MIN) });
     expect(open()["branch-red|acme/app|main"]).toMatchObject({ gone: true });
+  });
+
+  it("a stale or failed CI read, and a damaged entry, do not end a finding", async () => {
+    const ciRun: CiRun = { id: 1, workflow: 9, name: "CI", path: "", event: "push", conclusion: "failure", at: at(0) };
+    const reads = (r: CiRun[]) => new Map([["develop", r], ["main", []]]);
+    const plan = planCi(undefined, { repo: "acme/app", main: "main", develop: "develop", reads: reads([ciRun]), now: at(0) }).next;
+    writeCi(file("ci-watch.json"), "acme/app", plan);
+    const m = monitor();
+    await m.tick(true);
+    expect(mine()).toMatchObject([{ fingerprint: FP, gone: false }]);
+
+    // The state says green, but it was last read long ago; then the newest read failed.
+    const green = planCi(plan, { repo: "acme/app", main: "main", develop: "develop", reads: reads([{ ...ciRun, id: 2, conclusion: "success", at: at(HOUR) }]), now: at(HOUR) }).next;
+    for (const state of [green, { ...green, readAt: at(30 * HOUR), error: "GitHub CI could not be read: x" }, { ...green, readAt: at(30 * HOUR), workflows: { "9": null as never } }]) {
+      writeCi(file("ci-watch.json"), "acme/app", state);
+      clock = new Date(T0.getTime() + 30 * HOUR);
+      await m.tick(true);
+      expect(mine()).toMatchObject([{ fingerprint: FP, gone: false, count: 1 }]);
+    }
+
+    writeCi(file("ci-watch.json"), "acme/app", { ...green, readAt: at(30 * HOUR) });
+    await m.tick(true);
+    expect(mine()).toMatchObject([{ gone: true }]);
+  });
+
+  it("a gone finding with a story gets no time without the problem while its source cannot be read", async () => {
+    writeRed(file("red-base.json"), "acme/app", "develop", red());
+    const m = monitor();
+    await m.tick(true);
+    const story = { repo: "acme/app", issue: 1, url: "https://example.invalid/1", at: at(45 * MIN), seen: 0, closedAt: at(HOUR), clockAt: at(HOUR), clockWhy: "restart" as const, workedMs: 23 * HOUR };
+    saveFindings(readFindings(file("findings.json")).findings.map((f) => ({ ...f, gone: true, report: story })), file("findings.json"));
+    writeFileSync(file("red-base.json"), "{broken");
+    const sources = redBranchSources(file("runs"), () => new Set(["acme/app"]));
+    const merged = mergeKeepingUnknown(readFindings(file("findings.json")).findings, [], { ciReds: [], unsure: (...a) => sources.redUnsure!(...a, clock) }, clock);
+    const later = new Date(T0.getTime() + 30 * HOUR);
+    const opts = { target: "acme/app", now: later, waitDays: 7, worked: 2 * HOUR };
+    expect(checkFixes(merged.findings, { ...opts, unknown: merged.unknown }).events).toEqual([]);
+    expect(checkFixes(merged.findings, opts).events).toMatchObject([{ event: "fixed" }]);
   });
 
   it("finds a develop branch red in GitHub CI, and an unreadable source does not hide the readable one", async () => {

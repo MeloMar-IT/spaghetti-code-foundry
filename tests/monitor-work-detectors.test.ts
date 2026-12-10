@@ -19,6 +19,7 @@ import { Scheduler } from "../src/queue/scheduler.js";
 import { labelFor, lockedLabelFix } from "../src/queue/status-labels.js";
 import { labelLies, labelNames, toHold, Watcher } from "../src/queue/watcher.js";
 import { nextStep } from "../src/next-step.js";
+import { RESTART_INTERRUPTED } from "../src/engine/running.js";
 import { fakeGithub } from "./helpers/fake-github.js";
 
 const NOW = new Date("2026-10-01T12:00:00Z");
@@ -179,7 +180,8 @@ describe("label and run disagree", () => {
       ["working with an overruled run", L.working, undefined, r("stopped", "overruled"), "stopped"],
       ["queued with an interrupted run", L.queued, undefined, r("failed", "interrupted — resume it"), undefined],
       ["queued with a run paused by a limit", L.queued, undefined, r("stopped", "usage limit reached"), undefined],
-      ["queued with a cancelled run", L.queued, undefined, r("cancelled"), undefined],
+      ["queued with a run stopped for a restart", L.queued, undefined, r("cancelled", RESTART_INTERRUPTED), undefined],
+      ["queued with a run cancelled by a person", L.queued, undefined, r("cancelled", "cancelled by user"), "cancelled"],
       ["queued with an overruled run", L.queued, undefined, r("stopped", "overruled"), undefined],
       ["needs-info with an overruled run", L.needsInfo, undefined, r("stopped", "overruled"), "stopped"],
       ["failed with a failed run", L.failed, undefined, r("failed"), undefined],
@@ -259,8 +261,10 @@ describe("label and run disagree", () => {
       ["failed + succeeded", L.failed, r("succeeded"), L.done],
       ["queued + failed", L.queued, r("failed"), L.failed],
       ["working + interrupted", L.working, r("failed", "interrupted — resume it"), undefined],
-      ["working + cancelled", L.working, r("cancelled"), undefined],
-      ["queued + cancelled", L.queued, r("cancelled"), undefined],
+      ["working + cancelled for a restart", L.working, r("cancelled", RESTART_INTERRUPTED), undefined],
+      ["queued + cancelled for a restart", L.queued, r("cancelled", RESTART_INTERRUPTED), undefined],
+      ["working + cancelled by a person", L.working, r("cancelled", "cancelled by user"), L.failed],
+      ["queued + cancelled by a person", L.queued, r("cancelled", "cancelled by user"), L.failed],
       ["working + asking", L.working, r("stopped", "stopped at step ask"), undefined],
       ["working + usage limit", L.working, r("stopped", "usage limit reached"), undefined],
       ["waiting + waiting", L.waiting, r("waiting"), undefined],
@@ -873,6 +877,15 @@ describe("a chain that can never start", () => {
     });
   });
 
+  it("records the dead end as checked data: the issue, the reason and at most 5 chains", () => {
+    const first = go(L([issue(120, [118]), issue(118, [7]), bare(7)]))[0]!;
+    expect(first.evidence.deadEnd).toEqual({ issue: 7, reason: "no-label", chains: [[118, 7], [120, 118, 7]] });
+    const many = go(L([...[1, 2, 3, 4, 5, 6, 8].map((n) => issue(n, [7])), bare(7)]))[0]!;
+    expect(many.evidence.deadEnd!.chains).toHaveLength(5);
+    expect(go(L([issue(1, [7]), bare(7, { state: "closed", stateReason: "not_planned" })]))[0]!.evidence.deadEnd!.reason).toBe("not-planned");
+    expect(go(L([issue(1, [7]), issue(7)], { parked: [7] }))[0]!.evidence.deadEnd!.reason).toBe("parked");
+  });
+
   it("reports a blocker closed as not planned, and a parked one", () => {
     expect(go(L([issue(1, [7]), bare(7, { state: "closed", stateReason: "not_planned" })]))[0]!.summary).toBe("1 story waits for #7, which was closed as not planned.");
     expect(go(L([issue(1, [7]), issue(7)], { parked: [7] }))[0]!.summary).toBe("1 story waits for #7, which is parked.");
@@ -1035,8 +1048,8 @@ describe("repair classes", () => {
 describe("descriptions", () => {
   it("every detector has a unique name and a description of two sentences, at most 240 characters", () => {
     const info = detectorInfo();
-    expect(info).toHaveLength(35); // with the 5 SLO detectors, monitor-blind, the 2 about the own tests, ci-main-red, bot-prs and branch-red
-    expect(new Set(info.map((d) => d.name)).size).toBe(35);
+    expect(info).toHaveLength(36); // with the 5 SLO detectors, monitor-blind, the 2 about the own tests, ci-main-red, bot-prs, branch-red and disk-low
+    expect(new Set(info.map((d) => d.name)).size).toBe(36);
     expect(info.find((d) => d.name === "monitor-blind")!.repair).toBe("auto");
     expect(info.map((d) => d.name)).toContain("skill-source-check");
     expect(info.map((d) => d.name)).toContain("detector-failed");

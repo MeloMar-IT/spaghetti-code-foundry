@@ -1,11 +1,12 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { isRefinementRun } from "../auth/run-owner.js";
+import type { DiskInput } from "../disk.js";
 import type { MonitorConfig, WatcherConfig } from "../config.js";
 import { pidAlive, runFile, type RunBrief, type RunSummary } from "../engine/state.js";
 import { errorLine, GITHUB_LIMIT_RE } from "../errors.js";
 import { buildHistory, type DurationHistory } from "../estimate.js";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../flow/load.js";
 import type { RateReading } from "../github.js";
 import { parseInterval, type TrackedIssue, type WatcherStatus } from "../queue/watcher.js";
 import type { Scheduler } from "../queue/scheduler.js";
@@ -13,7 +14,7 @@ import { markAutoDemotions, runAutoDemotions } from "../governance/auto-demote.j
 import { appendLiveLog } from "../engine/state.js";
 import { allLockRoots } from "../engine/running.js";
 import { detectAll, repairBlind } from "./blind.js";
-import { mergeKeepingUnknown, redReader } from "./branch-red.js";
+import { mergeKeepingUnknown, redReader, type RedUnsure } from "./branch-red.js";
 import { checkIncidents, type IncidentSources } from "./incident-check.js";
 import { checkPostmortems } from "./postmortem-check.js";
 import { ownerRepo, type ActiveRun, type AreaLock, type DetectorLike, type DetectorInput, type LogLine, type WaitingUnlisted } from "./detectors.js";
@@ -71,6 +72,8 @@ export interface MonitorDeps {
   /** The saved memory growth, and marking it as taken over by the bug stories. */
   memory?: () => MemoryRecord | undefined;
   memoryHanded?: (at: string, now: Date) => void;
+  /** The free space of the data folder's disk; with sizes while it is under `percent` (see diskWatch in disk.ts). Without it, no disk is judged. */
+  disk?: (percent: number) => Promise<DiskInput | undefined>;
   /** The times of the Foundry's own test runs and its load-sensitive tests (default: read from the data folder). */
   selfTests?: () => SelfTests;
   /** The guard rails: without it there is no circuit breaker and no counting of failed fixes. `beforeOpen` is for tests. */
@@ -140,7 +143,7 @@ export function memoryTakenOver(f: Pick<Finding, "due" | "needsYou" | "report">,
 }
 
 /** Where the lock tool keeps its locks (a folder per repository). */
-export const areaLockDir = (): string => process.env.SCF_LOCK_DIR || process.env.FACTORY_LOCK_DIR || join(process.env.FACTORY_HOME ?? FACTORY_HOME, "locks");
+export const areaLockDir = (): string => process.env.SCF_LOCK_DIR || process.env.FACTORY_LOCK_DIR || join(process.env.FACTORY_HOME ?? factoryHome(), "locks");
 
 export interface LockFile { key: string; repo: string; runId: string; runDir: string; areas: string[]; at: string }
 
@@ -365,6 +368,7 @@ export class Monitor {
     );
     const sloIn = await this.slo.build(seen.runs, new Map(briefs.map((b) => [b.runDir, b.updatedAt])), start, config);
     const memory = (this.d.memory ?? loadMemoryRecord)();
+    const disk = await this.d.disk?.(config.disk_low.percent).catch(() => undefined);
     const update = (this.d.selfUpdate ?? loadUpdateState)();
     // The occurrences the repair state could not take are counted now, from the log; then the state is read.
     reconcileRepairs(repairStateFile(), repairsSince(start.getTime() - REPAIR_WINDOW_MS));
@@ -376,7 +380,7 @@ export class Monitor {
       queue: noStories(queue), liveQueue: queue, monitorId: this.cfg.id,
       ...(this.wokeAt ? { wokeAt: this.wokeAt } : {}),
       active: seen.active, areaLocks: this.areaLocks(start, activeIds, seen.locks), unlisted: this.waitingUnlisted(start, briefs, seen.watchers, stories), issueLists: this.issueLists(briefs, seen.watchers, stories), lastStart: this.d.scheduler.lastStart?.(), restart: this.d.restart?.(), history,
-      update, memory, repairs: readRepairSubjects(), measures: sloIn.measures, evidence: sloIn.evidence, testTimes, selfTests: (this.d.selfTests ?? loadSelfTests)(),
+      update, memory, disk, repairs: readRepairSubjects(), measures: sloIn.measures, evidence: sloIn.evidence, testTimes, selfTests: (this.d.selfTests ?? loadSelfTests)(),
       testRuns: testRunsOf(briefs.filter((b) => !isStoryRun(b, stories))),
       ciWatch: this.d.ciWatch?.(),
       baseReds: this.readReds("red base branch state", this.d.incidents?.baseReds), ciReds: this.readReds("GitHub CI state", this.d.incidents?.ciReds),
@@ -397,7 +401,9 @@ export class Monitor {
       ...repairedSubjects(repairs).map((s) => `${REPAIR_FAILED}|${s}`),
       ...(this.d.botPrsResolved?.() ?? []),
     ]);
-    const merged = mergeKeepingUnknown(stored.findings, found, input, start, resolved);
+    const unsure = this.d.incidents?.redUnsure;
+    const reds = { baseReds: input.baseReds, ciReds: input.ciReds, ...(unsure ? { unsure: (...a: Parameters<RedUnsure>) => unsure(...a, start) } : {}) };
+    const merged = mergeKeepingUnknown(stored.findings, found, reds, start, resolved);
     let findings = merged.findings;
     // Only findings that appear now can lower a level; a broken file makes every finding look new, so nothing is marked then.
     const autoDemote = this.autoDemoteOn();

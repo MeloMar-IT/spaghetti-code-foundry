@@ -4,7 +4,7 @@ import { redactText } from "../credentials/redact.js";
 import { cleanLine } from "../errors.js";
 import { safeSentence } from "../failure.js";
 import type { LiveRed } from "../red-base.js";
-import { iso, uniq, type Detector } from "./detectors.js";
+import { iso, uniq, type Detector, type DetectorInput } from "./detectors.js";
 import { mergeFindings, type Finding, type FindingInput, type Merged } from "./findings.js";
 
 /** How long a branch is red before the finding: half of RED_FOR_MS (1 hour) in incidents.ts, after which the red-branch incident is made. */
@@ -21,8 +21,10 @@ export function knownReds<T>(read?: () => T[] | undefined): T[] | undefined {
 
 const CI_LINE = "GitHub CI workflow ";
 const BASE_LINE = "the Foundry's baseline tests fail";
-type Sources = { baseReds?: unknown; ciReds?: unknown };
 type Kind = "base" | "ci";
+/** Is this source of this branch not recently confirmed (an old or unusable state)? Then its silence says nothing. */
+export type RedUnsure = (source: Kind, repo: string, branch: string) => boolean;
+type Sources = Pick<DetectorInput, "baseReds" | "ciReds"> & { unsure?: RedUnsure };
 const KINDS: readonly Kind[] = ["base", "ci"];
 
 /**
@@ -40,49 +42,54 @@ function sourcesOf(f: Finding): Set<Kind> {
   return new Set(byLine.length ? byLine : KINDS);
 }
 
-/** The kinds of source that are not known now (the reader failed). */
-const unknownKinds = (input: Sources): Kind[] => KINDS.filter((k) => (k === "base" ? input.baseReds : input.ciReds) === undefined);
+const fingerprintOf = (repo: string, branch: string) => `branch-red|${repo.toLowerCase()}|${branch}`;
+
+/** The sources of a stored finding that cannot vouch for it now: not known (the reader failed), or unsure for its branch. */
+function doubted(f: Finding, input: Sources): Kind[] {
+  const [, repo = "", ...branch] = f.fingerprint.split("|");
+  return [...sourcesOf(f)].filter((k) => (k === "base" ? input.baseReds : input.ciReds) === undefined || input.unsure?.(k, repo, branch.join("|")) === true);
+}
+
+/** The branches a readable source still lists as red, reported or not (red too short, or left to ci-main-red). */
+const stillRed = (input: Sources): Set<string> =>
+  new Set([...(input.baseReds ?? []), ...(input.ciReds ?? [])].flatMap((r) => (r && text(r.repo) && text(r.branch) ? [fingerprintOf(r.repo, r.branch)] : [])));
 
 /**
- * The open branch-red findings that cannot be judged now: those that rest on a source that is not known (undefined).
- * The detector cannot tell a recovered branch from an unreadable file, so these are kept as they are.
- * A finding whose sources are all known is not kept, so it ends as usual.
+ * The open branch-red findings that cannot be judged now: those that rest on a doubted source.
+ * The detector cannot tell a recovered branch from an unreadable or old state, so these are kept as they are.
+ * A finding whose sources all vouch for it is not kept, so it ends as usual.
  */
 export function keepUnknownReds(stored: readonly Finding[], input: Sources, found: readonly FindingInput[] = []): Finding[] {
-  const unknown = unknownKinds(input);
-  if (!unknown.length) return [];
   const seen = new Set(found.map((f) => f.fingerprint));
-  return stored.filter((f) => {
-    if (f.detector !== "branch-red" || f.gone || seen.has(f.fingerprint)) return false;
-    const on = sourcesOf(f);
-    return unknown.some((k) => on.has(k));
-  });
+  return stored.filter((f) => f.detector === "branch-red" && !f.gone && !seen.has(f.fingerprint) && doubted(f, input).length > 0);
 }
 
 /**
- * A finding that is reported again from the readable source keeps the sources of the stored one that are unknown now,
- * so it still cannot end while one of them cannot be read (the new evidence names only what was read).
+ * A finding that is reported again from one source keeps the stored sources that are doubted now,
+ * so it still cannot end while one of them cannot vouch for it (the new evidence names only what was read).
  */
-function carrySources(f: FindingInput, stored: readonly Finding[], unknown: readonly Kind[]): FindingInput {
-  if (f.detector !== "branch-red" || !unknown.length) return f;
+function carrySources(f: FindingInput, stored: readonly Finding[], input: Sources): FindingInput {
+  if (f.detector !== "branch-red") return f;
   const have = stored.find((s) => s.fingerprint === f.fingerprint && !s.gone && s.detector === "branch-red");
-  if (!have) return f;
-  const before = sourcesOf(have);
-  const now = new Set<string>(f.evidence.sources ?? []);
-  for (const k of unknown) if (before.has(k)) now.add(k);
-  return { ...f, evidence: { ...f.evidence, sources: [...now].sort(compareCodeUnits) } };
+  const kept = have ? doubted(have, input) : [];
+  if (!kept.length) return f;
+  const sources = new Set<string>([...(f.evidence.sources ?? []), ...kept]);
+  return { ...f, evidence: { ...f.evidence, sources: [...sources].sort(compareCodeUnits) } };
 }
 
 /**
  * mergeFindings, except that the findings of keepUnknownReds stay out of the merge: they are neither seen again nor
- * missed, so their sighting time and counts stay as they were, and they are not marked gone while the source is unknown.
- * `unknown` holds their fingerprints: the fix check must not count these checks as time without the problem.
+ * missed, so their sighting time and counts stay as they were, and they are not marked gone.
+ * `unknown` holds the fingerprints the fix check must not count as time without the problem: every stored finding, gone or
+ * not, that was not found and either rests on a doubted source or belongs to a branch that is still red.
  */
 export function mergeKeepingUnknown(stored: Finding[], found: FindingInput[], input: Sources, now: Date, resolved?: ReadonlySet<string>): Merged & { unknown: ReadonlySet<string> } {
   const kept = keepUnknownReds(stored, input, found);
-  const kinds = unknownKinds(input);
-  const merged = mergeFindings(stored.filter((f) => !kept.includes(f)), found.map((f) => carrySources(f, stored, kinds)), now, resolved);
-  return { ...merged, findings: kept.length ? [...merged.findings, ...kept] : merged.findings, unknown: new Set(kept.map((f) => f.fingerprint)) };
+  const merged = mergeFindings(stored.filter((f) => !kept.includes(f)), found.map((f) => carrySources(f, stored, input)), now, resolved);
+  const seen = new Set(found.map((f) => f.fingerprint));
+  const red = stillRed(input);
+  const unknown = stored.filter((f) => f.detector === "branch-red" && !seen.has(f.fingerprint) && (red.has(f.fingerprint) || doubted(f, input).length > 0));
+  return { ...merged, findings: kept.length ? [...merged.findings, ...kept] : merged.findings, unknown: new Set(unknown.map((f) => f.fingerprint)) };
 }
 
 /**
@@ -154,7 +161,7 @@ export const branchRed: Detector = {
       const commit = e.bases.length === 1 ? e.bases[0] : undefined;
       out.push({
         detector: "branch-red",
-        fingerprint: `branch-red|${e.repo.toLowerCase()}|${e.branch}`,
+        fingerprint: fingerprintOf(e.repo, e.branch),
         severity: "major",
         summary: `The branch ${clean(e.branch)} of ${clean(e.repo)} has been red for ${minutes} minutes: ${lines.join("; ")}.`,
         evidence: { counts: { red_minutes: minutes, sources: e.what.length }, times: [iso(e.since)], repos: [e.repo], lines: lines.slice(0, 5), sources: [...e.kinds].sort(compareCodeUnits), ...(commit ? { commit } : {}) },

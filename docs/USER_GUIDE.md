@@ -223,7 +223,7 @@ In the Simple view the page is shorter: the box and **Make a plan** only, with n
 
 ![Changes on the user display: your runs in sections, the ones that need you on top](images/user-changes.png)
 
-**The run page.** Open a run from **Changes** (or from Today) to see its page. A header at the top stays in place when the run updates. Its title is the change's title: the issue's title, else the first line of the task, else "Issue #N". It is never the flow name, the run ID or a step count. Under the title is the five-phase strip (**Understand**, **Plan**, **Build**, **Check**, **Deliver**): the phases already done are marked, the current one is marked **Now**, and a succeeded change shows all five done. Below the strip is one sentence on what is happening now. The header also shows the status with its "?", the repository and issue or PR, the branch, when the run started and how long it ran (or has been running), and "resumed N×". The run ID, the flow, the flow version, the step count (such as "3 of 5 steps done, 1 failed") and the reason are under **Technical details**, which is collapsed. An administrator also finds the workspace there. A run that had automatic retries after a time limit (see "When something goes wrong") adds a fact such as "2 automatic retries after a time limit — it finished": how many started, and how the run ended (it finished, it was split, it failed, it was cancelled or it is still open). A retry that waits in the queue reads "the next one is waiting", and a retry that was cancelled while it waited is not counted. Users see the same fact. Without retries the header is as before. Under it come the failure card or **Now** (what happens next, and the step the run is at, with what that step does), and, when the issue has an "Acceptance criteria" list, that list as a checklist. Below it are three tabs: **Progress**, **What changed** and **Details**. Progress is the default; a failed run opens on **Details** once, unless you already chose a tab. Old links to the tabs **Overview**, **Steps**, **Changes**, **Evidence** and **Logs** open the tab that holds them now (Steps, Evidence, Skills and Logs are in Details, where the log section is called **Log**; Changes is **What changed**). The tabs work with the mouse and with Left and Right arrow keys. A live update never changes the tab you are on, closes what you opened or moves your scroll position, and text you are typing in the answer form stays. **Progress** shows the acceptance criteria (read-only), the whole task and the questions of a run that stopped. On the user display the answer form and **Answers given** are here. **Details** holds four sections, each opened and closed on its own: **Steps** (open at first), **Evidence**, **Skills** and **Log**. **Steps** is a timeline in time order: run started, each finished step (passed or failed, visit number, how long), "Waiting for approval" with its message, "Running <step>", each answer given and the end of the run. Sub-steps are indented under their step, and each row has a plain label, not just a step id. An administrator can open a step for its error under **Details** and its output or transcript, which load when first opened (tool calls stay closed until clicked); a user sees plain rows with a one-sentence error. Open steps stay open and loaded when the run goes on, and the scroll position does not move. A failed run opens its failing step once. It says "No steps finished yet." while the run is going and "No steps recorded." for a finished run with none. **What changed** shows what the run changed, or a line that there is nothing; it loads when you first open it, when you press **Refresh**, and when the run finishes, and open files stay open. **Evidence** shows only what the run already has: the questions asked and the answers given, with their time; the result of each finished shell or approval step (passed or failed, how long, and the error in one sentence); the link of the next step (the issue or pull request); and, for a failed run, **Already tried**. With none of these it says "No evidence recorded yet." **Log** is the live log: the full log for an administrator, the filtered log for a user. Buttons show when they apply. **Approve** and **Reject** open a dialog with an optional note, for a run that waits for your decision. **Retry from the failing step** is for a run that failed, stopped or was cancelled and has a step to continue at; it is the one filled button, except while the answer form is shown (then **Send answer** is the main action). **Stop this change…** is for a run that is running, waiting or queued, and asks first: "Stop this change?", with **Keep it running** (nothing changes) and **Stop the change**. A run that is queued can only be stopped this way. If the server refuses an action, its sentence is shown and the page stays usable. A run from an architect session is continued from that session, so it has no Approve, Reject or Retry here. A failed run shows what happened, why and what you can do. A run that stopped because the planner has questions shows them as text under **Questions**: the planner's own text, the same as in the comment on the issue. The page shows the first 4,000 characters; a longer text is cut, and the whole text is in the comment. "Retry from step…", the owner, costs and raw details belong to the admin display. The admin display's **Overview** also has a card **Decided by the Foundry** for the questions the Foundry decided itself, by round: each round shows its issue, time and outcome (decided everything and went on, decided some and asked the rest, or gave up and asked the owner), then each question with its decision; the full question text is under **Full question**. The card is hidden when a run has no such rounds, and no flow writes them yet. While the run loads you see a placeholder page. If the run does not exist (or was removed) you see "This run was not found. It may have been removed." with a link back; if you may not see it, you see that, with a link back; any other failure shows the reason with **Retry**. If the live connection to the run is lost for good, a red banner says "Lost connection to the run stream" with **Reconnect**. The page keeps showing the last head, steps and log; **Reconnect** opens the stream again, and the banner goes when the next update arrives. If the changes cannot be loaded, the reason shows in that place with **Retry**.
+**The run page.** Open a run from **Changes** (or from Today) to see its page. A header at the top stays in place when the run updates. Its title is the change's title: the issue's title, else the first line of the task, else "Issue #N". It is never the flow name, the run ID or a step count. Under the title is the five-phase strip (**Understand**, **Plan**, **Build**, **Check**, **Deliver**): the phases already done are marked, the current one is marked **Now**, and a succeeded change shows all five done. Below the strip is one sentence on what is happening now. The header also shows the status with its "?", the repository and issue or PR, the branch, when the run started and how long it ran (or has been running), and "resumed N×". The run ID, the flow, the flow version, the step count (such as "3 of 5 steps done, 1 failed") and the reason are under **Technical details**, which is collapsed. An administrator also finds the workspace there. For a run whose workspace the clean-up removed, the row says that it was removed to free disk space and that a resume clones the repository again (users see this row too). A run that had automatic retries after a time limit (see "When something goes wrong") adds a fact such as "2 automatic retries after a time limit — it finished": how many started, and how the run ended (it finished, it was split, it failed, it was cancelled or it is still open). A retry that waits in the queue reads "the next one is waiting", and a retry that was cancelled while it waited is not counted. Users see the same fact. Without retries the header is as before. Under it come the failure card or **Now** (what happens next, and the step the run is at, with what that step does), and, when the issue has an "Acceptance criteria" list, that list as a checklist. Below it are three tabs: **Progress**, **What changed** and **Details**. Progress is the default; a failed run opens on **Details** once, unless you already chose a tab. Old links to the tabs **Overview**, **Steps**, **Changes**, **Evidence** and **Logs** open the tab that holds them now (Steps, Evidence, Skills and Logs are in Details, where the log section is called **Log**; Changes is **What changed**). The tabs work with the mouse and with Left and Right arrow keys. A live update never changes the tab you are on, closes what you opened or moves your scroll position, and text you are typing in the answer form stays. **Progress** shows the acceptance criteria (read-only), the whole task and the questions of a run that stopped. On the user display the answer form and **Answers given** are here. **Details** holds four sections, each opened and closed on its own: **Steps** (open at first), **Evidence**, **Skills** and **Log**. **Steps** is a timeline in time order: run started, each finished step (passed or failed, visit number, how long), "Waiting for approval" with its message, "Running <step>", each answer given and the end of the run. Sub-steps are indented under their step, and each row has a plain label, not just a step id. An administrator can open a step for its error under **Details** and its output or transcript, which load when first opened (tool calls stay closed until clicked); a user sees plain rows with a one-sentence error. Open steps stay open and loaded when the run goes on, and the scroll position does not move. A failed run opens its failing step once. It says "No steps finished yet." while the run is going and "No steps recorded." for a finished run with none. **What changed** shows what the run changed, or a line that there is nothing; it loads when you first open it, when you press **Refresh**, and when the run finishes, and open files stay open. **Evidence** shows only what the run already has: the questions asked and the answers given, with their time; the result of each finished shell or approval step (passed or failed, how long, and the error in one sentence); the link of the next step (the issue or pull request); and, for a failed run, **Already tried**. With none of these it says "No evidence recorded yet." **Log** is the live log: the full log for an administrator, the filtered log for a user. Buttons show when they apply. **Approve** and **Reject** open a dialog with an optional note, for a run that waits for your decision. **Retry from the failing step** is for a run that failed, stopped or was cancelled and has a step to continue at; it is the one filled button, except while the answer form is shown (then **Send answer** is the main action). **Stop this change…** is for a run that is running, waiting or queued, and asks first: "Stop this change?", with **Keep it running** (nothing changes) and **Stop the change**. A run that is queued can only be stopped this way. If the server refuses an action, its sentence is shown and the page stays usable. A run from an architect session is continued from that session, so it has no Approve, Reject or Retry here. A failed run shows what happened, why and what you can do. A run that stopped because the planner has questions shows them as text under **Questions**: the planner's own text, the same as in the comment on the issue. The page shows the first 4,000 characters; a longer text is cut, and the whole text is in the comment. "Retry from step…", the owner, costs and raw details belong to the admin display. The admin display's **Overview** also has a card **Decided by the Foundry** for the questions the Foundry decided itself, by round: each round shows its issue, time and outcome (decided everything and went on, decided some and asked the rest, or gave up and asked the owner), then each question with its decision; the full question text is under **Full question**. The card is hidden when a run has no such rounds, and no flow writes them yet. While the run loads you see a placeholder page. If the run does not exist (or was removed) you see "This run was not found. It may have been removed." with a link back; if you may not see it, you see that, with a link back; any other failure shows the reason with **Retry**. If the live connection to the run is lost for good, a red banner says "Lost connection to the run stream" with **Reconnect**. The page keeps showing the last head, steps and log; **Reconnect** opens the stream again, and the banner goes when the next update arrives. If the changes cannot be loaded, the reason shows in that place with **Retry**.
 
 **Keyboard.** Every link and button can be reached with Tab and shows a focus mark. A dialog takes the focus when it opens, keeps Tab inside, closes with Escape, and gives the focus back to the button that opened it. On a narrow screen the top bar wraps and a wide table scrolls inside its own box. In the flow editor, the library and the Start work forms, every field has a name for screen readers. In the graph, Tab moves between steps and Enter or Space selects one. If a required field is empty on Start work, the message is announced, the field is marked invalid and the focus moves to it.
 
@@ -580,8 +580,10 @@ out after a workaround or when nothing was refused. A refused check, such as a l
 the agent goes on without it. Only the last such line counts. A value of `none`, `n/a`, `-`, `nothing` or an empty value
 means nothing was refused.
 
-- **Claude Code:** the line stops the run only when that command, or the same program, really was refused. A refused
-  image-tool call stops the run even without the line.
+- **Claude Code:** the line stops the run only when that command really was refused. When the named command is one the
+  step's own rules allow (such as `git diff HEAD --name-only` under the read-only set, which allows `git diff`), only a
+  refusal of that same command counts, not another command of the same program (#1326). A refused image-tool call stops
+  the run even without the line.
 - **Codex:** the line alone stops the run.
 - A refusal the agent worked around does not stop the run, also when it happens again in a later visit. It stays listed
   as blocked on the step.
@@ -1999,6 +2001,7 @@ content, or ask for approval. It never gives access that a rule denied.
   same note, in the same try. A reviewer step that ran out of time starts a new session, with the
   note. A step that stopped for any other reason works as before.
 - **A story that ran out of time is tried again by itself.** In a story run of a watcher, a Claude or shell step that ends on its time limit does not fail the run. The run stops, with no `Factory_ERROR`, no failure comment and no model call; the watcher resumes it, and the issue gets one comment per retry, such as ``ran out of time in `implement`; trying again (1 of 2)``. The label stays working while the retry waits for a free slot (and while a helper's cap holds it back). A retry that is cancelled while it waits ends the run and is not counted. The limit is `auto_retry.timeouts` (default 2), counted per story over all its runs. After the last retry the run fails and goes to Needs you as before. A time-out is not retried when the step has its own `on_failure` path, when it is inside a sub-flow or a parallel step, when a person stopped the run, a budget stopped it, the baseline failed, or the run is from the UI or the command line. A retry claims its code areas again before it codes; if another run holds them, it waits and keeps its workspace and session.
+- **A shell step that hits a brief outage is tried again by itself.** When a shell step fails with a message that says a service was briefly unavailable or busy (for example `503 Service Unavailable`), the Foundry waits 1 minute and runs the step again; if it fails the same way, it waits 3 minutes and tries once more. The log shows each try as a line that starts with `↻`, with the outage text and the number of the retry. After the third try, a step that still fails logs "no retry left" and the run stops as before. Auth errors, time-outs, steps with their own `on_failure` path and failed checks on a command that ran fine are not retried. A cancel while the Foundry waits ends the run as cancelled. The count is saved with the run, so a restart during the wait does not give the step more retries.
 - **A story that keeps timing out goes to the planner to be split.** When `implement` has used its automatic retries and times out again, the run does not fail. The story goes to the planner with the reason "too big for one coding turn: timed out N times" (in `issue-gitflow` and `issue-code-daily`). The planner reads the unfinished work in the run's folder (`git status`, `git diff --stat`) and changes nothing. The unfinished work stays in the run's folder and is not pushed. A proposed split goes through the usual split gate. A split the planner advises against, or a question it asks, goes to Needs you. If the planner gives neither a split nor a question, or fails, the run fails and does not build. A time-out in another step, and runs of older or custom flows, fail as before.
 - **Codex and your personal setup.** Every Codex step of a run that the server or a watcher starts gets a clean Codex folder of its own, whatever `isolate_agents` says. A local CLI run follows `isolate_agents`. The mode depends on how the step signs in; the log says which one in a line that starts with "Codex:".
 
@@ -2245,7 +2248,7 @@ Every status in the app has a **?** that shows the two sentences from this table
 | queued | It waits in the queue until a run finishes. Nothing to do — it starts by itself. |
 | working | The Foundry is working on it right now. Nothing to do — you can follow it on the run page. |
 | interrupted | The run was cut off, for example by a restart of the server. A watched issue, and a chore, CI, pull request, release-build or pre-check run that a watcher started, resumes by itself at the next check; any other run you resume on its page. The exception: after a restart at a safe moment, the other runs it stopped are queued to resume by themselves. |
-| cancelled | Someone cancelled the run. A watched issue resumes by itself at the next check, any other run you resume on its page if you still want it. |
+| cancelled | Someone cancelled the run. Nothing resumes it by itself, also on a watched issue (it gets the failed label): resume it on its page, or remove the failed label to start over. |
 | cancelled — nothing to do | Someone cancelled the run while it was stopped, so nothing continues it. Nothing to do — resume it on its page if you still want the work. |
 | parked — not tracked by a watcher | The issue no longer has the trigger label, so no watcher follows it and nothing continues the run. Nothing to do — add the trigger label again and the story starts over with a new run. |
 | epic — its stories are built one by one | The issue has the epic label or a list of stories, so the Foundry builds its stories and starts no run for the epic itself. Nothing to do — if it is not an epic, remove the epic label or the list of stories. |
@@ -4099,7 +4102,7 @@ log; none calls an AI or GitHub.
 | Policy service failed | policy decisions said the policy was unavailable or invalid (`policy.unavailable`, `policy.invalid`) | major | 1 decision in the last hour |
 | Evidence not finalized | a run ended more than 2 minutes ago with `evidence.jsonl` but no `evidence.json`, or its stream was marked incomplete. An interrupted run (failed, with a reason that starts with "interrupted") counts only when its stream is marked incomplete | major | 1 run in the last 24 hours |
 | Step latency p95 | the p95 of a step's durations, per repository, flow and step, is above the limit (approval and flow steps are not counted) | minor | p95 above 60 minutes, from at least 5 visits, in the last 24 hours |
-| Repeated tool denial | the same tool was refused again and again in one repository | minor | 3 times in the last 24 hours |
+| Repeated tool denial | the same tool was refused again and again in one repository, in at least 2 runs (a refused `Bash` command counts only in some cases, see the notes below) | minor | 3 times in at least 2 runs, in the last 24 hours |
 | Abnormal output | a step's output tokens are above 5 times the median of that flow and step, and above 20000 tokens (the median needs 5 visits) | minor | in the last 24 hours |
 | Self-update failed | an update failed and the old version keeps running (major); the new version did not start healthy, the Foundry could not go back, or `self-update.json` cannot be read (critical). After the third failed try of one commit, one finding per commit (major). When the last try failed in the tests, the self-update files its own bug story naming the failing tests (see [Self-update](#self-update)); the finding asks you first, and while it has no story, **Approve** in Your turn makes it. A set-up, install or build failure files no story by itself | major / critical | always (only when a self-update was tried) |
 | Repair failed twice | an automatic repair failed twice in a row for the same thing (a managed service, a label, an autonomy level, a retry, a hotfix merge). It asks you first; the finding goes when a later repair of that thing succeeds | major | 2 failures in a row |
@@ -4122,6 +4125,7 @@ monitor:
   same_step_failing: { issues: 3, within_hours: 24 }
   label_mismatch: { checks: 3 }
   orphan_lock: { minutes: 10 }
+  disk_low: { percent: 10 }      # free space of the data folder's disk; 0 is off
   queue_stalled: { minutes: 15 }
   wait_hours: 6   # long-wait: hours a story may wait without starting
   restart_overdue: { hours: 2 }
@@ -4146,11 +4150,20 @@ Notes:
 - A run inside a sub-flow step is not checked for being stuck.
 - Same step keeps failing counts runs that ended failed, not steps that failed and were fixed in
   the same run. A step that only handles another step's failure is not named.
+- Repeated tool denial needs refusals from at least 2 different runs of the repository (with
+  `times: 1`, one run is enough). One agent that keeps trying in one run is not a finding.
 - Develop is red counts different stories, not test runs. A story is its issue (or its run, when it
   has no issue), so one story that fails its merge tests again and again is not a finding. It
   looks back `within_hours`.
 - A lock without owner is counted from the check that first saw it. A lock whose owner's `run.json`
   cannot be read is counted the same way.
+- Repeated tool denial does not count refused shell commands (`Bash`) that the command rules of a
+  step refuse on purpose. Such a command is not counted when it is a command the Foundry always
+  refuses (`git push`, Keychain reads and deletes), or when it was refused in a step that finished
+  with `ok: true`. A refused shell command in a failed step, or one known only from the evidence,
+  still counts. Refusals of other tools always count. A step that is refused a command it needs but
+  still finishes is not reported here. The fix for a reported `Bash` refusal is to allow only that
+  command (for example with `allow_commands`), not all of Bash.
 - Slow step compares with the newest 500 succeeded runs that finished before the last
   `within_hours`, rebuilt about once an hour. Both sides leave out the time a step waited for a test
   slot and the time its test runs were paused while the machine was overloaded (`pausedMs`, recorded
@@ -4193,7 +4206,9 @@ separate faults of the same kind make two records. The seven kinds:
 | `budget` | a repository's reliability target has used its error budget (see "The error budget changes what is built first") | the budget is back |
 | `restore-drill` | the weekly restore drill of the backups fails (see [Scheduled backups and the restore drill](#scheduled-backups-and-the-restore-drill)) | a later drill passes |
 
-The `branch-red` finding comes half an hour before the `red-branch` incident.
+The `branch-red` finding comes half an hour before the `red-branch` incident. A `branch-red` finding
+is kept, and its fix is not counted as working, while its source cannot be read, or the GitHub CI
+state is older than 2 hours or its last read failed.
 
 Cancelled, stopped and interrupted runs neither count as failures nor end a streak. A record has a
 kind, the repository (or none for the Foundry itself), the start time, the end time once known, a
@@ -4541,7 +4556,8 @@ that is queued, or waits for its turn, a dependency, a lock or a limit, gets `fa
 `factory:working`; and a label that does not match (say `factory:failed` while the run waits for
 approval, or `factory:working` on a queued issue) is corrected. Each correction is an automatic
 repair (`correct-labels`, see [Self-repair](#13-self-repair-for-admins)). A
-`factory:done` label is left alone, and an issue without a status label starts over. If you close
+`factory:done` label is kept: if another status label sits next to it, the watcher removes the other
+status labels, and `factory:done` stays. An issue without a status label starts over. If you close
 an issue on GitHub while its run is still working or waits for approval, nothing is changed; the
 watcher says so (see [Why is nothing happening?](#why-is-nothing-happening)) and you decide
 whether to cancel the run. Every label change is in the card's **Recent activity**. Next to the
@@ -4639,6 +4655,7 @@ watchers:
 | `auto_defaults` | `true`: the watcher answers the Foundry's questions itself with the recommendations (it posts `/defaults` on the issue), so nothing waits for a person. Its question comments then say "Nothing needed from you", and the questions are not in **Your turn**: an issue that waits for other issues is answered when it can start, and you may answer first. At most twice per issue; if the planner still asks after that, a person answers. Default `false` |
 | `pause_while_pr_open` | Start nothing while a PR from a branch with this prefix is open (for the older two-label pipeline) |
 | `comment_on_failure` | On by default: post the failure reason and output on the issue |
+| `restart_on_environment_failure` | On by default: when a run fails because of the network or the machine, not the code (a cut `git fetch`, a TLS time-out, a lost connection), the watcher restarts the same run by itself after 5, 15 and 45 minutes, at most 3 times. Before each restart it checks that GitHub can be reached; if not, the try is not used up. The run page shows how many restarts were used. After the third failed restart the story keeps its failed label and gets a comment that says it tried 3 times and why it stopped. A failure of the code is never restarted. Off: nothing restarts by itself |
 | `status_comment` | On by default: keep one status comment on every issue the watcher follows (see "The status comment") |
 | `owner` | Only for watchers in `config.yaml`: the e-mail of the account that owns the watcher's runs and may read and approve them. Empty: the first admin. It must be an account. A watcher of a repository uses the repository's owner |
 | `release_build` | Schedule watchers only. `true`: after each new commit on main that has a release-build recipe, build the release files once (see [Sources](#sources)). Default `false` |
@@ -6009,6 +6026,29 @@ at the first check after 03:00, it removes the workspaces of runs that ended mor
 as `scf clean --older-than 2` does: run records, logs and branches stay, and active or paused
 runs are not touched.
 
+**Old workspaces are removed by the server.** A run keeps its record (`run.json`), logs and evidence for good, but
+its `workspace/` folder (the clone of the repository, often hundreds of MB) is only needed while the run can still
+be resumed. When the server starts, and then at most once an hour, it removes the `workspace/` folder of every run
+that succeeded, failed, was cancelled or stopped more than `limits.workspace_keep_days` days ago (default 3; 0 never
+removes). A failed or stopped run that ended within that time keeps its workspace, so it can be resumed as before.
+Never touched: a run that is running, queued, waiting for a decision, driven by another process or holding a code
+area, and a run whose work folder is not its own `workspace/` folder (a run in place works in the folder of a
+project, also a local project's own folder). The clean-up reads the run list from the run index and opens a
+`run.json` only for a run that still has a `workspace/` folder, one at a time. A removed workspace is written to
+`run.json` as `workspaceRemovedAt`; the run page shows under **Technical details → Workspace** that it was removed
+and that a resume clones the repository again, and `GET /api/runs/:id` has `workspaceRemovedAt` and
+`workspaceNote`. **Resume** of such a run makes the folder again and goes back to the step that clones (the steps of
+the shipped flows clone when there is no `.git`), so the run goes on with a fresh clone of the repository; work that
+was only in the old workspace and not pushed is lost. The log of the run says so. `scf clean` and the nightly
+housekeeping above still work as before.
+
+**Low disk space.** The monitor reads the free space of the disk of the data folder at each check. Under
+`monitor.disk_low.percent` (default 10, 0 turns it off) it reports `disk-low`, with the free space, the size of
+`runs/` and the biggest folders (only names and sizes). Under `limits.min_free_gb` (default 3, 0 turns it off) no
+new run starts: it waits in the queue with "waiting — the disk is nearly full" and a line in the server log; runs
+that already work, and resumes, go on. The queue looks again every minute, so the run starts by itself when space is
+free again.
+
 **Old runs move to `runs-archive/`.** Right after the clean-up, once a night, housekeeping moves old runs
 out of `runs/` into `runs-archive/` in the data folder, one folder per run (`runs-archive/<run id>/`, the
 same layout). Nothing is deleted. A succeeded or cancelled run moves when it ended more than
@@ -6114,6 +6154,10 @@ To change a setting, open **Administration** in the sidebar, then **Settings** u
 **Every setting has a control.** Each setting that you can change in the interface has a control here, with its default, its help and when it takes effect. The few settings without one stay in `config.yaml`: the lists of accounts that may not ask Ask Foundry or may ask in the pilot stage (`help.disabled_accounts`, `help.pilot_accounts`), the list of texts Ask Foundry keeps out (`help.sensitive_patterns`), and the prices of a provider that reports tokens but no cost.
 
 **Start-up settings.** The data folder, the port, the repository and the program paths are read only when the server starts, so they are not changed on this page. To change one, stop the server, change it where it is set, and start the server again; the **Set at start-up** card shows the values in use. Two things are set up once, not in settings: the first admin is made on the setup page when the server starts for the first time, and the login service is installed with `scf service install` (see [Upgrading](#11-upgrading-from-claude-factory)).
+
+**SonarQube server.** The **SonarQube** card on the Settings page (admins only) sets the SonarQube server for the whole Foundry, in the optional block `sonar` of `config.yaml`. `sonar.url` is the address, for example `https://sonar.example.org/sq`; it is empty by default, which means not set. Plain `http` is accepted only for this computer (`localhost`, `127.0.0.x` or `[::1]`); any other address must use `https`, and an address with a user name, a password, `?` or `#` is refused. `sonar.scanner` is `docker` (default: the scanner image runs in Docker) or `local` (`sonar-scanner` from PATH). `sonar.scanner_image` is the Docker image, default `sonarsource/sonar-scanner-cli`; a tag such as `:11` or an `@sha256:` digest is accepted. Nothing scans yet: the setting only records the server for later steps. With no address, nothing changes.
+
+**SonarQube token.** An admin stores the SonarQube token once for the whole Foundry, in the same way as the Claude token: in the macOS Keychain, as the item `spaghetti-code-foundry` / `sonar-token`. On the Settings page, in the panel under the **SonarQube** card, the line says "Token: set on …" (the day it was set) or "Token: not set". To store or replace it, type it in the **New token** field and choose **Save token**; the field is cleared after saving and the token is never shown again. To remove it, choose **Remove token** and confirm. The token must be 8 to 4096 characters long and hold no spaces, line breaks or control characters. Only the time it was set is kept, in `sonar-token.json` in the data folder; the token is never written to `config.yaml`, an answer, a log, the audit log, a run, a flow or an agent's environment. Storing and removing are written to the audit log as `sonar-token-set` and `sonar-token-clear`. Nothing reads the token yet. Service accounts cannot use these routes.
 
 **Budget & capacity** — the daily budget stops new work when today's (estimated) spend reaches
 it; paused runs continue the next day. An admin can also set a daily budget per user (Administration › People and access › **Users**). Flows can also cap one run (`limits.max_cost_usd`).
@@ -7068,6 +7112,9 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `POST /api/admin/install/retire` | yes | no | secret | retire this install: watchers, schedules, queued runs and helpers stop and the data is read-only; send `to` (the name of the new computer) or the content of its hand-over file; audited |
 | `POST /api/admin/install/activate` | yes | no | secret | make a retired install active again (the way back); audited |
 | `POST /api/admin/install/resume` | yes | no | secret | start the watchers again after another install was seen; audited |
+| `GET /api/admin/sonar` | yes | no | secret | the SonarQube address, scanner and scanner image, and whether a token is stored and when it was set; never the token |
+| `PUT /api/admin/sonar/token` | yes | no | secret | store or replace the Foundry-wide SonarQube token in the Keychain (`{ token }`); never shown again; audited |
+| `DELETE /api/admin/sonar/token` | yes | no | secret | remove the SonarQube token from the Keychain; audited |
 | `POST /api/admin/data/import-confirm` | yes | no | secret | confirm an import: the watchers, schedules and queued runs start; 409 when nothing waits or a required item of the redo list is missing (override: true starts anyway); audited |
 | `GET /api/admin/data/export-hold` | yes | no | secret | the export hold that drains the Foundry for `scf data export --out`, or null; run ids only |
 | `POST /api/admin/data/export-hold` | yes | no | secret | start an export hold (`{ waitMinutes }`, 0 to 1440) or renew it (`{ id }`): no new run starts, and runs still active after the wait are stopped and resumed later; ends by itself after 10 minutes without renewal; 409 while a restart or a held start waits or another export holds; audited |
@@ -7215,13 +7262,31 @@ the code reviews and before `docs`. Where it goes next:
 
 - `RISKY: none` goes on to `docs` (through `risky_approve`, which records the approval).
 - `RISKY: ok` goes to `reliability_review`: a read-only Codex review that holds the checks of the reliability
-  skill (`skills/reliability-checklist/REVIEW.md`). Only `VERDICT: APPROVE` with no `[high]` or `[medium]`
-  finding passes, and then the story goes on to `risky_approve` and `docs`.
+  skill (`skills/reliability-checklist/REVIEW.md`). Only a `[high]` finding of the behaviour the change adds or
+  changes blocks (see "How the review settles" below). Without one, `VERDICT: APPROVE` passes, and then the
+  story goes on to `risky_approve` and `docs`.
 - `RISKY: missing`, or a blocking finding, starts a fix round: `fix_chain` (a chain test has no proof) or
   `address_reliability` (the review found problems). After it the full tests and static checks run
   (`run_tests_3`, `fix_tests_3`), and then `risky_check` runs again. A fix never goes straight back to the check.
 - `RISKY: cannot-check`, no test slot, a tool error, or a failed review fails the run. The run page shows
   the step and its reason.
+
+**How the review settles.** A review that finds a new, deeper edge case after each fix would never end, so it has fixed rules:
+
+- Round 1 lists all findings at once. Each starts with a severity (`[high]`, `[medium]` or `[low]`) and a scope:
+  `[changed]` (the behaviour the change adds or changes) or `[untouched]` (code the change did not touch).
+- Later rounds get the findings of the earlier rounds in their prompt. They only check that each one is fixed and that
+  the fixes broke nothing. A new finding is allowed only when a fix caused it, and it is marked `[caused by fix]`.
+- Only a `[high]` `[changed]` finding returns `VERDICT: CHANGES` and starts a fix round. A `[medium]` or `[low]`
+  finding, and a `[high]` one in untouched code, never blocks.
+- When the review approves, the findings that did not block are written to **one follow-up story for the run**: a GitHub
+  issue titled "Follow-up: findings of the reliability review of #N", made with the story tool and **without** the
+  `Factory_go` label, so a person decides if and when it is built.
+- The run records this in `reliability-findings.json` in its folder, and the step `risky_approve` prints a line such as
+  `RELIABILITY_FINDINGS: 1 fixed, 2 to a follow-up story, 2 review round(s), the review loop cost $0.45` and
+  `FOLLOW_UP_STORY: <address>`. The cost is left out when the run has not recorded one.
+
+The hotfix recheck (`reliability_review_back`) keeps its stricter rule: there a `[medium]` finding also blocks.
 
 A story gets at most two fix rounds, chain rounds and review rounds together. A third one fails the run
 with `risky_round exceeded max_visits (2)`. The coder is told never to remove an area, a path or a chain
@@ -10203,7 +10268,12 @@ apply only while `cost_limits` is on:
 limits:
   issue_cost_usd: 5       # the most one issue may cost, with its split parts and all their retries
   monthly_budget_usd: 150 # the most all runs may cost in one UTC month
+  workspace_keep_days: 3  # an ended run keeps its workspace folder this many days (0: always); not a spending limit
+  min_free_gb: 3          # no new run starts under this much free disk space (0: no check); not a spending limit
 ```
+
+The last two keys keep the disk from filling up; they work with `cost_limits` on or off. See "Old workspaces are removed
+by the server" and "Low disk space" under Housekeeping.
 
 - **Per issue.** The cost of the issue, of its split parts (nested ones too) and of all their runs and
   retries counts together. Before each agent step, a run whose issue has reached the limit stops with a
@@ -11204,7 +11274,7 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `waiting-unlisted` | fixes alone | an open issue has a waiting label, but Needs you does not list it (minor) |
 | `held-unknown` | fixes alone | a watcher keeps a story back for no known reason (major) |
 | `long-wait` | fixes alone | a story waited longer than `wait_hours` (6) without starting; time spent waiting for a person does not count; the finding names what it waits for (minor) |
-| `dead-chain` | asks you first | open stories wait for an issue that will never be built; the owner decides (minor) |
+| `dead-chain` | asks you first | open stories wait for an issue that will never be built; the owner decides (minor). Its bug story names that issue and lists the chains when they are in the watched repository; otherwise it leaves the numbers out |
 | `orphan-lock` | fixes alone | a lock is held by a run that is not running (major). The server frees such markers and locks itself, at start and every minute |
 | `queue-stalled` | fixes alone | jobs are queued, slots are free, and nothing starts (critical). It stays quiet while a restart or drain holds new work back on purpose; `restart-overdue` reports that wait instead |
 | `restart-overdue` | fixes alone | a restart or drain waits too long: a new version is installed, or the server drains for a moved data folder, a changed setting or its health while ready work is held back. It names the run it waits for (major) |
@@ -11216,10 +11286,11 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `policy-service-failure` | fixes alone | policy decisions said the policy was unavailable or invalid (major) |
 | `evidence-finalization` | fixes alone | a run ended but its evidence has no `evidence.json`, or its stream stopped (major) |
 | `step-latency-p95` | fixes alone | the p95 of a step's durations is above the limit (minor) |
-| `repeated-tool-denial` | asks you first | the same tool was refused again and again; the fix is a change to `allowed_tools` (minor) |
+| `repeated-tool-denial` | asks you first | the same tool was refused again and again (refused `Bash` commands do not count, see the notes under the detector table in [The monitor](#the-monitor-the-foundry-checks-itself)); the fix is a change to `allowed_tools`, or allowing only the one command (minor) |
 | `abnormal-output` | fixes alone | a step wrote far more output than is usual for that step (minor) |
 | `self-update` | asks you first | an update failed; the checkout may need repairing by hand (major or critical). After the third failed try of one commit, when the last try failed in the tests, the self-update files its own bug story for that commit, naming the failing tests. The monitor's finding asks you first: while it has no story, **Approve** in Your turn makes it |
 | `memory-growth` | fixes alone | the server's memory stayed above `server.memory_limit_mb`; it restarts at the next safe moment (major) |
+| `disk-low` | fixes alone | less than `monitor.disk_low.percent` (10) of the disk of the data folder is free; the finding names the free space, the size of `runs/` and the biggest folders. The server removes old workspaces by itself (see Housekeeping) (major) |
 | `skill-source-check` | asks you first | a scheduled check of a skill source ended with PROBLEM. It is dormant until that check is switched on |
 | `repair-failed` | asks you first | an automatic repair failed twice in a row for the same thing (major) |
 | `test-suite-slow` | fixes alone | a full run of the Foundry's own tests took more than twice the median of the runs before it (major) |

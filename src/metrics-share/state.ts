@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../flow/load.js";
 import { NO_INSTALL, ShareReportSchema } from "./report.js";
 
 // The state of the metrics push (#889) in <data folder>/metrics-share.json: the install id, which days were accepted, the
@@ -11,7 +11,7 @@ import { NO_INSTALL, ShareReportSchema } from "./report.js";
 
 export const SHARE_STATE_FILE = "metrics-share.json";
 export const SHARE_LOCK_FILE = "metrics-share.lock";
-const home = (): string => process.env.FACTORY_HOME ?? FACTORY_HOME;
+const home = (): string => process.env.FACTORY_HOME ?? factoryHome();
 export const shareStateFile = (): string => join(home(), SHARE_STATE_FILE);
 export const shareLockFile = (): string => join(home(), SHARE_LOCK_FILE);
 /** A copy of the last report that was sent and the receiver's answer (#888), for the What is shared view. */

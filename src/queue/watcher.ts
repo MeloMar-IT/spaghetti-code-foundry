@@ -20,6 +20,7 @@ import { commentsAfter, ghActsAsApp, ghJson, isBot, isOverruleReply, isStatusCom
 import { storeFor, type StoryStore } from "../stories/store.js";
 import { knownIssueState, markIssueCheckFailed, noteIssueState, saveIssueStates } from "../issue-states.js";
 import { failedIndex, failureSummary } from "../failure.js";
+import { envRestart, envSpentSentence, githubReachable, type EnvRestart } from "./env-restart.js";
 import { asksQuestions, countQuestions, firstLine, releaseAtFor, runClosedIssue, LIMIT_RETRY_MS, nextStep, runNextStep, type NextData, type BlockerInfo, type NextKind, type NextStep } from "../next-step.js";
 import { flowRetired } from "../run-gate.js";
 import { LABEL_WORDS } from "../words.js";
@@ -55,7 +56,8 @@ import { runDriverHolder } from "../engine/run-driver.js";
 import { releasedLater, retainedSuccesses, SUPERSEDED_BY } from "../release/superseded.js";
 import { RELEASE_FLOWS } from "../next-step.js";
 import { interruptedLockKey } from "./interrupted-runs.js";
-import { isBusyLabel, jobLabel, labelFor, labelLies, labelNames, lockedLabelFix, STATUS_LABELS, type JobState, type LabelKey, type LabelNames } from "./status-labels.js";
+import { closedMark, noteSeenClosed, seenClosedAfter } from "./closed-seen.js";
+import { cancelledForGood, isBusyLabel, jobLabel, labelFor, labelLies, labelNames, lockedLabelFix, STATUS_LABELS, type JobState, type LabelKey, type LabelNames } from "./status-labels.js";
 import { holdsFeature, isReliabilityWork, reliabilityEpics, type RepoBudget } from "../reliability/budget.js";
 import { compareCodeUnits } from "../code-unit-order.js";
 
@@ -150,6 +152,12 @@ export interface WatcherDeps {
   signInReady?: (run: RunSummary) => boolean;
   /** The error budget of this repository (#1032): when it is spent, reliability work goes first. No answer: the normal order. */
   budget?: (repo: string) => Promise<RepoBudget | undefined>;
+  /** The clock for the restart after a failure of the environment (ms). Default: Date.now. */
+  now?: () => number;
+  /** The waits before the restarts after a failure of the environment (ms). Default: 5, 15 and 45 minutes. */
+  envBackoffMs?: readonly number[];
+  /** Can GitHub be reached? Asked before a restart: when not, the restart waits and no try is used up. Default: a connection to github.com. */
+  reachable?: () => Promise<boolean>;
 }
 
 export interface WatcherStatus {
@@ -307,6 +315,8 @@ export class Watcher {
   checkTimeoutMs = 10 * 60_000;
   /** Time limit of one comment read. */
   commentReadMs = 15_000;
+  /** Time limit of a label correction the check makes on its own (#1255). */
+  labelFixMs = 30_000;
   /** Time all comment reads of one check share. */
   commentBudgetMs = 120_000;
   /** Issues whose comment read used its whole time limit, and until when they are not read again. */
@@ -809,6 +819,14 @@ export class Watcher {
     return ids.some((id) => sch.isActive(id) || sch.isQueued(id));
   }
 
+  /** Work for this issue only (any flow, queued or running); a job of another issue does not count (unlike issueBusy). */
+  private issueHasWork(n: number, run?: RunSummary): boolean {
+    const sch = this.d.scheduler;
+    if (run && (sch.isActive(run.runId) || sch.isQueued(run.runId))) return true;
+    if (sch.queue().pending.some((p) => p.githubRepo === this.repo && p.issue === String(n))) return true;
+    return sch.briefs().some((b) => b.githubRepo === this.repo && b.issue === String(n) && (sch.isActive(b.dirName) || sch.isQueued(b.dirName)));
+  }
+
   /** The folder of the newest run of this watcher's flow per issue, found without a cap (the brief index covers every run). */
   private olderIndex(): Map<string, string> {
     const m = new Map<string, string>();
@@ -1113,6 +1131,7 @@ export class Watcher {
       await this.asRepo(async () => {
         // Cancelled while the issue is closed: clear the labels, no failure comment.
         if (s.status === "cancelled" && (await this.issueClosed(issue))) {
+          noteSeenClosed(this.repo, issue); // before the label write, which may wait in the label order (#1261)
           await setLabels(undefined, this.allStatus).catch(() => {});
           this.act(`#${issue} (closed) → cancelled · label → none`);
           return;
@@ -1140,7 +1159,10 @@ export class Watcher {
         const label = split ? undefined : labelFor(s, this.L);
         const remove = s.status === "succeeded" ? [...this.allStatus, ...this.cfg.remove_on_done] : this.allStatus;
         await setLabels(label, remove).catch(() => {});
-        if (label === this.L.failed && this.cfg.comment_on_failure) await this.commentFailure(issue, s).catch(() => {});
+        // A run that is restarted by itself after a network failure is not reported yet: the comment comes after the last try.
+        const restarts = label === this.L.failed && ["wait", "due"].includes(this.envPlan(s).kind);
+        if (restarts) this.act(`#${issue} failed because of the environment → it is restarted by itself`);
+        if (label === this.L.failed && this.cfg.comment_on_failure && !restarts) await this.commentFailure(issue, s).catch(() => {});
         const asks = s.status === "stopped" && asksQuestions(s);
         const why = !asks && s.reason && !isTimeLimitStop(s.reason) ? explainError(s.reason) : undefined;
         this.act(finishedLine(issue, s, label, asks ? "asks questions" : why ? `${why.what}: ${why.why}` : undefined));
@@ -1187,7 +1209,15 @@ export class Watcher {
   private async commentFailure(issue: number, s: RunSummary) {
     const next = this.failedHold({ number: issue, title: "" }, s, s.reason).next;
     const body = failureComment(s, next, appBase(this.d.publicUrl?.()));
-    await this.store.comment(issue, body);
+    await this.store.comment(issue, this.envPlan(s).kind === "spent" ? `${body}\n\n${envSpentSentence()}` : body);
+  }
+
+  /** What happens to this failed run after a failure of the environment: none when the setting is off or the run cannot be resumed. */
+  private envPlan(run: RunSummary): EnvRestart {
+    if (!this.cfg.restart_on_environment_failure || flowRetired(run)) return { kind: "none" };
+    const plan = envRestart(run, (this.d.now ?? Date.now)(), this.d.envBackoffMs);
+    if ((plan.kind === "wait" || plan.kind === "due") && (!run.workdir || !existsSync(run.workdir))) return { kind: "none" };
+    return plan;
   }
 
   /** Lock key for a run on this issue: per issue, or per watcher when runs share a branch. */
@@ -1222,12 +1252,12 @@ export class Watcher {
   }
 
   /** Queues the resume. False, and nothing queued, when another process drives the run: it is left to that process. */
-  private resume(issue: number, runId: string, why: string, decision?: { approved: boolean; by: string; note?: string }, labelled = false, first?: { storyAt?: string }, from?: string, asNewRun = false): boolean {
+  private resume(issue: number, runId: string, why: string, decision?: { approved: boolean; by: string; note?: string }, labelled = false, first?: { storyAt?: string }, from?: string, asNewRun = false, envRestartTry = false): boolean {
     if (this.drivenElsewhere(runId)) {
       this.act(`#${issue} run ${runId} is driven by another process → left to it`);
       return false;
     }
-    this.submit(issue, "issue", { kind: "resume", runId, ...(from ? { from } : {}), decision }, first, asNewRun);
+    this.submit(issue, "issue", { kind: "resume", runId, ...(from ? { from } : {}), decision, ...(envRestartTry ? { envRestart: true as const } : {}) }, first, asNewRun);
     this.act(`#${issue} ${why} → resuming run ${runId}${labelled ? ` · label → ${jobLabel(this.d.scheduler.isActive(runId) ? "active" : "queued", this.L)}` : ""}`);
     return true;
   }
@@ -1546,9 +1576,29 @@ export class Watcher {
   }
 
   /** Sets a status label that did not match the newest run (no work starts), and logs the repair with its result. */
-  private async correctLabel(n: number, label: string | undefined, runId: string, remove: string[], o?: { timeoutMs?: number; alive?: () => void }) {
+  /** Read again just before a check resumes a run by itself (#1261): its issue list and run record may be minutes old. False, with an activity line, when the issue was seen closed after `mark`, or the run is gone, changed (status or reason), cancelled for good, or already active or queued. Never awaits. */
+  private stillResumable(n: number, was: RunSummary, mark: number): boolean {    if (seenClosedAfter(this.repo, n, mark)) {
+      this.act(`#${n} was closed meanwhile → run ${was.runId} is not resumed`);
+      return false;
+    }
+    let now: RunSummary | undefined;
+    try {
+      now = this.d.scheduler.get(was.runId);
+    } catch {
+      now = undefined; // unreadable counts as gone: nothing is queued
+    }
+    if (!now || now.status !== was.status || now.reason !== was.reason || cancelledForGood(now)
+      || this.d.scheduler.isActive(was.runId) || this.d.scheduler.isQueued(was.runId)) {
+      this.act(`#${n} run ${was.runId} changed meanwhile (${now?.status ?? "gone"}) → not resumed`);
+      return false;
+    }
+    return true;
+  }
+
+  private async correctLabel(n: number, label: string | undefined, runId: string, remove: string[], o?: { timeoutMs?: number; alive?: () => void; skipIf?: () => boolean }) {
     const repair = { repo: this.repo, issue: n, label, runId, at: new Date().toISOString() };
     let givenUp = false;
+    let skipped = false;
     try {
       // Checked inside the issue's label order, and again under the story lock of a local store (the store's guard), right
       // before the write: a check given up while it waited for the order or for the lock writes nothing.
@@ -1556,19 +1606,34 @@ export class Watcher {
       const checked = alive ? () => { try { alive(); } catch (e) { givenUp = true; throw e; } } : undefined;
       await inOrder(this.labelKey(n), () => {
         checked?.();
+        if (o?.skipIf?.()) { skipped = true; return Promise.resolve(); } // the issue was seen closed while this waited: no write (#1261)
         return this.store.setLabels(n, label, remove, o?.timeoutMs, checked);
       });
     } catch (e) {
       if (!givenUp) recordRepair(labelCorrected(repair, "failed"));
       throw e;
     }
+    if (skipped) return; // nothing was written, so nothing is recorded as done
     recordRepair(labelCorrected(repair, "done"));
+  }
+
+  /** A status label write in the issue's label order, skipped when the issue was seen closed since `mark` (#1261). */
+  private labelUnlessClosed(n: number, label: string | undefined, remove: string[], mark: number, alive: () => void): Promise<void> {
+    return inOrder(this.labelKey(n), async () => {
+      // A check given up while it waited in the order writes nothing; the write is bounded, so a hung gh cannot hold the order.
+      alive();
+      if (seenClosedAfter(this.repo, n, mark)) return;
+      await this.store.setLabels(n, label, remove, LABEL_FIX_MS, alive);
+    });
   }
 
   private async tickIssues(mine: number, checkStartedAt: number) {
     // A check that was given up (timeout) must not start runs or store holds next to a newer check.
     // `mine` is the token of the tick itself, so a check whose sign-in or setup outlasted the timeout is already given up here.
     const alive = () => { if (mine !== this.tickToken || this.retired) throw new Error("this check was given up"); };
+    // Taken before any list is read: a close seen after this point is newer than what this check knows (#1261).
+    const closedFrom = closedMark();
+    const closedNow = (n: number) => () => seenClosedAfter(this.repo, n, closedFrom);
     alive();
     const issues = await this.store.listOpenWithLabel(this.cfg.label, { limit: 100 });
     alive();
@@ -1581,6 +1646,7 @@ export class Watcher {
         number: i.number, title: i.title, labels: i.labels.map((l) => ({ name: typeof l === "string" ? l : l.name ?? "" })), state: i.state, body: i.body ?? "",
         ...(typeof i.state_reason === "string" && i.state_reason ? { stateReason: i.state_reason } : {}),
       }));
+      for (const i of everyIssue) if (i.state?.toUpperCase() === "CLOSED") noteSeenClosed(this.repo, i.number);
       if (list.saveError) this.d.log(`[${this.cfg.id}] ! issue list not saved: ${list.saveError}`);
     } else {
       this.d.log(`[${this.cfg.id}] ! issue list: ${list.error}`);
@@ -1609,7 +1675,13 @@ export class Watcher {
     const reliabilityWork = (i: Issue) => isReliabilityWork(i, (reliabilityEpicSet ??= reliabilityEpics(everyIssue ?? [])), this.cfg.priority_labels);
     const prio = (i: Issue) => goesFirst(i, this.cfg.priority_labels) || (red?.state.fix?.label === this.cfg.label && red.state.fix.issue === i.number) || (budgetOn && reliabilityWork(i));
     let rule: DoneRule | undefined;
-    const allIssues = async () => (everyIssue ??= await this.store.listWithBodies(500));
+    const allIssues = async () => {
+      if (!everyIssue) {
+        everyIssue = await this.store.listWithBodies(500);
+        for (const i of everyIssue) if (i.state?.toUpperCase() === "CLOSED") noteSeenClosed(this.repo, i.number);
+      }
+      return everyIssue;
+    };
     const openDepsOf = async (issue: Issue) => {
       const body = issue.body ?? "";
       if (!/depends\s+on|blocked\s+by/i.test(body) && !body.includes(DEPS_MARK)) return [];
@@ -1896,6 +1968,7 @@ export class Watcher {
       const names = issue.labels.map((l) => l.name);
       const worn = names.filter((l) => this.allStatus.includes(l));
       let status = worn[0];
+      let fixedToQueued = false;
       const wl = waitingLabelOf(names, this.L);
       const mixed = !!wl && names.some((l) => l !== wl && this.allStatus.includes(l));
       // The newest run may be older than the cap of latestRuns(): then the uncapped index finds it.
@@ -1929,6 +2002,13 @@ export class Watcher {
       const own = pending.find((p) => p.runId === (queuedId ?? run?.runId) && (p.source === `watcher ${this.cfg.id} issue #${n}` || /^ui (resume|approve|reject|answer)$/.test(p.source ?? "")));
       if (own) this.d.scheduler.setPriority(own.runId, isFirst, issue.createdAt, redFix);
 
+      // Seen closed after this check began (its issue list is older): no label change, no resume (#1261).
+      if (closedNow(n)()) {
+        this.act(`#${n} was closed meanwhile → left alone in this check`);
+        offNow.delete(n); delete track.labelOff;
+        continue;
+      }
+
       // An epic: its stories are built one by one; the epic itself starts no run and asks nothing.
       // Work in any flow for this issue (running or queued) is left alone.
       if (queuedId === undefined && isTrackingEpic(issue) && !this.issueBusy(n, run)) {
@@ -1951,12 +2031,24 @@ export class Watcher {
       // The working label, but nothing runs and no job waits, and the Foundry goes on by itself: it waits. Corrected here,
       // before anything can hold the issue back.
       if (!job && !mixed && names.includes(this.L.working)
-        && (run ? labelFor(run, this.L) === this.L.queued || (run.status === "cancelled" && !isStoppedCancel(run.reason))
+        && (run ? labelFor(run, this.L) === this.L.queued || (run.status === "cancelled" && !cancelledForGood(run))
           : !this.d.scheduler.queue().active.some((a) => a.source === `watcher ${this.cfg.id} issue #${n}`))) {
-        await this.correctLabel(n, this.L.queued, run?.runId ?? "none", this.allStatus);
+        await this.correctLabel(n, this.L.queued, run?.runId ?? "none", this.allStatus, { skipIf: closedNow(n) });
         alive();
         status = this.L.queued;
+        fixedToQueued = true;
         this.act(`#${n} label → ${this.L.queued} (its run waits for its turn)`);
+      }
+
+      // The done label next to another status label that does not fit the run: done wins, wherever it sits in the list (#1255).
+      // Not while work for this issue exists or a run is stored as running (those rules set the label), and not for a waiting label.
+      if (run && off && !fixedToQueued && !wl && worn.length > 1 && worn.includes(this.L.done)
+        && !job && queuedId === undefined && run.status !== "running" && !this.issueHasWork(n, run)) {
+        const remove = [...this.allStatus.filter((l) => l !== this.L.done), ...(run.status === "succeeded" ? this.cfg.remove_on_done : [])];
+        await this.correctLabel(n, this.L.done, run.runId, remove, { alive, timeoutMs: this.labelFixMs, skipIf: closedNow(n) });
+        alive();
+        this.act(`#${n} label → ${this.L.done} (a second status label removed)`);
+        continue;
       }
 
       // /overrule: a person with write access replaces a question the Foundry decided itself, and the work is planned again.
@@ -2021,7 +2113,7 @@ export class Watcher {
               if (overLimit(isFirst)) { holds.push(limited(issue, run.runId)); continue; }
               if (!recheck(action) || !(await this.ackOverrules(n, accepted, alive))) continue;
               alive();
-              await this.store.setLabels(n, this.L.queued, this.allStatus);
+              await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
               alive();
               if (!recheck(action)) continue;
               if (action === "restart") {
@@ -2098,7 +2190,7 @@ export class Watcher {
         if (!elsewhere) this.labelWhenDone(n, jobId);
         // The whole set of status labels counts: none, a wrong one, or a second one next to the right one.
         if (worn.length !== 1 || worn[0] !== want) {
-          await this.correctLabel(n, want, jobId, this.allStatus);
+          await this.correctLabel(n, want, jobId, this.allStatus, { skipIf: closedNow(n) });
           this.act(`#${n} label → ${want} (its run ${state === "active" ? "is working" : "waits for its turn"})`);
         }
         if (workingRun) {
@@ -2113,7 +2205,7 @@ export class Watcher {
       // Never resume it or start a new run beside it; the label says working until it ends, then the usual reconcile sets it.
       if (run && run.status === "running") {
         if (mixed || status !== this.L.working) {
-          await this.correctLabel(n, this.L.working, run.runId, this.allStatus);
+          await this.correctLabel(n, this.L.working, run.runId, this.allStatus, { skipIf: closedNow(n) });
           this.act(`#${n} label → ${this.L.working} (its run ${run.runId} runs in another process)`);
         }
         offNow.delete(n); delete track.labelOff;
@@ -2126,7 +2218,7 @@ export class Watcher {
         if (!comments) unknown.add(n);
         if (linked) holds.push({ ...this.heldRun(issue, linked, linked.status === "stopped" && comments ? { questions: questionCount(comments) } : {}), byLabel: true });
         else holds.push(this.labelHold(issue, comments && openQuestion(comments)));
-        offNow.delete(n); delete track.labelOff;
+        offNow.delete(n); delete track.labelOff; // left for a person on purpose: not a label the watcher fails to correct
         continue;
       }
       // A waiting label alone on a run of a retired flow: nothing is changed or resumed (also when the run is parked).
@@ -2214,7 +2306,7 @@ export class Watcher {
           const answered = askedRun ? answersOf(comments).length > 0 : !!(await this.findDecision(run.runId, comments));
           if (answered) {
             if (status !== this.L.queued) {
-              await this.store.setLabels(n, this.L.queued, this.allStatus);
+              await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
               this.act(`#${n} label → ${this.L.queued} (answered, waits for its turn)`);
             }
             offNow.delete(n); delete track.labelOff;
@@ -2237,7 +2329,7 @@ export class Watcher {
           holds.push(this.held("one_at_a_time", issue, { blockingRun }));
           // the lock holds it: it waits for its turn, the label says so
           if (status !== this.L.queued) {
-            await inOrder(this.labelKey(n), () => this.store.setLabels(n, this.L.queued, this.allStatus));
+            await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
             this.act(`#${n} label → ${this.L.queued} (it waits for its turn)`);
             status = this.L.queued;
           }
@@ -2246,7 +2338,7 @@ export class Watcher {
           // The counter of the label check is not reset here: it clears when a later check sees a fitting label.
           const fix = lockedLabelFix(status, run, this.L);
           if (fix) {
-            await this.correctLabel(n, fix, run.runId, fix === this.L.done ? [...this.allStatus, ...this.cfg.remove_on_done] : this.allStatus, { timeoutMs: LABEL_FIX_MS, alive });
+            await this.correctLabel(n, fix, run.runId, fix === this.L.done ? [...this.allStatus, ...this.cfg.remove_on_done] : this.allStatus, { timeoutMs: LABEL_FIX_MS, alive, skipIf: closedNow(n) });
             this.act(`#${n} label → ${fix} (another story has its turn)`);
           }
         }
@@ -2258,7 +2350,7 @@ export class Watcher {
         const waitLabel = async () => {
           // an answered question keeps its own rule (dropAnsweredLabels removes needs-info): only fresh issues get the label
           if (status === this.L.queued || answeredEarly) return;
-          await inOrder(this.labelKey(n), () => this.store.setLabels(n, this.L.queued, this.allStatus));
+          await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
           this.act(`#${n} label → ${this.L.queued} (it waits for its turn)`);
           status = this.L.queued;
         };
@@ -2291,7 +2383,7 @@ export class Watcher {
         if (isFirst) firstStarted++;
       } else if (isBusyLabel(status, this.L) && run) {
         // Reconcile: the label says working but nothing is running (restart, crash, budget pause).
-        const resumable = run.status === "cancelled" || /interrupted/.test(run.reason ?? "") ||
+        const resumable = (run.status === "cancelled" && !cancelledForGood(run)) || (/interrupted/.test(run.reason ?? "") && !cancelledForGood(run)) ||
           (run.status === "stopped" && /daily budget/.test(run.reason ?? "") && budgetLeft) ||
           (run.status === "stopped" && isUserBudgetStop(run.reason) && budgetLeft && this.budgetLeftFor(run.owner) && (!isProjectBudgetStop(run.reason) || projectLeft)) ||
           (run.status === "stopped" && /usage limit reached|signed out —/.test(run.reason ?? "") && (isSignInStop(run.reason) ? (this.d.signInReady ?? signInRetry)(run) : retryLimitAfter(run))) ||
@@ -2312,7 +2404,7 @@ export class Watcher {
         const lateDecision = decides && late ? await this.findDecision(run.runId, late) : undefined;
         // Answered or approved: nothing is needed from the person, so a working label becomes the queued one.
         if ((lateDecision || lateAnswers.length) && status !== this.L.queued) {
-          await this.correctLabel(n, this.L.queued, run.runId, this.allStatus);
+          await this.correctLabel(n, this.L.queued, run.runId, this.allStatus, { skipIf: closedNow(n) });
           status = this.L.queued;
           this.act(`#${n} label → ${this.L.queued} (its run waits for its turn)`);
         }
@@ -2330,6 +2422,7 @@ export class Watcher {
           // the project reached its daily cap: the run would stop at its first step (#792)
           holds.push(this.held("project_limit", issue, { runId: run.runId }));
         } else if (resumable && !overLimit(isFirst)) {
+          if (!this.stillResumable(n, run, closedFrom)) continue;
           if (!this.resume(n, run.runId, why(n, run.status !== "stopped" ?"was interrupted" : /daily budget/.test(run.reason ?? "") ? "budget available again" : isProjectBudgetStop(run.reason) ? "the project's limit allows it again" : isUserBudgetStop(run.reason) ? "the owner's limit allows it again" : isSignInStop(run.reason) ? "trying again with the AI sign-in" : /usage limit/.test(run.reason ?? "") ? "trying again after the usage limit" : isTimeLimitStop(run.reason) ? "trying again after it ran out of time" : isSkillGapStop(run) ? "the missing skill is in the catalogue now" : "can continue now"), undefined, false, first, undefined, isTimeLimitStop(run.reason))) continue;
           await this.followJob(n, run.runId, status);
           started++;
@@ -2339,6 +2432,7 @@ export class Watcher {
           offNow.delete(n); delete track.labelOff;
           if (overLimit(isFirst)) holds.push(limited(issue, run.runId));
           else {
+            if (!this.stillResumable(n, run, closedFrom)) continue;
             if (!this.resume(n, run.runId, why(n, `${lateDecision.approved ? "approved" : "rejected"} by @${lateDecision.by}`), lateDecision, false, first)) continue;
             await this.followJob(n, run.runId, status);
             started++;
@@ -2350,6 +2444,7 @@ export class Watcher {
           offNow.delete(n); delete track.labelOff;
           if (overLimit(isFirst)) holds.push(limited(issue, run.runId));
           else {
+            if (!this.stillResumable(n, run, closedFrom)) continue;
             if (!this.resume(n, run.runId, why(n, `answered by @${answers[0]!.author.login}`), undefined, false, first)) continue;
             await this.followJob(n, run.runId, status);
             started++;
@@ -2357,12 +2452,12 @@ export class Watcher {
           }
         } else if (!late) {
           // The comments could not be read: change nothing, say nothing (it is listed from its label).
-        } else if (!resumable && !isBusyLabel(labelFor(run, this.L), this.L) && !(run.status === "cancelled" && !isStoppedCancel(run.reason))) {
-          await this.correctLabel(n, labelFor(run, this.L), run.runId, run.status === "succeeded" ? [...this.allStatus, ...this.cfg.remove_on_done] : this.allStatus);
+        } else if (!resumable && !isBusyLabel(labelFor(run, this.L), this.L) && !(run.status === "cancelled" && !cancelledForGood(run))) {
+          await this.correctLabel(n, labelFor(run, this.L), run.runId, run.status === "succeeded" ? [...this.allStatus, ...this.cfg.remove_on_done] : this.allStatus, { skipIf: closedNow(n) });
           this.act(`#${n} label → ${labelFor(run, this.L)}`);
         } else if (!resumable) {
           if (status !== this.L.queued) {
-            await this.correctLabel(n, this.L.queued, run.runId, this.allStatus);
+            await this.correctLabel(n, this.L.queued, run.runId, this.allStatus, { skipIf: closedNow(n) });
             this.act(`#${n} label → ${this.L.queued} (its run waits for its turn)`);
           }
           // Paused on a limit, a code area or an interruption: say why nothing happens.
@@ -2380,7 +2475,7 @@ export class Watcher {
         // Reconcile: the label does not match the newest run (e.g. approved in the UI, or the
         // server restarted meanwhile). A done label is left alone.
         const label = labelFor(run, this.L);
-        await this.correctLabel(n, label, run.runId, run.status === "succeeded" ? [...this.allStatus, ...this.cfg.remove_on_done] : this.allStatus);
+        await this.correctLabel(n, label, run.runId, run.status === "succeeded" ? [...this.allStatus, ...this.cfg.remove_on_done] : this.allStatus, { skipIf: closedNow(n) });
         this.act(`#${n} label → ${label}`);
       } else if (status === this.L.needsInfo && run?.status === "stopped") {
         const comments = await reads.read(n);
@@ -2395,7 +2490,7 @@ export class Watcher {
         if (owner && "hold" in owner) { holds.push(owner.hold); continue; }
         if ((answers.length || owner || (!notCodeStop(run) && this.canTakeDefaults(comments))) && (await holdForDeps(issue, run.runId))) {
           if (answers.length) {
-            await this.store.setLabels(n, this.L.queued, this.allStatus);
+            await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
             this.act(`#${n} label → ${this.L.queued} (answered by @${answers[0]!.author.login}, waits for its dependencies)`);
             offNow.delete(n); delete track.labelOff;
           } else keepAsking.add(n);
@@ -2406,7 +2501,9 @@ export class Watcher {
         const auto = !answers.length && !owner && !notCodeStop(run) && !overLimit(isFirst) && (await this.takeDefaults(n, comments));
         if ((answers.length || auto || owner) && !overLimit(isFirst)) {
           // The file a question waited for is there: say so once (the mark limits it), then go on.
-          await this.store.setLabels(n, this.L.queued, this.allStatus);
+          if (!this.stillResumable(n, run, closedFrom)) continue;
+          await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
+          if (!this.stillResumable(n, run, closedFrom)) continue;
           if (!this.resume(n, run.runId, why(n, owner ? owner.met : auto ? "answered with the recommendations (auto_defaults)" : `answered by @${answers[0]!.author.login}`), undefined, true, first)) continue;
           await this.followJob(n, run.runId, this.L.queued);
           // Written only after the resume went out: a failed resume must not use up the note limit.
@@ -2423,7 +2520,7 @@ export class Watcher {
           holds.push(this.heldRun(issue, run, { questions: questionCount(comments) }));
         } else {
           // Answered; waits for the per-check limit. Nothing is needed from the person: the label says working.
-          await this.store.setLabels(n, this.L.queued, this.allStatus);
+          await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
           this.act(`#${n} label → ${this.L.queued} (answered by @${answers[0]!.author.login}, waits for its turn)`);
           offNow.delete(n); delete track.labelOff;
           holds.push(limited(issue, run.runId));
@@ -2433,13 +2530,15 @@ export class Watcher {
         if (!comments) { unknown.add(n); holds.push({ ...this.heldRun(issue, run), byLabel: true }); continue; }
         const decision = await this.findDecision(run.runId, comments);
         if (decision && (await holdForDeps(issue, run.runId))) {
-          await this.store.setLabels(n, this.L.queued, this.allStatus);
+          await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
           this.act(`#${n} label → ${this.L.queued} (${decision.approved ? "approved" : "rejected"} by @${decision.by}, waits for its dependencies)`);
           offNow.delete(n); delete track.labelOff;
           continue;
         }
         if (decision) {
-          await this.store.setLabels(n, this.L.queued, this.allStatus);
+          if (!this.stillResumable(n, run, closedFrom)) continue;
+          await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
+          if (!this.stillResumable(n, run, closedFrom)) continue;
           if (!this.resume(n, run.runId, why(n, `${decision.approved ? "approved" : "rejected"} by @${decision.by}`), decision, true, first)) continue;
           await this.followJob(n, run.runId, this.L.queued);
         } else {
@@ -2458,9 +2557,12 @@ export class Watcher {
           if (!projectLeft) { holds.push(this.held("project_limit", issue, { runId: run.runId })); continue; }
           if (overLimit(isFirst)) { holds.push(limited(issue, run.runId)); continue; }
           alive();
+          if (!this.stillResumable(n, run, closedFrom)) continue;
           // Once per run: a resume that cannot start must not be queued on every check.
           this.liftedTried.add(run.runId);
-          await this.store.setLabels(n, this.L.queued, this.allStatus);
+          await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
+          // The label write waited: the run is read again before a resume or a new run (#1261).
+          if (!this.stillResumable(n, run, closedFrom)) continue;
           const from = refusalOf(run)?.step?.split("/")[0];
           // Refused before its first step, or its workspace is gone: a new run.
           if (from && run.workdir && existsSync(run.workdir)) {
@@ -2471,6 +2573,31 @@ export class Watcher {
             track.runId = runId;
             await this.followJob(n, runId, this.L.queued);
           }
+          started++;
+          if (isFirst) firstStarted++;
+        } else if (run && this.envPlan(run).kind === "due") {
+          // The network failed, not the code: the story goes on by itself, after the wait and when GitHub can be reached.
+          const plan = this.envPlan(run) as Extract<EnvRestart, { kind: "due" }>;
+          if (holdForRed(issue, run.runId) || (await holdForDeps(issue, run.runId))) continue;
+          if (paused) { holds.push(this.held("release", issue, { pr: paused })); continue; }
+          if (!budgetLeft) { holds.push(this.held("daily_budget", issue, { runId: run.runId })); continue; }
+          if (!this.budgetLeftFor(run.owner)) { holds.push(this.held("user_limit", issue, { userLimit: "budget", runId: run.runId })); continue; }
+          if (!projectLeft) { holds.push(this.held("project_limit", issue, { runId: run.runId })); continue; }
+          if (overLimit(isFirst)) { holds.push(limited(issue, run.runId)); continue; }
+          alive();
+          // A cause that is still there does not use up a try: the next check asks again.
+          const up = await (this.d.reachable ?? githubReachable)().catch(() => false);
+          alive();
+          if (!up) {
+            this.act(`#${n} restart ${plan.tries + 1} of 3 waits: GitHub cannot be reached yet`);
+            holds.push(this.failedHold(issue, run, run.reason));
+            continue;
+          }
+          if (!this.stillResumable(n, run, closedFrom)) continue;
+          await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
+          if (!this.stillResumable(n, run, closedFrom)) continue;
+          if (!this.resume(n, run.runId, `the network failed, not the code: restart ${plan.tries + 1} of 3`, undefined, true, first, undefined, false, true)) continue;
+          await this.followJob(n, run.runId, this.L.queued);
           started++;
           if (isFirst) firstStarted++;
         } else {
@@ -2560,7 +2687,10 @@ export class Watcher {
     for (const n of candidates) if (listed.has(n)) states.set(n, "open"); else ask.push(n);
     try {
       // alive() runs before every chunk, so a check that was given up asks and writes nothing more.
-      for (const [n, s] of await this.store.states(ask, { timeoutMs: 60_000, before: alive })) states.set(n, s);
+      for (const [n, s] of await this.store.states(ask, { timeoutMs: 60_000, before: alive })) {
+        states.set(n, s);
+        if (s === "closed") noteSeenClosed(this.repo, n);
+      }
       alive();
     } catch (e) {
       try {
@@ -2622,6 +2752,7 @@ export class Watcher {
     const closed = await this.store.listClosedWithAnyLabel(stale, { limit });
     for (const issue of closed) {
       if (issue.state && issue.state.toUpperCase() !== "CLOSED") continue;
+      noteSeenClosed(this.repo, issue.number);
       const names = issue.labels.map((l) => l.name);
       if (!names.some((l) => stale.includes(l))) continue;
       let run = runs.get(String(issue.number));

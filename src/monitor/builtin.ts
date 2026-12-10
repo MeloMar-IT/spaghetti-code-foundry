@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node
 import { dirname, join } from "node:path";
 import { githubKey, githubNameOf, tryParseRepoUrl } from "../auth/repo-url.js";
 import { type Config, type WatcherConfig, WatcherSchema } from "../config.js";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../flow/load.js";
 import { foundryDir } from "../self-update-state.js";
 import { withGhEnv } from "../github.js";
 import type { RepoGhIdentity } from "../queue/gh-identity.js";
@@ -101,7 +101,7 @@ interface Episode { kind: "off" | "silent"; since: string }
 /** What the alarm keeps across restarts: the outage it is in, and the last check that finished. */
 interface AlarmState { episode?: Episode; lastCheck?: string }
 
-const stateFile = () => join(process.env.FACTORY_HOME ?? FACTORY_HOME, "monitor-alarm.json");
+const stateFile = () => join(process.env.FACTORY_HOME ?? factoryHome(), "monitor-alarm.json");
 /** Only a state that could not be written (a data folder that cannot be written); the file counts otherwise. */
 const unsaved = new Map<string, AlarmState>();
 

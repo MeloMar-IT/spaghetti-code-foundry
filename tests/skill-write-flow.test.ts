@@ -83,7 +83,7 @@ describe("skill-write flow", () => {
     writeFileSync(join(gh.remote, "hooks", "pre-receive"), [
       "#!/bin/sh",
       "while read old new ref; do",
-      `  if [ "$ref" = refs/heads/main ] && [ ! -f "${flag}" ]; then touch "${flag}"; echo "Internal Server Error" >&2; exit 1; fi`,
+      `  if [ "$ref" = refs/heads/main ] && [ ! -f "${flag}" ]; then touch "${flag}"; echo "push refused by the test hook" >&2; exit 1; fi`,
       "done",
     ].join("\n"), { mode: 0o755 });
   };

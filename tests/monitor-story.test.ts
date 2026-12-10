@@ -4,7 +4,7 @@ import { DETECTORS } from "../src/monitor/detectors.js";
 import { evidenceLines, type Finding } from "../src/monitor/findings.js";
 import { cleanLines, type Names } from "../src/monitor/clean.js";
 import { makeRedactor } from "../src/credentials/redact.js";
-import { buildStory, FIXED_MARKER, fixedComment, hashIn, isFixedComment, markerHash, seenAgainComment } from "../src/monitor/story.js";
+import { buildStory, chainLine, explicitlyOwn, FIXED_MARKER, fixedComment, hashIn, isFixedComment, markerHash, seenAgainComment } from "../src/monitor/story.js";
 
 const TOKEN = "ghp_" + "a1B2c3D4e5".repeat(4);
 const steps = { "issue-gitflow": ["claim_areas", "build"], daily: ["go"] };
@@ -16,6 +16,75 @@ const finding = (over: Partial<Finding> = {}): Finding => ({
   firstSeen: "2026-10-01T12:00:00.000Z", lastSeen: "2026-10-01T13:00:00.000Z", count: 4, gone: false, ...over,
 });
 const HEADINGS = ["What happened", "Since when and how often", "Effect on work", "Evidence", "What should happen instead", "How to see it again", "Where to look in the code", "Acceptance criteria", "About this story"];
+
+describe("buildStory of a dead-chain finding", () => {
+  const deadEnd = { issue: 7, reason: "no-label" as const, chains: [[118, 7], [120, 118, 7]] };
+  const dead = (de: unknown, local = true, lines: string[] | undefined = undefined) =>
+    buildStory(finding({ detector: "dead-chain", fingerprint: "dead-chain|x", evidence: { counts: { stories: 2 }, deadEnd: de as Finding["evidence"]["deadEnd"] } }), { lines, builtinSteps: steps, localIssues: local });
+
+  it("has its own text", () => {
+    const { title, body } = dead(deadEnd);
+    expect(title).toBe("Stories wait for an issue that will never be built");
+    for (const h of HEADINGS) expect(body).toContain(`## ${h}`);
+    expect(body.match(/- \[ \]/g)).toHaveLength(2);
+    expect(body).not.toContain("a person checks this");
+    expect(hashIn(body)).toBe(markerHash("dead-chain|x"));
+  });
+
+  it("names the issue, the reason and the chains of its own repository", () => {
+    const { body } = dead(deadEnd);
+    expect(body).toContain("- Waits for: #7, which has no trigger label.");
+    expect(body).toContain("- Chain: #118 → #7");
+    expect(body).toContain("- Chain: #120 → #118 → #7");
+    expect(body).not.toContain("The log lines are left out");
+  });
+
+  it("prints no issue numbers for another repository", () => {
+    for (const body of [dead(deadEnd, false).body, buildStory(finding({ detector: "dead-chain", evidence: { deadEnd } }), { lines: undefined, builtinSteps: steps }).body]) {
+      expect(body).not.toMatch(/#\d/);
+      expect(body).toContain("The issue numbers are left out: the chain is in another repository.");
+    }
+  });
+
+  it("abbreviates long chains and keeps a chain of more than 50 issues", () => {
+    const long = Array.from({ length: 60 }, (_, i) => i + 1);
+    const { body } = dead({ issue: 60, reason: "parked", chains: [long, [1, 2, 3, 4, 5, 6, 7, 8, 60]].map((c, i) => (i ? c : long)) });
+    expect(body).toContain("- Chain: #1 → #2 → … → #58 → #59 → #60");
+  });
+
+  it("checks values one by one and never throws", () => {
+    for (const bad of [{ ...deadEnd, issue: 0 }, { ...deadEnd, issue: 1.5 }, { ...deadEnd, reason: "gone" }, null, "x"]) expect(dead(bad).body).not.toContain("Waits for");
+    const noChains = dead({ ...deadEnd, chains: "x" }).body;
+    expect(noChains).toContain("Waits for: #7");
+    expect(noChains).not.toContain("Chain:");
+    const mixed = dead({ ...deadEnd, chains: [[-3, 7], ["9", 7], [118, 8], [], [118, 7]] }).body;
+    expect(mixed.match(/- Chain:/g)).toHaveLength(1);
+    const seven = dead({ ...deadEnd, chains: Array.from({ length: 7 }, (_, i) => [i + 1, 7]) }).body;
+    expect(seven.match(/- Chain:/g)).toHaveLength(5);
+  });
+
+  it("keeps the old text for a finding stored without a dead end", () => {
+    const { title, body } = dead(undefined);
+    expect(title).toBe("Stories wait for an issue that will never be built");
+    expect(body).toContain("The log lines are left out");
+  });
+
+  it("counts a finding as its own repository only with explicit matching metadata", () => {
+    const T = "acme/app";
+    expect(explicitlyOwn({ repo: T }, T)).toBe(true);
+    expect(explicitlyOwn({ repo: "ACME/App" }, T)).toBe(true);
+    expect(explicitlyOwn({ repo: T, evidence: { repos: [T] } }, T)).toBe(true);
+    expect(explicitlyOwn({ evidence: { repos: [T] } }, T)).toBe(true);
+    expect(explicitlyOwn({ repo: T, evidence: { repos: ["other/x"] } }, T)).toBe(false);
+    expect(explicitlyOwn({ repo: "other/x" }, T)).toBe(false);
+    expect(explicitlyOwn({}, T)).toBe(false);
+    expect(explicitlyOwn({ evidence: { repos: [] } }, T)).toBe(false);
+  });
+
+  it("formats a chain", () => {
+    expect(chainLine([118, 7])).toBe("#118 → #7");
+  });
+});
 
 describe("buildStory", () => {
   it("has all headings, two criteria and the marker for every detector", () => {
@@ -61,6 +130,21 @@ describe("buildStory", () => {
     expect(body).toContain("issues: 1");
     expect(body.match(/- \[ \]/g)).toHaveLength(2);
     expect(hashIn(body)).toBe(markerHash("label-mismatch|w"));
+  });
+
+  it("has its own text for repeated-tool-denial, for many refusals and for one", () => {
+    const fp = "repeated-tool-denial|acme/app|Bash";
+    for (const counts of [{ denials: 6, runs: 2 }, { denials: 1, runs: 1 }]) {
+      const { title, body } = buildStory(finding({ detector: "repeated-tool-denial", fingerprint: fp, evidence: { counts, lines: ["tool Bash"] } }), { lines: undefined, builtinSteps: steps });
+      expect(title).toBe("An agent is refused the same tool again and again");
+      expect(body).toContain("allowed_tools");
+      expect(body).toContain("src/monitor/slo-detectors.ts");
+      expect(body).toContain(`denials: ${counts.denials}`);
+      for (const h of HEADINGS) expect(body).toContain(`## ${h}`);
+      expect(body.match(/- \[ \]/g)).toHaveLength(2);
+      expect(hashIn(body)).toBe(markerHash(fp));
+      expect(body).not.toContain("acme/app");
+    }
   });
 
   it("has its own text for develop-red, and names the step only for a built-in flow", () => {

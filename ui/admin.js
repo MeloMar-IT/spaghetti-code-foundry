@@ -8,6 +8,7 @@ import { promotionPanel } from "./promotions.js";
 import { componentsPanel } from "./admin-components.js";
 import { dataSelectionPanel, importPausedNotice } from "./admin-data.js";
 import { installPanel } from "./admin-install.js";
+import { sonarPanel } from "./sonar-panel.js";
 import { pluginsPanel } from "./admin-plugins.js";
 import { pluginSettingCards } from "./plugins.js";
 import { loadingState } from "./states.js";
@@ -171,6 +172,7 @@ export async function renderSettings(main, { readOnly = false } = {}) {
   const watchdogCard = generatedSection("Watchdog", "watchdog.", c, described, { section, readOnly });
   const reliabilityCard = generatedSection("Reliability targets", "reliability.", c, described, { section, readOnly });
   const backupCard = generatedSection("Scheduled backups", "backup.", c, described, { section, readOnly });
+  const sonarCard = generatedSection("SonarQube", "sonar.", c, described, { section, readOnly });
   const restartsCard = generatedSection("Restarts", "restarts.", c, described, { section, readOnly });
   const contractsCard = generatedSection("Contract suites", "contracts.", c, described, { section, readOnly });
   const limitsCard = generatedSection("Spending limits", "limits.", c, described, { section, readOnly });
@@ -178,12 +180,12 @@ export async function renderSettings(main, { readOnly = false } = {}) {
   // one card per settings section a plugin registered; none without plugins
   const pluginCards = pluginSettingCards(c, s?.plugins, { section, readOnly });
   // the hand-built controls and the current controls of the described cards (those are drawn again when their message changes)
-  const fieldsNow = () => ({ ...fields, ...extra.inputs(), ...askScf.inputs(), ...simpleCard.inputs(), ...deliveryCard.inputs(), ...policyCard.inputs(), ...promotionCard.inputs(), ...governorCard.inputs(), ...gateCard.inputs(), ...retryCard.inputs(), ...watchdogCard.inputs(), ...reliabilityCard.inputs(), ...backupCard.inputs(), ...restartsCard.inputs(), ...contractsCard.inputs(), ...limitsCard.inputs(), ...sharingCard.inputs(), ...pluginCards.inputs() });
+  const fieldsNow = () => ({ ...fields, ...extra.inputs(), ...askScf.inputs(), ...simpleCard.inputs(), ...deliveryCard.inputs(), ...policyCard.inputs(), ...promotionCard.inputs(), ...governorCard.inputs(), ...gateCard.inputs(), ...retryCard.inputs(), ...watchdogCard.inputs(), ...reliabilityCard.inputs(), ...backupCard.inputs(), ...sonarCard.inputs(), ...restartsCard.inputs(), ...contractsCard.inputs(), ...limitsCard.inputs(), ...sharingCard.inputs(), ...pluginCards.inputs() });
   const QUOTED = new Set(["name", "email", "repo", "command", "pass"]);
   const SETTINGS_PAIRS = Object.keys(fieldsNow()).map((k) => [new RegExp(QUOTED.has(k) ? `"${k}"` : `\\b${k}\\b`), k]);
 
   const save = async () => {
-    const bad = extra.check() ?? askScf.check() ?? simpleCard.check() ?? deliveryCard.check() ?? policyCard.check() ?? promotionCard.check() ?? governorCard.check() ?? gateCard.check() ?? retryCard.check() ?? watchdogCard.check() ?? reliabilityCard.check() ?? backupCard.check() ?? restartsCard.check() ?? contractsCard.check() ?? limitsCard.check() ?? sharingCard.check() ?? pluginCards.check();
+    const bad = extra.check() ?? askScf.check() ?? simpleCard.check() ?? deliveryCard.check() ?? policyCard.check() ?? promotionCard.check() ?? governorCard.check() ?? gateCard.check() ?? retryCard.check() ?? watchdogCard.check() ?? reliabilityCard.check() ?? backupCard.check() ?? sonarCard.check() ?? restartsCard.check() ?? contractsCard.check() ?? limitsCard.check() ?? sharingCard.check() ?? pluginCards.check();
     if (bad) {
       mount(err);
       saveNote.setAttribute("class", "status bad");
@@ -233,6 +235,7 @@ export async function renderSettings(main, { readOnly = false } = {}) {
       watchdog: watchdogCard.values(),
       reliability: reliabilityCard.values(),
       backup: backupCard.values(),
+      sonar: sonarCard.values(),
       restarts: restartsCard.values(),
       contracts: contractsCard.values(),
       limits: limitsCard.values(),
@@ -273,6 +276,7 @@ export async function renderSettings(main, { readOnly = false } = {}) {
       retryCard.restore();
       watchdogCard.restore();
       reliabilityCard.restore();
+      sonarCard.restore();
       restartsCard.restore();
       contractsCard.restore();
       limitsCard.restore();
@@ -306,6 +310,7 @@ export async function renderSettings(main, { readOnly = false } = {}) {
       retryCard.restore();
       watchdogCard.restore();
       reliabilityCard.restore();
+      sonarCard.restore();
       restartsCard.restore();
       contractsCard.restore();
       limitsCard.restore();
@@ -360,6 +365,8 @@ export async function renderSettings(main, { readOnly = false } = {}) {
     ...(askScf.card ? [askScf.card] : []),
     ...(simpleCard.card ? [simpleCard.card] : []),
     ...(deliveryCard.card ? [deliveryCard.card] : []),
+    ...(sonarCard.card ? [sonarCard.card] : []),
+    sonarPanel({ readOnly }),
     section("Notifications",
       hinted(macos.row, macos.el, hint("notify.macos")),
       h("p", { class: "muted text-sm mt-4 mb-10" },

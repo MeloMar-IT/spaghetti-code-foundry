@@ -8,7 +8,7 @@ import { isLocalRepoName } from "../auth/local-name.js";
 import { isRefinementRun } from "../auth/run-owner.js";
 import { appJwt, installationToken } from "../github-app.js";
 import type { Config } from "../config.js";
-import { FACTORY_HOME, flowDir, parseFlow } from "../flow/load.js";
+import { factoryHome, flowDir, parseFlow } from "../flow/load.js";
 import type { Flow, Step } from "../flow/schema.js";
 import { autonomyRefusal } from "../governance/autonomy-rules.js";
 import type { AutonomyLevel } from "../governance/autonomy.js";
@@ -75,7 +75,7 @@ exit 0
 
 /** The engine's own hooks folder (core.hooksPath of every run, and where grantPush writes its tokens). */
 export function engineHooksDir(): string {
-  return join(process.env.FACTORY_HOME ?? FACTORY_HOME, "hooks");
+  return join(process.env.FACTORY_HOME ?? factoryHome(), "hooks");
 }
 
 /**

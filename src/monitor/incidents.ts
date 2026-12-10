@@ -7,7 +7,7 @@ import type { CiRed, CiRun } from "../ci-watch.js";
 import { redactText } from "../credentials/redact.js";
 import type { RunBrief, RunSummary } from "../engine/state.js";
 import { safeSentence } from "../failure.js";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../flow/load.js";
 import type { LiveRed } from "../red-base.js";
 import { TEST_TRIES, type UpdateState } from "../self-update-state.js";
 import { ownerRepo, when } from "./detectors.js";
@@ -42,6 +42,8 @@ export interface Incident {
   postmortem?: PostmortemRef;
   /** When writing the postmortem failed last. */
   writeTriedAt?: string;
+  /** A red branch only: the start of the red streak each source (`base`, `ci:<workflow>`, `findings`) was last seen with (#1328). */
+  streaks?: Record<string, string>;
 }
 export interface PostmortemRef {
   /** The file name in the postmortems folder. */
@@ -99,6 +101,8 @@ export interface IncidentFile {
 export interface Signal {
   kind: IncidentKind; subject: string; key: string; start: string; repo?: string; summary: string;
   evidence: IncidentEvidence; last?: string; end?: string; endKey?: string;
+  /** A red branch only: the start of the red streak of each source that is red now (see Incident.streaks). */
+  streaks?: Record<string, string>;
   /** Keeps an open record alive but never makes one. */
   onlyKeep?: true;
 }
@@ -127,7 +131,7 @@ const clean = (t: string) => safeSentence(redactText(t), 100);
 
 // ---- the file
 
-export const incidentsFile = (): string => join(process.env.FACTORY_HOME ?? FACTORY_HOME, "monitor-incidents.json");
+export const incidentsFile = (): string => join(process.env.FACTORY_HOME ?? factoryHome(), "monitor-incidents.json");
 
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const isTime = (v: unknown): v is string => typeof v === "string" && !Number.isNaN(Date.parse(v));
@@ -223,10 +227,22 @@ const cleanPostmortem = (v: unknown): PostmortemRef | undefined => {
 };
 
 /** A record as stored, with its optional parts checked; a damaged part is dropped. */
+/** The streak starts of a red branch: only the entries whose value is a time are kept. */
+const cleanStreaks = (v: unknown): Record<string, string> | undefined => {
+  if (!isObject(v)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, t] of Object.entries(v)) if (k.length > 0 && isTime(t)) out[k] = t;
+  return Object.keys(out).length ? out : undefined;
+};
+
 const cleanRecord = (i: Incident): Incident => {
-  const { postmortem, writeTriedAt, ...rest } = i;
+  const { postmortem, writeTriedAt, streaks, ...rest } = i;
   const ref = cleanPostmortem(postmortem);
-  return { ...rest, evidence: cleanEvidence(i.evidence), ...(ref ? { postmortem: ref } : {}), ...(isTime(writeTriedAt) ? { writeTriedAt } : {}) };
+  const kept = cleanStreaks(streaks);
+  return {
+    ...rest, evidence: cleanEvidence(i.evidence), ...(ref ? { postmortem: ref } : {}), ...(isTime(writeTriedAt) ? { writeTriedAt } : {}),
+    ...(kept ? { streaks: kept } : {}),
+  };
 };
 
 const cleanProgress =(v: unknown): WorkflowProgress | undefined => {
@@ -323,21 +339,25 @@ export function selfUpdateIncidents(update: IncidentInput["update"], findings: F
 }
 
 export function redIncidents(o: Pick<IncidentInput, "baseReds" | "ciReds" | "findings" | "developBranch" | "now">): KindResult {
-  const subjects = new Map<string, { repo: string; branch: string; since: number; evidence: IncidentEvidence }>();
-  const add = (repo: string, branch: string, since: string, evidence: IncidentEvidence) => {
+  const subjects = new Map<string, { repo: string; branch: string; since: number; evidence: IncidentEvidence; streaks: Record<string, string> }>();
+  // `source` names the streak (`base`, `ci:<workflow>`, `findings`): each has its own start, which tells a streak that went on
+  // from one that began again. Every CI workflow has its own, so the oldest one can recover while a younger one stays red.
+  const add = (repo: string, branch: string, since: string, source: string, evidence: IncidentEvidence) => {
     const t = Date.parse(since);
     if (Number.isNaN(t)) return;
     const subject = `${repo.toLowerCase()}|${branch}`;
     const have = subjects.get(subject);
     if (!have) {
-      subjects.set(subject, { repo, branch, since: t, evidence: { branch: clean(branch), ...evidence } });
+      subjects.set(subject, { repo, branch, since: t, evidence: { branch: clean(branch), ...evidence }, streaks: { [source]: iso(t) } });
       return;
     }
     have.since = Math.min(have.since, t);
     have.evidence = union(have.evidence, evidence);
+    const earlier = have.streaks[source];
+    if (!earlier || t < Date.parse(earlier)) have.streaks[source] = iso(t);
   };
-  for (const r of o.ciReds ?? []) add(r.repo, r.branch, r.since, { workflowRuns: [r.runId] });
-  for (const r of o.baseReds ?? []) add(r.repo, r.branch, r.since, { commit: r.commit });
+  for (const r of o.ciReds ?? []) add(r.repo, r.branch, r.since, `ci:${r.workflow}`, { workflowRuns: [r.runId] });
+  for (const r of o.baseReds ?? []) add(r.repo, r.branch, r.since, "base", { commit: r.commit });
   for (const f of o.findings) {
     if (f.gone || f.detector !== "develop-red" || !f.repo) continue;
     let branch: string | undefined;
@@ -346,7 +366,7 @@ export function redIncidents(o: Pick<IncidentInput, "baseReds" | "ciReds" | "fin
     } catch {
       // the usual name
     }
-    add(f.repo, branch || "develop", f.firstSeen, { findings: [f.fingerprint] });
+    add(f.repo, branch || "develop", f.firstSeen, "findings", { findings: [f.fingerprint] });
   }
   return {
     kind: "red-branch", presence: !!o.baseReds && !!o.ciReds,
@@ -354,6 +374,7 @@ export function redIncidents(o: Pick<IncidentInput, "baseReds" | "ciReds" | "fin
       kind: "red-branch" as const, subject, key: `${subject}|${iso(s.since)}`, start: iso(s.since), repo: s.repo,
       summary: `The branch ${clean(s.branch)} of ${s.repo} was red for more than an hour.`,
       evidence: { ...s.evidence, times: [iso(s.since)] },
+      streaks: s.streaks,
       ...(o.now.getTime() - s.since < RED_FOR_MS ? { onlyKeep: true as const } : {}),
     })),
   };
@@ -496,7 +517,11 @@ function same(r: Incident, s: Signal): boolean {
   // A self-update lasts as long as it is seen: an open record is the same fault.
   if (s.kind === "self-update") return !r.end;
   // A red streak is identified by its start (the key). A streak that began again after a recovery is a new fault: the old record ends.
-  if (s.kind === "red-branch") return false;
+  // The sources of one red branch overlap (#1328): when one turns green, the streak that is left starts later and has another key.
+  // It is the same fault when a source streak has the same start as the record's: the streak went on. A streak that began again
+  // (a new start for every source it still has) is a new fault, and the old record ends. The record's evidence is not used:
+  // it keeps what was red earlier, so it cannot tell a streak that went on from one that began again.
+  if (s.kind === "red-branch") return !r.end && !!r.streaks && !!s.streaks && Object.entries(s.streaks).some(([k, t]) => r.streaks?.[k] === t);
   if (s.kind !== "failed-runs") return false;
   if (s.endKey && r.endKey === s.endKey) return true;
   // The same streak only when they share a run: an old open record never takes over a new fault.
@@ -515,6 +540,8 @@ export function mergeIncidents(cur: Incident[], results: KindResult[], now: Date
       if (r) {
         matched.add(r);
         if (r.end) continue;
+        // The sources the signal has now are the streaks that are red: the record takes their starts (the others keep theirs).
+        if (s.streaks) r.streaks = { ...r.streaks, ...s.streaks };
         const evidence = union(r.evidence, s.evidence);
         if (!s.onlyKeep && (r.summary !== s.summary || JSON.stringify(evidence) !== JSON.stringify(r.evidence))) {
           r.summary = s.summary;

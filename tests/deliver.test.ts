@@ -13,6 +13,7 @@ import { Watcher } from "../src/queue/watcher.js";
 import { buildStamp, RESTART_CODE, supervise } from "../src/supervise.js";
 import { commentFirst, commentText, firstLine, nextStepEnv, reportFirst, runNextStep } from "../src/next-step.js";
 import { claudeBin, closing, fakeGithub, first, flowPath } from "./helpers/fake-github.js";
+import { dependencies } from "../src/queue/deps.js";
 
 // The simpler pipeline: one label (Factory_go) → questions up front → plan + risk gate + code in one
 // run → one rolling factory PR with a daily report.
@@ -307,6 +308,20 @@ describe("deliver pipeline", { timeout: 180_000 }, () => {
     spawnSync(process.execPath, [resolve("tools/create-split")], { input: SPLIT(20), encoding: "utf8",
       env: { ...process.env, FACTORY_VAR_GITHUB_REPO: REPO, FACTORY_VAR_ISSUE: "5", FACTORY_RUN_ID: "r1", FAKE_GH_ISSUES: ONE_ISSUE, ...extra } });
 
+  // A closed original never counts as done, so its number must be gone from every "Depends on" text.
+  it.each([
+    ["a line before the text", "Part of the epic.\n\nDepends on #5.\n\nAs an owner, I want it.", "Depends on #101, #102.", [101, 102]],
+    ["a section with other issues", "### Depends on\n#3, #5\n\n### Notes\nx", "#3, #101, #102", [3, 101, 102]],
+    ["the Foundry's own part", "Do it.\n\n### Depends on\n<!-- claude-factory depends-on -->\n- #5\n_Added by the Spaghetti Code Foundry._\n<!-- claude-factory depends-on end -->", "- #101\n- #102", [101, 102]],
+  ])("moves a dependant onto the parts and drops the original: %s", async (_name, body, written, waitsFor) => {
+    const dependant = { number: 7, title: "issue 7", labels: [], state: "OPEN", body };
+    const r = runSplit({ FAKE_GH_ISSUES: JSON.stringify([{ number: 5, title: "Add a feature", body: "" }, dependant]) });
+    expect(r.status).toBe(0);
+    const edited = gh.ghLog().split("--- issue body edit: issue edit 7 --repo acme/app --body-file -\n")[1]!.split("\n--- ")[0]!;
+    expect(edited).toContain(written);
+    expect(dependencies(edited, 7, [])).toEqual(waitsFor);
+  });
+
   it("keeps a stray request line out of the created issues when the tool is called directly", () => {
     const r = spawnSync(process.execPath, [resolve("tools/create-split")], { input: SPLIT(20).replace("SPLIT_RISK: 20", 'SKILL_REQUEST: {"version":1,"skills":[]}\nSPLIT_RISK: 20'), encoding: "utf8",
       env: { ...process.env, FACTORY_VAR_GITHUB_REPO: REPO, FACTORY_VAR_ISSUE: "5", FACTORY_RUN_ID: "r2", FAKE_GH_ISSUES: ONE_ISSUE } });
@@ -349,7 +364,7 @@ describe("deliver pipeline", { timeout: 180_000 }, () => {
     await settle();
     const log = gh.ghLog();
     expect(log).toContain("created issue: issue create --repo acme/app --title Part A");
-    expect(log).toContain("--- issue body edit: issue edit 7 --repo acme/app --body-file -\nDo it.\n\n### Depends on\n#5, #101, #102 (parts of #5)\n\n### Notes");
+    expect(log).toContain("--- issue body edit: issue edit 7 --repo acme/app --body-file -\nDo it.\n\n### Depends on\n#101, #102\n\n### Notes");
   });
 
   it("asks before a risky split, and creates the issues after /approve", async () => {

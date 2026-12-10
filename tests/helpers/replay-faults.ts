@@ -127,4 +127,6 @@ export const FAULTS: Fault[] = [
     at: (t) => ({ update: { state: (t < 0 ? {} : { failed: { commit: "a".repeat(40), stage: "test", at: T0.toISOString(), lines: ["1 failed"] } }) as never, broken: false } }) },
   { id: "the server's memory grows", detector: "memory-growth", fingerprint: "memory-growth", limitMinutes: 5,
     at: (t) => (t < 0 ? {} : { memory: { at: at(t).toISOString(), limit_mb: 2048, samples: [{ at: iso(at(t).getTime() - 2 * MIN), mb: 2100 }, { at: iso(at(t).getTime() - MIN), mb: 2300 }] } }) },
+  { id: "the disk of the data folder is nearly full", detector: "disk-low", fingerprint: "disk-low", limitMinutes: 5,
+    at: (t) => ({ disk: { freeBytes: (t < 0 ? 50 : 5) * 1024 ** 3, totalBytes: 100 * 1024 ** 3, runsBytes: 51 * 1024 ** 3, biggest: [{ name: "runs/20261122-100000-abcd", bytes: 240 * 1024 ** 2 }] } }) },
 ];

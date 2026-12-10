@@ -15,6 +15,7 @@ import type { FindingInput } from "./findings.js";
 import type { MeasureOwner } from "./measures.js";
 import { repairFailed } from "./repair-state.js";
 import { SELF_TEST_DETECTORS } from "./self-test-detectors.js";
+import { chainLine } from "./story.js";
 import { SLO_DETECTORS } from "./slo-detectors.js";
 import { SKILL_SOURCE_DETECTOR } from "./skill-source-findings.js";
 import { heavyTestFiles, SHARE_DAYS, SHARE_PERCENT } from "./test-times.js";
@@ -560,12 +561,6 @@ const slowTestFile: Detector = {
   },
 };
 
-/** `#120 → #118 → #7`; a chain of more than 6 issues keeps the first 2 and the last 3. */
-function chainLine(c: number[]): string {
-  const at = (n: number) => `#${n}`;
-  return (c.length > 6 ? [...c.slice(0, 2).map(at), "…", ...c.slice(-3).map(at)] : c.map(at)).join(" → ");
-}
-
 /** Open stories wait for an issue that will never be built: the chain behind it stands still. */
 const deadChain: Detector = {
   name: "dead-chain",
@@ -583,7 +578,7 @@ const deadChain: Detector = {
           fingerprint: `dead-chain|${list.repo}#${issue}`,
           severity: "minor",
           summary: `${k === 1 ? "1 story waits" : `${k} stories wait`} for #${issue}, which ${why}.`,
-          evidence: { counts: { stories: k }, lines: chains.slice(0, 5).map(chainLine), watchers: list.watchers, repos: [list.repo] },
+          evidence: { counts: { stories: k }, lines: chains.slice(0, 5).map(chainLine), watchers: list.watchers, repos: [list.repo], deadEnd: { issue, reason, chains: chains.slice(0, 5) } },
           about: "foundry",
           repo: list.repo,
         });

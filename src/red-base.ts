@@ -79,6 +79,12 @@ export function liveReds(file: string): LiveRed[] {
     s && !s.cleared && typeof s.commit === "string" && Array.isArray(s.failing) && !Number.isNaN(Date.parse(s.since)) ? [{ repo: repo.split("/").slice(-2).join("/"), branch, commit: s.commit, since: s.since }] : []));
 }
 
+/** A stored state that is not cleared but may not be listed by `liveReds` (a damaged entry) cannot say the branch is green. */
+export function redUnsure(file: string, repo: string, branch: string): boolean {
+  const s: unknown = readFile(file).repos[githubKey(repo)]?.[branch];
+  return s !== undefined && !(s as RedState | null)?.cleared;
+}
+
 /** The base branch the state of a repository is kept for, red or not. */
 export const redBranchOf = (file: string, repo: string): string | undefined => Object.keys(readFile(file).repos[githubKey(repo)] ?? {})[0];
 

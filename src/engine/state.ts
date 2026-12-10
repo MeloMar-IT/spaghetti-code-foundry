@@ -177,6 +177,8 @@ export interface RunSummary {
   failureNote?: FailureNote;
   /** How many times the run was resumed. */
   resumes?: number;
+  /** How many times a watcher restarted the run by itself after a failure of the environment (a cut network). At most 3 (see queue/env-restart.ts). */
+  envRestarts?: number;
   /** The stops at a time limit that were answered with a retry, oldest first (watcher story runs). Absent on older runs. */
   timeLimits?: TimeLimitEvent[];
   /** How often `implement` was handed to the planner after its retries (the next count goes on from there). */
@@ -237,12 +239,16 @@ export interface RunSummary {
   planPoints?: PlanPoint[];
   /** The run stopped at this step because content it reads needs a person's approval (sha256 of each content). Only a resume by a person from that step approves it. Absent on older runs and when nothing is held. */
   heldContent?: { step: string; sha256: string[] };
+  /** A shell step that hit a brief outage and is tried again: its key (scope prefix + step id) and the retries used so far. Kept across a restart so the limit holds. Absent on older runs and when no retry is pending. */
+  shellRetry?: { step: string; tries: number };
   /** Content hashes a person approved on resume (the newest 200). Absent on older runs. */
   approvedContent?: string[];
   /** When the run was archived (taken out of the default list). Absent: not archived. */
   archivedAt?: string;
   /** The id of the account that archived it. Never shown to a user. */
   archivedBy?: string;
+  /** When the clean-up removed the run's `workspace/` folder (the record, logs and evidence stay). A resume clones again and clears it. Absent: not removed. */
+  workspaceRemovedAt?: string;
 }
 
 /** An answer a person gave on the run page to the questions a run stopped with. */

@@ -328,7 +328,7 @@ steps:
     description: Clone, make sure develop exists, and start (or continue) this issue's feature branch from develop
     run: |-
       loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes; [ -n "$FACTORY_LOCAL_REPO_DIR" ] || { echo "the folder of this local project is not known to the Foundry"; exit 1; } ;; esac
-      if [ -d .git ]; then git reset -q --hard && git clean -qfd && git fetch -q origin; elif [ -n "$FACTORY_LOCAL_REPO_DIR" ]; then git clone -q -- "$FACTORY_LOCAL_REPO_DIR" .; elif [ -n "$FACTORY_REPO_URL" ]; then git clone -q -- "$FACTORY_REPO_URL" .; else gh repo clone "$FACTORY_VAR_GITHUB_REPO" . -- -q; fi
+      if [ -d .git ]; then git reset -q --hard && git clean -qfd; "$FACTORY_TOOLS/git-retry" git fetch -q origin || { echo "could not fetch origin"; exit 1; }; elif [ -n "$FACTORY_LOCAL_REPO_DIR" ]; then git clone -q -- "$FACTORY_LOCAL_REPO_DIR" .; elif [ -n "$FACTORY_REPO_URL" ]; then "$FACTORY_TOOLS/git-retry" git clone -q -- "$FACTORY_REPO_URL" .; else "$FACTORY_TOOLS/git-retry" gh repo clone "$FACTORY_VAR_GITHUB_REPO" . -- -q; fi
       dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"
       if ! git ls-remote --exit-code --heads origin "$dev" >/dev/null 2>&1; then
         # From main — or, when switching over from the rolling pull request, from its unmerged branch.
@@ -1295,7 +1295,12 @@ steps:
       chk=$(printf '%s\n' "$out" | node "$FACTORY_TOOLS/refused-lines" check)
       if [ "$rw" = 0 ] && printf '%s\n' "$chk" | grep -q "^REFUSED: [1-9]"; then printf 'PLAN_REFUSED\n%s\n=== THE PLAN ===\n%s\n' "$chk" "$out"; exit 0; fi
       out=$(printf '%s\n' "$out" | node "$FACTORY_TOOLS/refused-lines" mark)
-      req=$(printf '%s\n' "$out" | node "$FACTORY_TOOLS/skill-request") || { printf '%s\n' "$req"; exit 1; }
+      if ! req=$(printf '%s\n' "$out" | node "$FACTORY_TOOLS/skill-request"); then
+        draft=${FACTORY_OUT_PLAN:-}
+        if printf '%s\n' "$draft" | grep -q "^SKILL_REQUEST: " && kept=$(printf '%s\n' "$draft" | node "$FACTORY_TOOLS/skill-request"); then
+          printf '%s\n' "$req" | head -1 | sed "s/$/ (in the revised plan; the skill line of the draft is used)/" >&2; req=$kept
+        else printf '%s\n' "$req"; exit 1; fi
+      fi
       skills=$(printf '%s\n' "$req" | sed '$d'); skill_line=$(printf '%s\n' "$req" | tail -1)
       out=$(printf '%s\n' "$out" | sed '/^SKILL_REQUEST:/d')
       score() { printf '%s\n' "$1" | sed -n 's/^RISK_SCORE: *\([0-9][0-9]*\).*/\1/p' | tail -1; }
@@ -2308,6 +2313,8 @@ steps:
       else
         echo "fix round: a chain test has no proof"; echo "NEXT: fix_chain"
       fi
+      node "$FACTORY_TOOLS/risky-findings.mjs" record "{{run.dir}}" || echo "reliability findings: not recorded"
+      exit 0
     routes:
       - if: "^NEXT: fix_chain\\s*$"
         goto: fix_chain
@@ -2329,7 +2336,20 @@ steps:
       If the repository name below starts with `local:` (here: {{vars.github_repo}}), it is a local project, and the feature branch may also hold earlier
       commits of this change: read them with `git diff origin/{{vars.develop_branch}}...HEAD` too.
       Review how the change behaves when things go wrong, with the checks below. Report only real problems, each with file,
-      line, problem and the fix. Start each problem with [high] (data loss, a wrong verdict, a hang, a crash), [medium] or [low].
+      line, problem and the fix.
+      Start each problem with its severity: [high] (data loss, a wrong verdict, a hang, a crash), [medium] or [low]. Then add
+      [changed] when it belongs to the behaviour this change adds or changes, or [untouched] when it is in code the change did not
+      touch. Example: `[medium] [changed] src/a.ts:12 problem, fix`. Write the tags in lower case, on one line with the problem.
+
+      Which round is this? If the list of earlier findings below is empty, this is round 1: report ALL the problems you find, all at
+      once, each once. Do not keep a problem back for a later round.
+      If the list is not empty, this is a later round: do not look for new problems. For each earlier [high] [changed] finding,
+      check that it is fixed; check that the fixes broke nothing. Repeat a finding that is not fixed, with its tags. Add a new
+      finding only when a fix of an earlier round caused it, and then write [caused by fix] after its tags. Leave out all other
+      new findings, however real they look: the earlier rounds had their chance.
+
+      Earlier findings (empty in round 1):
+      {{steps.risky_round.output}}
 
       # Reliability review checks
 
@@ -2356,11 +2376,13 @@ steps:
 
       {{steps.pull_ticket.output}}
 
-      Write VERDICT: APPROVE only when you found no [high] or [medium] problem.
+      Write VERDICT: CHANGES only when a [high] [changed] finding is open (an earlier one not fixed, or a new one caused by a fix).
+      A [medium] or [low] finding, and a [high] finding marked [untouched], never block: they go to a follow-up story, so list them
+      (in round 1) but write VERDICT: APPROVE when no [high] [changed] finding is open.
       End with these two lines: SEVERITY: high | medium | low | none   (the most serious problem)
       VERDICT: APPROVE   or   VERDICT: CHANGES
     routes:
-      - if: ^\s*(?:[-*]\s+|\d+[.)]\s+)?(?:\*\*)?\[(?:[Hh][Ii][Gg][Hh]|[Mm][Ee][Dd][Ii][Uu][Mm])\]
+      - if: ^\s*(?:[-*]\s+|\d+[.)]\s+)?(?:\*\*)?\[[Hh][Ii][Gg][Hh]\](?![^\n]*\[(?:untouched|not changed|unchanged)\])
         goto: risky_round
       - if: "^VERDICT: APPROVE\\s*$"
         goto: risky_approve
@@ -2412,8 +2434,9 @@ steps:
     jump_only: true
     max_visits: 2
     prompt: |-
-      A reliability review (Codex) of your change found the problems below. Fix every [high] and [medium] point; for a point
-      you disagree with, explain why in one line. Where a failure is covered only by fakes or not at all, add a test of the
+      A reliability review (Codex) of your change found the problems below. Fix every [high] point of the changed behaviour (not the
+      ones marked [untouched]); a [medium] or [low] point goes to a follow-up story, so leave it alone. For a point you disagree with,
+      explain why in one line. Where a failure is covered only by fakes or not at all, add a test of the
       real chain. Keep tests passing; don't write docs yet.
       Never remove an area, a path or a chain test from `risky_paths` in `.claude-factory/config.yaml`, and never delete, disable, skip, rename or weaken a chain test. The risky check also reads the config at the story's base, so removing one never makes it pass.
 
@@ -2633,10 +2656,18 @@ steps:
       - read_only
   - id: risky_approve
     type: shell
+    repo_access: true
     jump_only: true
     max_visits: 8
     description: "The chain tests and the reliability review passed: record this code as approved, and go back to where a recheck came from"
     run: |-
+      node "$FACTORY_TOOLS/risky-findings.mjs" settle "{{run.dir}}" || echo "reliability findings: not recorded"
+      f="{{run.dir}}/reliability-followup.md"
+      if [ -s "$f" ]; then
+        if url=$(sed 1d "$f" | node "$FACTORY_TOOLS/story" create --title "$(head -n 1 "$f")"); then
+          node "$FACTORY_TOOLS/risky-findings.mjs" made "{{run.dir}}" "$url"; echo "FOLLOW_UP_STORY: $url"
+        else echo "reliability findings: the follow-up story could not be made; the points are in reliability-findings.json"; fi
+      fi
       node "$FACTORY_TOOLS/risky-approval.mjs" approve "{{run.dir}}" || { echo "risky approval: the approval could not be recorded — the run stops here"; exit 1; }
       next=$(cat "{{run.dir}}/risky-return" 2>/dev/null); rm -f "{{run.dir}}/risky-return"
       case "$next" in final_guard|merge_develop|push_back) echo "NEXT: $next" ;; *) echo "NEXT: docs" ;; esac
@@ -4151,7 +4182,8 @@ steps:
       (the risky check below names them and the chain tests that ran). The hotfix is already on main. Main was merged into develop (not pushed yet) and the merge was repaired afterwards
       (a conflict resolution or a fix): review the whole merge with `git diff origin/{{vars.develop_branch}}...HEAD`.
       Review how the change behaves when things go wrong, with the checks below. Report only real problems, each with file,
-      line, problem and the fix. Start each problem with [high] (data loss, a wrong verdict, a hang, a crash), [medium] or [low].
+      line, problem and the fix.
+      Start each problem with [high] (data loss, a wrong verdict, a hang, a crash), [medium] or [low].
 
       # Reliability review checks
 

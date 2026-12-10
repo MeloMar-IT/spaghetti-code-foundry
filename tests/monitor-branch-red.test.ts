@@ -153,7 +153,23 @@ describe("branch-red", () => {
     expect(keepUnknownReds(baseFinding, { ...known, baseReds: undefined })).toEqual(baseFinding);
     expect(keepUnknownReds(baseFinding, { ...known, ciReds: undefined })).toEqual([]);
     expect(keepUnknownReds([{ ...ciFinding[0]!, gone: true }], { ...known, ciReds: undefined })).toEqual([]);
+    expect(keepUnknownReds(ciFinding, { ...known, unsure: (k) => k === "ci" })).toEqual(ciFinding);
+    expect(keepUnknownReds(ciFinding, { ...known, unsure: (k) => k === "base" })).toEqual([]);
     expect(keepUnknownReds(ciFinding, { ...known, ciReds: undefined }, run({ ciReds: [ci()] }))).toEqual([]);
+  });
+
+  it("does not count a gone finding as healthy while its source is unknown or its branch is still red", () => {
+    const gone = mergeFindings([], run({ ciReds: [ci()] }), NOW).findings.map((f) => ({ ...f, gone: true }));
+    const unknownFor = (over: Partial<DetectorInput>) => {
+      const sources = { baseReds: [], ciReds: [], ...over };
+      return [...mergeKeepingUnknown(gone, run(sources), sources, NOW).unknown];
+    };
+    expect(unknownFor({})).toEqual([]);
+    expect(unknownFor({ ciReds: undefined })).toEqual(["branch-red|acme/app|develop"]);
+    // Red again but too short to report, red in the other source, or left to ci-main-red: not time without the problem.
+    expect(unknownFor({ ciReds: [ci({ since: ago(5) })] })).toEqual(["branch-red|acme/app|develop"]);
+    expect(unknownFor({ baseReds: [base({ since: "nope" })] })).toEqual(["branch-red|acme/app|develop"]);
+    expect(unknownFor({ ciReds: [ci()], ciWatch: [{ repo: "acme/app", workflow: 9, name: "CI", branch: "develop", since: ago(31) }] })).toEqual(["branch-red|acme/app|develop"]);
   });
 
   it("comes before the incident", () => {

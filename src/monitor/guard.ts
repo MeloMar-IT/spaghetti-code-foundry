@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { appendFileSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../flow/load.js";
 import { acquireLock, releaseLock } from "../home-migrate.js";
 
 /** Version of monitor-guard.json. Later parts add the breaker and the mutes to the same file. */
@@ -15,7 +15,7 @@ export const HARD_LOG_BYTES = 2 * MAX_LOG_BYTES;
 export const LOCK_WAIT_MS = 2000;
 const MAX_BACKUPS = 9;
 
-const home = () => process.env.FACTORY_HOME ?? FACTORY_HOME;
+const home = () => process.env.FACTORY_HOME ?? factoryHome();
 export const guardFile = (): string => join(home(), "monitor-guard.json");
 export const logFile = (): string => join(home(), "monitor-log.jsonl");
 export const olderLogFile = (): string => join(home(), "monitor-log.1.jsonl");

@@ -4,16 +4,16 @@ import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
 import { FlowSchema, type Flow } from "./schema.js";
 
-import { FACTORY_HOME } from "../home.js";
+import { factoryHome } from "../home.js";
 
-export { FACTORY_HOME };
+export { factoryHome };
 const BUILTIN_FLOWS = resolve(dirname(fileURLToPath(import.meta.url)), "../../flows");
 
 export type FlowScope = "repo" | "global" | "builtin";
 
 export function flowDir(scope: FlowScope, repo: string): string {
   if (scope === "repo") return join(repo, ".claude-factory", "flows");
-  if (scope === "global") return join(FACTORY_HOME, "flows");
+  if (scope === "global") return join(factoryHome(), "flows");
   return BUILTIN_FLOWS;
 }
 

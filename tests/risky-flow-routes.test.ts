@@ -62,7 +62,8 @@ const ids = (s: Awaited<ReturnType<typeof exec>>) => s.history.map((h) => h.id);
 const NONE = "0|RISKY: none";
 const OK = "0|RISKY: ok";
 const APPROVE = "0|looks fine\nSEVERITY: none\nVERDICT: APPROVE";
-const MEDIUM = "0|[medium] src/a.ts:3 a hang\nSEVERITY: medium\nVERDICT: CHANGES";
+const MEDIUM = "0|[medium] [changed] src/a.ts:3 a hang\nSEVERITY: medium\nVERDICT: APPROVE";
+const HIGH = "0|[high] [changed] src/a.ts:3 a hang\nSEVERITY: high\nVERDICT: CHANGES";
 
 describe.each(FLOWS)("%s: the routes out of risky_check", (name) => {
   // `missing` prints a line with the exit 0 of the real wrapper: the stub says exit 0 and the RISKY line
@@ -80,8 +81,8 @@ describe.each(FLOWS)("%s: the routes out of risky_check", (name) => {
     expect(ids(s)).toEqual(["start", "risky_check", "reliability_review", "risky_approve", "docs"]);
   });
 
-  it("RISKY: ok with an APPROVE that still has a [medium] finding does not pass", async () => {
-    const s = await exec(name, { risky: [OK, OK], review: ["0|[medium] x\nVERDICT: APPROVE", APPROVE] });
+  it("RISKY: ok with an APPROVE that still has a [high] finding of the changed behaviour does not pass", async () => {
+    const s = await exec(name, { risky: [OK, OK], review: ["0|[high] [changed] x\nVERDICT: APPROVE", APPROVE] });
     expect(s.status).toBe("succeeded");
     expect(ids(s)).toEqual(["start", "risky_check", "reliability_review", "risky_round", "address_reliability", "run_tests_3", "risky_check", "reliability_review", "risky_approve", "docs"]);
   });
@@ -92,8 +93,19 @@ describe.each(FLOWS)("%s: the routes out of risky_check", (name) => {
     expect(ids(s)).toEqual(["start", "risky_check", "risky_round", "fix_chain", "run_tests_3", "risky_check", "risky_approve", "docs"]);
   });
 
-  it("a [medium] finding goes to address_reliability, run_tests_3 and risky_check again", async () => {
-    const s = await exec(name, { risky: [OK, NONE], review: [MEDIUM] });
+  it("a [medium] finding does not block: the story goes on, the finding goes to a follow-up story", async () => {
+    const s = await exec(name, { risky: [OK], review: [MEDIUM] });
+    expect(s.status).toBe("succeeded");
+    expect(ids(s)).toEqual(["start", "risky_check", "reliability_review", "risky_approve", "docs"]);
+  });
+
+  it("a [high] finding in untouched code does not block either", async () => {
+    const s = await exec(name, { risky: [OK], review: ["0|[high] [untouched] src/old.ts:1 x\nSEVERITY: high\nVERDICT: APPROVE"] });
+    expect(ids(s)).toEqual(["start", "risky_check", "reliability_review", "risky_approve", "docs"]);
+  });
+
+  it("a [high] finding goes to address_reliability, run_tests_3 and risky_check again", async () => {
+    const s = await exec(name, { risky: [OK, NONE], review: [HIGH] });
     expect(s.status).toBe("succeeded");
     expect(ids(s)).toEqual(["start", "risky_check", "reliability_review", "risky_round", "address_reliability", "run_tests_3", "risky_check", "risky_approve", "docs"]);
   });
@@ -126,9 +138,9 @@ describe.each(FLOWS)("%s: the routes out of risky_check", (name) => {
 
   it.each([
     ["two chain rounds", [missing, missing, missing], []],
-    ["a chain round and a review round", [missing, OK, OK], [MEDIUM, MEDIUM]],
-    ["a review round and a chain round", [OK, missing, OK], [MEDIUM, MEDIUM]],
-    ["two review rounds", [OK, OK, OK], [MEDIUM, MEDIUM, MEDIUM]],
+    ["a chain round and a review round", [missing, OK, OK], [HIGH, HIGH]],
+    ["a review round and a chain round", [OK, missing, OK], [HIGH, HIGH]],
+    ["two review rounds", [OK, OK, OK], [HIGH, HIGH, HIGH]],
   ])("a third fix round fails the run: %s", async (_n, risky, review) => {
     const s = await exec(name, { risky, review });
     expect(s.status).toBe("failed");
@@ -138,7 +150,7 @@ describe.each(FLOWS)("%s: the routes out of risky_check", (name) => {
   });
 
   it("the round picks the fix step by which check ran last", async () => {
-    const s = await exec(name, { risky: [OK, missing, NONE], review: [MEDIUM] });
+    const s = await exec(name, { risky: [OK, missing, NONE], review: [HIGH] });
     expect(ids(s).filter((i) => i.startsWith("fix_") || i.startsWith("address_"))).toEqual(["address_reliability", "fix_chain"]);
   });
 });

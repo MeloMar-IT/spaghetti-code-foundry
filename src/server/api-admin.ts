@@ -10,7 +10,9 @@ import { hasIdentityProvider } from "../auth/identity.js";
 import { hasAdmin } from "../auth/users.js";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { CONFIG_PATH, ConfigSchema, STALE_CONFIG, configVersion, editConfigText, parseConfigText, readConfigText, resetConfigText, type Config } from "../config.js";
+import { KeyError } from "../credentials/keychain.js";
+import { checkSonarToken, clearSonarToken, hasSonarToken, setSonarToken, sonarTokenSetAt } from "../sonar.js";
+import { CONFIG_PATH, ConfigSchema, sonarUrl, STALE_CONFIG, configVersion, editConfigText, parseConfigText, readConfigText, resetConfigText, type Config } from "../config.js";
 import { spentToday } from "../engine/state.js";
 import { cleanRuns } from "../clean.js";
 import { listEvalReports } from "../evals.js";
@@ -24,7 +26,7 @@ import { hostAllowed, listenCovers, listenProblem } from "./net.js";
 import { configIdProblem, fileWatcherProblem } from "../repos/watchers.js";
 import { watcherRows } from "./api-repos.js";
 import { setWatcherEnabled } from "./watcher-pause.js";
-import { FACTORY_HOME } from "../flow/load.js";
+import { factoryHome } from "../home.js";
 import { describeSettings, startupSettings } from "../settings/describe.js";
 import { resolveClaudeBinAsync } from "../steps/claude.js";
 import { parseNeeds, sharedSetupCheck } from "../setup-check.js";
@@ -89,6 +91,16 @@ class PluginSettingsIssue extends Error {
   }
 }
 
+/** Logs a SonarQube token failure in fixed words (never the error text, which could hold a value) and returns the answer. */
+function sonarFailure(ctx: Parameters<Route>[0], e: unknown, message: string): HttpError {
+  try {
+    ctx.diagLog?.(e instanceof KeyError ? `sonar: keychain ${e.code}` : e instanceof StoreError ? `sonar: ${basename(e.file)} ${e.kind}` : "sonar: unexpected error");
+  } catch {
+    // the log must not hide the answer
+  }
+  return new HttpError(500, message);
+}
+
 export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
   const { opts, scheduler, watchers } = ctx;
 
@@ -117,7 +129,7 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
       settings: describeSettings(),
       ...(plugins.length ? { plugins } : {}),
       startup: startupSettings({
-        home: process.env.FACTORY_HOME ?? FACTORY_HOME,
+        home: process.env.FACTORY_HOME ?? factoryHome(),
         port: opts.port,
         repo: opts.repo,
         claudeBin: opts.claudeBin ?? (await resolveClaudeBinAsync()),
@@ -318,18 +330,57 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
   }
   if (seg[0] === "admin" && seg[1] === "components" && seg.length === 2 && method === "GET") return send(res, 200, componentsView(listGoverned())), true;
   if (seg[0] === "admin" && seg[1] === "data" && seg[2] === "inventory" && seg.length === 3 && method === "GET") {
-    return send(res, 200, await sharedInventory(process.env.FACTORY_HOME ?? FACTORY_HOME)), true;
+    return send(res, 200, await sharedInventory(process.env.FACTORY_HOME ?? factoryHome())), true;
   }
   if (seg[0] === "admin" && seg[1] === "data" && seg[2] === "selection" && seg.length === 3 && (method === "GET" || method === "PUT")) {
-    const home = process.env.FACTORY_HOME ?? FACTORY_HOME;
+    const home = process.env.FACTORY_HOME ?? factoryHome();
     if (method === "GET") return send(res, 200, await selectionView(home, opts.runsDir)), true;
     return send(res, 200, saveSelection(home, (await readJson(req)).selection)), true;
   }
+  if (seg[0] === "admin" && seg[1] === "sonar" && seg.length === 2 && method === "GET") {
+    const cfg = ctx.config();
+    let tokenSet: boolean;
+    try {
+      tokenSet = hasSonarToken();
+    } catch (e) {
+      throw sonarFailure(ctx, e, "the Keychain could not be read; see the server log");
+    }
+    const at = tokenSet ? sonarTokenSetAt() : undefined;
+    return send(res, 200, {
+      url: sonarUrl(cfg) ?? null,
+      scanner: cfg.sonar.scanner,
+      scannerImage: cfg.sonar.scanner_image,
+      tokenSet,
+      ...(at ? { tokenSetAt: at } : {}),
+    }), true;
+  }
+  if (seg[0] === "admin" && seg[1] === "sonar" && seg[2] === "token" && seg.length === 3 && (method === "PUT" || method === "DELETE")) {
+    if (method === "PUT") {
+      const body = await readJson(req);
+      try {
+        checkSonarToken(body.token);
+      } catch (e) {
+        throw new HttpError(400, (e as Error).message);
+      }
+      try {
+        setSonarToken(body.token, user.id, ctx.diagLog);
+      } catch (e) {
+        throw sonarFailure(ctx, e, "the token was not stored; see the server log");
+      }
+      const at = sonarTokenSetAt();
+      return send(res, 200, { tokenSet: true, ...(at ? { tokenSetAt: at } : {}) }), true;
+    }
+    try {
+      return send(res, 200, { removed: clearSonarToken(user.id, ctx.diagLog) }), true;
+    } catch (e) {
+      throw sonarFailure(ctx, e, "the token was not removed; see the server log");
+    }
+  }
   if (seg[0] === "admin" && seg[1] === "install" && seg.length <= 3) {
-    return installRoute(ctx, req, res, process.env.FACTORY_HOME ?? FACTORY_HOME, seg[2], method, user);
+    return installRoute(ctx, req, res, process.env.FACTORY_HOME ?? factoryHome(), seg[2], method, user);
   }
   if (seg[0] === "admin" && seg[1] === "data" && (seg[2] === "import" || seg[2] === "import-confirm") && seg.length === 3) {
-    return importRoute(ctx, req, res, process.env.FACTORY_HOME ?? FACTORY_HOME, seg[2], method, user);
+    return importRoute(ctx, req, res, process.env.FACTORY_HOME ?? factoryHome(), seg[2], method, user);
   }
   if (seg[0] === "admin" && seg[1] === "data" && (seg[2] === "export-hold" || seg[2] === "export-release") && seg.length === 3) {
     return exportHoldRoute(ctx, req, res, seg, method, user);
