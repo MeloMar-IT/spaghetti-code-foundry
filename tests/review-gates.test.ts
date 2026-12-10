@@ -131,3 +131,25 @@ describe("risk_gate: lines that ask for a refused action (#1087)", () => {
     expect(r.output).toContain("- [ ] with 16 busy CPU loops running, the test passes — a person checks this");
   });
 });
+
+describe("the skill line of a revised plan", () => {
+  const line = (reason: string, extra = ',"evidence":["path:src/a.ts"]') => `SKILL_REQUEST: {"version":1,"skills":[{"id":"typescript","reason":"${reason}"${extra}}]}`;
+  const ready = (skill: string) => `## Goal\nx\nRISK_SCORE: 20\nPLAN_STATUS: READY\n${skill}`;
+  const risk = (draft: string, revised: string) =>
+    gate("risk_gate", [["plan", ready(draft)], ["plan_review", ""], ["revise_plan", ready(revised)]], { risk_threshold: "75" });
+
+  it.each([
+    ["a dropped key", line("From the revision.", "")],
+    ["a backtick", line("Narrows `unknown`.")],
+  ])("falls back to the draft's line after %s", async (_name, revised) => {
+    const r = await risk(line("From the draft."), revised);
+    expect(r.ok).toBe(true);
+    expect(r.output).toContain('"reason":"From the draft."');
+  });
+
+  it("still fails when the draft's line is not valid either", async () => {
+    const r = await risk(line("Draft `x`."), line("Revised `y`."));
+    expect(r.ok).toBe(false);
+    expect(r.output).toContain("skill request of the plan is not valid");
+  });
+});

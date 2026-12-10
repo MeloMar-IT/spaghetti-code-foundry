@@ -8,6 +8,7 @@ import { redactText } from "../credentials/redact.js";
 import type { RunBrief, RunSummary } from "../engine/state.js";
 import { safeSentence } from "../failure.js";
 import { factoryHome } from "../flow/load.js";
+import { markLost } from "../reliability/record.js";
 import type { LiveRed } from "../red-base.js";
 import { TEST_TRIES, type UpdateState } from "../self-update-state.js";
 import { ownerRepo, when } from "./detectors.js";
@@ -277,7 +278,7 @@ const cleanRelease = (v: unknown): IncidentFile["release"] => {
 };
 
 /** Read only. Missing: empty. Not a file of version 1: empty and `broken`. A bad record is left out. Other read errors throw. */
-export function readIncidents(file = incidentsFile()): { file: IncidentFile; broken: boolean } {
+export function readIncidents(file = incidentsFile()): { file: IncidentFile; broken: boolean; partial?: boolean } {
   const empty = (): IncidentFile => ({ version: 1, incidents: [] });
   let text: string;
   try {
@@ -294,16 +295,21 @@ export function readIncidents(file = incidentsFile()): { file: IncidentFile; bro
     return {
       file: { version: 1, incidents, ...(release ? { release } : {}), ...(isTime(j.droppedBefore) ? { droppedBefore: j.droppedBefore } : {}) },
       broken: false,
+      ...(incidents.length < j.incidents.length ? { partial: true } : {}),
     };
   } catch {
     return { file: empty(), broken: true };
   }
 }
 
-/** As readIncidents; a broken file is kept as `<file>.broken`. Throws when it cannot be moved, so it is never written over. */
+/**
+ * As readIncidents; a broken file is kept as `<file>.broken`. Throws when it cannot be moved, so it is never written over.
+ * Records that are left out are lost at the next save: that is noted beside the file first.
+ */
 export function loadIncidents(file = incidentsFile()): { file: IncidentFile; broken: boolean } {
   const r = readIncidents(file);
   if (r.broken) renameSync(file, `${file}.broken`);
+  if (r.partial) markLost(file);
   return r;
 }
 

@@ -8,6 +8,7 @@ import { releaseAtFor, runNextStep, trackingWatcher, type NextStep } from "./nex
 import { runIssueState } from "./issue-states.js";
 import { labelNames } from "./queue/watcher.js";
 import { runOrigin } from "./your-turn.js";
+import { partLevel } from "./platform/setup.js";
 
 export function runMessage(config: Config, s: RunSummary): string {
   const what = s.vars.issue ? `${s.vars.github_repo}#${s.vars.issue}` : s.task.split("\n")[0] || s.flow;
@@ -179,13 +180,13 @@ type NotifyConfig = Config["notify"];
 
 /** Is a channel for notices (macOS or Slack) switched on here? */
 export function hasChannel(n: NotifyConfig): boolean {
-  return (n.macos && process.platform === "darwin") || !!n.slack_webhook;
+  return (n.macos && partLevel(process.platform, "notifications") === "full") || !!n.slack_webhook;
 }
 
 /** Sends a notice through the macOS and Slack channels. True when at least one channel got it. Never throws. */
 export async function deliver(n: Notice, cfg: NotifyConfig): Promise<boolean> {
   const jobs: Promise<boolean>[] = [];
-  if (cfg.macos && process.platform === "darwin") jobs.push(sendDesktop(n).catch(() => false));
+  if (cfg.macos && partLevel(process.platform, "notifications") === "full") jobs.push(sendDesktop(n).catch(() => false));
   if (cfg.slack_webhook) jobs.push(sendSlack(cfg.slack_webhook, n));
   return (await Promise.all(jobs)).some(Boolean);
 }

@@ -629,6 +629,17 @@ A bundle (`scf data export --out`, or a scheduled backup) is a copy of the data 
 - **Two Foundries.** A retired install does no work. Status comments carry an install id, and watchers pause when another one is seen. A data folder copied by hand has the same id and is not noticed.
 - **Remaining risk.** A bundle that is not encrypted can still hold private data, such as run history. Keep it as safe as the data folder itself.
 
+## SonarQube projects on a shared server (#1223)
+
+The Foundry makes one project per repository on the SonarQube server of Settings (`scf-repo-<id>`, visibility private). A scan sends the repository's code to that server, so the code is only as private as the server.
+
+- **Who can see the code.** A private project is visible only to the users the server gives access to. The token's user creates the projects and is their creator, so give that user only what it needs (Create Projects and Execute Analysis). Anyone with administration rights on the SonarQube server can see every project, as on any shared server; the Foundry cannot limit that. Keep the server's users to people who may read every repository the Foundry watches.
+- **Who can change the server.** Only an administrator of the Foundry can store the token or set the address. A repository's switch (**Scan with SonarQube**) is in its Run settings; off means no project is made and no scan is run for that repository.
+- **Names.** The project name is `owner/name` (or the name of a local folder, never its path). The key is the Foundry's record id, which holds nothing of the repository's content.
+- **The token.** It is read only when a project is made, from the macOS Keychain, and is never written to a record, a log, an answer or an agent's environment. A failure shows a fixed text on the repository.
+- **Removal.** Removing a repository in the Foundry does not delete its project on the server. The project, and the code in it, stays until someone deletes it in SonarQube.
+- **Remaining risk.** A server that the Foundry reaches over `https` but does not run itself (a hosted SonarQube) holds the code under that provider's terms. Only send a repository to a server you trust with that code.
+
 ## Open findings
 
 Issues are filed without the label `Factory_go`. In this build `gh` was not available, so the

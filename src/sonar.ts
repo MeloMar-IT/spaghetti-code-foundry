@@ -5,6 +5,8 @@ import { dataHome, withAuthLock, writeJsonFile } from "./auth/store.js";
 import { addItem, deleteItem, findItem, hasItem, KeyError } from "./credentials/keychain.js";
 import { hideValueSource } from "./credentials/redact.js";
 import { TOKEN_MIN } from "./credentials/store.js";
+import { createSonarProject, type SonarCreateResult, type SonarProjectSpec } from "./sonar-create.js";
+import { checkSonar, type SonarCheck, type SonarCheckOptions } from "./sonar-check.js";
 
 /**
  * The Foundry-wide SonarQube token in the macOS Keychain (#1322). Only this module reads it. The value never goes into
@@ -65,6 +67,16 @@ export function readSonarToken(log?: Log): string | undefined {
   seen.add(value);
   hideSonarToken();
   return value;
+}
+
+/** The connection check (#1323) with the stored token. This module is the only one that reads the token. */
+export async function checkSonarConnection(url: string, log?: Log, opts?: SonarCheckOptions): Promise<SonarCheck> {
+  return checkSonar(url, readSonarToken(log), opts);
+}
+
+/** Makes one private project (#1223) with the stored token. This module is the only one that reads the token. */
+export async function createSonarProjectWithToken(url: string, spec: SonarProjectSpec, log?: Log, opts?: SonarCheckOptions): Promise<SonarCreateResult> {
+  return createSonarProject(url, readSonarToken(log), spec, opts);
 }
 
 /** Whether a token is stored. Does not read the value. No Keychain: false. Other Keychain errors throw. */

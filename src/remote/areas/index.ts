@@ -83,6 +83,7 @@ export const API_ONLY: Record<string, string> = {
   "GET admin/sonar": "the SonarQube token panel of the Settings page (#1322); a secret is never typed on a command line",
   "PUT admin/sonar/token": "stores the SonarQube token from the Settings page (#1322); a secret is never typed on a command line",
   "DELETE admin/sonar/token": "removes the SonarQube token from the Settings page (#1322)",
+  "POST admin/sonar/check": "the Check connection button of the SonarQube panel on the Settings page (#1323)",
   "POST promotions": "promotes a component with a passing report; the command line does it with `scf promote <kind> <id> --report <id>` on the data folder",
   "GET settings":"the description the Settings page builds its controls from; no command line use",
   "GET skills/lifecycle": "the skill lifecycle states; the command line reads them with `scf skills lifecycle` on the data folder",

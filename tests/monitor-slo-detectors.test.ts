@@ -5,10 +5,11 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { RESTART_INTERRUPTED } from "../src/engine/running.js";
 import { saveRun, type RunSummary } from "../src/engine/state.js";
-import { runDetectors, type DetectorInput } from "../src/monitor/detectors.js";
-import { loadFindings, type FindingInput } from "../src/monitor/findings.js";
+import { runDetectors, type DetectorInput, type ErrorBudgetReading } from "../src/monitor/detectors.js";
+import type { LowTarget } from "../src/reliability/budget.js";
+import { loadFindings, mergeFindings, type FindingInput } from "../src/monitor/findings.js";
 import { Monitor } from "../src/monitor/monitor.js";
-import { median, p95, SLO_DETECTORS } from "../src/monitor/slo-detectors.js";
+import { BUDGET_READING_MS, errorBudgetResolved, median, p95, SLO_DETECTORS } from "../src/monitor/slo-detectors.js";
 import { deniedTool, interruptedBeforeEnd, MAX_EVIDENCE_BYTES, SETTLE_MS, SloInputCache, sloLookbackHours, type EvidenceState, type MeasuredRun, type StepVisit, type ToolDenial } from "../src/monitor/slo-input.js";
 import { ALL_DETECTORS, detectorInfo } from "../src/monitor/work-detectors.js";
 import { Scheduler } from "../src/queue/scheduler.js";
@@ -217,10 +218,70 @@ describe("abnormal-output", () => {
   });
 });
 
+describe("error-budget-low", () => {
+  const low = (over: Partial<LowTarget> = {}): LowTarget => ({ id: "branches_green", label: "develop and main not red", counts: "minutes", used: 80, allowed: 100.8, left: 20.8, spent: false, ...over });
+  const reading = (over: Partial<ErrorBudgetReading> = {}): ErrorBudgetReading => ({ repo: "Acme/App", at: iso(at(MIN)), low: [low()], ...over });
+
+  it("gives one minor finding for a target that used 79% of its budget", () => {
+    const r = reading();
+    const found = find("error-budget-low", { errorBudgets: [r] });
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ detector: "error-budget-low", fingerprint: "error-budget-low|acme/app|branches_green", severity: "minor", about: "foundry", repo: "Acme/App" });
+    expect(found[0]!.summary).toContain("79%");
+    expect(found[0]!.evidence).toMatchObject({ counts: { bad: 80, allowed: 100.8, used_percent: 79 }, repos: ["Acme/App"], times: [r.at] });
+    expect(found[0]!.evidence.lines).toHaveLength(1);
+  });
+
+  it("gives a major finding with the same fingerprint when the budget is used up", () => {
+    const found = find("error-budget-low", { errorBudgets: [reading({ low: [low({ used: 240, left: -139.2, spent: true })] })] });
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ severity: "major", fingerprint: "error-budget-low|acme/app|branches_green" });
+    expect(found[0]!.summary).toContain("used up");
+  });
+
+  it("gives one finding for each target", () => {
+    const found = find("error-budget-low", { errorBudgets: [reading({ low: [low(), low({ id: "stories_unaided", label: "Stories done without help", counts: "stories" })] })] });
+    expect(new Set(found.map((f) => f.fingerprint)).size).toBe(2);
+  });
+
+  describe("ending the finding", () => {
+    const open = () => mergeFindings([], find("error-budget-low", { errorBudgets: [reading()] }), NOW).fresh;
+    const later = new Date(NOW.getTime() + 48 * HOUR);
+    const watched = new Set(["acme/app"]);
+    const resolvedAt = (readings: ErrorBudgetReading[] | undefined, w = watched) => errorBudgetResolved(open(), readings, w, later);
+
+    it("stays open while no reading comes, however long, unless a fresh reading says it is over", () => {
+      const stored = open();
+      expect(stored).toHaveLength(1);
+      const held = mergeFindings(stored, [], later, new Set(errorBudgetResolved(stored, undefined, watched, later)));
+      expect(held.findings[0]).toMatchObject({ gone: false, streak: 0 });
+      const ended = mergeFindings(stored, [], later, new Set(errorBudgetResolved(stored, [reading({ at: iso(later.getTime() - MIN), low: [] })], watched, later)));
+      expect(ended.findings[0]).toMatchObject({ gone: true });
+    });
+
+    it("is over for a fresh reading without the target, or when the repository is not watched any more", () => {
+      const fp = "error-budget-low|acme/app|branches_green";
+      expect(resolvedAt([reading({ at: iso(later.getTime() - MIN), low: [] })])).toEqual([fp]);
+      expect(resolvedAt([reading({ at: iso(later.getTime() - MIN) })])).toEqual([]); // still low
+      expect(resolvedAt([reading({ low: [] })])).toEqual([]); // a reading of 48 hours ago says nothing about now
+      expect(resolvedAt(undefined)).toEqual([]);
+      expect(resolvedAt([], new Set())).toEqual([fp]);
+    });
+  });
+
+  it("says nothing without readings, without a low target, or for a reading that is stale or has no readable time", () => {
+    expect(find("error-budget-low")).toEqual([]);
+    expect(find("error-budget-low", { errorBudgets: [] })).toEqual([]);
+    expect(find("error-budget-low", { errorBudgets: [reading({ low: [] })] })).toEqual([]);
+    expect(find("error-budget-low", { errorBudgets: [reading({ at: iso(at(BUDGET_READING_MS + MIN)) })] })).toEqual([]);
+    expect(find("error-budget-low", { errorBudgets: [reading({ at: "not a time" })] })).toEqual([]);
+  });
+});
+
 describe("detector info", () => {
-  it("names the six detectors with owner, threshold, window and next action", () => {
+  it("names the seven detectors with owner, threshold, window and next action", () => {
     const info = detectorInfo(config);
-    const owners: Record<string, string> = { "policy-service-failure": "admin", "evidence-finalization": "admin", "step-latency-p95": "admin", "repeated-tool-denial": "repository owner", "abnormal-output": "repository owner", "waiting-unlisted": "admin" };
+    const owners: Record<string, string> = { "policy-service-failure": "admin", "evidence-finalization": "admin", "step-latency-p95": "admin", "repeated-tool-denial": "repository owner", "abnormal-output": "repository owner", "waiting-unlisted": "admin", "error-budget-low": "admin" };
     for (const [name, owner] of Object.entries(owners)) {
       const d = info.find((x) => x.name === name)!;
       expect(d.slo, name).toMatchObject({ owner });
@@ -229,7 +290,9 @@ describe("detector info", () => {
       expect(d.slo!.action.length, name).toBeGreaterThan(0);
       expect(ALL_DETECTORS.map((x) => x.name)).toContain(name);
     }
-    expect(info.filter((d) => d.slo)).toHaveLength(6);
+    expect(info.filter((d) => d.slo)).toHaveLength(7);
+    expect(info.find((d) => d.name === "error-budget-low")!.slo!.threshold).toContain("75%");
+    expect(info.find((d) => d.name === "error-budget-low")!.slo!.window).toBe("last 7 days");
     expect(info.find((d) => d.name === "waiting-unlisted")!.slo!.window).toContain("2 checks");
   });
   it("follows the settings, and is absent without a config", () => {

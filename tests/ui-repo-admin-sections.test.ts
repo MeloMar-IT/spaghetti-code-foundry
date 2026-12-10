@@ -262,6 +262,24 @@ describe("the next action", () => {
   });
 });
 
+describe("SonarQube status in Run settings (#1223)", () => {
+  it("sonarText gives plain words for each state", () => {
+    const at = "2026-01-01T00:00:00.000Z";
+    expect(sections.sonarText({ state: "created", key: "scf-repo-1", at })).toBe("Project made (scf-repo-1)");
+    expect(sections.sonarText({ state: "failed", key: "k", at, message: "could not connect to the server" })).toBe("Not made: could not connect to the server");
+    expect(sections.sonarText({ state: "not-made" })).toBe("Not made yet: made at the next scan");
+    expect(sections.sonarText({ state: "off" })).toBe("Off");
+    expect(sections.sonarText({ state: "no-server" })).toBe("No server set in Settings");
+    expect(sections.sonarText(undefined)).toBe("—");
+  });
+
+  it("shows the SonarQube line in Run settings", async () => {
+    await show({ ...rec(), sonar: { state: "failed", key: "k", at: "2026-01-01T00:00:00.000Z", message: "the server answered HTTP 500" } });
+    expect(section("run-settings").textContent).toContain("SonarQube");
+    expect(section("run-settings").textContent).toContain("Not made: the server answered HTTP 500");
+  });
+});
+
 describe("Branches and Run settings", () => {
   it("saves the branches with the whole settings object, toasts, and shows the new values", async () => {
     const r = rec();

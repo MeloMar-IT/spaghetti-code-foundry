@@ -24,6 +24,8 @@ export interface Evidence {
   deadEnd?: { issue: number; reason: DeadReason; chains: number[][] };
   /** Names of failing tests (at most 20), as the test output printed them: cleaned before a story shows them. */
   tests?: string[];
+  /** The state sources a finding rests on (branch-red: `base`, `ci`); kept apart from `lines`, which are cut. */
+  sources?: string[];
   /** The commit (40 hex digits) the finding is about. */
   commit?: string;
   /** Memory samples (at most 12): times and whole MB only. */
@@ -221,6 +223,9 @@ export function mergeFindings(stored: Finding[], found: FindingInput[], now: Dat
       out.push(f);
     } else if (f.detector === REPAIR_FAILED && !resolved?.has(f.fingerprint)) {
       // Only a repair that succeeded ends it: a state that is lost or cannot be read is no recovery.
+      out.push({ ...f, streak: 0 });
+    } else if (f.detector === "error-budget-low" && !resolved?.has(f.fingerprint)) {
+      // Only a fresh reading that no longer shows the target ends it: no reading (a failed refresh, a restart) is no recovery (#1274).
       out.push({ ...f, streak: 0 });
     } else if (age >= GONE_AFTER_MS || resolved?.has(f.fingerprint)) {
       const g = { ...f, gone: true, streak: 0, ...(f.report ? { missedAt: at } : {}) };

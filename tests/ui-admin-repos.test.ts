@@ -94,6 +94,8 @@ describe("pure functions", () => {
       release_tag: "",
       questions: { decide_technical: true },
     });
+    expect(ui.settingsBody({ sonar: false }).sonar).toBe("off");
+    expect("sonar" in ui.settingsBody({ sonar: true })).toBe(false);
     expect(ui.settingsBody({ decideTechnical: false }).questions).toEqual({ decide_technical: false });
     expect(ui.settingsBody({ releaseRecipe: "builds:\n  - x\n" }).releaseRecipe).toBe("builds:\n  - x\n");
     expect(ui.settingsBody()).toEqual({ testCommand: "", docs: [], protectedBranches: [], mainBranch: "", developBranch: "", releaseRecipe: "", release_tag: "", questions: { decide_technical: true } });

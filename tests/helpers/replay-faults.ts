@@ -71,6 +71,8 @@ export const FAULTS: Fault[] = [
     at: (t) => ({ botPrs: t < 0 ? [] : [{ repo: "acme/app", open: 2, titles: ["Bump a"], since: T0.toISOString() }] }) },
   { id: "GitHub CI fails on main", detector: "ci-main-red", fingerprint: "ci-main-red|acme/app|7", limitMinutes: 5,
     at: (t) => ({ ciWatch: t < 0 ? [] : [{ repo: "acme/app", workflow: 7, name: "CI", branch: "main", since: T0.toISOString() }] }) },
+  { id: "2026-11-23 a branch stayed red", detector: "branch-red", fingerprint: "branch-red|acme/app|develop", limitMinutes: 30,
+    at: (t) => ({ baseReds: [], ciReds: t < 0 ? [] : [{ repo: "acme/app", workflow: 9, name: "CI", branch: "develop", since: T0.toISOString(), runId: 1 }] }) },
   // ── the Foundry's own measures ──
   // 2026-11-22: free slots, a restart pending since the last start, no start for 80 minutes. Both detectors stayed quiet.
   { id: "2026-11-22 stall", detector: "monitor-blind", fingerprint: "monitor-blind|runs-started", limitMinutes: 60,
