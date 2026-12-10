@@ -279,3 +279,23 @@ describe("POST /api/monitor/retry", () => {
     });
   });
 });
+
+describe("saving the monitor in config.yaml", () => {
+  const configFile = () => join(home(), "config.yaml");
+  const save = async (watchers: unknown[]) => {
+    const cfg = (await (await call("GET", "/api/config")).json()) as Record<string, unknown>;
+    const res = await call("PUT", "/api/config", { ...cfg, watchers });
+    return { status: res.status, body: (await res.json()) as { error?: string; issues?: { path: string; message: string }[] } };
+  };
+  it("refuses a wrong interval with a plain message, keeps the file, and still saves a good one", async () => {
+    const before = readFileSync(configFile(), "utf8");
+    for (const [every, message] of [["5x", /^invalid config: watcher "mon": every: invalid interval "5x"/], ["5s", /every: interval must be at least 10s/]] as const) {
+      const r = await save([{ id: "mon", source: "monitor", every }]);
+      expect(r.status).toBe(400);
+      expect(r.body.error).toMatch(message);
+      expect(r.body.issues?.[0]?.path).toBe("every");
+    }
+    expect(readFileSync(configFile(), "utf8")).toBe(before);
+    expect((await save([{ id: "mon", source: "monitor", every: "1h" }])).status).toBe(200);
+  });
+});

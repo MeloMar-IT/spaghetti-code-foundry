@@ -29,7 +29,8 @@ import { memoryRestartGapMs, MemoryWatch, restartOnGrowth } from "./memory-watch
 import { createRestartGate } from "./restart-gate.js";
 import { startHeartbeat } from "./heartbeat.js";
 import { dataDir } from "./ops/schedule.js";
-import { loadConfig, WatcherSchema } from "./config.js";
+import { loadConfig } from "./config.js";
+import { problemText, validateWatcherSettings } from "./repos/watcher-settings.js";
 import { cleanRuns } from "./clean.js";
 import { controlsReportText, runEval, runSafetyEvals } from "./evals.js";
 import { Scheduler } from "./queue/scheduler.js";
@@ -562,17 +563,28 @@ async function main(argv: string[]): Promise<number> {
       const vars = parseVars(values.var);
       const { github_repo, ...rest } = vars;
       if (!github_repo || github_repo === "owner/repo") throw new Error("set the GitHub repo: --var github_repo=owner/repo");
-      const cfg = WatcherSchema.parse({
+      const checked = validateWatcherSettings({
         id: "cli",
         source: values.source ?? "issues",
         flow: arg ?? DEFAULT_FLOWS[(values.source ?? "issues") as keyof typeof DEFAULT_FLOWS] ?? (() => { throw new Error(`--source ${values.source}: name the flow to run (there is no default for it)`); })(),
         github_repo,
         label: values.label ?? "claude-factory",
         every: values.every ?? "5m",
-        max_per_tick: Number(values.max ?? 1),
+        // a whole number is sent as a number; any other text goes to the validator, which names the problem
+        max_per_tick: values.max === undefined ? 1 : /^\d+$/.test(values.max) ? Number(values.max) : values.max,
         vars: rest,
         task: values.task,
+      }, "file", {
+        describe: (w) => {
+          try {
+            return loadFlow(w.flow, repo).flow.var_info;
+          } catch {
+            return undefined; // the run reports a flow that cannot be loaded, as before
+          }
+        },
       });
+      if (!checked.ok) throw new Error(`invalid watcher settings:\n${checked.problems.map((p) => `  ${problemText(p)}`).join("\n")}`);
+      const cfg = checked.watcher;
       const log = (m: string) => process.stdout.write(m + "\n");
       const config = loadConfig();
       configureTelemetry(config, { log });

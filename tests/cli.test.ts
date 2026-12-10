@@ -1,3 +1,4 @@
+// test-budget: this file runs the built CLI in about 54 separate processes (one per case); it takes about 50 s on a quiet machine, so it is over the 20 s budget. Splitting it is a separate change.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -94,6 +95,19 @@ describe("scf command", () => {
       const r = run(cli, ["watch", "--source", "monitor", ...extra]);
       expect(r.status).not.toBe(0);
       expect(r.stderr).toContain("only runs inside the server");
+    }
+  });
+
+  it("scf watch refuses a wrong interval with the setting named, before any GitHub call", () => {
+    const cli = resolve("dist/cli.js");
+    const home = mkdtempSync(join(tmpdir(), "cli-watch-"));
+    try {
+      // one process only: the other option checks are unit tests (tests/watcher-settings.test.ts)
+      const r = spawnSync(process.execPath, [cli, "watch", "--var", "github_repo=acme/app", "--once", "--every", "5x"], { encoding: "utf8", timeout: 15_000, env: { ...process.env, FACTORY_HOME: home } });
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain('every: invalid interval "5x"');
+    } finally {
+      rmSync(home, { recursive: true, force: true });
     }
   });
 
