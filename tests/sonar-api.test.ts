@@ -3,7 +3,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { neverGranted } from "../src/server/permissions.js";
-import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
+import { fakeKeychain, fakeKeychainTool, type FakeKeychain } from "./helpers/keychain.js";
+import { takeToolSpawns } from "./helpers/keychain-spawns.js";
 import { startTestServer } from "./helpers/port.js";
 import { startFakeSonar } from "./helpers/fake-sonar.js";
 import { signInAs, type TestSession } from "./helpers/session.js";
@@ -86,6 +87,19 @@ describe("the SonarQube token routes", () => {
     expect(r.json().error).toBe("the token was not stored; see the server log");
   });
 
+  it("says that an unconfirmed store may have worked", async () => {
+    kc.fail("find");
+    const r = await call(ann, "PUT", "/api/admin/sonar/token", { token });
+    kc.fail();
+    expect(r.status).toBe(500);
+    expect(r.json().error).toMatch(/^the Keychain may have stored the token/);
+    expect(r.json().stored).toBe("unknown");
+    expect(logs).toContain("sonar: keychain write not confirmed");
+    const after = await call(ann, "GET", "/api/admin/sonar");
+    expect(after.json().tokenSet).toBe(true);
+    expect(after.json().tokenSetAt).toBeUndefined();
+  });
+
   it("removes the token, and can be repeated", async () => {
     expect((await call(ann, "DELETE", "/api/admin/sonar/token")).json()).toEqual({ removed: true });
     expect((await call(ann, "DELETE", "/api/admin/sonar/token")).json()).toEqual({ removed: false });
@@ -118,6 +132,26 @@ describe("the SonarQube token routes", () => {
     expect(neverGranted("admin/sonar")).toBe(true);
     expect(neverGranted("admin/sonar/token")).toBe(true);
     expect(neverGranted("admin/sonar/check")).toBe(true);
+  });
+
+  it("stores, replaces and removes through the real tool launcher", async () => {
+    kc.remove();
+    kc = fakeKeychainTool();
+    takeToolSpawns();
+    const second = "sq-" + "Qy4".repeat(10);
+    const put = (value: string) => call(ann, "PUT", "/api/admin/sonar/token", { token: value });
+    const isSet = async () => (await call(ann, "GET", "/api/admin/sonar")).json().tokenSet;
+    expect((await put(token)).status).toBe(200);
+    expect(await isSet()).toBe(true);
+    expect((await put(second)).status).toBe(200);
+    expect((await call(ann, "DELETE", "/api/admin/sonar/token")).json()).toEqual({ removed: true });
+    expect(await isSet()).toBe(false);
+    const calls = kc.calls();
+    expect(calls).toContainEqual(["add-generic-password", "-U", "-s", "spaghetti-code-foundry", "-a", "sonar-token", "-w"]);
+    expect(calls.flat().filter((a) => a.includes(token) || a.includes(second))).toEqual([]);
+    expect(kc.toolRuns()).toEqual({ self: calls.length, children: 0 });
+    expect(takeToolSpawns()).toEqual(calls.map(() => join(kc.dir, "security")));
+    expect(seen.filter((t) => t.includes(second))).toEqual([]);
   });
 
   it("leaves the token in no answer, file or log", async () => {

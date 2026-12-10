@@ -2,7 +2,7 @@ import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { auditAction } from "./auth/audit.js";
 import { dataHome, withAuthLock, writeJsonFile } from "./auth/store.js";
-import { addItem, deleteItem, findItem, hasItem, KeyError } from "./credentials/keychain.js";
+import { addItem, deleteItem, findItem, hasItem, KeyError, KeyWriteUnconfirmed } from "./credentials/keychain.js";
 import "./credentials/secret-file.js"; // registers the encrypted file backend of keychain.ts
 import { hideValueSource } from "./credentials/redact.js";
 import { TOKEN_MIN } from "./credentials/store.js";
@@ -18,6 +18,14 @@ export const SONAR_TOKEN_ACCOUNT = "sonar-token";
 export const SONAR_TOKEN_MAX = 4096;
 
 type Log = (message: string) => void;
+
+/** The Keychain may hold the new token, but that could not be confirmed. The message never holds the token. */
+export class SonarTokenUnconfirmed extends Error {
+  constructor() {
+    super("the Keychain may have stored the token but could not confirm it");
+    this.name = "SonarTokenUnconfirmed";
+  }
+}
 
 /** The values this process has read or is about to store. Add-only until restart, so a replaced or removed token stays hidden. */
 const seen = new Set<string>();
@@ -100,22 +108,29 @@ function removeSetTime(): boolean {
   }
 }
 
-/** Stores the token in the Keychain, notes the time and writes the audit line (best effort, after the change). */
+/**
+ * Stores the token in the Keychain, notes the time and writes the audit line (best effort, after the change). The old time
+ * is removed before the write, so a stop in between never shows the old date for the new token. Throws
+ * `SonarTokenUnconfirmed` when the token may have been stored but that is not known.
+ */
 export function setSonarToken(value: unknown, by = "cli", log?: Log): void {
   checkSonarToken(value);
   // Before the store: addItem writes first and checks after, so a failed read-back can leave the item stored.
   seen.add(value);
   hideSonarToken();
-  withAuthLock(() => {
+  const confirmed = withAuthLock(() => {
+    const before = sonarTokenSetAt();
+    if (!removeSetTime()) {
+      // an old date that stays would be shown for the new token
+      if (before) throw new KeyError("failed", "the old time of the token could not be removed; nothing was stored");
+      log?.("sonar: old time file not removed");
+    }
     try {
       addItem(SONAR_TOKEN_SERVICE, SONAR_TOKEN_ACCOUNT, value);
     } catch (e) {
-      // a bad read-back removes the item: then there is no time to keep
-      try {
-        if (findItem(SONAR_TOKEN_SERVICE, SONAR_TOKEN_ACCOUNT) === undefined) removeSetTime();
-      } catch {
-        // not known: the time stays
-      }
+      if (e instanceof KeyWriteUnconfirmed) return false;
+      // refused: the old item, if it is still there, gets its date back
+      if (before) restoreSetTime(before);
       throw e;
     }
     try {
@@ -123,8 +138,19 @@ export function setSonarToken(value: unknown, by = "cli", log?: Log): void {
     } catch {
       log?.(removeSetTime() ? "sonar: time file not saved" : "sonar: time file not saved, old time file not removed");
     }
+    return true;
   });
-  auditAction(log, by, "sonar-token-set", SONAR_TOKEN_ACCOUNT);
+  auditAction(log, by, "sonar-token-set", SONAR_TOKEN_ACCOUNT, confirmed ? undefined : "unconfirmed");
+  if (!confirmed) throw new SonarTokenUnconfirmed();
+}
+
+/** Writes the old time back when the item is still there. Best effort: without it the status shows no date. */
+function restoreSetTime(setAt: string): void {
+  try {
+    if (hasItem(SONAR_TOKEN_SERVICE, SONAR_TOKEN_ACCOUNT)) writeJsonFile(sonarTokenPath(), { version: 1, setAt });
+  } catch {
+    // no date is shown
+  }
 }
 
 /** Removes the token. Returns false when there was none. Running it again finishes a clean-up that failed. */
