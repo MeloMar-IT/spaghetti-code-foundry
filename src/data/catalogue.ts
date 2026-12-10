@@ -205,6 +205,7 @@ const JOBS: CatalogueItem[] = [
   item("state", "monitor-guard.json","the monitor's switch and circuit breaker", PERSONAL),
   item("state", "monitor-guard.json.broken*", "a guard file that could not be read", PERSONAL),
   item("state", "monitor-alarm.json", "since when the monitor has been off or silent"),
+  item("state", "monitor-investigations.json", "what the monitor's investigations cost today"),
   item("state", "monitor-repair-state.json","how often in a row each automatic repair failed", VERSIONED),
   item("state", "monitor-repair-state.json.broken", "a repair state file that could not be read"),
   tree("lock", "monitor-repair-state.lock", "lock of the repair state"),

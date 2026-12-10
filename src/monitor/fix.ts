@@ -62,7 +62,8 @@ export function waitsForPerson(f: Finding, target: string | undefined): boolean 
   if (!target) return true; // "Try again" works without a target too
   const m = f.report;
   if (!m || !same(m.repo, target)) return true;
-  return !!(m.closedAt || m.muted) && !m.fixedAt;
+  // The investigation may hand a problem that came back after a fix to a person (#1358).
+  return !!(m.closedAt || m.muted) && (!m.fixedAt || f.investigation?.verdict === "person");
 }
 
 /**
