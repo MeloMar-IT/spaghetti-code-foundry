@@ -8,7 +8,7 @@ import { githubNameOf, RepoError } from "./repo-url.js";
  * `releaseRecipe`: `tools/release-build` reads it through `findReleaseRecipe` in `src/release/recipe.ts` when the commit has
  * no `.factory/release-build.yaml`. `kind: "skill-library"` marks a repository the skill-write flow may publish to: `skillLibraryFor`
  * decides it for a run (src/engine/runner.ts), and it allows the second push to a protected branch (see guards.ts). `services: "none"` closes the
- * repository to every service account (#869): `checkServiceRepos` in src/server/service-requests.ts refuses their requests about it. `bot_prs` is read by the GitHub watch at check time (src/bot-prs.ts). Nothing under `auth/` may import `release/recipe.ts` (it imports `auth/repos.ts`: a cycle).
+ * repository to every service account (#869): `checkServiceRepos` in src/server/service-requests.ts refuses their requests about it. `bot_prs` is read by the GitHub watch at check time (src/bot-prs.ts). `sonar: "off"` (only "off" is stored; on is the default) keeps the repository out of SonarQube: no project is made for it (#1223, src/sonar-project.ts). Nothing under `auth/` may import `release/recipe.ts` (it imports `auth/repos.ts`: a cycle).
  */
 export const MAX_BRANCH = 200;
 export const MAX_RECIPE_TEXT = 16_384;
@@ -57,6 +57,7 @@ export const RepoSettingsSchema = z
     pushRemote: z.literal(true),
     services: z.literal("none"),
     bot_prs: z.enum(["close", "keep"]),
+    sonar: z.literal("off"),
   })
   .partial()
   .strict()
@@ -65,7 +66,7 @@ export const RepoSettingsSchema = z
 export type RepoSettings = z.infer<typeof RepoSettingsSchema>;
 
 const bad = (message: string) => new RepoError("bad-settings", message);
-const KEYS = ["testCommand", "docs", "protectedBranches", "mainBranch", "developBranch", "releaseRecipe", "release_tag", "questions", "kind", "pushRemote", "services", "bot_prs"];
+const KEYS = ["testCommand", "docs", "protectedBranches", "mainBranch", "developBranch", "releaseRecipe", "release_tag", "questions", "kind", "pushRemote", "services", "bot_prs", "sonar"];
 const PATTERN_HELP = '"*" matches any text, "?" one character';
 const shown = (t: string) => JSON.stringify(t.replace(CONTROL_G, "?").slice(0, 80));
 const CONTROL_G = /[\u0000-\u001f\u007f-\u009f]/g;
@@ -151,6 +152,11 @@ export function checkRepoSettings(input: unknown): RepoSettings {
   if (bots !== undefined && bots !== null) {
     if (bots === "close" || bots === "keep") out.bot_prs = bots;
     else if (bots !== "ask") throw bad('bot_prs must be "close", "keep" or "ask"');
+  }
+  const sonar = o.sonar;
+  if (sonar !== undefined && sonar !== null) {
+    if (sonar === "off") out.sonar = "off";
+    else if (sonar !== "on") throw bad('sonar must be "on" or "off"');
   }
   const kind = o.kind;
   if (kind !== undefined && kind !== null) {

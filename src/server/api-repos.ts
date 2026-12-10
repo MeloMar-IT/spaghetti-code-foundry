@@ -12,6 +12,7 @@ import { githubKey, githubNameOf, tryParseRepoUrl, validGithubName } from "../au
 import { type InstallProblem, type RepoApp, installUrl, repoApp, repoInstallation } from "../github-app.js";
 import { type Code, ConnectError, TEST_TIMEOUT_MS, blockedResult, testConnection } from "../repos/connect.js";
 import { StoreError } from "../auth/store.js";
+import { sonarOn, sonarProjectView, readSonarProjects, startSonarProject } from "../sonar-project.js";
 import { ProjectMoveError, moveProjectToGithub, parseMoveBody } from "../repos/move-to-github.js";
 import { type PublishBinding, PUBLISH_WORDS, fingerprint, publishGrantsOf, refusalText } from "../repos/publish-grants.js";
 import { ownerPushTarget } from "../repos/local-branch.js";
@@ -262,7 +263,9 @@ async function adminRepos(ctx: ApiContext, req: IncomingMessage, res: ServerResp
       const users = new Map(listUsers().map((u) => [u.id, u]));
       const lists = allAppRepos();
       const level = repoLevels();
-      return all.map((r) => ({ ...adminRow(r, users, lists, remotes.get(r.id)), autonomy: level(r.id) }));
+      const sonar = readSonarProjects(ctx.diagLog);
+      const config = ctx.config();
+      return all.map((r) => ({ ...adminRow(r, users, lists, remotes.get(r.id)), autonomy: level(r.id), sonar: sonarProjectView(r, config, sonar) }));
     });
     return send(res, 200, rows, publicKeys(rows)), true;
   }
@@ -273,6 +276,7 @@ async function adminRepos(ctx: ApiContext, req: IncomingMessage, res: ServerResp
       return setRepoSettings(seg[2]!, body);
     });
     if (r.changed.length) auditAction(ctx.diagLog, by, "repo-change", r.repo.id, `settings: ${r.changed.join(", ")}`);
+    if (r.changed.includes("sonar") && sonarOn(ctx.config(), r.repo.settings)) startSonarProject(ctx.config, r.repo.id, ctx.diagLog);
     const row = adminRow(r.repo, undefined, undefined, r.repo.method === "local" ? await localHasRemote(r.repo.url) : undefined);
     return send(res, 200, row, publicKeys([row])), true;
   }
@@ -473,6 +477,8 @@ async function moveLocalProject(ctx: ApiContext, req: IncomingMessage, user: Use
     if (r.switched && r.repoId) {
       auditAction(ctx.diagLog, user.id, "repo-change", r.repoId, `moved from local project ${basename(rec.url)}`);
       auditAction(ctx.diagLog, user.id, "repo-remove", rec.id, rec.url);
+      // after the settings are merged; startSonarProject asks again for the switch
+      startSonarProject(ctx.config, r.repoId, ctx.diagLog);
     }
     // a check whose stories cannot all go along gets no token: there is nothing to confirm
     const blocked = r.stories.plan.some((p) => p.status === "unreadable" || p.status === "too-large");
@@ -530,6 +536,7 @@ async function publishRemote(ctx: ApiContext, req: IncomingMessage, user: User, 
   if (t.grant.what !== what) throw new HttpError(409, PUBLISH_WORDS.changed);
   const r = guardedRepos(ctx, () => allowRemotePush(rec.id, user.id, proposed));
   auditAction(ctx.diagLog, user.id, "repo-change", r.repo.id, `Yes, publish: push to remote${r.changed.length ? ` (settings: ${r.changed.join(", ")})` : ""}`);
+  if (r.changed.includes("sonar") && sonarOn(ctx.config(), r.repo.settings)) startSonarProject(ctx.config, r.repo.id, ctx.diagLog);
   const row = adminRow(r.repo, undefined, undefined, await localHasRemote(r.repo.url));
   return { ...row, on: true };
 }
@@ -568,6 +575,7 @@ export const repoRoutes: Route = async (ctx, req, res, seg, method, caller) => {
     const repo = guardedRepos(ctx, () => addRepo(user.id, input, { installationId, authorize, beforeSave: start ? startLevel(start, user.id) : connectLevel }));
     if (ctx.opts.watchers !== false) ctx.watchers.sync(); // it may be where the built-in monitor writes its bug stories
     auditAction(ctx.diagLog, user.id, "repo-add", repo.id, repo.url);
+    startSonarProject(ctx.config, repo.id, ctx.diagLog);
     const out = shown(repo);
     return send(res, 201, out, publicKeys([out])), true;
   }
