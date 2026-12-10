@@ -5,7 +5,7 @@ import { localRepoName } from "../auth/local-name.js";
 import { githubKey, githubNameOf } from "../auth/repo-url.js";
 import { GO_STATE } from "../stories/story-file.js";
 import { authLockHeld, dataHome, readJsonFile, withAuthLock, writeJsonFile } from "../auth/store.js";
-import { varValueProblem, type VarInfo } from "../flow/schema.js";
+import { problemsSummary, validateWatcherSettings, type DescribeVars, type WatcherProblem } from "./watcher-settings.js";
 import { RepoWatcherSchema, type RepoWatcherOptions, type WatcherConfig } from "../config.js";
 
 /**
@@ -22,7 +22,7 @@ export const repoWatchersPath = () => join(dataHome(), "repo-watchers.json");
 export type RepoWatcherErrorCode = "bad-watcher" | "duplicate" | "not-found";
 
 export class RepoWatcherError extends Error {
-  constructor(public code: RepoWatcherErrorCode, message: string) {
+  constructor(public code: RepoWatcherErrorCode, message: string, public problems?: WatcherProblem[]) {
     super(message);
     this.name = "RepoWatcherError";
   }
@@ -61,31 +61,13 @@ const bad = (message: string) => new RepoWatcherError("bad-watcher", message);
 const notFound = () => new RepoWatcherError("not-found", "no such watcher");
 const dup = (id: string) => new RepoWatcherError("duplicate", `a watcher with the id "${id}" exists already; choose another id`);
 
-/** Checks the options; the sentence names the first thing that is wrong. */
-function parseOptions(input: unknown): RepoWatcherOptions {
-  if (typeof input !== "object" || input === null || Array.isArray(input)) throw bad("the watcher must be an object");
-  const o = input as Record<string, unknown>;
-  if ("github_repo" in o) throw bad("a watcher of a repository does not set github_repo; it is the repository");
-  if ("owner" in o) throw bad("a watcher of a repository does not set owner; it is the owner of the repository");
-  const r = RepoWatcherSchema.safeParse(o);
-  if (r.success) return r.data;
-  const i = r.error.issues[0]!;
-  const key = i.code === "unrecognized_keys" ? i.keys.join(", ") : i.path.join(".");
-  throw bad(i.code === "unrecognized_keys" ? `unknown option: ${key}` : `${key || "watcher"}: ${i.message}`);
-}
+export type { DescribeVars };
 
-/** The `var_info` of the flow a watcher runs; undefined when it has none or cannot be found. */
-export type DescribeVars = (w: RepoWatcherOptions) => Record<string, VarInfo> | undefined;
-
-/** Refuses a described variable whose value does not fit its kind or range. Undescribed and `set_by_run` ones are skipped. */
-function checkVars(options: RepoWatcherOptions, describe?: DescribeVars): void {
-  const info = describe?.(options);
-  if (!info) return;
-  for (const [name, value] of Object.entries(options.vars ?? {})) {
-    if (!Object.hasOwn(info, name) || info[name]!.set_by_run) continue;
-    const problem = varValueProblem(info[name]!, value);
-    if (problem) throw bad(`vars.${name}: ${problem}`);
-  }
+/** Checks the options with the one validator (watcher-settings.ts); the error names the first problem and carries all of them. */
+function parseOptions(input: unknown, opts: { describe?: DescribeVars; named?: readonly string[] } = {}): RepoWatcherOptions {
+  const r = validateWatcherSettings(input, "repo", opts);
+  if (r.ok) return r.watcher;
+  throw new RepoWatcherError("bad-watcher", problemsSummary(r.problems), r.problems);
 }
 
 /** The problem of a list of reference repositories (without the option's name), or undefined when it may be used. */
@@ -110,10 +92,9 @@ export function localWatcherProblem(o: { source: string; release_build?: boolean
 
 /** Adds a watcher. `taken` are the ids that exist elsewhere (config.yaml); an id is unique on the whole install. `describe` turns on the variable check. `local` refuses options that need GitHub. */
 export function addRepoWatcher(repoId: string, input: unknown, opts: { taken?: string[]; repoName?: string; describe?: DescribeVars; local?: boolean; references?: ReferenceCheck } = {}): StoredWatcher {
-  const options = parseOptions(input);
+  const options = parseOptions(input, { describe: opts.describe });
   const refused = opts.local ? localWatcherProblem(options) : undefined;
   if (refused) throw bad(refused);
-  checkVars(options, opts.describe);
   checkReferences(options, opts.references);
   return withAuthLock(() => {
     const all = read();
@@ -142,10 +123,9 @@ export function updateRepoWatcher(repoId: string, id: string, patch: unknown, op
       if (v === null) delete merged[k];
       else merged[k] = v;
     }
-    const options = parseOptions(merged);
+    const options = parseOptions(merged, { describe: opts.describe, named: Object.keys(p) });
     const refused = opts.local ? localWatcherProblem(options) : undefined;
     if (refused) throw bad(refused);
-    if ("vars" in p || "flow" in p || "source" in p) checkVars(options, opts.describe);
     if ("reference_repos" in p) checkReferences(options, opts.references);
     const before = current as Record<string, unknown>;
     const after = options as Record<string, unknown>;
