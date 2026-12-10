@@ -458,6 +458,7 @@ export async function rollBack(o: RollBackOptions): Promise<boolean> {
       const build = stepOf(steps, "build");
       const tried = (step: UpdateStep, what: string) => runWithTries(() => runStep(step, dir), { what: `the ${what} of the previous version`, log: o.log, waitMs: o.stepRetryWaitMs, stopped: o.stopped });
       if (differs && install && !(await tried(install, "install")).ok) refused = "the previous version could not be installed";
+      else if (o.stopped?.()) return false; // stopped after the install: `pending.phase` stays "apply"; the next start finishes going back
       else if (!build || !(await tried(build, "build")).ok) refused = "the previous version could not be built";
       // stopped while trying: leave `pending.phase = "apply"`; the next start finishes going back
       if (refused && o.stopped?.()) return false;

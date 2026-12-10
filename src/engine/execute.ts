@@ -19,12 +19,14 @@ import { KEY_UNREADABLE } from "../auth/repos.js";
 import { DEPLOY_KEY_NO_GH, KEY_NOT_READY, KEY_REFUSED_RUN, APP_REFUSED_RUN, APP_TOKEN_EXPIRED, SIGN_IN_NOT_REMOVED, TOKEN_REFUSED_REASON, TOKEN_REFUSED_RUN, grantPush, keyRefusedScan, pushAllowEnv, stepMaxOutput, tokenRefusedScan } from "./guards.js";
 import { IDENTITY_VARS, heldWorkspace, isolationEnv, stepIsolation } from "./isolation.js";
 import { proxyEnv, shellHosts, sshProxyOption, startEgress, type Egress } from "./egress.js";
+import { stepMirror } from "./repo-mirror.js";
 import { appTokenAccess, ghConfigDir, ghStandInCalled, prepareKeyStep, removeGhConfigDir, removeSignInDir, repoTokenEnv, stepRepoAccess, wantsRepoAccess } from "./repo-access.js";
 import { claimRiskyReport, finishRiskyStep, removeRiskyReport, riskyStepRecord } from "./risky-step.js";
 import { raiseCommand } from "../governance/run-autonomy.js";
 import { autonomyRecord, policyRecord } from "../governance/refusals.js";
 import { AUTONOMY_DENIED, AUTONOMY_POLICY, autonomyOfRun, autonomyRefusal, autonomyRefuses, type AutonomyAction } from "../governance/autonomy.js";
 import { lockRoot } from "./running.js";
+import { sonarStepEnv } from "./sonar-step.js";
 import { ownDir, runSandbox, sandboxHomeEnv, sandboxProfile, stepSandboxPaths, workspaceCacheEnv, workspaceSlotsDir, wrapsStep, type SandboxPaths } from "./os-sandbox.js";
 import { clearForNewTry, readLeftovers, readTestRuns, removeLeftovers, removeTestRuns, SLOT_WAITS_DIR, slotWaitDirOf, slotWaitLimitMs, TRACK_FILE_NAME, uncheckedLeftoversLine, waitedLine, type SlotWaitWatch } from "../steps/slot-waits.js";
 import { isTimedOut } from "../errors.js";
@@ -550,6 +552,9 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       const pushLog = pushLogFor(engine, scope, step, scope.visits[step.id] ?? 1);
       if (pushLog) env.FACTORY_PUSH_LOG = pushLog;
       if (!iso) Object.assign(env, await engine.botEnv()); // nothing is made yet, so a throw leaves nothing behind
+      // The SonarQube grant (#1224): only the step sonar_scan of the unchanged built-in release-daily, at the top level.
+      const sonar = await sonarStepEnv(step, scope.depth, scope.flow, engine.summary, engine.config, engine.log);
+      if (sonar) Object.assign(env, sonar);
       // The GitHub App: a new token limited to this repository, for this step only (never stored).
       let tokenAccess = access?.kind === "token" ? access : undefined;
       let appExpires: number | undefined;
@@ -577,6 +582,10 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
         }
       }
       Object.assign(env, readEnv);
+      // The local mirror of this repository for this owner and credential (#1325): an id the tool turns into a folder; undefined removes an inherited one.
+      const mirror = stepMirror({ owner: engine.summary.owner, githubRepo: ctx.vars.github_repo, access, held, contained: Boolean(step.sandbox && image) });
+      delete env.FACTORY_MIRROR_ID;
+      if (mirror) env.FACTORY_MIRROR_ID = mirror.id;
       const readNames = Object.keys(readEnv).filter((k) => readEnv[k] !== undefined);
       // the git config entries stay whole in a container, and an isolated step keeps its commit name there
       const count = readNames.includes("GIT_CONFIG_COUNT") ? Number.parseInt(env.GIT_CONFIG_COUNT ?? "0", 10) || 0 : 0;
@@ -615,7 +624,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
             Object.assign(team, { network: { proxyPort: egress.port, localPorts: [] }, shared: [cache.dir], slots: workspaceSlotsDir(engine.runsDir, ws) });
           }
           sandboxProfileText = sandboxProfile(
-            stepSandboxPaths({ runDir, learnings: env.FACTORY_LEARNINGS_FILE ?? "", ghDir, claudeBin: engine.claudeBin, codexBin: engine.codexBin, userRead: held ? undefined : engine.config.sandbox.user_read, runsDir: engine.runsDir, lockDir: lockRoot(engine.summary.workspace), ...team }),
+            stepSandboxPaths({ runDir, learnings: env.FACTORY_LEARNINGS_FILE ?? "", ghDir, claudeBin: engine.claudeBin, codexBin: engine.codexBin, userRead: held ? undefined : engine.config.sandbox.user_read, runsDir: engine.runsDir, lockDir: lockRoot(engine.summary.workspace), mirrorDir: mirror?.dir, ...team }),
           );
         }
         // The step's folder holds its test run records and the waits of test-slot. A container gets it mounted for the records;

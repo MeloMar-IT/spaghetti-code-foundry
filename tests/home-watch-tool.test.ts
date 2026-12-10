@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 // @ts-expect-error a plain .mjs tool without types
-import { after, before, cleanName, lines, mergeReport, parseDump } from "../tools/home-watch.mjs";
+import { after, before, cleanName, lines, mergeReport, parseDump, isBackgroundPreference } from "../tools/home-watch.mjs";
 
 const TOOL = resolve("tools/home-watch.mjs");
 const FAKE = resolve("tests/fixtures/fake-security.mjs");
@@ -108,6 +108,12 @@ describe("the home folder check (tools/home-watch.mjs)", () => {
     expect(out).toHaveLength(3);
     for (const l of out) expect(l).toMatch(/^home-watch: changed in .* \(other programs often write this; not counted for the notice\)$/);
     for (const c of report().changes) expect(c).toMatchObject({ change: "changed", background: true });
+  });
+
+  it("does not count a change of the preferences macOS services write without the com.apple prefix", () => {
+    expect(isBackgroundPreference("ContextStoreAgent.plist")).toBe(true);
+    expect(isBackgroundPreference("TokenBucketRateLimiter.plist")).toBe(true);
+    expect(isBackgroundPreference("com.example.app.plist")).toBe(false);
   });
 
   it("skips the Keychain on another system and says so", () => {

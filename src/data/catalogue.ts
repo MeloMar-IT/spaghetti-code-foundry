@@ -76,6 +76,7 @@ const ACCOUNTS: CatalogueItem[] = [
   item("essential", "users.json", "accounts", { ...SECRET, ...VERSIONED }),
   item("state", "sessions.json", "browser and command line sessions", { ...SECRET, ...VERSIONED }),
   item("essential", "credentials.json", "stored credentials", { ...SECRET, ...VERSIONED }),
+  item("essential", "secrets.json", "encrypted tokens and credential keys (systems without the Keychain)", { ...SECRET, ...VERSIONED }),
   item("essential", "repos.json", "connected repositories", { ...PERSONAL, v: 2, field: "version" }),
   item("essential", "app-repos.json", "repositories of the GitHub App", { ...PERSONAL, ...VERSIONED }),
   item("essential", "limits.json", "limits per account", { ...PERSONAL, ...VERSIONED }),
@@ -176,6 +177,7 @@ const MACHINE: CatalogueItem[] = [
   tree("lock", "home-watch.lock", "lock for changing the home-watch state"),
   item("machine", "memory-growth.json", "memory measurements of the server"),
   item("machine", "service.log", "the log of the login service"),
+  tree("state", "service-backup", "copies of the installed service, kept while an install runs"),
   tree("machine", "services", "logs of managed services"),
   item("machine", ".migrated-from", "where this data folder was moved from"),
   item("machine", "MOVED-TO-SPAGHETTI-CODE-FOUNDRY.txt", "the note in an old data folder that was moved"),
@@ -243,6 +245,7 @@ const RUN_DATA: CatalogueItem[] = [
   tree("state", "learnings", "what runs learned about repositories", { scope: "workspace" }),
   tree("cache", "agent-java", "the Java stand-in for agents", { scope: "workspace" }),
   tree("cache", "cache", "package caches of sandboxed steps", { scope: "workspace" }),
+  tree("cache", "mirrors", "local copies of GitHub repositories that runs clone from"),
   tree("cache", "ws-fix", "throwaway copies of workspaces for the dry check of a workspace fix"),
 ];
 

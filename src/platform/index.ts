@@ -2,11 +2,13 @@
 // implementation wraps the existing modules (they stay in their files); every other setup answers with a
 // PartUnavailableError for a part it does not have. Only this file imports the feature modules; they import
 // `./setup.js` for the questions "which setup" and "can it do this".
+import { authLockHeld, withAuthLock } from "../auth/store.js";
 import { addItem, deleteItem, findItem, hasItem } from "../credentials/keychain.js";
+import { fileAdd, fileFind, fileHas, fileRemove } from "../credentials/secret-file.js";
 import { sandboxAvailable } from "../engine/os-sandbox.js";
 import { clickThrough, sendDesktop, type Notice } from "../notify.js";
 import { sample, type Sample } from "../ops/governor.js";
-import { installJob, jobState, uninstallJob, type Job } from "../ops/schedule.js";
+import { installJob, jobState, uninstallJob, type Job, type JobState } from "../ops/schedule.js";
 import { agentPid, restartAgent } from "../ops/watchdog.js";
 import { installService, macHost, serviceStatus, uninstallService, type ServiceHost } from "../service.js";
 import { setupCheck, type SetupCheckOptions, type SetupReport } from "../setup-check.js";
@@ -32,7 +34,7 @@ export interface Platform {
   schedules: {
     install(job: Job, cliPath: string): string;
     uninstall(name: string): string;
-    state(name: string): "loaded" | "not loaded" | "not installed";
+    state(name: string): JobState;
   };
   watchdog: { serverPid(): number | undefined; restartServer(): void };
   sandbox: { available(): boolean };
@@ -73,6 +75,9 @@ export function macosPlatform(host: ServiceHost = macHost()): Platform {
   };
 }
 
+/** Runs `fn` with the auth lock: directly when this process holds it already (the lock is not re-entrant). */
+const lockedHere = <T>(fn: () => T): T => (authLockHeld() ? fn() : withAuthLock(fn));
+
 export function otherPlatform(setup: Exclude<SetupId, "macos">): Platform {
   const none = (part: Parameters<typeof requirePart>[1]) => (): never => {
     throw new PartUnavailableError(setup, part);
@@ -81,7 +86,12 @@ export function otherPlatform(setup: Exclude<SetupId, "macos">): Platform {
     setup,
     name: setupName(setup),
     parts: () => setupParts(setup),
-    secrets: { has: none("secrets"), find: none("secrets"), add: none("secrets"), remove: none("secrets") },
+    secrets: {
+      has: fileHas,
+      find: (service, account) => fileFind(service, account),
+      add: (service, account, value) => lockedHere(() => fileAdd(service, account, value)),
+      remove: (service, account) => lockedHere(() => fileRemove(service, account)),
+    },
     services: { install: none("services"), uninstall: none("services"), status: none("services") },
     schedules: { install: none("schedules"), uninstall: none("schedules"), state: none("schedules") },
     watchdog: { serverPid: none("watchdog"), restartServer: none("watchdog") },

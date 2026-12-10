@@ -165,7 +165,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   runs_archive_days: A("Move old runs to the archive after (days)", "Housekeeping moves runs that ended this many days ago (failed and stopped ones after at least 90) to runs-archive once a night; they still open by their address but are in no list.", "now"),
   "backup.folder": G("Backup folder", "The full path of an existing folder outside the data folder for scheduled backups of what is chosen under Move or back up; empty means no backups."),
   "backup.every_hours": G("Back up every (hours)", "How often a backup is made (24 is daily); a failed backup is tried again after an hour."),
-  "sonar.url": G("SonarQube server", "The address of the SonarQube server, for example https://sonar.example.org; plain http only for this computer (localhost, 127.0.0.1 or [::1]); empty means not set, and nothing scans yet."),
+  "sonar.url": G("SonarQube server", "The address of the SonarQube server, for example https://sonar.example.org; plain http only for this computer (localhost, 127.0.0.1 or [::1]); empty means not set; with an address, the daily release scans develop."),
   "sonar.scanner": G("How the scanner starts", "docker runs the scanner image; local runs sonar-scanner from PATH."),
   "sonar.scanner_image": G("Scanner image", "The Docker image of the scanner when it starts with docker, for example sonarsource/sonar-scanner-cli:11 or an @sha256: reference."),
   "backup.keep": G("Backups to keep", "How many of the newest backups stay; older ones that this Foundry made are deleted, and other files in the folder are never touched."),

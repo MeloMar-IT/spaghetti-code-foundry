@@ -1,4 +1,4 @@
-import { rmSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { STEP_RETRY_WAIT_MS, STEP_TRIES, runWithTries } from "../src/self-update-step-tries.js";
@@ -73,11 +73,21 @@ describe("runWithTries", () => {
     expect(s.calls()).toBe(1);
   });
 
-  it("does not try again when stopped before the wait", async () => {
-    const s = setup([FAIL], { stopped: () => true });
-    await s.go();
-    expect(s.calls()).toBe(1);
+  it("does not try again when stopped during the first try", async () => {
+    let stop = false;
+    const s = setup([FAIL], { stopped: () => stop });
+    const r = await runWithTries(async () => { stop = true; return FAIL; }, { what: "x", log: (m) => s.logs.push(m), sleep: async (ms) => { s.waits.push(ms); }, stopped: () => stop });
+    expect(r.ok).toBe(false);
     expect(s.waits).toEqual([]);
+    expect(s.logs).toEqual([]);
+  });
+
+  it("starts no try after a stop, not even the first", async () => {
+    const s = setup([PASS], { stopped: () => true });
+    const r = await s.go();
+    expect(s.calls()).toBe(0);
+    expect(r.ok).toBe(false);
+    expect(s.logs).toEqual([]);
   });
 
   it("does not wait with waitMs 0", async () => {
@@ -149,6 +159,8 @@ describe("self-update going back is tried again", () => {
   beforeEach(() => {
     git(f.install, "reset", "--hard", "--quiet", base);
     rmSync(join(f.install, "break-once"), { force: true });
+    rmSync(join(f.install, "break-stop"), { force: true });
+    rmSync(join(f.install, "break-built"), { force: true });
     rmSync(f.file, { force: true });
   });
 
@@ -184,6 +196,24 @@ describe("self-update going back is tried again", () => {
     expect(logs.join("\n")).not.toContain("try 2 of 3"); // the stop ends the tries after the first failed try
     expect(f.state().pending?.phase).toBe("apply");
     expect(f.state().failed).toBeUndefined();
+  });
+
+  it("a stop during a successful install starts no build; the next start finishes going back", async () => {
+    const { from, to } = twoCommits();
+    const steps = [{ name: "install", cmd: "sh", args: ["-c", "touch break-stop"] }, { name: "build", cmd: "sh", args: ["-c", "touch break-built"] }];
+    const logs: string[] = [];
+    const ok = await rollBack({ why: "apply", pending: { from, to, phase: "apply" }, log: (m) => logs.push(m), dir: f.install, file: f.file, steps, stepRetryWaitMs: 0, stopped: () => existsSync(join(f.install, "break-stop")) });
+    expect(ok).toBe(false);
+    expect(existsSync(join(f.install, "break-built"))).toBe(false);
+    expect(f.state().pending?.phase).toBe("apply");
+    expect(f.state().failed).toBeUndefined();
+    expect(git(f.install, "rev-parse", "HEAD")).toBe(from);
+    expect(logs.join("\n")).not.toContain("build of the previous version");
+    rmSync(join(f.install, "break-stop"), { force: true });
+    const again = await rollBack({ why: "apply", pending: f.state().pending!, log: () => {}, dir: f.install, file: f.file, steps, stepRetryWaitMs: 0 });
+    expect(again).toBe(true);
+    expect(existsSync(join(f.install, "break-built"))).toBe(true);
+    expect(f.state().failed).toMatchObject({ commit: to, back: from, backOk: true });
   });
 
   it("passes the supervisor's stop through the start guard, so the tries end", async () => {

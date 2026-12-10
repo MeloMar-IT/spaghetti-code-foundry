@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { auditAction } from "./auth/audit.js";
 import { dataHome, withAuthLock, writeJsonFile } from "./auth/store.js";
 import { addItem, deleteItem, findItem, hasItem, KeyError } from "./credentials/keychain.js";
+import "./credentials/secret-file.js"; // registers the encrypted file backend of keychain.ts
 import { hideValueSource } from "./credentials/redact.js";
 import { TOKEN_MIN } from "./credentials/store.js";
 import { createSonarProject, type SonarCreateResult, type SonarProjectSpec } from "./sonar-create.js";
@@ -67,6 +68,14 @@ export function readSonarToken(log?: Log): string | undefined {
   seen.add(value);
   hideSonarToken();
   return value;
+}
+
+/**
+ * The token for the daily scan (#1224): the one place the engine asks for it, so no other file of src/ reads the Keychain.
+ * Only `engine/sonar-step.ts` calls this, and only for the unchanged shipped release-daily.
+ */
+export function sonarTokenForScan(log?: Log): string | undefined {
+  return readSonarToken(log);
 }
 
 /** The connection check (#1323) with the stored token. This module is the only one that reads the token. */

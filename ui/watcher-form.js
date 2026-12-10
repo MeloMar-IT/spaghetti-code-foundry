@@ -47,6 +47,16 @@ export function repoChoices(repos) {
  * The request body from the raw form values. `editing`: no id, and a cleared option is null (the API removes it);
  * else it is left out.
  */
+/**
+ * "Max new runs per check": empty means 1; whole digits are a number; any other text is sent as it is, so the server
+ * (the one validator, src/repos/watcher-settings.ts) refuses it with a message and the field is marked.
+ */
+export function maxValue(x) {
+  const t = String(x ?? "").trim();
+  if (!t) return 1;
+  return /^\d+$/.test(t) ? Number(t) : t;
+}
+
 export function repoWatcherBody(v, editing) {
   const clear = editing ? null : undefined;
   const text = (x) => String(x ?? "").trim();
@@ -57,7 +67,7 @@ export function repoWatcherBody(v, editing) {
     flow: text(v.flow),
     label: text(v.label),
     every: text(v.every),
-    max_per_tick: Number(v.max) || 1,
+    max_per_tick: maxValue(v.max),
     enabled: !!v.enabled,
     vars: v.vars ?? {},
     exclude_labels: text(v.exclude).split(",").map((x) => x.trim()).filter(Boolean),
@@ -123,7 +133,8 @@ export function repoWatcherDialog({ repos, flows, existing }) {
     const label = input(w.label, { class: "mono" });
     const releaseBuild = check(w.release_build, "Build release files after each release");
     const every = input(w.every, { class: "mono", placeholder: "5m" });
-    const max = input(String(w.max_per_tick), { type: "number", min: 1 });
+    // A text control, not type=number: a browser gives "" for text like "abc", which would look like "use the default".
+    const max = input(String(w.max_per_tick), { class: "mono", inputmode: "numeric" });
     const vars = h("textarea", { rows: 3, class: "mono", placeholder: "test_cmd=npm test\nrequire_approval=yes" });
     const fieldsBox = h("div", { class: "stack" });
     // The variables as typed so far, whatever the flow describes. The fields and the box show parts of it; values with a line
@@ -279,7 +290,7 @@ export function monitorDialog(existing, save) {
     const enabled = check(w.enabled, "Enabled");
     const err = h("p", { class: "status bad flush", role: "alert" });
     const fields = { id, every };
-    const mark = (m) => showError(err, m, { fields: Object.values(fields), field: fields[fieldFor(m, [...ID_PAIRS, [/"watchers"[\s\S]*"every"/, "every"], [/^every:/, "every"]])] });
+    const mark = (m) => showError(err, m, { fields: Object.values(fields), field: fields[fieldFor(m, [...ID_PAIRS, [/"watchers"[\s\S]*"every"/, "every"], [/"[\w-]+": every:/, "every"], [/^every:/, "every"]])] });
     const go = h("button", { class: "primary", onClick: () =>
       guarded(state, go, () => save({ id: id.value.trim(), every: every.value.trim(), enabled: enabled.el.checked }), close, mark)() }, "Save watcher");
     return h("div", { class: "stack" },
