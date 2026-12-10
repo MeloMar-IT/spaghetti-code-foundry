@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Tests: the `git-retry` pause test allows the full 5 s of added wait; it failed when the random part was exactly 5.
 - New monitor detector `branch-red` (#1257, from postmortem #1256): a develop or main branch of a watched repository that is red for 30 minutes, in GitHub CI or in the Foundry's baseline tests, is a finding that says what failed. It asks you first. The `red-branch` incident still comes after 1 hour. A finding is not ended or called fixed while its source cannot be read, is damaged or is old.
 - Added (#1274): the monitor's `error-budget-low` detector warns when a reliability target of a watched repository has used 75% of its 7-day error budget, and keeps reporting it when it is used up. A target whose records cannot be read in full, or lost history in the last 7 days, is not shown as recovered; the other targets are judged as usual. A lost history is marked by an empty `<record>.lost` file in the data folder.
 - A revised plan with a broken skill line no longer fails the run when the draft's line was in order: the draft's line is used. The rules for the line are the same as before.
