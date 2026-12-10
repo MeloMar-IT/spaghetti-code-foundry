@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { writeHeartbeat } from "../src/heartbeat.js";
 import { macosPlatform, otherPlatform, platformFor } from "../src/platform/index.js";
-import { PART_IDS, PartUnavailableError, hasPart, partLevel, requirePart, setupName, setupOf, setupParts } from "../src/platform/setup.js";
+import { PART_IDS, PartUnavailableError, hasPart, inContainer,partLevel, requirePart, setupName, setupOf, setupParts } from "../src/platform/setup.js";
 import { analystCommand, installAnalyst } from "../src/analyst/cli.js";
 import { decideWatchdog, runWatchdog } from "../src/ops/watchdog.js";
 import { JOBS, opsCommand } from "../src/ops/cli.js";
@@ -25,6 +25,24 @@ const GOOD: Record<string, ProbeResult> = {
 };
 const probe: Probe = async (cmd, args) => GOOD[[cmd, ...args].join(" ")] ?? { code: null, out: "", missing: true };
 const check = (platform: NodeJS.Platform) => setupCheck({ probe, claudeBin: "/bin/claude", codexBin: "/bin/codex", platform });
+
+describe("inContainer", () => {
+  it("is true exactly for SCF_CONTAINER=1", () => {
+    expect(inContainer({ SCF_CONTAINER: "1" })).toBe(true);
+    for (const env of [{}, { SCF_CONTAINER: "0" }, { SCF_CONTAINER: "true" }, { SCF_CONTAINER: "" }]) expect(inContainer(env)).toBe(false);
+  });
+
+  it("reads the process environment by default", () => {
+    const before = process.env.SCF_CONTAINER;
+    try {
+      process.env.SCF_CONTAINER = "1";
+      expect(inContainer()).toBe(true);
+    } finally {
+      if (before === undefined) delete process.env.SCF_CONTAINER;
+      else process.env.SCF_CONTAINER = before;
+    }
+  });
+});
 
 describe("platform layer", () => {
   let dir: string;
@@ -49,7 +67,7 @@ describe("platform layer", () => {
       domain: "gui/501",
       launchctl(args) {
         calls.push(args);
-        if (args[0] === "print") throw new Error("not loaded");
+        if (args[0] === "print") throw Object.assign(new Error("Could not find service"), { status: 113 });
         return "";
       },
       writeFile: (path, data) => writeFileSync(path, data),

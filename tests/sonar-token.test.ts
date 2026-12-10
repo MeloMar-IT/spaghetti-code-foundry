@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -12,10 +12,12 @@ import {
   clearSonarToken,
   hasSonarToken,
   readSonarToken,
+  SonarTokenUnconfirmed,
   setSonarToken,
   sonarTokenPath,
   sonarTokenSetAt,
 } from "../src/sonar.js";
+import { fakeSecurity } from "./fixtures/fake-keychain-core.mjs";
 import { fakeKeychain, fakeKeychainTool, type FakeKeychain } from "./helpers/keychain.js";
 
 const ANN = "5b1f0e9a-3c2d-4e6f-8a7b-9c0d1e2f3a4b";
@@ -43,6 +45,23 @@ afterEach(() => {
 const stored = () => kc.items()[`${SONAR_TOKEN_SERVICE}\0${SONAR_TOKEN_ACCOUNT}`];
 const auditText = () => (existsSync(join(home, "audit.jsonl")) ? readFileSync(join(home, "audit.jsonl"), "utf8") : "");
 const auditLines = () => auditText().split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
+/** The fake Keychain with a hook that runs around each store. */
+const onAdd = (hook: (run: () => ReturnType<typeof fakeSecurity>) => ReturnType<typeof fakeSecurity>) =>
+  setKeychainBackendForTests({
+    bin: process.env.SCF_SECURITY_BIN as string,
+    run: (args, input) => {
+      const run = () => fakeSecurity(args, input ?? "");
+      return args[0] === "add-generic-password" ? hook(run) : run();
+    },
+  });
+const thrown = (fn: () => unknown): unknown => {
+  try {
+    fn();
+  } catch (e) {
+    return e;
+  }
+  return undefined;
+};
 /** A folder in place of the time file: it can be neither written nor removed. */
 const blockTimeFile = () => {
   rmSync(sonarTokenPath(), { force: true });
@@ -129,6 +148,73 @@ describe("the SonarQube token", () => {
     expect(text).not.toContain(A);
     expect(logs.join("\n")).not.toContain(A);
     expect(redactText(`x ${A} y`)).not.toContain(A);
+  });
+
+  it("removes the old time before the Keychain write", () => {
+    setSonarToken(A);
+    const atWrite: boolean[] = [];
+    onAdd((run) => {
+      atWrite.push(existsSync(sonarTokenPath()));
+      return run();
+    });
+    setSonarToken(B);
+    expect(atWrite).toEqual([false]);
+    expect(sonarTokenSetAt()).toBeDefined();
+  });
+
+  it("reports a store as unconfirmed when the read-back fails", () => {
+    setSonarToken(B);
+    kc.fail("find");
+    const logs: string[] = [];
+    const error = thrown(() => setSonarToken(A, ANN, (m) => logs.push(m)));
+    kc.fail();
+    expect(error).toBeInstanceOf(SonarTokenUnconfirmed);
+    expect((error as Error).message).not.toContain(A);
+    expect(stored()).toBe(A);
+    expect(existsSync(sonarTokenPath())).toBe(false);
+    expect(auditLines().filter((l) => l.action === "sonar-token-set").at(-1)).toMatchObject({ by: ANN, detail: "unconfirmed" });
+    expect(auditText() + logs.join("\n")).not.toContain(A);
+  });
+
+  it("reports a store as unconfirmed when the tool does not finish, and drops the old time", () => {
+    setSonarToken(A);
+    onAdd((run) => {
+      run();
+      throw new KeyError("failed", "the Keychain tool could not run (ETIMEDOUT)");
+    });
+    expect(thrown(() => setSonarToken(B))).toBeInstanceOf(SonarTokenUnconfirmed);
+    expect(stored()).toBe(B);
+    expect(sonarTokenSetAt()).toBeUndefined();
+  });
+
+  it("keeps the old time when the Keychain refuses a replace", () => {
+    setSonarToken(A);
+    const at = sonarTokenSetAt();
+    kc.fail("add");
+    const error = thrown(() => setSonarToken(B));
+    expect(error).toBeInstanceOf(KeyError);
+    expect(stored()).toBe(A);
+    expect(at).toBeDefined();
+    expect(sonarTokenSetAt()).toBe(at);
+    expect(auditLines().filter((l) => l.action === "sonar-token-set")).toHaveLength(1);
+  });
+
+  // a read-only folder does not stop root
+  it.skipIf(process.getuid?.() === 0)("stores nothing when the old time cannot be removed", () => {
+    setSonarToken(A);
+    const at = sonarTokenSetAt();
+    kc.clearLog();
+    chmodSync(home, 0o500);
+    let error: unknown;
+    try {
+      error = thrown(() => setSonarToken(B));
+    } finally {
+      chmodSync(home, 0o700);
+    }
+    expect(error).toBeInstanceOf(Error);
+    expect(kc.calls().filter((c) => c[0] === "add-generic-password")).toEqual([]);
+    expect(stored()).toBe(A);
+    expect(sonarTokenSetAt()).toBe(at);
   });
 
   it("succeeds when the time cannot be saved, and does not show an old time", () => {

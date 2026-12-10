@@ -13,7 +13,7 @@ import { collectHits, parsePassed, parseTestLog, stories, suspects } from "../sr
 import { clearGovernor, loadState, runGovernor, type Sample } from "../src/ops/governor.js";
 import { forecast, limitsReport, parseReset, thresholdRuns, usageThreshold } from "../src/ops/limits.js";
 import { installJob, jobInstalled, jobPlist, jobState, labelOf, uninstallJob } from "../src/ops/schedule.js";
-import type { ServiceHost } from "../src/service.js";
+import { LaunchctlTimeoutError, type ServiceHost } from "../src/service.js";
 
 // the governor reads the real machine; these tests must not depend on how busy it is
 vi.mock("../src/ops/governor.js", async (orig) => {
@@ -1085,14 +1085,59 @@ describe("the login agents of the helpers", () => {
     expect(jobState("governor", gone)).toBe("not installed");
     writeFileSync(join(gone.agentsDir, `${labelOf("governor")}.plist`), "<plist/>");
     expect([jobState("governor", gone), jobInstalled("governor", gone)]).toEqual(["not loaded", false]);
-    // launchctl cannot be asked (not there, or not macOS): the file decides
+    // launchctl cannot be asked (not there, a timeout, another failure): with a file the state is "unknown"
     const none = fakeHost(() => {
       throw Object.assign(new Error("spawnSync launchctl ENOENT"), { code: "ENOENT" });
     });
     expect(jobState("governor", none)).toBe("not installed");
     writeFileSync(join(none.agentsDir, `${labelOf("governor")}.plist`), "<plist/>");
-    expect(jobState("governor", none)).toBe("loaded");
+    expect(jobState("governor", none)).toBe("unknown");
+    for (const error of [new LaunchctlTimeoutError("print", 60000), refused("Input/output error", 5)]) {
+      const odd = fakeHost(() => {
+        throw error;
+      });
+      writeFileSync(join(odd.agentsDir, `${labelOf("governor")}.plist`), "<plist/>");
+      expect(jobState("governor", odd)).toBe("unknown");
+    }
+    // not macOS: the file decides
     expect(jobState("governor", { ...gone, platform: "linux" })).toBe("loaded");
+  });
+
+  it("status says when launchd could not be asked", async () => {
+    const host = fakeHost(() => {
+      throw Object.assign(new Error("spawnSync launchctl ENOENT"), { code: "ENOENT" });
+    });
+    writeFileSync(join(host.agentsDir, `${labelOf("governor")}.plist`), "<plist/>");
+    const said: string[] = [];
+    await opsCommand("governor", ["status"], "/x/cli.js", (l) => said.push(l), host);
+    expect(said[0]).toMatch(/launchd could not be asked/);
+  });
+
+  it("a failed unload that launchd does not confirm stops the install and keeps the plist on uninstall", () => {
+    const calls: string[][] = [];
+    const host = fakeHost((a) => {
+      if (a[0] === "bootout") throw refused("Boot-out failed: 5: Input/output error", 5);
+      return ""; // print keeps answering: the job is still there
+    }, calls);
+    const plist = join(host.agentsDir, `${labelOf("governor")}.plist`);
+    expect(() => installJob({ name: "governor", everySec: 60 }, "/x/cli.js", host, () => {})).toThrow(/Boot-out failed/);
+    expect(existsSync(plist)).toBe(false);
+    expect(calls.some((c) => c[0] === "bootstrap")).toBe(false);
+    writeFileSync(plist, "<plist/>");
+    expect(() => uninstallJob("governor", host, () => {})).toThrow(/Boot-out failed/);
+    expect(existsSync(plist)).toBe(true);
+    expect(existsSync(plist + ".removed")).toBe(false);
+    // launchd confirms the job is not there: the file goes
+    for (const status of [3, 113]) {
+      const gone = fakeHost((a) => {
+        if (a[0] === "bootout") throw refused("not there", status);
+        return "";
+      });
+      const p = join(gone.agentsDir, `${labelOf("governor")}.plist`);
+      writeFileSync(p, "<plist/>");
+      expect(uninstallJob("governor", gone, () => {})).toBe("governor removed");
+      expect(existsSync(p + ".removed")).toBe(true);
+    }
   });
 
   it("the watchdog runs every five minutes; without a heartbeat a run says one line and restarts nothing", async () => {

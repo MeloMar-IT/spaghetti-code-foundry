@@ -194,3 +194,24 @@ export function cleanLine(line: string): string {
 export function errorKind(raw: string | undefined): string {
   return cleanLine(errorLine(raw)).slice(0, 80);
 }
+
+/** A line of a step's output that probably says what went wrong ("AssertionError: …", "npm ERR! …", "cannot …"). */
+const ERROR_HINT = /error|ERR!|\b(?:fail|failed|failing|failure|fatal|exception|panic|cannot|could not|unable to|denied|refused|not found|no such file|timed out|assert|assertion)\b/i;
+/** Only the end of an output is read, and only the start of each line is matched (the cost stays small on huge logs). */
+const OUTPUT_TAIL_LINES = 200;
+const OUTPUT_LINE_CHARS = 500;
+
+/**
+ * The lines of a step's output that say what went wrong, for the evidence of a finding: the last `max` distinct lines that
+ * look like an error, in output order; when none do, the last 2 non-empty lines. Each goes through `cleanLine` and is cut
+ * to 160 characters. Pure; never throws.
+ */
+export function outputErrorLines(output: string | undefined, max = 4): string[] {
+  if (typeof output !== "string" || !output) return [];
+  const lines = output.split("\n").slice(-OUTPUT_TAIL_LINES).map((l) => l.slice(0, OUTPUT_LINE_CHARS).trim()).filter(Boolean);
+  const hits = lines.filter((l) => ERROR_HINT.test(l));
+  // Clean and drop repeats first, so that a repeated line does not use up the places of the distinct causes.
+  const out = [...new Set((hits.length ? hits : lines.slice(-2)).map((l) => cleanLine(l).slice(0, 160)).filter(Boolean))];
+  const n = Math.max(0, Math.trunc(max));
+  return n ? out.slice(-n) : [];
+}

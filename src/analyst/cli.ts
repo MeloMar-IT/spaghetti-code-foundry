@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { listRunIds, loadRun, type RunSummary } from "../engine/state.js";
 import { factoryHome } from "../flow/load.js";
 import { hasPart, requirePart, setupName, setupOf } from "../platform/setup.js";
-import { macHost, type ServiceHost } from "../service.js";
+import { loadAgent, macHost, sleepSync, unloadAgent, type ServiceHost } from "../service.js";
 import { advise, type Advice } from "./advise.js";
 import { collect } from "./collect.js";
 import { askClaude, isStale, loadReference, modelOf, refresh, saveReference, type Ask } from "./reference.js";
@@ -58,28 +58,20 @@ function requireMac(host: ServiceHost) {
   requirePart(host.platform, "schedules", "scf analyst install supports macOS (launchd) only; elsewhere run `scf analyst run` from cron every 6 hours");
 }
 
-function bootout(host: ServiceHost) {
-  try {
-    host.launchctl(["bootout", `${host.domain}/${ANALYST_LABEL}`]);
-  } catch {
-    // not loaded
-  }
-}
-
-export function installAnalyst(cliPath: string, host: ServiceHost = macHost()): string {
+export function installAnalyst(cliPath: string, host: ServiceHost = macHost(), pause: (ms: number) => void = sleepSync): string {
   requireMac(host);
   mkdirSync(host.agentsDir, { recursive: true });
   mkdirSync(analystDir(), { recursive: true });
   const path = plistPath(host);
-  bootout(host);
+  unloadAgent(host, ANALYST_LABEL, pause);
   host.writeFile(path, analystPlist({ cliPath, logFile: join(analystDir(), "analyst.log"), home: process.env.SCF_HOME ?? process.env.FACTORY_HOME }));
-  host.launchctl(["bootstrap", host.domain, path]);
+  loadAgent(host, ANALYST_LABEL, path, pause);
   return `installed ${path}\n  runs every ${EVERY_HOURS} hours, the first time now\n  report: ${join(analystDir(), "report.md")}`;
 }
 
-export function uninstallAnalyst(host: ServiceHost = macHost()): string {
+export function uninstallAnalyst(host: ServiceHost = macHost(), pause: (ms: number) => void = sleepSync): string {
   requireMac(host);
-  bootout(host);
+  unloadAgent(host, ANALYST_LABEL, pause);
   const path = plistPath(host);
   if (!existsSync(path)) return "the analyst was not installed";
   host.removeFile(path);

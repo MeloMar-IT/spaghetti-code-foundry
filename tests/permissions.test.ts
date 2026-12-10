@@ -213,6 +213,7 @@ const EXAMPLES: Record<string, Example> = {
   "GET runs/:id/transcript/:n": no("runs/nope/transcript/0", 404),
   "GET next": no("next", 200),
   "GET health": no("health", 200),
+  "GET live": { path: "live", user: 200, admin: 200 },
   "GET governor": no("governor", 200),
   "GET board": no("board", 200),
   "GET search": { path: "search?q=x", user: 200, admin: 200 },
@@ -539,6 +540,13 @@ describe("the walk", () => {
     }
     expect((await call(admin, "POST", "/api/flows", {})).status).toBe(404);
     expect((await call(admin, "GET", "/api/blocks/x")).status).toBe(404);
+  });
+
+  it("answers the liveness check without a session, with nothing but ok", async () => {
+    const r = await fetch(base + "/api/live");
+    expect(r.status).toBe(200);
+    expect(await r.text()).toBe('{"ok":true}');
+    expect((await fetch(base + "/api/live", { method: "POST" })).status).not.toBe(200);
   });
 
   it("checks the CSRF token before the role", async () => {

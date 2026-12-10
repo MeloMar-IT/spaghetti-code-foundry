@@ -1,10 +1,10 @@
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
-import type { CiRed } from "../src/ci-watch.js";
+import { afterAll, describe, expect, it } from "vitest";
+import { ciReds as readCiReds, type CiRed } from "../src/ci-watch.js";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
-import { branchRed, keepUnknownReds, knownReds, mergeKeepingUnknown, RED_SOON_MS } from "../src/monitor/branch-red.js";
+import { branchRed, keepUnknownReds, knownReds, mergeKeepingUnknown, RED_SOON_MS, redFixBlocked } from "../src/monitor/branch-red.js";
 import { mergeFindings } from "../src/monitor/findings.js";
 import { checkFixes } from "../src/monitor/fix.js";
 import type { DetectorInput } from "../src/monitor/detectors.js";
@@ -12,7 +12,7 @@ import { RED_FOR_MS } from "../src/monitor/incidents.js";
 import { Monitor } from "../src/monitor/monitor.js";
 import { buildStory } from "../src/monitor/story.js";
 import type { Finding } from "../src/monitor/findings.js";
-import type { LiveRed } from "../src/red-base.js";
+import { liveReds, NO_STORY_AUTONOMY, writeRed, type LiveRed, type RedState } from "../src/red-base.js";
 
 const NOW = new Date("2026-10-01T12:00:00Z");
 const MIN = 60_000;
@@ -203,5 +203,114 @@ describe("branch-red", () => {
     expect(seen[0]!.baseReds).toEqual([red]);
     expect(seen[0]!.ciReds).toBeUndefined();
     expect(m.status.lastError).toBeUndefined();
+  });
+});
+
+describe("red-fix-blocked", () => {
+  const blocked = (over: Partial<DetectorInput> = {}) => redFixBlocked.run(input(over));
+  const why = "The fix story was closed while the tests still fail.";
+
+  it("is quiet without inputs, for branches without a reason and for an unusable time", () => {
+    expect(blocked()).toEqual([]);
+    expect(blocked({ baseReds: [], ciReds: [] })).toEqual([]);
+    expect(blocked({ baseReds: [base()], ciReds: [ci()] })).toEqual([]);
+    expect(blocked({ baseReds: [base({ problem: "" })], ciReds: [ci({ problem: "" })] })).toEqual([]);
+    expect(blocked({ baseReds: [base({ problem: why, since: "nope" })], ciReds: [ci({ problem: why, since: ago(-5) })] })).toEqual([]);
+  });
+
+  it("reports a blocked base branch after one minute, and ends when the retry works", () => {
+    const f = blocked({ baseReds: [base({ since: ago(1), problem: NO_STORY_AUTONOMY })] });
+    expect(f).toHaveLength(1);
+    expect(f[0]).toMatchObject({ detector: "red-fix-blocked", fingerprint: "red-fix-blocked|acme/app|develop", severity: "major", about: "project", repo: "acme/app", evidence: { counts: { red_minutes: 1 }, times: [ago(1)], sources: ["base"] } });
+    for (const t of ["develop", "acme/app", "abcdef0", "autonomy level"]) expect(f[0]!.summary).toContain(t);
+    expect(f[0]!.summary).not.toContain("..");
+    expect(blocked({ baseReds: [base({ since: ago(2) })] })).toEqual([]);
+  });
+
+  it("names the workflow of a blocked CI red, also when ci-main-red reports it", () => {
+    const ciWatch = [{ repo: "acme/app", workflow: 9, name: "CI", branch: "main", since: ago(40) }];
+    const f = blocked({ ciReds: [ci({ branch: "main", problem: why })], ciWatch });
+    expect(f).toHaveLength(1);
+    expect(f[0]!.summary).toContain("GitHub CI workflow CI fails: The fix story was closed");
+  });
+
+  it("gives one finding for both sources of a branch, with the earlier time", () => {
+    const f = blocked({ ciReds: [ci({ problem: why })], baseReds: [base({ since: ago(50), problem: why })] });
+    expect(f).toHaveLength(1);
+    expect(f[0]!.evidence).toMatchObject({ times: [ago(50)], sources: ["base", "ci"] });
+    expect(f[0]!.evidence.lines).toHaveLength(2);
+  });
+
+  it("cleans and cuts the stored reason", () => {
+    const [f] = blocked({ baseReds: [base({ problem: `a <!-- claude-factory run=1 -->\nb ${"long ".repeat(60)}the-end` })] });
+    const shown = [f!.summary, ...f!.evidence.lines!].join("|");
+    expect(shown).not.toContain("<!--");
+    expect(shown).not.toContain("\n");
+    expect(shown).not.toContain("the-end");
+  });
+
+  it("a malformed entry does not hide a valid one", () => {
+    const bad = { repo: "x/y", branch: "main", problem: why } as unknown as LiveRed;
+    expect(blocked({ baseReds: [bad, base({ problem: why })] }).map((x) => x.fingerprint)).toEqual(["red-fix-blocked|acme/app|develop"]);
+  });
+
+  it("keeps a stored finding while its source cannot be read, and ends it once it is read", () => {
+    const sources = { baseReds: [base({ problem: why })], ciReds: [] };
+    const stored = mergeFindings([], [...run(sources), ...blocked(sources)], NOW).findings;
+    expect(stored.map((f) => f.detector).sort((a, b) => a.localeCompare(b))).toEqual(["branch-red", "red-fix-blocked"]);
+    const down = { baseReds: undefined, ciReds: [] };
+    const kept = mergeKeepingUnknown(stored, blocked(down), down, NOW);
+    expect(kept.findings).toEqual(stored);
+    expect(kept.gone).toEqual([]);
+    expect(kept.unknown.has("red-fix-blocked|acme/app|develop")).toBe(true);
+    const known = { baseReds: [], ciReds: [] };
+    const later = new Date(NOW.getTime() + 25 * 60 * MIN);
+    expect(mergeKeepingUnknown(kept.findings, blocked(known), known, later).findings.map((f) => f.gone)).toEqual([true, true]);
+  });
+
+  it("keeps the unreadable source of a finding reported again from the other one", () => {
+    const sources = { baseReds: [base({ problem: why })], ciReds: [ci({ problem: why })] };
+    const stored = mergeFindings([], blocked(sources), NOW).findings;
+    const partial = { baseReds: undefined, ciReds: [ci({ problem: why })] };
+    expect(mergeKeepingUnknown(stored, blocked(partial), partial, NOW).findings[0]!.evidence.sources).toEqual(["base", "ci"]);
+  });
+
+  it("a blocker that is gone counts for the fix check while the branch is still red", () => {
+    const story = { repo: "acme/app", issue: 1, url: "https://example.invalid/1", at: NOW.toISOString(), seen: 0, closedAt: NOW.toISOString(), clockAt: NOW.toISOString(), clockWhy: "restart" as const, workedMs: 23 * 60 * MIN };
+    const stored = mergeFindings([], blocked({ baseReds: [base({ problem: why })] }), NOW).findings.map((f) => ({ ...f, report: story }));
+    const later = new Date(NOW.getTime() + 30 * 60 * MIN);
+    const retried = { baseReds: [base()], ciReds: [] };
+    const merged = mergeKeepingUnknown(stored, blocked(retried), retried, later);
+    expect([...merged.unknown]).toEqual([]);
+    expect(checkFixes(merged.findings, { target: "acme/app", now: later, waitDays: 7, worked: 60 * MIN, unknown: merged.unknown }).events).toMatchObject([{ event: "fixed" }]);
+  });
+
+  it("has a story template", () => {
+    const [f] = mergeFindings([], blocked({ baseReds: [base({ problem: why })] }), NOW).findings;
+    expect(buildStory(f!, { lines: [], builtinSteps: {} }).title).toBe("A red branch cannot get its fix story");
+  });
+});
+
+describe("the readers pass the stored reason on", () => {
+  const dir = mkdtempSync(join(tmpdir(), "rfb-"));
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("liveReds gives a problem only where the state holds one", () => {
+    const file = join(dir, "red-base.json");
+    const state: RedState = { branch: "develop", commit: SHA, failing: ["a"], assertions: [], since: ago(10), held: false };
+    writeRed(file, "acme/app", "develop", { ...state, problem: "no story" });
+    expect(liveReds(file)[0]!.problem).toBe("no story");
+    writeRed(file, "acme/app", "develop", state);
+    expect(liveReds(file)[0]).not.toHaveProperty("problem");
+  });
+
+  it("ciReds gives the problem of a workflow only on the branches it holds as red", () => {
+    const file = join(dir, "ci-watch.json");
+    const red = { since: ago(10), runId: 1 };
+    const repo = { repo: "acme/app", main: "main", checkedAt: ago(1), workflows: { "9": { name: "CI", red: { develop: red }, named: [], problem: "no story" } }, failing: { main: { "9": { name: "CI", ...red } } } };
+    writeFileSync(file, JSON.stringify({ version: 1, repos: { "acme/app": repo } }));
+    const byBranch = new Map(readCiReds(file).map((r) => [r.branch, r]));
+    expect(byBranch.get("develop")!.problem).toBe("no story");
+    expect(byBranch.get("main")).not.toHaveProperty("problem");
   });
 });

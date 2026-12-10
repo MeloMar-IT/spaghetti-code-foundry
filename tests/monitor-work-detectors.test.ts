@@ -121,6 +121,25 @@ describe("same step failing", () => {
   const failedAt = (step: string, issue: string, over: Partial<RunSummary> = {}) =>
     run({ reason: `step "${step}" failed: boom`, vars: { github_repo: "acme/app", issue }, flowDef: flowDef(steps), history: [rec({ id: step, ok: false, error: "boom" })], ...over });
 
+  describe("error lines of the step's output", () => {
+    const withOutput = (type: string, output: string, issue: string) =>
+      run({ reason: 'step "build" failed: exit code 1', vars: { github_repo: "acme/app", issue }, flowDef: flowDef(steps), history: [rec({ id: "build", type: type as never, ok: false, error: "exit code 1", output })] });
+    const out = "ok\nAssertionError: expected 2 to be 3\nnoise\n";
+
+    it("adds them after the first error line of a shell step; the fingerprint does not change", () => {
+      const f = find("same-step-failing", { runs: ["1", "2", "3"].map((i) => withOutput("shell", out, i)) });
+      expect(f[0]!.evidence.lines).toEqual(["exit code 1", "AssertionError: expected 2 to be 3"]);
+      const plain = find("same-step-failing", { runs: ["1", "2", "3"].map((i) => withOutput("shell", "", i)) });
+      expect(plain[0]!.evidence.lines).toEqual(["exit code 1"]);
+      expect(plain[0]!.fingerprint).toBe(f[0]!.fingerprint);
+    });
+
+    it("never takes the output of an agent step", () => {
+      const f = find("same-step-failing", { runs: ["1", "2", "3"].map((i) => withOutput("claude", out, i)) });
+      expect(f[0]!.evidence.lines).toEqual(["exit code 1"]);
+    });
+  });
+
   it("finds 3 issues, not 2, and not 3 runs of one issue", () => {
     expect(find("same-step-failing", { runs: [failedAt("build", "1"), failedAt("build", "2")] })).toEqual([]);
     expect(find("same-step-failing", { runs: [failedAt("build", "1"), failedAt("build", "1"), failedAt("build", "1")] })).toEqual([]);
@@ -1045,9 +1064,9 @@ describe("repair classes", () => {
     expect(invalidRepairClasses([{ name: "a", repair: "auto" }, { name: "b" }, { name: "c", repair: "maybe" }])).toEqual(["b", "c"]);
   });
 
-  it("the ask detectors are exactly the five of the rule", () => {
+  it("the ask detectors are exactly the ten of the rule", () => {
     const info = detectorInfo();
-    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["bot-prs", "branch-red", "ci-main-red","dead-chain", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
+    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["bot-prs", "branch-red", "ci-main-red","dead-chain", "red-fix-blocked", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
     expect(info.find((d) => d.name === "detector-failed")!.repair).toBe("auto");
   });
 
@@ -1078,8 +1097,8 @@ describe("repair classes", () => {
 describe("descriptions", () => {
   it("every detector has a unique name and a description of two sentences, at most 240 characters", () => {
     const info = detectorInfo();
-    expect(info).toHaveLength(37); // with the 6 SLO detectors, monitor-blind, the 2 about the own tests, ci-main-red, bot-prs, branch-red and disk-low
-    expect(new Set(info.map((d) => d.name)).size).toBe(37);
+    expect(info).toHaveLength(38); // with the 6 SLO detectors, monitor-blind, the 2 about the own tests, ci-main-red, bot-prs, branch-red, red-fix-blocked and disk-low
+    expect(new Set(info.map((d) => d.name)).size).toBe(38);
     expect(info.find((d) => d.name === "monitor-blind")!.repair).toBe("auto");
     expect(info.map((d) => d.name)).toContain("skill-source-check");
     expect(info.map((d) => d.name)).toContain("detector-failed");

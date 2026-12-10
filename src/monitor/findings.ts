@@ -24,7 +24,7 @@ export interface Evidence {
   deadEnd?: { issue: number; reason: DeadReason; chains: number[][] };
   /** Names of failing tests (at most 20), as the test output printed them: cleaned before a story shows them. */
   tests?: string[];
-  /** The state sources a finding rests on (branch-red: `base`, `ci`); kept apart from `lines`, which are cut. */
+  /** The state sources a finding rests on (branch-red, red-fix-blocked: `base`, `ci`); kept apart from `lines`, which are cut. */
   sources?: string[];
   /** The commit (40 hex digits) the finding is about. */
   commit?: string;
@@ -88,6 +88,12 @@ export interface StoryRef {
   fixNote?: "due" | "tried";
   /** When the "not seen since the fix" comment was written (or found). */
   notedAt?: string;
+  /** The cause (repository, flow, step, error line) the story was made for: findings with the same one may join it (#1357). */
+  cause?: string;
+  /** The story belongs to another finding with the same cause: the fingerprint whose marker it carries. */
+  shares?: string;
+  /** A finding that shares this story came back: no "not seen since the fix" comment for it. */
+  noNote?: boolean;
 }
 
 /** The local day of a time, as YYYY-MM-DD. */
@@ -282,6 +288,12 @@ const validReport = (r: unknown): r is StoryRef => {
     && (x.clockWhy === undefined || x.clockWhy === "update" || x.clockWhy === "restart" || x.clockWhy === "waited")
     && (x.fixNote === undefined || x.fixNote === "due" || x.fixNote === "tried");
 };
+/** A story reference without malformed fields of a shared story: the reference itself stays. */
+function tidyReport(r: StoryRef): StoryRef {
+  const { cause, shares, noNote, ...rest } = r;
+  const text = (x: unknown): x is string => typeof x === "string" && x.length > 0 && x.length <= 1000;
+  return { ...rest, ...(text(cause) ? { cause } : {}), ...(text(shares) ? { shares } : {}), ...(noNote === true ? { noNote } : {}) };
+}
 /** The optional fields of a stored finding: a malformed one is dropped, the finding stays. */
 function tidy(f: Finding): Finding {
   const { evidenceAt, days, due, report, missedAt, streak, skipped, fixFailed, quietStart, earlier, tries, needsYou, autoDemote, ...rest } = f;
@@ -291,7 +303,7 @@ function tidy(f: Finding): Finding {
     ...(Number.isInteger(streak) && streak! >= 0 ? { streak } : {}),
     ...(Array.isArray(days) && days.every((d) => typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d)) ? { days: days.slice(-3) } : {}),
     ...(isTime(due) ? { due } : {}),
-    ...(validReport(report) ? { report } : {}),
+    ...(validReport(report) ? { report: tidyReport(report) } : {}),
     ...(isTime(missedAt) ? { missedAt } : {}),
     ...(fixFailed && typeof fixFailed === "object" && Number.isInteger(fixFailed.count) && fixFailed.count > 0 && isTime(fixFailed.at) ? { fixFailed: { count: fixFailed.count, at: fixFailed.at } } : {}),
     ...(quietStart === true ? { quietStart } : {}),

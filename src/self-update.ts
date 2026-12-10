@@ -14,7 +14,7 @@ import {
   COUNT_EVERY_MS, ChannelResolver, NoteChecker, candidates, channelFileFor, ghChannel, isMarkedBad, loadChannelRecord, monitorFresh, observeFiles, publishVerdicts,
   type Channel, type ChannelGh,
 } from "./self-update-channel.js";
-import { UpdateStatusTracker, compareMain, type UpdateStatus } from "./self-update-status.js";
+import { UpdateStatusTracker, compareMain, type OffReason, type UpdateStatus } from "./self-update-status.js";
 import {
   SELF_UPDATE_SLOT_WAIT_SEC, TESTED_DIR, countTestFiles, detectTestCmd, failingTests, hung, lastAttempt, releaseRecord, slotPostponed, slotStep, testProgress, updaterCmds,
 } from "./self-update-tests.js";
@@ -63,6 +63,8 @@ export interface UpdaterOptions {
   /** For tests: the wait between two tries of a step of the in-place install. */
   stepRetryWaitMs?: number;
   config: () => SelfUpdateConfig;
+  /** Self-update never runs, whatever the settings say (a container: updates come from the image). */
+  offBecause?: OffReason;
   /** The queue only. */
   idle: () => boolean;
   /** Called once, when a tested update waits: no new runs start. */
@@ -149,6 +151,7 @@ export class SelfUpdater {
   private inflight?: Promise<void>;
   private working = false;
   private stopped = false;
+  private offSaid = false;
   private drained = false;
   private lastCheck = 0;
   private lastLogged = "";
@@ -201,6 +204,15 @@ export class SelfUpdater {
     if (this.version && !this.versionSaid) {
       this.versionSaid = true;
       this.say(`self-update: running ${versionLabel(this.version.commit, this.version.tag)}`);
+    }
+    if (this.o.offBecause) {
+      // no timer, no observation, no check
+      this.tracker.off(this.o.offBecause);
+      if (!this.offSaid) {
+        this.offSaid = true;
+        this.say("self-update: off in a container; updates come from the image (change the image tag)");
+      }
+      return;
     }
     this.observe();
     // apart from the round: a build and test can hold a round for a long time
@@ -346,7 +358,7 @@ export class SelfUpdater {
   }
 
   private async round(force: boolean): Promise<void> {
-    if (this.stopped) return;
+    if (this.stopped || this.o.offBecause) return;
     let cfg = this.o.config();
     // before the early returns below: neither a drain that waits nor the time between two checks may delay a bug story
     if (cfg.enabled && cfg.repo && this.o.fileStory) {

@@ -1,0 +1,66 @@
+#!/usr/bin/env node
+// The step sonar_scan of release-daily (#1224): scans develop with SonarQube and writes <run-dir>/sonar.md for the release pull request.
+// Usage: sonar-scan <run-dir>      never fails the release: a problem is a "Not scanned" report with a fixed reason. The logic is dist/sonar-run.js.
+// Env (given by the engine to this one built-in step only): FOUNDRY_SONAR (on|fail|off), FOUNDRY_SONAR_NOTE, FOUNDRY_SONAR_URL,
+//   FOUNDRY_SONAR_PROJECT, FOUNDRY_SONAR_SCANNER (docker|local), FOUNDRY_SONAR_IMAGE, FOUNDRY_SONAR_TOKEN;
+//   FACTORY_OUT_VERIFY, FACTORY_VAR_DEVELOP_BRANCH, FACTORY_RUN_ID. FOUNDRY_SONAR_SCAN_MS, FOUNDRY_SONAR_WAIT_MS and FOUNDRY_SONAR_POLL_MS
+//   can only make the limits shorter.
+import { rmSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+const env = process.env;
+const runDir = process.argv[2];
+if (!runDir) {
+  process.stderr.write("sonar-scan: usage: sonar-scan <run-dir>\n");
+  process.exit(1);
+}
+const say = (s) => process.stdout.write(`${s}\n`);
+const shorter = (name, max) => {
+  const n = Number.parseInt(env[name] ?? "", 10);
+  return Number.isSafeInteger(n) && n > 0 && n < max ? n : undefined;
+};
+// A findings list of an earlier attempt must never be read, also when the scan tool cannot be loaded.
+try {
+  rmSync(join(resolve(runDir), "sonar-findings.json"), { force: true });
+} catch {
+  say("sonar: could not remove the old findings list");
+}
+let mod;
+try {
+  mod = await import(new URL("../dist/sonar-run.js", import.meta.url).href);
+} catch {
+  say("sonar: NOT SCANNED — the scan tool could not be loaded; the release goes on");
+  process.exit(0);
+}
+// release-daily clones into the working folder. It is scanned only when its HEAD is the commit the tests passed (TESTED in the
+// checks' output); no other folder, such as a nested clone, is ever scanned.
+const tested = /TESTED: ([0-9a-f]{40})/.exec(env.FACTORY_OUT_VERIFY ?? "")?.[1];
+const projectDir = mod.testedCheckout(resolve("."), tested) ?? "";
+const childEnv = { ...env };
+for (const k of Object.keys(childEnv)) if (k.startsWith("FOUNDRY_SONAR")) delete childEnv[k];
+const scanMs = shorter("FOUNDRY_SONAR_SCAN_MS", 30 * 60_000);
+const waitMs = shorter("FOUNDRY_SONAR_WAIT_MS", 10 * 60_000);
+const pollMs = shorter("FOUNDRY_SONAR_POLL_MS", 3000);
+// A stop of the step (the engine ends the process) cancels the scan: the scanner and its container are stopped first.
+const cancel = new AbortController();
+for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.once(sig, () => cancel.abort());
+const lines = await mod.runSonarScan({
+  signal: cancel.signal,
+  runDir: resolve(runDir),
+  projectDir,
+  state: env.FOUNDRY_SONAR ?? "off",
+  note: env.FOUNDRY_SONAR_NOTE ?? "",
+  url: env.FOUNDRY_SONAR_URL ?? "",
+  projectKey: env.FOUNDRY_SONAR_PROJECT ?? "",
+  scanner: env.FOUNDRY_SONAR_SCANNER === "local" ? "local" : "docker",
+  image: env.FOUNDRY_SONAR_IMAGE ?? "",
+  token: env.FOUNDRY_SONAR_TOKEN ?? "",
+  verify: env.FACTORY_OUT_VERIFY ?? "",
+  branch: env.FACTORY_VAR_DEVELOP_BRANCH ?? "develop",
+  runId: env.FACTORY_RUN_ID ?? "run",
+  env: childEnv,
+  ...(scanMs ? { scanMs } : {}),
+  ...(waitMs ? { waitMs } : {}),
+  ...(pollMs ? { pollMs } : {}),
+});
+for (const l of lines) say(l);

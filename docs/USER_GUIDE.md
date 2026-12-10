@@ -552,6 +552,30 @@ that, open **Flows** in the sidebar (Admin view), choose a flow and press **Test
 
 When a run finishes, its branch stays in your repository. Review it, merge it, or delete it.
 
+### A local copy of GitHub repositories for clones
+
+Runs that start together would each download the same repository from GitHub (about 63 MB of git data). So the
+`feature_branch` step of `issue-gitflow` clones from a local mirror first. The mirror is a bare copy in the data
+folder, one per repository, per run owner and per stored credential (`<data folder>/mirrors/<owner>/<name>/<id>/repo.git`).
+The tool `tools/repo-mirror` updates it with one fetch, under a lock. A run that waited for the lock and finds the
+mirror fetched since it started does not fetch again, so runs that start together fetch once. The clone then points
+`origin` at the real GitHub address, so pushes still go to GitHub. When a run is killed during a fetch, the next run
+ends the git it left behind before it uses the mirror. A lock is never taken from a run that is still alive.
+A clone that was cut off (the run stopped before `origin` was set) is emptied before the next run uses its folder.
+
+- **Who reads it.** Only runs whose owner and stored credential (token, GitHub App or deploy key) made the mirror
+  read it. The id is a hash of them, never the token, and a step can read and write only its own mirror folder.
+  A run never gets code its own credential could not fetch.
+- **No token in the mirror.** The mirror holds no address with a sign-in. The fetch gets the address on the command
+  line, and the credential comes only from the step's environment.
+- **GitHub unreachable.** When the mirror was filled earlier, `feature_branch` continues from that copy and prints
+  that the copy may be old. It skips the develop sync, and the first push still needs GitHub. A fetch that stalls
+  until the tool's time limit (`FACTORY_MIRROR_GIT_TIMEOUT_SEC`, 600 s) counts as unreachable too.
+- **A failed update keeps the old copy.** The mirror's default branch moves only after a fetch that worked, so a
+  fetch that loses the connection leaves the copy usable as it was.
+- **Otherwise the old clone.** A run with no mirror yet, a local project (`local:…`), a step with no stored
+  credential, a step in a container, or a mirror that cannot be used clones from GitHub as before.
+
 ### What agent steps may run
 
 An agent step (Claude Code or Codex) may run only the commands its tools allow. A step in a code flow can also ask for
@@ -3972,7 +3996,7 @@ A run sees only its own checkout. When an issue depends on routes, file formats 
 
 Only admins see the Watchers page. No watcher name or status shows anywhere else. A user sees the runs a watcher started on their repository under **Changes**, without the watcher's name.
 
-- **From the repository.** The heading of each repository group is a link to the repository view (`#/repos/<id>`). Its **Watchers** section lists the watchers of that repository, with **+ Add watcher** and, per watcher, **Enable** or **Disable**, **Edit** and **Delete** (**Delete** asks first). If the server refuses a change, its sentence is shown.
+- **From the repository.** The heading of each repository group is a link to the repository view (`#/repos/<id>`). Its **Watchers** section lists the watchers of that repository, with **+ Add watcher** and, per watcher, **Enable** or **Disable**, **Edit** and **Delete** (**Delete** asks first). If the server refuses a change, its sentence is shown. A save that sets the test command (`test_cmd`) is refused when the Foundry cannot read that command and a setting that depends on it is on: `quick_test_cmd: auto`, or test lanes (`test_lanes`, on by default). The sentence says why (a flag the Foundry does not know, or shell signs such as `|`, `;`, `>` or `$`) and how to switch each setting off. Enabling or disabling a watcher is never refused for this.
 - **By repository.** Watchers are grouped by connected repository. Each group shows the repository's owner (with a "blocked" mark when the owner is blocked). Runs of a watcher belong to that owner.
 - **+ Add watcher.** Choose the repository from a list, then the flow, the labels and the other options. There is no `owner` field: the repository's owner is used. Repositories that cannot have a watcher (a deploy key, or not on GitHub) are listed as not available, with the reason.
 - **Variables.** The form shows one field per variable the chosen flow describes, with its label, help and default (as the placeholder): a number field with its range, a switch, a text box, a list or a choice. Changing the flow changes the fields. A field left at its default is not stored. Variables the flow does not describe go in the box "Variables for each run", one `name=value` per line; a described variable typed there moves to its field when the form opens. `agent_env` is a list of `KEY=value` pairs and may hold secrets.
@@ -4220,6 +4244,11 @@ The `branch-red` finding comes half an hour before the `red-branch` incident. A 
 is kept, and its fix is not counted as working, while its source cannot be read, or the GitHub CI
 state is older than 2 hours or its last read failed.
 
+The `red-fix-blocked` finding does not wait for the half hour. It is made at the first check that
+finds a red `develop` or `main` whose latest attempt to make or start its fix story was blocked, and
+its summary gives the stored reason, for example that a person closed the bug story while GitHub CI
+is still red. It is kept in the same cases as `branch-red`. Once the reason is gone, the finding ends.
+
 Cancelled, stopped and interrupted runs neither count as failures nor end a streak. A record has a
 kind, the repository (or none for the Foundry itself), the start time, the end time once known, a
 one-sentence summary and links to the evidence: run IDs, GitHub run numbers, log times and the
@@ -4331,10 +4360,14 @@ monitor:
   what should happen, how to see it again, where to look, acceptance criteria. A `slow-test-file`
   story names the test file and gives its share and time per day.
 - **Cleaning.** Other repositories, people, e-mail addresses, folders, links and keys are removed.
-  In log lines only words of a fixed list stay. If a line cannot be cleaned with certainty, the
-  story says the evidence is left out.
+  In log lines only words of a fixed list stay. The evidence of a failed step is its error lines
+  (the last few lines of its output that look like an error; the last two lines when none do), not
+  only the exit code. Each line is cleaned on its own: a line that cannot be cleaned with certainty
+  is left out alone, the other lines stay, and the story says how many lines were left out. If no
+  line can be cleaned, the story says the log lines are left out.
 - **Only once.** A hidden marker in the story tells the monitor it exists. While it is open, a
   comment "Seen again: N times since …" is added at most every 6 hours.
+- **One story per cause.** Findings from the detectors `unexplained-failure` and `same-step-failing` that have the same cause (same repository, flow, step and first error line) share one story. A finding that is waiting joins an open story with its cause, once GitHub confirms that the story is still open, and it does not count toward the day or check limits. Each finding is still marked *fixed* on its own. The "Seen again" comment is written once per shared story, and "Not seen since the fix." is not written when a finding of the story came back. A `same-step-failing` story made before this change has no recorded cause, so no finding joins it. The log line is `story-shared`.
 - **Only once, for a test file.** Before a `slow-test-file` story is made, the monitor searches the
   open `enhancement` issues for the marker: up to 3 pages of 100 in a check, and up to 10 pages for
   **Make a story now**. If it cannot read all of them, it makes no story and says so (in
@@ -4418,7 +4451,7 @@ One switch stops the monitor from making bug stories. It needs no GitHub.
   …), starts a fresh file and switches on. Later parts add other state to this file; it is reset
   too (the mutes as well), and the card and the log say so. "Off" does nothing on an unreadable file.
 - **The log.** `monitor-log.jsonl` in the data folder has one JSON line per event: `off`, `on`,
-  `story-made`, `story-skipped`, `breaker-open`, `breaker-closed`, `fix-failed`, `clock-started` (reason `update`, `restart` or `waited`), `fixed`,
+  `story-made`, `story-shared` (a finding joined a story with the same cause), `story-skipped`, `breaker-open`, `breaker-closed`, `fix-failed`, `clock-started` (reason `update`, `restart` or `waited`), `fixed`,
   `came-back`, `try-again` (with `by`, the account id), `mute-made` and `mute-ended`, with the reason for a skipped story (`off`, `cooldown`, `unreadable`, `breaker`,
   `muted`, `two_tries`, `day_limit`, `check_limit`, `request_limit`, `github`). A story skipped because of a
   mute also has the mute's id and its reason text. A skipped story is written once per finding and reason, not at every
@@ -5654,6 +5687,15 @@ If you installed the service before, run `scf service install` once. It replaces
 `com.claude-factory.server` agent with `com.spaghetti-code-foundry.server`, and puts the old one
 back if the new one can't start.
 
+Before it changes anything, `scf service install` saves a copy of the installed service in
+`service-backup/` in the data folder. A copy is removed when the install succeeds or when the old
+service is back in place. If a copy stays, the message names the folder. `scf service uninstall`
+stops the service only when launchd confirms the change; if launchd does not answer within 60 seconds,
+the command fails and the plist stays, so nothing is lost. Run it again.
+
+`scf service status` says `installed · launchd could not be asked (…)` when launchd does not answer
+clearly. The service may still be running: run `status` again.
+
 #### The model analyst
 
 A separate process that reads your own runs every 6 hours and says, per step, how the model does
@@ -5846,7 +5888,8 @@ scf governor status     # uninstall removes it and what it set
 ```
 
 `status` says "installed" only when macOS really runs the helper. "Installed but not loaded" means
-the file is there and nothing runs: run `install` again.
+the file is there and nothing runs: run `install` again. If macOS does not answer in time, the file
+is kept and `status` says that launchd could not be asked: run `status` again, or `install`.
 
 | Helper | Runs | What it does |
 |---|---|---|
@@ -6142,6 +6185,15 @@ To try a blocked commit again, run `scf update retry` (or `scf update retry <com
 
 When the health line says "Self-update is stopped", the checkout needs a person: run `git status`, `npm ci`, `npm run build`, then delete `self-update.json` in the data folder. Going back does not undo changes the bad version made in the data folder.
 
+### Running in a container
+
+The Foundry can run in a container. The image sets `SCF_CONTAINER=1`; on macOS and Linux nothing changes when it is not set. `scf doctor` says "(in a container)" after the setup name when it is set.
+
+- **Health check.** `GET /api/live` needs no session and answers `{"ok":true}` once the server listens; it returns nothing else. `scf live [--port 4777]` calls it on this computer and exits 0 when the server answers, 1 when not. It uses no shell, curl or wget, so the image needs none of them. A container's HEALTHCHECK can run `scf live`.
+- **Stop.** On SIGTERM in a container, no new run starts. A run in a step that must not be cut (a push, a merge, a release pull request or a publish step) gets the grace time, `SCF_STOP_GRACE_SECONDS` (default `20`, from 0 to 3600). After that, the other active runs are interrupted and saved, and the server exits. The runs resume when the server starts again. Ctrl-C stops the server as before.
+- **Give Docker time.** Docker's default stop timeout is 10 seconds, shorter than the grace time. Set the timeout above the grace time, for example `docker stop -t 40` with the default grace time.
+- **No self-update.** In a container, self-update never runs, even when `self_update.enabled` is set. The health line and the Version block say so: "Updates come from the image: change the image tag." To update, start the image with a new tag.
+
 ---
 
 ## 7. Settings and safety
@@ -6172,7 +6224,7 @@ To change a setting, open **Administration** in the sidebar, then **Settings** u
 
 **SonarQube server.** The **SonarQube** card on the Settings page (admins only) sets the SonarQube server for the whole Foundry, in the optional block `sonar` of `config.yaml`. `sonar.url` is the address, for example `https://sonar.example.org/sq`; it is empty by default, which means not set. Plain `http` is accepted only for this computer (`localhost`, `127.0.0.x` or `[::1]`); any other address must use `https`, and an address with a user name, a password, `?` or `#` is refused. `sonar.scanner` is `docker` (default: the scanner image runs in Docker) or `local` (`sonar-scanner` from PATH). `sonar.scanner_image` is the Docker image, default `sonarsource/sonar-scanner-cli`; a tag such as `:11` or an `@sha256:` digest is accepted. Nothing scans yet: the setting only records the server for later steps. With no address, nothing changes.
 
-**SonarQube token.** An admin stores the SonarQube token once for the whole Foundry, in the same way as the Claude token: in the macOS Keychain, as the item `spaghetti-code-foundry` / `sonar-token`. On the Settings page, in the panel under the **SonarQube** card, the line says "Token: set on …" (the day it was set) or "Token: not set". To store or replace it, type it in the **New token** field and choose **Save token**; the field is cleared after saving and the token is never shown again. To remove it, choose **Remove token** and confirm. The token must be 8 to 4096 characters long and hold no spaces, line breaks or control characters. Only the time it was set is kept, in `sonar-token.json` in the data folder; the token is never written to `config.yaml`, an answer, a log, the audit log, a run, a flow or an agent's environment. Storing and removing are written to the audit log as `sonar-token-set` and `sonar-token-clear`. Only the connection check reads it; no scan does yet. Service accounts cannot use these routes.
+**SonarQube token.** An admin stores the SonarQube token once for the whole Foundry, in the same way as the Claude token: in the macOS Keychain, as the item `spaghetti-code-foundry` / `sonar-token`. On the Settings page, in the panel under the **SonarQube** card, the line says "Token: set on …" (the day it was set) or "Token: not set". To store or replace it, type it in the **New token** field and choose **Save token**; the field is cleared after saving and the token is never shown again. To remove it, choose **Remove token** and confirm. If the panel cannot read the status, it says "Token: unknown" (or, after an earlier read, that the status may be out of date) and offers **Retry**; press it to read the status again. A save or removal that times out after 45 seconds, or whose answer says the Keychain could not confirm the change, tells you the token may have been saved or removed: refresh the status (**Retry**) before you try again. The token must be 8 to 4096 characters long and hold no spaces, line breaks or control characters. Only the time it was set is kept, in `sonar-token.json` in the data folder; the token is never written to `config.yaml`, an answer, a log, the audit log, a run, a flow or an agent's environment. Storing and removing are written to the audit log as `sonar-token-set` and `sonar-token-clear`. Only the connection check reads it; no scan does yet. Service accounts cannot use these routes.
 
 **Stored secrets without the macOS Keychain (#1234).** On Linux, Windows and other systems the stored credentials, the Claude and SonarQube tokens and the other saved secrets are kept in `secrets.json` in the data folder, encrypted with AES-256-GCM. The encryption key (the master key) must come from outside the data folder, in one of these ways:
 - a file named by the environment variable `SCF_CREDENTIAL_KEY_FILE`, readable only by its owner (`chmod 600` on Linux). It must not be inside the data folder or be a symbolic link;
@@ -6191,6 +6243,8 @@ Make a key with `openssl rand -hex 32`. Without a key the Foundry refuses to sto
 The check answers only with these fixed texts and the server's version; nothing else the server sends is shown, and never the token.
 
 **SonarQube projects.** Once a SonarQube server is set and a token is stored, every repository gets its own private project on that server. The project key is `scf-repo-<id>`, built from the Foundry's record of the repository, so two repositories never share a project. The project is made in the background when a repository is added, when a starter connects it, after **Move to GitHub** succeeds, and when the repository's switch is turned on. A repository that existed before, or was set up while the server was down, gets its project at its first scan. Making a project a second time is harmless. Each repository has a **Scan with SonarQube** switch in the **Run settings** section of its page (**Edit**), on by default once a server is set. Off means no project is made and nothing is scanned. The line **SonarQube** in Run settings shows the state: "Project made (key)", "Not made yet: made at the next scan", "Off" or "No server set in Settings". If the project could not be made, the line says "Not made: …" with the reason in plain words, and the repository is still set up. Removing a repository does not delete its project on the server; delete it in SonarQube by hand if you no longer need it. A recorded project is checked on the server before the Foundry relies on it, and is made again if SonarQube says it is gone (for example after the project was deleted, or the server was restored without it). If the Foundry cannot save its record of a project (a full disk, or a busy lock), the answer of that call is still shown, and the next call tries to save it again. The switch is kept in `sonar-off.json` in the data folder, so switched-off repositories stay off after an upgrade. Going back to the version of #1223 reads only `repos.json`, where the switch is not stored, so those repositories are on again.
+
+**SonarQube scan of develop.** When a repository's **Scan with SonarQube** switch is on and a server is set, the daily release check (`release-daily`) scans `develop` after its tests and build pass, and before the release pull request develop → main is opened or updated. So you see the state of `develop` before it reaches `main`. The pull request, and the daily check comment, get a section "SonarQube on `develop`": the open findings per severity, then the open Blockers and Highs at the top (up to 20 of them; the rest are counted, "… and N more on the server"). The scanner runs with Docker or locally, as set in Settings; its output is kept in the run folder (`sonar-scan.log`), with the token removed. After a finished scan, the run folder also gets `sonar-findings.json`: the full list of open Blocker, High, Medium and Low findings (no Info), highest severity first, for a later fix step. It is written only when every page was read, and it is removed when the next scan starts; if it cannot be written in full, the run log says why and the report is unchanged. If the server is down, the scanner is missing, the analysis fails, or the findings cannot be read in full, the release still goes on, and its section says **Not scanned** with the reason. A repository with the switch off, or a Foundry without a SonarQube server, runs as before, and its pull request has no SonarQube section. Only the checkout that passed the tests is scanned; if it was changed since, the section says **Not scanned**. The token does not need project admin rights to follow the analysis.
 
 **Budget & capacity** — the daily budget stops new work when today's (estimated) spend reaches
 it; paused runs continue the next day. An admin can also set a daily budget per user (Administration › People and access › **Users**). Flows can also cap one run (`limits.max_cost_usd`).
@@ -7057,6 +7111,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/runs/:id/transcript/:n` | yes | no | log | the transcript of a step |
 | `GET /api/next` | yes | no | summary | what happens next, for all runs |
 | `GET /api/health` | yes | no | admin | server health, with the package version (`package`) |
+| `GET /api/live` | yes | yes | summary | liveness check of a container (`scf live` calls it): needs no session, answers only `{"ok":true}`; a service token is refused |
 | `GET /api/board` | yes | no | summary | the board of all work |
 | `GET /api/search` | yes | yes | summary | find runs, repositories, refinement sessions and flows by text or id (a user: their own and the flows they can start; an admin: all accounts and the board's issues) |
 | `GET /api/since` | yes | no | summary | what changed since a time |
@@ -7146,7 +7201,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `POST /api/admin/install/activate` | yes | no | secret | make a retired install active again (the way back); audited |
 | `POST /api/admin/install/resume` | yes | no | secret | start the watchers again after another install was seen; audited |
 | `GET /api/admin/sonar` | yes | no | secret | the SonarQube address, scanner and scanner image, and whether a token is stored and when it was set; never the token |
-| `PUT /api/admin/sonar/token` | yes | no | secret | store or replace the Foundry-wide SonarQube token in the Keychain (`{ token }`); never shown again; audited |
+| `PUT /api/admin/sonar/token` | yes | no | secret | store or replace the Foundry-wide SonarQube token in the Keychain (`{ token }`); never shown again; audited; when the Keychain may have stored it but did not confirm it, 500 with `stored: "unknown"` (a refusal gives 500 without it) |
 | `DELETE /api/admin/sonar/token` | yes | no | secret | remove the SonarQube token from the Keychain; audited |
 | `POST /api/admin/sonar/check` | yes | no | secret | check the saved SonarQube address and the stored token without a scan: `{ state, message, version?, missing? }` (`reachable`, `wrong-token`, `missing-rights` or `unreachable`); 400 when no address is set; never the token |
 | `POST /api/admin/data/import-confirm` | yes | no | secret | confirm an import: the watchers, schedules and queued runs start; 409 when nothing waits or a required item of the redo list is missing (override: true starts anyway); audited |
@@ -11338,6 +11393,7 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `detector-failed` | fixes alone | a detector crashed, so its problem is not checked (the monitor needs a fix) |
 | `ci-main-red` | asks you first | a GitHub CI workflow failed twice in a row on `main` of a watched repository (major) |
 | `branch-red` | asks you first | `develop` or `main` of a watched repository has been red for 30 minutes, in GitHub CI or the Foundry's baseline tests; names the failing workflow or commit. A workflow that `ci-main-red` reports is left out (major) |
+| `red-fix-blocked` | asks you first | `develop` or `main` of a watched repository is red and the latest attempt to make or start its fix story was blocked (for example a hotfix label, the autonomy level, or a fix story closed while the tests still fail); reported at once, with the reason (major) |
 | `bot-prs` | asks you first | dependency-update bots have open pull requests on a watched repository whose Bot pull requests setting is Ask (minor) |
 
 The automatic repairs the Foundry does today:

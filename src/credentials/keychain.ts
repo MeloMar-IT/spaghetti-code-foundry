@@ -3,9 +3,9 @@ import { appendFileSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { setupOf } from "../platform/setup.js";
-import { KeyError, type KeyErrorCode } from "./key-error.js";
+import { KeyError, KeyWriteUnconfirmed, type KeyErrorCode } from "./key-error.js";
 
-export { KeyError, type KeyErrorCode };
+export { KeyError, KeyWriteUnconfirmed, type KeyErrorCode };
 
 /**
  * The encrypted file backend (secret-file.ts). It registers itself when that module is loaded, so this module does not
@@ -247,7 +247,17 @@ function itemOutput(r: SecurityResult, problem: string): string | undefined {
 /** Adds or replaces an item. `-w` is last, so the tool asks for the value (twice) and reads it from stdin. */
 function writeItem(service: string, account: string, value: string, problem: string): void {
   if (secretBackend() === "file") return fileBackend().add(service, account, value);
-  const r = security(["add-generic-password", "-U", "-s", service, "-a", account, "-w"], `${value}\n${value}\n`);
+  let r: SecurityResult;
+  try {
+    r = security(["add-generic-password", "-U", "-s", service, "-a", account, "-w"], `${value}\n${value}\n`);
+  } catch (e) {
+    // the tool did not finish (for example a timeout): the item may have changed
+    if (e instanceof KeyError && e.code === "failed") throw new KeyWriteUnconfirmed(e.message);
+    throw e;
+  }
+  // no exit code (the tool was ended by a signal) may mean the item was written: unconfirmed, not refused
+  if (r.status === null) throw new KeyWriteUnconfirmed(problem);
+  // a non-zero exit is a refusal: nothing was written
   if (r.status !== 0) throw new KeyError("failed", problem);
 }
 
@@ -289,11 +299,21 @@ function itemValue(out: string | undefined): string | undefined {
   return value;
 }
 
-/** Stores a one-line value and reads it back; an item that does not hold it is removed again. */
+/**
+ * Stores a one-line value and reads it back; an item that does not hold it is removed again.
+ * Throws `KeyWriteUnconfirmed` when the item may hold the value but that could not be checked.
+ */
 export function addItem(service: string, account: string, value: string): void {
   if (!value || /[\r\n]/.test(value)) throw new KeyError("failed", "the Keychain can only be given a value of one line");
   writeItem(service, account, value, "the Keychain did not accept the value");
-  if (findItem(service, account) !== value) {
+  let held: string | undefined;
+  try {
+    held = findItem(service, account);
+  } catch (e) {
+    if (e instanceof KeyError && e.code === "failed") throw new KeyWriteUnconfirmed(e.message);
+    throw e;
+  }
+  if (held !== value) {
     try {
       deleteItem(service, account);
     } catch {
