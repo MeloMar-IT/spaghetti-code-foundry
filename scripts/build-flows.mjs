@@ -555,7 +555,14 @@ const PICK_PLAN = [
 // Checks the request line of the plan in `out` with tools/skill-request (a broken line fails the step), then keeps it
 // out of the text: $skills is the "Required skills" section, $skill_line the canonical line for the step's output.
 const CHECK_SKILLS = [
-  'req=$(printf \'%s\\n\' "$out" | node "$FACTORY_TOOLS/skill-request") || { printf \'%s\\n\' "$req"; exit 1; }',
+  // A revision can break a skill line that was right in the draft (a dropped key, a backtick). The draft's line is then
+  // used: the rules stay as strict, and the run does not fail on a line the plan already had in order.
+  'if ! req=$(printf \'%s\\n\' "$out" | node "$FACTORY_TOOLS/skill-request"); then',
+  '  draft=${FACTORY_OUT_PLAN:-}',
+  '  if printf \'%s\\n\' "$draft" | grep -q "^SKILL_REQUEST: " && kept=$(printf \'%s\\n\' "$draft" | node "$FACTORY_TOOLS/skill-request"); then',
+  '    printf \'%s\\n\' "$req" | head -1 | sed "s/$/ (in the revised plan; the skill line of the draft is used)/" >&2; req=$kept',
+  '  else printf \'%s\\n\' "$req"; exit 1; fi',
+  'fi',
   'skills=$(printf \'%s\\n\' "$req" | sed \'$d\'); skill_line=$(printf \'%s\\n\' "$req" | tail -1)',
   'out=$(printf \'%s\\n\' "$out" | sed \'/^SKILL_REQUEST:/d\')',
 ].join("\n");
