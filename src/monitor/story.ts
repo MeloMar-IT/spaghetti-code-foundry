@@ -116,6 +116,14 @@ const TEMPLATES: Record<string, Template> = {
     reproduce: ["Open the GitHub Actions page of the repository named on the Problems page.", "Look at the newest runs of the workflow on the main branch.", "Run the failing step on the same commit."],
     where: ["the workflow files of the repository under `.github/workflows/`", "the code or tests that the failing step runs"],
   },
+  "branch-red": {
+    title: "A branch of a watched repository stays red",
+    happened: "A develop or main branch of a watched repository was red for at least 30 minutes, in GitHub CI or in the Foundry's own baseline tests.",
+    effect: "Stories of the repository wait or fail while the branch is red. After an hour the Foundry records an incident.",
+    expected: "A red branch is green again within 30 minutes, through its fix story or a new commit.",
+    reproduce: ["Open the GitHub CI section of the repository named on the Problems page.", "Look at the newest runs of the branch, and at the fix story of the red base branch if there is one.", "Run the failing tests on the newest commit of the branch."],
+    where: ["the workflow files of the repository under `.github/workflows/`", "the code or tests that fail on the branch", "`src/ci-watch.ts` and `src/red-base.ts` (the stories that fix a red branch)"],
+  },
   "bot-prs": {
     title: "Pull requests of dependency-update bots are open",
     happened: "Dependency-update bots have open pull requests on a watched repository whose Bot pull requests setting is Ask.",

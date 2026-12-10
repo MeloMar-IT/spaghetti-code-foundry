@@ -233,7 +233,7 @@ describe("a state written by a newer version", () => {
 describe("detectors that ask first", () => {
   it("each have the change as a sentence, and no other detector has one", () => {
     const info = detectorInfo();
-    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["bot-prs", "ci-main-red","dead-chain", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
+    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["bot-prs", "branch-red", "ci-main-red","dead-chain", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
     for (const d of info) {
       if (d.repair === "ask") expect(d.ask, d.name).toMatch(/\.$/);
       else expect(d.ask, d.name).toBeUndefined();

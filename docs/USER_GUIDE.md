@@ -4193,6 +4193,8 @@ separate faults of the same kind make two records. The seven kinds:
 | `budget` | a repository's reliability target has used its error budget (see "The error budget changes what is built first") | the budget is back |
 | `restore-drill` | the weekly restore drill of the backups fails (see [Scheduled backups and the restore drill](#scheduled-backups-and-the-restore-drill)) | a later drill passes |
 
+The `branch-red` finding comes half an hour before the `red-branch` incident.
+
 Cancelled, stopped and interrupted runs neither count as failures nor end a streak. A record has a
 kind, the repository (or none for the Foundry itself), the start time, the end time once known, a
 one-sentence summary and links to the evidence: run IDs, GitHub run numbers, log times and the
@@ -11224,6 +11226,7 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `load-sensitive-test` | fixes alone | a test file of the Foundry failed in a full run and passed on its own (major) |
 | `detector-failed` | fixes alone | a detector crashed, so its problem is not checked (the monitor needs a fix) |
 | `ci-main-red` | asks you first | a GitHub CI workflow failed twice in a row on `main` of a watched repository (major) |
+| `branch-red` | asks you first | `develop` or `main` of a watched repository has been red for 30 minutes, in GitHub CI or the Foundry's baseline tests; names the failing workflow or commit. A workflow that `ci-main-red` reports is left out (major) |
 | `bot-prs` | asks you first | dependency-update bots have open pull requests on a watched repository whose Bot pull requests setting is Ask (minor) |
 
 The automatic repairs the Foundry does today:

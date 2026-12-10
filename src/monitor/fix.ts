@@ -130,6 +130,8 @@ export interface FixOptions {
   contains?: (commit: string) => boolean;
   /** Fingerprints of findings whose fix commit is still being looked for: no restart clock for them. */
   pending?: Set<string>;
+  /** Fingerprints of findings that could not be judged in this check (their source was not readable): no time without the problem is counted for them. */
+  unknown?: ReadonlySet<string>;
 }
 
 export interface FixEvent {
@@ -180,7 +182,7 @@ export function checkFixes(findings: Finding[], o: FixOptions): { findings: Find
         r = { ...rest, seenAfter: stamp };
         events.push({ event: "came-back", finding: f, issue: r.issue });
       }
-    } else if (!r.seenAfter && !r.fixedAt && !(f.detector === REPAIR_FAILED && !f.gone)) {
+    } else if (!r.seenAfter && !r.fixedAt && !(f.detector === REPAIR_FAILED && !f.gone) && !o.unknown?.has(f.fingerprint)) {
       // (An open repair-failed finding that was not found has lost its history: that is no work without the problem.)
       const worked = Math.min((r.workedMs ?? 0) + o.worked, Math.max(0, t - clock));
       r = { ...r, workedMs: worked };

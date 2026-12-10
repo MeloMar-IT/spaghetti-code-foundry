@@ -7,6 +7,7 @@ import type { RunSummary } from "../engine/state.js";
 import { parseInterval } from "../queue/watcher.js";
 import { bugStoryLive, honestHold } from "../queue/wait-reason.js";
 import { nextStep, queuedNext, type NextKind } from "../next-step.js";
+import { branchRed } from "./branch-red.js";
 import { deadChains } from "./chains.js";
 import { ownLane } from "../queue/lanes.js";
 import { DETECTORS, failure, HOUR, iso, latest, ownerRepo, plural, uniq, when, type Detector, type DetectorInput } from "./detectors.js";
@@ -697,7 +698,7 @@ const longWait: Detector = {
   },
 };
 
-export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, labelMismatch, waitingUnlisted, heldUnknown, longWait,deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep, slowTestFile, testLeftovers];
+export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, labelMismatch, waitingUnlisted, heldUnknown, longWait,deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep, slowTestFile, testLeftovers, branchRed];
 
 export const ALL_DETECTORS: Detector[] = [...DETECTORS, ...WORK_DETECTORS, ...SLO_DETECTORS, repairFailed, ...SELF_TEST_DETECTORS];
 

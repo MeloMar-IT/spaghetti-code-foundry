@@ -1,5 +1,6 @@
 import type { BotPrsAsk } from "../bot-prs.js";
-import type { CiMainRed } from "../ci-watch.js";
+import type { CiMainRed, CiRed } from "../ci-watch.js";
+import type { LiveRed } from "../red-base.js";
 import type { MonitorConfig, WatcherConfig } from "../config.js";
 import type { DurationHistory } from "../estimate.js";
 import type { RunLeftovers, RunSummary } from "../engine/state.js";
@@ -80,6 +81,8 @@ export interface DetectorInput {
   selfTests?: SelfTests;
   /** GitHub CI workflows that are red on main, from the state file of ci-watch.ts. */
   ciWatch?: CiMainRed[];
+  /** Red base branches and red CI workflows (as for the red-branch incident); undefined: not known. */
+  baseReds?: LiveRed[]; ciReds?: CiRed[];
   /** Repositories set to Ask that have open pull requests of dependency-update bots (see bot-prs.ts). */
   botPrs?: BotPrsAsk[];
 }

@@ -21,6 +21,8 @@ export interface Evidence {
   repos?: string[];
   /** Names of failing tests (at most 20), as the test output printed them: cleaned before a story shows them. */
   tests?: string[];
+  /** The state sources a finding rests on (branch-red: `base`, `ci`); kept apart from `lines`, which are cut. */
+  sources?: string[];
   /** The commit (40 hex digits) the finding is about. */
   commit?: string;
   /** Memory samples (at most 12): times and whole MB only. */

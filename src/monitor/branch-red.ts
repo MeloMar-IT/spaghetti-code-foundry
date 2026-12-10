@@ -1,0 +1,167 @@
+import type { CiRed } from "../ci-watch.js";
+import { compareCodeUnits } from "../code-unit-order.js";
+import { redactText } from "../credentials/redact.js";
+import { cleanLine } from "../errors.js";
+import { safeSentence } from "../failure.js";
+import type { LiveRed } from "../red-base.js";
+import { iso, uniq, type Detector } from "./detectors.js";
+import { mergeFindings, type Finding, type FindingInput, type Merged } from "./findings.js";
+
+/** How long a branch is red before the finding: half of RED_FOR_MS (1 hour) in incidents.ts, after which the red-branch incident is made. */
+export const RED_SOON_MS = 30 * 60_000;
+
+/** The list a reader gives, or undefined (not known) when there is no reader or it throws. */
+export function knownReds<T>(read?: () => T[] | undefined): T[] | undefined {
+  try {
+    return read?.();
+  } catch {
+    return undefined;
+  }
+}
+
+const CI_LINE = "GitHub CI workflow ";
+const BASE_LINE = "the Foundry's baseline tests fail";
+type Sources = { baseReds?: unknown; ciReds?: unknown };
+type Kind = "base" | "ci";
+const KINDS: readonly Kind[] = ["base", "ci"];
+
+/**
+ * The sources a stored finding rests on: `evidence.sources` (kept apart from the display lines, which are cut to 5), or,
+ * for a finding stored without it, its evidence lines. A finding that names none rests on both.
+ */
+function sourcesOf(f: Finding): Set<Kind> {
+  // The stored file is only checked for its outer shape: anything that is not a list of text counts as not named, and a
+  // finding that names no source rests on both (the safe side).
+  const e: { sources?: unknown; lines?: unknown } = f.evidence ?? {};
+  const named = Array.isArray(e.sources) ? e.sources.filter((s): s is Kind => s === "base" || s === "ci") : [];
+  if (named.length) return new Set(named);
+  const lines = Array.isArray(e.lines) ? e.lines.filter((l): l is string => typeof l === "string") : [];
+  const byLine = KINDS.filter((k) => lines.some((l) => l.startsWith(k === "ci" ? CI_LINE : BASE_LINE)));
+  return new Set(byLine.length ? byLine : KINDS);
+}
+
+/** The kinds of source that are not known now (the reader failed). */
+const unknownKinds = (input: Sources): Kind[] => KINDS.filter((k) => (k === "base" ? input.baseReds : input.ciReds) === undefined);
+
+/**
+ * The open branch-red findings that cannot be judged now: those that rest on a source that is not known (undefined).
+ * The detector cannot tell a recovered branch from an unreadable file, so these are kept as they are.
+ * A finding whose sources are all known is not kept, so it ends as usual.
+ */
+export function keepUnknownReds(stored: readonly Finding[], input: Sources, found: readonly FindingInput[] = []): Finding[] {
+  const unknown = unknownKinds(input);
+  if (!unknown.length) return [];
+  const seen = new Set(found.map((f) => f.fingerprint));
+  return stored.filter((f) => {
+    if (f.detector !== "branch-red" || f.gone || seen.has(f.fingerprint)) return false;
+    const on = sourcesOf(f);
+    return unknown.some((k) => on.has(k));
+  });
+}
+
+/**
+ * A finding that is reported again from the readable source keeps the sources of the stored one that are unknown now,
+ * so it still cannot end while one of them cannot be read (the new evidence names only what was read).
+ */
+function carrySources(f: FindingInput, stored: readonly Finding[], unknown: readonly Kind[]): FindingInput {
+  if (f.detector !== "branch-red" || !unknown.length) return f;
+  const have = stored.find((s) => s.fingerprint === f.fingerprint && !s.gone && s.detector === "branch-red");
+  if (!have) return f;
+  const before = sourcesOf(have);
+  const now = new Set<string>(f.evidence.sources ?? []);
+  for (const k of unknown) if (before.has(k)) now.add(k);
+  return { ...f, evidence: { ...f.evidence, sources: [...now].sort(compareCodeUnits) } };
+}
+
+/**
+ * mergeFindings, except that the findings of keepUnknownReds stay out of the merge: they are neither seen again nor
+ * missed, so their sighting time and counts stay as they were, and they are not marked gone while the source is unknown.
+ * `unknown` holds their fingerprints: the fix check must not count these checks as time without the problem.
+ */
+export function mergeKeepingUnknown(stored: Finding[], found: FindingInput[], input: Sources, now: Date, resolved?: ReadonlySet<string>): Merged & { unknown: ReadonlySet<string> } {
+  const kept = keepUnknownReds(stored, input, found);
+  const kinds = unknownKinds(input);
+  const merged = mergeFindings(stored.filter((f) => !kept.includes(f)), found.map((f) => carrySources(f, stored, kinds)), now, resolved);
+  return { ...merged, findings: kept.length ? [...merged.findings, ...kept] : merged.findings, unknown: new Set(kept.map((f) => f.fingerprint)) };
+}
+
+/**
+ * A reader of one red source for the monitor: like knownReds, and it also says so in the log when the source cannot be
+ * read (once when it starts to fail, once when it reads again), so an unreadable state file is not silent.
+ * The check itself does not fail: the other source is still used and stored findings are kept (keepUnknownReds).
+ */
+export function redReader(log: (msg: string) => void): <T>(name: string, read?: () => T[] | undefined) => T[] | undefined {
+  const failing = new Set<string>();
+  return <T>(name: string, read?: () => T[] | undefined): T[] | undefined => {
+    let list: T[] | undefined;
+    try {
+      list = read?.();
+    } catch (e) {
+      if (!failing.has(name)) {
+        failing.add(name);
+        log(`branch-red: the ${name} could not be read (${clean(String((e as Error)?.message ?? e))}); its findings are kept until it can be read again`);
+      }
+      return undefined;
+    }
+    if (failing.delete(name)) log(`branch-red: the ${name} can be read again`);
+    return list;
+  };
+}
+
+const clean = (t: string) => cleanLine(safeSentence(redactText(t), 100));
+const text = (v: unknown): v is string => typeof v === "string" && v !== "";
+
+interface Branch { repo: string; branch: string; since: number; what: string[]; bases: string[]; kinds: Set<Kind> }
+
+/** A develop or main branch of a watched repository is red in GitHub CI or in the baseline tests for a while (the red-branch incident comes later). */
+export const branchRed: Detector = {
+  name: "branch-red",
+  repair: "ask",
+  ask: "Make the red branch green again, through its fix story or by hand.",
+  description: "A develop or main branch of a watched repository has been red for 30 minutes, in GitHub CI or in the Foundry's baseline tests. Stories wait or fail while it is red, and after an hour it becomes an incident.",
+  run({ now: nowDate, baseReds, ciReds, ciWatch }) {
+    const now = nowDate.getTime();
+    const map = new Map<string, Branch>();
+    const add = (kind: Kind, repo: unknown, branch: unknown, sinceText: unknown, line: string, base?: string): void => {
+      if (!text(repo) || !text(branch) || !text(sinceText)) return;
+      const since = Date.parse(sinceText);
+      if (Number.isNaN(since) || since > now) return;
+      const key = `${repo.toLowerCase()}|${branch}`;
+      const e = map.get(key) ?? { repo, branch, since, what: [], bases: [], kinds: new Set<Kind>() };
+      e.kinds.add(kind);
+      e.since = Math.min(e.since, since);
+      e.what.push(line);
+      if (base) e.bases.push(base);
+      map.set(key, e);
+    };
+    const reported = new Set((ciWatch ?? []).map((w) => `${w.repo.toLowerCase()}|${w.workflow}|${w.branch}`));
+    for (const r of ciReds ?? []) {
+      if (!r || !text(r.repo) || reported.has(`${r.repo.toLowerCase()}|${r.workflow}|${r.branch}`)) continue;
+      const name = text(r.name) ? clean(r.name) : String(r.workflow);
+      add("ci", r.repo, r.branch, r.since, `${CI_LINE}${name} fails`);
+    }
+    for (const r of baseReds ?? []) {
+      if (!r) continue;
+      const sha = typeof r.commit === "string" && /^[0-9a-f]{40}$/.test(r.commit) ? r.commit : undefined;
+      add("base", r.repo, r.branch, r.since, `${BASE_LINE}${sha ? ` on ${sha.slice(0, 7)}` : ""}`, sha);
+    }
+    const out: FindingInput[] = [];
+    for (const e of map.values()) {
+      const ms = now - e.since;
+      if (ms < RED_SOON_MS) continue;
+      const minutes = Math.trunc(ms / 60_000);
+      const lines = uniq(e.what);
+      const commit = e.bases.length === 1 ? e.bases[0] : undefined;
+      out.push({
+        detector: "branch-red",
+        fingerprint: `branch-red|${e.repo.toLowerCase()}|${e.branch}`,
+        severity: "major",
+        summary: `The branch ${clean(e.branch)} of ${clean(e.repo)} has been red for ${minutes} minutes: ${lines.join("; ")}.`,
+        evidence: { counts: { red_minutes: minutes, sources: e.what.length }, times: [iso(e.since)], repos: [e.repo], lines: lines.slice(0, 5), sources: [...e.kinds].sort(compareCodeUnits), ...(commit ? { commit } : {}) },
+        about: "project",
+        repo: e.repo,
+      });
+    }
+    return out.sort((a, b) => compareCodeUnits(a.fingerprint, b.fingerprint));
+  },
+};

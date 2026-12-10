@@ -13,6 +13,7 @@ import { markAutoDemotions, runAutoDemotions } from "../governance/auto-demote.j
 import { appendLiveLog } from "../engine/state.js";
 import { allLockRoots } from "../engine/running.js";
 import { detectAll, repairBlind } from "./blind.js";
+import { mergeKeepingUnknown, redReader } from "./branch-red.js";
 import { checkIncidents, type IncidentSources } from "./incident-check.js";
 import { checkPostmortems } from "./postmortem-check.js";
 import { ownerRepo, type ActiveRun, type AreaLock, type DetectorLike, type DetectorInput, type LogLine, type WaitingUnlisted } from "./detectors.js";
@@ -21,7 +22,7 @@ import { loadMemoryRecord, markMemoryHanded, type MemoryRecord } from "../memory
 import { loadSelfTests, type SelfTests } from "../self-tests.js";
 import { type Seen, decideBreaker, failedFixes, forgetSkip, isStoryRun, keepEarlier, storyKeys, withoutStoryRuns, type FixFailure } from "./breaker.js";
 import { checkFixes, fixCommitOf, fixRunsOf, type FixEvent } from "./fix.js";
-import { findingsFile, loadFindings, readFindings, type Finding, mergeFindings, saveFindings } from "./findings.js";
+import { findingsFile, loadFindings, readFindings, type Finding, saveFindings } from "./findings.js";
 import { describeEntry, inQuietTime, loadGuard, openBreaker, storiesState, writeLog, type Loaded } from "./guard.js";
 import { activeMutes, expireMutes, muteFor } from "./mutes.js";
 import { bugStoryFixFailed, recordRepair, repairsSince } from "./repair-log.js";
@@ -255,6 +256,8 @@ export class Monitor {
     this.status = { id: cfg.id, lastActions: [] };
   }
 
+  private readonly readReds = redReader((m) => this.d.log(`[${this.cfg.id}] ${m}`));
+
   private now() {
     return this.d.now?.() ?? new Date();
   }
@@ -376,6 +379,7 @@ export class Monitor {
       update, memory, repairs: readRepairSubjects(), measures: sloIn.measures, evidence: sloIn.evidence, testTimes, selfTests: (this.d.selfTests ?? loadSelfTests)(),
       testRuns: testRunsOf(briefs.filter((b) => !isStoryRun(b, stories))),
       ciWatch: this.d.ciWatch?.(),
+      baseReds: this.readReds("red base branch state", this.d.incidents?.baseReds), ciReds: this.readReds("GitHub CI state", this.d.incidents?.ciReds),
       botPrs: this.d.botPrs?.(),
     };
     // The monitor checks itself (blind.ts): a measure that stands still while no detector speaks is a finding of its own.
@@ -393,7 +397,7 @@ export class Monitor {
       ...repairedSubjects(repairs).map((s) => `${REPAIR_FAILED}|${s}`),
       ...(this.d.botPrsResolved?.() ?? []),
     ]);
-    const merged = mergeFindings(stored.findings, found, start, resolved);
+    const merged = mergeKeepingUnknown(stored.findings, found, input, start, resolved);
     let findings = merged.findings;
     // Only findings that appear now can lower a level; a broken file makes every finding look new, so nothing is marked then.
     const autoDemote = this.autoDemoteOn();
@@ -409,7 +413,7 @@ export class Monitor {
         const target = config.report_to;
         const contains = this.d.self && this.d.self.repo.toLowerCase() === target.toLowerCase() ? this.d.self.contains : undefined;
         const looked = contains ? await this.fixCommits(findings, storyRuns, target, start, config.fix_wait_days) : { findings, pending: new Set<string>() };
-        ({ findings, events: fixEvents } = checkFixes(looked.findings, { target, now: start, startedAt: guard.startedAt, waitDays: config.fix_wait_days, worked, contains, pending: looked.pending }));
+        ({ findings, events: fixEvents } = checkFixes(looked.findings, { target, now: start, startedAt: guard.startedAt, waitDays: config.fix_wait_days, worked, contains, pending: looked.pending, unknown: merged.unknown }));
       }
       for (const m of expireMutes(start, { now: start, onLogError: guard.onLogError })) this.act(describeEntry({ event: "mute-ended", reason: "expired", detector: m.detector }));
       loaded = loadGuard();
