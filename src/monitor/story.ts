@@ -17,7 +17,9 @@ export function explicitlyOwn(f: { repo?: string; evidence?: { repos?: string[] 
   return named.length > 0 && named.every((r) => r.toLowerCase() === target.toLowerCase());
 }
 
-const REASON_TEXT: Record<DeadReason, string> = {
+export const NO_FILE_TIMES = "The times of the test files were not recorded for this run.";
+
+const REASON_TEXT:Record<DeadReason, string> = {
   "no-label": "has no trigger label",
   "not-planned": "was closed as not planned",
   parked: "is parked (its run stopped and waits for a person)",
@@ -341,7 +343,7 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
   const test = slowFile ? safeTestFile(ev.testFile) : undefined;
   if (test) evidence.unshift(`Test file: \`${test.file}\``);
   const rawSlow = Array.isArray(ev.slowest) ? ev.slowest.length : 0;
-  const slowText = !rawSlow ? ""
+  const slowText = !rawSlow ? (f.detector === "test-suite-slow" ? NO_FILE_TIMES : "")
     : o.slowest === undefined || !o.slowest.length ? "The slowest test files are left out: they could not be cleaned with certainty."
     : `Slowest test files:\n\n${fenced(o.slowest)}${rawSlow > o.slowest.length ? `\n\n${rawSlow - o.slowest.length} more file${rawSlow - o.slowest.length === 1 ? " is" : "s are"} left out.` : ""}`;
   const dead = f.detector === "dead-chain" ? safeDeadEnd(ev.deadEnd) : undefined;
