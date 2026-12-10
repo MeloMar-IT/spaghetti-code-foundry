@@ -1,4 +1,5 @@
 import type { BotPrsAsk } from "../bot-prs.js";
+import type { LowTarget } from "../reliability/budget.js";
 import type { CiMainRed } from "../ci-watch.js";
 import type { MonitorConfig, WatcherConfig } from "../config.js";
 import type { DurationHistory } from "../estimate.js";
@@ -82,6 +83,16 @@ export interface DetectorInput {
   ciWatch?: CiMainRed[];
   /** Repositories set to Ask that have open pull requests of dependency-update bots (see bot-prs.ts). */
   botPrs?: BotPrsAsk[];
+  /** The newest error-budget answers of the watched repositories; undefined: not known (then nothing is judged). */
+  errorBudgets?: ErrorBudgetReading[];
+}
+
+/** The newest error-budget answer of a watched repository (#1274). */
+export interface ErrorBudgetReading {
+  repo: string;
+  /** When the answer was worked out (ISO). */
+  at: string;
+  low: LowTarget[];
 }
 
 /** A saved issue list of a repository that enabled issue watchers check (for `dead-chain`). */

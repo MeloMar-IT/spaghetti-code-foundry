@@ -1,6 +1,7 @@
 import { cleanLine } from "../errors.js";
-import { HOUR, latest, plural, type Detector, type DetectorInput } from "./detectors.js";
-import type { FindingInput } from "./findings.js";
+import { HOUR, latest, plural, type Detector, type DetectorInput, type ErrorBudgetReading } from "./detectors.js";
+import { BUDGET_DAYS, LOW_SHARE, lowText, usedPercent } from "../reliability/budget.js";
+import type { Finding, FindingInput } from "./findings.js";
 import { SETTLE_MS, type StepVisit } from "./slo-input.js";
 import { compareCodeUnits } from "../code-unit-order.js";
 
@@ -219,4 +220,63 @@ const abnormalOutput: Detector = {
   },
 };
 
-export const SLO_DETECTORS: Detector[] = [policyServiceFailure, evidenceFinalization, stepLatencyP95, repeatedToolDenial, abnormalOutput];
+/** A budget answer older than this is not judged: the repository's watcher has not asked for a while. */
+export const BUDGET_READING_MS = 6 * HOUR;
+
+const round1 = (n: number) => Math.round(n * 10) / 10;
+
+const budgetFingerprint = (repo: string, id: string) => `error-budget-low|${repo.toLowerCase()}|${id}`;
+const freshReading = (b: { at: string }, now: Date) => {
+  const t0 = Date.parse(b.at);
+  return Number.isFinite(t0) && now.getTime() - t0 <= BUDGET_READING_MS;
+};
+
+/**
+ * The open `error-budget-low` findings that are over: a fresh reading of their repository no longer shows the target, or the
+ * repository is not watched any more. A missing or stale reading is no recovery, so the finding stays open (see mergeFindings).
+ */
+export function errorBudgetResolved(stored: readonly Finding[], readings: readonly ErrorBudgetReading[] | undefined, watched: ReadonlySet<string>, now: Date): string[] {
+  const out: string[] = [];
+  for (const f of stored) {
+    if (f.detector !== "error-budget-low" || f.gone || !f.repo) continue;
+    const repo = f.repo.toLowerCase();
+    if (!watched.has(repo)) { out.push(f.fingerprint); continue; }
+    const reading = (readings ?? []).find((r) => r.repo.toLowerCase() === repo);
+    if (reading && freshReading(reading, now) && !reading.low.some((t) => budgetFingerprint(reading.repo, t.id) === f.fingerprint)) out.push(f.fingerprint);
+  }
+  return out;
+}
+
+const errorBudgetLow: Detector = {
+  name: "error-budget-low",
+  repair: "auto",
+  description: "A reliability target of a repository has used most of its error budget for the last 7 days. When it is used up, reliability work goes first and feature stories wait.",
+  slo: {
+    owner: "admin",
+    threshold: () => `at least ${Math.round(LOW_SHARE * 100)}% of the error budget of a reliability target used`,
+    window: () => `last ${BUDGET_DAYS} days`,
+    action: "Open the Reliability card, look at the bad events of the target named in the finding, and fix their cause before the budget is used up.",
+  },
+  run({ now, errorBudgets }) {
+    const out: FindingInput[] = [];
+    for (const b of errorBudgets ?? []) {
+      if (!freshReading(b, now)) continue;
+      for (const t of b.low) {
+        out.push({
+          detector: "error-budget-low",
+          fingerprint: budgetFingerprint(b.repo, t.id),
+          severity: t.spent ? "major" : "minor",
+          summary: t.spent
+            ? `${t.label} of ${b.repo} has used up its error budget for the last ${BUDGET_DAYS} days.`
+            : `${t.label} of ${b.repo} has used ${usedPercent(t)}% of its error budget in the last ${BUDGET_DAYS} days.`,
+          evidence: { counts: { bad: round1(t.used), allowed: round1(t.allowed), used_percent: usedPercent(t) }, times: [b.at], repos: [b.repo], lines: [lowText(t)] },
+          about: "foundry",
+          repo: b.repo,
+        });
+      }
+    }
+    return out;
+  },
+};
+
+export const SLO_DETECTORS: Detector[] = [policyServiceFailure, evidenceFinalization, stepLatencyP95, repeatedToolDenial, abnormalOutput, errorBudgetLow];

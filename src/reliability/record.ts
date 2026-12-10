@@ -84,6 +84,26 @@ export class UpRecorder {
   }
 }
 
+/**
+ * True when a record file exists but cannot be used (not JSON, not version 1, or `field` missing). The readers above give an
+ * empty record then, which looks like a quiet system: a judgment that needs the record must not rest on it (#1274).
+ * A file that does not exist is no damage.
+ */
+export function recordDamaged(file: string, field: "releases" | "days"): boolean {
+  let text: string;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+  try {
+    const j: unknown = JSON.parse(text);
+    return !isObject(j) || j.version !== 1 || (field === "releases" ? !Array.isArray(j.releases) : !isObject(j.days));
+  } catch {
+    return true;
+  }
+}
+
 export const upFile = (dir: string): string => join(dir, UP_FILE);
 export const readUpFile = (dir: string): UpRecord => readUp(upFile(dir));
 

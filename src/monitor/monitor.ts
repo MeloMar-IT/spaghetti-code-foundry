@@ -28,6 +28,7 @@ import { bugStoryFixFailed, recordRepair, repairsSince } from "./repair-log.js";
 import { openRepairSubjects, pruneRepairSubjects, reconcileRepairs, readRepairSubjects, REPAIR_FAILED, repairedSubjects, repairStateFile } from "./repair-state.js";
 import type { Reporter, StoryNowResult } from "./report.js";
 import { withStory } from "./state.js";
+import { errorBudgetResolved } from "./slo-detectors.js";
 import { SloInputCache, sloLookbackHours } from "./slo-input.js";
 import { markerHash } from "./story.js";
 import { adoptUpdateStories } from "./update-story.js";
@@ -62,6 +63,8 @@ export interface MonitorDeps {
   /** Open bot pull requests to ask about, and the fingerprints that are known to be over (see bot-prs.ts). */
   botPrs?: () => DetectorInput["botPrs"];
   botPrsResolved?: () => string[];
+  /** The newest error-budget answers of the watched repositories (#1274). */
+  errorBudgets?: () => DetectorInput["errorBudgets"] | Promise<DetectorInput["errorBudgets"]>;
   /** For tests. */
   file?: string;
   detectors?: DetectorLike[];
@@ -377,6 +380,7 @@ export class Monitor {
       testRuns: testRunsOf(briefs.filter((b) => !isStoryRun(b, stories))),
       ciWatch: this.d.ciWatch?.(),
       botPrs: this.d.botPrs?.(),
+      errorBudgets: await Promise.resolve(this.d.errorBudgets?.()).catch(() => undefined), // no answer: nothing is judged, and nothing is closed
     };
     // The monitor checks itself (blind.ts): a measure that stands still while no detector speaks is a finding of its own.
     const detectors = this.d.detectors ?? ALL_DETECTORS;
@@ -392,6 +396,7 @@ export class Monitor {
       ...[...freedNow.keys()].map((r) => `orphan-lock|area|${r}`),
       ...repairedSubjects(repairs).map((s) => `${REPAIR_FAILED}|${s}`),
       ...(this.d.botPrsResolved?.() ?? []),
+      ...errorBudgetResolved(stored.findings, input.errorBudgets, new Set(seen.watchers.filter((w) => w.cfg.enabled && w.cfg.source === "issues").map((w) => w.cfg.github_repo.toLowerCase())), start),
     ]);
     const merged = mergeFindings(stored.findings, found, start, resolved);
     let findings = merged.findings;

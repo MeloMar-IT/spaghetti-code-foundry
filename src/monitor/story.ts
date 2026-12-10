@@ -36,6 +36,14 @@ interface Template {
 }
 
 const TEMPLATES: Record<string, Template> = {
+  "error-budget-low": {
+    title: "A reliability target has used most of its error budget",
+    happened: "A reliability target of a repository used most or all of its error budget over the last 7 days.",
+    effect: "When the budget is used up, the repository builds reliability work first and no new feature story starts while it waits.",
+    expected: "Each reliability target stays within its error budget, with room to spare.",
+    reproduce: ["Open the Reliability card (or `GET /api/reliability`) as an admin.", "Look at the 7-day error budget of the target named in the evidence.", "Look at its bad events: stories that needed help, red branches, late releases or faults found late."],
+    where: ["`src/reliability/targets.ts` (how the targets and their budgets are counted)", "the code behind the bad events of the target named in the evidence"],
+  },
   "restart-loop": {
     title: "Runs that step aside are restarted in a loop",
     happened: "The same run was resumed again and again within a few minutes. It steps aside (it waits or stops) and is started again at once, and again.",
