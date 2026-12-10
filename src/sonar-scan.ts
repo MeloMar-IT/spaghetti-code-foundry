@@ -34,6 +34,8 @@ export interface SonarFindings {
 export const LIST_MAX = 20;
 export const NOT_SCANNED_PARTIAL = "the findings could not be read in full";
 export const NOT_SCANNED_UNFINISHED = "the scan did not finish";
+export const NOT_SCANNED_CHANGED = "the project's analysis changed while its findings were read";
+export const NOT_SCANNED_CHECKOUT = "the checkout is not the one that was tested";
 
 const RANK: Record<SonarSeverity, number> = { Blocker: 4, High: 3, Medium: 2, Low: 1, Info: 0 };
 const IMPACT: Record<string, SonarSeverity> = { BLOCKER: "Blocker", HIGH: "High", MEDIUM: "Medium", LOW: "Low", INFO: "Info" };
@@ -118,7 +120,23 @@ export async function waitForAnalysis(url: string, token: string, taskId: string
   }
 }
 
-export type ReadResult = { ok: true; findings: SonarFindings } | { ok: false };
+/**
+ * Whether the project is settled on the given task: it is the current analysis and it succeeded, nothing of the project is
+ * pending or running (`queue` of `/api/ce/component` holds both). SonarQube indexes the findings before a task finishes, so a
+ * task that still runs may already show new findings: any such task fails the check. Checked before and after the findings are
+ * read. `/api/ce/activity` is not asked: it needs project admin rights, which a scanning user does not have.
+ */
+export async function analysisSettled(url: string, token: string, projectKey: string, taskId: string, o: CallOptions = {}): Promise<boolean> {
+  const base = appBase(url);
+  if (!base || !isSonarUrl(base) || !TASK_ID_RE.test(taskId) || !/^[\w.:-]{1,400}$/.test(projectKey)) return false;
+  const key = encodeURIComponent(projectKey);
+  const now = await get(base, token, `/api/ce/component?component=${key}`, o);
+  const current = now.ok && isSonarObject(now.data) && isSonarObject(now.data.current) ? now.data.current : undefined;
+  const queue = now.ok && isSonarObject(now.data) && Array.isArray(now.data.queue) ? (now.data.queue as unknown[]) : undefined;
+  return current !== undefined && current.id === taskId && current.status === "SUCCESS" && queue !== undefined && queue.length === 0;
+}
+
+export type ReadResult ={ ok: true; findings: SonarFindings } | { ok: false };
 
 const nonNegative = (v: unknown): number | undefined => (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : undefined);
 const text = (v: unknown, max: number): string => (typeof v === "string" ? v.slice(0, max) : "");

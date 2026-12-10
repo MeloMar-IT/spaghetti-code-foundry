@@ -1,9 +1,12 @@
-import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { execFile, execFileSync, spawn, type ChildProcess, type ExecFileSyncOptionsWithStringEncoding } from "node:child_process";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { makeRedactor, redactStream } from "./credentials/redact.js";
 import { checkSonar } from "./sonar-check.js";
 import {
+  analysisSettled,
+  NOT_SCANNED_CHANGED,
+  NOT_SCANNED_CHECKOUT,
   NOT_SCANNED_PARTIAL,
   NOT_SCANNED_UNFINISHED,
   parseReportTask,
@@ -159,10 +162,34 @@ async function runScanner(i: ScanInput, token: string, log: (s: string) => void,
   return result;
 }
 
+/**
+ * The HEAD commit of the git checkout that is `dir` itself (not a folder inside another checkout), when its tracked files are
+ * unchanged; undefined otherwise. The tests only pass on a clean tree, so a changed checkout is not the one that was tested.
+ */
+export function gitHead(dir: string): string | undefined {
+  try {
+    const opts: ExecFileSyncOptionsWithStringEncoding = { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000 };
+    const top = execFileSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], opts).trim();
+    if (realpathSync(top) !== realpathSync(dir)) return undefined;
+    const changed = execFileSync("git", ["-C", dir, "status", "--porcelain", "--untracked-files=no"], opts).trim();
+    if (changed !== "") return undefined;
+    const head = execFileSync("git", ["-C", dir, "rev-parse", "HEAD"], opts).trim();
+    return /^[0-9a-f]{40}$/.test(head) ? head : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** `dir` when it is a clean checkout at the commit the tests passed; undefined otherwise, or when the commit is unknown. */
+export function testedCheckout(dir: string, sha: string | undefined, headOf: (dir: string) => string | undefined = gitHead): string | undefined {
+  return sha !== undefined && /^[0-9a-f]{40}$/.test(sha) && headOf(dir) === sha ? dir : undefined;
+}
+
 /** Runs the whole step. Returns the lines for the step output. */
 export async function runSonarScan(i: ScanInput): Promise<string[]> {
   const report = join(i.runDir, "sonar.md");
-  const work = join(i.projectDir, ".scannerwork");
+  // no checkout chosen: nothing is removed in the working folder
+  const work = i.projectDir ? join(i.projectDir, ".scannerwork") : undefined;
   const lines: string[] = [];
   const log = (s: string) => lines.push(s);
   if (i.state !== "on" && i.state !== "fail") {
@@ -182,6 +209,7 @@ export async function runSonarScan(i: ScanInput): Promise<string[]> {
     if (i.state === "fail") return finish(fixedNote(i.note));
     if (!/^CHECKS: yes\s*$/m.test(i.verify)) return finish("the checks on develop did not pass");
     if (i.signal?.aborted) return finish("the scan was cancelled");
+    if (!i.projectDir || !work) return finish(NOT_SCANNED_CHECKOUT);
     // an earlier attempt must never be read
     rmSync(work, { recursive: true, force: true });
     const checked = await checkSonar(i.url, i.token, i.call);
@@ -204,8 +232,11 @@ export async function runSonarScan(i: ScanInput): Promise<string[]> {
     if (state === "failed") return finish("the server could not finish the analysis");
     if (state === "timeout") return finish("the analysis did not finish in time");
     if (state === "unreadable") return finish("the analysis state could not be read");
+    // the findings must be those of this analysis: the project is settled on it before and after they are read
+    if (!(await analysisSettled(i.url, i.token, i.projectKey, task, i.call))) return finish(NOT_SCANNED_CHANGED);
     const read = await readSonarFindings(i.url, i.token, i.projectKey, i.call);
     if (!read.ok) return finish(NOT_SCANNED_PARTIAL);
+    if (!(await analysisSettled(i.url, i.token, i.projectKey, task, i.call))) return finish(NOT_SCANNED_CHANGED);
     writeAtomic(report, renderSonarReport(read.findings, i.projectKey, i.branch, makeRedactor([i.token])));
     const c = read.findings.counts;
     return [...lines, `sonar: scanned — ${read.findings.total} open findings (Blocker ${c.Blocker}, High ${c.High}, Medium ${c.Medium}, Low ${c.Low}, Info ${c.Info})`];
@@ -213,7 +244,7 @@ export async function runSonarScan(i: ScanInput): Promise<string[]> {
     return finish("the scan tool failed");
   } finally {
     try {
-      if (existsSync(work)) rmSync(work, { recursive: true, force: true });
+      if (work && existsSync(work)) rmSync(work, { recursive: true, force: true });
     } catch {
       lines.push("sonar: could not remove .scannerwork");
     }

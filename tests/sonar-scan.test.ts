@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { makeRedactor, redactStream } from "../src/credentials/redact.js";
+import { testedCheckout } from "../src/sonar-run.js";
 import {
+  analysisSettled,
   escapeUnsafe,
   findingSeverity,
   parseReportTask,
@@ -195,5 +197,48 @@ describe("the streaming redactor", () => {
     s.end();
     expect(out).not.toContain("placeholder-token-value");
     expect(out).toContain("[redacted]");
+  });
+});
+
+describe("analysisSettled and testedCheckout", () => {
+  const GOOD = "1234567890abcdef1234567890abcdef12345678";
+  const OTHER = "f".repeat(40);
+  const settled = () => analysisSettled(fake.base, TOKEN, "scf-repo-1", "T1", { timeoutMs: 2000 });
+  it("is settled only on the project's current, successful analysis of the task, with nothing queued or running", async () => {
+    expect(await settled()).toBe(true);
+    fake.ce.current = { id: "T2", status: "SUCCESS" };
+    expect(await settled()).toBe(false);
+    fake.ce.current = { id: "T1", status: "FAILED" };
+    expect(await settled()).toBe(false);
+    fake.ce.current = { id: "T1", status: "SUCCESS" };
+    fake.ce.queue.push({ id: "T2", status: "PENDING" });
+    expect(await settled()).toBe(false);
+    fake.ce.queue.length = 0;
+    fake.ce.queue.push({ id: "T2", status: "IN_PROGRESS" });
+    expect(await settled()).toBe(false);
+    fake.ce.queue.length = 0;
+    expect(await settled()).toBe(true);
+  });
+  it("asks nothing that needs project admin rights", async () => {
+    expect(await settled()).toBe(true);
+    expect(fake.requests.some((q) => q.path.startsWith("/api/ce/activity"))).toBe(false);
+  });
+  it("sends the parameter `component`, and nothing else for the project", async () => {
+    expect(await settled()).toBe(true);
+    const sent = fake.requests.filter((q) => q.path.startsWith("/api/ce/")).map((q) => q.path);
+    expect(sent.length).toBeGreaterThan(0);
+    for (const p of sent) expect(p).not.toContain("componentKey");
+    expect(sent.some((p) => p.startsWith("/api/ce/component?component=scf-repo-1"))).toBe(true);
+  });
+  it("is not settled when the server does not answer", async () => {
+    fake.set("/api/ce/component", { status: 500, body: "{}" });
+    expect(await settled()).toBe(false);
+  });
+  it("takes the folder only when its head is the tested commit", () => {
+    expect(testedCheckout("/w", GOOD, () => GOOD)).toBe("/w");
+    expect(testedCheckout("/w", GOOD, () => OTHER)).toBeUndefined();
+    expect(testedCheckout("/w", GOOD, () => undefined)).toBeUndefined();
+    expect(testedCheckout("/w", undefined, () => undefined)).toBeUndefined();
+    expect(testedCheckout("/w", "not-a-sha", () => "not-a-sha")).toBeUndefined();
   });
 });

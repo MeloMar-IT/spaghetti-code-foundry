@@ -201,6 +201,9 @@ describe("the engine, the real tool and a fake scanner", () => {
     mkdirSync(bin);
     writeFileSync(join(bin, "sonar-scanner"), '#!/bin/sh\nmkdir -p .scannerwork && printf "ceTaskId=T1\\n" > .scannerwork/report-task.txt\n');
     chmodSync(join(bin, "sonar-scanner"), 0o755);
+    // a fake git: the checkout's HEAD is the .head file of the folder (the tool asks git for it)
+    writeFileSync(join(bin, "git"), '#!/bin/sh\ndir="$2"\nif [ "$3" = "status" ]; then exit 0; fi\nif [ "$4" = "--show-toplevel" ]; then printf \'%s\\n\' "$dir"; exit 0; fi\ncat "$dir/.head"\n');
+    chmodSync(join(bin, "git"), 0o755);
   });
   afterAll(async () => {
     await fake.close();
@@ -223,7 +226,7 @@ describe("the engine, the real tool and a fake scanner", () => {
       "steps:",
       "  - id: verify",
       "    type: shell",
-      "    run: 'echo \"CHECKS: yes\"'",
+      "    run: 'printf \"1234567890abcdef1234567890abcdef12345678\" > .head; echo \"CHECKS: yes\"; echo \"TESTED: 1234567890abcdef1234567890abcdef12345678\"'",
       "  - id: sonar_scan",
       "    type: shell",
       "    run: 'node \"$FACTORY_TOOLS/sonar-scan\" \"{{run.dir}}\"'",

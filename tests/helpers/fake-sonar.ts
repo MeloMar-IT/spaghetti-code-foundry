@@ -25,6 +25,10 @@ export interface FakeSonar {
   headers: Record<string, IncomingHttpHeaders>;
   /** What `GET /api/issues/search` holds, by upper-case impact severity (BLOCKER, HIGH, …): the server total and the issues it lists. `ALL` is the unfiltered total. */
   findings: Record<string, { total?: number; issues: unknown[] }>;
+  /** The analysis state: the current task, and the queue of pending and running tasks (`/api/ce/component`). */
+  ce: { current: { id: string; status: string }; queue: { id: string; status: string }[] };
+  /** Runs before each request is answered, with its path: a test may change the server state here. Cleared by `reset`. */
+  beforeRequest(fn: (path: string) => void): void;
   /** `path` is the full URL (with query) or the path alone; the full URL wins. */
   set(path: string, answer: FakeAnswer): void;
   /** Back to the start: default answers, no requests, no projects. */
@@ -46,6 +50,8 @@ export async function startFakeSonar(): Promise<FakeSonar> {
   const requests: FakeSonar["requests"] = [];
   const projects = new Set<string>();
   const findings: FakeSonar["findings"] = {};
+  const ce: FakeSonar["ce"] = { current: { id: "T1", status: "SUCCESS" }, queue: [] };
+  const hooks: ((path: string) => void)[] = [];
   /** Project creation and lookup, unless a test set the path. */
   const stateful = (method: string, bare: string, path: string, body: string): FakeAnswer | undefined => {
     if (method === "POST" && bare === "/api/projects/create") {
@@ -58,6 +64,14 @@ export async function startFakeSonar(): Promise<FakeSonar> {
       const key = new URLSearchParams(path.split("?")[1] ?? "").get("component") ?? "";
       return projects.has(key) ? { body: JSON.stringify({ component: { key } }) } : { status: 404, body: "{}" };
     }
+    if (method === "GET" && bare === "/api/ce/component") {
+      // the real parameter is `component`; the old `componentKey` is refused, as the server refuses it
+      const q = new URLSearchParams(path.split("?")[1] ?? "");
+      if (q.has("componentKey") || !q.has("component")) return { status: 400, body: '{"errors":[{"msg":"Unknown parameter"}]}' };
+      return { body: JSON.stringify({ current: ce.current, queue: ce.queue }) };
+    }
+    // Like the server for a user who is not a project admin.
+    if (method === "GET" && bare === "/api/ce/activity") return { status: 403, body: '{"errors":[{"msg":"Insufficient privileges"}]}' };
     if (method === "GET" && bare === "/api/issues/search") {
       // Like the server: a filter with several severities matches a finding with any of them; each finding counts once.
       const q = new URLSearchParams(path.split("?")[1] ?? "");
@@ -80,6 +94,7 @@ export async function startFakeSonar(): Promise<FakeSonar> {
     req.on("end", () => answer(req, res, req.url ?? "", Buffer.concat(chunks).toString("utf8")));
   });
   const answer = (req: IncomingMessage, res: ServerResponse, path: string, body: string): void => {
+    for (const h of hooks) h(path);
     hits[path] = (hits[path] ?? 0) + 1;
     headers[path] = req.headers;
     requests.push({ method: req.method ?? "", path, body });
@@ -124,6 +139,8 @@ export async function startFakeSonar(): Promise<FakeSonar> {
     projects,
     headers,
     findings,
+    ce,
+    beforeRequest: (fn) => void hooks.push(fn),
     set: (path, answer) => void (answers[path] = answer),
     reset: () => {
       for (const k of Object.keys(answers)) delete answers[k];
@@ -132,6 +149,9 @@ export async function startFakeSonar(): Promise<FakeSonar> {
       requests.length = 0;
       projects.clear();
       for (const k of Object.keys(findings)) delete findings[k];
+      ce.current = { id: "T1", status: "SUCCESS" };
+      ce.queue.length = 0;
+      hooks.length = 0;
     },
     close: () =>
       new Promise<void>((ok) => {

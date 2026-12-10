@@ -10,10 +10,22 @@ import { startFakeSonar, type FakeSonar } from "./helpers/fake-sonar.js";
 
 // The steps sonar_scan and release_pr of release-daily (#1224). The scan step runs alone (runShellStepAlone) with the fake server
 // and a fake scanner or docker; the scanner cases call the run function itself. No real server, scanner or Docker.
-// test-budget: the Docker and cancel cases wait for their fake process to start (an event), so the file runs in about 10 s.
+// test-budget: each scan case runs the real tool in a new node process through runShellStepAlone (about 1 s each, with a fake git
+// call), and the Docker and cancel cases wait for their fake process to start (an event). The file takes about 14 s alone here.
 const flow = parseFlow(readFileSync(resolve("flows/release-daily.yaml"), "utf8"));
 const TOKEN = "placeholder-token-value";
 const MESSAGE = "secret-looking finding text";
+// The commit the tests passed (TESTED in the checks' output), and another one.
+const SHA = "1234567890abcdef1234567890abcdef12345678";
+const OTHER = "f".repeat(40);
+/** A fake git: `rev-parse --show-toplevel` answers the folder itself; `rev-parse HEAD` answers the folder's .head file. */
+const GIT_FAKE = [
+  'dir="$2"',
+  'if [ "$4" = "--show-toplevel" ]; then printf \'%s\\n\' "$dir"; exit 0; fi',
+  'if [ "$3" = "status" ]; then [ -f "$dir/.dirty" ] && printf " M a.txt\\n"; exit 0; fi',
+  '[ -f "$dir/.head" ] || exit 1',
+  'cat "$dir/.head"',
+].join("\n");
 
 let fake: FakeSonar;
 beforeAll(async () => {
@@ -29,6 +41,8 @@ beforeEach(() => {
   tmp = mkdtempSync(join(tmpdir(), "sonar-steps-"));
   work = join(tmp, "work"); runDir = join(tmp, "run"); bin = join(tmp, "bin");
   mkdirSync(work); mkdirSync(runDir); mkdirSync(bin);
+  script("git", GIT_FAKE);
+  writeFileSync(join(work, ".head"), SHA);
 });
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -75,7 +89,7 @@ describe("sonar_scan: the flow", () => {
 });
 
 describe("sonar_scan through the tool", () => {
-  const scan = async (env: Record<string, string>, verify = "CHECKS: yes") => {
+  const scan = async (env: Record<string, string>, verify = `CHECKS: yes\nTESTED: ${SHA}`) => {
     vi.unstubAllEnvs();
     for (const [k, v] of Object.entries(env)) vi.stubEnv(k, v);
     return runShellStepAlone({ flow, stepId: "sonar_scan", workspace: work, runDir, runId: "r-1", fakeTools: bin, outputs: [["verify", verify]], vars: { github_repo: "acme/app" }, timeoutMs: 30_000 });
@@ -117,6 +131,88 @@ describe("sonar_scan through the tool", () => {
     expect(r.exitCode).toBe(0);
     expect(read("sonar.md")).toContain("**Not scanned** — the checks on develop did not pass");
     expect(existsSync(join(tmp, "args"))).toBe(false);
+  });
+
+  const nested = (sha: string) => {
+    mkdirSync(join(work, "repo"));
+    writeFileSync(join(work, "repo", ".head"), sha);
+  };
+
+  it("scans the working folder, never a nested clone at the same commit", async () => {
+    script("sonar-scanner", GOOD_SCANNER);
+    nested(SHA);
+    const r = await scan(on());
+    expect(r.output).toContain("sonar: scanned");
+    const args = readFileSync(join(tmp, "args"), "utf8");
+    expect(args).toMatch(/projectBaseDir=\S+\n/);
+    expect(args).not.toMatch(/\/repo\n/);
+  });
+
+  it.each([
+    ["is at another commit", () => writeFileSync(join(work, ".head"), OTHER)],
+    ["has changed tracked files", () => writeFileSync(join(work, ".dirty"), "")],
+  ])("scans nothing when the working folder %s, though a nested clone is clean at the tested commit", async (_what, spoil) => {
+    script("sonar-scanner", GOOD_SCANNER);
+    nested(SHA);
+    spoil();
+    const r = await scan(on());
+    expect(r.exitCode).toBe(0);
+    expect(read("sonar.md")).toContain("**Not scanned** — the checkout is not the one that was tested.");
+    expect(existsSync(join(tmp, "args"))).toBe(false);
+  });
+
+  it("is not scanned when a running analysis of the project is found before the findings are read", async () => {
+    script("sonar-scanner", GOOD_SCANNER);
+    fake.ce.queue.push({ id: "T2", status: "IN_PROGRESS" });
+    const r = await scan(on());
+    expect(r.exitCode).toBe(0);
+    expect(read("sonar.md")).toContain("**Not scanned** — the project's analysis changed while its findings were read.");
+    expect(fake.requests.some((q) => q.path.startsWith("/api/issues/search"))).toBe(false);
+  });
+
+  it("is not scanned when an analysis starts while the findings are read (it indexes them before it finishes)", async () => {
+    script("sonar-scanner", GOOD_SCANNER);
+    withFindings();
+    fake.beforeRequest((path) => {
+      if (path.startsWith("/api/issues/search")) fake.ce.queue.push({ id: "T2", status: "IN_PROGRESS" });
+    });
+    const r = await scan(on());
+    expect(r.exitCode).toBe(0);
+    expect(read("sonar.md")).toContain("**Not scanned** — the project's analysis changed while its findings were read.");
+    expect(read("sonar.md")).not.toContain("Blocker **1**");
+  });
+
+  it("is not scanned when another analysis completes while the findings are read", async () => {
+    script("sonar-scanner", GOOD_SCANNER);
+    withFindings();
+    fake.beforeRequest((path) => {
+      if (path.startsWith("/api/issues/search")) fake.ce.current = { id: "T2", status: "SUCCESS" };
+    });
+    await scan(on());
+    expect(read("sonar.md")).toContain("**Not scanned** — the project's analysis changed while its findings were read.");
+  });
+
+  it("says not scanned when no checkout is the tested commit", async () => {
+    script("sonar-scanner", GOOD_SCANNER);
+    writeFileSync(join(work, ".head"), OTHER);
+    const r = await scan(on());
+    expect(r.exitCode).toBe(0);
+    expect(read("sonar.md")).toContain("**Not scanned** — the checkout is not the one that was tested.");
+    expect(existsSync(join(tmp, "args"))).toBe(false);
+  });
+
+  it("says not scanned when the checks did not record the tested commit", async () => {
+    script("sonar-scanner", GOOD_SCANNER);
+    await scan(on(), "CHECKS: yes");
+    expect(read("sonar.md")).toContain("**Not scanned** — the checkout is not the one that was tested.");
+  });
+
+  it("says not scanned when the project's analysis is not the tested one", async () => {
+    script("sonar-scanner", GOOD_SCANNER);
+    fake.set("/api/ce/component", { body: '{"current":{"id":"T2","status":"SUCCESS"},"queue":[]}' });
+    const r = await scan(on());
+    expect(r.exitCode).toBe(0);
+    expect(read("sonar.md")).toContain("**Not scanned** — the project's analysis changed while its findings were read.");
   });
 
   it("when the server is down: not scanned, exit 0", async () => {
