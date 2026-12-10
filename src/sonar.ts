@@ -70,6 +70,14 @@ export function readSonarToken(log?: Log): string | undefined {
   return value;
 }
 
+/**
+ * The token for the daily scan (#1224): the one place the engine asks for it, so no other file of src/ reads the Keychain.
+ * Only `engine/sonar-step.ts` calls this, and only for the unchanged shipped release-daily.
+ */
+export function sonarTokenForScan(log?: Log): string | undefined {
+  return readSonarToken(log);
+}
+
 /** The connection check (#1323) with the stored token. This module is the only one that reads the token. */
 export async function checkSonarConnection(url: string, log?: Log, opts?: SonarCheckOptions): Promise<SonarCheck> {
   return checkSonar(url, readSonarToken(log), opts);
