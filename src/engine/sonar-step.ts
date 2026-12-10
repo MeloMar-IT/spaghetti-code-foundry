@@ -3,7 +3,7 @@ import { isLocalRepoName } from "../auth/local-repo.js";
 import { sonarUrl, type Config } from "../config.js";
 import type { Flow, Step } from "../flow/schema.js";
 import { appBase } from "../public-url.js";
-import { readSonarToken } from "../sonar.js";
+import { sonarTokenForScan } from "../sonar.js";
 import { ensureSonarProject, sonarOn, type SonarProjectView } from "../sonar-project.js";
 import { isShippedFlow } from "./guards.js";
 
@@ -74,7 +74,7 @@ export async function sonarStepEnv(
     const view = await (deps.ensure ?? ((r, c) => ensureSonarProject(r, c, { ...(log ? { log } : {}) })))(rec, config);
     if (view.state === "failed") return give("fail", view.message);
     if (view.state !== "created") return give("fail", "the SonarQube project could not be made");
-    const token = (deps.token ?? (() => readSonarToken(log)))();
+    const token = (deps.token ?? (() => sonarTokenForScan(log)))();
     if (token === undefined) return give("fail", "no SonarQube token is stored");
     return give("on", "", {
       FOUNDRY_SONAR_URL: url,

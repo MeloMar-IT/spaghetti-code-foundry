@@ -26,7 +26,7 @@ vi.mock("../src/engine/guards.js", async (original) => {
 });
 vi.mock("../src/sonar.js", async (original) => ({
   ...(await original<typeof import("../src/sonar.js")>()),
-  readSonarToken: () => {
+  sonarTokenForScan: () => {
     mocks.tokenReads++;
     return "placeholder-token-value";
   },
