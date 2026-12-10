@@ -47,9 +47,24 @@ export const hashIn = (body: string | undefined): string | undefined => /<!-- cl
 /** What the story names about the Foundry: the steps of every built-in flow, by flow name. */
 export type BuiltinSteps = Record<string, string[]>;
 
+export const LINES_LEFT_OUT = "The log lines are left out: they could not be cleaned with certainty.";
+
+/** The sentence for log lines that were left out next to lines that are shown. */
+export const moreLinesLeftOut = (n: number): string => `${n} more log line${n === 1 ? " is" : "s are"} left out: ${n === 1 ? "it" : "they"} could not be cleaned with certainty.`;
+
+/** The log lines of the Evidence part: the lines, and a sentence for what was left out. */
+function logLinesText(lines: string[] | undefined, leftOut = 0): string {
+  const n = Number.isFinite(leftOut) && leftOut > 0 ? Math.trunc(leftOut) : 0;
+  if (lines === undefined) return LINES_LEFT_OUT;
+  if (!lines.length) return n > 0 ? LINES_LEFT_OUT : "";
+  return n > 0 ? `${fenced(lines)}\n\n${moreLinesLeftOut(n)}` : fenced(lines);
+}
+
 export interface StoryOptions {
   /** Cleaned log lines; undefined when they could not be cleaned with certainty (or are left out on purpose). */
   lines: string[] | undefined;
+  /** How many log lines were left out because they could not be cleaned with certainty. */
+  linesLeftOut?: number;
   /** The issue number of an earlier story of the same problem that was closed. */
   previous?: number;
   builtinSteps: BuiltinSteps;
@@ -375,7 +390,7 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
     testsText,
     slowText,
     dead && !o.localIssues ? "The issue numbers are left out: the chain is in another repository." : "",
-    dead ? "" : o.lines === undefined ? "The log lines are left out: they could not be cleaned with certainty." : o.lines.length ? fenced(o.lines) : "",
+    dead ? "" : logLinesText(o.lines, o.linesLeftOut),
   ].filter(Boolean).join("\n\n");
 
   const since = [

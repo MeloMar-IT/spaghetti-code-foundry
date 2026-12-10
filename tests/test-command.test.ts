@@ -1,7 +1,8 @@
+// test-budget: 30 s alone under a load average of 43, where vitest's module transform takes ~85% of the time; the tests call only pure functions and start no process.
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 // @ts-expect-error -- plain JavaScript tool, no types
-import { exceptCommand, onlyCommand, testRunner } from "../tools/test-command.mjs";
+import { commandReading, exceptCommand, onlyCommand, testRunner } from "../tools/test-command.mjs";
 
 const files = new Set(["tests/a.test.ts", "tests/big.test.ts", "tests/b.test.ts", "tests/test_a.py", "tests/test_big.py"]);
 const exists = (f: string) => files.has(f);
@@ -203,5 +204,29 @@ describe("testRunner", () => {
     expect(testRunner("npm ci && pytest -q")).toEqual({ name: "pytest", kind: "python" });
     expect(testRunner("npm test", { packageJson: { scripts: { test: "jest --ci" } } })).toEqual({ name: "jest", kind: "file" });
     expect(testRunner("make check")).toBeNull();
+  });
+});
+
+describe("commandReading", () => {
+
+  it.each(["npx vitest run", "vitest run --coverage", "jest --ci", "pytest -q tests/", "python3 -m pytest -q", "go test ./...", "./gradlew test", "mvn -q test", "npm ci && npx vitest run"])("readable: %s", (cmd) => {
+    expect(commandReading(cmd).reading).toBe("readable");
+  });
+
+  it.each(["npm test", "pnpm run test", "yarn test", "cd app && npm test", "npm run test:unit", "make test", "cargo test", "bundle exec rspec", "", "auto"])("unknown: %s", (cmd) => {
+    expect(commandReading(cmd)).toEqual({ reading: "unknown" });
+  });
+
+  it.each([
+    ["npx vitest --watch", "vitest", false],
+    ["jest --watchAll", "jest", false],
+    ["pytest --cov=src", "pytest", false],
+    ["npm test -- --coverage", "package script", false],
+    ["npm test | tee log", "package script", true],
+    ["vitest run > out.txt", "vitest", true],
+    ["pytest; true", "pytest", true],
+    ["./gradlew test --tests Foo", "gradle", false],
+  ])("unreadable: %s", (cmd, runner, shellSigns) => {
+    expect(commandReading(cmd)).toEqual({ reading: "unreadable", runner, shellSigns });
   });
 });

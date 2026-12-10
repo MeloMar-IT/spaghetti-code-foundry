@@ -121,6 +121,25 @@ describe("same step failing", () => {
   const failedAt = (step: string, issue: string, over: Partial<RunSummary> = {}) =>
     run({ reason: `step "${step}" failed: boom`, vars: { github_repo: "acme/app", issue }, flowDef: flowDef(steps), history: [rec({ id: step, ok: false, error: "boom" })], ...over });
 
+  describe("error lines of the step's output", () => {
+    const withOutput = (type: string, output: string, issue: string) =>
+      run({ reason: 'step "build" failed: exit code 1', vars: { github_repo: "acme/app", issue }, flowDef: flowDef(steps), history: [rec({ id: "build", type: type as never, ok: false, error: "exit code 1", output })] });
+    const out = "ok\nAssertionError: expected 2 to be 3\nnoise\n";
+
+    it("adds them after the first error line of a shell step; the fingerprint does not change", () => {
+      const f = find("same-step-failing", { runs: ["1", "2", "3"].map((i) => withOutput("shell", out, i)) });
+      expect(f[0]!.evidence.lines).toEqual(["exit code 1", "AssertionError: expected 2 to be 3"]);
+      const plain = find("same-step-failing", { runs: ["1", "2", "3"].map((i) => withOutput("shell", "", i)) });
+      expect(plain[0]!.evidence.lines).toEqual(["exit code 1"]);
+      expect(plain[0]!.fingerprint).toBe(f[0]!.fingerprint);
+    });
+
+    it("never takes the output of an agent step", () => {
+      const f = find("same-step-failing", { runs: ["1", "2", "3"].map((i) => withOutput("claude", out, i)) });
+      expect(f[0]!.evidence.lines).toEqual(["exit code 1"]);
+    });
+  });
+
   it("finds 3 issues, not 2, and not 3 runs of one issue", () => {
     expect(find("same-step-failing", { runs: [failedAt("build", "1"), failedAt("build", "2")] })).toEqual([]);
     expect(find("same-step-failing", { runs: [failedAt("build", "1"), failedAt("build", "1"), failedAt("build", "1")] })).toEqual([]);

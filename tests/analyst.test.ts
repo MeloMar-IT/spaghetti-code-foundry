@@ -268,11 +268,16 @@ describe("runAnalyst", () => {
 });
 
 describe("the login agent", () => {
-  function fakeHost(platform: NodeJS.Platform = "darwin") {
+  const refused = (status: number) => Object.assign(new Error("launchctl said no"), { status });
+  function fakeHost(platform: NodeJS.Platform = "darwin", on: (args: string[]) => string = () => "") {
     const calls: string[][] = [];
     const host: ServiceHost = {
       platform, agentsDir: mkdtempSync(join(tmpdir(), "scf-agents-")), domain: "gui/501",
-      launchctl: (args) => (calls.push(args), ""),
+      launchctl: (args) => {
+        calls.push(args);
+        if (args[0] === "print") throw refused(113);
+        return on(args);
+      },
       writeFile: (path, data) => writeFileSync(path, data),
       removeFile: (path) => writeFileSync(path + ".removed", ""),
     };
@@ -291,16 +296,61 @@ describe("the login agent", () => {
     const { host, calls } = fakeHost();
     process.env.FACTORY_HOME = mkdtempSync(join(tmpdir(), "scf-home-"));
     try {
-      expect(installAnalyst("/x/cli.js", host)).toContain("every 6 hours");
+      expect(installAnalyst("/x/cli.js", host, () => {})).toContain("every 6 hours");
       const plist = join(host.agentsDir, `${ANALYST_LABEL}.plist`);
       expect(existsSync(plist)).toBe(true);
-      expect(calls.map((c) => c[0])).toEqual(["bootout", "bootstrap"]);
+      expect(calls.map((c) => c[0])).toEqual(["bootout", "print", "bootstrap"]);
       expect(calls.flat().join(" ")).not.toContain("spaghetti-code-foundry.server");
-      expect(uninstallAnalyst(host)).toBe("analyst removed");
+      expect(uninstallAnalyst(host, () => {})).toBe("analyst removed");
       expect(existsSync(plist + ".removed")).toBe(true);
     } finally {
       delete process.env.FACTORY_HOME;
     }
     expect(() => installAnalyst("/x/cli.js", fakeHost("linux").host)).toThrow(/cron/);
+  });
+
+  it("tries bootstrap again, with the pauses of a job install", () => {
+    let boots = 0;
+    const { host } = fakeHost("darwin", (a) => {
+      if (a[0] === "bootstrap" && ++boots < 3) throw refused(5);
+      return "";
+    });
+    process.env.FACTORY_HOME = mkdtempSync(join(tmpdir(), "scf-home-"));
+    const pauses: number[] = [];
+    try {
+      expect(installAnalyst("/x/cli.js", host, (ms) => pauses.push(ms))).toContain("every 6 hours");
+    } finally {
+      delete process.env.FACTORY_HOME;
+    }
+    expect(pauses).toEqual([1000, 1000]);
+  });
+
+  it("does not write the plist or remove the file when the unload is not confirmed", () => {
+    const calls: string[][] = [];
+    const h = fakeHost("darwin", (a) => {
+      if (a[0] === "bootout") throw refused(5);
+      return "";
+    });
+    const { host } = h;
+    const answering = host.launchctl;
+    host.launchctl = (args) => {
+      if (args[0] === "print") {
+        calls.push(args);
+        return "state = running"; // the job is still there
+      }
+      return answering(args);
+    };
+    process.env.FACTORY_HOME = mkdtempSync(join(tmpdir(), "scf-home-"));
+    try {
+      const plist = join(host.agentsDir, `${ANALYST_LABEL}.plist`);
+      expect(() => installAnalyst("/x/cli.js", host, () => {})).toThrow(/launchctl said no/);
+      expect(existsSync(plist)).toBe(false);
+      writeFileSync(plist, "kept");
+      expect(() => uninstallAnalyst(host, () => {})).toThrow(/launchctl said no/);
+      expect(existsSync(plist + ".removed")).toBe(false);
+      expect(h.calls.some((c) => c[0] === "bootstrap")).toBe(false);
+    } finally {
+      delete process.env.FACTORY_HOME;
+    }
   });
 });

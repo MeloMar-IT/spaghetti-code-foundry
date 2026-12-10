@@ -498,7 +498,7 @@ const TEST_RULES = [
 
 // ── Label-driven pipeline: issue-plan → issue-code-daily → daily-pr ──
 // Watchers move issues through labels (e.g. Factory_ready → Factory_planned → Factory_code → Factory_done).
-// Clone with plain git from $FACTORY_REPO_URL when the engine sets it (nothing does yet), else with gh as before.
+// Clone with plain git from $FACTORY_REPO_URL when the engine sets it (a step with a stored token, App or key does), else with gh as before.
 // A local project ($FACTORY_LOCAL_REPO_DIR is set by the engine only for a known local name) is cloned from its folder, never with gh.
 // Every call that clones or fetches over the network goes through tools/git-retry: a cut connection is tried again
 // (5 s, 15 s, 45 s), anything else fails at once. After the last try a failed fetch fails the step: it never passes for success.
@@ -506,6 +506,10 @@ const RETRY = '"$FACTORY_TOOLS/git-retry" ';
 const FETCH_ORIGIN = RETRY + 'git fetch -q origin';
 const FETCH_OR_FAIL = FETCH_ORIGIN + ' || { echo "could not fetch origin"; exit 1; }';
 const CLONE_ELSE = 'elif [ -n "$FACTORY_LOCAL_REPO_DIR" ]; then git clone -q -- "$FACTORY_LOCAL_REPO_DIR" .; elif [ -n "$FACTORY_REPO_URL" ]; then ' + RETRY + 'git clone -q -- "$FACTORY_REPO_URL" .; else ' + RETRY + 'gh repo clone "$FACTORY_VAR_GITHUB_REPO" . -- -q; fi';
+// feature_branch (#1325) clones from the local mirror of tools/repo-mirror first (FACTORY_MIRROR_ID is set by the engine for a step with a
+// stored credential): exit 0 = mir=yes (the clone is as fresh as the mirror), exit 10 = also off=yes (GitHub cannot be reached, the copy
+// may be old); anything else leaves the folder empty and clones from GitHub as before.
+const MIRROR_CLONE_ELSE = 'elif [ -n "$FACTORY_LOCAL_REPO_DIR" ]; then git clone -q -- "$FACTORY_LOCAL_REPO_DIR" .; else m=3; if [ -n "$FACTORY_MIRROR_ID" ]; then node "$FACTORY_TOOLS/repo-mirror" clone .; m=$?; fi; if [ "$m" -eq 0 ]; then mir=yes; elif [ "$m" -eq 10 ]; then mir=yes; off=yes; elif [ -n "$FACTORY_REPO_URL" ]; then ' + RETRY + 'git clone -q -- "$FACTORY_REPO_URL" .; else ' + RETRY + 'gh repo clone "$FACTORY_VAR_GITHUB_REPO" . -- -q; fi; fi';
 const clone = {
   id: "clone",
   type: "shell",
@@ -2314,16 +2318,23 @@ write("issue-plan", {
     description: "Clone, make sure develop exists, and start (or continue) this issue's feature branch from develop",
     run: [
       LOCAL_GUARD,
-      'if [ -d .git ]; then git reset -q --hard && git clean -qfd; ' + FETCH_OR_FAIL + '; ' + CLONE_ELSE,
+      'mir=no; off=no',
+      'if [ -d .git ]; then git reset -q --hard && git clean -qfd; ' + FETCH_OR_FAIL + '; ' + MIRROR_CLONE_ELSE,
+      '# After a clone from the mirror the refs of origin are as fresh as the mirror: no second download. Offline (off=yes) there is no GitHub to ask.',
+      'has_remote() { if [ "$mir" = yes ]; then git rev-parse -q --verify "refs/remotes/origin/$1" >/dev/null 2>&1; else git ls-remote --exit-code --heads origin "$1" >/dev/null 2>&1; fi; }',
+      'fetch_origin() { [ "$off" = yes ] || [ "$mir" = yes ] || git fetch -q origin; }',
+      'note_off() { if [ "$off" = yes ]; then echo "note: GitHub could not be reached, so this branch starts from a local copy that may be old; the first push needs GitHub"; fi; }',
       'dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"',
-      'if ! git ls-remote --exit-code --heads origin "$dev" >/dev/null 2>&1; then',
+      'if ! has_remote "$dev"; then',
       '  # From main — or, when switching over from the rolling pull request, from its unmerged branch.',
       '  if [ "$loc" = yes ]; then from="$main"; else from=$("$FACTORY_TOOLS/daily-branch" latest 2>/dev/null || echo NONE); [ "$from" = NONE ] && from="$main"; fi',
       '  if [ "$loc" = yes ]; then git branch -q -f "$dev" "refs/remotes/origin/$from" && node "$FACTORY_TOOLS/local-branch" update "$dev" >/dev/null && echo "created $dev from $from"',
-      '  else git push -q origin "refs/remotes/origin/$from:refs/heads/$dev" 2>/dev/null && echo "created $dev from $from"; fi',
+      '  elif [ "$off" = yes ]; then echo "GitHub cannot be reached, so $dev cannot be created now"',
+      '  elif git push -q origin "refs/remotes/origin/$from:refs/heads/$dev" 2>/dev/null; then echo "created $dev from $from"',
+      '  else git fetch -q origin 2>/dev/null; fi',
       'fi',
       '# (another run may have created it at the same moment — either way it must exist now)',
-      'git fetch -q origin && git rev-parse -q --verify "origin/$dev" >/dev/null || { echo "there is no $dev branch and it could not be created"; exit 1; }',
+      'fetch_origin && git rev-parse -q --verify "origin/$dev" >/dev/null || { echo "there is no $dev branch and it could not be created"; exit 1; }',
       '# Hotfix path: an issue with one of the hotfix labels is built on a hotfix branch from main (see hotfix_branch).',
       'rm -f "{{run.dir}}/hotfix" "{{run.dir}}/hotfix-note" "{{run.dir}}/hotfix-branch"',
       'match=""',
@@ -2347,7 +2358,7 @@ write("issue-plan", {
       '# Keep develop up to date with main (merged pull requests from elsewhere, hotfixes). Only when develop is free soon:',
       '# another run may hold it for hours while it tests a merge, and this step must not run out of time waiting.',
       '# Skipping is safe: the next run that finds develop free merges main.',
-      'if [ "$(git rev-list --count "origin/$dev..origin/$main")" -gt 0 ]; then',
+      'if [ "$off" != yes ] && [ "$(git rev-list --count "origin/$dev..origin/$main")" -gt 0 ]; then',
       '  if "$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec "${FACTORY_DEVELOP_SYNC_WAIT_SEC:-300}" >/dev/null; then',
       '    git fetch -q origin && git checkout -q -B "$dev" "origin/$dev"',
       '    publish() { if [ "$loc" = yes ]; then node "$FACTORY_TOOLS/local-branch" update "$dev" >/dev/null; else git push -q origin "$dev"; fi; }',
@@ -2364,19 +2375,20 @@ write("issue-plan", {
       'b="$FACTORY_VAR_FEATURE_PREFIX$FACTORY_VAR_ISSUE${slug:+-$slug}"',
       '# A local project keeps its feature branches in the run\'s own folder: an earlier try of this run may have left one.',
       'if [ "$loc" = yes ] && git rev-parse -q --verify "refs/heads/$b" >/dev/null; then have=yes',
-      'elif [ "$loc" != yes ] && git ls-remote --exit-code --heads origin "$b" >/dev/null 2>&1; then have=yes; else have=no; fi',
+      'elif [ "$loc" != yes ] && has_remote "$b"; then have=yes; else have=no; fi',
       'if [ "$have" = yes ]; then',
       '  if [ "$loc" = yes ]; then git checkout -q -f "$b"; else git checkout -q -B "$b" "origin/$b"; fi || { echo "cannot check out $b"; exit 1; }',
       '  # An earlier run finished this story (its "Resolve" commit is on the branch) but did not get it into $dev:',
       '  # nothing is planned or coded again, it goes straight to the merge, where conflicts are resolved.',
       '  if git log "origin/$dev..HEAD" --format=%s | grep -q "^Resolve #$FACTORY_VAR_ISSUE:"; then',
       '    echo "$b" > "{{run.dir}}/feature-branch"',
-      '    echo "BRANCH: $b (its work is finished and committed by an earlier run — going straight to the merge with $dev)"; git log --oneline -1; echo "FINISHED_BEFORE"; exit 0',
+      '    echo "BRANCH: $b (its work is finished and committed by an earlier run — going straight to the merge with $dev)"; git log --oneline -1; note_off; echo "FINISHED_BEFORE"; exit 0',
       '  fi',
       '  git merge -q --no-edit "origin/$dev" >/dev/null 2>&1 || { git merge --abort >/dev/null 2>&1; echo "could not update $b with $dev: the unfinished work on $b conflicts with $dev. Delete the branch $b on GitHub to start this story again from $dev."; exit 1; }',
       '  echo "BRANCH: $b (continuing, up to date with $dev)"',
       'else git checkout -q -B "$b" "origin/$dev" || exit 1; echo "BRANCH: $b (new, from $dev)"; fi',
       '[ "$(git branch --show-current)" = "$b" ] || { echo "not on $b"; exit 1; }',
+      'note_off',
       'git log --oneline -1',
     ].join("\n"),
     routes: [{ if: "^HOTFIX: yes", goto: "fetch_main" }, { if: "^FINISHED_BEFORE\\s*$", goto: "pretest_merge" }],
@@ -3749,6 +3761,15 @@ const RELEASE_PR_CREATE = [
   '  done',
 ].join("\n");
 
+// The SonarQube section of the release pull request and of the daily comment (#1224). Nothing at all unless the scan step said it was on
+// (sonar.on): then sonar.md, or a fixed line when the tool left no report. With the scan off the text of the pull request does not change.
+const SONAR_INSERT = [
+  '  if [ -e "{{run.dir}}/sonar.on" ]; then',
+  '    if [ -s "{{run.dir}}/sonar.md" ]; then cat "{{run.dir}}/sonar.md"; else printf \'%s\\n\' "### SonarQube on \\`$dev\\`" "" "**Not scanned** — the scan did not produce a report."; fi',
+  "    echo",
+  "  fi",
+].join("\n");
+
 // ── release-daily: develop → main once a day (gitflow) ──
 write("release-daily", {
   title: "Daily release pull request develop → main (gitflow)",
@@ -3763,6 +3784,7 @@ write("release-daily", {
     "                                   (the tests never run without a test slot: none after 90 min → postponed to the next daily run → end)",
     "                                   → slow tests (T4, slow_test_cmd) when set and all passed, within the same time limit; a failure blocks the release",
     "                                   → update rehearsal (rehearsal_cmd) when set and the checks passed; a failure stops the release (no pull request; an open one becomes a draft)",
+    "                                   → SonarQube scan of develop (when on; never holds the release; the PR says when it was not scanned)",
     "                                   → contract check against the real tools (repositories with release tools; never holds the release)",
     "                                   → open / update the PR develop → main",
     "                                   (lists and closes the merged issues; draft while red or not finished in time) → comment the checks",
@@ -3957,6 +3979,20 @@ write("release-daily", {
       ].join("\n"),
     },
     {
+      // The SonarQube scan of develop (#1224). It never holds the release: the tool always ends green, and a step that is cut off goes on
+      // to contracts. Only the engine gives this one step the server, the project and the token (FOUNDRY_SONAR*), and only for the
+      // unchanged built-in flow. sonar.on says that the scan was meant to run, so release_pr can tell "off" from "no report".
+      id: "sonar_scan",
+      type: "shell",
+      description: "Scan develop with SonarQube after green checks; never holds the release",
+      timeout_sec: 3600,
+      on_failure: "contracts",
+      run: [
+        'case "$FOUNDRY_SONAR" in on|fail) : > "{{run.dir}}/sonar.on"; rm -f "{{run.dir}}/sonar.md" ;; *) rm -f "{{run.dir}}/sonar.on" "{{run.dir}}/sonar.md" ;; esac',
+        'node "$FACTORY_TOOLS/sonar-scan" "{{run.dir}}"',
+      ].join("\n"),
+    },
+    {
       // The contract check of the release (#1065). It never holds the release: the tool ends green, and a step that is cut
       // off goes on to release_pr. The suites run repository code, so only the second step may reach the repository.
       id: "contracts",
@@ -3986,7 +4022,9 @@ write("release-daily", {
         'case "$FACTORY_VAR_GITHUB_REPO" in local:*) echo "LOCAL"; exit 0;; esac',
         'dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"; day=$(date +%Y-%m-%d)',
         'nums=$(git log --format="%s" "origin/$main..origin/$dev" | sed -nE "s/^(Merge|Resolve) #([0-9]+).*/\\2/p" | sort -un)',
-        '{ echo "Everything merged into \\`$dev\\` since the last release. Merge this to bring it to \\`$main\\`."; echo; echo "### Issues"',
+        '{ echo "Everything merged into \\`$dev\\` since the last release. Merge this to bring it to \\`$main\\`."; echo',
+        SONAR_INSERT,
+        '  echo "### Issues"',
         '  for n in $nums; do echo "- #$n $(git log --format=%s "origin/$main..origin/$dev" | grep -m1 -E "^(Merge|Resolve) #$n:" | sed "s/^[^:]*: *//")"; done',
         '  echo; for n in $nums; do echo "Closes #$n"; done; echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID release -->"; } > "{{run.dir}}/pr.md"',
         'title="Release $day: $(for n in $nums; do printf \'#%s \' "$n"; done | sed \'s/ $//; s/ /, /g\')"',
@@ -4001,7 +4039,9 @@ write("release-daily", {
         'case "$pr" in \'\'|*[!0-9]*) echo "the release pull request has no number — nothing was created"; exit 1;; esac',
         'node "$FACTORY_TOOLS/pr-output" "{{run.dir}}" "https://github.com/$FACTORY_VAR_GITHUB_REPO/pull/$pr" || true',
         '{ echo "$first"; echo',
-        '  echo "🤖 **Spaghetti Code Foundry daily release check** — $(date \'+%Y-%m-%d %H:%M\')"; echo; cat "{{run.dir}}/checks.md"; echo; if [ -s "{{run.dir}}/contracts.md" ]; then cat "{{run.dir}}/contracts.md"; echo; fi; echo "<!-- claude-factory run=$FACTORY_RUN_ID daily -->"; } \\',
+        '  echo "🤖 **Spaghetti Code Foundry daily release check** — $(date \'+%Y-%m-%d %H:%M\')"; echo; cat "{{run.dir}}/checks.md"; echo',
+        SONAR_INSERT,
+        '  if [ -s "{{run.dir}}/contracts.md" ]; then cat "{{run.dir}}/contracts.md"; echo; fi; echo "<!-- claude-factory run=$FACTORY_RUN_ID daily -->"; } \\',
         '  | node "$FACTORY_TOOLS/story" pr-comment "$pr" >/dev/null',
         // ready or draft is decided by the handoff step, after the delivery contract is checked
         'echo "PR: $pr"; echo "TITLE: $title"',

@@ -1,0 +1,499 @@
+#!/usr/bin/env node
+// Clones a GitHub repository from a local bare mirror in the data folder, so runs that start together fetch it from
+// GitHub once (#1325). Run it with `node`, not as a program.
+//
+//   repo-mirror clone <dest>   updates the mirror (one fetch, under a lock), then clones it into the empty folder <dest>
+//                              and sets `origin` to $FACTORY_REPO_URL. Exit codes:
+//                                0  cloned from a mirror that was just updated
+//                                10 cloned from an old copy: GitHub cannot be reached (a network error), the mirror was filled before
+//                                3  the mirror is not used and <dest> is left empty: the caller clones from GitHub as before
+//                                2  wrong usage
+//   repo-mirror path           prints the mirror folder (exit 3 when there is none)
+//
+// The mirror is <data>/mirrors/<owner>/<name>/<FACTORY_MIRROR_ID>/repo.git. The server makes the id from the run owner and the
+// credential (a hash, never the token) and lets a sandboxed step use only that folder, so a run only reads a mirror that its
+// own credential filled. The mirror holds no remote and no URL: the fetch gets $FACTORY_REPO_URL on the command line, and the
+// credential comes from the step's environment only. An https address with a user name or password is refused.
+// Next to repo.git: `lock.<n>/` (the highest n is the lock; its `holder` file has the run's pid, the git process groups it
+// runs, and pid null once released), `fetched` (epoch ms of the last full update, written after a fetch that worked).
+// A lock folder is made complete and then renamed to its number, so only one run gets each number. A lock is taken over only
+// when its holder process is gone, and after that holder's git groups are ended (none after a restart of the computer, when
+// their numbers may belong to other programs). Age never breaks a live holder's lock.
+// Env: SCF_HOME / FACTORY_HOME (the data folder, like area-lock), FACTORY_VAR_GITHUB_REPO, FACTORY_REPO_URL, FACTORY_MIRROR_ID,
+// FACTORY_LOCAL_REPO_DIR (set: not used), FACTORY_MIRROR_WAIT_SEC (900), FACTORY_MIRROR_POLL_MS (200),
+// FACTORY_MIRROR_GIT_TIMEOUT_SEC (600).
+import { spawn } from "node:child_process";
+import { closeSync, existsSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { homedir, uptime } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const NOT_USED = 3, OFFLINE = 10;
+const NO_HOLDER_STALE_MS = 30_000;
+const GROUP_END_MS = 5_000;
+// the command starts only after a line on stdin, which comes once the group is in the holder file. Stdin closes when this
+// process ends, so the command then never starts.
+const GATE = 'read -r _ || exit 1; exec "$@" </dev/null';
+
+const num = (v, d) => {
+  const n = Number.parseInt(v ?? "", 10);
+  return Number.isNaN(n) || n < 0 ? d : n;
+};
+const pollMs = () => Math.max(10, num(process.env.FACTORY_MIRROR_POLL_MS, 200));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const say = (line) => console.log(`MIRROR: ${line}`);
+
+// ── names and folders ────────────────────────────────────────────────────────────────────────────────────────────────
+
+/** The data folder, found like tools/area-lock does; undefined when it was moved and is missing. */
+function dataHome() {
+  const oldHome = join(homedir(), ".claude-factory"), newHome = join(homedir(), ".spaghetti-code-foundry");
+  const explicit = process.env.SCF_HOME || process.env.FACTORY_HOME;
+  if (explicit) return explicit;
+  if (!existsSync(newHome) && existsSync(join(oldHome, "MOVED-TO-SPAGHETTI-CODE-FOUNDRY.txt"))) return undefined;
+  return existsSync(newHome) || !existsSync(oldHome) ? newHome : oldHome;
+}
+
+/** [owner, name] in lowercase, or undefined. The same rule as mirrorRepoParts() in src/engine/repo-mirror.ts. */
+function repoParts(github) {
+  const m = /^([a-z0-9][a-z0-9-]*)\/([a-z0-9_-][a-z0-9_.-]*)$/.exec((github ?? "").toLowerCase());
+  if (!m) return undefined;
+  return m[2] === ".." || m[2].endsWith(".git") ? undefined : [m[1], m[2]];
+}
+
+/** The folder of this mirror, or { why } when it cannot be used. */
+function locate() {
+  const id = process.env.FACTORY_MIRROR_ID ?? "";
+  if (!id) return { why: "", quiet: true };
+  if (!/^[0-9a-f]{32}$/.test(id)) return { why: "bad mirror id" };
+  const parts = repoParts(process.env.FACTORY_VAR_GITHUB_REPO);
+  if (!parts) return { why: "not a GitHub repository" };
+  if (process.env.FACTORY_LOCAL_REPO_DIR) return { why: "a local project" };
+  const home = dataHome();
+  if (!home) return { why: "the data folder was moved" };
+  return { parts, dir: join(home, "mirrors", parts[0], parts[1], id) };
+}
+
+/** The address must be https without a user name, ssh or scp-style, and name the same repository. */
+function urlProblem(url, parts) {
+  if (!url) return "no repository address";
+  let path;
+  const scp = /^git@github\.com:(.+)$/.exec(url);
+  if (scp) path = scp[1];
+  else {
+    let u;
+    try {
+      u = new URL(url);
+    } catch {
+      return "the repository address is not valid";
+    }
+    if (u.protocol === "https:") {
+      if (u.username || u.password) return "the repository address holds a sign-in";
+    } else if (u.protocol === "ssh:") {
+      if (u.password) return "the repository address holds a sign-in";
+    } else return "the repository address is not https or ssh";
+    path = u.pathname.replace(/^\/+/, "");
+  }
+  const named = path.replace(/\.git$/, "").replace(/\/+$/, "").toLowerCase();
+  return named === `${parts[0]}/${parts[1]}` ? "" : "the address names another repository";
+}
+
+// ── child processes ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+const state = { child: undefined, childDone: undefined, locked: undefined, groups: [], dest: undefined, cleanDest: false };
+
+/** Signals a whole process group (git-retry's shell and the git it runs); a gone group is not an error. */
+function signalGroup(pgid, signal) {
+  try {
+    process.kill(-pgid, signal);
+  } catch {
+    // the group is gone already
+  }
+}
+const killGroup = (child, signal) => signalGroup(child.pid, signal);
+
+/** The holder file now lists this process and the groups it runs. Written before a group's command starts. */
+function writeGroups() {
+  if (state.locked) writeHolder(state.locked, { pid: process.pid, groups: state.groups });
+}
+
+/** A group that ended leaves the holder file (a failed write is ignored: a gone group is skipped later). */
+function forgetGroup(pid) {
+  if (pid === undefined) return;
+  state.groups = state.groups.filter((g) => g !== pid);
+  try { writeGroups(); } catch { /* the group is gone already */ }
+}
+
+/**
+ * Runs a program with a deadline; its stderr is also written to ours. Resolves { code, out, err } only when the process
+ * group has ended ('close'), so the caller may release the lock. Never rejects. The group goes into the lock first.
+ */
+function run(cmd, args, { env, cwd, echo = true } = {}) {
+  const limitMs = num(process.env.FACTORY_MIRROR_GIT_TIMEOUT_SEC, 600) * 1000;
+  return new Promise((done) => {
+    let out = "", err = "", timedOut = false, finished = false;
+    // detached: its own process group, so the git it starts ends with it; it waits for GATE's line before it runs cmd
+    const child = spawn("sh", ["-c", GATE, "sh", cmd, ...args], { cwd, env: env ?? process.env, stdio: ["pipe", "pipe", "pipe"], detached: true });
+    state.child = child;
+    state.childDone = new Promise((r) => child.once("close", r));
+    const finish = (code) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      if (state.child === child) state.child = undefined;
+      forgetGroup(child.pid);
+      done({ code: timedOut ? 124 : code, out, err: timedOut ? `${err}timed out\n` : err });
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killGroup(child, "SIGTERM");
+      setTimeout(() => killGroup(child, "SIGKILL"), 5000).unref();
+    }, limitMs);
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => {
+      err += d;
+      if (echo) process.stderr.write(d);
+    });
+    child.stdin.on("error", () => {}); // the child may end before it reads its line
+    child.on("error", (e) => {
+      err += `${e.message}\n`;
+      finish(127);
+    });
+    child.on("close", (code) => finish(code ?? 1));
+    if (child.pid === undefined) return; // not started: 'error' ends the call
+    try {
+      state.groups.push(child.pid);
+      writeGroups();
+    } catch (e) {
+      killGroup(child, "SIGKILL");
+      err += `${e.message}\n`;
+      finish(1);
+      return;
+    }
+    child.stdin.end("go\n");
+  });
+}
+const retry = join(dirname(fileURLToPath(import.meta.url)), "git-retry");
+/** A network call: through git-retry, which says "gave up" only when the last failure was a network error. */
+const net = (args, o) => run("sh", [retry, "git", ...args], o);
+const git = (args, o) => run("git", args, o);
+const gaveUp = (r) => /git-retry: network error, gave up after/.test(r.err);
+
+// ── the lock ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+const pidAlive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e?.code === "EPERM";
+  }
+};
+
+/** Whether a process group still has a process (a group we may not signal counts as there). */
+const groupAlive = (pgid) => {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (e) {
+    return e?.code === "EPERM";
+  }
+};
+
+const LOCK_NAME = /^lock\.(\d+)$/;
+
+/** The holder file of a lock folder, parsed; undefined when there is none or it is not JSON. */
+const holderFile = (dir) => {
+  try {
+    return JSON.parse(readFileSync(join(dir, "holder"), "utf8"));
+  } catch {
+    return undefined;
+  }
+};
+
+/** Writes the holder file: flushed to disk in a temporary file, then renamed over the old one. */
+function writeHolder(dir, holder) {
+  const tmp = join(dir, `holder.${process.pid}.tmp`);
+  const fd = openSync(tmp, "w");
+  try {
+    writeSync(fd, JSON.stringify(holder));
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  renameSync(tmp, join(dir, "holder"));
+}
+
+/** The lock folders of this mirror, lowest number first. */
+const generations = (idDir) =>
+  readdirSync(idDir)
+    .map((name) => LOCK_NAME.exec(name))
+    .filter(Boolean)
+    .map((m) => ({ n: Number.parseInt(m[1], 10), dir: join(idDir, m[0]) }))
+    .sort((a, b) => a.n - b.n);
+
+/** "live": its holder runs; "dead": it is gone (`groups`: its git groups); "free": released, or no holder for 30 s. */
+function stateOf(dir) {
+  const h = holderFile(dir);
+  if (Number.isInteger(h?.pid) && h.pid > 0) {
+    if (pidAlive(h.pid)) return { state: "live" };
+    const booted = Date.now() - uptime() * 1000;
+    const groups = Array.isArray(h.groups) && statSync(join(dir, "holder")).mtimeMs > booted ? h.groups.filter((g) => Number.isInteger(g) && g > 0) : [];
+    return { state: "dead", groups };
+  }
+  if (h && h.pid === null) return { state: "free" };
+  try {
+    return { state: Date.now() - statSync(dir).mtimeMs > NO_HOLDER_STALE_MS ? "free" : "live" };
+  } catch {
+    return { state: "free" }; // gone already
+  }
+}
+
+/** Waits until a process group is gone, for at most GROUP_END_MS. */
+async function waitGroupGone(pgid) {
+  const limit = Date.now() + GROUP_END_MS;
+  while (groupAlive(pgid)) {
+    if (Date.now() > limit) return false;
+    await sleep(pollMs());
+  }
+  return true;
+}
+
+/** Ends what a dead holder started: SIGTERM, then SIGKILL. True when none of those groups is left. */
+async function endGroups(pgids) {
+  for (const g of pgids) {
+    if (!groupAlive(g)) continue;
+    signalGroup(g, "SIGTERM");
+    if (await waitGroupGone(g)) continue;
+    signalGroup(g, "SIGKILL");
+    if (!(await waitGroupGone(g))) return false;
+  }
+  return true;
+}
+
+/** A folder with this process as holder, made in full before it is renamed to its lock number. */
+function newLockFolder(idDir) {
+  const tmp = mkdtempSync(join(idDir, "new-"));
+  writeHolder(tmp, { pid: process.pid, groups: [] });
+  return tmp;
+}
+
+/** One try to take the lock. True when this run holds it now. */
+async function tryTake(idDir) {
+  const gens = generations(idDir);
+  const top = gens.at(-1);
+  if (top) {
+    const s = stateOf(top.dir);
+    if (s.state === "live") return false;
+    // a dead holder's git may still write into the mirror: it must be gone first
+    if (s.state === "dead" && !(await endGroups(s.groups))) return false;
+  }
+  const n = (top?.n ?? 0) + 1;
+  const dir = join(idDir, `lock.${n}`);
+  const made = newLockFolder(idDir);
+  try {
+    // a rename onto a folder that is not empty fails: only one run gets this number
+    renameSync(made, dir);
+  } catch (e) {
+    rmSync(made, { recursive: true, force: true });
+    if (e?.code === "ENOTEMPTY" || e?.code === "EEXIST") return false;
+    throw e;
+  }
+  // a higher number that appeared meanwhile: another run took the lock after us, so give ours back
+  if (generations(idDir).some((g) => g.n > n)) {
+    rmSync(dir, { recursive: true, force: true });
+    return false;
+  }
+  state.locked = dir;
+  for (const g of gens) if (stateOf(g.dir).state !== "live") rmSync(g.dir, { recursive: true, force: true });
+  return true;
+}
+
+function release() {
+  const dir = state.locked; // the folder stays (its number must not be used again); its holder says it is free
+  if (!dir) return;
+  state.locked = undefined;
+  if (holderFile(dir)?.pid === process.pid) writeHolder(dir, { pid: null, groups: [] });
+}
+
+/** Waits for the lock. Returns "got" (and whether it had to wait) or "timeout". */
+async function acquire(idDir) {
+  const limit = Date.now() + num(process.env.FACTORY_MIRROR_WAIT_SEC, 900) * 1000;
+  let waited = false;
+  for (;;) {
+    if (await tryTake(idDir)) return { got: true, waited };
+    if (!waited) say("waiting for another run that updates the local copy");
+    waited = true;
+    if (Date.now() > limit) return { got: false, waited };
+    await sleep(pollMs());
+  }
+}
+
+// ── the mirror ───────────────────────────────────────────────────────────────────────────────────────────────────────
+
+/** When the mirror was last updated completely (epoch ms), or 0. */
+const readFetched = (idDir) => {
+  try {
+    const n = Number.parseInt(readFileSync(join(idDir, "fetched"), "utf8").trim(), 10);
+    return Number.isNaN(n) ? 0 : n;
+  } catch {
+    return 0;
+  }
+};
+
+const filledHead = async (repo) => (await git(["-C", repo, "rev-parse", "--verify", "-q", "HEAD^{commit}"], { echo: false })).code === 0;
+
+/** Filled: `fetched` exists and HEAD of the mirror resolves to a commit. */
+const filled = async (idDir) => readFetched(idDir) > 0 && (await filledHead(join(idDir, "repo.git")));
+
+function writeFetched(idDir) {
+  const tmp = join(idDir, `fetched.${process.pid}.tmp`);
+  writeFileSync(tmp, String(Date.now()));
+  renameSync(tmp, join(idDir, "fetched"));
+}
+
+/** Makes sure repo.git is a bare repository (only called when GitHub answered, so a broken one may be made again). */
+async function ensureRepo(idDir) {
+  const repo = join(idDir, "repo.git");
+  if (existsSync(repo)) {
+    const ok = await git(["-C", repo, "rev-parse", "--is-bare-repository"], { echo: false });
+    if (ok.out.trim() === "true") return true;
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(join(idDir, "fetched"), { force: true });
+  }
+  return (await git(["init", "-q", "--bare", repo], { echo: false })).code === 0;
+}
+
+/** One update of the mirror. Returns "updated", "offline" (a network error) or { why } (a refusal or a failure). */
+async function update(idDir, url) {
+  const repo = join(idDir, "repo.git");
+  const head = await net(["ls-remote", "--symref", url, "HEAD"]);
+  if (head.code !== 0) return gaveUp(head) ? "offline" : { why: "GitHub did not allow the fetch" };
+  const sym = /^ref: (refs\/heads\/[\w./-]+)\tHEAD$/m.exec(head.out);
+  if (!sym) return { why: "the repository has no default branch" };
+  if (!(await ensureRepo(idDir))) return { why: "the local copy could not be made" };
+  const set = await git(["-C", repo, "symbolic-ref", "HEAD", sym[1]], { echo: false });
+  if (set.code !== 0) return { why: "the local copy could not be set up" };
+  // gc runs inside the fetch (not detached): it never removes objects while another run clones, because we hold the lock
+  const f = await net(["-c", "gc.autoDetach=false", "-C", repo, "fetch", "-q", "--prune", url, "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"]);
+  if (f.code !== 0) return gaveUp(f) ? "offline" : { why: "GitHub did not allow the fetch" };
+  if (!(await filledHead(repo))) return { why: "the local copy has no commit" };
+  writeFetched(idDir);
+  return "updated";
+}
+
+function emptyDest(dest) {
+  try {
+    for (const f of readdirSync(dest)) rmSync(join(dest, f), { recursive: true, force: true });
+  } catch {
+    // the caller sees a folder that is not empty and clones again, which fails clearly
+  }
+}
+
+/** Clones the mirror into dest and points origin at GitHub. */
+async function cloneInto(idDir, dest, url) {
+  state.cleanDest = true;
+  const c = await git(["clone", "-q", "--no-hardlinks", "--", join(idDir, "repo.git"), dest], { env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" } });
+  if (c.code === 0) {
+    const o = await git(["-C", dest, "remote", "set-url", "origin", url], { echo: false });
+    if (o.code === 0) {
+      state.cleanDest = false;
+      return true;
+    }
+  }
+  emptyDest(dest);
+  state.cleanDest = false;
+  return false;
+}
+
+async function clone(dest) {
+  if (!dest) {
+    console.error("usage: repo-mirror clone <dest> | path");
+    return 2;
+  }
+  const where = locate();
+  if (where.quiet) return NOT_USED;
+  const notUsed = (why) => {
+    say(`not used (${why}) — cloning from GitHub`);
+    return NOT_USED;
+  };
+  if (where.why) return notUsed(where.why);
+  const url = process.env.FACTORY_REPO_URL ?? "";
+  const bad = urlProblem(url, where.parts);
+  if (bad) return notUsed(bad);
+  const target = resolve(dest);
+  try {
+    if (readdirSync(target).length > 0) return notUsed("the folder is not empty");
+  } catch {
+    return notUsed("the folder cannot be read");
+  }
+  state.dest = target;
+  const started = Date.now();
+  const idDir = where.dir;
+  try {
+    mkdirSync(idDir, { recursive: true, mode: 0o700 });
+  } catch {
+    return notUsed("the folder cannot be made");
+  }
+  let got;
+  try {
+    got = await acquire(idDir);
+  } catch {
+    return notUsed("the lock cannot be made");
+  }
+  if (!got.got) return notUsed("waited too long for another run");
+  try {
+    let result;
+    if (got.waited && readFetched(idDir) > started) {
+      say("another run updated the local copy just now — not fetched again");
+      result = "fresh";
+    } else {
+      result = await update(idDir, url);
+      if (result === "updated") say("updated the local copy from GitHub");
+    }
+    if (typeof result === "object") return notUsed(result.why);
+    let code = 0;
+    if (result === "offline") {
+      if (!(await filled(idDir))) return notUsed("GitHub cannot be reached and there is no local copy yet");
+      say(`GitHub cannot be reached — using the local copy from ${new Date(readFetched(idDir)).toISOString()}; it may be old`);
+      code = OFFLINE;
+    }
+    return (await cloneInto(idDir, target, url)) ? code : notUsed("the local copy could not be cloned");
+  } finally {
+    release();
+  }
+}
+
+// ── main ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+/** Ends the running git group, waits until it is gone, then cleans the destination and releases the lock. */
+async function stop(signal) {
+  const child = state.child;
+  if (child) {
+    killGroup(child, "SIGTERM");
+    await Promise.race([state.childDone, sleep(5000)]);
+    killGroup(child, "SIGKILL");
+    await state.childDone;
+  }
+  if (state.cleanDest && state.dest) emptyDest(state.dest);
+  release();
+  process.exit(128 + (signal === "SIGINT" ? 2 : 15));
+}
+for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => stop(signal).catch(() => process.exit(1)));
+
+const [cmd, arg] = process.argv.slice(2);
+if (cmd === "path") {
+  const where = locate();
+  if (where.dir) console.log(where.dir);
+  process.exitCode = where.dir ? 0 : NOT_USED;
+} else if (cmd === "clone") {
+  process.exitCode = await clone(arg).catch((e) => {
+    release();
+    if (state.cleanDest && state.dest) emptyDest(state.dest);
+    say(`not used (${e instanceof Error ? e.message.split("\n")[0] : "error"}) — cloning from GitHub`);
+    return NOT_USED;
+  });
+} else {
+  console.error("usage: repo-mirror clone <dest> | path");
+  process.exitCode = 2;
+}

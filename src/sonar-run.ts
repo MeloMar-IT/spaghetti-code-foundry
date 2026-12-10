@@ -1,0 +1,252 @@
+import { execFile, execFileSync, spawn, type ChildProcess, type ExecFileSyncOptionsWithStringEncoding } from "node:child_process";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { makeRedactor, redactStream } from "./credentials/redact.js";
+import { checkSonar } from "./sonar-check.js";
+import {
+  analysisSettled,
+  NOT_SCANNED_CHANGED,
+  NOT_SCANNED_CHECKOUT,
+  NOT_SCANNED_PARTIAL,
+  NOT_SCANNED_UNFINISHED,
+  parseReportTask,
+  readSonarFindings,
+  renderNotScanned,
+  renderSonarReport,
+  scannerUrl,
+  waitForAnalysis,
+  type CallOptions,
+} from "./sonar-scan.js";
+
+/**
+ * The scan of develop (#1224), as the step `sonar_scan` of release-daily runs it. It never throws and never holds the release:
+ * whatever goes wrong, `sonar.md` says the code was not scanned, with a fixed reason. The token is only in the child's environment
+ * and in memory; scanner output goes through a redactor before it reaches the log. Output lines hold numbers and fixed text only.
+ */
+export const SCAN_LIMIT_MS = 30 * 60_000;
+export const WAIT_LIMIT_MS = 10 * 60_000;
+export const POLL_MS = 3000;
+const KILL_GRACE_MS = 5000;
+
+export interface ScanInput {
+  /** The run folder: `sonar.md` and `sonar-scan.log` go here. */
+  runDir: string;
+  /** The checkout: where the scanner runs. */
+  projectDir: string;
+  /** `on` scans; `fail` says not scanned with `note`; anything else is off. */
+  state: string;
+  note: string;
+  url: string;
+  projectKey: string;
+  scanner: "docker" | "local";
+  image: string;
+  token: string;
+  /** The output of the step `verify`. */
+  verify: string;
+  branch: string;
+  runId: string;
+  /** The environment the scanner gets, without the token. */
+  env: NodeJS.ProcessEnv;
+  /** Cancels the scan: the scanner (and its container) is stopped, and the report says so. */
+  signal?: AbortSignal;
+  scanMs?: number;
+  waitMs?: number;
+  pollMs?: number;
+  /** For tests. */
+  call?: CallOptions;
+  killGraceMs?: number;
+}
+
+const fixedNote = (s: string): string => (/^[\w .,'():;/-]{1,200}$/.test(s) ? s : "SonarQube is not used for this release");
+
+/** The container name: one per run, so a container left by an earlier attempt of the same run can be removed. */
+export const containerName = (runId: string): string => `scf-scan-${runId.replace(/[^\w-]/g, "").slice(0, 40) || "run"}`;
+
+/** Writes the file whole or not at all. */
+function writeAtomic(file: string, content: string): void {
+  const tmp = `${file}.tmp`;
+  writeFileSync(tmp, content, { mode: 0o600 });
+  renameSync(tmp, file);
+}
+
+function execDocker(args: string[], env: NodeJS.ProcessEnv): Promise<void> {
+  return new Promise((done) => {
+    execFile("docker", args, { timeout: 30_000, env }, () => done());
+  });
+}
+
+type Ended = { kind: "exit"; code: number } | { kind: "missing" } | { kind: "stopped"; cancelled: boolean } | { kind: "error" };
+
+/** Starts the scanner and waits until the process (and a container) has ended. */
+async function runScanner(i: ScanInput, token: string, log: (s: string) => void, scanMs: number): Promise<Ended> {
+  const redactor = makeRedactor([token]);
+  const sink = (text: string) => {
+    try {
+      appendFileSync(join(i.runDir, "sonar-scan.log"), text, { mode: 0o600 });
+    } catch {
+      // the log is a help only; a full disk must not stop the scan
+    }
+  };
+  const out = redactStream(sink, () => redactor);
+  const err = redactStream(sink, () => redactor);
+  const name = containerName(i.runId);
+  const url = scannerUrl(i.url, i.scanner);
+  const env: NodeJS.ProcessEnv = { ...i.env, SONAR_TOKEN: token };
+  delete env.FOUNDRY_SONAR_TOKEN;
+  const common = [`-Dsonar.projectKey=${i.projectKey}`];
+  let cmd: string;
+  let args: string[];
+  if (i.scanner === "docker") {
+    cmd = "docker";
+    args = [
+      "run", "--rm", "--name", name, "-e", "SONAR_TOKEN", "-e", `SONAR_HOST_URL=${url}`,
+      ...(url === i.url ? [] : ["--add-host=host.docker.internal:host-gateway"]),
+      "-v", `${resolve(i.projectDir)}:/usr/src`, i.image, ...common,
+    ];
+    // a container of an earlier attempt of this run: its client may have died before the container stopped
+    await execDocker(["rm", "-f", name], i.env);
+  } else {
+    cmd = "sonar-scanner";
+    args = [`-Dsonar.host.url=${url}`, `-Dsonar.projectBaseDir=${resolve(i.projectDir)}`, ...common];
+  }
+  let child: ChildProcess;
+  try {
+    child = spawn(cmd, args, { cwd: i.projectDir, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  } catch {
+    return { kind: "missing" };
+  }
+  child.stdout?.on("data", (c: Buffer) => out.write(c.toString("utf8")));
+  child.stderr?.on("data", (c: Buffer) => err.write(c.toString("utf8")));
+  let stopped: "limit" | "cancel" | undefined;
+  let stopping: Promise<void> = Promise.resolve();
+  const signalGroup = (sig: NodeJS.Signals) => {
+    try {
+      if (child.pid) process.kill(-child.pid, sig);
+    } catch {
+      // the group is gone already
+    }
+  };
+  const grace = i.killGraceMs ?? KILL_GRACE_MS;
+  let hard: NodeJS.Timeout | undefined;
+  /** Stops the scanner: the container by name first (the client alone does not stop it), then the process group. */
+  const stopNow = (cancelled: boolean): void => {
+    if (stopped) return;
+    stopped = cancelled ? "cancel" : "limit";
+    log(cancelled ? "sonar: scan cancelled — stopping the scanner" : "sonar: scanner limit reached — stopping it");
+    if (i.scanner === "docker") stopping = execDocker(["stop", "-t", "5", name], i.env).then(() => execDocker(["rm", "-f", name], i.env));
+    signalGroup("SIGTERM");
+    hard = setTimeout(() => signalGroup("SIGKILL"), grace);
+  };
+  const ended = new Promise<Ended>((done) => {
+    child.once("error", (e: NodeJS.ErrnoException) => done(e.code === "ENOENT" ? { kind: "missing" } : { kind: "error" }));
+    child.once("close", (code) => done(stopped ? { kind: "stopped", cancelled: stopped === "cancel" } : { kind: "exit", code: code ?? 1 }));
+  });
+  const limit = setTimeout(() => stopNow(false), scanMs);
+  const onAbort = () => stopNow(true);
+  if (i.signal?.aborted) onAbort();
+  else i.signal?.addEventListener("abort", onAbort, { once: true });
+  let result: Ended;
+  try {
+    result = await ended;
+  } finally {
+    clearTimeout(limit);
+    if (hard) clearTimeout(hard);
+    i.signal?.removeEventListener("abort", onAbort);
+    out.end();
+    err.end();
+  }
+  // nothing of the group may be left when the files go
+  signalGroup("SIGKILL");
+  await stopping;
+  if (i.scanner === "docker" && result.kind === "stopped") await execDocker(["rm", "-f", name], i.env);
+  return result;
+}
+
+/**
+ * The HEAD commit of the git checkout that is `dir` itself (not a folder inside another checkout), when its tracked files are
+ * unchanged; undefined otherwise. The tests only pass on a clean tree, so a changed checkout is not the one that was tested.
+ */
+export function gitHead(dir: string): string | undefined {
+  try {
+    const opts: ExecFileSyncOptionsWithStringEncoding = { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000 };
+    const top = execFileSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], opts).trim();
+    if (realpathSync(top) !== realpathSync(dir)) return undefined;
+    const changed = execFileSync("git", ["-C", dir, "status", "--porcelain", "--untracked-files=no"], opts).trim();
+    if (changed !== "") return undefined;
+    const head = execFileSync("git", ["-C", dir, "rev-parse", "HEAD"], opts).trim();
+    return /^[0-9a-f]{40}$/.test(head) ? head : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** `dir` when it is a clean checkout at the commit the tests passed; undefined otherwise, or when the commit is unknown. */
+export function testedCheckout(dir: string, sha: string | undefined, headOf: (dir: string) => string | undefined = gitHead): string | undefined {
+  return sha !== undefined && /^[0-9a-f]{40}$/.test(sha) && headOf(dir) === sha ? dir : undefined;
+}
+
+/** Runs the whole step. Returns the lines for the step output. */
+export async function runSonarScan(i: ScanInput): Promise<string[]> {
+  const report = join(i.runDir, "sonar.md");
+  // no checkout chosen: nothing is removed in the working folder
+  const work = i.projectDir ? join(i.projectDir, ".scannerwork") : undefined;
+  const lines: string[] = [];
+  const log = (s: string) => lines.push(s);
+  if (i.state !== "on" && i.state !== "fail") {
+    return [`sonar: off — ${fixedNote(i.note)}; the release runs as before`];
+  }
+  const finish = (reason: string): string[] => {
+    try {
+      writeAtomic(report, renderNotScanned(reason, i.branch));
+    } catch {
+      // sonar.md stays as it was: release_pr then says the scan produced no report
+    }
+    return [...lines, `sonar: NOT SCANNED — ${reason}; the release goes on`];
+  };
+  try {
+    mkdirSync(i.runDir, { recursive: true });
+    writeAtomic(report, renderNotScanned(NOT_SCANNED_UNFINISHED, i.branch));
+    if (i.state === "fail") return finish(fixedNote(i.note));
+    if (!/^CHECKS: yes\s*$/m.test(i.verify)) return finish("the checks on develop did not pass");
+    if (i.signal?.aborted) return finish("the scan was cancelled");
+    if (!i.projectDir || !work) return finish(NOT_SCANNED_CHECKOUT);
+    // an earlier attempt must never be read
+    rmSync(work, { recursive: true, force: true });
+    const checked = await checkSonar(i.url, i.token, i.call);
+    if (checked.state === "unreachable") return finish(checked.message);
+    if (checked.state === "wrong-token") return finish("the server does not accept the token");
+    if (checked.state === "missing-rights") return finish("the token may not run analyses");
+    const ran = await runScanner(i, i.token, log, i.scanMs ?? SCAN_LIMIT_MS);
+    if (ran.kind === "missing") return finish(i.scanner === "docker" ? "Docker is not available" : "the scanner (sonar-scanner) is not installed");
+    if (ran.kind === "stopped") return finish(ran.cancelled ? "the scan was cancelled" : "the scanner ran too long and was stopped");
+    if (ran.kind === "error") return finish("the scanner could not be started");
+    if (ran.code !== 0) return finish(`the scanner failed (exit code ${ran.code})`);
+    let task: string | undefined;
+    try {
+      task = parseReportTask(readFileSync(join(work, "report-task.txt"), "utf8"));
+    } catch {
+      task = undefined;
+    }
+    if (!task) return finish("the scanner left no analysis task");
+    const state = await waitForAnalysis(i.url, i.token, task, { ...i.call, limitMs: i.waitMs ?? WAIT_LIMIT_MS, pollMs: i.pollMs ?? POLL_MS });
+    if (state === "failed") return finish("the server could not finish the analysis");
+    if (state === "timeout") return finish("the analysis did not finish in time");
+    if (state === "unreadable") return finish("the analysis state could not be read");
+    // the findings must be those of this analysis: the project is settled on it before and after they are read
+    if (!(await analysisSettled(i.url, i.token, i.projectKey, task, i.call))) return finish(NOT_SCANNED_CHANGED);
+    const read = await readSonarFindings(i.url, i.token, i.projectKey, i.call);
+    if (!read.ok) return finish(NOT_SCANNED_PARTIAL);
+    if (!(await analysisSettled(i.url, i.token, i.projectKey, task, i.call))) return finish(NOT_SCANNED_CHANGED);
+    writeAtomic(report, renderSonarReport(read.findings, i.projectKey, i.branch, makeRedactor([i.token])));
+    const c = read.findings.counts;
+    return [...lines, `sonar: scanned — ${read.findings.total} open findings (Blocker ${c.Blocker}, High ${c.High}, Medium ${c.Medium}, Low ${c.Low}, Info ${c.Info})`];
+  } catch {
+    return finish("the scan tool failed");
+  } finally {
+    try {
+      if (work && existsSync(work)) rmSync(work, { recursive: true, force: true });
+    } catch {
+      lines.push("sonar: could not remove .scannerwork");
+    }
+  }
+}

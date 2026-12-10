@@ -110,6 +110,8 @@ export interface SandboxPaths {
   outbound?: string[];
   /** A team's step (#785): all outbound IP is denied except the proxy port and the ports of a local model endpoint, on localhost. An evaluation limit narrows it. */
   network?: { proxyPort?: number; localPorts: number[] };
+  /** The one mirror folder of this step (`<data>/mirrors/<owner>/<name>/<id>`): read and write. No other mirror is named (#1325). */
+  mirrorDir?: string;
   /** Folders the step may read and write (the workspace cache); read-only for a read-only workspace. */
   shared?: string[];
   /** Folders the server writes and the step only reads (the Java stand-in). */
@@ -176,6 +178,7 @@ export function sandboxProfile(paths: SandboxPaths, real: Real = realpathSync): 
   const hooks = deepReal(paths.hooks, real);
   const learnings = namedReal(paths.learnings, real);
   const lockDir = namedReal(paths.lockDir, real);
+  const mirror = paths.mirrorDir ? namedReal(paths.mirrorDir, real) : undefined;
   const temp = paths.temp ? deepReal(paths.temp, real) : undefined;
   const ghDir = paths.ghDir ? deepReal(paths.ghDir, real) : undefined;
 
@@ -207,7 +210,7 @@ export function sandboxProfile(paths: SandboxPaths, real: Real = realpathSync): 
   const slotOwn = paths.slots && slotRoot ? join(slotRoot, "workspaces", paths.slots.workspace) : undefined;
   const slotFiles = slotRoot ? ["cap", "workers", "pause"].map((f) => join(slotRoot, f)) : [];
   const slotLink = paths.slots?.link ? namedReal(paths.slots.link, real) : undefined;
-  const subpathReads = [runDir, tools, hooks, lockDir, ...(ghDir ? [ghDir] : []), ...(compiledDir ? [compiledDir] : []), ...compiledDeps, ...shared, ...readOnly];
+  const subpathReads = [runDir, tools, hooks, lockDir, ...(mirror ? [mirror] : []),...(ghDir ? [ghDir] : []), ...(compiledDir ? [compiledDir] : []), ...compiledDeps, ...shared, ...readOnly];
   const literalReads = [learnings, join(data, "known_hosts"), ...compiledFiles, ...new Set([agent ? namedReal(agent, real) : undefined, agentReal].filter((p): p is string => Boolean(p)))];
 
   // A process needs the metadata of each folder above an allowed path that lies under a denied folder.
@@ -238,8 +241,10 @@ export function sandboxProfile(paths: SandboxPaths, real: Real = realpathSync): 
   }
   // writes
   out.push("(deny file-write*)");
-  const writable = paths.workspaceReadOnly ? [join(runDir, "home"), runTmp, ...(paths.requestsDir ? [paths.requestsDir] : []), ...(paths.pushLogDir ? [namedReal(paths.pushLogDir, real)] : [])] : [runDir, runTmp, lockDir, ...(ghDir ? [ghDir] : [])];
+  const writable = paths.workspaceReadOnly ? [join(runDir, "home"), runTmp, ...(paths.requestsDir ? [paths.requestsDir] : []), ...(paths.pushLogDir ? [namedReal(paths.pushLogDir, real)] : [])] : [runDir, runTmp, lockDir, ...(mirror ? [mirror] : []), ...(ghDir ? [ghDir] : [])];
   for (const p of [...writable, ...(paths.workspaceReadOnly ? [] : shared)]) out.push(`(allow file-write* (subpath ${quote(p)}))`);
+  // the mirror folder itself stays; the step writes only inside it
+  if (mirror && !paths.workspaceReadOnly) out.push(`(deny file-write* (literal ${quote(mirror)}))`);
   // the test slots (#785): after the write deny, so they also hold for a read-only workspace
   if (slotRoot && slotOwn) {
     out.push(`(allow file-read* file-write* (subpath ${quote(slotOwn)}))`);
@@ -295,7 +300,7 @@ function onPath(name: string, path = process.env.PATH ?? ""): string | undefined
 }
 
 /** The profile paths of one step of a run (see the notes in `sandboxProfile`). */
-export function stepSandboxPaths(o: { runDir: string; learnings: string; ghDir?: string; claudeBin?: string; codexBin?: string; userRead?: string[]; agentBin?: string; workspaceReadOnly?: boolean; requestsDir?: string; pushLogDir?: string; runsDir?: string; lockDir?: string; network?: SandboxPaths["network"]; shared?: string[]; readOnly?: string[]; slots?: SandboxPaths["slots"] }): SandboxPaths {
+export function stepSandboxPaths(o: { runDir: string; learnings: string; ghDir?: string; claudeBin?: string; codexBin?: string; userRead?: string[]; agentBin?: string; workspaceReadOnly?: boolean; requestsDir?: string; pushLogDir?: string; runsDir?: string; lockDir?: string; mirrorDir?: string; network?: SandboxPaths["network"]; shared?: string[]; readOnly?: string[]; slots?: SandboxPaths["slots"] }): SandboxPaths {
   const data = process.env.FACTORY_HOME ?? factoryHome();
   const programs = [process.execPath, onPath("git"), o.claudeBin ? (isAbsolute(o.claudeBin) ? o.claudeBin : onPath(o.claudeBin)) : onPath("claude"), o.codexBin ? (isAbsolute(o.codexBin) ? o.codexBin : onPath(o.codexBin)) : onPath("codex")];
   const limit = evaluationLimits();
@@ -317,6 +322,7 @@ export function stepSandboxPaths(o: { runDir: string; learnings: string; ghDir?:
     ...(o.agentBin ? { agentProgram: isAbsolute(o.agentBin) ? o.agentBin : onPath(o.agentBin) } : {}),
     ...(o.workspaceReadOnly ? { workspaceReadOnly: true } : {}),
     ...(o.requestsDir ? { requestsDir: o.requestsDir } : {}),
+    ...(o.mirrorDir ? { mirrorDir: o.mirrorDir } : {}),
     ...(o.pushLogDir ? { pushLogDir: o.pushLogDir } : {}),
     ...(o.network ? { network: o.network } : {}),
     ...(o.shared ? { shared: o.shared } : {}),
