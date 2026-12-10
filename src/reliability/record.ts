@@ -27,6 +27,21 @@ function writeJson(file: string, data: unknown): void {
   }
 }
 
+/**
+ * Notes beside a record that history of it was lost (`<file>.lost`), before the damaged data is replaced: the new file reads
+ * as sound, but a quiet system must not be judged from it (#1274). The time of the marker file is the time of the loss.
+ */
+export const markLost = (file: string): void => writeFileSync(`${file}.lost`, "", { mode: 0o600 });
+
+/** What a record file holds, and whether something of it could not be used. A file that does not exist is no damage. */
+function parseFile(file: string): { json?: unknown; damaged: boolean } {
+  try {
+    return { json: JSON.parse(readFileSync(file, "utf8")) as unknown, damaged: false };
+  } catch (e) {
+    return { damaged: (e as NodeJS.ErrnoException).code !== "ENOENT" };
+  }
+}
+
 // ---- minutes the server was up
 
 /** One bit per minute of a UTC day, as base64 (180 bytes). `first`: the first minute ever recorded (ms), so a new install is not counted as down. */
@@ -34,16 +49,19 @@ export interface UpRecord { version: 1; first?: number; days: Record<string, str
 
 const dayKey = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
-function readUp(file: string): UpRecord {
-  try {
-    const j: unknown = JSON.parse(readFileSync(file, "utf8"));
-    if (!isObject(j) || j.version !== 1 || !isObject(j.days)) return { version: 1, days: {} };
-    const days = Object.fromEntries(Object.entries(j.days).filter(([k, v]) => /^\d{4}-\d{2}-\d{2}$/.test(k) && typeof v === "string" && v.length <= 400)) as Record<string, string>;
-    const first = typeof j.first === "number" && Number.isFinite(j.first) ? j.first : undefined;
-    return { version: 1, ...(first !== undefined ? { first } : {}), days };
-  } catch {
-    return { version: 1, days: {} };
-  }
+const isDayEntry = ([k, v]: [string, unknown]) => /^\d{4}-\d{2}-\d{2}$/.test(k) && typeof v === "string" && v.length <= 400;
+
+function parseUp(file: string): { record: UpRecord; damaged: boolean } {
+  const { json: j, damaged } = parseFile(file);
+  if (j === undefined || !isObject(j) || j.version !== 1 || !isObject(j.days)) return { record: { version: 1, days: {} }, damaged: damaged || j !== undefined };
+  const all = Object.entries(j.days);
+  const kept = all.filter(isDayEntry);
+  const first = typeof j.first === "number" && Number.isFinite(j.first) ? j.first : undefined;
+  return {
+    record: { version: 1, ...(first !== undefined ? { first } : {}), days: Object.fromEntries(kept) as Record<string, string> },
+    // without `first`, no minute counts: recorded days would look like a server that was never down
+    damaged: kept.length < all.length || (first === undefined && (j.first !== undefined || all.length > 0)),
+  };
 }
 
 /** Whether the minute starting at `minuteMs` is marked in `rec`. */
@@ -76,7 +94,11 @@ export class UpRecorder {
   constructor(private file: string) {}
   mark(now: Date): void {
     try {
-      this.rec ??= readUp(this.file);
+      if (!this.rec) {
+        const read = parseUp(this.file);
+        if (read.damaged) markLost(this.file); // before the first write replaces it; if this fails, nothing is written
+        this.rec = read.record;
+      }
       if (markUp(this.rec, now)) writeJson(this.file, this.rec);
     } catch {
       // a record that cannot be written must not stop the heartbeat
@@ -84,8 +106,11 @@ export class UpRecorder {
   }
 }
 
+/** True when a record file exists but something of it cannot be used: the readers leave that out, which looks like a quiet system. */
+export const recordDamaged = (file: string, field: "releases" | "days"): boolean => (field === "releases" ? parseReleases(file) : parseUp(file)).damaged;
+
 export const upFile = (dir: string): string => join(dir, UP_FILE);
-export const readUpFile = (dir: string): UpRecord => readUp(upFile(dir));
+export const readUpFile = (dir: string): UpRecord => parseUp(upFile(dir)).record;
 
 /** Complete minutes in [from, to) that were up and that count: minutes before the first record are not counted. */
 export function upMinutes(rec: UpRecord, from: Date, to: Date): { up: number; total: number } {
@@ -107,19 +132,17 @@ export function upMinutes(rec: UpRecord, from: Date, to: Date): { up: number; to
 export interface ReleaseRecord { commit: string; seenAt: string; installedAt?: string }
 export interface ReleasesFile { version: 1; releases: ReleaseRecord[] }
 
-export function readReleases(file: string): ReleasesFile {
-  try {
-    const j: unknown = JSON.parse(readFileSync(file, "utf8"));
-    if (!isObject(j) || j.version !== 1 || !Array.isArray(j.releases)) return { version: 1, releases: [] };
-    const releases = j.releases.flatMap((r): ReleaseRecord[] => {
-      if (!isObject(r) || typeof r.commit !== "string" || !/^[0-9a-f]{40}$/.test(r.commit) || !isTime(r.seenAt)) return [];
-      return [{ commit: r.commit, seenAt: r.seenAt, ...(isTime(r.installedAt) ? { installedAt: r.installedAt } : {}) }];
-    });
-    return { version: 1, releases };
-  } catch {
-    return { version: 1, releases: [] };
-  }
+function parseReleases(file: string): { record: ReleasesFile; damaged: boolean } {
+  const { json: j, damaged } = parseFile(file);
+  if (j === undefined || !isObject(j) || j.version !== 1 || !Array.isArray(j.releases)) return { record: { version: 1, releases: [] }, damaged: damaged || j !== undefined };
+  const releases = j.releases.flatMap((r): ReleaseRecord[] => {
+    if (!isObject(r) || typeof r.commit !== "string" || !/^[0-9a-f]{40}$/.test(r.commit) || !isTime(r.seenAt)) return [];
+    return [{ commit: r.commit, seenAt: r.seenAt, ...(isTime(r.installedAt) ? { installedAt: r.installedAt } : {}) }];
+  });
+  return { record: { version: 1, releases }, damaged: releases.length < j.releases.length };
 }
+
+export const readReleases = (file: string): ReleasesFile => parseReleases(file).record;
 
 export const releasesFile = (dir: string): string => join(dir, RELEASES_FILE);
 
@@ -157,8 +180,10 @@ export function noteRelease(file: ReleasesFile, n: ReleaseNote): boolean {
 /** Reads, notes and writes the releases file. Never throws. */
 export function recordRelease(file: string, n: ReleaseNote): void {
   try {
-    const f = readReleases(file);
-    if (noteRelease(f, n)) writeJson(file, f);
+    const { record, damaged } = parseReleases(file);
+    if (!noteRelease(record, n)) return;
+    if (damaged) markLost(file); // before the write replaces it; if this fails, nothing is written
+    writeJson(file, record);
   } catch {
     // the update must not stop for a record
   }

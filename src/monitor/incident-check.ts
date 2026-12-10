@@ -1,12 +1,12 @@
 // The incident check of the monitor: reads the sources, records what incidents.ts detects. Also `scf incidents list`.
 import { validGithubName } from "../auth/repo-url.js";
-import { ciReds, ciWatchFile, countedRuns, readCi, type CiRed, type CiRun } from "../ci-watch.js";
+import { ciReds, ciUnsure, ciWatchFile, countedRuns, readCi, type CiRed, type CiRun } from "../ci-watch.js";
 import { redactText } from "../credentials/redact.js";
 import type { RunBrief, RunSummary } from "../engine/state.js";
 import { safeSentence } from "../failure.js";
 import { gh } from "../github.js";
 import { inOrder } from "../queue/release-trigger.js";
-import { liveReds, redBranchOf, redFile, type LiveRed } from "../red-base.js";
+import { liveReds, redBranchOf, redFile, redUnsure, type LiveRed } from "../red-base.js";
 import type { UpdateState } from "../self-update-state.js";
 import type { CleanDeps, Names } from "./clean.js";
 import { failure } from "./detectors.js";
@@ -49,6 +49,8 @@ export interface IncidentSources {
   baseReds?: () => LiveRed[] | undefined;
   ciReds?: () => CiRed[] | undefined;
   developBranch?: (repo: string) => string | undefined;
+  /** Is the red state of this branch too old or unusable to say it is green? */
+  redUnsure?: (source: "base" | "ci", repo: string, branch: string, now: Date) => boolean;
   releaseRepo?: () => string | undefined;
   /** For tests. */
   reader?: ReleaseReader;
@@ -77,7 +79,7 @@ export interface IncidentSources {
  * The red-branch sources of the monitor, read from the files next to `runsDir`; only repositories in `watched()` (lower case).
  * The watchers and the chain tests use this one function. A file that cannot be read throws: the source is "not known".
  */
-export function redBranchSources(runsDir: string, watched: () => ReadonlySet<string>): Pick<IncidentSources, "baseReds" | "ciReds" | "developBranch"> {
+export function redBranchSources(runsDir: string, watched: () => ReadonlySet<string>): Pick<IncidentSources, "baseReds" | "ciReds" | "developBranch" | "redUnsure"> {
   const keep = <T extends { repo: string }>(list: T[]): T[] => {
     const names = watched();
     return list.filter((r) => names.has(r.repo.toLowerCase()));
@@ -85,6 +87,15 @@ export function redBranchSources(runsDir: string, watched: () => ReadonlySet<str
   return {
     baseReds: () => keep(liveReds(redFile(runsDir))),
     ciReds: () => keep(ciReds(ciWatchFile(runsDir))),
+    // A repository that is not watched any more is never unsure: its old findings end.
+    redUnsure: (source, repo, branch, now) => {
+      if (!watched().has(repo.toLowerCase())) return false;
+      try {
+        return source === "ci" ? ciUnsure(ciWatchFile(runsDir), repo, now) : redUnsure(redFile(runsDir), repo, branch);
+      } catch {
+        return true;
+      }
+    },
     developBranch: (repo) => readCi(ciWatchFile(runsDir), repo)?.develop ?? redBranchOf(redFile(runsDir), repo),
   };
 }

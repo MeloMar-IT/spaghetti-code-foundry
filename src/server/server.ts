@@ -520,7 +520,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     // Read on every monitor check; files only. It must never throw into the monitor, not even before ctx exists.
     needsYou: () => { try { return listedIssues(turnFor(ctx).all); } catch { return undefined; } },
     disk: freeSpace ? diskWatch({ dataDir, runsDir: opts.runsDir, freeSpace }) : undefined,
-    reliabilityBudget: (repo) => (budgetFor ??= budgetService(ctx))(repo),
+        reliabilityBudget: (repo, signal) => (budgetFor ??= budgetService(ctx))(repo, signal),
     onIncidents: (fresh) => void sendAlerts(ctx, alertsOfIncidents(fresh)),
     startedAt: new Date(), beforeSync: refreshStored, held: () => holding || importWaits() || !!ctx.exportHold?.active(),
     stopped: () => retired() || isOtherInstallPaused(process.env.FACTORY_HOME ?? factoryHome()),

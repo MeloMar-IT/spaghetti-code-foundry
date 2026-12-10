@@ -33,6 +33,50 @@ export function spentTargets(results: readonly TargetResult[]): SpentTarget[] {
   return out;
 }
 
+/** The share of the 7-day error budget that, once used, is reported before it is spent (#1274). */
+export const LOW_SHARE = 0.75;
+
+/** A target that used at least `LOW_SHARE` of its 7-day budget, or all of it (#1274). */
+export interface LowTarget {
+  id: TargetId;
+  label: string;
+  counts: TargetResult["counts"];
+  used: number;
+  allowed: number;
+  left: number;
+  /** Nothing is left: the budget is spent. */
+  spent: boolean;
+}
+
+/** The targets with something bad in the last 7 days that used at least `share` of their budget (all of it counts too). */
+export function lowTargets(results: readonly TargetResult[], share: number = LOW_SHARE): LowTarget[] {
+  const out: LowTarget[] = [];
+  for (const t of results) {
+    const w = t.windows.find((x) => x.days === BUDGET_DAYS);
+    if (!w || !w.counted || w.bad <= 0) continue;
+    const spent = w.budget.left <= 0;
+    if (!spent && w.budget.used < share * w.budget.allowed) continue;
+    out.push({ id: t.id, label: t.label, counts: t.counts, used: w.budget.used, allowed: w.budget.allowed, left: w.budget.left, spent });
+  }
+  return out;
+}
+
+/** Waits for `p`, but rejects as soon as `signal` is aborted, so a request that never answers does not hold its caller (#1274). */
+export function untilAborted<T>(p: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return p;
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason instanceof Error ? signal.reason : new Error("aborted"));
+    if (signal.aborted) { abort(); return; }
+    signal.addEventListener("abort", abort, { once: true });
+    p.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
+/** The share of the budget used, in whole percent (100 when nothing is allowed). */
+export function usedPercent(t: Pick<LowTarget, "used" | "allowed">): number {
+  return t.allowed > 0 ? Math.round((t.used / t.allowed) * 100) : 100;
+}
+
 const same = (a: string | undefined, b: string) => (a ?? "").toLowerCase() === b.toLowerCase();
 
 /**
@@ -58,12 +102,17 @@ export function spentFor(input: ReliabilityInput, settings: ReliabilitySettings,
   return spentTargets(computeReliability(inputForRepo(input, repo, selfRepo), settings));
 }
 
-const countWord = (t: SpentTarget) => ({ stories: "stories", releases: "releases", minutes: "minutes", faults: "faults" })[t.counts];
+const countWord = (t: Pick<SpentTarget, "counts">) => ({ stories: "stories", releases: "releases", minutes: "minutes", faults: "faults" })[t.counts];
 const num = (n: number) => String(Math.round(n * 10) / 10);
 
 /** One target in words: "Stories done without help: 4 bad stories, 1.5 allowed, 2.5 over". */
 export function spentText(t: SpentTarget): string {
   return `${t.label}: ${num(t.used)} bad ${countWord(t)} in 7 days, ${num(t.allowed)} allowed, ${num(t.over)} over`;
+}
+
+/** One low target in words: "Stories done without help: 4 bad stories in 7 days, 5 allowed, 80% used". */
+export function lowText(t: LowTarget): string {
+  return `${t.label}: ${num(t.used)} bad ${countWord(t)} in 7 days, ${num(t.allowed)} allowed, ${usedPercent(t)}% used`;
 }
 
 /** The notice for the owner: which target, by how much, and what is built first now. */
@@ -114,6 +163,12 @@ export interface RepoBudget {
   override?: { until: string; by: string; at: string };
   /** The notice text, when there are spent targets. */
   notice?: string;
+  /** Targets that used at least LOW_SHARE of their 7-day budget, or all of it (#1274). */
+  low?: LowTarget[];
+  /** Targets whose records could not be read in full: that such a target is not in `low` says nothing (#1274). */
+  unknown?: TargetId[];
+  /** When the records were read (ISO); a later answer is newer (#1274). */
+  readAt?: string;
 }
 
 export function budgetOf(repo: string, targets: SpentTarget[], override: RepoBudget["override"], now: Date): RepoBudget {

@@ -115,6 +115,15 @@ describe("checkFixes: the verdict", () => {
     const again = checkFixes(r.findings, { ...base, now: at(41), worked: HOUR });
     expect(again.findings[0]).toBe(r.findings[0]);
   });
+  it("counts no time without the problem for a finding that could not be judged (its source was not readable)", () => {
+    const f = unseen({ report: watched({ workedMs: 23 * HOUR }) });
+    const r = checkFixes([f], { ...base, now: at(40), worked: HOUR, unknown: new Set([f.fingerprint]) });
+    expect(r.findings[0]).toBe(f);
+    expect(r.events).toEqual([]);
+    // Another finding in the same check is judged as usual.
+    const other = unseen({ fingerprint: "restart-loop|b", report: watched({ workedMs: 23 * HOUR }) });
+    expect(checkFixes([f, other], { ...base, now: at(40), worked: HOUR, unknown: new Set([f.fingerprint]) }).events).toMatchObject([{ event: "fixed", finding: { fingerprint: "restart-loop|b" } }]);
+  });
   it("owes no comment when the close is fix_wait_days or more before the clock", () => {
     const f = unseen({ report: watched({ closedAt: iso(-200), clockAt: iso(3), workedMs: 23 * HOUR }) });
     const r = checkFixes([f], { ...base, now: at(40), worked: HOUR });

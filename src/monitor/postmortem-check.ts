@@ -14,6 +14,7 @@ import { failure, ownerRepo } from "./detectors.js";
 import type { Finding } from "./findings.js";
 import type { IncidentSources } from "./incident-check.js";
 import { fileGaps } from "./gap-stories.js";
+import { markLost } from "../reliability/record.js";
 import { incidentsFile, readIncidents, saveIncidents, type Incident, type PostmortemRef } from "./incidents.js";
 import {
   buildPostmortem, isPostmortemFileName, POSTMORTEM_LABEL, postmortemDue, postmortemFileName, postmortemHash,
@@ -297,6 +298,7 @@ export async function checkPostmortems(o: PostmortemCheck): Promise<void> {
     await inOrder(`incidents:${file}`, async () => {
       const read = readIncidents(file);
       if (read.broken) return;
+      if (read.partial) markLost(file); // the records left out are lost at the next save
       const c: Context = { ...o, names, dir: o.sources.postmortemsDir ?? postmortemsDir(), save: () => saveIncidents(read.file, file) };
       await write(c, read.file.incidents);
       await publish(c, read.file.incidents);

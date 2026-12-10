@@ -6,7 +6,7 @@ import { Readable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import type { RunSummary } from "../src/engine/state.js";
 import { auditPath } from "../src/auth/audit.js";
-import { backText, budgetOf, holdsFeature, inputForRepo, isReliabilityWork, noticeText, reliabilityEpics, spentFor, spentTargets } from "../src/reliability/budget.js";
+import { backText, budgetOf, holdsFeature, inputForRepo, isReliabilityWork, lowText, lowTargets, noticeText, usedPercent, reliabilityEpics, spentFor, spentTargets } from "../src/reliability/budget.js";
 import { backLines, readBudgetFile, setOverride, settleBudget } from "../src/reliability/budget-record.js";
 import { DEFAULT_SETTINGS, computeReliability, type ReliabilityInput } from "../src/reliability/targets.js";
 import { reliabilityRoutes } from "../src/server/api-reliability.js";
@@ -43,6 +43,29 @@ describe("when a target has used its budget", () => {
 
   it("looks at 7 days, not 30: bad time of 10 days ago does not spend it", () => {
     expect(spent(withRed(red("o/a", 10 * DAY + 5 * HOUR, 10 * DAY)))).toEqual([]);
+  });
+});
+
+describe("when a target has used most of its budget", () => {
+  const lows = (input: ReliabilityInput, share?: number) => lowTargets(computeReliability(input, DEFAULT_SETTINGS), share);
+
+  it("reports a target at 79% used, in words", () => {
+    const found = lows(withRed(red("o/a", 140 * 60_000))); // 80 bad minutes of 100.8
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ id: "branches_green", used: 80, allowed: 100.8, spent: false });
+    expect(usedPercent(found[0]!)).toBe(79);
+    expect(lowText(found[0]!)).toBe("develop and main not red: 80 bad minutes in 7 days, 100.8 allowed, 79% used");
+  });
+
+  it("reports a target that is over budget as spent", () => {
+    expect(lows(withRed(red("o/a", 5 * HOUR)))[0]).toMatchObject({ used: 240, spent: true });
+  });
+
+  it("reports nothing at 60% used, with nothing counted, for bad time older than 7 days, or below a custom share", () => {
+    expect(lows(withRed(red("o/a", 2 * HOUR)))).toEqual([]);
+    expect(lows(empty())).toEqual([]);
+    expect(lows(withRed(red("o/a", 10 * DAY + 5 * HOUR, 10 * DAY)))).toEqual([]);
+    expect(lows(withRed(red("o/a", 140 * 60_000)), 0.9)).toEqual([]);
   });
 });
 
