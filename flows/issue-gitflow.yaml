@@ -312,6 +312,7 @@ var_info:
 steps:
   - id: pull_ticket
     type: shell
+    on_failure: fail
     repo_access: true
     description: Read the GitHub issue as plain text
     run: |
@@ -323,6 +324,7 @@ steps:
       node "$FACTORY_TOOLS/story" text
     max_visits: 5
   - id: feature_branch
+    on_failure: fail
     type: shell
     repo_access: true
     description: Clone, make sure develop exists, and start (or continue) this issue's feature branch from develop
@@ -561,6 +563,7 @@ steps:
     jump_only: true
     on_success: hotfix_branch
   - id: hotfix_branch
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -949,6 +952,7 @@ steps:
         goto: send_back
     on_success: stop
   - id: send_back
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -1131,6 +1135,7 @@ steps:
     on_success: create_split
     on_failure: pull_ticket
   - id: create_split
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -1282,6 +1287,7 @@ steps:
     on_failure: risk_gate
     max_visits: 5
   - id: risk_gate
+    on_failure: fail
     type: shell
     repo_access: true
     description: Post the plan with its risk score; above the threshold (or with the review label) a human approves first
@@ -2287,6 +2293,7 @@ steps:
       - read_only
   - id: risky_check
     type: shell
+    on_failure: fail
     timeout_sec: 7500
     max_visits: 6
     description: "Risky areas: runs the chain tests of the areas the story touches and keeps proof (RISKY: none, ok or missing); no verdict fails the run"
@@ -2663,6 +2670,7 @@ steps:
       - project_scripts
       - read_only
   - id: risky_approve
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -2925,6 +2933,7 @@ steps:
       - project_scripts
       - read_only
   - id: commit
+    on_failure: fail
     type: shell
     repo_access: true
     run: |-
@@ -2942,6 +2951,7 @@ steps:
       - if: "^RISKY_RECHECK:"
         goto: risky_check
   - id: push_feature
+    on_failure: fail
     type: shell
     repo_access: true
     run: |-
@@ -3061,6 +3071,7 @@ steps:
       exit 0
     on_success: merge_develop
   - id: merge_develop
+    on_failure: fail
     type: shell
     repo_access: true
     max_visits: 10
@@ -3157,6 +3168,7 @@ steps:
     on_failure: resolve_conflicts
   - id: check_merge
     type: shell
+    on_failure: fail
     jump_only: true
     max_visits: 3
     description: "The conflict agent ended without a result: check the work tree itself (no unmerged paths, no conflict markers, the merge committed)"
@@ -3408,6 +3420,7 @@ steps:
     on_failure: red_develop
     jump_only: true
   - id: red_develop
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -3506,6 +3519,7 @@ steps:
       - project_scripts
       - read_only
   - id: commit_develop_fix
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -3523,6 +3537,7 @@ steps:
       git push -q origin "$f" && echo "pushed $f" || { echo "the fix is committed on $f but could not be pushed (see above)"; exit 1; }
     on_success: merge_develop
   - id: risky_gate_develop
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -3554,6 +3569,7 @@ steps:
         goto: risky_check
     on_success: push_develop
   - id: push_develop
+    on_failure: fail
     type: shell
     repo_access: true
     description: Push develop; if it moved meanwhile, merge again (after 3 moves, wait for a quiet moment first)
@@ -3646,6 +3662,7 @@ steps:
     run: "\"$FACTORY_TOOLS/area-lock\" release \"$FACTORY_RUN_ID\" @develop >/dev/null 2>&1; printf '%s\\n' \"$FACTORY_OUT_PUSH_DEVELOP\" | grep \"^PAUSED:\" | tail -1"
     on_success: stop
   - id: wait_quiet_develop
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -3688,6 +3705,7 @@ steps:
       exit 1
     on_success: merge_develop
   - id: merge_main
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -3748,6 +3766,7 @@ steps:
     on_success: push_main
     on_failure: red_main
   - id: red_main
+    on_failure: fail
     type: shell
     jump_only: true
     run: |-
@@ -3755,6 +3774,7 @@ steps:
       echo "The tests fail on $FACTORY_VAR_MAIN_BRANCH with the fix merged in. Nothing was pushed to $FACTORY_VAR_MAIN_BRANCH."
       echo "The hotfix branch is kept. Fix the problem on it, or remove the hotfix label and build this issue as a feature."; exit 1
   - id: push_main
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -3785,6 +3805,7 @@ steps:
         goto: merge_main
     on_success: merge_back
   - id: merge_back
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -3874,6 +3895,7 @@ steps:
     on_failure: resolve_back
   - id: check_merge_back
     type: shell
+    on_failure: fail
     jump_only: true
     max_visits: 3
     description: "Hotfix: the conflict agent ended without a result: check the work tree itself (no unmerged paths, no conflict markers, the merge committed)"
@@ -4132,6 +4154,7 @@ steps:
       if git diff --cached --quiet; then echo "the fix changed nothing — testing again"; else git commit -q -m "Fix #$FACTORY_VAR_ISSUE after merging main into develop" && git log --oneline -1; fi
     on_success: test_back
   - id: risky_gate_back
+    on_failure: fail
     type: shell
     jump_only: true
     description: "Hotfix: before develop is pushed, a repair of the merge of main goes back to the chain tests and the reliability review"
@@ -4240,6 +4263,7 @@ steps:
         goto: hotfix_done
     on_success: hotfix_done
   - id: push_back
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -4268,6 +4292,7 @@ steps:
         goto: hotfix_done
     on_success: hotfix_done
   - id: hotfix_done
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -4413,6 +4438,7 @@ steps:
       exit 0
     on_success: end
   - id: baseline_failed
+    on_failure: fail
     type: shell
     jump_only: true
     description: "Stop: the tests fail before any change, and not only the tests the issue names to fix"

@@ -80,6 +80,7 @@ vars:
 steps:
   - id: pull_ticket
     type: shell
+    on_failure: fail
     repo_access: true
     description: Read the GitHub issue as plain text
     run: |
@@ -467,6 +468,7 @@ steps:
         goto: send_back
     on_success: stop
   - id: send_back
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -646,6 +648,7 @@ steps:
     on_success: create_split
     on_failure: pull_ticket
   - id: create_split
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -664,6 +667,7 @@ steps:
       printf '%s\n' "${FACTORY_OUT_SPLIT_REWRITE:-${FACTORY_OUT_FORCE_SPLIT:-${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}}}" | sed '/^SKILL_REQUEST:/d' | node "$FACTORY_TOOLS/refused-lines" mark | "$FACTORY_TOOLS/create-split"
     on_success: end
   - id: risk_gate
+    on_failure: fail
     type: shell
     repo_access: true
     description: Post the plan with its risk score; above the threshold (or with the review label) a human approves first
@@ -1502,6 +1506,7 @@ steps:
     on_success: run_tests_2
   - id: risky_check
     type: shell
+    on_failure: fail
     timeout_sec: 7500
     max_visits: 6
     description: "Risky areas: runs the chain tests of the areas the story touches and keeps proof (RISKY: none, ok or missing); no verdict fails the run"
@@ -1836,6 +1841,7 @@ steps:
       Never remove an area, a path or a chain test from `risky_paths` in `.claude-factory/config.yaml`, and never delete, disable, skip, rename or weaken a chain test. The risky check also reads the config at the story's base, so removing one never makes it pass.
     on_success: run_tests_3
   - id: risky_approve
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -2065,6 +2071,7 @@ steps:
       {{steps.fixed_tests.output}}
     on_success: final_guard
   - id: commit
+    on_failure: fail
     type: shell
     repo_access: true
     run: |-
@@ -2114,6 +2121,7 @@ steps:
         | node "$FACTORY_TOOLS/story" comment
     on_success: end
   - id: baseline_failed
+    on_failure: fail
     type: shell
     jump_only: true
     description: "Stop: the tests fail before any change, and not only the tests the issue names to fix"

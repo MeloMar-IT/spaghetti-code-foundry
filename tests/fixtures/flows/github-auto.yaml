@@ -24,6 +24,7 @@ vars:
 steps:
   - id: check_repo
     type: shell
+    on_failure: fail
     repo_access: true
     description: Verify the repo exists and show your permission
     run: |
@@ -38,6 +39,7 @@ steps:
         --jq '"repo: \(.nameWithOwner)\ndefault branch: \(.defaultBranchRef.name)\nyour permission: \(.viewerPermission)"'
   - id: pull_ticket
     type: shell
+    on_failure: fail
     repo_access: true
     description: Read the GitHub issue as plain text
     run: |
@@ -96,6 +98,7 @@ steps:
         goto: implement
   - id: split_ticket
     type: shell
+    on_failure: fail
     repo_access: true
     jump_only: true
     description: Create one GitHub issue per SUBTASK line and link them from the ticket
@@ -149,6 +152,7 @@ steps:
     on_failure: ask_for_info
   - id: ask_for_info
     type: shell
+    on_failure: fail
     repo_access: true
     jump_only: true
     description: Post Claude's questions on the ticket, then stop the run
@@ -315,6 +319,7 @@ steps:
     on_success: run_tests
   - id: commit
     type: shell
+    on_failure: fail
     run: |
       git add -A
       if git diff --cached --quiet; then echo "nothing to commit"; exit 1; fi
@@ -384,6 +389,7 @@ steps:
     on_success: push_ci_fix
   - id: push_ci_fix
     type: shell
+    on_failure: fail
     repo_access: true
     jump_only: true
     run: |

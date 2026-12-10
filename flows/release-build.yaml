@@ -25,6 +25,7 @@ var_info:
     kind: text
 steps:
   - id: lock
+    on_failure: fail
     type: shell
     description: Wait until no other release-build run of this repository is working
     timeout_sec: 90000
