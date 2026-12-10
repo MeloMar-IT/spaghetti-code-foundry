@@ -498,7 +498,7 @@ const TEST_RULES = [
 
 // ── Label-driven pipeline: issue-plan → issue-code-daily → daily-pr ──
 // Watchers move issues through labels (e.g. Factory_ready → Factory_planned → Factory_code → Factory_done).
-// Clone with plain git from $FACTORY_REPO_URL when the engine sets it (nothing does yet), else with gh as before.
+// Clone with plain git from $FACTORY_REPO_URL when the engine sets it (a step with a stored token, App or key does), else with gh as before.
 // A local project ($FACTORY_LOCAL_REPO_DIR is set by the engine only for a known local name) is cloned from its folder, never with gh.
 // Every call that clones or fetches over the network goes through tools/git-retry: a cut connection is tried again
 // (5 s, 15 s, 45 s), anything else fails at once. After the last try a failed fetch fails the step: it never passes for success.
@@ -506,6 +506,10 @@ const RETRY = '"$FACTORY_TOOLS/git-retry" ';
 const FETCH_ORIGIN = RETRY + 'git fetch -q origin';
 const FETCH_OR_FAIL = FETCH_ORIGIN + ' || { echo "could not fetch origin"; exit 1; }';
 const CLONE_ELSE = 'elif [ -n "$FACTORY_LOCAL_REPO_DIR" ]; then git clone -q -- "$FACTORY_LOCAL_REPO_DIR" .; elif [ -n "$FACTORY_REPO_URL" ]; then ' + RETRY + 'git clone -q -- "$FACTORY_REPO_URL" .; else ' + RETRY + 'gh repo clone "$FACTORY_VAR_GITHUB_REPO" . -- -q; fi';
+// feature_branch (#1325) clones from the local mirror of tools/repo-mirror first (FACTORY_MIRROR_ID is set by the engine for a step with a
+// stored credential): exit 0 = mir=yes (the clone is as fresh as the mirror), exit 10 = also off=yes (GitHub cannot be reached, the copy
+// may be old); anything else leaves the folder empty and clones from GitHub as before.
+const MIRROR_CLONE_ELSE = 'elif [ -n "$FACTORY_LOCAL_REPO_DIR" ]; then git clone -q -- "$FACTORY_LOCAL_REPO_DIR" .; else m=3; if [ -n "$FACTORY_MIRROR_ID" ]; then node "$FACTORY_TOOLS/repo-mirror" clone .; m=$?; fi; if [ "$m" -eq 0 ]; then mir=yes; elif [ "$m" -eq 10 ]; then mir=yes; off=yes; elif [ -n "$FACTORY_REPO_URL" ]; then ' + RETRY + 'git clone -q -- "$FACTORY_REPO_URL" .; else ' + RETRY + 'gh repo clone "$FACTORY_VAR_GITHUB_REPO" . -- -q; fi; fi';
 const clone = {
   id: "clone",
   type: "shell",
@@ -2314,16 +2318,23 @@ write("issue-plan", {
     description: "Clone, make sure develop exists, and start (or continue) this issue's feature branch from develop",
     run: [
       LOCAL_GUARD,
-      'if [ -d .git ]; then git reset -q --hard && git clean -qfd; ' + FETCH_OR_FAIL + '; ' + CLONE_ELSE,
+      'mir=no; off=no',
+      'if [ -d .git ]; then git reset -q --hard && git clean -qfd; ' + FETCH_OR_FAIL + '; ' + MIRROR_CLONE_ELSE,
+      '# After a clone from the mirror the refs of origin are as fresh as the mirror: no second download. Offline (off=yes) there is no GitHub to ask.',
+      'has_remote() { if [ "$mir" = yes ]; then git rev-parse -q --verify "refs/remotes/origin/$1" >/dev/null 2>&1; else git ls-remote --exit-code --heads origin "$1" >/dev/null 2>&1; fi; }',
+      'fetch_origin() { [ "$off" = yes ] || [ "$mir" = yes ] || git fetch -q origin; }',
+      'note_off() { if [ "$off" = yes ]; then echo "note: GitHub could not be reached, so this branch starts from a local copy that may be old; the first push needs GitHub"; fi; }',
       'dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"',
-      'if ! git ls-remote --exit-code --heads origin "$dev" >/dev/null 2>&1; then',
+      'if ! has_remote "$dev"; then',
       '  # From main — or, when switching over from the rolling pull request, from its unmerged branch.',
       '  if [ "$loc" = yes ]; then from="$main"; else from=$("$FACTORY_TOOLS/daily-branch" latest 2>/dev/null || echo NONE); [ "$from" = NONE ] && from="$main"; fi',
       '  if [ "$loc" = yes ]; then git branch -q -f "$dev" "refs/remotes/origin/$from" && node "$FACTORY_TOOLS/local-branch" update "$dev" >/dev/null && echo "created $dev from $from"',
-      '  else git push -q origin "refs/remotes/origin/$from:refs/heads/$dev" 2>/dev/null && echo "created $dev from $from"; fi',
+      '  elif [ "$off" = yes ]; then echo "GitHub cannot be reached, so $dev cannot be created now"',
+      '  elif git push -q origin "refs/remotes/origin/$from:refs/heads/$dev" 2>/dev/null; then echo "created $dev from $from"',
+      '  else git fetch -q origin 2>/dev/null; fi',
       'fi',
       '# (another run may have created it at the same moment — either way it must exist now)',
-      'git fetch -q origin && git rev-parse -q --verify "origin/$dev" >/dev/null || { echo "there is no $dev branch and it could not be created"; exit 1; }',
+      'fetch_origin && git rev-parse -q --verify "origin/$dev" >/dev/null || { echo "there is no $dev branch and it could not be created"; exit 1; }',
       '# Hotfix path: an issue with one of the hotfix labels is built on a hotfix branch from main (see hotfix_branch).',
       'rm -f "{{run.dir}}/hotfix" "{{run.dir}}/hotfix-note" "{{run.dir}}/hotfix-branch"',
       'match=""',
@@ -2347,7 +2358,7 @@ write("issue-plan", {
       '# Keep develop up to date with main (merged pull requests from elsewhere, hotfixes). Only when develop is free soon:',
       '# another run may hold it for hours while it tests a merge, and this step must not run out of time waiting.',
       '# Skipping is safe: the next run that finds develop free merges main.',
-      'if [ "$(git rev-list --count "origin/$dev..origin/$main")" -gt 0 ]; then',
+      'if [ "$off" != yes ] && [ "$(git rev-list --count "origin/$dev..origin/$main")" -gt 0 ]; then',
       '  if "$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec "${FACTORY_DEVELOP_SYNC_WAIT_SEC:-300}" >/dev/null; then',
       '    git fetch -q origin && git checkout -q -B "$dev" "origin/$dev"',
       '    publish() { if [ "$loc" = yes ]; then node "$FACTORY_TOOLS/local-branch" update "$dev" >/dev/null; else git push -q origin "$dev"; fi; }',
@@ -2364,19 +2375,20 @@ write("issue-plan", {
       'b="$FACTORY_VAR_FEATURE_PREFIX$FACTORY_VAR_ISSUE${slug:+-$slug}"',
       '# A local project keeps its feature branches in the run\'s own folder: an earlier try of this run may have left one.',
       'if [ "$loc" = yes ] && git rev-parse -q --verify "refs/heads/$b" >/dev/null; then have=yes',
-      'elif [ "$loc" != yes ] && git ls-remote --exit-code --heads origin "$b" >/dev/null 2>&1; then have=yes; else have=no; fi',
+      'elif [ "$loc" != yes ] && has_remote "$b"; then have=yes; else have=no; fi',
       'if [ "$have" = yes ]; then',
       '  if [ "$loc" = yes ]; then git checkout -q -f "$b"; else git checkout -q -B "$b" "origin/$b"; fi || { echo "cannot check out $b"; exit 1; }',
       '  # An earlier run finished this story (its "Resolve" commit is on the branch) but did not get it into $dev:',
       '  # nothing is planned or coded again, it goes straight to the merge, where conflicts are resolved.',
       '  if git log "origin/$dev..HEAD" --format=%s | grep -q "^Resolve #$FACTORY_VAR_ISSUE:"; then',
       '    echo "$b" > "{{run.dir}}/feature-branch"',
-      '    echo "BRANCH: $b (its work is finished and committed by an earlier run — going straight to the merge with $dev)"; git log --oneline -1; echo "FINISHED_BEFORE"; exit 0',
+      '    echo "BRANCH: $b (its work is finished and committed by an earlier run — going straight to the merge with $dev)"; git log --oneline -1; note_off; echo "FINISHED_BEFORE"; exit 0',
       '  fi',
       '  git merge -q --no-edit "origin/$dev" >/dev/null 2>&1 || { git merge --abort >/dev/null 2>&1; echo "could not update $b with $dev: the unfinished work on $b conflicts with $dev. Delete the branch $b on GitHub to start this story again from $dev."; exit 1; }',
       '  echo "BRANCH: $b (continuing, up to date with $dev)"',
       'else git checkout -q -B "$b" "origin/$dev" || exit 1; echo "BRANCH: $b (new, from $dev)"; fi',
       '[ "$(git branch --show-current)" = "$b" ] || { echo "not on $b"; exit 1; }',
+      'note_off',
       'git log --oneline -1',
     ].join("\n"),
     routes: [{ if: "^HOTFIX: yes", goto: "fetch_main" }, { if: "^FINISHED_BEFORE\\s*$", goto: "pretest_merge" }],

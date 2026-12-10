@@ -552,6 +552,26 @@ that, open **Flows** in the sidebar (Admin view), choose a flow and press **Test
 
 When a run finishes, its branch stays in your repository. Review it, merge it, or delete it.
 
+### A local copy of GitHub repositories for clones
+
+Runs that start together would each download the same repository from GitHub (about 63 MB of git data). So the
+`feature_branch` step of `issue-gitflow` clones from a local mirror first. The mirror is a bare copy in the data
+folder, one per repository, per run owner and per stored credential (`<data folder>/mirrors/<owner>/<name>/<id>/repo.git`).
+The tool `tools/repo-mirror` updates it with one fetch, under a lock. A run that waited for the lock and finds the
+mirror fetched since it started does not fetch again, so runs that start together fetch once. The clone then points
+`origin` at the real GitHub address, so pushes still go to GitHub. When a run is killed during a fetch, the next run
+ends the git it left behind before it uses the mirror. A lock is never taken from a run that is still alive.
+
+- **Who reads it.** Only runs whose owner and stored credential (token, GitHub App or deploy key) made the mirror
+  read it. The id is a hash of them, never the token, and a step can read and write only its own mirror folder.
+  A run never gets code its own credential could not fetch.
+- **No token in the mirror.** The mirror holds no address with a sign-in. The fetch gets the address on the command
+  line, and the credential comes only from the step's environment.
+- **GitHub unreachable.** When the mirror was filled earlier, `feature_branch` continues from that copy and prints
+  that the copy may be old. It skips the develop sync, and the first push still needs GitHub.
+- **Otherwise the old clone.** A run with no mirror yet, a local project (`local:…`), a step with no stored
+  credential, a step in a container, or a mirror that cannot be used clones from GitHub as before.
+
 ### What agent steps may run
 
 An agent step (Claude Code or Codex) may run only the commands its tools allow. A step in a code flow can also ask for
