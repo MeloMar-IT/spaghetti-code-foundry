@@ -25,6 +25,7 @@ var_info:
   chore_watcher: *a1
 steps:
   - id: clone
+    on_failure: fail
     type: shell
     repo_access: true
     description: Clone the repository into repo/ (ref, else develop_branch, else develop, else the default branch); the checks cannot push
@@ -55,6 +56,7 @@ steps:
     timeout_sec: 5400
     run: node "$FACTORY_TOOLS/contracts-nightly" check "{{run.dir}}"
   - id: file_stories
+    on_failure: fail
     type: shell
     repo_access: true
     description: File one story per fake that differs (none while one is open) and fail the run; without a difference, say why and end green

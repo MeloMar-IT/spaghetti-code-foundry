@@ -4,6 +4,7 @@ description: "Commits all changes. Message: Resolve #<issue> when an issue is se
 steps:
   - id: commit
     type: shell
+    on_failure: fail
     run: |
       git add -A
       if git diff --cached --quiet; then echo "nothing to commit"; exit 1; fi

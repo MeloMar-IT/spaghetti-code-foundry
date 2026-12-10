@@ -19,6 +19,7 @@ var_info:
     set_by_run: true
 steps:
   - id: clone
+    on_failure: fail
     type: shell
     repo_access: true
     description: Clone the repository into repo/ and check out develop (or the default branch)
@@ -112,6 +113,7 @@ steps:
         sentence "The backlog is larger than what was read." under "Could not find out" (nowhere else).
       - Short bullet points. No text before the first heading, no plan, no solution and no code (no code blocks).
   - id: check_brief
+    on_failure: fail
     type: shell
     description: Check that the brief says so when the backlog was larger than what was read; pass the brief on
     run: |-

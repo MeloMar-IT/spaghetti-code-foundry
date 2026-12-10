@@ -44,6 +44,7 @@ var_info:
     separator: comma
 steps:
   - id: clone
+    on_failure: fail
     type: shell
     repo_access: true
     description: Clone the repository into repo/ (ref, else develop_branch, else develop, else the default branch); the checks cannot push
