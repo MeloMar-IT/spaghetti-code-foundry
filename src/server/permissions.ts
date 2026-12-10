@@ -14,6 +14,7 @@ export type { DataClass };
  * and the calls marked `own` on runs the user started (any other run answers 404, like an unknown one). A call that is not in the table is answered with 404.
  * A GET call with `?as=<id>` from an admin with a running view is answered with the rules of that user (see view-as.ts); `GET /api/session` ignores it.
  * The routes /api/session, /api/setup and /api/set-password need no session and are not in the table.
+ * /api/live and /api/ready need no session either; /api/live is in the table so that the guide lists it.
  */
 export type UserAccess = "yes" | "no" | "own";
 
@@ -145,6 +146,7 @@ export const RULES: Rule[] = [
   r("GET", "runs/:id/transcript/:n", "no", "the transcript of a step"),
   r("GET", "next", "no", "what happens next, for all runs"),
   r("GET", "health", "no", "server health, with the package version (`package`)"),
+  r("GET", "live", "yes", "liveness check of a container (`scf live` calls it): needs no session, answers only `{\"ok\":true}`; a service token is refused", "none"),
   r("GET", "board", "no", "the board of all work"),
   r("GET", "search", "yes", "find runs, repositories, refinement sessions and flows by text or id (a user: their own and the flows they can start; an admin: all accounts and the board's issues)"),
   r("GET", "since", "no", "what changed since a time"),

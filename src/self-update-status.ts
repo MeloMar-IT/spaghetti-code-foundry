@@ -17,6 +17,9 @@ export type MainStatus = {
 
 type BlockedReason = Exclude<UpdateReason, "building" | "runs" | "retry_wait">;
 
+/** Why self-update is off, when it is not the setting. "container": updates come from the image (#1369). */
+export type OffReason = "container";
+
 export type UpdateStage =
   | { kind: "building"; commit: string; since: string; tests?: { done: number; total?: number } }
   /** `runs` is filled by health(). */
@@ -24,7 +27,7 @@ export type UpdateStage =
   | { kind: "retry"; commit: string; tries: number; of: number; nextAt: string }
   | { kind: "restarting"; since: string; commit?: string }
   | { kind: "blocked"; reason: BlockedReason; commit?: string; nextAt?: string; failed?: { commit: string; stage: FailStage; tries?: number; back?: string } }
-  | { kind: "off" };
+  | { kind: "off"; reason?: OffReason };
 
 /** A stage without the time the tracker adds; a known `since` may be given. */
 export type StageInput =
@@ -99,10 +102,10 @@ export class UpdateStatusTracker {
   }
 
   /** Self-update is switched off: nothing is compared. */
-  off(): void {
+  off(reason?: OffReason): void {
     this.checkedAt = undefined;
     this.compared = undefined;
-    this.current = { kind: "off" };
+    this.current = reason ? { kind: "off", reason } : { kind: "off" };
   }
 
   view(last?: UpdateState["updated"]): UpdateStatus {

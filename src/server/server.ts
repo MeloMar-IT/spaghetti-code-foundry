@@ -188,7 +188,7 @@ export interface ServerOptions {
   cleanupNow?: () => number;
   /**
    * Start read-only: load, build the run index and listen, but write nothing and start no work or timers until `begin()`.
-   * The API answers only /api/ready until then.
+   * The API answers only /api/ready and /api/live until then.
    */
   warmUp?: boolean;
   /** The stages of a warm-up start, as they are reached. */
@@ -230,6 +230,8 @@ export interface ApiContext {
   installChanged?: () => void;
   /** Set once an export held the runs (#1098). */
   exportHold?: ExportHold;
+  /** Set for good once a container is being stopped (#1369): nothing starts again. */
+  stopping?: true;
   /** config.yaml as it was when the server started (settings that apply after a restart). */
   started?: Config;
   /** The plugins, loaded once at start; absent on a context built without startServer. */
@@ -660,9 +662,12 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     }
   }
 
-  /** While warming up: /api/ready (as authRoutes answers it) and nothing else. */
+  /**
+   * While warming up: /api/ready and /api/live (as authRoutes answers them) and nothing else. A service token is not looked
+   * at here, as that would write an audit line: these two say nothing.
+   */
   async function warmingAnswer(req: IncomingMessage, res: ServerResponse, method: string, seg: string[]) {
-    if (method === "GET" && seg.length === 1 && seg[0] === "ready" && (await authRoutes(ctx, req, res, seg, method))) return;
+    if (method === "GET" && seg.length === 1 && (seg[0] === "ready" || seg[0] === "live") && (await authRoutes(ctx, req, res, seg, method))) return;
     throw new HttpError(503, STARTING, { "retry-after": "5" });
   }
 
