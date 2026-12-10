@@ -3,7 +3,8 @@ import { join } from "node:path";
 import { z } from "zod";
 import { authLockHeld, dataHome, readJsonFile, withAuthLock, writeJsonFile } from "../auth/store.js";
 import { getUser } from "../auth/users.js";
-import { KEYCHAIN_SERVICE, KeyError, addKey, deleteKey, findKey } from "./keychain.js";
+import { KEYCHAIN_SERVICE, KeyError, addKey, deleteKey, findKey, secretBackend } from "./keychain.js";
+import { checkSecretFile } from "./secret-file.js";
 
 export { KEYCHAIN_SERVICE };
 
@@ -128,7 +129,14 @@ const newKey = () => randomBytes(32).toString("hex");
 /** The key of the file, from the Keychain. */
 function keyOf(file: CredFile): Buffer {
   const hex = findKey(file.keyId!);
-  if (!hex) throw new KeyError("missing", "the credential key is not in the Keychain (was the data folder copied from another Mac?)");
+  if (!hex) {
+    throw new KeyError(
+      "missing",
+      secretBackend() === "file"
+        ? "the credential key is not in the secret file (was the data folder copied from another computer?)"
+        : "the credential key is not in the Keychain (was the data folder copied from another Mac?)",
+    );
+  }
   return Buffer.from(hex, "hex");
 }
 
@@ -407,6 +415,28 @@ export function allSecrets(): string[] {
   if (!file.credentials.length) return [];
   const key = keyOf(file);
   return file.credentials.map((c) => open(key, c));
+}
+
+export interface SecretStoreCheck {
+  ok: boolean;
+  lines: string[];
+}
+
+/**
+ * Checks the secret store. On the Keychain: stores, reads and removes a probe item. On the encrypted file: the master key and
+ * that every item and every stored credential can be decrypted; nothing is written. Runs under the auth lock, so a key change in
+ * progress cannot look like damage. Throws KeyError (also "no-key") or StoreError.
+ */
+export function checkSecretStore(): SecretStoreCheck {
+  if (secretBackend() === "keychain") {
+    checkKeychain();
+    return { ok: true, lines: ["Keychain works: the credential key can be stored, read and removed"] };
+  }
+  return withAuthLock(() => {
+    const r = checkSecretFile();
+    if (!r.ok) return r;
+    return { ok: true, lines: [...r.lines, `stored credentials: ${allSecrets().length} can be decrypted`] };
+  });
 }
 
 /** Adds and removes a probe item to prove the Keychain works. Throws KeyError. */

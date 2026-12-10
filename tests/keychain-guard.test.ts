@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { KeyError, addItem, addKey, deleteKey, findKey, realKeychainRefusal, security } from "../src/credentials/keychain.js";
+import { KeyError, addItem, addKey, deleteKey, findKey, realKeychainRefusal, secretBackend, security } from "../src/credentials/keychain.js";
 import { refusalReport, useDefaultKeychain } from "./helpers/default-keychain.js";
 import { allowToolBin, takeToolSpawns } from "./helpers/keychain-spawns.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
@@ -105,11 +105,26 @@ describe("the real Keychain tool in a test run", () => {
     expect(takeToolSpawns()).toEqual([]);
   });
 
-  it("leaves the message for other systems as it was, with no line", () => {
+  it("leaves the message for a direct call of the tool on other systems as it was, with no line", () => {
     delete process.env.SCF_SECURITY_BIN;
     setPlatform("linux");
-    expect(caught(() => findKey(ID)).message).toContain("need the macOS Keychain");
+    expect(caught(() => security(["find-generic-password"])).message).toContain("need the macOS Keychain");
     expect(recorded()).toEqual([]);
+  });
+
+  it("chooses the encrypted file off macOS, unless a replacement tool is named", () => {
+    expect(secretBackend("linux", {})).toBe("file");
+    expect(secretBackend("win32", {})).toBe("file");
+    expect(secretBackend("linux", { SCF_SECURITY_BIN: "/tmp/fake" })).toBe("keychain");
+    expect(secretBackend("darwin", {})).toBe("keychain");
+  });
+
+  it("never starts the tool for a key lookup off macOS", () => {
+    delete process.env.SCF_SECURITY_BIN;
+    setPlatform("linux");
+    expect(findKey(ID)).toBeUndefined();
+    expect(recorded()).toEqual([]);
+    expect(takeToolSpawns()).toEqual([]);
   });
 });
 

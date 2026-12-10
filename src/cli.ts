@@ -121,8 +121,8 @@ Usage:
   scf user break-glass <e-mail> on|off           Mark the emergency local admin
   scf user block <e-mail> [--stop-work] | unblock <e-mail>   Block or unblock an account
   scf user delete <e-mail>                       Delete an account and wipe its stored credentials
-  scf credential rotate-key | check              Re-encrypt stored credentials; check the macOS Keychain
-  scf auth set-token | status | clear-token      Keep the Claude token in the macOS Keychain (set-token takes no option)
+  scf credential rotate-key | check              Re-encrypt stored credentials; check the secret store
+  scf auth set-token | status | clear-token      Keep the Claude token in the secret store (set-token takes no option)
   scf monitor off|on|status                      Stop or allow the monitor's bug stories; print the state
   scf incidents list [--json]                    List the incidents the Foundry recorded by itself
   scf metrics preview [--day YYYY-MM-DD]         Print the numbers-only shared metrics report of a day (default yesterday); nothing is sent

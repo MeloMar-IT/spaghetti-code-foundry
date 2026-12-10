@@ -629,6 +629,28 @@ A bundle (`scf data export --out`, or a scheduled backup) is a copy of the data 
 - **Two Foundries.** A retired install does no work. Status comments carry an install id, and watchers pause when another one is seen. A data folder copied by hand has the same id and is not noticed.
 - **Remaining risk.** A bundle that is not encrypted can still hold private data, such as run history. Keep it as safe as the data folder itself.
 
+## Encrypted secret file without the Keychain (#1234)
+
+Off macOS, stored credentials and tokens are kept in `secrets.json` in the data folder (see the USER_GUIDE, chapter 7). The macOS Keychain is unchanged.
+
+**Protected against.**
+- **A copy of the data folder** (a backup, a stolen disk, a copy by hand). Each item is encrypted with AES-256-GCM under a key derived from the master key. The service and account names are bound to each item, so an item cannot be moved to another name. Without the master key the values cannot be read.
+- **Plain text on disk.** No value is written unless it is encrypted. With no master key the Foundry refuses to store a credential and changes nothing.
+- **A key kept beside the data.** The master key must not be inside the data folder, also not through a symbolic link. A key file named by `SCF_CREDENTIAL_KEY_FILE` must be owned by the current user with no group or other permission bits (Windows: the operator confirms the ACL with `SCF_CREDENTIAL_KEY_ACL_CHECKED=1`).
+- **Leaks in answers, logs and steps.** Secrets are not returned by the API. The key's value is hidden by the redactor, and the key variables (`SCF_CREDENTIAL_KEY_FILE`, `SCF_CREDENTIAL_OLD_KEY_FILE`, `SCF_CREDENTIAL_KEY_ACL_CHECKED`, `CREDENTIALS_DIRECTORY`) are removed from the environment of every step. A fixed message never names the key, its file content or its path.
+- **Half-done key changes.** `rotate-key` rewraps `secrets.json` before it rotates the data key, under the auth lock; a restart in between leaves a store that still reads, and a second run finishes the change.
+
+**Not protected against.**
+- **Whoever can read the master key.** The key is only as safe as its file, the systemd credential or the Docker secret. Any process that runs as the same user, or as root, can read it, and so can the Foundry server while it runs (the key is in its memory).
+- **Compromise of the running server.** Decrypted values are in memory while the server uses them. A process that can read the server's memory gets them.
+- **Old copies.** A backup made under an old key still opens with that key. `rotate-key` does not change old copies; the old key must be kept or destroyed by the operator.
+- **Key loss.** Without the key the stored credentials are gone. Nothing recovers them.
+- **Metadata.** The service and account names, the number of items and the file sizes are not encrypted.
+- **Unchecked setup.** The Foundry does not check who owns a Docker secret or a systemd credential, nor the Windows ACL (the operator confirms it). Tests cannot change file owners, so the owner check is tested only for the files the test can create.
+- **Steps that already hold a token.** A token variable set for the server (for example `CLAUDE_CODE_OAUTH_TOKEN`) is passed to agents as before; this change does not stop that (see "Credential leakage").
+
+**Check.** `scf credential check` reads the master key, decrypts every item and every stored credential, and writes nothing. `scf credential rotate-key` is the way to change the key. See the USER_GUIDE for the commands and the messages.
+
 ## Open findings
 
 Issues are filed without the label `Factory_go`. In this build `gh` was not available, so the
