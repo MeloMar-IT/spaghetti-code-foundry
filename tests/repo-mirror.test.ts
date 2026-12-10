@@ -1,4 +1,4 @@
-// test-budget: about 14 s on a quiet machine: the tool and the feature_branch step run as real processes against a bare repository (that is the point of the file)
+// test-budget: about 19 s on a quiet machine: the tool and the feature_branch step run as real processes against a bare repository (that is the point of the file)
 // The local mirror of a GitHub repository (#1325): the id and folder (unit), tools/repo-mirror (spawned, with a bare repository as
 // GitHub), the sandbox profile, git-retry's give-up line, and the feature_branch step run alone.
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -159,7 +159,13 @@ describe("tools/repo-mirror", () => {
   afterEach(() => gh.restore());
 
   const idDir = () => join(home, "mirrors", "acme", "app", ID);
-  const env = (extra: Record<string, string> = {}): NodeJS.ProcessEnv => ({
+  const lockDir = (n = 1) => join(idDir(), `lock.${n}`);
+  // the holder pid of every lock folder: [null] is one released lock, the state after a clean run
+  const lockPids = () =>
+    readdirSync(idDir())
+      .filter((name) => /^lock\.\d+$/.test(name))
+      .map((name) => JSON.parse(readFileSync(join(idDir(), name, "holder"), "utf8")).pid);
+  const env =(extra: Record<string, string> = {}): NodeJS.ProcessEnv => ({
     ...process.env, FACTORY_VAR_GITHUB_REPO: "acme/app", FACTORY_REPO_URL: URL, FACTORY_MIRROR_ID: ID, ...extra,
   });
   const dest = () => {
@@ -255,16 +261,16 @@ describe("tools/repo-mirror", () => {
     const cfg = execFileSync("git", ["-C", join(idDir(), "repo.git"), "config", "--local", "--list"], { encoding: "utf8" });
     expect(cfg).not.toMatch(/^remote\./m);
     expect(cfg).not.toContain("github.com");
-    expect(existsSync(join(idDir(), "lock"))).toBe(false);
+    expect(lockPids()).toEqual([null]);
     expect(existsSync(join(idDir(), "fetched"))).toBe(true);
   });
 
   it("two runs that start while the lock is held fetch once", async () => {
-    mkdirSync(join(idDir(), "lock"), { recursive: true });
-    writeFileSync(join(idDir(), "lock", "holder"), JSON.stringify({ pid: process.pid, at: Date.now() }));
+    mkdirSync(lockDir(), { recursive: true });
+    writeFileSync(join(lockDir(), "holder"), JSON.stringify({ pid: process.pid, groups: [] }));
     const a = start(["clone", dest()]), b = start(["clone", dest()]);
     await Promise.all([a.seen("waiting for another run"), b.seen("waiting for another run")]);
-    rmSync(join(idDir(), "lock"), { recursive: true });
+    rmSync(lockDir(), { recursive: true });
     const [ra, rb] = await Promise.all([a.done, b.done]);
     expect([ra.code, rb.code], ra.err + rb.err).toEqual([0, 0]);
     const all = ra.out + rb.out;
@@ -275,7 +281,7 @@ describe("tools/repo-mirror", () => {
 
   describe("a lock that is left over", () => {
     const lockWith = (holder: object | undefined, ageSec = 0) => {
-      const lock = join(idDir(), "lock");
+      const lock = lockDir();
       mkdirSync(lock, { recursive: true });
       if (holder) writeFileSync(join(lock, "holder"), JSON.stringify(holder));
       const t = new Date(Date.now() - ageSec * 1000);
@@ -287,7 +293,16 @@ describe("tools/repo-mirror", () => {
       lockWith({ pid: gone, at: 1 });
       const r = await clone(dest());
       expect(r.code, r.err).toBe(0);
-      expect(existsSync(join(idDir(), "lock"))).toBe(false);
+      expect(lockPids()).toEqual([null]);
+    });
+
+    it("is not broken while it has no holder file and is younger than 30 s", async () => {
+      lockWith(undefined, 5);
+      const d = dest();
+      const r = await clone(d, { FACTORY_MIRROR_WAIT_SEC: "0" });
+      expect(r.code).toBe(3);
+      expect(r.out).toContain("not used (waited too long");
+      expect(existsSync(lockDir())).toBe(true);
     });
 
     it("is broken when it has no holder file and is older than 30 s", async () => {
@@ -302,14 +317,14 @@ describe("tools/repo-mirror", () => {
       expect(r.code).toBe(3);
       expect(r.out).toContain("not used (waited too long");
       expect(readdirSync(d)).toEqual([]);
-      expect(JSON.parse(readFileSync(join(idDir(), "lock", "holder"), "utf8")).pid).toBe(process.pid);
+      expect(JSON.parse(readFileSync(join(lockDir(), "holder"), "utf8")).pid).toBe(process.pid);
     });
 
     it("lets two runs recover the same stale lock at once: both clone, no lock is left", async () => {
       lockWith({ pid: spawnSync("true").pid, at: 1 });
       const [a, b] = await Promise.all([clone(dest()), clone(dest())]);
       expect([a.code, b.code], a.err + b.err).toEqual([0, 0]);
-      expect(existsSync(join(idDir(), "lock"))).toBe(false);
+      expect(lockPids()).toEqual([null]);
       expect(existsSync(join(idDir(), "lock.break"))).toBe(false);
     });
   });
@@ -357,6 +372,8 @@ describe("tools/repo-mirror", () => {
     const out = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim();
     return out !== "" && !out.startsWith("Z");
   };
+  /** The process group of a process. */
+  const groupOf = (pid: number) => Number(spawnSync("ps", ["-o", "pgid=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim());
   /** Resolves when the file exists; the folder is watched, so no timer is used. */
   const appears = (file: string) =>
     new Promise<void>((ok) => {
@@ -377,7 +394,7 @@ describe("tools/repo-mirror", () => {
     expect(r.out).toContain("not used");
     expect(readdirSync(d)).toEqual([]);
     expect(running(hang.pid())).toBe(false);
-    expect(existsSync(join(idDir(), "lock"))).toBe(false);
+    expect(lockPids()).toEqual([null]);
   });
 
   it("on SIGTERM ends its git with everything it started, empties the destination and releases the lock", async () => {
@@ -390,7 +407,43 @@ describe("tools/repo-mirror", () => {
     expect(r.code).toBe(143);
     expect(running(hang.pid())).toBe(false);
     expect(readdirSync(d)).toEqual([]);
-    expect(existsSync(join(idDir(), "lock"))).toBe(false);
+    expect(lockPids()).toEqual([null]);
+  });
+
+  it("after the tool is killed during a fetch, the next run ends that git first, then fetches", async () => {
+    const hang = hangingGit("killed");
+    const first = start(["clone", dest()], env({ FAKE_GIT_REAL: hang.script }));
+    await appears(hang.pidFile);
+    // the git's group was written into the holder before the git started
+    const holder = JSON.parse(readFileSync(join(lockDir(), "holder"), "utf8"));
+    expect(holder.pid).toBe(first.child.pid);
+    expect(holder.groups).toEqual([groupOf(hang.pid())]);
+    const exited = new Promise<NodeJS.Signals | null>((ok) => first.child.once("exit", (_code, sig) => ok(sig)));
+    first.child.kill("SIGKILL");
+    expect(await exited).toBe("SIGKILL");
+    // the tool is gone, its git is not (the group still holds the pipes, so 'close' waits for it)
+    expect(running(hang.pid())).toBe(true);
+    const d = dest();
+    const r = await clone(d);
+    expect(r.code, r.err).toBe(0);
+    expect(running(hang.pid())).toBe(false);
+    expect(originOf(d)).toBe(URL);
+    expect(lockPids()).toEqual([null]);
+  });
+
+  it("ends no process group that a lock from before the computer started names: the number may be reused", async () => {
+    const other = spawn("sleep", ["60"], { detached: true, stdio: "ignore" });
+    try {
+      mkdirSync(lockDir(), { recursive: true });
+      const holder = join(lockDir(), "holder");
+      writeFileSync(holder, JSON.stringify({ pid: spawnSync("true").pid, groups: [other.pid] }));
+      utimesSync(holder, new Date(0), new Date(0));
+      const r = await clone(dest());
+      expect(r.code, r.err).toBe(0);
+      expect(running(other.pid!)).toBe(true);
+    } finally {
+      other.kill("SIGKILL");
+    }
   });
 
   it("makes a broken mirror again when GitHub answers", async () => {

@@ -14,28 +14,32 @@
 // credential (a hash, never the token) and lets a sandboxed step use only that folder, so a run only reads a mirror that its
 // own credential filled. The mirror holds no remote and no URL: the fetch gets $FACTORY_REPO_URL on the command line, and the
 // credential comes from the step's environment only. An https address with a user name or password is refused.
-// Next to repo.git: `lock/` (holder = pid), `lock.break/` (a mutex for breaking a stale lock), `fetched` (epoch ms of the last
-// full update; written only after the fetch worked and HEAD resolves to a commit).
-// A lock is stale only when its holder process is gone, or when it has no holder file and is older than 30 s. A live holder's
-// lock is never broken because of its age.
+// Next to repo.git: `lock.<n>/` (the highest n is the lock; its `holder` file has the run's pid, the git process groups it
+// runs, and pid null once released), `fetched` (epoch ms of the last full update, written after a fetch that worked).
+// A lock folder is made complete and then renamed to its number, so only one run gets each number. A lock is taken over only
+// when its holder process is gone, and after that holder's git groups are ended (none after a restart of the computer, when
+// their numbers may belong to other programs). Age never breaks a live holder's lock.
 // Env: SCF_HOME / FACTORY_HOME (the data folder, like area-lock), FACTORY_VAR_GITHUB_REPO, FACTORY_REPO_URL, FACTORY_MIRROR_ID,
 // FACTORY_LOCAL_REPO_DIR (set: not used), FACTORY_MIRROR_WAIT_SEC (900), FACTORY_MIRROR_POLL_MS (200),
 // FACTORY_MIRROR_GIT_TIMEOUT_SEC (600).
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { closeSync, existsSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { homedir, uptime } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const NOT_USED = 3;
-const OFFLINE = 10;
+const NOT_USED = 3, OFFLINE = 10;
 const NO_HOLDER_STALE_MS = 30_000;
-const BREAK_STALE_MS = 60_000;
+const GROUP_END_MS = 5_000;
+// the command starts only after a line on stdin, which comes once the group is in the holder file. Stdin closes when this
+// process ends, so the command then never starts.
+const GATE = 'read -r _ || exit 1; exec "$@" </dev/null';
 
 const num = (v, d) => {
   const n = Number.parseInt(v ?? "", 10);
   return Number.isNaN(n) || n < 0 ? d : n;
 };
+const pollMs = () => Math.max(10, num(process.env.FACTORY_MIRROR_POLL_MS, 200));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const say = (line) => console.log(`MIRROR: ${line}`);
 
@@ -96,27 +100,40 @@ function urlProblem(url, parts) {
 
 // ── child processes ──────────────────────────────────────────────────────────────────────────────────────────────────
 
-const state = { child: undefined, childDone: undefined, locked: undefined, dest: undefined, cleanDest: false };
+const state = { child: undefined, childDone: undefined, locked: undefined, groups: [], dest: undefined, cleanDest: false };
 
-/** Signals the whole process group of a child (git-retry's shell and the git it runs); a gone group is not an error. */
-function killGroup(child, signal) {
+/** Signals a whole process group (git-retry's shell and the git it runs); a gone group is not an error. */
+function signalGroup(pgid, signal) {
   try {
-    process.kill(-child.pid, signal);
+    process.kill(-pgid, signal);
   } catch {
     // the group is gone already
   }
 }
+const killGroup = (child, signal) => signalGroup(child.pid, signal);
+
+/** The holder file now lists this process and the groups it runs. Written before a group's command starts. */
+function writeGroups() {
+  if (state.locked) writeHolder(state.locked, { pid: process.pid, groups: state.groups });
+}
+
+/** A group that ended leaves the holder file (a failed write is ignored: a gone group is skipped later). */
+function forgetGroup(pid) {
+  if (pid === undefined) return;
+  state.groups = state.groups.filter((g) => g !== pid);
+  try { writeGroups(); } catch { /* the group is gone already */ }
+}
 
 /**
  * Runs a program with a deadline; its stderr is also written to ours. Resolves { code, out, err } only when the process
- * group has ended ('close' waits for every holder of the output pipes), so the caller may release the lock. Never rejects.
+ * group has ended ('close'), so the caller may release the lock. Never rejects. The group goes into the lock first.
  */
 function run(cmd, args, { env, cwd, echo = true } = {}) {
   const limitMs = num(process.env.FACTORY_MIRROR_GIT_TIMEOUT_SEC, 600) * 1000;
   return new Promise((done) => {
     let out = "", err = "", timedOut = false, finished = false;
-    // detached: the child leads its own process group, so the git it starts is ended with it
-    const child = spawn(cmd, args, { cwd, env: env ?? process.env, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    // detached: its own process group, so the git it starts ends with it; it waits for GATE's line before it runs cmd
+    const child = spawn("sh", ["-c", GATE, "sh", cmd, ...args], { cwd, env: env ?? process.env, stdio: ["pipe", "pipe", "pipe"], detached: true });
     state.child = child;
     state.childDone = new Promise((r) => child.once("close", r));
     const finish = (code) => {
@@ -124,6 +141,7 @@ function run(cmd, args, { env, cwd, echo = true } = {}) {
       finished = true;
       clearTimeout(timer);
       if (state.child === child) state.child = undefined;
+      forgetGroup(child.pid);
       done({ code: timedOut ? 124 : code, out, err: timedOut ? `${err}timed out\n` : err });
     };
     const timer = setTimeout(() => {
@@ -136,11 +154,23 @@ function run(cmd, args, { env, cwd, echo = true } = {}) {
       err += d;
       if (echo) process.stderr.write(d);
     });
+    child.stdin.on("error", () => {}); // the child may end before it reads its line
     child.on("error", (e) => {
       err += `${e.message}\n`;
       finish(127);
     });
     child.on("close", (code) => finish(code ?? 1));
+    if (child.pid === undefined) return; // not started: 'error' ends the call
+    try {
+      state.groups.push(child.pid);
+      writeGroups();
+    } catch (e) {
+      killGroup(child, "SIGKILL");
+      err += `${e.message}\n`;
+      finish(1);
+      return;
+    }
+    child.stdin.end("go\n");
   });
 }
 
@@ -161,86 +191,142 @@ const pidAlive = (pid) => {
   }
 };
 
-const holderOf = (lock) => {
+/** Whether a process group still has a process (a group we may not signal counts as there). */
+const groupAlive = (pgid) => {
   try {
-    const h = JSON.parse(readFileSync(join(lock, "holder"), "utf8"));
-    return Number.isInteger(h?.pid) && h.pid > 0 ? h.pid : undefined;
+    process.kill(-pgid, 0);
+    return true;
+  } catch (e) {
+    return e?.code === "EPERM";
+  }
+};
+
+const LOCK_NAME = /^lock\.(\d+)$/;
+
+/** The holder file of a lock folder, parsed; undefined when there is none or it is not JSON. */
+const holderFile = (dir) => {
+  try {
+    return JSON.parse(readFileSync(join(dir, "holder"), "utf8"));
   } catch {
     return undefined;
   }
 };
 
-/** Stale: the holder is gone, or there is no usable holder file and the folder is older than 30 s. Never because of age alone. */
-function isStale(lock) {
-  const pid = holderOf(lock);
-  if (pid !== undefined) return !pidAlive(pid);
+/** Writes the holder file: flushed to disk in a temporary file, then renamed over the old one. */
+function writeHolder(dir, holder) {
+  const tmp = join(dir, `holder.${process.pid}.tmp`);
+  const fd = openSync(tmp, "w");
   try {
-    return Date.now() - statSync(lock).mtimeMs > NO_HOLDER_STALE_MS;
+    writeSync(fd, JSON.stringify(holder));
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  renameSync(tmp, join(dir, "holder"));
+}
+
+/** The lock folders of this mirror, lowest number first. */
+const generations = (idDir) =>
+  readdirSync(idDir)
+    .map((name) => LOCK_NAME.exec(name))
+    .filter(Boolean)
+    .map((m) => ({ n: Number.parseInt(m[1], 10), dir: join(idDir, m[0]) }))
+    .sort((a, b) => a.n - b.n);
+
+/** "live": its holder runs; "dead": it is gone (`groups`: its git groups); "free": released, or no holder for 30 s. */
+function stateOf(dir) {
+  const h = holderFile(dir);
+  if (Number.isInteger(h?.pid) && h.pid > 0) {
+    if (pidAlive(h.pid)) return { state: "live" };
+    const booted = Date.now() - uptime() * 1000;
+    const groups = Array.isArray(h.groups) && statSync(join(dir, "holder")).mtimeMs > booted ? h.groups.filter((g) => Number.isInteger(g) && g > 0) : [];
+    return { state: "dead", groups };
+  }
+  if (h && h.pid === null) return { state: "free" };
+  try {
+    return { state: Date.now() - statSync(dir).mtimeMs > NO_HOLDER_STALE_MS ? "free" : "live" };
   } catch {
-    return false; // gone already
+    return { state: "free" }; // gone already
   }
 }
 
-function tryLock(lock) {
-  try {
-    mkdirSync(lock);
-  } catch (e) {
-    if (e?.code === "EEXIST") return false;
-    throw e;
+/** Waits until a process group is gone, for at most GROUP_END_MS. */
+async function waitGroupGone(pgid) {
+  const limit = Date.now() + GROUP_END_MS;
+  while (groupAlive(pgid)) {
+    if (Date.now() > limit) return false;
+    await sleep(pollMs());
   }
-  try {
-    const tmp = join(lock, `holder.${process.pid}.tmp`);
-    writeFileSync(tmp, JSON.stringify({ pid: process.pid, at: Date.now() }));
-    renameSync(tmp, join(lock, "holder"));
-  } catch (e) {
-    rmSync(lock, { recursive: true, force: true });
-    throw e;
-  }
-  state.locked = lock;
   return true;
 }
 
-/** Breaks a stale lock under a second mutex (lock.break), checking again inside it. */
-function breakStale(lock) {
-  const mutex = `${lock}.break`;
+/** Ends what a dead holder started: SIGTERM, then SIGKILL. True when none of those groups is left. */
+async function endGroups(pgids) {
+  for (const g of pgids) {
+    if (!groupAlive(g)) continue;
+    signalGroup(g, "SIGTERM");
+    if (await waitGroupGone(g)) continue;
+    signalGroup(g, "SIGKILL");
+    if (!(await waitGroupGone(g))) return false;
+  }
+  return true;
+}
+
+/** A folder with this process as holder, made in full before it is renamed to its lock number. */
+function newLockFolder(idDir) {
+  const tmp = mkdtempSync(join(idDir, "new-"));
+  writeHolder(tmp, { pid: process.pid, groups: [] });
+  return tmp;
+}
+
+/** One try to take the lock. True when this run holds it now. */
+async function tryTake(idDir) {
+  const gens = generations(idDir);
+  const top = gens.at(-1);
+  if (top) {
+    const s = stateOf(top.dir);
+    if (s.state === "live") return false;
+    // a dead holder's git may still write into the mirror: it must be gone first
+    if (s.state === "dead" && !(await endGroups(s.groups))) return false;
+  }
+  const n = (top?.n ?? 0) + 1;
+  const dir = join(idDir, `lock.${n}`);
+  const made = newLockFolder(idDir);
   try {
-    mkdirSync(mutex);
+    // a rename onto a folder that is not empty fails: only one run gets this number
+    renameSync(made, dir);
   } catch (e) {
-    if (e?.code !== "EEXIST") throw e;
-    try {
-      if (Date.now() - statSync(mutex).mtimeMs > BREAK_STALE_MS) rmSync(mutex, { recursive: true, force: true });
-    } catch {
-      // gone already
-    }
-    return;
+    rmSync(made, { recursive: true, force: true });
+    if (e?.code === "ENOTEMPTY" || e?.code === "EEXIST") return false;
+    throw e;
   }
-  try {
-    if (isStale(lock)) rmSync(lock, { recursive: true, force: true });
-  } finally {
-    rmSync(mutex, { recursive: true, force: true });
+  // a higher number that appeared meanwhile: another run took the lock after us, so give ours back
+  if (generations(idDir).some((g) => g.n > n)) {
+    rmSync(dir, { recursive: true, force: true });
+    return false;
   }
+  state.locked = dir;
+  for (const g of gens) if (stateOf(g.dir).state !== "live") rmSync(g.dir, { recursive: true, force: true });
+  return true;
 }
 
 function release() {
-  const lock = state.locked;
-  if (!lock) return;
+  const dir = state.locked; // the folder stays (its number must not be used again); its holder says it is free
+  if (!dir) return;
   state.locked = undefined;
-  if (holderOf(lock) === process.pid) rmSync(lock, { recursive: true, force: true });
+  if (holderFile(dir)?.pid === process.pid) writeHolder(dir, { pid: null, groups: [] });
 }
 
 /** Waits for the lock. Returns "got" (and whether it had to wait) or "timeout". */
-async function acquire(lock) {
+async function acquire(idDir) {
   const limit = Date.now() + num(process.env.FACTORY_MIRROR_WAIT_SEC, 900) * 1000;
-  const poll = Math.max(10, num(process.env.FACTORY_MIRROR_POLL_MS, 200));
   let waited = false;
   for (;;) {
-    if (tryLock(lock)) return { got: true, waited };
+    if (await tryTake(idDir)) return { got: true, waited };
     if (!waited) say("waiting for another run that updates the local copy");
     waited = true;
-    // the deadline and the poll apply on every round, also after a stale lock was tried (another breaker may hold lock.break)
-    if (isStale(lock)) breakStale(lock);
     if (Date.now() > limit) return { got: false, waited };
-    await sleep(poll);
+    await sleep(pollMs());
   }
 }
 
@@ -352,7 +438,7 @@ async function clone(dest) {
   }
   let got;
   try {
-    got = await acquire(join(idDir, "lock"));
+    got = await acquire(idDir);
   } catch {
     return notUsed("the lock cannot be made");
   }
