@@ -111,6 +111,14 @@ describe("failedFixes", () => {
     expect(earlier.failed.map((x) => [x.repo, x.issue])).toEqual([[TARGET, 3]]);
   });
 
+  it("does not count a run that was no real try at a fix, and a real failure next to it counts once", () => {
+    const only = failedFixes([f], [brief("n1", "failed", 10), brief("n2", "failed", 11)], new Set(["n1", "n2"]));
+    expect(only.failed).toEqual([]);
+    expect(only.findings[0]).toBe(f);
+    const mixed = failedFixes([f], [brief("n1", "failed", 10), brief("r1", "failed", 11), brief("n2", "failed", 12)], new Set(["n1", "n2"]));
+    expect(mixed.findings[0]!.fixFailed).toEqual({ count: 1, at: iso(11) });
+  });
+
   it("does not count other statuses, interrupted runs or runs of another story", () => {
     const runs = ["stopped", "waiting", "cancelled", "succeeded", "running"].map((s, i) => brief(`r${i}`, s as never, 10 + i));
     runs.push(brief("int", "failed", 30, "12", { interrupted: true }), brief("other", "failed", 31, "99"));
@@ -145,6 +153,18 @@ describe("decideBreaker", () => {
     expect(decideBreaker(input([], [F(1), F(2), brief("c", "cancelled", 3), brief("i", "failed", 4, "12", { interrupted: true }), F(5)]))).toEqual({ reason: "failed_fixes", count: 3 });
     expect(decideBreaker(input([], [F(1), F(2)]))).toBeUndefined();
     expect(decideBreaker(input([], [F(1), F(2), F(3)], { from: iso(3) }))).toBeUndefined();
+  });
+
+  it("a run that was no real try at a fix neither counts nor resets", () => {
+    const F = (i: number) => brief(`f${i}`, "failed", i);
+    const S = (i: number) => brief(`s${i}`, "succeeded", i);
+    const N = (i: number) => brief(`n${i}`, "failed", i);
+    const notFix = new Set(["n3", "n2"]);
+    expect(decideBreaker(input([], [F(1), F(2), N(3), F(4)], { notFix }))).toEqual({ reason: "failed_fixes", count: 3 });
+    expect(decideBreaker(input([], [F(1), F(2), S(3), N(4)], { notFix: new Set(["n4"]) }))).toBeUndefined();
+    expect(decideBreaker(input([], [F(1), N(2), F(3), F(4)], { notFix: new Set(["n2"]) }))).toEqual({ reason: "failed_fixes", count: 3 });
+    expect(decideBreaker(input([], [N(2), N(3), N(4)], { notFix }))).toBeUndefined();
+    expect(decideBreaker(input([], [N(2), N(3), N(4)]))).toEqual({ reason: "failed_fixes", count: 3 });
   });
 
   it("respects the settings", () => {
@@ -205,11 +225,13 @@ describe("the monitor with the circuit breaker", () => {
   };
   const stored = () => loadFindings(file).findings;
   const calls = () => gh.ghLog().split("\n").filter((l) => /^gh (api|label|issue comment)/.test(l));
-  const storyRun = (status: string, finished: number, issue = "12") => {
+  // A failed run needs a real failed work step: an empty history counts as a failure of the setup, which is no failed fix.
+  const REAL_FAILURE = { id: "implement", type: "agent", visit: 1, ok: false, error: "exit 1", output: "", startedAt: "2030-01-01T00:00:00.000Z", durationMs: 1, costUsd: 0 };
+  const storyRun = (status: string, finished: number, issue = "12", history: object[] = [REAL_FAILURE]) => {
     const runId = `run-${++n}`;
     const runDir = join(runsDir, runId);
     mkdirSync(runDir, { recursive: true });
-    saveRun({ runId, flow: "issue-gitflow", task: "t", status, startedAt: iso(finished - 5), finishedAt: iso(finished), vars: { github_repo: TARGET, issue }, runDir, history: [], totalCostUsd: 0 } as unknown as RunSummary);
+    saveRun({ runId, flow: "issue-gitflow", task: "t", status, startedAt: iso(finished - 5), finishedAt: iso(finished), vars: { github_repo: TARGET, issue }, runDir, history, totalCostUsd: 0 } as unknown as RunSummary);
   };
   const seedStory = (issue = 12) => saveFindings([finding("a", { report: story(issue), lastSeen: iso(0) })], file);
 
@@ -292,6 +314,25 @@ describe("the monitor with the circuit breaker", () => {
     expect(repairsSince(0)).toMatchObject([{ repair: "bug-story", result: "failed", where: TARGET, what: "the fix of bug story #12 for restart-loop failed (3 times)" }]);
     storyRun("failed", 11);
     await check(15);
+    expect(breakerNow()).toMatchObject({ reason: "failed_fixes" });
+  });
+
+  it("failed story runs that failed at the setup or on the network are no failed fix and do not open the breaker; real failures do", async () => {
+    found = [];
+    seedStory();
+    const net = [{ ...REAL_FAILURE, id: "fetch_main", type: "shell", output: "fatal: unable to access 'https://example.invalid/a.git/': Failed to connect to example.invalid port 443" }];
+    storyRun("failed", 1, "12", []);
+    storyRun("failed", 2, "12", net);
+    storyRun("failed", 3, "12", [{ ...REAL_FAILURE, id: "feature_branch" }]);
+    await check(10);
+    expect(stored()[0]!.fixFailed).toBeUndefined();
+    expect(logLines().filter((l) => l.event === "fix-failed")).toEqual([]);
+    expect(breakerNow()).toBeUndefined();
+    storyRun("failed", 11);
+    storyRun("failed", 12);
+    storyRun("failed", 13);
+    await check(15);
+    expect(stored()[0]!.fixFailed).toEqual({ count: 3, at: iso(13) });
     expect(breakerNow()).toMatchObject({ reason: "failed_fixes" });
   });
 

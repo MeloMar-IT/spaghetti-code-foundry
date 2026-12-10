@@ -5,11 +5,12 @@ import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { saveRun, type RunSummary } from "../src/engine/state.js";
 import { isEnvironmentFailure } from "../src/failure.js";
 import { runNextStep } from "../src/next-step.js";
-import { ENV_BACKOFF_MS, envRestart } from "../src/queue/env-restart.js";
+import { ENV_BACKOFF_MS, envRestart, envSpentSentence, restartCause, restartWhy } from "../src/queue/env-restart.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { Watcher } from "../src/queue/watcher.js";
 import { claudeBin, fakeGithub } from "./helpers/fake-github.js";
 
+// test-budget: about 40 s — the retry limits are driven through the real engine and scheduler (setup, workspace, usage limit, red tests).
 const MIN = 60_000;
 const END = "2030-01-01T00:00:00.000Z";
 const endMs = Date.parse(END);
@@ -48,6 +49,36 @@ describe("envRestart (pure)", () => {
     // a failed login is not a network failure
     const login = failed({ failureNote: undefined, history: [rec({ output: "fatal: Authentication failed for 'https://github.com/a/b.git/'" })] });
     expect(isEnvironmentFailure(login)).toBe(false);
+  });
+
+  it("restarts a run that failed before the work or on a usage limit, with no model note", () => {
+    const setup = failed({ failureNote: undefined, history: [rec({ id: "feature_branch" })] });
+    expect(restartCause(setup)).toBe("setup");
+    expect(envRestart(setup, endMs + 5 * MIN)).toEqual({ kind: "due", tries: 0 });
+    expect(envRestart(setup, endMs + 1 * MIN).kind).toBe("wait");
+    expect(envRestart({ ...setup, envRestarts: 3 }, endMs + 999 * MIN)).toEqual({ kind: "spent", tries: 3 });
+    const limit = failed({ failureNote: undefined, history: [rec({ id: "implement", limited: true })] });
+    expect(restartCause(limit)).toBe("limit");
+    expect(envRestart(limit, endMs + 5 * MIN).kind).toBe("due");
+    expect(restartCause(failed())).toBe("network");
+    // No step records: only a failed workspace is restarted, never a refusal.
+    expect(restartCause(failed({ failureNote: undefined, history: [] }))).toBeUndefined();
+    expect(restartCause(failed({ failureNote: undefined, history: [], workspaceFailed: true }))).toBe("setup");
+  });
+
+  it("does not restart tests that were red before the change, or a code failure", () => {
+    const base = failed({ failureNote: undefined, history: [rec({ id: "baseline_failed" })] });
+    expect(restartCause(base)).toBeUndefined();
+    expect(envRestart(base, endMs + 999 * MIN).kind).toBe("none");
+    expect(envRestart(failed({ failureNote: undefined, history: [rec({ id: "implement" })] }), endMs + 999 * MIN).kind).toBe("none");
+  });
+
+  it("has a fixed sentence for each cause; the network one is unchanged", () => {
+    expect(envSpentSentence()).toBe(envSpentSentence("network"));
+    expect(envSpentSentence()).toMatch(/after the network failed/);
+    expect(envSpentSentence("setup")).toMatch(/before the work started/);
+    expect(envSpentSentence("limit")).toMatch(/usage limit/);
+    expect(restartWhy("setup")).not.toBe(restartWhy("limit"));
   });
 
   it("the failure message names the network", () => {
@@ -120,6 +151,95 @@ describe("a watcher restarts a run that failed because of the environment", () =
     await settle();
     expect(runsOf()[0]).toMatchObject({ status: "succeeded", envRestarts: 1 });
   });
+
+  /** A watcher on a flow of its own, so the engine itself makes the failure; `clock.ahead` moves the watcher's time. */
+  const real = (steps: string, top = "workspace: inplace") => {
+    const clock = { ahead: 0 };
+    const dir = join(gh.tmp, ".claude-factory", "flows");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "real.yaml"), `name: real\n${top}\nsteps:\n${steps}\n`);
+    const w = new Watcher(WatcherSchema.parse({ id: "w", github_repo: "acme/app", flow: "real" }), {
+      scheduler, runsDir: join(gh.tmp, "runs"), repo: gh.tmp, log: () => {}, now: () => Date.now() + clock.ahead, envBackoffMs: ENV_BACKOFF_MS, reachable: async () => true,
+    });
+    const tick = async (label?: string) => {
+      issues(label);
+      await w.tick();
+      await settle();
+    };
+    return { clock, tick };
+  };
+  const newest = () => runsOf().sort((a, b) => b.runId.localeCompare(a.runId));
+
+  it("a run that fails at its branch setup is restarted and goes on once the cause is gone", async () => {
+    const { clock, tick } = real("  - {id: feature_branch, type: shell, run: 'test -f ok'}");
+    await tick();
+    expect(runsOf()[0]).toMatchObject({ status: "failed" });
+    writeFileSync(join(gh.tmp, "ok"), "");
+    clock.ahead = 6 * MIN;
+    await tick("factory:failed");
+    expect(runsOf()).toHaveLength(1);
+    expect(runsOf()[0]).toMatchObject({ status: "succeeded", envRestarts: 1 });
+  });
+
+  it("a setup that keeps failing is restarted 3 times, then a person is told", async () => {
+    const { clock, tick } = real("  - {id: feature_branch, type: shell, run: 'false'}");
+    await tick();
+    for (const min of [60, 120, 180, 240]) {
+      clock.ahead = min * MIN;
+      await tick("factory:failed");
+    }
+    expect(runsOf()).toHaveLength(1);
+    expect(runsOf()[0]).toMatchObject({ status: "failed", envRestarts: 3 });
+    expect(gh.comments().filter((c) => c.body.includes("before the work started"))).toHaveLength(1);
+  });
+
+  it("a workspace that was never made gets a new run that keeps the count, at most 3 times", async () => {
+    const { clock, tick } = real("  - {id: work, type: shell, run: 'true'}", "workspace: worktree");
+    await tick(); // the folder is no git repository: no worktree can be made
+    expect(runsOf()[0]).toMatchObject({ status: "failed" });
+    expect(runsOf()[0]!.workdir).toBeFalsy();
+    for (const min of [60, 120, 180, 240]) {
+      clock.ahead = min * MIN;
+      await tick("factory:failed");
+    }
+    expect(runsOf()).toHaveLength(4);
+    expect(newest().map((r) => r.envRestarts ?? 0).sort((a, b) => a - b)).toEqual([0, 1, 2, 3]);
+  });
+
+  it("a run stopped on a usage limit is tried 3 times, then it gets the failed label and a comment", async () => {
+    const { clock, tick } = real("  - {id: implement, type: claude, prompt: CLAUDE_LIMIT}");
+    await tick();
+    expect(runsOf()[0]).toMatchObject({ status: "stopped" });
+    await tick("factory:working"); // the first wait is 30 minutes
+    expect(runsOf()[0]!.envRestarts).toBeUndefined();
+    for (const hours of [1, 4, 12]) {
+      clock.ahead = hours * 60 * MIN;
+      await tick("factory:working");
+    }
+    expect(runsOf()[0]).toMatchObject({ status: "stopped", envRestarts: 3 });
+    clock.ahead = 48 * 60 * MIN;
+    await tick("factory:working");
+    expect(runsOf()[0]).toMatchObject({ status: "stopped", envRestarts: 3 });
+    expect(gh.comments().filter((c) => c.body.includes("usage limit"))).toHaveLength(1);
+    expect(gh.ghLog()).toContain("factory:failed");
+  });
+
+  it("tests that are red before the change in the first run and 3 new ones leave the story failed", async () => {
+    const stop = JSON.stringify({ version: 1, branch: "develop", commit: "a".repeat(40), clean: true, at: END, failing: ["a.B.c"], assertions: [] });
+    const { tick } = real(`  - {id: baseline_tests, type: shell, run: 'printf %s ''${stop}'' > "{{run.dir}}/baseline-stop.json"'}\n  - {id: baseline_failed, type: shell, run: 'exit 1'}`, "workspace: inplace\nvars: {develop_branch: develop}");
+    for (let i = 0; i < 3; i++) saveEarlierRed(i);
+    await tick();
+    expect(gh.comments().filter((c) => c.body.includes("Foundry stops trying"))).toHaveLength(1);
+    expect(gh.ghLog()).toContain("factory:failed");
+  });
+
+  /** An earlier run of the story that stopped on red tests (older than any run the watcher makes). */
+  const saveEarlierRed = (i: number) => {
+    const runId = `20200101-00000${i}-aaaa`;
+    const runDir = join(gh.tmp, "runs", runId);
+    mkdirSync(runDir, { recursive: true });
+    saveRun({ runId, flow: "real", task: "t", status: "failed", startedAt: END, finishedAt: END, vars: { github_repo: "acme/app", issue: "8" }, runDir, history: [rec({ id: "baseline_failed" })], totalCostUsd: 0 } as unknown as RunSummary);
+  };
 
   it("restarts nothing after the third try, nor a failure of the code, nor when the setting is off", async () => {
     const now = () => endMs + 999 * MIN;
