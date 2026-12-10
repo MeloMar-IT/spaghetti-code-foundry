@@ -234,7 +234,7 @@ export const RULES: Rule[] = [
   r("POST", "admin/install/activate", "no", "make a retired install active again (the way back); audited"),
   r("POST", "admin/install/resume", "no", "start the watchers again after another install was seen; audited"),
   r("GET", "admin/sonar", "no", "the SonarQube address, scanner and scanner image, and whether a token is stored and when it was set; never the token"),
-  r("PUT", "admin/sonar/token", "no", "store or replace the Foundry-wide SonarQube token in the Keychain (`{ token }`); never shown again; audited"),
+  r("PUT", "admin/sonar/token", "no", "store or replace the Foundry-wide SonarQube token in the Keychain (`{ token }`); never shown again; audited; when the Keychain may have stored it but did not confirm it, 500 with `stored: \"unknown\"` (a refusal gives 500 without it)"),
   r("DELETE", "admin/sonar/token", "no", "remove the SonarQube token from the Keychain; audited"),
   r("POST", "admin/sonar/check", "no", "check the saved SonarQube address and the stored token without a scan: `{ state, message, version?, missing? }` (`reachable`, `wrong-token`, `missing-rights` or `unreachable`); 400 when no address is set; never the token"),
   r("POST", "admin/data/import-confirm", "no", "confirm an import: the watchers, schedules and queued runs start; 409 when nothing waits or a required item of the redo list is missing (override: true starts anyway); audited"),

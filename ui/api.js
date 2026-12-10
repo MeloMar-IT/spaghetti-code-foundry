@@ -53,7 +53,11 @@ async function req(method, url, body, stay = false, plain = false, extra = undef
   if (method !== "GET" && csrf) headers["x-csrf-token"] = csrf;
   if (extra) Object.assign(headers, extra);
   const r = await fetch(url, { method, headers, body: body ? JSON.stringify(body) : undefined, signal });
-  const data = await r.json().catch(() => ({}));
+  // a body that is not JSON counts as empty; a time limit that passes while it is read is still an error
+  const data = await r.json().catch((e) => {
+    if (e?.name === "TimeoutError" || e?.name === "AbortError") throw e;
+    return {};
+  });
   const v = r.headers?.get?.("x-config-version");
   if (r.ok && v && data && typeof data === "object") configVersions.set(data, v);
   // the session ended (expired, revoked, password changed): start again at the sign-in page
@@ -75,6 +79,8 @@ export const VIEW_TIMEOUT_MS = 10000;
 export const START_TIMEOUT_MS = 180000;
 /** How long a read or save of the guide's place may take: a stalled one must not hold the guide's buttons. */
 export const PROGRESS_TIMEOUT_MS = 15000;
+/** How long a call about the SonarQube token may take: a wait for the lock and three Keychain calls of 10 s each. */
+export const SONAR_TIMEOUT_MS = 45000;
 
 /** The audit filters as a query: only the ones that are set, in the order user, action, client, from, to. "" for none. */
 const auditQuery = (f = {}) => {
@@ -199,9 +205,9 @@ export const api = {
   activateInstall: () => req("POST", "/api/admin/install/activate"),
   resumeInstall: () => req("POST", "/api/admin/install/resume"),
   retireInstall: (body) => req("POST", "/api/admin/install/retire", body),
-  sonar: () => req("GET", "/api/admin/sonar"),
-  setSonarToken: (token) => req("PUT", "/api/admin/sonar/token", { token }),
-  clearSonarToken: () => req("DELETE", "/api/admin/sonar/token"),
+  sonar: () => req("GET", "/api/admin/sonar", undefined, false, false, undefined, AbortSignal.timeout(SONAR_TIMEOUT_MS)),
+  setSonarToken: (token) => req("PUT", "/api/admin/sonar/token", { token }, false, false, undefined, AbortSignal.timeout(SONAR_TIMEOUT_MS)),
+  clearSonarToken: () => req("DELETE", "/api/admin/sonar/token", undefined, false, false, undefined, AbortSignal.timeout(SONAR_TIMEOUT_MS)),
   checkSonar: () => req("POST", "/api/admin/sonar/check"),
   confirmImport: (override = false) => req("POST", "/api/admin/data/import-confirm", override ? { override } : undefined),
   dataSelection: () => req("GET", "/api/admin/data/selection"),
