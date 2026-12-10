@@ -302,7 +302,6 @@ export interface Incident {
   heal?: { when: "before the build" | "after the fix"; run(w: World): Promise<void> };
 }
 
-const GENERAL_TITLE = "The monitor found a problem of the Foundry";
 const agoIso = (w: World, ms: number) => new Date(w.now().getTime() - ms).toISOString();
 
 export const INCIDENTS: Incident[] = [
@@ -351,7 +350,7 @@ export const INCIDENTS: Incident[] = [
     realCase: "Every run failed at the tests before the change, because develop was broken.",
     fingerprint: `same-step-failing|${REPO}|issue-gitflow|baseline_tests`,
     severity: "major",
-    title: GENERAL_TITLE,
+    title: "The tests fail before any change, story after story",
     testCmd: "test -f feature.txt || ! test -f flaky.txt",
     async stage(w) {
       const dir = mkdtempSync(join(tmpdir(), "flaky-"));
