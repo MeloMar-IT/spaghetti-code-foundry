@@ -43,6 +43,10 @@ export interface StepRecord {
   tokens?: { input: number; output: number; cached?: number };
   /** The cost (USD) of earlier tries of this step (paid retries and fallbacks); it is already in the run's total. Absent when there were none. */
   earlierCostUsd?: number;
+  /** The same earlier cost by the account of the try that spent it (#1379): "" is the owner's setup. Sums to earlierCostUsd. Absent on older runs. */
+  earlierCostByAccount?: Record<string, number>;
+  /** The shared AI account (#1376) this step signed in with, by id (#1379); never a secret. Absent: the owner's setup, shell steps, older runs. */
+  aiAccount?: string;
   /** Tool calls of this agent step and the time they took (whole ms), added up over all tries. Claude steps only; absent on Codex, shell and older runs. */
   tools?: { calls: number; totalMs: number; maxMs: number };
   /** The largest input of one model turn (input + cache read + cache creation tokens), the largest over all tries. Claude steps only; absent on Codex, shell and older runs. */
@@ -199,6 +203,12 @@ export interface RunSummary {
   source?: string;
   /** The id of the account that started the run. Absent for runs of watchers, the CLI and older versions. */
   owner?: string;
+  /**
+   * The shared AI accounts (#1376) of the owner, by id, recorded at start (#1378): ids only, never a secret. Trusted like `owner`
+   * and kept on resume without a new read. `unreadable`: the account file was broken at start; that stays so for this run.
+   * Absent: the owner has no assignment (or there is no owner), and steps use the owner's setup.
+   */
+  aiAccounts?: { claude?: string; codex?: string; unreadable?: true };
   /** The reference repositories of the watcher that started the run (#878), checked at start. Trusted like `owner`. Absent: none. */
   referenceRepos?: RunReferences;
   /** What each preparation of the reference copies found, oldest first (the newest 50). Absent: no reference was prepared. */

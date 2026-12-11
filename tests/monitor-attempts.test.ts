@@ -1,0 +1,176 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { attemptLine, attemptsFile, attemptsOf, changedFiles, triedBeforeLines, type Attempt } from "../src/monitor/attempts.js";
+import { keepEarlier } from "../src/monitor/breaker.js";
+import { joinStory } from "../src/monitor/cause.js";
+import type { Names } from "../src/monitor/clean.js";
+import { forgetFix } from "../src/monitor/fix.js";
+import { loadFindings, saveFindings, type Finding } from "../src/monitor/findings.js";
+
+const TARGET = "acme/app";
+const SHA = "a".repeat(40);
+const NAMES: Names = { target: TARGET, users: [], emails: [], repos: [], watchers: [], complete: true };
+const WITH_USER: Names = { ...NAMES, users: ["Marvin Gardenia"] };
+const story = (issue: number, over: Record<string, unknown> = {}) => ({ repo: TARGET, issue, url: `https://github.com/${TARGET}/issues/${issue}`, at: "2026-12-01T00:00:00.000Z", seen: 1, closedAt: "2026-12-02T00:00:00.000Z", ...over });
+type Hist = Pick<Finding, "earlier" | "report">;
+const hist = (h: Record<string, unknown>) => h as unknown as Hist;
+
+describe("attemptsOf", () => {
+  it("lists the earlier stories oldest first, at most 2, and puts the current closed story last", () => {
+    const f = hist({ earlier: [story(5), story(6), story(7)], report: story(8, { seenAfter: "2026-12-05T00:00:00.000Z" }) });
+    expect(attemptsOf(f, TARGET).map((a) => a.issue)).toEqual([7, 8]);
+  });
+
+  it("skips stories of another repository, open ones and muted ones, and the same story twice", () => {
+    const f = hist({
+      earlier: [story(1, { repo: "other/app" }), story(2, { closedAt: undefined }), story(3)],
+      report: story(3, { attempt: { title: "Newer entry wins" }, changed: ["src/a.ts"] }),
+    });
+    expect(attemptsOf(f, TARGET)).toEqual([expect.objectContaining({ issue: 3, title: "Newer entry wins", changed: ["src/a.ts"] })]);
+    expect(attemptsOf(hist({ report: story(4, { muted: true }) }), TARGET)).toEqual([]);
+    expect(attemptsOf(hist({}), TARGET)).toEqual([]);
+  });
+
+  it("carries the clock and the time the problem came back", () => {
+    const [a] = attemptsOf(hist({ report: story(9, { clockAt: "2026-12-03T00:00:00.000Z", clockWhy: "update", seenAfter: "2026-12-04T00:00:00.000Z" }) }), TARGET);
+    expect(a).toMatchObject({ watchingSince: "2026-12-03T00:00:00.000Z", clockWhy: "update", cameBack: "2026-12-04T00:00:00.000Z" });
+  });
+});
+
+describe("what is shown", () => {
+  const full: Attempt = {
+    issue: 12, title: "Stop the restart loop", cause: "The run is resumed at once.", changed: ["src/a.ts", "src/b.ts"],
+    closedAt: "2026-12-10T08:00:00.000Z", watchingSince: "2026-12-10T09:00:00.000Z", clockWhy: "restart", cameBack: "2026-12-11T10:00:00.000Z",
+  };
+
+  it("attemptsFile has every field", () => {
+    const text = attemptsFile([full], NAMES);
+    for (const part of ["Story #12", "Title: Stop the restart loop", "The run is resumed at once.", "src/a.ts, src/b.ts", "Closed: 2026-12-10", "Watching the fix since: 2026-12-10 (the server restarted)", "came back: 2026-12-11"]) {
+      expect(text.toLowerCase()).toContain(part.toLowerCase());
+    }
+    expect(attemptsFile([{ issue: 3 }], NAMES)).toContain("(not known)");
+  });
+
+  it("triedBeforeLines names the story, the files and the day it came back", () => {
+    expect(triedBeforeLines([full], NAMES)).toEqual(['Story #12 ("Stop the restart loop") was closed on 2026-12-10; its fix changed `src/a.ts`, `src/b.ts`; the problem came back on 2026-12-11.']);
+  });
+
+  it("makes a stored title plain: no hidden comment, mention or markup", () => {
+    const [line] = triedBeforeLines([{ issue: 1, title: "Fix <!-- x --> for @someone `now`" }], NAMES);
+    expect(line).not.toContain("<!--");
+    expect(line).not.toContain("@someone");
+    expect(line).not.toContain("`now`");
+  });
+
+  it("leaves out an unsafe path, and a path or title that holds a name of this install", () => {
+    const a: Attempt = { issue: 2, title: "Gardenia hotfix for the loop", changed: ["../etc/passwd", "/abs/path.ts", "src/ok.ts", "src/marvin.ts", "a b.ts"] };
+    const [line] = triedBeforeLines([a], WITH_USER);
+    expect(line).toContain("`src/ok.ts`");
+    for (const bad of ["passwd", "/abs", "marvin", "a b", "Gardenia"]) expect(line).not.toContain(bad);
+    // A name registered only now: the same stored title was fine before.
+    expect(triedBeforeLines([a], NAMES)[0]).toContain("Gardenia hotfix");
+    expect(attemptsFile([a], WITH_USER)).not.toMatch(/gardenia|marvin|passwd/i);
+  });
+
+  it("says when the files are not known", () => {
+    expect(triedBeforeLines([{ issue: 4, title: "A title that is long enough" }], NAMES)[0]).toContain("not known");
+  });
+
+  it("attemptLine is at most 200 characters and says so when nothing is known", () => {
+    expect(attemptLine(full, NAMES)).toBe('"Stop the restart loop" — changed 2 files (src/a.ts, src/b.ts) — came back 2026-12-11');
+    expect(attemptLine({ issue: 1, title: "x".repeat(500), changed: Array.from({ length: 10 }, (_, i) => `src/dir/file-number-${i}.ts`), cameBack: full.cameBack }, NAMES).length).toBeLessThanOrEqual(200);
+    expect(attemptLine({ issue: 1 }, NAMES)).toBe("no record of what it tried");
+    expect(attemptLine({ issue: 1, title: "Gardenia" }, WITH_USER)).toBe("no record of what it tried");
+  });
+});
+
+describe("changedFiles", () => {
+  it("reads bare paths from numstat, binary files too, at most 10", async () => {
+    let args: string[] = [];
+    const out = ["3\t1\tsrc/a.ts", "-\t-\tassets/logo.png", ...Array.from({ length: 12 }, (_, i) => `1\t0\tsrc/f${i}.ts`)].join("\n");
+    const files = await changedFiles(SHA, "/repo", async (a) => ((args = a), out));
+    expect(files).toHaveLength(10);
+    expect(files!.slice(0, 2)).toEqual(["src/a.ts", "assets/logo.png"]);
+    // The commit is checked, and the call has no shell string.
+    expect(args).toEqual(["diff", "--numstat", `${SHA}^1`, SHA]);
+  });
+
+  it("drops a path that is not a plain relative path", async () => {
+    const out = ['1\t1\t"quoted\\tname.ts"', "1\t1\t../outside.ts", "1\t1\t/abs.ts", "1\t1\tsrc/{a => b}.ts", "1\t1\tsrc/ok.ts"].join("\n");
+    expect(await changedFiles(SHA, "/repo", async () => out)).toEqual(["src/ok.ts"]);
+  });
+
+  it("gives undefined for a commit that is not 40 hex digits, without running git", async () => {
+    let called = false;
+    for (const bad of ["abc", "$(touch x)", `${SHA}; ls`, "A".repeat(40)]) {
+      expect(await changedFiles(bad, "/repo", async () => ((called = true), ""))).toBeUndefined();
+    }
+    expect(called).toBe(false);
+  });
+
+  it("gives undefined when git fails, and [] for an empty change", async () => {
+    expect(await changedFiles(SHA, "/repo", async () => { throw new Error("bad revision"); })).toBeUndefined();
+    expect(await changedFiles(SHA, "/repo", async () => "")).toEqual([]);
+  });
+});
+
+describe("what is kept with a story", () => {
+  const finding = (over: Partial<Finding> = {}): Finding => ({
+    detector: "restart-loop", fingerprint: "restart-loop|a", severity: "critical", summary: "s", about: "foundry", evidence: { counts: { runs: 2 } },
+    firstSeen: "2026-12-01T00:00:00.000Z", lastSeen: "2026-12-01T00:00:00.000Z", count: 2, gone: false, ...over,
+  });
+  const ref = (issue: number, over: Record<string, unknown> = {}) => story(issue, over) as unknown as NonNullable<Finding["report"]>;
+  const roundTrip = (f: Finding): Finding => {
+    const dir = mkdtempSync(join(tmpdir(), "monitor-attempts-"));
+    try {
+      const file = join(dir, "f.json");
+      saveFindings([f], file);
+      return loadFindings(file).findings[0]!;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  it("a stored finding keeps the attempt, the files and the history of an earlier story", () => {
+    const f = finding({
+      report: ref(8, { attempt: { title: "Second try", cause: "A cause." }, changed: ["src/a.ts"] }),
+      earlier: [{ repo: TARGET, issue: 7, closedAt: "2026-12-02T00:00:00.000Z", attempt: { title: "First try" }, changed: [], seenAfter: "2026-12-03T00:00:00.000Z", clockAt: "2026-12-02T12:00:00.000Z", clockWhy: "waited" }],
+      investigation: { at: "2026-12-04T00:00:00.000Z", episode: "0123456789abcdef", verdict: "bug", tried: "It waited.", different: "This one clears the timer." },
+    });
+    const back = roundTrip(f);
+    expect(back.report).toMatchObject({ attempt: { title: "Second try", cause: "A cause." }, changed: ["src/a.ts"] });
+    expect(back.earlier).toEqual(f.earlier);
+    expect(back.investigation).toMatchObject({ tried: "It waited.", different: "This one clears the timer." });
+  });
+
+  it("a malformed new field is dropped and the finding stays; an old finding reads as before", () => {
+    const bad = finding({
+      report: ref(8, { attempt: { title: "t".repeat(400) }, changed: Array.from({ length: 11 }, (_, i) => `f${i}.ts`) }),
+      earlier: [{ repo: TARGET, issue: 7, attempt: { title: 5 }, changed: [3], seenAfter: "not a time" } as unknown as NonNullable<Finding["earlier"]>[number]],
+    });
+    const back = roundTrip(bad);
+    expect(back.report).toBeDefined();
+    expect(back.report!.attempt).toBeUndefined();
+    expect(back.report!.changed).toBeUndefined();
+    expect(back.earlier).toEqual([{ repo: TARGET, issue: 7 }]);
+    const old = finding({ report: ref(8), earlier: [{ repo: TARGET, issue: 7, closedAt: "2026-12-02T00:00:00.000Z" }] });
+    expect(roundTrip(old)).toEqual(old);
+  });
+
+  it("keepEarlier carries what the replaced story tried, and forgetFix drops the files of the fix", () => {
+    const was = ref(7, { attempt: { title: "First try" }, changed: ["src/a.ts"], seenAfter: "2026-12-03T00:00:00.000Z", clockAt: "2026-12-02T12:00:00.000Z", clockWhy: "update" });
+    expect(keepEarlier([finding({ report: was })], [finding({ report: ref(8) })])[0]!.earlier).toEqual([{
+      repo: TARGET, issue: 7, url: was.url, closedAt: was.closedAt, attempt: { title: "First try" }, changed: ["src/a.ts"], seenAfter: was.seenAfter, clockAt: was.clockAt, clockWhy: "update",
+    }]);
+    expect(forgetFix({ ...was, fixCommit: SHA })).not.toHaveProperty("changed");
+  });
+
+  it("a finding that joins a story takes the attempt of the story", () => {
+    const lead = finding({ fingerprint: "restart-loop|lead", report: ref(5, { attempt: { title: "Shared story" } }) });
+    const mate = finding();
+    joinStory(mate, lead, "2026-12-05T00:00:00.000Z");
+    expect(mate.report).toMatchObject({ issue: 5, attempt: { title: "Shared story" } });
+  });
+});

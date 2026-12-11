@@ -277,6 +277,9 @@ export function describeEntry(e: LogEntry): string {
         ask: "it asks you first: it waits in Your turn",
         one_off: "the investigation found a one-off",
         for_person: "only a person can fix it: it waits in Your turn",
+        not_buildable: "the investigation gave no story that can be built (title, criteria or test command missing): it waits in Your turn",
+        unsafe_text: "the text of the story did not pass the last check: it waits in Your turn",
+        text_check: "the text of the story could not be checked now: tried again at the next check",
       };
       return `bug story skipped (${e.detector ?? ""}): ${why[e.reason ?? ""] ?? e.reason ?? ""}${e.reason === "muted" && e.text ? `: ${e.text}` : ""}`;
     }

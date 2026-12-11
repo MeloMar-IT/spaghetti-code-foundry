@@ -350,6 +350,41 @@ throws when a `workspaces/<id>` or `skills` link leaves the data folder.
   `tests/workspace-skills-run.test.ts` (a team run with its skill, the run page, an allowance through the team
   registry, the catalogue).
 
+### The server image (#1371)
+
+The server runs from an image built from the package (`Dockerfile`, `.dockerignore`, `compose.yaml`). The image is
+built and published by `.github/workflows/image.yml` on each `v*.*.*` tag.
+
+- **Stages.** `build` runs `npm ci` and `npm run build`, then packs the package with `npm pack`. `prod` unpacks that
+  one package and runs `npm ci --omit=dev`, so the image has no compiler, test tool, docs or dev dependency. `gh-key`
+  fetches the GitHub CLI keyring, so `curl` stays out of the final image. The final image runs as `node` (uid 1000),
+  with `SCF_CONTAINER=1`, `SCF_HOME=/data` and `CODEX_HOME=/data/.codex`. `tini` is the entry point, so signals reach
+  the server.
+- **What the image holds for running flows.** Git, `gh`, Claude Code and Codex, because flows run them as steps, and
+  Node.js from the base image. The CLI versions are build arguments (`CLAUDE_CODE_VERSION`, `CODEX_VERSION`, default
+  `latest`). Not included: the Docker CLI, Java, Python, Xcode and simulators. A flow that needs one of them does not
+  run in this image. Steps marked **Run in Docker** need a Docker daemon the image does not reach.
+- **Base image.** The choice is provisional: `node:22-bookworm-slim` (Debian slim). Three candidates were compared on
+  size and on whether the whole server, its agent steps and the tools above work:
+
+  | Candidate | Size (compressed) | Works with the tools above | Reason |
+  |---|---|---|---|
+  | Distroless Node | to measure | not checked | No shell and no package manager. Agent steps and the git hooks run shell commands, and the CLIs are installed with npm, so a shell and apt are needed in the final image. |
+  | Alpine | to measure | not checked | musl instead of glibc. Git and `gh` are in its packages, but the agent CLIs and their native dependencies must be checked on musl first. |
+  | Debian slim (chosen) | to measure | not checked | Works with glibc, and `git`, `gh` (GitHub's apt repository) and `tini` install from apt. Largest of the three, but the least risk for this set of tools. |
+
+  The "Works" and "Size" columns are **not filled in yet**: the coding steps cannot run Docker. A person builds each
+  candidate (`docker build`, `docker images`, then a run with `docker compose up` and a flow) and records the numbers
+  here. If a candidate that is smaller works as well, change the base image in `Dockerfile` (all three stages) and
+  record the reason.
+- **Security.** The key comes from a Docker secret, never from `environment`. The port is bound to `127.0.0.1` in
+  `compose.yaml`, which is what makes `SCF_TRUST_GATEWAY` safe there (see "Running in a container" in chapter 6 of
+  the user guide). The container has a health check (`scf live`).
+- **Tests.** `tests/docker-image.test.ts` reads `Dockerfile`, `.dockerignore`, `compose.yaml` and the workflow as
+  text and checks the rules above (non-root user, no secret in `environment`, `127.0.0.1` binding, health check,
+  `SCF_STOP_GRACE_SECONDS` below `stop_grace_period`). Building and running the image happen in GitHub Actions or by
+  a person.
+
 ---
 
 ## 4. Flows and the engine

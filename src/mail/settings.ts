@@ -110,19 +110,19 @@ export function setSmtpTransportForTests(opts: SendMailOptions | undefined): voi
 
 export type TestMailResult = { sent: true; to: string } | { sent: false; error: string; unconfirmed?: true };
 
-async function trySend(cfg: Config, to: string, log: Log | undefined, opts: SendMailOptions | undefined): Promise<TestMailResult> {
+async function trySend(
+  cfg: Config,
+  message: { to: string; subject: string; text: string },
+  log: Log | undefined,
+  opts: SendMailOptions | undefined,
+): Promise<TestMailResult> {
   const settings = smtpSettings(cfg);
   if (!settings) return { sent: false, error: "e-mail is off: no mail server is set" };
   const stored = readSmtpPassword(log);
   if (stored === "unreadable") return { sent: false, error: "the stored password could not be read; see the server log" };
-  const message = {
-    to,
-    subject: "Test e-mail from Spaghetti Code Foundry",
-    text: "This is a test e-mail from Spaghetti Code Foundry.\nThe mail server settings work.\n",
-  };
   try {
     await sendMail({ ...settings, from: settings.from ?? "" }, stored === "missing" ? undefined : stored.value, message, opts);
-    return { sent: true, to };
+    return { sent: true, to: message.to };
   } catch (e) {
     if (e instanceof SmtpError) return { sent: false, error: e.message, ...(e.unconfirmed ? { unconfirmed: true as const } : {}) };
     log?.("mail: unexpected error");
@@ -132,11 +132,26 @@ async function trySend(cfg: Config, to: string, log: Log | undefined, opts: Send
 
 /** Sends the test e-mail to `to` and writes the `mail-test` audit line, `ok` or `failed`. */
 export async function sendTestMail(cfg: Config, to: string, by: string, log?: Log, opts: SendMailOptions | undefined = testTransport): Promise<TestMailResult> {
-  const result = await trySend(cfg, to, log, opts);
+  const message = {
+    to,
+    subject: "Test e-mail from Spaghetti Code Foundry",
+    text: "This is a test e-mail from Spaghetti Code Foundry.\nThe mail server settings work.\n",
+  };
+  const result = await trySend(cfg, message, log, opts);
   try {
     writeAudit(by, { action: "mail-test", result: result.sent ? "ok" : "failed", target: AUDIT_TARGET }, 0);
   } catch {
     log?.("audit: audit.jsonl not written (mail-test)");
   }
   return result;
+}
+
+/** Sends the password reset link (#1374) to `to`. No audit line here: the caller writes `password-reset-mail`. The link is never logged. */
+export async function sendResetMail(cfg: Config, to: string, link: string, log?: Log, opts: SendMailOptions | undefined = testTransport): Promise<TestMailResult> {
+  const text =
+    "Someone asked to reset the password of your Spaghetti Code Foundry account.\n" +
+    "To choose a new password, open this link. It works once, for 24 hours:\n\n" +
+    `${link}\n\n` +
+    "If you did not ask for this, ignore this e-mail. Your password stays as it is.\n";
+  return trySend(cfg, { to, subject: "Reset your Spaghetti Code Foundry password", text }, log, opts);
 }

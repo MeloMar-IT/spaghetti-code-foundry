@@ -71,7 +71,7 @@ export function keepEarlier(before: Finding[], after: Finding[]): Finding[] {
     if (!was || (f.report && key(f.report.repo, f.report.issue) === key(was.repo, was.issue))) return f;
     const earlier = f.earlier ?? [];
     if (earlier.some((e) => key(e.repo, e.issue) === key(was.repo, was.issue))) return f;
-    return { ...f, earlier: [...earlier, { repo: was.repo, issue: was.issue, url: was.url, ...(was.closedAt ? { closedAt: was.closedAt } : {}) }].slice(-MAX_EARLIER) };
+    return { ...f, earlier: [...earlier, { repo: was.repo, issue: was.issue, url: was.url, ...(was.closedAt ? { closedAt: was.closedAt } : {}), ...(was.attempt ? { attempt: was.attempt } : {}), ...(was.changed ? { changed: was.changed } : {}), ...(was.seenAfter ? { seenAfter: was.seenAfter } : {}), ...(was.clockAt ? { clockAt: was.clockAt } : {}), ...(was.clockWhy ? { clockWhy: was.clockWhy } : {}) }].slice(-MAX_EARLIER) };
   });
 }
 

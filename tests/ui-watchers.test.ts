@@ -334,6 +334,17 @@ describe("the watcher page", () => {
     expect(sent.some((s) => s.url === "/api/config")).toBe(false);
   });
 
+  it("Delete asks why (optional) and sends it as ?reason=", async () => {
+    watchers = [stored()];
+    const main = await drawDetail("w");
+    press(button(main, "Delete"));
+    await flush();
+    inputOf(root(), "Why (optional)").value = "not needed";
+    press(button(root(), "Delete watcher"));
+    await flush();
+    expect(sent).toEqual([{ method: "DELETE", url: "/api/admin/repos/r1/watchers/w?reason=not%20needed", body: undefined }]);
+  });
+
   it("Delete asks first, then sends the DELETE and goes back to the list", async () => {
     watchers = [stored()];
     const main = await drawDetail("w");
@@ -564,7 +575,7 @@ describe("the dialog", () => {
       const source = field(root(), "source")!;
       source.value = "schedule";
       source.fire("change");
-      const groups = walk(root()).filter((e) => e.tag === "details");
+      const groups = walk(root()).filter((e) => e.tag === "details" && !walk(e).some((c) => c.tag === "summary" && c.textContent === "Advanced settings"));
       expect(groups).toHaveLength(4);
       expect(groups[0]!.parent!.hidden).toBe(true);
       expect(!!groups[3]!.parent!.hidden).toBe(false);
@@ -583,7 +594,8 @@ describe("the dialog", () => {
       const input = field(root(), "status_labels.working")!;
       expect(input.attrs["aria-invalid"]).toBe("true");
       expect(root().textContent).toContain("status_labels.working: Invalid input");
-      expect(walk(root()).filter((e) => e.tag === "details").map((d) => !!(d as any).open)).toEqual([true, false, false, false]);
+      const own = walk(root()).filter((e) => e.tag === "details" && !walk(e).some((c) => c.tag === "summary" && c.textContent === "Advanced settings"));
+      expect(own.map((d) => !!(d as any).open)).toEqual([true, false, false, false]);
     });
 
     it("the watcher page lists options that are not at their default, for a file and a repository watcher", async () => {
@@ -948,6 +960,20 @@ describe("the preview before a save (#1309)", () => {
     expect(sent.map((s) => s.method)).toEqual(["PUT"]);
     expect(headers[0]!["x-watcher-preview"]).toBe(PREVIEW.shown);
     expect(root().children).toHaveLength(0);
+  });
+
+  it("sends the typed Why of the form as ?reason= with the confirmed save, and none when it is empty", async () => {
+    edit();
+    inputOf(root(), "Why (optional)").value = " too slow ";
+    await press1("Save watcher");
+    await press1("Confirm and save");
+    expect(sent.map((s) => s.url)).toEqual(["/api/admin/repos/r1/watchers/w?reason=too%20slow"]);
+    expect(headers[0]!["x-watcher-preview"]).toBe(PREVIEW.shown);
+    root().replaceChildren();
+    edit();
+    await press1("Save watcher");
+    await press1("Confirm and save");
+    expect(sent[1]!.url).toBe("/api/admin/repos/r1/watchers/w");
   });
 
   it("an edit after the preview asks for a new preview instead of saving", async () => {

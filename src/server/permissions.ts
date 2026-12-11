@@ -14,6 +14,7 @@ export type { DataClass };
  * and the calls marked `own` on runs the user started (any other run answers 404, like an unknown one). A call that is not in the table is answered with 404.
  * A GET call with `?as=<id>` from an admin with a running view is answered with the rules of that user (see view-as.ts); `GET /api/session` ignores it.
  * The routes /api/session, /api/setup and /api/set-password need no session and are not in the table.
+ * /api/forgot-password (#1374) needs no session and is in the table.
  * /api/live and /api/ready need no session either; /api/live is in the table so that the guide lists it.
  */
 export type UserAccess = "yes" | "no" | "own";
@@ -71,7 +72,7 @@ export const RULES: Rule[] = [
   r("DELETE", "restart", "no", "cancel a restart asked for after a settings change: runs and watchers start again; writes an audit line"),
   r("GET", "watchers", "no", "list the watchers"),
   r("POST", "watchers/:id/tick", "no", "run a watcher now"),
-  r("POST", "watchers/:id/pause", "no", "pause a watcher of a repository, as Disable on the Watchers page: it checks nothing and starts no new run; runs that are going on go on; answers its id, repository, `enabled` and state; a watcher in `config.yaml` answers 409; writes an audit line"),
+  r("POST", "watchers/:id/pause", "no", "pause a watcher of a repository, as Disable on the Watchers page: it checks nothing and starts no new run; runs that are going on go on; answers its id, repository, `enabled` and state; a watcher in `config.yaml` answers 409; optional `?reason=`; writes an audit line"),
   r("POST", "watchers/:id/resume", "no", "resume a paused watcher of a repository, as Enable; answers as pause; writes an audit line"),
   r("GET", "governor", "no", "the load governor for the Overview page: the runs at once now and the caps that hold with their reasons, the free cores, the load of other programs with the top 5 programs by name, the Foundry's own load, and the changes of the cap in the last 24 hours; admins only, as it names programs"),
   r("GET", "busy", "no", "busy mode (\"I'm using this machine\"): whether it holds, the switch set by hand (since, until) and the program of `governor.busy_apps` that is running"),
@@ -147,6 +148,7 @@ export const RULES: Rule[] = [
   r("GET", "next", "no", "what happens next, for all runs"),
   r("GET", "health", "no", "server health, with the package version (`package`)"),
   r("GET", "live", "yes", "liveness check of a container (`scf live` calls it): needs no session, answers only `{\"ok\":true}`; a service token is refused", "none"),
+  r("POST", "forgot-password", "yes", "ask for a one-time set-password link by e-mail (`email`): needs no session, answers the same text for every address, sends only to an active local account with a password; 429 after too many tries; 404 when e-mail or the public address is not set up; a service token is refused", "none"),
   r("GET", "board", "no", "the board of all work"),
   r("GET", "search", "yes", "find runs, repositories, refinement sessions and flows by text or id (a user: their own and the flows they can start; an admin: all accounts and the board's issues)"),
   r("GET", "since", "no", "what changed since a time"),
@@ -223,7 +225,9 @@ export const RULES: Rule[] = [
   r("GET", "admin/repos/:id/watchers", "no", "the watchers of a repository, with status and holds"),
   r("POST", "admin/repos/:id/watchers", "no", "add a watcher to a repository (GitHub, with a sign-in that can call the GitHub API); send the `shown` of its preview as X-Watcher-Preview to have a stale one refused with 409"),
   r("PUT", "admin/repos/:id/watchers/:wid", "no", "change a watcher of a repository, or enable or disable it; send the `shown` of its preview as X-Watcher-Preview to have a stale one refused with 409"),
-  r("DELETE", "admin/repos/:id/watchers/:wid", "no", "delete a watcher of a repository"),
+  r("DELETE", "admin/repos/:id/watchers/:wid", "no", "delete a watcher of a repository; every save may send `?reason=` (at most 200 characters), kept with the backup of the change"),
+  r("GET", "admin/setting-backups", "no", "the backups of watcher changes, newest first (`repo`, `watcher`, `limit`): who, when, why, the changes (never the raw values) and whether each can be undone"),
+  r("POST", "admin/setting-backups/:id/undo", "no", "undo one change of a watcher: puts the earlier value back exactly (409 when the watcher changed since, the change was undone already, its values were left out because of a secret, or its id is taken); optional `?reason=`; audited"),
   r("POST", "admin/repos/:id/watchers/preview", "no", "show what adding a watcher would do: the settings, the diff and every problem; saves nothing"),
   r("POST", "admin/repos/:id/watchers/:wid/preview", "no", "show what a change of a watcher would do: before, after, the diff and every problem; saves nothing; send its `shown` as X-Watcher-Preview with the save to have a stale one refused with 409"),
   r("POST", "admin/view-as", "no", "start a read-only view of one user's display for 30 minutes (GET calls with ?as=<id> are then answered as for that user); writes an audit line"),

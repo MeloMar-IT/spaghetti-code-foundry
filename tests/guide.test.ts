@@ -155,9 +155,11 @@ describe("user guide: self-repair", () => {
   it("names every detector of the monitor and every heading of a bug story", () => {
     // skill-source-check is dormant until the scheduled skill source check is switched on (#553); the guide names it then.
     for (const { name } of detectorInfo().filter((d) => d.name !== "skill-source-check")) expect(chapter, name).toContain(`\`${name}\``);
-    const story = readFileSync("src/monitor/story.ts", "utf8");
-    const headings = [...story.matchAll(/"## ([A-Z][^"]+)"/g)].map((m) => m[1]!);
-    expect(headings).toHaveLength(10);
+    const headingsOf = (file: string) => [...readFileSync(file, "utf8").matchAll(/"## ([A-Z][^"]+)"/g)].map((m) => m[1]!);
+    // The fixed template, and the shape of a story from an investigation.
+    expect(headingsOf("src/monitor/story.ts")).toHaveLength(9);
+    expect(headingsOf("src/monitor/story-shape.ts")).toHaveLength(10); // the nine of a story, and Tried before (#1360)
+    const headings = [...headingsOf("src/monitor/story.ts"), ...headingsOf("src/monitor/story-shape.ts")];
     const flat = chapter.replace(/\s+/g, " "); // a heading may wrap onto the next line
     for (const h of headings) expect(flat, h).toContain(h);
   });

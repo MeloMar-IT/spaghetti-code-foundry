@@ -44,7 +44,7 @@ export function fixRunsOf(story: Pick<StoryRef, "repo" | "issue">, storyRuns: Ru
 
 /** The story's fix state is forgotten (it is open again, or closed at another time). */
 export function forgetFix(r: StoryRef): StoryRef {
-  const { fixCommit, clockAt, clockWhy, workedMs, seenAfter, fixedAt, fixNote, notedAt, noNote, ...rest } = r;
+  const { fixCommit, changed, clockAt, clockWhy, workedMs, seenAfter, fixedAt, fixNote, notedAt, noNote, ...rest } = r;
   return rest;
 }
 

@@ -206,6 +206,8 @@ describe("did the fix work? (Monitor and Reporter)", () => {
   let failChecks = false;
   let contains: boolean;
   let selfRepo: string | undefined;
+  /** The files of a fix commit, as the Foundry's checkout would give them (#1360). */
+  let changedFor: (commit: string) => Promise<string[] | undefined>;
   let verdict: Verdict;
   let mutes: Mute[];
   let perCheck: number;
@@ -242,7 +244,7 @@ describe("did the fix work? (Monitor and Reporter)", () => {
   const newMonitor = (startedAt: Date) =>
     new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "1h" }), {
       scheduler: scheduler(), watchers: () => [], thresholds: cfg, log: () => {}, file, now: () => clock, reporter: newReporter(), detectors: [{ name: "t", description: "test", run: () => found }],
-      guard: { startedAt }, ...(selfRepo ? { self: { repo: selfRepo, contains: () => contains } } : {}),
+      guard: { startedAt }, ...(selfRepo ? { self: { repo: selfRepo, contains: () => contains, changed: (c: string) => changedFor(c) } } : {}),
     });
   const restart = (h: number) => (monitor = newMonitor(at(h)));
   const check = async (h: number) => {
@@ -284,6 +286,7 @@ describe("did the fix work? (Monitor and Reporter)", () => {
     failChecks = false;
     contains = false;
     selfRepo = undefined;
+    changedFor = async () => undefined;
     verdict = { go: true };
     mutes = [];
     perCheck = 1;
@@ -294,6 +297,7 @@ describe("did the fix work? (Monitor and Reporter)", () => {
 
   it("makes no story while the update with the fix is not running (and the fix commit is read from the run)", async () => {
     selfRepo = TARGET;
+    changedFor = async () => ["src/a.ts", "src/b.ts"];
     restart(0);
     storyRun("r1", `MAIN: ${SHA}`, 0);
     await closedStory();
@@ -301,7 +305,7 @@ describe("did the fix work? (Monitor and Reporter)", () => {
       found = [fi("a", { evidence: { counts: { runs: 2 }, times: [iso(h)] } })];
       await check(h);
       expect(gh.createdBodies()).toHaveLength(1);
-      expect(rep()).toMatchObject({ fixCommit: SHA });
+      expect(rep()).toMatchObject({ fixCommit: SHA, changed: ["src/a.ts", "src/b.ts"], attempt: { title: expect.any(String) } });
       expect(rep().clockAt).toBeUndefined();
     }
     contains = true;
@@ -317,7 +321,99 @@ describe("did the fix work? (Monitor and Reporter)", () => {
     expect(bodies).toHaveLength(2);
     expect(bodies[1]!.body).toContain("Came back after the fix");
     expect(bodies[1]!.body).toContain("#101");
-    expect(stored().earlier).toEqual([{ repo: TARGET, issue: 101, url: `https://github.com/${TARGET}/issues/101`, closedAt: iso(-4) }]);
+    expect(stored().earlier).toEqual([{
+      repo: TARGET, issue: 101, url: `https://github.com/${TARGET}/issues/101`, closedAt: iso(-4),
+      attempt: { title: expect.any(String) }, changed: ["src/a.ts", "src/b.ts"], seenAfter: iso(32), clockAt: iso(0), clockWhy: "update",
+    }]);
+    // The second story says what the first one tried, with the monitor's own facts (#1360).
+    expect(bodies[1]!.body).toContain("## Tried before");
+    expect(bodies[1]!.body).toContain("Story #101");
+    expect(bodies[1]!.body).toContain("`src/a.ts`, `src/b.ts`");
+    expect(bodies[1]!.body).toContain("take a different line");
+  });
+
+  it("reads the files of a fix commit when the clock has already started: more than 5 pending, a failed read is retried, then given up (#1360)", async () => {
+    selfRepo = TARGET;
+    contains = true;
+    restart(0);
+    const commit = (i: number) => (i + 1).toString(16).repeat(40);
+    let failFirst = true;
+    const reads: string[] = [];
+    changedFor = async (c) => {
+      reads.push(c);
+      return c === commit(0) && failFirst ? undefined : [`src/${c.slice(0, 1)}.ts`];
+    };
+    // Six stories whose fix ran (the clock started), none with its files yet.
+    const stories: Finding[] = Array.from({ length: 6 }, (_, i) => ({
+      detector: "restart-loop", fingerprint: `restart-loop|c${i}`, severity: "critical", summary: "s", about: "foundry", evidence: { counts: { runs: 2 } },
+      firstSeen: iso(-100), lastSeen: iso(0), count: 1, gone: false,
+      report: { repo: TARGET, issue: 200 + i, url: `https://github.com/${TARGET}/issues/${200 + i}`, at: iso(-50), seen: 1, closedAt: iso(-4), clockAt: iso(-2), clockWhy: "update", fixCommit: commit(i) },
+    }));
+    saveFindings(stories, file);
+    // Their closed stories are on GitHub (the reporter reads them, and would drop a story that is not there).
+    gh.setBugIssues(stories.map((s) => ({
+      number: s.report!.issue, state: "closed", state_reason: "completed", title: "A closed story", body: "x", labels: [{ name: "bug" }],
+      html_url: s.report!.url, created_at: iso(-50), closed_at: iso(-4),
+    }) as FakeIssue));
+    found = [];
+    // The first check reads five commits; the sixth waits for the next one.
+    await check(2);
+    expect(reads).toHaveLength(5);
+    expect(loadFindings(file).findings.filter((f) => f.report!.changed).length).toBe(4);
+    // The failed one is read again and the sixth is read: both at the next check.
+    failFirst = false;
+    reads.length = 0;
+    await check(3);
+    expect(reads.sort()).toEqual([commit(0), commit(5)].sort());
+    expect(loadFindings(file).findings.every((f) => f.report!.changed)).toBe(true);
+  });
+
+  it("gives up a failing commit after the fourth failed read in this process", async () => {
+    selfRepo = TARGET;
+    contains = true;
+    restart(0);
+    const commit = (i: number) => (i + 1).toString(16).repeat(40);
+    const reads: string[] = [];
+    changedFor = async (c) => {
+      reads.push(c);
+      return undefined;
+    };
+    saveFindings([{
+      detector: "restart-loop", fingerprint: "restart-loop|g", severity: "critical", summary: "s", about: "foundry", evidence: { counts: { runs: 2 } },
+      firstSeen: iso(-100), lastSeen: iso(0), count: 1, gone: false,
+      report: { repo: TARGET, issue: 300, url: `https://github.com/${TARGET}/issues/300`, at: iso(-50), seen: 1, closedAt: iso(-4), clockAt: iso(-2), clockWhy: "update", fixCommit: commit(0) },
+    }], file);
+    gh.setBugIssues([{ number: 300, state: "closed", state_reason: "completed", title: "A closed story", body: "x", labels: [{ name: "bug" }], html_url: `https://github.com/${TARGET}/issues/300`, created_at: iso(-50), closed_at: iso(-4) } as FakeIssue]);
+    found = [];
+    for (const h of [2, 3, 4, 5, 6, 7]) await check(h);
+    expect(reads.filter((c) => c === commit(0))).toHaveLength(4);
+  });
+
+  it("reads the files of a fix commit once for findings that share it, at most 5 per check, and again after a failed read (#1360)", async () => {
+    selfRepo = TARGET;
+    let reads: string[] = [];
+    let fail = true;
+    changedFor = async (c) => {
+      reads.push(c);
+      return fail ? undefined : ["src/a.ts"];
+    };
+    restart(0);
+    storyRun("r1", `MAIN: ${SHA}`, 0);
+    await closedStory();
+    await check(2);
+    expect(rep()).toMatchObject({ fixCommit: SHA });
+    expect(rep().changed).toBeUndefined();
+    const first = reads.length;
+    expect(first).toBeGreaterThan(0);
+    // A failed read is tried again at the next check, and then kept.
+    fail = false;
+    reads = [];
+    await check(3);
+    expect(reads).toEqual([SHA]);
+    expect(rep().changed).toEqual(["src/a.ts"]);
+    reads = [];
+    await check(4);
+    expect(reads).toEqual([]);
   });
 
   it("starts the clock at the first server start after the close for an install without git", async () => {

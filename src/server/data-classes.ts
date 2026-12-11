@@ -21,7 +21,7 @@ export const CLASS_KEYS: Readonly<Record<GrantableClass, readonly string[]>> = {
   summary: [
     "GET stats", "GET queue", "GET runs", "GET run-owners", "GET run-filters", "GET outcomes", "GET test-times", "POST runs", "GET runs/:id",
     "POST runs/:id/cancel", "POST runs/:id/archive", "POST runs/:id/unarchive", "POST runs/:id/resume", "GET runs/:id/evidence", "GET runs/:id/context", "GET runs/:id/test-times",
-    "GET next", "GET live", "GET board", "GET search", "GET since", "GET feed","GET repos", "GET repos/:id/ready", "GET repos/:id/epics", "GET repos/:id/epics/:issue", "GET repos/:id/safe-points", "GET repos/:id/ci",
+    "GET next", "GET live", "POST forgot-password", "GET board", "GET search", "GET since", "GET feed","GET repos", "GET repos/:id/ready", "GET repos/:id/epics", "GET repos/:id/epics/:issue", "GET repos/:id/safe-points", "GET repos/:id/ci",
   ],
   admin: [
     "GET info", "GET watchers", "POST watchers/:id/tick", "POST watchers/:id/pause", "POST watchers/:id/resume", "GET governor", "GET busy", "POST busy", "DELETE busy",
@@ -36,7 +36,7 @@ export const CLASS_KEYS: Readonly<Record<GrantableClass, readonly string[]>> = {
     "POST repos/:id/preview", "DELETE repos/:id/preview", "DELETE repos/:id", "DELETE repos/:owner/:name",
     "GET admin/repos", "GET admin/repos/:id/budget", "PUT admin/repos/:id/budget", "PUT admin/repos/:id/workspace", "PUT admin/repos/:id/ready",
     "POST admin/repos/:id/transfer", "GET admin/repos/:id/watchers", "POST admin/repos/:id/watchers", "PUT admin/repos/:id/watchers/:wid", "DELETE admin/repos/:id/watchers/:wid",
-    "POST admin/repos/:id/watchers/preview", "POST admin/repos/:id/watchers/:wid/preview",
+    "POST admin/repos/:id/watchers/preview", "POST admin/repos/:id/watchers/:wid/preview", "GET admin/setting-backups", "POST admin/setting-backups/:id/undo",
     "GET admin/components", "GET help/usage", "POST audit/service-line", "GET admin/data/inventory",
     "GET admin/data/selection", "PUT admin/data/selection",
   ],

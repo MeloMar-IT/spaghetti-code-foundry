@@ -59,3 +59,22 @@ export function userUsage(byUser: Stats["byUser"], input: UsageInput): UserUsage
   extra.sort((a, b) => a.name.localeCompare(b.name) || a.owner.localeCompare(b.owner));
   return [...out, ...extra];
 }
+
+export const OWNER_SETUP = "Owner's setup";
+export const REMOVED_ACCOUNT = "removed account";
+
+export interface AccountUsage {
+  account: string;
+  name: string;
+  runs: number;
+  costUsd: number;
+  today: Today;
+}
+
+/** The "By AI account" lines with names, in the order of `byAccount`. Without a name list (it could not be read) a line shows the id. */
+export function accountUsage(byAccount: Stats["byAccount"], names: Map<string, string> | undefined): AccountUsage[] {
+  return byAccount.map((a) => ({
+    ...a,
+    name: a.account === "" ? OWNER_SETUP : names === undefined ? a.account : names.get(a.account) ?? REMOVED_ACCOUNT,
+  }));
+}

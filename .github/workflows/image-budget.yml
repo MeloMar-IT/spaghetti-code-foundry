@@ -1,0 +1,69 @@
+name: Image budget
+
+# Builds the server image for every pull request, measures its size and the memory it uses when idle, and
+# compares both with .github/image-budget.json (#1372). Fails when either is more than 10% over.
+# With no budget yet it prints the values to commit and passes. Read-only, no secrets, nothing is pushed.
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-budget-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  budget:
+    name: image budget
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      IDLE_SECONDS: "60"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build the image
+        run: docker build --platform linux/amd64 -t scf:budget .
+      - name: Measure
+        id: measure
+        run: |
+          set -eu
+          dir=$(mktemp -d)
+          openssl rand -hex 32 > "$dir/key"
+          chmod 644 "$dir/key"
+          cleanup() {
+            docker rm -f scf-budget > /dev/null 2>&1 || true
+            docker volume rm -f scf-budget-data > /dev/null 2>&1 || true
+            rm -rf "$dir"
+          }
+          trap cleanup EXIT
+          size=$(docker image inspect --format '{{.Size}}' scf:budget)
+          docker run -d --name scf-budget \
+            -e SCF_TRUST_GATEWAY=1 \
+            -v scf-budget-data:/data -v "$dir/key:/run/secrets/scf-credential-key:ro" scf:budget
+          status=starting
+          for _ in $(seq 1 90); do
+            status=$(docker inspect --format '{{.State.Health.Status}}' scf-budget)
+            [ "$status" = healthy ] && break
+            sleep 2
+          done
+          if [ "$status" != healthy ]; then
+            docker logs scf-budget || true
+            exit 1
+          fi
+          sleep "$IDLE_SECONDS"
+          memory=$(docker stats --no-stream --format '{{.MemUsage}}' scf-budget)
+          echo "size=$size" >> "$GITHUB_OUTPUT"
+          echo "memory=$memory" >> "$GITHUB_OUTPUT"
+          echo "image size: $size bytes, idle memory: $memory"
+      - name: Compare with the budget
+        env:
+          IMAGE_SIZE: ${{ steps.measure.outputs.size }}
+          IDLE_MEMORY: ${{ steps.measure.outputs.memory }}
+        run: node scripts/image-budget.mjs

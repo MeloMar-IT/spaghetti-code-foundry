@@ -122,25 +122,63 @@ export function checkAiAccountsFile(): void {
   read();
 }
 
+/** The AI accounts a run uses, by id (#1378). Never a secret. `unreadable`: the file was broken when the run started. */
+export interface RunAiAccounts {
+  claude?: string;
+  codex?: string;
+  unreadable?: true;
+}
+
 /**
- * The AI account the steps of `agent` of this person use, with its secret; undefined when none is assigned. Runs do not
- * use this yet. Takes the auth lock: never call it inside withAuthLock.
+ * The account ids assigned to the owner of a run, to record in its run.json. Undefined when there is no owner or no
+ * assignment. A broken file gives `{ unreadable: true }`. Reads the file only: no lock, no Keychain.
  */
-export function aiAccountFor(userId: string, agent: AiAgent): { id: string; name: string; kind: AiAccountKind; secret: string } | undefined {
-  const file = read();
-  const id = file.assignments[userId]?.[agent];
-  if (id === undefined) return undefined;
+export function aiAccountIdsOf(owner: string | undefined): RunAiAccounts | undefined {
+  if (owner === undefined) return undefined;
+  let file: AiFile;
+  try {
+    file = read();
+  } catch {
+    return { unreadable: true };
+  }
+  const a = file.assignments[owner];
+  if (!a || !(a.claude || a.codex)) return undefined;
+  return { ...(a.claude ? { claude: a.claude } : {}), ...(a.codex ? { codex: a.codex } : {}) };
+}
+
+const UNREADABLE = "the secret of the assigned AI account cannot be read";
+
+/**
+ * One AI account by id, with its secret, for the steps of `agent`. Throws an AiAccountError `unreadable` (no secret in the
+ * message) when the file is broken, the account is gone, its kind does not fit the agent or its secret cannot be read.
+ * Takes the auth lock: never call it inside withAuthLock.
+ */
+export function readAiAccount(id: string, agent: AiAgent): { id: string; name: string; kind: AiAccountKind; secret: string } {
+  let file: AiFile;
+  try {
+    file = read();
+  } catch {
+    throw new AiAccountError("unreadable", UNREADABLE);
+  }
   const account = file.accounts.find((a) => a.id === id);
-  const unreadable = new AiAccountError("unreadable", "the secret of the assigned AI account cannot be read");
-  if (!account) throw unreadable;
+  if (!account || !AGENT_KINDS[agent].includes(account.kind)) throw new AiAccountError("unreadable", UNREADABLE);
   let secret: string;
   try {
     secret = readSecret(AI_ACCOUNTS_OWNER, id);
   } catch {
-    throw unreadable;
+    throw new AiAccountError("unreadable", UNREADABLE);
   }
   hide(secret);
   return { id, name: account.name, kind: account.kind, secret };
+}
+
+/**
+ * The AI account the steps of `agent` of this person use, with its secret; undefined when none is assigned.
+ * Takes the auth lock: never call it inside withAuthLock.
+ */
+export function aiAccountFor(userId: string, agent: AiAgent): { id: string; name: string; kind: AiAccountKind; secret: string } | undefined {
+  const id = read().assignments[userId]?.[agent];
+  return id === undefined ? undefined : readAiAccount(id, agent);
 }
 
 // ---- changes ---------------------------------------------------------------------------------------
