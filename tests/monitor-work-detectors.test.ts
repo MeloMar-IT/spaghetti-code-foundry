@@ -1067,11 +1067,19 @@ describe("a chain that can never start", () => {
 
 describe("test leftovers", () => {
   const DAY = 24 * HOUR;
-  const checked = (days: number, processes: number, repo = "acme/app") => ({ repo, at: NOW.getTime() - days * DAY, processes, steps: processes ? ["run_tests"] : [] });
+  const checked = (days: number, processes: number, repo = "acme/app", flow?: string) => ({ repo, at: NOW.getTime() - days * DAY, processes, steps: processes ? ["run_tests"] : [], ...(flow ? { flow } : {}) });
+
+  it("records the distinct flows of the streak's runs, newest first", () => {
+    const f = find("test-leftovers", { testRuns: [checked(1, 1, "acme/app", "issue-gitflow"), checked(2, 1, "acme/app", "issue-gitflow"), checked(3, 1, "acme/app", "issue-code-daily")] });
+    expect(f[0]!.fingerprint).toBe("test-leftovers|acme/app");
+    expect(f[0]!.evidence.flows).toEqual(["issue-gitflow", "issue-code-daily"]);
+    expect(f[0]!.evidence.counts).toEqual({ runs_in_a_row: 3, processes: 3 });
+  });
 
   it("finds a repository whose 3 newest checked runs left processes behind, also across many days", () => {
     const f = find("test-leftovers", { testRuns: [checked(9, 1), checked(1, 2), checked(5, 3), checked(12, 0)] });
     expect(f).toHaveLength(1);
+    expect(f[0]!.evidence.flows).toBeUndefined();
     expect(f[0]).toMatchObject({ severity: "minor", about: "project", repo: "acme/app", fingerprint: "test-leftovers|acme/app", evidence: { counts: { runs_in_a_row: 3, processes: 6 }, steps: ["run_tests"] } });
   });
 
@@ -1107,6 +1115,7 @@ describe("test leftovers", () => {
       brief({ githubRepo: "owner/repo" }), brief({ githubRepo: undefined }), brief({ testLeftovers: undefined }),
     ]);
     expect(out).toEqual([{ repo: "acme/app", at: 1, processes: 1, steps: [] }, { repo: "acme/app", at: 1, processes: 1, steps: [] }]);
+    expect(testRunsOf([brief({ flow: "issue-gitflow" })])).toEqual([{ repo: "acme/app", flow: "issue-gitflow", at: 1, processes: 1, steps: [] }]);
   });
 });
 
