@@ -4402,7 +4402,13 @@ monitor:
   story that is owed is made later even if the problem has gone away.
 - **Investigation first.** Before a story is filed, an agent that can only read looks at the finding
   and the end of the server log, and at the Foundry's code. It decides one of three things. **A bug:**
-  the story gets a **Cause** heading (what it found), where to look and how to see it again. **A
+  the story is written from what it found: context (each fact marked **Observed**, **Inferred** or
+  **Unknown**), evidence, scope, out of scope, how to see it again, numbered acceptance criteria, one
+  verification command and the unknowns. A story needs a clear title, a cause, at least one criterion
+  and a command of the form `npm test -- tests/<file>.test.ts` or
+  `npx vitest run tests/<file>.test.ts` (optionally `-t "<name>"`) whose test file is in the
+  Foundry's code folder. Without these no story is filed: the finding appears in **Your turn**, and
+  **Make a bug story** files the standard story. The monitor does not run the command. **A
   one-off** (a network or service hiccup, a restart): no story for 24 hours. **Only a person can fix
   it** (a sign-in, a setting, the machine): no story; the finding appears in **Your turn** with a
   sentence on what to do and **Make a bug story**, which files the story when you press it. The
@@ -4411,12 +4417,16 @@ monitor:
   for one investigation, `per_day_usd` for all of a day (both under `daily_budget_usd`), and
   `timeout_seconds` for one. When a limit is reached, the call fails or takes too long, the agent
   gives no usable answer, or `enabled` is off, the story is made from the fixed template, as before.
+  An answer that says it is a bug but cannot be read goes to **Your turn**, not to the template.
+  Before any bug story goes to GitHub, its whole text is checked once more. If it does not pass, the
+  finding goes to a person (`unsafe_text`). If the answer or the text cannot be checked now, nothing is
+  filed or kept, and the next check tries again (`text_check`).
   Each investigation's spending is counted in today's spend.
 - **What.** Labels `bug` and the build label of the repository's issue watcher (with several
   watchers: the `issue-gitflow` one). With no watcher the story only gets `bug`, and the card says
   so. The exception is a `slow-test-file` story: it gets only the `enhancement` label, never the
-  build label, so nothing builds it until you add that label yourself. The text comes from a fixed
-  template (no AI): what happened, since when, effect, evidence,
+  build label, so nothing builds it until you add that label yourself. Without a bug investigation, the
+  text comes from a fixed template (no AI): what happened, since when, effect, evidence,
   what should happen, how to see it again, where to look, acceptance criteria. A `slow-test-file`
   story names the test file and gives its share and time per day.
 - **Cleaning.** Other repositories, people, e-mail addresses, folders, links and keys are removed.
@@ -4513,7 +4523,7 @@ One switch stops the monitor from making bug stories. It needs no GitHub.
 - **The log.** `monitor-log.jsonl` in the data folder has one JSON line per event: `off`, `on`,
   `story-made`, `story-shared` (a finding joined a story with the same cause), `story-skipped`, `breaker-open`, `breaker-closed`, `fix-failed`, `clock-started` (reason `update`, `restart` or `waited`), `fixed`,
   `came-back`, `try-again` (with `by`, the account id), `mute-made` and `mute-ended`, with the reason for a skipped story (`off`, `cooldown`, `unreadable`, `breaker`,
-  `muted`, `two_tries`, `day_limit`, `check_limit`, `request_limit`, `github`, `one_off` (the investigation found a one-off), `for_person` (only a person can fix it)). A story skipped because of a
+  `muted`, `two_tries`, `day_limit`, `check_limit`, `request_limit`, `github`, `one_off` (the investigation found a one-off), `for_person` (only a person can fix it), `not_buildable` (title, criteria or test command missing), `unsafe_text`, `text_check`). A story skipped because of a
   mute also has the mute's id and its reason text. A skipped story is written once per finding and reason, not at every
   check (and again each time the circuit breaker opens). The file moves to `monitor-log.1.jsonl` at 512 KiB, so it keeps
   between 512 KiB and 1 MiB of history. Lines from the server also show in the card's recent
@@ -11571,10 +11581,14 @@ lines written before this change have no subject and are not counted.
 
 ### What a bug story looks like
 
-One GitHub issue with the labels `bug` and the build label of the repository's issue watcher. A
-fixed template writes it. It has these headings: What happened; Since when and how often; Cause
-(only when an investigation found one); Effect on work; Evidence; What should happen instead; How
-to see it again; Where to look in the code; Acceptance criteria; About this story.
+One GitHub issue with the labels `bug` and the build label of the repository's issue watcher.
+A story from the fixed template has these headings: What happened; Since when and how often;
+Effect on work; Evidence; What should happen instead; How to see it again; Where to look in the
+code; Acceptance criteria; About this story.
+
+A story written after an investigation found a bug has these headings: Context; Evidence; Scope;
+Out of scope; How to see it again; Acceptance criteria; Verification; Unknowns; About this story.
+See "Investigation first" under [Bug stories from the monitor](#bug-stories-from-the-monitor).
 
 - **Hidden marker.** A comment line `<!-- claude-factory monitor=… -->` tells the monitor that the
   story exists, so it is made only once, also when the findings file is lost.

@@ -270,17 +270,6 @@ describe("buildStory", () => {
   });
 });
 
-describe("a story with an investigation", () => {
-  it("adds the cause and what was found, as plain text", () => {
-    const investigation = { cause: "See <!-- x --> @someone #12 `code`.", where: ["src/a.ts"], reproduce: ["Wait."] };
-    const body = buildStory(finding(), { lines: undefined, builtinSteps: steps, investigation }).body;
-    expect(body).toContain("## Cause\n\nSee &lt;!-- x --> @​someone #​12 'code'.");
-    expect(body).toContain("## How to see it again\n\n1. Wait.");
-    expect(body.indexOf("- src/a.ts")).toBeGreaterThan(body.indexOf("## Where to look in the code"));
-    expect(buildStory(finding(), { lines: undefined, builtinSteps: steps }).body).not.toContain("## Cause");
-  });
-});
-
 describe("the story of same-step-failing", () => {
   const sf = (stepsEv: unknown, lines?: string[]) => {
     const fp = "same-step-failing|acme/app|issue-gitflow|x";
