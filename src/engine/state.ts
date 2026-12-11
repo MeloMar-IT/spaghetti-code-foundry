@@ -43,6 +43,10 @@ export interface StepRecord {
   tokens?: { input: number; output: number; cached?: number };
   /** The cost (USD) of earlier tries of this step (paid retries and fallbacks); it is already in the run's total. Absent when there were none. */
   earlierCostUsd?: number;
+  /** The same earlier cost by the account of the try that spent it (#1379): "" is the owner's setup. Sums to earlierCostUsd. Absent on older runs. */
+  earlierCostByAccount?: Record<string, number>;
+  /** The shared AI account (#1376) this step signed in with, by id (#1379); never a secret. Absent: the owner's setup, shell steps, older runs. */
+  aiAccount?: string;
   /** Tool calls of this agent step and the time they took (whole ms), added up over all tries. Claude steps only; absent on Codex, shell and older runs. */
   tools?: { calls: number; totalMs: number; maxMs: number };
   /** The largest input of one model turn (input + cache read + cache creation tokens), the largest over all tries. Claude steps only; absent on Codex, shell and older runs. */

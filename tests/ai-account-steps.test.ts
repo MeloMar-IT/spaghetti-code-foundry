@@ -17,6 +17,9 @@ import { redactText, resetRedactCache } from "../src/credentials/redact.js";
 import { removeCredential } from "../src/credentials/store.js";
 import { resetSandboxCache } from "../src/engine/os-sandbox.js";
 import { resumeRun, runFlow } from "../src/engine/runner.js";
+import { spentTodayBy } from "../src/engine/state.js";
+import { computeStats } from "../src/stats.js";
+import { runEndEvents, stepFinishedEvent, UsageEventSchema } from "../src/usage/events.js";
 import { parseFlow } from "../src/flow/load.js";
 import { claudeBin, fakeGithub } from "./helpers/fake-github.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
@@ -231,6 +234,14 @@ describe("steps of runs with an AI account", () => {
     expect(out(s, "a")).toContain(unset("ANTHROPIC_AUTH_TOKEN"));
     expect(asked()).toEqual([]);
     expect(s.aiAccounts).toEqual({ claude: acc.id });
+    // #1379: the step records the account; the usage events and the stats carry it, and the owner's spend still counts it
+    expect(s.history[0]!.aiAccount).toBe(acc.id);
+    const started = stepFinishedEvent(s, s.history[0]!, 0, ConfigSchema.parse({ protected_branches: [] }));
+    expect(started).toMatchObject({ aiAccount: acc.id });
+    expect(UsageEventSchema.safeParse(started).success).toBe(true);
+    expect(runEndEvents(s)[0]).toMatchObject({ name: "run.finished", aiAccount: acc.id });
+    expect(computeStats([s]).byAccount.map((l) => l.account)).toContain(acc.id);
+    expect(spentTodayBy(s.runDir.replace(/[\\/][^\\/]+$/, ""), user.id)).toBe(s.totalCostUsd);
     const log = written(s);
     expect(log).toContain('signs in with the AI account "Team OAuth"');
     expect(log).not.toContain(A);

@@ -21,7 +21,8 @@ import { clickThrough } from "../notify.js";
 import { DELETED_OWNER, ownerNames } from "../auth/run-owner.js";
 import { effectiveLimits } from "../auth/limits.js";
 import { computeStats, todayCostByOwner } from "../stats.js";
-import { userUsage } from "./usage-view.js";
+import { listAiAccounts } from "../auth/ai-accounts.js";
+import { accountUsage, userUsage } from "./usage-view.js";
 import { HttpError, readJson, send } from "./http.js";
 import { hostAllowed, listenChangeProblem } from "./net.js";
 import { configIdProblem, fileWatcherProblem } from "../repos/watchers.js";
@@ -339,7 +340,13 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
       limitsOf: (id) => effectiveLimits(id, ctx.diagLog),
       deletedName: DELETED_OWNER,
     });
-    return send(res, 200, { ...stats, byUser }), true;
+    let names: Map<string, string> | undefined;
+    try {
+      names = new Map(listAiAccounts().map((a) => [a.id, a.name]));
+    } catch {
+      ctx.diagLog?.("stats: ai-accounts.json could not be read");
+    }
+    return send(res, 200, { ...stats, byUser, byAccount: accountUsage(stats.byAccount, names) }), true;
   }
   if (seg[0] === "admin" && seg[1] === "components" && seg.length === 2 && method === "GET") return send(res, 200, componentsView(listGoverned())), true;
   if (seg[0] === "admin" && seg[1] === "data" && seg[2] === "inventory" && seg.length === 3 && method === "GET") {

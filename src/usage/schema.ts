@@ -26,7 +26,7 @@ const base = {
 export const UsageEventSchema = z.discriminatedUnion("name", [
   z.object({ ...base, name: z.literal("run.started") }).strict(),
   z
-    .object({ ...base, name: z.literal("run.finished"), status: z.enum(["succeeded", "failed", "cancelled"]), reason: z.enum(REASON_KINDS), durationMs: COUNT, costUsd: USD })
+    .object({ ...base, name: z.literal("run.finished"), status: z.enum(["succeeded", "failed", "cancelled"]), reason: z.enum(REASON_KINDS), durationMs: COUNT, costUsd: USD, aiAccount: ID.optional() })
     .strict(),
   z
     .object({
@@ -44,6 +44,7 @@ export const UsageEventSchema = z.discriminatedUnion("name", [
       costUsd: USD.nullable(),
       durationMs: COUNT,
       earlierCostUsd: USD,
+      aiAccount: ID.optional(),
     })
     .strict(),
   z.object({ ...base, name: z.literal("issue.done") }).strict(),
