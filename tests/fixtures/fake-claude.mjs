@@ -210,6 +210,14 @@ if ((prompt.includes("CLAUDE_HANG") || prompt.includes("CLAUDE_HANG_SILENT")) &&
   setInterval(() => {}, 1000); // a pending promise alone lets node exit
   await new Promise(() => {});
 }
+// FAKE_SONAR_FIX="<file> <text>": the fix turn of release-daily (a prompt that starts "SonarQube fix:") writes that file.
+// FAKE_SONAR_FIX_SAY: the answer of that turn (a backslash and n in the value is a new line), for the lines "SONAR IS WRONG: <n> | <reason>".
+let sonarSay;
+if (process.env.FAKE_SONAR_FIX && prompt.startsWith("SonarQube fix:")) {
+  const [file, ...text] = process.env.FAKE_SONAR_FIX.split(" ");
+  writeFileSync(file, `${text.join(" ")}\n`);
+}
+if (process.env.FAKE_SONAR_FIX_SAY && prompt.startsWith("SonarQube fix:")) sonarSay = process.env.FAKE_SONAR_FIX_SAY.replaceAll("\\n", "\n");
 // FAKE_HANG_IMPLEMENT: the coding turn ("Implement GitHub issue below") leaves half-done.txt in the folder and hangs until it is killed (a time-out).
 if (process.env.FAKE_HANG_IMPLEMENT && prompt.includes("Implement GitHub issue below")) {
   writeFileSync("half-done.txt", "unfinished\n");
@@ -228,6 +236,79 @@ if ((prompt.includes("CLAUDE_NO_SESSION") || prompt.includes("CLAUDE_NO_SESSION_
 if (prompt.includes("CLAUDE_GONE") && args.includes("--resume") && String(args[args.indexOf("--resume") + 1]).startsWith("gone-")) {
   process.stderr.write(`No conversation found with session ID: ${args[args.indexOf("--resume") + 1]}\n`);
   process.exit(1);
+}
+// The monitor's investigation of a finding ("Investigate one finding of the Foundry's monitor"): FAKE_INVESTIGATE replaces the JSON answer (default: a bug),
+// FAKE_INVESTIGATE_COST the cost, FAKE_INVESTIGATE_FAIL=budget|error|noresult|hang makes it fail. FAKE_INVESTIGATE_CAPTURE (a file path) gets one JSON
+// line per call: the arguments, the working folder and its files, and the names of the GitHub token variables it saw.
+if (prompt.startsWith("Investigate one finding of the Foundry's monitor")) {
+  const capture = process.env.FAKE_INVESTIGATE_CAPTURE;
+  if (capture) {
+    const files = Object.fromEntries(readdirSync(".").sort().map((n) => [n, readFileSync(n, "utf8")]));
+    const tokens = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"].filter((n) => process.env[n] !== undefined);
+    appendFileSync(capture, `${JSON.stringify({ args, cwd: process.cwd(), files, tokens })}\n`);
+  }
+  const fail = process.env.FAKE_INVESTIGATE_FAIL;
+  if (fail === "hang") {
+    setTimeout(() => process.exit(1), 120_000); // never ends for a test, and not for hours when a cleanup is missed
+    await new Promise(() => {});
+  }
+  if (fail !== "noresult") {
+    emit({
+      type: "result",
+      subtype: fail === "budget" ? "error_max_budget_usd" : "success",
+      is_error: Boolean(fail),
+      result: fail ? "API Error: 500 internal error" : process.env.FAKE_INVESTIGATE ?? '{"verdict":"bug","title":"The timer of the watcher check is never cleared","cause":"The timer of the check is not cleared.","facts":[{"kind":"observed","text":"The server log shows the check running twice."},{"kind":"unknown","text":"Whether a restart clears it."}],"where":["src/queue/watcher.ts"],"out_of_scope":["The scheduler."],"reproduce":["Start a watcher and wait."],"criteria":["The timer is cleared when the watcher stops."],"verify":"npm test -- tests/watcher-move.test.ts","unknowns":["Whether other watchers are affected."]}',
+      session_id: "s",
+      total_cost_usd: Number(process.env.FAKE_INVESTIGATE_COST ?? 0.02),
+      num_turns: 1,
+    });
+  }
+  await new Promise((resolve) => process.stdout.write("", resolve));
+  process.exit(fail ? 1 : 0);
+}
+// The setup agent's watcher proposal ("Setup agent: propose a watcher"): FAKE_SETUP_PROPOSAL replaces the answer (default: the JSON after the line "Draft: ");
+// FAKE_SETUP_PROPOSAL_FAIL=error gives an error result. FAKE_SETUP_PROPOSAL_CAPTURE (a file path) gets one JSON line per call: args, cwd, files, tokens, prompt.
+if (prompt.startsWith("Setup agent: propose a watcher")) {
+  const capture = process.env.FAKE_SETUP_PROPOSAL_CAPTURE;
+  if (capture) {
+    const files = Object.fromEntries(readdirSync(".").sort().map((n) => [n, readFileSync(n, "utf8")]));
+    const tokens = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"].filter((n) => process.env[n] !== undefined);
+    appendFileSync(capture, `${JSON.stringify({ args, cwd: process.cwd(), files, tokens, prompt })}\n`);
+  }
+  const fail = process.env.FAKE_SETUP_PROPOSAL_FAIL;
+  const draft = prompt.split("\n").find((l) => l.startsWith("Draft: "))?.slice("Draft: ".length) ?? "{}";
+  emit({
+    type: "result",
+    subtype: "success",
+    is_error: Boolean(fail),
+    result: fail ? "API Error: 500 internal error" : process.env.FAKE_SETUP_PROPOSAL ?? draft,
+    session_id: "s",
+    total_cost_usd: 0.02,
+    num_turns: 1,
+  });
+  await new Promise((resolve) => process.stdout.write("", resolve));
+  process.exit(fail ? 1 : 0);
+}
+// The setup agent's watcher review ("Setup agent: review a watcher"): FAKE_SETUP_REVIEW is the answer (default: no findings);
+// FAKE_SETUP_REVIEW_FAIL=error gives an error result. FAKE_SETUP_REVIEW_CAPTURE (a file path) gets one JSON line per call: args, tokens, prompt.
+if (prompt.startsWith("Setup agent: review a watcher")) {
+  const capture = process.env.FAKE_SETUP_REVIEW_CAPTURE;
+  if (capture) {
+    const tokens = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"].filter((n) => process.env[n] !== undefined);
+    appendFileSync(capture, `${JSON.stringify({ args, tokens, prompt })}\n`);
+  }
+  const fail = process.env.FAKE_SETUP_REVIEW_FAIL;
+  emit({
+    type: "result",
+    subtype: "success",
+    is_error: Boolean(fail),
+    result: fail ? "API Error: 500 internal error" : process.env.FAKE_SETUP_REVIEW ?? '{"findings":[]}',
+    session_id: "s",
+    total_cost_usd: 0.02,
+    num_turns: 1,
+  });
+  await new Promise((resolve) => process.stdout.write("", resolve));
+  process.exit(fail ? 1 : 0);
 }
 // Canned answers for the built-in blocks, so whole flows can run offline.
 let canned;
@@ -485,7 +566,7 @@ emit({
   type: "result",
   subtype: isError ? "error_during_execution" : "success",
   is_error: isError,
-  result: canned ?? `${result}\nPROMPT<<${prompt}>>`,
+  result: canned ?? sonarSay ?? `${result}\nPROMPT<<${prompt}>>`,
   session_id: args.includes("--resume") ? resumed : `sess-${Math.random().toString(36).slice(2, 8)}`,
   total_cost_usd: cost,
   num_turns: 1,

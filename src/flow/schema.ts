@@ -168,6 +168,9 @@ export function reviewerStepProblem(
 export const ALLOW_COMMAND_SETS = ["images", "project_scripts", "read_only"] as const;
 export type AllowCommandSet = (typeof ALLOW_COMMAND_SETS)[number];
 
+/** The roles a step may run as; which agent each one gets is a setting (`roles` in config.yaml). */
+export const AGENT_ROLES = ["coder", "reviewer"] as const;
+
 export const ClaudeStepSchema = z
   .object({
     ...baseStep,
@@ -181,6 +184,10 @@ export const ClaudeStepSchema = z
     agent: z.enum(AGENTS).optional(),
     /** Provider name from config (anthropic, openai, ollama, lmstudio, or your own). */
     provider: z.string().optional(),
+    /** Which configured agent runs this step (roles.coder / roles.reviewer); a model, agent or provider on the step wins. */
+    agent_role: z.enum(AGENT_ROLES).optional(),
+    /** An advisory review: when its agent is not signed in, the step fails (follows on_failure) instead of pausing the run. */
+    skip_if_signed_out: z.boolean().optional(),
     effort: z.enum(EFFORTS).optional(),
     system_prompt: z.string().optional(),
     permission_mode: z.enum(PERMISSION_MODES).optional(),
@@ -268,6 +275,7 @@ export const DefaultsSchema = z
     model: z.string().optional(),
     agent: z.enum(AGENTS).optional(),
     provider: z.string().optional(),
+    agent_role: z.enum(AGENT_ROLES).optional(),
     effort: z.enum(EFFORTS).optional(),
     permission_mode: z.enum(PERMISSION_MODES).optional(),
     allowed_tools: z.array(z.string()).optional(),

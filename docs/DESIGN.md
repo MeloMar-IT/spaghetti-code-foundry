@@ -350,6 +350,41 @@ throws when a `workspaces/<id>` or `skills` link leaves the data folder.
   `tests/workspace-skills-run.test.ts` (a team run with its skill, the run page, an allowance through the team
   registry, the catalogue).
 
+### The server image (#1371)
+
+The server runs from an image built from the package (`Dockerfile`, `.dockerignore`, `compose.yaml`). The image is
+built and published by `.github/workflows/image.yml` on each `v*.*.*` tag.
+
+- **Stages.** `build` runs `npm ci` and `npm run build`, then packs the package with `npm pack`. `prod` unpacks that
+  one package and runs `npm ci --omit=dev`, so the image has no compiler, test tool, docs or dev dependency. `gh-key`
+  fetches the GitHub CLI keyring, so `curl` stays out of the final image. The final image runs as `node` (uid 1000),
+  with `SCF_CONTAINER=1`, `SCF_HOME=/data` and `CODEX_HOME=/data/.codex`. `tini` is the entry point, so signals reach
+  the server.
+- **What the image holds for running flows.** Git, `gh`, Claude Code and Codex, because flows run them as steps, and
+  Node.js from the base image. The CLI versions are build arguments (`CLAUDE_CODE_VERSION`, `CODEX_VERSION`, default
+  `latest`). Not included: the Docker CLI, Java, Python, Xcode and simulators. A flow that needs one of them does not
+  run in this image. Steps marked **Run in Docker** need a Docker daemon the image does not reach.
+- **Base image.** The choice is provisional: `node:22-bookworm-slim` (Debian slim). Three candidates were compared on
+  size and on whether the whole server, its agent steps and the tools above work:
+
+  | Candidate | Size (compressed) | Works with the tools above | Reason |
+  |---|---|---|---|
+  | Distroless Node | to measure | not checked | No shell and no package manager. Agent steps and the git hooks run shell commands, and the CLIs are installed with npm, so a shell and apt are needed in the final image. |
+  | Alpine | to measure | not checked | musl instead of glibc. Git and `gh` are in its packages, but the agent CLIs and their native dependencies must be checked on musl first. |
+  | Debian slim (chosen) | to measure | not checked | Works with glibc, and `git`, `gh` (GitHub's apt repository) and `tini` install from apt. Largest of the three, but the least risk for this set of tools. |
+
+  The "Works" and "Size" columns are **not filled in yet**: the coding steps cannot run Docker. A person builds each
+  candidate (`docker build`, `docker images`, then a run with `docker compose up` and a flow) and records the numbers
+  here. If a candidate that is smaller works as well, change the base image in `Dockerfile` (all three stages) and
+  record the reason.
+- **Security.** The key comes from a Docker secret, never from `environment`. The port is bound to `127.0.0.1` in
+  `compose.yaml`, which is what makes `SCF_TRUST_GATEWAY` safe there (see "Running in a container" in chapter 6 of
+  the user guide). The container has a health check (`scf live`).
+- **Tests.** `tests/docker-image.test.ts` reads `Dockerfile`, `.dockerignore`, `compose.yaml` and the workflow as
+  text and checks the rules above (non-root user, no secret in `environment`, `127.0.0.1` binding, health check,
+  `SCF_STOP_GRACE_SECONDS` below `stop_grace_period`). Building and running the image happen in GitHub Actions or by
+  a person.
+
 ---
 
 ## 4. Flows and the engine
@@ -1824,6 +1859,14 @@ mirror, 10 cloned from an old copy because GitHub is unreachable, 3 not used (th
 clones from GitHub), 2 usage. The clone sets `origin` to `$FACTORY_REPO_URL` afterwards. In `feature_branch` a 0 or 10
 means no fetch of the step's own; a 10 also skips the develop sync and the develop creation push.
 
+Crash and stall handling (#1341): before a clone the tool writes `clone-<SHA-256 of the destination>` in the mirror
+folder (the mirror path and the address); it is removed once `origin` is set. `repo-mirror recover <dest>` (run first by
+`issue-plan`, under the lock) empties a destination only when its record exists and `origin` is not the address the
+clone was made for. The default branch of the mirror is kept in `head-pending` during a fetch and HEAD moves only after
+the fetch worked; the next run repairs HEAD from that file. A fetch or `ls-remote` ended by the tool's deadline is
+treated as "GitHub cannot be reached" (exit 10 when the mirror is filled). Names, folders and records live in
+`tools/repo-mirror-names.mjs`.
+
 ---
 
 ## 7. Watchers: from GitHub issue to merged code
@@ -2338,7 +2381,7 @@ Plain JavaScript modules, no build step, no framework.
 
 - **Top bar:** the brand, the page title, then **Search** (the command palette, `ui/palette.js`, Ctrl+K or Cmd+K), **Ask Foundry** (the Ask Foundry drawer, only when Ask Foundry is on), **+ New change** (`#/start`, `NEW_CHANGE` in `ui/ia.js`) and, in the admin display, the **Health** chip. The account menu holds the name, **Appearance** (theme, density and look, `ui/prefs.js`), **View** (Simple, Advanced, Admin; `mountViewSwitch` in `ui/view-mode.js`) and **Accessibility**.
 - **Sidebar:** the repository switcher at the top (`#context`, `ui/context.js`; "All repositories" or one repository), then the five places every view shows (`SIDEBAR_MAIN`): **Today** (`#/home`), **Changes** (`#/runs`), **Ideas** (`#/refinement`), **Releases** (`#/epics`) and **Help** (`#/help`). Below a divider come the extra pages of the view (`SIDEBAR_EXTRA`): none in Simple; **My repositories** in Advanced; **Board**, **Repositories**, **Flows** and **Administration** (`#/operations`) in Admin. The links are static in the two HTML files; `showViewNav` hides the divider and the extra pages (`data-extra`) in Simple, and `ui/shell.js` marks the current link with `aria-current`. On a narrow screen the sidebar is a drawer opened with the menu button.
-- **Secondary row and breadcrumb:** `subnavFor` and `resolve` of `ui/ia.js` still work on the destinations below. Administration has three labelled sections (`SECTIONS`): Operations (Overview, Problems, Watchers, Models, Dashboard), People and access (Users, All repositories, Credentials, Audit, Autonomy) and System (Settings, Maintenance).
+- **Secondary row and breadcrumb:** `subnavFor` and `resolve` of `ui/ia.js` still work on the destinations below. Administration has three labelled sections (`SECTIONS`): Operations (Overview, Problems, Watchers, Models, Dashboard), People and access (Users, All repositories, Credentials, AI accounts, Audit, Autonomy) and System (Settings, Maintenance).
 
 **Destinations.** `DESTINATIONS` in `ui/ia.js` group the pages for the secondary row, the breadcrumb, and the active sidebar link. Their labels are the breadcrumb names, not the sidebar names. Those of the admin display:
 
@@ -2351,7 +2394,7 @@ Plain JavaScript modules, no build step, no framework.
 | **Runs** | — | Every run, live log, steps and transcripts, changes |
 | **Repositories** | — | Repositories and how the Foundry signs in |
 | **Flows** | Flows, Library | Edit and create flows; reusable blocks |
-| **Administration** | Overview, Problems, Watchers, Models, Dashboard, Users, All repositories, Credentials, Audit, Autonomy, Settings, Maintenance | Findings of the monitor, automation from GitHub, routing, cost, accounts, all repositories and credentials, audit log, autonomy levels with their gate and history, settings, workspace clean-up |
+| **Administration** | Overview, Problems, Watchers, Models, Dashboard, Users, All repositories, Credentials, AI accounts, Audit, Autonomy, Settings, Maintenance | Findings of the monitor, automation from GitHub, routing, cost, accounts, all repositories and credentials, audit log, autonomy levels with their gate and history, settings, workspace clean-up |
 
 **User display:** destinations **Home**, **Epics**, **My runs**, **My repositories**, **Refinement**; **Start work** is the action page (`#/start`). The source is `ui/ia.js`. In the sidebar they appear as Today, Releases, Changes, My repositories and Ideas, and the action as + New change.
 

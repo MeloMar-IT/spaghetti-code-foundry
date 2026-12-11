@@ -1,5 +1,6 @@
 // The admin part of the repository view (#/repos/:id): where an admin's record comes from, and the extra sections.
 // Only the admin router imports this file, so a user's page never loads it.
+import { repoRolesSection } from "./agent-roles.js";
 import { api } from "./api.js";
 import { confirmDialog, h, toast } from "./dom.js";
 import { statusPill } from "./icons.js";
@@ -7,6 +8,7 @@ import { statusSummary } from "./kit/product.js";
 import { reposChanged } from "./context.js";
 import { ownerText, readyDialog, settingsDialog, transferDialog } from "./admin-repos.js";
 import { repoWatcherDialog } from "./watcher-form.js";
+import { toggleWatcher } from "./watcher-preview.js";
 import { describeWatcher, watcherStateMark } from "./watchers.js";
 
 /**
@@ -154,7 +156,7 @@ function watchers(ctx) {
     watcherStateMark(w), describeWatcher(w),
     w.problem ? h("span", { class: "status bad" }, w.problem) : null,
     readOnly ? null : [
-      h("button", { class: "small", "data-action": `watcher-toggle-${w.id}`, onClick: run(`watcher-toggle-${w.id}`, () => api.saveRepoWatcher(repo.id, w.id, { enabled: !w.enabled })) },
+      h("button", { class: "small", "data-action": `watcher-toggle-${w.id}`, onClick: run(`watcher-toggle-${w.id}`, () => toggleWatcher(api, repo.id, w)) },
         w.enabled ? "Disable" : "Enable"),
       h("button", { class: "small", "data-action": `watcher-edit-${w.id}`, onClick: run(`watcher-edit-${w.id}`, () => repoWatcherDialog({ repos: [repo], flows, existing: w })) }, "Edit"),
       h("button", { class: "small danger", "data-action": `watcher-delete-${w.id}`, onClick: run(`watcher-delete-${w.id}`, async () => {
@@ -190,6 +192,7 @@ export function adminSections(base) {
   const added = [
     { id: "branches", title: "Branches", show, draw: branches },
     { id: "run-settings", title: "Run settings", show, draw: runSettings },
+    { id: "agent-roles", title: "Coder and reviewer", show, draw: repoRolesSection },
     { id: "release-recipe", title: "Release recipe", show, draw: releaseRecipe },
     { id: "release-tag", title: "Release tag", show, draw: releaseTag },
     { id: "watchers", title: "Watchers", show, draw: watchers },

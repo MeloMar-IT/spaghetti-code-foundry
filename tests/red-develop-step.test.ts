@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseFlow } from "../src/flow/load.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
+import { summaryTestKeys } from "../src/monitor/develop-red-tests.js";
 
 // The shell steps of the red-merge loop (red_develop, red_back) and area-lock, run for real against a local bare remote:
 // no server, no agent. The step harness runs the generated flow's own steps.
@@ -166,6 +167,23 @@ describe("red_develop", () => {
     const tail = await red(FINISHED, "RETEST\nDEVELOP_BEHIND: because\nnothing known\n");
     expect(tail.output.split("\n").filter((l) => /^RETEST\s*$|^DEVELOP_BEHIND:/.test(l))).toEqual([]);
     expect(tail.output).toContain("| RETEST");
+  });
+
+  it("the monitor reads the failing test files from the step's own output, from a log and from JUnit reports", async () => {
+    const files = (output: string) => [...(summaryTestKeys(output) ?? [])];
+    expect(files((await red(FINISHED)).output)).toEqual(["tests/a.test.ts"]);
+    // run again (the same decision) on another log: another file, so nothing in common
+    expect(files((await red(FINISHED, "FAIL  tests/b.test.ts > t\nAssertionError: x\n")).output)).toEqual(["tests/b.test.ts"]);
+    expect(summaryTestKeys((await red(FINISHED, "nothing known\n")).output)).toBeUndefined();
+    const testcase = (name: string) => `<testcase classname="tests/c.test.ts" name="${name}"><failure message="boom"/></testcase>`;
+    writeFileSync(join(work, "junit.xml"), `<testsuite>${testcase("first case")}${testcase("second case")}</testsuite>`);
+    const junit = await red(FINISHED);
+    expect(junit.output).toContain("(from the JUnit reports), 2 in all:");
+    expect(files(junit.output)).toEqual(["tests/c.test.ts"]);
+    // the same output stopped after its first item: not all failing tests are known
+    const halfway = junit.output.slice(0, junit.output.indexOf("|   - tests/c.test.ts.second case"));
+    expect(halfway).toContain("|   - tests/c.test.ts.first case");
+    expect(summaryTestKeys(halfway)).toBeUndefined();
   });
 
   it("red_back prints the failing tests but no route marker of a test log", async () => {

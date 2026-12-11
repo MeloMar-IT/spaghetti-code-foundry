@@ -43,12 +43,18 @@ export interface StepRecord {
   tokens?: { input: number; output: number; cached?: number };
   /** The cost (USD) of earlier tries of this step (paid retries and fallbacks); it is already in the run's total. Absent when there were none. */
   earlierCostUsd?: number;
+  /** The same earlier cost by the account of the try that spent it (#1379): "" is the owner's setup. Sums to earlierCostUsd. Absent on older runs. */
+  earlierCostByAccount?: Record<string, number>;
+  /** The shared AI account (#1376) this step signed in with, by id (#1379); never a secret. Absent: the owner's setup, shell steps, older runs. */
+  aiAccount?: string;
   /** Tool calls of this agent step and the time they took (whole ms), added up over all tries. Claude steps only; absent on Codex, shell and older runs. */
   tools?: { calls: number; totalMs: number; maxMs: number };
   /** The largest input of one model turn (input + cache read + cache creation tokens), the largest over all tries. Claude steps only; absent on Codex, shell and older runs. */
   contextTokens?: number;
   /** Time (ms) the step waited for a test slot, over all its tries; the time limit does not count it. Absent on older runs and on steps that did not wait. */
   slotWaitMs?: number;
+  /** Time (ms) an AI step lost to the network: tries that failed because the service could not be reached, and the waits before the next try. Absent on older runs, shell steps and steps without an outage. */
+  netLostMs?: number;
   /** Time (ms) test runs of the step were paused while the machine was overloaded (shell steps); the time limit does not count it. Absent on older runs, agent steps and steps that were not paused. */
   pausedMs?: number;
   /** What the test runs of the step left running (see tools/test-slot). Absent on older runs and on steps whose tests were not checked. */
@@ -146,6 +152,8 @@ export interface RunSummary {
   flow: string;
   /** The flow definition the run started with, so resumes behave the same. */
   flowDef: Flow;
+  /** The coder and reviewer specs the run started with (#1388); a resume uses them. Absent on older runs: none set. */
+  roles?: { coder?: string; reviewer?: string };
   task: string;
   vars: Record<string, string>;
   repo: string;
@@ -179,6 +187,8 @@ export interface RunSummary {
   resumes?: number;
   /** How many times a watcher restarted the run by itself after a failure of the environment (a cut network). At most 3 (see queue/env-restart.ts). */
   envRestarts?: number;
+  /** The run ended because its workspace could not be made: nothing ran, so a watcher may replace it with a new run. Absent on older runs. */
+  workspaceFailed?: true;
   /** The stops at a time limit that were answered with a retry, oldest first (watcher story runs). Absent on older runs. */
   timeLimits?: TimeLimitEvent[];
   /** How often `implement` was handed to the planner after its retries (the next count goes on from there). */
@@ -195,6 +205,12 @@ export interface RunSummary {
   source?: string;
   /** The id of the account that started the run. Absent for runs of watchers, the CLI and older versions. */
   owner?: string;
+  /**
+   * The shared AI accounts (#1376) of the owner, by id, recorded at start (#1378): ids only, never a secret. Trusted like `owner`
+   * and kept on resume without a new read. `unreadable`: the account file was broken at start; that stays so for this run.
+   * Absent: the owner has no assignment (or there is no owner), and steps use the owner's setup.
+   */
+  aiAccounts?: { claude?: string; codex?: string; unreadable?: true };
   /** The reference repositories of the watcher that started the run (#878), checked at start. Trusted like `owner`. Absent: none. */
   referenceRepos?: RunReferences;
   /** What each preparation of the reference copies found, oldest first (the newest 50). Absent: no reference was prepared. */
@@ -820,10 +836,84 @@ export function readLiveLog(runDir: string): string[] {
   return existsSync(p) ? readFileSync(p, "utf8").split("\n").filter(Boolean) : [];
 }
 
-/** Total spend of runs that started today (local time). Run ids start with a UTC timestamp, so read startedAt. */
+/** What the monitor's investigations cost on one day (#1358): a file beside the runs folder. */
+export const monitorSpendFile = (runsDir: string): string => join(dirname(runsDir), "monitor-investigations.json");
+
+/** `usd: undefined`: the file is there but cannot be understood. Throws when it cannot be read. */
+function readMonitorSpend(runsDir: string): { day: string; usd: number | undefined } {
+  let text: string;
+  try {
+    text = readFileSync(monitorSpendFile(runsDir), "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { day: "", usd: 0 };
+    throw e;
+  }
+  try {
+    const d = JSON.parse(text) as { day?: unknown; usd?: unknown } | null;
+    if (typeof d?.day === "string" && typeof d.usd === "number" && Number.isFinite(d.usd) && d.usd >= 0) return { day: d.day, usd: d.usd };
+  } catch {
+    // not JSON: handled below
+  }
+  return { day: "", usd: undefined };
+}
+
+function writeMonitorSpend(runsDir: string, day: string, usd: number): void {
+  const file = monitorSpendFile(runsDir);
+  mkdirSync(dirname(file), { recursive: true });
+  replaceRunFile(file, JSON.stringify({ day, usd }));
+}
+
+/** What the investigations of today cost, reserved money included. A file that cannot be read adds nothing: it must not stop every run. */
+export function monitorSpentToday(runsDir: string, now = new Date()): number {
+  try {
+    const s = readMonitorSpend(runsDir);
+    return s.day === now.toDateString() ? (s.usd ?? 0) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** Money set aside for one investigation. */
+export interface MonitorReservation {
+  day: string;
+  usd: number;
+}
+
+/**
+ * Sets money aside for one investigation before the call: at most `usd`, and at most what is left of `perDay`. Reads and
+ * writes with no await in between, so two calls of one process cannot take the same money. Undefined when less than `least`
+ * is left. Throws when the spend cannot be read or saved: then no call may be made. A file that cannot be understood is
+ * replaced by "today, all of it spent".
+ */
+export function reserveMonitorSpend(runsDir: string, usd: number, perDay: number, now = new Date(), least = 0): MonitorReservation | undefined {
+  const day = now.toDateString();
+  const s = readMonitorSpend(runsDir);
+  if (s.usd === undefined) {
+    writeMonitorSpend(runsDir, day, perDay);
+    return undefined;
+  }
+  const spent = s.day === day ? s.usd : 0;
+  const cap = Math.min(usd, perDay - spent);
+  if (!(cap > 0 && cap >= least)) return undefined;
+  writeMonitorSpend(runsDir, day, spent + cap);
+  return { day, usd: cap };
+}
+
+/** Puts the real cost in the place of a reservation, on its own day only. A failure keeps the reservation. */
+export function settleMonitorSpend(runsDir: string, reservation: MonitorReservation, actual: number): void {
+  if (!Number.isFinite(actual) || actual < 0) return;
+  try {
+    const s = readMonitorSpend(runsDir);
+    if (s.day === reservation.day && s.usd !== undefined) writeMonitorSpend(runsDir, s.day, Math.max(0, s.usd - reservation.usd + actual));
+  } catch {
+    // the reserved amount stays counted
+  }
+}
+
+/** Total spend of runs that started today (local time), the monitor's investigations included. Run ids start with a UTC timestamp, so read startedAt. */
 export function spentToday(runsDir: string, now = new Date()): number {
   const day = now.toDateString();
-  let total = 0;
+  let total = monitorSpentToday(runsDir, now);
   for (const e of listAllRunIds(runsDir).slice(0, 500)) {
     const s = loadRunIn(e.runsDir, e.id);
     if (!s) continue;

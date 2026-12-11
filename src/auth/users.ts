@@ -6,6 +6,7 @@ import { appendAuditLocked, prepareAuditLocked, type AccountAuditEvent, type Aud
 import { COMMON_PASSWORDS } from "./common-passwords.js";
 import { checkRefinements, removeRefinementsLocked } from "../refinement/store.js";
 import { checkHelp, removeHelpLocked } from "../help/store.js";
+import { checkAiAccountsFile, removeAiAssignmentLocked } from "./ai-accounts.js";
 import { checkAppReposFile, removeAppReposLocked } from "./app-repos.js";
 import { removeProgressLocked } from "../onboarding/progress-store.js";
 import { removeLimitsLocked } from "./limits.js";
@@ -14,8 +15,9 @@ import { addSessionLocked, removeSessionsLocked, sessionId } from "./sessions.js
 import { WORKSPACE_ID_RE } from "../workspaces/list.js";
 import { ViewSchema, viewsFor, type View } from "./views.js";
 import { dataHome, readJsonFile, withAuthLock, writeJsonFile } from "./store.js";
+import { passwordFingerprint, readResetLinks, writeResetLinks, type ResetLink } from "./reset-links.js";
 
-export type UserErrorCode = "bad-name" | "bad-email" | "bad-password" | "email-taken" | "admin-exists" | "not-found" | "last-admin" | "bad-role" | "has-password" | "wrong-password" | "no-password" | "bad-limits" | "provider-account" | "service-account" | "name-taken" | "bad-answer";
+export type UserErrorCode = "bad-name" | "bad-email" | "bad-password" | "email-taken" | "admin-exists" | "not-found" | "last-admin" | "bad-role" | "has-password" | "wrong-password" | "no-password" | "bad-limits" | "provider-account" | "service-account" | "name-taken" | "bad-answer" | "blocked" | "break-glass" | "changed";
 
 /** A problem with what the caller asked for (not with the file). The message is safe to show. */
 export class UserError extends Error {
@@ -127,7 +129,7 @@ const UserSchema = z
     status: z.enum(["active", "blocked"]),
     /** Missing for an account that has not set its password yet (it cannot sign in). */
     passwordHash: z.string().refine((s) => parseHash(s) !== undefined).optional(),
-    /** A one-time link to set the first password: `id` is the SHA-256 of the token. Never with a password. */
+    /** A one-time link to set the first password: `id` is the SHA-256 of the token. Never with a password (reset links are in reset-links.json, #1374). */
     passwordLink: z.object({ id: z.string().regex(/^[0-9a-f]{64}$/), expires: z.iso.datetime() }).strict().optional(),
     created: z.iso.datetime(),
     lastSignIn: z.iso.datetime().nullable(),
@@ -450,9 +452,37 @@ export async function createUserWithLink(input: { name: string; email: string; r
   });
 }
 
+/** Removes the stored reset links of an account. Best effort, only inside withAuthLock: never throws (a link left behind is dead anyway). */
+function dropResetLinksLocked(userId: string, stored?: ResetLink[]): void {
+  try {
+    writeResetLinks((stored ?? readResetLinks()).filter((l) => l.userId !== userId));
+  } catch {
+    // the file could not be read or written; see reset-links.ts for why a leftover entry cannot be used
+  }
+}
+
 /** Replaces the link of an account that has no password. The old link is dead. */
-export async function newPasswordLink(id: string, opts: ChangeOptions = {}): Promise<LinkResult> {
+export async function newPasswordLink(id: string, opts: ChangeOptions & { keepPassword?: boolean; expectEmail?: string } = {}): Promise<LinkResult> {
   const { token, link } = makeLink();
+  if (opts.keepPassword) {
+    // A reset link (#1374): the password and the sessions stay until the link is used. Every check runs under the lock.
+    return withAuthLock(() => {
+      const file = read();
+      const u = file.users.find((o) => o.id === id);
+      if (!u) throw new UserError("not-found", "no such account");
+      noService(u);
+      noProvider(u);
+      if (u.status !== "active") throw new UserError("blocked", "this account is blocked");
+      if (u.passwordHash === undefined) throw new UserError("no-password", "this account has no password; make a new link instead");
+      if (u.breakGlass) throw new UserError("break-glass", "the break-glass account is reset by an admin or the command line");
+      if (opts.expectEmail !== undefined && u.email !== opts.expectEmail) throw new UserError("changed", "the account changed");
+      const now = Date.now();
+      const others = readResetLinks().filter((l) => l.userId !== id && Date.parse(l.expires) > now);
+      const entry: ResetLink = { userId: id, id: link.id, expires: link.expires, email: u.email, passwordFingerprint: passwordFingerprint(u.passwordHash) };
+      audited(opts.by, { action: "link", userId: id }, () => writeResetLinks([...others, entry]));
+      return { user: publicUser(u), token, expires: link.expires };
+    });
+  }
   const user = change(
     id,
     (u) => {
@@ -495,18 +525,35 @@ export async function resetPassword(id: string, opts: ChangeOptions = {}): Promi
 export async function redeemPasswordLink(token: string, password: string, now = Date.now()): Promise<PublicUser | undefined> {
   if (typeof token !== "string" || !LINK_TOKEN_RE.test(token)) return undefined;
   const linkId = sessionId(token);
-  const live = (u: User) => u.passwordLink?.id === linkId && Date.parse(u.passwordLink.expires) > now && u.status === "active";
-  if (!listUsers().some(live)) return undefined;
+  const invite = (u: User) => u.passwordLink?.id === linkId && Date.parse(u.passwordLink.expires) > now && u.status === "active";
+  // A reset link (#1374) is live only for the account it was mailed for, unchanged since: see reset-links.ts.
+  const resetOf = (u: User, links: ResetLink[]): ResetLink | undefined => {
+    if (u.passwordHash === undefined || u.breakGlass === true || u.status !== "active") return undefined;
+    const fingerprint = passwordFingerprint(u.passwordHash);
+    return links.find((l) => l.userId === u.id && l.id === linkId && Date.parse(l.expires) > now && l.email === u.email && l.passwordFingerprint === fingerprint);
+  };
+  const listed = listUsers();
+  const pending = readResetLinks();
+  if (!listed.some(invite) && !listed.some((u) => resetOf(u, pending) !== undefined)) return undefined;
   const passwordHash = await hashPassword(password);
   return withAuthLock(() => {
     const file = read();
-    const i = file.users.findIndex(live);
-    if (i < 0) return undefined;
-    const { passwordLink: _link, ...rest } = file.users[i]!;
+    const links = readResetLinks();
+    const i = file.users.findIndex(invite);
+    const j = i >= 0 ? -1 : file.users.findIndex((u) => resetOf(u, links) !== undefined);
+    const k = i >= 0 ? i : j;
+    if (k < 0) return undefined;
+    const current = file.users[k]!;
+    const { passwordLink: _link, ...rest } = current;
     const next: User = { ...rest, passwordHash };
-    audited(next.id, { action: "password", userId: next.id }, () =>
-      writeJsonFile(usersPath(), { ...file, users: file.users.map((u, j) => (j === i ? next : u)) }),
-    );
+    audited(next.id, { action: "password", userId: next.id }, () => {
+      // a reset link (the account had a password): every session of the account ends, like any password change
+      if (current.passwordHash !== undefined) removeSessionsLocked((s) => s.userId === next.id);
+      writeJsonFile(usersPath(), { ...file, users: file.users.map((u, n) => (n === k ? next : u)) });
+      // The password write is the commit point. The used link is already dead (its password fingerprint is obsolete),
+      // so removing it is housekeeping: a failure here must not turn a done change into an error.
+      if (i < 0) dropResetLinksLocked(next.id, links);
+    });
     return publicUser(next);
   });
 }
@@ -555,7 +602,8 @@ export async function updateUser(id: string, changes: UserChanges, opts: ChangeO
   const email = changes.email === undefined ? undefined : checkEmail(changes.email);
   const role = changes.role;
   if (role !== undefined && role !== "admin" && role !== "user") throw new UserError("bad-role", "the role must be admin or user");
-  return change(
+  const before = getUser(id)?.email;
+  const user = change(
     id,
     (u, all) => {
       noService(u);
@@ -572,6 +620,15 @@ export async function updateUser(id: string, changes: UserChanges, opts: ChangeO
     },
     { by: opts.by },
   );
+  // a reset link went to the old address: it ends with the change (redeem checks the e-mail too, so a missed write is safe)
+  if (before !== undefined && user.email !== before) {
+    try {
+      withAuthLock(() => dropResetLinksLocked(id));
+    } catch {
+      // housekeeping after the committed change: redeem checks the e-mail itself, so a link left here is dead
+    }
+  }
+  return user;
 }
 
 /**
@@ -685,7 +742,7 @@ export interface DeletedUser {
 }
 
 /**
- * Deletes an account. Order: limits override, repositories (with their watchers, one audit line each), refinement sessions and Ask Foundry conversations, sessions, then credentials (with a new key), then users.json, so every partial state is
+ * Deletes an account. Order: limits override, repositories (with their watchers, one audit line each), refinement sessions and Ask Foundry conversations, sessions, then credentials (with a new key), then users.json, then the AI account assignment, so every partial state is
  * safe and a second run finishes the job. The last admin that is not blocked cannot be deleted.
  */
 export function deleteUser(id: string, opts: ChangeOptions = {}): DeletedUser {
@@ -699,6 +756,7 @@ export function deleteUser(id: string, opts: ChangeOptions = {}): DeletedUser {
       // (a repos.json that cannot be read stops it too), then the refinement sessions.
       checkRefinements();
       checkHelp(); // a help.json that cannot be read stops the delete too
+      checkAiAccountsFile(); // and so does a broken ai-accounts.json
       removeProgressLocked(id); // a progress file that cannot be read stops the delete here, before the rest
       removeLimitsLocked(id);
       checkAppReposFile(); // a broken app-repos.json stops the delete before anything changes
@@ -711,6 +769,14 @@ export function deleteUser(id: string, opts: ChangeOptions = {}): DeletedUser {
       removeSessionsLocked((s) => s.userId === id);
       const wiped = removeCredentialsLocked(id);
       writeJsonFile(usersPath(), { ...file, users: file.users.filter((u) => u.id !== id) });
+      // Last, once the account is gone: a delete that stops earlier must not move the person's runs to the owner's setup.
+      try {
+        if (removeAiAssignmentLocked(id) && opts.by !== undefined) {
+          appendAuditLocked(opts.by, { action: "ai-account-assign", result: "ok", userId: id, detail: "claude: owner, codex: owner" });
+        }
+      } catch {
+        // the account is deleted; a leftover assignment blocks nothing and goes when its AI account is removed
+      }
       return { email: user.email, credentials: wiped.removed, oldKeysLeft: wiped.oldKeysLeft };
     });
   });

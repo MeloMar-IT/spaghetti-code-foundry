@@ -56,6 +56,15 @@ const party = (v: unknown): string => {
   const p = obj(v);
   return String(p.name ?? p.text ?? p.type ?? "");
 };
+
+const AI_COLS: Column[] = cols("id", "name", "kind", "fingerprint", "created", "ready", "assigned");
+const aiAccounts = (d: unknown) =>
+  table(list(d).map((a) => ({ ...obj(a), assigned: list(obj(a).assigned).map((u) => `${String(obj(u).userName)} (${String(obj(u).agent)})`).join(", ") })), AI_COLS, "no AI accounts");
+const aiAccountsOf = (d: unknown) =>
+  ["claude", "codex"].map((agent) => {
+    const a = obj(obj(d)[agent]);
+    return `${agent}: ${a.id === undefined ? "the owner's setup" : `${String(a.name)} (${String(a.id)})`}`;
+  }).join("\n");
 function audit(d: unknown): string {
   const rows = list(obj(d).entries).map((e) => ({ ...obj(e), actor: party(obj(e).actor), target: party(obj(e).target) }));
   const more = obj(d).more ? "\nThere are older lines: narrow the search with --to, or use scf audit export." : "";
@@ -75,6 +84,14 @@ const repo = (d: unknown) => fields(d, ["id", "url", "github", "method", "accoun
 
 const WATCHER_COLS: Column[] = [...cols("id", "source", "flow", "every", "enabled"), { key: "state.name", head: "state" }];
 const watcher = (d: unknown) => fields(d, ["id", "repoId", "github_repo", "owner", "source", "flow", "label", "every", "enabled", "task", "at", "timezone"]);
+/** Why a setting is changed: kept with the backup of the change (at most 200 characters). */
+const REASON_FLAG: Record<string, Flag> = { reason: { type: "string", to: "query", help: "why you make this change (kept with its backup, at most 200 characters)" } };
+
+const BACKUP_COLS: Column[] = [
+  ...cols("id", "at"), { key: "by.name", head: "who" }, ...cols("action"), { key: "watcherId", head: "watcher" }, { key: "reason", max: 40 },
+  { key: "canUndo", head: "undo" },
+];
+
 const WATCHER_FLAGS: Record<string, Flag> = {
   source: { type: "string", help: "issues (default), pr-feedback, ci-failures or schedule" },
   flow: { type: "string", help: "the flow to run (default: the flow for the source)" },
@@ -120,6 +137,13 @@ export const PEOPLE: Cmd[] = [
     flags: { repos: { type: "string", as: "list", required: true, help: 'all allowed repositories, with commas: owner/name or owner/*; "" allows none' } },
     help: "set the repositories an account may connect through the GitHub App (replaces the list)",
     confirm: "This replaces the whole list of repositories the account may connect through the GitHub App.", show: appRepos },
+
+  { area: "users", action: "ai-account", method: "PUT", path: "users/:id/ai-account", args: ["id"],
+    flags: {
+      claude: { type: "string", help: 'the id of the AI account for Claude steps; "" for the owner\'s setup' },
+      codex: { type: "string", help: 'the id of the AI account for Codex steps; "" for the owner\'s setup' },
+    },
+    help: "choose the shared AI account of an account for its Claude and Codex steps", show: aiAccountsOf },
 
   // ---- service accounts (admin): accounts for programs, with a bearer token and a scope of routes ----
   { area: "service-accounts", action: "list", method: "GET", path: "service-accounts", help: "the service accounts with their scope, token state and last use",
@@ -180,16 +204,31 @@ export const PEOPLE: Cmd[] = [
   { area: "admin", action: "watchers", method: "GET", path: "admin/repos/:id/watchers", args: ["id"], show: (d) => table(list(d), WATCHER_COLS, "no watchers") },
   // <id> is the repository; the watcher's own id is a body field with the same name, so it is a flag
   { area: "admin", action: "watcher-add", method: "POST", path: "admin/repos/:id/watchers", args: ["id"],
-    flags: { id: { type: "string", required: true, help: "the id of the new watcher (<id> is the repository)" }, ...WATCHER_FLAGS },
+    flags: { id: { type: "string", required: true, help: "the id of the new watcher (<id> is the repository)" }, ...WATCHER_FLAGS, ...REASON_FLAG },
     help: "add a watcher to a repository (<id>) on GitHub; it starts switched on", show: watcher },
-  { area: "admin", action: "watcher-set", method: "PUT", path: "admin/repos/:id/watchers/:wid", args: ["id", "wid"], flags: WATCHER_FLAGS,
+  { area: "admin", action: "watcher-set", method: "PUT", path: "admin/repos/:id/watchers/:wid", args: ["id", "wid"], flags: { ...WATCHER_FLAGS, ...REASON_FLAG },
     help: "change options of a watcher of a repository", show: watcher },
-  { area: "admin", action: "watcher-enable", method: "PUT", path: "admin/repos/:id/watchers/:wid", args: ["id", "wid"], fixed: { enabled: true }, help: "switch a watcher of a repository on", show: watcher },
-  { area: "admin", action: "watcher-disable", method: "PUT", path: "admin/repos/:id/watchers/:wid", args: ["id", "wid"], fixed: { enabled: false }, help: "switch a watcher of a repository off", show: watcher },
+  { area: "admin", action: "watcher-enable", method: "PUT", path: "admin/repos/:id/watchers/:wid", args: ["id", "wid"], fixed: { enabled: true }, flags: REASON_FLAG, help: "switch a watcher of a repository on", show: watcher },
+  { area: "admin", action: "watcher-disable", method: "PUT", path: "admin/repos/:id/watchers/:wid", args: ["id", "wid"], fixed: { enabled: false }, flags: REASON_FLAG, help: "switch a watcher of a repository off", show: watcher },
   { area: "admin", action: "watcher-remove", method: "DELETE", path: "admin/repos/:id/watchers/:wid", args: ["id", "wid"],
-    confirm: "This deletes the watcher; it starts no more runs.", show: () => "removed" },
+    flags: REASON_FLAG, confirm: "This deletes the watcher; it starts no more runs.", show: () => "removed" },
+  { area: "admin", action: "settings-history", method: "GET", path: "admin/setting-backups",
+    flags: { repo: { type: "string", help: "only changes of this repository (its id)" }, watcher: { type: "string", help: "only changes of this watcher (its id)" }, limit: { type: "string", as: "number", help: "how many, newest first (1 to 200, default 50)" } },
+    help: "the recent changes of watcher settings, newest first, with who, when, why and whether each can be undone",
+    show: (d) => table(list(d), BACKUP_COLS, "no changes kept") },
+  { area: "admin", action: "settings-undo", method: "POST", path: "admin/setting-backups/:id/undo", args: ["id"], flags: REASON_FLAG,
+    confirm: "This puts the watcher back to its value before that change.",
+    help: "undo one change of a watcher (<id> from settings-history); the undo is kept too, so it can be undone again",
+    show: (d) => `undone: ${String(pick(d, "undo.watcherId") ?? "")}` },
   { area: "admin", action: "secrets", method: "GET", path: "admin/credentials", help: "the stored secrets of all accounts (never their values)",
     show: (d) => table(list(d), [{ key: "ownerName", head: "owner" }, ...SECRET_COLS], "no stored secrets") },
+  { area: "admin", action: "ai-accounts", method: "GET", path: "admin/ai-accounts", help: "the shared AI accounts and who uses them (never their secrets)", show: aiAccounts },
+  { area: "admin", action: "ai-account-add", method: "POST", path: "admin/ai-accounts", args: ["name"],
+    flags: { kind: { type: "string", required: true, help: "anthropic-api-key, claude-oauth-token or openai-api-key" } },
+    prompts: [{ field: "secret", label: "Secret", hidden: true }],
+    help: "store a shared AI account; its secret is asked for and never shown again", show: (d) => fields(d, ["id", "name", "kind", "fingerprint", "created"]) },
+  { area: "admin", action: "ai-account-remove", method: "DELETE", path: "admin/ai-accounts/:id", args: ["id"], help: "remove a shared AI account that nobody uses",
+    confirm: "This removes the AI account and its secret for good.", show: () => "removed" },
   { area: "admin", action: "view-as", method: "POST", path: "admin/view-as", args: ["userId"],
     help: "start a read-only view of a user's display for 30 minutes: then scf api GET '<path>?as=<userId>'",
     show: (d) => `viewing as ${String(pick(d, "name") ?? "")} (${String(pick(d, "id") ?? "")}) for 30 minutes; read with: scf api GET '<path>?as=${String(pick(d, "id") ?? "")}'` },

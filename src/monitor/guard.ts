@@ -205,7 +205,7 @@ export function storiesVerdict(o: StateOptions = {}): Verdict {
 // ── the log ──
 
 export interface LogEntry {
-  event: "off" | "on" | "story-made" | "story-skipped" | "breaker-open" | "breaker-closed" | "fix-failed" | "mute-made" | "mute-ended" | "clock-started" | "fixed" | "came-back" | "try-again";
+  event: "off" | "on" | "story-made" | "story-shared" | "story-skipped" | "breaker-open" | "breaker-closed" | "fix-failed" | "mute-made" | "mute-ended" | "clock-started" | "fixed" | "came-back" | "try-again";
   by?: string;
   /** breaker-open: findings or failed_fixes (in `reason`), how many, and within how many minutes. fix-failed: how many times. */
   count?: number;
@@ -225,6 +225,12 @@ export interface LogEntry {
 
 const cut = (s: unknown, n: number): string => String(s).slice(0, n);
 
+/**
+ * Does a logged line also go to the card's recent activity? A made story, and a story shared in a check, are there already
+ * through the actions of the check; an admin's "make a story now" that shares one (`by`) has no action of its own.
+ */
+export const reachesActivity = (e: LogEntry): boolean => e.event !== "story-made" && !(e.event === "story-shared" && !e.by);
+
 /** One plain line for the card's recent activity. */
 export function describeEntry(e: LogEntry): string {
   switch (e.event) {
@@ -234,6 +240,8 @@ export function describeEntry(e: LogEntry): string {
       return "bug stories switched on";
     case "story-made":
       return `bug story #${e.issue ?? "?"} made (${e.detector ?? ""})`;
+    case "story-shared":
+      return `bug story #${e.issue ?? "?"} shared (${e.detector ?? ""}): a finding with the same cause has it`;
     case "breaker-open":
       return `circuit breaker opened: ${breakerWhy({ reason: e.reason ?? "", count: e.count ?? 0, minutes: e.minutes })}`;
     case "breaker-closed":
@@ -267,6 +275,11 @@ export function describeEntry(e: LogEntry): string {
         muted: "muted",
         two_tries: `two bug stories did not fix it: it needs a person${e.issue ? ` (newest: #${e.issue})` : ""}`,
         ask: "it asks you first: it waits in Your turn",
+        one_off: "the investigation found a one-off",
+        for_person: "only a person can fix it: it waits in Your turn",
+        not_buildable: "the investigation gave no story that can be built (title, criteria or test command missing): it waits in Your turn",
+        unsafe_text: "the text of the story did not pass the last check: it waits in Your turn",
+        text_check: "the text of the story could not be checked now: tried again at the next check",
       };
       return `bug story skipped (${e.detector ?? ""}): ${why[e.reason ?? ""] ?? e.reason ?? ""}${e.reason === "muted" && e.text ? `: ${e.text}` : ""}`;
     }

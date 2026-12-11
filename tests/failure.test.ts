@@ -5,7 +5,7 @@ import {
   DEPLOY_KEY_NO_GH, KEY_NOT_READY, KEY_REFUSED_RUN, NO_COMMIT_IDENTITY, SIGN_IN_NOT_REMOVED,
 } from "../src/engine/guards.js";
 import type { RunSummary, StepRecord } from "../src/engine/state.js";
-import { classifyFailure, shortDenied, type FailureCause } from "../src/failure.js";
+import { classifyFailure, notAFixOf, shortDenied, type FailureCause, type NotAFix } from "../src/failure.js";
 
 const rec = (over: Partial<StepRecord> & { id: string }): StepRecord =>
   ({ type: "shell", visit: 1, ok: false, output: "", startedAt: "x", durationMs: 1, logFile: "l", ...over }) as StepRecord;
@@ -167,6 +167,36 @@ describe("classifyFailure", () => {
     expect(classifyFailure(run("waiting", "Go?")).cause).toBe("decision");
     expect(classifyFailure(run("stopped", 'stopped at step "send_back" — needs attention')).cause).toBe("decision");
     expect(classifyFailure(run("cancelled", "cancelled by user")).cause).toBe("decision");
+  });
+});
+
+describe("notAFixOf", () => {
+  const NET = "fatal: unable to access 'https://example.invalid/a.git/': Failed to connect to example.invalid port 443";
+  it.each<[string, StepRecord[], NotAFix]>([
+    ["no step records", [], "setup"],
+    ["a failed branch step", [rec({ id: "feature_branch" })], "setup"],
+    ["a nested setup step", [rec({ id: "sub/feature_branch" })], "setup"],
+    ["setup steps only", [rec({ id: "pull_ticket", ok: true }), rec({ id: "daily_branch" })], "setup"],
+    ["tests red before the change", [rec({ id: "baseline_tests", ok: true }), rec({ id: "baseline_failed" })], "baseline"],
+    ["a cut network", [rec({ id: "fetch_main", output: NET })], "network"],
+    ["an unreachable AI service", [rec({ id: "implement", unreachable: true })], "network"],
+    ["a usage limit", [rec({ id: "implement", limited: true })], "limit"],
+  ])("%s", (_name, history, kind) => {
+    expect(notAFixOf(run("failed", 'step "x" failed', history))).toBe(kind);
+  });
+
+  it.each<[string, StepRecord[]]>([
+    ["a failed work step", [rec({ id: "feature_branch", ok: true }), rec({ id: "implement" })]],
+    ["a failed test step after setup", [rec({ id: "pull_ticket", ok: true }), rec({ id: "run_tests" })]],
+    ["a failed login", [rec({ id: "implement", output: "fatal: Authentication failed for 'https://example.invalid/a.git/'" })]],
+  ])("is a real failure: %s", (_name, history) => {
+    expect(notAFixOf(run("failed", 'step "x" failed', history))).toBeUndefined();
+  });
+
+  it("ignores a model's note and any status other than failed", () => {
+    const withNote = { ...run("failed", 'step "run_tests" failed', [rec({ id: "run_tests" })]), failureNote: { kind: "environment", why: "the network was cut", by: "m" } };
+    expect(notAFixOf(withNote)).toBeUndefined();
+    for (const s of ["stopped", "cancelled", "succeeded", "waiting"] as const) expect(notAFixOf(run(s, undefined, []))).toBeUndefined();
   });
 });
 

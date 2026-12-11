@@ -7,8 +7,9 @@ import type { RunSummary } from "../engine/state.js";
 import { parseInterval } from "../queue/watcher.js";
 import { bugStoryLive, honestHold } from "../queue/wait-reason.js";
 import { nextStep, queuedNext, type NextKind } from "../next-step.js";
-import { branchRed } from "./branch-red.js";
+import { branchRed, redFixBlocked } from "./branch-red.js";
 import { deadChains } from "./chains.js";
+import { redVisitKeys, storiesAlike, summaryPending, type StoryTests } from "./develop-red-tests.js";
 import { ownLane } from "../queue/lanes.js";
 import { DETECTORS, failure, HOUR, iso, latest, ownerRepo, plural, uniq, when, type Detector, type DetectorInput } from "./detectors.js";
 import type { FindingInput } from "./findings.js";
@@ -453,24 +454,28 @@ const restartOverdue: Detector = {
 /**
  * The tests after a merge into develop failed for several different stories in a row. `test_develop` tests a merge that is
  * not pushed yet, so one story that fails again and again says nothing about develop. A story is its issue, or its run.
+ * Stories that fail on different tests do not show a shared cause: enough of them must list one same test, or have failing
+ * tests that cannot be named.
  */
 const developRed: Detector = {
   name: "develop-red",
   repair: "auto",
-  description: "The tests after a merge into the develop branch failed for several different stories in a row. The cause may be on develop or in the test environment, and those stories cannot merge while their tests fail.",
+  description: "The tests after a merge into develop failed for several stories in a row, on the same or unnamed tests. The cause may be on develop or in the test environment, and those stories cannot merge while their tests fail.",
   run({ now, config, runs }) {
     const { failures, within_hours } = config.develop_red;
     const from = now.getTime() - within_hours * HOUR;
-    const byRepo = new Map<string, { at: number; ok: boolean; story: string; flow: string }[]>();
+    const byRepo = new Map<string, { at: number; ok: boolean; story: string; flow: string; keys: ReadonlySet<string> | undefined }[]>();
     for (const run of runs) {
       if (run.status === "cancelled") continue;
-      for (const r of Array.isArray(run.history) ? run.history : []) {
+      const history = Array.isArray(run.history) ? run.history : [];
+      for (const [i, r] of history.entries()) {
         if (r.id !== "test_develop" || r.parent || r.limited || /^cancelled/.test(r.error ?? "")) continue;
         const at = num(r.startedAt) + (Number.isFinite(r.durationMs) ? r.durationMs : 0);
         if (!at || at < from || at > now.getTime()) continue;
+        if (!r.ok && summaryPending(run, i, at, now.getTime())) continue; // judged once red_develop has named the tests
         const list = byRepo.get(repoOf(run)) ?? [];
         const story = run.vars?.issue ? `issue:${run.vars.issue}` : `run:${run.runId}`;
-        list.push({ at, ok: r.ok, story, flow: run.flow });
+        list.push({ at, ok: r.ok, story, flow: run.flow, keys: r.ok ? undefined : redVisitKeys(history, i) });
         byRepo.set(repoOf(run), list);
       }
     }
@@ -479,8 +484,15 @@ const developRed: Detector = {
       list.sort((a, b) => b.at - a.at);
       const streak = list.findIndex((x) => x.ok);
       const red = list.slice(0, streak < 0 ? list.length : streak);
-      const stories = new Set(red.map((x) => x.story)).size;
-      if (stories < failures) continue;
+      const tests = new Map<string, StoryTests>();
+      for (const x of red) {
+        const story = tests.get(x.story) ?? { unknown: false, keys: new Set<string>() };
+        if (!x.keys) story.unknown = true;
+        for (const key of x.keys ?? []) story.keys.add(key);
+        tests.set(x.story, story);
+      }
+      const stories = tests.size;
+      if (stories < failures || storiesAlike(tests) < failures) continue;
       out.push({
         detector: "develop-red",
         fingerprint: `develop-red|${repo}`,
@@ -698,7 +710,7 @@ const longWait: Detector = {
   },
 };
 
-export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, labelMismatch, waitingUnlisted, heldUnknown, longWait,deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep, slowTestFile, testLeftovers, branchRed];
+export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, labelMismatch, waitingUnlisted, heldUnknown, longWait,deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep, slowTestFile, testLeftovers, branchRed, redFixBlocked];
 
 export const ALL_DETECTORS: Detector[] = [...DETECTORS, ...WORK_DETECTORS, ...SLO_DETECTORS, repairFailed, ...SELF_TEST_DETECTORS];
 

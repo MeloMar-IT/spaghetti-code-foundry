@@ -8,6 +8,9 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { parse, stringify } from "yaml";
 import { userCommand } from "../src/auth/cli.js";
 import { parseFlow } from "../src/flow/load.js";
+import { emptyRedactor } from "../src/credentials/redact.js";
+import { controllerSuggestionsPath, offerControllerSuggestion, suggestionKey } from "../src/repos/controller-suggestions.js";
+import { addRepoWatcher, listRepoWatchers, removeRepoWatcher } from "../src/repos/watchers.js";
 import { HttpError } from "../src/server/http.js";
 import { disposeWorkspaces, supplyWorkspaces } from "../src/workspaces/list.js";
 import { RULES, authorizePlugin, checkReleaseRef, findPluginRule, findRule, isReleaseBuildFlow, permissionTable, ruleKey } from "../src/server/permissions.js";
@@ -153,6 +156,10 @@ const EXAMPLES: Record<string, Example> = {
   "POST monitor/story": no("monitor/story", 400, {}),
   "POST clean": no("clean", 200, {}),
   "GET providers": no("providers", 200),
+  "GET agent-roles": no("agent-roles", 200),
+  "PUT agent-roles": no("agent-roles", 400, { coder: 5 }),
+  "GET admin/repos/:id/agent-roles": no(`admin/repos/${UNKNOWN}/agent-roles`, 404),
+  "PUT admin/repos/:id/agent-roles": no(`admin/repos/${UNKNOWN}/agent-roles`, 404, { coder: null }),
   "GET setup-check": no("setup-check", 200),
   "POST onboarding/sign-in": no("onboarding/sign-in", 400, {}),
   "POST onboarding/test-call": no("onboarding/test-call", 400, {}),
@@ -213,6 +220,8 @@ const EXAMPLES: Record<string, Example> = {
   "GET runs/:id/transcript/:n": no("runs/nope/transcript/0", 404),
   "GET next": no("next", 200),
   "GET health": no("health", 200),
+  "GET live": { path: "live", user: 200, admin: 200 },
+  "POST forgot-password": { path: "forgot-password", body: { email: "nobody@example.invalid" }, user: 404, admin: 404 },
   "GET governor": no("governor", 200),
   "GET board": no("board", 200),
   "GET search": { path: "search?q=x", user: 200, admin: 200 },
@@ -242,6 +251,10 @@ const EXAMPLES: Record<string, Example> = {
   "POST users/:id/unlock": no(`users/${UNKNOWN}/unlock`, 404, {}),
   "GET users/:id/app-repos": no(`users/${UNKNOWN}/app-repos`, 404),
   "PUT users/:id/app-repos": no(`users/${UNKNOWN}/app-repos`, 404, { repos: [] }),
+  "PUT users/:id/ai-account": no(`users/${UNKNOWN}/ai-account`, 404, { claude: null }),
+  "GET admin/ai-accounts": no("admin/ai-accounts", 200),
+  "POST admin/ai-accounts": no("admin/ai-accounts", 400, { name: "x", kind: "nope", secret: "" }),
+  "DELETE admin/ai-accounts/:id": no(`admin/ai-accounts/${UNKNOWN}`, 404),
   "POST password": { path: "password", body: {}, user: 400, admin: 400 },
   "GET me/view": { path: "me/view", user: 200, admin: 200 },
   "PUT me/view": { path: "me/view", body: {}, user: 400, admin: 400 },
@@ -364,6 +377,10 @@ const EXAMPLES: Record<string, Example> = {
   "PUT admin/sonar/token": no("admin/sonar/token", 400, { token: "" }),
   "DELETE admin/sonar/token": no("admin/sonar/token", 200),
   "POST admin/sonar/check": no("admin/sonar/check", 400),
+  "GET admin/mail": no("admin/mail", 200),
+  "PUT admin/mail/password": no("admin/mail/password", 400, { password: "" }),
+  "DELETE admin/mail/password": no("admin/mail/password", 200),
+  "POST admin/mail/test": no("admin/mail/test", 400),
   "GET admin/data/export-hold": no("admin/data/export-hold", 200),
   "POST admin/data/export-hold": no("admin/data/export-hold", 400, { waitMinutes: -1 }),
   "POST admin/data/export-release": no("admin/data/export-release", 400, {}),
@@ -376,6 +393,15 @@ const EXAMPLES: Record<string, Example> = {
   "POST admin/repos/:id/watchers": no(`admin/repos/${UNKNOWN}/watchers`, 404, {}),
   "PUT admin/repos/:id/watchers/:wid": no(`admin/repos/${UNKNOWN}/watchers/x`, 404, {}),
   "DELETE admin/repos/:id/watchers/:wid": no(`admin/repos/${UNKNOWN}/watchers/x`, 404),
+  "GET admin/controller-suggestions": no("admin/controller-suggestions", 200),
+  "POST admin/controller-suggestions/:id/preview": no(`admin/controller-suggestions/${UNKNOWN}/preview`, 404, {}),
+  "POST admin/controller-suggestions/:id/approve": no(`admin/controller-suggestions/${UNKNOWN}/approve`, 404, { shown: "a".repeat(64) }),
+  "POST admin/controller-suggestions/:id/dismiss": no(`admin/controller-suggestions/${UNKNOWN}/dismiss`, 404, {}),
+  "GET admin/setting-backups": no("admin/setting-backups", 200),
+  "POST admin/setting-backups/:id/undo": no(`admin/setting-backups/${UNKNOWN}/undo`, 404, {}),
+  "POST admin/repos/:id/watchers/preview": no(`admin/repos/${UNKNOWN}/watchers/preview`, 404, {}),
+  "POST admin/repos/:id/watchers/:wid/preview": no(`admin/repos/${UNKNOWN}/watchers/x/preview`, 404, {}),
+  "POST admin/repos/:id/watchers/:wid/review": no(`admin/repos/${UNKNOWN}/watchers/x/review`, 404, {}),
   "POST admin/view-as": no("admin/view-as", 400, {}),
   "DELETE admin/view-as": no("admin/view-as", 200),
 };
@@ -392,8 +418,11 @@ describe("the table", () => {
     expect(findRule("DELETE", ["repos", UNKNOWN, "preview"])?.path).toBe("repos/:id/preview");
     expect(findRule("DELETE", ["repos", "nope", "nope"])?.path).toBe("repos/:owner/:name");
     expect(findRule("PUT", ["users", "limits"])?.path).toBe("users/limits");
+    expect(findRule("PUT", ["users", UNKNOWN, "ai-account"])?.path).toBe("users/:id/ai-account");
     expect(findRule("POST", ["admin", "repos", UNKNOWN, "watchers"])?.path).toBe("admin/repos/:id/watchers");
     expect(findRule("DELETE", ["admin", "repos", UNKNOWN, "watchers", "w"])?.path).toBe("admin/repos/:id/watchers/:wid");
+    expect(findRule("POST", ["admin", "repos", UNKNOWN, "watchers", "x", "preview"])?.path).toBe("admin/repos/:id/watchers/:wid/preview");
+    expect(findRule("POST", ["admin", "repos", UNKNOWN, "watchers", "x", "review"])?.path).toBe("admin/repos/:id/watchers/:wid/review");
     expect(findRule("GET", ["admin", "credentials"])?.path).toBe("admin/credentials");
     expect(findRule("POST", ["admin", "credentials"])).toBeUndefined();
     expect(findRule("GET", ["admin", "components"])?.path).toBe("admin/components");
@@ -539,6 +568,13 @@ describe("the walk", () => {
     }
     expect((await call(admin, "POST", "/api/flows", {})).status).toBe(404);
     expect((await call(admin, "GET", "/api/blocks/x")).status).toBe(404);
+  });
+
+  it("answers the liveness check without a session, with nothing but ok", async () => {
+    const r = await fetch(base + "/api/live");
+    expect(r.status).toBe(200);
+    expect(await r.text()).toBe('{"ok":true}');
+    expect((await fetch(base + "/api/live", { method: "POST" })).status).not.toBe(200);
   });
 
   it("checks the CSRF token before the role", async () => {
@@ -1180,6 +1216,41 @@ describe("repositories over HTTP", () => {
       renameSync(aside, file);
     }
     expect((await call(ann, "GET", "/api/repos")).status).toBe(200);
+  });
+});
+
+describe("suggestions of the controller over HTTP (#1316)", () => {
+  it("approves a persisted suggestion through the real checks, refuses a stale shown and keeps a dismissal on disk", async () => {
+    const repoId = ((await call(ann, "GET", "/api/repos")).json() as { id: string; github?: string }[]).find((r) => r.github === "acme/app")!.id;
+    addRepoWatcher(repoId, { id: "sugg" });
+    const fake = { checksFor: async () => ({ describe: () => ({}), rules: { read: undefined, flowVars: () => ({}) }, flowError: () => undefined, local: false, references: () => undefined }), redactor: emptyRedactor };
+    const offer = (value: string) => offerControllerSuggestion({ repoId, watcherId: "sugg", path: "every", value, reason: "runs are late", effect: "checks more often" }, fake);
+    const sugg = (path = "") => `/api/admin/controller-suggestions${path}`;
+    try {
+      expect((await offer("30m")).status).toBe("pending");
+      const listed = (await call(admin, "GET", sugg(`?repo=${repoId}`))).json() as { id: string }[];
+      expect(listed).toHaveLength(1);
+      const sid = listed[0]!.id;
+      expect((await call(ann, "GET", sugg())).status).toBe(403);
+      const preview = await call(admin, "POST", sugg(`/${sid}/preview`), {});
+      expect(preview.status, preview.text).toBe(200);
+      const shown = (preview.json() as { shown: string }).shown;
+      expect((await call(admin, "POST", sugg(`/${sid}/approve`), { shown: "b".repeat(64) })).status).toBe(409);
+      expect(listRepoWatchers().find((w) => w.id === "sugg")!.every).not.toBe("30m");
+      const done = await call(admin, "POST", sugg(`/${sid}/approve`), { shown });
+      expect(done.status, done.text).toBe(200);
+      expect(listRepoWatchers().find((w) => w.id === "sugg")!.every).toBe("30m");
+      expect(((await call(admin, "GET", "/api/admin/setting-backups")).json() as { actor: string }[])[0]!.actor).toBe("controller");
+      expect((await call(admin, "GET", sugg())).json()).toEqual([]);
+
+      expect((await offer("45m")).status).toBe("pending");
+      const next = ((await call(admin, "GET", sugg())).json() as { id: string }[])[0]!.id;
+      expect((await call(admin, "POST", sugg(`/${next}/dismiss`))).status).toBe(200);
+      expect(readFileSync(controllerSuggestionsPath(), "utf8")).toContain(suggestionKey(repoId, "sugg", "every", "45m"));
+      expect((await offer("45m")).status).toBe("dismissed-before");
+    } finally {
+      removeRepoWatcher(repoId, "sugg", { by: "test" });
+    }
   });
 });
 

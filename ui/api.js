@@ -53,7 +53,11 @@ async function req(method, url, body, stay = false, plain = false, extra = undef
   if (method !== "GET" && csrf) headers["x-csrf-token"] = csrf;
   if (extra) Object.assign(headers, extra);
   const r = await fetch(url, { method, headers, body: body ? JSON.stringify(body) : undefined, signal });
-  const data = await r.json().catch(() => ({}));
+  // a body that is not JSON counts as empty; a time limit that passes while it is read is still an error
+  const data = await r.json().catch((e) => {
+    if (e?.name === "TimeoutError" || e?.name === "AbortError") throw e;
+    return {};
+  });
   const v = r.headers?.get?.("x-config-version");
   if (r.ok && v && data && typeof data === "object") configVersions.set(data, v);
   // the session ended (expired, revoked, password changed): start again at the sign-in page
@@ -75,6 +79,62 @@ export const VIEW_TIMEOUT_MS = 10000;
 export const START_TIMEOUT_MS = 180000;
 /** How long a read or save of the guide's place may take: a stalled one must not hold the guide's buttons. */
 export const PROGRESS_TIMEOUT_MS = 15000;
+/** How long a call about the SonarQube token may take: a wait for the lock and three Keychain calls of 10 s each. */
+export const SONAR_TIMEOUT_MS = 45000;
+/** How long the preview of a watcher change may take. */
+export const PREVIEW_TIMEOUT_MS = 15000;
+
+/** The url with `?reason=` when a reason is given (a blank one is not sent). */
+const withReason = (url, reason) => (reason?.trim() ? `${url}?reason=${enc(reason.trim())}` : url);
+
+const previewHeader = (shown) => (shown ? { "x-watcher-preview": shown } : undefined);
+
+/** How long a save of a watcher may take. */
+export const SAVE_TIMEOUT_MS = 15000;
+/** The review of a watcher may include one model call of up to 120 s. */
+export const REVIEW_TIMEOUT_MS = 150000;
+/** The words when a save's answer is late: the save may have been written, so the watcher is looked at again. */
+export const SAVE_LATE_TEXT = "The save did not finish in time. It may have been saved: look at the watcher, then save again.";
+
+/** A save with a time limit. A late answer says so, because the server may have written the change anyway. */
+async function watcherSave(method, url, body, shown) {
+  try {
+    return await req(method, url, body, false, false, previewHeader(shown), AbortSignal.timeout(SAVE_TIMEOUT_MS));
+  } catch (e) {
+    if (e?.name === "TimeoutError") throw new Error(SAVE_LATE_TEXT);
+    throw e;
+  }
+}
+
+/** A preview holds the dialog's buttons, so it has a time limit. */
+async function watcherPreview(url, body) {
+  let p;
+  try {
+    p = await req("POST", url, body, false, false, undefined, AbortSignal.timeout(PREVIEW_TIMEOUT_MS));
+  } catch (e) {
+    if (e?.name !== "TimeoutError") throw e;
+    p = undefined;
+  }
+  // a limit that passes while the answer is read leaves an empty answer
+  if (typeof p?.ok !== "boolean") throw new Error("The preview did not come. Try again.");
+  return p;
+}
+
+/** How long a read or save of the coder and the reviewer may take: the setup check and the provider probes come first. */
+export const ROLES_TIMEOUT_MS = 60000;
+/** The words when a save of the coder and the reviewer is late: it may have been written, so the page is loaded again first. */
+export const ROLES_LATE_TEXT = "The save did not finish in time. It may have been saved: reload the page, then save again.";
+
+/** A save of the roles with a time limit and the config version of the answer `from`, so a stale save is refused (409). */
+async function rolesSave(url, change, from) {
+  const v = from ? configVersions.get(from) : undefined;
+  try {
+    return await req("PUT", url, change, false, false, v ? { "x-config-version": v } : undefined, AbortSignal.timeout(ROLES_TIMEOUT_MS));
+  } catch (e) {
+    if (e?.name === "TimeoutError") throw new Error(ROLES_LATE_TEXT);
+    throw e;
+  }
+}
 
 /** The audit filters as a query: only the ones that are set, in the order user, action, client, from, to. "" for none. */
 const auditQuery = (f = {}) => {
@@ -86,6 +146,7 @@ export const api = {
   session: () => req("GET", "/api/session", undefined, false, true),
   signIn: (email, password) => req("POST", "/api/session", { email, password }),
   setPassword: (token, password) => req("POST", "/api/set-password", { token, password }),
+  forgotPassword: (email) => req("POST", "/api/forgot-password", { email }),
   changePassword: (current, password) => req("POST", "/api/password", { current, password }),
   myView: () => req("GET", "/api/me/view", undefined, false, false, undefined, AbortSignal.timeout(VIEW_TIMEOUT_MS)),
   setView: (view) => req("PUT", "/api/me/view", { view }, false, false, undefined, AbortSignal.timeout(VIEW_TIMEOUT_MS)),
@@ -187,10 +248,40 @@ export const api = {
   repoBudget: (id) => req("GET", `/api/admin/repos/${enc(id)}/budget`),
   setRepoBudget: (id, usd) => req("PUT", `/api/admin/repos/${enc(id)}/budget`, { dailyBudgetUsd: usd }),
   transferRepo: (id, email) => req("POST", `/api/admin/repos/${enc(id)}/transfer`, { email }),
-  addRepoWatcher: (repoId, body) => req("POST", `/api/admin/repos/${enc(repoId)}/watchers`, body),
-  saveRepoWatcher: (repoId, id, body) => req("PUT", `/api/admin/repos/${enc(repoId)}/watchers/${enc(id)}`, body),
-  removeRepoWatcher: (repoId, id) => req("DELETE", `/api/admin/repos/${enc(repoId)}/watchers/${enc(id)}`),
+  previewRepoWatcher: (repoId, body) => watcherPreview(`/api/admin/repos/${enc(repoId)}/watchers/preview`, body),
+  previewRepoWatcherChange: (repoId, id, body) => watcherPreview(`/api/admin/repos/${enc(repoId)}/watchers/${enc(id)}/preview`, body),
+  // "Check my setup": the wrong or risky values of a stored watcher; saves nothing
+  reviewRepoWatcher: (repoId, id) => req("POST", `/api/admin/repos/${enc(repoId)}/watchers/${enc(id)}/review`, {}, false, false, undefined, AbortSignal.timeout(REVIEW_TIMEOUT_MS)),
+  // `shown`: the value of the preview the person confirmed; the server refuses the save when it is stale
+  // `reason`: why the change is made, kept with its backup (optional)
+  addRepoWatcher: (repoId, body, shown, reason) => watcherSave("POST", withReason(`/api/admin/repos/${enc(repoId)}/watchers`, reason), body, shown),
+  saveRepoWatcher: (repoId, id, body, shown, reason) => watcherSave("PUT", withReason(`/api/admin/repos/${enc(repoId)}/watchers/${enc(id)}`, reason), body, shown),
+  removeRepoWatcher: (repoId, id, reason) => req("DELETE", withReason(`/api/admin/repos/${enc(repoId)}/watchers/${enc(id)}`, reason)),
+  // The recent changes of watchers, newest first; `{ repo, watcher, limit }` are optional. Both calls have a time limit.
+  settingBackups: ({ repo, watcher, limit } = {}) => {
+    const q = new URLSearchParams();
+    if (repo) q.set("repo", repo);
+    if (watcher) q.set("watcher", watcher);
+    if (limit) q.set("limit", String(limit));
+    return req("GET", `/api/admin/setting-backups${q.size ? `?${q}` : ""}`, undefined, false, false, undefined, AbortSignal.timeout(SAVE_TIMEOUT_MS));
+  },
+  undoSettingBackup: (id, reason) => req("POST", withReason(`/api/admin/setting-backups/${enc(id)}/undo`, reason), undefined, false, false, undefined, AbortSignal.timeout(SAVE_TIMEOUT_MS)),
+  // Suggested changes that wait for an admin: `{ repo, watcher, limit }` are optional.
+  controllerSuggestions: ({ repo, watcher, limit } = {}) => {
+    const q = new URLSearchParams();
+    if (repo) q.set("repo", repo);
+    if (watcher) q.set("watcher", watcher);
+    if (limit) q.set("limit", String(limit));
+    return req("GET", `/api/admin/controller-suggestions${q.size ? `?${q}` : ""}`, undefined, false, false, undefined, AbortSignal.timeout(SAVE_TIMEOUT_MS));
+  },
+  previewControllerSuggestion: (id) => req("POST", `/api/admin/controller-suggestions/${enc(id)}/preview`, undefined, false, false, undefined, AbortSignal.timeout(SAVE_TIMEOUT_MS)),
+  approveControllerSuggestion: (id, shown) => req("POST", `/api/admin/controller-suggestions/${enc(id)}/approve`, { shown }, false, false, undefined, AbortSignal.timeout(SAVE_TIMEOUT_MS)),
+  dismissControllerSuggestion: (id, reason) => req("POST", withReason(`/api/admin/controller-suggestions/${enc(id)}/dismiss`, reason), undefined, false, false, undefined, AbortSignal.timeout(SAVE_TIMEOUT_MS)),
   allCredentials: () => req("GET", "/api/admin/credentials"),
+  aiAccounts: () => req("GET", "/api/admin/ai-accounts"),
+  addAiAccount: (body) => req("POST", "/api/admin/ai-accounts", body),
+  removeAiAccount: (id) => req("DELETE", `/api/admin/ai-accounts/${enc(id)}`),
+  setUserAiAccount: (id, body) => req("PUT", `/api/users/${enc(id)}/ai-account`, body),
   plugins: () => req("GET", "/api/plugins"),
   pluginUi: () => req("GET", "/api/plugins/ui"),
   adminComponents:() => req("GET", "/api/admin/components"),
@@ -199,9 +290,13 @@ export const api = {
   activateInstall: () => req("POST", "/api/admin/install/activate"),
   resumeInstall: () => req("POST", "/api/admin/install/resume"),
   retireInstall: (body) => req("POST", "/api/admin/install/retire", body),
-  sonar: () => req("GET", "/api/admin/sonar"),
-  setSonarToken: (token) => req("PUT", "/api/admin/sonar/token", { token }),
-  clearSonarToken: () => req("DELETE", "/api/admin/sonar/token"),
+  mail: () => req("GET", "/api/admin/mail"),
+  setMailPassword: (password) => req("PUT", "/api/admin/mail/password", { password }),
+  clearMailPassword: () => req("DELETE", "/api/admin/mail/password"),
+  testMail: () => req("POST", "/api/admin/mail/test"),
+  sonar: () => req("GET", "/api/admin/sonar", undefined, false, false, undefined, AbortSignal.timeout(SONAR_TIMEOUT_MS)),
+  setSonarToken: (token) => req("PUT", "/api/admin/sonar/token", { token }, false, false, undefined, AbortSignal.timeout(SONAR_TIMEOUT_MS)),
+  clearSonarToken: () => req("DELETE", "/api/admin/sonar/token", undefined, false, false, undefined, AbortSignal.timeout(SONAR_TIMEOUT_MS)),
   checkSonar: () => req("POST", "/api/admin/sonar/check"),
   confirmImport: (override = false) => req("POST", "/api/admin/data/import-confirm", override ? { override } : undefined),
   dataSelection: () => req("GET", "/api/admin/data/selection"),
@@ -278,6 +373,11 @@ export const api = {
     const v = from ? configVersions.get(from) : undefined;
     return req("PUT", "/api/onboarding/agents", { answers, replace }, false, false, v ? { "x-config-version": v } : undefined);
   },
+  // The coder and the reviewer (#1389). The server runs the setup check first (several programs in a row), so the time limit is generous.
+  agentRoles: () => req("GET", "/api/agent-roles", undefined, false, false, undefined, AbortSignal.timeout(ROLES_TIMEOUT_MS)),
+  saveAgentRoles: (change, from) => rolesSave("/api/agent-roles", change, from),
+  repoAgentRoles: (id) => req("GET", `/api/admin/repos/${enc(id)}/agent-roles`, undefined, false, false, undefined, AbortSignal.timeout(ROLES_TIMEOUT_MS)),
+  saveRepoAgentRoles: (id, change, from) => rolesSave(`/api/admin/repos/${enc(id)}/agent-roles`, change, from),
   // Where this account is in the Get started guide: { step, answers }.
   starters: () => req("GET", "/api/starters"),
   startProject: (id, body) => req("POST", `/api/starters/${enc(id)}/project`, body, false, false, undefined, AbortSignal.timeout(START_TIMEOUT_MS)),

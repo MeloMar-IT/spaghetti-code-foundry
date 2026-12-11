@@ -172,6 +172,8 @@ export const GUIDE = {
     notSaved: "Your answers could not be saved just now, so the build did not start. Press Try again.",
     saveFirst: "Save or cancel your change first, then press Yes, build this.",
     loadFailed: "Your plan could not be loaded.",
+    watcherConfirm: { title: "Let the Foundry start on your plan?", confirm: "Yes, start", cancel: "Not yet" },
+    noWatcher: "Nothing was started. Press Yes, build this when you want the Foundry to start.",
   },
   grow: {
     title: "Watch it grow",

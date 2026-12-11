@@ -37,6 +37,15 @@ const run = (map: Record<string, ProbeResult>, o: Record<string, unknown> = {}) 
 const item = (r: Awaited<ReturnType<typeof setupCheck>>, id: string) => r.items.find((i) => i.id === id);
 
 describe("setupCheck", () => {
+  it("says that it runs in a container only with SCF_CONTAINER=1, and stays ready", async () => {
+    const inside = (await run(GOOD, { platform: "linux", env: { SCF_CONTAINER: "1" } })).r;
+    expect(inside).toMatchObject({ container: true, ready: true });
+    expect(setupText(inside, { simple: false }).split("\n")[0]).toBe("This computer: Linux (in a container)");
+    const outside = (await run(GOOD, { platform: "linux", env: {} })).r;
+    expect(outside.container).toBe(false);
+    expect(setupText(outside, { simple: false }).split("\n")[0]).toBe("This computer: Linux");
+  });
+
   it("is ready when everything is present and signed in", async () => {
     const { r } = await run(GOOD);
     expect(r.items.map((i) => [i.id, i.state])).toEqual([["git", "ok"], ["claude", "ok"], ["claude-sign-in", "ok"], ["codex", "ok"], ["codex-sign-in", "ok"]]);

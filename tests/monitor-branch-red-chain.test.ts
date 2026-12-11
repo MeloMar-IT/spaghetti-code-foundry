@@ -1,3 +1,4 @@
+// test-budget: the file takes about 100 s alone, and about 90% of that is loading its module graph (transform); its tests take about 5 s.
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,7 +10,7 @@ import { checkFixes } from "../src/monitor/fix.js";
 import { mergeKeepingUnknown } from "../src/monitor/branch-red.js";
 import { redBranchSources } from "../src/monitor/incident-check.js";
 import { Monitor } from "../src/monitor/monitor.js";
-import { writeRed, type RedState } from "../src/red-base.js";
+import { NO_STORY_AUTONOMY, writeRed, type RedState } from "../src/red-base.js";
 
 // The real chain of the branch-red detector: state files written by the real writers -> the real readers (as the watchers
 // wire them) -> the registered detectors (no override) -> the findings file. Only the clock and the scheduler are fakes.
@@ -35,6 +36,7 @@ const monitor = (): Monitor => {
   });
 };
 const mine = () => readFindings(file("findings.json")).findings.filter((f) => f.detector === "branch-red");
+const fixBlocked = () => readFindings(file("findings.json")).findings.filter((f) => f.detector === "red-fix-blocked");
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "branch-red-chain-"));
@@ -189,5 +191,24 @@ describe("branch-red, from the state files to the saved finding", () => {
     expect(m.status.lastError).toBeUndefined();
     expect(mine()).toMatchObject([{ fingerprint: FP, gone: false, evidence: { lines: ["GitHub CI workflow CI fails"], counts: { red_minutes: 45 } } }]);
     expect(logs.some((l) => l.includes("red base branch state could not be read"))).toBe(true);
+  });
+
+  it("red-fix-blocked: a readable state without the reason is not in doubt, so the finding ends after a day; branch-red stays open", async () => {
+    writeRed(file("red-base.json"), "acme/app", "develop", red({ problem: NO_STORY_AUTONOMY }));
+    const m = monitor();
+    await m.tick(true);
+    expect(fixBlocked()).toMatchObject([{ fingerprint: "red-fix-blocked|acme/app|develop", gone: false, severity: "major" }]);
+
+    // The retry worked: the reason is cleared in the state file, the branch is still red. Not kept as unknown, so it is
+    // not seen again and ends with the usual day (before the fix, the unreadable-looking red state kept it open for good).
+    clock = new Date(clock.getTime() + 5 * MIN);
+    writeRed(file("red-base.json"), "acme/app", "develop", red());
+    await m.tick(true);
+    expect(fixBlocked()).toMatchObject([{ gone: false, streak: 0 }]);
+    clock = new Date(clock.getTime() + 25 * HOUR);
+    writeRed(file("red-base.json"), "acme/app", "develop", red());
+    await m.tick(true);
+    expect(fixBlocked()).toMatchObject([{ gone: true }]);
+    expect(mine()).toMatchObject([{ fingerprint: FP, gone: false }]);
   });
 });

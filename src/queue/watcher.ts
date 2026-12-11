@@ -19,14 +19,14 @@ import { localWatcherConfig, watcherRepoAccess, type WatcherRepoAccess } from ".
 import { commentsAfter, ghActsAsApp, ghJson, isBot, isOverruleReply, isStatusComment, withGhEnv, type Comment, type Issue, type RestIssue } from "../github.js";
 import { storeFor, type StoryStore } from "../stories/store.js";
 import { knownIssueState, markIssueCheckFailed, noteIssueState, saveIssueStates } from "../issue-states.js";
-import { failedIndex, failureSummary } from "../failure.js";
-import { envRestart, envSpentSentence, githubReachable, type EnvRestart } from "./env-restart.js";
+import { failedIndex, failureSummary, isBaselineStop } from "../failure.js";
+import { ENV_RESTART_MAX, baselineSpentSentence, envRestart, envSpentSentence, githubReachable, limitRestart, restartCause, restartWhy, type EnvRestart } from "./env-restart.js";
 import { asksQuestions, countQuestions, firstLine, releaseAtFor, runClosedIssue, LIMIT_RETRY_MS, nextStep, runNextStep, type NextData, type BlockerInfo, type NextKind, type NextStep } from "../next-step.js";
 import { flowRetired } from "../run-gate.js";
 import { LABEL_WORDS } from "../words.js";
 import { RELEASE_BUILD_FLOW, RELEASE_BUILD_SUBMISSION_VAR, RELEASE_BUILD_VAR } from "../release/auto-build.js";
 import { effectiveVars } from "../engine/runner.js";
-import { closedDependencies, DEPS_MARK, dependencies, foundryDependsOn, openDependencies, type DoneRule } from "./deps.js";
+import { closedDependencies, DEPS_MARK, dependencies, foundryDependsOn, openDependencies, splitDeps, type DoneRule } from "./deps.js";
 import { buildLabelFor } from "../monitor/build-label.js";
 import { parseInterval } from "./interval.js";
 import { dependencyCountedDone, labelCorrected, recordRepair, unreadDependencyCountedDone } from "../monitor/repair-log.js";
@@ -40,7 +40,7 @@ import { botPrsSettingOf, watchBotPrs } from "../bot-prs.js";
 import { CI_NO_STORY_AUTONOMY, ciWatchFile, watchCi } from "../ci-watch.js";
 import { runAutonomyAtStart } from "../governance/run-autonomy.js";
 import { autonomyRefuses } from "../governance/autonomy-rules.js";
-import { freshIssueList, isTrackingEpic, readIssueList } from "./issue-list.js";
+import { freshIssueList, isTrackingEpic, partOfIssue, readIssueList } from "./issue-list.js";
 import type { RepoGhIdentity } from "./gh-identity.js";
 import { CrossDeps, unreadNote } from "./cross-deps.js";
 import type { Scheduler } from "./scheduler.js";
@@ -1154,9 +1154,11 @@ export class Watcher {
             const prior = cur && cur.commit !== red.commit ? [{ commit: cur.commit, failing: cur.failing }, ...(cur.prior ?? [])].slice(0, 5) : cur?.prior;
             writeRed(file, this.repo, branch, { ...red, ...(prior?.length ? { prior } : {}), ...(cur?.fix ? { fix: cur.fix } : {}) });
           }).catch(() => {});
-          await setLabels(undefined, this.allStatus).catch(() => {});
-          if (this.cfg.comment_on_failure) await this.store.comment(issue, redComment(s.runId, red)).catch(() => {});
-          this.act(`#${issue} waits: ${redLine(red)}`);
+          // After the last new try the story keeps its failed label: it waits for a person, not for the next commit.
+          const spent = this.baselineSpent(issue);
+          await setLabels(spent ? this.L.failed : undefined, this.allStatus).catch(() => {});
+          if (this.cfg.comment_on_failure) await this.store.comment(issue, `${redComment(s.runId, red)}${spent ? `\n\n${baselineSpentSentence()}` : ""}`).catch(() => {});
+          this.act(spent ? `#${issue} tests were red ${ENV_RESTART_MAX + 1} times → label → ${this.L.failed}` : `#${issue} waits: ${redLine(red)}`);
           this.kick();
           return;
         }
@@ -1213,15 +1215,37 @@ export class Watcher {
   private async commentFailure(issue: number, s: RunSummary) {
     const next = this.failedHold({ number: issue, title: "" }, s, s.reason).next;
     const body = failureComment(s, next, appBase(this.d.publicUrl?.()));
-    await this.store.comment(issue, this.envPlan(s).kind === "spent" ? `${body}\n\n${envSpentSentence()}` : body);
+    await this.store.comment(issue, this.envPlan(s).kind === "spent" ? `${body}\n\n${envSpentSentence(restartCause(s) ?? "network")}` : body);
   }
 
   /** What happens to this failed run after a failure of the environment: none when the setting is off or the run cannot be resumed. */
   private envPlan(run: RunSummary): EnvRestart {
     if (!this.cfg.restart_on_environment_failure || flowRetired(run)) return { kind: "none" };
     const plan = envRestart(run, (this.d.now ?? Date.now)(), this.d.envBackoffMs);
-    if ((plan.kind === "wait" || plan.kind === "due") && (!run.workdir || !existsSync(run.workdir))) return { kind: "none" };
+    // Without its workspace a run cannot be resumed. A run that failed before the work lost nothing: a new run replaces it.
+    if ((plan.kind === "wait" || plan.kind === "due") && !this.hasWorkspace(run) && restartCause(run) !== "setup") return { kind: "none" };
     return plan;
+  }
+
+  private hasWorkspace(run: RunSummary): boolean {
+    return !!run.workdir && existsSync(run.workdir);
+  }
+
+  /** Were the tests red before the change in the newest run of this story and in every one of the last new tries too? */
+  private baselineSpent(issue: number): boolean {
+    const flow = this.flowName();
+    const newest = this.d.scheduler.newestWhere((b) => b.githubRepo === this.repo && b.issue === String(issue) && b.flow === flow);
+    let red = 0;
+    for (const b of newest) {
+      try {
+        const run = this.d.scheduler.get(b.dirName);
+        if (run?.status !== "failed" || !isBaselineStop(run.history)) break;
+      } catch {
+        break; // unreadable: as before, the story waits for the next commit
+      }
+      if (++red > ENV_RESTART_MAX) return true;
+    }
+    return false;
   }
 
   /** Lock key for a run on this issue: per issue, or per watcher when runs share a branch. */
@@ -1238,11 +1262,12 @@ export class Watcher {
     return pr ? { text: `PR #${pr.number} (${pr.headRefName})`, number: pr.number, url: pr.url, title: pr.title, createdAt: pr.createdAt } : undefined;
   }
 
-  private startNew(issue: Issue, first?: { storyAt?: string }) {
+  private startNew(issue: Issue, first?: { storyAt?: string }, envRestarts?: number) {
     const { flow } = loadFlow(this.flowName(), this.d.repo);
     const runId = this.submit(issue.number, "issue", {
       kind: "run", flow, task: "", repo: this.d.repo,
       vars: { trigger_label: this.cfg.label, ...this.cfg.vars, github_repo: this.repo, issue: String(issue.number), ...this.autoDefaultsVar() },
+      ...(envRestarts ? { envRestarts } : {}),
     }, first);
     this.act(`#${issue.number} “${issue.title}” → run ${runId} · label → ${jobLabel(this.d.scheduler.isActive(runId) ? "active" : "queued", this.L)}`);
     return runId;
@@ -1702,16 +1727,33 @@ export class Watcher {
       }
       return everyIssue;
     };
+    // part number → original number, from the "Part of #N" lines; built once per check
+    let splitIndex: Map<number, number> | undefined;
+    const splitsOf = (every: Issue[]): Map<number, number> => {
+      if (!splitIndex) {
+        splitIndex = new Map();
+        for (const i of every) {
+          const o = partOfIssue(i);
+          if (o !== undefined) splitIndex.set(i.number, o);
+        }
+      }
+      return splitIndex;
+    };
+    // Split originals are replaced by their parts only when the list is complete (not cut, read ok). A cut or fallback list
+    // may lack an unfinished part; then the original keeps holding the story.
+    const expandSplits = (deps: number[], self: number, every: Issue[]): number[] =>
+      splitDeps(deps, self, every, splitsOf(every), list.ok && !list.cut);
     const openDepsOf = async (issue: Issue) => {
       const body = issue.body ?? "";
       if (!/depends\s+on|blocked\s+by/i.test(body) && !body.includes(DEPS_MARK)) return [];
       const every = await allIssues();
-      return openDependencies(dependencies(body, issue.number, every), every, (rule ??= this.doneRule()));
+      return openDependencies(expandSplits(dependencies(body, issue.number, every), issue.number, every), every, (rule ??= this.doneRule()));
     };
     const openFoundryDepsOf = async (issue: Issue) => {
       const marked = foundryDependsOn(issue.body ?? "").filter((n) => n !== issue.number);
       if (!marked.length) return [];
-      return openDependencies(marked, await allIssues(), (rule ??= this.doneRule()));
+      const every = await allIssues();
+      return openDependencies(expandSplits(marked, issue.number, every), every, (rule ??= this.doneRule()));
     };
     const cross = this.cross;
     // The read slots of this check go to the references of the open issues it looks at (see CrossDeps.startCheck).
@@ -2300,7 +2342,7 @@ export class Watcher {
       }
       // A story that stopped on the red commit still carries a failed or working label: take it off. It stays held while the
       // base branch is red, and starts again by itself once a new commit is there (also after a restart).
-      if (red && run?.status === "failed" && (status === this.L.failed || isBusyLabel(status, this.L)) && red.state.fix?.issue !== n) {
+      if (red && run?.status === "failed" && (status === this.L.failed || isBusyLabel(status, this.L)) && red.state.fix?.issue !== n && !this.baselineSpent(n)) {
         const stop = readBaseStop(run);
         if (stoppedOnRed(red.state, stop) && storyHeld(red.state, { number: n, body: issue.body ?? runBody(run) }, false)) {
           await this.store.setLabels(n, undefined, this.allStatus);
@@ -2402,10 +2444,21 @@ export class Watcher {
         if (isFirst) firstStarted++;
       } else if (isBusyLabel(status, this.L) && run) {
         // Reconcile: the label says working but nothing is running (restart, crash, budget pause).
+        // A usage limit is tried a few times only (the setting off: for as long as it takes); a sign-in stop waits for the sign-in.
+        const limit = this.cfg.restart_on_environment_failure && run.status === "stopped" && /usage limit reached/.test(run.reason ?? "") && !isSignInStop(run.reason)
+          ? limitRestart(run, (this.d.now ?? Date.now)()) : undefined;
+        if (limit?.kind === "spent") {
+          if (!this.stillResumable(n, run, closedFrom)) continue;
+          await this.labelUnlessClosed(n, this.L.failed, this.allStatus, closedFrom, alive);
+          if (this.cfg.comment_on_failure) await this.store.comment(n, `${envSpentSentence("limit")}\n\n<!-- claude-factory run=${run.runId} -->`).catch(() => {});
+          this.act(`#${n} stopped on a usage limit again after ${limit.tries} tries → label → ${this.L.failed}`);
+          holds.push(this.failedHold(issue, run, run.reason));
+          continue;
+        }
         const resumable = (run.status === "cancelled" && !cancelledForGood(run)) || (/interrupted/.test(run.reason ?? "") && !cancelledForGood(run)) ||
           (run.status === "stopped" && /daily budget/.test(run.reason ?? "") && budgetLeft) ||
           (run.status === "stopped" && isUserBudgetStop(run.reason) && budgetLeft && this.budgetLeftFor(run.owner) && (!isProjectBudgetStop(run.reason) || projectLeft)) ||
-          (run.status === "stopped" && /usage limit reached|signed out —/.test(run.reason ?? "") && (isSignInStop(run.reason) ? (this.d.signInReady ?? signInRetry)(run) : retryLimitAfter(run))) ||
+          (run.status === "stopped" && /usage limit reached|signed out —/.test(run.reason ?? "") && (isSignInStop(run.reason) ? (this.d.signInReady ?? signInRetry)(run) : limit ? limit.kind === "due" : retryLimitAfter(run))) ||
           (run.status === "stopped" && isSkillGapStop(run) && !paused && this.areaMayBeFree(run) && this.d.skillReady?.(run) === true) ||
           (run.status === "stopped" && isPaused(run) && !isSkillGapStop(run) && !isUserBudgetStop(run.reason) && !/daily budget|usage limit reached|signed out —/.test(run.reason ?? "") && !paused && this.areaMayBeFree(run) &&
             // a retry after a time limit waits for the budget like any run that starts again (it would stop at its first step)
@@ -2442,7 +2495,7 @@ export class Watcher {
           holds.push(this.held("project_limit", issue, { runId: run.runId }));
         } else if (resumable && !overLimit(isFirst)) {
           if (!this.stillResumable(n, run, closedFrom)) continue;
-          if (!this.resume(n, run.runId, why(n, run.status !== "stopped" ?"was interrupted" : /daily budget/.test(run.reason ?? "") ? "budget available again" : isProjectBudgetStop(run.reason) ? "the project's limit allows it again" : isUserBudgetStop(run.reason) ? "the owner's limit allows it again" : isSignInStop(run.reason) ? "trying again with the AI sign-in" : /usage limit/.test(run.reason ?? "") ? "trying again after the usage limit" : isTimeLimitStop(run.reason) ? "trying again after it ran out of time" : isSkillGapStop(run) ? "the missing skill is in the catalogue now" : "can continue now"), undefined, false, first, undefined, isTimeLimitStop(run.reason))) continue;
+          if (!this.resume(n, run.runId, why(n, run.status !== "stopped" ?"was interrupted" : /daily budget/.test(run.reason ?? "") ? "budget available again" : isProjectBudgetStop(run.reason) ? "the project's limit allows it again" : isUserBudgetStop(run.reason) ? "the owner's limit allows it again" : isSignInStop(run.reason) ? "trying again with the AI sign-in" : /usage limit/.test(run.reason ?? "") ? "trying again after the usage limit" : isTimeLimitStop(run.reason) ? "trying again after it ran out of time" : isSkillGapStop(run) ? "the missing skill is in the catalogue now" : "can continue now"), undefined, false, first, undefined, isTimeLimitStop(run.reason), !!limit)) continue;
           await this.followJob(n, run.runId, status);
           started++;
           if (isFirst) firstStarted++;
@@ -2595,7 +2648,7 @@ export class Watcher {
           started++;
           if (isFirst) firstStarted++;
         } else if (run && this.envPlan(run).kind === "due") {
-          // The network failed, not the code: the story goes on by itself, after the wait and when GitHub can be reached.
+          // The network failed, it failed before the work, or it hit a usage limit (not the code): the story goes on by itself, after the wait and when GitHub can be reached.
           const plan = this.envPlan(run) as Extract<EnvRestart, { kind: "due" }>;
           if (holdForRed(issue, run.runId) || (await holdForDeps(issue, run.runId))) continue;
           if (paused) { holds.push(this.held("release", issue, { pr: paused })); continue; }
@@ -2615,8 +2668,17 @@ export class Watcher {
           if (!this.stillResumable(n, run, closedFrom)) continue;
           await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
           if (!this.stillResumable(n, run, closedFrom)) continue;
-          if (!this.resume(n, run.runId, `the network failed, not the code: restart ${plan.tries + 1} of 3`, undefined, true, first, undefined, false, true)) continue;
-          await this.followJob(n, run.runId, this.L.queued);
+          const said = `${restartWhy(restartCause(run) ?? "network")}: restart ${plan.tries + 1} of 3`;
+          if (this.hasWorkspace(run)) {
+            if (!this.resume(n, run.runId, said, undefined, true, first, undefined, false, true)) continue;
+            await this.followJob(n, run.runId, this.L.queued);
+          } else {
+            // The workspace was never made: a new run, which counts the restarts used so far.
+            const runId = this.startNew(issue, first, plan.tries + 1);
+            this.act(`#${n} ${said} → new run ${runId}`);
+            track.runId = runId;
+            await this.followJob(n, runId, this.L.queued);
+          }
           started++;
           if (isFirst) firstStarted++;
         } else {

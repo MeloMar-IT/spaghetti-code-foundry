@@ -3,7 +3,8 @@
 # factory run issue-deliver --var github_repo=owner/repo --var issue=42 --var test_cmd="./gradlew test"
 # 
 # pull ticket → branch of the open factory PR (or a new one) → baseline tests
-#   → Opus plans (xhigh) → Codex checks it (+ its own risk score) → Opus revises
+#   → Opus plans (xhigh) → the reviewer checks it (+ its own risk score) → Opus revises
+#       (the reviewer is Codex unless roles.reviewer says otherwise)
 #       WAITS_FOR #N → recorded in Depends on → stop (continues when #N is done; an invalid wait is asked)
 #       NEEDS_INFO / NOT_CODE → ask on the issue → stop (continues when you reply)
 #       TOO_BIG → split risk ≤ 50 (or you already agreed) → create the parts as issues, close this one
@@ -11,16 +12,17 @@
 #   → post the plan with its risk score ─┬─ risk > 75 or label Factory_review_plan → wait for /approve
 #                                        │     (/reject + feedback → plans again)
 #                                        └─ otherwise → code straight away
-#   → Sonnet codes → guard → tests ⟲ fix → 2 × (Codex review → fix → tests)
-#   → risky areas touched: chain tests (risky_check) → Codex reliability review ⟲ fix (2 rounds at most)
+#   → Sonnet codes → guard → tests ⟲ fix → 2 × (review → fix → tests)
+#   → risky areas touched: chain tests (risky_check) → reliability review ⟲ fix (2 rounds at most)
 #   → docs → guard
 #   → commit "Resolve #N" → push → open/update the factory PR → report on the issue
 # ────────────────────────────────────────────────────────────────────────
 name: issue-deliver
-description: Plan (Opus + Codex check + risk score) and code (Sonnet + 2 Codex reviews) an issue in one run; risky plans wait for a human
+description: Plan (Opus + reviewer check + risk score) and code (Sonnet + 2 reviews) an issue in one run; risky plans wait for a human
 workspace: empty
 one_per_repo: true
 defaults:
+  agent_role: coder
   model: claude-sonnet-5-5
   timeout_sec: 2400
   max_budget_usd: 6
@@ -80,6 +82,7 @@ vars:
 steps:
   - id: pull_ticket
     type: shell
+    on_failure: fail
     repo_access: true
     description: Read the GitHub issue as plain text
     run: |
@@ -297,7 +300,8 @@ steps:
   - id: plan_review
     type: claude
     skill_role: reviewer
-    agent: codex
+    agent_role: reviewer
+    skip_if_signed_out: true
     effort: high
     jump_only: true
     permission_mode: dontAsk
@@ -305,7 +309,7 @@ steps:
       - Read
       - Glob
       - Grep
-    description: A second model checks the plan against the real code (skipped if Codex is unavailable)
+    description: A second model checks the plan against the real code (skipped with a note if the reviewer cannot run)
     prompt: |-
       Review this implementation plan for the GitHub issue below, against the actual code in this
       repository. Do not change files. Check:
@@ -455,6 +459,8 @@ steps:
     run: |-
       fresh() { [ "${1:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ]; }
       fresh "$FACTORY_RAN_PLAN_REVIEW" || FACTORY_OUT_PLAN_REVIEW=""
+      # A review that failed or said nothing was no review: the posted plan says so, and its text counts for nothing.
+      unchecked=""; if fresh "$FACTORY_RAN_PLAN_REVIEW" && { [ -n "$FACTORY_FAILED_PLAN_REVIEW" ] || [ -z "$FACTORY_OUT_PLAN_REVIEW" ]; }; then unchecked=1; FACTORY_OUT_PLAN_REVIEW=""; fi
       fresh "$FACTORY_RAN_REVISE_GATE" || FACTORY_OUT_REVISE_GATE=""
       fresh "$FACTORY_RAN_REVISE_PLAN" || FACTORY_OUT_REVISE_PLAN=""
       fresh "$FACTORY_RAN_FORCE_SPLIT" || FACTORY_OUT_FORCE_SPLIT=""
@@ -467,6 +473,7 @@ steps:
         goto: send_back
     on_success: stop
   - id: send_back
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -479,6 +486,8 @@ steps:
     run: |-
       fresh() { [ "${1:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ]; }
       fresh "$FACTORY_RAN_PLAN_REVIEW" || FACTORY_OUT_PLAN_REVIEW=""
+      # A review that failed or said nothing was no review: the posted plan says so, and its text counts for nothing.
+      unchecked=""; if fresh "$FACTORY_RAN_PLAN_REVIEW" && { [ -n "$FACTORY_FAILED_PLAN_REVIEW" ] || [ -z "$FACTORY_OUT_PLAN_REVIEW" ]; }; then unchecked=1; FACTORY_OUT_PLAN_REVIEW=""; fi
       fresh "$FACTORY_RAN_REVISE_GATE" || FACTORY_OUT_REVISE_GATE=""
       fresh "$FACTORY_RAN_REVISE_PLAN" || FACTORY_OUT_REVISE_PLAN=""
       fresh "$FACTORY_RAN_FORCE_SPLIT" || FACTORY_OUT_FORCE_SPLIT=""
@@ -526,6 +535,8 @@ steps:
     run: |-
       fresh() { [ "${1:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ]; }
       fresh "$FACTORY_RAN_PLAN_REVIEW" || FACTORY_OUT_PLAN_REVIEW=""
+      # A review that failed or said nothing was no review: the posted plan says so, and its text counts for nothing.
+      unchecked=""; if fresh "$FACTORY_RAN_PLAN_REVIEW" && { [ -n "$FACTORY_FAILED_PLAN_REVIEW" ] || [ -z "$FACTORY_OUT_PLAN_REVIEW" ]; }; then unchecked=1; FACTORY_OUT_PLAN_REVIEW=""; fi
       fresh "$FACTORY_RAN_REVISE_GATE" || FACTORY_OUT_REVISE_GATE=""
       fresh "$FACTORY_RAN_REVISE_PLAN" || FACTORY_OUT_REVISE_PLAN=""
       fresh "$FACTORY_RAN_FORCE_SPLIT" || FACTORY_OUT_FORCE_SPLIT=""
@@ -605,6 +616,8 @@ steps:
     run: |-
       fresh() { [ "${1:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ]; }
       fresh "$FACTORY_RAN_PLAN_REVIEW" || FACTORY_OUT_PLAN_REVIEW=""
+      # A review that failed or said nothing was no review: the posted plan says so, and its text counts for nothing.
+      unchecked=""; if fresh "$FACTORY_RAN_PLAN_REVIEW" && { [ -n "$FACTORY_FAILED_PLAN_REVIEW" ] || [ -z "$FACTORY_OUT_PLAN_REVIEW" ]; }; then unchecked=1; FACTORY_OUT_PLAN_REVIEW=""; fi
       fresh "$FACTORY_RAN_REVISE_GATE" || FACTORY_OUT_REVISE_GATE=""
       fresh "$FACTORY_RAN_REVISE_PLAN" || FACTORY_OUT_REVISE_PLAN=""
       fresh "$FACTORY_RAN_FORCE_SPLIT" || FACTORY_OUT_FORCE_SPLIT=""
@@ -646,6 +659,7 @@ steps:
     on_success: create_split
     on_failure: pull_ticket
   - id: create_split
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -653,6 +667,8 @@ steps:
     run: |-
       fresh() { [ "${1:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ]; }
       fresh "$FACTORY_RAN_PLAN_REVIEW" || FACTORY_OUT_PLAN_REVIEW=""
+      # A review that failed or said nothing was no review: the posted plan says so, and its text counts for nothing.
+      unchecked=""; if fresh "$FACTORY_RAN_PLAN_REVIEW" && { [ -n "$FACTORY_FAILED_PLAN_REVIEW" ] || [ -z "$FACTORY_OUT_PLAN_REVIEW" ]; }; then unchecked=1; FACTORY_OUT_PLAN_REVIEW=""; fi
       fresh "$FACTORY_RAN_REVISE_GATE" || FACTORY_OUT_REVISE_GATE=""
       fresh "$FACTORY_RAN_REVISE_PLAN" || FACTORY_OUT_REVISE_PLAN=""
       fresh "$FACTORY_RAN_FORCE_SPLIT" || FACTORY_OUT_FORCE_SPLIT=""
@@ -664,12 +680,15 @@ steps:
       printf '%s\n' "${FACTORY_OUT_SPLIT_REWRITE:-${FACTORY_OUT_FORCE_SPLIT:-${FACTORY_OUT_REVISE_PLAN:-$FACTORY_OUT_PLAN}}}" | sed '/^SKILL_REQUEST:/d' | node "$FACTORY_TOOLS/refused-lines" mark | "$FACTORY_TOOLS/create-split"
     on_success: end
   - id: risk_gate
+    on_failure: fail
     type: shell
     repo_access: true
     description: Post the plan with its risk score; above the threshold (or with the review label) a human approves first
     run: |-
       fresh() { [ "${1:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ]; }
       fresh "$FACTORY_RAN_PLAN_REVIEW" || FACTORY_OUT_PLAN_REVIEW=""
+      # A review that failed or said nothing was no review: the posted plan says so, and its text counts for nothing.
+      unchecked=""; if fresh "$FACTORY_RAN_PLAN_REVIEW" && { [ -n "$FACTORY_FAILED_PLAN_REVIEW" ] || [ -z "$FACTORY_OUT_PLAN_REVIEW" ]; }; then unchecked=1; FACTORY_OUT_PLAN_REVIEW=""; fi
       fresh "$FACTORY_RAN_REVISE_GATE" || FACTORY_OUT_REVISE_GATE=""
       fresh "$FACTORY_RAN_REVISE_PLAN" || FACTORY_OUT_REVISE_PLAN=""
       fresh "$FACTORY_RAN_FORCE_SPLIT" || FACTORY_OUT_FORCE_SPLIT=""
@@ -679,11 +698,20 @@ steps:
       out="$FACTORY_OUT_PLAN"; notes=""
       if printf '%s\n' "$FACTORY_OUT_REVISE_PLAN" | grep -q "^PLAN_STATUS: READY"; then out="$FACTORY_OUT_REVISE_PLAN"
       elif [ -n "$FACTORY_OUT_PLAN_REVIEW" ]; then notes="$FACTORY_OUT_PLAN_REVIEW"; fi
-      # Criteria and tests that ask for an action the agents are refused: back to the planner once (plan_rewrite), then marked for a person.
+      # Criteria and tests that ask for an action the agents are refused, or a skill line that cannot be read: back to the planner once (plan_rewrite).
+      # After that, a refused line is marked for a person and a broken skill line (the draft's too) fails the step.
       rw=0; [ "${FACTORY_RAN_PLAN_REWRITE:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ] && rw=1
       if [ "$rw" = 1 ] && printf '%s\n' "$FACTORY_OUT_PLAN_REWRITE" | grep -q "^PLAN_STATUS: READY"; then out="$FACTORY_OUT_PLAN_REWRITE"; fi
       chk=$(printf '%s\n' "$out" | node "$FACTORY_TOOLS/refused-lines" check)
-      if [ "$rw" = 0 ] && printf '%s\n' "$chk" | grep -q "^REFUSED: [1-9]"; then printf 'PLAN_REFUSED\n%s\n=== THE PLAN ===\n%s\n' "$chk" "$out"; exit 0; fi
+      sk=""
+      if [ "$rw" = 0 ] && ! printf '%s\n' "$out" | node "$FACTORY_TOOLS/skill-request" >/dev/null; then
+        if ! { printf '%s\n' "$FACTORY_OUT_PLAN" | grep -q "^SKILL_REQUEST: " && printf '%s\n' "$FACTORY_OUT_PLAN" | node "$FACTORY_TOOLS/skill-request" >/dev/null; }; then
+          sk=$(printf '%s\n' "$out" | node "$FACTORY_TOOLS/skill-request" | sed -n 's/^skill request: /SKILL LINE: /p' | head -1)
+        fi
+      fi
+      if [ "$rw" = 0 ] && { printf '%s\n' "$chk" | grep -q "^REFUSED: [1-9]" || [ -n "$sk" ]; }; then
+        printf 'PLAN_REFUSED\n%s\n' "$chk"; [ -n "$sk" ] && printf '%s\n' "$sk"; printf '=== THE PLAN ===\n%s\n' "$out"; exit 0
+      fi
       out=$(printf '%s\n' "$out" | node "$FACTORY_TOOLS/refused-lines" mark)
       if ! req=$(printf '%s\n' "$out" | node "$FACTORY_TOOLS/skill-request"); then
         draft=${FACTORY_OUT_PLAN:-}
@@ -697,7 +725,8 @@ steps:
       p=$(score "$out"); [ -n "$p" ] || p=$(score "$FACTORY_OUT_PLAN"); c=$(score "$FACTORY_OUT_PLAN_REVIEW")
       reason=$(printf '%s\n' "$out" | sed -n 's/^RISK_REASON: *//p' | tail -1)
       if [ -z "$p" ]; then risk=100; reason="the plan has no risk score"; else risk=$p; fi
-      if [ -n "$c" ] && [ "$c" -gt "$risk" ]; then risk=$c; reason="${reason:+$reason — }Codex scored it $c"; fi
+      rn="${FACTORY_AGENT_OF_PLAN_REVIEW:-the reviewer}"
+      if [ -n "$c" ] && [ "$c" -gt "$risk" ]; then risk=$c; reason="${reason:+$reason — }$rn scored it $c"; fi
       [ "$risk" -gt 100 ] && risk=100
       limit=${FACTORY_VAR_RISK_THRESHOLD:-75}; gate=no; why=""
       if [ "$risk" -gt "$limit" ]; then gate=yes; why="the risk score is above $limit"; fi
@@ -707,16 +736,17 @@ steps:
       size_note=$(printf '%s\n' "$FACTORY_OUT_SIZE_GATE" | grep '^over the size limit, but mechanical' | tail -1)
       if printf '%s\n' "$FACTORY_OUT_SIZE_GATE" | grep -q "^the owner's exception does not count"; then gate=yes; why="${why:+$why, and }the plan is over the size limit and the owner's exception did not count"; fi
       plan=$(printf '%s\n' "$out" | sed '/^PLAN_STATUS:/d; /^RISK_SCORE:/d; /^RISK_REASON:/d; /^MECHANICAL:/d')
-      reviewed=""; [ -n "$FACTORY_OUT_PLAN_REVIEW" ] && reviewed=" (checked against the code by Codex)"
-      [ -n "$notes" ] && reviewed=" (draft — the revision did not finish; Codex's review notes are below)"
-      printf '%s\n' "$FACTORY_OUT_REVISE_GATE" | grep -q "^SKIPPED" && reviewed=" (checked against the code by Codex — low risk, so the coder works in Codex's notes below)"
+      reviewed=""; [ -n "$FACTORY_OUT_PLAN_REVIEW" ] && reviewed=" (checked against the code by $rn)"
+      [ -n "$notes" ] && reviewed=" (draft — the revision did not finish; $rn's review notes are below)"
+      printf '%s\n' "$FACTORY_OUT_REVISE_GATE" | grep -q "^SKIPPED" && reviewed=" (checked against the code by $rn — low risk, so the coder works in $rn's notes below)"
+      [ -n "$unchecked" ] && reviewed=" (not checked against the code: the reviewer could not run)"
       if [ "$gate" = yes ]; then first="$FACTORY_FIRST_APPROVE_PLAN"; else first="$FACTORY_FIRST_NOTHING"; fi
       { echo "$first"; echo
         echo "🤖 **Spaghetti Code Foundry plan**$reviewed"; echo; echo "**Risk: $risk/100**${reason:+ — $reason}"; echo
         [ -n "$size_note" ] && { echo "**Size:** $size_note"; echo; }
         printf '%s\n' "$plan"
         echo; printf '%s\n' "$skills"
-        if [ -n "$notes" ]; then echo; echo "## Codex review notes (not yet worked in)"; echo; printf '%s\n' "$notes" | sed '/^VERDICT:/d; /^RISK_SCORE:/d; /^SKILL_REQUEST:/d; /^MECHANICAL:/d'; fi
+        if [ -n "$notes" ]; then echo; echo "## $rn review notes (not yet worked in)"; echo; printf '%s\n' "$notes" | sed '/^VERDICT:/d; /^RISK_SCORE:/d; /^SKILL_REQUEST:/d; /^MECHANICAL:/d'; fi
         echo
         if [ "$gate" = yes ]; then
           echo "✋ **A human decides before coding starts:** $why."
@@ -747,13 +777,19 @@ steps:
       - Read
       - Glob
       - Grep
-    description: Rewrite the lines of the plan that ask for a refused action (once; a line that still matches gets the person mark)
+    description: Rewrite the lines of the plan that ask for a refused action, or its skill line that cannot be read (once)
     prompt: |-
-      Below is a plan. Some lines of its "Acceptance criteria" or "Tests" ask for an action the coding agents are refused. The lines are listed first, each with the reason.
+      Below is a plan with problems, listed first: lines of its "Acceptance criteria" or "Tests" that ask for an action the coding agents are refused (each with the reason), and/or a SKILL LINE problem: its SKILL_REQUEST line cannot be read. There may be only one of the two kinds.
 
       {{steps.risk_gate.output}}
 
-      Write the whole plan again, with the same sections and the same decisions. Change only those lines: write a check the agents can run (see the rules below) that still shows the same thing. If a line cannot be checked that way, keep it as it is: the Foundry marks it for a person. Keep every other line as it is, also the RISK_SCORE, RISK_REASON, MECHANICAL and SKILL_REQUEST lines.
+      Write the whole plan again, with the same sections and the same decisions. Change only those lines: write a check the agents can run (see the rules below) that still shows the same thing. If a line cannot be checked that way, keep it as it is: the Foundry marks it for a person. Keep every other line as it is, also the RISK_SCORE, RISK_REASON and MECHANICAL lines, and the SKILL_REQUEST line unless a SKILL LINE problem is listed.
+
+      If a SKILL LINE problem is listed, write the SKILL_REQUEST line again, with the same skill ids, as exactly one line in this form:
+      SKILL_REQUEST: {"version":1,"skills":[{"id":"<skill id>","reason":"<one sentence>","evidence":["path:<file in the repository>"]}]}
+        Start the line at the first column, with no quotes or code block around it. Use only the keys version and skills, and
+        in each skill only id, reason and evidence. A reason has no backticks, < or >. evidence: 1-5 entries, each starting
+        with catalogue:, issue: or path:.
 
       === What the coding agents may run ===
       The steps that write the code may use only this (from their permission rules):
@@ -1025,7 +1061,7 @@ steps:
   - id: review_1
     type: claude
     skill_role: reviewer
-    agent: codex
+    agent_role: reviewer
     permission_mode: dontAsk
     allowed_tools:
       - Read
@@ -1079,7 +1115,7 @@ steps:
     type: claude
     resume: implement
     prompt: |-
-      A reviewer (Codex) looked at your changes. Fix every point you agree with. For points you
+      A reviewer looked at your changes. Fix every point you agree with. For points you
       disagree with, explain why in one line each. Keep tests passing; don't write docs yet.
 
       Rules for tests (for every test runner):
@@ -1269,7 +1305,7 @@ steps:
   - id: review_2
     type: claude
     skill_role: reviewer
-    agent: codex
+    agent_role: reviewer
     permission_mode: dontAsk
     allowed_tools:
       - Read
@@ -1323,7 +1359,7 @@ steps:
     type: claude
     resume: implement
     prompt: |-
-      A reviewer (Codex) looked at your changes. Fix every point you agree with. For points you
+      A reviewer looked at your changes. Fix every point you agree with. For points you
       disagree with, explain why in one line each. Keep tests passing; don't write docs yet.
 
       Rules for tests (for every test runner):
@@ -1502,6 +1538,7 @@ steps:
     on_success: run_tests_2
   - id: risky_check
     type: shell
+    on_failure: fail
     timeout_sec: 7500
     max_visits: 6
     description: "Risky areas: runs the chain tests of the areas the story touches and keeps proof (RISKY: none, ok or missing); no verdict fails the run"
@@ -1544,7 +1581,7 @@ steps:
     on_success: address_reliability
   - id: reliability_review
     type: claude
-    agent: codex
+    agent_role: reviewer
     permission_mode: dontAsk
     allowed_tools:
       - Read
@@ -1649,7 +1686,7 @@ steps:
     jump_only: true
     max_visits: 2
     prompt: |-
-      A reliability review (Codex) of your change found the problems below. Fix every [high] point of the changed behaviour (not the
+      A reliability review of your change found the problems below. Fix every [high] point of the changed behaviour (not the
       ones marked [untouched]); a [medium] or [low] point goes to a follow-up story, so leave it alone. For a point you disagree with,
       explain why in one line. Where a failure is covered only by fakes or not at all, add a test of the
       real chain. Keep tests passing; don't write docs yet.
@@ -1836,6 +1873,7 @@ steps:
       Never remove an area, a path or a chain test from `risky_paths` in `.claude-factory/config.yaml`, and never delete, disable, skip, rename or weaken a chain test. The risky check also reads the config at the story's base, so removing one never makes it pass.
     on_success: run_tests_3
   - id: risky_approve
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -2065,6 +2103,7 @@ steps:
       {{steps.fixed_tests.output}}
     on_success: final_guard
   - id: commit
+    on_failure: fail
     type: shell
     repo_access: true
     run: |-
@@ -2076,7 +2115,8 @@ steps:
         *) echo "risky approval: it could not be checked — nothing is committed or pushed, and the work is kept"; exit 1 ;;
       esac
       title=$(node "$FACTORY_TOOLS/story" title 2>/dev/null)
-      git commit -q -m "Resolve #$FACTORY_VAR_ISSUE: $title" -m "Written by Claude, reviewed by Codex, tests passing. Spaghetti Code Foundry run $FACTORY_RUN_ID"
+      rv="${FACTORY_AGENT_OF_REVIEW_1:-the reviewer}"; [ -n "$FACTORY_AGENT_OF_REVIEW_2" ] && [ "$FACTORY_AGENT_OF_REVIEW_2" != "$rv" ] && rv="$rv and $FACTORY_AGENT_OF_REVIEW_2"
+      git commit -q -m "Resolve #$FACTORY_VAR_ISSUE: $title" -m "Written by ${FACTORY_AGENT_OF_IMPLEMENT:-Claude}, reviewed by $rv, tests passing. Spaghetti Code Foundry run $FACTORY_RUN_ID"
       git log --oneline -1
     routes:
       - if: "^RISKY_RECHECK:"
@@ -2099,10 +2139,11 @@ steps:
     run: |-
       branch=$(git branch --show-current); sha=$(git rev-parse HEAD)
       verdict() { printf '%s\n' "$1" | sed -n 's/^VERDICT: *//p' | tail -1; }
+      rv="${FACTORY_AGENT_OF_REVIEW_1:-the reviewer}"; [ -n "$FACTORY_AGENT_OF_REVIEW_2" ] && [ "$FACTORY_AGENT_OF_REVIEW_2" != "$rv" ] && rv="$rv and $FACTORY_AGENT_OF_REVIEW_2"
       { echo "$FACTORY_FIRST_SHIPS"; echo
         echo "🤖 **Spaghetti Code Foundry** implemented this on branch \`$branch\` (commit https://github.com/$FACTORY_VAR_GITHUB_REPO/commit/$sha)."
         echo; echo "### What was done"; printf '%s\n' "$FACTORY_OUT_IMPLEMENT"
-        echo; echo "### Review (Codex)"
+        echo; echo "### Review ($rv)"
         echo "- round 1: $(verdict "$FACTORY_OUT_REVIEW_1")"
         [ -n "$FACTORY_OUT_REVIEW_2" ] && echo "- round 2: $(verdict "$FACTORY_OUT_REVIEW_2")"
         echo; echo "### Tests"; echo '```'; cat "{{run.dir}}/last-tests.txt"; echo '```'
@@ -2114,6 +2155,7 @@ steps:
         | node "$FACTORY_TOOLS/story" comment
     on_success: end
   - id: baseline_failed
+    on_failure: fail
     type: shell
     jump_only: true
     description: "Stop: the tests fail before any change, and not only the tests the issue names to fix"

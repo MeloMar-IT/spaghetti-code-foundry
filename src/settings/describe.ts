@@ -144,7 +144,7 @@ export function isCovered(key: string): boolean {
   // No generated control can edit these safely: src/settings/exceptions.ts says why.
   if (key === "help.disabled_accounts" || key === "help.pilot_accounts" || key === "help.sensitive_patterns" || key === "governance.owner" || key === "metrics_sharing.endpoint" || key === "metrics_sharing.timeout_ms" || key.startsWith("skills.releases.auto_key.")) return false;
   if (["ui.redesign", "runs_archive_days", "default_model", "router.fallback", "router.fallback_on", "isolate_agents", "cost_limits", "daily_budget_usd", "simple_project_daily_budget_usd", "concurrency", "bug_slots_percent", "protected_branches", "hotfix_to_main", "secret_scan", "delivery.signing_key_path", "delivery.required_checks", "delivery.artifacts", "delivery.provenance", "policy.enforce", "promotion.enforce"].includes(key)) return true;
-  return ["limits.", "monitor.", "step_env.", "skills.", "sandbox.", "server.", "audit.", "notify.", "bot.", "github_app.", "self_update.", "failure_summary.", "help.", "governor.", "governance.", "auto_retry.", "restarts.", "contracts.", "simple.", "metrics_sharing.", "watchdog.", "reliability.", "backup.", "sonar."].some((p) => key.startsWith(p));
+  return ["limits.", "monitor.", "step_env.", "skills.", "sandbox.", "server.", "audit.", "notify.", "bot.", "github_app.", "self_update.", "failure_summary.", "help.", "governor.", "governance.", "auto_retry.", "restarts.", "contracts.", "simple.", "metrics_sharing.", "watchdog.", "reliability.", "backup.", "sonar.", "mail."].some((p) => key.startsWith(p));
 }
 
 type Text = { label: string; help: string; effect: SettingEffect; control?: string };
@@ -168,6 +168,11 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "sonar.url": G("SonarQube server", "The address of the SonarQube server, for example https://sonar.example.org; plain http only for this computer (localhost, 127.0.0.1 or [::1]); empty means not set; with an address, the daily release scans develop."),
   "sonar.scanner": G("How the scanner starts", "docker runs the scanner image; local runs sonar-scanner from PATH."),
   "sonar.scanner_image": G("Scanner image", "The Docker image of the scanner when it starts with docker, for example sonarsource/sonar-scanner-cli:11 or an @sha256: reference."),
+  "mail.host": G("Mail server", "The host name of the SMTP server that sends e-mail, for example smtp.example.org; empty means e-mail is off."),
+  "mail.port": G("Port", "The port of the mail server; not set means 587 for starttls, 465 for tls and 25 for none."),
+  "mail.security": G("Security", "starttls upgrades a plain connection, tls is encrypted from the start, and none is not encrypted, so a password is then sent only to this computer (localhost, 127.0.0.1 or [::1])."),
+  "mail.user": G("User", "The sign-in name at the mail server; leave empty when the server needs no sign-in."),
+  "mail.from": G("Sender address", "The address the e-mails come from, for example foundry@example.org."),
   "backup.keep": G("Backups to keep", "How many of the newest backups stay; older ones that this Foundry made are deleted, and other files in the folder are never touched."),
   "backup.passphrase_file": G("Backup passphrase file", "The full path of a file only you can read with a passphrase on its first line, to encrypt the backups and take the secrets along; empty leaves the secrets out."),
   "reliability.stories_unaided": G("Target: stories done without help", "The share of stories (0 to 1) that should reach done with no failed run, resume or approval by a person; what it leaves is the error budget."),
@@ -241,7 +246,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "monitor.queue_stalled.minutes": M("Queue stalled (minutes)", "Queued jobs with free slots and nothing started for this long are reported."),
   "monitor.monitor_blind.minutes": M("Blind monitor (minutes)", "A measure that should move (runs started, watcher checks, log lines) that stands still this long, with no detector reporting it, is reported."),
   "monitor.restart_overdue.hours": M("Restart overdue (hours)", "A new version is installed and the server waited longer than this to restart."),
-  "monitor.develop_red.failures": M("Develop red: failures", "The tests after a merge into develop failed for this many different stories in a row."),
+  "monitor.develop_red.failures": M("Develop red: failures", "The tests after a merge into develop failed for this many different stories in a row, with the same failing tests (or tests that could not be named)."),
   "monitor.develop_red.within_hours": M("Develop red window (hours)", "How far back the failed tests after merges are looked at."),
   "monitor.slow_step.factor": M("Slow step: factor", "A step that took more than this many times its usual time counts as slow."),
   "monitor.slow_step.times": M("Slow step: times", "A report is made when a step was slow at least this many times more than its usual times show, and more than twice as often, within the window below."),
@@ -265,6 +270,10 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "monitor.report_to": M("Repository for bug stories", "The repository where the monitor writes bug stories; without it findings are only shown."),
   "monitor.report_limits.per_day": M("Bug stories per day", "The most new bug stories the monitor writes in one day."),
   "monitor.report_limits.per_check": M("Bug stories per check", "The most new bug stories the monitor writes in one check."),
+  "monitor.investigate.enabled": M("Investigate before a bug story", "Before a bug story is filed, an agent that can only read looks at the finding: it files no story for a one-off, and asks you when only a person can fix it."),
+  "monitor.investigate.per_finding_usd": M("Investigation: limit per finding (USD)", "The most one investigation may cost; it is also under the daily limit for investigations and the daily budget."),
+  "monitor.investigate.per_day_usd": M("Investigation: limit per day (USD)", "The most all investigations of one day may cost, under the daily budget; when it is used up, the story is made from the fixed template."),
+  "monitor.investigate.timeout_seconds": M("Investigation: time limit (seconds)", "An investigation that takes longer is stopped, and the story is made from the fixed template."),
   "monitor.cooldown_minutes": M("Quiet time after start (minutes)", "For this long after the server started no bug story is made; 0 means no quiet time."),
   "monitor.fix_wait_days": M("Days to wait for a fix", "A closed bug story whose fix is not running yet is watched anyway after this many days."),
   "monitor.breaker.new_findings": M("Breaker: new findings", "Bug stories stop when more than this many different findings first appear within the window below."),
@@ -315,7 +324,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   cost_limits: A("Enforce cost limits", "Stop runs at the run, step and daily budgets; off still records costs but never stops a run because of money.", "new-runs"),
   daily_budget_usd: A("Daily budget ($)", "When today's spending reaches this, runs pause and resume the next day.", "new-runs"),
   "limits.issue_cost_usd": N("Spending limit per issue ($)", "The most one issue may cost, with its split parts and retries, after which the run stops and waits for a person; empty means no limit."),
-  "limits.workspace_keep_days": G("Keep a run's workspace (days)", "A run that ended keeps its workspace folder this many days, then the folder is removed to free disk space; the record, logs and evidence stay, and a resume clones again; 0 never removes it."),
+  "limits.workspace_keep_days": G("Keep a run's workspace (days)", "A run that ended keeps its workspace folder this many days, then the folder is removed to free disk space (while the disk is nearly full, under monitor.disk_low.percent, at most 1 day); the record, logs and evidence stay, and a resume clones again; 0 never removes it."),
   "limits.min_free_gb": G("Least free disk space (GB)", "No new run starts while less than this much disk space is free on the disk of the data folder; runs that work go on; 0 turns the check off."),
   "limits.monthly_budget_usd": G("Monthly budget ($)", "When this month's spending (UTC) of all runs reaches this, new runs wait until next month; empty means no limit."),
   simple_project_daily_budget_usd: A("Daily cap per Simple project ($)", "A project whose owner uses the Simple view pauses for the day when its runs of today reach this; empty means no default cap.", "now"),

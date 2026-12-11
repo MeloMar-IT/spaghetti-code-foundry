@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import { markRefusedLines } from "../stories/refused-lines.js";
 import { isMemorySample, type Finding } from "./findings.js";
+import { namedWordIn, type Names } from "./clean.js";
+import { buildableSections, triedBeforeSection, type BuildableParts } from "./story-shape.js";
+import { triedBeforeLines, type Attempt } from "./attempts.js";
 import type { DeadReason } from "./chains.js";
 import type { ShareDay } from "./test-times.js";
 
@@ -74,6 +77,12 @@ export interface StoryOptions {
   slowest?: string[];
   /** True only when the finding explicitly belongs to the story's own repository: then issue numbers may be printed. Default false. */
   localIssues?: boolean;
+  /** What the investigation found (a `bug` verdict) in a buildable shape, cleaned right before: the story is written from it. */
+  buildable?: BuildableParts;
+  /** The names of this install: a value of the evidence that holds one is left out. */
+  names?: Names;
+  /** The earlier stories of this problem that were closed (see attempts.ts): the story has a "Tried before" part. */
+  attempts?: Attempt[];
 }
 
 interface Template {
@@ -192,6 +201,14 @@ const TEMPLATES: Record<string, Template> = {
     reproduce: ["Open the GitHub CI section of the repository named on the Problems page.", "Look at the newest runs of the branch, and at the fix story of the red base branch if there is one.", "Run the failing tests on the newest commit of the branch."],
     where: ["the workflow files of the repository under `.github/workflows/`", "the code or tests that fail on the branch", "`src/ci-watch.ts` and `src/red-base.ts` (the stories that fix a red branch)"],
   },
+  "red-fix-blocked": {
+    title: "A red branch cannot get its fix story",
+    happened: "A develop or main branch of a watched repository is red, and the latest attempt to make or start the story that would fix it was blocked. The evidence names the reason.",
+    effect: "The branch stays red until the reason is gone, and the stories of the repository wait or fail meanwhile. After an hour the Foundry records an incident.",
+    expected: "Every red branch gets a fix story that can start, or the owner is told at once why not.",
+    reproduce: ["Open the red base branch or GitHub CI section of the repository named on the Problems page.", "Read the stored reason why no fix story was made or started.", "Check the labels of the trigger, the autonomy level of the flow, and whether the fix story was closed while the branch is still red."],
+    where: ["`src/red-base.ts` and `src/ci-watch.ts` (where the reason is set)", "the run settings and labels of the repository"],
+  },
   "bot-prs": {
     title: "Pull requests of dependency-update bots are open",
     happened: "Dependency-update bots have open pull requests on a watched repository whose Bot pull requests setting is Ask.",
@@ -202,7 +219,7 @@ const TEMPLATES: Record<string, Template> = {
   },
   "develop-red": {
     title: "The tests fail after merges into develop, story after story",
-    happened: "The tests on the merge with develop failed for several different stories in a row, with no passing test run between them. The merges are tested before they are pushed. So this does not show that develop alone fails, or that the same tests failed each time. The cause may be on develop, in the test environment or in the stories.",
+    happened: "The tests on the merge with develop failed for several different stories in a row, with the same failing tests or with tests that could not be named, and with no passing test run between them. The merges are tested before they are pushed. So this does not show that develop alone fails. The cause may be on develop, in the test environment or in the stories.",
     effect: "A story does not reach develop while the tests of its merge fail.",
     expected: "The tests of a merge pass, or fail only for a fault of the story itself.",
     reproduce: ["Look at the failed test runs of the affected stories in the watched repository named on the Problems page, and compare the failing tests.", "Make each affected merge with develop again, without pushing it, and run its tests the way the `test_develop` step does.", "To compare, run the same tests on develop without the story. This shows whether the fault is already there."],
@@ -318,9 +335,11 @@ const isShareDay = (d: ShareDay | null): d is ShareDay =>
   !!d && typeof d.day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d.day) && amount(d.percent) && d.percent <= 100 && amount(d.seconds) && amount(d.suiteSeconds) && Number.isInteger(d.reports) && d.reports >= 1;
 
 /** The test file of a finding when its name is a plain relative path, with the day entries that are usable (at most 7). */
-function safeTestFile(v: unknown): { file: string; days: ShareDay[] } | undefined {
+function safeTestFile(v: unknown, names?: Names):{ file: string; days: ShareDay[] } | undefined {
   const t = v as { file?: unknown; days?: unknown } | null | undefined;
   if (!t || typeof t.file !== "string" || t.file.length > 200 || !/^[\w@+.-]+(?:\/[\w@+.-]+)*$/.test(t.file) || t.file.split("/").includes("..")) return undefined;
+  // A name of this install in any word of the path (`tests/Jane.test.ts` for `Jane Roe`) leaves the file out.
+  if (names && namedWordIn(t.file, names)) return undefined;
   return { file: t.file, days: (Array.isArray(t.days) ? (t.days as (ShareDay | null)[]) : []).filter(isShareDay).slice(-7) };
 }
 
@@ -333,8 +352,11 @@ function testFileEvidence(test: ReturnType<typeof safeTestFile>): string {
 
 const list = (items: string[]) => items.map((i) => `- ${i}`).join("\n");
 
+/** A model's text as plain text: no markup, no mention, no issue reference and no hidden comment comes of it. */
+export const plain = (t: string) => t.replace(/[\r\n]+/g, " ").replace(/`/g, "'").replace(/</g, "&lt;").replace(/@(?=\w)/g, "@​").replace(/#(?=\d)/g, "#​").replace(/[[\]]/g, "\\$&");
+
 /** A fence longer than any run of backticks in the text. */
-function fenced(lines: string[]): string {
+export function fenced(lines: string[]): string {
   const safe = lines.map((l) => l.replace(/`/g, "'").replace(/[\r\n]+/g, " "));
   return ["````", ...safe, "````"].join("\n");
 }
@@ -372,7 +394,7 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
   const samples = (Array.isArray(ev.memory) ? ev.memory : []).filter(isMemorySample).slice(-12);
   const memoryText = samples.length ? `Memory samples (MB):\n\n${fenced(samples.map((m) => `${m.at}  ${m.mb} MB`))}` : "";
   const slowFile = f.detector === "slow-test-file";
-  const test = slowFile ? safeTestFile(ev.testFile) : undefined;
+  const test = slowFile ? safeTestFile(ev.testFile, o.names) : undefined;
   if (test) evidence.unshift(`Test file: \`${test.file}\``);
   const rawSlow = Array.isArray(ev.slowest) ? ev.slowest.length : 0;
   const slowText = !rawSlow ? (f.detector === "test-suite-slow" ? NO_FILE_TIMES : "")
@@ -399,10 +421,20 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
     checks !== undefined ? `Seen in ${checks} check${checks === 1 ? "" : "s"}.` : "",
   ].filter(Boolean).join(" ");
 
-  const where = (flowName ? [`The detector watches flow ${flowName}${stepText ? `, ${stepText}` : ""}.`] : []).concat(t.where.map((w) => `Look at ${w}.`));
+  const watches = flowName ? [`The detector watches flow ${flowName}${stepText ? `, ${stepText}` : ""}.`] : [];
+  const lookAt = t.where.map((w) => `Look at ${w}.`);
+  const tried = triedBeforeLines(o.attempts ?? [], o.names);
+  if (o.buildable) {
+    const observed = [...(o.previous !== undefined ? [`An earlier story, #${o.previous}, was closed, and the problem occurs again.`] : []), t.happened, ...(since ? [since] : [])];
+    const text = buildableSections(o.buildable, { observed, evidence: evidenceText, scope: [...watches, ...lookAt], steps: t.reproduce, ...(tried.length ? { tried } : {}) });
+    return { title: plain(o.buildable.title), body: markRefusedLines([text, markerFor(f.fingerprint)].join("\n\n")).text };
+  }
+  const where = watches.concat(lookAt);
+  const steps = t.reproduce;
   let body = [
     "## What happened",
     o.previous !== undefined ? `**Came back after the fix.** An earlier story, #${o.previous}, was closed, and the problem occurs again.\n\n${t.happened}` : t.happened,
+    ...triedBeforeSection(tried.length ? [...tried, "The fix of the earlier story did not work. Find out why before changing the code again, and take a different line."] : []),
     "## Since when and how often",
     since || "Not recorded.",
     "## Effect on work",
@@ -412,7 +444,7 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
     "## What should happen instead",
     t.expected,
     "## How to see it again",
-    t.reproduce.map((s, i) => `${i + 1}. ${s}`).join("\n"),
+    steps.map((s, i) => `${i + 1}. ${s}`).join("\n"),
     "## Where to look in the code",
     list(where),
     "## Acceptance criteria",

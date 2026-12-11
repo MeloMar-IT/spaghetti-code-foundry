@@ -29,6 +29,7 @@ beforeEach(async () => {
     "GET /api/config": () => ({ body: structuredClone(config) }),
     "PUT /api/config": (b) => { saved.push(b); config = b; return { body: {} }; },
     "GET /api/providers": () => ({ body: status({ providers: [...Object.keys(config.providers).map((name) => provider({ name })), provider({ name: "other", models: [] })] }) }),
+    "GET /api/agent-roles": () => ({ body: { foundry: { coder: null, reviewer: null }, effective: { coder: null, reviewer: null }, defaults: { coder: { spec: "", label: "Default: the flow's own model", ready: true, state: "ready", detail: "ready" }, reviewer: { spec: "", label: "Default: Codex", ready: true, state: "ready", detail: "ready" } }, choices: [] } }),
     "POST /api/providers/test": () => ({ body: { ok: true, target: "claude:ollama:qwen3-coder", seconds: 2 } }),
   };
   g.fetch = async (url: string, init?: { method?: string; body?: string }) => {
@@ -63,19 +64,19 @@ describe("Models page states", () => {
     expect(main().all("div").some((d) => d.getAttribute("aria-busy") === "true")).toBe(true);
     gate.resolve({ body: structuredClone(config) });
     await done;
-    expect(titles()).toEqual(["Coding agents", "Providers", "Routing"]);
+    expect(titles()).toEqual(["Coding agents", "Coder and reviewer", "Providers", "Routing"]);
   });
 
   it("keeps Routing usable when the providers cannot be checked", async () => {
     routes["GET /api/providers"] = () => ({ status: 500, body: { error: "down" } });
     await show();
-    expect(titles()).toEqual(["Providers", "Routing"]);
+    expect(titles()).toEqual(["Coder and reviewer", "Providers", "Routing"]);
     expect(button("Save routing")).toBeDefined();
     expect(alerts()[0]?.textContent).toContain("could not be checked");
     routes["GET /api/providers"] = () => ({ body: status() });
     button("Retry").click();
     await vi.waitFor(() => expect(main().all("table").some((t) => t.getAttribute("aria-label") === "Providers")).toBe(true));
-    expect(titles()).toEqual(["Coding agents", "Providers", "Routing"]);
+    expect(titles()).toEqual(["Coding agents", "Coder and reviewer", "Providers", "Routing"]);
   });
 
   it("shows a page error with Retry when the config fails, and a permission box on 403", async () => {

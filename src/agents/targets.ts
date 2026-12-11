@@ -1,8 +1,43 @@
 import type { Config, ProviderConfig } from "../config.js";
 import { loadFlow } from "../flow/load.js";
-import { AGENTS, type ClaudeStep, type Flow } from "../flow/schema.js";
+import { AGENTS, AGENT_ROLES, type ClaudeStep, type Flow } from "../flow/schema.js";
 
 export type Agent = (typeof AGENTS)[number];
+export type AgentRole = (typeof AGENT_ROLES)[number];
+
+/** The model specs set for the roles (`roles` in config.yaml). A role that is not set has no entry. */
+export interface RoleSpecs {
+  coder?: string;
+  reviewer?: string;
+}
+
+/** The agent of a role that is not set; a role without one follows the flow. */
+export const DEFAULT_ROLE_AGENTS: Readonly<Partial<Record<AgentRole, Agent>>> = { reviewer: "codex" };
+
+/** The roles that apply to a repository: its own entry, then the Foundry setting, one role at a time. */
+export function roleSpecs(config: Pick<Config, "roles">, githubRepo?: string): RoleSpecs {
+  const roles = config.roles;
+  const key = githubRepo?.trim().toLowerCase();
+  const own = key && roles?.repositories && Object.hasOwn(roles.repositories, key) ? roles.repositories[key] : undefined;
+  const out: RoleSpecs = {};
+  for (const role of AGENT_ROLES) {
+    const spec = own?.[role] ?? roles?.[role];
+    if (spec) out[role] = spec;
+  }
+  return out;
+}
+
+/** The roles a stored run started with. A run of an older version has none set. */
+export function runRoles(summary: { roles?: RoleSpecs }): RoleSpecs {
+  return summary.roles ?? {};
+}
+
+/** "Claude" or "Codex" from the target label of a step record ("codex:openai:gpt-5"). */
+export function agentName(label: string): "Claude" | "Codex" | undefined {
+  const agent = label.split(":")[0];
+  if (agent === "claude") return "Claude";
+  return agent === "codex" ? "Codex" : undefined;
+}
 
 export const BUILTIN_PROVIDERS: Record<string, ProviderConfig> = {
   anthropic: { kind: "anthropic" },
@@ -100,12 +135,12 @@ export function routeModel(config: Config, flowName: string, stepId: string, vis
 }
 
 /** The router's model for this step. A rule with `agent` looks at the step's own target (once, and only when needed). */
-export function stepRoute(step: ClaudeStep, flow: Flow, config: Config, visit: number): string | undefined {
+export function stepRoute(step: ClaudeStep, flow: Flow, config: Config, visit: number, roles?: RoleSpecs): string | undefined {
   let own: Agent | undefined | null = null;
   const agentOf = () => {
     if (own === null) {
       try {
-        own = ownTarget(step, flow, config).agent;
+        own = ownTarget(step, flow, config, roles).agent;
       } catch {
         own = undefined; // the step's own error is reported when it runs
       }
@@ -116,18 +151,28 @@ export function stepRoute(step: ClaudeStep, flow: Flow, config: Config, visit: n
 }
 
 /**
- * Which agent/provider/model runs this step. A matching router rule wins (it is your global
- * policy, and blocks hard-code models); otherwise the step's own target.
+ * Which agent/provider/model runs this step, first that applies: a matching router rule (your global policy, and blocks
+ * hard-code models), the step's own `model`/`agent`/`provider`, a flow that names an agent or provider, the step's role
+ * (`agent_role`, see `roles` in config.yaml), then the flow's `defaults.model` and `default_model`.
+ * `roles` are the ones a run started with; without them the current setting is read.
  */
-export function resolveTarget(step: ClaudeStep, flow: Flow, config: Config, visit: number): Target {
-  const routed = stepRoute(step, flow, config, visit);
+export function resolveTarget(step: ClaudeStep, flow: Flow, config: Config, visit: number, roles?: RoleSpecs): Target {
+  const routed = stepRoute(step, flow, config, visit, roles);
   if (routed) return toTarget(specOf(routed, config), config);
-  return ownTarget(step, flow, config);
+  return ownTarget(step, flow, config, roles);
 }
 
 /** The target of a step without the router: step.model → flow defaults.model → config.default_model, with explicit agent/provider fields (step, then flow) on top. */
-export function ownTarget(step: ClaudeStep, flow: Flow, config: Config): Target {
+export function ownTarget(step: ClaudeStep, flow: Flow, config: Config, roles: RoleSpecs = roleSpecs(config)): Target {
   const d = flow.defaults;
+  const role = step.agent_role ?? d.agent_role;
+  if (role && !step.model && !step.agent && !d.agent && !d.provider && !specOf(d.model, config).agent) {
+    const spec = roles[role];
+    if (spec && !step.provider) return toTarget(specOf(spec, config), config);
+    // not set: as a step that names the default agent, so a `default_model` of that agent keeps counting
+    const agent = DEFAULT_ROLE_AGENTS[role];
+    if (agent) return ownTarget({ ...step, agent }, flow, config, roles);
+  }
   if (step.model) {
     const spec = specOf(step.model, config);
     return toTarget(spec, config, { agent: step.agent ?? (spec.agent ? undefined : d.agent), provider: step.provider });
@@ -198,17 +243,19 @@ const SUB_FLOW_DEPTH = 5;
  * Does a step of this flow, or of a sub-flow, run Claude on an anthropic provider? A step whose target or sub-flow
  * cannot be worked out does not count: it reports its own error when it runs.
  */
-export function needsClaudeSignIn(flow: Flow, config: Config, repo: string, load: typeof loadFlow = loadFlow, seen: ReadonlySet<string> = new Set(), depth = 0): boolean {
+export function needsClaudeSignIn(flow: Flow, config: Config, repo: string, load: typeof loadFlow = loadFlow, seen: ReadonlySet<string> = new Set(), depth = 0, roles?: RoleSpecs): boolean {
   return flow.steps.some((step) => {
     try {
       if (step.type === "claude") {
-        const t = resolveTarget(step, flow, config, 1);
+        // an advisory review may be skipped when its agent is signed out: it must not hold the whole job for a sign-in
+        if (step.skip_if_signed_out) return false;
+        const t = resolveTarget(step, flow, config, 1, roles);
         return t.agent === "claude" && t.provider.kind === "anthropic";
       }
       if (step.type !== "flow" || depth >= SUB_FLOW_DEPTH) return false;
       const child = load(step.flow, repo);
       if (seen.has(child.path)) return false;
-      return needsClaudeSignIn(child.flow, config, repo, load, new Set([...seen, child.path]), depth + 1);
+      return needsClaudeSignIn(child.flow, config, repo, load, new Set([...seen, child.path]), depth + 1, roles);
     } catch {
       return false;
     }

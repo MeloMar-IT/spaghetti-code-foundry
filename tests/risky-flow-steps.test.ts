@@ -38,7 +38,8 @@ describe("the risky-area steps in the story flows", () => {
   it.each(FLOWS)("%s: the control fields of the steps", (name) => {
     const check = stepOf(name, "risky_check") as ShellStep;
     expect(check.timeout_sec).toBeGreaterThan(7200);
-    expect(check.on_failure).toBeUndefined();
+    // no verdict ends the run, and says so: no retry repeats the check (#1380)
+    expect(check.on_failure).toBe("fail");
     expect(check.on_success).toBe("docs");
     // 3 passes for the story's own rounds, 3 more for rechecks after the code changed again (#1130)
     expect(check.max_visits).toBe(6);
@@ -47,7 +48,9 @@ describe("the risky-area steps in the story flows", () => {
     expect(round).toMatchObject({ max_visits: 2, jump_only: true, on_success: "address_reliability" });
     expect(round.routes?.map((r) => r.goto)).toEqual(["fix_chain"]);
     const review = stepOf(name, "reliability_review") as ClaudeStep;
-    expect(review).toMatchObject({ agent: "codex", permission_mode: "dontAsk", allowed_tools: ["Read", "Glob", "Grep"], on_success: "risky_round" });
+    expect(review).toMatchObject({ agent_role: "reviewer", permission_mode: "dontAsk", allowed_tools: ["Read", "Glob", "Grep"], on_success: "risky_round" });
+    // the reviewer role gives Codex unless roles.reviewer says otherwise (#1388): no fixed agent on the step
+    expect(review.agent).toBeUndefined();
     expect(review.on_failure).toBeUndefined();
     expect(review.skill_role).toBeUndefined();
     expect(review.routes?.map((r) => r.goto)).toEqual(["risky_round", "risky_approve"]);

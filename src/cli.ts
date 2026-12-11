@@ -4,7 +4,9 @@ import { basename, extname, join, resolve } from "node:path";
 import { execFile } from "node:child_process";
 import { parseArgs } from "node:util";
 import { mirrorEnvPrefixes } from "./engine/template.js";
-import { resumeRun, runFlow, type RunSummary } from "./engine/runner.js";
+import { effectiveVars, resumeRun, runFlow, type RunSummary } from "./engine/runner.js";
+import { previewFlowVars, watchPreviewText } from "./repos/watcher-preview.js";
+import { loadSettingsRules } from "./repos/settings-rules.js";
 import { loadRun } from "./engine/state.js";
 import { getRepo, listAllRepos } from "./auth/repos.js";
 import { getUser } from "./auth/users.js";
@@ -16,6 +18,7 @@ import { checkFlow } from "./flow/check.js";
 import { pinBuiltinSkillsAtStart } from "./skills/registry.js";
 import { factoryHome, listFlows, loadFlow, parseFlow, resolveFlowPath } from "./flow/load.js";
 import { startServer, type ApiContext } from "./server/server.js";
+import { RESET_DRAIN_MS, closeResets } from "./server/forgot-password.js";
 import { warmUpFromEnv } from "./server/warm-up.js";
 import { startProgress } from "./start-progress.js";
 import { previewsOf } from "./server/api-preview.js";
@@ -23,6 +26,9 @@ import { withServicesStopped } from "./services/supervisor.js";
 import { confirmHeldStart, recordSafeRestart, settingsRestartFor, START_HELD_LINE, stayAfterHandover, type SettingsRestart } from "./server/api-restart.js";
 import { otherRestartIdle, restartIdle, safeRestartFor, uncuttableRuns, watcherResumes, type SafeRestart } from "./safe-restart.js";
 import { createRestartHandover, pinLazyModules } from "./restart-handover.js";
+import { stopForContainer, stopGrace, stopsInContainer } from "./container.js";
+import { inContainer } from "./platform/setup.js";
+import { containerGatewayTrust, trustLine } from "./server/gateway.js";
 import { DrainLimit, waitingRestart } from "./drain-limit.js";
 import { SpikeLog } from "./memory-spikes.js";
 import { memoryRestartGapMs, MemoryWatch, restartOnGrowth } from "./memory-watch.js";
@@ -114,6 +120,7 @@ Usage:
   scf ui [--port 4777] [--no-open] [--dev]       Web UI + queue + watchers from config.yaml
   scf serve [--port 4777] [--dev]                Same without opening a browser (for services)
                                                  --dev also serves the component gallery at /gallery/
+  scf live [--port 4777]                         Exit 0 when the server on this computer answers (container health check)
   scf user create [--admin] [--name n] [--email e]
                                                  Create an account (the first one: --admin)
   scf user list                                  List accounts
@@ -124,7 +131,7 @@ Usage:
   scf user delete <e-mail>                       Delete an account and wipe its stored credentials
   scf credential rotate-key | check              Re-encrypt stored credentials; check the secret store
   scf auth set-token | status | clear-token      Keep the Claude token in the secret store (set-token takes no option)
-  scf monitor off|on|status                      Stop or allow the monitor's bug stories; print the state
+  scf monitor off|on|status|steps|changes [days]  Stop or allow the monitor's bug stories; print the state; step measures; setting outcomes
   scf incidents list [--json]                    List the incidents the Foundry recorded by itself
   scf metrics preview [--day YYYY-MM-DD]         Print the numbers-only shared metrics report of a day (default yesterday); nothing is sent
   scf metrics send [--day YYYY-MM-DD]            Send the shared metrics report of one ended day (default yesterday) to the receiver now
@@ -172,6 +179,8 @@ Usage:
                                                  --source pr-feedback: review comments on factory PRs
                                                  --source ci-failures: CI red on the default branch (name a flow)
                                                  --source schedule --every 7d --task "…": chore → PR
+                                                 [--preview]: only print the settings against the flow's
+                                                 defaults and every problem; starts and saves nothing
 
 Run options:
   -t, --task <text>        Task description (or --task-file <path>); optional for ticket flows
@@ -264,6 +273,11 @@ async function main(argv: string[]): Promise<number> {
     const { deliveryCommand } = await import("./delivery/cli.js");
     return deliveryCommand(argv.slice(1), { out: (s) => void process.stdout.write(s), err: (s) => void process.stderr.write(s) });
   }
+  // A container's health check: reads and moves nothing in the data folder.
+  if (argv[0] === "live") {
+    const { liveCommand } = await import("./container.js");
+    return liveCommand(argv.slice(1), { out: (s) => void process.stdout.write(s), err: (s) => void process.stderr.write(s) });
+  }
   // Commands that talk to a running Foundry (scf login, scf runs list, …) take their own options; the rest work on files.
   {
     const { remoteCommand } = await import("./remote/cli.js");
@@ -317,6 +331,7 @@ async function main(argv: string[]): Promise<number> {
       label: { type: "string" },
       max: { type: "string" },
       once: { type: "boolean" },
+      preview: { type: "boolean" },
       from: { type: "string" },
       note: { type: "string" },
       "no-open": { type: "boolean" },
@@ -376,7 +391,8 @@ async function main(argv: string[]): Promise<number> {
   // `scf data inventory` only reads: factoryHome() already names the explicit, new or legacy folder without moving it.
   // `scf data import` writes a folder next to the data folder and switches to it itself (a move first would make an empty install hold data).
   // `scf data export` only reads too; the selection file it may save goes through claimHomeWrite, and --out is written outside the data folder.
-  if (cmd !== "components" && cmd !== "promote" && cmd !== "delivery" && (cmd !== "doctor" || arg === "keychain") && !(cmd === "data" && (arg === "inventory" || arg === "export" || arg === "import")) && !(cmd === "skills" && (arg === "review" || arg === "sources" || arg === "profiles" || arg === "selections" || arg === "scan" || arg === "assess" || arg === "compare" || arg === "overlap" || arg === "evaluate" || arg === "promote" || arg === "score" || arg === "effect" || arg === "gate" || arg === "release" || arg === "releases" || arg === "connectors"))) {
+  // `scf watch --preview` only reads: it saves nothing and starts nothing.
+  if (!(cmd === "watch" && values.preview) && cmd !== "components" && cmd !== "promote" && cmd !== "delivery" &&(cmd !== "doctor" || arg === "keychain") && !(cmd === "data" && (arg === "inventory" || arg === "export" || arg === "import")) && !(cmd === "skills" && (arg === "review" || arg === "sources" || arg === "profiles" || arg === "selections" || arg === "scan" || arg === "assess" || arg === "compare" || arg === "overlap" || arg === "evaluate" || arg === "promote" || arg === "score" || arg === "effect" || arg === "gate" || arg === "release" || arg === "releases" || arg === "connectors"))) {
     if (warmUp) {
       // moving or repairing the data folder writes, and the paths are loaded already: only a normal start does it
       const pending = dataHomePending();
@@ -563,7 +579,15 @@ async function main(argv: string[]): Promise<number> {
       const vars = parseVars(values.var);
       const { github_repo, ...rest } = vars;
       if (!github_repo || github_repo === "owner/repo") throw new Error("set the GitHub repo: --var github_repo=owner/repo");
-      const checked = validateWatcherSettings({
+      // the preview gives the verdict the save would give, so it applies the rules between settings too (the flow's variables first)
+      const rules = values.preview ? await loadSettingsRules((w) => {
+        try {
+          return effectiveVars(loadFlow(w.flow, repo).flow, repo);
+        } catch {
+          return undefined;
+        }
+      }) : undefined;
+      const settings = {
         id: "cli",
         source: values.source ?? "issues",
         flow: arg ?? DEFAULT_FLOWS[(values.source ?? "issues") as keyof typeof DEFAULT_FLOWS] ?? (() => { throw new Error(`--source ${values.source}: name the flow to run (there is no default for it)`); })(),
@@ -574,7 +598,9 @@ async function main(argv: string[]): Promise<number> {
         max_per_tick: values.max === undefined ? 1 : /^\d+$/.test(values.max) ? Number(values.max) : values.max,
         vars: rest,
         task: values.task,
-      }, "file", {
+      };
+      const checked = validateWatcherSettings(settings, "file", {
+        rules,
         describe: (w) => {
           try {
             return loadFlow(w.flow, repo).flow.var_info;
@@ -583,6 +609,12 @@ async function main(argv: string[]): Promise<number> {
           }
         },
       });
+      if (values.preview) {
+        const flow = previewFlowVars(() => effectiveVars(loadFlow(settings.flow, repo).flow, repo));
+        const problems = [...(checked.ok ? [] : checked.problems), ...(flow.problem ? [flow.problem] : [])];
+        process.stdout.write(watchPreviewText(settings, flow.vars, problems));
+        return problems.length ? 1 : 0;
+      }
       if (!checked.ok) throw new Error(`invalid watcher settings:\n${checked.problems.map((p) => `  ${problemText(p)}`).join("\n")}`);
       const cfg = checked.watcher;
       const log = (m: string) => process.stdout.write(m + "\n");
@@ -703,8 +735,17 @@ async function main(argv: string[]): Promise<number> {
       for (const problem of suEnv.problems) log(`self-update: ${problem}`);
       const suSummary = envSummary(suEnv);
       if (suSummary) log(`self-update: ${suSummary}`);
+      const container = inContainer();
+      const grace = stopGrace();
+      if (container) {
+        log(`container: SCF_CONTAINER=1 — self-update is off; SIGTERM stops the runs cleanly (grace ${grace.ms / 1000} s)`);
+        if (grace.problem) log(`container: ${grace.problem}`);
+      }
+      const trust = trustLine(container, containerGatewayTrust());
+      if (trust) log(trust);
       const updater = new SelfUpdater({
         ...updaterEnvOptions(suEnv, () => ctx.config().self_update.repo),
+        ...(container ? { offBecause: "container" as const } : {}),
         config: () => ctx.config().self_update,
         idle: queueIdle,
         drain,
@@ -741,7 +782,23 @@ async function main(argv: string[]): Promise<number> {
       }, ctx.services);
       // a step of the updater runs in its own process group: it must not outlive the server
       // (the groups of shell steps are killed by the exit hook in steps/process.ts)
-      for (const [sig, code] of [["SIGTERM", 143], ["SIGINT", 130]] as const) process.on(sig, () => { updater.stop(); void Promise.all([previewsOf(ctx).stopAll(), ctx.services?.stop()]).finally(() => exitAfterTelemetry(code)); });
+      // accepted password-reset mails get RESET_DRAIN_MS before the exit; a send still running then is cut off (the user asks again)
+      const quickStop = (code: number) => { updater.stop(); void Promise.all([previewsOf(ctx).stopAll(), ctx.services?.stop(), closeResets(ctx, RESET_DRAIN_MS)]).finally(() => exitAfterTelemetry(code)); };
+      for (const [sig, code] of [["SIGTERM", 143], ["SIGINT", 130]] as const) process.on(sig, () => {
+        if (!stopsInContainer(sig, container)) return quickStop(code);
+        if (ctx.stopping) return; // a second SIGTERM: the stop is on its way
+        // from here on nothing starts and no other restart exits
+        ctx.stopping = true;
+        ctx.safeRestart?.stop();
+        ctx.settingsRestart?.stop();
+        ctx.watchers.stopAll();
+        void stopForContainer({
+          scheduler: ctx.scheduler,
+          graceMs: grace.ms,
+          watcherResumes: (source) => ctx.opts.watchers !== false && watcherResumes(source, ctx.config().watchers),
+          log: ctx.opts.log ?? log,
+        }).finally(() => quickStop(code));
+      });
       // a restart for a new version: the supervisor starts it next to this server first (#1112)
       const handover = createRestartHandover({
         port,
@@ -760,11 +817,14 @@ async function main(argv: string[]): Promise<number> {
           if (updates) updater.reopen();
         },
         beforeExit: () => beforeExit(),
+        // a container that is being stopped ends with its own exit, not with one that asks for a new start
+        exit: (code) => { if (!ctx.stopping) process.exit(code); },
         log: ctx.opts.log ?? log,
       });
       // other restarts wait while the updater installs (not while it builds and tests), and while a health restart waits:
       // that one may wait for build and tests, or hand over to the updater. The updater's own idle is queueIdle alone.
-      const idle = otherRestartIdle(queueIdle, () => updater.busy() || handover.held(), () =>!!ctx.safeRestart?.waiting());
+      const restartsIdle = otherRestartIdle(queueIdle, () => updater.busy() || handover.held(), () =>!!ctx.safeRestart?.waiting());
+      const idle = () => !ctx.stopping && restartsIdle();
       restartOnNewBuild({
         distDir: dirname(fileURLToPath(import.meta.url)),
         idle,
@@ -785,7 +845,7 @@ async function main(argv: string[]): Promise<number> {
       const settingsRestart: SettingsRestart = settingsRestartFor(ctx, { idle, broken: () => handover.broken(), beforeExit: () => { settingsRestart.stop(); beforeExit(); }, log });
       ctx.settingsRestart = settingsRestart;
       // waits only for push, merge and release steps and for the updater (this restart also installs a tested update); the health checks ask for it
-      const safeRestart: SafeRestart = safeRestartFor(ctx, { busy: () => updater.busy(), blocked: () => handover.held(), refused: () => handover.broken(), handOff: () => updater.waitsToInstall(), hold: () => updater.holdsRestart(), onRequest: (r) => updater.restartDue(r), beforeExit: () => { safeRestart.stop(); settingsRestart.stop(); beforeExit(); }, log });
+      const safeRestart: SafeRestart = safeRestartFor(ctx, { busy: () => updater.busy(), blocked: () => handover.held(), refused: () => handover.broken() || !!ctx.stopping, handOff: () => updater.waitsToInstall(), hold: () => updater.holdsRestart(), onRequest: (r) => updater.restartDue(r), beforeExit: () => { safeRestart.stop(); settingsRestart.stop(); beforeExit(); }, log });
       ctx.safeRestart = safeRestart;
       // a restart that waits too long for the runs switches to the safe restart (#963)
       new DrainLimit({ restart: () => ctx.restart, limitMinutes: () => ctx.config().restarts.drain_limit_minutes, safeRestart, log }).start();
@@ -955,7 +1015,9 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case "monitor": {
-      const { monitorCommand } = await import("./monitor/cli.js");
+      const { monitorCommand, monitorStepsCommand, monitorChangesCommand } = await import("./monitor/cli.js");
+      if (positionals[1] === "changes") return monitorChangesCommand(positionals.slice(2), (line) => void process.stdout.write(line + "\n"));
+      if (positionals[1] === "steps") return monitorStepsCommand(positionals.slice(2), (line) => void process.stdout.write(line + "\n"));
       return monitorCommand(positionals.slice(1), (line) => void process.stdout.write(line + "\n"));
     }
 

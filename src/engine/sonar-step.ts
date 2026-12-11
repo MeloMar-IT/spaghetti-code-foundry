@@ -8,20 +8,32 @@ import { ensureSonarProject, sonarOn, type SonarProjectView } from "../sonar-pro
 import { isShippedFlow } from "./guards.js";
 
 /**
- * The SonarQube grant of the daily release (#1224). The token of the Foundry-wide SonarQube account goes to exactly one step:
- * `sonar_scan`, at the top level of the unchanged built-in `release-daily`. The whole flow is compared with the shipped one, so a
+ * The SonarQube grant of the daily release (#1224). The token of the Foundry-wide SonarQube account goes to two steps only:
+ * `sonar_scan` and `sonar_fix_rescan` (#1404, the new scan of the fix loop), at the top level of the unchanged built-in
+ * `release-daily`. The whole flow is compared with the shipped one, so a
  * repository's or user's flow of the same name, or one that keeps the step text, gets nothing. The step is sandboxed and cannot
  * read the credential store, so the engine reads the token here. Never throws: a problem is `FOUNDRY_SONAR=fail` with a fixed note.
  * The names are FOUNDRY_*, because the step harness takes FACTORY_* and SCF_* out of the environment it passes on.
  */
 export const SONAR_SCAN_FLOW = "release-daily";
 export const SONAR_SCAN_STEP = "sonar_scan";
+export const SONAR_RESCAN_STEP = "sonar_fix_rescan";
+const GRANTED: ReadonlySet<string> = new Set([SONAR_SCAN_STEP, SONAR_RESCAN_STEP]);
+
+/**
+ * An override that takes every `FOUNDRY_SONAR*` name out of an agent's environment (an undefined value removes the variable),
+ * also one the server itself was started with.
+ */
+export function noSonarEnv(...envs: Record<string, string | undefined>[]): Record<string, undefined> {
+  const names = envs.flatMap((e) => Object.keys(e)).filter((n) => n.startsWith("FOUNDRY_SONAR"));
+  return Object.fromEntries(names.map((n) => [n, undefined]));
+}
 
 export interface SonarStepDeps {
   isShipped?: (flow: Flow) => boolean;
   record?: (githubRepo: string, owner: string | undefined) => RepoRecord | undefined;
   ensure?: (rec: RepoRecord, config: Pick<Config, "sonar">) => Promise<SonarProjectView>;
-  token?: () => string | undefined;
+  token?: () => string | undefined | Promise<string | undefined>;
 }
 
 const NAMES = ["FOUNDRY_SONAR", "FOUNDRY_SONAR_NOTE", "FOUNDRY_SONAR_URL", "FOUNDRY_SONAR_PROJECT", "FOUNDRY_SONAR_SCANNER", "FOUNDRY_SONAR_IMAGE", "FOUNDRY_SONAR_TOKEN"] as const;
@@ -48,7 +60,7 @@ function recordOf(githubRepo: string, owner: string | undefined): RepoRecord | u
   return id ? getRepo(id) : undefined;
 }
 
-/** The environment for this step, or undefined for any step that is not the granted one. */
+/** The environment for this step, or undefined for any step that is not a granted one. */
 export async function sonarStepEnv(
   step: Pick<Step, "id" | "type">,
   depth: number,
@@ -59,7 +71,7 @@ export async function sonarStepEnv(
   deps: SonarStepDeps = {},
 ): Promise<Given | undefined> {
   try {
-    if (step.type !== "shell" || step.id !== SONAR_SCAN_STEP || depth !== 0 || flow?.name !== SONAR_SCAN_FLOW) return undefined;
+    if (step.type !== "shell" || !GRANTED.has(step.id) || depth !== 0 || flow?.name !== SONAR_SCAN_FLOW) return undefined;
     if (!(deps.isShipped ?? isShippedFlow)(flow)) return undefined;
   } catch {
     return undefined;
@@ -74,7 +86,7 @@ export async function sonarStepEnv(
     const view = await (deps.ensure ?? ((r, c) => ensureSonarProject(r, c, { ...(log ? { log } : {}) })))(rec, config);
     if (view.state === "failed") return give("fail", view.message);
     if (view.state !== "created") return give("fail", "the SonarQube project could not be made");
-    const token = (deps.token ?? (() => sonarTokenForScan(log)))();
+    const token = await (deps.token ?? (() => sonarTokenForScan(log)))();
     if (token === undefined) return give("fail", "no SonarQube token is stored");
     return give("on", "", {
       FOUNDRY_SONAR_URL: url,

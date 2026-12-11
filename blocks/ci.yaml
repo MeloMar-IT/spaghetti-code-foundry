@@ -37,6 +37,7 @@ steps:
 
   - id: push_ci_fix
     type: shell
+    on_failure: fail
     repo_access: true
     jump_only: true
     run: |

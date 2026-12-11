@@ -38,6 +38,12 @@ const watcher = (over: object = {}) => ({
   id: "w", repoId: "", source: "issues", enabled: true, github_repo: "o/a", flow: "issue-gitflow", label: "go", every: "5m", max_per_tick: 1, state: { name: "running" }, ...over,
 });
 
+const ready = { ready: true, state: "ready", detail: "ready" };
+const rolesAnswer = {
+  repository: "o/a", own: { coder: null, reviewer: null }, foundry: { coder: null, reviewer: null }, effective: { coder: null, reviewer: null },
+  defaults: { coder: { spec: "", label: "Foundry setting: the flow's own model", ...ready }, reviewer: { spec: "", label: "Foundry setting: Codex", ...ready } },
+  choices: [{ spec: "sonnet", label: "Claude Sonnet", agent: "claude", ...ready }],
+};
 const reply = (body: unknown, status = 200) => ({ ok: status < 400, status, statusText: "x", json: async () => body });
 const rowOf = (url: string) => all.find((r) => url.includes(`/${r.id}`));
 
@@ -60,6 +66,7 @@ beforeEach(() => {
       if (url === "/api/repos/methods") return reply({ methods: ["github-token", "ssh-deploy-key", "none"], githubApp: { available: false } });
       if (url.startsWith("/api/runs")) return reply([]);
       if (url.endsWith("/preview")) return reply({ state: "stopped" });
+      if (url.endsWith("/agent-roles")) return reply(rolesAnswer);
       if (url === "/api/watchers") return watchers === "fail" ? reply({ error: "x" }, 500) : reply(watchers);
       if (url === "/api/flows") return reply([{ name: "issue-gitflow" }]);
       if (url === "/api/repos") return reply(all.filter((r) => r.owner === ME).map(({ settings: _s, ready: _r, account: _a, ...pub }) => pub));
@@ -70,6 +77,11 @@ beforeEach(() => {
       return reply({});
     }
     const body = init.body ? JSON.parse(init.body) : undefined;
+    // The preview of a watcher change is answered as fine and confirmed at once.
+    if (url.includes("/watchers") && url.endsWith("/preview")) {
+      setTimeout(() => button(root(), "Confirm and save")?.click(), 0);
+      return reply({ ok: true, action: "change", after: {}, diff: [], problems: [], shown: "a".repeat(64) });
+    }
     sent.push({ method: init.method, url, body });
     if (init.method === "POST" && url.endsWith("/publish-remote")) {
       if (body.dryRun) {
@@ -147,7 +159,7 @@ const show = async (r: any, opts: object = {}) => {
 describe("the admin view", () => {
   it("draws the sections in order, with Transfer inside the danger section", async () => {
     await show(rec());
-    expect(ids()).toEqual(["overview", "connection", "outcomes", "preview", "safe-points", "github-ci", "branches", "run-settings", "release-recipe", "release-tag", "watchers", "danger"]);
+    expect(ids()).toEqual(["overview", "connection", "outcomes", "preview", "safe-points", "github-ci", "branches", "run-settings", "agent-roles", "release-recipe", "release-tag", "watchers", "danger"]);
     expect(button(section("danger"), "Transfer")).toBeDefined();
     expect(button(section("danger"), "Remove")).toBeDefined();
     expect(section("branches").textContent).toContain("develop");
@@ -155,6 +167,15 @@ describe("the admin view", () => {
     expect(section("run-settings").textContent).toContain("npm test");
     expect(section("run-settings").textContent).toContain("(default)");
     expect(section("release-recipe").textContent).toContain("name: x");
+  });
+
+  it("Coder and reviewer loads its own data in the repository view and shows the lists", async () => {
+    const r = rec();
+    await show(r);
+    await settle();
+    expect(gets).toContain(`/api/admin/repos/${r.id}/agent-roles`);
+    const lists = walk(section("agent-roles")).filter((e) => e.tag === "select").map((e) => e.attrs.name);
+    expect(lists).toEqual(["coder", "reviewer"]);
   });
 
   it("Release recipe says when none is stored, and Edit sends the whole settings with the new recipe", async () => {

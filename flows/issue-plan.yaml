@@ -4,15 +4,15 @@
 # (a watcher on the plan label runs this; when it succeeds the watcher swaps the labels)
 # 
 # pull ticket → clone → plan (Opus 5.5, xhigh effort, read-only)
-#   ─┬─ READY → Codex checks the plan against the code ─┬─ approved → post plan → done
-#    │                                                  └─ issues → Opus revises (fresh, targeted) → post plan → done
-#    │     (if the revision fails or the budget runs out, the draft is posted with Codex's notes)
+#   ─┬─ READY → the reviewer checks the plan (Codex unless roles.reviewer says otherwise) ─┬─ approved → post plan → done
+#    │                                                                                     └─ issues → Opus revises (fresh, targeted) → post plan → done
+#    │     (if the revision fails or the budget runs out, the draft is posted with the reviewer's notes)
 #    ├─ WAITS_FOR #N → recorded in Depends on → stop (continues when #N is done; an invalid wait is asked)
 #    └─ NEEDS_INFO / NOT_CODE / TOO_BIG → post why → stop (resumes and re-plans when you reply)
 #      (technical questions with a recommendation: the Foundry decides them, posts them and plans again)
 # ────────────────────────────────────────────────────────────────────────
 name: issue-plan
-description: Plan an issue with Opus (xhigh effort), have Codex check it against the code, revise, post; send back unclear/non-code/too-big issues
+description: Plan an issue with Opus (xhigh effort), have the reviewer (Codex by default) check it against the code, revise, post; send back unclear/non-code/too-big issues
 workspace: empty
 defaults:
   timeout_sec: 2400
@@ -44,6 +44,7 @@ var_info:
 steps:
   - id: pull_ticket
     type: shell
+    on_failure: fail
     repo_access: true
     description: Read the GitHub issue as plain text
     run: |
@@ -185,7 +186,8 @@ steps:
   - id: plan_review
     type: claude
     skill_role: reviewer
-    agent: codex
+    agent_role: reviewer
+    skip_if_signed_out: true
     effort: high
     jump_only: true
     permission_mode: dontAsk
@@ -193,7 +195,7 @@ steps:
       - Read
       - Glob
       - Grep
-    description: A second model checks the plan against the real code (skipped if Codex is unavailable)
+    description: A second model checks the plan against the real code (skipped with a note if the reviewer cannot run)
     prompt: |-
       Review this implementation plan for the GitHub issue below, against the actual code in this
       repository. Do not change files. Check:
@@ -326,6 +328,8 @@ steps:
     run: |-
       fresh() { [ "${1:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ]; }
       fresh "$FACTORY_RAN_PLAN_REVIEW" || FACTORY_OUT_PLAN_REVIEW=""
+      # A review that failed or said nothing was no review: the posted plan says so, and its text counts for nothing.
+      unchecked=""; if fresh "$FACTORY_RAN_PLAN_REVIEW" && { [ -n "$FACTORY_FAILED_PLAN_REVIEW" ] || [ -z "$FACTORY_OUT_PLAN_REVIEW" ]; }; then unchecked=1; FACTORY_OUT_PLAN_REVIEW=""; fi
       fresh "$FACTORY_RAN_REVISE_GATE" || FACTORY_OUT_REVISE_GATE=""
       fresh "$FACTORY_RAN_REVISE_PLAN" || FACTORY_OUT_REVISE_PLAN=""
       fresh "$FACTORY_RAN_FORCE_SPLIT" || FACTORY_OUT_FORCE_SPLIT=""
@@ -338,6 +342,7 @@ steps:
         goto: send_back
     on_success: stop
   - id: send_back
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -350,6 +355,8 @@ steps:
     run: |-
       fresh() { [ "${1:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ]; }
       fresh "$FACTORY_RAN_PLAN_REVIEW" || FACTORY_OUT_PLAN_REVIEW=""
+      # A review that failed or said nothing was no review: the posted plan says so, and its text counts for nothing.
+      unchecked=""; if fresh "$FACTORY_RAN_PLAN_REVIEW" && { [ -n "$FACTORY_FAILED_PLAN_REVIEW" ] || [ -z "$FACTORY_OUT_PLAN_REVIEW" ]; }; then unchecked=1; FACTORY_OUT_PLAN_REVIEW=""; fi
       fresh "$FACTORY_RAN_REVISE_GATE" || FACTORY_OUT_REVISE_GATE=""
       fresh "$FACTORY_RAN_REVISE_PLAN" || FACTORY_OUT_REVISE_PLAN=""
       fresh "$FACTORY_RAN_FORCE_SPLIT" || FACTORY_OUT_FORCE_SPLIT=""
@@ -391,12 +398,15 @@ steps:
       printf '%s\n' "$body"
     on_success: stop
   - id: post_plan
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
     run: |-
       fresh() { [ "${1:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ]; }
       fresh "$FACTORY_RAN_PLAN_REVIEW" || FACTORY_OUT_PLAN_REVIEW=""
+      # A review that failed or said nothing was no review: the posted plan says so, and its text counts for nothing.
+      unchecked=""; if fresh "$FACTORY_RAN_PLAN_REVIEW" && { [ -n "$FACTORY_FAILED_PLAN_REVIEW" ] || [ -z "$FACTORY_OUT_PLAN_REVIEW" ]; }; then unchecked=1; FACTORY_OUT_PLAN_REVIEW=""; fi
       fresh "$FACTORY_RAN_REVISE_GATE" || FACTORY_OUT_REVISE_GATE=""
       fresh "$FACTORY_RAN_REVISE_PLAN" || FACTORY_OUT_REVISE_PLAN=""
       fresh "$FACTORY_RAN_FORCE_SPLIT" || FACTORY_OUT_FORCE_SPLIT=""
@@ -414,14 +424,16 @@ steps:
       fi
       skills=$(printf '%s\n' "$req" | sed '$d'); skill_line=$(printf '%s\n' "$req" | tail -1)
       out=$(printf '%s\n' "$out" | sed '/^SKILL_REQUEST:/d')
-      reviewed=""; [ -n "$FACTORY_OUT_PLAN_REVIEW" ] && reviewed=" (checked against the code by Codex)"
-      [ -n "$notes" ] && reviewed=" (draft — the revision did not finish; Codex's review notes are below)"
-      printf '%s\n' "$FACTORY_OUT_REVISE_GATE" | grep -q "^SKIPPED" && reviewed=" (checked against the code by Codex — low risk, so the coder works in Codex's notes below)"
+      rn="${FACTORY_AGENT_OF_PLAN_REVIEW:-the reviewer}"
+      reviewed=""; [ -n "$FACTORY_OUT_PLAN_REVIEW" ] && reviewed=" (checked against the code by $rn)"
+      [ -n "$notes" ] && reviewed=" (draft — the revision did not finish; $rn's review notes are below)"
+      printf '%s\n' "$FACTORY_OUT_REVISE_GATE" | grep -q "^SKIPPED" && reviewed=" (checked against the code by $rn — low risk, so the coder works in $rn's notes below)"
+      [ -n "$unchecked" ] && reviewed=" (not checked against the code: the reviewer could not run)"
       body=$( { echo "$FACTORY_FIRST_START_CODING"; echo
         echo "🤖 **Spaghetti Code Foundry plan**$reviewed"; echo
         printf '%s\n' "$out" | sed '/^PLAN_STATUS:/d'
         echo; printf '%s\n' "$skills"
-        if [ -n "$notes" ]; then echo; echo "## Codex review notes (not yet worked in)"; echo
+        if [ -n "$notes" ]; then echo; echo "## $rn review notes (not yet worked in)"; echo
           printf '%s\n' "$notes" | sed '/^VERDICT:/d; /^SKILL_REQUEST:/d'; fi
         echo; echo "_Add the \`$FACTORY_VAR_CODE_LABEL\` label to start coding. To change the plan, comment what to change,"
         echo "remove the planned label and add \`$FACTORY_VAR_READY_LABEL\` again._"

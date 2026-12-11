@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ciStory, ciView, cleanTail, countedRuns, firstFailure, mainReds, readCi, watchCi, workflowStates, writeCi, type CiCheck } from "../src/ci-watch.js";
+import { ciReds, ciStory, ciView, cleanTail, countedRuns, firstFailure, mainReds, readCi, watchCi, workflowStates, writeCi, type CiCheck } from "../src/ci-watch.js";
 import type { Comment, RestIssue } from "../src/github.js";
 import { repairsSince, resetRepairMemory } from "../src/monitor/repair-log.js";
 
@@ -231,6 +231,19 @@ describe("the check", () => {
     await check();
     expect(count("comment")).toBe(0);
     expect(entry()).toBeUndefined();
+  });
+
+  it("says so when a person closed the story while CI is still red, and clears it once the story is open again", async () => {
+    await check();
+    issues[0]!.state = "closed";
+    await check();
+    expect(count("create")).toBe(1);
+    expect(entry()!.problem).toContain("closed");
+    expect(ciReds(file())).toMatchObject([{ branch: "develop", problem: entry()!.problem }]);
+    issues[0]!.state = "open";
+    await check();
+    expect(entry()!.problem).toBeUndefined();
+    expect(ciReds(file())[0]).not.toHaveProperty("problem");
   });
 
   it("gives up a call that hangs, so a later check runs", async () => {

@@ -247,6 +247,14 @@ describe.skipIf(!basic)("a user's agent step in the OS sandbox", () => {
     }
   });
 
+  it("an advisory review without its key is skipped (on_failure), and the run goes on", async () => {
+    delete process.env.ANTHROPIC_API_KEY;
+    const review = step("review", "claude", "SAY never", "    skip_if_signed_out: true\n    on_failure: after\n");
+    const s = await go(flowOf(review, "  - { id: after, type: shell, run: 'echo went on', jump_only: true }\n"), user.id);
+    expect(s.status, s.reason).toBe("succeeded");
+    expect(s.history.map((h) => [h.id, h.ok])).toEqual([["review", false], ["after", true]]);
+  });
+
   it("a local provider needs no key", async () => {
     delete process.env.ANTHROPIC_API_KEY;
     const s = await go(flowOf(step("a", "claude", "SAY fine", "    model: ollama:m\n")), user.id);

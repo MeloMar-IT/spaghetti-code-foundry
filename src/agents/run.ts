@@ -22,10 +22,12 @@ import { attachSkillPayload, withSkillPayload, type SkillPayload } from "../skil
 import { sessionToolGrant, sessionTools, sessionToolsLine, type SessionToolGrant, type SessionTools, type ToolCheck } from "../skills/tool-policy.js";
 import { ghConfigDir, removeGhConfigDir } from "../engine/repo-access.js";
 import { lockRoot } from "../engine/running.js";
+import { noSonarEnv } from "../engine/sonar-step.js";
 import { runSandbox, sandboxHomeEnv, sandboxProfile, stepSandboxPaths, workspaceCacheEnv, workspaceJavaDir, workspaceSlotsDir } from "../engine/os-sandbox.js";
 import { modelHosts, proxyEnv, startEgress, type Egress } from "../engine/egress.js";
 import { shortEnv, shortEnvRun } from "../engine/short-env.js";
 import { addAiToken } from "../auth/ai-token.js";
+import { accountIdFor, aiAccountRefused, aiAccountSettingsConflict, aiAccountSignIn, claudeSettingsConflict } from "./ai-account-env.js";
 import { type StepCommands, gateDenied, readGateRefusals, refusedCommandStop, stepCommands, storyOfRun } from "./command-allow.js";
 import { applyRepoRequests, repoRequestsEnv } from "../engine/repo-requests.js";
 import { TOOLS_DIR, botIdentityEnv } from "../engine/guards.js";
@@ -38,7 +40,8 @@ import { CODEX_PUSH_BLOCKED_LINE, codexHomeId, codexIsolationLine, codexIsolatio
 import { discoverJavaHome, javaStandIn } from "./java-gate.js";
 import { quickTestEnv, stepQuickTests, type AgentQuickTests } from "./quick-tests.js";
 import { agentHomeEnv, agentKeyNames, codexKeyEnv, dropLoginVars, missingAgentKey, noAgentKey } from "./boxed.js";
-import { BUILTIN_PROVIDERS, claudeProviderEnv, fallbackTargets, formatSpec, isAuthError, isSignInError, isLimitError, isQuotaError, isTransientError, LOCAL_KINDS, providerKeyVars, resolveTarget, stepRoute, type Target } from "./targets.js";
+import { BUILTIN_PROVIDERS, claudeProviderEnv, fallbackTargets, formatSpec, isAuthError, isSignInError, isLimitError, isQuotaError, isTransientError, LOCAL_KINDS, providerKeyVars, resolveTarget, runRoles, stepRoute, type RoleSpecs, type Target } from "./targets.js";
+import { CODEX_NO_LOGIN } from "./codex-login.js";
 import { stepOverride, type Override } from "../analyst/overrides.js";
 import { modelOf } from "../analyst/reference.js";
 import type { Config } from "../config.js";
@@ -115,6 +118,8 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
     // agent_env first, then the sign-in removal, so agent_env cannot put a token, the gh folder or a protocol back
     let env: Record<string, string | undefined> = { ...base, ...botIdentityEnv(engine.config), ...extra };
     env = { ...env, ...agentNoSignInEnv(engine.config, ghDir, env) };
+    // no agent gets the SonarQube grant, also not one the server's own environment holds (#1404)
+    env = { ...env, ...noSonarEnv(process.env, env) };
     // an agent gets only the file protocol: isolationEnv also serves shell steps, which keep https:file
     if (iso) env = { ...env, ...isolationEnv(env, engine.config, ghDir, iso.who), GIT_ALLOW_PROTOCOL: "file" };
     // The request file of a repo_ops step (made fresh for every try); any other step has no such variable.
@@ -123,8 +128,22 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
     const short = shortEnvRun(engine.summary.owner, engine.summary.workspace);
     if (short) env = shortEnv(env, engine.config, { agent: t.agent, kind: t.provider.kind });
     if (t.agent === "claude") env = { ...env, ...claudeProviderEnv(t, tokenVarNames(engine.config)) };
-    // the Claude token of the Keychain (`scf auth set-token`), when the step would get no key variable
-    addAiToken(env, t, Boolean(short), (m) => engine.log(`    ! ${m}`));
+    // the owner's shared AI account (#1378) replaces every other sign-in; a broken one stops the step, with no fallback
+    const account = aiAccountSignIn(engine.summary.aiAccounts, t);
+    const conflict = account && !("refused" in account) && t.agent === "claude" && claudeSettingsConflict(engine.summary.workdir!);
+    const stopped = account && "refused" in account ? account.refused : conflict ? aiAccountSettingsConflict() : undefined;
+    if (stopped) {
+      if (!step.skip_if_signed_out) engine.accessFailed = true;
+      engine.log(`    ! ${stopped}`);
+      return { ok: false, output: stopped, error: stopped, final: true };
+    }
+    if (account && "env" in account) {
+      env = { ...env, ...account.env };
+      engine.log(`    · signs in with the AI account "${account.name}"`);
+    } else {
+      // the Claude token of the Keychain (`scf auth set-token`), when the step would get no key variable
+      addAiToken(env, t, Boolean(short), (m) => engine.log(`    ! ${m}`));
+    }
     // a team's Claude session sends nothing but the model calls (the proxy lets only the model host through)
     if (held && t.agent === "claude") env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
     // Test runs the agent starts itself go through the machine's test slots, at low priority (tools/agent-bin). A boxed step cannot write the slots folder, except a team's step: its profile opens the slots.
@@ -163,7 +182,8 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
     if (boxed) {
       const missing = missingAgentKey(t, env);
       if (missing) {
-        engine.accessFailed = true;
+        // an advisory review without its key fails its own step (on_failure is followed); other steps end the run
+        if (!step.skip_if_signed_out) engine.accessFailed = true;
         return { ok: false, output: missing, error: missing, final: true };
       }
       // a team's step reaches only its model host, through its own proxy; a model host that is not allowed fails the step (#785)
@@ -207,7 +227,9 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
         }),
       );
     }
-    const ran = await runWith(t, step, scope, engine, logFile, timeoutMs, env, { isolated: Boolean(iso), short, boxed, profile, bin, skills, again, draft, catalogue, toolCheck, meter, slotWaits, records, extraAllowed: commands?.rules, extraWritable: commands?.logDir ? [commands.logDir] : undefined, ...gate });
+    // again, after everything that adds to the environment
+    env = { ...env, ...noSonarEnv(process.env, env) };
+    const ran = await runWith(t, step, scope, engine, logFile, timeoutMs, env, { isolated: Boolean(iso), aiAccount: Boolean(account), short, boxed, profile, bin, skills, again, draft, catalogue, toolCheck, meter, slotWaits, records, extraAllowed: commands?.rules, extraWritable: commands?.logDir ? [commands.logDir] : undefined, ...gate });
     // what the image gate refused in this try counts as denied (it is a refusal like a permission denial)
     const refused = readGateRefusals(commands?.refusalLog);
     if (!refused.length) return ran;
@@ -257,6 +279,8 @@ interface WithOptions extends Gate {
   /** Where test-slot records the waits of this try (absent: not recorded). */
   slotWaits?: SlotWaitWatch;
   isolated: boolean;
+  /** The step signs in with the owner's AI account: it runs without the owner's personal agent setup. */
+  aiAccount?: boolean;
   short: boolean;
   /** Held by the OS sandbox profile: the agent's own sandbox is off. */
   boxed: boolean;
@@ -323,13 +347,13 @@ function catalogueRecord(o: WithOptions): Pick<StepResult, "skillCatalogue"> {
  * step's own target: the agent and the provider stay, and it must be a Claude step (the analyst only
  * knows the Claude model levels).
  */
-export function analystSet(step: ClaudeStep, flow: Flow, config: Config, visit: number): { target?: Target; effort?: Override["effort"] } {
+export function analystSet(step: ClaudeStep, flow: Flow, config: Config, visit: number, roles?: RoleSpecs): { target?: Target; effort?: Override["effort"] } {
   const o = stepOverride(flow.name, step.id);
   if (!o.model && !o.effort) return {};
-  if (stepRoute(step, flow, config, visit)) return {};
+  if (stepRoute(step, flow, config, visit, roles)) return {};
   let own: Target;
   try {
-    own = resolveTarget(step, flow, config, visit);
+    own = resolveTarget(step, flow, config, visit, roles);
   } catch {
     return {}; // the step's own target is the error to report, not the override
   }
@@ -350,7 +374,7 @@ async function runWith(t: Target, step: ClaudeStep, scope: Scope, engine: Engine
   // profiles may not nest: the outer profile holds a boxed step, so the agent's own sandbox is off
   const sandboxed = boxed ? false : o.mapping.claudeSandbox;
   if (boxed && asked && t.agent === "claude") engine.log("    · Claude's own sandbox is off: the run's sandbox holds this step");
-  const tuned = analystSet(step, flow, engine.config, scope.visits[step.id] ?? 1).effort;
+  const tuned = analystSet(step, flow, engine.config, scope.visits[step.id] ?? 1, runRoles(engine.summary)).effort;
   if (tuned && tuned !== (step.effort ?? d.effort)) engine.log(`    · effort ${tuned}: set by the analyst`);
   const effort = tuned ?? step.effort ?? d.effort;
   const { asked: resumeAsked, id: askedId, prevAgent, holds } = sessionToResume(step, o.records, t.agent);
@@ -375,7 +399,7 @@ async function runWith(t: Target, step: ClaudeStep, scope: Scope, engine: Engine
     const seen = (n: string) => (n in env ? env[n] : short ? undefined : process.env[n]);
     const personal = personalCodexDir({ codexHome: seen("CODEX_HOME"), home: seen("HOME") });
     // 1. mode: a boxed step already has the run's folder. Runs the server starts are always isolated; a block from the run's lock isolates the session even with isolate_agents off; a draft review block does not.
-    if (!boxed) mode = codexIsolationMode({ isolate: codexIsolated({ source: engine.summary.source, isolateAgents: engine.config.isolate_agents, isolated, skills: locked }), local, hasKey: Boolean(seen("CODEX_API_KEY")) });
+    if (!boxed) mode = codexIsolationMode({ isolate: Boolean(o.aiAccount) || codexIsolated({ source: engine.summary.source, isolateAgents: engine.config.isolate_agents, isolated, skills: locked }), local, hasKey: Boolean(seen("CODEX_API_KEY")) });
     // 2. the clean Codex folder: never the personal one when it cannot be made
     if (boxed || mode === "private" || mode === "login") {
       const made = prepareCleanCodex({
@@ -393,7 +417,8 @@ async function runWith(t: Target, step: ClaudeStep, scope: Scope, engine: Engine
         repo: ctx.vars.github_repo,
       });
       if ("refused" in made) {
-        if (made.access) engine.accessFailed = true;
+        // for a review that may be skipped, no Codex login at all means "not signed in", not a refusal that ends the run
+        if (made.access && !(step.skip_if_signed_out && made.refused === CODEX_NO_LOGIN)) engine.accessFailed = true;
         return { ok: false, output: made.refused, error: made.refused, final: true };
       }
       clean = made;
@@ -484,7 +509,7 @@ async function runWith(t: Target, step: ClaudeStep, scope: Scope, engine: Engine
 
   // No --max-budget-usd at all when cost limits are off (fixed-price subscriptions); costs are still recorded.
   const caps = t.free || !engine.config.cost_limits ? [] : [step.max_budget_usd ?? d.max_budget_usd, engine.remainingBudget()].filter((n): n is number => n !== undefined);
-  const isolatedSession = claudeIsolated(engine.config.isolate_agents, isolated, isolationSkills(o.skills, o.toolCheck?.check), step.skill_role === "reviewer");
+  const isolatedSession = Boolean(o.aiAccount) || claudeIsolated(engine.config.isolate_agents, isolated, isolationSkills(o.skills, o.toolCheck?.check), step.skill_role === "reviewer");
   if (isolatedSession && !engine.config.isolate_agents && !isolated) engine.log("    · skills: this session runs without the personal Claude setup");
   let claudeSkills = skills;
   if (o.toolCheck) {
@@ -570,9 +595,10 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
   let target: Target;
   try {
     const visit = scope.visits[step.id] ?? 1;
+    const roles = runRoles(engine.summary);
     // your router rules are your policy and win; below them the analyst may have set another model for this step
-    const tuned = engine.budgetFallback ? undefined : analystSet(step, scope.flow, config, visit).target;
-    target = engine.budgetFallback ?? tuned ?? resolveTarget(step, scope.flow, config, visit);
+    const tuned = engine.budgetFallback ? undefined : analystSet(step, scope.flow, config, visit, roles).target;
+    target = engine.budgetFallback ?? tuned ?? resolveTarget(step, scope.flow, config, visit, roles);
     if (tuned) engine.log(`    · model ${tuned.model}: set by the analyst`);
   } catch (e) {
     return { ok: false, output: "", error: (e as Error).message };
@@ -586,23 +612,38 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
   let toolTimes: StepResult["tools"];
   let contextTokens: number | undefined;
   let slotWaitMs = 0;
+  // Time lost to the network: tries that failed because the service could not be reached, and the waits before the next try.
+  let lostMs = 0;
   // The cost of earlier tries. Each is already in the run's total: it goes in only when another try follows.
   let earlier = 0;
-  const paid = (r: Pick<StepResult, "costUsd">) => {
-    engine.summary.totalCostUsd += r.costUsd ?? 0;
-    earlier += r.costUsd ?? 0;
+  // The same cost by the account of the try that spent it (#1379): "" is the owner's setup. A fallback may change the account.
+  const earlierByAccount = new Map<string, number>();
+  const accountOfTarget = (): string | undefined => {
+    const id = accountIdFor(engine.summary.aiAccounts, target);
+    return id !== undefined && id !== "unreadable" ? id : undefined;
   };
+  const paid = (r: Pick<StepResult, "costUsd">) => {
+    const c = r.costUsd ?? 0;
+    engine.summary.totalCostUsd += c;
+    earlier += c;
+    const k = accountOfTarget() ?? "";
+    earlierByAccount.set(k, (earlierByAccount.get(k) ?? 0) + c);
+  };
+  // The account of the last try that really started (#1379): a try refused before its launch never counts as use.
+  let launchedOn: string | undefined;
   const seen = (r: Pick<StepResult, "tools" | "contextTokens" | "slotWaitMs">) => {
     slotWaitMs += r.slotWaitMs ?? 0;
     if (r.tools) toolTimes = { calls: (toolTimes?.calls ?? 0) + r.tools.calls, totalMs: (toolTimes?.totalMs ?? 0) + r.tools.totalMs, maxMs: Math.max(toolTimes?.maxMs ?? 0, r.tools.maxMs) };
     if (r.contextTokens !== undefined) contextTokens = Math.max(contextTokens ?? 0, r.contextTokens);
   };
   const tries = () => ({
+    ...(launchedOn ? { aiAccount: launchedOn } : {}),
     ...(blips || models ? { retried: { blips, models } } : {}),
     ...(toolTimes ? { tools: toolTimes } : {}),
     ...(contextTokens !== undefined ? { contextTokens } : {}),
     ...(slotWaitMs ? { slotWaitMs } : {}),
-    ...(earlier ? { earlierCostUsd: earlier } : {}),
+    ...(lostMs ? { netLostMs: lostMs } : {}),
+    ...(earlier ? { earlierCostUsd: earlier, earlierCostByAccount: Object.fromEntries(earlierByAccount) } : {}),
   });
   // Built once: one log line and the same bytes for every try, retries and fallbacks included.
   const canon =
@@ -715,8 +756,12 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
       }
       return { ok: false, output: reason, error: reason, held: classified.held.sha256, ...tries() };
     }
+    launchedOn = accountOfTarget();
+    const tryStarted = Date.now();
     const { final, lostSession, ...r } = await runOn(target, own, scope, engine, logFile, timeoutMs, iso, boxed, session.payload, blips + models > 0 || lost, Boolean(session.draft), catalogue, session.tools && { tools, check: session.tools }, { mapping: gated.mapping, toolProfile: resolved.session.profile, bounded: classified, readOnlyDirs }, records, meter);
     seen(r);
+    // A failed try that could not reach the service counts once, whatever follows (a retry, a fallback, the end).
+    if (!r.ok && !final && isTransientError(r.error, r.output) && !isQuotaError(r.error, r.output) && !isAuthError(r.error, r.output)) lostMs += Date.now() - tryStarted;
     // A step that still needs a refused command stops here, before any repository request (commit, push, pull request) is applied.
     if (r.ok || final) {
       const stop = refusedCommandStop(step, engine, { ...r, ...tries() }, target.agent, () => storyOfRun(engine.summary.runDir));
@@ -738,7 +783,10 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
       const wait = waits[blips++]!;
       engine.log(`    ↻ ${target.label}: ${(r.error || r.output).trim().split("\n")[0]!.slice(0, 120)} — trying again in ${Math.round(wait / 1000)}s`);
       // cancelled during the wait: the failed try is the step's own result, and recordStep adds its cost
-      if (!(await pause(wait, engine.signal))) return { ...r, ...tries() };
+      const waitStarted = Date.now();
+      const waited = await pause(wait, engine.signal);
+      if (!isQuotaError(r.error, r.output)) lostMs += Date.now() - waitStarted; // also when cancelled: the time was spent
+      if (!waited) return { ...r, ...tries() };
       paid(r);
       engine.evidence?.stepRetried(identity, "outage");
       continue;
@@ -746,6 +794,17 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
     // Signed out: pause like a usage limit (the run is tried again by itself) instead of failing.
     if (isAuthError(r.error, r.output)) {
       const ai = target.agent === "claude" && target.provider.kind === "anthropic";
+      // A step that signed in with the owner's AI account: a refused key ends the run, there is no Mac sign-in to wait for (#1378)
+      const byAccount = accountIdFor(engine.summary.aiAccounts, target) !== undefined;
+      // An advisory review does not wait for a sign-in: it fails, and the flow follows its `on_failure`.
+      if (step.skip_if_signed_out) {
+        if (ai && !byAccount && userAccount(engine.summary.owner) === undefined) noteSignInError((m) => engine.log(`    ! ${m}`));
+        return { ...r, ...tries(), error: `the ${target.agent === "codex" ? "Codex" : "Claude"} reviewer is signed out` };
+      }
+      if (byAccount) {
+        engine.accessFailed = true;
+        return { ...r, ...tries(), error: aiAccountRefused(target.agent) };
+      }
       // A boxed step has no login of the Mac to renew: the server's key is missing or wrong, and the run ends here.
       // A Claude token that expired or cannot be renewed is different: a new sign-in fixes it, so that run waits.
       if (boxed && !LOCAL_KINDS.includes(target.provider.kind) && !(ai && isSignInError(r.error, r.output))) {

@@ -3,7 +3,7 @@ import { auditActions, prepareAuditLocked, type PreparedAudit } from "../auth/au
 import { changeDetail, configChanges, type SettingChange } from "../auth/audit-changes.js";
 import { StoreError, withAuthLock } from "../auth/store.js";
 import { basename } from "node:path";
-import { partLevel } from "../platform/setup.js";
+import { inContainer, partLevel } from "../platform/setup.js";
 import { emptyRegistry, pluginsView, readFilePlugins } from "../plugins/load.js";
 import { pluginSettingsProblem, settingSections, uiView } from "../plugins/ui.js";
 import { configIssues, configView, storedConfigProblem, withStoredPlugins, withStoredServices, withStoredWebhook } from "./config-view.js";
@@ -12,7 +12,7 @@ import { hasAdmin } from "../auth/users.js";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { KeyError } from "../credentials/keychain.js";
-import { checkSonarConnection, checkSonarToken, clearSonarToken, hasSonarToken, setSonarToken, sonarTokenSetAt } from "../sonar.js";
+import { checkSonarConnection, checkSonarToken, clearSonarToken, hasSonarToken, setSonarToken, SonarTokenUnconfirmed, sonarTokenSetAt } from "../sonar.js";
 import { CONFIG_PATH, ConfigSchema, sonarUrl, STALE_CONFIG, configVersion, editConfigText, parseConfigText, readConfigText, resetConfigText, type Config } from "../config.js";
 import { spentToday } from "../engine/state.js";
 import { cleanRuns } from "../clean.js";
@@ -21,13 +21,15 @@ import { clickThrough } from "../notify.js";
 import { DELETED_OWNER, ownerNames } from "../auth/run-owner.js";
 import { effectiveLimits } from "../auth/limits.js";
 import { computeStats, todayCostByOwner } from "../stats.js";
-import { userUsage } from "./usage-view.js";
+import { listAiAccounts } from "../auth/ai-accounts.js";
+import { accountUsage, userUsage } from "./usage-view.js";
 import { HttpError, readJson, send } from "./http.js";
-import { hostAllowed, listenCovers, listenProblem } from "./net.js";
+import { hostAllowed, listenChangeProblem } from "./net.js";
 import { configIdProblem, fileWatcherProblem } from "../repos/watchers.js";
 import { changedWatcherProblems, problemsSummary, type WatcherProblem } from "../repos/watcher-settings.js";
 import { watcherRows } from "./api-repos.js";
 import { setWatcherEnabled } from "./watcher-pause.js";
+import { reasonOf } from "./change-reason.js";
 import { factoryHome } from "../home.js";
 import { describeSettings, startupSettings } from "../settings/describe.js";
 import { resolveClaudeBinAsync } from "../steps/claude.js";
@@ -101,13 +103,13 @@ class PluginSettingsIssue extends Error {
 }
 
 /** Logs a SonarQube token failure in fixed words (never the error text, which could hold a value) and returns the answer. */
-function sonarFailure(ctx: Parameters<Route>[0], e: unknown, message: string): HttpError {
+function sonarFailure(ctx: Parameters<Route>[0], e: unknown, message: string, extra?: Record<string, unknown>): HttpError {
   try {
-    ctx.diagLog?.(e instanceof KeyError ? `sonar: keychain ${e.code}` : e instanceof StoreError ? `sonar: ${basename(e.file)} ${e.kind}` : "sonar: unexpected error");
+    ctx.diagLog?.(e instanceof SonarTokenUnconfirmed ? "sonar: keychain write not confirmed" : e instanceof KeyError ? `sonar: keychain ${e.code}` : e instanceof StoreError ? `sonar: ${basename(e.file)} ${e.kind}` : "sonar: unexpected error");
   } catch {
     // the log must not hide the answer
   }
-  return new HttpError(500, message);
+  return new HttpError(500, message, undefined, extra);
 }
 
 export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
@@ -222,10 +224,7 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
         if (!hostAllowed(req.headers.host, next.allowed_hosts, opts.port)) {
           throw new Error(`allowed_hosts must keep "${req.headers.host}", the name you are using now`);
         }
-        if (!listenCovers(next.listen, req.socket.localAddress)) {
-          throw new Error(`listen "${next.listen}" would not answer on ${req.socket.localAddress}, where you are connected`);
-        }
-        const problem = listenProblem(next.listen, () => hasIdentityProvider() || hasAdmin());
+        const problem = listenChangeProblem(next.listen, req.socket.localAddress, () => hasIdentityProvider() || hasAdmin(), inContainer());
         if (problem) throw new Error(problem);
         const inFile = before.watchers;
         // ids are unique on the whole install: only new duplicates and new collisions with the store are refused
@@ -276,7 +275,7 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
       return send(res, 200, rows), true;
     }
     if (seg[1] && seg[2] === "tick" && method === "POST") return send(res, 200, await watchers.runNow(seg[1])), true;
-    if (seg[1] && seg.length === 3 && (seg[2] === "pause" || seg[2] === "resume") && method === "POST") return send(res, 200, setWatcherEnabled(ctx, seg[1], seg[2] === "resume", user.id)), true;
+    if (seg[1] && seg.length === 3 && (seg[2] === "pause" || seg[2] === "resume") && method === "POST") return send(res, 200, setWatcherEnabled(ctx, seg[1], seg[2] === "resume", user.id, reasonOf(req))), true;
   }
 
   if (seg[0] === "clean" && method === "POST") {
@@ -341,7 +340,13 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
       limitsOf: (id) => effectiveLimits(id, ctx.diagLog),
       deletedName: DELETED_OWNER,
     });
-    return send(res, 200, { ...stats, byUser }), true;
+    let names: Map<string, string> | undefined;
+    try {
+      names = new Map(listAiAccounts().map((a) => [a.id, a.name]));
+    } catch {
+      ctx.diagLog?.("stats: ai-accounts.json could not be read");
+    }
+    return send(res, 200, { ...stats, byUser, byAccount: accountUsage(stats.byAccount, names) }), true;
   }
   if (seg[0] === "admin" && seg[1] === "components" && seg.length === 2 && method === "GET") return send(res, 200, componentsView(listGoverned())), true;
   if (seg[0] === "admin" && seg[1] === "data" && seg[2] === "inventory" && seg.length === 3 && method === "GET") {
@@ -380,6 +385,9 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
       try {
         setSonarToken(body.token, user.id, ctx.diagLog);
       } catch (e) {
+        if (e instanceof SonarTokenUnconfirmed) {
+          throw sonarFailure(ctx, e, "the Keychain may have stored the token but could not confirm it; refresh the status before you try again; see the server log", { stored: "unknown" });
+        }
         throw sonarFailure(ctx, e, "the token was not stored; see the server log");
       }
       const at = sonarTokenSetAt();

@@ -47,6 +47,7 @@ steps:
       else git checkout -q --detach origin/HEAD || { echo "could not check out main (origin/HEAD)"; exit 1; }; echo "Code: main"; fi
     description: Clone, then check out develop (gitflow) or the newest factory branch that is not in main yet
   - id: read_issues
+    on_failure: fail
     type: shell
     repo_access: true
     run: |-

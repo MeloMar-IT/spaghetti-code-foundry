@@ -13,6 +13,7 @@
 // The line ends with login=<yes|no> env=<yes|no> (whether $CODEX_HOME/auth.json and $CODEX_HOME/.env exist).
 // "CODEX_REFRESH <text>" (a whole line) writes <text> to $CODEX_HOME/auth.json, to stand in for a token refresh.
 // It reads $CODEX_HOME (never $HOME/.codex) and $HOME/.agents/skills (the trailing agents_skills=<names|-> part, as the real CLI does); config.toml is "ignored" (no MCP names) when --ignore-user-config is in the args.
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 
@@ -171,6 +172,9 @@ for (const line of prompt.split("\n")) {
   if (cw) child(CHILD_WRITE, cw[1], cw[2]);
   const sv = line.match(/^SHOWVARS (.*)$/);
   if (sv) shown.push(...sv[1].split(/\s+/).filter(Boolean).map((n) => `${n}=${process.env[n] ?? "(unset)"}`));
+  // "SHOWHASH A": "hash of A: <SHA-256>" (or "(unset)"), to prove which value a step got when the output hides it.
+  const sh = line.match(/^SHOWHASH (\S+)$/);
+  if (sh) shown.push(`hash of ${sh[1]}: ${process.env[sh[1]] === undefined ? "(unset)" : createHash("sha256").update(process.env[sh[1]]).digest("hex")}`);
   if (line === "SHOWALLENV") shown.push(`env: ${Object.keys(process.env).sort().join(" ")}`);
   if (line === "SHOWCODEXHOME") codexHomeLine = showCodexHome();
   const rf = line.match(/^CODEX_REFRESH (.*)$/);
@@ -191,6 +195,16 @@ if (refusedLine) {
   emit({ type: "item.completed", item: { id: `item_${n++}`, type: "command_execution", command: "story pr-open", aggregated_output: `story: autonomy guarded-write does not allow ${what}; next step: promote the repository or flow\n`, exit_code: 1, status: "completed" } });
 }
 if (prompt.includes("VERDICT: APPROVE")) answer = process.env.FAKE_CODEX_VERDICT ?? "Fine.\nVERDICT: APPROVE";
+// FAKE_CODEX_OPINION: the answer to the second opinion of the SonarQube fix loop (a prompt with "SonarQube second opinion:"; a backslash and n is a
+// new line). FAIL: the turn fails. GARBAGE: an answer without an OPINION line. Without it the answer echoes the prompt.
+if (prompt.includes("SonarQube second opinion:") && process.env.FAKE_CODEX_OPINION) {
+  const say = process.env.FAKE_CODEX_OPINION;
+  if (say === "FAIL") {
+    emit({ type: "turn.failed", error: { message: "the fake Codex failed on purpose" } });
+    process.exit(1);
+  }
+  answer = say === "GARBAGE" ? "I think it looks fine." : say.replaceAll("\\n", "\n");
+}
 // Separate answers for checking a plan and for reviewing code, when a test needs them to differ.
 if (prompt.includes("Review this implementation plan") && process.env.FAKE_CODEX_PLAN_VERDICT) answer = process.env.FAKE_CODEX_PLAN_VERDICT;
 if (prompt.includes("Code review, round") && process.env.FAKE_CODEX_CODE_VERDICT) answer = process.env.FAKE_CODEX_CODE_VERDICT;

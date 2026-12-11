@@ -37,6 +37,7 @@ The page at `/`. 25 route rows (21 sections in `route()` at `ui/app.js:75` and 4
 | `#/repos/:id` | — | `ui/repo-view.js` | `renderRepo` | `api-repos.ts` | both displays | See one repository: overview, connection, dangerous actions; for an admin also branches, run settings, watchers and transfer (`ui/repo-admin-sections.js`) | Test connection / Change authentication; Generate a new key / Remove; admin: Edit, Edit Definition of Ready, Add watcher, Transfer | Sections as cards; `NO_REPO` for an unknown id; a repository of another account has no Change authentication, Remove or new key |
 | `#/all-repos` | All repositories | `ui/admin-repos.js` (`ALL_SCOPE`), `ui/repos.js` | `renderAllRepos` (calls `renderRepos`) | `api-repos.ts` (`/api/admin/repos`) | admin display only | See the repositories of all accounts, with the Mine / All switch | Test connection; Open | Same list as Mine with an Owner column; settings, Definition of Ready and Transfer moved to `#/repos/:id` |
 | `#/credentials` | Credentials | `ui/admin-credentials.js` | `renderCredentials` | `api-credentials.ts` | admin display only | Read the stored credentials of all accounts | Read the table | Read-only, 40 lines; fits as a column of the repository page (F2) |
+| `#/ai-accounts` | AI accounts | `ui/admin-ai-accounts.js`, `ui/user-ai-account.js` | `renderAiAccounts` | `api-ai-accounts.ts` | admin display only | Add, list and remove the shared AI accounts | + Add AI account; Remove | The choice per user is on `#/users/:id` |
 | `#/maintenance` | Maintenance | `ui/maintenance.js` | `renderMaintenance` | `api-admin.ts` | admin display only | Clean old run workspaces | Clean up | The clean action is a native confirm (`maintenance.js:12`) |
 | `#/watchers` | Watchers | `ui/watchers.js`, `ui/watcher-form.js` | `renderWatchers` | `api-admin.ts`, `api-repos.ts`, `api-flows.ts` | admin display only | Scan watchers by repository; add a watcher | Add a watcher | Compact tables, no row buttons; the repository group heading links to `#/repos/:id` |
 | `#/watchers/:id` | — | `ui/watchers.js`, `ui/watcher-form.js` | `renderWatcherDetail` | `api-admin.ts`, `api-monitor.ts`, `api-repos.ts`, `api-flows.ts` | admin display only | Check, edit, enable or disable, delete a watcher; switch the monitor's bug stories | Check now | Delete sits in a Danger group |
@@ -128,6 +129,7 @@ Loading, empty, error and live update per route, from the code. "Errors" means t
 | `#/repos/:id` | `NO_REPO` with a link back (`repo-view.js`) | skeleton, then `errorState` with Retry, `permissionState` on 403; stale note on a failed reload | cleanup returned |
 | `#/all-repos` | "No repositories yet." (`ALL_SCOPE.empty` in `admin-repos.js`) | errors box | cleanup returned |
 | `#/credentials` | "No stored credentials yet." (`admin-credentials.js:36`) | errors box | cleanup returned |
+| `#/ai-accounts` | "No AI accounts yet." (`admin-ai-accounts.js`) | errors box | cleanup returned |
 | `#/maintenance` | no empty state | toast | none |
 | `#/watchers` | `div.empty` (`watchers.js`) | errors box | none found |
 | `#/watchers/:id` | `errorState` for an unknown id, with a link back | skeleton; errors box on first load | none found |
@@ -189,6 +191,7 @@ From code, not measured. `ui/style.css` has two width rules. R1 is `max-width: 1
 | `#/repos/:id` | Cards; fits | Same |
 | `#/all-repos` | Table not in `.table-box`: probably overflows | Probably overflows |
 | `#/credentials` | Table not in `.table-box` | Probably overflows |
+| `#/ai-accounts` | `.table-box` scrolls | Same |
 | `#/maintenance` | Form | Probably fits |
 | `#/watchers` | Compact tables | Probably fits |
 | `#/watchers/:id` | Single column | Probably fits |

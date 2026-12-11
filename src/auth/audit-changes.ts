@@ -36,30 +36,30 @@ function shown(path: string[]): string {
   return path.map((s) => s.replace(CONTROL_ALL, "?")).join(".");
 }
 
-function render(v: unknown): string {
+function render(v: unknown, max: number): string {
   if (v === undefined) return "(not set)";
   const s = (JSON.stringify(v) ?? String(v)).replace(CONTROL_HIGH, "?");
-  return s.length > VALUE_MAX ? `${s.slice(0, VALUE_MAX)}…` : s;
+  return s.length > max ? `${s.slice(0, max)}…` : s;
 }
 
-function diff(before: unknown, after: unknown, watcher: boolean, path: string[], head: string[], out: SettingChange[]): void {
+function diff(before: unknown, after: unknown, watcher: boolean, path: string[], head: string[], out: SettingChange[], max = VALUE_MAX): void {
   if (isObj(before) || isObj(after)) {
     const b = isObj(before) ? before : {};
     const a = isObj(after) ? after : {};
-    for (const k of new Set([...Object.keys(b), ...Object.keys(a)])) diff(b[k], a[k], watcher, [...path, k], head, out);
+    for (const k of new Set([...Object.keys(b), ...Object.keys(a)])) diff(b[k], a[k], watcher, [...path, k], head, out, max);
     return;
   }
   if (isDeepStrictEqual(before, after)) return;
   const p = shown([...head, ...path]);
-  out.push(masked(path, watcher) ? { path: p } : { path: p, old: render(before), new: render(after) });
+  out.push(masked(path, watcher) ? { path: p } : { path: p, old: render(before, max), new: render(after, max) });
 }
 
 const bySortedPath = (a: SettingChange, b: SettingChange) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
 
-/** Changed options of one watcher (paths such as `every`, `vars.test_cmd`), sorted. */
-export function watcherChanges(before: Obj, after: Obj): SettingChange[] {
+/** Changed options of one watcher (paths such as `every`, `vars.test_cmd`), sorted. `max` cuts a value (a preview shows it all). */
+export function watcherChanges(before: Obj, after: Obj, max = VALUE_MAX): SettingChange[] {
   const out: SettingChange[] = [];
-  diff(before, after, true, [], [], out);
+  diff(before, after, true, [], [], out, max);
   return out.sort(bySortedPath);
 }
 

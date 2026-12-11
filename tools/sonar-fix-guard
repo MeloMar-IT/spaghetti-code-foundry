@@ -1,0 +1,54 @@
+#!/usr/bin/env node
+// Refuses a SonarQube fix that hides a finding or weakens the tests (src/sonar-guard.ts; build first). No model.
+// Usage, in the checkout of the fix: sonar-fix-guard <base commit> [agreed file]
+// The agreed file (sonar-fix/agreed.json) lists the Medium findings that Claude and Codex agreed on (#1405): only their entries may change
+// docs/SONAR_EXCEPTIONS.md. A file that cannot be read counts as none agreed.
+// Exit 0: ok. Exit 1: refused, one "- <reason>: <file>[:<line>]" per problem. Exit 2: it could not check.
+// Committed, uncommitted and untracked changes count. The checkout's index and files are not changed.
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const base = process.argv[2] ?? "";
+let cwd = process.cwd();
+const git = (args, env = {}) =>
+  execFileSync("git", args, { cwd, env: { ...process.env, ...env }, encoding: "utf8", maxBuffer: 256 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
+
+let scratch;
+try {
+  if (process.argv.length < 3 || process.argv.length > 4 || !/^[A-Za-z0-9][\w./~^@{}-]{0,199}$/.test(base)) throw new Error("usage: sonar-fix-guard <base commit> [agreed file]");
+  const { parseDiff, checkSonarFix, guardReport } = await import(new URL("../dist/sonar-guard.js", import.meta.url).href);
+  const { parseAgreed } = await import(new URL("../dist/sonar-exceptions.js", import.meta.url).href);
+  // unreadable: none agreed
+  const agreedFrom = (file) => {
+    try {
+      return file === undefined ? [] : parseAgreed(readFileSync(file, "utf8"));
+    } catch {
+      return [];
+    }
+  };
+  cwd = git(["rev-parse", "--show-toplevel"]).replace(/\n$/, "");
+  const sha = git(["rev-parse", "--verify", "--quiet", `${base}^{commit}`]).trim();
+  // A temporary index takes the working files, so that new files are in the diff.
+  scratch = mkdtempSync(join(tmpdir(), "scf-sonar-guard-"));
+  const env = { GIT_INDEX_FILE: join(scratch, "index") };
+  git(["read-tree", "HEAD"], env);
+  git(["add", "-A"], env);
+  // A file added with `git add -f` is ignored, but it is part of the fix.
+  const forced = git(["diff", "--cached", "--name-only", "-z", "--no-renames", "--diff-filter=A", "HEAD"]).split("\0").filter((f) => f && existsSync(join(cwd, f)));
+  for (const f of forced) git(["--literal-pathspecs", "add", "-f", "--", f], env);
+  const diff = git(["-c", "core.quotePath=false", "diff", "--cached", "--text", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative",
+    "--src-prefix=a/", "--dst-prefix=b/", "-M", "-U1000000", sha, "--"], env);
+  const files = parseDiff(diff);
+  const problems = checkSonarFix(files, agreedFrom(process.argv[3]));
+  console.log(guardReport(problems, files.length));
+  process.exitCode = problems.length ? 1 : 0;
+} catch (e) {
+  // It never passes on content it could not read.
+  const why = String(e?.stderr || e?.message || (base ? "git failed" : "no base commit")).replace(/\s+/g, " ").trim().slice(0, 300);
+  console.log(`SONAR GUARD: error — ${why || "the base commit was not found"}`);
+  process.exitCode = 2;
+} finally {
+  if (scratch) rmSync(scratch, { recursive: true, force: true });
+}

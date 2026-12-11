@@ -1,5 +1,6 @@
 import type { IncomingHttpHeaders, IncomingMessage } from "node:http";
 import type { ServerConfig } from "../config.js";
+import { localGateway } from "./gateway.js";
 
 /** The one Content-Security-Policy of every response. The UI has no inline script or style, and talks only to itself. */
 export const CSP =
@@ -13,6 +14,19 @@ export function isLoopback(addr: string | undefined): boolean {
   if (a === "::1") return true;
   const v4 = a.startsWith("::ffff:") ? a.slice(7) : a;
   return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(v4);
+}
+
+const unmap = (a: string) => (a.toLowerCase().startsWith("::ffff:") ? a.slice(7) : a.toLowerCase());
+
+/** True for this computer: loopback, or in a container the trusted gateway (see gateway.ts). */
+export function isTrustedPeer(peer: string | undefined, gateway?: string): boolean {
+  return isLoopback(peer) || (gateway !== undefined && peer !== undefined && unmap(peer) === gateway);
+}
+
+/** The caller's address. X-Forwarded-For counts only from a trusted peer (a proxy on this computer). */
+export function clientAddress(peer: string, forwardedFor: string | string[] | undefined, gateway?: string): string {
+  if (isTrustedPeer(peer, gateway) && typeof forwardedFor === "string") return forwardedFor.split(",").pop()!.trim().slice(0, 64) || peer;
+  return peer;
 }
 
 /** Splits a Host header or host entry into name and port. Undefined when it is not well formed. */
@@ -31,7 +45,7 @@ function splitHost(value: string): { name: string; port?: string } | undefined {
 
 const localHosts = (port: number) => new Set([`localhost:${port}`, `127.0.0.1:${port}`, `[::1]:${port}`]);
 
-/** The Host header is one of the Mac's own names (with the server port) or an allowed host name. */
+/** The Host header is one of this computer's own names (with the server port) or an allowed host name. */
 export function hostAllowed(host: string | undefined, allowed: string[], port: number): boolean {
   if (!host) return false;
   const h = host.toLowerCase();
@@ -45,7 +59,7 @@ export function hostAllowed(host: string | undefined, allowed: string[], port: n
   });
 }
 
-/** True when the Host header is one of the Mac's own names (with the server port). */
+/** True when the Host header is one of this computer's own names (with the server port). */
 const isLocalHost = (host: string | undefined, port: number) => !!host && localHosts(port).has(host.toLowerCase());
 
 const defaultPort = (scheme: string) => (scheme === "https" ? "443" : "80");
@@ -66,9 +80,9 @@ export function sameOrigin(origin: string | undefined, scheme: "http" | "https",
 }
 
 export interface Access {
-  /** The request came straight from this Mac, not through a proxy. */
+  /** The request came straight from this computer (or the trusted gateway), not through a proxy. */
   local: boolean;
-  /** The connection was HTTPS up to a trusted proxy on this Mac. */
+  /** The connection was HTTPS up to a trusted proxy on this computer. */
   https: boolean;
   /** Why the request is refused (a 403 text), if it is. */
   refusal?: string;
@@ -82,11 +96,11 @@ export interface AccessInput {
 
 const first = (v: string | string[] | undefined) => (Array.isArray(v) ? v.join(",") : v);
 
-/** Decides who may talk to the server. Forwarded headers count only from a peer on this Mac (the proxy). */
-export function access(req: AccessInput, cfg: ServerConfig, port: number): Access {
+/** Decides who may talk to the server. Forwarded headers count only from a trusted peer (the proxy). */
+export function access(req: AccessInput, cfg: ServerConfig, port: number, gateway?: string): Access {
   const host = req.headers.host;
   if (!hostAllowed(host, cfg.allowed_hosts, port)) return { local: false, https: false, refusal: "forbidden host" };
-  const loop = isLoopback(req.peer);
+  const loop = isTrustedPeer(req.peer, gateway);
   const proto = first(req.headers["x-forwarded-proto"]);
   const forwarded = req.headers["x-forwarded-for"] !== undefined || proto !== undefined;
   const https = loop && proto !== undefined && proto.trim().toLowerCase() === "https";
@@ -101,11 +115,12 @@ export function access(req: AccessInput, cfg: ServerConfig, port: number): Acces
 
 /** The access of a request, from the live settings. */
 export const requestAccess = (req: IncomingMessage, cfg: ServerConfig, port: number): Access =>
-  access({ peer: req.socket.remoteAddress, method: req.method ?? "GET", headers: req.headers }, cfg, port);
+  access({ peer: req.socket.remoteAddress, method: req.method ?? "GET", headers: req.headers }, cfg, port, localGateway());
 
-/** Why the server must not listen on this address, or undefined. Only non-local addresses need an admin account. */
-export function listenProblem(listen: string, adminExists: () => boolean): string | undefined {
-  if (isLoopback(listen)) return undefined;
+/** Why the server must not listen on this address, or undefined. Only non-local addresses need an admin account,
+ * and not in a container: there the first admin may only be creatable once the server runs. */
+export function listenProblem(listen: string, adminExists: () => boolean, container = false): string | undefined {
+  if (isLoopback(listen) || container) return undefined;
   try {
     if (adminExists()) return undefined;
   } catch {
@@ -114,7 +129,14 @@ export function listenProblem(listen: string, adminExists: () => boolean): strin
   return `cannot listen on ${listen} without an account — create the first admin with "scf user create --admin", then start again`;
 }
 
-const unmap = (a: string) => (a.toLowerCase().startsWith("::ffff:") ? a.slice(7) : a.toLowerCase());
+/** The address to listen on: in a container a loopback setting means all addresses inside it, or a published port does not work. */
+export const effectiveListen = (listen: string, container: boolean) => (container && isLoopback(listen) ? "0.0.0.0" : listen);
+
+/** Why a new listen setting must not be saved, or undefined. `localAddress` is where the saving request arrived. */
+export function listenChangeProblem(next: string, localAddress: string | undefined, adminExists: () => boolean, container: boolean): string | undefined {
+  if (!listenCovers(effectiveListen(next, container), localAddress)) return `listen "${next}" would not answer on ${localAddress}, where you are connected`;
+  return listenProblem(next, adminExists, container);
+}
 
 /** True when a server listening on `listen` also answers on `localAddress` (the address a request arrived on). */
 export function listenCovers(listen: string, localAddress: string | undefined): boolean {
@@ -126,5 +148,5 @@ export function listenCovers(listen: string, localAddress: string | undefined): 
   return isLoopback(a) && !a.includes(":") && listen === "127.0.0.1";
 }
 
-/** The URL the Mac itself uses for links it makes (notifications, service). */
+/** The URL this computer itself uses for links it makes (notifications, service). */
 export const localUrl = (listen: string, port: number) => (listen === "::1" ? `http://[::1]:${port}` : `http://localhost:${port}`);

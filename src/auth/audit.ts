@@ -81,11 +81,18 @@ export const EVENT_ACTIONS = [
   "service-start",
   "service-stop",
   "service-refuse",
+  "ai-account-add",
+  "ai-account-remove",
+  "ai-account-assign",
   "ai-token-set",
   "ai-token-clear",
   "sonar-token-set",
   "sonar-token-clear",
   "budget-override",
+  "mail-password-set",
+  "mail-password-clear",
+  "mail-test",
+  "password-reset-mail",
 ] as const;
 export type EventAction = (typeof EVENT_ACTIONS)[number];
 export const TARGET_MAX = 255;
@@ -103,8 +110,8 @@ const EventSchema = z
     detail: short(DETAIL_MAX).optional(),
   })
   .strict()
-  // one target at most, and a detail only as the second part of a `target`
-  .refine((e) => (e.userId === undefined || e.target === undefined) && (e.detail === undefined || e.target !== undefined));
+  // one target at most, and a detail only as the second part of a `target` (or of the account an AI assignment is about)
+  .refine((e) => (e.userId === undefined || e.target === undefined) && (e.detail === undefined || e.target !== undefined || (e.action === "ai-account-assign" && e.userId !== undefined)));
 
 export const AuditEntrySchema = z.discriminatedUnion("action", [
   z.object({ ...Base, action: z.enum(["create", "password", "link", "edit", "unblock", "delete", "reset"]) }).strict(),

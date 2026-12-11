@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -105,8 +105,84 @@ describe("ensureSonarProject", () => {
     const v = await ensureSonarProject(rec, cfg(fake.base), { log });
     expect(v).toMatchObject({ state: "created", key: sonarProjectKey(rec.id) });
     expect(readSonarProjects()[rec.id]?.server).toBe(fake.base);
+    const before = fake.requests.length;
     expect(await ensureSonarProject(rec, cfg(fake.base), { log })).toMatchObject({ state: "created" });
+    expect(fake.requests.slice(before).map((r) => r.path.split("?")[0])).toEqual(["/api/components/show"]);
     expect(creates(fake)).toBe(1);
+  });
+
+  it("makes a project that was deleted on the server again", async () => {
+    const rec = add();
+    await ensureSonarProject(rec, cfg(fake.base), { log });
+    fake.projects.delete(sonarProjectKey(rec.id));
+    expect(await ensureSonarProject(rec, cfg(fake.base), { log })).toMatchObject({ state: "created" });
+    expect(creates(fake)).toBe(2);
+    expect(logs).toContain(`sonar: project ${rec.id} missing on the server, making it again`);
+  });
+
+  it("keeps the recorded project when the server cannot be asked", async () => {
+    const rec = add();
+    let makes = 0;
+    const create = async () => {
+      makes++;
+      return { ok: true as const, existed: false };
+    };
+    const made = await ensureSonarProject(rec, cfg(fake.base), { log, create, find: async () => "found" });
+    expect(await ensureSonarProject(rec, cfg(fake.base), { log, create, find: async () => "unknown" })).toEqual(made);
+    expect(await ensureSonarProject(rec, cfg(fake.base), { log, create, find: () => Promise.reject(new Error("no")) })).toEqual(made);
+    expect(makes).toBe(1);
+    expect(logs).toContain(`sonar: project ${rec.id} not checked`);
+  });
+
+  /** A folder where the temporary file goes: the save fails. */
+  const blockSave = () => mkdirSync(join(`${sonarProjectsPath()}.tmp`, "x"), { recursive: true });
+  const unblockSave = () => rmSync(`${sonarProjectsPath()}.tmp`, { recursive: true });
+
+  it.each([
+    [{ ok: true as const, existed: false }, { state: "created" }],
+    [{ ok: false as const, message: "x" }, { state: "failed", message: "x" }],
+  ])("returns this call's result when it cannot be saved, and saves at the next call (%o)", async (result, view) => {
+    const a = add("acme/a");
+    const b = add("acme/b");
+    const ok = async () => ({ ok: true as const, existed: false });
+    await ensureSonarProject(a, cfg(fake.base), { log, create: ok });
+    const failing = await ensureSonarProject(b, cfg(fake.base), {
+      log,
+      create: async () => {
+        blockSave();
+        return result;
+      },
+    });
+    expect(failing).toMatchObject({ ...view, notSaved: true });
+    expect(Object.keys(readSonarProjects())).toEqual([a.id]);
+    unblockSave();
+    expect(await ensureSonarProject(b, cfg(fake.base), { log, create: ok })).not.toHaveProperty("notSaved");
+    expect(readSonarProjects()[b.id]?.state).toBe("created");
+  });
+
+  it("keeps the old entry when saving a remade project fails, and finds the project at the next call", async () => {
+    const rec = add();
+    let makes = 0;
+    const create = async () => {
+      makes++;
+      return { ok: true as const, existed: false };
+    };
+    await ensureSonarProject(rec, cfg(fake.base), { log, create, find: async () => "found" });
+    // the project is gone on the server: the remake's save fails
+    const failing = await ensureSonarProject(rec, cfg(fake.base), {
+      log,
+      find: async () => "missing",
+      create: async () => {
+        blockSave();
+        makes++;
+        return { ok: true as const, existed: false };
+      },
+    });
+    expect(failing).toMatchObject({ state: "created", notSaved: true });
+    unblockSave();
+    expect(await ensureSonarProject(rec, cfg(fake.base), { log, create, find: async () => "found" })).toMatchObject({ state: "created" });
+    expect(makes).toBe(2);
+    expect(readSonarProjects()[rec.id]?.state).toBe("created");
   });
 
   it("counts a key that exists on the server as made", async () => {

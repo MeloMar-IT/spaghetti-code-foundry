@@ -124,6 +124,17 @@ export function byUserCard(list) {
     list.length ? table(["Name", "Runs", "Cost", "Runs today", "Active now", "Cost today"], list.map(row), { caption: "By user", class: "compact" }) : h("p", { class: "muted" }, "No runs yet."));
 }
 
+/** "By AI account" (#1379): runs and cost per shared AI account, plus today's. Null when every line is the owner's setup. */
+export function byAccountCard(list) {
+  const lines = list ?? [];
+  if (!lines.some((a) => a.account !== "")) return null;
+  const rows = lines.map((a) => h("tr", {}, h("td", {}, a.name ?? a.account), h("td", {}, a.runs), h("td", { class: "mono" }, usd(a.costUsd)),
+    h("td", {}, a.today?.runs ?? 0), h("td", { class: "mono" }, usd(a.today?.costUsd))));
+  return h("div", { class: "card" }, h("h3", {}, "By AI account"),
+    table(["AI account", "Runs", "Cost", "Runs today", "Cost today"], rows, { caption: "By AI account", class: "compact" }),
+    h("p", { class: "muted" }, "A run that used two accounts counts on both lines."));
+}
+
 /** "By repository": runs and cost over 30 days, plus today's runs and cost. */
 export function byRepoCard(list) {
   return h("div", { class: "card" }, h("h3", {}, "By repository"),
@@ -207,6 +218,7 @@ export async function renderDashboard(main) {
           h("td", { class: "mono" }, `${f.avgMinutes}m`), h("td", { class: "mono" }, usd(f.costUsd)))), { caption: "By flow", class: "compact" }) : h("p", { class: "muted" }, "No runs yet.")) : null,
       s ? byRepoCard(s.byRepo) : null,
       s ? byUserCard(s.byUser ?? []) : null,
+      s ? byAccountCard(s.byAccount) : null,
       s ? h("div", { class: "card" }, h("h3", {}, "Where runs fail"),
         s.failingSteps.length ? table(["Step", "Failures", "Runs"], s.failingSteps.map((f) => h("tr", {}, h("td", { class: "mono" }, f.step), h("td", {}, f.failures), h("td", {}, f.runs))),
           { caption: "Where runs fail", class: "compact" }) : h("p", { class: "muted" }, "Nothing failed. 🎉")) : null,

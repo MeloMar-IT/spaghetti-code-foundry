@@ -1,3 +1,4 @@
+import { rolesCard } from "./agent-roles.js";
 import { api, configVersion } from "./api.js";
 import { confirmDialog, fieldFor, glyph, h, markInvalid, mount, table as domTable, toast } from "./dom.js";
 import { statusPill } from "./icons.js";
@@ -311,13 +312,13 @@ export async function renderModels(main) {
     if (st.status === "rejected") {
       // The routing rules do not need the provider list: they stay usable and can be saved.
       const problem = explainError(st.reason, { what: "The agents and providers could not be checked.", safe: "Routing below still works and can be saved." });
-      mount(box, head, providersCard(cfg.value, [], load, problem, form), routingCard(cfg.value, specSuggestions([]), undefined, form));
+      mount(box, head, rolesCard(), providersCard(cfg.value, [], load, problem, form), routingCard(cfg.value, specSuggestions([]), undefined, form));
       return;
     }
     void refreshModelLists(st.value);
     const specs = specSuggestions(st.value.providers);
     const localSpec = specs.find((s) => /^(ollama|lmstudio):/.test(s) && /coder|gpt-oss|devstral/.test(s)) ?? specs.find((s) => /^(ollama|lmstudio):/.test(s) && !/:(0\.5b|135m|1b)$/.test(s));
-    mount(box, head, agentsCard(st.value.agents), providersCard(cfg.value, st.value.providers, load, undefined, form), routingCard(cfg.value, specs, localSpec, form));
+    mount(box, head, agentsCard(st.value.agents), rolesCard(), providersCard(cfg.value, st.value.providers, load, undefined, form), routingCard(cfg.value, specs, localSpec, form));
   };
   await load();
 }

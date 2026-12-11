@@ -30,7 +30,7 @@ export const REMOTE_USAGE = `Commands that talk to a running Foundry (sign in fi
 export const LOCAL_WORDS = ["run", "resume", "approve", "reject", "eval", "clean", "flows", "blocks", "skills", "validate", "new", "ui", "serve", "user", "credential", "monitor", "evidence", "service", "watch", "analyst", "governor", "flaky", "limits", "blockage", "digest", "housekeeping", "watchdog", "test-step"];
 
 /** The sub-commands the file commands take for a word that is also an area here: these are left to them. */
-export const LOCAL_ACTIONS: Record<string, string[]> = { monitor: ["on", "off", "status"] };
+export const LOCAL_ACTIONS: Record<string, string[]> = { monitor: ["on", "off", "status", "steps", "changes"] };
 
 /** Words that run an action when none is given. */
 export const DEFAULT_ACTIONS: Record<string, string> = { plugins: "list", services: "list" };

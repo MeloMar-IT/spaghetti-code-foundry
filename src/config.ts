@@ -215,12 +215,30 @@ const MonitorSchema = z
     report_limits: z.object({ per_day: z.number().int().min(1).max(50).default(3), per_check: z.number().int().min(1).max(3).default(1) }).strict().prefault({}),
     /** For this many minutes after the server started no bug story is made and none becomes owed (0: no quiet time). */
     cooldown_minutes: z.number().int().min(0).max(1440).default(10),
+    /** Before a bug story is filed, a read-only agent looks at the finding (#1358). Both amounts are under `daily_budget_usd`. */
+    investigate: z.object({ enabled: z.boolean().default(true), per_finding_usd: z.number().min(0.05).max(10).default(0.5), per_day_usd: z.number().min(0).max(100).default(3), timeout_seconds: z.number().int().min(30).max(600).default(120) }).strict().prefault({}),
     /** A closed bug story whose fix is not running yet is watched anyway after this many days (the 24-hour clock starts then). */
     fix_wait_days: z.number().int().min(1).max(365).default(7),
     /** The circuit breaker: bug stories stop when more than `new_findings` different findings first appear within `within_minutes`, or when the newest `failed_fixes` finished runs of bug stories all failed. */
     breaker: z.object({ new_findings: z.number().int().min(1).max(499).default(5), within_minutes: z.number().int().min(1).max(1440).default(60), failed_fixes: z.number().int().min(1).max(100).default(3) }).strict().prefault({}),
   })
   .strict();
+
+export const MAIL_HOST_MESSAGE = "not a host name or IP address (no scheme, no port)";
+const HOST_LABEL = /^[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?$/;
+const MAIL_CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+
+/** A host name, an IP address, or an IPv6 address in brackets. */
+export function isMailHost(host: string): boolean {
+  if (host.length > 253) return false;
+  if (host.startsWith("[") && host.endsWith("]")) return isIP(host.slice(1, -1)) === 6;
+  return isIP(host) !== 0 || host.split(".").every((label) => HOST_LABEL.test(label));
+}
+
+/** One plain address: `name@host`, no spaces, brackets or control characters. */
+export function isMailAddress(address: string): boolean {
+  return address.length <= 254 && !MAIL_CONTROL.test(address) && /^[^\s@<>]+@[^\s@<>]+$/.test(address);
+}
 
 const clock = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "HH:MM");
 
@@ -519,6 +537,25 @@ export type ServiceConfig = z.infer<typeof ServiceSchema>;
 /** The id of a starter (the name of its folder). */
 export const STARTER_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
+const roleSpec = z.string().trim().min(1).max(200).optional();
+
+/** Which agent codes and which reviews, as model specs ("sonnet", "codex:gpt-5"); a repository's entry wins, one role at a time. */
+const RolesSchema = z
+  .object({
+    coder: roleSpec,
+    reviewer: roleSpec,
+    repositories: z
+      .record(
+        z.string().regex(/^[a-z0-9][a-z0-9_.-]{0,99}\/[a-z0-9_.-]{1,100}$/, 'must be a repository as "owner/name" in lower case'),
+        z.object({ coder: roleSpec, reviewer: roleSpec }).strict(),
+      )
+      .refine((r) => Object.keys(r).length <= 50, "at most 50 repositories")
+      .default({}),
+  })
+  .strict()
+  .prefault({});
+export type RolesConfig = z.infer<typeof RolesSchema>;
+
 export const ConfigSchema = z
   .object({
     /** Where and for whom the web UI is reachable. */
@@ -533,6 +570,7 @@ export const ConfigSchema = z
     /** Extra or overridden providers; anthropic, openai, ollama and lmstudio are built in. */
     providers: z.record(z.string().regex(/^[a-z][\w-]*$/), ProviderSchema).default({}),
     router: RouterSchema,
+    roles: RolesSchema,
     /**
      * false: costs are still recorded and reported, but nothing stops on money — no run limit
      * (`limits.max_cost_usd`), no step limit (`max_budget_usd`), no daily budget. For fixed-price
@@ -693,6 +731,20 @@ export const ConfigSchema = z
         quiet_hours: z.object({ from: clock, to: clock }).strict().optional(),
         /** "HH:MM": send a short summary once a day. */
         daily_summary_at: clock.optional(),
+      })
+      .strict()
+      .prefault({}),
+    /**
+     * The mail server (SMTP, #1373). An empty or missing host: e-mail is off. The password is not here: it is in the
+     * Keychain or the secret file (src/mail/settings.ts).
+     */
+    mail: z
+      .object({
+        host: z.string().refine((s) => s === "" || isMailHost(s), MAIL_HOST_MESSAGE).optional(),
+        port: z.number().int().min(1).max(65535).optional(),
+        security: z.enum(["starttls", "tls", "none"]).default("starttls"),
+        user: z.string().max(320).refine((s) => !MAIL_CONTROL.test(s), "must not hold control characters").optional(),
+        from: z.string().refine((s) => s === "" || isMailAddress(s), "not an e-mail address").optional(),
       })
       .strict()
       .prefault({}),

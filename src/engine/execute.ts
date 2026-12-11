@@ -3,6 +3,7 @@ import { basename, dirname, join } from "node:path";
 import type { Config } from "../config.js";
 import { stepFinishedEvent } from "../usage/events.js";
 import { emitUsage } from "../usage/hub.js";
+import { recordStepStat, stepStatOf } from "../monitor/step-stats.js";
 import { deliveryAfterStep, deliveryKeyEnv } from "../delivery/write.js";
 import { factoryHome } from "../home.js";
 import { loadFlow } from "../flow/load.js";
@@ -46,7 +47,8 @@ import { GitIdentitySchema, RepositorySchema, type Actor, type StepIdentity } fr
 import { emitLiveTelemetry, telemetryEnabled } from "../telemetry/telemetry.js";
 import { stepIdentity, type RunRecorder } from "../evidence/record.js";
 import { drainPushLog, pushLogFile, repositoryFact, type PolicyAnswer, type PolicyDenied, type RunPolicy } from "./policy-hooks.js";
-import { outputEnvName, ranEnvName, varEnvName, withScfAliases, type TemplateContext } from "./template.js";
+import { agentName } from "../agents/targets.js";
+import { agentEnvName, failedEnvName, outputEnvName, ranEnvName, varEnvName, withScfAliases, type TemplateContext } from "./template.js";
 import { boundEnv, capEnvValue, labelOutput, renderTrusted, stepTypesOf, trustOf, type OutputClassifier } from "./untrusted.js";
 
 /** Shell commands may only template trusted values; task and outputs go via env. */
@@ -152,7 +154,7 @@ export interface ApprovalDecision {
   note?: string;
 }
 
-export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode" | "sessionId" | "codexHome" | "costUsd" | "agent" | "tokens" | "limited" | "denied" | "unreachable" | "retried" | "tools" | "contextTokens" | "skills" | "skillCatalogue" | "held" | "slotWaitMs" | "pausedMs" | "envFailed"> & {
+export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode" | "sessionId" | "codexHome" | "costUsd" | "agent" | "tokens" | "limited" | "denied" | "unreachable" | "retried" | "tools" | "contextTokens" | "skills" | "skillCatalogue" | "held" | "slotWaitMs" | "netLostMs" | "pausedMs" | "envFailed" | "aiAccount" | "earlierCostByAccount"> & {
   /** A shell step printed more than it kept. Not stored in the record: it shows as the `oversize` signal of its label. */
   oversize?: boolean;
   /** A step with `allow_commands` needed a command that was refused (the command): the loop stops the run there. Not stored. */
@@ -204,6 +206,11 @@ export function stepEnv(scope: Scope, engine: StepEnvEngine, step?: Pick<Step, "
   for (const [id, s] of Object.entries(scope.ctx.steps)) env[outputEnvName(id)] = capEnvValue(String(s.output ?? ""), `steps.${id}.output`);
   const ran = ranOrder(engine.summary?.history ?? [], scope.prefix);
   for (const id of Object.keys(scope.ctx.steps)) if (ran[id]) env[ranEnvName(id)] = String(ran[id]);
+  // Set or blanked for every step with a record, so nothing is inherited from the server's own environment.
+  for (const [id, s] of Object.entries(scope.ctx.steps)) {
+    env[agentEnvName(id)] = agentName(String(s.agent ?? "")) ?? "";
+    env[failedEnvName(id)] = s.ok === false ? "1" : "";
+  }
   // Every consumer gets untrusted values scrubbed (secrets and configured patterns) before the step's own credentials are
   // added by the callers. An agent step may also quarantine them (`bound`). The SCF_ aliases get the same values.
   // A story handed to the planner for timing out must reach a person with its questions: the Foundry does not decide them itself.
@@ -386,6 +393,8 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
   } catch {
     /* usage is best effort */
   }
+  // the measures of the step (best effort: never throws into the run)
+  recordStepStat(stepStatOf(engine.summary, rec, meter), { onError: (m) => engine.log(`  ${m}`) });
   const secs =(rec.durationMs / 1000).toFixed(1);
   const tok = res.tokens ? `, ${Math.round((res.tokens.input + res.tokens.output) / 1000)}k tok` : "";
   engine.log(`${rec.ok ? "✔" : "✘"} ${rec.id} (${secs}s${res.costUsd ? `, $${res.costUsd.toFixed(4)}` : ""}${tok})${rec.error ? ` — ${rec.error}` : ""}`);

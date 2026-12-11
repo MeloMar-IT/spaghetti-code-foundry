@@ -186,12 +186,12 @@ export function showUnexpected(e) {
   toast(e?.message ? `Something went wrong. ${e.message}` : "Something went wrong.", "error");
 }
 
-/** The one confirmation dialog. Resolves true only on the confirm button; Escape, ✕, the backdrop and Cancel give false. */
-export function confirmDialog({ title, text, confirm = "Delete", cancel = "Cancel", danger = true } = {}) {
+/** The one confirmation dialog. Resolves true only on the confirm button; Escape, ✕, the backdrop and Cancel give false. `body` (an element) shows instead of `text`. */
+export function confirmDialog({ title, text, body, confirm = "Delete", cancel = "Cancel", danger = true } = {}) {
   let cancelBtn;
   const done = modal(title, (close) => {
     cancelBtn = h("button", { type: "button", onClick: () => close(false) }, cancel);
-    return h("div", { class: "stack" }, h("p", {}, text),
+    return h("div", { class: "stack" }, body ?? h("p", {}, text),
       h("div", { class: "row" }, h("span", { class: "spacer" }), cancelBtn,
         h("button", { type: "button", class: danger ? "danger" : "primary", onClick: () => close(true) }, confirm)));
   });

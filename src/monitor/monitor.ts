@@ -5,6 +5,7 @@ import type { DiskInput } from "../disk.js";
 import type { MonitorConfig, WatcherConfig } from "../config.js";
 import { pidAlive, runFile, type RunBrief, type RunSummary } from "../engine/state.js";
 import { errorLine, GITHUB_LIMIT_RE } from "../errors.js";
+import { notAFixOf } from "../failure.js";
 import { buildHistory, type DurationHistory } from "../estimate.js";
 import { factoryHome } from "../flow/load.js";
 import type { RateReading } from "../github.js";
@@ -84,7 +85,7 @@ export interface MonitorDeps {
   /** The guard rails: without it there is no circuit breaker and no counting of failed fixes. `beforeOpen` is for tests. */
   guard?: { startedAt?: Date; onLogError?: (msg: string) => void; beforeOpen?: () => void };
   /** The running Foundry's own build: its GitHub repository and whether it contains a commit. Without it, the fix commit is not known. */
-  self?: { repo: string; contains: (commit: string) => boolean };
+  self?: { repo: string; contains: (commit: string) => boolean; changed?: (commit: string) => Promise<string[] | undefined> };
 }
 
 /** What "make a story now" answers: the reporter's answer, or that the finding is unknown or the check failed. */
@@ -95,6 +96,10 @@ export const MAX_RUNS = 1000;
 const YIELD_EVERY = 25;
 /** A run of a story that cannot be read is tried this many times before it is given up for the fix commit. */
 const READ_TRIES = 3;
+/** Most fix commits whose changed files are read in one check (#1360). */
+const CHANGED_READS = 5;
+/** Failed reads of one fix commit's changed files before it is given up (per process). */
+const CHANGED_TRIES = 4;
 const HOUR = 3_600_000;
 /** The repair log is read this far back for the repairs the state could not count (see repair-state.ts). */
 const REPAIR_WINDOW_MS = 30 * 24 * HOUR;
@@ -235,6 +240,8 @@ export class Monitor {
   private manual = false;
   /** Run folder of a story's run → "none" (read, no commit line) or the number of failed reads so far. */
   private fixRuns = new Map<string, "none" | number>();
+  /** Failed story runs already read: whether they were no real try at a fix, by the time they were last written. */
+  private notFixRuns = new Map<string, { updatedAt: string; notFix: boolean }>();
   /** Area lock key → when the monitor first saw it without a running owner. */
   private orphans = new Map<string, string>();
   /** Repositories whose locks the server freed since the last saved check, with the number of the latest notice for each. */
@@ -351,6 +358,7 @@ export class Monitor {
     // Runs that build a bug story of the monitor are never looked at: a story about its own repair would run in circles.
     const stories = storyKeys(stored.findings);
     const storyRuns = briefs.filter((b) => isStoryRun(b, stories));
+    const notFix = await this.notFixes(storyRuns);
     const allRuns = await this.collect(briefs, start, config);
     const queue = this.d.scheduler.queue();
     const allActive: ActiveRun[] = queue.active.flatMap((a) => {
@@ -421,7 +429,7 @@ export class Monitor {
     let loaded: Loaded | undefined;
     if (guard) {
       if (inQuietTime(start, guard.startedAt, config.cooldown_minutes)) for (const f of merged.fresh) f.quietStart = true;
-      ({ findings, failed } = failedFixes(findings, storyRuns));
+      ({ findings, failed } = failedFixes(findings, storyRuns, notFix));
       if (config.report_to) {
         const target = config.report_to;
         const contains = this.d.self && this.d.self.repo.toLowerCase() === target.toLowerCase() ? this.d.self.contains : undefined;
@@ -466,10 +474,10 @@ export class Monitor {
         // Muted findings, and the runs of their stories, do not count.
         const decide = (l: Loaded) => {
           const mutes = activeMutes(l, start);
-          if (!mutes.length) return decideBreaker({ findings, storyRuns, config: config.breaker, now: start, from });
+          if (!mutes.length) return decideBreaker({ findings, storyRuns, config: config.breaker, now: start, from, notFix });
           const muted = findings.filter((f) => muteFor(mutes, f));
           const keys = storyKeys(muted);
-          return decideBreaker({ findings: findings.filter((f) => !muted.includes(f)), storyRuns: storyRuns.filter((b) => !isStoryRun(b, keys)), config: config.breaker, now: start, from });
+          return decideBreaker({ findings: findings.filter((f) => !muted.includes(f)), storyRuns: storyRuns.filter((b) => !isStoryRun(b, keys)), config: config.breaker, now: start, from, notFix });
         };
         const why = decide(loaded);
         if (why) {
@@ -599,6 +607,37 @@ export class Monitor {
   }
 
   /**
+   * The folder names of failed story runs that were no real try at a fix (see `notAFixOf`). One run file is read per failed
+   * run and only again when the run changed; a file that cannot be read counts as a real failure. Yields while it reads.
+   */
+  private async notFixes(storyRuns: RunBrief[]): Promise<Set<string>> {
+    const out = new Set<string>();
+    const seen = new Set<string>();
+    let loads = 0;
+    for (const b of storyRuns) {
+      if (b.status !== "failed" || b.interrupted) continue;
+      seen.add(b.dirName);
+      let hit = this.notFixRuns.get(b.dirName);
+      if (!hit || hit.updatedAt !== b.updatedAt) {
+        if (loads > 0 && loads % YIELD_EVERY === 0) await new Promise<void>((r) => setImmediate(r));
+        loads++;
+        let notFix = false;
+        try {
+          const run = this.d.scheduler.get(b.dirName);
+          notFix = !!run && notAFixOf(run) !== undefined;
+        } catch {
+          notFix = false;
+        }
+        hit = { updatedAt: b.updatedAt, notFix };
+        this.notFixRuns.set(b.dirName, hit);
+      }
+      if (hit.notFix) out.add(b.dirName);
+    }
+    for (const k of [...this.notFixRuns.keys()]) if (!seen.has(k)) this.notFixRuns.delete(k);
+    return out;
+  }
+
+  /**
    * Finds the fix commit of the stories that wait for the update: the newest succeeded run that built the story and printed
    * one. At most one run is read per story and check. A story is `pending` while a run that might hold the commit is left,
    * so a restart does not start its clock too early.
@@ -637,7 +676,51 @@ export class Monitor {
       this.fixRuns.set(first.dirName, read || failedReads >= READ_TRIES ? "none" : failedReads);
       if (left.some((b) => this.fixRuns.get(b.dirName) !== "none")) pending.add(f.fingerprint);
     }
-    return { findings: out, pending };
+    return { findings: await this.withChangedFiles(out, target, now.getTime()), pending };
+  }
+
+  /** Failed reads of the changed files, by commit, in this process: how many, and when the last one was (see withChangedFiles). */
+  private changedTries = new Map<string, { n: number; at: number }>();
+
+  /**
+   * Sets `changed` (the files of the fix commit) on the stories that have a commit but not the files yet. It does not wait for
+   * the clock: the clock may start before the read works. A commit shared by findings is read once per check; at most
+   * CHANGED_READS per check, the commits tried longest ago (or never) first, so none starves. A commit whose read failed
+   * CHANGED_TRIES times in this process is no longer asked about.
+   */
+  private async withChangedFiles(findings: Finding[], target: string, nowMs: number): Promise<Finding[]> {
+    const read = this.d.self?.changed;
+    if (!read) return findings;
+    const held = new Set<string>();
+    const wanted = new Set<string>();
+    for (const f of findings) {
+      const m = f.report;
+      if (!m?.fixCommit) continue;
+      held.add(m.fixCommit);
+      if (!m.changed && !m.muted && m.repo.toLowerCase() === target.toLowerCase() && (this.changedTries.get(m.fixCommit)?.n ?? 0) < CHANGED_TRIES) wanted.add(m.fixCommit);
+    }
+    // Commits that no finding holds any more are not remembered.
+    for (const commit of [...this.changedTries.keys()]) if (!held.has(commit)) this.changedTries.delete(commit);
+    const lastTry = (c: string) => this.changedTries.get(c)?.at ?? 0;
+    const order = [...wanted].sort((a, b) => lastTry(a) - lastTry(b) || (a < b ? -1 : a > b ? 1 : 0));
+    const files = new Map<string, string[]>();
+    for (const commit of order.slice(0, CHANGED_READS)) {
+      this.changedTries.set(commit, { n: (this.changedTries.get(commit)?.n ?? 0) + 1, at: nowMs });
+      try {
+        const list = await read(commit);
+        if (list) {
+          files.set(commit, list);
+          this.changedTries.delete(commit);
+        }
+      } catch {
+        // counted above: tried again at a later check, until CHANGED_TRIES
+      }
+    }
+    if (!files.size) return findings;
+    return findings.map((f) => {
+      const list = f.report?.fixCommit ? files.get(f.report.fixCommit) : undefined;
+      return list && f.report && !f.report.changed ? { ...f, report: { ...f.report, changed: list } } : f;
+    });
   }
 
   /** Open issues with a waiting label that Needs you does not list (see unlisted.ts). Never throws. */

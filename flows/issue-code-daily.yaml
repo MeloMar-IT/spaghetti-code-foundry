@@ -4,17 +4,19 @@
 # 
 # pull ticket → today's branch (waits while the daily PR is unmerged) → plan check → baseline tests
 #   → Claude codes → guard → tests ⟲ fix (max 3)
-#   → Codex review 1 → Claude fixes → tests ⟲ fix (max 3)
-#   → Codex review 2 → Claude fixes → tests ⟲ fix (max 3)      (an APPROVE skips ahead)
-#   → risky areas touched: chain tests (risky_check) → Codex reliability review ⟲ fix (2 rounds at most)
+#   → review 1 → Claude fixes → tests ⟲ fix (max 3)
+#   → review 2 → Claude fixes → tests ⟲ fix (max 3)      (an APPROVE skips ahead)
+#   → risky areas touched: chain tests (risky_check) → reliability review ⟲ fix (2 rounds at most)
+#   (Claude codes and Codex reviews unless roles.coder / roles.reviewer say otherwise)
 #   → docs → guard (+ docs updated) → commit "Resolve #N" → push → report on the issue
 # implement times out again after the retries → the planner splits it (split gate) or asks
 # ────────────────────────────────────────────────────────────────────────
 name: issue-code-daily
-description: "Code a planned issue on the day's branch: tests, 2 Codex reviews, docs, commit, push, report"
+description: "Code a planned issue on the day's branch: tests, 2 reviews, docs, commit, push, report"
 workspace: empty
 one_per_repo: true
 defaults:
+  agent_role: coder
   model: claude-sonnet-5-5
   timeout_sec: 2400
   max_budget_usd: 6
@@ -142,6 +144,7 @@ var_info:
 steps:
   - id: pull_ticket
     type: shell
+    on_failure: fail
     repo_access: true
     description: Read the GitHub issue as plain text
     run: |
@@ -473,7 +476,7 @@ steps:
   - id: review_1
     type: claude
     skill_role: reviewer
-    agent: codex
+    agent_role: reviewer
     permission_mode: dontAsk
     allowed_tools:
       - Read
@@ -527,7 +530,7 @@ steps:
     type: claude
     resume: implement
     prompt: |-
-      A reviewer (Codex) looked at your changes. Fix every point you agree with. For points you
+      A reviewer looked at your changes. Fix every point you agree with. For points you
       disagree with, explain why in one line each. Keep tests passing; don't write docs yet.
 
       Rules for tests (for every test runner):
@@ -729,7 +732,7 @@ steps:
   - id: review_2
     type: claude
     skill_role: reviewer
-    agent: codex
+    agent_role: reviewer
     permission_mode: dontAsk
     allowed_tools:
       - Read
@@ -783,7 +786,7 @@ steps:
     type: claude
     resume: implement
     prompt: |-
-      A reviewer (Codex) looked at your changes. Fix every point you agree with. For points you
+      A reviewer looked at your changes. Fix every point you agree with. For points you
       disagree with, explain why in one line each. Keep tests passing; don't write docs yet.
 
       Rules for tests (for every test runner):
@@ -974,6 +977,7 @@ steps:
       - read_only
   - id: risky_check
     type: shell
+    on_failure: fail
     timeout_sec: 7500
     max_visits: 6
     description: "Risky areas: runs the chain tests of the areas the story touches and keeps proof (RISKY: none, ok or missing); no verdict fails the run"
@@ -1016,7 +1020,7 @@ steps:
     on_success: address_reliability
   - id: reliability_review
     type: claude
-    agent: codex
+    agent_role: reviewer
     permission_mode: dontAsk
     allowed_tools:
       - Read
@@ -1127,7 +1131,7 @@ steps:
     jump_only: true
     max_visits: 2
     prompt: |-
-      A reliability review (Codex) of your change found the problems below. Fix every [high] point of the changed behaviour (not the
+      A reliability review of your change found the problems below. Fix every [high] point of the changed behaviour (not the
       ones marked [untouched]); a [medium] or [low] point goes to a follow-up story, so leave it alone. For a point you disagree with,
       explain why in one line. Where a failure is covered only by fakes or not at all, add a test of the
       real chain. Keep tests passing; don't write docs yet.
@@ -1326,6 +1330,7 @@ steps:
       - project_scripts
       - read_only
   - id: risky_approve
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -1561,6 +1566,7 @@ steps:
       - project_scripts
       - read_only
   - id: commit
+    on_failure: fail
     type: shell
     repo_access: true
     run: |-
@@ -1572,7 +1578,8 @@ steps:
         *) echo "risky approval: it could not be checked — nothing is committed or pushed, and the work is kept"; exit 1 ;;
       esac
       title=$(node "$FACTORY_TOOLS/story" title 2>/dev/null)
-      git commit -q -m "Resolve #$FACTORY_VAR_ISSUE: $title" -m "Written by Claude, reviewed by Codex, tests passing. Spaghetti Code Foundry run $FACTORY_RUN_ID"
+      rv="${FACTORY_AGENT_OF_REVIEW_1:-the reviewer}"; [ -n "$FACTORY_AGENT_OF_REVIEW_2" ] && [ "$FACTORY_AGENT_OF_REVIEW_2" != "$rv" ] && rv="$rv and $FACTORY_AGENT_OF_REVIEW_2"
+      git commit -q -m "Resolve #$FACTORY_VAR_ISSUE: $title" -m "Written by ${FACTORY_AGENT_OF_IMPLEMENT:-Claude}, reviewed by $rv, tests passing. Spaghetti Code Foundry run $FACTORY_RUN_ID"
       git log --oneline -1
     routes:
       - if: "^RISKY_RECHECK:"
@@ -1590,10 +1597,11 @@ steps:
     run: |-
       branch=$(git branch --show-current); sha=$(git rev-parse HEAD)
       verdict() { printf '%s\n' "$1" | sed -n 's/^VERDICT: *//p' | tail -1; }
+      rv="${FACTORY_AGENT_OF_REVIEW_1:-the reviewer}"; [ -n "$FACTORY_AGENT_OF_REVIEW_2" ] && [ "$FACTORY_AGENT_OF_REVIEW_2" != "$rv" ] && rv="$rv and $FACTORY_AGENT_OF_REVIEW_2"
       { echo "$FACTORY_FIRST_SHIPS"; echo
         echo "🤖 **Spaghetti Code Foundry** implemented this on branch \`$branch\` (commit https://github.com/$FACTORY_VAR_GITHUB_REPO/commit/$sha)."
         echo; echo "### What was done"; printf '%s\n' "$FACTORY_OUT_IMPLEMENT"
-        echo; echo "### Review (Codex)"
+        echo; echo "### Review ($rv)"
         echo "- round 1: $(verdict "$FACTORY_OUT_REVIEW_1")"
         [ -n "$FACTORY_OUT_REVIEW_2" ] && echo "- round 2: $(verdict "$FACTORY_OUT_REVIEW_2")"
         echo; echo "### Tests"; echo '```'; cat "{{run.dir}}/last-tests.txt"; echo '```'
@@ -1605,6 +1613,7 @@ steps:
         | node "$FACTORY_TOOLS/story" comment
     on_success: end
   - id: baseline_failed
+    on_failure: fail
     type: shell
     jump_only: true
     description: "Stop: the tests fail before any change, and not only the tests the issue names to fix"
@@ -1701,6 +1710,7 @@ steps:
     on_success: fail
     on_failure: fail
   - id: send_back
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -1713,6 +1723,8 @@ steps:
     run: |-
       fresh() { [ "${1:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ]; }
       fresh "$FACTORY_RAN_PLAN_REVIEW" || FACTORY_OUT_PLAN_REVIEW=""
+      # A review that failed or said nothing was no review: the posted plan says so, and its text counts for nothing.
+      unchecked=""; if fresh "$FACTORY_RAN_PLAN_REVIEW" && { [ -n "$FACTORY_FAILED_PLAN_REVIEW" ] || [ -z "$FACTORY_OUT_PLAN_REVIEW" ]; }; then unchecked=1; FACTORY_OUT_PLAN_REVIEW=""; fi
       fresh "$FACTORY_RAN_REVISE_GATE" || FACTORY_OUT_REVISE_GATE=""
       fresh "$FACTORY_RAN_REVISE_PLAN" || FACTORY_OUT_REVISE_PLAN=""
       fresh "$FACTORY_RAN_FORCE_SPLIT" || FACTORY_OUT_FORCE_SPLIT=""
@@ -1760,6 +1772,8 @@ steps:
     run: |-
       fresh() { [ "${1:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ]; }
       fresh "$FACTORY_RAN_PLAN_REVIEW" || FACTORY_OUT_PLAN_REVIEW=""
+      # A review that failed or said nothing was no review: the posted plan says so, and its text counts for nothing.
+      unchecked=""; if fresh "$FACTORY_RAN_PLAN_REVIEW" && { [ -n "$FACTORY_FAILED_PLAN_REVIEW" ] || [ -z "$FACTORY_OUT_PLAN_REVIEW" ]; }; then unchecked=1; FACTORY_OUT_PLAN_REVIEW=""; fi
       fresh "$FACTORY_RAN_REVISE_GATE" || FACTORY_OUT_REVISE_GATE=""
       fresh "$FACTORY_RAN_REVISE_PLAN" || FACTORY_OUT_REVISE_PLAN=""
       fresh "$FACTORY_RAN_FORCE_SPLIT" || FACTORY_OUT_FORCE_SPLIT=""
@@ -1839,6 +1853,8 @@ steps:
     run: |-
       fresh() { [ "${1:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ]; }
       fresh "$FACTORY_RAN_PLAN_REVIEW" || FACTORY_OUT_PLAN_REVIEW=""
+      # A review that failed or said nothing was no review: the posted plan says so, and its text counts for nothing.
+      unchecked=""; if fresh "$FACTORY_RAN_PLAN_REVIEW" && { [ -n "$FACTORY_FAILED_PLAN_REVIEW" ] || [ -z "$FACTORY_OUT_PLAN_REVIEW" ]; }; then unchecked=1; FACTORY_OUT_PLAN_REVIEW=""; fi
       fresh "$FACTORY_RAN_REVISE_GATE" || FACTORY_OUT_REVISE_GATE=""
       fresh "$FACTORY_RAN_REVISE_PLAN" || FACTORY_OUT_REVISE_PLAN=""
       fresh "$FACTORY_RAN_FORCE_SPLIT" || FACTORY_OUT_FORCE_SPLIT=""
@@ -1880,6 +1896,7 @@ steps:
     on_success: create_split
     on_failure: stop
   - id: create_split
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -1887,6 +1904,8 @@ steps:
     run: |-
       fresh() { [ "${1:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ]; }
       fresh "$FACTORY_RAN_PLAN_REVIEW" || FACTORY_OUT_PLAN_REVIEW=""
+      # A review that failed or said nothing was no review: the posted plan says so, and its text counts for nothing.
+      unchecked=""; if fresh "$FACTORY_RAN_PLAN_REVIEW" && { [ -n "$FACTORY_FAILED_PLAN_REVIEW" ] || [ -z "$FACTORY_OUT_PLAN_REVIEW" ]; }; then unchecked=1; FACTORY_OUT_PLAN_REVIEW=""; fi
       fresh "$FACTORY_RAN_REVISE_GATE" || FACTORY_OUT_REVISE_GATE=""
       fresh "$FACTORY_RAN_REVISE_PLAN" || FACTORY_OUT_REVISE_PLAN=""
       fresh "$FACTORY_RAN_FORCE_SPLIT" || FACTORY_OUT_FORCE_SPLIT=""
