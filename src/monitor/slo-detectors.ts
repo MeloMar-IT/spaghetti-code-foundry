@@ -105,13 +105,16 @@ function groupVisits(input: DetectorInput, hours: number, keep: (v: StepVisit) =
   return groups;
 }
 
+/** With fewer than 20 visits the nearest-rank p95 is the slowest visit: one slow visit alone is not reported. `min_visits: 1` reports it. */
+const MIN_SLOW_VISITS = 2;
+
 const stepLatencyP95: Detector = {
   name: "step-latency-p95",
   repair: "auto",
-  description: "The slowest usual visits of a step take longer than the limit, not counting waits for a test slot or overload pauses. Something may be slow, such as a tool, a model or the machine.",
+  description: "At least 2 visits of a step (1 when least visits is 1) and its p95 are above the limit, not counting waits for a test slot or pauses. Something may be slow, such as a tool, a model or the machine.",
   slo: {
     owner: "admin",
-    threshold: (c) => `p95 above ${c.step_latency_p95.minutes} minutes, from at least ${plural(c.step_latency_p95.min_visits, "visit")}`,
+    threshold: (c) => `p95 above ${c.step_latency_p95.minutes} minutes, from at least ${plural(c.step_latency_p95.min_visits, "visit")}, with at least ${Math.min(MIN_SLOW_VISITS, c.step_latency_p95.min_visits)} above it`,
     window: (c) => hours(c.step_latency_p95.within_hours),
     action: "Look at the slowest visits of the step, then speed up its tool, model or machine, or give it a longer timeout.",
   },
@@ -125,12 +128,14 @@ const stepLatencyP95: Detector = {
       if (times.length < min_visits) continue;
       const p = p95(times);
       if (p <= minutes * MIN) continue;
+      const slow = times.filter((t) => t > minutes * MIN).length;
+      if (slow < Math.min(MIN_SLOW_VISITS, min_visits)) continue;
       out.push({
         detector: "step-latency-p95",
         fingerprint: `step-latency-p95|${key}`,
         severity: "minor",
-        summary: `Step ${g.step} of flow ${g.flow} has a p95 of ${minutesOf(p)} minutes over ${plural(times.length, "visit")}, above ${minutes}.`,
-        evidence: { counts: { visits: times.length, p95_minutes: Math.round(p / MIN), slowest_minutes: Math.round(Math.max(...times) / MIN) }, times: latest(g.visits.map((v) => v.at)), steps: [g.step], flows: [g.flow], ...(g.repo ? { repos: [g.repo] } : {}) },
+        summary: `Step ${g.step} of flow ${g.flow} has a p95 of ${minutesOf(p)} minutes over ${plural(times.length, "visit")}, above ${minutes}; ${plural(slow, "visit")} above the limit.`,
+        evidence: { counts: { visits: times.length, slow_visits: slow, p95_minutes: Math.round(p / MIN), slowest_minutes: Math.round(Math.max(...times) / MIN) }, times: latest(g.visits.map((v) => v.at)), steps: [g.step], flows: [g.flow], ...(g.repo ? { repos: [g.repo] } : {}) },
         about: "foundry",
         ...(g.repo ? { repo: g.repo } : {}),
       });

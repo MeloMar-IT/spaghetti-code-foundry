@@ -91,14 +91,39 @@ describe("evidence-finalization", () => {
 });
 
 describe("step-latency-p95", () => {
-  const five = (last: number, over: Partial<StepVisit> = {}) => measured({ visits: [50, 50, 50, 50, last].map((m) => visit({ durationMs: m * MIN, ...over })) });
+  const five = (last: number, over: Partial<StepVisit> = {}) => measured({ visits: [50, 50, 50, last, last].map((m) => visit({ durationMs: m * MIN, ...over })) });
+  const many = (mins: number[]) => measured({ visits: mins.map((m) => visit({ durationMs: m * MIN })) });
   it("finds a p95 above the limit, not at it", () => {
     const f = find("step-latency-p95", { measures: [five(61)] });
     expect(f).toHaveLength(1);
-    expect(f[0]).toMatchObject({ fingerprint: "step-latency-p95|acme/app|issue-gitflow|build", severity: "minor", about: "foundry", repo: "acme/app", evidence: { counts: { visits: 5, p95_minutes: 61 } } });
+    expect(f[0]).toMatchObject({ fingerprint: "step-latency-p95|acme/app|issue-gitflow|build", severity: "minor", about: "foundry", repo: "acme/app", evidence: { counts: { visits: 5, slow_visits: 2, p95_minutes: 61 } } });
     expect(find("step-latency-p95", { measures: [five(60)] })).toEqual([]);
   });
+  it("does not report one slow visit among 19 (#1443)", () => {
+    expect(find("step-latency-p95", { measures: [many([...Array<number>(18).fill(20), 60.5])] })).toEqual([]);
+  });
+  it("reports two slow visits, with the count in the evidence", () => {
+    const f = find("step-latency-p95", { measures: [many([...Array<number>(17).fill(20), 61, 61])] });
+    expect(f).toHaveLength(1);
+    expect(f[0]).toMatchObject({ fingerprint: "step-latency-p95|acme/app|issue-gitflow|build", evidence: { counts: { visits: 19, slow_visits: 2, p95_minutes: 61, slowest_minutes: 61 } } });
+  });
+  it("reports one slow visit when min_visits is 1", () => {
+    const config = withConfig({ step_latency_p95: { min_visits: 1 } });
+    const f = find("step-latency-p95", { measures: [many([90])], config });
+    expect(f).toHaveLength(1);
+    expect(f[0]!.evidence.counts).toMatchObject({ visits: 1, slow_visits: 1 });
+  });
+  it("does not report a p95 at the limit, even with two slow visits", () => {
+    expect(find("step-latency-p95", { measures: [many([...Array<number>(38).fill(20), 90, 90])] })).toEqual([]);
+  });
+  it("does not count a visit exactly at the limit as slow", () => {
+    expect(find("step-latency-p95", { measures: [many([...Array<number>(17).fill(20), 60, 61])] })).toEqual([]);
+  });
+  it("says in its threshold that two visits must be above the limit", () => {
+    expect(detectorInfo(config).find((d) => d.name === "step-latency-p95")!.slo!.threshold).toContain("with at least 2 above it");
+  });
   it("needs the least visits, and only counts visits in the window", () => {
+    expect(find("step-latency-p95", { measures: [five(90)] })).toHaveLength(1);
     expect(find("step-latency-p95", { measures: [measured({ visits: five(90).visits.slice(1) })] })).toEqual([]);
     const old = five(90);
     old.visits[0]!.at = at(25 * HOUR);
@@ -404,7 +429,7 @@ describe("files", () => {
       expect(find("step-latency-p95", { measures: await build({ pausedMs: 70 * MIN }) })).toEqual([]);
       const f = find("step-latency-p95", { measures: await build({}) });
       expect(f).toHaveLength(1);
-      expect(f[0]!.evidence.counts).toEqual({ visits: 5, p95_minutes: 120, slowest_minutes: 120 });
+      expect(f[0]!.evidence.counts).toEqual({ visits: 5, slow_visits: 5, p95_minutes: 120, slowest_minutes: 120 });
     });
 
     it("takes only a failed run with a reason that starts with the word as interrupted", () => {
