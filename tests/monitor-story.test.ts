@@ -165,6 +165,32 @@ describe("buildStory", () => {
     }
   });
 
+  it("has its own text for test-leftovers, and names the step only for a built-in flow", () => {
+    const build = (flows: string[] | undefined) => buildStory(
+      finding({ detector: "test-leftovers", fingerprint: "test-leftovers|acme/app", about: "project", repo: "acme/app", evidence: { counts: { runs_in_a_row: 6, processes: 49 }, steps: ["run_tests"], flows, repos: ["acme/app"] } }),
+      { lines: [], builtinSteps: { "issue-gitflow": ["run_tests"] } },
+    );
+    const { title, body } = build(["issue-gitflow"]);
+    expect(title).toBe("The tests of a watched repository leave processes running");
+    expect(title).not.toBe("The monitor found a problem of the Foundry");
+    for (const h of HEADINGS) expect(body).toContain(`## ${h}`);
+    expect(body.match(/- \[ \]/g)).toHaveLength(2);
+    expect(hashIn(body)).toBe(markerHash("test-leftovers|acme/app"));
+    expect(body).toContain("tools/test-slot");
+    expect(body).toContain("src/monitor/work-detectors.ts");
+    expect(body).toContain("runs in a row: 6");
+    expect(body).not.toContain("src/monitor/detectors.ts");
+    expect(body).not.toContain("acme/app");
+    expect(body).not.toContain("a person checks this");
+    expect(body.split("\n")).toContain("- Flow: issue-gitflow");
+    expect(body.split("\n")).toContain("- Step: `run_tests`");
+    for (const flows of [undefined, ["my-private-flow"]]) {
+      const b = build(flows).body;
+      expect(b.split("\n")).toContain("- Step: a step");
+      expect(b).not.toContain("my-private-flow");
+    }
+  });
+
   it("leaves out values that are not what they should be", () => {
     const f = finding({
       detector: TOKEN,

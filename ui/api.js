@@ -154,6 +154,9 @@ export const api = {
   metricsSharing: () => (viewAs ? Promise.reject(Object.assign(new Error(PREVIEW_TEXT), { preview: true })) : req("GET", "/api/account/metrics-sharing", undefined, false, false, undefined, AbortSignal.timeout(VIEW_TIMEOUT_MS))),
   // what the shared metrics would send and sent last (#888); like metricsSharing, never in a preview of another account
   metricsSharePreview: () => (viewAs ? Promise.reject(Object.assign(new Error(PREVIEW_TEXT), { preview: true })) : req("GET", "/api/account/metrics-sharing/preview")),
+  // the caller's own e-mail switches (#1375); never in a preview of another account (the server refuses it)
+  mailNotify: () => (viewAs ? Promise.reject(Object.assign(new Error(PREVIEW_TEXT), { preview: true })) : req("GET", "/api/account/mail-notifications", undefined, false, false, undefined, AbortSignal.timeout(VIEW_TIMEOUT_MS))),
+  setMailNotify: (change) => req("PUT", "/api/account/mail-notifications", change, false, false, undefined, AbortSignal.timeout(VIEW_TIMEOUT_MS)),
   setMetricsSharing: (answer) => req("PUT", "/api/account/metrics-sharing", { answer }, false, false, undefined, AbortSignal.timeout(VIEW_TIMEOUT_MS)),
   signOut: () => req("DELETE", "/api/session", undefined, false, true),
   startViewAs: (userId) => req("POST", "/api/admin/view-as", { userId }, false, true),
@@ -244,7 +247,8 @@ export const api = {
   auditExportUrl:(filters) => `/api/audit/export${auditQuery(filters)}`,
   allRepos: () => req("GET", "/api/admin/repos"),
   setRepoSettings: (id, body) => req("PUT", `/api/admin/repos/${enc(id)}/settings`, body),
-  setRepoReady: (id, body) => req("PUT", `/api/admin/repos/${enc(id)}/ready`, body),
+  setRepoController: (id, on) => req("PUT", `/api/admin/repos/${enc(id)}/controller`, { on }),
+  setRepoReady:(id, body) => req("PUT", `/api/admin/repos/${enc(id)}/ready`, body),
   repoBudget: (id) => req("GET", `/api/admin/repos/${enc(id)}/budget`),
   setRepoBudget: (id, usd) => req("PUT", `/api/admin/repos/${enc(id)}/budget`, { dailyBudgetUsd: usd }),
   transferRepo: (id, email) => req("POST", `/api/admin/repos/${enc(id)}/transfer`, { email }),

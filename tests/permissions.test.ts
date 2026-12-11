@@ -261,6 +261,8 @@ const EXAMPLES: Record<string, Example> = {
   "PUT me/view": { path: "me/view", body: {}, user: 400, admin: 400 },
   "GET account/metrics-sharing": { path: "account/metrics-sharing", user: 200, admin: 200 },
   "PUT account/metrics-sharing": { path: "account/metrics-sharing", body: {}, user: 400, admin: 400 },
+  "GET account/mail-notifications": { path: "account/mail-notifications", user: 200, admin: 200 },
+  "PUT account/mail-notifications": { path: "account/mail-notifications", body: {}, user: 400, admin: 400 },
   "GET account/metrics-sharing/preview": { path: "account/metrics-sharing/preview", user: 200, admin: 200 },
   "DELETE users/:id": no(`users/${UNKNOWN}`, 404),
   "GET service-accounts": no("service-accounts", 200),
@@ -394,6 +396,7 @@ const EXAMPLES: Record<string, Example> = {
   "POST admin/repos/:id/watchers": no(`admin/repos/${UNKNOWN}/watchers`, 404, {}),
   "PUT admin/repos/:id/watchers/:wid": no(`admin/repos/${UNKNOWN}/watchers/x`, 404, {}),
   "DELETE admin/repos/:id/watchers/:wid": no(`admin/repos/${UNKNOWN}/watchers/x`, 404),
+  "PUT admin/repos/:id/controller": no(`admin/repos/${UNKNOWN}/controller`, 404, { on: false }),
   "GET admin/controller-suggestions": no("admin/controller-suggestions", 200),
   "POST admin/controller-suggestions/:id/preview": no(`admin/controller-suggestions/${UNKNOWN}/preview`, 404, {}),
   "POST admin/controller-suggestions/:id/approve": no(`admin/controller-suggestions/${UNKNOWN}/approve`, 404, { shown: "a".repeat(64) }),
@@ -1220,11 +1223,45 @@ describe("repositories over HTTP", () => {
   });
 });
 
+const ctl = () => ctx.config().controller;
+
+describe("the controller switch of a repository over HTTP (#1317)", () => {
+  it("is set by an admin, shows in the repository rows, and stops an approval until it is turned on again", async () => {
+    const repoId = ((await call(ann, "GET", "/api/repos")).json() as { id: string; github?: string }[]).find((r) => r.github === "acme/app")!.id;
+    addRepoWatcher(repoId, { id: "sw" });
+    const path = `/api/admin/repos/${repoId}/controller`;
+    const row = async () => ((await call(admin, "GET", "/api/admin/repos")).json() as { id: string; controller?: { on: boolean; foundryOn: boolean } }[]).find((r) => r.id === repoId)!;
+    const fake = { checksFor: async () => ({ describe: () => ({}), rules: { read: undefined, flowVars: () => ({}) }, flowError: () => undefined, local: false, references: () => undefined }), redactor: emptyRedactor, settings: () => ctl() };
+    try {
+      expect((await call(ann, "PUT", path, { on: false })).status).toBe(403);
+      expect((await call(admin, "PUT", path, { on: "no" })).status).toBe(400);
+      expect((await call(admin, "PUT", path, [])).status).toBe(400);
+      expect((await row()).controller).toEqual({ on: true, foundryOn: true });
+      expect((await offerControllerSuggestion({ repoId, watcherId: "sw", path: "every", value: "30m", reason: "runs are late", effect: "checks more often" }, fake)).status).toBe("pending");
+      const sid = ((await call(admin, "GET", `/api/admin/controller-suggestions?repo=${repoId}`)).json() as { id: string }[])[0]!.id;
+      const shown = ((await call(admin, "POST", `/api/admin/controller-suggestions/${sid}/preview`, {})).json() as { shown: string }).shown;
+
+      const off = await call(admin, "PUT", path, { on: false });
+      expect([off.status, off.json()]).toEqual([200, { on: false, foundryOn: true }]);
+      expect((await row()).controller).toEqual({ on: false, foundryOn: true });
+      const refused = await call(admin, "POST", `/api/admin/controller-suggestions/${sid}/approve`, { shown });
+      expect([refused.status, refused.text]).toEqual([409, expect.stringContaining("off for this repository")]);
+      expect(listRepoWatchers().find((w) => w.id === "sw")!.every).not.toBe("30m");
+
+      expect((await call(admin, "PUT", path, { on: true })).status).toBe(200);
+      expect((await call(admin, "POST", `/api/admin/controller-suggestions/${sid}/approve`, { shown })).status).toBe(200);
+      expect(listRepoWatchers().find((w) => w.id === "sw")!.every).toBe("30m");
+    } finally {
+      removeRepoWatcher(repoId, "sw", { by: "test" });
+    }
+  });
+});
+
 describe("suggestions of the controller over HTTP (#1316)", () => {
   it("approves a persisted suggestion through the real checks, refuses a stale shown and keeps a dismissal on disk", async () => {
     const repoId = ((await call(ann, "GET", "/api/repos")).json() as { id: string; github?: string }[]).find((r) => r.github === "acme/app")!.id;
     addRepoWatcher(repoId, { id: "sugg" });
-    const fake = { checksFor: async () => ({ describe: () => ({}), rules: { read: undefined, flowVars: () => ({}) }, flowError: () => undefined, local: false, references: () => undefined }), redactor: emptyRedactor };
+    const fake = { checksFor: async () => ({ describe: () => ({}), rules: { read: undefined, flowVars: () => ({}) }, flowError: () => undefined, local: false, references: () => undefined }), redactor: emptyRedactor, settings: () => ctl() };
     const offer = (value: string) => offerControllerSuggestion({ repoId, watcherId: "sugg", path: "every", value, reason: "runs are late", effect: "checks more often" }, fake);
     const sugg = (path = "") => `/api/admin/controller-suggestions${path}`;
     try {
