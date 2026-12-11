@@ -53,6 +53,7 @@ describe("glossary", () => {
     ["monitor_silent", {}, "monitor not running"],
     ["monitor_needs_you", {}, "waiting for you — two fixes did not work"],
     ["monitor_needs_you", { ask: true }, "waiting for you — approve a change"],
+    ["monitor_needs_you", { person: true }, "waiting for you — only a person can fix it"],
     ["home_changed", {}, "waiting for you — tests changed this computer"],
     ["import_paused", {}, "waiting for you — confirm the import"],
     ["install_retired", {}, "retired — the work moved to another computer"],

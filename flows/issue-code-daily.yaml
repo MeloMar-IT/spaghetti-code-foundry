@@ -142,6 +142,7 @@ var_info:
 steps:
   - id: pull_ticket
     type: shell
+    on_failure: fail
     repo_access: true
     description: Read the GitHub issue as plain text
     run: |
@@ -974,6 +975,7 @@ steps:
       - read_only
   - id: risky_check
     type: shell
+    on_failure: fail
     timeout_sec: 7500
     max_visits: 6
     description: "Risky areas: runs the chain tests of the areas the story touches and keeps proof (RISKY: none, ok or missing); no verdict fails the run"
@@ -1326,6 +1328,7 @@ steps:
       - project_scripts
       - read_only
   - id: risky_approve
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -1561,6 +1564,7 @@ steps:
       - project_scripts
       - read_only
   - id: commit
+    on_failure: fail
     type: shell
     repo_access: true
     run: |-
@@ -1605,6 +1609,7 @@ steps:
         | node "$FACTORY_TOOLS/story" comment
     on_success: end
   - id: baseline_failed
+    on_failure: fail
     type: shell
     jump_only: true
     description: "Stop: the tests fail before any change, and not only the tests the issue names to fix"
@@ -1701,6 +1706,7 @@ steps:
     on_success: fail
     on_failure: fail
   - id: send_back
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -1880,6 +1886,7 @@ steps:
     on_success: create_split
     on_failure: stop
   - id: create_split
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true

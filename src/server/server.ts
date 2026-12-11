@@ -74,7 +74,8 @@ import type { ExportHold } from "./data-export-hold.js";
 import { BUSY_RENEW_MS, syncBusyCap } from "../ops/busy.js";
 import { loadPlugins, type PluginRegistry } from "../plugins/load.js";
 import { PLUGIN_PATH, servePluginFile } from "./plugin-files.js";
-import { CSP, HSTS, listenProblem, localUrl, requestAccess } from "./net.js";
+import { CSP, HSTS, effectiveListen, listenProblem, localUrl, requestAccess } from "./net.js";
+import { inContainer } from "../platform/setup.js";
 import { ACCOUNT_SWEEP_MS, accountActive, accountSweeper } from "./account-work.js";
 import { adoptRuns } from "../auth/run-owner.js";
 import { hasIdentityProvider } from "../auth/identity.js";
@@ -114,7 +115,7 @@ import { ServiceSupervisor, type ServicesHandle } from "../services/supervisor.j
 import { watchServiceConfig } from "../services/watch.js";
 import { auditNetworkRefusal, auditRefused, checkServiceRepos, clientLabel, newServiceCall, serviceBearer, serviceCaller, serviceOk, serviceStillAllowed, type ServiceCall } from "./service-requests.js";
 import { logRing, readAllAreaLocks } from "../monitor/monitor.js";
-import { diskWatch, gbText, readFreeSpace, underGb, type FreeSpace } from "../disk.js";
+import { diskIsLow, diskWatch, gbText, readFreeSpace, underGb, type FreeSpace } from "../disk.js";
 import { WorkspaceCleaner } from "../engine/workspace-cleanup.js";
 import { authorize, findRule, ruleKey } from "./permissions.js";
 import { sinceRoutes } from "./since.js";
@@ -347,7 +348,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       return undefined; // an unreadable store: findings are only shown
     }
   };
-  const listen = config.server.listen;
+  const listen = effectiveListen(config.server.listen, inContainer());
   // Plugins load once, in order, before the queue and the watchers exist. A failure stops the start.
   let plugins: PluginRegistry;
   opts.onStartStage?.("plugins");
@@ -364,7 +365,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   loaded.plugins = plugins;
   stage("plugins");
   // Before the queue and the watchers start: a non-local address needs accounts, or an identity provider (it registers above).
-  const problem = listenProblem(listen, () => hasIdentityProvider() || hasAdmin());
+  const problem = listenProblem(listen, () => hasIdentityProvider() || hasAdmin(), inContainer());
   if (problem) {
     log(problem);
     throw new Error(problem);
@@ -465,12 +466,14 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     },
   });
   if (held) scheduler.holdUntil(held);
-  // Ended runs lose their workspace folder after `limits.workspace_keep_days`: once at start, then at most once an hour.
+  // Ended runs lose their workspace folder after `limits.workspace_keep_days` (sooner while the disk is nearly full):
+  // once at start, then at most once an hour.
   const workspaceCleaner = process.env.FACTORY_NO_WORKSPACE_CLEANUP === "1" && !opts.cleanupNow
     ? undefined
     : new WorkspaceCleaner({
         runsDir: opts.runsDir,
         days: () => effective.limits.workspace_keep_days,
+        diskLow: freeSpace ? () => diskIsLow(freeSpace, dataDir, effective.monitor.disk_low.percent) : undefined,
         candidates: (match) => scheduler.newestWhere(match, Number.MAX_SAFE_INTEGER),
         isBusy: (id) => scheduler.isActive(id) || scheduler.isQueued(id) || !!scheduler.heldBy(id),
         holders: () => new Set(readAllAreaLocks().flatMap((l) => [l.runId, resolve(l.runDir)])),
@@ -518,7 +521,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   };
   opts.onStartStage?.("watchers");
   let budgetFor: ReturnType<typeof budgetService> | undefined;
-  const watchers = new WatcherManager({ scheduler, runsDir: opts.runsDir, repo: opts.repo, config: () => effective, areaWait, log, serverLog: ring.lines, restart: () => ctx.restart, hold: () => !!ctx.startHeld,
+  const watchers = new WatcherManager({ scheduler, runsDir: opts.runsDir, repo: opts.repo, config: () => effective, areaWait, log, serverLog: ring.lines, claudeBin: opts.claudeBin, restart: () => ctx.restart, hold: () => !!ctx.startHeld,
     // Read on every monitor check; files only. It must never throw into the monitor, not even before ctx exists.
     needsYou: () => { try { return listedIssues(turnFor(ctx).all); } catch { return undefined; } },
     disk: freeSpace ? diskWatch({ dataDir, runsDir: opts.runsDir, freeSpace }) : undefined,

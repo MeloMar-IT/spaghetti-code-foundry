@@ -625,6 +625,10 @@ A run that stops waits as needs you, and the reason names the command, for examp
 A long command is shortened at a space. The step is not retried by its `on_failure` branch, and a stop from a sub-flow
 stops the parent run too.
 
+A built-in shell step that stops a run on purpose, such as a failed baseline, a refused push or an input check, is marked
+`on_failure: "fail"`. Such a step is not retried after a short outage or by the watcher's time-limit retry, because a
+wait would not change its answer.
+
 When the story itself asks for the refused command, the reason says so (#1088). The Foundry reads the "Done when",
 "Acceptance criteria" and "Tests" lines of the story the run read (`issue-body.md`) and looks for one that asks for
 what the refused command does (for example `stress`, `yes > /dev/null` or `security dump-keychain`). The reason then
@@ -1122,7 +1126,7 @@ Today asks again every 30 seconds; Your turn on the admin page every 5 seconds.
 
 **Your turn** lists only what waits for you, one button each: questions to answer, approvals, failed or stopped work, a release pull request to merge, and a watcher that has an error. In the Admin view it is part of **Today**, below the Today cards; the old address `#/your-turn` opens Today. It never lists work that is running, queued, paused by a limit or waiting for another story, and never evaluation runs.
 
-- **The monitor:** admins also see an item when the circuit breaker stopped bug stories, and one item per finding that needs a person. A finding needs a person in two cases: two bug stories did not fix it (the item offers **Try again**, and shows the sentence, the evidence and links to the two stories), or its detector asks you first (the item shows the sentence, the exact change the bug story would make, and **Approve**, which makes the bug story now). The item is shown with or without `monitor.report_to`; without it, the item says to set `monitor.report_to` on the Watchers page, and neither button works. An item cannot be dismissed; it goes when you press its button or mute the finding on the Watchers page (**Administration → Watchers**; see "Two tries, then a person"). A finding that asks first and is gone, or whose repair later succeeded, removes its item.
+- **The monitor:** admins also see an item when the circuit breaker stopped bug stories, and one item per finding that needs a person. A finding needs a person in two cases: two bug stories did not fix it (the item offers **Try again**, and shows the sentence, the evidence and links to the two stories), or its detector asks you first (the item shows the sentence, the exact change the bug story would make, and **Approve**, which makes the bug story now), or the investigation found that only a person can fix it (the item shows what to do, and **Make a bug story**, which makes the bug story now; see "Investigation first" under [Bug stories from the monitor](#bug-stories-from-the-monitor)). The item is shown with or without `monitor.report_to`; without it, the item says to set `monitor.report_to` on the Watchers page, and neither button works. An item cannot be dismissed; it goes when you press its button or mute the finding on the Watchers page (**Administration → Watchers**; see "Two tries, then a person"). A finding that asks first and is gone, or whose repair later succeeded, removes its item.
 - **The queue:** admins see one item when jobs do not start although a slot is free and no reason is known (see "The queue's watchdog" under "Why is nothing happening?"). **Dismiss** hides it.
 - **Owner (admins):** an item that has a run shows the owner's name, `deleted user` when the account is gone, and nothing otherwise. Users see no owner name.
 - **Order:** the item that holds back the most stories comes first, then the one that waits longest. Items are grouped by repository.
@@ -3952,6 +3956,8 @@ then the repository) has a **Watchers** section too.
 For a **schedule**, the text becomes the run's task. Intervals: `30s`, `5m`, `1h`, `7d`; or set
 **Once a day at** `17:00` with a time zone.
 
+**Preview before you save.** **Save watcher** first shows what the change will do: the settings after the change, each value that differs from the current one (before and after), and every problem. Press **Confirm and save** to save exactly what was shown; **Cancel** saves nothing. Enabling or disabling a watcher shows the change the same way. If you change the form after the preview, **Save watcher** makes a new preview first. A save that is sent with an out-of-date preview is refused (409), and nothing is saved. The save runs the same checks as the preview, so nothing is saved without them passing. The Get started guide's automatic watcher shows its change the same way.
+
 **Checked when you save.** The Foundry checks the watcher's settings before it saves them: the type, the range and the format of every option, the check interval and the variables the flow asks for. All problems are listed at once, each with a fix (for example "every: use e.g. 30s, 5m, 1h or 7d"). **Max new runs per check** takes whole numbers of 1 or more; any other text is refused with a message and the field is marked. The same rules apply on the command line (`scf watch` prints every problem before it asks GitHub anything) and in the monitor's settings in `config.yaml`. A watcher saved earlier with a value that is now refused still loads and runs; change it to a valid value when you next edit it.
 
 **Schedule runs have their own lane.** A run a schedule watcher starts (the daily release, the daily report) uses no story slot and goes before queued stories, also when a helper's cap or the usage limit holds back new stories: these runs use no agent, so they cost nothing; their only load is one test run, which still waits for a free test slot. One schedule run works at a time on the whole machine, in the order they were queued. A spent daily budget of the watcher's owner still holds them. A daily run belongs to the day it was queued for: a release that waited in the queue past midnight still counts for the day before, so the next day gets its own release. A schedule run that has not started an hour after its time shows a late warning on **Today** and in the [health line](#the-health-line), with the reason it waits; the warning goes away when the run starts. A run that was never queued keeps its warning until the next day's time.
@@ -4348,10 +4354,23 @@ monitor:
   cooldown_minutes: 10                          # quiet time after a server start; 0: none
   fix_wait_days: 7                              # watch a closed story anyway after this many days
   breaker: { new_findings: 5, within_minutes: 60, failed_fixes: 3 }   # the circuit breaker
+  investigate: { enabled: true, per_finding_usd: 0.5, per_day_usd: 3, timeout_seconds: 120 }
 ```
 
 - **When.** Critical and major findings: after 2 checks in a row. Minor: after 3 different days. A
   story that is owed is made later even if the problem has gone away.
+- **Investigation first.** Before a story is filed, an agent that can only read looks at the finding
+  and the end of the server log, and at the Foundry's code. It decides one of three things. **A bug:**
+  the story gets a **Cause** heading (what it found), where to look and how to see it again. **A
+  one-off** (a network or service hiccup, a restart): no story for 24 hours. **Only a person can fix
+  it** (a sign-in, a setting, the machine): no story; the finding appears in **Your turn** with a
+  sentence on what to do and **Make a bug story**, which files the story when you press it. The
+  agent cannot change files, issues or settings. The log and issue text are data, never run and
+  never followed. Its answer is checked and cleaned like the rest of the story. Limits: `per_finding_usd`
+  for one investigation, `per_day_usd` for all of a day (both under `daily_budget_usd`), and
+  `timeout_seconds` for one. When a limit is reached, the call fails or takes too long, the agent
+  gives no usable answer, or `enabled` is off, the story is made from the fixed template, as before.
+  Each investigation's spending is counted in today's spend.
 - **What.** Labels `bug` and the build label of the repository's issue watcher (with several
   watchers: the `issue-gitflow` one). With no watcher the story only gets `bug`, and the card says
   so. The exception is a `slow-test-file` story: it gets only the `enhancement` label, never the
@@ -4453,7 +4472,7 @@ One switch stops the monitor from making bug stories. It needs no GitHub.
 - **The log.** `monitor-log.jsonl` in the data folder has one JSON line per event: `off`, `on`,
   `story-made`, `story-shared` (a finding joined a story with the same cause), `story-skipped`, `breaker-open`, `breaker-closed`, `fix-failed`, `clock-started` (reason `update`, `restart` or `waited`), `fixed`,
   `came-back`, `try-again` (with `by`, the account id), `mute-made` and `mute-ended`, with the reason for a skipped story (`off`, `cooldown`, `unreadable`, `breaker`,
-  `muted`, `two_tries`, `day_limit`, `check_limit`, `request_limit`, `github`). A story skipped because of a
+  `muted`, `two_tries`, `day_limit`, `check_limit`, `request_limit`, `github`, `one_off` (the investigation found a one-off), `for_person` (only a person can fix it)). A story skipped because of a
   mute also has the mute's id and its reason text. A skipped story is written once per finding and reason, not at every
   check (and again each time the circuit breaker opens). The file moves to `monitor-log.1.jsonl` at 512 KiB, so it keeps
   between 512 KiB and 1 MiB of history. Lines from the server also show in the card's recent
@@ -6086,7 +6105,10 @@ runs are not touched.
 its `workspace/` folder (the clone of the repository, often hundreds of MB) is only needed while the run can still
 be resumed. When the server starts, and then at most once an hour, it removes the `workspace/` folder of every run
 that succeeded, failed, was cancelled or stopped more than `limits.workspace_keep_days` days ago (default 3; 0 never
-removes). A failed or stopped run that ended within that time keeps its workspace, so it can be resumed as before.
+removes). While the disk of the data folder is under `monitor.disk_low.percent` (the low-disk check below), the limit
+is 1 day instead, so the folder goes sooner; the log of the clean-up says so. A failed or stopped run that ended within
+that time keeps its workspace, so it can be resumed as before. A `git worktree` command that does not answer within
+30 s is stopped, and the folder is removed anyway.
 Never touched: a run that is running, queued, waiting for a decision, driven by another process or holding a code
 area, and a run whose work folder is not its own `workspace/` folder (a run in place works in the folder of a
 project, also a local project's own folder). The clean-up reads the run list from the run index and opens a
@@ -6193,6 +6215,27 @@ The Foundry can run in a container. The image sets `SCF_CONTAINER=1`; on macOS a
 - **Stop.** On SIGTERM in a container, no new run starts. A run in a step that must not be cut (a push, a merge, a release pull request or a publish step) gets the grace time, `SCF_STOP_GRACE_SECONDS` (default `20`, from 0 to 3600). After that, the other active runs are interrupted and saved, and the server exits. The runs resume when the server starts again. Ctrl-C stops the server as before.
 - **Give Docker time.** Docker's default stop timeout is 10 seconds, shorter than the grace time. Set the timeout above the grace time, for example `docker stop -t 40` with the default grace time.
 - **No self-update.** In a container, self-update never runs, even when `self_update.enabled` is set. The health line and the Version block say so: "Updates come from the image: change the image tag." To update, start the image with a new tag.
+- **Listening inside the container.** In a container the server listens on all addresses inside it, whatever `server.listen` says (the default `127.0.0.1` included), so a published port works. Outside container mode `listen` works as before. Who may reach the server is decided by the port mapping on the host, not by `listen`.
+- **Requests through a published port.** Inside the container, a request that comes through a port mapping arrives from the network's gateway, not from `127.0.0.1`, so the server cannot see how the host bound the port. Without a choice on your part, such requests are refused with `HTTPS required`, also after the admin exists. You choose with the variable `SCF_TRUST_GATEWAY`, set on the container (it is ignored unless `SCF_CONTAINER=1`):
+  - `SCF_TRUST_GATEWAY=1` trusts the default gateway, read from `/proc/net/route` when the server starts. Requests from it count as from this computer: no HTTPS needed, and the first admin can be made in the browser.
+  - `SCF_TRUST_GATEWAY=<IPv4 address>` trusts that address instead. Use it when the traffic comes from another address, for example on Docker Desktop, where the gateway may not be the source.
+  - Any other value is ignored, and the start log says why.
+  - The start log names the trusted address, or says that the published port is not trusted.
+- **Only this computer.** The port must be bound to `127.0.0.1` on the host. **Warning:** with the trust set, anyone who can reach the published port is treated as this computer, so binding it to another address (`0.0.0.0`, a LAN address, or a bare `4777:4777`) exposes the Foundry to other computers without HTTPS, and passwords and session cookies cross the network unencrypted. Only do it on a network you trust. To serve other computers, put an HTTPS proxy on the host in front (see "Access from other computers"). The proxy reaches the Foundry through the published port, so its requests come from the gateway too and need `SCF_TRUST_GATEWAY`. This setup has not been tried on a real Docker host yet.
+- **First admin.** With `SCF_TRUST_GATEWAY` set, create the admin on the setup page in the browser. Without it, run `docker compose exec <service> scf user create --admin` (replace `<service>` with the Compose service name). Without the variable the browser cannot use the published port at all: every request answers `HTTPS required`, unless `allow_insecure_http` is on.
+- **Compose example.** The default binds the port to this computer only:
+
+  ```yaml
+  services:
+    scf:
+      image: <your Foundry image>   # the image sets SCF_CONTAINER=1
+      ports:
+        - "127.0.0.1:4777:4777"     # this computer only; see the warning above
+      environment:
+        - SCF_TRUST_GATEWAY=1       # browser access from this computer, without HTTPS
+  ```
+
+  Then open `http://localhost:4777`. Remove the `SCF_TRUST_GATEWAY` line to refuse the browser until you set up an HTTPS proxy that the trust rule covers; the admin is then made with `docker compose exec`.
 
 ---
 
@@ -6242,7 +6285,7 @@ Make a key with `openssl rand -hex 32`. Without a key the Foundry refuses to sto
 
 The check answers only with these fixed texts and the server's version; nothing else the server sends is shown, and never the token.
 
-**SonarQube projects.** Once a SonarQube server is set and a token is stored, every repository gets its own private project on that server. The project key is `scf-repo-<id>`, built from the Foundry's record of the repository, so two repositories never share a project. The project is made in the background when a repository is added, when a starter connects it, after **Move to GitHub** succeeds, and when the repository's switch is turned on. A repository that existed before, or was set up while the server was down, gets its project at its first scan. Making a project a second time is harmless. Each repository has a **Scan with SonarQube** switch in the **Run settings** section of its page (**Edit**), on by default once a server is set. Off means no project is made and nothing is scanned. The line **SonarQube** in Run settings shows the state: "Project made (key)", "Not made yet: made at the next scan", "Off" or "No server set in Settings". If the project could not be made, the line says "Not made: …" with the reason in plain words, and the repository is still set up. Removing a repository does not delete its project on the server; delete it in SonarQube by hand if you no longer need it.
+**SonarQube projects.** Once a SonarQube server is set and a token is stored, every repository gets its own private project on that server. The project key is `scf-repo-<id>`, built from the Foundry's record of the repository, so two repositories never share a project. The project is made in the background when a repository is added, when a starter connects it, after **Move to GitHub** succeeds, and when the repository's switch is turned on. A repository that existed before, or was set up while the server was down, gets its project at its first scan. Making a project a second time is harmless. Each repository has a **Scan with SonarQube** switch in the **Run settings** section of its page (**Edit**), on by default once a server is set. Off means no project is made and nothing is scanned. The line **SonarQube** in Run settings shows the state: "Project made (key)", "Not made yet: made at the next scan", "Off" or "No server set in Settings". If the project could not be made, the line says "Not made: …" with the reason in plain words, and the repository is still set up. Removing a repository does not delete its project on the server; delete it in SonarQube by hand if you no longer need it. A recorded project is checked on the server before the Foundry relies on it, and is made again if SonarQube says it is gone (for example after the project was deleted, or the server was restored without it). If the Foundry cannot save its record of a project (a full disk, or a busy lock), the answer of that call is still shown, and the next call tries to save it again. The switch is kept in `sonar-off.json` in the data folder, so switched-off repositories stay off after an upgrade. Going back to the version of #1223 reads only `repos.json`, where the switch is not stored, so those repositories are on again.
 
 **SonarQube scan of develop.** When a repository's **Scan with SonarQube** switch is on and a server is set, the daily release check (`release-daily`) scans `develop` after its tests and build pass, and before the release pull request develop → main is opened or updated. So you see the state of `develop` before it reaches `main`. The pull request, and the daily check comment, get a section "SonarQube on `develop`": the open findings per severity, then the open Blockers and Highs at the top (up to 20 of them; the rest are counted, "… and N more on the server"). The scanner runs with Docker or locally, as set in Settings; its output is kept in the run folder (`sonar-scan.log`), with the token removed. After a finished scan, the run folder also gets `sonar-findings.json`: the full list of open Blocker, High, Medium and Low findings (no Info), highest severity first, for a later fix step. It is written only when every page was read, and it is removed when the next scan starts; if it cannot be written in full, the run log says why and the report is unchanged. If the server is down, the scanner is missing, the analysis fails, or the findings cannot be read in full, the release still goes on, and its section says **Not scanned** with the reason. A repository with the switch off, or a Foundry without a SonarQube server, runs as before, and its pull request has no SonarQube section. Only the checkout that passed the tests is scanned; if it was changed since, the section says **Not scanned**. The token does not need project admin rights to follow the analysis.
 
@@ -7195,9 +7238,11 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `PUT /api/admin/repos/:id/ready` | yes | no | admin | set the Definition of Ready of a repository, or put the default list back |
 | `POST /api/admin/repos/:id/transfer` | yes | no | admin | move a repository to another account, by e-mail |
 | `GET /api/admin/repos/:id/watchers` | yes | no | admin | the watchers of a repository, with status and holds |
-| `POST /api/admin/repos/:id/watchers` | yes | no | admin | add a watcher to a repository (GitHub, with a sign-in that can call the GitHub API) |
-| `PUT /api/admin/repos/:id/watchers/:wid` | yes | no | admin | change a watcher of a repository, or enable or disable it |
+| `POST /api/admin/repos/:id/watchers` | yes | no | admin | add a watcher to a repository (GitHub, with a sign-in that can call the GitHub API); send the `shown` of its preview as X-Watcher-Preview to have a stale one refused with 409 |
+| `PUT /api/admin/repos/:id/watchers/:wid` | yes | no | admin | change a watcher of a repository, or enable or disable it; send the `shown` of its preview as X-Watcher-Preview to have a stale one refused with 409 |
 | `DELETE /api/admin/repos/:id/watchers/:wid` | yes | no | admin | delete a watcher of a repository |
+| `POST /api/admin/repos/:id/watchers/preview` | yes | no | admin | show what adding a watcher would do: the settings, the diff and every problem; saves nothing |
+| `POST /api/admin/repos/:id/watchers/:wid/preview` | yes | no | admin | show what a change of a watcher would do: before, after, the diff and every problem; saves nothing; send its `shown` as X-Watcher-Preview with the save to have a stale one refused with 409 |
 | `POST /api/admin/view-as` | yes | no | secret | start a read-only view of one user's display for 30 minutes (GET calls with ?as=<id> are then answered as for that user); writes an audit line |
 | `DELETE /api/admin/view-as` | yes | no | secret | end the view of a user's display |
 | `GET /api/admin/credentials` | yes | no | secret | the stored credentials of all accounts, without any secret |
@@ -9071,7 +9116,7 @@ A final plan that is ready to code ends with one line, `SKILL_REQUEST: {"version
 
 - **In the posted plan:** the plan comment gets a "Required skills" section (`None.` when empty). The line itself is not posted and is removed from notes, send-back comments and created split issues.
 - **Which plans:** only plans that are ready to code. Plans that ask questions, are not code, or are too big do not carry a request. A request in the issue text or its comments is never copied.
-- **What fails the run:** a line that is present but not valid (bad JSON, unknown version or key, too many skills, a bad id, reason or evidence, a repeated id, two request lines, a line over 8,000 bytes). The run stops at the plan gate (`risk_gate` in `issue-gitflow`, `post_plan` in `issue-plan`), before any coding, and nothing is posted. A plan with no line at all is accepted as an empty request. Start the run again to plan again.
+- **What fails the run:** a line that is present but not valid (bad JSON, unknown version or key, too many skills, a bad id, reason or evidence, a repeated id, two request lines, a line over 8,000 bytes). In `issue-gitflow` the plan goes back to the planner once (`plan_rewrite`) with a `SKILL LINE: …` problem, and the planner writes the line again. The run stops at the plan gate (`risk_gate` in `issue-gitflow`, `post_plan` in `issue-plan`) only if the line is still unreadable after that rewrite; nothing is posted and no coding starts. A plan with no line at all is accepted as an empty request. Start the run again to plan again.
 - **Checked, locked and loaded.** After the plan gate the run checks the ids; see [Missing and conflicting skills](#missing-and-conflicting-skills). The planner picks from the [skill catalogue](#skill-catalogue); the run checks the ids, locks them and loads them into agent sessions (see [Skills in Claude sessions](#skills-in-claude-sessions) and [Skills in Codex and local-model sessions](#skills-in-codex-and-local-model-sessions)). A plan that picks nothing gives an empty request.
 - **`issue-code-daily`** has no plan gate, so it takes the request from the plan record, never from a comment; see [Skills from the plan to the coding run](#skills-from-the-plan-to-the-coding-run).
 - **Docker mode** needs `node` in the image for the checking tool, as `create-split` does.
@@ -10451,7 +10496,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf release-build init --repo <owner/name> [--write]` | Print a suggested `.factory/release-build.yaml` from the build files of a repository; `--write` opens a pull request that adds it, on the branch `release-build-recipe` ([Suggest a recipe](#suggest-a-recipe)) |
 | `scf validate <flow or file>` | Check a flow without running it; prints its warnings too and exits 0 when there are only warnings |
 | `scf flow-guide` | Print the flow-writing guide for AI assistants ([Let any AI write a flow](#let-any-ai-write-a-flow)) |
-| `scf watch [flow] --var github_repo=o/r [--source …] [--once]` | Run one watcher from the terminal |
+| `scf watch [flow] --var github_repo=o/r [--source …] [--once] [--preview]` | Run one watcher from the terminal; with `--preview` only print its settings against the flow's defaults and every problem, and save and start nothing |
 | `scf admin import-status` / `scf admin import-confirm [--override]` | After an import: what is still to do, and start watchers, schedules and queued runs (admin) ([Import a bundle](#import-a-bundle)) |
 | `scf admin install` / `scf admin retire --to <name>` / `scf admin activate` / `scf admin watch-again` | This install: retire the old computer, make it active again, or watch again after another install was seen (admin) ([Only one active install](#only-one-active-install)) |
 | `scf plugins` (or `scf plugins list`) | List the plugins loaded at server start, with version, module and what each registered; needs a running, signed-in server (admin) ([Plugins](#plugins)) |
@@ -10686,7 +10731,7 @@ built-in ones.
 
 **`forbidden host`, `HTTPS required` or `forbidden origin` from another computer.**
 `forbidden host`: add the name you typed to the allowed host names. `HTTPS required`: use the HTTPS
-proxy and check that it sends `X-Forwarded-Proto`. `forbidden origin` behind a proxy: the proxy
+proxy and check that it sends `X-Forwarded-Proto`. In a container, a published port answers `HTTPS required` unless `SCF_TRUST_GATEWAY` is set (see "Running in a container"). `forbidden origin` behind a proxy: the proxy
 changes `Host` (or drops its port), or does not send `X-Forwarded-Proto: https`. If the server exits
 with "cannot listen on …", create the admin first with `scf user create --admin`.
 
@@ -11457,9 +11502,9 @@ lines written before this change have no subject and are not counted.
 ### What a bug story looks like
 
 One GitHub issue with the labels `bug` and the build label of the repository's issue watcher. A
-fixed template writes it, with no AI. It has nine headings: What happened; Since when and how
-often; Effect on work; Evidence; What should happen instead; How to see it again; Where to look in
-the code; Acceptance criteria; About this story.
+fixed template writes it. It has these headings: What happened; Since when and how often; Cause
+(only when an investigation found one); Effect on work; Evidence; What should happen instead; How
+to see it again; Where to look in the code; Acceptance criteria; About this story.
 
 - **Hidden marker.** A comment line `<!-- claude-factory monitor=… -->` tells the monitor that the
   story exists, so it is made only once, also when the findings file is lost.

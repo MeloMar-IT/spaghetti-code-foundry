@@ -275,6 +275,8 @@ export function describeEntry(e: LogEntry): string {
         muted: "muted",
         two_tries: `two bug stories did not fix it: it needs a person${e.issue ? ` (newest: #${e.issue})` : ""}`,
         ask: "it asks you first: it waits in Your turn",
+        one_off: "the investigation found a one-off",
+        for_person: "only a person can fix it: it waits in Your turn",
       };
       return `bug story skipped (${e.detector ?? ""}): ${why[e.reason ?? ""] ?? e.reason ?? ""}${e.reason === "muted" && e.text ? `: ${e.text}` : ""}`;
     }

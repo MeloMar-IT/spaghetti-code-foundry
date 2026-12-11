@@ -732,7 +732,7 @@ describe("watcher dialogs", () => {
       ["max_per_tick: too big", controls(modalRoot()).find((c) => c.attrs.inputmode === "numeric")!],
     ];
     for (const [message, field] of cases) {
-      fail("POST", "/api/admin/repos/r1/watchers", 400, message);
+      fail("POST", "/api/admin/repos/r1/watchers/preview", 400, message);
       press(button(modalRoot(), "Save watcher"));
       await vi.waitFor(() => expect(alerts(modalRoot())[0]!.textContent).toBe(message));
       expect(invalid(modalRoot())).toEqual([field]);

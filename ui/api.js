@@ -81,6 +81,39 @@ export const START_TIMEOUT_MS = 180000;
 export const PROGRESS_TIMEOUT_MS = 15000;
 /** How long a call about the SonarQube token may take: a wait for the lock and three Keychain calls of 10 s each. */
 export const SONAR_TIMEOUT_MS = 45000;
+/** How long the preview of a watcher change may take. */
+export const PREVIEW_TIMEOUT_MS = 15000;
+
+const previewHeader = (shown) => (shown ? { "x-watcher-preview": shown } : undefined);
+
+/** How long a save of a watcher may take. */
+export const SAVE_TIMEOUT_MS = 15000;
+/** The words when a save's answer is late: the save may have been written, so the watcher is looked at again. */
+export const SAVE_LATE_TEXT = "The save did not finish in time. It may have been saved: look at the watcher, then save again.";
+
+/** A save with a time limit. A late answer says so, because the server may have written the change anyway. */
+async function watcherSave(method, url, body, shown) {
+  try {
+    return await req(method, url, body, false, false, previewHeader(shown), AbortSignal.timeout(SAVE_TIMEOUT_MS));
+  } catch (e) {
+    if (e?.name === "TimeoutError") throw new Error(SAVE_LATE_TEXT);
+    throw e;
+  }
+}
+
+/** A preview holds the dialog's buttons, so it has a time limit. */
+async function watcherPreview(url, body) {
+  let p;
+  try {
+    p = await req("POST", url, body, false, false, undefined, AbortSignal.timeout(PREVIEW_TIMEOUT_MS));
+  } catch (e) {
+    if (e?.name !== "TimeoutError") throw e;
+    p = undefined;
+  }
+  // a limit that passes while the answer is read leaves an empty answer
+  if (typeof p?.ok !== "boolean") throw new Error("The preview did not come. Try again.");
+  return p;
+}
 
 /** The audit filters as a query: only the ones that are set, in the order user, action, client, from, to. "" for none. */
 const auditQuery = (f = {}) => {
@@ -193,8 +226,11 @@ export const api = {
   repoBudget: (id) => req("GET", `/api/admin/repos/${enc(id)}/budget`),
   setRepoBudget: (id, usd) => req("PUT", `/api/admin/repos/${enc(id)}/budget`, { dailyBudgetUsd: usd }),
   transferRepo: (id, email) => req("POST", `/api/admin/repos/${enc(id)}/transfer`, { email }),
-  addRepoWatcher: (repoId, body) => req("POST", `/api/admin/repos/${enc(repoId)}/watchers`, body),
-  saveRepoWatcher: (repoId, id, body) => req("PUT", `/api/admin/repos/${enc(repoId)}/watchers/${enc(id)}`, body),
+  previewRepoWatcher: (repoId, body) => watcherPreview(`/api/admin/repos/${enc(repoId)}/watchers/preview`, body),
+  previewRepoWatcherChange: (repoId, id, body) => watcherPreview(`/api/admin/repos/${enc(repoId)}/watchers/${enc(id)}/preview`, body),
+  // `shown`: the value of the preview the person confirmed; the server refuses the save when it is stale
+  addRepoWatcher: (repoId, body, shown) => watcherSave("POST", `/api/admin/repos/${enc(repoId)}/watchers`, body, shown),
+  saveRepoWatcher: (repoId, id, body, shown) => watcherSave("PUT", `/api/admin/repos/${enc(repoId)}/watchers/${enc(id)}`, body, shown),
   removeRepoWatcher: (repoId, id) => req("DELETE", `/api/admin/repos/${enc(repoId)}/watchers/${enc(id)}`),
   allCredentials: () => req("GET", "/api/admin/credentials"),
   plugins: () => req("GET", "/api/plugins"),

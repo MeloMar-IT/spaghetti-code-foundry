@@ -2,11 +2,11 @@ import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { auditAction } from "./auth/audit.js";
 import { dataHome, withAuthLock, writeJsonFile } from "./auth/store.js";
-import { addItem, deleteItem, findItem, hasItem, KeyError, KeyWriteUnconfirmed } from "./credentials/keychain.js";
+import { addItem, deleteItem, findItemAsync, hasItem, KeyError, KeyWriteUnconfirmed, type SecurityOptions } from "./credentials/keychain.js";
 import "./credentials/secret-file.js"; // registers the encrypted file backend of keychain.ts
 import { hideValueSource } from "./credentials/redact.js";
 import { TOKEN_MIN } from "./credentials/store.js";
-import { createSonarProject, type SonarCreateResult, type SonarProjectSpec } from "./sonar-create.js";
+import { createSonarProject, findSonarProject, type SonarCreateResult, type SonarProjectFound, type SonarProjectSpec } from "./sonar-create.js";
 import { checkSonar, type SonarCheck, type SonarCheckOptions } from "./sonar-check.js";
 
 /**
@@ -56,11 +56,14 @@ export function sonarTokenSetAt(): string | undefined {
   }
 }
 
-/** The token of the Keychain, read now. Never throws: a problem is one fixed line in `log`, and there is no token. */
-export function readSonarToken(log?: Log): string | undefined {
+/**
+ * The token of the Keychain, read now, without blocking the event loop and with a time limit. Never throws: a problem is
+ * one fixed line in `log`, and there is no token.
+ */
+export async function readSonarToken(log?: Log, opts?: SecurityOptions): Promise<string | undefined> {
   let value: string | undefined;
   try {
-    value = findItem(SONAR_TOKEN_SERVICE, SONAR_TOKEN_ACCOUNT);
+    value = await findItemAsync(SONAR_TOKEN_SERVICE, SONAR_TOKEN_ACCOUNT, opts);
   } catch (e) {
     if (e instanceof KeyError && e.code === "unsupported") return undefined;
     log?.(`sonar: keychain ${e instanceof KeyError ? e.code : "unexpected-error"}`);
@@ -82,18 +85,23 @@ export function readSonarToken(log?: Log): string | undefined {
  * The token for the daily scan (#1224): the one place the engine asks for it, so no other file of src/ reads the Keychain.
  * Only `engine/sonar-step.ts` calls this, and only for the unchanged shipped release-daily.
  */
-export function sonarTokenForScan(log?: Log): string | undefined {
+export function sonarTokenForScan(log?: Log): Promise<string | undefined> {
   return readSonarToken(log);
 }
 
 /** The connection check (#1323) with the stored token. This module is the only one that reads the token. */
 export async function checkSonarConnection(url: string, log?: Log, opts?: SonarCheckOptions): Promise<SonarCheck> {
-  return checkSonar(url, readSonarToken(log), opts);
+  return checkSonar(url, await readSonarToken(log), opts);
 }
 
 /** Makes one private project (#1223) with the stored token. This module is the only one that reads the token. */
 export async function createSonarProjectWithToken(url: string, spec: SonarProjectSpec, log?: Log, opts?: SonarCheckOptions): Promise<SonarCreateResult> {
-  return createSonarProject(url, readSonarToken(log), spec, opts);
+  return createSonarProject(url, await readSonarToken(log), spec, opts);
+}
+
+/** Asks whether the project is on the server (#1350), with the stored token. */
+export async function findSonarProjectWithToken(url: string, key: string, log?: Log, opts?: SonarCheckOptions): Promise<SonarProjectFound> {
+  return findSonarProject(url, await readSonarToken(log), key, opts);
 }
 
 /** Whether a token is stored. Does not read the value. No Keychain: false. Other Keychain errors throw. */

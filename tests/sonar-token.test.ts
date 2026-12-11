@@ -18,7 +18,7 @@ import {
   sonarTokenSetAt,
 } from "../src/sonar.js";
 import { fakeSecurity } from "./fixtures/fake-keychain-core.mjs";
-import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
+import { fakeKeychain, fakeKeychainTool, type FakeKeychain } from "./helpers/keychain.js";
 
 const ANN = "5b1f0e9a-3c2d-4e6f-8a7b-9c0d1e2f3a4b";
 // Built at run time, so this file holds no token-shaped string.
@@ -89,12 +89,12 @@ describe("checkSonarToken", () => {
 });
 
 describe("the SonarQube token", () => {
-  it("stores, reads, reports the time and clears", () => {
+  it("stores, reads, reports the time and clears", async () => {
     expect(hasSonarToken()).toBe(false);
-    expect(readSonarToken()).toBeUndefined();
+    expect(await readSonarToken()).toBeUndefined();
     setSonarToken(A, ANN);
     expect(stored()).toBe(A);
-    expect(readSonarToken()).toBe(A);
+    expect(await readSonarToken()).toBe(A);
     expect(hasSonarToken()).toBe(true);
     expect(sonarTokenSetAt()).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/);
     const file = JSON.parse(readFileSync(sonarTokenPath(), "utf8")) as Record<string, unknown>;
@@ -102,23 +102,23 @@ describe("the SonarQube token", () => {
     expect(clearSonarToken(ANN)).toBe(true);
     expect(clearSonarToken(ANN)).toBe(false);
     expect(existsSync(sonarTokenPath())).toBe(false);
-    expect(readSonarToken()).toBeUndefined();
+    expect(await readSonarToken()).toBeUndefined();
     expect(hasSonarToken()).toBe(false);
   });
 
-  it("replaces a token and hides both values", () => {
+  it("replaces a token and hides both values", async () => {
     setSonarToken(A);
     setSonarToken(B);
-    expect(readSonarToken()).toBe(B);
+    expect(await readSonarToken()).toBe(B);
     const text = redactText(`x ${A} y ${B} z`);
     expect(text).not.toContain(A);
     expect(text).not.toContain(B);
   });
 
-  it("hides a value that was read after the redactor was reset", () => {
+  it("hides a value that was read after the redactor was reset", async () => {
     setSonarToken(A);
     resetRedactCache();
-    expect(readSonarToken()).toBe(A);
+    expect(await readSonarToken()).toBe(A);
     expect(redactText(`x ${A} y`)).not.toContain(A);
   });
 
@@ -247,17 +247,52 @@ describe("the SonarQube token", () => {
     expect(() => clearSonarToken()).toThrow();
   });
 
-  it("works without a Keychain: no token, and a fixed-word error on set", () => {
+  it("works without a Keychain: no token, and a fixed-word error on set", async () => {
     setKeychainBackendForTests({
       bin: process.env.SCF_SECURITY_BIN as string,
       run: () => {
         throw new KeyError("unsupported", "no Keychain on this system");
       },
     });
-    expect(readSonarToken()).toBeUndefined();
+    expect(await readSonarToken()).toBeUndefined();
     expect(hasSonarToken()).toBe(false);
     expect(clearSonarToken()).toBe(false);
     expect(message(() => setSonarToken(A))).not.toContain(A);
+  });
+
+  const backend = (runAsync: () => Promise<{ status: number; stdout: string }>) =>
+    setKeychainBackendForTests({
+      bin: process.env.SCF_SECURITY_BIN as string,
+      run: () => {
+        throw new Error("the blocking call must not be used");
+      },
+      runAsync,
+    });
+
+  it("is read with the asynchronous call only", async () => {
+    backend(async () => ({ status: 0, stdout: `${A}\n` }));
+    expect(await readSonarToken()).toBe(A);
+  });
+
+  it("gives no token, and one fixed line, when the Keychain does not answer", async () => {
+    backend(() => new Promise(() => {}));
+    const logs: string[] = [];
+    expect(await readSonarToken((m) => logs.push(m), { timeoutMs: 20 })).toBeUndefined();
+    expect(logs).toEqual(["sonar: keychain failed"]);
+  });
+
+  it("says nothing without a Keychain", async () => {
+    backend(() => Promise.reject(new KeyError("unsupported", "no Keychain on this system")));
+    const logs: string[] = [];
+    expect(await readSonarToken((m) => logs.push(m))).toBeUndefined();
+    expect(logs).toEqual([]);
+  });
+
+  it.skipIf(process.platform === "win32")("is read from the spawned tool", async () => {
+    kc.remove();
+    kc = fakeKeychainTool();
+    setSonarToken(A);
+    expect(await readSonarToken()).toBe(A);
   });
 
   it("is read by no other file of src/", () => {
