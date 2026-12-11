@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 // The git and file work of the SonarQube fix loop of release-daily (#1404). The decisions are in dist/sonar-fix.js.
 // Usage, in the checkout:  sonar-fix <start|batch|guard|rescan|end> <run-dir>
+//                          sonar-fix claims <run-dir>       (Claude's "SonarQube is wrong" claims and Codex's second opinions; #1405)
 //                          sonar-fix tests <run-dir> <passed|failed|noslot|nocmd> [tested commit]
 //                          sonar-fix verdict <run-dir>      (the review answer on stdin)
 // The branch, base and last good commit come only from the step outputs the engine records (FACTORY_OUT_SONAR_FIX_*), never
 // from a file in the run folder. A handled problem exits 0 with a "SONAR FIX: …" line; exit 1 goes to sonar_fix_end, and
 // from `end` it stops the run, because the checkout could not be put back.
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -15,13 +16,16 @@ const env = process.env;
 const [command, dirArg, ...rest] = process.argv.slice(2);
 const say = (s) => process.stdout.write(`${s}\n`);
 if (!command || !dirArg) {
-  process.stderr.write("sonar-fix: usage: sonar-fix <start|batch|guard|tests|rescan|verdict|end> <run-dir>\n");
+  process.stderr.write("sonar-fix: usage: sonar-fix <start|batch|claims|guard|tests|rescan|verdict|end> <run-dir>\n");
   process.exit(1);
 }
 const mod = await import(new URL("../dist/sonar-fix.js", import.meta.url).href);
+const claimsMod = await import(new URL("../dist/sonar-claims.js", import.meta.url).href);
+const exc = await import(new URL("../dist/sonar-exceptions.js", import.meta.url).href);
 const runDir = resolve(dirArg);
 const fixDir = join(runDir, mod.FIX_DIR);
 const stateFile = join(fixDir, "state.json");
+const agreedFile = join(fixDir, "agreed.json");
 const reportFile = join(runDir, mod.FIX_REPORT);
 const develop = env.FACTORY_VAR_DEVELOP_BRANCH || "develop";
 const tested = /^TESTED: ([0-9a-f]{40})$/m.exec(env.FACTORY_OUT_VERIFY ?? "")?.[1];
@@ -48,10 +52,10 @@ const read = (file) => {
   }
 };
 
-function writeAtomic(file, content) {
+function writeAtomic(file, content, mode = 0o600) {
   const tmp = `${file}.tmp`;
   try {
-    writeFileSync(tmp, content, { mode: 0o600 });
+    writeFileSync(tmp, content, { mode });
     renameSync(tmp, file);
   } finally {
     rmSync(tmp, { force: true });
@@ -80,6 +84,15 @@ function resetTo(sha) {
   git("clean", "-fdq");
 }
 
+/** The keys of docs/SONAR_EXCEPTIONS.md at a commit: only what was committed counts. */
+function listedAt(commit) {
+  try {
+    return exc.listedKeys(git("show", `${commit}:${exc.EXCEPTIONS_PATH}`));
+  } catch {
+    return new Set();
+  }
+}
+
 function start() {
   const skip = (why) => say(`SONAR FIX: skip — ${why}`);
   if (env.FACTORY_VAR_SONAR_FIX !== "yes") return skip("sonar_fix is no");
@@ -87,6 +100,9 @@ function start() {
   if (!findings) return skip("there is no readable list of findings");
   if (mod.orderFindings(findings).length === 0) return skip("there are no findings to fix");
   if (!tested) return skip("develop has no tested commit");
+  // a Medium finding that the committed exceptions file lists is not sent again
+  const state = mod.startState(findings, mod.fixSize(env.FACTORY_VAR_SONAR_FIX_SIZE), listedAt(tested));
+  if (!state.items.some((i) => i.state === "open")) return skip("there are no findings to fix");
   // an interrupted start may have left the checkout on its new branch
   if (currentBranch().startsWith("sonar-fix/") && clean()) git("checkout", "-q", develop);
   if (currentBranch() !== develop) return skip("the checkout is not on the develop branch");
@@ -99,7 +115,6 @@ function start() {
   for (let n = 2; ok("rev-parse", "-q", "--verify", `refs/heads/${branch}`); n++) branch = `${day}-${n}`;
   mkdirSync(fixDir, { recursive: true });
   rmSync(reportFile, { force: true, recursive: false });
-  const state = mod.startState(findings, mod.fixSize(env.FACTORY_VAR_SONAR_FIX_SIZE));
   save(state);
   git("checkout", "-q", "-b", branch, tested);
   say(`BRANCH: ${branch}`);
@@ -121,15 +136,82 @@ function identity() {
   ];
 }
 
+const num = (name) => Number.parseInt(env[name] ?? "", 10) || 0;
+
+function claims() {
+  const ranClaims = num("FACTORY_RAN_SONAR_FIX_CLAIMS");
+  const next = claimsMod.claimsStep(load(), {
+    codeFresh: num("FACTORY_RAN_SONAR_FIX_CODE") > ranClaims,
+    codeAnswer: env.FACTORY_OUT_SONAR_FIX_CODE ?? "",
+    codeAgent: env.FACTORY_AGENT_OF_SONAR_FIX_CODE ?? "",
+    opinionFresh: num("FACTORY_RAN_SONAR_FIX_OPINION") > ranClaims,
+    opinion: env.FACTORY_OUT_SONAR_FIX_OPINION ?? "",
+    opinionFailed: env.FACTORY_FAILED_SONAR_FIX_OPINION === "1",
+    opinionAgent: env.FACTORY_AGENT_OF_SONAR_FIX_OPINION ?? "",
+    lastAsk: env.FACTORY_OUT_SONAR_FIX_CLAIMS ?? "",
+  });
+  save(next.state);
+  for (const line of next.lines) say(line);
+}
+
+/** false: it is there and is not a regular file or folder (a link); undefined: it is not there. */
+const regular = (path, dir) => {
+  try {
+    const st = lstatSync(path);
+    return dir ? st.isDirectory() : st.isFile();
+  } catch (e) {
+    return e?.code === "ENOENT" ? undefined : false;
+  }
+};
+
+/**
+ * Writes the entries of the agreed findings to docs/SONAR_EXCEPTIONS.md and stages the file, also when it is ignored. The document is
+ * built from the file at the last good commit, so a repeat gives the same file. Returns why it could not, or "".
+ */
+function writeExceptions(good, agreed) {
+  const top = git("rev-parse", "--show-toplevel");
+  const dir = join(top, "docs");
+  const file = join(top, exc.EXCEPTIONS_PATH);
+  if (regular(dir, true) === false || regular(file, false) === false) return "docs/SONAR_EXCEPTIONS.md is not a regular file in a regular folder";
+  const base = ok("cat-file", "-e", `${good}:${exc.EXCEPTIONS_PATH}`) ? execFileSync("git", ["show", `${good}:${exc.EXCEPTIONS_PATH}`], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }) : "";
+  const doc = exc.withExceptions(base, agreed);
+  if (doc === undefined) return "docs/SONAR_EXCEPTIONS.md does not end in a newline";
+  if (read(file) !== doc) {
+    mkdirSync(dir, { recursive: true });
+    writeAtomic(file, doc, 0o644);
+  }
+  git("add", "-f", "--", exc.EXCEPTIONS_PATH);
+  return "";
+}
+
+const committedKeys = () => {
+  try {
+    return exc.listedKeys(git("show", `HEAD:${exc.EXCEPTIONS_PATH}`));
+  } catch {
+    return new Set();
+  }
+};
+
 function guard() {
   const { good } = onFixBranch();
-  const state = load();
+  let state = load();
+  if (mod.agreedExceptions(state).length > 0) {
+    const why = writeExceptions(good, mod.agreedExceptions(state));
+    if (why) {
+      state = mod.refuseAgreed(state, why);
+      save(state);
+    }
+  }
+  // always from the state: a file of an earlier run, or one an agent wrote, is never trusted
+  const agreed = mod.agreedExceptions(state);
+  mkdirSync(fixDir, { recursive: true });
+  writeAtomic(agreedFile, exc.agreedFileContent(agreed));
   if (head() === good && clean()) {
     save(mod.leaveBatch(state));
     return say("SONAR FIX: nothing changed — the findings stay open");
   }
   const tool = fileURLToPath(new URL("sonar-fix-guard", import.meta.url));
-  const ran = spawnSync(process.execPath, [tool, good], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+  const ran = spawnSync(process.execPath, [tool, good, agreedFile], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
   const next = mod.afterGuard(state, ran.status === 0, ran.stdout || "SONAR GUARD: error — the check could not run");
   if (next.result !== "pass") {
     resetTo(good);
@@ -137,7 +219,15 @@ function guard() {
     return say(next.result === "sent back" ? "SONAR FIX: sent back — the guard refused the change" : "SONAR FIX: refused — the batch is dropped");
   }
   git("add", "-A");
+  if (agreed.length > 0) git("add", "-f", "--", exc.EXCEPTIONS_PATH);
   if (!ok("diff", "--cached", "--quiet")) git(...identity(), "commit", "-q", "--no-verify", "-m", `SonarQube fix, round ${state.round}`);
+  // an agreed finding counts only when its entry is in the candidate commit
+  const have = committedKeys();
+  if (!agreed.every((e) => have.has(e.key))) {
+    resetTo(good);
+    save(mod.afterGuard(mod.refuseAgreed(state, "the entry is not in the commit"), false, "SONAR GUARD: refused — the exceptions file is not part of the fix").state);
+    return say("SONAR FIX: sent back — the entries of the exceptions file are not in the commit");
+  }
   say(`SONAR FIX: candidate ${head()}`);
 }
 
@@ -239,10 +329,11 @@ function end() {
     say(`SONAR FIX: ${mod.FIX_REPORT} could not be written`);
   }
   const total = (counts) => Object.values(counts).reduce((a, b) => a + b, 0);
-  say(`SONAR FIX: ended — ${total(report.counts.fixed)} fixed, ${total(report.counts.dropped)} dropped, ${total(report.counts.open)} open`);
+  const left = total(report.counts.excepted);
+  say(`SONAR FIX: ended — ${total(report.counts.fixed)} fixed, ${total(report.counts.dropped)} dropped, ${total(report.counts.open)} open${left > 0 ? `, ${left} left as SonarQube is wrong` : ""}`);
 }
 
-const commands = { start, batch, guard, tests, rescan, verdict, end };
+const commands = { start, batch, claims, guard, tests, rescan, verdict, end };
 if (!Object.hasOwn(commands, command)) {
   process.stderr.write("sonar-fix: unknown command\n");
   process.exit(1);

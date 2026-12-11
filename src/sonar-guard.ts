@@ -9,10 +9,12 @@ export const SONAR_GUARD_REASONS = {
   removesTests: "removes more tests than it adds",
   skips: "skips or disables a test",
   alwaysPasses: "adds an assertion that always passes",
+  exceptions: "changes docs/SONAR_EXCEPTIONS.md without the agreement of Claude and Codex",
 } as const;
 
 export type SonarGuardReason = (typeof SONAR_GUARD_REASONS)[keyof typeof SONAR_GUARD_REASONS];
 
+import { exceptionsChange, isExceptionsFile, type SonarException } from "./sonar-exceptions.js";
 import { C_LIKE, newSide, scanLine, syntaxOf, type DiffFile, type DiffLine, type NewLine } from "./sonar-lines.js";
 
 export type { DiffFile, DiffLine } from "./sonar-lines.js";
@@ -367,7 +369,8 @@ function textProblems(file: DiffFile, path: string): SonarProblem[] {
   ];
 }
 
-export function checkSonarFix(files: readonly DiffFile[]): SonarProblem[] {
+/** `agreed`: the Medium findings that Claude and Codex agreed on; only their entries may change docs/SONAR_EXCEPTIONS.md. */
+export function checkSonarFix(files: readonly DiffFile[], agreed: readonly SonarException[] = []): SonarProblem[] {
   const problems: SonarProblem[] = [];
   let removedTests = 0;
   let addedTests = 0;
@@ -375,6 +378,12 @@ export function checkSonarFix(files: readonly DiffFile[]): SonarProblem[] {
   for (const file of files) {
     const { oldPath, newPath } = file;
     const path = newPath ?? oldPath ?? "";
+    if ([oldPath, newPath].some((p) => p !== undefined && isExceptionsFile(p))) {
+      // The reason texts of the entries are not code: once the file is what the tool writes, its lines are not counted.
+      const change = exceptionsChange(file, agreed);
+      if (!change.ok) problems.push({ reason: SONAR_GUARD_REASONS.exceptions, file: path, line: change.line });
+      continue;
+    }
     const settings = settingsProblem(file);
     if (settings) problems.push(settings);
     if (oldPath !== undefined && isTestFile(oldPath)) {
