@@ -74,6 +74,7 @@ const ACCOUNTS: CatalogueItem[] = [
   item("essential", "config.yaml", "settings, with the Slack webhook and service environment", SECRET),
   item("state", "config.yaml.before-watcher-move-*", "the settings as they were before watchers moved to repositories", SECRET),
   item("essential", "users.json", "accounts", { ...SECRET, ...VERSIONED }),
+  item("essential", "mail-notify.json", "which accounts get e-mail when a run needs them or finishes", { ...PERSONAL, ...VERSIONED }),
   item("state", "sessions.json", "browser and command line sessions", { ...SECRET, ...VERSIONED }),
   item("state", "reset-links.json", "pending password reset links (hashed token, e-mail, password fingerprint)", { ...SECRET, ...VERSIONED }),
   item("essential", "credentials.json", "stored credentials", { ...SECRET, ...VERSIONED }),

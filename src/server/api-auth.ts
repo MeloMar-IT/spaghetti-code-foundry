@@ -67,7 +67,7 @@ const INTERNAL = "sign-in is not working; see the server log";
  * Runs auth code. Input errors and HttpErrors pass through; everything else is logged (file and kind, never a value)
  * and answered with a plain 500.
  */
-async function guarded<T>(ctx: ApiContext, fn: () => T | Promise<T>): Promise<T> {
+export async function guarded<T>(ctx: ApiContext, fn: () => T | Promise<T>): Promise<T> {
   try {
     return await fn();
   } catch (e) {
