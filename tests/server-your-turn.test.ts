@@ -634,7 +634,10 @@ describe("Your turn dismissals", () => {
     const turn = (c = conf(), statuses: unknown[] = [monitor]) => items(stub({ config: c, statuses }));
 
     it("shows one item with the sentence, the evidence and both links, and no fingerprint", () => {
-      seed(needy());
+      seed(needy({
+        earlier: [{ repo: "acme/app", issue: 101, closedAt: ago(2), attempt: { title: "Stop the restart loop of the first story" }, changed: ["src/a.ts", "src/b.ts"], seenAfter: ago(1.5) }],
+        report: story(102, { closedAt: ago(1), attempt: { title: "Wait before a run is resumed" }, seenAfter: ago(0.6) }),
+      }));
       const out = turn();
       expect(out).toHaveLength(1);
       const n = out[0]!.next;
@@ -642,10 +645,12 @@ describe("Your turn dismissals", () => {
       expect(n).toMatchObject({ kind: "monitor_needs_you", where: { url: "#/watchers" } });
       expect(n.why).toContain("Runs of flow x are resumed again and again");
       expect(n.evidence).toEqual(["Flows: x", "Repositories: acme/app", "exit code 1"]);
+      // Each story has one line on what it tried (#1360).
       expect(n.stories).toEqual([
-        { issue: 101, url: "https://github.com/acme/app/issues/101" },
-        { issue: 102, url: "https://github.com/acme/app/issues/102" },
+        { issue: 101, url: "https://github.com/acme/app/issues/101", tried: expect.stringContaining("Stop the restart loop of the first story") },
+        { issue: 102, url: "https://github.com/acme/app/issues/102", tried: expect.stringContaining("Wait before a run is resumed") },
       ]);
+      expect(n.stories![0]!.tried).toContain("changed 2 files (src/a.ts, src/b.ts)");
       expect(n.text).not.toContain("exit code 1");
       expect(JSON.stringify(out)).not.toContain(S);
       expect(() => dismissTurn(stub({ config: conf(), statuses: [monitor] }), out[0]!.key, NOW)).toThrow(expect.objectContaining({ status: 404 }));

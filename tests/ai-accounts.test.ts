@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  AI_ACCOUNTS_MAX, AI_ACCOUNTS_OWNER, AiAccountError, addAiAccount, aiAccountFor, aiAccountsPath, listAiAccounts, removeAiAccount, setAiAccountOf,
+  AI_ACCOUNTS_MAX, AI_ACCOUNTS_OWNER, AiAccountError, addAiAccount, aiAccountFor, aiAccountIdsOf, aiAccountsPath, readAiAccount, listAiAccounts, removeAiAccount, setAiAccountOf,
 } from "../src/auth/ai-accounts.js";
 import { auditPath } from "../src/auth/audit.js";
 import { createUser, deleteUser, listUsers, usersPath } from "../src/auth/users.js";
@@ -332,5 +332,40 @@ describe("on the encrypted secret file", () => {
     expect(aiAccountFor(bob, "claude")?.secret).toBe(secret);
     expect(text(credentialsPath())).not.toContain(secret);
     expect(kc.calls()).toEqual([]);
+  });
+});
+
+describe("the accounts of a run (#1378)", () => {
+  it("aiAccountIdsOf gives ids only, and nothing without an owner or an assignment", () => {
+    expect(aiAccountIdsOf(undefined)).toBeUndefined();
+    expect(aiAccountIdsOf(bob)).toBeUndefined();
+    const secret = fakeToken();
+    const c = claude("Ids", secret);
+    setAiAccountOf(bob, { claude: c.id });
+    const ids = aiAccountIdsOf(bob);
+    expect(ids).toEqual({ claude: c.id });
+    expect(Object.keys(ids!)).toEqual(["claude"]);
+    expect(JSON.stringify(ids)).not.toContain(secret);
+    expect(aiAccountIdsOf(ann)).toBeUndefined();
+  });
+
+  it("aiAccountIdsOf marks a broken file as unreadable", () => {
+    writeFileSync(aiAccountsPath(), "{");
+    expect(aiAccountIdsOf(bob)).toEqual({ unreadable: true });
+  });
+
+  it("readAiAccount gives the secret, and hides it from the redactor", () => {
+    const secret = fakeToken("Hd2");
+    const c = claude("Read", secret);
+    expect(readAiAccount(c.id, "claude")).toEqual({ id: c.id, name: "Read", kind: "claude-oauth-token", secret });
+    expect(redactText(secret)).toBe("[redacted]");
+  });
+
+  it("readAiAccount refuses an unknown id, a removed secret and a kind that does not fit the agent", () => {
+    expect(code(() => readAiAccount(randomUUID(), "claude"))).toBe("unreadable");
+    const o = openai("Wrong agent");
+    expect(code(() => readAiAccount(o.id, "claude"))).toBe("unreadable");
+    removeCredential(AI_ACCOUNTS_OWNER, o.id);
+    expect(code(() => readAiAccount(o.id, "codex"))).toBe("unreadable");
   });
 });

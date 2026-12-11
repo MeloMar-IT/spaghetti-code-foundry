@@ -35,6 +35,7 @@ import { reportDockerApi } from "../test-env-report.js";
 import { RunIndex } from "../engine/run-index.js";
 import { steppedAsideFor } from "../queue/watcher.js";
 import { WatcherManager } from "../queue/watchers.js";
+import { RESET_DRAIN_MS, closeResets } from "./forgot-password.js";
 import { SESSION_RECHECK_MS, authRoutes, meRoutes, passwordRoutes, requireSession, sessionAlive } from "./api-auth.js";
 import { metricsShareRoutes } from "./api-metrics-share.js";
 import { mailNotifyRoutes } from "./api-mail-notify.js";
@@ -70,6 +71,7 @@ import { QueueWatch } from "../queue/queue-watch.js";
 import { NoticeLog, noticesRoutes, succeededRuns } from "./notices.js";
 import { ClarityRecorder, clarityRoutes } from "./clarity.js";
 import { busyRoutes } from "./api-busy.js";
+import { agentRoleRoutes } from "./api-agent-roles.js";
 import { onboardingRoutes } from "./api-onboarding.js";
 import { stopSignIns } from "../onboarding.js";
 import { restartRoutes, type SettingsRestart } from "./api-restart.js";
@@ -110,6 +112,7 @@ import { RunWatches } from "./help-watch.js";
 import { previewsOf } from "./api-preview.js";
 import { refinementPublishRoutes } from "./api-refinement-publish.js";
 import { auditRoutes } from "./api-audit.js";
+import { settingBackupRoutes } from "./api-setting-backups.js";
 import { serviceLineRoutes } from "./api-service-line.js";
 import { promotionRoutes } from "./api-promotions.js";
 import { AUDIT_SWEEP_MS, auditSweeper } from "../auth/audit.js";
@@ -261,7 +264,7 @@ export type Route = (ctx: ApiContext, req: IncomingMessage, res: ServerResponse,
 
 /** The changes a retired install (#1044) still takes: the way back, and an export of its data. */
 const RETIRED_WRITES: ReadonlySet<string> = new Set(["POST admin/install/activate", "POST admin/data/export-hold", "POST admin/data/export-release"]);
-const ROUTES: Route[] = [passwordRoutes, meRoutes, metricsShareRoutes, mailNotifyRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, repoRoutes, epicRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, adminRoutes, mailRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
+const ROUTES: Route[] = [settingBackupRoutes, passwordRoutes, meRoutes, metricsShareRoutes, mailNotifyRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, agentRoleRoutes, repoRoutes, epicRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, adminRoutes, mailRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
 
 /** One line at the start: the built-in monitor is in use, or the monitor is off. */
 function logMonitorStart(config: Config, log: (msg: string) => void) {
@@ -1063,6 +1066,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       notices?.stop();
       watchers.stopAll();
       stopSignIns();
+      void closeResets(ctx, RESET_DRAIN_MS); // no new reset mail; accepted ones are given 5 s
       void closeTelemetry();
       // no plugin handler gets another event; queued ones are dropped
       plugins.dispose?.();

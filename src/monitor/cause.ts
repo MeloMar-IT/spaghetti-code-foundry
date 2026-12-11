@@ -65,7 +65,7 @@ export function joinStory(f: Finding, lead: Finding, stamp: string): void {
   const m = lead.report!;
   const cause = storyCause(lead);
   f.tries = triesOf(f) + 1;
-  f.report = { repo: m.repo, issue: m.issue, url: m.url, at: m.at, seen: 0, lookedAt: stamp, shares: storyMarkerKey(lead), ...(cause ? { cause } : {}) };
+  f.report = { repo: m.repo, issue: m.issue, url: m.url, at: m.at, seen: 0, lookedAt: stamp, shares: storyMarkerKey(lead), ...(cause ? { cause } : {}), ...(m.attempt ? { attempt: m.attempt } : {}) };
   delete f.due;
   delete f.skipped;
   delete f.needsYou;

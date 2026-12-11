@@ -85,7 +85,7 @@ export interface MonitorDeps {
   /** The guard rails: without it there is no circuit breaker and no counting of failed fixes. `beforeOpen` is for tests. */
   guard?: { startedAt?: Date; onLogError?: (msg: string) => void; beforeOpen?: () => void };
   /** The running Foundry's own build: its GitHub repository and whether it contains a commit. Without it, the fix commit is not known. */
-  self?: { repo: string; contains: (commit: string) => boolean };
+  self?: { repo: string; contains: (commit: string) => boolean; changed?: (commit: string) => Promise<string[] | undefined> };
 }
 
 /** What "make a story now" answers: the reporter's answer, or that the finding is unknown or the check failed. */
@@ -96,6 +96,10 @@ export const MAX_RUNS = 1000;
 const YIELD_EVERY = 25;
 /** A run of a story that cannot be read is tried this many times before it is given up for the fix commit. */
 const READ_TRIES = 3;
+/** Most fix commits whose changed files are read in one check (#1360). */
+const CHANGED_READS = 5;
+/** Failed reads of one fix commit's changed files before it is given up (per process). */
+const CHANGED_TRIES = 4;
 const HOUR = 3_600_000;
 /** The repair log is read this far back for the repairs the state could not count (see repair-state.ts). */
 const REPAIR_WINDOW_MS = 30 * 24 * HOUR;
@@ -672,7 +676,51 @@ export class Monitor {
       this.fixRuns.set(first.dirName, read || failedReads >= READ_TRIES ? "none" : failedReads);
       if (left.some((b) => this.fixRuns.get(b.dirName) !== "none")) pending.add(f.fingerprint);
     }
-    return { findings: out, pending };
+    return { findings: await this.withChangedFiles(out, target, now.getTime()), pending };
+  }
+
+  /** Failed reads of the changed files, by commit, in this process: how many, and when the last one was (see withChangedFiles). */
+  private changedTries = new Map<string, { n: number; at: number }>();
+
+  /**
+   * Sets `changed` (the files of the fix commit) on the stories that have a commit but not the files yet. It does not wait for
+   * the clock: the clock may start before the read works. A commit shared by findings is read once per check; at most
+   * CHANGED_READS per check, the commits tried longest ago (or never) first, so none starves. A commit whose read failed
+   * CHANGED_TRIES times in this process is no longer asked about.
+   */
+  private async withChangedFiles(findings: Finding[], target: string, nowMs: number): Promise<Finding[]> {
+    const read = this.d.self?.changed;
+    if (!read) return findings;
+    const held = new Set<string>();
+    const wanted = new Set<string>();
+    for (const f of findings) {
+      const m = f.report;
+      if (!m?.fixCommit) continue;
+      held.add(m.fixCommit);
+      if (!m.changed && !m.muted && m.repo.toLowerCase() === target.toLowerCase() && (this.changedTries.get(m.fixCommit)?.n ?? 0) < CHANGED_TRIES) wanted.add(m.fixCommit);
+    }
+    // Commits that no finding holds any more are not remembered.
+    for (const commit of [...this.changedTries.keys()]) if (!held.has(commit)) this.changedTries.delete(commit);
+    const lastTry = (c: string) => this.changedTries.get(c)?.at ?? 0;
+    const order = [...wanted].sort((a, b) => lastTry(a) - lastTry(b) || (a < b ? -1 : a > b ? 1 : 0));
+    const files = new Map<string, string[]>();
+    for (const commit of order.slice(0, CHANGED_READS)) {
+      this.changedTries.set(commit, { n: (this.changedTries.get(commit)?.n ?? 0) + 1, at: nowMs });
+      try {
+        const list = await read(commit);
+        if (list) {
+          files.set(commit, list);
+          this.changedTries.delete(commit);
+        }
+      } catch {
+        // counted above: tried again at a later check, until CHANGED_TRIES
+      }
+    }
+    if (!files.size) return findings;
+    return findings.map((f) => {
+      const list = f.report?.fixCommit ? files.get(f.report.fixCommit) : undefined;
+      return list && f.report && !f.report.changed ? { ...f, report: { ...f.report, changed: list } } : f;
+    });
   }
 
   /** Open issues with a waiting label that Needs you does not list (see unlisted.ts). Never throws. */

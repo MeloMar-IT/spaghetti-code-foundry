@@ -11,15 +11,63 @@ const PASSWORD_MIN = 12;
 /** The line under the sign-in form. */
 export const FORGOT_TEXT = "Forgot your password? Ask an admin for a new set-password link.";
 
+/** The answer of the forgot-password form (the same for every address). */
+export const FORGOT_SENT = "If an account exists, a link was sent.";
+
 /** The sign-in form while an identity provider is in charge: only the emergency local admin uses it. */
 export const PROVIDER_NOTE = "Sign-in goes through your account system. This form is only for the emergency local admin.";
 export const EMERGENCY_HEADING = "Emergency sign-in (local admin)";
 export const IDENTITY_DOWN_TEXT = "The account system is not answering right now. Try again in a moment; the emergency local admin can sign in below.";
 
-/** The texts of the sign-in form for a session answer: { heading, note, alert, forgot }. */
+/** The texts of the sign-in form for a session answer: { heading, note, alert, forgot, reset }. `reset`: offer Forgot password by e-mail. */
 export function signInCopy(session) {
-  if (!session?.identityProvider) return { heading: "Sign in", note: "", alert: "", forgot: true };
-  return { heading: EMERGENCY_HEADING, note: PROVIDER_NOTE, alert: session.identityError ? IDENTITY_DOWN_TEXT : "", forgot: false };
+  if (!session?.identityProvider) return { heading: "Sign in", note: "", alert: "", forgot: true, reset: session?.passwordReset === true };
+  return { heading: EMERGENCY_HEADING, note: PROVIDER_NOTE, alert: session.identityError ? IDENTITY_DOWN_TEXT : "", forgot: false, reset: false };
+}
+
+/** Sends the forgot-password form. Returns { sent: true } or { text } to show; a 404 (not set up) shows the ask-an-admin line. */
+export async function submitForgot(a, email) {
+  const address = String(email ?? "").trim();
+  if (!address) return { text: "Fill in your e-mail." };
+  try {
+    await a.forgotPassword(address);
+    return { sent: true };
+  } catch (e) {
+    return { text: e?.status === 404 ? FORGOT_TEXT : errorText(e) };
+  }
+}
+
+/** The Forgot password form. `back` draws the sign-in form again. */
+function renderForgotForm(a, back) {
+  const email = h("input", { name: "email", type: "text", autocomplete: "username", required: true });
+  const error = h("p", { class: "status bad", role: "alert" });
+  const done = h("p", { class: "status", role: "status" });
+  const button = h("button", { type: "submit", class: "primary" }, "Send link");
+  const onSubmit = async (e) => {
+    e.preventDefault();
+    button.disabled = true;
+    const r = await submitForgot(a, email.value);
+    if (r.sent) {
+      showError(error, "");
+      done.textContent = FORGOT_SENT;
+    } else {
+      done.textContent = "";
+      showError(error, r.text, { fields: [email], field: email });
+    }
+    button.disabled = false;
+  };
+  const form = h(
+    "form",
+    { class: "card auth-card", onSubmit },
+    h("h2", {}, "Forgot password"),
+    h("p", { class: "muted" }, "Type your e-mail. If an account exists, we send a link to choose a new password. It works once, for 24 hours."),
+    h("label", {}, "E-mail", email),
+    error,
+    done,
+    button,
+    h("button", { type: "button", class: "small", onClick: back }, "Back to sign-in"),
+  );
+  mount(document.getElementById("main"), form);
 }
 
 const LINK_PREFIX = "#/set-password/";
@@ -203,7 +251,11 @@ function renderForm(a, kind, reload, { state, page, token, note, session } = {})
     fields.map((f) => h("label", {}, f.label, f.el)),
     error,
     button,
-    copy?.forgot ? h("p", { class: "muted" }, FORGOT_TEXT) : null,
+    copy?.reset
+      ? h("button", { type: "button", class: "small", onClick: () => renderForgotForm(a, () => renderForm(a, "signin", reload, { state, page, session })) }, "Forgot password")
+      : copy?.forgot
+        ? h("p", { class: "muted" }, FORGOT_TEXT)
+        : null,
   );
   mount(document.getElementById("main"), form);
 }

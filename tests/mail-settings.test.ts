@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ConfigSchema } from "../src/config.js";
 import { redactText } from "../src/credentials/redact.js";
-import { checkSmtpPassword, clearSmtpPassword, hasSmtpPassword, sendNoticeMail, sendTestMail, setSmtpPassword, smtpSettings } from "../src/mail/settings.js";
+import { checkSmtpPassword, clearSmtpPassword, hasSmtpPassword, sendNoticeMail, sendResetMail, sendTestMail, setSmtpPassword, smtpSettings } from "../src/mail/settings.js";
 
 import { fakeSmtp } from "./helpers/fake-smtp.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
@@ -158,5 +158,23 @@ describe("sendNoticeMail", () => {
     kc.fail();
     expect(result).toBe("failed");
     expect(server.targets).toEqual([]);
+});
+
+describe("sendResetMail", () => {
+  const link = "https://foundry.example.invalid/#/set-password/abc";
+
+  it("sends the link with its own subject and writes no mail-test line", async () => {
+    setSmtpPassword(secret);
+    const before = auditLines().length;
+    const server = fakeSmtp();
+    expect(await sendResetMail(ready, "ann@example.invalid", link, undefined, server.options)).toEqual({ sent: true, to: "ann@example.invalid" });
+    expect(server.message()).toContain("Subject: Reset your Spaghetti Code Foundry password");
+    expect(server.message()).toContain(link);
+    expect(auditLines()).toHaveLength(before);
+  });
+
+  it("gives a failure when the server refuses the recipient", async () => {
+    const server = fakeSmtp({ at: { RCPT: "550 no" } });
+    expect(await sendResetMail(ready, "ann@example.invalid", link, undefined, server.options)).toMatchObject({ sent: false });
   });
 });

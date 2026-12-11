@@ -79,6 +79,6 @@ describe("ranges", () => {
   it("gives every history item of the catalogue a kind", () => {
     const history = CATALOGUE.filter((i) => i.history);
     expect(history.every((i) => cutKindOf(i))).toBe(true);
-    expect(history.filter((i) => cutKindOf(i) === "lines").map((i) => i.path)).toEqual(["audit.jsonl", "usage/usage-*.jsonl", "telemetry/events-*.jsonl", "monitor-log*.jsonl", "monitor-repairs*.jsonl"]);
+    expect(history.filter((i) => cutKindOf(i) === "lines").map((i) => i.path)).toEqual(["audit.jsonl", "usage/usage-*.jsonl", "telemetry/events-*.jsonl", "monitor-log*.jsonl", "monitor-repairs*.jsonl", "step-stats*.jsonl"]);
   });
 });

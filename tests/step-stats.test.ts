@@ -1,0 +1,132 @@
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { StepRecord } from "../src/engine/state.js";
+import { failureOf, olderStepStatsFile, parseStepStat, readStepStats, recordStepStat, stepStatOf, stepSummaryLine, summarizeStepStats, type StepStat } from "../src/monitor/step-stats.js";
+
+let dir: string;
+let file: string;
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "step-stats-"));
+  file = join(dir, "step-stats.jsonl");
+});
+afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+const rec = (over: Partial<StepRecord> = {}): StepRecord => ({ id: "build", type: "shell", visit: 1, ok: true, output: "", startedAt: "2026-12-01T10:00:00.000Z", durationMs: 2500, logFile: "l", ...over });
+const run = { runId: "r1", flow: "story", vars: { github_repo: "Owner/Repo" } };
+const stat = (over: Partial<StepStat> = {}): StepStat => ({ v: 1, at: "2026-12-01T10:00:02.500Z", runId: "r1", flow: "story", step: "build", visit: 1, type: "shell", ok: true, ms: 2500, ...over });
+
+describe("failureOf", () => {
+  it("is undefined for a step that worked", () => {
+    expect(failureOf({ ok: true, limited: true })).toBeUndefined();
+  });
+  it("follows the fixed order", () => {
+    const all = { ok: false, held: ["h"], unreachable: true, limited: true, accessFailed: true, envFailed: true, error: "timed out" };
+    expect(failureOf(all)).toBe("held");
+    expect(failureOf({ ...all, held: undefined })).toBe("network");
+    expect(failureOf({ ...all, held: undefined, unreachable: undefined })).toBe("limit");
+    expect(failureOf({ ok: false, accessFailed: true, envFailed: true, error: "timed out" })).toBe("access");
+    expect(failureOf({ ok: false, envFailed: true, error: "timed out" })).toBe("environment");
+    expect(failureOf({ ok: false, error: "timed out (waited 2s)" })).toBe("timeout");
+    expect(failureOf({ ok: false, error: "exit 1" })).toBe("error");
+  });
+});
+
+describe("stepStatOf", () => {
+  it("ends at start plus duration and keys the repository in lower case", () => {
+    expect(stepStatOf(run, rec())).toEqual(stat({ repo: "owner/repo" }));
+    expect(stepStatOf({ ...run, vars: { repo_id: "Mine" } }, rec())?.repo).toBe("local:mine");
+    expect(stepStatOf({ ...run, vars: {} }, rec())).not.toHaveProperty("repo");
+  });
+  it("sums the retries, rounds the memory and leaves out zero values", () => {
+    const s = stepStatOf(run, rec({ retried: { blips: 2, models: 1 }, slotWaitMs: 0, pausedMs: 40, netLostMs: 900 }), { peakRssKb: 3 * 1024 + 300 });
+    expect(s).toMatchObject({ retries: 3, pausedMs: 40, netLostMs: 900, peakRssMb: 3 });
+    expect(s).not.toHaveProperty("slotWaitMs");
+    expect(stepStatOf(run, rec({ retried: { blips: 0, models: 0 } }), { peakRssKb: 0 })).not.toHaveProperty("retries");
+  });
+  it("never copies the output or the error", () => {
+    const line = JSON.stringify(stepStatOf(run, rec({ ok: false, output: "private output text", error: "private error text", logFile: "/some/private/path" })));
+    expect(line).not.toContain("private");
+    expect(line).toContain('"failure":"error"');
+  });
+  it("gives nothing for a record with no usable time, and does not throw", () => {
+    expect(stepStatOf(run, rec({ startedAt: "nonsense" }))).toBeUndefined();
+  });
+});
+
+describe("recordStepStat and readStepStats", () => {
+  it("round trips, oldest line first", () => {
+    expect(recordStepStat(stat({ step: "a" }), { file })).toBe(true);
+    expect(recordStepStat(stat({ step: "b" }), { file })).toBe(true);
+    expect(readStepStats({ file }).map((s) => s.step)).toEqual(["a", "b"]);
+  });
+  it("moves the file to .1 when it is full, and reads both in order", () => {
+    const max = JSON.stringify(stat()).length * 2 + 4;
+    for (const step of ["a", "b", "c", "d"]) expect(recordStepStat(stat({ step }), { file, maxBytes: max })).toBe(true);
+    expect(existsSync(olderStepStatsFile(file))).toBe(true);
+    const steps = readStepStats({ file }).map((s) => s.step);
+    expect(steps.at(-1)).toBe("d");
+    expect(steps.length).toBeGreaterThan(2);
+    expect(steps).toEqual([...steps].sort((x, y) => (x < y ? -1 : 1)));
+  });
+  it("skips a broken line, another version and a wrong shape", () => {
+    writeFileSync(file, ["{not json", JSON.stringify({ ...stat(), v: 2 }), JSON.stringify({ ...stat(), failure: "weird" }), JSON.stringify({ ...stat(), ms: "1" }), "", JSON.stringify(stat({ step: "ok" }))].join("\n") + "\n");
+    expect(readStepStats({ file }).map((s) => s.step)).toEqual(["ok"]);
+    expect(parseStepStat("null")).toBeUndefined();
+  });
+  it("filters by time", () => {
+    recordStepStat(stat({ at: "2026-11-01T00:00:00.000Z", step: "old" }), { file });
+    recordStepStat(stat({ at: "2026-12-05T00:00:00.000Z", step: "new" }), { file });
+    expect(readStepStats({ file, since: Date.parse("2026-12-01T00:00:00.000Z") }).map((s) => s.step)).toEqual(["new"]);
+  });
+  it("gives nothing for a missing file, and writes nothing for no stat", () => {
+    expect(readStepStats({ file })).toEqual([]);
+    expect(recordStepStat(undefined, { file })).toBe(false);
+    expect(existsSync(file)).toBe(false);
+  });
+  it("drops a line that is too long", () => {
+    expect(recordStepStat(stat({ runId: "x".repeat(5000) }), { file })).toBe(false);
+    expect(existsSync(file)).toBe(false);
+    // stepStatOf cuts the names, so its line always fits
+    const cut = stepStatOf({ ...run, runId: "x".repeat(5000) }, rec());
+    expect(recordStepStat(cut, { file })).toBe(true);
+    expect(readFileSync(file, "utf8").length).toBeLessThan(1024);
+  });
+  it("reports a failed write and keeps what was written before", () => {
+    recordStepStat(stat({ step: "kept" }), { file });
+    const errors: string[] = [];
+    // a file where a folder should be: the append fails
+    writeFileSync(join(dir, "x"), "");
+    expect(recordStepStat(stat(), { file: join(dir, "x", "sub", "s.jsonl"), onError: (m) => errors.push(m) })).toBe(false);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).not.toContain(dir);
+    expect(readStepStats({ file }).map((s) => s.step)).toEqual(["kept"]);
+  });
+  it("keeps the next measure after a partial write: only the fragment is lost", () => {
+    recordStepStat(stat({ step: "a" }), { file });
+    appendFileSync(file, '{"v":1,"at":'); // a crash in the middle of a line, no line end
+    expect(recordStepStat(stat({ step: "b" }), { file })).toBe(true);
+    recordStepStat(stat({ step: "c" }), { file });
+    expect(readStepStats({ file }).map((s) => s.step)).toEqual(["a", "b", "c"]);
+  });
+});
+
+describe("summarizeStepStats", () => {
+  const list = [
+    stat({ flow: "b", step: "x", ms: 1000 }),
+    stat({ flow: "a", step: "t", ms: 1000, peakRssMb: 50, slotWaitMs: 100 }),
+    stat({ flow: "a", step: "t", ms: 3000, ok: false, failure: "timeout", peakRssMb: 120, netLostMs: 400, retries: 1 }),
+    stat({ flow: "a", step: "t", ms: 9000, ok: false, failure: "error", pausedMs: 5 }),
+    stat({ flow: "a", step: "s", ms: 10 }),
+  ];
+  it("groups by flow and step, sorted", () => {
+    const out = summarizeStepStats(list);
+    expect(out.map((s) => `${s.flow}/${s.step}`)).toEqual(["a/s", "a/t", "b/x"]);
+    expect(out[1]).toEqual({ flow: "a", step: "t", count: 3, failed: 2, failures: { timeout: 1, error: 1 }, medianMs: 3000, maxMs: 9000, slotWaitMs: 100, pausedMs: 5, netLostMs: 400, retries: 1, peakRssMb: 120 });
+    expect(out[0]).not.toHaveProperty("peakRssMb");
+  });
+  it("writes one line per group", () => {
+    expect(stepSummaryLine(summarizeStepStats(list)[1]!)).toBe("a/t: 3 runs, 2 failed (timeout 1, error 1), median 3.0s, longest 9.0s, slot wait 0.1s, paused 0.0s, network 0.4s, 1 retries, memory 120 MB");
+  });
+});

@@ -7,6 +7,7 @@ import { repositoryOf } from "../evidence/record.js";
 import { classifyFailure } from "../failure.js";
 import { scrub } from "../help/guard.js";
 import { specOf } from "../agents/targets.js";
+import { stepAccount, stepCosts } from "../stats.js";
 
 /**
  * Usage events: what a run did, as ids, numbers and fixed words. Never task or issue text, step output, error text,
@@ -97,7 +98,7 @@ export function runStartedEvent(run: Pick<RunSummary, "runId" | "vars" | "worksp
   return { ...common(run, `${run.runId}:started`), name: "run.started" };
 }
 
-export function stepFinishedEvent(run: Pick<RunSummary, "runId" | "vars" | "workspace">, rec: StepRecord, index: number, config: Config): UsageEvent {
+export function stepFinishedEvent(run: Pick<RunSummary, "runId" | "vars" | "workspace" | "aiAccounts">, rec: StepRecord, index: number, config: Config): UsageEvent {
   const patterns = config.help?.sensitive_patterns ?? [];
   const t = rec.tokens;
   return {
@@ -111,7 +112,36 @@ export function stepFinishedEvent(run: Pick<RunSummary, "runId" | "vars" | "work
     costUsd: typeof rec.costUsd === "number" ? rec.costUsd : null,
     durationMs: Math.max(0, Math.round(rec.durationMs ?? 0)),
     earlierCostUsd: rec.earlierCostUsd ?? 0,
+    ...accountPart(run, rec),
   };
+}
+
+const ACCOUNT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** The `aiAccount` of a step event, when the step's account is a real id (#1379). */
+function accountPart(run: Pick<RunSummary, "aiAccounts">, rec: Pick<StepRecord, "aiAccount" | "agent">): { aiAccount?: string } {
+  const id = stepAccount(run, rec);
+  return id !== undefined && ACCOUNT_ID.test(id) ? { aiAccount: id } : {};
+}
+
+/** The AI account that carried the most step cost of a run (on a tie, the first one used); undefined when no step used one. */
+export function mainAiAccount(run: Pick<RunSummary, "history" | "aiAccounts">): string | undefined {
+  const sums = new Map<string, number>();
+  for (const h of run.history ?? []) {
+    for (const [id, c] of stepCosts(run, h)) {
+      if (id === "" || !ACCOUNT_ID.test(id)) continue;
+      sums.set(id, (sums.get(id) ?? 0) + c);
+    }
+  }
+  let best: string | undefined;
+  let bestCost = -1;
+  for (const [id, cost] of sums) {
+    if (cost > bestCost) {
+      best = id;
+      bestCost = cost;
+    }
+  }
+  return best;
 }
 
 const SPLIT_LINE = /^SPLIT: ((?:#\d+\s*)+) — #(\d+) closed\s*$/m;
@@ -141,8 +171,9 @@ export function runEndEvents(run: RunSummary): UsageEvent[] {
   }
   const start = Date.parse(run.startedAt);
   const end = Date.parse(run.finishedAt ?? "");
+  const account = mainAiAccount(run);
   const out: UsageEvent[] = [
-    { ...common(run, `${run.runId}:finished:${n}`), name: "run.finished", status: run.status, reason, durationMs: Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, end - start) : 0, costUsd: Math.max(0, run.totalCostUsd || 0) },
+    { ...common(run, `${run.runId}:finished:${n}`), name: "run.finished", status: run.status, reason, durationMs: Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, end - start) : 0, costUsd: Math.max(0, run.totalCostUsd || 0), ...(account ? { aiAccount: account } : {}) },
   ];
   if (run.status === "cancelled" || !isStoryRun(run)) return out;
   const id = `${run.runId}:issue:${n}`;

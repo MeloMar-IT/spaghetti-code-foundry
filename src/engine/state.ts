@@ -43,12 +43,18 @@ export interface StepRecord {
   tokens?: { input: number; output: number; cached?: number };
   /** The cost (USD) of earlier tries of this step (paid retries and fallbacks); it is already in the run's total. Absent when there were none. */
   earlierCostUsd?: number;
+  /** The same earlier cost by the account of the try that spent it (#1379): "" is the owner's setup. Sums to earlierCostUsd. Absent on older runs. */
+  earlierCostByAccount?: Record<string, number>;
+  /** The shared AI account (#1376) this step signed in with, by id (#1379); never a secret. Absent: the owner's setup, shell steps, older runs. */
+  aiAccount?: string;
   /** Tool calls of this agent step and the time they took (whole ms), added up over all tries. Claude steps only; absent on Codex, shell and older runs. */
   tools?: { calls: number; totalMs: number; maxMs: number };
   /** The largest input of one model turn (input + cache read + cache creation tokens), the largest over all tries. Claude steps only; absent on Codex, shell and older runs. */
   contextTokens?: number;
   /** Time (ms) the step waited for a test slot, over all its tries; the time limit does not count it. Absent on older runs and on steps that did not wait. */
   slotWaitMs?: number;
+  /** Time (ms) an AI step lost to the network: tries that failed because the service could not be reached, and the waits before the next try. Absent on older runs, shell steps and steps without an outage. */
+  netLostMs?: number;
   /** Time (ms) test runs of the step were paused while the machine was overloaded (shell steps); the time limit does not count it. Absent on older runs, agent steps and steps that were not paused. */
   pausedMs?: number;
   /** What the test runs of the step left running (see tools/test-slot). Absent on older runs and on steps whose tests were not checked. */
@@ -199,6 +205,12 @@ export interface RunSummary {
   source?: string;
   /** The id of the account that started the run. Absent for runs of watchers, the CLI and older versions. */
   owner?: string;
+  /**
+   * The shared AI accounts (#1376) of the owner, by id, recorded at start (#1378): ids only, never a secret. Trusted like `owner`
+   * and kept on resume without a new read. `unreadable`: the account file was broken at start; that stays so for this run.
+   * Absent: the owner has no assignment (or there is no owner), and steps use the owner's setup.
+   */
+  aiAccounts?: { claude?: string; codex?: string; unreadable?: true };
   /** The reference repositories of the watcher that started the run (#878), checked at start. Trusted like `owner`. Absent: none. */
   referenceRepos?: RunReferences;
   /** What each preparation of the reference copies found, oldest first (the newest 50). Absent: no reference was prepared. */

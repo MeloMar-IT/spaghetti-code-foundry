@@ -9,6 +9,7 @@ import { watcherChanges } from "../auth/audit-changes.js";
 import { previewHash, type ChangeActor, type WatcherPreview } from "./watcher-preview.js";
 import { problemsSummary, validateWatcherSettings, type DescribeVars, type WatcherProblem } from "./watcher-settings.js";
 import type { SettingsRules } from "./settings-rules.js";
+import { entryKey, findSettingBackup, planUndo, settleBackups, shownSettingBackups, withBackupLocked, type BackupMeta, type EntryReader, type SettingBackup } from "./setting-backups.js";
 import { RepoWatcherSchema, type RepoWatcherOptions, type WatcherConfig } from "../config.js";
 
 /**
@@ -98,6 +99,8 @@ export interface WatcherChangeOptions {
   actor?: ChangeActor;
   /** The `shown` of a preview: a save is refused when the change is not that one any more. */
   shown?: string;
+  /** Who changes it and why: the change is then saved with a backup (see setting-backups.ts). */
+  backup?: BackupMeta;
 }
 
 interface WatcherPlan {
@@ -203,35 +206,112 @@ function checkPlan(plan: WatcherPlan, shown: string | undefined): StoredWatcher 
 export function addRepoWatcher(repoId: string, input: unknown, opts: WatcherChangeOptions = {}): StoredWatcher {
   return withAuthLock(() => {
     const all = read();
+    settleFirst(all);
     const w = checkPlan(planWatcherChange(all, repoId, { kind: "add", input }, opts), opts.shown);
-    save([...all, w]);
+    const write = () => save([...all, w]);
+    if (opts.backup) withBackupLocked({ meta: opts.backup, action: "add", repoId, watcherId: w.id, before: null, after: w, entryOf: entriesOf(all) }, write);
+    else write();
     return w;
   });
 }
 
 /** Changes a watcher: a value sets, `null` removes an option. The id cannot change. `changed` names the options that differ. */
-export function updateRepoWatcher(repoId: string, id: string, patch: unknown, opts: WatcherChangeOptions = {}): { watcher: StoredWatcher; changed: string[]; before: Record<string, unknown>; after: Record<string, unknown> } {
+export function updateRepoWatcher(repoId: string, id: string, patch: unknown, opts: WatcherChangeOptions = {}): { watcher: StoredWatcher; changed: string[]; before: Record<string, unknown>; after: Record<string, unknown>; backupId?: string } {
   return withAuthLock(() => {
     const all = read();
+    settleFirst(all);
     const plan = planWatcherChange(all, repoId, { kind: "change", id, patch }, opts);
     const watcher = checkPlan(plan, opts.shown);
     const { changed, before, after } = plan.preview;
+    let backupId: string | undefined;
     if (changed.length) {
-      all[plan.at] = watcher;
-      save(all);
+      const old = all[plan.at]!;
+      const write = () => save(all.map((w, i) => (i === plan.at ? watcher : w)));
+      if (opts.backup) backupId = withBackupLocked({ meta: opts.backup, action: "change", repoId, watcherId: id, before: old, after: watcher, entryOf: entriesOf(all) }, write).backup.id;
+      else write();
     }
-    return { watcher, changed, before: before!, after: after! };
+    return { watcher, changed, before: before!, after: after!, ...(backupId ? { backupId } : {}) };
   });
 }
 
 /** Removes one watcher. */
-export function removeRepoWatcher(repoId: string, id: string): StoredWatcher {
+export function removeRepoWatcher(repoId: string, id: string, backup?: BackupMeta): StoredWatcher {
   return withAuthLock(() => {
     const all = read();
+    settleFirst(all);
     const found = all.find((w) => w.id === id && w.repoId === repoId);
     if (!found) throw notFound();
-    save(all.filter((w) => w !== found));
+    const write = () => save(all.filter((w) => w !== found));
+    if (backup) withBackupLocked({ meta: backup, action: "remove", repoId, watcherId: id, before: found, after: null, entryOf: entriesOf(all) }, write);
+    else write();
     return found;
+  });
+}
+
+const parseEntry = (v: unknown): StoredWatcher | undefined => {
+  const r = EntrySchema.safeParse(v);
+  return r.success ? r.data : undefined;
+};
+
+/** The stored entry of a watcher in `all` by its `entryKey` (a hash of repository and id), for the backup settling. */
+const entriesOf = (all: readonly StoredWatcher[]): EntryReader => {
+  const byKey = new Map(all.map((w) => [entryKey(w.repoId, w.id), w] as const));
+  return (key) => byKey.get(key);
+};
+
+/**
+ * Completes the pending backups of an interrupted change before the watcher file is changed again, so no later write can leave a
+ * completed change without its history. It throws when the backups cannot be read or written: the watcher file is then not changed.
+ * Without a backups file it does nothing.
+ */
+function settleFirst(all: readonly StoredWatcher[]): void {
+  settleBackups(entriesOf(all));
+}
+
+/** The stored watchers as a lookup, for listing the backups (reads the file once). Throws a StoreError when it cannot be read. */
+export function storedEntryOf(): EntryReader {
+  return entriesOf(read());
+}
+
+/** Why a change cannot be undone now (a plain sentence), or undefined. Reads the stored watchers and the backups once. `taken` holds ids used elsewhere. */
+export function undoProblems(taken: readonly string[] = []): (b: SettingBackup) => string | undefined {
+  const all = read();
+  const history = shownSettingBackups(entriesOf(all));
+  return (b) => {
+    try {
+      planUndo(all, b, history, parseEntry, taken);
+      return undefined;
+    } catch (e) {
+      if (e instanceof Error && e.name === "SettingBackupError") return e.message;
+      throw e;
+    }
+  };
+}
+
+export interface UndoResult {
+  /** The change that was undone. */
+  backup: SettingBackup;
+  /** The backup of the undo. */
+  undo: SettingBackup;
+  before: StoredWatcher | null;
+  after: StoredWatcher | null;
+}
+
+/**
+ * Puts the watcher back to its value before the change of backup `backupId`, and keeps a backup of the undo. Throws a
+ * SettingBackupError when the undo is refused (nothing is written then). The caller checks that the repository still exists.
+ */
+export function undoWatcherChange(backupId: string, meta: BackupMeta, taken: readonly string[] = []): UndoResult {
+  return withAuthLock(() => {
+    const all = read();
+    const { shown: history } = settleBackups(entriesOf(all));
+    const b = findSettingBackup(backupId, history);
+    const plan = planUndo(all, b, history, parseEntry, taken);
+    const { backup } = withBackupLocked(
+      { meta, action: "undo", repoId: b.repoId, watcherId: b.watcherId, before: plan.replaced, after: plan.restored, undoOf: b.id, entryOf: entriesOf(all) },
+      () => save(plan.next),
+    );
+    return { backup: b, undo: backup, before: plan.replaced, after: plan.restored };
   });
 }
 
@@ -242,6 +322,7 @@ export function removeRepoWatcher(repoId: string, id: string): StoredWatcher {
 export function moveRepoWatchers(fromRepoId: string, toRepoId: string, label?: string): StoredWatcher[] {
   return withAuthLock(() => {
     const all = read();
+    settleFirst(all);
     const moved: StoredWatcher[] = [];
     const next = all.map((w) => {
       if (w.repoId !== fromRepoId) return w;
@@ -260,6 +341,7 @@ export function removeWatchersOfRepos(repoIds: string[]): StoredWatcher[] {
   if (!repoIds.length) return [];
   return withAuthLock(() => {
     const all = read();
+    settleFirst(all);
     const gone = all.filter((w) => repoIds.includes(w.repoId));
     if (gone.length) save(all.filter((w) => !repoIds.includes(w.repoId)));
     return gone;
@@ -274,6 +356,7 @@ export function removeWatchersOfReposLocked(repoIds: string[]): { gone: StoredWa
   if (!authLockHeld()) throw new Error("removeWatchersOfReposLocked must run inside withAuthLock");
   if (!repoIds.length) return { gone: [], undo: () => {} };
   const all = read();
+  settleFirst(all);
   const gone = all.filter((w) => repoIds.includes(w.repoId));
   if (!gone.length) return { gone, undo: () => {} };
   save(all.filter((w) => !repoIds.includes(w.repoId)));
@@ -288,6 +371,7 @@ export function removeOrphanWatchers(repoIds: () => string[]): StoredWatcher[] {
   return withAuthLock(() => {
     const all = read();
     if (!all.length) return [];
+    settleFirst(all);
     const known = new Set(repoIds());
     const gone = all.filter((w) => !known.has(w.repoId));
     if (gone.length) save(all.filter((w) => known.has(w.repoId)));

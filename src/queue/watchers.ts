@@ -4,7 +4,8 @@ import { isLocalRepoName } from "../auth/local-name.js";
 import { botPrAsks, botPrsResolved } from "../bot-prs.js";
 import { ciWatchFile, mainReds } from "../ci-watch.js";
 import type { Config, WatcherConfig } from "../config.js";
-import { selfBuild, selfContains } from "../engine/guards.js";
+import { selfBuild, selfContains, selfDir } from "../engine/guards.js";
+import { changedFiles } from "../monitor/attempts.js";
 import { flowDir, parseFlow } from "../flow/load.js";
 import { readRateLimit, type RateReading } from "../github.js";
 import { dropIssueStates, storedIssueRepos } from "../issue-states.js";
@@ -321,7 +322,7 @@ export class WatcherManager {
       beforeCheck: () => this.noteRateLimit(),
       log: this.o.log,
       guard: { startedAt: this.o.startedAt, onLogError: (m) => this.o.log(`[${cfg.id}] ${m}`) },
-      self: this.self ? { repo: this.self.repo, contains: (c) => selfContains(c) } : undefined,
+      self: this.self ? { repo: this.self.repo, contains: (c) => selfContains(c), changed: (c) => changedFiles(c, selfDir()) } : undefined,
       reporter: identity ? withRepoSignIn(reporter, identity, (m) => this.o.log(`[${cfg.id}] ${m}`)) : reporter,
     });
     this.monitor = { monitor, key: key!, identity };

@@ -213,6 +213,7 @@ export const HELP_PAGES: readonly HelpPage[] = [
   { id: "user", path: "#/users/:id", title: "User", roles: A },
   admin("all-repos", "All repositories"),
   admin("credentials", "Credentials"),
+  admin("ai-accounts", "AI accounts"),
   admin("audit", "Audit"),
   admin("autonomy", "Autonomy"),
   admin("settings", "Settings"),
