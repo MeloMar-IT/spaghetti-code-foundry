@@ -12701,3 +12701,131 @@ installs share, a total can be the numbers of a single install. A report still n
 or address.
 The totals are worked out once an hour from the reports the receiver holds. They show tokens, never money: a cost that
 an older install still sends is left out.
+
+---
+
+## 16. Run the server in Docker
+
+The Foundry server can run in Docker, started with one command. Each release tag publishes an image to GitHub
+Container Registry, `ghcr.io/melomar-it/spaghetti-code-foundry`, with the version as its tag. The server keeps all its
+data in one volume, reads its credential key from a Docker secret, and listens only on this computer. What the server
+does inside a container (the stop, the health check, `SCF_TRUST_GATEWAY`) is in [Running in a container](#running-in-a-container)
+in chapter 6.
+
+Before you start, you need Docker with Compose (`docker compose version` must print a version).
+
+### Start
+
+1. Make an empty folder and save the `compose.yaml` of the repository in it.
+2. Make the credential key and keep a copy of it somewhere safe:
+
+   ```sh
+   openssl rand -hex 32 > scf-credential-key
+   ```
+
+3. Create `.env` in the same folder, with the image tag: the version of the release, without the `v`:
+
+   ```sh
+   echo "SCF_IMAGE_TAG=<version>" > .env
+   ```
+
+4. Start the server:
+
+   ```sh
+   docker compose up -d
+   ```
+
+5. Wait until `docker compose ps` shows `healthy` (the first start can take about a minute), then open
+   `http://localhost:4777`.
+
+Compose refuses to start when `SCF_IMAGE_TAG` is not set; it says so and names the file to set it in.
+
+### The first admin
+
+The Compose file sets `SCF_TRUST_GATEWAY`, so the browser can reach the published port without HTTPS. Create the admin on
+the setup page in the browser. If you prefer the command line, run `docker compose exec scf scf user create --admin`.
+Without the trust setting, the browser answers `HTTPS required` on this port.
+
+### The credential key
+
+The key is the Docker secret `scf-credential-key`, read from the file `scf-credential-key` next to `compose.yaml`. It is
+never an environment variable, so it does not show in `docker inspect` or in the logs. Without it the Foundry cannot store
+or read credentials. Check it with `docker compose exec scf scf credential check`; the answer names the Docker secret as the source.
+
+The Foundry reads the file as user `node` (uid 1000). If the server says there is no credential key although the file
+is there, the container cannot read it: make the file readable by uid 1000 (for example with `chmod 644`), and keep the
+folder that holds it private. Keep the copy of the key outside this server: a lost key means the stored credentials
+cannot be read again (see the credential key in chapter 7).
+
+### The volume
+
+Everything the server writes is in the named volume `scf_scf-data`, mounted at `/data`: the settings, the accounts, the
+runs and their evidence, the workspaces, and the Codex sign-in (`/data/.codex`). The credential key is not in it.
+
+- `docker compose down` and `docker compose up -d` keep the volume. Your data stays.
+- `docker compose down -v` deletes the volume with all its data. Do not use it to upgrade or to go back.
+
+### Back up first
+
+Make an export bundle inside the container, then copy it out. Choose what it takes along as in
+[Write the export bundle](#write-the-export-bundle) in chapter 9:
+
+```sh
+docker compose exec scf scf data export --out /data/backup.tar
+docker compose cp scf:/data/backup.tar ./backup.tar
+docker compose exec scf rm /data/backup.tar
+```
+
+Keep the bundle outside the volume. Without `--encrypt` the bundle leaves out the secrets: the settings
+(`config.yaml`), the accounts and the stored credentials. After a restore from such a bundle you set those up again.
+
+### Upgrade
+
+1. Back up first (above).
+2. Change the tag in `.env` to the new version: `SCF_IMAGE_TAG=<new version>`.
+3. Pull the image and start it again:
+
+   ```sh
+   docker compose pull
+   docker compose up -d
+   ```
+
+Updates come from the image in a container. The server does not update itself (see "Running in a container" in chapter 6).
+
+### Go back
+
+1. Stop the server: `docker compose down`. The volume stays.
+2. Set the old tag in `.env`, the one you ran before the upgrade.
+3. Start it again: `docker compose up -d`.
+
+An older image may not read data that a newer one wrote. If the old version does not start or does not show your data, stop
+it and restore the backup into an empty volume. Remove the volume only after the backup is saved and checked:
+
+```sh
+docker compose down
+docker volume rm scf_scf-data
+docker compose create scf
+docker compose cp ./backup.tar scf:/data/backup.tar
+docker compose run --rm scf data import /data/backup.tar
+docker compose run --rm --entrypoint rm scf -f /data/backup.tar
+docker compose up -d
+```
+
+The restore runs while the server is stopped, into the empty volume. See [Import a bundle](#import-a-bundle) for the
+choices it asks for.
+
+### What the image holds
+
+The image holds Git, the GitHub CLI (`gh`), Claude Code, Codex and Node.js, which the agent steps and the flows need.
+It does not hold the Docker CLI, Java, Python or Xcode. A flow that needs one of those tools does not run in this
+image. How the agents sign in is in [Claude and Codex in plain words](#claude-and-codex-in-plain-words) in chapter 1.
+
+### Limits
+
+- **This computer only.** The port is bound to `127.0.0.1`. To reach the Foundry from other computers, put an HTTPS
+  proxy in front, as described in chapter 7 under access from other computers. Do not change the binding to another
+  address: with the trust setting, that exposes the Foundry without HTTPS.
+- **One install.** Do not run this container and a Foundry on the same computer against the same repositories (see
+  [Only one active install](#only-one-active-install)).
+- **Not yet tested on a real Docker host.** The image is built and checked by its workflow. Check the first start on
+  your own host before you rely on it.
