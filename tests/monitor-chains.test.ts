@@ -35,6 +35,17 @@ describe("chainLists", () => {
     expect(out[0]!.parked).toEqual([7]);
   });
 
+  it("asks runState for the parts of a wanted split original, also nested ones (#1421)", () => {
+    const asked: number[] = [];
+    const issues = [
+      rec(1, [4]), rec(4, [], { state: "closed", stateReason: "not_planned", labels: [] }),
+      rec(10, [], { partOf: 4, state: "closed", stateReason: "not_planned" }), rec(20, [], { partOf: 10 }), rec(30, [], { partOf: 99 }),
+    ];
+    const out = lists([watcher()], (r) => saved(r, issues), (_r, n) => { asked.push(n); return n === 20 ? "parked" : "none"; });
+    expect(asked).toEqual([20]);
+    expect(out[0]!.parked).toEqual([20]);
+  });
+
   it("counts unknown, none, open and a throwing runState as not parked", () => {
     for (const s of ["unknown", "none", "open"] as RunState[]) expect(lists([watcher()], (r) => saved(r, ISSUES), () => s)[0]!.parked).toEqual([]);
     expect(lists([watcher()], (r) => saved(r, ISSUES), () => { throw new Error("x"); })[0]!.parked).toEqual([]);
@@ -117,5 +128,73 @@ describe("deadChains", () => {
 
   it("gives [] for a cut list", () => {
     expect(deadChains(L([rec(1, [7]), bare(7)], { cut: true }))).toEqual([]);
+  });
+
+  describe("split originals (#1421)", () => {
+    const split = (n: number, over: Partial<IssueRecord> = {}) => bare(n, { state: "closed", stateReason: "not_planned", ...over });
+    const part = (n: number, original: number, over: Partial<IssueRecord> = {}) => bare(n, { state: "closed", partOf: original, ...over });
+    const evidence = (parts: IssueRecord[]) => [rec(1226, [1225]), rec(1227, [1226]), rec(1228, [1225]), split(1225), ...parts];
+
+    it("is no dead end when the parts are done", () => {
+      expect(deadChains(L(evidence([part(1402, 1225), part(1403, 1225), part(1404, 1225)])))).toEqual([]);
+    });
+
+    it("reports a part without a trigger label, with the chain through the original", () => {
+      const out = deadChains(L(evidence([part(1402, 1225), part(1403, 1225), part(1404, 1225, { state: "open" })])));
+      expect(out).toEqual([{ issue: 1404, reason: "no-label", chains: [[1226, 1225, 1404], [1227, 1226, 1225, 1404], [1228, 1225, 1404]] }]);
+    });
+
+    it("reports a part closed as not planned without parts, and a parked part", () => {
+      const dead = deadChains(L([rec(1, [4]), split(4), part(10, 4, { stateReason: "not_planned" })]));
+      expect(dead).toEqual([{ issue: 10, reason: "not-planned", chains: [[1, 4, 10]] }]);
+      const parked = deadChains(L([rec(1, [4]), split(4), part(10, 4, { state: "open", labels: ["claude-factory"] })], { parked: [10] }));
+      expect(parked).toEqual([{ issue: 10, reason: "parked", chains: [[1, 4, 10]] }]);
+    });
+
+    it("still reports a not planned issue without parts", () => {
+      expect(deadChains(L([rec(1, [4]), split(4)]))).toEqual([{ issue: 4, reason: "not-planned", chains: [[1, 4]] }]);
+    });
+
+    it("goes through nested splits", () => {
+      const out = deadChains(L([rec(1, [4]), split(4), part(10, 4, { stateReason: "not_planned" }), part(20, 10, { state: "open" })]));
+      expect(out).toEqual([{ issue: 20, reason: "no-label", chains: [[1, 4, 10, 20]] }]);
+    });
+
+    it("does not follow an original the story is a part of, directly or in a longer chain", () => {
+      const sibling = part(11, 4, { state: "open" });
+      expect(deadChains(L([rec(10, [4], { partOf: 4 }), split(4), sibling]))).toEqual([]);
+      // 1 → 10 → 4, where 10 is a part of 4: the walk of story 1 does not enter 4 for 10, so the open sibling 11 is not reached.
+      expect(deadChains(L([rec(1, [10]), rec(10, [4], { partOf: 4 }), split(4), sibling]))).toEqual([]);
+    });
+
+    it("keeps the path of another story when a part skipped its own original first", () => {
+      // 10 is a part of 4 and depends on it (skipped for 10); story 2 also depends on 4 and must still reach the open sibling 11.
+      const out = deadChains(L([rec(1, [10, 2]), rec(10, [4], { partOf: 4 }), rec(2, [4]), split(4), part(11, 4, { state: "open" })]));
+      // Story 2 is a waiting story too, so its own chain is shown; story 10 never reaches 11 through its own original.
+      expect(out).toEqual([{ issue: 11, reason: "no-label", chains: [[1, 2, 4, 11], [2, 4, 11]] }]);
+    });
+
+    it("reports split originals that are parts of each other, and ends", () => {
+      expect(deadChains(L([rec(1, [4]), split(4, { partOf: 5 }), split(5, { partOf: 4 })]))).toEqual([{ issue: 4, reason: "not-planned", chains: [[1, 4]] }]);
+    });
+
+    it("reports each of two split originals that are parts of each other when one story waits for both", () => {
+      const out = deadChains(L([rec(9, [4, 5]), split(4, { partOf: 5 }), split(5, { partOf: 4 })]));
+      expect(out).toEqual([
+        { issue: 4, reason: "not-planned", chains: [[9, 4]] },
+        { issue: 5, reason: "not-planned", chains: [[9, 5]] },
+      ]);
+    });
+
+    it("reports no dead end for a loop in which one original was completed", () => {
+      // 5 is done, so the queue does not hold the story for it either.
+      expect(deadChains(L([rec(1, [4]), split(4, { partOf: 5 }), part(5, 4)]))).toEqual([]);
+    });
+
+    it("ends when a part of a split original leads back to it through another story", () => {
+      // 1 → 4 (split) → part 10 → 2 → 4 again, for another story: the second visit must not overwrite the first one's predecessor.
+      const out = deadChains(L([rec(1, [4]), rec(10, [2], { partOf: 4 }), rec(2, [4, 99]), split(4), bare(99)]));
+      expect(out).toEqual([{ issue: 99, reason: "no-label", chains: [[1, 4, 10, 2, 99], [2, 99], [10, 2, 99]] }]);
+    });
   });
 });

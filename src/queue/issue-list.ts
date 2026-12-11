@@ -127,6 +127,12 @@ export function isTrackingEpic(issue: { number: number; body?: string | null; la
   return lines.some((l) => STORIES_HEAD.test(l)) && storiesOf(lines, valid).length > 0;
 }
 
+/** The original an issue is a part of (`Part of #N` / `Part i of n of #N`, outside code fences), the same rule as `toRecord`; undefined when none or itself. */
+export function partOfIssue(issue: { number: number; body?: string | null }): number | undefined {
+  const m = PART_OF_LINE.exec(plainLines(issue.body ?? "").join("\n"));
+  return m && validFor(issue.number)(Number(m[1])) ? Number(m[1]) : undefined;
+}
+
 export function toRecord(issue: RestIssue, ctx: RecordContext): IssueRecord {
   const valid = validFor(issue.number);
   const lines = plainLines(issue.body ?? "");

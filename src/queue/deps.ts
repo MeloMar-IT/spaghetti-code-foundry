@@ -284,6 +284,62 @@ export function closedDependencies(deps: number[], all: DepIssue[]): number[] {
   });
 }
 
+/**
+ * The dependencies with each split original replaced by its parts. A split original is an issue of `all` that is closed as
+ * not planned and that at least one entry of `partOf` (part number → original number) names. Parts that are split
+ * originals themselves are replaced too (each number once, so a loop ends; split originals that are parts of each other stay a
+ * dependency and keep holding the story, because none of their parts can be done). `self` is dropped, and so is a split original
+ * that `self` is a part of, directly or through earlier splits (ASSUMED: a story never waits for its own original). An
+ * ancestor that is not a split original (open, or completed) stays a dependency. Other numbers stay. Order: first
+ * appearance, parts of one original ascending; no duplicates.
+ */
+export function withSplitParts(deps: readonly number[], self: number, all: readonly DepIssue[], partOf: ReadonlyMap<number, number>): number[] {
+  const partsOf = new Map<number, number[]>();
+  for (const [part, original] of partOf) partsOf.set(original, [...(partsOf.get(original) ?? []), part]);
+  for (const parts of partsOf.values()) parts.sort((a, b) => a - b);
+  const byNumber = new Map<number, DepIssue>();
+  for (const i of all) byNumber.set(i.number, i);
+  const isSplit = (n: number): boolean => {
+    const i = byNumber.get(n);
+    return !!i && !!i.state && i.state.toUpperCase() !== "OPEN" && closedNotPlanned(i.stateReason) && partsOf.has(n);
+  };
+  const ancestors = new Set<number>();
+  for (let n = partOf.get(self); n !== undefined && !ancestors.has(n); n = partOf.get(n)) ancestors.add(n);
+  const out: number[] = [];
+  const seen = new Set<number>(); // resolved or being resolved
+  const active = new Set<number>(); // the split originals on the path being resolved
+  const resolve = (n: number): void => {
+    if (n === self) return;
+    // A split original met again on its own path: split originals that are parts of each other have no part that can be
+    // done. It stays a dependency, and as a closed not planned issue it keeps holding the story. (An original that was
+    // finished on another path is not a cycle: it is skipped below.)
+    if (active.has(n)) {
+      if (!out.includes(n)) out.push(n);
+      return;
+    }
+    if (seen.has(n)) return;
+    seen.add(n);
+    if (!isSplit(n)) {
+      out.push(n);
+      return;
+    }
+    if (ancestors.has(n)) return;
+    active.add(n);
+    for (const p of partsOf.get(n) ?? []) resolve(p);
+    active.delete(n);
+  };
+  for (const d of deps) resolve(d);
+  return out;
+}
+
+/**
+ * `withSplitParts` only when the issue list is complete. A cut list, or one read by the fallback, may lack an unfinished part:
+ * then the dependencies stay as they are and a split original keeps holding the story.
+ */
+export function splitDeps(deps: readonly number[], self: number, all: readonly DepIssue[], partOf: ReadonlyMap<number, number>, complete: boolean): number[] {
+  return complete ? withSplitParts(deps, self, all, partOf) : [...deps];
+}
+
 /** Dependencies that are not done yet. A string list is the old form: { doneLabels }. */
 export function openDependencies(deps: number[], all: DepIssue[], done: readonly string[] | DoneRule): number[] {
   const rule: DoneRule = Array.isArray(done) ? { doneLabels: done as readonly string[] } : (done as DoneRule);
