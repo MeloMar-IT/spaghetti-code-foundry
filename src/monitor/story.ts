@@ -225,6 +225,26 @@ const TEMPLATES: Record<string, Template> = {
     reproduce: ["Look at the failed test runs of the affected stories in the watched repository named on the Problems page, and compare the failing tests.", "Make each affected merge with develop again, without pushing it, and run its tests the way the `test_develop` step does.", "To compare, run the same tests on develop without the story. This shows whether the fault is already there."],
     where: ["`src/monitor/work-detectors.ts` (the `develop-red` detector)", "`scripts/build-flows.mjs` (the `test_develop` and `red_develop` steps)"],
   },
+  "test-leftovers": {
+    title: "The tests of a watched repository leave processes running",
+    happened: "The tests of a watched repository left processes running after they ended, in several checked runs in a row. The Foundry stopped those processes each time.",
+    effect: "Until they are stopped, the processes use the machine, so the runs on it are slower. A process that is missed can hold a port or a file that the next test run needs.",
+    expected: "The tests of the repository end every process they start, so a checked run stops none.",
+    reproduce: [
+      "Open the Problems page and read which repository the finding names.",
+      "Open a newest run of that repository and read the log of its test step: a line says how many processes the tests left behind and names their programs.",
+      "Run the tests of that repository and list the processes that still run after they end.",
+    ],
+    where: [
+      "the tests of the repository named on the Problems page, and what they start: servers, watchers, browsers and child processes",
+      "`tools/test-slot` (how processes left behind are found and stopped)",
+      "`src/monitor/work-detectors.ts` (the `test-leftovers` detector)",
+    ],
+    criteria: [
+      "The tests of the repository named on the Problems page end every process they start, so its next checked runs stop none.",
+      "When the Foundry counted a process that the tests did not start, `tools/test-slot` or the detector is fixed and a test covers it.",
+    ],
+  },
   "slow-test-file": {
     title: "A test file takes more than 10% of the test suite's time",
     happened: "One test file took more than 10% of the total time of the test suite on each of the last 3 days.",
