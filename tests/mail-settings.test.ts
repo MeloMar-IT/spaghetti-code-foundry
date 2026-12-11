@@ -158,6 +158,7 @@ describe("sendNoticeMail", () => {
     kc.fail();
     expect(result).toBe("failed");
     expect(server.targets).toEqual([]);
+  });
 });
 
 describe("sendResetMail", () => {
