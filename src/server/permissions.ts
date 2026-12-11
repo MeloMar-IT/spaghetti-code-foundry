@@ -87,6 +87,8 @@ export const RULES: Rule[] = [
   r("POST", "monitor/retry", "no", "let the monitor try again for a finding that waits for a person (two bug stories did not fix it)"),
   r("POST", "clean", "no", "clean up old runs"),
   r("GET", "providers", "no", "agent providers"),
+  r("GET", "agent-roles", "no", "the coder and the reviewer: the Foundry setting, what is in effect, and the choices with whether each is installed, signed in and reachable; `warning` when both roles use the same agent"),
+  r("PUT", "agent-roles", "no", "set `coder` and/or `reviewer` (a model such as `sonnet` or `codex`; `null` puts the default back; a key left out is kept); a choice that is not ready is refused (400 with `issues`), the same agent for both saves with a `warning`; a stale X-Config-Version is refused (409); writes an audit line"),
   r("GET", "onboarding/progress", "yes", "where this account is in the Get started guide: `{ step, answers, at }`, or `{ step: null, answers: {} }` when nothing is saved; only your own account"),
   r("PUT", "onboarding/progress", "yes", "save where this account is in the Get started guide (`step`: one of the guide's steps; optional `answers`: an object of at most 20 keys, each a lowercase name, at most 16384 bytes as JSON and nested at most 8 deep); the guide's own answers are checked too (`starter`, `about` with `who` and `what`, `name`, `style`, `where`: `local` or `github`; length limits, no control characters); a bad body answers 400 without the value, answers that are too large 413; replaces the saved entry, but `repoId` (the made project) and `making` (a project being made) are only set by the server and stay as stored; only your own account"),
   r("DELETE", "onboarding/progress", "yes", "clear where this account is in the Get started guide; answers 200 also when nothing is saved; only your own account"),
@@ -219,6 +221,8 @@ export const RULES: Rule[] = [
   r("PUT", "admin/repos/:id/budget", "no", "set (a number above 0) or clear (null) the daily spending cap of a repository; writes an audit line"),
   r("PUT", "admin/repos/:id/workspace", "no", "set the workspace of a repository (`workspace`: an id from `workspaces` in config.yaml or from a plugin; `null` or `default` puts it back in the default workspace); writes an audit line"),
   r("PUT", "admin/repos/:id/ready", "no", "set the Definition of Ready of a repository, or put the default list back"),
+  r("GET", "admin/repos/:id/agent-roles", "no", "the coder and the reviewer of a GitHub repository: its own choice, the Foundry setting, what is in effect and the choices with their readiness; `repository: null` and a `note` for a repository that is not on GitHub"),
+  r("PUT", "admin/repos/:id/agent-roles", "no", "set the own `coder` and/or `reviewer` of a GitHub repository (`null` puts the Foundry setting back); a choice that is not ready is refused (400), a repository that is not on GitHub gets 409, a stale X-Config-Version 409; writes an audit line"),
   r("POST", "admin/repos/:id/transfer", "no", "move a repository to another account, by e-mail"),
   r("GET", "admin/repos/:id/watchers", "no", "the watchers of a repository, with status and holds"),
   r("POST", "admin/repos/:id/watchers", "no", "add a watcher to a repository (GitHub, with a sign-in that can call the GitHub API); send the `shown` of its preview as X-Watcher-Preview to have a stale one refused with 409"),
@@ -331,7 +335,7 @@ export const ruleKey = (rule: Rule) => `${rule.method} ${rule.path}`;
  */
 export const NEVER_GRANTED: readonly string[] = [
   "credentials", "admin/credentials", "admin/ai-accounts", "users", "service-accounts", "admin/view-as", "password", "account",
-  "config", "settings", "restart", "onboarding/agents", "admin/repos/:id/settings", "repos/:id/publish-remote",
+  "config", "settings", "restart", "onboarding/agents", "agent-roles", "admin/repos/:id/agent-roles", "admin/repos/:id/settings", "repos/:id/publish-remote",
   "autonomy", "self-update", "plugins", "audit/export", "admin/data/export-hold", "admin/data/export-release", "admin/data/import", "admin/data/import-confirm", "admin/install", "admin/sonar", "admin/mail",
 ];
 
