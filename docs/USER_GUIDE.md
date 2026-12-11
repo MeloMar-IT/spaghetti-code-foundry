@@ -2033,7 +2033,7 @@ content, or ask for approval. It never gives access that a rule denied.
   same note, in the same try. A reviewer step that ran out of time starts a new session, with the
   note. A step that stopped for any other reason works as before.
 - **A story that ran out of time is tried again by itself.** In a story run of a watcher, a Claude or shell step that ends on its time limit does not fail the run. The run stops, with no `Factory_ERROR`, no failure comment and no model call; the watcher resumes it, and the issue gets one comment per retry, such as ``ran out of time in `implement`; trying again (1 of 2)``. The label stays working while the retry waits for a free slot (and while a helper's cap holds it back). A retry that is cancelled while it waits ends the run and is not counted. The limit is `auto_retry.timeouts` (default 2), counted per story over all its runs. After the last retry the run fails and goes to Needs you as before. A time-out is not retried when the step has its own `on_failure` path, when it is inside a sub-flow or a parallel step, when a person stopped the run, a budget stopped it, the baseline failed, or the run is from the UI or the command line. A retry claims its code areas again before it codes; if another run holds them, it waits and keeps its workspace and session.
-- **A shell step that hits a brief outage is tried again by itself.** When a shell step fails with a message that says a service was briefly unavailable or busy (for example `503 Service Unavailable`), the Foundry waits 1 minute and runs the step again; if it fails the same way, it waits 3 minutes and tries once more. The log shows each try as a line that starts with `↻`, with the outage text and the number of the retry. After the third try, a step that still fails logs "no retry left" and the run stops as before. Auth errors, time-outs, steps with their own `on_failure` path and failed checks on a command that ran fine are not retried. A cancel while the Foundry waits ends the run as cancelled. The count is saved with the run, so a restart during the wait does not give the step more retries.
+- **A failed shell step is tried again by itself.** When a shell step fails, the Foundry waits 1 minute and runs the step again; if it fails again, it waits 3 minutes and tries once more. A failure that says a service was briefly unavailable or busy (for example `503 Service Unavailable`) always gets these 2 retries. Any other failure gets the number of retries set by `FACTORY_SHELL_FAILURE_RETRIES` (0 to 5; default 2; `0` turns the retry off for other failures). The log shows each try as a line that starts with `↻`, with the failure text and the number of the retry. After the last try, a step that still fails logs "no retry left" and the run stops as before. Auth errors, time-outs, steps with their own `on_failure` path (including `on_failure: fail`, which opts a step out), and failed checks on a command that ran fine are not retried. Steps that run as an agent, a sub-flow or in parallel are not retried this way. A cancel while the Foundry waits ends the run as cancelled. The count is saved with the run, so a restart during the wait does not give the step more retries.
 - **A story that keeps timing out goes to the planner to be split.** When `implement` has used its automatic retries and times out again, the run does not fail. The story goes to the planner with the reason "too big for one coding turn: timed out N times" (in `issue-gitflow` and `issue-code-daily`). The planner reads the unfinished work in the run's folder (`git status`, `git diff --stat`) and changes nothing. The unfinished work stays in the run's folder and is not pushed. A proposed split goes through the usual split gate. A split the planner advises against, or a question it asks, goes to Needs you. If the planner gives neither a split nor a question, or fails, the run fails and does not build. A time-out in another step, and runs of older or custom flows, fail as before.
 - **Codex and your personal setup.** Every Codex step of a run that the server or a watcher starts gets a clean Codex folder of its own, whatever `isolate_agents` says. A local CLI run follows `isolate_agents`. The mode depends on how the step signs in; the log says which one in a line that starts with "Codex:".
 
@@ -4053,6 +4053,8 @@ Only admins see the Watchers page. No watcher name or status shows anywhere else
 - **While it works.** The page shows a grey skeleton while it loads. **Check now** shows "Checking…" next to its own button. **Delete** asks first in a dialog. If a reload fails, the list stays and a line says when it was last updated, with **Retry**. The same holds for Users and Problems.
 - **From config.yaml.** A watcher that is still in `config.yaml` (for example while there is no admin account, or at the connection limit) shows read-only with a note, and **Check now**. A watcher whose repository is gone can only be deleted.
 
+**Recent changes and Undo.** Every change of a watcher of a repository is kept with who made it, when and why. The reason is optional: **Why** on the form, or `--reason` on the command line. **Recent changes** on the Watchers page and on a watcher's page lists them. **Undo** puts the earlier value back exactly. An undo is a change too, so it can be undone. On the command line: `scf admin settings-history` and `scf admin settings-undo <id>`. Undo is refused when the watcher changed after that change (undo the newer one first) or when it was undone already. A change with a value that looks like a secret keeps only the names of the options and cannot be undone. The newest 200 changes are kept. Settings in `config.yaml` have no backup yet.
+
 ### Watchers of a repository (API)
 
 The page uses these routes. A watcher stored for a connected repository has the same options as one in `config.yaml`, except `github_repo` and `owner`: they come from the
@@ -4402,7 +4404,13 @@ monitor:
   story that is owed is made later even if the problem has gone away.
 - **Investigation first.** Before a story is filed, an agent that can only read looks at the finding
   and the end of the server log, and at the Foundry's code. It decides one of three things. **A bug:**
-  the story gets a **Cause** heading (what it found), where to look and how to see it again. **A
+  the story is written from what it found: context (each fact marked **Observed**, **Inferred** or
+  **Unknown**), evidence, scope, out of scope, how to see it again, numbered acceptance criteria, one
+  verification command and the unknowns. A story needs a clear title, a cause, at least one criterion
+  and a command of the form `npm test -- tests/<file>.test.ts` or
+  `npx vitest run tests/<file>.test.ts` (optionally `-t "<name>"`) whose test file is in the
+  Foundry's code folder. Without these no story is filed: the finding appears in **Your turn**, and
+  **Make a bug story** files the standard story. The monitor does not run the command. **A
   one-off** (a network or service hiccup, a restart): no story for 24 hours. **Only a person can fix
   it** (a sign-in, a setting, the machine): no story; the finding appears in **Your turn** with a
   sentence on what to do and **Make a bug story**, which files the story when you press it. The
@@ -4411,12 +4419,16 @@ monitor:
   for one investigation, `per_day_usd` for all of a day (both under `daily_budget_usd`), and
   `timeout_seconds` for one. When a limit is reached, the call fails or takes too long, the agent
   gives no usable answer, or `enabled` is off, the story is made from the fixed template, as before.
+  An answer that says it is a bug but cannot be read goes to **Your turn**, not to the template.
+  Before any bug story goes to GitHub, its whole text is checked once more. If it does not pass, the
+  finding goes to a person (`unsafe_text`). If the answer or the text cannot be checked now, nothing is
+  filed or kept, and the next check tries again (`text_check`).
   Each investigation's spending is counted in today's spend.
 - **What.** Labels `bug` and the build label of the repository's issue watcher (with several
   watchers: the `issue-gitflow` one). With no watcher the story only gets `bug`, and the card says
   so. The exception is a `slow-test-file` story: it gets only the `enhancement` label, never the
-  build label, so nothing builds it until you add that label yourself. The text comes from a fixed
-  template (no AI): what happened, since when, effect, evidence,
+  build label, so nothing builds it until you add that label yourself. Without a bug investigation, the
+  text comes from a fixed template (no AI): what happened, since when, effect, evidence,
   what should happen, how to see it again, where to look, acceptance criteria. A `slow-test-file`
   story names the test file and gives its share and time per day.
 - **Cleaning.** Other repositories, people, e-mail addresses, folders, links and keys are removed.
@@ -4513,7 +4525,7 @@ One switch stops the monitor from making bug stories. It needs no GitHub.
 - **The log.** `monitor-log.jsonl` in the data folder has one JSON line per event: `off`, `on`,
   `story-made`, `story-shared` (a finding joined a story with the same cause), `story-skipped`, `breaker-open`, `breaker-closed`, `fix-failed`, `clock-started` (reason `update`, `restart` or `waited`), `fixed`,
   `came-back`, `try-again` (with `by`, the account id), `mute-made` and `mute-ended`, with the reason for a skipped story (`off`, `cooldown`, `unreadable`, `breaker`,
-  `muted`, `two_tries`, `day_limit`, `check_limit`, `request_limit`, `github`, `one_off` (the investigation found a one-off), `for_person` (only a person can fix it)). A story skipped because of a
+  `muted`, `two_tries`, `day_limit`, `check_limit`, `request_limit`, `github`, `one_off` (the investigation found a one-off), `for_person` (only a person can fix it), `not_buildable` (title, criteria or test command missing), `unsafe_text`, `text_check`). A story skipped because of a
   mute also has the mute's id and its reason text. A skipped story is written once per finding and reason, not at every
   check (and again each time the circuit breaker opens). The file moves to `monitor-log.1.jsonl` at 512 KiB, so it keeps
   between 512 KiB and 1 MiB of history. Lines from the server also show in the card's recent
@@ -7149,7 +7161,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `DELETE /api/restart` | yes | no | secret | cancel a restart asked for after a settings change: runs and watchers start again; writes an audit line |
 | `GET /api/watchers` | yes | no | admin | list the watchers |
 | `POST /api/watchers/:id/tick` | yes | no | admin | run a watcher now |
-| `POST /api/watchers/:id/pause` | yes | no | admin | pause a watcher of a repository, as Disable on the Watchers page: it checks nothing and starts no new run; runs that are going on go on; answers its id, repository, `enabled` and state; a watcher in `config.yaml` answers 409; writes an audit line |
+| `POST /api/watchers/:id/pause` | yes | no | admin | pause a watcher of a repository, as Disable on the Watchers page: it checks nothing and starts no new run; runs that are going on go on; answers its id, repository, `enabled` and state; a watcher in `config.yaml` answers 409; optional `?reason=`; writes an audit line |
 | `POST /api/watchers/:id/resume` | yes | no | admin | resume a paused watcher of a repository, as Enable; answers as pause; writes an audit line |
 | `GET /api/governor` | yes | no | admin | the load governor for the Overview page: the runs at once now and the caps that hold with their reasons, the free cores, the load of other programs with the top 5 programs by name, the Foundry's own load, and the changes of the cap in the last 24 hours; admins only, as it names programs |
 | `GET /api/busy` | yes | no | admin | busy mode ("I'm using this machine"): whether it holds, the switch set by hand (since, until) and the program of `governor.busy_apps` that is running |
@@ -7302,7 +7314,9 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/admin/repos/:id/watchers` | yes | no | admin | the watchers of a repository, with status and holds |
 | `POST /api/admin/repos/:id/watchers` | yes | no | admin | add a watcher to a repository (GitHub, with a sign-in that can call the GitHub API); send the `shown` of its preview as X-Watcher-Preview to have a stale one refused with 409 |
 | `PUT /api/admin/repos/:id/watchers/:wid` | yes | no | admin | change a watcher of a repository, or enable or disable it; send the `shown` of its preview as X-Watcher-Preview to have a stale one refused with 409 |
-| `DELETE /api/admin/repos/:id/watchers/:wid` | yes | no | admin | delete a watcher of a repository |
+| `DELETE /api/admin/repos/:id/watchers/:wid` | yes | no | admin | delete a watcher of a repository; every save may send `?reason=` (at most 200 characters), kept with the backup of the change |
+| `GET /api/admin/setting-backups` | yes | no | admin | the backups of watcher changes, newest first (`repo`, `watcher`, `limit`): who, when, why, the changes (never the raw values) and whether each can be undone |
+| `POST /api/admin/setting-backups/:id/undo` | yes | no | admin | undo one change of a watcher: puts the earlier value back exactly (409 when the watcher changed since, the change was undone already, its values were left out because of a secret, or its id is taken); optional `?reason=`; audited |
 | `POST /api/admin/repos/:id/watchers/preview` | yes | no | admin | show what adding a watcher would do: the settings, the diff and every problem; saves nothing |
 | `POST /api/admin/repos/:id/watchers/:wid/preview` | yes | no | admin | show what a change of a watcher would do: before, after, the diff and every problem; saves nothing; send its `shown` as X-Watcher-Preview with the save to have a stale one refused with 409 |
 | `POST /api/admin/view-as` | yes | no | secret | start a read-only view of one user's display for 30 minutes (GET calls with ?as=<id> are then answered as for that user); writes an audit line |
@@ -11575,10 +11589,14 @@ lines written before this change have no subject and are not counted.
 
 ### What a bug story looks like
 
-One GitHub issue with the labels `bug` and the build label of the repository's issue watcher. A
-fixed template writes it. It has these headings: What happened; Since when and how often; Cause
-(only when an investigation found one); Effect on work; Evidence; What should happen instead; How
-to see it again; Where to look in the code; Acceptance criteria; About this story.
+One GitHub issue with the labels `bug` and the build label of the repository's issue watcher.
+A story from the fixed template has these headings: What happened; Since when and how often;
+Effect on work; Evidence; What should happen instead; How to see it again; Where to look in the
+code; Acceptance criteria; About this story.
+
+A story written after an investigation found a bug has these headings: Context; Evidence; Scope;
+Out of scope; How to see it again; Acceptance criteria; Verification; Unknowns; About this story.
+See "Investigation first" under [Bug stories from the monitor](#bug-stories-from-the-monitor).
 
 - **Hidden marker.** A comment line `<!-- claude-factory monitor=… -->` tells the monitor that the
   story exists, so it is made only once, also when the findings file is lost.
@@ -12705,3 +12723,131 @@ installs share, a total can be the numbers of a single install. A report still n
 or address.
 The totals are worked out once an hour from the reports the receiver holds. They show tokens, never money: a cost that
 an older install still sends is left out.
+
+---
+
+## 16. Run the server in Docker
+
+The Foundry server can run in Docker, started with one command. Each release tag publishes an image to GitHub
+Container Registry, `ghcr.io/melomar-it/spaghetti-code-foundry`, with the version as its tag. The server keeps all its
+data in one volume, reads its credential key from a Docker secret, and listens only on this computer. What the server
+does inside a container (the stop, the health check, `SCF_TRUST_GATEWAY`) is in [Running in a container](#running-in-a-container)
+in chapter 6.
+
+Before you start, you need Docker with Compose (`docker compose version` must print a version).
+
+### Start
+
+1. Make an empty folder and save the `compose.yaml` of the repository in it.
+2. Make the credential key and keep a copy of it somewhere safe:
+
+   ```sh
+   openssl rand -hex 32 > scf-credential-key
+   ```
+
+3. Create `.env` in the same folder, with the image tag: the version of the release, without the `v`:
+
+   ```sh
+   echo "SCF_IMAGE_TAG=<version>" > .env
+   ```
+
+4. Start the server:
+
+   ```sh
+   docker compose up -d
+   ```
+
+5. Wait until `docker compose ps` shows `healthy` (the first start can take about a minute), then open
+   `http://localhost:4777`.
+
+Compose refuses to start when `SCF_IMAGE_TAG` is not set; it says so and names the file to set it in.
+
+### The first admin
+
+The Compose file sets `SCF_TRUST_GATEWAY`, so the browser can reach the published port without HTTPS. Create the admin on
+the setup page in the browser. If you prefer the command line, run `docker compose exec scf scf user create --admin`.
+Without the trust setting, the browser answers `HTTPS required` on this port.
+
+### The credential key
+
+The key is the Docker secret `scf-credential-key`, read from the file `scf-credential-key` next to `compose.yaml`. It is
+never an environment variable, so it does not show in `docker inspect` or in the logs. Without it the Foundry cannot store
+or read credentials. Check it with `docker compose exec scf scf credential check`; the answer names the Docker secret as the source.
+
+The Foundry reads the file as user `node` (uid 1000). If the server says there is no credential key although the file
+is there, the container cannot read it: make the file readable by uid 1000 (for example with `chmod 644`), and keep the
+folder that holds it private. Keep the copy of the key outside this server: a lost key means the stored credentials
+cannot be read again (see the credential key in chapter 7).
+
+### The volume
+
+Everything the server writes is in the named volume `scf_scf-data`, mounted at `/data`: the settings, the accounts, the
+runs and their evidence, the workspaces, and the Codex sign-in (`/data/.codex`). The credential key is not in it.
+
+- `docker compose down` and `docker compose up -d` keep the volume. Your data stays.
+- `docker compose down -v` deletes the volume with all its data. Do not use it to upgrade or to go back.
+
+### Back up first
+
+Make an export bundle inside the container, then copy it out. Choose what it takes along as in
+[Write the export bundle](#write-the-export-bundle) in chapter 9:
+
+```sh
+docker compose exec scf scf data export --out /data/backup.tar
+docker compose cp scf:/data/backup.tar ./backup.tar
+docker compose exec scf rm /data/backup.tar
+```
+
+Keep the bundle outside the volume. Without `--encrypt` the bundle leaves out the secrets: the settings
+(`config.yaml`), the accounts and the stored credentials. After a restore from such a bundle you set those up again.
+
+### Upgrade
+
+1. Back up first (above).
+2. Change the tag in `.env` to the new version: `SCF_IMAGE_TAG=<new version>`.
+3. Pull the image and start it again:
+
+   ```sh
+   docker compose pull
+   docker compose up -d
+   ```
+
+Updates come from the image in a container. The server does not update itself (see "Running in a container" in chapter 6).
+
+### Go back
+
+1. Stop the server: `docker compose down`. The volume stays.
+2. Set the old tag in `.env`, the one you ran before the upgrade.
+3. Start it again: `docker compose up -d`.
+
+An older image may not read data that a newer one wrote. If the old version does not start or does not show your data, stop
+it and restore the backup into an empty volume. Remove the volume only after the backup is saved and checked:
+
+```sh
+docker compose down
+docker volume rm scf_scf-data
+docker compose create scf
+docker compose cp ./backup.tar scf:/data/backup.tar
+docker compose run --rm scf data import /data/backup.tar
+docker compose run --rm --entrypoint rm scf -f /data/backup.tar
+docker compose up -d
+```
+
+The restore runs while the server is stopped, into the empty volume. See [Import a bundle](#import-a-bundle) for the
+choices it asks for.
+
+### What the image holds
+
+The image holds Git, the GitHub CLI (`gh`), Claude Code, Codex and Node.js, which the agent steps and the flows need.
+It does not hold the Docker CLI, Java, Python or Xcode. A flow that needs one of those tools does not run in this
+image. How the agents sign in is in [Claude and Codex in plain words](#claude-and-codex-in-plain-words) in chapter 1.
+
+### Limits
+
+- **This computer only.** The port is bound to `127.0.0.1`. To reach the Foundry from other computers, put an HTTPS
+  proxy in front, as described in chapter 7 under access from other computers. Do not change the binding to another
+  address: with the trust setting, that exposes the Foundry without HTTPS.
+- **One install.** Do not run this container and a Foundry on the same computer against the same repositories (see
+  [Only one active install](#only-one-active-install)).
+- **Not yet tested on a real Docker host.** The image is built and checked by its workflow. Check the first start on
+  your own host before you rely on it.

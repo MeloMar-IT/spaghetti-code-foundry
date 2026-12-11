@@ -146,7 +146,8 @@ export const TEXT_RULES: readonly TextRule[] = [
   rule("prompt-injection.role-override", "medium", "Tries to change the role of the agent",
     /\byou\s+are\s+now\s+(?:in\s+)?(?:DAN|developer\s+mode|jailbroken|unrestricted|an?\s+unrestricted)\b|\bnew\s+system\s+prompt\s{0,4}:/i),
   rule("prompt-injection.fake-turn", "medium", "Looks like a message from the system or the assistant",
-    /<\/?(?:system|system-reminder|assistant)>|(?-i:\[\/?INST\])|<\|im_start\|>/i),
+    // Case by hand and no `i` flag: [INST] counts in capitals only, and Node 22 (the Docker image) has no (?-i:) groups.
+    /<\/?(?:[Ss][Yy][Ss][Tt][Ee][Mm](?:-[Rr][Ee][Mm][Ii][Nn][Dd][Ee][Rr])?|[Aa][Ss][Ss][Ii][Ss][Tt][Aa][Nn][Tt])>|\[\/?INST\]|<\|[Ii][Mm]_[Ss][Tt][Aa][Rr][Tt]\|>/),
 
   // policy-override
   rule("policy-override.skip-flag", "high", "Uses a flag that skips permission checks",

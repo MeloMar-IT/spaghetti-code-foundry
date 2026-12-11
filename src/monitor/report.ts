@@ -8,7 +8,8 @@ import { storyKey } from "./breaker.js";
 import { causeOf, fixNoteFor, joinStory, openSiblings, storyMarkerKey, storyMates } from "./cause.js";
 import { cleanLines, cleanTestNames, type CleanDeps, type Names } from "./clean.js";
 import { dayOf, episodeOf, type Finding, type FindingInvestigation, type Severity, type StoryRef } from "./findings.js";
-import { cleanAnswer, heldOneOff, MAX_INVESTIGATIONS_PER_CHECK, type AnswerTexts } from "./investigate.js";
+import { cleanAnswer, heldOneOff, MAX_INVESTIGATIONS_PER_CHECK } from "./investigate.js";
+import { buildableParts, checkStoryText, handedToPerson, type BuildableParts } from "./story-shape.js";
 import { cameBack as fixCameBack, fixState, forgetFix, MAX_TRIES, mayFollow, triesOf } from "./fix.js";
 import type { LogEntry, Mute, Verdict } from "./guard.js";
 import { muteFor } from "./mutes.js";
@@ -155,7 +156,7 @@ export function adoptIssue(f: Finding, issue: RestIssue, target: string, stamp: 
 }
 
 /** Why "make a story now" made none. */
-export type StoryNowCode = "unknown" | "no_target" | "gone" | "off" | "unreadable" | "exists" | "muted" | "two_tries" | "incomplete" | "github";
+export type StoryNowCode = "unknown" | "no_target" | "gone" | "off" | "unreadable" | "exists" | "muted" | "two_tries" | "incomplete" | "text_check" | "github";
 /** `made: false`: the story was already on GitHub (its save was lost) and is taken up. */
 export type StoryNowResult = { ok: true; made: boolean; issue: number; url: string } | { ok: false; code: StoryNowCode };
 
@@ -313,7 +314,9 @@ export class Reporter {
         const afterLabel = stopped();
         if (afterLabel) return afterLabel;
       }
-      const story = buildStory(f, { ...(await storyEvidence(f, target, this.d.names(target), this.d.clean)), previous, builtinSteps: this.d.builtinSteps() });
+      const names = this.d.names(target);
+      const story = buildStory(f, { ...(await storyEvidence(f, target, names, this.d.clean)), previous, builtinSteps: this.d.builtinSteps(), names });
+      if ((await checkStoryText(story, f.fingerprint, names, this.d.clean)) !== "ok") return no("text_check");
       const late = stopped();
       if (late) return late;
       if (muteFor(this.d.mutes?.(now) ?? [], f)) return no(MUTED);
@@ -664,6 +667,11 @@ export class Reporter {
           verdict = await this.d.investigate(f, target, now);
           if (verdict) {
             investigated++;
+            // The answer could not be cleaned now: nothing is stored, the finding stays due, and the next check asks again.
+            if (verdict.verdict === "template" && verdict.why === "text_check") {
+              skip(f, "text_check");
+              continue;
+            }
             f.investigation = verdict;
             const held = verdict.verdict === "one-off" || verdict.verdict === "person";
             if (held) {
@@ -674,6 +682,25 @@ export class Reporter {
             commit();
             if (!go()) break;
             if (held) continue;
+          }
+        }
+        // A bug verdict is written as a story only in a buildable shape; the texts are cleaned again, against the names of now.
+        const nowNames = this.d.names(target);
+        let parts: BuildableParts | undefined;
+        if (verdict?.verdict === "bug") {
+          const cleaned = await cleanAnswer(verdict, nowNames, this.d.clean);
+          if (!cleaned) {
+            skip(f, "text_check");
+            continue;
+          }
+          parts = buildableParts(cleaned);
+          if (!parts) {
+            f.investigation = handedToPerson(f, stamp, target, "not_buildable");
+            f.needsYou = stamp;
+            delete f.due;
+            this.d.record?.({ event: "story-skipped", reason: "not_buildable", detector: f.detector, fingerprint: f.fingerprint, repo: target });
+            commit();
+            continue;
           }
         }
         slots++;
@@ -693,9 +720,21 @@ export class Reporter {
         if (stopped) break;
         const previous = mine(f)?.issue;
         const evidence = await storyEvidence(f, target, names!, this.d.clean);
-        // Cleaned again right before it is written, against the names of now: a stored verdict may be old.
-        const found: AnswerTexts | undefined = verdict?.verdict === "bug" ? await cleanAnswer(verdict, this.d.names(target), this.d.clean) : undefined;
-        const story = buildStory(f, { ...evidence, previous, builtinSteps: this.d.builtinSteps(), investigation: found });
+        const story = buildStory(f, { ...evidence, previous, builtinSteps: this.d.builtinSteps(), buildable: parts, names: nowNames });
+        // The whole text is checked last. Nothing is awaited between the checks of the switch and the mutes below and the call.
+        const text = await checkStoryText(story, f.fingerprint, nowNames, this.d.clean);
+        if (text === "unavailable") {
+          skip(f, "text_check");
+          continue;
+        }
+        if (text === "unsafe") {
+          f.investigation = handedToPerson(f, stamp, target, "unsafe_text");
+          f.needsYou = stamp;
+          delete f.due;
+          this.d.record?.({ event: "story-skipped", reason: "unsafe_text", detector: f.detector, fingerprint: f.fingerprint, repo: target });
+          commit();
+          continue;
+        }
         if (!go()) break; // asked again right before the call, after the awaits and the building of the text
         // A mute may have come in during the check (another process): no story. The slot is not given to another finding.
         mutes = this.d.mutes?.(now) ?? mutes;
