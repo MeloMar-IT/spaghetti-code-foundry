@@ -6,6 +6,7 @@ vars:
 steps:
   - id: jira_push_result
     type: shell
+    on_failure: fail
     run: |
       case "$FACTORY_VAR_TICKET" in *[!A-Za-z0-9-]*|'') echo "set var ticket to an issue key like PROJ-123"; exit 1;; esac
       text=$(printf "✅ Spaghetti Code Foundry finished: branch %s\n\n%s\n" "$(git branch --show-current)" "$FACTORY_OUT_IMPLEMENT")

@@ -1,8 +1,14 @@
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { cleanWorkspaces, WorkspaceCleaner, type WorkspaceCleanerOptions, type WorkspaceCleanupOptions } from "../src/engine/workspace-cleanup.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+// git is faked in-process: the clean-up's execFileSync calls are spied on, and pass through to the real function by default.
+vi.mock("node:child_process", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:child_process")>();
+  return { ...real, execFileSync: vi.fn(real.execFileSync) };
+});
+import { cleanWorkspaces, keepDays, WorkspaceCleaner, type WorkspaceCleanerOptions, type WorkspaceCleanupOptions } from "../src/engine/workspace-cleanup.js";
 import { listRunBriefs, loadRun, saveRun, type RunStatus, type RunSummary } from "../src/engine/state.js";
 
 const NOW = Date.parse("2026-12-10T12:00:00Z");
@@ -164,6 +170,71 @@ describe("cleanWorkspaces", () => {
     makeRun("succeeded", 10);
     expect((await cleanWorkspaces(opts())).removed).toHaveLength(1);
     expect((await cleanWorkspaces(opts())).removed).toEqual([]);
+  });
+});
+
+describe("cleanWorkspaces while the disk is nearly full", () => {
+  it("shortens the keep time to at most 1 day, and leaves 0 off", () => {
+    expect(keepDays(3, true)).toBe(1);
+    expect(keepDays(3, false)).toBe(3);
+    expect(keepDays(0, true)).toBe(0);
+    expect(keepDays(0.5, true)).toBe(0.5);
+  });
+
+  it("removes a run that ended more than 1 day ago, keeps a newer one, and says why", async () => {
+    const old = makeRun("failed", 2);
+    const fresh = makeRun("stopped", 0.5);
+    const lines: string[] = [];
+    const r = await cleanWorkspaces(opts({ diskLow: () => true, log: (l) => lines.push(l) }));
+    expect(r.removed).toEqual([old.runId]);
+    expect(hasWorkspace(fresh)).toBe(true);
+    expect(lines).toEqual(["removed the workspace of 1 run that ended more than 1 day ago (the disk is nearly full)"]);
+  });
+
+  it("keeps the configured days while the disk is not low", async () => {
+    const s = makeRun("failed", 2);
+    expect((await cleanWorkspaces(opts({ diskLow: () => false }))).removed).toEqual([]);
+    expect(hasWorkspace(s)).toBe(true);
+  });
+
+  it("removes nothing with 0 days", async () => {
+    const s = makeRun("failed", 100);
+    expect((await cleanWorkspaces(opts({ days: () => 0, diskLow: () => true }))).removed).toEqual([]);
+    expect(hasWorkspace(s)).toBe(true);
+  });
+
+  it("counts a disk check that throws as not low", async () => {
+    const recent = makeRun("failed", 2);
+    const old = makeRun("failed", 10);
+    const r = await cleanWorkspaces(opts({ diskLow: () => { throw new Error("no disk"); } }));
+    expect(r.removed).toEqual([old.runId]);
+    expect(hasWorkspace(recent)).toBe(true);
+  });
+
+  it("still keeps a busy run", async () => {
+    const busy = makeRun("failed", 2);
+    const r = await cleanWorkspaces(opts({ diskLow: () => true, isBusy: (id) => id === busy.runId }));
+    expect(r.kept).toEqual([{ runId: busy.runId, why: "running or queued" }]);
+    expect(hasWorkspace(busy)).toBe(true);
+  });
+});
+
+describe("cleanWorkspaces with a git command that takes too long", () => {
+  it("passes a time limit and a kill signal to git, says so, and still removes the workspace", async () => {
+    const s = makeRun("failed", 5, { branch: "feature/x", repo: tmp });
+    const timeout = Object.assign(new Error("spawnSync git ETIMEDOUT"), { code: "ETIMEDOUT" });
+    vi.mocked(execFileSync).mockClear();
+    // Each git call fails as a timed-out call does; after these two, the real function is used again.
+    vi.mocked(execFileSync).mockImplementationOnce(() => { throw timeout; }).mockImplementationOnce(() => { throw timeout; });
+    const lines: string[] = [];
+    const r = await cleanWorkspaces(opts({ gitTimeoutMs: 100, log: (l) => lines.push(l) }));
+    expect(r.removed).toEqual([s.runId]);
+    expect(hasWorkspace(s)).toBe(false);
+    const calls = vi.mocked(execFileSync).mock.calls;
+    expect(calls.map((c) => c[1])).toEqual([["-C", tmp, "worktree", "remove", "--force", join(s.runDir, "workspace")], ["-C", tmp, "worktree", "prune"]]);
+    for (const c of calls) expect(c[2]).toMatchObject({ timeout: 100, killSignal: "SIGKILL" });
+    expect(lines).toContain(`✘ git worktree remove for run ${s.runId} took too long and was stopped`);
+    expect(lines).toContain(`✘ git worktree prune for run ${s.runId} took too long and was stopped`);
   });
 });
 

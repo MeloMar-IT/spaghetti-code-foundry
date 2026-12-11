@@ -822,10 +822,84 @@ export function readLiveLog(runDir: string): string[] {
   return existsSync(p) ? readFileSync(p, "utf8").split("\n").filter(Boolean) : [];
 }
 
-/** Total spend of runs that started today (local time). Run ids start with a UTC timestamp, so read startedAt. */
+/** What the monitor's investigations cost on one day (#1358): a file beside the runs folder. */
+export const monitorSpendFile = (runsDir: string): string => join(dirname(runsDir), "monitor-investigations.json");
+
+/** `usd: undefined`: the file is there but cannot be understood. Throws when it cannot be read. */
+function readMonitorSpend(runsDir: string): { day: string; usd: number | undefined } {
+  let text: string;
+  try {
+    text = readFileSync(monitorSpendFile(runsDir), "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { day: "", usd: 0 };
+    throw e;
+  }
+  try {
+    const d = JSON.parse(text) as { day?: unknown; usd?: unknown } | null;
+    if (typeof d?.day === "string" && typeof d.usd === "number" && Number.isFinite(d.usd) && d.usd >= 0) return { day: d.day, usd: d.usd };
+  } catch {
+    // not JSON: handled below
+  }
+  return { day: "", usd: undefined };
+}
+
+function writeMonitorSpend(runsDir: string, day: string, usd: number): void {
+  const file = monitorSpendFile(runsDir);
+  mkdirSync(dirname(file), { recursive: true });
+  replaceRunFile(file, JSON.stringify({ day, usd }));
+}
+
+/** What the investigations of today cost, reserved money included. A file that cannot be read adds nothing: it must not stop every run. */
+export function monitorSpentToday(runsDir: string, now = new Date()): number {
+  try {
+    const s = readMonitorSpend(runsDir);
+    return s.day === now.toDateString() ? (s.usd ?? 0) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** Money set aside for one investigation. */
+export interface MonitorReservation {
+  day: string;
+  usd: number;
+}
+
+/**
+ * Sets money aside for one investigation before the call: at most `usd`, and at most what is left of `perDay`. Reads and
+ * writes with no await in between, so two calls of one process cannot take the same money. Undefined when less than `least`
+ * is left. Throws when the spend cannot be read or saved: then no call may be made. A file that cannot be understood is
+ * replaced by "today, all of it spent".
+ */
+export function reserveMonitorSpend(runsDir: string, usd: number, perDay: number, now = new Date(), least = 0): MonitorReservation | undefined {
+  const day = now.toDateString();
+  const s = readMonitorSpend(runsDir);
+  if (s.usd === undefined) {
+    writeMonitorSpend(runsDir, day, perDay);
+    return undefined;
+  }
+  const spent = s.day === day ? s.usd : 0;
+  const cap = Math.min(usd, perDay - spent);
+  if (!(cap > 0 && cap >= least)) return undefined;
+  writeMonitorSpend(runsDir, day, spent + cap);
+  return { day, usd: cap };
+}
+
+/** Puts the real cost in the place of a reservation, on its own day only. A failure keeps the reservation. */
+export function settleMonitorSpend(runsDir: string, reservation: MonitorReservation, actual: number): void {
+  if (!Number.isFinite(actual) || actual < 0) return;
+  try {
+    const s = readMonitorSpend(runsDir);
+    if (s.day === reservation.day && s.usd !== undefined) writeMonitorSpend(runsDir, s.day, Math.max(0, s.usd - reservation.usd + actual));
+  } catch {
+    // the reserved amount stays counted
+  }
+}
+
+/** Total spend of runs that started today (local time), the monitor's investigations included. Run ids start with a UTC timestamp, so read startedAt. */
 export function spentToday(runsDir: string, now = new Date()): number {
   const day = now.toDateString();
-  let total = 0;
+  let total = monitorSpentToday(runsDir, now);
   for (const e of listAllRunIds(runsDir).slice(0, 500)) {
     const s = loadRunIn(e.runsDir, e.id);
     if (!s) continue;

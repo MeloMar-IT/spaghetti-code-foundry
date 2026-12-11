@@ -93,6 +93,11 @@ describe("madeToday", () => {
 
 describe("withStory", () => {
   const changed = f({ report: story(), tries: 1 });
+  it("carries the shared marker of the changed finding, and clears an old one", () => {
+    const shared = f({ report: story({ shares: "d|b" }) });
+    expect(withStory([f()], shared)[0]!.report!.shares).toBe("d|b");
+    expect(withStory([shared], changed)[0]!.report!.shares).toBeUndefined();
+  });
   it("keeps the other fields of the newest record and clears what the story settles", () => {
     const newest = [f({ count: 9, lastSeen: at(8), due: at(2), skipped: ["day_limit"], needsYou: at(3) }), f({ fingerprint: "d|b", count: 4 })];
     const out = withStory(newest, changed);

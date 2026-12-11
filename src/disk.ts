@@ -29,6 +29,16 @@ export const freePercent = (d: DiskSpace): number => (d.totalBytes > 0 ? (d.free
 /** True when less than `percent` of the disk is free (0 turns the check off). */
 export const underPercent = (d: DiskSpace, percent: number): boolean => percent > 0 && freePercent(d) < percent;
 
+/** True when the free space of the disk of `path` can be read and is under `percent` (0 turns it off). Never throws. */
+export function diskIsLow(freeSpace: FreeSpace, path: string, percent: number): boolean {
+  try {
+    const d = freeSpace(path);
+    return !!d && underPercent(d, percent);
+  } catch {
+    return false;
+  }
+}
+
 /** True when less than `gb` GB are free (0 turns the check off). */
 export const underGb = (d: DiskSpace, gb: number): boolean => gb > 0 && d.freeBytes < gb * GB;
 

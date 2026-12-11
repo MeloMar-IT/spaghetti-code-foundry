@@ -1,6 +1,6 @@
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { allRunsDirs, dropIndexSlot, indexSlotOf, indexSlots, indexVersion, listAllRunIds, readIndexSlot, readIndexSlotAsync, runFile, type IndexSlot, type RunBrief, type RunIndexEntry } from "./state.js";
+import { allRunsDirs, dropIndexSlot, indexSlotOf, indexSlots, indexVersion, listAllRunIds, monitorSpentToday, readIndexSlot, readIndexSlotAsync, runFile, type IndexSlot, type RunBrief, type RunIndexEntry } from "./state.js";
 
 export const RUN_INDEX_REFRESH_MS = 5000;
 export const RUN_INDEX_BATCH = 50;
@@ -185,7 +185,7 @@ export class RunIndex {
   /** Total spend of runs that started today (local time): the rule of state.spentToday. */
   spentToday(now = new Date(), owner?: string): number {
     const day = now.toDateString();
-    let total = 0;
+    let total = owner === undefined ? monitorSpentToday(this.runsDir, now) : 0;
     for (const e of this.entries().slice(0, 500)) {
       const started = new Date(e.brief.startedAt);
       if (started.toDateString() === day) {

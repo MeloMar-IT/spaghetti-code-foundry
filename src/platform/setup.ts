@@ -22,6 +22,11 @@ export function setupOf(p: NodeJS.Platform = process.platform): SetupId {
   return "other";
 }
 
+/** True when the server runs in a container: the image sets SCF_CONTAINER=1 (#1369). */
+export function inContainer(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.SCF_CONTAINER === "1";
+}
+
 export function setupName(id: SetupId): string {
   switch (id) {
     case "macos":

@@ -11,6 +11,9 @@ export const ALL: Cmd[] = [...SYSTEM, ...WORK, ...SETUP, ...PEOPLE, ...REFINE, .
 
 /** Calls of the server that have no command, each with the reason. A test fails when a call is in neither list. */
 export const API_ONLY: Record<string, string> = {
+  "GET live": "the liveness check of a container (#1369); on the server's computer `scf live` calls it",
+  "POST admin/repos/:id/watchers/preview": "the preview before a save (#1309), for the web interface; `scf watch --preview` shows the settings of a watcher of the command line",
+  "POST admin/repos/:id/watchers/:wid/preview": "the preview before a save (#1309), for the web interface; `scf admin watcher-set` is checked by the same code when it saves",
   "GET admin/data/inventory": "the data folder inventory (#1039); on the server, `scf data inventory` reads the same",
   "GET admin/data/selection": "what a move or backup takes along (#1040); `scf data export` makes the same choice on the server's computer",
   "PUT admin/data/selection": "saves what a move or backup takes along (#1040); `scf data export` makes the same choice on the server's computer",
@@ -83,6 +86,10 @@ export const API_ONLY: Record<string, string> = {
   "GET admin/sonar": "the SonarQube token panel of the Settings page (#1322); a secret is never typed on a command line",
   "PUT admin/sonar/token": "stores the SonarQube token from the Settings page (#1322); a secret is never typed on a command line",
   "DELETE admin/sonar/token": "removes the SonarQube token from the Settings page (#1322)",
+  "GET admin/mail": "the E-mail panel of the Settings page (#1373); a secret is never typed on a command line",
+  "PUT admin/mail/password": "stores the SMTP password from the Settings page (#1373); a secret is never typed on a command line",
+  "DELETE admin/mail/password": "removes the SMTP password from the Settings page (#1373)",
+  "POST admin/mail/test": "the Send test e-mail button of the Settings page (#1373)",
   "POST admin/sonar/check": "the Check connection button of the SonarQube panel on the Settings page (#1323)",
   "POST promotions": "promotes a component with a passing report; the command line does it with `scf promote <kind> <id> --report <id>` on the data folder",
   "GET settings":"the description the Settings page builds its controls from; no command line use",

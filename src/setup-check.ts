@@ -3,7 +3,7 @@ import { IMAGE_TOOLS, installedImageTools } from "./agents/command-allow.js";
 import { resolveClaudeBinAsync } from "./steps/claude.js";
 import { resolveCodexBin } from "./steps/codex.js";
 import { compareCodeUnits } from "./code-unit-order.js";
-import { setupName, setupOf, setupParts, type PartSupport, type SetupId } from "./platform/setup.js";
+import { inContainer, setupName, setupOf,setupParts, type PartSupport, type SetupId } from "./platform/setup.js";
 
 // The setup check: is what the Foundry needs on this computer, in plain words. The API, `scf doctor` and the page all show this report.
 // It only runs fixed programs with fixed arguments (--version, --help, auth status, login status). It never reads a secret.
@@ -38,6 +38,8 @@ export interface SetupReport {
   imageTools?: { name: string; installed: boolean }[];
   /** What each part of the Foundry can do on this setup (#1232). Never changes `ready`. */
   parts?: PartSupport[];
+  /** SCF_CONTAINER=1: the Foundry runs in a container (#1369). Never changes `ready`. */
+  container?: boolean;
 }
 
 export interface ProbeResult {
@@ -123,6 +125,8 @@ export interface SetupCheckOptions {
   now?: Date;
   /** The PATH to look for the image tools on (default: this process's PATH). */
   path?: string;
+  /** Where SCF_CONTAINER is read from (default: this process's environment). */
+  env?: NodeJS.ProcessEnv;
 }
 
 /** The tools that only exist on macOS. */
@@ -261,6 +265,7 @@ export async function setupCheck(o: SetupCheckOptions = {}): Promise<SetupReport
     checkedAt: (o.now ?? new Date()).toISOString(),
     imageTools: imageToolReport(platform, o.path ?? process.env.PATH),
     parts: setupParts(platform),
+    container: inContainer(o.env ?? process.env),
   };
 }
 
@@ -288,7 +293,7 @@ export function setupText(r: SetupReport, o: { simple: boolean }): string {
   const lines: string[] = [];
   if (r.parts) {
     const where = setupName(r.platform);
-    lines.push(`This computer: ${where}`);
+    lines.push(`This computer: ${where}${r.container ? " (in a container)" : ""}`);
     for (const p of r.parts) {
       lines.push(p.level === "full" ? `✔ ${p.name}: ${p.how}` : p.level === "partial" ? `✔ ${p.name} (partly): ${p.how}` : `✘ ${p.name}: not on ${where}: ${p.how}`);
     }

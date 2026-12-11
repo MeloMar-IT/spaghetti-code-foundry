@@ -11,6 +11,7 @@
 #                                    → slow tests (T4, slow_test_cmd) when set and all passed, within the same time limit; a failure blocks the release
 #                                    → update rehearsal (rehearsal_cmd) when set and the checks passed; a failure stops the release (no pull request; an open one becomes a draft)
 #                                    → SonarQube scan of develop (when on; never holds the release; the PR says when it was not scanned)
+#                                    → sonar_fix yes: at most 3 rounds of fix (Claude) → guard → tests → new scan → review (Codex) on a local fix branch
 #                                    → contract check against the real tools (repositories with release tools; never holds the release)
 #                                    → open / update the PR develop → main
 #                                    (lists and closes the merged issues; draft while red or not finished in time) → comment the checks
@@ -37,6 +38,8 @@ vars:
   test_slots: "2"
   trigger_label: ""
   release_pr_waits: 120 180
+  sonar_fix: no
+  sonar_fix_size: "10"
 var_info:
   github_repo:
     set_by_run: true
@@ -87,6 +90,16 @@ var_info:
     label: Release pull request retry waits (seconds)
     help: "When GitHub fails for a moment while the release pull request is made, the step waits this long, then tries again; one wait per extra try, separated by spaces. Default: 120 180."
     kind: text
+  sonar_fix:
+    label: Fix SonarQube findings
+    help: "The daily release fixes findings of its SonarQube scan on a local fix branch: Claude fixes a batch; a guard, the tests, a new scan and a Codex review decide whether the fix is kept. At most three rounds. Nothing is pushed. yes or no (default)."
+    kind: yes_no
+  sonar_fix_size:
+    label: Findings per fix batch
+    help: How many SonarQube findings the fix step gets at once, highest severity first. 1 to 50.
+    kind: number
+    min: 1
+    max: 50
 steps:
   - id: clone
     type: shell
@@ -290,6 +303,7 @@ steps:
       node "$FACTORY_TOOLS/failing-tests.mjs" summary "$d/tests.marker" "$d" $flag || true
       echo "REHEARSAL: failed"
   - id: rehearsal_failed
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -315,6 +329,162 @@ steps:
     run: |-
       case "$FOUNDRY_SONAR" in on|fail) : > "{{run.dir}}/sonar.on"; rm -f "{{run.dir}}/sonar.md" ;; *) rm -f "{{run.dir}}/sonar.on" "{{run.dir}}/sonar.md" ;; esac
       node "$FACTORY_TOOLS/sonar-scan" "{{run.dir}}"
+  - id: sonar_fix_start
+    type: shell
+    description: "Fix SonarQube findings (sonar_fix): make the fix branch from the tested commit"
+    routes:
+      - if: "^SONAR FIX: skip"
+        goto: contracts
+    on_success: sonar_fix_batch
+    on_failure: sonar_fix_end
+    run: |-
+      case "$FACTORY_VAR_SONAR_FIX" in yes) ;; *) echo "SONAR FIX: skip — sonar_fix is no"; exit 0 ;; esac
+      node "$FACTORY_TOOLS/sonar-fix" start "{{run.dir}}"
+  - id: sonar_fix_batch
+    type: shell
+    jump_only: true
+    max_visits: 5
+    on_failure: sonar_fix_end
+    description: The next batch of findings, highest severity first
+    routes:
+      - if: "^SONAR FIX: done"
+        goto: sonar_fix_end
+    on_success: sonar_fix_code
+    run: node "$FACTORY_TOOLS/sonar-fix" batch "{{run.dir}}"
+  - id: sonar_fix_code
+    type: claude
+    jump_only: true
+    max_visits: 3
+    model: claude-sonnet-5-5
+    permission_mode: acceptEdits
+    allowed_tools:
+      - Read
+      - Edit
+      - Write
+      - Glob
+      - Grep
+    max_budget_usd: 6
+    timeout_sec: 2400
+    on_success: sonar_fix_guard
+    on_failure: sonar_fix_end
+    on_no_result: sonar_fix_end
+    prompt: |-
+      SonarQube fix: fix the findings below in this repository.
+
+      Blocker and High are always fixed, even when the finding looks wrong.
+      Medium is fixed.
+      Low is fixed only when the fix is small and safe.
+
+      Rules:
+      - Fix the cause. The behaviour of the program stays the same.
+      - Do not silence SonarQube: no NOSONAR or other suppression comment, no change to the scanner's settings or exclusions.
+      - Do not delete, skip or weaken a test.
+      - Do not commit.
+      - Ask no questions: nobody answers. Leave a finding you cannot fix.
+
+      {{steps.sonar_fix_batch.output}}
+  - id: sonar_fix_guard
+    type: shell
+    jump_only: true
+    max_visits: 3
+    on_failure: sonar_fix_end
+    description: Refuse a fix that hides a finding or weakens the tests; commit one that passes
+    routes:
+      - if: "^SONAR FIX: (sent back|refused|nothing changed)"
+        goto: sonar_fix_batch
+    on_success: sonar_fix_tests
+    run: node "$FACTORY_TOOLS/sonar-fix" guard "{{run.dir}}"
+  - id: sonar_fix_tests
+    type: shell
+    jump_only: true
+    max_visits: 3
+    on_failure: sonar_fix_end
+    description: The tests on the fix; a failure goes back to the last good commit
+    timeout_sec: 68400
+    routes:
+      - if: "^SONAR FIX: tests failed"
+        goto: sonar_fix_batch
+      - &a1
+        if: "^SONAR FIX: stop"
+        goto: sonar_fix_end
+    on_success: sonar_fix_rescan
+    run: |-
+      export FACTORY_TEST_SLOT_WAIT_SEC="${FACTORY_TEST_SLOT_WAIT_SEC:-5400}"
+      export FACTORY_TEST_SLOT_STRICT=1
+      case "$FACTORY_VAR_TEST_SLOTS" in ""|*[!0-9]*|*[1-9]*) ;; *) export FACTORY_VAR_TEST_SLOTS=2; echo "test_slots 0: the tests of the fix still take a test slot — using 2" ;; esac
+      cmd="$FACTORY_VAR_TEST_CMD"; found=0; if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); found=$?; fi
+      case "$found:$cmd" in 0:*[![:space:]]*) ;; *) exec node "$FACTORY_TOOLS/sonar-fix" tests "{{run.dir}}" nocmd ;; esac
+      whole() { case "$1" in ""|0*|*[!0-9]*) return 1 ;; esac; [ "${#1}" -le 6 ] && [ "$1" -le "$2" ]; }
+      mins=180; v="$FACTORY_VAR_VERIFY_TIMEOUT_MIN"
+      if [ -n "$v" ]; then if whole "$v" 720; then mins=$v; else printf 'verify_timeout_min "%s" is not a whole number from 1 to 720 — using 180\n' "$v"; fi; fi
+      limit=$((mins * 60))
+      v="$FACTORY_CHECK_LIMIT_SEC"
+      if [ -n "$v" ]; then if whole "$v" 43200; then limit=$v; else printf 'FACTORY_CHECK_LIMIT_SEC "%s" is not a whole number from 1 to 43200 — ignored\n' "$v"; fi; fi
+      w="$FACTORY_TEST_SLOT_WAIT_SEC"
+      case "$w" in ""|*[!0-9]*) ;; *) if [ "${#w}" -gt 9 ] || [ "$w" -gt 21600 ]; then export FACTORY_TEST_SLOT_WAIT_SEC=21600; echo "the wait for a test slot is capped at 21600 s"; fi ;; esac
+      track="{{run.dir}}/check.procs"; : > "$track"
+      fmt() { if [ "$1" -lt 60 ]; then printf '%d s' "$1"; elif [ "$1" -lt 3600 ]; then printf '%d min' $(($1 / 60)); else printf '%d h %d min' $(($1 / 3600)) $(($1 % 3600 / 60)); fi; }
+      d="{{run.dir}}/sonar-fix"; mkdir -p "$d"; rm -f "$d/tests.started"; : > "$d/tests.log"
+      sha0=$(git rev-parse HEAD) || exit 1
+      FACTORY_TEST_SLOT_LIMIT_SEC="$limit" FACTORY_TEST_SLOT_STARTED_FILE="$d/tests.started" FACTORY_TEST_SLOT_TRACK_FILE="$track" "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "$d/tests.log" 2>&1; code=$?
+      result=failed; [ "$code" -eq 0 ] && result=passed
+      if [ "$code" -eq 75 ] && [ ! -s "$d/tests.started" ] && tail -n 1 "$d/tests.log" | grep -q "^test-slot: .* — not running$"; then result=noslot; fi
+      node "$FACTORY_TOOLS/sonar-fix" tests "{{run.dir}}" "$result" "$sha0"
+  - id: sonar_fix_rescan
+    type: shell
+    jump_only: true
+    max_visits: 3
+    on_failure: sonar_fix_end
+    description: Scan the fix again under the repository's SonarQube project
+    timeout_sec: 3600
+    routes:
+      - *a1
+    on_success: sonar_fix_review
+    run: |-
+      d="{{run.dir}}/sonar-rescan"; rm -rf "$d"; mkdir -p "$d" || exit 1
+      FACTORY_OUT_VERIFY="$FACTORY_OUT_SONAR_FIX_TESTS" FACTORY_VAR_DEVELOP_BRANCH="$(git rev-parse --abbrev-ref HEAD)" node "$FACTORY_TOOLS/sonar-scan" "$d" > "$d/scan.log" 2>&1 || echo "sonar: the scan tool stopped with an error"
+      unset FOUNDRY_SONAR_TOKEN
+      node "$FACTORY_TOOLS/sonar-fix" rescan "{{run.dir}}"
+  - id: sonar_fix_review
+    type: claude
+    jump_only: true
+    max_visits: 3
+    skill_role: reviewer
+    agent: codex
+    permission_mode: dontAsk
+    allowed_tools:
+      - Read
+      - Glob
+      - Grep
+    on_success: sonar_fix_verdict
+    on_failure: sonar_fix_end
+    on_no_result: sonar_fix_end
+    prompt: |-
+      SonarQube fix review: another AI changed this repository to fix SonarQube findings.
+      Run the `git diff <commit> HEAD` command of the REVIEW line below and review that change for two things only:
+      1. The behaviour of the program stays the same.
+      2. There are no fake fixes: a finding is not hidden, silenced or only moved, and no test is weakened.
+      List each problem with its file and line. Change nothing. Ask no questions.
+
+      {{steps.sonar_fix_rescan.output}}
+
+      End with one of these two lines:
+      VERDICT: APPROVE
+      VERDICT: REJECT
+  - id: sonar_fix_verdict
+    type: shell
+    jump_only: true
+    max_visits: 3
+    on_failure: sonar_fix_end
+    description: Keep an approved fix; send a rejected one back
+    on_success: sonar_fix_batch
+    run: printf '%s\n' "$FACTORY_OUT_SONAR_FIX_REVIEW" | node "$FACTORY_TOOLS/sonar-fix" verdict "{{run.dir}}"
+  - id: sonar_fix_end
+    type: shell
+    jump_only: true
+    description: Back to the tested develop; write sonar-fix.json
+    on_success: contracts
+    run: node "$FACTORY_TOOLS/sonar-fix" end "{{run.dir}}"
   - id: contracts
     type: shell
     description: Run the contract suites against the real tools, also the paid ones (contracts.release), in a copy of the code
@@ -329,6 +499,7 @@ steps:
     on_failure: release_pr
     run: node "$FACTORY_TOOLS/contracts-nightly" release-file "{{run.dir}}"
   - id: release_pr
+    on_failure: fail
     type: shell
     repo_access: true
     description: Open or update the pull request develop → main, comment the checks, draft while red
@@ -384,6 +555,7 @@ steps:
       echo "PR: $pr"; echo "TITLE: $title"
       if [ -n "$created" ] && [ -n "$draft" ]; then echo "DRAFT: yes"; fi
   - id: handoff
+    on_failure: fail
     type: shell
     repo_access: true
     timeout_sec: 1800
@@ -423,6 +595,7 @@ steps:
         | node "$FACTORY_TOOLS/story" pr-comment "$pr" >/dev/null || echo "the comment on PR #$pr could not be posted"
       if node "$FACTORY_TOOLS/story" pr-ready "$pr" --undo >/dev/null 2>&1; then echo "HELD: release held — PR #$pr is a draft"; else echo "HELD: release held — PR #$pr could not be made a draft"; fi
   - id: final_ask
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -452,6 +625,7 @@ steps:
     on_success: final_merge
     on_failure: final_rejected
   - id: final_merge
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -502,6 +676,7 @@ steps:
       esac
     on_success: final_close
   - id: final_close
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true

@@ -13,6 +13,27 @@ export interface SonarProjectSpec {
   name: string;
 }
 export type SonarCreateResult = { ok: true; existed: boolean } | { ok: false; message: string };
+/** "unknown": the server could not be asked, or gave an answer that says neither. */
+export type SonarProjectFound = "found" | "missing" | "unknown";
+
+const authorizationOf = (token: string) => `Basic ${Buffer.from(`${token}:`).toString("base64")}`;
+const showUrl = (base: string, key: string) => `${base}/api/components/show?component=${encodeURIComponent(key)}`;
+
+/** Whether the server has the project: one `components/show` call. Only HTTP 404 means it is gone. Never throws. */
+export async function findSonarProject(url: string, token: string | undefined, key: string, opts: SonarCheckOptions = {}): Promise<SonarProjectFound> {
+  const base = appBase(url);
+  if (!base || !isSonarUrl(base) || token === undefined) return "unknown";
+  const doFetch: SonarFetch = opts.fetch ?? ((u, init) => fetch(u, init));
+  const shown = await sonarCall(
+    doFetch,
+    showUrl(base, key),
+    { method: "GET", headers: { accept: "application/json", authorization: authorizationOf(token) } },
+    AbortSignal.timeout(opts.timeoutMs ?? SONAR_CHECK_TIMEOUT_MS),
+  );
+  if (!shown.ok) return shown.why === "http" && shown.status === 404 ? "missing" : "unknown";
+  const component = isSonarObject(shown.data) ? shown.data.component : undefined;
+  return isSonarObject(component) && component.key === key ? "found" : "unknown";
+}
 
 /** Makes the project. Never throws. */
 export async function createSonarProject(url: string, token: string | undefined, spec: SonarProjectSpec, opts: SonarCheckOptions = {}): Promise<SonarCreateResult> {
@@ -22,7 +43,7 @@ export async function createSonarProject(url: string, token: string | undefined,
   const timeoutMs = opts.timeoutMs ?? SONAR_CHECK_TIMEOUT_MS;
   const doFetch: SonarFetch = opts.fetch ?? ((u, init) => fetch(u, init));
   const signal = AbortSignal.timeout(timeoutMs);
-  const auth = `Basic ${Buffer.from(`${token}:`).toString("base64")}`;
+  const auth = authorizationOf(token);
 
   const body = new URLSearchParams({ project: spec.key, name: spec.name, visibility: "private" }).toString();
   const made = await sonarCall(
@@ -43,7 +64,7 @@ export async function createSonarProject(url: string, token: string | undefined,
   // 400: most likely the key exists already. Ask for the component (the scanner user may not search projects).
   const shown = await sonarCall(
     doFetch,
-    `${base}/api/components/show?component=${encodeURIComponent(spec.key)}`,
+    showUrl(base, spec.key),
     { method: "GET", headers: { accept: "application/json", authorization: auth } },
     signal,
   );

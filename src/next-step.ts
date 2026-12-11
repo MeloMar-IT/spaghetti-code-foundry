@@ -96,7 +96,7 @@ export interface NextStep {
 /** The one action of a monitor item, on a finding (named by its hash). `noTarget`: no repository is set, so it cannot be approved. */
 export interface MonitorAct {
   finding: string;
-  act: "approve" | "try_again" | "gap";
+  act: "approve" | "try_again" | "gap" | "person";
   noTarget?: true;
 }
 
@@ -258,6 +258,8 @@ export interface NextData {
   stories?: { issue: number; url?: string }[];
   change?: string;
   monitor?: MonitorAct;
+  /** `monitor_needs_you` with act `person`: what the investigation says the person should do (cleaned). */
+  todo?: string;
   /** `home_changed`: one bounded sentence that names the repository and what changed, and the last run with changes. */
   homeSummary?: string;
   lastRun?: string;
@@ -837,6 +839,14 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
         w = WATCHERS;
         break;
       }
+      if (d.monitor?.act === "person") {
+        who = "You";
+        why = `The monitor found a problem only a person can fix: ${clean(d.reason) || "a problem of the Foundry"}`;
+        action = d.todo?.trim() || "Look at the problem, then make a bug story or mute the finding on the Watchers page";
+        say = lowerFirst(action);
+        w = WATCHERS;
+        break;
+      }
       who = "Something is wrong";
       const asked = d.monitor?.act === "approve";
       why = `${asked ? "The monitor asks you first" : "The monitor gave up after two bug stories"}: ${clean(d.reason) || "a problem it cannot fix"}`;
@@ -1011,7 +1021,7 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       break;
   }
 
-  const facts = { ask: kind === "monitor_needs_you" && d.monitor?.act === "approve", gap: kind === "monitor_needs_you" && d.monitor?.act === "gap", releaseAt: kind === "release" && !d.pr ? d.releaseAt : undefined, blockers: (d.blockers ?? []).map((b) => (b.repo ? refOf(b) : b.issue)), dropped: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.notPlanned).map(refOf) : undefined, unread: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.noSignIn).map(refOf) : undefined, factory: kind === "failed" && d.cause === "factory", user: d.forUser, redProblem: kind === "red_base" && !issue, ended: kind === "cancelled" && !!d.ended, limit, perDay: kind === "user_limit" && d.userLimit === "per_day", budget: kind === "user_limit" && (d.userLimit === "budget" || d.userLimit === "workspace_budget" || d.userLimit === "install_budget"), month: kind === "user_limit" && d.userLimit === "install_budget", disk: kind === "user_limit" && d.userLimit === "disk", workspace: kind === "user_limit" && /^workspace/.test(d.userLimit ?? ""),signIn, signedOut: kind === "usage_limit" && !d.unreachable && /signed out/.test(d.reason ?? ""), unreachable: kind === "usage_limit" && d.unreachable, develop: kind === "area_lock" && d.areaWait?.areas === "@develop", restart: restartStopped(kind, d) };
+  const facts = { ask: kind === "monitor_needs_you" && d.monitor?.act === "approve", gap: kind === "monitor_needs_you" && d.monitor?.act === "gap", person: kind === "monitor_needs_you" && d.monitor?.act === "person", releaseAt: kind === "release" && !d.pr ? d.releaseAt : undefined, blockers: (d.blockers ?? []).map((b) => (b.repo ? refOf(b) : b.issue)), dropped: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.notPlanned).map(refOf) : undefined, unread: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.noSignIn).map(refOf) : undefined, factory: kind === "failed" && d.cause === "factory", user: d.forUser, redProblem: kind === "red_base" && !issue, ended: kind === "cancelled" && !!d.ended, limit, perDay: kind === "user_limit" && d.userLimit === "per_day", budget: kind === "user_limit" && (d.userLimit === "budget" || d.userLimit === "workspace_budget" || d.userLimit === "install_budget"), month: kind === "user_limit" && d.userLimit === "install_budget", disk: kind === "user_limit" && d.userLimit === "disk", workspace: kind === "user_limit" && /^workspace/.test(d.userLimit ?? ""),signIn, signedOut: kind === "usage_limit" && !d.unreachable && /signed out/.test(d.reason ?? ""), unreachable: kind === "usage_limit" && d.unreachable, develop: kind === "area_lock" && d.areaWait?.areas === "@develop", restart: restartStopped(kind, d) };
   return {
     kind, status: statusName(kind, facts), help: statusHelp(kind, facts), who, why, action, where: w, until,
     repo: base.repo ?? "", user: "", issue, title: base.title ?? "", runId: base.runId,

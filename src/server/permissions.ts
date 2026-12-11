@@ -14,6 +14,7 @@ export type { DataClass };
  * and the calls marked `own` on runs the user started (any other run answers 404, like an unknown one). A call that is not in the table is answered with 404.
  * A GET call with `?as=<id>` from an admin with a running view is answered with the rules of that user (see view-as.ts); `GET /api/session` ignores it.
  * The routes /api/session, /api/setup and /api/set-password need no session and are not in the table.
+ * /api/live and /api/ready need no session either; /api/live is in the table so that the guide lists it.
  */
 export type UserAccess = "yes" | "no" | "own";
 
@@ -145,6 +146,7 @@ export const RULES: Rule[] = [
   r("GET", "runs/:id/transcript/:n", "no", "the transcript of a step"),
   r("GET", "next", "no", "what happens next, for all runs"),
   r("GET", "health", "no", "server health, with the package version (`package`)"),
+  r("GET", "live", "yes", "liveness check of a container (`scf live` calls it): needs no session, answers only `{\"ok\":true}`; a service token is refused", "none"),
   r("GET", "board", "no", "the board of all work"),
   r("GET", "search", "yes", "find runs, repositories, refinement sessions and flows by text or id (a user: their own and the flows they can start; an admin: all accounts and the board's issues)"),
   r("GET", "since", "no", "what changed since a time"),
@@ -180,9 +182,10 @@ export const RULES: Rule[] = [
   r("POST", "users/:id/unlock", "no", "remove the lock after too many wrong tries (a short wait for the address can remain)"),
   r("GET", "users/:id/app-repos", "no", "the repositories an account may connect through the GitHub App"),
   r("PUT", "users/:id/app-repos", "no", "set the repositories an account may connect through the GitHub App (`owner/name` or `owner/*`); an empty list allows none"),
+  r("PUT", "users/:id/ai-account", "no", "choose the shared AI account of one account for its Claude steps (`claude`) and its Codex steps (`codex`); `null` or an empty text means the owner's setup, a field left out stays; audited"),
   r("DELETE", "users/:id", "no", "delete an account with its sessions, repositories, refinement sessions, Ask Foundry conversations and stored credentials"),
   r("GET", "service-accounts", "no", "list the service accounts (accounts for programs) with their scope, token state and last use, the person each acts for (`actsFor`, `actsForName`, `actsForProblem`), the routes a scope may hold (`grantable`) and the person accounts it may act for (`people`); never a token"),
-  r("POST", "service-accounts", "no", "add a service account (`name`, `scope`: rule keys such as `GET runs`, `actsFor`: the id of a person whose work it sees and answers); no password, no browser session; the answer has the token, shown once; a scope with a route that can never be granted (credentials, users, settings, autonomy, self-update, plugins, the audit export) is refused with 400"),
+  r("POST", "service-accounts", "no", "add a service account (`name`, `scope`: rule keys such as `GET runs`, `actsFor`: the id of a person whose work it sees and answers); no password, no browser session; the answer has the token, shown once; a scope with a route that can never be granted (credentials, AI accounts, users, settings, autonomy, self-update, plugins, the audit export) is refused with 400"),
   r("PUT", "service-accounts/:id", "no", "change the name, scope or `actsFor` of a service account (same checks as when it is added; `actsFor: null` clears it)"),
   r("POST", "service-accounts/:id/rotate", "no", "give a service account a new token; the old one stops at once; the answer has the new token, shown once"),
   r("POST", "service-accounts/:id/revoke", "no", "revoke the token of a service account; it stops at once; rotate gives a new one"),
@@ -218,12 +221,17 @@ export const RULES: Rule[] = [
   r("PUT", "admin/repos/:id/ready", "no", "set the Definition of Ready of a repository, or put the default list back"),
   r("POST", "admin/repos/:id/transfer", "no", "move a repository to another account, by e-mail"),
   r("GET", "admin/repos/:id/watchers", "no", "the watchers of a repository, with status and holds"),
-  r("POST", "admin/repos/:id/watchers", "no", "add a watcher to a repository (GitHub, with a sign-in that can call the GitHub API)"),
-  r("PUT", "admin/repos/:id/watchers/:wid", "no", "change a watcher of a repository, or enable or disable it"),
+  r("POST", "admin/repos/:id/watchers", "no", "add a watcher to a repository (GitHub, with a sign-in that can call the GitHub API); send the `shown` of its preview as X-Watcher-Preview to have a stale one refused with 409"),
+  r("PUT", "admin/repos/:id/watchers/:wid", "no", "change a watcher of a repository, or enable or disable it; send the `shown` of its preview as X-Watcher-Preview to have a stale one refused with 409"),
   r("DELETE", "admin/repos/:id/watchers/:wid", "no", "delete a watcher of a repository"),
+  r("POST", "admin/repos/:id/watchers/preview", "no", "show what adding a watcher would do: the settings, the diff and every problem; saves nothing"),
+  r("POST", "admin/repos/:id/watchers/:wid/preview", "no", "show what a change of a watcher would do: before, after, the diff and every problem; saves nothing; send its `shown` as X-Watcher-Preview with the save to have a stale one refused with 409"),
   r("POST", "admin/view-as", "no", "start a read-only view of one user's display for 30 minutes (GET calls with ?as=<id> are then answered as for that user); writes an audit line"),
   r("DELETE", "admin/view-as", "no", "end the view of a user's display"),
   r("GET", "admin/credentials", "no", "the stored credentials of all accounts, without any secret"),
+  r("GET", "admin/ai-accounts", "no", "the shared AI accounts with their kind, fingerprint, whether the secret is there (`ready`) and who uses each; never a secret"),
+  r("POST", "admin/ai-accounts", "no", "add a shared AI account (`name`, `kind`: `anthropic-api-key`, `claude-oauth-token` or `openai-api-key`, `secret`); the secret is never returned; audited"),
+  r("DELETE", "admin/ai-accounts/:id", "no", "remove a shared AI account and its secret; refused with 409 while it is assigned to someone; audited"),
   r("GET", "admin/components", "no", "the kind, id, version, owner, risk, lifecycle, approved version, last review, evaluation suite and status of each component, and the read problems as fixed text; no paths"),
   r("GET", "admin/data/inventory", "no", "every item of the data folder from the catalogue with its count, size and dates, and the paths the catalogue does not know or could not read, relative to the data folder; never file contents"),
   r("GET", "admin/data/selection", "no", "the saved choice of what a move or backup takes along (or the defaults), and the count and size of every option; no paths and no file contents"),
@@ -234,9 +242,13 @@ export const RULES: Rule[] = [
   r("POST", "admin/install/activate", "no", "make a retired install active again (the way back); audited"),
   r("POST", "admin/install/resume", "no", "start the watchers again after another install was seen; audited"),
   r("GET", "admin/sonar", "no", "the SonarQube address, scanner and scanner image, and whether a token is stored and when it was set; never the token"),
-  r("PUT", "admin/sonar/token", "no", "store or replace the Foundry-wide SonarQube token in the Keychain (`{ token }`); never shown again; audited"),
+  r("PUT", "admin/sonar/token", "no", "store or replace the Foundry-wide SonarQube token in the Keychain (`{ token }`); never shown again; audited; when the Keychain may have stored it but did not confirm it, 500 with `stored: \"unknown\"` (a refusal gives 500 without it)"),
   r("DELETE", "admin/sonar/token", "no", "remove the SonarQube token from the Keychain; audited"),
   r("POST", "admin/sonar/check", "no", "check the saved SonarQube address and the stored token without a scan: `{ state, message, version?, missing? }` (`reachable`, `wrong-token`, `missing-rights` or `unreachable`); 400 when no address is set; never the token"),
+  r("GET", "admin/mail", "no", "the mail server (SMTP) settings, whether e-mail is on and whether a password is stored; never the password"),
+  r("PUT", "admin/mail/password", "no", "store or replace the SMTP password in the Keychain or the secret file (`{ password }`); never shown again; audited"),
+  r("DELETE", "admin/mail/password", "no", "remove the SMTP password; audited"),
+  r("POST", "admin/mail/test", "no", "send a test e-mail to your own address: `{ sent: true, to }` or `{ sent: false, error, unconfirmed? }`; 400 without a mail server or sender address, 409 while another test runs; audited"),
   r("POST", "admin/data/import-confirm", "no", "confirm an import: the watchers, schedules and queued runs start; 409 when nothing waits or a required item of the redo list is missing (override: true starts anyway); audited"),
   r("GET", "admin/data/export-hold", "no", "the export hold that drains the Foundry for `scf data export --out`, or null; run ids only"),
   r("POST", "admin/data/export-hold", "no", "start an export hold (`{ waitMinutes }`, 0 to 1440) or renew it (`{ id }`): no new run starts, and runs still active after the wait are stopped and resumed later; ends by itself after 10 minutes without renewal; 409 while a restart or a held start waits or another export holds; audited"),
@@ -318,9 +330,9 @@ export const ruleKey = (rule: Rule) => `${rule.method} ${rule.path}`;
  * and the own-account routes (`account`: the sharing answer of a person, #887; a service account has none).
  */
 export const NEVER_GRANTED: readonly string[] = [
-  "credentials", "admin/credentials", "users", "service-accounts", "admin/view-as", "password", "account",
+  "credentials", "admin/credentials", "admin/ai-accounts", "users", "service-accounts", "admin/view-as", "password", "account",
   "config", "settings", "restart", "onboarding/agents", "admin/repos/:id/settings", "repos/:id/publish-remote",
-  "autonomy", "self-update", "plugins", "audit/export", "admin/data/export-hold", "admin/data/export-release", "admin/data/import", "admin/data/import-confirm", "admin/install", "admin/sonar",
+  "autonomy", "self-update", "plugins", "audit/export", "admin/data/export-hold", "admin/data/export-release", "admin/data/import", "admin/data/import-confirm", "admin/install", "admin/sonar", "admin/mail",
 ];
 
 /** True when no scope may hold a rule with this path. */

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { KeyError, addItem, addKey, deleteKey, findKey, realKeychainRefusal, secretBackend, security } from "../src/credentials/keychain.js";
+import { KeyError, addItem, addKey, deleteKey, findKey, realKeychainRefusal, secretBackend, security, securityAsync } from "../src/credentials/keychain.js";
 import "../src/credentials/secret-file.js"; // the encrypted file backend of keychain.ts registers itself here
 import { refusalReport, useDefaultKeychain } from "./helpers/default-keychain.js";
 import { allowToolBin, takeToolSpawns } from "./helpers/keychain-spawns.js";
@@ -233,6 +233,34 @@ describe("security()", () => {
     allowToolBin(bin);
     process.env.SCF_SECURITY_BIN = bin;
     expect(caught(() => security(["dump-keychain"], undefined, { timeoutMs: 100 })).message).toContain("ETIMEDOUT");
+  });
+});
+
+describe("securityAsync()", () => {
+  it.skipIf(process.platform === "win32")("kills a tool that does not answer, and leaves the event loop free", async () => {
+    const bin = join(dir, "security");
+    const pidFile = join(dir, "pid");
+    writeFileSync(bin, `#!/bin/sh\necho $$ > "${pidFile}"\nexec sleep 5\n`, { mode: 0o755 });
+    allowToolBin(bin);
+    process.env.SCF_SECURITY_BIN = bin;
+    let ticked = false;
+    setTimeout(() => (ticked = true), 10);
+    let pid = 0;
+    try {
+      await expect(securityAsync(["find-generic-password"], { timeoutMs: 500 })).rejects.toThrow("ETIMEDOUT");
+      expect(ticked).toBe(true);
+      pid = Number.parseInt(readFileSync(pidFile, "utf8"), 10);
+      expect(() => process.kill(pid, 0)).toThrow("ESRCH");
+    } finally {
+      // the child is ended even when an assertion above failed
+      if (pid > 0) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // already gone
+        }
+      }
+    }
   });
 });
 

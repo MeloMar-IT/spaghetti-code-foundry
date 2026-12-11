@@ -86,8 +86,8 @@ export function madeToday(now: Date, files: string[] = [logFile(), olderLogFile(
  */
 export function withStory(newest: Finding[], f: Finding): Finding[] {
   const put = (x: Finding): Finding => {
-    const { due, skipped, needsYou, report, tries, ...rest } = x;
-    return { ...rest, ...(f.report ? { report: f.report } : {}), ...(f.tries !== undefined ? { tries: f.tries } : {}) };
+    const { due, skipped, needsYou, report, tries, investigation, ...rest } = x;
+    return { ...rest, ...(f.report ? { report: f.report } : {}), ...(f.tries !== undefined ? { tries: f.tries } : {}), ...(f.investigation ? { investigation: f.investigation } : {}) };
   };
   if (!newest.some((x) => x.fingerprint === f.fingerprint)) return [...newest, put(f)];
   return newest.map((x) => (x.fingerprint === f.fingerprint ? put(x) : x));

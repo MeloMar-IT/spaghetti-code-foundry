@@ -48,7 +48,7 @@ export interface CiRepo {
   botPrs?: BotPrsState;
 }
 export interface CiFailing { name: string; runId: number; since: string }
-export interface CiRed { repo: string; workflow: number; name: string; branch: string; since: string; runId: number }
+export interface CiRed { repo: string; workflow: number; name: string; branch: string; since: string; runId: number; problem?: string }
 export interface CiMainRed { repo: string; workflow: number; name: string; branch: string; since: string; story?: number }
 export interface CiView {
   watched: boolean; readAt?: string; checkedAt?: string; error?: string;
@@ -322,6 +322,10 @@ export function ciReds(file: string): CiRed[] {
     };
     for (const [id, w] of Object.entries(s.workflows)) for (const [branch, r] of Object.entries(w.red)) add(branch, id, w.name, r);
     for (const [branch, byId] of Object.entries(s.failing ?? {})) for (const [id, r] of Object.entries(byId)) add(branch, id, r.name, r);
+    for (const r of out.values()) {
+      const w = s.workflows[String(r.workflow)];
+      if (w?.red[r.branch] && typeof w.problem === "string" && w.problem) r.problem = w.problem;
+    }
     return [...out.values()];
   });
 }
@@ -509,6 +513,9 @@ async function makeStory({ o, next, reads, reader, result, save, call }: Work, k
   o.log(`created the bug story #${made.number} for the red GitHub CI workflow ${w.name}`);
 }
 
+/** The reason kept while a person has closed the story of a red workflow: no new story is made until it is open again. */
+const PROBLEM_CLOSED = "A person closed the bug story while GitHub CI is still red, so no new story is made. Reopen it, or fix the red branch by hand.";
+
 /** Keeps the story's branch list up to date, closes it when every named branch is green, and forgets what is over. */
 async function followStory({ o, next, result, save, call }: Work, key: string, w: CiWorkflow, green: boolean): Promise<void> {
   const drop = () => { delete next.workflows[key]; save(); };
@@ -518,16 +525,18 @@ async function followStory({ o, next, result, save, call }: Work, key: string, w
   }
   const { issue, listed } = w.story;
   const unlisted = w.named.some((b) => !listed.includes(b));
-  if (!green && !unlisted && !w.closing) return;
+  // A red story is read too, so a close by a person is seen while the workflow is still red.
   const got = await call(() => o.store.get(issue, 20_000), 25_000);
   const closedLine = () => recordRepair(ciStoryClosed({ repo: o.repo, workflow: Number(key), name: w.name, issue }));
   if (!got || got.state !== "open") {
     if (w.closing?.sent && got) closedLine(); // our own close went through before the check could note it
     result.closed.push(issue);
-    // A story a person closed stays remembered while the workflow is red, so no second one is made.
+    // A story a person closed stays remembered while the workflow is red, so no second one is made, and the monitor is told why.
     if (green || w.closing?.sent) drop();
+    else if (w.problem !== PROBLEM_CLOSED) { w.problem = PROBLEM_CLOSED; save(); }
     return;
   }
+  if (w.problem === PROBLEM_CLOSED) delete w.problem; // open again: the reason is over
   if (!green) delete w.closing; // red again before the story was closed
   if (unlisted) {
     const body = got.body ?? "";

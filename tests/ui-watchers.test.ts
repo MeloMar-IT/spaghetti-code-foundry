@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync } from "node:fs";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeElement, installFakeDom } from "./helpers/fake-dom.js";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -20,6 +20,14 @@ let repos: any[];
 let watchers: any[];
 let sent: { method: string; url: string; body: any }[];
 let answers: Answer[];
+let previews: { url: string; body: any; signal?: AbortSignal }[];
+let headers: Record<string, string>[];
+let autoConfirm: boolean;
+/** Set: what a preview answers (it may wait), and nothing is confirmed by itself. */
+let previewReply: ((signal: AbortSignal) => unknown) | undefined;
+/** Set: what a save (not a preview) answers, e.g. nothing until its time limit passes. */
+let saveReply: ((signal: AbortSignal) => unknown) | undefined;
+const PREVIEW = { ok: true, action: "change", after: {}, diff: [{ path: "every", old: '"5m"', new: '"10m"' }], changed: ["every"], problems: [], shown: "a".repeat(64) };
 let hold: { release?: () => void; promise?: Promise<void> } | undefined;
 /** What GET /api/flows/<name> answers; a function may wait. A flow not listed answers `[]` (no descriptions). */
 let flowReplies: Record<string, unknown>;
@@ -44,7 +52,12 @@ beforeEach(() => {
   (document as any).listeners.keydown = [];
   (document as any).getElementById("toast").textContent = "";
   const reply = (body: unknown, status = 200) => ({ ok: status < 400, status, statusText: "x", json: async () => body });
-  (globalThis as any).fetch = async (url: string, init: { method: string; body?: string }) => {
+  previews = [];
+  headers = [];
+  autoConfirm = true;
+  previewReply = undefined;
+  saveReply = undefined;
+  (globalThis as any).fetch = async (url: string, init: { method: string; body?: string; headers?: Record<string, string>; signal?: AbortSignal }) => {
     if (init.method === "GET") {
       if (url === "/api/watchers") return reply(watchers);
       if (url === "/api/admin/repos") return reply(repos);
@@ -55,7 +68,16 @@ beforeEach(() => {
       }
       return reply([]);
     }
+    if (url.endsWith("/preview")) {
+      previews.push({ url, body: JSON.parse(init.body!), signal: init.signal });
+      if (previewReply) return reply(await previewReply(init.signal!));
+      // confirm at once, so a test of what is saved presses "Save watcher" only
+      if (autoConfirm) setTimeout(() => button(root(), "Confirm and save")?.click(), 0);
+      return reply(PREVIEW);
+    }
     sent.push({ method: init.method, url, body: init.body ? JSON.parse(init.body) : undefined });
+    headers.push(init.headers ?? {});
+    if (saveReply) return reply(await saveReply(init.signal!));
     if (hold?.promise) await hold.promise;
     const answer = answers.shift();
     return answer ? reply({ error: answer.error }, answer.status) : reply({});
@@ -901,6 +923,117 @@ describe("the dialog", () => {
       void open();
       for (const el of Object.values(parts())) expect(Object.keys(el.style)).toEqual([]);
     });
+  });
+});
+
+describe("the preview before a save (#1309)", () => {
+  const edit = () => void form.repoWatcherDialog({ repos, flows: [], existing: stored() });
+  const alert = () => walk(root()).find((e) => e.attrs.role === "alert")!;
+  const press1 = async (text: string) => {
+    press(button(root(), text));
+    await flush();
+  };
+  beforeEach(() => {
+    autoConfirm = false;
+  });
+
+  it("the first press only previews and shows the diff; Confirm and save sends the shown value", async () => {
+    edit();
+    await press1("Save watcher");
+    expect(previews.map((p) => p.url)).toEqual(["/api/admin/repos/r1/watchers/w/preview"]);
+    expect(sent).toEqual([]);
+    expect(root().textContent).toContain("What changes");
+    expect(root().textContent).toContain('every: "5m" → "10m"');
+    await press1("Confirm and save");
+    expect(sent.map((s) => s.method)).toEqual(["PUT"]);
+    expect(headers[0]!["x-watcher-preview"]).toBe(PREVIEW.shown);
+    expect(root().children).toHaveLength(0);
+  });
+
+  it("an edit after the preview asks for a new preview instead of saving", async () => {
+    edit();
+    await press1("Save watcher");
+    inputOf(root(), "Check every").value = "1h";
+    await press1("Confirm and save");
+    expect(previews.map((p) => p.body.every)).toEqual(["5m", "1h"]);
+    expect(sent).toEqual([]);
+  });
+
+  it("lists every problem, marks the field of the first and keeps Save watcher", async () => {
+    previewReply = () => ({ ok: false, action: "change", after: null, diff: [], changed: [], problems: [{ path: "every", message: "is wrong" }, { path: "max_per_tick", message: "too small" }] });
+    edit();
+    await press1("Save watcher");
+    expect(alert().textContent).toBe("every: is wrong");
+    expect(root().textContent).toContain("max_per_tick: too small");
+    expect(root().textContent).not.toContain("What changes");
+    expect(inputOf(root(), "Check every").attrs["aria-invalid"]).toBe("true");
+    expect(button(root(), "Save watcher")).toBeDefined();
+    expect(sent).toEqual([]);
+  });
+
+  it("a refused stale save shows the message and starts over", async () => {
+    answers = [{ status: 409, error: "look at the preview again" }];
+    edit();
+    await press1("Save watcher");
+    await press1("Confirm and save");
+    expect(alert().textContent).toBe("look at the preview again");
+    expect(button(root(), "Save watcher")!.disabled).toBe(false);
+    expect(root().textContent).not.toContain("What changes");
+  });
+
+  it("a preview that does not come in time frees the dialog, and can be tried again", async () => {
+    const limit = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(limit.signal);
+    previewReply = (signal) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+    edit();
+    await press1("Save watcher");
+    expect(button(root(), "Save watcher")!.disabled).toBe(true);
+    limit.abort(new DOMException("late", "TimeoutError"));
+    await flush();
+    expect(alert().textContent).toBe("The preview did not come. Try again.");
+    expect(button(root(), "Save watcher")!.disabled).toBe(false);
+    timeout.mockRestore();
+    previewReply = undefined;
+    await press1("Save watcher");
+    expect(button(root(), "Confirm and save")).toBeDefined();
+  });
+
+  it("a save that does not answer in time frees the dialog, says it may have been saved, and the next press previews again", async () => {
+    const limits: AbortController[] = [];
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation(() => {
+      const c = new AbortController();
+      limits.push(c);
+      return c.signal;
+    });
+    try {
+      edit();
+      await press1("Save watcher");
+      saveReply = (signal) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+      await press1("Confirm and save");
+      expect(button(root(), "Confirm and save")!.disabled).toBe(true);
+      limits[limits.length - 1]!.abort(new DOMException("late", "TimeoutError"));
+      await flush();
+      expect(alert().textContent).toContain("It may have been saved");
+      expect(button(root(), "Save watcher")!.disabled).toBe(false);
+      saveReply = undefined;
+      const previewsBefore = previews.length;
+      await press1("Save watcher");
+      expect(previews.length).toBe(previewsBefore + 1);
+      expect(sent.filter((s) => s.method === "PUT")).toHaveLength(1);
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
+  it("Disable shows the change first, and Cancel saves nothing", async () => {
+    watchers = [stored()];
+    const main = await drawDetail("w");
+    press(button(main, "Disable"));
+    await flush();
+    expect(root().textContent).toContain('every: "5m" → "10m"');
+    await press1("Cancel");
+    expect(previews.map((p) => p.body)).toEqual([{ enabled: false }]);
+    expect(sent).toEqual([]);
   });
 });
 

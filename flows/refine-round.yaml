@@ -37,6 +37,7 @@ var_info:
   pictures: *a1
 steps:
   - id: clone
+    on_failure: fail
     type: shell
     repo_access: true
     description: Clone the repository into repo/ and check out develop (or the default branch)
@@ -344,6 +345,7 @@ steps:
       A wrong form, a longer text, an unknown field, more than 5 drafts, a link to a later draft, or a number of picture sentences that is not the number of pictures fails the run.
       Answer with one JSON object and nothing else.
   - id: check_round
+    on_failure: fail
     type: shell
     description: Check the form of the architect's answer and pass it on
     run: node "$FACTORY_TOOLS/refine-round-check"

@@ -1,3 +1,4 @@
+// test-budget: the file takes about 30 s alone, and about 85% of that is loading its module graph (transform); its tests take about 2.5 s.
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +11,7 @@ import type { RestIssue } from "../src/github.js";
 import { inOrder } from "../src/queue/release-trigger.js";
 import {
   NO_STORY_AUTONOMY, advance, checkRed, fixStory, greenOf, judgeStops, labelNames, namesAll, newEvidence, readBaseStop, readRed, redBaseEnv, redBaseFacts,
-  redComment, redFile, redLine, stoppedOnRed, storyHeld, writeRed, type BaseStop, type RedCheck, type RedState,
+  redComment, redFile, redLine, redUnsure, stoppedOnRed, storyHeld, writeRed, type BaseStop, type RedCheck, type RedState,
 } from "../src/red-base.js";
 
 const C1 = "1".repeat(40);
@@ -24,6 +25,20 @@ const state = (over: Partial<RedState> = {}): RedState => ({ branch: "develop", 
 let tmp: string;
 beforeEach(() => { tmp = mkdtempSync(join(tmpdir(), "red-base-")); });
 afterEach(() => { vi.useRealTimers(); rmSync(tmp, { recursive: true, force: true }); });
+
+describe("redUnsure", () => {
+  it("a listed red state is sure, a damaged entry is in doubt, and a cleared or missing one is not", () => {
+    const f = join(tmp, "red-base.json");
+    writeRed(f, "acme/app", "develop", state());
+    expect(redUnsure(f, "acme/app", "develop")).toBe(false);
+    writeRed(f, "acme/app", "develop", state({ failing: "a.B.c" as never }));
+    expect(redUnsure(f, "acme/app", "develop")).toBe(true);
+    writeRed(f, "acme/app", "develop", state({ cleared: T1 }));
+    expect(redUnsure(f, "acme/app", "develop")).toBe(false);
+    expect(redUnsure(f, "acme/app", "other")).toBe(false);
+    expect(redUnsure(join(tmp, "missing.json"), "acme/app", "develop")).toBe(false);
+  });
+});
 
 describe("judgeStops", () => {
   it("needs two issues with the same tests, or one clean stop", () => {

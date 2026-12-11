@@ -7,6 +7,7 @@ vars:
 steps:
   - id: checkout_pr
     type: shell
+    on_failure: fail
     repo_access: true
     run: |
       case "$FACTORY_VAR_PR" in ''|*[!0-9]*) echo "set the 'pr' variable to a PR number"; exit 1;; esac

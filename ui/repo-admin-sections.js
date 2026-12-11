@@ -7,6 +7,7 @@ import { statusSummary } from "./kit/product.js";
 import { reposChanged } from "./context.js";
 import { ownerText, readyDialog, settingsDialog, transferDialog } from "./admin-repos.js";
 import { repoWatcherDialog } from "./watcher-form.js";
+import { toggleWatcher } from "./watcher-preview.js";
 import { describeWatcher, watcherStateMark } from "./watchers.js";
 
 /**
@@ -154,7 +155,7 @@ function watchers(ctx) {
     watcherStateMark(w), describeWatcher(w),
     w.problem ? h("span", { class: "status bad" }, w.problem) : null,
     readOnly ? null : [
-      h("button", { class: "small", "data-action": `watcher-toggle-${w.id}`, onClick: run(`watcher-toggle-${w.id}`, () => api.saveRepoWatcher(repo.id, w.id, { enabled: !w.enabled })) },
+      h("button", { class: "small", "data-action": `watcher-toggle-${w.id}`, onClick: run(`watcher-toggle-${w.id}`, () => toggleWatcher(api, repo.id, w)) },
         w.enabled ? "Disable" : "Enable"),
       h("button", { class: "small", "data-action": `watcher-edit-${w.id}`, onClick: run(`watcher-edit-${w.id}`, () => repoWatcherDialog({ repos: [repo], flows, existing: w })) }, "Edit"),
       h("button", { class: "small danger", "data-action": `watcher-delete-${w.id}`, onClick: run(`watcher-delete-${w.id}`, async () => {

@@ -13,7 +13,7 @@ import { signInWith, withRepoSignIn } from "../monitor/builtin.js";
 import { collectNames } from "../monitor/clean.js";
 import type { DetectorInput, ErrorBudgetReading, LogLine } from "../monitor/detectors.js";
 import { redBranchSources } from "../monitor/incident-check.js";
-import { describeEntry, loadGuard, storiesVerdict, writeLog } from "../monitor/guard.js";
+import { describeEntry, loadGuard, reachesActivity, storiesVerdict, writeLog } from "../monitor/guard.js";
 import { activeMutes } from "../monitor/mutes.js";
 import { Monitor, type MonitorStoryResult } from "../monitor/monitor.js";
 import { runAutonomyAtStart } from "../governance/run-autonomy.js";
@@ -33,6 +33,7 @@ import { ensureInstall } from "../data/install.js";
 import { factoryHome } from "../flow/load.js";
 import type { DiskInput } from "../disk.js";
 import { Watcher, type WatcherStatus } from "./watcher.js";
+import { investigateFinding } from "../monitor/investigate.js";
 
 /** The monitor waits at most this long for the budget of one repository. */
 const BUDGET_REFRESH_MS = 30_000;
@@ -48,6 +49,8 @@ export interface WatcherManagerOptions {
   log: (msg: string) => void;
   /** The newest server log lines, for the monitor. */
   serverLog?: () => LogLine[];
+  /** The Claude Code CLI of the monitor's investigations (default: the one the engine picks). */
+  claudeBin?: string;
   /** Set while the server waits to restart, for the monitor. */
   restart?: () => DetectorInput["restart"];
   /** True while a new version's start is not confirmed: no watcher starts. */
@@ -363,10 +366,19 @@ export class WatcherManager {
       mutes: (now) => activeMutes(loadGuard(), now),
       record: (e) => {
         writeLog(e, { onError: (m) => this.o.log(`[${id}] ${m}`) });
-        // A made story reaches the activity through the check's actions; only the log gets this line.
-        if (e.event !== "story-made") act(describeEntry(e));
+        if (reachesActivity(e)) act(describeEntry(e));
       },
       log: this.o.log,
+      ...(process.env.FACTORY_NO_MONITOR_MODEL ? {} : {
+        investigate: (f, target, now) => investigateFinding(f, target, now, {
+          config: this.o.config,
+          names: (t) => collectNames(t, this.o.config()),
+          runsDir: this.o.runsDir,
+          claudeBin: this.o.claudeBin,
+          serverLog: this.o.serverLog,
+          log: (m) => this.o.log(`[${id}] ${m}`),
+        }),
+      }),
     });
   }
 

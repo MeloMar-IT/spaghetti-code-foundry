@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -11,7 +11,9 @@ import { startFakeSonar, type FakeSonar } from "./helpers/fake-sonar.js";
 // The steps sonar_scan and release_pr of release-daily (#1224). The scan step runs alone (runShellStepAlone) with the fake server
 // and a fake scanner or docker; the scanner cases call the run function itself. No real server, scanner or Docker.
 // test-budget: each scan case runs the real tool in a new node process through runShellStepAlone (about 1 s each, with a fake git
-// call), and the Docker and cancel cases wait for their fake process to start (an event). The file takes about 14 s alone here.
+// call), the release_pr cases run a shell step with a fake gh, and the Docker and cancel cases wait for their fake process to start
+// (an event). The findings-list decisions are unit tests (tests/sonar-findings-list.test.ts); only the cases of the whole step stay here.
+// The file takes about 20 s alone here.
 const flow = parseFlow(readFileSync(resolve("flows/release-daily.yaml"), "utf8"));
 const TOKEN = "placeholder-token-value";
 const MESSAGE = "secret-looking finding text";
@@ -81,7 +83,9 @@ describe("sonar_scan: the flow", () => {
   it("sits between rehearsal and contracts and never routes", () => {
     const ids = flow.steps.filter((s) => !s.jump_only).map((s) => s.id);
     expect(ids.indexOf("sonar_scan")).toBe(ids.indexOf("rehearsal") + 1);
-    expect(ids.indexOf("contracts")).toBe(ids.indexOf("sonar_scan") + 1);
+    // the fix loop (#1404) starts between the scan and the contract check; it is off by default
+    expect(ids.indexOf("sonar_fix_start")).toBe(ids.indexOf("sonar_scan") + 1);
+    expect(ids.indexOf("contracts")).toBe(ids.indexOf("sonar_fix_start") + 1);
     const s = flow.steps.find((x) => x.id === "sonar_scan")!;
     expect(s.on_failure).toBe("contracts");
     expect(s.routes).toBeUndefined();
@@ -295,6 +299,77 @@ describe("runSonarScan: what goes wrong", () => {
     for (const pid of readFileSync(pids, "utf8").split("\n").filter(Boolean).map((p) => Number.parseInt(p, 10))) {
       await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 3000 });
     }
+  });
+});
+
+describe("runSonarScan: the findings list", () => {
+  const listUrl = (p: number) => `/api/issues/search?componentKeys=scf-repo-1&resolved=false&impactSeverities=BLOCKER,HIGH,MEDIUM,LOW&ps=500&p=${p}`;
+  const stale = () => writeFileSync(join(runDir, "sonar-findings.json"), "stale\n");
+  const scannedReport = () => {
+    expect(read("sonar.md")).toContain("Blocker **1** · High **2**");
+    expect(read("sonar.md")).not.toContain("Not scanned");
+  };
+  beforeEach(() => script("sonar-scanner", GOOD_SCANNER));
+
+  it("writes the list after the report, for the owner only, and only reads", async () => {
+    withFindings();
+    stale();
+    const lines = await runSonarScan(input());
+    expect(lines.slice(-2)).toEqual([
+      "sonar: findings list — 3 open findings (Blocker 1, High 2, Medium 0, Low 0)",
+      "sonar: scanned — 6003 open findings (Blocker 1, High 2, Medium 0, Low 6000, Info 0)",
+    ]);
+    const list = JSON.parse(read("sonar-findings.json") ?? "") as { taskId: string; findings: { severity: string }[] };
+    expect(list.taskId).toBe("T1");
+    expect(list.findings.map((f) => f.severity)).toEqual(["Blocker", "High", "High"]);
+    expect(statSync(join(runDir, "sonar-findings.json")).mode & 0o777).toBe(0o600);
+    expect(fake.requests.every((q) => q.method === "GET")).toBe(true);
+    const underIssues = fake.requests.map((q) => q.path.split("?")[0] ?? "").filter((p) => p.startsWith("/api/issues/"));
+    expect(new Set(underIssues)).toEqual(new Set(["/api/issues/search"]));
+  });
+
+  it("a page that fails writes no list, and the report stays", async () => {
+    withFindings();
+    stale();
+    fake.set(listUrl(1), { status: 500, body: "{}" });
+    const lines = await runSonarScan(input());
+    expect(lines).toContain("sonar: no findings list — could not be read in full");
+    expect(read("sonar-findings.json")).toBeUndefined();
+    scannedReport();
+  });
+
+  it("a cancel while page 2 hangs: no page 3, no list, and the report stays", async () => {
+    withFindings();
+    fake.findings.HIGH = { issues: Array.from({ length: 1100 }, () => issue("HIGH")) };
+    fake.set(listUrl(2), { hang: true });
+    const cancel = new AbortController();
+    fake.beforeRequest((path) => {
+      if (path === listUrl(2)) cancel.abort();
+    });
+    // no short call timeout here: only the cancel can end the hanging page
+    const lines = await runSonarScan(input({ signal: cancel.signal, call: {} }));
+    expect(lines).toContain("sonar: no findings list — the scan was cancelled");
+    expect(fake.requests.some((q) => q.path === listUrl(3))).toBe(false);
+    expect(read("sonar-findings.json")).toBeUndefined();
+    expect(read("sonar.md")).toContain("Blocker **1** · High **1100**");
+  });
+
+  it("removes a list of an earlier attempt when the scan fails", async () => {
+    script("sonar-scanner", "exit 3");
+    stale();
+    await runSonarScan(input());
+    expect(read("sonar-findings.json")).toBeUndefined();
+  });
+
+  it("the tool removes a list of an earlier attempt when it cannot load the scan tool", () => {
+    mkdirSync(join(tmp, "x", "tools"), { recursive: true });
+    writeFileSync(join(tmp, "x", "package.json"), '{"type":"module"}');
+    copyFileSync(resolve("tools/sonar-scan"), join(tmp, "x", "tools", "sonar-scan"));
+    stale();
+    const r = spawnSync(process.execPath, [join(tmp, "x", "tools", "sonar-scan"), runDir], { encoding: "utf8", timeout: 10_000 });
+    expect(r.status).toBe(0);
+    expect(r.stdout).toContain("the scan tool could not be loaded");
+    expect(read("sonar-findings.json")).toBeUndefined();
   });
 });
 
