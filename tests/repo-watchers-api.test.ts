@@ -526,6 +526,45 @@ describe("watchers of a repository: the routes", () => {
     expect((await call(admin, "DELETE", `${url}/broken-w`)).status).toBe(200);
   });
 
+  it("keeps a backup of a change with its reason, lists it without raw values, and undoes it once (#1310)", async () => {
+    const url = path(adminRepo);
+    const backups = "/api/admin/setting-backups";
+    expect((await call(admin, "POST", url, { id: "bk-w", every: "5m", task: "private task text" })).status).toBe(201);
+    expect((await call(admin, "PUT", `${url}/bk-w?reason=${encodeURIComponent("testing\u0007 it")}`, { every: "10m", task: "other private text" })).status).toBe(200);
+    const list = await call(admin, "GET", `${backups}?repo=${adminRepo}&watcher=bk-w`);
+    expect(list.status).toBe(200);
+    const [change, added] = list.json() as { id: string; by: { name: string }; reason?: string; action: string; changes: { path: string; old?: string }[]; canUndo: boolean }[];
+    expect(added).toMatchObject({ action: "add", canUndo: false });
+    expect(change).toMatchObject({ action: "change", by: { name: expect.any(String) }, reason: "testing  it", canUndo: true });
+    expect(change!.changes).toEqual(expect.arrayContaining([{ path: "every", old: '"5m"', new: '"10m"' }, { path: "task" }]));
+    expect(list.text).not.toContain("private task text");
+    expect(list.text).not.toContain("other private text");
+    expect(list.text).not.toMatch(/"(before|after)"/);
+    expect((await call(ann, "GET", backups)).status).toBe(403);
+    expect((await call(ann, "POST", `${backups}/${change!.id}/undo`)).status).toBe(403);
+
+    const undone = await call(admin, "POST", `${backups}/${change!.id}/undo?reason=back`);
+    expect(undone.status).toBe(200);
+    expect(undone.json().undo).toMatchObject({ action: "undo", reason: "back", undoOf: change!.id });
+    expect(((await call(admin, "GET", url)).json() as Row[]).find((w) => w.id === "bk-w")).toMatchObject({ every: "5m", task: "private task text" });
+    expect((await call(admin, "POST", `${backups}/${change!.id}/undo`)).status).toBe(409);
+    expect((await call(admin, "POST", `${backups}/${UNKNOWN}/undo`)).status).toBe(404);
+    expect(await audit()).toContain("watcher bk-w (undo): every: ");
+    expect((await call(admin, "DELETE", `${url}/bk-w`)).status).toBe(200);
+  });
+
+  it("answers 400 for a reason over 200 characters and saves nothing (#1310)", async () => {
+    const url = path(adminRepo);
+    expect((await call(admin, "POST", url, { id: "bk-long" })).status).toBe(201);
+    const text = stored();
+    const r = await call(admin, "PUT", `${url}/bk-long?reason=${"x".repeat(201)}`, { every: "9m" });
+    expect(r.status).toBe(400);
+    expect(stored()).toBe(text);
+    expect((await call(admin, "GET", "/api/admin/setting-backups?limit=0")).status).toBe(400);
+    expect((await call(admin, "GET", "/api/admin/setting-backups?repo=nope")).status).toBe(400);
+    expect((await call(admin, "DELETE", `${url}/bk-long`)).status).toBe(200);
+  });
+
   it("never shows the token", () => {
     expect(seen.join("\n")).not.toContain(TOKEN);
   });

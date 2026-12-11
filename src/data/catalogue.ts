@@ -86,6 +86,8 @@ const ACCOUNTS: CatalogueItem[] = [
   item("essential", "services-accounts.json", "the accounts of managed services", { ...PERSONAL, ...VERSIONED }),
   item("essential", "autonomy.json", "autonomy levels", { ...PERSONAL, ...VERSIONED }),
   item("essential", "repo-watchers.json", "watchers of repositories", VERSIONED),
+  item("state", "setting-backups.json", "backups of watcher changes, for undo (never a secret)", { ...PERSONAL, ...VERSIONED }),
+  item("state", "setting-backups.*.done", "empty marks that a watcher change was saved, until its backup is completed"),
   item("essential", "known_hosts", "SSH host keys"),
   tree("essential", "delivery-keys", "keys that sign delivery contracts", SECRET),
   item("essential", "skill-lifecycle.jsonl", "quarantined and revoked skill versions (a security record, never cleaned up)"),

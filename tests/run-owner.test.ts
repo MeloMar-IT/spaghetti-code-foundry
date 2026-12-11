@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { adoptRuns, defaultOwner, ownerNames, watcherOwner } from "../src/auth/run-owner.js";
 import { createUser, firstAdmin } from "../src/auth/users.js";
 import { runFlow } from "../src/engine/runner.js";
-import { adoptRun, listRunBriefs } from "../src/engine/state.js";
+import { adoptRun, listRunBriefs, runFile, saveRun } from "../src/engine/state.js";
+import type { RunSummary } from "../src/engine/state.js";
 import { parseFlow } from "../src/flow/load.js";
 import { nextStep } from "../src/next-step.js";
 import { hideForeign, ownRecord } from "../src/server/next.js";
@@ -120,6 +121,23 @@ describe("adoptRun", () => {
     expect(adoptRun(dir, "owner-1", { beforeSwap: () => writeFileSync(file(), other) })).toBe(false);
     expect(readFileSync(file(), "utf8")).toBe(other);
     noTmp();
+  });
+});
+
+describe("saveRun", () => {
+  it("replaces run.json with a new file and leaves no temporary file", () => {
+    const dir = join(home, "run");
+    mkdirSync(dir);
+    const summary: RunSummary = {
+      runId: "r1", flow: "f", flowDef: parseFlow("name: f\nworkspace: inplace\nsteps:\n  - {id: x, type: shell, run: \"true\"}"),
+      task: "t", status: "running", startedAt: "2026-10-01T10:00:00.000Z", totalCostUsd: 0, vars: {}, repo: "/r", runDir: dir,
+      history: [], state: { next: null, steps: {}, visits: {} },
+    };
+    saveRun(summary);
+    const first = statSync(runFile(dir)).ino;
+    saveRun({ ...summary, status: "cancelled" });
+    expect(statSync(runFile(dir)).ino).not.toBe(first);
+    expect(readdirSync(dir).filter((n) => n.endsWith(".tmp"))).toEqual([]);
   });
 });
 

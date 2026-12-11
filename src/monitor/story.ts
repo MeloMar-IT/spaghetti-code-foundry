@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { markRefusedLines } from "../stories/refused-lines.js";
-import { isMemorySample, type Finding, type FindingInvestigation } from "./findings.js";
+import { isMemorySample, type Finding } from "./findings.js";
+import { namedWordIn, type Names } from "./clean.js";
+import { buildableSections, type BuildableParts } from "./story-shape.js";
 import type { DeadReason } from "./chains.js";
 import type { ShareDay } from "./test-times.js";
 
@@ -74,8 +76,10 @@ export interface StoryOptions {
   slowest?: string[];
   /** True only when the finding explicitly belongs to the story's own repository: then issue numbers may be printed. Default false. */
   localIssues?: boolean;
-  /** What the investigation found (a `bug` verdict), cleaned right before. */
-  investigation?: Pick<FindingInvestigation, "cause" | "where" | "reproduce">;
+  /** What the investigation found (a `bug` verdict) in a buildable shape, cleaned right before: the story is written from it. */
+  buildable?: BuildableParts;
+  /** The names of this install: a value of the evidence that holds one is left out. */
+  names?: Names;
 }
 
 interface Template {
@@ -328,9 +332,11 @@ const isShareDay = (d: ShareDay | null): d is ShareDay =>
   !!d && typeof d.day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d.day) && amount(d.percent) && d.percent <= 100 && amount(d.seconds) && amount(d.suiteSeconds) && Number.isInteger(d.reports) && d.reports >= 1;
 
 /** The test file of a finding when its name is a plain relative path, with the day entries that are usable (at most 7). */
-function safeTestFile(v: unknown): { file: string; days: ShareDay[] } | undefined {
+function safeTestFile(v: unknown, names?: Names):{ file: string; days: ShareDay[] } | undefined {
   const t = v as { file?: unknown; days?: unknown } | null | undefined;
   if (!t || typeof t.file !== "string" || t.file.length > 200 || !/^[\w@+.-]+(?:\/[\w@+.-]+)*$/.test(t.file) || t.file.split("/").includes("..")) return undefined;
+  // A name of this install in any word of the path (`tests/Jane.test.ts` for `Jane Roe`) leaves the file out.
+  if (names && namedWordIn(t.file, names)) return undefined;
   return { file: t.file, days: (Array.isArray(t.days) ? (t.days as (ShareDay | null)[]) : []).filter(isShareDay).slice(-7) };
 }
 
@@ -344,10 +350,10 @@ function testFileEvidence(test: ReturnType<typeof safeTestFile>): string {
 const list = (items: string[]) => items.map((i) => `- ${i}`).join("\n");
 
 /** A model's text as plain text: no markup, no mention, no issue reference and no hidden comment comes of it. */
-const plain = (t: string) => t.replace(/[\r\n]+/g, " ").replace(/`/g, "'").replace(/</g, "&lt;").replace(/@(?=\w)/g, "@​").replace(/#(?=\d)/g, "#​").replace(/[[\]]/g, "\\$&");
+export const plain = (t: string) => t.replace(/[\r\n]+/g, " ").replace(/`/g, "'").replace(/</g, "&lt;").replace(/@(?=\w)/g, "@​").replace(/#(?=\d)/g, "#​").replace(/[[\]]/g, "\\$&");
 
 /** A fence longer than any run of backticks in the text. */
-function fenced(lines: string[]): string {
+export function fenced(lines: string[]): string {
   const safe = lines.map((l) => l.replace(/`/g, "'").replace(/[\r\n]+/g, " "));
   return ["````", ...safe, "````"].join("\n");
 }
@@ -385,7 +391,7 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
   const samples = (Array.isArray(ev.memory) ? ev.memory : []).filter(isMemorySample).slice(-12);
   const memoryText = samples.length ? `Memory samples (MB):\n\n${fenced(samples.map((m) => `${m.at}  ${m.mb} MB`))}` : "";
   const slowFile = f.detector === "slow-test-file";
-  const test = slowFile ? safeTestFile(ev.testFile) : undefined;
+  const test = slowFile ? safeTestFile(ev.testFile, o.names) : undefined;
   if (test) evidence.unshift(`Test file: \`${test.file}\``);
   const rawSlow = Array.isArray(ev.slowest) ? ev.slowest.length : 0;
   const slowText = !rawSlow ? (f.detector === "test-suite-slow" ? NO_FILE_TIMES : "")
@@ -412,15 +418,20 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
     checks !== undefined ? `Seen in ${checks} check${checks === 1 ? "" : "s"}.` : "",
   ].filter(Boolean).join(" ");
 
-  const found = o.investigation?.cause ? o.investigation : undefined;
-  const where = (found?.where ?? []).map(plain).concat(flowName ? [`The detector watches flow ${flowName}${stepText ? `, ${stepText}` : ""}.`] : [], t.where.map((w) => `Look at ${w}.`));
-  const steps = found?.reproduce?.length ? found.reproduce.map(plain) : t.reproduce;
+  const watches = flowName ? [`The detector watches flow ${flowName}${stepText ? `, ${stepText}` : ""}.`] : [];
+  const lookAt = t.where.map((w) => `Look at ${w}.`);
+  if (o.buildable) {
+    const observed = [...(o.previous !== undefined ? [`An earlier story, #${o.previous}, was closed, and the problem occurs again.`] : []), t.happened, ...(since ? [since] : [])];
+    const text = buildableSections(o.buildable, { observed, evidence: evidenceText, scope: [...watches, ...lookAt], steps: t.reproduce });
+    return { title: plain(o.buildable.title), body: markRefusedLines([text, markerFor(f.fingerprint)].join("\n\n")).text };
+  }
+  const where = watches.concat(lookAt);
+  const steps = t.reproduce;
   let body = [
     "## What happened",
     o.previous !== undefined ? `**Came back after the fix.** An earlier story, #${o.previous}, was closed, and the problem occurs again.\n\n${t.happened}` : t.happened,
     "## Since when and how often",
     since || "Not recorded.",
-    ...(found ? ["## Cause", plain(found.cause!)] : []),
     "## Effect on work",
     t.effect,
     "## Evidence",
@@ -435,7 +446,6 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
     (t.criteria ?? ["The symptom no longer occurs.", "A test covers the situation."]).map((c) => `- [ ] ${c}`).join("\n"),
     "## About this story",
     "The monitor of the Foundry wrote this story from a fixed template. It checked its text and left out names of other repositories, people, folders and keys.",
-    ...(found ? ["An agent that could only read looked at the finding first. The cause, and what it added about where to look and how to see it again, are its findings: check them."] : []),
     markerFor(f.fingerprint),
   ].join("\n\n");
   // A criterion that asks for a refused action gets the person mark (#1087).

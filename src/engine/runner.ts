@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, delimiter, join } from "node:path";
 import { endedWithoutResult } from "../errors.js";
-import { noRetryLeftLine, pause, shellRetryAction, shellRetryLine } from "./transient-retry.js";
+import { noRetryLeftLine, pause, shellFailureRetries, shellRetryAction, shellRetryLine } from "./transient-retry.js";
 import { stepAfterPaths } from "./step-facts.js";
 import { clearRiskyAttempt, hasRiskyEnd, recoverRiskyStep, removeRiskyReport } from "./risky-step.js";
 import { gitflowRefusal, upgradeGitflowSteps } from "./gitflow-upgrade.js";
@@ -1016,12 +1016,19 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     const paths = await stepAfterPaths(engine);
     // looked at after the last wait before the record: the step may have run for hours
     if (engine.lost?.()) return lostResult();
+    const retryKey = scope.prefix + step.id;
+    const tries = summary.shellRetry?.step === retryKey ? summary.shellRetry.tries : 0;
+    const failureRetries = shellFailureRetries();
+    const shellRetryBefore = summary.shellRetry;
+    // set before the record is saved: the failed record and the retry used are written together
+    if (!res.ok && shellRetryAction({ stepType: step.type, ownFailurePath: step.on_failure !== undefined, error: res.error, output: res.output, accessFailed: engine.accessFailed, envFailed: res.envFailed, ranAndFailed, tries, failureRetries })) {
+      summary.shellRetry = { step: retryKey, tries: tries + 1 };
+    }
     const rec = recordStep(step, scope, engine, res, startedAt, logFile, visit, meter, paths);
     res = { ...res, ok: rec.ok, error: rec.error, held: rec.held, limited: rec.limited };
     lastOutput = res.output;
-    const retryKey = scope.prefix + step.id;
-    const tries = summary.shellRetry?.step === retryKey ? summary.shellRetry.tries : 0;
     if (res.held && top) {
+      summary.shellRetry = shellRetryBefore;
       // Content waits for a person: stop here, keep the hold in run.json, and run this step again on resume.
       summary.heldContent = { step: step.id, sha256: res.held };
       visits[step.id] = visit - 1;
@@ -1029,6 +1036,7 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
       return { outcome: "stopped", reason: res.error ?? "content needs a person's approval", next: step.id, lastOutput };
     }
     if (res.limited) {
+      summary.shellRetry = shellRetryBefore;
       visits[step.id] = visit - 1; // try again from here; a limit is not a real attempt
       setNext(step.id);
       // A sign-out says what to do itself; a usage limit just needs time.
@@ -1036,6 +1044,7 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
       return { outcome: "stopped", reason, next: step.id, lastOutput };
     }
     if (res.refusedCommand) {
+      summary.shellRetry = shellRetryBefore;
       // The step needs a command that is refused: one stop that names it, not a loop through the fix steps. A resume runs the step again.
       visits[step.id] = visit - 1;
       setNext(step.id);
@@ -1047,6 +1056,7 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     if (engine.nestedStop !== undefined) {
       // a limit or plugin stop inside a parallel step or a sub-flow: each loop up to the top one stops here, and only the
       // top loop clears it, so the parent of a sub-flow never sees an ordinary failure (on_failure is not followed)
+      summary.shellRetry = shellRetryBefore;
       const reason = engine.nestedStop;
       if (top) engine.nestedStop = undefined;
       visits[step.id] = visit - 1;
@@ -1055,10 +1065,10 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     }
 
     if (!res.ok) {
-      const again = shellRetryAction({ stepType: step.type, ownFailurePath: step.on_failure !== undefined, error: res.error, output: res.output, accessFailed: engine.accessFailed, envFailed: res.envFailed, ranAndFailed, tries });
+      const again = shellRetryAction({ stepType: step.type, ownFailurePath: step.on_failure !== undefined, error: res.error, output: res.output, accessFailed: engine.accessFailed, envFailed: res.envFailed, ranAndFailed, tries, failureRetries });
       if (again) {
         engine.log(shellRetryLine(scope.prefix + step.id, res.error, res.output, again));
-        engine.evidence?.stepRetried(identity, "outage");
+        if (again.cause === "outage") engine.evidence?.stepRetried(identity, "outage");
         // saved before the wait: a restart during it resumes this step with the retries already used
         summary.shellRetry = { step: retryKey, tries: tries + 1 };
         setNext(step.id);
@@ -1067,7 +1077,7 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
         if (engine.lost?.()) return lostResult();
         visits[step.id] = visit - 1; // a try again is not a new visit
         continue;
-        } else if (tries > 0 && step.type === "shell" && ranAndFailed) engine.log(noRetryLeftLine(scope.prefix + step.id, tries));
+      } else if (tries > 0 && step.type === "shell" && ranAndFailed) engine.log(noRetryLeftLine(scope.prefix + step.id, tries));
     }
     if (summary.shellRetry?.step === retryKey) summary.shellRetry = undefined; // no try again is pending for this step
 
