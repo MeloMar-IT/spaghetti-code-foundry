@@ -614,21 +614,33 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
   let slotWaitMs = 0;
   // The cost of earlier tries. Each is already in the run's total: it goes in only when another try follows.
   let earlier = 0;
-  const paid = (r: Pick<StepResult, "costUsd">) => {
-    engine.summary.totalCostUsd += r.costUsd ?? 0;
-    earlier += r.costUsd ?? 0;
+  // The same cost by the account of the try that spent it (#1379): "" is the owner's setup. A fallback may change the account.
+  const earlierByAccount = new Map<string, number>();
+  const accountOfTarget = (): string | undefined => {
+    const id = accountIdFor(engine.summary.aiAccounts, target);
+    return id !== undefined && id !== "unreadable" ? id : undefined;
   };
+  const paid = (r: Pick<StepResult, "costUsd">) => {
+    const c = r.costUsd ?? 0;
+    engine.summary.totalCostUsd += c;
+    earlier += c;
+    const k = accountOfTarget() ?? "";
+    earlierByAccount.set(k, (earlierByAccount.get(k) ?? 0) + c);
+  };
+  // The account of the last try that really started (#1379): a try refused before its launch never counts as use.
+  let launchedOn: string | undefined;
   const seen = (r: Pick<StepResult, "tools" | "contextTokens" | "slotWaitMs">) => {
     slotWaitMs += r.slotWaitMs ?? 0;
     if (r.tools) toolTimes = { calls: (toolTimes?.calls ?? 0) + r.tools.calls, totalMs: (toolTimes?.totalMs ?? 0) + r.tools.totalMs, maxMs: Math.max(toolTimes?.maxMs ?? 0, r.tools.maxMs) };
     if (r.contextTokens !== undefined) contextTokens = Math.max(contextTokens ?? 0, r.contextTokens);
   };
   const tries = () => ({
+    ...(launchedOn ? { aiAccount: launchedOn } : {}),
     ...(blips || models ? { retried: { blips, models } } : {}),
     ...(toolTimes ? { tools: toolTimes } : {}),
     ...(contextTokens !== undefined ? { contextTokens } : {}),
     ...(slotWaitMs ? { slotWaitMs } : {}),
-    ...(earlier ? { earlierCostUsd: earlier } : {}),
+    ...(earlier ? { earlierCostUsd: earlier, earlierCostByAccount: Object.fromEntries(earlierByAccount) } : {}),
   });
   // Built once: one log line and the same bytes for every try, retries and fallbacks included.
   const canon =
@@ -741,6 +753,7 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
       }
       return { ok: false, output: reason, error: reason, held: classified.held.sha256, ...tries() };
     }
+    launchedOn = accountOfTarget();
     const { final, lostSession, ...r } = await runOn(target, own, scope, engine, logFile, timeoutMs, iso, boxed, session.payload, blips + models > 0 || lost, Boolean(session.draft), catalogue, session.tools && { tools, check: session.tools }, { mapping: gated.mapping, toolProfile: resolved.session.profile, bounded: classified, readOnlyDirs }, records, meter);
     seen(r);
     // A step that still needs a refused command stops here, before any repository request (commit, push, pull request) is applied.
