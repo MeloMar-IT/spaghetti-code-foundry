@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { ConfigSchema, type ServerConfig } from "../src/config.js";
-import { access, hostAllowed, isLoopback, listenCovers, listenProblem, localUrl, sameOrigin } from "../src/server/net.js";
+import { access, clientAddress, effectiveListen, hostAllowed, isLoopback, listenChangeProblem, listenCovers, listenProblem, localUrl, sameOrigin } from "../src/server/net.js";
 
 const PORT = 4777;
 
@@ -106,6 +106,71 @@ describe("access", () => {
   });
 });
 
+describe("access in a container with a trusted gateway", () => {
+  const GATEWAY = "172.17.0.1";
+  const listed = cfg({ allowed_hosts: ["foundry.example"] });
+  const proxied = { "x-forwarded-proto": "https", "x-forwarded-for": "10.0.0.5" };
+
+  it.each([GATEWAY, `::ffff:${GATEWAY}`])("%s counts as this computer", (peer) => {
+    expect(access(req(peer, "localhost:4777"), cfg(), PORT, GATEWAY)).toEqual({ local: true, https: false });
+  });
+  it("trusts a proxy on the host", () => {
+    expect(access(req(GATEWAY, "foundry.example", proxied), listed, PORT, GATEWAY)).toEqual({ local: false, https: true });
+  });
+  it("a forwarded request without the protocol needs HTTPS", () => {
+    expect(access(req(GATEWAY, "localhost:4777", { "x-forwarded-for": "10.0.0.5" }), cfg(), PORT, GATEWAY).refusal).toBe("HTTPS required");
+  });
+  it("another container is remote, also when it claims HTTPS", () => {
+    expect(access(req("172.17.0.5", "localhost:4777"), cfg(), PORT, GATEWAY).refusal).toBe("HTTPS required");
+    expect(access(req("172.17.0.5", "foundry.example", proxied), listed, PORT, GATEWAY).refusal).toBe("HTTPS required");
+  });
+  it("without the trust the gateway is remote", () => {
+    expect(access(req(GATEWAY, "localhost:4777"), cfg(), PORT).refusal).toBe("HTTPS required");
+  });
+  it("keeps the host and origin checks", () => {
+    expect(access(req(GATEWAY, "evil.test"), cfg(), PORT, GATEWAY).refusal).toBe("forbidden host");
+    const post = req(GATEWAY, "localhost:4777", { origin: "http://evil.example" }, "POST");
+    expect(access(post, cfg(), PORT, GATEWAY).refusal).toBe("forbidden origin");
+  });
+});
+
+describe("clientAddress", () => {
+  const GATEWAY = "172.17.0.1";
+  it("gives two clients behind a proxy on the host two keys", () => {
+    expect(clientAddress(GATEWAY, "10.0.0.5", GATEWAY)).toBe("10.0.0.5");
+    expect(clientAddress(`::ffff:${GATEWAY}`, "10.0.0.6", GATEWAY)).toBe("10.0.0.6");
+  });
+  it("takes the last entry from a trusted peer", () => {
+    expect(clientAddress("127.0.0.1", "1.1.1.1, 10.0.0.7")).toBe("10.0.0.7");
+    expect(clientAddress("127.0.0.1", undefined)).toBe("127.0.0.1");
+    expect(clientAddress("127.0.0.1", " ")).toBe("127.0.0.1");
+  });
+  it("ignores the header from any other peer", () => {
+    expect(clientAddress("172.17.0.5", "10.0.0.5", GATEWAY)).toBe("172.17.0.5");
+    expect(clientAddress(GATEWAY, "10.0.0.5")).toBe(GATEWAY);
+  });
+});
+
+describe("effectiveListen", () => {
+  it.each([["127.0.0.1", "0.0.0.0"], ["::1", "0.0.0.0"], ["0.0.0.0", "0.0.0.0"], ["::", "::"]])("%s in a container is %s, and unchanged outside", (listen, inside) => {
+    expect(effectiveListen(listen, true)).toBe(inside);
+    expect(effectiveListen(listen, false)).toBe(listen);
+  });
+});
+
+describe("listenChangeProblem", () => {
+  const admin = () => true;
+  const none = () => false;
+  it("in a container, saving a loopback listen works for a request on the container's address", () => {
+    expect(listenChangeProblem("127.0.0.1", "::ffff:172.17.0.2", admin, true)).toBeUndefined();
+    expect(listenChangeProblem("::1", "172.17.0.2", none, true)).toBeUndefined();
+  });
+  it("outside a container it is refused as before", () => {
+    expect(listenChangeProblem("127.0.0.1", "::ffff:172.17.0.2", admin, false)).toContain("would not answer on");
+    expect(listenChangeProblem("0.0.0.0", "127.0.0.1", none, false)).toContain("without an account");
+  });
+});
+
 describe("listenProblem", () => {
   const boom = () => {
     throw new Error("must not be called");
@@ -120,6 +185,9 @@ describe("listenProblem", () => {
   });
   it("non-local without an admin names the fix", () => {
     expect(listenProblem("0.0.0.0", () => false)).toContain("scf user create --admin");
+  });
+  it("in a container needs no admin and never looks", () => {
+    expect(listenProblem("0.0.0.0", boom, true)).toBeUndefined();
   });
   it("says so when the accounts cannot be read", () => {
     expect(listenProblem("::", boom)).toContain("cannot be read");

@@ -3,7 +3,7 @@ import { auditActions, prepareAuditLocked, type PreparedAudit } from "../auth/au
 import { changeDetail, configChanges, type SettingChange } from "../auth/audit-changes.js";
 import { StoreError, withAuthLock } from "../auth/store.js";
 import { basename } from "node:path";
-import { partLevel } from "../platform/setup.js";
+import { inContainer, partLevel } from "../platform/setup.js";
 import { emptyRegistry, pluginsView, readFilePlugins } from "../plugins/load.js";
 import { pluginSettingsProblem, settingSections, uiView } from "../plugins/ui.js";
 import { configIssues, configView, storedConfigProblem, withStoredPlugins, withStoredServices, withStoredWebhook } from "./config-view.js";
@@ -23,7 +23,7 @@ import { effectiveLimits } from "../auth/limits.js";
 import { computeStats, todayCostByOwner } from "../stats.js";
 import { userUsage } from "./usage-view.js";
 import { HttpError, readJson, send } from "./http.js";
-import { hostAllowed, listenCovers, listenProblem } from "./net.js";
+import { hostAllowed, listenChangeProblem } from "./net.js";
 import { configIdProblem, fileWatcherProblem } from "../repos/watchers.js";
 import { changedWatcherProblems, problemsSummary, type WatcherProblem } from "../repos/watcher-settings.js";
 import { watcherRows } from "./api-repos.js";
@@ -222,10 +222,7 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
         if (!hostAllowed(req.headers.host, next.allowed_hosts, opts.port)) {
           throw new Error(`allowed_hosts must keep "${req.headers.host}", the name you are using now`);
         }
-        if (!listenCovers(next.listen, req.socket.localAddress)) {
-          throw new Error(`listen "${next.listen}" would not answer on ${req.socket.localAddress}, where you are connected`);
-        }
-        const problem = listenProblem(next.listen, () => hasIdentityProvider() || hasAdmin());
+        const problem = listenChangeProblem(next.listen, req.socket.localAddress, () => hasIdentityProvider() || hasAdmin(), inContainer());
         if (problem) throw new Error(problem);
         const inFile = before.watchers;
         // ids are unique on the whole install: only new duplicates and new collisions with the store are refused

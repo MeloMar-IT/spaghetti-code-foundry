@@ -74,7 +74,8 @@ import type { ExportHold } from "./data-export-hold.js";
 import { BUSY_RENEW_MS, syncBusyCap } from "../ops/busy.js";
 import { loadPlugins, type PluginRegistry } from "../plugins/load.js";
 import { PLUGIN_PATH, servePluginFile } from "./plugin-files.js";
-import { CSP, HSTS, listenProblem, localUrl, requestAccess } from "./net.js";
+import { CSP, HSTS, effectiveListen, listenProblem, localUrl, requestAccess } from "./net.js";
+import { inContainer } from "../platform/setup.js";
 import { ACCOUNT_SWEEP_MS, accountActive, accountSweeper } from "./account-work.js";
 import { adoptRuns } from "../auth/run-owner.js";
 import { hasIdentityProvider } from "../auth/identity.js";
@@ -347,7 +348,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       return undefined; // an unreadable store: findings are only shown
     }
   };
-  const listen = config.server.listen;
+  const listen = effectiveListen(config.server.listen, inContainer());
   // Plugins load once, in order, before the queue and the watchers exist. A failure stops the start.
   let plugins: PluginRegistry;
   opts.onStartStage?.("plugins");
@@ -364,7 +365,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   loaded.plugins = plugins;
   stage("plugins");
   // Before the queue and the watchers start: a non-local address needs accounts, or an identity provider (it registers above).
-  const problem = listenProblem(listen, () => hasIdentityProvider() || hasAdmin());
+  const problem = listenProblem(listen, () => hasIdentityProvider() || hasAdmin(), inContainer());
   if (problem) {
     log(problem);
     throw new Error(problem);
