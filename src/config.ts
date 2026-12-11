@@ -158,6 +158,20 @@ const WatcherSchema = z
     no("reference_private_ok", w.reference_private_ok !== undefined);
   });
 
+/** The watcher-settings controller (#1317): a Foundry-wide switch and the limits of the changes it makes by itself (tier 1). */
+const ControllerSchema = z
+  .object({
+    /** Off: the controller changes, offers, approves and rolls back nothing in any repository. */
+    enabled: z.boolean().default(true),
+    /** At most this many changes per repository in a rolling 24 hours. */
+    per_day: z.number().int().min(1).max(50).default(3),
+    /** The same watcher setting is changed again only after this many hours. */
+    same_setting_hours: z.number().int().min(1).max(168).default(24),
+    /** A whole-number setting changes by at most this factor (up or down) per change. */
+    max_factor: z.number().min(1.1).max(10).default(2),
+  })
+  .strict();
+
 /** Thresholds of the monitor watcher. */
 const MonitorSchema = z
   .object({
@@ -862,6 +876,8 @@ export const ConfigSchema = z
     watchers: z.array(WatcherSchema).default([]),
     /** Thresholds of the monitor watcher. */
     monitor: MonitorSchema.prefault({}),
+    /** The watcher-settings controller: its switch and limits (#1317). */
+    controller: ControllerSchema.prefault({}),
     /** Where approved skill packages are read from. Personal agent folders (.claude, .codex) are never scanned. */
     skills: z
       .object({
@@ -1189,6 +1205,7 @@ export function sonarUrl(config: Pick<Config, "sonar">): string | undefined {
 export type ServerConfig = z.infer<typeof ServerSchema>;
 export type SkillsConfig = Config["skills"];
 export type SelfUpdateConfig = z.infer<typeof SelfUpdateSchema>;
+export type ControllerSettings = z.infer<typeof ControllerSchema>;
 export type MonitorConfig = z.infer<typeof MonitorSchema>;
 export type ProviderConfig = z.infer<typeof ProviderSchema>;
 export type RouterConfig = z.infer<typeof RouterSchema>;

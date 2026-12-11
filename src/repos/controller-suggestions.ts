@@ -6,6 +6,7 @@ import { dataHome, readJsonFile, withAuthLock, writeJsonFile } from "../auth/sto
 import { liveRedactor } from "../credentials/redact.js";
 import { digestOf, holdsSecret } from "./setting-backups.js";
 import { changeTier, tierWhy } from "./setting-tiers.js";
+import { controllerOffWhy } from "./controller-limits.js";
 import { applyControllerChange, type ControllerApproval, type ControllerDeps, type ControllerProposal, type SafePreview } from "./watcher-controller.js";
 import { listRepoWatchers } from "./watchers.js";
 
@@ -119,6 +120,9 @@ export async function offerControllerSuggestion(p: ControllerProposal, deps: Con
       shownValue: out.proposal.value, reason: out.proposal.reason, effect: out.proposal.effect, lines: out.preview.lines, key,
     };
     return withAuthLock((): OfferOutcome => {
+      // the switch can be turned off while the preview waited: nothing is offered then
+      const off = controllerOffWhy(deps.settings(), p.repoId);
+      if (off) return { status: "refused", why: off };
       const store = read();
       if (store.dismissed.some((d) => d.key === key)) return { status: "dismissed-before" };
       if (store.pending.some((s) => s.key === key)) return { status: "duplicate" };

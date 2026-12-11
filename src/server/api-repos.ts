@@ -12,6 +12,7 @@ import { githubKey, githubNameOf, tryParseRepoUrl } from "../auth/repo-url.js";
 import { type InstallProblem, type RepoApp, installUrl, repoApp, repoInstallation } from "../github-app.js";
 import { type Code, ConnectError, TEST_TIMEOUT_MS, blockedResult, testConnection } from "../repos/connect.js";
 import { StoreError } from "../auth/store.js";
+import { readControllerOff, setRepoController } from "../repos/controller-limits.js";
 import { sonarOn, sonarProjectView, readSonarProjects, startSonarProject } from "../sonar-project.js";
 import { ProjectMoveError, moveProjectToGithub, parseMoveBody } from "../repos/move-to-github.js";
 import { type PublishBinding, PUBLISH_WORDS, fingerprint, publishGrantsOf, refusalText } from "../repos/publish-grants.js";
@@ -279,7 +280,13 @@ async function adminRepos(ctx: ApiContext, req: IncomingMessage, res: ServerResp
       const level = repoLevels();
       const sonar = readSonarProjects(ctx.diagLog);
       const config = ctx.config();
-      return all.map((r) => ({ ...adminRow(r, users, lists, remotes.get(r.id)), autonomy: level(r.id), sonar: sonarProjectView(r, config, sonar) }));
+      let off: Set<string> | undefined;
+      try {
+        off = readControllerOff();
+      } catch {
+        off = undefined; // unreadable: the field is left out, the page says so
+      }
+      return all.map((r) => ({ ...adminRow(r, users, lists, remotes.get(r.id)), autonomy: level(r.id), sonar: sonarProjectView(r, config, sonar), ...(off ? { controller: { on: !off.has(r.id), foundryOn: config.controller.enabled } } : {}) }));
     });
     return send(res, 200, rows, publicKeys(rows)), true;
   }
@@ -293,6 +300,16 @@ async function adminRepos(ctx: ApiContext, req: IncomingMessage, res: ServerResp
     if (r.changed.includes("sonar") && sonarOn(ctx.config(), r.repo.settings)) startSonarProject(ctx.config, r.repo.id, ctx.diagLog);
     const row = adminRow(r.repo, undefined, undefined, r.repo.method === "local" ? await localHasRemote(r.repo.url) : undefined);
     return send(res, 200, row, publicKeys([row])), true;
+  }
+  if (seg.length === 4 && seg[3] === "controller" && method === "PUT") {
+    const body = await readJson(req);
+    const on = typeof body === "object" && body !== null ? (body as { on?: unknown }).on : undefined;
+    if (typeof on !== "boolean") throw new HttpError(400, 'the body is { "on": true or false }');
+    const id = seg[2]!;
+    if (!guardedRepos(ctx, () => getRepo(id))) throw new HttpError(404, "no such repository");
+    const r = guardedRepos(ctx, () => setRepoController(id, on));
+    if (r.changed) auditAction(ctx.diagLog, by, "repo-change", id, on ? "controller: on for this repository" : "controller: off for this repository");
+    return send(res, 200, { on: r.on, foundryOn: ctx.config().controller.enabled }), true;
   }
   if (seg.length === 4 && seg[3] === "ready" && method === "PUT") {
     const body = await readJson(req);
