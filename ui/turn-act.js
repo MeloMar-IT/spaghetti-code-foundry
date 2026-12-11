@@ -7,12 +7,12 @@ import { aiProps, h, modal, mount, showUnexpected, toast } from "./dom.js";
 const SHOW = { questions: "Show questions", planner_questions: "Show questions", owner_action: "Show question", approve_plan: "Show plan", approve_split: "Show split", approval: "Show request" };
 export const FILLER ="Go with the recommendation.";
 
-/** The one button of a monitor item ("Approve", "Make a bug story" or "Try again"); `onMonitor(call)` runs the call and reads the page again. */
+/** The one button of a monitor item ("Approve", "Make a bug-fix change" or "Try again"); `onMonitor(call)` runs the call and reads the page again. */
 export function monitorButtons(item, onMonitor) {
   const m = item.next.monitor;
   if (!m || m.act === "gap" || ((m.act === "approve" || m.act === "person") && m.noTarget)) return [];
   const story = m.act === "approve" || m.act === "person";
-  const label = { approve: "Approve", person: "Make a bug story" }[m.act] ?? "Try again";
+  const label = { approve: "Approve", person: "Make a bug-fix change" }[m.act] ?? "Try again";
   const press = (btn) => {
     btn.disabled = true;
     onMonitor(() => (story ? api.monitorStory(m.finding) : api.retryMonitor(m.finding)))

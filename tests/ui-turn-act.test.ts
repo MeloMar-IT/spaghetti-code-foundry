@@ -71,7 +71,7 @@ describe("actButtons", () => {
 
   it("offers a bug story for a finding only a person can fix, unless no repository is set", () => {
     const monitorItem = (over: object) => ({ key: "m", next: { kind: "monitor_needs_you", monitor: { finding: "f", act: "person", ...over } } });
-    expect(ui.monitorButtons(monitorItem({}), onAct).map((b: FakeElement) => b.textContent)).toEqual(["Make a bug story"]);
+    expect(ui.monitorButtons(monitorItem({}), onAct).map((b: FakeElement) => b.textContent)).toEqual(["Make a bug-fix change"]);
     expect(ui.monitorButtons(monitorItem({ noTarget: true }), onAct)).toEqual([]);
   });
 
