@@ -84,6 +84,14 @@ const repo = (d: unknown) => fields(d, ["id", "url", "github", "method", "accoun
 
 const WATCHER_COLS: Column[] = [...cols("id", "source", "flow", "every", "enabled"), { key: "state.name", head: "state" }];
 const watcher = (d: unknown) => fields(d, ["id", "repoId", "github_repo", "owner", "source", "flow", "label", "every", "enabled", "task", "at", "timezone"]);
+/** Why a setting is changed: kept with the backup of the change (at most 200 characters). */
+const REASON_FLAG: Record<string, Flag> = { reason: { type: "string", to: "query", help: "why you make this change (kept with its backup, at most 200 characters)" } };
+
+const BACKUP_COLS: Column[] = [
+  ...cols("id", "at"), { key: "by.name", head: "who" }, ...cols("action"), { key: "watcherId", head: "watcher" }, { key: "reason", max: 40 },
+  { key: "canUndo", head: "undo" },
+];
+
 const WATCHER_FLAGS: Record<string, Flag> = {
   source: { type: "string", help: "issues (default), pr-feedback, ci-failures or schedule" },
   flow: { type: "string", help: "the flow to run (default: the flow for the source)" },
@@ -196,14 +204,22 @@ export const PEOPLE: Cmd[] = [
   { area: "admin", action: "watchers", method: "GET", path: "admin/repos/:id/watchers", args: ["id"], show: (d) => table(list(d), WATCHER_COLS, "no watchers") },
   // <id> is the repository; the watcher's own id is a body field with the same name, so it is a flag
   { area: "admin", action: "watcher-add", method: "POST", path: "admin/repos/:id/watchers", args: ["id"],
-    flags: { id: { type: "string", required: true, help: "the id of the new watcher (<id> is the repository)" }, ...WATCHER_FLAGS },
+    flags: { id: { type: "string", required: true, help: "the id of the new watcher (<id> is the repository)" }, ...WATCHER_FLAGS, ...REASON_FLAG },
     help: "add a watcher to a repository (<id>) on GitHub; it starts switched on", show: watcher },
-  { area: "admin", action: "watcher-set", method: "PUT", path: "admin/repos/:id/watchers/:wid", args: ["id", "wid"], flags: WATCHER_FLAGS,
+  { area: "admin", action: "watcher-set", method: "PUT", path: "admin/repos/:id/watchers/:wid", args: ["id", "wid"], flags: { ...WATCHER_FLAGS, ...REASON_FLAG },
     help: "change options of a watcher of a repository", show: watcher },
-  { area: "admin", action: "watcher-enable", method: "PUT", path: "admin/repos/:id/watchers/:wid", args: ["id", "wid"], fixed: { enabled: true }, help: "switch a watcher of a repository on", show: watcher },
-  { area: "admin", action: "watcher-disable", method: "PUT", path: "admin/repos/:id/watchers/:wid", args: ["id", "wid"], fixed: { enabled: false }, help: "switch a watcher of a repository off", show: watcher },
+  { area: "admin", action: "watcher-enable", method: "PUT", path: "admin/repos/:id/watchers/:wid", args: ["id", "wid"], fixed: { enabled: true }, flags: REASON_FLAG, help: "switch a watcher of a repository on", show: watcher },
+  { area: "admin", action: "watcher-disable", method: "PUT", path: "admin/repos/:id/watchers/:wid", args: ["id", "wid"], fixed: { enabled: false }, flags: REASON_FLAG, help: "switch a watcher of a repository off", show: watcher },
   { area: "admin", action: "watcher-remove", method: "DELETE", path: "admin/repos/:id/watchers/:wid", args: ["id", "wid"],
-    confirm: "This deletes the watcher; it starts no more runs.", show: () => "removed" },
+    flags: REASON_FLAG, confirm: "This deletes the watcher; it starts no more runs.", show: () => "removed" },
+  { area: "admin", action: "settings-history", method: "GET", path: "admin/setting-backups",
+    flags: { repo: { type: "string", help: "only changes of this repository (its id)" }, watcher: { type: "string", help: "only changes of this watcher (its id)" }, limit: { type: "string", as: "number", help: "how many, newest first (1 to 200, default 50)" } },
+    help: "the recent changes of watcher settings, newest first, with who, when, why and whether each can be undone",
+    show: (d) => table(list(d), BACKUP_COLS, "no changes kept") },
+  { area: "admin", action: "settings-undo", method: "POST", path: "admin/setting-backups/:id/undo", args: ["id"], flags: REASON_FLAG,
+    confirm: "This puts the watcher back to its value before that change.",
+    help: "undo one change of a watcher (<id> from settings-history); the undo is kept too, so it can be undone again",
+    show: (d) => `undone: ${String(pick(d, "undo.watcherId") ?? "")}` },
   { area: "admin", action: "secrets", method: "GET", path: "admin/credentials", help: "the stored secrets of all accounts (never their values)",
     show: (d) => table(list(d), [{ key: "ownerName", head: "owner" }, ...SECRET_COLS], "no stored secrets") },
   { area: "admin", action: "ai-accounts", method: "GET", path: "admin/ai-accounts", help: "the shared AI accounts and who uses them (never their secrets)", show: aiAccounts },

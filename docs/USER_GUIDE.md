@@ -4053,6 +4053,8 @@ Only admins see the Watchers page. No watcher name or status shows anywhere else
 - **While it works.** The page shows a grey skeleton while it loads. **Check now** shows "Checking…" next to its own button. **Delete** asks first in a dialog. If a reload fails, the list stays and a line says when it was last updated, with **Retry**. The same holds for Users and Problems.
 - **From config.yaml.** A watcher that is still in `config.yaml` (for example while there is no admin account, or at the connection limit) shows read-only with a note, and **Check now**. A watcher whose repository is gone can only be deleted.
 
+**Recent changes and Undo.** Every change of a watcher of a repository is kept with who made it, when and why. The reason is optional: **Why** on the form, or `--reason` on the command line. **Recent changes** on the Watchers page and on a watcher's page lists them. **Undo** puts the earlier value back exactly. An undo is a change too, so it can be undone. On the command line: `scf admin settings-history` and `scf admin settings-undo <id>`. Undo is refused when the watcher changed after that change (undo the newer one first) or when it was undone already. A change with a value that looks like a secret keeps only the names of the options and cannot be undone. The newest 200 changes are kept. Settings in `config.yaml` have no backup yet.
+
 ### Watchers of a repository (API)
 
 The page uses these routes. A watcher stored for a connected repository has the same options as one in `config.yaml`, except `github_repo` and `owner`: they come from the
@@ -7155,7 +7157,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `DELETE /api/restart` | yes | no | secret | cancel a restart asked for after a settings change: runs and watchers start again; writes an audit line |
 | `GET /api/watchers` | yes | no | admin | list the watchers |
 | `POST /api/watchers/:id/tick` | yes | no | admin | run a watcher now |
-| `POST /api/watchers/:id/pause` | yes | no | admin | pause a watcher of a repository, as Disable on the Watchers page: it checks nothing and starts no new run; runs that are going on go on; answers its id, repository, `enabled` and state; a watcher in `config.yaml` answers 409; writes an audit line |
+| `POST /api/watchers/:id/pause` | yes | no | admin | pause a watcher of a repository, as Disable on the Watchers page: it checks nothing and starts no new run; runs that are going on go on; answers its id, repository, `enabled` and state; a watcher in `config.yaml` answers 409; optional `?reason=`; writes an audit line |
 | `POST /api/watchers/:id/resume` | yes | no | admin | resume a paused watcher of a repository, as Enable; answers as pause; writes an audit line |
 | `GET /api/governor` | yes | no | admin | the load governor for the Overview page: the runs at once now and the caps that hold with their reasons, the free cores, the load of other programs with the top 5 programs by name, the Foundry's own load, and the changes of the cap in the last 24 hours; admins only, as it names programs |
 | `GET /api/busy` | yes | no | admin | busy mode ("I'm using this machine"): whether it holds, the switch set by hand (since, until) and the program of `governor.busy_apps` that is running |
@@ -7308,7 +7310,9 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/admin/repos/:id/watchers` | yes | no | admin | the watchers of a repository, with status and holds |
 | `POST /api/admin/repos/:id/watchers` | yes | no | admin | add a watcher to a repository (GitHub, with a sign-in that can call the GitHub API); send the `shown` of its preview as X-Watcher-Preview to have a stale one refused with 409 |
 | `PUT /api/admin/repos/:id/watchers/:wid` | yes | no | admin | change a watcher of a repository, or enable or disable it; send the `shown` of its preview as X-Watcher-Preview to have a stale one refused with 409 |
-| `DELETE /api/admin/repos/:id/watchers/:wid` | yes | no | admin | delete a watcher of a repository |
+| `DELETE /api/admin/repos/:id/watchers/:wid` | yes | no | admin | delete a watcher of a repository; every save may send `?reason=` (at most 200 characters), kept with the backup of the change |
+| `GET /api/admin/setting-backups` | yes | no | admin | the backups of watcher changes, newest first (`repo`, `watcher`, `limit`): who, when, why, the changes (never the raw values) and whether each can be undone |
+| `POST /api/admin/setting-backups/:id/undo` | yes | no | admin | undo one change of a watcher: puts the earlier value back exactly (409 when the watcher changed since, the change was undone already, its values were left out because of a secret, or its id is taken); optional `?reason=`; audited |
 | `POST /api/admin/repos/:id/watchers/preview` | yes | no | admin | show what adding a watcher would do: the settings, the diff and every problem; saves nothing |
 | `POST /api/admin/repos/:id/watchers/:wid/preview` | yes | no | admin | show what a change of a watcher would do: before, after, the diff and every problem; saves nothing; send its `shown` as X-Watcher-Preview with the save to have a stale one refused with 409 |
 | `POST /api/admin/view-as` | yes | no | secret | start a read-only view of one user's display for 30 minutes (GET calls with ?as=<id> are then answered as for that user); writes an audit line |

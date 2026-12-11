@@ -4,6 +4,7 @@ import { mergeVars, splitVars, varFields } from "./var-fields.js";
 
 import { check, f, input, optionsBody, watcherOptions } from "./watcher-options.js";
 import { previewView, problemLine } from "./watcher-preview.js";
+import { reasonField } from "./setting-backups.js";
 
 const SOURCES = {
   issues: "GitHub issues with a label → run a flow (default issue-gitflow)",
@@ -194,6 +195,7 @@ export function repoWatcherDialog({ repos, flows, existing }) {
     const opts = watcherOptions(w, flows);
     const enabled = check(w.enabled, "Enabled");
     const err = h("p", { class: "status bad flush", role: "alert" });
+    const why = reasonField();
     const fields = { id, flow, label, exclude, every, max, task, branch, at, timezone: tz, vars, source, releaseBuild: releaseBuild.el };
     const PAIRS = [[/^vars:/, "vars"], ...ID_PAIRS, [/^flow:/, "flow"], [/^label:/, "label"], [/^exclude_labels:/, "exclude"],
       [/^every:/, "every"], [/^max_per_tick:/, "max"], [/^task:/, "task"], [/^branch:/, "branch"], [/^at:/, "at"], [/^timezone:/, "timezone"], [/^source:/, "source"], [/^release_build:/, "releaseBuild"]];
@@ -268,7 +270,7 @@ export function repoWatcherDialog({ repos, flows, existing }) {
       // first the preview; a form that changed since then gets a new one
       if (pending?.json !== JSON.stringify([repoId, body])) return preview(body, repoId);
       const confirmed = pending.shown;
-      const send = () => (existing ? api.saveRepoWatcher(repoId, existing.id, body, confirmed) : api.addRepoWatcher(repoId, body, confirmed));
+      const send = () => (existing ? api.saveRepoWatcher(repoId, existing.id, body, confirmed, why.value()) : api.addRepoWatcher(repoId, body, confirmed, why.value()));
       return guarded(state, save, send, close, markStale)();
     } }, "Save watcher");
     const labelPart = f("Trigger label", label);
@@ -318,7 +320,7 @@ export function repoWatcherDialog({ repos, flows, existing }) {
       fieldsBox,
       f("Variables for each run", vars, "For variables the flow does not describe. One name=value per line. github_repo and issue/pr are set automatically."),
       opts.el,
-      enabled.row, previewBox, err,h("div", { class: "row" }, h("span", { class: "spacer" }), save));
+      enabled.row, why.node, previewBox, err, h("div", { class: "row" }, h("span", { class: "spacer" }), save));
   }, { busy: () => state.busy });
 }
 
