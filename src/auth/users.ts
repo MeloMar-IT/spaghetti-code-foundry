@@ -6,6 +6,7 @@ import { appendAuditLocked, prepareAuditLocked, type AccountAuditEvent, type Aud
 import { COMMON_PASSWORDS } from "./common-passwords.js";
 import { checkRefinements, removeRefinementsLocked } from "../refinement/store.js";
 import { checkHelp, removeHelpLocked } from "../help/store.js";
+import { checkAiAccountsFile, removeAiAssignmentLocked } from "./ai-accounts.js";
 import { checkAppReposFile, removeAppReposLocked } from "./app-repos.js";
 import { removeProgressLocked } from "../onboarding/progress-store.js";
 import { removeLimitsLocked } from "./limits.js";
@@ -685,7 +686,7 @@ export interface DeletedUser {
 }
 
 /**
- * Deletes an account. Order: limits override, repositories (with their watchers, one audit line each), refinement sessions and Ask Foundry conversations, sessions, then credentials (with a new key), then users.json, so every partial state is
+ * Deletes an account. Order: limits override, repositories (with their watchers, one audit line each), refinement sessions and Ask Foundry conversations, sessions, then credentials (with a new key), then users.json, then the AI account assignment, so every partial state is
  * safe and a second run finishes the job. The last admin that is not blocked cannot be deleted.
  */
 export function deleteUser(id: string, opts: ChangeOptions = {}): DeletedUser {
@@ -699,6 +700,7 @@ export function deleteUser(id: string, opts: ChangeOptions = {}): DeletedUser {
       // (a repos.json that cannot be read stops it too), then the refinement sessions.
       checkRefinements();
       checkHelp(); // a help.json that cannot be read stops the delete too
+      checkAiAccountsFile(); // and so does a broken ai-accounts.json
       removeProgressLocked(id); // a progress file that cannot be read stops the delete here, before the rest
       removeLimitsLocked(id);
       checkAppReposFile(); // a broken app-repos.json stops the delete before anything changes
@@ -711,6 +713,14 @@ export function deleteUser(id: string, opts: ChangeOptions = {}): DeletedUser {
       removeSessionsLocked((s) => s.userId === id);
       const wiped = removeCredentialsLocked(id);
       writeJsonFile(usersPath(), { ...file, users: file.users.filter((u) => u.id !== id) });
+      // Last, once the account is gone: a delete that stops earlier must not move the person's runs to the owner's setup.
+      try {
+        if (removeAiAssignmentLocked(id) && opts.by !== undefined) {
+          appendAuditLocked(opts.by, { action: "ai-account-assign", result: "ok", userId: id, detail: "claude: owner, codex: owner" });
+        }
+      } catch {
+        // the account is deleted; a leftover assignment blocks nothing and goes when its AI account is removed
+      }
       return { email: user.email, credentials: wiped.removed, oldKeysLeft: wiped.oldKeysLeft };
     });
   });

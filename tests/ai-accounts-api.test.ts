@@ -1,0 +1,122 @@
+// The AI account routes (#1376): one server for all cases; no answer, log line or audit line may hold a secret.
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { AI_ACCOUNTS_OWNER } from "../src/auth/ai-accounts.js";
+import { auditPath } from "../src/auth/audit.js";
+import { neverGranted } from "../src/server/permissions.js";
+import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
+import { startTestServer } from "./helpers/port.js";
+import { signInAs, type TestSession } from "./helpers/session.js";
+
+const failWrite = vi.hoisted(() => ({ on: false }));
+vi.mock("../src/auth/audit.js", async (original) => {
+  const real = await original<typeof import("../src/auth/audit.js")>();
+  return {
+    ...real,
+    prepareAuditLocked: (by: string, event: Parameters<typeof real.prepareAuditLocked>[1]) => {
+      const log = real.prepareAuditLocked(by, event);
+      return failWrite.on ? { write: () => { throw new Error("no space"); }, close: () => log.close() } : log;
+    },
+  };
+});
+
+let tmp: string;
+let saved: string | undefined;
+let kc: FakeKeychain;
+let base: string;
+let close: () => void;
+let admin: TestSession;
+let ann: TestSession;
+let annId: string;
+const logs: string[] = [];
+const answers: string[] = [];
+const secret = "placeholder-Mn4-not-a-real-value";
+
+async function call(who: TestSession, method: string, path: string, body?: unknown) {
+  const r = await fetch(base + path, {
+    method,
+    headers: { ...(body !== undefined ? { "content-type": "application/json" } : {}), ...who.headers(method) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await r.text();
+  answers.push(text);
+  return { status: r.status, body: JSON.parse(text) };
+}
+
+beforeAll(async () => {
+  saved = process.env.FACTORY_HOME;
+  tmp = mkdtempSync(join(tmpdir(), "ai-api-"));
+  process.env.FACTORY_HOME = join(tmp, "home");
+  kc = fakeKeychain();
+  ({ close, base } = await startTestServer({
+    repo: tmp,
+    runsDir: join(tmp, "runs"),
+    claudeBin: resolve("tests/fixtures/fake-claude.mjs"),
+    watchers: false,
+    log: (m) => void logs.push(m),
+  }));
+  admin = await signInAs(base);
+  ann = await signInAs(base, { name: "Ann", email: "ann@example.com", role: "user" });
+  annId = (await call(admin, "GET", "/api/users")).body.find((u: { email: string }) => u.email === "ann@example.com").id;
+});
+afterAll(() => {
+  close();
+  kc.remove();
+  if (saved === undefined) delete process.env.FACTORY_HOME;
+  else process.env.FACTORY_HOME = saved;
+  rmSync(tmp, { recursive: true, force: true });
+});
+
+describe("the AI account routes", () => {
+  it("adds, lists, assigns and refuses to remove an account in use", async () => {
+    const made = await call(admin, "POST", "/api/admin/ai-accounts", { name: "Team Claude", kind: "claude-oauth-token", secret });
+    expect(made.status).toBe(201);
+    expect(Object.keys(made.body)).toEqual(["id", "name", "kind", "created", "fingerprint", "ready", "assigned"]);
+    const id = made.body.id as string;
+    expect((await call(admin, "POST", "/api/admin/ai-accounts", { name: "team claude", kind: "claude-oauth-token", secret })).status).toBe(409);
+    expect((await call(admin, "POST", "/api/admin/ai-accounts", { name: "x", kind: "nope", secret })).status).toBe(400);
+
+    const set = await call(admin, "PUT", `/api/users/${annId}/ai-account`, { claude: id });
+    expect(set).toMatchObject({ status: 200, body: { userId: annId, claude: { id, name: "Team Claude" }, codex: null } });
+    expect((await call(admin, "PUT", `/api/users/${annId}/ai-account`, { codex: id })).status).toBe(400);
+    expect((await call(admin, "PUT", `/api/users/${annId}/ai-account`, {})).status).toBe(400);
+    const list = await call(admin, "GET", "/api/admin/ai-accounts");
+    expect(list.body[0].assigned).toEqual([{ userId: annId, agent: "claude", userName: "Ann" }]);
+    expect((await call(admin, "GET", "/api/admin/credentials")).body.filter((c: { owner: string }) => c.owner === AI_ACCOUNTS_OWNER)).toEqual([]);
+
+    expect((await call(admin, "DELETE", `/api/admin/ai-accounts/${id}`)).status).toBe(409);
+    for (const [method, path] of [["GET", "/api/admin/ai-accounts"], ["POST", "/api/admin/ai-accounts"], ["DELETE", `/api/admin/ai-accounts/${id}`], ["PUT", `/api/users/${annId}/ai-account`]]) {
+      expect(await call(ann, method!, path!, method === "GET" || method === "DELETE" ? undefined : {})).toEqual({ status: 403, body: { error: "not allowed for your role" } });
+    }
+    await call(admin, "PUT", `/api/users/${annId}/ai-account`, { claude: null });
+    expect(await call(admin, "DELETE", `/api/admin/ai-accounts/${id}`)).toEqual({ status: 200, body: { ok: true } });
+    expect((await call(admin, "GET", "/api/admin/ai-accounts")).body).toEqual([]);
+  });
+
+  it("removes the assignment of a deleted person", async () => {
+    const id = (await call(admin, "POST", "/api/admin/ai-accounts", { name: "Codex", kind: "openai-api-key", secret })).body.id as string;
+    await call(admin, "PUT", `/api/users/${annId}/ai-account`, { codex: id });
+    expect((await call(admin, "DELETE", `/api/users/${annId}`)).status).toBe(200);
+    expect((await call(admin, "GET", "/api/admin/ai-accounts")).body[0].assigned).toEqual([]);
+  });
+
+  it("says that a change was made when it is not in the audit log", async () => {
+    failWrite.on = true;
+    try {
+      const r = await call(admin, "POST", "/api/admin/ai-accounts", { name: "Unlogged", kind: "anthropic-api-key", secret });
+      expect(r).toEqual({ status: 500, body: { error: "the AI account change was made but is not in the audit log" } });
+    } finally {
+      failWrite.on = false;
+    }
+  });
+
+  it("is never granted to a service account", () => {
+    for (const path of ["admin/ai-accounts", "admin/ai-accounts/:id", "users/:id/ai-account"]) expect(neverGranted(path), path).toBe(true);
+  });
+
+  it("never shows the secret", () => {
+    for (const text of [...answers, ...logs, readFileSync(auditPath(), "utf8")]) expect(text).not.toContain(secret);
+  });
+});
