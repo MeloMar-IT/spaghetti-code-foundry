@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -66,10 +66,10 @@ afterEach(() => {
 });
 
 /** The shipped loop steps, with stand-ins for verify, sonar_scan and contracts. */
-const loop = (): Flow => {
+const loop = (severity = "Blocker", key = "B1"): Flow => {
   const shipped = loadFlow("release-daily", root).flow;
   const shell = (id: string, run: string) => ({ id, type: "shell", run });
-  const findings = JSON.stringify({ version: 1, findings: [{ key: "B1", severity: "Blocker", rule: "ts:S1", path: "a.ts", line: 1, message: "bad" }] });
+  const findings = JSON.stringify({ version: 1, findings: [{ key, severity, rule: "ts:S1", path: "a.ts", line: 1, message: "bad" }] });
   return parseFlow(
     JSON.stringify({
       name: "release-daily",
@@ -90,14 +90,87 @@ const options = (claudeBin = resolve("tests/fixtures/fake-claude.mjs")) => ({
   codexBin: resolve("tests/fixtures/fake-codex.mjs"),
   config: ConfigSchema.parse({ protected_branches: [], sonar: { url: fake.base, scanner: "local" } }),
 });
-const start = (claudeBin?: string) =>
-  runFlow(loop(), { ...options(claudeBin), task: "t", repo: join(tmp, "repo"), vars: { github_repo: "acme/app", sonar_fix: "yes", test_cmd: "true" } });
+const start = (claudeBin?: string, flow: Flow = loop()) =>
+  runFlow(flow, { ...options(claudeBin), task: "t", repo: join(tmp, "repo"), vars: { github_repo: "acme/app", sonar_fix: "yes", test_cmd: "true" } });
+
+/** A finding that the new scan still lists. */
+const stillListed = (impact: string, key: string) => {
+  fake.findings[impact] = { issues: [{ key, rule: "ts:S1", component: "p:a.ts", line: 1, message: "bad", impacts: [{ severity: impact }] }] };
+  fake.findings.ALL = { total: 1, issues: [] };
+};
+const idsOf = (s: { history: { id: string }[] }, id: string) => s.history.filter((h) => h.id === id);
+const fixBranchOf = (workdir: string) => git(workdir, "branch", "--format=%(refname:short)").split("\n").find((b) => b.startsWith("sonar-fix/")) ?? "";
+const claimed = (reason: string) => vi.stubEnv("FAKE_SONAR_FIX_SAY", `Done.\\nSONAR IS WRONG: 1 | ${reason}`);
+
+// Claude says that SonarQube is wrong about a finding; Codex is asked; the fake server keeps listing the finding.
+describe("a claim that SonarQube is wrong", () => {
+  beforeEach(() => {
+    vi.stubEnv("FAKE_SONAR_FIX", "");
+  });
+
+  it("leaves a Medium finding when Claude and Codex agree: one question, the entry on the fix branch, nothing sent to the server", async () => {
+    stillListed("MEDIUM", "M1");
+    claimed("false positive");
+    vi.stubEnv("FAKE_CODEX_OPINION", "REASON: the check is made elsewhere.\\nOPINION: AGREE");
+    const s = await start(undefined, loop("Medium", "M1"));
+    expect(s.status).toBe("succeeded");
+    expect(s.history.map((h) => h.id)).toEqual(["verify", "sonar_scan", "sonar_fix_start", "sonar_fix_batch", "sonar_fix_code", "sonar_fix_claims", "sonar_fix_opinion", "sonar_fix_claims", "sonar_fix_guard", "sonar_fix_tests", "sonar_fix_rescan", "sonar_fix_review", "sonar_fix_verdict", "sonar_fix_batch", "sonar_fix_end", "contracts"]);
+    expect(idsOf(s, "sonar_fix_opinion")[0]?.output).toContain("OPINION: AGREE");
+    const entry = git(s.workdir!, "show", `${fixBranchOf(s.workdir!)}:docs/SONAR_EXCEPTIONS.md`);
+    expect(entry).toContain("- Key: `M1`");
+    expect(entry).toContain("- Claude: false positive");
+    expect(entry).toContain("- Codex: the check is made elsewhere.");
+    expect(idsOf(s, "sonar_fix_end")[0]?.output).toContain("1 left as SonarQube is wrong");
+    const report = JSON.parse(readFileSync(join(s.runDir, "sonar-fix.json"), "utf8")) as { excepted: { key: string }[]; counts: { excepted: Record<string, number> } };
+    expect(report.excepted.map((x) => x.key)).toEqual(["M1"]);
+    expect(report.counts.excepted.Medium).toBe(1);
+    expect(fake.requests.filter((r) => r.method !== "GET")).toEqual([]);
+    expect(git(s.workdir!, "symbolic-ref", "--short", "HEAD")).toBe("develop");
+  });
+
+  it("fixes the finding in a later round when Codex does not agree, and does not ask again", async () => {
+    stillListed("MEDIUM", "M1");
+    claimed("false positive");
+    vi.stubEnv("FAKE_CODEX_OPINION", "REASON: it is a real problem.\\nOPINION: DISAGREE");
+    const s = await start(undefined, loop("Medium", "M1"));
+    expect(s.status).toBe("succeeded");
+    expect(idsOf(s, "sonar_fix_opinion")).toHaveLength(1);
+    expect(idsOf(s, "sonar_fix_batch")[1]?.output).toContain("fix them: 1");
+    expect(git(s.workdir!, "ls-tree", "-r", "--name-only", fixBranchOf(s.workdir!))).not.toContain("SONAR_EXCEPTIONS");
+    const report = JSON.parse(readFileSync(join(s.runDir, "sonar-fix.json"), "utf8")) as { open: { key: string }[]; excepted: unknown[] };
+    expect([report.open.map((x) => x.key), report.excepted]).toEqual([["M1"], []]);
+    expect(idsOf(s, "sonar_fix_end")[0]?.output).not.toContain("left as SonarQube is wrong");
+  });
+
+  it("counts an answer of Codex that cannot be read as no agreement", async () => {
+    stillListed("MEDIUM", "M1");
+    claimed("false positive");
+    vi.stubEnv("FAKE_CODEX_OPINION", "GARBAGE");
+    const s = await start(undefined, loop("Medium", "M1"));
+    expect(s.status).toBe("succeeded");
+    expect(idsOf(s, "sonar_fix_opinion")).toHaveLength(1);
+    expect(git(s.workdir!, "ls-tree", "-r", "--name-only", fixBranchOf(s.workdir!))).not.toContain("SONAR_EXCEPTIONS");
+    expect(idsOf(s, "sonar_fix_end")[0]?.output).toContain("1 open");
+  });
+
+  it("refuses a claim for a High finding without asking Codex", async () => {
+    stillListed("HIGH", "H1");
+    claimed("false positive");
+    vi.stubEnv("FAKE_CODEX_OPINION", "REASON: fine.\\nOPINION: AGREE");
+    const s = await start(undefined, loop("High", "H1"));
+    expect(s.status).toBe("succeeded");
+    expect(idsOf(s, "sonar_fix_opinion")).toHaveLength(0);
+    expect(git(s.workdir!, "ls-tree", "-r", "--name-only", fixBranchOf(s.workdir!))).not.toContain("SONAR_EXCEPTIONS");
+    expect(idsOf(s, "sonar_fix_end")[0]?.output).toContain("1 open");
+    expect(idsOf(s, "sonar_fix_end")[0]?.output).not.toContain("left as SonarQube is wrong");
+  });
+});
 
 describe("the fix loop through the engine", () => {
   it("fixes a finding on the fix branch, checked by Codex, and goes on to contracts on develop", async () => {
     const s = await start();
     expect(s.status).toBe("succeeded");
-    expect(s.history.map((h) => h.id)).toEqual(["verify", "sonar_scan", "sonar_fix_start", "sonar_fix_batch", "sonar_fix_code", "sonar_fix_guard", "sonar_fix_tests", "sonar_fix_rescan", "sonar_fix_review", "sonar_fix_verdict", "sonar_fix_batch", "sonar_fix_end", "contracts"]);
+    expect(s.history.map((h) => h.id)).toEqual(["verify", "sonar_scan", "sonar_fix_start", "sonar_fix_batch", "sonar_fix_code", "sonar_fix_claims", "sonar_fix_guard", "sonar_fix_tests", "sonar_fix_rescan", "sonar_fix_review", "sonar_fix_verdict", "sonar_fix_batch", "sonar_fix_end", "contracts"]);
     const out = (id: string) => s.history.find((h) => h.id === id)?.output ?? "";
     expect(out("sonar_fix_end")).toContain("1 fixed, 0 dropped, 0 open");
     expect(out("contracts")).toContain("on develop");

@@ -173,7 +173,10 @@ describe("sonar-fix.json", () => {
       fixed: { Blocker: 1, High: 0, Medium: 0, Low: 0 },
       dropped: { Blocker: 0, High: 0, Medium: 1, Low: 1 },
       open: { Blocker: 0, High: 1, Medium: 0, Low: 0 },
+      excepted: { Blocker: 0, High: 0, Medium: 0, Low: 0 },
     });
+    expect(report.open.map((x) => x.key)).toEqual(["H"]);
+    expect(report.excepted).toEqual([]);
     expect(report.fixed.map((x) => x.key)).toEqual(["B"]);
     expect(report.dropped.map((x) => x.why)).toEqual(["the tests failed", "the tests failed"]);
   });

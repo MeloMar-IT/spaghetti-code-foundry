@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 // Refuses a SonarQube fix that hides a finding or weakens the tests (src/sonar-guard.ts; build first). No model.
-// Usage, in the checkout of the fix: sonar-fix-guard <base commit>
+// Usage, in the checkout of the fix: sonar-fix-guard <base commit> [agreed file]
+// The agreed file (sonar-fix/agreed.json) lists the Medium findings that Claude and Codex agreed on (#1405): only their entries may change
+// docs/SONAR_EXCEPTIONS.md. A file that cannot be read counts as none agreed.
 // Exit 0: ok. Exit 1: refused, one "- <reason>: <file>[:<line>]" per problem. Exit 2: it could not check.
 // Committed, uncommitted and untracked changes count. The checkout's index and files are not changed.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -15,8 +17,17 @@ const git = (args, env = {}) =>
 
 let scratch;
 try {
-  if (process.argv.length !== 3 || !/^[A-Za-z0-9][\w./~^@{}-]{0,199}$/.test(base)) throw new Error("usage: sonar-fix-guard <base commit>");
+  if (process.argv.length < 3 || process.argv.length > 4 || !/^[A-Za-z0-9][\w./~^@{}-]{0,199}$/.test(base)) throw new Error("usage: sonar-fix-guard <base commit> [agreed file]");
   const { parseDiff, checkSonarFix, guardReport } = await import(new URL("../dist/sonar-guard.js", import.meta.url).href);
+  const { parseAgreed } = await import(new URL("../dist/sonar-exceptions.js", import.meta.url).href);
+  // unreadable: none agreed
+  const agreedFrom = (file) => {
+    try {
+      return file === undefined ? [] : parseAgreed(readFileSync(file, "utf8"));
+    } catch {
+      return [];
+    }
+  };
   cwd = git(["rev-parse", "--show-toplevel"]).replace(/\n$/, "");
   const sha = git(["rev-parse", "--verify", "--quiet", `${base}^{commit}`]).trim();
   // A temporary index takes the working files, so that new files are in the diff.
@@ -30,7 +41,7 @@ try {
   const diff = git(["-c", "core.quotePath=false", "diff", "--cached", "--text", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative",
     "--src-prefix=a/", "--dst-prefix=b/", "-M", "-U1000000", sha, "--"], env);
   const files = parseDiff(diff);
-  const problems = checkSonarFix(files);
+  const problems = checkSonarFix(files, agreedFrom(process.argv[3]));
   console.log(guardReport(problems, files.length));
   process.exitCode = problems.length ? 1 : 0;
 } catch (e) {
