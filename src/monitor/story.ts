@@ -245,6 +245,22 @@ const TEMPLATES: Record<string, Template> = {
       "When the Foundry counted a process that the tests did not start, `tools/test-slot` or the detector is fixed and a test covers it.",
     ],
   },
+  "step-latency-p95": {
+    title: "A step's working-time p95 is above the monitor's limit",
+    happened: "The slowest usual visits of a step took longer than the monitor's limit (p95 of working time, not counting waits for a test slot or overload pauses).",
+    effect: "Stories that pass this step take longer, and the step may reach its own time limit.",
+    expected: "The p95 of the step's working time stays below the monitor's limit.",
+    reproduce: [
+      "Open the Problems page and read the step, the flow and the p95.",
+      "Open the newest runs of that flow and read the log of the step for its own time and its waits.",
+      "Run the step again and compare its working time with the p95.",
+    ],
+    where: [
+      "the step in the definition of its flow (for a built-in flow: `scripts/build-flows.mjs`) and the tool it runs",
+      "`src/monitor/slo-detectors.ts` (the `step-latency-p95` detector)",
+      "`src/monitor/slo-input.ts` (how the time of a visit is measured)",
+    ],
+  },
   "slow-test-file": {
     title: "A test file takes more than 10% of the test suite's time",
     happened: "One test file took more than 10% of the total time of the test suite on each of the last 3 days.",
@@ -344,7 +360,7 @@ const countText = (counts: unknown): string[] => {
   if (!counts || typeof counts !== "object") return [];
   const out: string[] = [];
   for (const [k, v] of Object.entries(counts).slice(0, 12)) {
-    if (/^[a-z][a-z_]{0,39}$/.test(k) && typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1e9) out.push(`${k.replace(/_/g, " ")}: ${v}`);
+    if (k.length <= 40 && /^[a-z][a-z_]*(?:\d{1,3}[a-z_]*)?$/.test(k) && typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1e9) out.push(`${k.replace(/_/g, " ")}: ${v}`);
   }
   return out;
 };

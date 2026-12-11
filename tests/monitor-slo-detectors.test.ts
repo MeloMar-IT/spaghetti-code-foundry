@@ -376,6 +376,37 @@ describe("files", () => {
       expect(find("evidence-finalization", { evidence: out.evidence })[0]!.evidence.counts).toMatchObject({ runs: 3, no_manifest: 3 });
     });
 
+    const measure = async (over: object) => {
+      const r = makeRun({ history: [rec(over)] as never }, []);
+      return (await new SloInputCache().build([r], stamps([r]), NOW, config)).measures[0]!.visits[0]!;
+    };
+
+    it("measures a visit without its slot wait and pauses, and keeps its real end", async () => {
+      const v = await measure({ startedAt: iso(at(130 * MIN)), durationMs: 120 * MIN, slotWaitMs: 50 * MIN, pausedMs: 10 * MIN });
+      expect(v.durationMs).toBe(60 * MIN);
+      expect(v.at).toBe(at(10 * MIN));
+    });
+
+    it("ignores unusable waits and never goes below 0", async () => {
+      expect((await measure({ durationMs: 5 * MIN, slotWaitMs: -5 })).durationMs).toBe(5 * MIN);
+      expect((await measure({ durationMs: 5 * MIN, slotWaitMs: "x" })).durationMs).toBe(5 * MIN);
+      expect((await measure({ durationMs: 5 * MIN, slotWaitMs: 9 * MIN })).durationMs).toBe(0);
+      expect((await measure({ durationMs: 5 * MIN })).durationMs).toBe(5 * MIN);
+    });
+
+    it("does not report run_tests visits that are long only because they waited (#1440)", async () => {
+      const build = async (waits: object) => {
+        const history = [1, 2, 3, 4, 5].map((n) => rec({ id: "run_tests", visit: n, startedAt: iso(at(150 * MIN)), durationMs: 120 * MIN, ...waits }));
+        const r = makeRun({ history: history as never }, []);
+        return (await new SloInputCache().build([r], stamps([r]), NOW, config)).measures;
+      };
+      expect(find("step-latency-p95", { measures: await build({ slotWaitMs: 70 * MIN }) })).toEqual([]);
+      expect(find("step-latency-p95", { measures: await build({ pausedMs: 70 * MIN }) })).toEqual([]);
+      const f = find("step-latency-p95", { measures: await build({}) });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence.counts).toEqual({ visits: 5, p95_minutes: 120, slowest_minutes: 120 });
+    });
+
     it("takes only a failed run with a reason that starts with the word as interrupted", () => {
       expect(interruptedBeforeEnd({ status: "failed", reason: 123 as never })).toBe(false);
       expect(interruptedBeforeEnd({ status: "failed", reason: "interruptedX" })).toBe(false);

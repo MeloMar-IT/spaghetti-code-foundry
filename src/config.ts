@@ -215,7 +215,7 @@ const MonitorSchema = z
     policy_service_failure: z.object({ decisions: z.number().int().min(1).max(1000).default(1), within_hours: z.number().int().min(1).max(720).default(1) }).strict().prefault({}),
     /** `runs` runs ended over 2 minutes ago without evidence.json (or with an incomplete stream), within `within_hours`. */
     evidence_finalization: z.object({ runs: z.number().int().min(1).max(1000).default(1), within_hours: z.number().int().min(1).max(720).default(24) }).strict().prefault({}),
-    /** The p95 of a step's durations is above `minutes`, from at least `min_visits` visits within `within_hours`. */
+    /** The p95 of a step's working time (without waits for a test slot and overload pauses) is above `minutes`, from at least `min_visits` visits within `within_hours`. */
     step_latency_p95: z.object({ minutes: z.number().min(1).max(10080).default(60), min_visits: z.number().int().min(1).max(1000).default(5), within_hours: z.number().int().min(1).max(720).default(24) }).strict().prefault({}),
     /** The same tool was refused `times` times in one repository within `within_hours`, in at least 2 runs (1 run when `times` is 1). */
     repeated_tool_denial: z.object({ times: z.number().int().min(1).max(1000).default(3), within_hours: z.number().int().min(1).max(720).default(24) }).strict().prefault({}),
