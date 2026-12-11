@@ -662,6 +662,23 @@ Off macOS, stored credentials and tokens are kept in `secrets.json` in the data 
 
 **Check.** `scf credential check` reads the master key, decrypts every item and every stored credential, and writes nothing. `scf credential rotate-key` is the way to change the key. See the USER_GUIDE for the commands and the messages.
 
+## Container published port (#1370)
+
+In a container, the server listens on all addresses inside it, so a port the host publishes can reach it. The server cannot see how the host bound that port: a request through a port mapping comes from the container network's gateway, not from loopback. Without a choice, such requests are refused as plain HTTP from another computer (`HTTPS required`). `SCF_TRUST_GATEWAY` (`1` for the default gateway, or an IPv4 address) makes that one peer count as this computer: no HTTPS, local access, and its sign-in throttle is keyed by the forwarded address. Outside a container nothing changes. The rule is in `src/server/gateway.ts` and `src/server/net.ts` (`access()`, `isTrustedPeer()`).
+
+**Protected against.**
+- **Other computers, by default.** Without `SCF_TRUST_GATEWAY` nothing changes for a request through a published port: it needs HTTPS or `allow_insecure_http`, as before.
+- **Other containers on the same network.** They reach the Foundry from their own address, not from the gateway, so they are not trusted by the `1` rule.
+- **A wrong setting.** An unreadable route table, an invalid value, or the variable outside `SCF_CONTAINER=1` trusts nothing, and the start log says why.
+- **A forwarded header from the wrong peer.** `X-Forwarded-For` and `X-Forwarded-Proto` count only from the trusted peer, as before.
+
+**Not protected against.**
+- **Anyone who reaches the published port.** With the trust set, every connection that arrives through the gateway is treated as this computer. If the port is published on `0.0.0.0`, a LAN address or without a bind address, other computers on the network arrive from the gateway too and are treated the same way: no HTTPS, and passwords and session cookies cross the network unencrypted. The Compose default binds the port to `127.0.0.1` on the host; the USER_GUIDE warns against any other address.
+- **Host processes.** Any process on the host that connects to the published port is treated as this computer (its traffic also comes from the gateway). This is the same trust as loopback on the host, not a separate protection.
+- **Wrong gateway.** `SCF_TRUST_GATEWAY=1` reads the default gateway at start. On Docker Desktop the traffic may come from another address; then the trust does not match, and requests are refused as `HTTPS required` (this fails safe). Set the address explicitly in that case. An explicit address trusts exactly that address, so check it before you set it.
+- **Unchecked network.** The Foundry cannot check how the host bound the port or which network the container joined. The operator confirms it; the tests cannot run Docker, so the networking was checked by reading the code, not on a real host.
+- **Local setup page.** The first admin can be made in the browser with the trust set. Anyone who reaches the setup page first, through a path the trust covers, sets the admin's password; before the admin exists, bind the port only to this computer and create the admin at once.
+
 ## Open findings
 
 Issues are filed without the label `Factory_go`. In this build `gh` was not available, so the

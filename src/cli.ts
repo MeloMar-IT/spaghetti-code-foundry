@@ -25,6 +25,7 @@ import { otherRestartIdle, restartIdle, safeRestartFor, uncuttableRuns, watcherR
 import { createRestartHandover, pinLazyModules } from "./restart-handover.js";
 import { stopForContainer, stopGrace, stopsInContainer } from "./container.js";
 import { inContainer } from "./platform/setup.js";
+import { containerGatewayTrust, trustLine } from "./server/gateway.js";
 import { DrainLimit, waitingRestart } from "./drain-limit.js";
 import { SpikeLog } from "./memory-spikes.js";
 import { memoryRestartGapMs, MemoryWatch, restartOnGrowth } from "./memory-watch.js";
@@ -717,6 +718,8 @@ async function main(argv: string[]): Promise<number> {
         log(`container: SCF_CONTAINER=1 — self-update is off; SIGTERM stops the runs cleanly (grace ${grace.ms / 1000} s)`);
         if (grace.problem) log(`container: ${grace.problem}`);
       }
+      const trust = trustLine(container, containerGatewayTrust());
+      if (trust) log(trust);
       const updater = new SelfUpdater({
         ...updaterEnvOptions(suEnv, () => ctx.config().self_update.repo),
         ...(container ? { offBecause: "container" as const } : {}),

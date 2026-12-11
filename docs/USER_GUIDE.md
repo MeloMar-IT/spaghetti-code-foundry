@@ -6189,6 +6189,27 @@ The Foundry can run in a container. The image sets `SCF_CONTAINER=1`; on macOS a
 - **Stop.** On SIGTERM in a container, no new run starts. A run in a step that must not be cut (a push, a merge, a release pull request or a publish step) gets the grace time, `SCF_STOP_GRACE_SECONDS` (default `20`, from 0 to 3600). After that, the other active runs are interrupted and saved, and the server exits. The runs resume when the server starts again. Ctrl-C stops the server as before.
 - **Give Docker time.** Docker's default stop timeout is 10 seconds, shorter than the grace time. Set the timeout above the grace time, for example `docker stop -t 40` with the default grace time.
 - **No self-update.** In a container, self-update never runs, even when `self_update.enabled` is set. The health line and the Version block say so: "Updates come from the image: change the image tag." To update, start the image with a new tag.
+- **Listening inside the container.** In a container the server listens on all addresses inside it, whatever `server.listen` says (the default `127.0.0.1` included), so a published port works. Outside container mode `listen` works as before. Who may reach the server is decided by the port mapping on the host, not by `listen`.
+- **Requests through a published port.** Inside the container, a request that comes through a port mapping arrives from the network's gateway, not from `127.0.0.1`, so the server cannot see how the host bound the port. Without a choice on your part, such requests are refused with `HTTPS required`, also after the admin exists. You choose with the variable `SCF_TRUST_GATEWAY`, set on the container (it is ignored unless `SCF_CONTAINER=1`):
+  - `SCF_TRUST_GATEWAY=1` trusts the default gateway, read from `/proc/net/route` when the server starts. Requests from it count as from this computer: no HTTPS needed, and the first admin can be made in the browser.
+  - `SCF_TRUST_GATEWAY=<IPv4 address>` trusts that address instead. Use it when the traffic comes from another address, for example on Docker Desktop, where the gateway may not be the source.
+  - Any other value is ignored, and the start log says why.
+  - The start log names the trusted address, or says that the published port is not trusted.
+- **Only this computer.** The port must be bound to `127.0.0.1` on the host. **Warning:** with the trust set, anyone who can reach the published port is treated as this computer, so binding it to another address (`0.0.0.0`, a LAN address, or a bare `4777:4777`) exposes the Foundry to other computers without HTTPS, and passwords and session cookies cross the network unencrypted. Only do it on a network you trust. To serve other computers, put an HTTPS proxy on the host in front (see "Access from other computers"). The proxy reaches the Foundry through the published port, so its requests come from the gateway too and need `SCF_TRUST_GATEWAY`. This setup has not been tried on a real Docker host yet.
+- **First admin.** With `SCF_TRUST_GATEWAY` set, create the admin on the setup page in the browser. Without it, run `docker compose exec <service> scf user create --admin` (replace `<service>` with the Compose service name). Without the variable the browser cannot use the published port at all: every request answers `HTTPS required`, unless `allow_insecure_http` is on.
+- **Compose example.** The default binds the port to this computer only:
+
+  ```yaml
+  services:
+    scf:
+      image: <your Foundry image>   # the image sets SCF_CONTAINER=1
+      ports:
+        - "127.0.0.1:4777:4777"     # this computer only; see the warning above
+      environment:
+        - SCF_TRUST_GATEWAY=1       # browser access from this computer, without HTTPS
+  ```
+
+  Then open `http://localhost:4777`. Remove the `SCF_TRUST_GATEWAY` line to refuse the browser until you set up an HTTPS proxy that the trust rule covers; the admin is then made with `docker compose exec`.
 
 ---
 
@@ -10672,7 +10693,7 @@ built-in ones.
 
 **`forbidden host`, `HTTPS required` or `forbidden origin` from another computer.**
 `forbidden host`: add the name you typed to the allowed host names. `HTTPS required`: use the HTTPS
-proxy and check that it sends `X-Forwarded-Proto`. `forbidden origin` behind a proxy: the proxy
+proxy and check that it sends `X-Forwarded-Proto`. In a container, a published port answers `HTTPS required` unless `SCF_TRUST_GATEWAY` is set (see "Running in a container"). `forbidden origin` behind a proxy: the proxy
 changes `Host` (or drops its port), or does not send `X-Forwarded-Proto: https`. If the server exits
 with "cannot listen on …", create the admin first with `scf user create --admin`.
 
