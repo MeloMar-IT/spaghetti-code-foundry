@@ -191,6 +191,16 @@ if (refusedLine) {
   emit({ type: "item.completed", item: { id: `item_${n++}`, type: "command_execution", command: "story pr-open", aggregated_output: `story: autonomy guarded-write does not allow ${what}; next step: promote the repository or flow\n`, exit_code: 1, status: "completed" } });
 }
 if (prompt.includes("VERDICT: APPROVE")) answer = process.env.FAKE_CODEX_VERDICT ?? "Fine.\nVERDICT: APPROVE";
+// FAKE_CODEX_OPINION: the answer to the second opinion of the SonarQube fix loop (a prompt with "SonarQube second opinion:"; a backslash and n is a
+// new line). FAIL: the turn fails. GARBAGE: an answer without an OPINION line. Without it the answer echoes the prompt.
+if (prompt.includes("SonarQube second opinion:") && process.env.FAKE_CODEX_OPINION) {
+  const say = process.env.FAKE_CODEX_OPINION;
+  if (say === "FAIL") {
+    emit({ type: "turn.failed", error: { message: "the fake Codex failed on purpose" } });
+    process.exit(1);
+  }
+  answer = say === "GARBAGE" ? "I think it looks fine." : say.replaceAll("\\n", "\n");
+}
 // Separate answers for checking a plan and for reviewing code, when a test needs them to differ.
 if (prompt.includes("Review this implementation plan") && process.env.FAKE_CODEX_PLAN_VERDICT) answer = process.env.FAKE_CODEX_PLAN_VERDICT;
 if (prompt.includes("Code review, round") && process.env.FAKE_CODEX_CODE_VERDICT) answer = process.env.FAKE_CODEX_CODE_VERDICT;

@@ -211,10 +211,13 @@ if ((prompt.includes("CLAUDE_HANG") || prompt.includes("CLAUDE_HANG_SILENT")) &&
   await new Promise(() => {});
 }
 // FAKE_SONAR_FIX="<file> <text>": the fix turn of release-daily (a prompt that starts "SonarQube fix:") writes that file.
+// FAKE_SONAR_FIX_SAY: the answer of that turn (a backslash and n in the value is a new line), for the lines "SONAR IS WRONG: <n> | <reason>".
+let sonarSay;
 if (process.env.FAKE_SONAR_FIX && prompt.startsWith("SonarQube fix:")) {
   const [file, ...text] = process.env.FAKE_SONAR_FIX.split(" ");
   writeFileSync(file, `${text.join(" ")}\n`);
 }
+if (process.env.FAKE_SONAR_FIX_SAY && prompt.startsWith("SonarQube fix:")) sonarSay = process.env.FAKE_SONAR_FIX_SAY.replaceAll("\\n", "\n");
 // FAKE_HANG_IMPLEMENT: the coding turn ("Implement GitHub issue below") leaves half-done.txt in the folder and hangs until it is killed (a time-out).
 if (process.env.FAKE_HANG_IMPLEMENT && prompt.includes("Implement GitHub issue below")) {
   writeFileSync("half-done.txt", "unfinished\n");
@@ -519,7 +522,7 @@ emit({
   type: "result",
   subtype: isError ? "error_during_execution" : "success",
   is_error: isError,
-  result: canned ?? `${result}\nPROMPT<<${prompt}>>`,
+  result: canned ?? sonarSay ?? `${result}\nPROMPT<<${prompt}>>`,
   session_id: args.includes("--resume") ? resumed : `sess-${Math.random().toString(36).slice(2, 8)}`,
   total_cost_usd: cost,
   num_turns: 1,
