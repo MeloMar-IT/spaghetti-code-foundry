@@ -1,28 +1,33 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema } from "../src/config.js";
 import { resumeRun, runFlow } from "../src/engine/runner.js";
-import { liveLogFile } from "../src/engine/state.js";
-import { noRetryLeftLine, pause, shellRetryAction, shellRetryLine, transientWaits } from "../src/engine/transient-retry.js";
+import { liveLogFile, runFile } from "../src/engine/state.js";
+import { noRetryLeftLine, pause, shellFailureRetries, shellRetryAction, shellRetryLine, transientWaits } from "../src/engine/transient-retry.js";
 import { parseFlow } from "../src/flow/load.js";
 
 let saved: string | undefined;
+let savedFailures: string | undefined;
 beforeEach(() => {
   saved = process.env.FACTORY_TRANSIENT_RETRY_MS;
+  savedFailures = process.env.FACTORY_SHELL_FAILURE_RETRIES;
   process.env.FACTORY_TRANSIENT_RETRY_MS = "10,10";
+  process.env.FACTORY_SHELL_FAILURE_RETRIES = "2";
 });
 afterEach(() => {
   if (saved === undefined) delete process.env.FACTORY_TRANSIENT_RETRY_MS;
   else process.env.FACTORY_TRANSIENT_RETRY_MS = saved;
+  if (savedFailures === undefined) delete process.env.FACTORY_SHELL_FAILURE_RETRIES;
+  else process.env.FACTORY_SHELL_FAILURE_RETRIES = savedFailures;
 });
 
 const ask = { stepType: "shell" as const, ownFailurePath: false, error: "exit code 1", output: "503 Service Unavailable", accessFailed: false, tries: 0 };
 
 describe("shellRetryAction", () => {
   it("retries a transient failure twice, then stops", () => {
-    expect(shellRetryAction(ask)).toEqual({ attempt: 1, of: 2, waitMs: 10 });
+    expect(shellRetryAction(ask)).toEqual({ attempt: 1, of: 2, waitMs: 10, cause: "outage" });
     expect(shellRetryAction({ ...ask, tries: 1 })).toMatchObject({ attempt: 2, of: 2 });
     expect(shellRetryAction({ ...ask, tries: 2 })).toBeUndefined();
   });
@@ -34,6 +39,50 @@ describe("shellRetryAction", () => {
       { output: "HTTP 401: bad credentials" }, { ranAndFailed: false },
     ];
     for (const c of cases) expect(shellRetryAction({ ...ask, ...c }), JSON.stringify(c)).toBeUndefined();
+  });
+
+  const plain = { ...ask, output: "AssertionError: expected 1 to be 2" };
+  it("retries a plain failure up to failureRetries times", () => {
+    expect(shellRetryAction({ ...plain, failureRetries: 2 })).toMatchObject({ attempt: 1, of: 2, cause: "failure" });
+    expect(shellRetryAction({ ...plain, failureRetries: 2, tries: 1 })).toMatchObject({ attempt: 2 });
+    expect(shellRetryAction({ ...plain, failureRetries: 2, tries: 2 })).toBeUndefined();
+    expect(shellRetryAction(plain)).toBeUndefined();
+  });
+  it("keeps exactly 2 retries for an outage", () => {
+    expect(shellRetryAction({ ...ask, failureRetries: 4 })).toMatchObject({ of: 2, cause: "outage" });
+    expect(shellRetryAction({ ...ask, failureRetries: 4, tries: 2 })).toBeUndefined();
+  });
+  it("shares the count between failures and outages", () => {
+    expect(shellRetryAction({ ...ask, failureRetries: 2, tries: 1 })).toMatchObject({ attempt: 2, of: 2, cause: "outage" });
+    expect(shellRetryAction({ ...ask, failureRetries: 2, tries: 2 })).toBeUndefined();
+    expect(shellRetryAction({ ...ask, failureRetries: 4, tries: 2 })).toBeUndefined();
+    expect(shellRetryAction({ ...plain, failureRetries: 4, tries: 3 })).toMatchObject({ attempt: 4, of: 4 });
+    expect(shellRetryAction({ ...plain, failureRetries: 4, tries: 4 })).toBeUndefined();
+    expect(shellRetryAction({ ...plain, failureRetries: 0, tries: 1 })).toBeUndefined();
+    expect(shellRetryAction({ ...plain, failureRetries: 2, tries: 1 })).toMatchObject({ attempt: 2 });
+  });
+  it("keeps every exclusion for a plain failure too", () => {
+    const cases: Record<string, unknown>[] = [
+      { stepType: "claude" }, { stepType: "flow" }, { stepType: "parallel" }, { ownFailurePath: true },
+      { error: "timed out" }, { error: "cancelled" }, { accessFailed: true }, { envFailed: true },
+      { output: "HTTP 401: bad credentials" }, { ranAndFailed: false },
+    ];
+    for (const base of [ask, plain]) {
+      for (const c of cases) expect(shellRetryAction({ ...base, ...c, failureRetries: 2 }), JSON.stringify(c)).toBeUndefined();
+    }
+  });
+});
+
+describe("shellFailureRetries", () => {
+  it("reads 0 to 5 and falls back to 2", () => {
+    const read = (v: string | undefined): number => {
+      if (v === undefined) delete process.env.FACTORY_SHELL_FAILURE_RETRIES;
+      else process.env.FACTORY_SHELL_FAILURE_RETRIES = v;
+      return shellFailureRetries();
+    };
+    expect(read("0")).toBe(0);
+    expect(read("5")).toBe(5);
+    for (const bad of [undefined, "", "x", "-1", "9", " 0 ", " 5 "]) expect(read(bad), String(bad)).toBe(2);
   });
 });
 
@@ -94,7 +143,7 @@ describe("pause", () => {
 
 describe("log lines", () => {
   it("names the outage and cuts a long text", () => {
-    const a = { attempt: 1, of: 2, waitMs: 60000 };
+    const a = { attempt: 1, of: 2, waitMs: 60000, cause: "outage" as const };
     expect(shellRetryLine("x", "exit code 1", "503 Service Unavailable", a)).toBe("    ↻ x: 503 Service Unavailable — trying again in 60s (retry 1 of 2)");
     expect(shellRetryLine("x", `503 ${"y".repeat(200)}`, "", a).length).toBeLessThan(200);
     expect(noRetryLeftLine("x", 2)).toBe("    ! x: still failing after 3 tries — no retry left");
@@ -140,6 +189,73 @@ steps:
     expect(log).toContain("retry 1 of 2");
     expect(log).toContain("retry 2 of 2");
     expect(log).toContain("no retry left");
+  });
+
+  const plainFlaky = flaky.replace('echo "503 Service Unavailable"', 'echo boom');
+  const plainAlways = "echo boom; exit 1";
+
+  it("retries a plain failure once and then succeeds", async () => {
+    const s = await go(`cd ${JSON.stringify(repo)}; ${plainFlaky}`);
+    expect(s.status).toBe("succeeded");
+    expect(recordsOf(s).map((r) => r.ok)).toEqual([false, true]);
+    const log = readFileSync(liveLogFile(s.runDir), "utf8");
+    expect(log).toContain("↻ x:");
+    expect(log).toContain("retry 1 of 2");
+  });
+
+  it("fails after 3 tries of a permanent plain failure", async () => {
+    const s = await go(plainAlways);
+    expect(s.status).toBe("failed");
+    expect(recordsOf(s)).toHaveLength(3);
+    const log = readFileSync(liveLogFile(s.runDir), "utf8");
+    expect(log).toContain("retry 2 of 2");
+    expect(log).toContain("no retry left");
+  });
+
+  it("runs a step with on_failure: fail once", async () => {
+    const f = parseFlow(`
+name: t
+workspace: inplace
+steps:
+  - {id: x, type: shell, run: ${JSON.stringify(plainAlways)}, on_failure: fail}
+`);
+    const s = await runFlow(f, { task: "t", repo, runsDir: join(tmp, "runs"), config: cfg });
+    expect(recordsOf(s)).toHaveLength(1);
+    expect(readFileSync(liveLogFile(s.runDir), "utf8")).not.toContain("↻");
+  });
+
+  it("retries a jump_only step reached by a jump", async () => {
+    const f = parseFlow(`
+name: t
+workspace: inplace
+steps:
+  - {id: a, type: shell, run: "true", on_success: x}
+  - {id: x, type: shell, jump_only: true, run: ${JSON.stringify(`cd ${repo}; ${plainFlaky}`)}}
+`);
+    const s = await runFlow(f, { task: "t", repo, runsDir: join(tmp, "runs"), config: cfg });
+    expect(s.status).toBe("succeeded");
+    expect(recordsOf(s).map((r) => r.ok)).toEqual([false, true]);
+  });
+
+  it("with the variable at 0 runs a plain failure once, but still retries an outage", async () => {
+    process.env.FACTORY_SHELL_FAILURE_RETRIES = "0";
+    expect(recordsOf(await go(plainAlways))).toHaveLength(1);
+    expect(recordsOf(await go(always))).toHaveLength(3);
+  });
+
+  it("saves the failed record and the used retry together, before the line is logged", async () => {
+    let onDisk: { shellRetry?: unknown; history: { id: string; ok: boolean }[] } | undefined;
+    const runsDir = join(tmp, "runs");
+    await runFlow(flowOf(plainAlways), {
+      task: "t", repo, runsDir, config: cfg,
+      log: (line) => {
+        if (!line.includes("↻") || onDisk) return;
+        const dir = join(runsDir, readdirSync(runsDir)[0] ?? "");
+        onDisk = JSON.parse(readFileSync(runFile(dir), "utf8"));
+      },
+    });
+    expect(onDisk?.shellRetry).toEqual({ step: "x", tries: 1 });
+    expect(onDisk?.history.filter((r) => r.id === "x" && !r.ok)).toHaveLength(1);
   });
 
   it("keeps the retries used when a restart happens during the wait", async () => {
