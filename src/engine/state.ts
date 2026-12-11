@@ -199,6 +199,12 @@ export interface RunSummary {
   source?: string;
   /** The id of the account that started the run. Absent for runs of watchers, the CLI and older versions. */
   owner?: string;
+  /**
+   * The shared AI accounts (#1376) of the owner, by id, recorded at start (#1378): ids only, never a secret. Trusted like `owner`
+   * and kept on resume without a new read. `unreadable`: the account file was broken at start; that stays so for this run.
+   * Absent: the owner has no assignment (or there is no owner), and steps use the owner's setup.
+   */
+  aiAccounts?: { claude?: string; codex?: string; unreadable?: true };
   /** The reference repositories of the watcher that started the run (#878), checked at start. Trusted like `owner`. Absent: none. */
   referenceRepos?: RunReferences;
   /** What each preparation of the reference copies found, oldest first (the newest 50). Absent: no reference was prepared. */
