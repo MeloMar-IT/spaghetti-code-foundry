@@ -314,7 +314,9 @@ describe("the watcher page", () => {
   it("a repository watcher has Actions, and Delete alone in Danger", async () => {
     watchers = [stored()];
     const main = await drawDetail("w");
-    expect(actionButtons(main)).toEqual(["Check now", "Edit", "Disable", "Delete"]);
+    // "Check my setup" (#1306) is in its own section above the Actions
+    expect(actionButtons(main)).toEqual(["Check my setup", "Check now", "Edit", "Disable", "Delete"]);
+    expect(buttons(group(main, "action-group"))).toEqual(["Check now", "Edit", "Disable"]);
     expect(buttons(group(main, "danger-group"))).toEqual(["Delete"]);
     expect(buttons(group(main, "action-group"))).not.toContain("Delete");
     expect(main.textContent).toContain("every 5m · max 1 per check");

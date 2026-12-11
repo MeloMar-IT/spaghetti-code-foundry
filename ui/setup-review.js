@@ -10,7 +10,7 @@ const NOTES = {
   "ai-off": "Only the rules were checked: the AI review did not run.",
   "ai-failed": "Only the rules were checked: the AI review did not run.",
   "ai-unusable": "Only the rules were checked: the AI review did not give a usable answer.",
-  "private-input": "Only the rules were checked: the settings hold text that is not sent to the AI.",
+  "private-input": "Only the rules were checked: the settings contain text that is not sent to the AI.",
 };
 
 /**
