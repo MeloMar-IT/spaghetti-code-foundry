@@ -1,0 +1,24 @@
+# Run the Foundry from the published image: docker compose up -d
+name: scf
+services:
+  scf:
+    image: ghcr.io/melomar-it/spaghetti-code-foundry:${SCF_IMAGE_TAG:?set SCF_IMAGE_TAG in .env}
+    restart: unless-stopped
+    # Only this computer reaches the port. SCF_TRUST_GATEWAY is safe only because of this.
+    ports:
+      - "127.0.0.1:4777:4777"
+    environment:
+      SCF_TRUST_GATEWAY: "1"
+      SCF_STOP_GRACE_SECONDS: "20"
+    # Longer than SCF_STOP_GRACE_SECONDS, so a stop can finish cleanly.
+    stop_grace_period: 40s
+    volumes:
+      - scf-data:/data
+    # The credential key is read from /run/secrets/scf-credential-key.
+    secrets:
+      - scf-credential-key
+volumes:
+  scf-data:
+secrets:
+  scf-credential-key:
+    file: ./scf-credential-key

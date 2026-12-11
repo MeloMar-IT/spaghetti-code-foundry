@@ -13,6 +13,7 @@ import { readIssueList } from "../src/queue/issue-list.js";
 import { WatcherManager } from "../src/queue/watchers.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { failureComment, parseInterval, Watcher } from "../src/queue/watcher.js";
+import { DEPS_MARK, DEPS_MARK_END } from "../src/queue/deps.js";
 import { watcherProblem } from "../src/server/next.js";
 import { firstLine } from "../src/next-step.js";
 import { failureSummary } from "../src/failure.js";
@@ -1294,6 +1295,65 @@ describe("watcher", () => {
     } finally {
       delete process.env.FAKE_GH_LABEL_FILTER;
     }
+  });
+
+  describe("a blocker that was split (#1421)", () => {
+    const original = { number: 4, title: "four", state: "CLOSED", stateReason: "NOT_PLANNED", labels: [], body: "" };
+    const partOne = (state: string, stateReason?: string) => ({
+      number: 10, title: "ten", state, ...(stateReason ? { stateReason } : {}), labels: [], body: "Part 1 of 2 of #4 (four), split by Spaghetti Code Foundry.\n",
+    });
+    const partTwo = { number: 11, title: "eleven", state: "CLOSED", stateReason: "COMPLETED", labels: [], body: "Part 2 of 2 of #4 (four), split by Spaghetti Code Foundry.\n" };
+    const story = (body: string) => ({ number: 5, title: "five", state: "OPEN", labels: [{ name: "claude-factory" }], body });
+    const marked = `${DEPS_MARK}\n- #4\n${DEPS_MARK_END}\n`;
+    // Cancel and wait for any run these cases start, so none runs on after its fixtures are restored.
+    afterEach(async () => {
+      for (const s of scheduler.list()) scheduler.cancel(s.runId);
+      await settle();
+    });
+    const run = async (list: unknown[], over: Record<string, unknown>) => {
+      process.env.FAKE_GH_LABEL_FILTER = "1";
+      try {
+        process.env.FAKE_GH_ISSUES = JSON.stringify(list);
+        const w = watcher(over);
+        await w.tick();
+        return w;
+      } finally {
+        delete process.env.FAKE_GH_LABEL_FILTER;
+      }
+    };
+
+    it("waits for the open part, not for the original, and starts when the parts are done", async () => {
+      const held = await run([original, partOne("OPEN"), partTwo, story("### Depends on\n#4\n")], { wait_for_dependencies: true });
+      expect(held.status.holds).toMatchObject([{ issue: 5, next: { kind: "dependency" } }]);
+      expect(held.status.holds![0]!.reason).toContain("waits for #10");
+      expect(held.status.holds![0]!.reason).not.toContain("#4");
+      expect(scheduler.list()).toHaveLength(0);
+      const free = await run([original, partOne("CLOSED", "COMPLETED"), partTwo, story("### Depends on\n#4\n")], { wait_for_dependencies: true });
+      expect(free.status.holds ?? []).toHaveLength(0);
+      expect(scheduler.list()).toHaveLength(1);
+    });
+
+    it("keeps a story waiting when split originals are parts of each other", async () => {
+      const a = { ...original, body: "Part 1 of 1 of #7 (seven), split by Spaghetti Code Foundry.\n" };
+      const b = { number: 7, title: "seven", state: "CLOSED", stateReason: "NOT_PLANNED", labels: [], body: "Part 1 of 1 of #4 (four), split by Spaghetti Code Foundry.\n" };
+      const held = await run([a, b, story("### Depends on\n#4\n")], { wait_for_dependencies: true });
+      expect(held.status.holds).toMatchObject([{ issue: 5, next: { kind: "dependency" } }]);
+      expect(held.status.holds![0]!.reason).toContain("waits for #4");
+      expect(scheduler.list()).toHaveLength(0);
+    });
+
+    it("does the same for the Foundry's marked part when wait_for_dependencies is off", async () => {
+      const body = `### Depends on\n#6\n${marked}`;
+      const six = { number: 6, title: "six", state: "OPEN", labels: [], body: "" };
+      const held = await run([original, partOne("OPEN"), partTwo, six, story(body)], { wait_for_dependencies: false });
+      expect(held.status.holds).toMatchObject([{ issue: 5, next: { kind: "dependency" } }]);
+      expect(held.status.holds![0]!.reason).toContain("waits for #10");
+      expect(held.status.holds![0]!.reason).not.toContain("#6");
+      expect(scheduler.list()).toHaveLength(0);
+      const free = await run([original, partOne("CLOSED", "COMPLETED"), partTwo, six, story(body)], { wait_for_dependencies: false });
+      expect(free.status.holds ?? []).toHaveLength(0);
+      expect(scheduler.list()).toHaveLength(1);
+    });
   });
 
   it("shows a hold for a run that waits for a code area", async () => {
