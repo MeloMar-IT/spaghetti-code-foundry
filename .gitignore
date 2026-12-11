@@ -8,3 +8,7 @@ dist/
 tests/browser/test-results/
 playwright-report/
 __pycache__/
+
+# Docker: the credential key and the Compose settings
+/scf-credential-key
+/.env

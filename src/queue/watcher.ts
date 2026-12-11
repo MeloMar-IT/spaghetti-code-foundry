@@ -26,7 +26,7 @@ import { flowRetired } from "../run-gate.js";
 import { LABEL_WORDS } from "../words.js";
 import { RELEASE_BUILD_FLOW, RELEASE_BUILD_SUBMISSION_VAR, RELEASE_BUILD_VAR } from "../release/auto-build.js";
 import { effectiveVars } from "../engine/runner.js";
-import { closedDependencies, DEPS_MARK, dependencies, foundryDependsOn, openDependencies, type DoneRule } from "./deps.js";
+import { closedDependencies, DEPS_MARK, dependencies, foundryDependsOn, openDependencies, splitDeps, type DoneRule } from "./deps.js";
 import { buildLabelFor } from "../monitor/build-label.js";
 import { parseInterval } from "./interval.js";
 import { dependencyCountedDone, labelCorrected, recordRepair, unreadDependencyCountedDone } from "../monitor/repair-log.js";
@@ -40,7 +40,7 @@ import { botPrsSettingOf, watchBotPrs } from "../bot-prs.js";
 import { CI_NO_STORY_AUTONOMY, ciWatchFile, watchCi } from "../ci-watch.js";
 import { runAutonomyAtStart } from "../governance/run-autonomy.js";
 import { autonomyRefuses } from "../governance/autonomy-rules.js";
-import { freshIssueList, isTrackingEpic, readIssueList } from "./issue-list.js";
+import { freshIssueList, isTrackingEpic, partOfIssue, readIssueList } from "./issue-list.js";
 import type { RepoGhIdentity } from "./gh-identity.js";
 import { CrossDeps, unreadNote } from "./cross-deps.js";
 import type { Scheduler } from "./scheduler.js";
@@ -1727,16 +1727,33 @@ export class Watcher {
       }
       return everyIssue;
     };
+    // part number → original number, from the "Part of #N" lines; built once per check
+    let splitIndex: Map<number, number> | undefined;
+    const splitsOf = (every: Issue[]): Map<number, number> => {
+      if (!splitIndex) {
+        splitIndex = new Map();
+        for (const i of every) {
+          const o = partOfIssue(i);
+          if (o !== undefined) splitIndex.set(i.number, o);
+        }
+      }
+      return splitIndex;
+    };
+    // Split originals are replaced by their parts only when the list is complete (not cut, read ok). A cut or fallback list
+    // may lack an unfinished part; then the original keeps holding the story.
+    const expandSplits = (deps: number[], self: number, every: Issue[]): number[] =>
+      splitDeps(deps, self, every, splitsOf(every), list.ok && !list.cut);
     const openDepsOf = async (issue: Issue) => {
       const body = issue.body ?? "";
       if (!/depends\s+on|blocked\s+by/i.test(body) && !body.includes(DEPS_MARK)) return [];
       const every = await allIssues();
-      return openDependencies(dependencies(body, issue.number, every), every, (rule ??= this.doneRule()));
+      return openDependencies(expandSplits(dependencies(body, issue.number, every), issue.number, every), every, (rule ??= this.doneRule()));
     };
     const openFoundryDepsOf = async (issue: Issue) => {
       const marked = foundryDependsOn(issue.body ?? "").filter((n) => n !== issue.number);
       if (!marked.length) return [];
-      return openDependencies(marked, await allIssues(), (rule ??= this.doneRule()));
+      const every = await allIssues();
+      return openDependencies(expandSplits(marked, issue.number, every), every, (rule ??= this.doneRule()));
     };
     const cross = this.cross;
     // The read slots of this check go to the references of the open issues it looks at (see CrossDeps.startCheck).

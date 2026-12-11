@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { withGhEnv, type RestIssue } from "../src/github.js";
 import { dependencies } from "../src/queue/deps.js";
 import {
-  dropIssueList, freshIssueList, isTrackingEpic, issueListsDir, storiesIn, readIssueList, recordContext, saveIssueList, storedIssueListRepos, toRecord, type IssueRecord,
+  dropIssueList, freshIssueList, isTrackingEpic, partOfIssue, issueListsDir, storiesIn, readIssueList, recordContext, saveIssueList, storedIssueListRepos, toRecord, type IssueRecord,
 } from "../src/queue/issue-list.js";
 import { fakeGithub } from "./helpers/fake-github.js";
 
@@ -16,6 +16,19 @@ const recordOf = (issue: RestIssue, others: RestIssue[] = []) => toRecord(issue,
   number: i.number, title: i.title, state: i.state, labels: i.labels.map((l) => ({ name: typeof l === "string" ? l : l.name ?? "" })),
 }))));
 const withBody = (body: string, number = 5, others: RestIssue[] = []) => recordOf(rest(number, { body }), others);
+
+describe("partOfIssue (#1421)", () => {
+  it("reads Part i of n of #N and Part of #N", () => {
+    expect(partOfIssue({ number: 20, body: "Part 2 of 3 of #12 (t), split by the Foundry.\n\nText" })).toBe(12);
+    expect(partOfIssue({ number: 20, body: "Part of #5" })).toBe(5);
+  });
+  it("ignores code fences, its own number and an empty body", () => {
+    expect(partOfIssue({ number: 20, body: "```\nPart of #5\n```\n" })).toBeUndefined();
+    expect(partOfIssue({ number: 5, body: "Part of #5" })).toBeUndefined();
+    expect(partOfIssue({ number: 5, body: "" })).toBeUndefined();
+    expect(partOfIssue({ number: 5, body: null })).toBeUndefined();
+  });
+});
 
 describe("toRecord", () => {
   it("reads the part-of lines", () => {

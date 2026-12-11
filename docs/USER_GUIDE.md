@@ -1204,7 +1204,7 @@ when the findings file cannot be read): counts only, never a name.
 
 - **Columns:** *Your turn* (something waits for you; here it also holds a run you stopped yourself, which Your turn on Today does not show), *Waiting for another story*, *Queued* (also paused by a limit), *Planning*, *Coding*, *Reviewing*, *Merging* (also finished work that waits for the scheduled release), *Done* (grouped Today and This week) and *Failed*.
 - **Which stories show:** every issue a watcher tracks, at any age. Other runs on an issue show for 7 days after they end. Done shows the last 7 days. Evaluation runs and runs without an issue never show.
-- **The card:** issue number and title, what happens next, the current step ("coding — step 12 of 29"), and the stories it waits for ("after #88"; a story in another repository is shown as an `owner/name#N` link). A bug story has a "goes first" mark. Click the card to open its change page. A story that has no run yet is not a link; use the issue link on it.
+- **The card:** issue number and title, what happens next, the current step ("coding — step 12 of 29"), and the stories it waits for ("after #88"; a story in another repository is shown as an `owner/name#N` link). A story that depends on an issue closed as not planned and split into parts waits for those parts ("after" names the parts, not the closed issue). A bug story has a "goes first" mark. Click the card to open its change page. A story that has no run yet is not a link; use the issue link on it.
 - **Owner (admins):** a card that has a run shows the owner's name, `deleted user` when the account is gone, and nothing for a card without a run or owner. **All owners** above the board hides the cards of other owners in the page; it makes no new call. Users see no owner name.
 - **Highlight:** "What is in the way of #89?" marks the whole chain of stories that hold it back and dims the others. The line above the board lists the chain, also stories that have no card. **Show all** clears it.
 - **Narrow screens (below 768 px):** the board shows one column at a time. A picker named **Column** above it lists every column with its card count; the first column with cards shows by default. Your choice stays when the board refreshes, and if that column goes away the first column with cards shows. The owner filter and the highlight work as before; while a chain is highlighted, the picker marks the columns that hold cards of the chain. From 768 px up the board is unchanged.
@@ -2033,7 +2033,7 @@ content, or ask for approval. It never gives access that a rule denied.
   same note, in the same try. A reviewer step that ran out of time starts a new session, with the
   note. A step that stopped for any other reason works as before.
 - **A story that ran out of time is tried again by itself.** In a story run of a watcher, a Claude or shell step that ends on its time limit does not fail the run. The run stops, with no `Factory_ERROR`, no failure comment and no model call; the watcher resumes it, and the issue gets one comment per retry, such as ``ran out of time in `implement`; trying again (1 of 2)``. The label stays working while the retry waits for a free slot (and while a helper's cap holds it back). A retry that is cancelled while it waits ends the run and is not counted. The limit is `auto_retry.timeouts` (default 2), counted per story over all its runs. After the last retry the run fails and goes to Needs you as before. A time-out is not retried when the step has its own `on_failure` path, when it is inside a sub-flow or a parallel step, when a person stopped the run, a budget stopped it, the baseline failed, or the run is from the UI or the command line. A retry claims its code areas again before it codes; if another run holds them, it waits and keeps its workspace and session.
-- **A shell step that hits a brief outage is tried again by itself.** When a shell step fails with a message that says a service was briefly unavailable or busy (for example `503 Service Unavailable`), the Foundry waits 1 minute and runs the step again; if it fails the same way, it waits 3 minutes and tries once more. The log shows each try as a line that starts with `↻`, with the outage text and the number of the retry. After the third try, a step that still fails logs "no retry left" and the run stops as before. Auth errors, time-outs, steps with their own `on_failure` path and failed checks on a command that ran fine are not retried. A cancel while the Foundry waits ends the run as cancelled. The count is saved with the run, so a restart during the wait does not give the step more retries.
+- **A failed shell step is tried again by itself.** When a shell step fails, the Foundry waits 1 minute and runs the step again; if it fails again, it waits 3 minutes and tries once more. A failure that says a service was briefly unavailable or busy (for example `503 Service Unavailable`) always gets these 2 retries. Any other failure gets the number of retries set by `FACTORY_SHELL_FAILURE_RETRIES` (0 to 5; default 2; `0` turns the retry off for other failures). The log shows each try as a line that starts with `↻`, with the failure text and the number of the retry. After the last try, a step that still fails logs "no retry left" and the run stops as before. Auth errors, time-outs, steps with their own `on_failure` path (including `on_failure: fail`, which opts a step out), and failed checks on a command that ran fine are not retried. Steps that run as an agent, a sub-flow or in parallel are not retried this way. A cancel while the Foundry waits ends the run as cancelled. The count is saved with the run, so a restart during the wait does not give the step more retries.
 - **A story that keeps timing out goes to the planner to be split.** When `implement` has used its automatic retries and times out again, the run does not fail. The story goes to the planner with the reason "too big for one coding turn: timed out N times" (in `issue-gitflow` and `issue-code-daily`). The planner reads the unfinished work in the run's folder (`git status`, `git diff --stat`) and changes nothing. The unfinished work stays in the run's folder and is not pushed. A proposed split goes through the usual split gate. A split the planner advises against, or a question it asks, goes to Needs you. If the planner gives neither a split nor a question, or fails, the run fails and does not build. A time-out in another step, and runs of older or custom flows, fail as before.
 - **Codex and your personal setup.** Every Codex step of a run that the server or a watcher starts gets a clean Codex folder of its own, whatever `isolate_agents` says. A local CLI run follows `isolate_agents`. The mode depends on how the step signs in; the log says which one in a line that starts with "Codex:".
 
@@ -12715,3 +12715,131 @@ installs share, a total can be the numbers of a single install. A report still n
 or address.
 The totals are worked out once an hour from the reports the receiver holds. They show tokens, never money: a cost that
 an older install still sends is left out.
+
+---
+
+## 16. Run the server in Docker
+
+The Foundry server can run in Docker, started with one command. Each release tag publishes an image to GitHub
+Container Registry, `ghcr.io/melomar-it/spaghetti-code-foundry`, with the version as its tag. The server keeps all its
+data in one volume, reads its credential key from a Docker secret, and listens only on this computer. What the server
+does inside a container (the stop, the health check, `SCF_TRUST_GATEWAY`) is in [Running in a container](#running-in-a-container)
+in chapter 6.
+
+Before you start, you need Docker with Compose (`docker compose version` must print a version).
+
+### Start
+
+1. Make an empty folder and save the `compose.yaml` of the repository in it.
+2. Make the credential key and keep a copy of it somewhere safe:
+
+   ```sh
+   openssl rand -hex 32 > scf-credential-key
+   ```
+
+3. Create `.env` in the same folder, with the image tag: the version of the release, without the `v`:
+
+   ```sh
+   echo "SCF_IMAGE_TAG=<version>" > .env
+   ```
+
+4. Start the server:
+
+   ```sh
+   docker compose up -d
+   ```
+
+5. Wait until `docker compose ps` shows `healthy` (the first start can take about a minute), then open
+   `http://localhost:4777`.
+
+Compose refuses to start when `SCF_IMAGE_TAG` is not set; it says so and names the file to set it in.
+
+### The first admin
+
+The Compose file sets `SCF_TRUST_GATEWAY`, so the browser can reach the published port without HTTPS. Create the admin on
+the setup page in the browser. If you prefer the command line, run `docker compose exec scf scf user create --admin`.
+Without the trust setting, the browser answers `HTTPS required` on this port.
+
+### The credential key
+
+The key is the Docker secret `scf-credential-key`, read from the file `scf-credential-key` next to `compose.yaml`. It is
+never an environment variable, so it does not show in `docker inspect` or in the logs. Without it the Foundry cannot store
+or read credentials. Check it with `docker compose exec scf scf credential check`; the answer names the Docker secret as the source.
+
+The Foundry reads the file as user `node` (uid 1000). If the server says there is no credential key although the file
+is there, the container cannot read it: make the file readable by uid 1000 (for example with `chmod 644`), and keep the
+folder that holds it private. Keep the copy of the key outside this server: a lost key means the stored credentials
+cannot be read again (see the credential key in chapter 7).
+
+### The volume
+
+Everything the server writes is in the named volume `scf_scf-data`, mounted at `/data`: the settings, the accounts, the
+runs and their evidence, the workspaces, and the Codex sign-in (`/data/.codex`). The credential key is not in it.
+
+- `docker compose down` and `docker compose up -d` keep the volume. Your data stays.
+- `docker compose down -v` deletes the volume with all its data. Do not use it to upgrade or to go back.
+
+### Back up first
+
+Make an export bundle inside the container, then copy it out. Choose what it takes along as in
+[Write the export bundle](#write-the-export-bundle) in chapter 9:
+
+```sh
+docker compose exec scf scf data export --out /data/backup.tar
+docker compose cp scf:/data/backup.tar ./backup.tar
+docker compose exec scf rm /data/backup.tar
+```
+
+Keep the bundle outside the volume. Without `--encrypt` the bundle leaves out the secrets: the settings
+(`config.yaml`), the accounts and the stored credentials. After a restore from such a bundle you set those up again.
+
+### Upgrade
+
+1. Back up first (above).
+2. Change the tag in `.env` to the new version: `SCF_IMAGE_TAG=<new version>`.
+3. Pull the image and start it again:
+
+   ```sh
+   docker compose pull
+   docker compose up -d
+   ```
+
+Updates come from the image in a container. The server does not update itself (see "Running in a container" in chapter 6).
+
+### Go back
+
+1. Stop the server: `docker compose down`. The volume stays.
+2. Set the old tag in `.env`, the one you ran before the upgrade.
+3. Start it again: `docker compose up -d`.
+
+An older image may not read data that a newer one wrote. If the old version does not start or does not show your data, stop
+it and restore the backup into an empty volume. Remove the volume only after the backup is saved and checked:
+
+```sh
+docker compose down
+docker volume rm scf_scf-data
+docker compose create scf
+docker compose cp ./backup.tar scf:/data/backup.tar
+docker compose run --rm scf data import /data/backup.tar
+docker compose run --rm --entrypoint rm scf -f /data/backup.tar
+docker compose up -d
+```
+
+The restore runs while the server is stopped, into the empty volume. See [Import a bundle](#import-a-bundle) for the
+choices it asks for.
+
+### What the image holds
+
+The image holds Git, the GitHub CLI (`gh`), Claude Code, Codex and Node.js, which the agent steps and the flows need.
+It does not hold the Docker CLI, Java, Python or Xcode. A flow that needs one of those tools does not run in this
+image. How the agents sign in is in [Claude and Codex in plain words](#claude-and-codex-in-plain-words) in chapter 1.
+
+### Limits
+
+- **This computer only.** The port is bound to `127.0.0.1`. To reach the Foundry from other computers, put an HTTPS
+  proxy in front, as described in chapter 7 under access from other computers. Do not change the binding to another
+  address: with the trust setting, that exposes the Foundry without HTTPS.
+- **One install.** Do not run this container and a Foundry on the same computer against the same repositories (see
+  [Only one active install](#only-one-active-install)).
+- **Not yet tested on a real Docker host.** The image is built and checked by its workflow. Check the first start on
+  your own host before you rely on it.
