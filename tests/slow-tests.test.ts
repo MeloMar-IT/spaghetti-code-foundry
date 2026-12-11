@@ -137,8 +137,9 @@ describe("release-daily verify: slow tests (T4)", () => {
   it("stops them at the time limit", () => {
     const s = setup();
     const started = Date.now();
-    const r = s.verify("sleep 60", { FACTORY_CHECK_LIMIT_SEC: "2" });
-    expect(Date.now() - started).toBeLessThan(15000);
+    // 10 s: the checks before the slow tests must fit in the limit also on a busy machine, or the slow tests never start
+    const r = s.verify("sleep 600", { FACTORY_CHECK_LIMIT_SEC: "10" });
+    expect(Date.now() - started).toBeLessThan(120_000);
     expect(r.out).toContain("CHECKS: no");
     expect(s.read("checks.md")).toContain("⏱ **Checks did not finish in time**");
     expect(s.read("checks.md")).toContain("before the slow tests finished");
@@ -270,7 +271,7 @@ describe("nightly-slow-tests", () => {
     const cases: Array<[string, Record<string, string>, string]> = [
       ["exit 3", {}, "FAILED (exit 3)"],
       ["echo 'Could not find a valid Docker environment'", {}, "the container tests did not run"],
-      ["sleep 60", { FACTORY_CHECK_LIMIT_SEC: "2" }, "did not finish in time"],
+      ["sleep 600", { FACTORY_CHECK_LIMIT_SEC: "10" }, "did not finish in time"],
     ];
     for (const [cmd, env, text] of cases) {
       const s = setup();

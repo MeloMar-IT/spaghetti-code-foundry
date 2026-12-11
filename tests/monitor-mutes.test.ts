@@ -404,9 +404,9 @@ describe("the circuit breaker and mutes", () => {
     const runId = `run-${++n}`;
     const runDir = join(gh.tmp, "runs", runId);
     mkdirSync(runDir, { recursive: true });
-    saveRun({ runId, flow: "issue-gitflow", task: "t", status, startedAt: iso(finished - 0.1), finishedAt: iso(finished), vars: { github_repo: TARGET, issue }, runDir, history: [], totalCostUsd: 0 } as unknown as RunSummary);
+    saveRun({ runId, flow: "issue-gitflow", task: "t", status, startedAt: iso(finished - 0.1), finishedAt: iso(finished), vars: { github_repo: TARGET, issue }, runDir, history: [{ id: "implement", type: "agent", visit: 1, ok: false, error: "exit 1", output: "", startedAt: iso(finished), durationMs: 1, costUsd: 0 }], totalCostUsd: 0 } as unknown as RunSummary);
   };
-  const story = (issue: number) => ({ repo: TARGET, issue, url: `https://github.com/${TARGET}/issues/${issue}`, at: iso(0), seen: 0 });
+  const story =(issue: number) => ({ repo: TARGET, issue, url: `https://github.com/${TARGET}/issues/${issue}`, at: iso(0), seen: 0 });
 
   beforeEach(() => {
     file = join(gh.tmp, "monitor-findings.json");

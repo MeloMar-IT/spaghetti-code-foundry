@@ -109,7 +109,7 @@ export function watcherOptions(w, flows) {
     group("Comments",
       sw1("status_comment", "Keep a status comment", "Keeps one status comment on every GitHub issue the watcher follows. Default: on"),
       sw1("comment_on_failure", "Comment when a run fails", "Posts the reason and the failing step's output on the GitHub issue. Default: on"),
-      sw1("restart_on_environment_failure", "Restart after a network failure", "Starts a run again by itself after 5, 15 and 45 minutes when it failed because of the network or the machine, not the code: at most 3 times. Default: on"),
+      sw1("restart_on_environment_failure", "Restart after a network failure", "Starts a run again by itself after 5, 15 and 45 minutes when it failed because of the network or the machine, before the work started (workspace or branch setup), or on a usage limit, not the code: at most 3 times. Default: on"),
       f("Questions check", select, "Runs this flow once over all new GitHub issues before any starts, e.g. epic-questions. Default: none"),
       sw1("auto_defaults", "Answer questions automatically", AUTO_HELP)));
   const el = h("div", { class: "stack" },
