@@ -38,6 +38,7 @@ import { WatcherManager } from "../queue/watchers.js";
 import { SESSION_RECHECK_MS, authRoutes, meRoutes, passwordRoutes, requireSession, sessionAlive } from "./api-auth.js";
 import { metricsShareRoutes } from "./api-metrics-share.js";
 import { adminRoutes } from "./api-admin.js";
+import { mailRoutes } from "./api-mail.js";
 import { autonomyRoutes } from "./api-autonomy.js";
 import { outcomeRoutes } from "./api-outcomes.js";
 import { reliabilityRoutes } from "./api-reliability.js";
@@ -259,7 +260,7 @@ export type Route = (ctx: ApiContext, req: IncomingMessage, res: ServerResponse,
 
 /** The changes a retired install (#1044) still takes: the way back, and an export of its data. */
 const RETIRED_WRITES: ReadonlySet<string> = new Set(["POST admin/install/activate", "POST admin/data/export-hold", "POST admin/data/export-release"]);
-const ROUTES: Route[] = [passwordRoutes, meRoutes, metricsShareRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, repoRoutes, epicRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, adminRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
+const ROUTES: Route[] = [passwordRoutes, meRoutes, metricsShareRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, repoRoutes, epicRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, adminRoutes, mailRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
 
 /** One line at the start: the built-in monitor is in use, or the monitor is off. */
 function logMonitorStart(config: Config, log: (msg: string) => void) {

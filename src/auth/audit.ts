@@ -89,6 +89,9 @@ export const EVENT_ACTIONS = [
   "sonar-token-set",
   "sonar-token-clear",
   "budget-override",
+  "mail-password-set",
+  "mail-password-clear",
+  "mail-test",
 ] as const;
 export type EventAction = (typeof EVENT_ACTIONS)[number];
 export const TARGET_MAX = 255;

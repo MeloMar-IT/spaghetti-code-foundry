@@ -224,6 +224,22 @@ const MonitorSchema = z
   })
   .strict();
 
+export const MAIL_HOST_MESSAGE = "not a host name or IP address (no scheme, no port)";
+const HOST_LABEL = /^[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?$/;
+const MAIL_CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+
+/** A host name, an IP address, or an IPv6 address in brackets. */
+export function isMailHost(host: string): boolean {
+  if (host.length > 253) return false;
+  if (host.startsWith("[") && host.endsWith("]")) return isIP(host.slice(1, -1)) === 6;
+  return isIP(host) !== 0 || host.split(".").every((label) => HOST_LABEL.test(label));
+}
+
+/** One plain address: `name@host`, no spaces, brackets or control characters. */
+export function isMailAddress(address: string): boolean {
+  return address.length <= 254 && !MAIL_CONTROL.test(address) && /^[^\s@<>]+@[^\s@<>]+$/.test(address);
+}
+
 const clock = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "HH:MM");
 
 function validTimeZone(tz: string): boolean {
@@ -695,6 +711,20 @@ export const ConfigSchema = z
         quiet_hours: z.object({ from: clock, to: clock }).strict().optional(),
         /** "HH:MM": send a short summary once a day. */
         daily_summary_at: clock.optional(),
+      })
+      .strict()
+      .prefault({}),
+    /**
+     * The mail server (SMTP, #1373). An empty or missing host: e-mail is off. The password is not here: it is in the
+     * Keychain or the secret file (src/mail/settings.ts).
+     */
+    mail: z
+      .object({
+        host: z.string().refine((s) => s === "" || isMailHost(s), MAIL_HOST_MESSAGE).optional(),
+        port: z.number().int().min(1).max(65535).optional(),
+        security: z.enum(["starttls", "tls", "none"]).default("starttls"),
+        user: z.string().max(320).refine((s) => !MAIL_CONTROL.test(s), "must not hold control characters").optional(),
+        from: z.string().refine((s) => s === "" || isMailAddress(s), "not an e-mail address").optional(),
       })
       .strict()
       .prefault({}),
