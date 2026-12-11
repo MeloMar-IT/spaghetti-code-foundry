@@ -199,6 +199,7 @@ const HISTORY: CatalogueItem[] = [
   history("monitor-incidents.json", "incidents the Foundry recorded by itself", "findings", "start", VERSIONED),
   history("monitor-log*.jsonl", "the monitor's log", "findings", "at"),
   history("monitor-repairs*.jsonl", "automatic repairs", "findings", "at"),
+  history("step-stats*.jsonl", "measures of each finished step", "findings", "at"),
   history("digest/*-*-*.md", "daily digests", "digests", "file-name"),
   history("docs/postmortems/*-*-*.md", "postmortems of incidents", "findings", "file-name"),
 ];
@@ -217,6 +218,7 @@ const JOBS: CatalogueItem[] = [
   tree("lock", "monitor.lock", "lock of the monitor"),
   tree("lock", "monitor-log.lock", "lock of the monitor's log"),
   tree("lock", "monitor-repairs.lock", "lock of the repair log"),
+  tree("lock", "step-stats.lock", "lock of the step measures"),
   item("machine", "digest/report.md", "the last digest"),
   item("machine", "digest/digest.log", "the log of the digest job"),
   tree("machine", "governor", "the governor's state and caps"),

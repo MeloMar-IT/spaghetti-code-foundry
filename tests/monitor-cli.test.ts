@@ -1,3 +1,4 @@
+// test-budget: most cases start the built CLI (dist/cli.js) once per command, which the existing cases need; the file takes about 30 s alone. The step-measure cases call monitorStepsCommand in-process.
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,6 +7,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import type { FindingInput } from "../src/monitor/findings.js";
 import { MAX_LOG_BYTES, storiesVerdict } from "../src/monitor/guard.js";
+import { monitorStepsCommand } from "../src/monitor/cli.js";
 import { Monitor } from "../src/monitor/monitor.js";
 import { Reporter } from "../src/monitor/report.js";
 import { Scheduler } from "../src/queue/scheduler.js";
@@ -91,6 +93,29 @@ describe("scf monitor", () => {
     expect(JSON.parse(readFileSync(join(home, "monitor-guard.json"), "utf8")).breaker.from).toEqual(expect.any(String));
     expect(run("monitor", "status").out).toBe("bug stories: on\n");
     expect(lines().map((l) => l.event)).toEqual(["on", "breaker-closed"]);
+  });
+
+  it("steps lists the measures per flow and step, and says so when there are none", () => {
+    const none: string[] = [];
+    expect(monitorStepsCommand([], (l) => none.push(l))).toBe(0);
+    expect(none).toEqual(["no step measures in the last 7 days"]);
+    const at = new Date(Date.now() - 3600_000).toISOString();
+    writeFileSync(join(home, "step-stats.jsonl"), JSON.stringify({ v: 1, at, runId: "r1", flow: "story", step: "build", visit: 1, type: "shell", ok: true, ms: 2000 }) + "\n");
+    const out: string[] = [];
+    expect(monitorStepsCommand(["30"], (l) => out.push(l))).toBe(0);
+    expect(out).toEqual(["step measures of the last 30 days", "  story/build: 1 run, median 2.0s, longest 2.0s"]);
+  });
+
+  it("steps with a wrong day count throws the usage", () => {
+    for (const args of [["abc"], ["0"], ["91"], ["1", "2"]]) {
+      expect(() => monitorStepsCommand(args, () => {})).toThrow(/scf monitor steps/);
+    }
+  });
+
+  it("steps is reached from the command line: the usage exits 1, and an empty folder exits 0", () => {
+    // one process for the wiring; the arguments are checked above without a process
+    expect(run("monitor", "steps")).toMatchObject({ code: 0, out: "no step measures in the last 7 days\n" });
+    expect(run("monitor", "steps", "abc").code).toBe(1);
   });
 
   it("no or an unknown sub-command exits 1 with the usage; --help lists it", () => {

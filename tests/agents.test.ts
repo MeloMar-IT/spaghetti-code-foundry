@@ -8,6 +8,7 @@ import { isAuthError, isQuotaError, isSignInError, isTransientError, KNOWN_KEY_V
 import { aiSignIn, resetAiSignIn } from "../src/auth/ai-sign-in.js";
 import { envAiTokenVar } from "../src/auth/ai-token.js";
 import { SIGN_IN_REASON } from "../src/errors.js";
+import { readStepStats } from "../src/monitor/step-stats.js";
 import { ConfigSchema, type Config } from "../src/config.js";
 import { resumeRun, runFlow } from "../src/engine/runner.js";
 import { PROJECT_BUDGET_REASON, liveLogFile } from "../src/engine/state.js";
@@ -333,6 +334,11 @@ steps:
       const failed = (2000 * 1.25 + 100 * 10) / 1e6;
       expect(s.history[0]!.retried).toEqual({ blips: 1, models: 0 });
       expect(s.history[0]!.earlierCostUsd).toBeCloseTo(failed, 12);
+      expect(s.history[0]!.netLostMs).toBeGreaterThan(0);
+      // the same step left one short line in the step measures, with the time lost to the network
+      const lines = readStepStats().filter((l) => l.runId === s.runId);
+      expect(lines).toHaveLength(s.history.length);
+      expect(lines[0]).toMatchObject({ step: "a", ok: true, retries: 1, netLostMs: s.history[0]!.netLostMs });
       expect(s.totalCostUsd).toBeCloseTo(failed + (1000 * 1.25 + 50 * 10) / 1e6, 12);
     });
 
@@ -442,6 +448,8 @@ steps:
     expect(s.status).toBe("stopped");
     expect(s.reason).toMatch(/^usage limit reached:/);
     expect(s.history[0]).toMatchObject({ limited: true, unreachable: true, retried: { blips: 2, models: 0 } });
+    expect(s.history[0]!.netLostMs).toBeGreaterThan(0);
+    expect(readStepStats().find((l) => l.runId === s.runId)).toMatchObject({ ok: false, failure: "network" });
   });
 
   it("an overloaded service (529) counts as unreachable, a 429 rate limit does not", async () => {
@@ -468,6 +476,7 @@ steps:
     const s = await runFlow(parseFlow(flow), { task: "t", repo, runsDir, claudeBin, config: cfg(), vars: { p: "CLAUDE_LIMIT" } });
     expect(s.history[0]!.limited).toBe(true);
     expect(s.history[0]!.unreachable).toBeUndefined();
+    expect(s.history[0]!.netLostMs).toBeUndefined();
   });
 
   it("buildClaudeArgs gives the model no tools only when asked", () => {

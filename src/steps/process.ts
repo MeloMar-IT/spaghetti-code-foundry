@@ -6,6 +6,7 @@ import { StringDecoder } from "node:string_decoder";
 import { busyHolds } from "../ops/busy.js";
 import { collected, LineSplitter, MAX_LINE, outputSink, pacedWriter, TailText } from "./output-tail.js";
 import { anyPidAlive, markStep, ProcessTracker, processTable, processTableAsync, signalRows, type ProcRow } from "./proc-tree.js";
+import { PeakMemory, type PeakMemoryOptions } from "./proc-memory.js";
 import { pausedLine, readSlotWaits, slotClock, waitedLine, type SlotWaitWatch } from "./slot-waits.js";
 import { KEY_VARS } from "../credentials/key-source.js";
 import { combineRedactors, liveRedactor, makeRedactor, redactStream, requireRedaction, type Redactor } from "../credentials/redact.js";
@@ -28,9 +29,13 @@ export interface ProcessMeter {
   printedBytes?: number;
   /** The time that did not count against the time limit (waits for a test slot and pauses of test runs, at most the bound). */
   slotWaitMs?: number;
+  /** The highest memory (RSS, KB) of the process and its children seen while it ran, over every process that filled this meter. Absent when no reading was taken. */
+  peakRssKb?: number;
 }
 
 export interface ProcessOptions {
+  /** For tests: how the memory of the process is read (only used with `meter`). */
+  memory?: PeakMemoryOptions;
   /** Filled when the process settles (see ProcessMeter). */
   meter?: ProcessMeter;
   cwd: string;
@@ -325,12 +330,15 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
       ensureExitHook();
     }
     tracker?.start();
+    const memory = opts.meter && child.pid ? new PeakMemory(child.pid, opts.memory) : undefined;
+    memory?.start();
     const began = Date.now();
     let printed = 0;
     const measure = () => {
       if (opts.meter) {
         opts.meter.ms = Date.now() - began;
         opts.meter.printedBytes = printed;
+        if (memory?.peakKb !== undefined) opts.meter.peakRssKb = Math.max(opts.meter.peakRssKb ?? 0, memory.peakKb);
       }
     };
     // a signal to the child, or to its whole group when it has one
@@ -466,6 +474,7 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
     const cleanup = () => {
       clearTimeout(timer);
       tracker?.stop();
+      memory?.stop();
       opts.signal?.removeEventListener("abort", onAbort);
     };
     child.on("error", (err) => {
