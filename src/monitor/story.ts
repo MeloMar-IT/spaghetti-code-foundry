@@ -212,7 +212,7 @@ const TEMPLATES: Record<string, Template> = {
   },
   "develop-red": {
     title: "The tests fail after merges into develop, story after story",
-    happened: "The tests on the merge with develop failed for several different stories in a row, with no passing test run between them. The merges are tested before they are pushed. So this does not show that develop alone fails, or that the same tests failed each time. The cause may be on develop, in the test environment or in the stories.",
+    happened: "The tests on the merge with develop failed for several different stories in a row, with the same failing tests or with tests that could not be named, and with no passing test run between them. The merges are tested before they are pushed. So this does not show that develop alone fails. The cause may be on develop, in the test environment or in the stories.",
     effect: "A story does not reach develop while the tests of its merge fail.",
     expected: "The tests of a merge pass, or fail only for a fault of the story itself.",
     reproduce: ["Look at the failed test runs of the affected stories in the watched repository named on the Problems page, and compare the failing tests.", "Make each affected merge with develop again, without pushing it, and run its tests the way the `test_develop` step does.", "To compare, run the same tests on develop without the story. This shows whether the fault is already there."],
