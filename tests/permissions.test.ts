@@ -8,6 +8,9 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { parse, stringify } from "yaml";
 import { userCommand } from "../src/auth/cli.js";
 import { parseFlow } from "../src/flow/load.js";
+import { emptyRedactor } from "../src/credentials/redact.js";
+import { controllerSuggestionsPath, offerControllerSuggestion, suggestionKey } from "../src/repos/controller-suggestions.js";
+import { addRepoWatcher, listRepoWatchers, removeRepoWatcher } from "../src/repos/watchers.js";
 import { HttpError } from "../src/server/http.js";
 import { disposeWorkspaces, supplyWorkspaces } from "../src/workspaces/list.js";
 import { RULES, authorizePlugin, checkReleaseRef, findPluginRule, findRule, isReleaseBuildFlow, permissionTable, ruleKey } from "../src/server/permissions.js";
@@ -392,6 +395,10 @@ const EXAMPLES: Record<string, Example> = {
   "POST admin/repos/:id/watchers": no(`admin/repos/${UNKNOWN}/watchers`, 404, {}),
   "PUT admin/repos/:id/watchers/:wid": no(`admin/repos/${UNKNOWN}/watchers/x`, 404, {}),
   "DELETE admin/repos/:id/watchers/:wid": no(`admin/repos/${UNKNOWN}/watchers/x`, 404),
+  "GET admin/controller-suggestions": no("admin/controller-suggestions", 200),
+  "POST admin/controller-suggestions/:id/preview": no(`admin/controller-suggestions/${UNKNOWN}/preview`, 404, {}),
+  "POST admin/controller-suggestions/:id/approve": no(`admin/controller-suggestions/${UNKNOWN}/approve`, 404, { shown: "a".repeat(64) }),
+  "POST admin/controller-suggestions/:id/dismiss": no(`admin/controller-suggestions/${UNKNOWN}/dismiss`, 404, {}),
   "GET admin/setting-backups": no("admin/setting-backups", 200),
   "POST admin/setting-backups/:id/undo": no(`admin/setting-backups/${UNKNOWN}/undo`, 404, {}),
   "POST admin/repos/:id/watchers/preview": no(`admin/repos/${UNKNOWN}/watchers/preview`, 404, {}),
@@ -1211,6 +1218,41 @@ describe("repositories over HTTP", () => {
       renameSync(aside, file);
     }
     expect((await call(ann, "GET", "/api/repos")).status).toBe(200);
+  });
+});
+
+describe("suggestions of the controller over HTTP (#1316)", () => {
+  it("approves a persisted suggestion through the real checks, refuses a stale shown and keeps a dismissal on disk", async () => {
+    const repoId = ((await call(ann, "GET", "/api/repos")).json() as { id: string; github?: string }[]).find((r) => r.github === "acme/app")!.id;
+    addRepoWatcher(repoId, { id: "sugg" });
+    const fake = { checksFor: async () => ({ describe: () => ({}), rules: { read: undefined, flowVars: () => ({}) }, flowError: () => undefined, local: false, references: () => undefined }), redactor: emptyRedactor };
+    const offer = (value: string) => offerControllerSuggestion({ repoId, watcherId: "sugg", path: "every", value, reason: "runs are late", effect: "checks more often" }, fake);
+    const sugg = (path = "") => `/api/admin/controller-suggestions${path}`;
+    try {
+      expect((await offer("30m")).status).toBe("pending");
+      const listed = (await call(admin, "GET", sugg(`?repo=${repoId}`))).json() as { id: string }[];
+      expect(listed).toHaveLength(1);
+      const sid = listed[0]!.id;
+      expect((await call(ann, "GET", sugg())).status).toBe(403);
+      const preview = await call(admin, "POST", sugg(`/${sid}/preview`), {});
+      expect(preview.status, preview.text).toBe(200);
+      const shown = (preview.json() as { shown: string }).shown;
+      expect((await call(admin, "POST", sugg(`/${sid}/approve`), { shown: "b".repeat(64) })).status).toBe(409);
+      expect(listRepoWatchers().find((w) => w.id === "sugg")!.every).not.toBe("30m");
+      const done = await call(admin, "POST", sugg(`/${sid}/approve`), { shown });
+      expect(done.status, done.text).toBe(200);
+      expect(listRepoWatchers().find((w) => w.id === "sugg")!.every).toBe("30m");
+      expect(((await call(admin, "GET", "/api/admin/setting-backups")).json() as { actor: string }[])[0]!.actor).toBe("controller");
+      expect((await call(admin, "GET", sugg())).json()).toEqual([]);
+
+      expect((await offer("45m")).status).toBe("pending");
+      const next = ((await call(admin, "GET", sugg())).json() as { id: string }[])[0]!.id;
+      expect((await call(admin, "POST", sugg(`/${next}/dismiss`))).status).toBe(200);
+      expect(readFileSync(controllerSuggestionsPath(), "utf8")).toContain(suggestionKey(repoId, "sugg", "every", "45m"));
+      expect((await offer("45m")).status).toBe("dismissed-before");
+    } finally {
+      removeRepoWatcher(repoId, "sugg", { by: "test" });
+    }
   });
 });
 

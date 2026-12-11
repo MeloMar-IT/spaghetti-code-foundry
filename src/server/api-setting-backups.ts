@@ -1,13 +1,18 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { MONITOR_ACTOR, auditActions } from "../auth/audit.js";
+import { liveRedactor } from "../credentials/redact.js";
+import type { User } from "../auth/users.js";
+import { approveControllerSuggestion, dismissControllerSuggestion, findControllerSuggestion, listControllerSuggestions, previewControllerSuggestion } from "../repos/controller-suggestions.js";
+import type { ControllerDeps } from "../repos/watcher-controller.js";
 import { changeDetail, watcherChanges } from "../auth/audit-changes.js";
 import { getRepo } from "../auth/repos.js";
 import { DELETED_OWNER, ownerNames } from "../auth/run-owner.js";
-import { SettingBackupError, listSettingBackups, findSettingBackup, shownSettingBackups, type SettingBackup } from "../repos/setting-backups.js";
+import { SettingBackupError, cleanReason, listSettingBackups, findSettingBackup, shownSettingBackups, type SettingBackup } from "../repos/setting-backups.js";
 import { storedEntryOf, undoProblems, undoWatcherChange } from "../repos/watchers.js";
-import { guardedRepos, guardedWatchers, watcherRows } from "./api-repos.js";
+import { guardedRepos, guardedWatchers, watcherChecks, watcherRows } from "./api-repos.js";
 import { reasonOf } from "./change-reason.js";
-import { HttpError, send } from "./http.js";
-import type { Route } from "./server.js";
+import { HttpError, readJson, send } from "./http.js";
+import type { ApiContext, Route } from "./server.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ID_RE = /^[\w.-]{1,100}$/;
@@ -67,8 +72,77 @@ function undoLines(id: string, before: object | null, after: object | null): str
   return watcherChanges(before as Record<string, unknown>, after as Record<string, unknown>).map((c) => changeDetail(c, `watcher ${id} (undo): `));
 }
 
+/** The suggestions whose approval or dismissal runs now: a second one of the same id answers 409. */
+const handling = new Set<string>();
+
+/** What the controller saves with: the same checks as a person's save, the audit and the follow-up of the server. */
+function controllerDeps(ctx: ApiContext): ControllerDeps {
+  return {
+    checksFor: async (repoId) => {
+      const rec = guardedRepos(ctx, () => getRepo(repoId));
+      return rec ? watcherChecks(ctx, rec) : undefined;
+    },
+    audit: (by, repoId, lines) => auditActions(ctx.diagLog, by, "repo-change", repoId, lines),
+    onSaved: () => ctx.watchers.sync(),
+  };
+}
+
+const STATUS = { refused: 409, failed: 503 } as const;
+
+/** `admin/controller-suggestions`: the suggestions of the controller that wait for an admin (#1316). */
+async function suggestionRoutes(ctx: ApiContext, req: IncomingMessage, res: ServerResponse, seg: string[], method: string, user: User): Promise<boolean> {
+  if (seg.length === 2 && method === "GET") {
+    const filter = filterOf(req);
+    return send(res, 200, guardedWatchers(ctx, () => listControllerSuggestions(filter))), true;
+  }
+  if (seg.length !== 4 || method !== "POST" || !["preview", "approve", "dismiss"].includes(seg[3]!)) return false;
+  const id = seg[2]!;
+  const reason = seg[3] === "dismiss" ? reasonOf(req) : undefined;
+  const shown = seg[3] === "approve" ? approvalShown(await readJson(req)) : "";
+  const found = guardedWatchers(ctx, () => findControllerSuggestion(UUID_RE.test(id) ? id : ""));
+  if (!found) throw new HttpError(404, "no such suggestion");
+  if (!guardedRepos(ctx, () => getRepo(found.repoId))) throw new HttpError(409, NO_REPO);
+  if (handling.has(id)) throw new HttpError(409, "this suggestion is being handled; wait for it to finish");
+  handling.add(id);
+  try {
+    if (seg[3] === "preview") {
+      const out = await previewControllerSuggestion(id, controllerDeps(ctx));
+      if (out.status === "preview") return send(res, 200, out.preview), true;
+      throw outcomeError(out);
+    }
+    if (seg[3] === "approve") {
+      const out = await approveControllerSuggestion(id, { by: user.id, shown }, controllerDeps(ctx));
+      if (out.status !== "applied") throw outcomeError(out);
+      const row = watcherRows(ctx).find((w) => w.id === found.watcherId && w.repoId === found.repoId) ?? null;
+      return send(res, 200, { outcome: out, watcher: row }), true;
+    }
+    const gone = guardedWatchers(ctx, () => dismissControllerSuggestion(id, user.id));
+    if (!gone) throw new HttpError(404, "no such suggestion");
+    const redactor = liveRedactor();
+    const why = reason === undefined ? "" : `: ${cleanReason(reason, redactor) ?? ""}`;
+    auditActions(ctx.diagLog, user.id, "repo-change", gone.repoId, [`watcher ${gone.watcherId} (controller): suggestion dismissed: ${gone.path}${why}`.replace(/: $/, "")]);
+    return send(res, 200, { ok: true }), true;
+  } finally {
+    handling.delete(id);
+  }
+}
+
+/** The `shown` of an approval: the body is `{ shown }` with the 64 hex characters of a preview. */
+function approvalShown(body: unknown): string {
+  const shown = typeof body === "object" && body !== null && !Array.isArray(body) ? (body as Record<string, unknown>).shown : undefined;
+  if (typeof shown !== "string" || !/^[0-9a-f]{64}$/.test(shown)) throw new HttpError(400, 'the body is { "shown": <the code of the preview> }');
+  return shown;
+}
+
+function outcomeError(out: { status: string; why?: string }): HttpError {
+  if (out.status === "not-found") return new HttpError(404, "no such suggestion");
+  const status = out.status === "failed" ? STATUS.failed : STATUS.refused;
+  return new HttpError(status, out.why ?? "the change was not saved");
+}
+
 /** The backups of watcher changes and their undo, for admins (the permission table decides who gets here). */
 export const settingBackupRoutes: Route = async (ctx, req, res, seg, method, user) => {
+  if (seg[0] === "admin" && seg[1] === "controller-suggestions") return suggestionRoutes(ctx, req, res, seg, method, user);
   if (seg[0] !== "admin" || seg[1] !== "setting-backups") return false;
   const taken = () => ctx.fileConfig().watchers.map((x) => x.id);
   if (seg.length === 2 && method === "GET") {

@@ -232,6 +232,10 @@ export const RULES: Rule[] = [
   r("POST", "admin/repos/:id/watchers", "no", "add a watcher to a repository (GitHub, with a sign-in that can call the GitHub API); send the `shown` of its preview as X-Watcher-Preview to have a stale one refused with 409"),
   r("PUT", "admin/repos/:id/watchers/:wid", "no", "change a watcher of a repository, or enable or disable it; send the `shown` of its preview as X-Watcher-Preview to have a stale one refused with 409"),
   r("DELETE", "admin/repos/:id/watchers/:wid", "no", "delete a watcher of a repository; every save may send `?reason=` (at most 200 characters), kept with the backup of the change"),
+  r("GET", "admin/controller-suggestions", "no", "the changes the controller suggests that wait for an approval (`repo`, `watcher`, `limit`): the setting, why, the expected effect and the change lines; never a secret"),
+  r("POST", "admin/controller-suggestions/:id/preview", "no", "a fresh preview of a suggested change, with the `shown` code that an approval needs; saves nothing"),
+  r("POST", "admin/controller-suggestions/:id/approve", "no", "approves a suggested change: the body is `{ shown }` of the preview just seen; saves it with a backup in the admin's name (409 when the preview is stale or the change is refused); audited"),
+  r("POST", "admin/controller-suggestions/:id/dismiss", "no", "dismisses a suggestion; the same proposal is not offered again unless its value differs; optional `?reason=`; audited"),
   r("GET", "admin/setting-backups", "no", "the backups of watcher changes, newest first (`repo`, `watcher`, `limit`): who, when, why, the changes (never the raw values) and whether each can be undone"),
   r("POST", "admin/setting-backups/:id/undo", "no", "undo one change of a watcher: puts the earlier value back exactly (409 when the watcher changed since, the change was undone already, its values were left out because of a secret, or its id is taken); optional `?reason=`; audited"),
   r("POST", "admin/repos/:id/watchers/preview", "no", "show what adding a watcher would do: the settings, the diff and every problem; saves nothing"),
@@ -343,7 +347,7 @@ export const ruleKey = (rule: Rule) => `${rule.method} ${rule.path}`;
 export const NEVER_GRANTED: readonly string[] = [
   "credentials", "admin/credentials", "admin/ai-accounts", "users", "service-accounts", "admin/view-as", "password", "account",
   "config", "settings", "restart", "onboarding/agents", "agent-roles", "admin/repos/:id/agent-roles", "admin/repos/:id/settings", "repos/:id/publish-remote",
-  "autonomy", "self-update", "plugins", "audit/export", "admin/data/export-hold", "admin/data/export-release", "admin/data/import", "admin/data/import-confirm", "admin/install", "admin/sonar", "admin/mail",
+  "autonomy", "self-update", "plugins", "audit/export", "admin/data/export-hold", "admin/data/export-release", "admin/data/import", "admin/data/import-confirm", "admin/install", "admin/sonar", "admin/mail", "admin/controller-suggestions",
 ];
 
 /** True when no scope may hold a rule with this path. */
