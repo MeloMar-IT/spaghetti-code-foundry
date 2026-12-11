@@ -6207,6 +6207,8 @@ The check answers only with these fixed texts and the server's version; nothing 
 
 **SonarQube scan of develop.** When a repository's **Scan with SonarQube** switch is on and a server is set, the daily release check (`release-daily`) scans `develop` after its tests and build pass, and before the release pull request develop → main is opened or updated. So you see the state of `develop` before it reaches `main`. The pull request, and the daily check comment, get a section "SonarQube on `develop`": the open findings per severity, then the open Blockers and Highs at the top (up to 20 of them; the rest are counted, "… and N more on the server"). The scanner runs with Docker or locally, as set in Settings; its output is kept in the run folder (`sonar-scan.log`), with the token removed. If the server is down, the scanner is missing, the analysis fails, or the findings cannot be read in full, the release still goes on, and its section says **Not scanned** with the reason. A repository with the switch off, or a Foundry without a SonarQube server, runs as before, and its pull request has no SonarQube section. Only the checkout that passed the tests is scanned; if it was changed since, the section says **Not scanned**. The token does not need project admin rights to follow the analysis.
 
+**Shared AI accounts (#1376).** Several people can share one AI account, so their work does not have to run on the owner's own login. An admin adds an account with a name, a kind and the secret: `anthropic-api-key` (a Claude API key), `claude-oauth-token` (a Claude Team or Enterprise token) or `openai-api-key` (an OpenAI API key). The secret is stored encrypted in the credential store (the macOS Keychain, or the secret file on other systems), is kept across restarts, and is never shown again. The list of accounts (**Administration**, or `scf admin ai-accounts`) shows the name, the kind, the day it was created, a fingerprint, and who it is assigned to; it never shows a secret. Each person can have one account for their Claude steps (a Claude kind) and one for their Codex steps (`openai-api-key`). Choose them with `PUT /api/users/:id/ai-account` (`{ claude, codex }`; `null` or an empty text means the owner's setup, and a field left out stays as it is), or with `scf users ai-account <id> --claude <account id> --codex <account id>`. A person with no choice keeps the owner's setup, as before. Removing an account is refused (409, "still used by …") while anyone is assigned to it: first give those people another account or the owner's setup, then remove it. Removing deletes the account and its secret; the secret is never written to a log, an answer, the audit log or a run. Adding, removing and choosing are written to the audit log as `ai-account-add`, `ai-account-remove` and `ai-account-assign`. Deleting a person removes their choice. Runs do not use these accounts yet: the choice is only recorded for the next part of the change.
+
 **Budget & capacity** — the daily budget stops new work when today's (estimated) spend reaches
 it; paused runs continue the next day. An admin can also set a daily budget per user (Administration › People and access › **Users**). Flows can also cap one run (`limits.max_cost_usd`).
 
@@ -7107,9 +7109,10 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `POST /api/users/:id/unlock` | yes | no | secret | remove the lock after too many wrong tries (a short wait for the address can remain) |
 | `GET /api/users/:id/app-repos` | yes | no | secret | the repositories an account may connect through the GitHub App |
 | `PUT /api/users/:id/app-repos` | yes | no | secret | set the repositories an account may connect through the GitHub App (`owner/name` or `owner/*`); an empty list allows none |
+| `PUT /api/users/:id/ai-account` | yes | no | secret | choose the shared AI account of one account for its Claude steps (`claude`) and its Codex steps (`codex`); `null` or an empty text means the owner's setup, a field left out stays; audited |
 | `DELETE /api/users/:id` | yes | no | secret | delete an account with its sessions, repositories, refinement sessions, Ask Foundry conversations and stored credentials |
 | `GET /api/service-accounts` | yes | no | secret | list the service accounts (accounts for programs) with their scope, token state and last use, the person each acts for (`actsFor`, `actsForName`, `actsForProblem`), the routes a scope may hold (`grantable`) and the person accounts it may act for (`people`); never a token |
-| `POST /api/service-accounts` | yes | no | secret | add a service account (`name`, `scope`: rule keys such as `GET runs`, `actsFor`: the id of a person whose work it sees and answers); no password, no browser session; the answer has the token, shown once; a scope with a route that can never be granted (credentials, users, settings, autonomy, self-update, plugins, the audit export) is refused with 400 |
+| `POST /api/service-accounts` | yes | no | secret | add a service account (`name`, `scope`: rule keys such as `GET runs`, `actsFor`: the id of a person whose work it sees and answers); no password, no browser session; the answer has the token, shown once; a scope with a route that can never be granted (credentials, AI accounts, users, settings, autonomy, self-update, plugins, the audit export) is refused with 400 |
 | `PUT /api/service-accounts/:id` | yes | no | secret | change the name, scope or `actsFor` of a service account (same checks as when it is added; `actsFor: null` clears it) |
 | `POST /api/service-accounts/:id/rotate` | yes | no | secret | give a service account a new token; the old one stops at once; the answer has the new token, shown once |
 | `POST /api/service-accounts/:id/revoke` | yes | no | secret | revoke the token of a service account; it stops at once; rotate gives a new one |
@@ -7151,6 +7154,9 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `POST /api/admin/view-as` | yes | no | secret | start a read-only view of one user's display for 30 minutes (GET calls with ?as=<id> are then answered as for that user); writes an audit line |
 | `DELETE /api/admin/view-as` | yes | no | secret | end the view of a user's display |
 | `GET /api/admin/credentials` | yes | no | secret | the stored credentials of all accounts, without any secret |
+| `GET /api/admin/ai-accounts` | yes | no | secret | the shared AI accounts with their kind, fingerprint, whether the secret is there (`ready`) and who uses each; never a secret |
+| `POST /api/admin/ai-accounts` | yes | no | secret | add a shared AI account (`name`, `kind`: `anthropic-api-key`, `claude-oauth-token` or `openai-api-key`, `secret`); the secret is never returned; audited |
+| `DELETE /api/admin/ai-accounts/:id` | yes | no | secret | remove a shared AI account and its secret; refused with 409 while it is assigned to someone; audited |
 | `GET /api/admin/components` | yes | no | admin | the kind, id, version, owner, risk, lifecycle, approved version, last review, evaluation suite and status of each component, and the read problems as fixed text; no paths |
 | `GET /api/admin/data/inventory` | yes | no | admin | every item of the data folder from the catalogue with its count, size and dates, and the paths the catalogue does not know or could not read, relative to the data folder; never file contents |
 | `GET /api/admin/data/selection` | yes | no | admin | the saved choice of what a move or backup takes along (or the defaults), and the count and size of every option; no paths and no file contents |
@@ -9355,7 +9361,8 @@ Once a token is set, in this process or another (for example `scf auth set-token
 **Stored credentials.** A token or an ssh key can be stored through the API
 (`POST /api/credentials`); you cannot add one in the web interface, and runs do not use them yet.
 An admin can see them on the **Credentials** page (**Administration** → **Credentials** under People and access):
-owner, provider, identity, scope, fingerprint, created and last used, never the secret. They are kept in
+owner, provider, identity, scope, fingerprint, created and last used, never the secret. The secrets of shared AI accounts
+(see "Shared AI accounts" in chapter 7) are kept in the same store but are not listed there; they are on the AI accounts list. They are kept in
 `credentials.json` in the data folder (mode `0600`), encrypted with AES-256-GCM. The key is not in
 the data folder: it is in the macOS Keychain, as an item of the service
 `claude-factory-credential-key`. Only macOS is supported. The token or deploy key of a repository is stored here
@@ -10416,7 +10423,11 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf user break-glass <e-mail> on\|off` | Mark the one local admin that may sign in with a password while an identity provider is active, or remove the mark. Only an active admin with a password can be marked; marking another account moves the mark. Writes one audit line per changed account |
 | `scf user password <e-mail>` | Set a new password and sign the account out; also for an account without a password (its link ends) |
 | `scf user block <e-mail> [--stop-work]` / `scf user unblock <e-mail>` | Block (and sign out) or unblock an account (not the last admin). Queued jobs are cancelled; `--stop-work` also cancels running and waiting runs |
-| `scf user delete <e-mail>` | Delete an account, its sessions and its stored credentials (not the last admin) |
+| `scf user delete <e-mail>` | Delete an account, its sessions, its stored credentials and its shared AI account choice (not the last admin) |
+| `scf admin ai-accounts` | List the shared AI accounts with their kind, fingerprint, state and users; never a secret (admin); see "Shared AI accounts" in chapter 7 |
+| `scf admin ai-account-add <name> --kind <kind>` | Store a shared AI account; the secret is asked for with hidden input and never shown again (admin) |
+| `scf admin ai-account-remove <id>` | Remove a shared AI account and its secret; refused while someone is assigned to it (admin) |
+| `scf users ai-account <id> --claude <account id> --codex <account id>` | Choose the shared AI account of a person for Claude and Codex steps; `""` means the owner's setup (admin) |
 | `scf credential rotate-key` | Re-encrypt all stored credentials under a new key |
 | `scf credential check` | Check that the macOS Keychain can store, read and remove the key |
 | `scf auth set-token` / `status` / `clear-token` | Store the Claude token in the macOS Keychain (stdin or a terminal; no operand or option), show where the sign-in comes from and when it was set, or remove it (chapter 7, "Claude token in the Keychain") |

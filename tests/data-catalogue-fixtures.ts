@@ -5,6 +5,7 @@
 /** A folder or a link in the place of a file (or the reverse), to make a read or a write fail. */
 const wrongKind: Record<string, string[]> = {
   "account-work": ["users.json"],
+  "ai-accounts": ["audit.jsonl"],
   "ai-token": ["ai-token.json"],
   "sonar-token": ["sonar-token.json"],
   "api-restart": ["monitor-repairs.jsonl"],
