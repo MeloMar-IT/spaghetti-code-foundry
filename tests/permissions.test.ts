@@ -243,6 +243,10 @@ const EXAMPLES: Record<string, Example> = {
   "POST users/:id/unlock": no(`users/${UNKNOWN}/unlock`, 404, {}),
   "GET users/:id/app-repos": no(`users/${UNKNOWN}/app-repos`, 404),
   "PUT users/:id/app-repos": no(`users/${UNKNOWN}/app-repos`, 404, { repos: [] }),
+  "PUT users/:id/ai-account": no(`users/${UNKNOWN}/ai-account`, 404, { claude: null }),
+  "GET admin/ai-accounts": no("admin/ai-accounts", 200),
+  "POST admin/ai-accounts": no("admin/ai-accounts", 400, { name: "x", kind: "nope", secret: "" }),
+  "DELETE admin/ai-accounts/:id": no(`admin/ai-accounts/${UNKNOWN}`, 404),
   "POST password": { path: "password", body: {}, user: 400, admin: 400 },
   "GET me/view": { path: "me/view", user: 200, admin: 200 },
   "PUT me/view": { path: "me/view", body: {}, user: 400, admin: 400 },
@@ -395,6 +399,7 @@ describe("the table", () => {
     expect(findRule("DELETE", ["repos", UNKNOWN, "preview"])?.path).toBe("repos/:id/preview");
     expect(findRule("DELETE", ["repos", "nope", "nope"])?.path).toBe("repos/:owner/:name");
     expect(findRule("PUT", ["users", "limits"])?.path).toBe("users/limits");
+    expect(findRule("PUT", ["users", UNKNOWN, "ai-account"])?.path).toBe("users/:id/ai-account");
     expect(findRule("POST", ["admin", "repos", UNKNOWN, "watchers"])?.path).toBe("admin/repos/:id/watchers");
     expect(findRule("DELETE", ["admin", "repos", UNKNOWN, "watchers", "w"])?.path).toBe("admin/repos/:id/watchers/:wid");
     expect(findRule("POST", ["admin", "repos", UNKNOWN, "watchers", "x", "preview"])?.path).toBe("admin/repos/:id/watchers/:wid/preview");
