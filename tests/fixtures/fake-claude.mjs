@@ -210,6 +210,11 @@ if ((prompt.includes("CLAUDE_HANG") || prompt.includes("CLAUDE_HANG_SILENT")) &&
   setInterval(() => {}, 1000); // a pending promise alone lets node exit
   await new Promise(() => {});
 }
+// FAKE_SONAR_FIX="<file> <text>": the fix turn of release-daily (a prompt that starts "SonarQube fix:") writes that file.
+if (process.env.FAKE_SONAR_FIX && prompt.startsWith("SonarQube fix:")) {
+  const [file, ...text] = process.env.FAKE_SONAR_FIX.split(" ");
+  writeFileSync(file, `${text.join(" ")}\n`);
+}
 // FAKE_HANG_IMPLEMENT: the coding turn ("Implement GitHub issue below") leaves half-done.txt in the folder and hangs until it is killed (a time-out).
 if (process.env.FAKE_HANG_IMPLEMENT && prompt.includes("Implement GitHub issue below")) {
   writeFileSync("half-done.txt", "unfinished\n");

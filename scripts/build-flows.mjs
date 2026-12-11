@@ -72,6 +72,8 @@ const VAR_INFO = {
   develop_branch: { label: "Develop branch", help: "The branch that feature branches are merged into.", kind: "text" },
   main_branch: { label: "Main branch", help: "The branch that releases go to.", kind: "text" },
   feature_prefix: { label: "Feature branch prefix", help: "Feature branches start with this text, followed by the issue.", kind: "text" },
+  sonar_fix: { label: "Fix SonarQube findings", help: "The daily release fixes findings of its SonarQube scan on a local fix branch: Claude fixes a batch; a guard, the tests, a new scan and a Codex review decide whether the fix is kept. At most three rounds. Nothing is pushed. yes or no (default).", kind: "yes_no" },
+  sonar_fix_size: { label: "Findings per fix batch", help: "How many SonarQube findings the fix step gets at once, highest severity first. 1 to 50.", kind: "number", min: 1, max: 50 },
   release_pr_waits: { label: "Release pull request retry waits (seconds)", help: "When GitHub fails for a moment while the release pull request is made, the step waits this long, then tries again; one wait per extra try, separated by spaces. Default: 120 180.", kind: "text" },
   hotfix_prefix: { label: "Hotfix branch prefix", help: "Hotfix branches start with this text, followed by the issue.", kind: "text" },
   branch_prefix: { label: "Branch prefix", help: "The day's branch starts with this text, followed by the date.", kind: "text" },
@@ -3772,6 +3774,144 @@ const SONAR_INSERT = [
   "  fi",
 ].join("\n");
 
+// ── The SonarQube fix loop of release-daily (#1404) ──
+// Off unless sonar_fix is yes. The gates are tools/sonar-fix (src/sonar-fix.ts). No step pushes, posts or asks. An ordinary
+// failure goes to sonar_fix_end, which puts the checkout back on develop; only that step can stop the release.
+const SONAR_FIX_TOOL = 'node "$FACTORY_TOOLS/sonar-fix"';
+const SONAR_FIX_STOP = { if: "^SONAR FIX: stop", goto: "sonar_fix_end" };
+const sonarFixShell = (id, fields) => ({ id, type: "shell", jump_only: true, max_visits: 3, on_failure: "sonar_fix_end", ...fields });
+const SONAR_FIX_STEPS = [
+  {
+    id: "sonar_fix_start",
+    type: "shell",
+    description: "Fix SonarQube findings (sonar_fix): make the fix branch from the tested commit",
+    routes: [{ if: "^SONAR FIX: skip", goto: "contracts" }],
+    on_success: "sonar_fix_batch",
+    on_failure: "sonar_fix_end",
+    run: [
+      'case "$FACTORY_VAR_SONAR_FIX" in yes) ;; *) echo "SONAR FIX: skip — sonar_fix is no"; exit 0 ;; esac',
+      `${SONAR_FIX_TOOL} start "{{run.dir}}"`,
+    ].join("\n"),
+  },
+  sonarFixShell("sonar_fix_batch", {
+    description: "The next batch of findings, highest severity first",
+    max_visits: 5,
+    routes: [{ if: "^SONAR FIX: done", goto: "sonar_fix_end" }],
+    on_success: "sonar_fix_code",
+    run: `${SONAR_FIX_TOOL} batch "{{run.dir}}"`,
+  }),
+  {
+    id: "sonar_fix_code",
+    type: "claude",
+    jump_only: true,
+    max_visits: 3,
+    model: "claude-sonnet-5-5",
+    permission_mode: "acceptEdits",
+    allowed_tools: ["Read", "Edit", "Write", "Glob", "Grep"],
+    max_budget_usd: 6,
+    timeout_sec: 2400,
+    on_success: "sonar_fix_guard",
+    on_failure: "sonar_fix_end",
+    on_no_result: "sonar_fix_end",
+    prompt: [
+      "SonarQube fix: fix the findings below in this repository.",
+      "",
+      "Blocker and High are always fixed, even when the finding looks wrong.",
+      "Medium is fixed.",
+      "Low is fixed only when the fix is small and safe.",
+      "",
+      "Rules:",
+      "- Fix the cause. The behaviour of the program stays the same.",
+      "- Do not silence SonarQube: no NOSONAR or other suppression comment, no change to the scanner's settings or exclusions.",
+      "- Do not delete, skip or weaken a test.",
+      "- Do not commit.",
+      "- Ask no questions: nobody answers. Leave a finding you cannot fix.",
+      "",
+      "{{steps.sonar_fix_batch.output}}",
+    ].join("\n"),
+  },
+  sonarFixShell("sonar_fix_guard", {
+    description: "Refuse a fix that hides a finding or weakens the tests; commit one that passes",
+    routes: [{ if: "^SONAR FIX: (sent back|refused|nothing changed)", goto: "sonar_fix_batch" }],
+    on_success: "sonar_fix_tests",
+    run: `${SONAR_FIX_TOOL} guard "{{run.dir}}"`,
+  }),
+  sonarFixShell("sonar_fix_tests", {
+    description: "The tests on the fix; a failure goes back to the last good commit",
+    timeout_sec: 68400, // 6 h slot wait + 12 h largest limit + 1 h; the real limit is verify_timeout_min
+    routes: [{ if: "^SONAR FIX: tests failed", goto: "sonar_fix_batch" }, SONAR_FIX_STOP],
+    on_success: "sonar_fix_rescan",
+    run: [
+      'export FACTORY_TEST_SLOT_WAIT_SEC="${FACTORY_TEST_SLOT_WAIT_SEC:-5400}"',
+      'export FACTORY_TEST_SLOT_STRICT=1',
+      'case "$FACTORY_VAR_TEST_SLOTS" in ""|*[!0-9]*|*[1-9]*) ;; *) export FACTORY_VAR_TEST_SLOTS=2; echo "test_slots 0: the tests of the fix still take a test slot — using 2" ;; esac',
+      'cmd="$FACTORY_VAR_TEST_CMD"; found=0; if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); found=$?; fi',
+      // an empty command would pass `sh -c` without testing anything
+      `case "$found:$cmd" in 0:*[![:space:]]*) ;; *) exec ${SONAR_FIX_TOOL} tests "{{run.dir}}" nocmd ;; esac`,
+      CHECK_LIMIT,
+      'd="{{run.dir}}/sonar-fix"; mkdir -p "$d"; rm -f "$d/tests.started"; : > "$d/tests.log"',
+      'sha0=$(git rev-parse HEAD) || exit 1',
+      'FACTORY_TEST_SLOT_LIMIT_SEC="$limit" FACTORY_TEST_SLOT_STARTED_FILE="$d/tests.started" FACTORY_TEST_SLOT_TRACK_FILE="$track" "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$cmd" > "$d/tests.log" 2>&1; code=$?',
+      'result=failed; [ "$code" -eq 0 ] && result=passed',
+      'if [ "$code" -eq 75 ] && [ ! -s "$d/tests.started" ] && tail -n 1 "$d/tests.log" | grep -q "^test-slot: .* — not running$"; then result=noslot; fi',
+      `${SONAR_FIX_TOOL} tests "{{run.dir}}" "$result" "$sha0"`,
+    ].join("\n"),
+  }),
+  sonarFixShell("sonar_fix_rescan", {
+    description: "Scan the fix again under the repository's SonarQube project",
+    timeout_sec: 3600,
+    routes: [SONAR_FIX_STOP],
+    on_success: "sonar_fix_review",
+    // As sonar_scan: only the engine gives this step the server, the project and the token (FOUNDRY_SONAR*).
+    run: [
+      'd="{{run.dir}}/sonar-rescan"; rm -rf "$d"; mkdir -p "$d" || exit 1',
+      'FACTORY_OUT_VERIFY="$FACTORY_OUT_SONAR_FIX_TESTS" FACTORY_VAR_DEVELOP_BRANCH="$(git rev-parse --abbrev-ref HEAD)" node "$FACTORY_TOOLS/sonar-scan" "$d" > "$d/scan.log" 2>&1 || echo "sonar: the scan tool stopped with an error"',
+      "unset FOUNDRY_SONAR_TOKEN",
+      `${SONAR_FIX_TOOL} rescan "{{run.dir}}"`,
+    ].join("\n"),
+  }),
+  {
+    id: "sonar_fix_review",
+    type: "claude",
+    jump_only: true,
+    max_visits: 3,
+    skill_role: "reviewer",
+    agent: "codex",
+    permission_mode: "dontAsk",
+    allowed_tools: ["Read", "Glob", "Grep"],
+    on_success: "sonar_fix_verdict",
+    on_failure: "sonar_fix_end",
+    on_no_result: "sonar_fix_end",
+    prompt: [
+      "SonarQube fix review: another AI changed this repository to fix SonarQube findings.",
+      "Run the `git diff <commit> HEAD` command of the REVIEW line below and review that change for two things only:",
+      "1. The behaviour of the program stays the same.",
+      "2. There are no fake fixes: a finding is not hidden, silenced or only moved, and no test is weakened.",
+      "List each problem with its file and line. Change nothing. Ask no questions.",
+      "",
+      "{{steps.sonar_fix_rescan.output}}",
+      "",
+      "End with one of these two lines:",
+      "VERDICT: APPROVE",
+      "VERDICT: REJECT",
+    ].join("\n"),
+  },
+  sonarFixShell("sonar_fix_verdict", {
+    description: "Keep an approved fix; send a rejected one back",
+    on_success: "sonar_fix_batch",
+    run: `printf '%s\\n' "$FACTORY_OUT_SONAR_FIX_REVIEW" | ${SONAR_FIX_TOOL} verdict "{{run.dir}}"`,
+  }),
+  {
+    // No on_failure: an unknown checkout must not be released.
+    id: "sonar_fix_end",
+    type: "shell",
+    jump_only: true,
+    description: "Back to the tested develop; write sonar-fix.json",
+    on_success: "contracts",
+    run: `${SONAR_FIX_TOOL} end "{{run.dir}}"`,
+  },
+];
+
 // ── release-daily: develop → main once a day (gitflow) ──
 write("release-daily", {
   title: "Daily release pull request develop → main (gitflow)",
@@ -3787,6 +3927,7 @@ write("release-daily", {
     "                                   → slow tests (T4, slow_test_cmd) when set and all passed, within the same time limit; a failure blocks the release",
     "                                   → update rehearsal (rehearsal_cmd) when set and the checks passed; a failure stops the release (no pull request; an open one becomes a draft)",
     "                                   → SonarQube scan of develop (when on; never holds the release; the PR says when it was not scanned)",
+    "                                   → sonar_fix yes: at most 3 rounds of fix (Claude) → guard → tests → new scan → review (Codex) on a local fix branch",
     "                                   → contract check against the real tools (repositories with release tools; never holds the release)",
     "                                   → open / update the PR develop → main",
     "                                   (lists and closes the merged issues; draft while red or not finished in time) → comment the checks",
@@ -3799,7 +3940,7 @@ write("release-daily", {
   description: "Once a day: full tests and build on develop, then one pull request develop → main that closes the merged issues",
   workspace: "empty",
   defaults: { timeout_sec: 3600 },
-  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", rehearsal_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2", trigger_label: "", release_pr_waits: "120 180" },
+  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", rehearsal_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2", trigger_label: "", release_pr_waits: "120 180", sonar_fix: "no", sonar_fix_size: "10" },
   steps: [
     clone,
     {
@@ -3994,6 +4135,7 @@ write("release-daily", {
         'node "$FACTORY_TOOLS/sonar-scan" "{{run.dir}}"',
       ].join("\n"),
     },
+    ...SONAR_FIX_STEPS,
     {
       // The contract check of the release (#1065). It never holds the release: the tool ends green, and a step that is cut
       // off goes on to release_pr. The suites run repository code, so only the second step may reach the repository.
