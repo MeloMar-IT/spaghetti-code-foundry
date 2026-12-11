@@ -575,7 +575,7 @@ describe("the dialog", () => {
       const source = field(root(), "source")!;
       source.value = "schedule";
       source.fire("change");
-      const groups = walk(root()).filter((e) => e.tag === "details");
+      const groups = walk(root()).filter((e) => e.tag === "details" && !walk(e).some((c) => c.tag === "summary" && c.textContent === "Advanced settings"));
       expect(groups).toHaveLength(4);
       expect(groups[0]!.parent!.hidden).toBe(true);
       expect(!!groups[3]!.parent!.hidden).toBe(false);
@@ -594,7 +594,8 @@ describe("the dialog", () => {
       const input = field(root(), "status_labels.working")!;
       expect(input.attrs["aria-invalid"]).toBe("true");
       expect(root().textContent).toContain("status_labels.working: Invalid input");
-      expect(walk(root()).filter((e) => e.tag === "details").map((d) => !!(d as any).open)).toEqual([true, false, false, false]);
+      const own = walk(root()).filter((e) => e.tag === "details" && !walk(e).some((c) => c.tag === "summary" && c.textContent === "Advanced settings"));
+      expect(own.map((d) => !!(d as any).open)).toEqual([true, false, false, false]);
     });
 
     it("the watcher page lists options that are not at their default, for a file and a repository watcher", async () => {

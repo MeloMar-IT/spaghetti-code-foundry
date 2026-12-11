@@ -2,7 +2,8 @@ import { api } from "./api.js";
 import { fieldFor, h, modal, showError } from "./dom.js";
 import { mergeVars, splitVars, varFields } from "./var-fields.js";
 
-import { check, f, input, optionsBody, watcherOptions } from "./watcher-options.js";
+import { check, f, hasChild, input, optionsBody, watcherOptions } from "./watcher-options.js";
+import { DEFAULT_PRESET, quickSetup, SETUP_PRESETS, setupSettings } from "./watcher-setup.js";
 import { previewView, problemLine } from "./watcher-preview.js";
 import { reasonField } from "./setting-backups.js";
 
@@ -118,7 +119,10 @@ export function repoWatcherDialog({ repos, flows, existing }) {
     if (available.length) repo.value = available[0].id;
     // A local project (no GitHub) cannot have the options that need GitHub; its trigger is the state go.
     const isLocal = () => (existing ? String(existing.github_repo ?? "").startsWith("local:") : (repos ?? []).find((r) => r.id === repo.value)?.method === "local");
-    const flow = input(w.flow, { class: "mono", list: "watcher-flows", onChange: () => void load() });
+    const flow = input(w.flow, { class: "mono", list: "watcher-flows", onChange: () => {
+      showFor();
+      void load();
+    } });
     const sources = { ...SOURCES, ...(OLD_SOURCES[w.source] ? { [w.source]: OLD_SOURCES[w.source] } : {}) };
     const source = h("select", { name: "source", onChange: () => {
       if (DEFAULT_FLOWS[source.value] && Object.values(DEFAULT_FLOWS).includes(flow.value)) flow.value = DEFAULT_FLOWS[source.value];
@@ -156,7 +160,11 @@ export function repoWatcherDialog({ repos, flows, existing }) {
       }
       return shown ? mergeVars(next, shown.read({ lenient: true }).values) : next;
     };
+    let lastInfo = {};
+    let lastDefaults = {};
     const render = (info, defaults) => {
+      lastInfo = info;
+      lastDefaults = defaults;
       const { fields: own, rest } = splitVars(draft, info);
       const multi = Object.entries(rest).filter(([, v]) => v.includes("\n"));
       areas = Object.fromEntries(multi.map(([k, v]) => [k, h("textarea", { rows: 3, class: "mono", "aria-label": k, value: v })]));
@@ -193,6 +201,15 @@ export function repoWatcherDialog({ repos, flows, existing }) {
     };
     render({}, {});
     const opts = watcherOptions(w, flows);
+    // Quick setup (new watcher only): an answer fills the form fields, so Save sends what the fields show.
+    const applySetup = (answers) => {
+      const s = setupSettings(answers);
+      draft = mergeVars(fold(), s.vars);
+      render(lastInfo, lastDefaults);
+      max.value = String(s.max_per_tick);
+      opts.controls.one_at_a_time.checked = s.one_at_a_time;
+    };
+    const quick = existing ? null : quickSetup({ answers: SETUP_PRESETS.find((p) => p.id === DEFAULT_PRESET).answers, onChange: applySetup });
     const enabled = check(w.enabled, "Enabled");
     const err = h("p", { class: "status bad flush", role: "alert" });
     const why = reasonField();
@@ -204,7 +221,9 @@ export function repoWatcherDialog({ repos, flows, existing }) {
       const named = /^vars\.([\w-]+):/.exec(String(m ?? ""))?.[1];
       const own = opts.fieldOf(m);
       if (own) opts.reveal(own);
-      showError(err, m, { fields: [...Object.values(fields), ...Object.values(controls), ...Object.values(opts.controls)], field: (named && controls[named]) || own || fields[fieldFor(m, PAIRS)] });
+      const target = (named && controls[named]) || own || fields[fieldFor(m, PAIRS)];
+      if (target && hasChild(advanced, target)) advanced.open = true;
+      showError(err, m, { fields: [...Object.values(fields), ...Object.values(controls), ...Object.values(opts.controls)], field: target });
     };
     const noRepo = !existing && !available.length;
     let waiting = false;
@@ -282,7 +301,13 @@ export function repoWatcherDialog({ repos, flows, existing }) {
     const releaseField = h("div", {}, releaseBuild.row,
       h("small", { class: "muted" }, "After each new commit on main, builds the release files on this machine and uploads them to a draft GitHub release. Needs a release-build recipe. Default: off"));
     const branchField = f("Branch to watch", branch);
+    // The presets are made for the shipped issues flow; another flow may ignore these variables.
+    const quickFits = () => source.value === "issues" && flowName() === DEFAULT_FLOWS.issues;
     const showFor = () => {
+      if (quick) {
+        quick.el.hidden = !quickFits();
+        if (quick.el.hidden) advanced.open = true;
+      }
       labelField.hidden = source.value !== "issues";
       taskField.hidden = source.value !== "schedule";
       atField.hidden = source.value !== "schedule";
@@ -294,6 +319,13 @@ export function repoWatcherDialog({ repos, flows, existing }) {
       branchField.hidden = source.value !== "ci-failures";
       opts.showFor(source.value);
     };
+    const advanced = h("details", {}, h("summary", {}, "Advanced settings"), h("div", { class: "stack" },
+      h("div", { class: "grid" }, f("Flow", flow), labelField, branchField),
+      h("div", { class: "grid" }, f("Check every", every, "e.g. 5m, 1h — for chores: how often it runs, e.g. 1d, 7d"), f("Max new runs per check", max)),
+      fieldsBox,
+      f("Variables for each run", vars, "For variables the flow does not describe. One name=value per line. github_repo and issue/pr are set automatically."),
+      opts.el));
+    advanced.open = !quick;
     showFor();
     const repoField = existing
       ? f("Repository", h("span", { class: "mono" }, existing.github_repo || existing.repoId))
@@ -312,14 +344,11 @@ export function repoWatcherDialog({ repos, flows, existing }) {
         : null,
       f("Id", id),
       f("Source", source),
-      h("div", { class: "grid" }, f("Flow", flow), labelField, branchField),
+      quick?.el,
       taskField,
       atField,
       releaseField,
-      h("div", { class: "grid" }, f("Check every", every, "e.g. 5m, 1h — for chores: how often it runs, e.g. 1d, 7d"), f("Max new runs per check", max)),
-      fieldsBox,
-      f("Variables for each run", vars, "For variables the flow does not describe. One name=value per line. github_repo and issue/pr are set automatically."),
-      opts.el,
+      advanced,
       enabled.row, why.node, previewBox, err, h("div", { class: "row" }, h("span", { class: "spacer" }), save));
   }, { busy: () => state.busy });
 }
