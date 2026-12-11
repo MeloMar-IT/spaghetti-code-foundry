@@ -16,7 +16,8 @@ import { SESSION_TTL_MS, csrfToken, findSession, revokeSession, sessionId } from
 import { StoreError } from "../auth/store.js";
 import { homeMoved } from "../home.js";
 import { HttpError, readJson, send, str } from "./http.js";
-import { isLoopback, requestAccess } from "./net.js";
+import { localGateway } from "./gateway.js";
+import { clientAddress, isLoopback, requestAccess } from "./net.js";
 import type { ApiContext, Route } from "./server.js";
 import { Throttle, retryAfter, verdictText, worst, type Verdict } from "./sign-in-throttle.js";
 
@@ -48,13 +49,8 @@ const MAX_CHECKS = 16;
 let checking = 0;
 const MAX_EMAIL = 254;
 
-/** The caller's address. X-Forwarded-For counts only when the connection comes from the proxy on this Mac. */
-function clientKey(req: IncomingMessage): string {
-  const peer = req.socket.remoteAddress ?? "unknown";
-  const fwd = req.headers["x-forwarded-for"];
-  if (isLoopback(peer) && typeof fwd === "string") return fwd.split(",").pop()!.trim().slice(0, 64) || peer;
-  return peer;
-}
+/** The key of the caller in the sign-in throttle. */
+const clientKey = (req: IncomingMessage): string => clientAddress(req.socket.remoteAddress ?? "unknown", req.headers["x-forwarded-for"], localGateway());
 const BAD_LOGIN = "wrong e-mail or password";
 const INTERNAL = "sign-in is not working; see the server log";
 
@@ -352,9 +348,11 @@ async function setup(ctx: ApiContext, req: IncomingMessage, res: ServerResponse)
   });
 }
 
-/** The routes that need no session: GET/POST/DELETE /api/session, POST /api/setup and POST /api/set-password. */
+/** The routes that need no session: GET /api/live and /api/ready, GET/POST/DELETE /api/session, POST /api/setup and POST /api/set-password. */
 export async function authRoutes(ctx: ApiContext, req: IncomingMessage, res: ServerResponse, seg: string[], method: string): Promise<boolean> {
   if (seg.length !== 1) return false;
+  // Liveness for a container's health check (#1369): no session, from anywhere, says nothing.
+  if (seg[0] === "live" && method === "GET") return send(res, 200, { ok: true }), true;
   // Readiness for the supervisor after an update: no session, answered only to a program on this machine, says nothing.
   if (seg[0] === "ready" && method === "GET") {
     if (!isLoopback(req.socket.remoteAddress) || req.headers["x-forwarded-for"] !== undefined) throw new HttpError(404, "not found");

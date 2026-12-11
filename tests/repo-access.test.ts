@@ -12,7 +12,7 @@ import { listBlocks } from "../src/flow/blocks.js";
 import { claudeBin, fakeGithub, flowPath } from "./helpers/fake-github.js";
 import { remoteTools, runsTestsOrBuild, scanRepoAccess, scanSteps, usesRepo } from "./helpers/repo-access-scan.js";
 
-const TOOLS = ["contracts-nightly", "create-split", "daily-branch", "decide-questions.mjs", "deps-weekly", "develop-batch.mjs", "git-retry", "local-branch", "post-questions", "quiet-wait.mjs", "release-upload", "repo-review", "secret-scan", "split-family", "story", "waits-for"];
+const TOOLS = ["contracts-nightly", "create-split", "daily-branch", "decide-questions.mjs", "deps-weekly", "develop-batch.mjs", "git-retry", "local-branch", "post-questions", "quiet-wait.mjs", "release-upload", "repo-mirror", "repo-review", "secret-scan", "split-family", "story", "waits-for"];
 
 describe("repo-access scan helpers", () => {
   it("usesRepo sees gh, the remote and the remote tools", () => {

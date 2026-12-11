@@ -229,6 +229,35 @@ if (prompt.includes("CLAUDE_GONE") && args.includes("--resume") && String(args[a
   process.stderr.write(`No conversation found with session ID: ${args[args.indexOf("--resume") + 1]}\n`);
   process.exit(1);
 }
+// The monitor's investigation of a finding ("Investigate one finding of the Foundry's monitor"): FAKE_INVESTIGATE replaces the JSON answer (default: a bug),
+// FAKE_INVESTIGATE_COST the cost, FAKE_INVESTIGATE_FAIL=budget|error|noresult|hang makes it fail. FAKE_INVESTIGATE_CAPTURE (a file path) gets one JSON
+// line per call: the arguments, the working folder and its files, and the names of the GitHub token variables it saw.
+if (prompt.startsWith("Investigate one finding of the Foundry's monitor")) {
+  const capture = process.env.FAKE_INVESTIGATE_CAPTURE;
+  if (capture) {
+    const files = Object.fromEntries(readdirSync(".").sort().map((n) => [n, readFileSync(n, "utf8")]));
+    const tokens = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"].filter((n) => process.env[n] !== undefined);
+    appendFileSync(capture, `${JSON.stringify({ args, cwd: process.cwd(), files, tokens })}\n`);
+  }
+  const fail = process.env.FAKE_INVESTIGATE_FAIL;
+  if (fail === "hang") {
+    setTimeout(() => process.exit(1), 120_000); // never ends for a test, and not for hours when a cleanup is missed
+    await new Promise(() => {});
+  }
+  if (fail !== "noresult") {
+    emit({
+      type: "result",
+      subtype: fail === "budget" ? "error_max_budget_usd" : "success",
+      is_error: Boolean(fail),
+      result: fail ? "API Error: 500 internal error" : process.env.FAKE_INVESTIGATE ?? '{"verdict":"bug","cause":"The timer of the check is not cleared.","where":["src/queue/watcher.ts"],"reproduce":["Start a watcher and wait."]}',
+      session_id: "s",
+      total_cost_usd: Number(process.env.FAKE_INVESTIGATE_COST ?? 0.02),
+      num_turns: 1,
+    });
+  }
+  await new Promise((resolve) => process.stdout.write("", resolve));
+  process.exit(fail ? 1 : 0);
+}
 // Canned answers for the built-in blocks, so whole flows can run offline.
 let canned;
 let noResult = false;

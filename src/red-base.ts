@@ -62,7 +62,10 @@ function readFile(file: string): RedFile {
   return { version: 1, repos: {} };
 }
 
-export interface LiveRed { repo: string; branch: string; commit: string; since: string }
+export interface LiveRed { repo: string; branch: string; commit: string; since: string; problem?: string }
+
+/** A state that `liveReds` lists: not cleared, with a commit, a list of failing tests and a valid time. */
+const isLive = (s: RedState | null | undefined): s is RedState => !!s && !s.cleared && typeof s.commit === "string" && Array.isArray(s.failing) && !Number.isNaN(Date.parse(s.since));
 
 /** Every stored state that is red now (not cleared). A missing file has none; a file that cannot be read throws: then nothing is known. */
 export function liveReds(file: string): LiveRed[] {
@@ -76,13 +79,13 @@ export function liveReds(file: string): LiveRed[] {
   const j = JSON.parse(text) as RedFile;
   if (!j || j.version !== 1 || !j.repos || typeof j.repos !== "object") throw new Error("red-base.json is not a state file of version 1");
   return Object.entries(j.repos).flatMap(([repo, branches]) => Object.entries(branches ?? {}).flatMap(([branch, s]) =>
-    s && !s.cleared && typeof s.commit === "string" && Array.isArray(s.failing) && !Number.isNaN(Date.parse(s.since)) ? [{ repo: repo.split("/").slice(-2).join("/"), branch, commit: s.commit, since: s.since }] : []));
+    isLive(s) ? [{ repo: repo.split("/").slice(-2).join("/"), branch, commit: s.commit, since: s.since, ...(typeof s.problem === "string" && s.problem ? { problem: s.problem } : {}) }] : []));
 }
 
-/** A stored state that is not cleared but may not be listed by `liveReds` (a damaged entry) cannot say the branch is green. */
+/** A stored state that is not cleared and that `liveReds` does not list (a damaged entry) cannot say the branch is green. A valid red state can. */
 export function redUnsure(file: string, repo: string, branch: string): boolean {
-  const s: unknown = readFile(file).repos[githubKey(repo)]?.[branch];
-  return s !== undefined && !(s as RedState | null)?.cleared;
+  const s: RedState | null | undefined = readFile(file).repos[githubKey(repo)]?.[branch];
+  return s !== undefined && !s?.cleared && !isLive(s);
 }
 
 /** The base branch the state of a repository is kept for, red or not. */

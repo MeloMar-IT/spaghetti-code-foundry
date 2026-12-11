@@ -213,6 +213,7 @@ const EXAMPLES: Record<string, Example> = {
   "GET runs/:id/transcript/:n": no("runs/nope/transcript/0", 404),
   "GET next": no("next", 200),
   "GET health": no("health", 200),
+  "GET live": { path: "live", user: 200, admin: 200 },
   "GET governor": no("governor", 200),
   "GET board": no("board", 200),
   "GET search": { path: "search?q=x", user: 200, admin: 200 },
@@ -380,6 +381,8 @@ const EXAMPLES: Record<string, Example> = {
   "POST admin/repos/:id/watchers": no(`admin/repos/${UNKNOWN}/watchers`, 404, {}),
   "PUT admin/repos/:id/watchers/:wid": no(`admin/repos/${UNKNOWN}/watchers/x`, 404, {}),
   "DELETE admin/repos/:id/watchers/:wid": no(`admin/repos/${UNKNOWN}/watchers/x`, 404),
+  "POST admin/repos/:id/watchers/preview": no(`admin/repos/${UNKNOWN}/watchers/preview`, 404, {}),
+  "POST admin/repos/:id/watchers/:wid/preview": no(`admin/repos/${UNKNOWN}/watchers/x/preview`, 404, {}),
   "POST admin/view-as": no("admin/view-as", 400, {}),
   "DELETE admin/view-as": no("admin/view-as", 200),
 };
@@ -399,6 +402,7 @@ describe("the table", () => {
     expect(findRule("PUT", ["users", UNKNOWN, "ai-account"])?.path).toBe("users/:id/ai-account");
     expect(findRule("POST", ["admin", "repos", UNKNOWN, "watchers"])?.path).toBe("admin/repos/:id/watchers");
     expect(findRule("DELETE", ["admin", "repos", UNKNOWN, "watchers", "w"])?.path).toBe("admin/repos/:id/watchers/:wid");
+    expect(findRule("POST", ["admin", "repos", UNKNOWN, "watchers", "x", "preview"])?.path).toBe("admin/repos/:id/watchers/:wid/preview");
     expect(findRule("GET", ["admin", "credentials"])?.path).toBe("admin/credentials");
     expect(findRule("POST", ["admin", "credentials"])).toBeUndefined();
     expect(findRule("GET", ["admin", "components"])?.path).toBe("admin/components");
@@ -544,6 +548,13 @@ describe("the walk", () => {
     }
     expect((await call(admin, "POST", "/api/flows", {})).status).toBe(404);
     expect((await call(admin, "GET", "/api/blocks/x")).status).toBe(404);
+  });
+
+  it("answers the liveness check without a session, with nothing but ok", async () => {
+    const r = await fetch(base + "/api/live");
+    expect(r.status).toBe(200);
+    expect(await r.text()).toBe('{"ok":true}');
+    expect((await fetch(base + "/api/live", { method: "POST" })).status).not.toBe(200);
   });
 
   it("checks the CSRF token before the role", async () => {

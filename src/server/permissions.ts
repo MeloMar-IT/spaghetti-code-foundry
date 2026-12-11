@@ -14,6 +14,7 @@ export type { DataClass };
  * and the calls marked `own` on runs the user started (any other run answers 404, like an unknown one). A call that is not in the table is answered with 404.
  * A GET call with `?as=<id>` from an admin with a running view is answered with the rules of that user (see view-as.ts); `GET /api/session` ignores it.
  * The routes /api/session, /api/setup and /api/set-password need no session and are not in the table.
+ * /api/live and /api/ready need no session either; /api/live is in the table so that the guide lists it.
  */
 export type UserAccess = "yes" | "no" | "own";
 
@@ -145,6 +146,7 @@ export const RULES: Rule[] = [
   r("GET", "runs/:id/transcript/:n", "no", "the transcript of a step"),
   r("GET", "next", "no", "what happens next, for all runs"),
   r("GET", "health", "no", "server health, with the package version (`package`)"),
+  r("GET", "live", "yes", "liveness check of a container (`scf live` calls it): needs no session, answers only `{\"ok\":true}`; a service token is refused", "none"),
   r("GET", "board", "no", "the board of all work"),
   r("GET", "search", "yes", "find runs, repositories, refinement sessions and flows by text or id (a user: their own and the flows they can start; an admin: all accounts and the board's issues)"),
   r("GET", "since", "no", "what changed since a time"),
@@ -219,9 +221,11 @@ export const RULES: Rule[] = [
   r("PUT", "admin/repos/:id/ready", "no", "set the Definition of Ready of a repository, or put the default list back"),
   r("POST", "admin/repos/:id/transfer", "no", "move a repository to another account, by e-mail"),
   r("GET", "admin/repos/:id/watchers", "no", "the watchers of a repository, with status and holds"),
-  r("POST", "admin/repos/:id/watchers", "no", "add a watcher to a repository (GitHub, with a sign-in that can call the GitHub API)"),
-  r("PUT", "admin/repos/:id/watchers/:wid", "no", "change a watcher of a repository, or enable or disable it"),
+  r("POST", "admin/repos/:id/watchers", "no", "add a watcher to a repository (GitHub, with a sign-in that can call the GitHub API); send the `shown` of its preview as X-Watcher-Preview to have a stale one refused with 409"),
+  r("PUT", "admin/repos/:id/watchers/:wid", "no", "change a watcher of a repository, or enable or disable it; send the `shown` of its preview as X-Watcher-Preview to have a stale one refused with 409"),
   r("DELETE", "admin/repos/:id/watchers/:wid", "no", "delete a watcher of a repository"),
+  r("POST", "admin/repos/:id/watchers/preview", "no", "show what adding a watcher would do: the settings, the diff and every problem; saves nothing"),
+  r("POST", "admin/repos/:id/watchers/:wid/preview", "no", "show what a change of a watcher would do: before, after, the diff and every problem; saves nothing; send its `shown` as X-Watcher-Preview with the save to have a stale one refused with 409"),
   r("POST", "admin/view-as", "no", "start a read-only view of one user's display for 30 minutes (GET calls with ?as=<id> are then answered as for that user); writes an audit line"),
   r("DELETE", "admin/view-as", "no", "end the view of a user's display"),
   r("GET", "admin/credentials", "no", "the stored credentials of all accounts, without any secret"),
@@ -238,7 +242,7 @@ export const RULES: Rule[] = [
   r("POST", "admin/install/activate", "no", "make a retired install active again (the way back); audited"),
   r("POST", "admin/install/resume", "no", "start the watchers again after another install was seen; audited"),
   r("GET", "admin/sonar", "no", "the SonarQube address, scanner and scanner image, and whether a token is stored and when it was set; never the token"),
-  r("PUT", "admin/sonar/token", "no", "store or replace the Foundry-wide SonarQube token in the Keychain (`{ token }`); never shown again; audited"),
+  r("PUT", "admin/sonar/token", "no", "store or replace the Foundry-wide SonarQube token in the Keychain (`{ token }`); never shown again; audited; when the Keychain may have stored it but did not confirm it, 500 with `stored: \"unknown\"` (a refusal gives 500 without it)"),
   r("DELETE", "admin/sonar/token", "no", "remove the SonarQube token from the Keychain; audited"),
   r("POST", "admin/sonar/check", "no", "check the saved SonarQube address and the stored token without a scan: `{ state, message, version?, missing? }` (`reachable`, `wrong-token`, `missing-rights` or `unreachable`); 400 when no address is set; never the token"),
   r("POST", "admin/data/import-confirm", "no", "confirm an import: the watchers, schedules and queued runs start; 409 when nothing waits or a required item of the redo list is missing (override: true starts anyway); audited"),

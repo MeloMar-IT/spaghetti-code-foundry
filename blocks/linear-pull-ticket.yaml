@@ -6,6 +6,7 @@ vars:
 steps:
   - id: pull_ticket
     type: shell
+    on_failure: fail
     run: |
       case "$FACTORY_VAR_TICKET" in *[!A-Za-z0-9-]*|'') echo "set var ticket to a Linear id like ENG-123"; exit 1;; esac
       : "${LINEAR_API_KEY:?set LINEAR_API_KEY}"

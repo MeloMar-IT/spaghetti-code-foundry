@@ -130,6 +130,12 @@ describe("refusals", () => {
     expect(shown.entries.find((e: any) => e.result === "failed" && e.target.text === "GET repos").actor.name).toBe("Robot");
   });
 
+  it("refuses a token on the liveness check, as on every route without a session", async () => {
+    const r = await withToken(token, "GET", "/api/live");
+    expect(r.status).toBe(403);
+    expect((await json(r)).error).toBe("a service token cannot be used here");
+  });
+
   it("refuses a route that has no rule with 404 and audits it", async () => {
     expect((await withToken(token, "GET", "/api/nope")).status).toBe(404);
     expect((await audit())[0]).toMatchObject({ result: "failed", target: "GET unknown route" });

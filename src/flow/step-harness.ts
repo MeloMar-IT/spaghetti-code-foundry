@@ -42,6 +42,8 @@ export interface StepHarnessOptions {
   config?: Config;
   /** Default: a private temporary folder. */
   lockDir?: string;
+  /** More variables, over the engine's own: stands in for what the engine sets from repository access (a test of a clone step). */
+  env?: Record<string, string>;
 }
 
 export interface StepHarnessResult {
@@ -140,7 +142,7 @@ export function harnessEnv(o: StepHarnessOptions & { step: ShellStep; lockDir: s
   };
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(inheritedEnv())) if (v !== undefined && !/^(FACTORY_|SCF_)/.test(k)) env[k] = v;
-  Object.assign(env, stepEnv(scope, engine, o.step));
+  Object.assign(env, stepEnv(scope, engine, o.step), o.env);
   if (o.fakeTools) env.PATH = [o.fakeTools, env.PATH].filter(Boolean).join(delimiter);
   return env;
 }

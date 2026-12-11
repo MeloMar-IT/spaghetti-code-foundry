@@ -21,7 +21,7 @@ export interface SonarStepDeps {
   isShipped?: (flow: Flow) => boolean;
   record?: (githubRepo: string, owner: string | undefined) => RepoRecord | undefined;
   ensure?: (rec: RepoRecord, config: Pick<Config, "sonar">) => Promise<SonarProjectView>;
-  token?: () => string | undefined;
+  token?: () => string | undefined | Promise<string | undefined>;
 }
 
 const NAMES = ["FOUNDRY_SONAR", "FOUNDRY_SONAR_NOTE", "FOUNDRY_SONAR_URL", "FOUNDRY_SONAR_PROJECT", "FOUNDRY_SONAR_SCANNER", "FOUNDRY_SONAR_IMAGE", "FOUNDRY_SONAR_TOKEN"] as const;
@@ -74,7 +74,7 @@ export async function sonarStepEnv(
     const view = await (deps.ensure ?? ((r, c) => ensureSonarProject(r, c, { ...(log ? { log } : {}) })))(rec, config);
     if (view.state === "failed") return give("fail", view.message);
     if (view.state !== "created") return give("fail", "the SonarQube project could not be made");
-    const token = (deps.token ?? (() => sonarTokenForScan(log)))();
+    const token = await (deps.token ?? (() => sonarTokenForScan(log)))();
     if (token === undefined) return give("fail", "no SonarQube token is stored");
     return give("on", "", {
       FOUNDRY_SONAR_URL: url,

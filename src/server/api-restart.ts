@@ -1,9 +1,11 @@
 import { DETAIL_MAX, auditAction } from "../auth/audit.js";
 import { memoryRestartRepair, recordRepair, safeRestartRepair } from "../monitor/repair-log.js";
 import { confirmStart, type ConfirmOptions } from "../self-update-state.js";
+import { inContainer } from "../platform/setup.js";
 import { describeSettings } from "../settings/describe.js";
 import { RESTART_CODE } from "../supervise.js";
 import { HttpError, send } from "./http.js";
+import { effectiveListen } from "./net.js";
 import type { RestartState } from "./next.js";
 import type { ApiContext, Route } from "./server.js";
 
@@ -187,7 +189,7 @@ function valueAt(obj: unknown, key: string): unknown {
 export function restartNeeded(ctx: ApiContext): RestartNeed[] {
   const out: RestartNeed[] = [];
   const saved = ctx.fileConfig();
-  if (saved.server.listen !== ctx.listen) out.push({ key: "server.listen", label: "Listen on", running: ctx.listen, saved: saved.server.listen });
+  if (effectiveListen(saved.server.listen, inContainer()) !== ctx.listen) out.push({ key: "server.listen", label: "Listen on", running: ctx.listen, saved: saved.server.listen });
   if (ctx.started) {
     for (const s of describeSettings()) {
       if (s.effect !== "restart" || s.key === "server.listen") continue; // listen is compared with the running address above

@@ -6,6 +6,9 @@ import { loadRunAsync, rewriteRunMark, runDirOf, type RunBrief } from "./state.j
 
 /** Runs that ended are kept with their workspace this many days by default. */
 export const WORKSPACE_KEEP_DAYS = 3;
+/** While the disk of the data folder is nearly full, an ended run keeps its workspace at most this many days. */
+export const LOW_DISK_KEEP_DAYS = 1;
+const GIT_TIMEOUT_MS = 30_000;
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
 const ENDED = new Set<string>(["succeeded", "failed", "cancelled", "stopped"]);
@@ -17,6 +20,10 @@ export interface WorkspaceCleanupOptions {
   runsDir: string;
   /** Keep the workspace of an ended run this many days; 0 or less turns the clean-up off. */
   days: () => number;
+  /** True while the disk of the data folder is under `monitor.disk_low.percent`. A throw counts as false. */
+  diskLow?: () => boolean;
+  /** The longest one git command of the clean-up may take (default 30 seconds). */
+  gitTimeoutMs?: number;
   /**
    * The briefs that match, newest first, from the run index. No run.json is read for this: the clean-up reads one
    * run.json at a time, and only for a run whose `workspace/` folder exists.
@@ -52,32 +59,40 @@ function ownWorkspace(runDir: string): string | undefined {
   }
 }
 
-/** Unregisters a worktree from its repository (the branch stays). Never throws. */
-function unregisterWorktree(repo: string, dir: string): void {
+/** The days an ended run keeps its workspace: shorter while the disk is nearly full. 0 or less stays off. */
+export function keepDays(configured: number, diskLow: boolean): number {
+  return configured > 0 && diskLow ? Math.min(configured, LOW_DISK_KEEP_DAYS) : configured;
+}
+
+function readDiskLow(o: WorkspaceCleanupOptions): boolean {
   try {
-    execFileSync("git", ["-C", repo, "worktree", "remove", "--force", dir], { stdio: "ignore" });
+    return o.diskLow?.() ?? false;
   } catch {
-    // not registered any more: the folder is removed below
+    return false;
   }
 }
 
-function pruneWorktrees(repo: string): void {
+/** One `git worktree` command in the repository of a run, with a time limit. Never throws. */
+function worktreeGit(o: WorkspaceCleanupOptions, runName: string, repo: string, args: string[]): void {
   try {
-    execFileSync("git", ["-C", repo, "worktree", "prune"], { stdio: "ignore" });
-  } catch {
-    // the repository is gone, or not a git repository
+    execFileSync("git", ["-C", repo, "worktree", ...args], { stdio: "ignore", timeout: o.gitTimeoutMs ?? GIT_TIMEOUT_MS, killSignal: "SIGKILL" });
+  } catch (e) {
+    // Other failures need no word: the worktree is not registered any more, or the repository is gone.
+    if ((e as NodeJS.ErrnoException).code === "ETIMEDOUT") o.log?.(`✘ git worktree ${args[0]} for run ${runName} took too long and was stopped`);
   }
 }
 
 /**
- * Removes the `workspace/` folder of runs that ended more than `days` days ago. The record, logs and evidence stay, and
- * run.json says when the workspace was removed. Never touched: a run that is running, queued, waiting or holds a code
+ * Removes the `workspace/` folder of runs that ended more than `days` days ago (at most `LOW_DISK_KEEP_DAYS` while the
+ * disk is nearly full). The record, logs and evidence stay, and run.json says when the workspace was removed. Never touched: a run that is running, queued, waiting or holds a code
  * area; a run whose workspace is not its own `workspace/` folder (a run in place works in the folder of a project, or of
  * a local project). Never throws; a run that cannot be handled is skipped.
  */
 export async function cleanWorkspaces(o: WorkspaceCleanupOptions): Promise<WorkspaceCleanupResult> {
   const result: WorkspaceCleanupResult = { removed: [], kept: [] };
-  const days = o.days();
+  const low = readDiskLow(o);
+  const configured = o.days();
+  const days = keepDays(configured, low);
   if (!(days > 0)) return result;
   const now = (o.now ?? Date.now)();
   const cutoff = now - days * DAY_MS;
@@ -121,9 +136,10 @@ export async function cleanWorkspaces(o: WorkspaceCleanupOptions): Promise<Works
       }
       if (o.isBusy(b.runId) || o.isBusy(b.dirName)) continue; // a resume was queued while we read
       const worktree = s.branch && s.repo ? s.repo : undefined;
-      if (worktree) unregisterWorktree(worktree, ws);
+      // The branch stays: only the worktree is unregistered. When git fails, the folder is removed anyway.
+      if (worktree) worktreeGit(o, b.dirName, worktree, ["remove", "--force", ws]);
       await remove(ws);
-      if (worktree) pruneWorktrees(worktree);
+      if (worktree) worktreeGit(o, b.dirName, worktree, ["prune"]);
       const at = new Date((o.now ?? Date.now)()).toISOString();
       // The time of run.json is kept, so the run does not move in the list; a failed write only loses the note.
       if (!rewriteRunMark(runDir, (r) => (typeof r.workspaceRemovedAt === "string" ? undefined : { ...r, workspaceRemovedAt: at }))) {
@@ -135,7 +151,10 @@ export async function cleanWorkspaces(o: WorkspaceCleanupOptions): Promise<Works
     }
     await yieldTurn();
   }
-  if (result.removed.length) o.log?.(`removed the workspace of ${result.removed.length} run${result.removed.length === 1 ? "" : "s"} that ended more than ${days} day${days === 1 ? "" : "s"} ago`);
+  if (result.removed.length) {
+    const why = low && days < configured ? " (the disk is nearly full)" : "";
+    o.log?.(`removed the workspace of ${result.removed.length} run${result.removed.length === 1 ? "" : "s"} that ended more than ${days} day${days === 1 ? "" : "s"} ago${why}`);
+  }
   return result;
 }
 

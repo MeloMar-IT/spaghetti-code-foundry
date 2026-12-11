@@ -21,6 +21,7 @@ vars:
 steps:
   - id: check_repo
     type: shell
+    on_failure: fail
     repo_access: true
     description: Verify the repo exists and show your permission
     run: |
@@ -46,6 +47,7 @@ steps:
       echo "branch: $branch"
       git log --oneline -1
   - id: ci_logs
+    on_failure: fail
     type: shell
     repo_access: true
     description: Failed job logs of CI run ci_run (set by the ci-failures watcher)
@@ -194,6 +196,7 @@ steps:
     on_success: run_tests
   - id: commit
     type: shell
+    on_failure: fail
     run: |
       git add -A
       if git diff --cached --quiet; then echo "nothing to commit"; exit 1; fi
@@ -263,6 +266,7 @@ steps:
     on_success: push_ci_fix
   - id: push_ci_fix
     type: shell
+    on_failure: fail
     repo_access: true
     jump_only: true
     run: |

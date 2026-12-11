@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { fixState } from "../src/monitor/fix.js";
-import { dayOf, loadFindings, MAX_FINDINGS, mergeFindings, readFindings, saveFindings, type FindingInput } from "../src/monitor/findings.js";
+import { dayOf, episodeOf, loadFindings, MAX_FINDINGS, mergeFindings, readFindings, saveFindings, type FindingInput } from "../src/monitor/findings.js";
 
 const HOUR = 3_600_000;
 const T0 = new Date("2026-10-01T12:00:00Z");
@@ -54,6 +54,26 @@ describe("mergeFindings", () => {
     expect(back.fresh).toHaveLength(1);
     expect(back.findings).toHaveLength(1);
     expect(back.findings[0]).toMatchObject({ count: 1, gone: false, firstSeen: at(30 * HOUR).toISOString() });
+  });
+
+  it("a person's verdict and its item end when the cause changes or the finding comes back after it was gone (#1358)", () => {
+    const signIn = input("same-step-failing|sign-in", { evidence: { lines: ["sign-in expired"] } });
+    const other = input("same-step-failing|sign-in", { evidence: { lines: ["tests failed in the build"] } });
+    const verdict = { at: T0.toISOString(), for: "acme/app", episode: episodeOf(signIn), verdict: "person" as const, todo: "Sign in again." };
+    const asked = { ...mergeFindings([], [signIn], T0).findings[0]!, investigation: verdict, needsYou: T0.toISOString() };
+    // the same cause next check: the verdict and its item stay
+    const same = mergeFindings([asked], [signIn], at(HOUR)).findings[0]!;
+    expect(same).toMatchObject({ needsYou: T0.toISOString(), investigation: verdict });
+    // a changed cause under the same fingerprint: neither stays, so the reporter asks again
+    const changed = mergeFindings([asked], [other], at(HOUR)).findings[0]!;
+    expect(changed.investigation).toBeUndefined();
+    expect(changed.needsYou).toBeUndefined();
+    // gone for a day, then back with the old cause: the old verdict does not come back either
+    const gone = mergeFindings([asked], [], at(25 * HOUR)).findings;
+    const back = mergeFindings(gone, [signIn], at(30 * HOUR)).findings[0]!;
+    expect(back.gone).toBe(false);
+    expect(back.investigation).toBeUndefined();
+    expect(back.needsYou).toBeUndefined();
   });
 
   it("prunes gone findings after 30 days", () => {
@@ -110,6 +130,21 @@ describe("bug story state in findings", () => {
     const back = mergeFindings(gone, [input("x")], at(26 * HOUR)).findings[0]!;
     expect(back).toMatchObject({ report, due: T0.toISOString(), count: 1 });
     expect(back.days!.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("the fields of a shared story are kept; a bad one is dropped and the story stays", () => {
+    const shared = { ...report, cause: "a|b|c|d", shares: "x", noNote: true };
+    expect(mergeFindings([{ ...base()[0]!, report: shared }], [input("x")], at(HOUR)).findings[0]!.report).toEqual(shared);
+    const dir = mkdtempSync(join(tmpdir(), "monitor-findings-"));
+    try {
+      const file = join(dir, "f.json");
+      const bad = { ...report, cause: "", shares: 5, noNote: "yes" };
+      const long = { ...report, shares: "x".repeat(1001) };
+      writeFileSync(file, JSON.stringify({ version: 1, findings: [shared, bad, long].map((r, i) => ({ ...base()[0]!, fingerprint: `f${i}`, report: r })) }));
+      expect(loadFindings(file).findings.map((x) => x.report)).toEqual([shared, report, report]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("skipped survives a re-sighting; one that is not a list of short strings is dropped on load", () => {
@@ -280,6 +315,44 @@ describe("the findings file", () => {
   let dir: string;
   beforeEach(() => (dir = mkdtempSync(join(tmpdir(), "monitor-findings-"))));
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("carries a stored investigation to the next check, and reads back only its well-formed fields", () => {
+    const file = join(dir, "f.json");
+    const first = mergeFindings([], [input("x")], T0).findings[0]!;
+    const investigation = { at: T0.toISOString(), for: "acme/app", episode: episodeOf(input("x")), verdict: "person" as const, todo: "Sign in again." };
+    const merged = mergeFindings([{ ...first, investigation }], [input("x")], at(HOUR)).findings[0]!;
+    expect(merged.investigation).toEqual(investigation);
+    saveFindings([{ ...merged, investigation: { ...investigation, todo: "x".repeat(301), where: [1] as unknown as string[] } }], file);
+    expect(loadFindings(file).findings[0]!.investigation).toEqual({ at: T0.toISOString(), for: "acme/app", episode: investigation.episode, verdict: "person" });
+    saveFindings([{ ...merged, investigation: { ...investigation, verdict: "other" as "bug" } }], file);
+    expect(loadFindings(file).findings[0]!.investigation).toBeUndefined();
+  });
+
+  it("a person verdict stored without an episode (from before #1358) takes its item with it, so a later change is asked again (save, load, merge)", () => {
+    const file = join(dir, "f.json");
+    const first = mergeFindings([], [input("x", { evidence: { lines: ["sign-in expired"] } })], T0).findings[0]!;
+    const legacy = { ...first, needsYou: T0.toISOString(), investigation: { at: T0.toISOString(), for: "acme/app", verdict: "person" as const, todo: "Sign in again." } };
+    saveFindings([legacy as unknown as typeof first], file);
+    const loaded = loadFindings(file).findings[0]!;
+    expect(loaded.investigation).toBeUndefined();
+    expect(loaded.needsYou).toBeUndefined();
+    // the same file read again: nothing is left to exclude the finding
+    expect(loadFindings(file).findings[0]!.needsYou).toBeUndefined();
+    // a changed cause, and the finding back after it was gone: no stale item is carried
+    const changed = mergeFindings([loaded], [input("x", { evidence: { lines: ["tests failed in the build"] } })], at(HOUR)).findings[0]!;
+    expect(changed.needsYou).toBeUndefined();
+    const gone = mergeFindings([loaded], [], at(25 * HOUR)).findings;
+    const back = mergeFindings(gone, [input("x", { evidence: { lines: ["sign-in expired"] } })], at(30 * HOUR)).findings[0]!;
+    expect(back.needsYou).toBeUndefined();
+    expect(back.investigation).toBeUndefined();
+  });
+
+  it("a stored non-person verdict without an episode keeps the needs-you flag it has (only a person's item is tied to its verdict)", () => {
+    const file = join(dir, "f.json");
+    const first = mergeFindings([], [input("x")], T0).findings[0]!;
+    saveFindings([{ ...first, needsYou: T0.toISOString(), investigation: { at: T0.toISOString(), verdict: "bug" as const, cause: "x" } } as unknown as typeof first], file);
+    expect(loadFindings(file).findings[0]!.needsYou).toBe(T0.toISOString());
+  });
 
   it("a missing file loads as empty and leaves nothing behind", () => {
     const file = join(dir, "f.json");

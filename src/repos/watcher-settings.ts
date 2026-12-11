@@ -2,11 +2,13 @@ import type { z } from "zod";
 import { RepoWatcherSchema, WatcherSchema, type RepoWatcherOptions, type WatcherConfig } from "../config.js";
 import { intervalProblem } from "../queue/interval.js";
 import { varValueProblem, type VarInfo } from "../flow/schema.js";
+import { settingsRuleProblems, type SettingsRules } from "./settings-rules.js";
 
 /**
  * One place that checks the settings of a watcher before they are saved: the Watchers page and the repository-watcher API
  * (kind "repo"), the monitor in config.yaml and `scf watch` (kind "file"). The zod schemas in config.ts stay the definition of
  * type, range and format; this turns every problem into a plain message that says what is wrong and how to fix it.
+ * Rules that need several options together are in settings-rules.ts.
  * Loading a stored watcher is not checked here, so a watcher saved earlier with a value that is refused now still loads.
  */
 
@@ -22,7 +24,9 @@ export type DescribeVars = (w: { flow: string; source: string }) => Record<strin
 export interface WatcherCheckOptions {
   /** The var_info of the watcher's flow; without it, vars are not checked. */
   describe?: DescribeVars;
-  /** For an update: the keys it names. `every` and `vars` are checked only when they (or, for vars, flow or source) are named. Undefined: all checks. */
+  /** The rules between settings; without them, none is checked. */
+  rules?: SettingsRules;
+  /** For an update: the keys it names. `every`, `vars` and the rules between settings are checked only when they (or, for the last two, flow or source) are named. Undefined: all checks. */
   named?: readonly string[];
 }
 
@@ -159,6 +163,7 @@ export function validateWatcherSettings(input: unknown, kind: "repo" | "file", o
     if (p) problems.push({ path: "every", message: p });
   }
   if (opts.describe && named("vars", "flow", "source")) problems.push(...varProblems(subject, opts.describe));
+  if (opts.rules && named("vars", "flow", "source")) problems.push(...settingsRuleProblems(subject, opts.rules));
   if (problems.length || !parsed.success) return { ok: false, problems };
   return { ok: true, watcher: parsed.data } as WatcherCheck<RepoWatcherOptions> | WatcherCheck<z.infer<typeof WatcherSchema>>;
 }

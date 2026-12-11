@@ -23,7 +23,7 @@ export interface FakeSonar {
   /** The project keys the fake holds (made by `POST /api/projects/create`). */
   projects: Set<string>;
   headers: Record<string, IncomingHttpHeaders>;
-  /** What `GET /api/issues/search` holds, by upper-case impact severity (BLOCKER, HIGH, …): the server total and the issues it lists. `ALL` is the unfiltered total. */
+  /** What `GET /api/issues/search` holds, by upper-case impact severity (BLOCKER, HIGH, …): the server total and the issues it lists, page by page (`p`, `ps`). `ALL` is the unfiltered total. */
   findings: Record<string, { total?: number; issues: unknown[] }>;
   /** The analysis state: the current task, and the queue of pending and running tasks (`/api/ce/component`). */
   ce: { current: { id: string; status: string }; queue: { id: string; status: string }[] };
@@ -84,7 +84,8 @@ export async function startFakeSonar(): Promise<FakeSonar> {
       const unique = [...distinct.values()];
       const explicit = sevs === undefined ? findings.ALL?.total : sevs.length === 1 ? findings[sevs[0]!]?.total : undefined;
       const ps = Number.parseInt(q.get("ps") ?? "100", 10);
-      return { body: JSON.stringify({ paging: { total: explicit ?? unique.length }, issues: unique.slice(0, ps) }) };
+      const p = Number.parseInt(q.get("p") ?? "1", 10);
+      return { body: JSON.stringify({ paging: { pageIndex: p, pageSize: ps, total: explicit ?? unique.length }, issues: unique.slice((p - 1) * ps, p * ps) }) };
     }
     return undefined;
   };

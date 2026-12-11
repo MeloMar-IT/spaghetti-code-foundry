@@ -42,7 +42,10 @@ function sourcesOf(f: Finding): Set<Kind> {
   return new Set(byLine.length ? byLine : KINDS);
 }
 
-const fingerprintOf = (repo: string, branch: string) => `branch-red|${repo.toLowerCase()}|${branch}`;
+/** The detectors that read the two red sources: their findings are kept the same way while a source cannot be read. */
+const RED_DETECTORS: readonly string[] = ["branch-red", "red-fix-blocked"];
+
+const fingerprintOf = (repo: string, branch: string, detector = "branch-red") => `${detector}|${repo.toLowerCase()}|${branch}`;
 
 /** The sources of a stored finding that cannot vouch for it now: not known (the reader failed), or unsure for its branch. */
 function doubted(f: Finding, input: Sources): Kind[] {
@@ -50,18 +53,21 @@ function doubted(f: Finding, input: Sources): Kind[] {
   return [...sourcesOf(f)].filter((k) => (k === "base" ? input.baseReds : input.ciReds) === undefined || input.unsure?.(k, repo, branch.join("|")) === true);
 }
 
-/** The branches a readable source still lists as red, reported or not (red too short, or left to ci-main-red). */
+/**
+ * The branch-red findings of the branches a readable source still lists as red, reported or not (red too short, or left
+ * to ci-main-red). Not the red-fix-blocked ones: once their reason is gone, their time counts for the fix check.
+ */
 const stillRed = (input: Sources): Set<string> =>
   new Set([...(input.baseReds ?? []), ...(input.ciReds ?? [])].flatMap((r) => (r && text(r.repo) && text(r.branch) ? [fingerprintOf(r.repo, r.branch)] : [])));
 
 /**
- * The open branch-red findings that cannot be judged now: those that rest on a doubted source.
+ * The open findings of the red detectors that cannot be judged now: those that rest on a doubted source.
  * The detector cannot tell a recovered branch from an unreadable or old state, so these are kept as they are.
  * A finding whose sources all vouch for it is not kept, so it ends as usual.
  */
 export function keepUnknownReds(stored: readonly Finding[], input: Sources, found: readonly FindingInput[] = []): Finding[] {
   const seen = new Set(found.map((f) => f.fingerprint));
-  return stored.filter((f) => f.detector === "branch-red" && !f.gone && !seen.has(f.fingerprint) && doubted(f, input).length > 0);
+  return stored.filter((f) => RED_DETECTORS.includes(f.detector) && !f.gone && !seen.has(f.fingerprint) && doubted(f, input).length > 0);
 }
 
 /**
@@ -69,8 +75,8 @@ export function keepUnknownReds(stored: readonly Finding[], input: Sources, foun
  * so it still cannot end while one of them cannot vouch for it (the new evidence names only what was read).
  */
 function carrySources(f: FindingInput, stored: readonly Finding[], input: Sources): FindingInput {
-  if (f.detector !== "branch-red") return f;
-  const have = stored.find((s) => s.fingerprint === f.fingerprint && !s.gone && s.detector === "branch-red");
+  if (!RED_DETECTORS.includes(f.detector)) return f;
+  const have = stored.find((s) => s.fingerprint === f.fingerprint && !s.gone && s.detector === f.detector);
   const kept = have ? doubted(have, input) : [];
   if (!kept.length) return f;
   const sources = new Set<string>([...(f.evidence.sources ?? []), ...kept]);
@@ -81,14 +87,14 @@ function carrySources(f: FindingInput, stored: readonly Finding[], input: Source
  * mergeFindings, except that the findings of keepUnknownReds stay out of the merge: they are neither seen again nor
  * missed, so their sighting time and counts stay as they were, and they are not marked gone.
  * `unknown` holds the fingerprints the fix check must not count as time without the problem: every stored finding, gone or
- * not, that was not found and either rests on a doubted source or belongs to a branch that is still red.
+ * not, that was not found and either rests on a doubted source or (branch-red only) belongs to a branch that is still red.
  */
 export function mergeKeepingUnknown(stored: Finding[], found: FindingInput[], input: Sources, now: Date, resolved?: ReadonlySet<string>): Merged & { unknown: ReadonlySet<string> } {
   const kept = keepUnknownReds(stored, input, found);
   const merged = mergeFindings(stored.filter((f) => !kept.includes(f)), found.map((f) => carrySources(f, stored, input)), now, resolved);
   const seen = new Set(found.map((f) => f.fingerprint));
   const red = stillRed(input);
-  const unknown = stored.filter((f) => f.detector === "branch-red" && !seen.has(f.fingerprint) && (red.has(f.fingerprint) || doubted(f, input).length > 0));
+  const unknown = stored.filter((f) => RED_DETECTORS.includes(f.detector) && !seen.has(f.fingerprint) && (red.has(f.fingerprint) || doubted(f, input).length > 0));
   return { ...merged, findings: kept.length ? [...merged.findings, ...kept] : merged.findings, unknown: new Set(unknown.map((f) => f.fingerprint)) };
 }
 
@@ -169,6 +175,59 @@ export const branchRed: Detector = {
         repo: e.repo,
       });
     }
+    return out.sort((a, b) => compareCodeUnits(a.fingerprint, b.fingerprint));
+  },
+};
+
+/** The stored reason, safe for a summary, without full stops at its end. "Tries again" text stays. */
+const why = (problem: string) => {
+  let t = cleanLine(safeSentence(redactText(problem), 200));
+  while (t.endsWith(".")) t = t.slice(0, -1);
+  return t;
+};
+
+/** A develop or main branch is red and the latest attempt to make or start its fix story was blocked: known at once. */
+export const redFixBlocked: Detector = {
+  name: "red-fix-blocked",
+  repair: "ask",
+  ask: "Fix the red branch by hand, or remove the reason the finding names so its fix story can be made.",
+  description: "A develop or main branch of a watched repository is red, and the latest attempt to make or start the story that fixes it was blocked. This is reported at once, not after 30 minutes.",
+  run({ now: nowDate, baseReds, ciReds }) {
+    const now = nowDate.getTime();
+    const map = new Map<string, Branch>();
+    const add = (kind: Kind, r: { repo?: unknown; branch?: unknown; since?: unknown; problem?: unknown }, line: (reason: string) => string): void => {
+      const { repo, branch, since: sinceText, problem } = r;
+      if (!text(repo) || !text(branch) || !text(sinceText) || !text(problem)) return;
+      const since = Date.parse(sinceText);
+      if (Number.isNaN(since) || since > now) return;
+      const key = `${repo.toLowerCase()}|${branch}`;
+      const e = map.get(key) ?? { repo, branch, since, what: [], bases: [], kinds: new Set<Kind>() };
+      e.kinds.add(kind);
+      e.since = Math.min(e.since, since);
+      e.what.push(line(why(problem)));
+      map.set(key, e);
+    };
+    for (const r of ciReds ?? []) {
+      if (!r) continue;
+      add("ci", r, (reason) => `${CI_LINE}${text(r.name) ? clean(r.name) : String(r.workflow)} fails: ${reason}`);
+    }
+    for (const r of baseReds ?? []) {
+      if (!r) continue;
+      const sha = typeof r.commit === "string" && /^[0-9a-f]{40}$/.test(r.commit) ? r.commit.slice(0, 7) : undefined;
+      add("base", r, (reason) => `${BASE_LINE}${sha ? ` on ${sha}` : ""}: ${reason}`);
+    }
+    const out: FindingInput[] = [...map.values()].map((e) => {
+      const lines = uniq(e.what);
+      return {
+        detector: "red-fix-blocked",
+        fingerprint: fingerprintOf(e.repo, e.branch, "red-fix-blocked"),
+        severity: "major",
+        summary: `The branch ${clean(e.branch)} of ${clean(e.repo)} is red and its fix story is blocked: ${lines.join("; ")}.`,
+        evidence: { counts: { red_minutes: Math.trunc((now - e.since) / 60_000), sources: e.what.length }, times: [iso(e.since)], repos: [e.repo], lines: lines.slice(0, 5), sources: [...e.kinds].sort(compareCodeUnits) },
+        about: "project",
+        repo: e.repo,
+      };
+    });
     return out.sort((a, b) => compareCodeUnits(a.fingerprint, b.fingerprint));
   },
 };

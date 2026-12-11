@@ -11,6 +11,9 @@ export const ALL: Cmd[] = [...SYSTEM, ...WORK, ...SETUP, ...PEOPLE, ...REFINE, .
 
 /** Calls of the server that have no command, each with the reason. A test fails when a call is in neither list. */
 export const API_ONLY: Record<string, string> = {
+  "GET live": "the liveness check of a container (#1369); on the server's computer `scf live` calls it",
+  "POST admin/repos/:id/watchers/preview": "the preview before a save (#1309), for the web interface; `scf watch --preview` shows the settings of a watcher of the command line",
+  "POST admin/repos/:id/watchers/:wid/preview": "the preview before a save (#1309), for the web interface; `scf admin watcher-set` is checked by the same code when it saves",
   "GET admin/data/inventory": "the data folder inventory (#1039); on the server, `scf data inventory` reads the same",
   "GET admin/data/selection": "what a move or backup takes along (#1040); `scf data export` makes the same choice on the server's computer",
   "PUT admin/data/selection": "saves what a move or backup takes along (#1040); `scf data export` makes the same choice on the server's computer",

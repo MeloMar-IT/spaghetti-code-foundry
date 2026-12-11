@@ -144,12 +144,66 @@ describe("the skill line of a revised plan", () => {
   ])("falls back to the draft's line after %s", async (_name, revised) => {
     const r = await risk(line("From the draft."), revised);
     expect(r.ok).toBe(true);
+    expect(r.goto).not.toBe("plan_rewrite");
     expect(r.output).toContain('"reason":"From the draft."');
   });
 
-  it("still fails when the draft's line is not valid either", async () => {
+  it("sends it back once when the draft's line is not valid either", async () => {
     const r = await risk(line("Draft `x`."), line("Revised `y`."));
+    expect(r.ok).toBe(true);
+    expect(r.goto).toBe("plan_rewrite");
+  });
+});
+
+describe("risk_gate: a skill line that cannot be read (#1413)", () => {
+  const ready = (skill: string) => `## Goal\nx\nRISK_SCORE: 20\nPLAN_STATUS: READY\n${skill}`;
+  const line = (reason: string) => `SKILL_REQUEST: {"version":1,"skills":[{"id":"typescript","reason":"${reason}","evidence":["path:src/a.ts"]}]}`;
+  const bad = ready(line("Narrows `unknown`."));
+
+  it("sends the plan back, with the problem and the plan", async () => {
+    const r = await gate("risk_gate", [["plan", bad]]);
+    expect(r.ok).toBe(true);
+    expect(r.goto).toBe("plan_rewrite");
+    expect(r.output).toMatch(/^PLAN_REFUSED\n/);
+    expect(r.output).toContain("SKILL LINE: skill 1: bad reason\n=== THE PLAN ===\n## Goal");
+  });
+
+  it("names a missing key", async () => {
+    const r = await gate("risk_gate", [["plan", ready('SKILL_REQUEST: {"version":1,"skills":[{"id":"typescript","reason":"r"}]}')]]);
+    expect(r.output).toContain('SKILL LINE: missing key "evidence"');
+  });
+
+  it("gives one answer for a refused line and a broken skill line", async () => {
+    const r = await gate("risk_gate", [["plan", `## Acceptance criteria\n- [ ] with 16 busy CPU loops running, the test passes\n${bad}`]]);
+    expect(r.goto).toBe("plan_rewrite");
+    expect(r.output).toContain("REFUSED: 1");
+    expect(r.output).toContain("SKILL LINE: skill 1: bad reason");
+  });
+
+  it("uses a rewritten line that is valid", async () => {
+    const r = await gate("risk_gate", [["plan", bad], ["plan_rewrite", ready(line("Rewritten."))]]);
+    expect(r.ok).toBe(true);
+    expect(r.goto).not.toBe("plan_rewrite");
+    expect(r.output).toContain('"reason":"Rewritten."');
+  });
+
+  it("fails when the rewritten line is still broken", async () => {
+    const r = await gate("risk_gate", [["plan", bad], ["plan_rewrite", bad]]);
     expect(r.ok).toBe(false);
-    expect(r.output).toContain("skill request of the plan is not valid");
+    expect(r.output.trimEnd().split("\n").at(-1)).toBe("planning failed: the skill request of the plan is not valid");
+  });
+
+  it("accepts a plan without a request line", async () => {
+    const r = await gate("risk_gate", [["plan", ready("")]]);
+    expect(r.ok).toBe(true);
+    expect(r.goto).not.toBe("plan_rewrite");
+  });
+
+  it("tells plan_rewrite how to write the line", () => {
+    const step = flow().steps.find((s) => s.id === "plan_rewrite");
+    const text = step?.type === "claude" ? step.prompt : "";
+    expect(text).toContain("SKILL LINE");
+    expect(text).toContain("Write the whole plan again");
+    expect(text).toContain('SKILL_REQUEST: {"version":1');
   });
 });

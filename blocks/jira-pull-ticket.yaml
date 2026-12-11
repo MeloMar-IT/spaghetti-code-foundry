@@ -6,6 +6,7 @@ vars:
 steps:
   - id: pull_ticket
     type: shell
+    on_failure: fail
     run: |
       case "$FACTORY_VAR_TICKET" in *[!A-Za-z0-9-]*|'') echo "set var ticket to a Jira key like PROJ-123"; exit 1;; esac
       : "${JIRA_BASE_URL:?set JIRA_BASE_URL}" "${JIRA_EMAIL:?set JIRA_EMAIL}" "${JIRA_API_TOKEN:?set JIRA_API_TOKEN}"

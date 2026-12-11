@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+// @ts-expect-error -- plain JavaScript tool, no types
+import { commandReading } from "../tools/test-command.mjs";
 import { WatcherSchema } from "../src/config.js";
 import type { VarInfo } from "../src/flow/schema.js";
 import { intervalProblem, parseInterval } from "../src/queue/interval.js";
@@ -156,5 +158,23 @@ describe("guardedWatchers", () => {
       e = x;
     }
     expect(e).toMatchObject({ status: 409, extra: undefined });
+  });
+});
+
+describe("rules between settings in the validator", () => {
+  const rules = { read: commandReading, flowVars: () => ({ quick_test_cmd: "auto" }) };
+  const bad = { id: "w", vars: { test_cmd: "pytest; true" } };
+
+  it("gives the problem next to the others", () => {
+    expect(problems(repo({ ...bad, every: "5x" }, { rules })).map((p) => p.path)).toEqual(["every", "vars.test_cmd"]);
+  });
+
+  it("checks an update only when it names vars, flow or source", () => {
+    expect(repo(bad, { rules, named: ["enabled"] }).ok).toBe(true);
+    for (const key of ["vars", "flow", "source"]) expect(problems(repo(bad, { rules, named: [key] })).map((p) => p.path), key).toEqual(["vars.test_cmd"]);
+  });
+
+  it("checks nothing without rules", () => {
+    expect(repo(bad).ok).toBe(true);
   });
 });
