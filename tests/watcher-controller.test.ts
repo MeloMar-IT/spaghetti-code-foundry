@@ -49,6 +49,7 @@ describe("tier 1", () => {
     expect(out).toMatchObject({ status: "applied", tier: 1 });
     expect(listRepoWatchers()[0]!.vars).toEqual({ keep: "1", agent_env: "FAKE_VAR=fake-placeholder-value", test_slots: "3" });
     expect(backups()).toHaveLength(1);
+    expect(out.status === "applied" && out.backupId).toBe(backups()[0]!.id);
     expect(backups()[0]).toMatchObject({ actor: "controller", by: "monitor", reason: "tests were slow" });
     expect(audit).toHaveBeenCalledTimes(1);
     expect(audit.mock.calls[0]![0]).toBe("monitor");
