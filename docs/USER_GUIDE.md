@@ -4200,7 +4200,7 @@ log; none calls an AI or GitHub.
 | Queue not moving | jobs are queued, slots are free, and nothing started | critical | 15 minutes |
 | Restart overdue | a new version is installed and the server has not restarted | major | more than 2 hours |
 | Develop is red | the tests after merges into develop failed for several different stories in a row, and those failures share a test file or cannot be named (a story that fails on different, named tests does not count toward the same cause) | critical | 2 different stories in a row, looking back 24 hours |
-| Slow step | a step took much longer than its usual time, not counting the wait for a test slot or the pauses while the machine was overloaded (the times kept for estimates; needs 3 earlier runs and more than 2 minutes) | minor | more than 3 times, 3 times in 24 hours |
+| Slow step | a step took much longer than its usual time, not counting the wait for a test slot or the pauses while the machine was overloaded, counted per full test run (the times kept for estimates; needs 3 earlier runs and more than 2 minutes) | minor | more than 3 times, 3 times in 24 hours |
 | Policy service failed | policy decisions said the policy was unavailable or invalid (`policy.unavailable`, `policy.invalid`) | major | 1 decision in the last hour |
 | Evidence not finalized | a run ended more than 2 minutes ago with `evidence.jsonl` but no `evidence.json`, or its stream was marked incomplete. An interrupted run (failed, with a reason that starts with "interrupted") counts only when its stream is marked incomplete | major | 1 run in the last 24 hours |
 | Step latency p95 | the p95 of a step's working time, per repository, flow and step, is above the limit. Working time leaves out the wait for a test slot and the overload pauses, so a step that only waited is not reported. Approval and flow steps are not counted | minor | p95 above 60 minutes, from at least 5 visits, in the last 24 hours |
@@ -4271,7 +4271,8 @@ Notes:
   still finishes is not reported here. The fix for a reported `Bash` refusal is to allow only that
   command (for example with `allow_commands`), not all of Bash.
 - Slow step compares with the newest 500 succeeded runs that finished before the last
-  `within_hours`, rebuilt about once an hour. Both sides leave out the time a step waited for a test
+  `within_hours`, rebuilt about once an hour. A visit that ran several full test suites is compared
+  per full test run, so a batched merge with five suites is not slow only because it ran five. Both sides leave out the time a step waited for a test
   slot and the time its test runs were paused while the machine was overloaded (`pausedMs`, recorded
   by shell steps); the waits and pauses are the ones the run records for the step, and retries add up.
   A visit whose pauses and waits together are longer than the visit counts as 0 work time.

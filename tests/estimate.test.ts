@@ -258,6 +258,79 @@ describe("slow visits leave out the wait for a test slot", () => {
   });
 });
 
+describe("slow visits count per full test run", () => {
+  const h = buildHistory(five());
+  const judged = (b: number, extra?: object, history = h) =>
+    slowVisits(done(b, { runId: "judged", history: [rec("a", 5), rec("b", b, extra), rec("c", 10)] }), history);
+  const usual1 = buildHistory([1, 2, 3].map((i) => run({ runId: `u${i}`, history: [rec("a", 5), rec("b", 1), rec("c", 10)] })));
+  const samples = (extra: object) => {
+    const first = [...buildHistory([1, 2, 3].map((i) => run({ runId: `w${i}`, history: [rec("a", 5), rec("b", 40, extra), rec("c", 10)] }))).values()][0];
+    if (!first) throw new Error("no history built");
+    return first;
+  };
+
+  it("judges a visit that ran several suites per run", () => {
+    expect(judged(50, { testRuns: { full: 5 } })).toEqual([]);
+    expect(judged(50).map((v) => v.id)).toEqual(["b"]);
+    expect(judged(50, { testRuns: { full: 1 } }).map((v) => v.id)).toEqual(["b"]);
+    expect(judged(100, { testRuns: { full: 2 } })).toMatchObject([{ id: "b", durationMs: 100 * MIN, usualMs: 15 * MIN }]);
+  });
+
+  it("counts an invalid count as 1 run", () => {
+    for (const bad of [0, -1, 2.5, NaN, "x", null]) expect(judged(50, { testRuns: { full: bad } }).map((v) => v.id)).toEqual(["b"]);
+  });
+
+  it("leaves a visit with unknown test counts out of the per-run comparison", () => {
+    // Not judged itself: its time has no per-run scale.
+    expect(judged(50, { testRuns: { full: 5 }, testRunsMissing: true })).toEqual([]);
+    expect(judged(50, { testRunsMissing: true })).toEqual([]);
+    // Not a sample: it would put a whole-visit time next to per-run times.
+    expect(samples({ testRuns: { full: 5 }, testRunsMissing: true }).work["b#1"]).toBeUndefined();
+    expect(samples({ testRuns: { full: 5 }, testRunsMissing: true }).ms["b#1"]).toEqual([40 * MIN, 40 * MIN, 40 * MIN]);
+  });
+
+  it("does not judge a legacy run against a per-run baseline, but still judges a recorded one", () => {
+    const baseline = buildHistory(Array.from({ length: 10 }, (_, i) => run({ runId: `l${i}`, testRecording: 1, history: [rec("a", 5), rec("b", 50, { testRuns: { full: 5 } }), rec("c", 10)] })));
+    const visit = (over: Record<string, unknown>) => slowVisits(done(50, { runId: "v", history: [rec("a", 5), rec("b", 50), rec("c", 10)], ...over }), baseline).map((v) => v.id);
+    expect(visit({})).toEqual([]); // no testRecording: counts were never recorded
+    expect(visit({ testRecording: 1, testCountsUnknown: true })).toEqual([]);
+    expect(visit({ testRecording: 1 })).toEqual(["b"]); // recorded: one suite in 50 minutes is really slow
+  });
+
+  it("does not let unrecorded visits trigger a slow verdict against a per-run baseline", () => {
+    // Ten 50-minute visits with 5 suites give a 10-minute baseline; 50-minute visits with unknown counts must not look 5 times slower.
+    const baseline = buildHistory(Array.from({ length: 10 }, (_, i) => run({ runId: `r${i}`, history: [rec("a", 5), rec("b", 50, { testRuns: { full: 5 } }), rec("c", 10)] })));
+    const unknown = slowVisits(done(50, { runId: "u", history: [rec("a", 5), rec("b", 50, { testRunsMissing: true }), rec("c", 10)] }), baseline);
+    expect(unknown).toEqual([]);
+  });
+
+  it("takes the slot wait off before dividing", () => {
+    expect(judged(70, { slotWaitMs: 20 * MIN, testRuns: { full: 5 } })).toEqual([]);
+  });
+
+  it("builds work samples per run and keeps the clock time", () => {
+    const x = samples({ testRuns: { full: 4 } });
+    expect(x.work["b#1"]).toEqual([10 * MIN, 10 * MIN, 10 * MIN]);
+    expect(x.ms["b#1"]).toEqual([40 * MIN, 40 * MIN, 40 * MIN]);
+  });
+
+  it("does not scale with below or reused runs", () => {
+    expect(judged(50, { testRuns: { full: 1, below: 3, reused: 1 } }).map((v) => v.id)).toEqual(["b"]);
+  });
+
+  it("applies the 2 minute floor per run", () => {
+    const at = (full: number) =>
+      slowVisits(done(20, { runId: "f", history: [rec("a", 5), rec("b", 20, { testRuns: { full } }), rec("c", 10)] }), usual1).map((v) => v.id);
+    expect(at(10)).toEqual([]);
+    expect(at(5)).toEqual(["b"]);
+  });
+
+  it("leaves run estimates on clock time", () => {
+    const counted = buildHistory(five().map((r) => ({ ...r, history: r.history.map((s) => ({ ...s, testRuns: { full: 3 } })) })));
+    for (const min of [5, 44, 50]) expect(runTiming(running("b", min), counted, NOW)).toEqual(runTiming(running("b", min), h, NOW));
+  });
+});
+
 describe("slow visits leave out overload pauses", () => {
   const h = buildHistory(five());
   const judged = (b: number, extra: object = {}, history = h) =>
