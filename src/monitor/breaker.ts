@@ -91,12 +91,12 @@ const failedRun = (b: RunBrief): b is RunBrief & { finishedAt: string } => b.sta
 export interface FixFailure { finding: Finding; repo?: string; issue: number; count: number }
 
 /** A failed run of a bug story counts as "the fix failed" for its finding: each failed finish counts once. */
-export function failedFixes(findings: Finding[], storyRuns: RunBrief[]): { findings: Finding[]; failed: FixFailure[] } {
+export function failedFixes(findings: Finding[], storyRuns: RunBrief[], notFix: ReadonlySet<string> = new Set()): { findings: Finding[]; failed: FixFailure[] } {
   const failed: FixFailure[] = [];
   const out = findings.map((f) => {
     const mine = new Set([...(f.report ? [key(f.report.repo, f.report.issue)] : []), ...(f.earlier ?? []).map((e) => key(e.repo, e.issue))]);
     const since = f.fixFailed ? Date.parse(f.fixFailed.at) : -Infinity;
-    const runs = storyRuns.filter((b) => failedRun(b) && isStoryRun(b, mine) && Date.parse(b.finishedAt) > since);
+    const runs = storyRuns.filter((b) => failedRun(b) && !notFix.has(b.dirName) && isStoryRun(b, mine) && Date.parse(b.finishedAt) > since);
     if (!runs.length) return f;
     const newest = runs.reduce((a, b) => (Date.parse(b.finishedAt!) > Date.parse(a.finishedAt!) ? b : a), runs[0]!);
     const next = { ...f, fixFailed: { count: (f.fixFailed?.count ?? 0) + runs.length, at: newest.finishedAt! } };
@@ -113,6 +113,8 @@ export interface BreakerInput {
   now: Date;
   /** When the breaker was last switched on: nothing from before counts. */
   from?: string;
+  /** Folder names of failed story runs that were no real try at a fix (setup, red tests before the change, network, usage limit): they neither count nor reset. */
+  notFix?: ReadonlySet<string>;
 }
 
 /** Should the breaker open? Too many new findings within the hour, or the newest finished story runs all failed. */
@@ -126,7 +128,7 @@ export function decideBreaker(i: BreakerInput): BreakerWhy | undefined {
   if (count > i.config.new_findings) return { reason: "findings", count, minutes: i.config.within_minutes };
   // A cancelled, stopped or interrupted run neither counts nor resets: only runs that really ended well or badly.
   const done = i.storyRuns
-    .filter((b) => b.finishedAt && Date.parse(b.finishedAt) > from && (b.status === "succeeded" || failedRun(b)))
+    .filter((b) => !i.notFix?.has(b.dirName) && b.finishedAt && Date.parse(b.finishedAt) > from && (b.status === "succeeded" || failedRun(b)))
     .sort((a, b) => Date.parse(b.finishedAt!) - Date.parse(a.finishedAt!))
     .slice(0, i.config.failed_fixes);
   if (done.length >= i.config.failed_fixes && done.every((b) => b.status === "failed")) return { reason: "failed_fixes", count: i.config.failed_fixes };

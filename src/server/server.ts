@@ -18,6 +18,7 @@ import { needsDockerApiStory } from "../test-env-story.js";
 import { hideKeyVars, redactText } from "../credentials/redact.js";
 import { providerKeyVars } from "../agents/targets.js";
 import { TOKEN_MIN } from "../credentials/store.js";
+import { hideAiAccounts } from "../auth/ai-accounts.js";
 import { aiTokenStartLine, hideAiToken } from "../auth/ai-token.js";
 import { aiSignIn, probeAiSignIn, recheckAiSignIn } from "../auth/ai-sign-in.js";
 import { startSignInSweep } from "./sign-in-sweep.js";
@@ -37,6 +38,7 @@ import { WatcherManager } from "../queue/watchers.js";
 import { SESSION_RECHECK_MS, authRoutes, meRoutes, passwordRoutes, requireSession, sessionAlive } from "./api-auth.js";
 import { metricsShareRoutes } from "./api-metrics-share.js";
 import { adminRoutes } from "./api-admin.js";
+import { mailRoutes } from "./api-mail.js";
 import { autonomyRoutes } from "./api-autonomy.js";
 import { outcomeRoutes } from "./api-outcomes.js";
 import { reliabilityRoutes } from "./api-reliability.js";
@@ -46,6 +48,7 @@ import { startBackups } from "./backup-service.js";
 import { budgetService } from "./budget-service.js";
 import { testTimeRoutes } from "./api-test-times.js";
 import { skillRoutes } from "./api-skills.js";
+import { aiAccountRoutes } from "./api-ai-accounts.js";
 import { credentialRoutes } from "./api-credentials.js";
 import { monitorRoutes } from "./api-monitor.js";
 import { flowRoutes } from "./api-flows.js";
@@ -74,7 +77,8 @@ import type { ExportHold } from "./data-export-hold.js";
 import { BUSY_RENEW_MS, syncBusyCap } from "../ops/busy.js";
 import { loadPlugins, type PluginRegistry } from "../plugins/load.js";
 import { PLUGIN_PATH, servePluginFile } from "./plugin-files.js";
-import { CSP, HSTS, listenProblem, localUrl, requestAccess } from "./net.js";
+import { CSP, HSTS, effectiveListen, listenProblem, localUrl, requestAccess } from "./net.js";
+import { inContainer } from "../platform/setup.js";
 import { ACCOUNT_SWEEP_MS, accountActive, accountSweeper } from "./account-work.js";
 import { adoptRuns } from "../auth/run-owner.js";
 import { hasIdentityProvider } from "../auth/identity.js";
@@ -114,7 +118,7 @@ import { ServiceSupervisor, type ServicesHandle } from "../services/supervisor.j
 import { watchServiceConfig } from "../services/watch.js";
 import { auditNetworkRefusal, auditRefused, checkServiceRepos, clientLabel, newServiceCall, serviceBearer, serviceCaller, serviceOk, serviceStillAllowed, type ServiceCall } from "./service-requests.js";
 import { logRing, readAllAreaLocks } from "../monitor/monitor.js";
-import { diskWatch, gbText, readFreeSpace, underGb, type FreeSpace } from "../disk.js";
+import { diskIsLow, diskWatch, gbText, readFreeSpace, underGb, type FreeSpace } from "../disk.js";
 import { WorkspaceCleaner } from "../engine/workspace-cleanup.js";
 import { authorize, findRule, ruleKey } from "./permissions.js";
 import { sinceRoutes } from "./since.js";
@@ -188,7 +192,7 @@ export interface ServerOptions {
   cleanupNow?: () => number;
   /**
    * Start read-only: load, build the run index and listen, but write nothing and start no work or timers until `begin()`.
-   * The API answers only /api/ready until then.
+   * The API answers only /api/ready and /api/live until then.
    */
   warmUp?: boolean;
   /** The stages of a warm-up start, as they are reached. */
@@ -230,6 +234,8 @@ export interface ApiContext {
   installChanged?: () => void;
   /** Set once an export held the runs (#1098). */
   exportHold?: ExportHold;
+  /** Set for good once a container is being stopped (#1369): nothing starts again. */
+  stopping?: true;
   /** config.yaml as it was when the server started (settings that apply after a restart). */
   started?: Config;
   /** The plugins, loaded once at start; absent on a context built without startServer. */
@@ -254,7 +260,7 @@ export type Route = (ctx: ApiContext, req: IncomingMessage, res: ServerResponse,
 
 /** The changes a retired install (#1044) still takes: the way back, and an export of its data. */
 const RETIRED_WRITES: ReadonlySet<string> = new Set(["POST admin/install/activate", "POST admin/data/export-hold", "POST admin/data/export-release"]);
-const ROUTES: Route[] = [passwordRoutes, meRoutes, metricsShareRoutes, monitorRoutes, credentialRoutes, repoRoutes, epicRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, adminRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
+const ROUTES: Route[] = [passwordRoutes, meRoutes, metricsShareRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, repoRoutes, epicRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, adminRoutes, mailRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
 
 /** One line at the start: the built-in monitor is in use, or the monitor is off. */
 function logMonitorStart(config: Config, log: (msg: string) => void) {
@@ -317,6 +323,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       log(`! the key in ${name} is shorter than ${TOKEN_MIN} characters, so it is not hidden in output`);
     }
     hideAiToken();
+    hideAiAccounts();
     return c;
   };
   let config = readConfig();
@@ -345,7 +352,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       return undefined; // an unreadable store: findings are only shown
     }
   };
-  const listen = config.server.listen;
+  const listen = effectiveListen(config.server.listen, inContainer());
   // Plugins load once, in order, before the queue and the watchers exist. A failure stops the start.
   let plugins: PluginRegistry;
   opts.onStartStage?.("plugins");
@@ -362,7 +369,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   loaded.plugins = plugins;
   stage("plugins");
   // Before the queue and the watchers start: a non-local address needs accounts, or an identity provider (it registers above).
-  const problem = listenProblem(listen, () => hasIdentityProvider() || hasAdmin());
+  const problem = listenProblem(listen, () => hasIdentityProvider() || hasAdmin(), inContainer());
   if (problem) {
     log(problem);
     throw new Error(problem);
@@ -463,12 +470,14 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     },
   });
   if (held) scheduler.holdUntil(held);
-  // Ended runs lose their workspace folder after `limits.workspace_keep_days`: once at start, then at most once an hour.
+  // Ended runs lose their workspace folder after `limits.workspace_keep_days` (sooner while the disk is nearly full):
+  // once at start, then at most once an hour.
   const workspaceCleaner = process.env.FACTORY_NO_WORKSPACE_CLEANUP === "1" && !opts.cleanupNow
     ? undefined
     : new WorkspaceCleaner({
         runsDir: opts.runsDir,
         days: () => effective.limits.workspace_keep_days,
+        diskLow: freeSpace ? () => diskIsLow(freeSpace, dataDir, effective.monitor.disk_low.percent) : undefined,
         candidates: (match) => scheduler.newestWhere(match, Number.MAX_SAFE_INTEGER),
         isBusy: (id) => scheduler.isActive(id) || scheduler.isQueued(id) || !!scheduler.heldBy(id),
         holders: () => new Set(readAllAreaLocks().flatMap((l) => [l.runId, resolve(l.runDir)])),
@@ -516,7 +525,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   };
   opts.onStartStage?.("watchers");
   let budgetFor: ReturnType<typeof budgetService> | undefined;
-  const watchers = new WatcherManager({ scheduler, runsDir: opts.runsDir, repo: opts.repo, config: () => effective, areaWait, log, serverLog: ring.lines, restart: () => ctx.restart, hold: () => !!ctx.startHeld,
+  const watchers = new WatcherManager({ scheduler, runsDir: opts.runsDir, repo: opts.repo, config: () => effective, areaWait, log, serverLog: ring.lines, claudeBin: opts.claudeBin, restart: () => ctx.restart, hold: () => !!ctx.startHeld,
     // Read on every monitor check; files only. It must never throw into the monitor, not even before ctx exists.
     needsYou: () => { try { return listedIssues(turnFor(ctx).all); } catch { return undefined; } },
     disk: freeSpace ? diskWatch({ dataDir, runsDir: opts.runsDir, freeSpace }) : undefined,
@@ -660,9 +669,12 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     }
   }
 
-  /** While warming up: /api/ready (as authRoutes answers it) and nothing else. */
+  /**
+   * While warming up: /api/ready and /api/live (as authRoutes answers them) and nothing else. A service token is not looked
+   * at here, as that would write an audit line: these two say nothing.
+   */
   async function warmingAnswer(req: IncomingMessage, res: ServerResponse, method: string, seg: string[]) {
-    if (method === "GET" && seg.length === 1 && seg[0] === "ready" && (await authRoutes(ctx, req, res, seg, method))) return;
+    if (method === "GET" && seg.length === 1 && (seg[0] === "ready" || seg[0] === "live") && (await authRoutes(ctx, req, res, seg, method))) return;
     throw new HttpError(503, STARTING, { "retry-after": "5" });
   }
 

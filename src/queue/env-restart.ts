@@ -1,5 +1,5 @@
 import { connect } from "node:net";
-import { isEnvironmentFailure } from "../failure.js";
+import { isEnvironmentFailure, notAFixOf } from "../failure.js";
 import type { RunSummary } from "../engine/state.js";
 
 /** A run that failed because of its environment (a cut network) is restarted at most this many times. */
@@ -15,14 +15,14 @@ export type EnvRestart =
   /** All restarts are used and the run failed again for the same kind of reason. */
   | { kind: "spent"; tries: number };
 
-type Planned = Pick<RunSummary, "status" | "reason" | "history" | "failureNote" | "finishedAt" | "envRestarts">;
+type Planned = Pick<RunSummary, "status" | "reason" | "history" | "failureNote" | "finishedAt" | "envRestarts" | "workspaceFailed">;
 
 /**
  * What a watcher does with a failed run. Only a failure of the environment is restarted, never a failure of the code.
  * Pure: the clock and the backoff are arguments, so a test never waits.
  */
 export function envRestart(run: Planned, now: number, backoff: readonly number[] = ENV_BACKOFF_MS): EnvRestart {
-  if (!isEnvironmentFailure(run)) return { kind: "none" };
+  if (!restartCause(run)) return { kind: "none" };
   const tries = Math.max(0, Math.trunc(run.envRestarts ?? 0));
   if (tries >= ENV_RESTART_MAX) return { kind: "spent", tries };
   const ended = Date.parse(run.finishedAt ?? "");
@@ -30,9 +30,51 @@ export function envRestart(run: Planned, now: number, backoff: readonly number[]
   return now >= at ? { kind: "due", tries } : { kind: "wait", at, tries };
 }
 
+export type RestartCause = "network" | "setup" | "limit";
+
+/**
+ * Why a failed run is restarted by itself, or `undefined` when it is not: the network failed, it failed before the work
+ * started (setup), or it hit a usage limit. A test that was red before the change (`baseline`) has its own hold. Pure.
+ */
+export function restartCause(run: Planned): RestartCause | undefined {
+  const k = notAFixOf(run);
+  // A run with no step records is restarted only when its workspace failed: a refusal (policy, autonomy, governance) is a decision.
+  if (k === "setup" && !run.history?.length && !run.workspaceFailed) return undefined;
+  if (k === "network" || k === "setup" || k === "limit") return k;
+  return k === undefined && isEnvironmentFailure(run) ? "network" : undefined;
+}
+
+/** The cause in a few words, for the log and the comment (fixed text only). */
+export function restartWhy(cause: RestartCause): string {
+  if (cause === "setup") return "it failed before the work started (workspace or branch setup)";
+  if (cause === "limit") return "it hit a usage limit, not the code";
+  return "the network failed, not the code";
+}
+
 /** The sentence of the comment on the story after the last restart failed too. */
-export function envSpentSentence(): string {
+export function envSpentSentence(cause: RestartCause = "network"): string {
+  if (cause !== "network") return `The Foundry restarted this run ${ENV_RESTART_MAX} times by itself after ${restartWhy(cause)}, and it ended the same way again. It stops trying: the cause is not the code. Fix the cause, then resume the run on its page.`;
   return `The Foundry restarted this run ${ENV_RESTART_MAX} times by itself after the network failed, and it failed the same way again. It stops trying: the cause is the network or the machine, not the code. Fix the connection, then resume the run on its page.`;
+}
+
+/**
+ * The waits before the first, second and third retry of a run that stopped on a usage limit. Longer than for the network:
+ * a provider's limit can take hours to reset.
+ */
+export const LIMIT_BACKOFF_MS: readonly number[] = [30, 120, 360].map((m) => m * 60_000);
+
+/** When a run that stopped on a usage limit is tried again, at most `ENV_RESTART_MAX` times. Pure. */
+export function limitRestart(run: Pick<RunSummary, "startedAt" | "finishedAt" | "envRestarts">, now: number): EnvRestart {
+  const tries = Math.max(0, Math.trunc(run.envRestarts ?? 0));
+  if (tries >= ENV_RESTART_MAX) return { kind: "spent", tries };
+  const ended = Date.parse(run.finishedAt ?? run.startedAt);
+  const at = (Number.isFinite(ended) ? ended : 0) + (LIMIT_BACKOFF_MS[tries] ?? 0);
+  return now >= at ? { kind: "due", tries } : { kind: "wait", at, tries };
+}
+
+/** The sentence of the comment when the tests were still red before the change after the last new try. */
+export function baselineSpentSentence(): string {
+  return `The tests failed before any change in the first run and in ${ENV_RESTART_MAX} more after it. The Foundry stops trying: fix the tests on the base branch, then resume the run on its page or remove the failed label.`;
 }
 
 /** A cheap check that GitHub can be reached: a TCP connection to port 443, up to 5 seconds. Never throws. */

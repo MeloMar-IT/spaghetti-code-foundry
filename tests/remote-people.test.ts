@@ -33,7 +33,8 @@ describe("accounts and administration", () => {
     expect(cmd("secrets", "add").prompts).toEqual([{ field: "secret", label: "Secret", hidden: true }]);
     // every call that blocks, deletes, resets, transfers or changes a role asks first
     const asks = PEOPLE.filter((c) => c.confirm).map((c) => `${c.area} ${c.action}`).sort();
-    expect(asks).toEqual(["admin repo-ready", "admin repo-settings", "admin repo-transfer", "admin watcher-remove", "secrets remove", "service-accounts revoke", "service-accounts rotate", "service-accounts set", "users add", "users block", "users remove", "users reset", "users role", "users set-app-repos"]);
+    expect(cmd("admin", "ai-account-add").prompts).toEqual([{ field: "secret", label: "Secret", hidden: true }]);
+    expect(asks).toEqual(["admin ai-account-remove", "admin repo-ready", "admin repo-settings", "admin repo-transfer", "admin watcher-remove", "secrets remove", "service-accounts revoke", "service-accounts rotate", "service-accounts set", "users add", "users block", "users remove", "users reset", "users role", "users set-app-repos"]);
   });
 
   it("adds an account and hands its set-password token over once", async () => {
@@ -196,6 +197,25 @@ describe("accounts and administration", () => {
     expect((await scf(["secrets", "list"], { as: fay })).out).toBe("no stored secrets");
     // a key has many lines: it comes from a file, and is then not asked for
     expect(parseCmd(cmd("secrets", "add"), ["k", "--type", "ssh-key", "--data", "@k.json"], () => '{"secret":"x"}').call).toEqual({ method: "POST", path: "credentials", body: { type: "ssh-key", name: "k", secret: "x" } });
+  });
+
+  it("adds a shared AI account, assigns it and removes it, never printing its secret (#1376)", async () => {
+    const value = "placeholder-Ai7-not-a-real-value";
+    const ann = await idOf("ann@example.com");
+    const added = await scf(["admin", "ai-account-add", "Team Claude", "--kind", "claude-oauth-token"], { answers: [value] });
+    expect(added.code).toBe(0);
+    expect(added.out).toMatch(/^kind: +claude-oauth-token$/m);
+    const id = /^id: +([0-9a-f-]{36})$/m.exec(added.out)![1]!;
+    const set = await scf(["users", "ai-account", ann, "--claude", id]);
+    expect(set.out).toBe(`claude: Team Claude (${id})\ncodex: the owner's setup`);
+    const listed = await scf(["admin", "ai-accounts"]);
+    expect(listed.out).toMatch(/Team Claude .*true +Ann B \(claude\)/);
+    const refused = await scf(["admin", "ai-account-remove", id, "--yes"]);
+    expect(refused.err).toBe("error: this AI account is still used by Ann B (claude); give them another AI account or the owner's setup first");
+    expect((await scf(["users", "ai-account", ann, "--claude", ""])).out).toBe("claude: the owner's setup\ncodex: the owner's setup");
+    expect((await scf(["admin", "ai-account-remove", id, "--yes"])).out).toBe("removed");
+    expect((await scf(["admin", "ai-accounts"])).out).toBe("no AI accounts");
+    for (const out of [added.out, set.out, listed.out]) expect(out).not.toContain(value);
   });
 
   it("reads the audit log as a table and as CSV, with filters", async () => {

@@ -44,7 +44,7 @@ export function fixRunsOf(story: Pick<StoryRef, "repo" | "issue">, storyRuns: Ru
 
 /** The story's fix state is forgotten (it is open again, or closed at another time). */
 export function forgetFix(r: StoryRef): StoryRef {
-  const { fixCommit, clockAt, clockWhy, workedMs, seenAfter, fixedAt, fixNote, notedAt, ...rest } = r;
+  const { fixCommit, clockAt, clockWhy, workedMs, seenAfter, fixedAt, fixNote, notedAt, noNote, ...rest } = r;
   return rest;
 }
 
@@ -62,7 +62,8 @@ export function waitsForPerson(f: Finding, target: string | undefined): boolean 
   if (!target) return true; // "Try again" works without a target too
   const m = f.report;
   if (!m || !same(m.repo, target)) return true;
-  return !!(m.closedAt || m.muted) && !m.fixedAt;
+  // The investigation may hand a problem that came back after a fix to a person (#1358).
+  return !!(m.closedAt || m.muted) && (!m.fixedAt || f.investigation?.verdict === "person");
 }
 
 /**
@@ -197,5 +198,27 @@ export function checkFixes(findings: Finding[], o: FixOptions): { findings: Find
     }
     return r === m ? f : { ...f, report: r };
   });
-  return { findings: out, events };
+  return { findings: dropSharedNotes(out, o.target), events };
+}
+
+/**
+ * A story that several findings share did not work when one of them came back: all of them keep that, also after the one
+ * that came back has a newer story, and none gets the "not seen since the fix" comment.
+ */
+function dropSharedNotes(findings: Finding[], target: string): Finding[] {
+  const members = new Map<number, number>();
+  const failed = new Set<number>();
+  for (const { report: r } of findings) {
+    if (!r || !same(r.repo, target)) continue;
+    members.set(r.issue, (members.get(r.issue) ?? 0) + 1);
+    if (r.seenAfter) failed.add(r.issue);
+  }
+  return findings.map((f) => {
+    const r = f.report;
+    if (!r || !same(r.repo, target)) return f;
+    const mark = !r.noNote && failed.has(r.issue) && members.get(r.issue)! > 1;
+    if (!mark && !(r.noNote && r.fixNote)) return f;
+    const { fixNote, ...rest } = r;
+    return { ...f, report: { ...rest, noNote: true } };
+  });
 }

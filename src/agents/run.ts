@@ -22,6 +22,7 @@ import { attachSkillPayload, withSkillPayload, type SkillPayload } from "../skil
 import { sessionToolGrant, sessionTools, sessionToolsLine, type SessionToolGrant, type SessionTools, type ToolCheck } from "../skills/tool-policy.js";
 import { ghConfigDir, removeGhConfigDir } from "../engine/repo-access.js";
 import { lockRoot } from "../engine/running.js";
+import { noSonarEnv } from "../engine/sonar-step.js";
 import { runSandbox, sandboxHomeEnv, sandboxProfile, stepSandboxPaths, workspaceCacheEnv, workspaceJavaDir, workspaceSlotsDir } from "../engine/os-sandbox.js";
 import { modelHosts, proxyEnv, startEgress, type Egress } from "../engine/egress.js";
 import { shortEnv, shortEnvRun } from "../engine/short-env.js";
@@ -116,6 +117,8 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
     // agent_env first, then the sign-in removal, so agent_env cannot put a token, the gh folder or a protocol back
     let env: Record<string, string | undefined> = { ...base, ...botIdentityEnv(engine.config), ...extra };
     env = { ...env, ...agentNoSignInEnv(engine.config, ghDir, env) };
+    // no agent gets the SonarQube grant, also not one the server's own environment holds (#1404)
+    env = { ...env, ...noSonarEnv(process.env, env) };
     // an agent gets only the file protocol: isolationEnv also serves shell steps, which keep https:file
     if (iso) env = { ...env, ...isolationEnv(env, engine.config, ghDir, iso.who), GIT_ALLOW_PROTOCOL: "file" };
     // The request file of a repo_ops step (made fresh for every try); any other step has no such variable.
@@ -209,6 +212,8 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
         }),
       );
     }
+    // again, after everything that adds to the environment
+    env = { ...env, ...noSonarEnv(process.env, env) };
     const ran = await runWith(t, step, scope, engine, logFile, timeoutMs, env, { isolated: Boolean(iso), short, boxed, profile, bin, skills, again, draft, catalogue, toolCheck, meter, slotWaits, records, extraAllowed: commands?.rules, extraWritable: commands?.logDir ? [commands.logDir] : undefined, ...gate });
     // what the image gate refused in this try counts as denied (it is a refusal like a permission denial)
     const refused = readGateRefusals(commands?.refusalLog);

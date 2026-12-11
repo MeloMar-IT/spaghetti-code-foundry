@@ -32,6 +32,9 @@ const READY_LIST = [{ id: "r1", rule: "other" }, { id: "np", rule: "no-plan" }];
 const draft = (id: string, over: any = {}) => ({ id, state: "drafting", title: { text: `Part ${id}` }, what: { text: `Does ${id}.` }, ...over });
 const checked = (d: any, results: [string, string][]) => ({ ...d, readiness: { at: "2026-01-01T00:00:00.000Z", items: results.map(([id, result]) => ({ id, result })) } });
 
+const SHOWN = "a".repeat(64);
+const yes = async () => true;
+
 /** A guide API with one session that changes as the calls come in. */
 function fakeApi(over: any = {}, first: any = {}) {
   let s: any = { id: SID, architect: { state: "idle" }, brief: null, drafts: [], readyList: READY_LIST, ...first };
@@ -55,6 +58,8 @@ function fakeApi(over: any = {}, first: any = {}) {
     }),
     publish: vi.fn(async () => { s = { ...s, drafts: s.drafts.map((d: any) => ({ ...d, published: { issue: 1 } })) }; return { created: [] }; }),
     repoWatchers: vi.fn(async () => []),
+    previewRepoWatcher: vi.fn(async () => ({ ok: true, action: "add", after: {}, diff: [], problems: [], shown: SHOWN })),
+    previewRepoWatcherChange: vi.fn(async () => ({ ok: true, action: "change", after: {}, diff: [], problems: [], shown: SHOWN })),
     addRepoWatcher: vi.fn(async (_r: string, b: any) => ({ id: b.id, source: "issues", enabled: true })),
     saveRepoWatcher: vi.fn(async (_r: string, id: string) => ({ id, source: "issues", enabled: true })),
     tickWatcher: vi.fn(async () => ({})),
@@ -126,15 +131,25 @@ describe("the model of step 6", () => {
 describe("ensureWatcher", () => {
   it("uses an enabled watcher that is there and asks it to look", async () => {
     const a = fakeApi({ repoWatchers: vi.fn(async () => [{ id: "mine", source: "issues", enabled: true }]) });
-    expect((await plan.ensureWatcher(a, ID)).id).toBe("mine");
+    expect((await plan.ensureWatcher(a, ID, yes)).id).toBe("mine");
     expect(a.addRepoWatcher).not.toHaveBeenCalled();
     expect(a.tickWatcher).toHaveBeenCalledWith("mine");
   });
 
+  it("shows the change first, and saves nothing after a no", async () => {
+    const a = fakeApi();
+    const ask = vi.fn(async () => false);
+    expect(await plan.ensureWatcher(a, ID, ask)).toBeNull();
+    expect(a.previewRepoWatcher).toHaveBeenCalledWith(ID, { id: "guide-11111111", source: "issues" });
+    expect(ask).toHaveBeenCalledWith(expect.objectContaining({ title: words.GUIDE.plan.watcherConfirm.title, body: expect.anything() }));
+    expect(a.addRepoWatcher).not.toHaveBeenCalled();
+    expect(a.tickWatcher).not.toHaveBeenCalled();
+  });
+
   it("adds its own, and a failed look is not a failure", async () => {
     const a = fakeApi({ tickWatcher: vi.fn(async () => { throw Object.assign(new Error("busy"), { status: 500 }); }) });
-    expect((await plan.ensureWatcher(a, ID)).id).toBe("guide-11111111");
-    expect(a.addRepoWatcher).toHaveBeenCalledWith(ID, { id: "guide-11111111", source: "issues" });
+    expect((await plan.ensureWatcher(a, ID, yes)).id).toBe("guide-11111111");
+    expect(a.addRepoWatcher).toHaveBeenCalledWith(ID, { id: "guide-11111111", source: "issues" }, SHOWN);
   });
 
   it("reads again on a 409 and switches its own watcher on when it is off", async () => {
@@ -143,10 +158,10 @@ describe("ensureWatcher", () => {
       repoWatchers: vi.fn().mockResolvedValueOnce([]).mockResolvedValue(rows),
       addRepoWatcher: vi.fn(async () => { throw Object.assign(new Error("exists"), { status: 409 }); }),
     });
-    await plan.ensureWatcher(a, ID);
-    expect(a.saveRepoWatcher).toHaveBeenCalledWith(ID, "guide-11111111", { enabled: true });
+    await plan.ensureWatcher(a, ID, yes);
+    expect(a.saveRepoWatcher).toHaveBeenCalledWith(ID, "guide-11111111", { enabled: true }, SHOWN);
     const other = fakeApi({ addRepoWatcher: vi.fn(async () => { throw Object.assign(new Error("no"), { status: 400 }); }) });
-    await expect(plan.ensureWatcher(other, ID)).rejects.toThrow();
+    await expect(plan.ensureWatcher(other, ID, yes)).rejects.toThrow();
   });
 });
 

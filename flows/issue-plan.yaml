@@ -44,6 +44,7 @@ var_info:
 steps:
   - id: pull_ticket
     type: shell
+    on_failure: fail
     repo_access: true
     description: Read the GitHub issue as plain text
     run: |
@@ -341,6 +342,7 @@ steps:
         goto: send_back
     on_success: stop
   - id: send_back
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -396,6 +398,7 @@ steps:
       printf '%s\n' "$body"
     on_success: stop
   - id: post_plan
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true

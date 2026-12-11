@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { markRefusedLines } from "../stories/refused-lines.js";
-import { isMemorySample, type Finding } from "./findings.js";
+import { isMemorySample, type Finding, type FindingInvestigation } from "./findings.js";
 import type { DeadReason } from "./chains.js";
 import type { ShareDay } from "./test-times.js";
 
@@ -74,6 +74,8 @@ export interface StoryOptions {
   slowest?: string[];
   /** True only when the finding explicitly belongs to the story's own repository: then issue numbers may be printed. Default false. */
   localIssues?: boolean;
+  /** What the investigation found (a `bug` verdict), cleaned right before. */
+  investigation?: Pick<FindingInvestigation, "cause" | "where" | "reproduce">;
 }
 
 interface Template {
@@ -210,7 +212,7 @@ const TEMPLATES: Record<string, Template> = {
   },
   "develop-red": {
     title: "The tests fail after merges into develop, story after story",
-    happened: "The tests on the merge with develop failed for several different stories in a row, with no passing test run between them. The merges are tested before they are pushed. So this does not show that develop alone fails, or that the same tests failed each time. The cause may be on develop, in the test environment or in the stories.",
+    happened: "The tests on the merge with develop failed for several different stories in a row, with the same failing tests or with tests that could not be named, and with no passing test run between them. The merges are tested before they are pushed. So this does not show that develop alone fails. The cause may be on develop, in the test environment or in the stories.",
     effect: "A story does not reach develop while the tests of its merge fail.",
     expected: "The tests of a merge pass, or fail only for a fault of the story itself.",
     reproduce: ["Look at the failed test runs of the affected stories in the watched repository named on the Problems page, and compare the failing tests.", "Make each affected merge with develop again, without pushing it, and run its tests the way the `test_develop` step does.", "To compare, run the same tests on develop without the story. This shows whether the fault is already there."],
@@ -341,6 +343,9 @@ function testFileEvidence(test: ReturnType<typeof safeTestFile>): string {
 
 const list = (items: string[]) => items.map((i) => `- ${i}`).join("\n");
 
+/** A model's text as plain text: no markup, no mention, no issue reference and no hidden comment comes of it. */
+const plain = (t: string) => t.replace(/[\r\n]+/g, " ").replace(/`/g, "'").replace(/</g, "&lt;").replace(/@(?=\w)/g, "@​").replace(/#(?=\d)/g, "#​").replace(/[[\]]/g, "\\$&");
+
 /** A fence longer than any run of backticks in the text. */
 function fenced(lines: string[]): string {
   const safe = lines.map((l) => l.replace(/`/g, "'").replace(/[\r\n]+/g, " "));
@@ -407,12 +412,15 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
     checks !== undefined ? `Seen in ${checks} check${checks === 1 ? "" : "s"}.` : "",
   ].filter(Boolean).join(" ");
 
-  const where = (flowName ? [`The detector watches flow ${flowName}${stepText ? `, ${stepText}` : ""}.`] : []).concat(t.where.map((w) => `Look at ${w}.`));
+  const found = o.investigation?.cause ? o.investigation : undefined;
+  const where = (found?.where ?? []).map(plain).concat(flowName ? [`The detector watches flow ${flowName}${stepText ? `, ${stepText}` : ""}.`] : [], t.where.map((w) => `Look at ${w}.`));
+  const steps = found?.reproduce?.length ? found.reproduce.map(plain) : t.reproduce;
   let body = [
     "## What happened",
     o.previous !== undefined ? `**Came back after the fix.** An earlier story, #${o.previous}, was closed, and the problem occurs again.\n\n${t.happened}` : t.happened,
     "## Since when and how often",
     since || "Not recorded.",
+    ...(found ? ["## Cause", plain(found.cause!)] : []),
     "## Effect on work",
     t.effect,
     "## Evidence",
@@ -420,13 +428,14 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
     "## What should happen instead",
     t.expected,
     "## How to see it again",
-    t.reproduce.map((s, i) => `${i + 1}. ${s}`).join("\n"),
+    steps.map((s, i) => `${i + 1}. ${s}`).join("\n"),
     "## Where to look in the code",
     list(where),
     "## Acceptance criteria",
     (t.criteria ?? ["The symptom no longer occurs.", "A test covers the situation."]).map((c) => `- [ ] ${c}`).join("\n"),
     "## About this story",
     "The monitor of the Foundry wrote this story from a fixed template. It checked its text and left out names of other repositories, people, folders and keys.",
+    ...(found ? ["An agent that could only read looked at the finding first. The cause, and what it added about where to look and how to see it again, are its findings: check them."] : []),
     markerFor(f.fingerprint),
   ].join("\n\n");
   // A criterion that asks for a refused action gets the person mark (#1087).

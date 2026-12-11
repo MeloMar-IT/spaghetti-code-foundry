@@ -213,6 +213,7 @@ const EXAMPLES: Record<string, Example> = {
   "GET runs/:id/transcript/:n": no("runs/nope/transcript/0", 404),
   "GET next": no("next", 200),
   "GET health": no("health", 200),
+  "GET live": { path: "live", user: 200, admin: 200 },
   "GET governor": no("governor", 200),
   "GET board": no("board", 200),
   "GET search": { path: "search?q=x", user: 200, admin: 200 },
@@ -242,6 +243,10 @@ const EXAMPLES: Record<string, Example> = {
   "POST users/:id/unlock": no(`users/${UNKNOWN}/unlock`, 404, {}),
   "GET users/:id/app-repos": no(`users/${UNKNOWN}/app-repos`, 404),
   "PUT users/:id/app-repos": no(`users/${UNKNOWN}/app-repos`, 404, { repos: [] }),
+  "PUT users/:id/ai-account": no(`users/${UNKNOWN}/ai-account`, 404, { claude: null }),
+  "GET admin/ai-accounts": no("admin/ai-accounts", 200),
+  "POST admin/ai-accounts": no("admin/ai-accounts", 400, { name: "x", kind: "nope", secret: "" }),
+  "DELETE admin/ai-accounts/:id": no(`admin/ai-accounts/${UNKNOWN}`, 404),
   "POST password": { path: "password", body: {}, user: 400, admin: 400 },
   "GET me/view": { path: "me/view", user: 200, admin: 200 },
   "PUT me/view": { path: "me/view", body: {}, user: 400, admin: 400 },
@@ -364,6 +369,10 @@ const EXAMPLES: Record<string, Example> = {
   "PUT admin/sonar/token": no("admin/sonar/token", 400, { token: "" }),
   "DELETE admin/sonar/token": no("admin/sonar/token", 200),
   "POST admin/sonar/check": no("admin/sonar/check", 400),
+  "GET admin/mail": no("admin/mail", 200),
+  "PUT admin/mail/password": no("admin/mail/password", 400, { password: "" }),
+  "DELETE admin/mail/password": no("admin/mail/password", 200),
+  "POST admin/mail/test": no("admin/mail/test", 400),
   "GET admin/data/export-hold": no("admin/data/export-hold", 200),
   "POST admin/data/export-hold": no("admin/data/export-hold", 400, { waitMinutes: -1 }),
   "POST admin/data/export-release": no("admin/data/export-release", 400, {}),
@@ -376,6 +385,8 @@ const EXAMPLES: Record<string, Example> = {
   "POST admin/repos/:id/watchers": no(`admin/repos/${UNKNOWN}/watchers`, 404, {}),
   "PUT admin/repos/:id/watchers/:wid": no(`admin/repos/${UNKNOWN}/watchers/x`, 404, {}),
   "DELETE admin/repos/:id/watchers/:wid": no(`admin/repos/${UNKNOWN}/watchers/x`, 404),
+  "POST admin/repos/:id/watchers/preview": no(`admin/repos/${UNKNOWN}/watchers/preview`, 404, {}),
+  "POST admin/repos/:id/watchers/:wid/preview": no(`admin/repos/${UNKNOWN}/watchers/x/preview`, 404, {}),
   "POST admin/view-as": no("admin/view-as", 400, {}),
   "DELETE admin/view-as": no("admin/view-as", 200),
 };
@@ -392,8 +403,10 @@ describe("the table", () => {
     expect(findRule("DELETE", ["repos", UNKNOWN, "preview"])?.path).toBe("repos/:id/preview");
     expect(findRule("DELETE", ["repos", "nope", "nope"])?.path).toBe("repos/:owner/:name");
     expect(findRule("PUT", ["users", "limits"])?.path).toBe("users/limits");
+    expect(findRule("PUT", ["users", UNKNOWN, "ai-account"])?.path).toBe("users/:id/ai-account");
     expect(findRule("POST", ["admin", "repos", UNKNOWN, "watchers"])?.path).toBe("admin/repos/:id/watchers");
     expect(findRule("DELETE", ["admin", "repos", UNKNOWN, "watchers", "w"])?.path).toBe("admin/repos/:id/watchers/:wid");
+    expect(findRule("POST", ["admin", "repos", UNKNOWN, "watchers", "x", "preview"])?.path).toBe("admin/repos/:id/watchers/:wid/preview");
     expect(findRule("GET", ["admin", "credentials"])?.path).toBe("admin/credentials");
     expect(findRule("POST", ["admin", "credentials"])).toBeUndefined();
     expect(findRule("GET", ["admin", "components"])?.path).toBe("admin/components");
@@ -539,6 +552,13 @@ describe("the walk", () => {
     }
     expect((await call(admin, "POST", "/api/flows", {})).status).toBe(404);
     expect((await call(admin, "GET", "/api/blocks/x")).status).toBe(404);
+  });
+
+  it("answers the liveness check without a session, with nothing but ok", async () => {
+    const r = await fetch(base + "/api/live");
+    expect(r.status).toBe(200);
+    expect(await r.text()).toBe('{"ok":true}');
+    expect((await fetch(base + "/api/live", { method: "POST" })).status).not.toBe(200);
   });
 
   it("checks the CSRF token before the role", async () => {

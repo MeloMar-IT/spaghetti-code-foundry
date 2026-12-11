@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { parseFlow } from "../src/flow/load.js";
 import { tmpdir } from "node:os";
 import { invalidRepairClasses, isRepairClass, REPAIRS } from "../src/monitor/repairs.js";
 import { join } from "node:path";
@@ -649,6 +650,62 @@ describe("develop is red", () => {
     const one = find("develop-red", { runs: reds(30), config: withConfig({ develop_red: { failures: 1 } }) });
     expect(one).toHaveLength(1);
     expect(one[0]!.summary).toContain("failed for 1 story in");
+  });
+
+  const redDev = (...items: string[]) => rec({ id: "red_develop", output: [`| The failing tests (from the test log), ${items.length} in all:`, ...items.map((i) => `|   - ${i}`), "gave up develop: other runs can merge", ""].join("\n") });
+  /** A story whose merge failed on these tests; none: the red_develop record is missing. */
+  const failedOn = (minutesAgo: number, ...items: string[]) => story([visit(false, minutesAgo), ...(items.length ? [redDev(...items)] : [])]);
+
+  it("is not found when each story fails on different tests (the case of #1411)", () => {
+    const first = failedOn(60, "tests/metrics-share-report.test.ts > lists: AssertionError: a", "tests/sonar-token.test.ts > token: AssertionError: b", "tests/ui-phases.test.ts > table: AssertionError: c", "tests/ui-phases.test.ts > order: AssertionError: d");
+    const second = failedOn(30, ...[1, 2, 3, 4, 5, 6].map((i) => `tests/password-link-seams.test.ts > audit > case ${i}: x`));
+    expect(find("develop-red", { runs: [first, second] })).toEqual([]);
+  });
+
+  it("is found when the stories share a failing test file", () => {
+    const f = find("develop-red", { runs: [failedOn(60, "tests/a.test.ts > one: x", "tests/b.test.ts > two: x"), failedOn(30, "tests/a.test.ts > other: y")] });
+    expect(f).toHaveLength(1);
+    expect(f[0]).toMatchObject({ severity: "critical", fingerprint: "develop-red|acme/app", summary: "The tests after a merge into develop failed for 2 different stories in a row in acme/app.", evidence: { counts: { failures_in_a_row: 2, stories: 2 } } });
+    expect(JSON.stringify(f)).not.toContain("a.test.ts");
+  });
+
+  it("counts failing tests that cannot be named with every story, also a cut list", () => {
+    expect(find("develop-red", { runs: [failedOn(60, "tests/a.test.ts > one: x"), failedOn(30)] })).toHaveLength(1);
+    const cut = story([visit(false, 60), rec({ id: "red_develop", output: "| The failing tests (from the test log), 25 in all:\n|   - tests/a.test.ts > one: x\n|   … and 5 more\n" })]);
+    expect(find("develop-red", { runs: [cut, failedOn(30, "tests/b.test.ts > two: x")] })).toHaveLength(1);
+  });
+
+  it("joins the failing tests of all visits of one story", () => {
+    const twice = story([visit(false, 90), redDev("tests/a.test.ts > one: x"), visit(false, 60), redDev("tests/b.test.ts > two: x")]);
+    expect(find("develop-red", { runs: [twice, failedOn(30, "tests/b.test.ts > two: x")] })).toHaveLength(1);
+  });
+
+  it("needs as many stories alike as the config says", () => {
+    const config = withConfig({ develop_red: { failures: 3 } });
+    const found = (...tests: string[]) => find("develop-red", { config, runs: tests.map((t, i) => failedOn(90 - i * 30, ...(t ? [`${t}: x`] : []))) });
+    expect(found("x", "x", "y")).toEqual([]);
+    expect(found("x", "x", "x")).toHaveLength(1);
+    expect(found("x", "y", "")).toEqual([]);
+  });
+
+  it("waits for the summary of a run that is at red_develop, also after an interruption, but not for ever", () => {
+    // the shipped flow: red_develop has the default time limit of 40 minutes
+    const shipped = parseFlow(readFileSync("flows/issue-gitflow.yaml", "utf8"));
+    const second = (minutesAgo: number, over: Partial<RunSummary>, ...after: StepRecord[]) =>
+      find("develop-red", { runs: [failedOn(60, "tests/a.test.ts > one: x"), story([visit(false, minutesAgo), ...after], { flowDef: shipped, ...over })] });
+    const interrupted = { status: "failed" as const, reason: "interrupted: the server stopped" };
+    expect(second(5, { status: "running" })).toEqual([]);
+    expect(second(5, interrupted)).toEqual([]);
+    expect(second(5, { status: "running" }, redDev("tests/a.test.ts > one: x"))).toHaveLength(1);
+    expect(second(5, interrupted, redDev("tests/b.test.ts > two: x"))).toEqual([]);
+    expect(second(45, { status: "running" })).toEqual([]);
+    expect(second(51, { status: "running" })).toHaveLength(1);
+    expect(second(51, interrupted)).toHaveLength(1);
+    // the limit counts from the start of red_develop, or from a resume that has not started it yet
+    expect(second(90, { status: "running", stepStartedAt: ago(45 * MIN) })).toEqual([]);
+    expect(second(90, { status: "running", resumeLog: [{ at: ago(5 * MIN), from: "red_develop" }] })).toEqual([]);
+    expect(second(90, { status: "running", stepStartedAt: ago(51 * MIN) })).toHaveLength(1);
+    expect(second(5, { status: "failed", reason: 'step "test_develop" failed' })).toHaveLength(1);
   });
 });
 

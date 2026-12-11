@@ -12,3 +12,11 @@ export class KeyError extends Error {
     this.name = "KeyError";
   }
 }
+
+/** A write that may have reached the store although it was not confirmed. Same code and message as a plain failure. */
+export class KeyWriteUnconfirmed extends KeyError {
+  constructor(message: string) {
+    super("failed", message);
+    this.name = "KeyWriteUnconfirmed";
+  }
+}

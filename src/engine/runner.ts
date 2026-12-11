@@ -142,6 +142,8 @@ export interface RunOptions extends CommonOptions {
   flowId?: string;
   /** The reference repositories of the watcher that started the run (#878); checked, then saved in run.json. */
   references?: unknown;
+  /** A watcher's new run that replaces one whose workspace was never made: how many restarts were used, so the limit holds. */
+  envRestarts?: number;
   /** A local test (#740): never checked against `promotion.enforce`, and it never counts as a promoted delivery. Governance (#665) still applies to a connected repository, unless `evalRun` is set. Set by `scf run --local-test` and by the Scheduler option for evals; never read from a job. */
   localTest?: boolean;
 }
@@ -260,6 +262,7 @@ export async function runFlow(flow: Flow, opts: RunOptions): Promise<RunSummary>
     ...(opts.toolProfile !== undefined ? { toolProfile: snapshotToolProfile(opts.toolProfile) } : {}),
     ...(opts.localTest ? { localTest: true as const } : {}),
     ...(opts.flowId ? { flowId: opts.flowId } : {}),
+    ...(opts.envRestarts ? { envRestarts: opts.envRestarts } : {}),
     ...(workspace !== DEFAULT_WORKSPACE ? { workspace } : {}),
   };
   claimRunStart(opts.runsDir, () => {
@@ -326,6 +329,7 @@ async function startClaimed(flow: Flow, opts: RunOptions, config: Config, summar
     }
     if (opts.files?.length) copyInputFiles(ws.workdir, opts.files);
   } catch (e) {
+    summary.workspaceFailed = true;
     return finish(summary, opts, config, { outcome: "failed", reason: (e as Error).message, next: null, lastOutput: "" });
   }
   return drive(summary, opts, config, null, { policy });

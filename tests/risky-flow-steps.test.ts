@@ -38,7 +38,8 @@ describe("the risky-area steps in the story flows", () => {
   it.each(FLOWS)("%s: the control fields of the steps", (name) => {
     const check = stepOf(name, "risky_check") as ShellStep;
     expect(check.timeout_sec).toBeGreaterThan(7200);
-    expect(check.on_failure).toBeUndefined();
+    // no verdict ends the run, and says so: no retry repeats the check (#1380)
+    expect(check.on_failure).toBe("fail");
     expect(check.on_success).toBe("docs");
     // 3 passes for the story's own rounds, 3 more for rechecks after the code changed again (#1130)
     expect(check.max_visits).toBe(6);

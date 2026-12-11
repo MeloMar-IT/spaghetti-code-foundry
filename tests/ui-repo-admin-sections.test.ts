@@ -70,6 +70,11 @@ beforeEach(() => {
       return reply({});
     }
     const body = init.body ? JSON.parse(init.body) : undefined;
+    // The preview of a watcher change is answered as fine and confirmed at once.
+    if (url.includes("/watchers") && url.endsWith("/preview")) {
+      setTimeout(() => button(root(), "Confirm and save")?.click(), 0);
+      return reply({ ok: true, action: "change", after: {}, diff: [], problems: [], shown: "a".repeat(64) });
+    }
     sent.push({ method: init.method, url, body });
     if (init.method === "POST" && url.endsWith("/publish-remote")) {
       if (body.dryRun) {

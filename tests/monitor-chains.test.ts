@@ -118,4 +118,33 @@ describe("deadChains", () => {
   it("gives [] for a cut list", () => {
     expect(deadChains(L([rec(1, [7]), bare(7)], { cut: true }))).toEqual([]);
   });
+
+  // #1420: the stories of the report, waiting directly or through #1238 for #1237.
+  const notPlanned = bare(1237, { state: "closed", stateReason: "not_planned" });
+  const behind = [rec(1239, [1238]), rec(1240, [1238]), rec(1243, [1238])];
+  const waiting = [rec(1238, [1237]), ...behind];
+
+  it("reports an issue closed as not planned as the dead end of every chain through it", () => {
+    const issues = [rec(1243, [1238]), notPlanned, rec(1239, [1238]), rec(1238, [1237]), rec(1240, [1238])];
+    expect(deadChains(L(issues))).toEqual([
+      { issue: 1237, reason: "not-planned", chains: [[1238, 1237], [1239, 1238, 1237], [1240, 1238, 1237], [1243, 1238, 1237]] },
+    ]);
+  });
+
+  it("does not follow past an issue closed as not planned", () => {
+    const blocker = { ...notPlanned, dependsOn: [9] };
+    expect(deadChains(L([...waiting, blocker, bare(9)])).map((e) => e.issue)).toEqual([1237]);
+  });
+
+  it("is quiet once the stories no longer depend on it, or it is reopened or completed", () => {
+    expect(deadChains(L([rec(1238), ...behind, notPlanned]))).toEqual([]); // dependency removed
+    expect(deadChains(L([...waiting, rec(1237)]))).toEqual([]); // reopened with the trigger label
+    expect(deadChains(L([...waiting, bare(1237, { state: "closed", stateReason: "completed" })]))).toEqual([]);
+  });
+
+  it("still walks through a skipped story, which is only left out as a waiting story", () => {
+    expect(deadChains(L([...waiting, notPlanned], { skip: [1238] }))).toEqual([
+      { issue: 1237, reason: "not-planned", chains: [[1239, 1238, 1237], [1240, 1238, 1237], [1243, 1238, 1237]] },
+    ]);
+  });
 });

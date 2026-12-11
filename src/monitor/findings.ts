@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { factoryHome } from "../flow/load.js";
@@ -88,12 +88,45 @@ export interface StoryRef {
   fixNote?: "due" | "tried";
   /** When the "not seen since the fix" comment was written (or found). */
   notedAt?: string;
+  /** The cause (repository, flow, step, error line) the story was made for: findings with the same one may join it (#1357). */
+  cause?: string;
+  /** The story belongs to another finding with the same cause: the fingerprint whose marker it carries. */
+  shares?: string;
+  /** A finding that shares this story came back: no "not seen since the fix" comment for it. */
+  noNote?: boolean;
 }
 
 /** The local day of a time, as YYYY-MM-DD. */
 export const dayOf = (d: Date): string => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 
+/**
+ * The episode of a finding: what it is about (detector, repository, flows, steps and log lines). The same fingerprint can stand
+ * for another failure later, so a verdict of an investigation is only used for the episode it was made for (#1358).
+ */
+export function episodeOf(f: Pick<FindingInput, "detector" | "repo" | "evidence">): string {
+  const e = f.evidence ?? {};
+  return createHash("sha256").update(JSON.stringify([f.detector, f.repo ?? "", e.flows ?? [], e.steps ?? [], e.lines ?? []])).digest("hex").slice(0, 16);
+}
+
+/** What the investigation before a bug story found (#1358, see investigate.ts). Its texts are cleaned, and cleaned again before use. */
+export interface FindingInvestigation {
+  at: string;
+  /** The repository the texts were cleaned for. */
+  for?: string;
+  /** The episode (see `episodeOf`) the verdict was made for: a verdict ends when its cause changes or the finding comes back. */
+  episode: string;
+  /** `template`: no usable answer, the story is made from the fixed template. */
+  verdict: "bug" | "one-off" | "person" | "template";
+  /** For `template`: why. */
+  why?: "limit" | "failed" | "unclear";
+  cause?: string;
+  where?: string[];
+  reproduce?: string[];
+  todo?: string;
+}
+
 export interface Finding extends FindingInput {
+  investigation?: FindingInvestigation;
   firstSeen: string;
   /** The earliest time of evidence the first check saw (ISO); the reliability target "fault found in time" (#1031) measures `firstSeen` against it. */
   evidenceAt?: string;
@@ -201,7 +234,10 @@ export function mergeFindings(stored: Finding[], found: FindingInput[], now: Dat
     if (seen.has(input.fingerprint)) continue;
     seen.add(input.fingerprint);
     const have = old.get(input.fingerprint);
-    const carry = have ? { ...(have.report ? { report: have.report } : {}), ...(have.due ? { due: have.due } : {}), ...(have.missedAt ? { missedAt: have.missedAt } : {}), ...(have.skipped ? { skipped: have.skipped } : {}), ...(have.fixFailed ? { fixFailed: have.fixFailed } : {}), ...(have.earlier ? { earlier: have.earlier } : {}), ...(have.tries !== undefined ? { tries: have.tries } : {}), ...(have.needsYou ? { needsYou: have.needsYou } : {}) } : {};
+    // A verdict holds only while the finding is seen with the same episode; a person's item goes with its verdict (#1358).
+    const kept = have && !have.gone && have.investigation?.episode === episodeOf(input) ? have.investigation : undefined;
+    const personStale = have?.investigation?.verdict === "person" && !kept;
+    const carry = have ? { ...(have.report ? { report: have.report } : {}), ...(have.due ? { due: have.due } : {}), ...(have.missedAt ? { missedAt: have.missedAt } : {}), ...(have.skipped ? { skipped: have.skipped } : {}), ...(have.fixFailed ? { fixFailed: have.fixFailed } : {}), ...(have.earlier ? { earlier: have.earlier } : {}), ...(have.tries !== undefined ? { tries: have.tries } : {}), ...(have.needsYou && !personStale ? { needsYou: have.needsYou } : {}), ...(kept ? { investigation: kept } : {}) } : {};
     const days = [...new Set([...(have?.days ?? []), dayOf(now)])].slice(-3);
     if (have && !have.gone) {
       out.push({ ...input, firstSeen: have.firstSeen, ...(have.evidenceAt ? { evidenceAt: have.evidenceAt } : {}), lastSeen: at, count: have.count + 1, gone: false, streak: (have.streak ?? have.count) + 1, days, ...(have.quietStart ? { quietStart: true } : {}), ...(have.autoDemote ? { autoDemote: have.autoDemote } : {}), ...carry });
@@ -282,22 +318,55 @@ const validReport = (r: unknown): r is StoryRef => {
     && (x.clockWhy === undefined || x.clockWhy === "update" || x.clockWhy === "restart" || x.clockWhy === "waited")
     && (x.fixNote === undefined || x.fixNote === "due" || x.fixNote === "tried");
 };
+/** A story reference without malformed fields of a shared story: the reference itself stays. */
+function tidyReport(r: StoryRef): StoryRef {
+  const { cause, shares, noNote, ...rest } = r;
+  const text = (x: unknown): x is string => typeof x === "string" && x.length > 0 && x.length <= 1000;
+  return { ...rest, ...(text(cause) ? { cause } : {}), ...(text(shares) ? { shares } : {}), ...(noNote === true ? { noNote } : {}) };
+}
+const VERDICTS = new Set(["bug", "one-off", "person", "template"]);
+const WHYS = new Set(["limit", "failed", "unclear"]);
+/** A stored investigation with only well-formed fields; undefined without a time and a verdict. */
+function tidyInvestigation(v: unknown): FindingInvestigation | undefined {
+  const x = v as Partial<Record<keyof FindingInvestigation, unknown>> | null | undefined;
+  if (!x || typeof x !== "object" || !isTime(x.at) || typeof x.verdict !== "string" || !VERDICTS.has(x.verdict)) return undefined;
+  if (typeof x.episode !== "string" || !/^[0-9a-f]{16}$/.test(x.episode)) return undefined;
+  const text = (t: unknown): t is string => typeof t === "string" && t.length > 0 && t.length <= 300;
+  const texts = (a: unknown): a is string[] => Array.isArray(a) && a.length > 0 && a.length <= 6 && a.every(text);
+  return {
+    at: x.at,
+    episode: x.episode,
+    verdict: x.verdict as FindingInvestigation["verdict"],
+    ...(text(x.for) ? { for: x.for } : {}),
+    ...(typeof x.why === "string" && WHYS.has(x.why) ? { why: x.why as FindingInvestigation["why"] } : {}),
+    ...(text(x.cause) ? { cause: x.cause } : {}),
+    ...(texts(x.where) ? { where: x.where } : {}),
+    ...(texts(x.reproduce) ? { reproduce: x.reproduce } : {}),
+    ...(text(x.todo) ? { todo: x.todo } : {}),
+  };
+}
+
 /** The optional fields of a stored finding: a malformed one is dropped, the finding stays. */
 function tidy(f: Finding): Finding {
-  const { evidenceAt, days, due, report, missedAt, streak, skipped, fixFailed, quietStart, earlier, tries, needsYou, autoDemote, ...rest } = f;
+  const { evidenceAt, days, due, report, missedAt, streak, skipped, fixFailed, quietStart, earlier, tries, needsYou, autoDemote, investigation, ...rest } = f;
+  const checked = tidyInvestigation(investigation);
+  // A person's item belongs to its verdict. A stored verdict that cannot be read (for example one from before `episode`) is
+  // dropped, so its item goes with it: otherwise nothing can see that the item is stale and it stays out of the reports (#1358).
+  const orphanPerson = !checked && !!investigation && typeof investigation === "object" && (investigation as { verdict?: unknown }).verdict === "person";
   return {
     ...rest,
+    ...(checked ? { investigation: checked } : {}),
     ...(isTime(evidenceAt) ? { evidenceAt } : {}),
     ...(Number.isInteger(streak) && streak! >= 0 ? { streak } : {}),
     ...(Array.isArray(days) && days.every((d) => typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d)) ? { days: days.slice(-3) } : {}),
     ...(isTime(due) ? { due } : {}),
-    ...(validReport(report) ? { report } : {}),
+    ...(validReport(report) ? { report: tidyReport(report) } : {}),
     ...(isTime(missedAt) ? { missedAt } : {}),
     ...(fixFailed && typeof fixFailed === "object" && Number.isInteger(fixFailed.count) && fixFailed.count > 0 && isTime(fixFailed.at) ? { fixFailed: { count: fixFailed.count, at: fixFailed.at } } : {}),
     ...(quietStart === true ? { quietStart } : {}),
     ...(Array.isArray(earlier) && earlier.length <= MAX_EARLIER && earlier.every((e) => !!e && typeof e === "object" && typeof e.repo === "string" && Number.isInteger(e.issue)) ? { earlier: earlier.map((e) => ({ repo: e.repo, issue: e.issue, ...(typeof e.url === "string" ? { url: e.url } : {}), ...(isTime(e.closedAt) ? { closedAt: e.closedAt } : {}) })) } : {}),
     ...(Number.isInteger(tries) && tries! >= 0 ? { tries } : {}),
-    ...(isTime(needsYou) ? { needsYou } : {}),
+    ...(isTime(needsYou) && !orphanPerson ? { needsYou } : {}),
     ...(autoDemote && typeof autoDemote === "object" && isTime(autoDemote.at) && Array.isArray(autoDemote.left) && autoDemote.left.length <= 100 && autoDemote.left.every((k) => typeof k === "string" && k.length <= 300) ? { autoDemote: { at: autoDemote.at, left: [...autoDemote.left] } } : {}),
     ...(Array.isArray(skipped) && skipped.length <= 10 && skipped.every((x) => typeof x === "string" && x.length <= 40) ? { skipped } : {}),
   };

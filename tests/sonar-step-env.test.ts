@@ -1,12 +1,12 @@
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { join, resolve } from "node:path";
+import { afterAll,afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { startFakeSonar, type FakeSonar } from "./helpers/fake-sonar.js";
 import type { RepoRecord } from "../src/auth/repos.js";
 import { ConfigSchema, type Config } from "../src/config.js";
 import { runFlow } from "../src/engine/runner.js";
-import { sonarStepEnv, type SonarStepDeps } from "../src/engine/sonar-step.js";
+import { noSonarEnv, sonarStepEnv, type SonarStepDeps } from "../src/engine/sonar-step.js";
 import { loadFlow, parseFlow } from "../src/flow/load.js";
 import type { Flow } from "../src/flow/schema.js";
 import type { SonarProjectView } from "../src/sonar-project.js";
@@ -96,6 +96,26 @@ describe("sonarStepEnv: who gets the grant", () => {
     expect(calls).toEqual({ ensure: 0, token: 0 });
   });
 
+  it("gives it to the new scan of the fix loop, under the same conditions", async () => {
+    const again = { id: "sonar_fix_rescan", type: "shell" } as const;
+    expect((await run({ step: again }))?.FOUNDRY_SONAR_TOKEN).toBe(TOKEN);
+    for (const r of [
+      await run({ step: { id: "sonar_fix_rescan", type: "claude" } }),
+      await run({ step: again, depth: 1 }),
+      await run({ step: again, flow: { name: "issue-gitflow" } as Flow }),
+      await run({ step: again, d: { isShipped: () => false } }),
+      await run({ step: { id: "sonar_fix_tests", type: "shell" } }),
+    ]) {
+      expect(r).toBeUndefined();
+    }
+  });
+
+  it("takes every FOUNDRY_SONAR name out of an agent's environment", () => {
+    const names = noSonarEnv({ FOUNDRY_SONAR_SCAN_MS: "1", PATH: "/bin" }, { FOUNDRY_SONAR_TOKEN: "x", FOUNDRY_SONAR: "on" });
+    expect(Object.keys(names).sort()).toEqual(["FOUNDRY_SONAR", "FOUNDRY_SONAR_SCAN_MS", "FOUNDRY_SONAR_TOKEN"]);
+    expect(Object.values(names).every((v) => v === undefined)).toBe(true);
+  });
+
   it("refuses a modified flow of the same name even when it keeps the step text", async () => {
     const flow = shipped();
     const changed = parseFlow(JSON.stringify({ ...flow, description: "changed" }));
@@ -175,6 +195,35 @@ steps:
     expect(out.after).toContain("token: no");
     expect(out.after).not.toContain("mode: on");
     expect(JSON.stringify(s.history)).not.toContain(TOKEN);
+  });
+
+  it("gives a Claude step and a Codex step no FOUNDRY_SONAR name, also not one of the server's environment", async () => {
+    mocks.shipped = true;
+    mocks.rec = rec();
+    vi.stubEnv("FOUNDRY_SONAR_SCAN_MS", "1000");
+    vi.stubEnv("FOUNDRY_SONAR_TOKEN", TOKEN);
+    const flow = parseFlow(["name: release-daily", "workspace: empty", "steps:", "  - id: claude", "    type: claude", "    prompt: SHOWALLENV", "  - id: codex", "    type: claude", "    agent: codex", "    prompt: SHOWALLENV", ""].join("\n"));
+    try {
+      const s = await runFlow(flow, {
+        task: "t",
+        repo: join(tmp, "repo"),
+        runsDir: join(tmp, "runs"),
+        claudeBin: resolve("tests/fixtures/fake-claude.mjs"),
+        codexBin: resolve("tests/fixtures/fake-codex.mjs"),
+        vars: { github_repo: "acme/app" },
+        config: config("https://sonar.example.invalid"),
+      });
+      expect(s.status).toBe("succeeded");
+      for (const id of ["claude", "codex"]) {
+        const out = s.history.find((h) => h.id === id)?.output ?? "";
+        expect(out).toContain("env: ");
+        expect(out).toContain("PATH");
+        expect(out).not.toContain("FOUNDRY_SONAR");
+      }
+      expect(JSON.stringify(s.history)).not.toContain(TOKEN);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("gives nothing to a flow that is not the shipped one, and does not read the token", async () => {

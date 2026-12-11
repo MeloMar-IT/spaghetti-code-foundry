@@ -67,6 +67,7 @@ beforeEach(() => {
     if (found === "GET /api/plugins" && !(found in routes)) return { ok: true, status: 200, statusText: "OK", headers: { get: () => null }, json: async () => ({ apiVersion: "0.1", plugins: [], problems: [] }) };
     if (found === "GET /api/admin/components" && !(found in routes)) return { ok: true, status: 200, statusText: "OK", headers: { get: () => null }, json: async () => ({ components: [], problems: [] }) };
     if (found === "GET /api/admin/data/selection" && !(found in routes)) return { ok: true, status: 200, statusText: "OK", headers: { get: () => null }, json: async () => DATA_SELECTION };
+    if (found === "GET /api/admin/sonar" && !(found in routes)) return { ok: true, status: 200, statusText: "OK", headers: { get: () => null }, json: async () => ({ tokenSet: false }) };
     if (!(found in routes)) throw new Error(`unexpected call: ${key}`);
     const version = versions[found]?.shift();
     return { ok: true, status: 200, statusText: "OK", headers: { get: (n: string) => (n === "x-config-version" ? (version ?? null) : null) }, json: async () => routes[found] };
@@ -731,7 +732,7 @@ describe("watcher dialogs", () => {
       ["max_per_tick: too big", controls(modalRoot()).find((c) => c.attrs.inputmode === "numeric")!],
     ];
     for (const [message, field] of cases) {
-      fail("POST", "/api/admin/repos/r1/watchers", 400, message);
+      fail("POST", "/api/admin/repos/r1/watchers/preview", 400, message);
       press(button(modalRoot(), "Save watcher"));
       await vi.waitFor(() => expect(alerts(modalRoot())[0]!.textContent).toBe(message));
       expect(invalid(modalRoot())).toEqual([field]);

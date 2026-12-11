@@ -42,7 +42,7 @@ const MAX_LOG_LINES = 5000;
 const CAP_RECHECK_MS = 30_000;
 
 export type Job =
-  | { kind: "run"; flow: Flow; task: string; repo: string; vars: Record<string, string>; /** `vars` is final: the folder's settings were applied when it was queued. */ frozenVars?: boolean; /** Files copied into the workspace (server code only). */ files?: RunInputFile[]; /** The watcher's reference repositories (#878); checked again by runFlow. */ references?: RunReferences }
+  | { kind: "run"; flow: Flow; task: string; repo: string; vars: Record<string, string>; /** `vars` is final: the folder's settings were applied when it was queued. */ frozenVars?: boolean; /** Files copied into the workspace (server code only). */ files?: RunInputFile[]; /** The watcher's reference repositories (#878); checked again by runFlow. */ references?: RunReferences; /** Restarts used by the run this one replaces (a watcher, when its workspace was never made). */ envRestarts?: number }
   | { kind: "resume"; runId: string; from?: string; decision?: ApprovalDecision; /** A watcher restarts a run that failed because of its environment: the run counts it. */ envRestart?: true };
 
 export interface QueuedJob {
@@ -121,6 +121,8 @@ interface Active {
   step?: string;
   /** Queue a resume when the run ends as interrupted by a restart. */
   requeue?: boolean;
+  /** Its resume is in the queue already, while the run is still active. */
+  savedAhead?: boolean;
 }
 
 /** Which per-user limit holds a job back. */
@@ -244,6 +246,8 @@ export class Scheduler {
   private started = new Map<string, { account: string; day: string }>();
   /** Resumes of runs a restart stopped that are not saved in the queue file yet. Memory only. */
   private unsavedResumes = new Map<string, QueuedJob>();
+  /** A resume saved ahead was taken out of memory, but the queue file still holds it: the next write of the file takes it out. */
+  private removalUnsaved = false;
 
   private runIndex?: RunIndex;
   private startListeners = new Set<(runId: string) => void>();
@@ -573,7 +577,10 @@ export class Scheduler {
 
   /** `by`: who asked, for the evidence of the run; without it the cancel is the Foundry's own. */
   cancel(runId: string, by?: Actor): boolean {
-    const i = this.pending.findIndex((p) => p.runId === runId);
+    // the cancel is meant for the active run, not for the resume that was saved ahead of its end
+    const running = this.active.get(runId);
+    if (running?.savedAhead) this.dropSavedAhead(running);
+    const i =this.pending.findIndex((p) => p.runId === runId);
     if (i >= 0) {
       const [job] = this.pending.splice(i, 1);
       this.persist();
@@ -614,15 +621,20 @@ export class Scheduler {
    * Stops these active runs for a restart (they end as interrupted and the watchers resume them). True when none of them is
    * active within timeoutMs. `resume` picks the jobs no watcher resumes: when such a run has ended as interrupted (also after
    * the timeout), a resume job with the same scheduling data is saved in the queue. Call drain() first, or it starts at once.
+   * With `saveFirst` that job is saved at once, for a process that may be killed before the run ends; it is taken out again
+   * when the run ends another way. Use it only when nothing starts any more (close()).
    */
-  async interrupt(runIds: string[], timeoutMs = 60_000, o: { resume?: (job: QueuedJob) => boolean } = {}): Promise<boolean> {
+  async interrupt(runIds: string[], timeoutMs = 60_000, o: { resume?: (job: QueuedJob) => boolean; saveFirst?: boolean } = {}): Promise<boolean> {
     const list = runIds.map((id) => this.active.get(id)).filter((a): a is Active => a !== undefined);
     if (!list.length) return true;
     for (const a of list) {
       const resume = o.resume?.(a.queued) === true;
       if (!a.controller.signal.aborted) a.controller.abort(RESTART_INTERRUPT);
       // a run that was cancelled before keeps its own reason and is not resumed
-      if (resume && a.controller.signal.reason === RESTART_INTERRUPT) a.requeue = true;
+      if (resume && a.controller.signal.reason === RESTART_INTERRUPT) {
+        a.requeue = true;
+        if (o.saveFirst) this.saveAhead(a);
+      }
     }
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<boolean>((r) => {
@@ -643,7 +655,58 @@ export class Scheduler {
 
   /** Saves the resumes of interrupted runs that could not be saved yet. True when none is left: only then may a restart go on. */
   retryResumes(): boolean {
-    return this.saveResumes();
+    // a removal first: a resume that a person cancelled must not come back from the file
+    return this.saveRemoval() && this.saveResumes();
+  }
+
+  /** Saves the resume of a run that is still active (interrupt() with `saveFirst`). A failed save is kept for retryResumes(). */
+  private saveAhead(a: Active): void {
+    const { runId, lockKey, source, owner, queuedBy, priority, storyAt, outsideShare, asNewRun, workspace, repoLock } = a.queued;
+    if (this.isQueued(runId)) return;
+    a.savedAhead = true;
+    this.unsavedResumes.set(runId, a.queued);
+    this.enqueue({
+      runId, job: { kind: "resume", runId }, lockKey, source, owner, queuedBy, priority, storyAt, outsideShare, asNewRun, workspace, repoLock,
+      enqueuedAt: new Date().toISOString(),
+    });
+    this.saveResumes();
+  }
+
+  /**
+   * Saves the resumes of the active runs that `resume` picks, before a stop waits for them: a process killed during the wait
+   * keeps them. The runs go on; a run that ends with an outcome takes its resume out again. Returns the ids that were saved.
+   */
+  reserveResumes(resume: (job: QueuedJob) => boolean): string[] {
+    const ids: string[] = [];
+    for (const a of this.active.values()) {
+      if (a.savedAhead || a.controller.signal.aborted || !resume(a.queued)) continue;
+      this.saveAhead(a);
+      if (a.savedAhead) ids.push(a.queued.runId);
+    }
+    return ids;
+  }
+
+  /** Takes a resume saved ahead out of the queue again: its run did not end as interrupted, or a person cancelled it. */
+  private dropSavedAhead(a: Active): void {
+    a.savedAhead = false;
+    const { runId } = a.queued;
+    this.unsavedResumes.delete(runId);
+    const i = this.pending.findIndex((p) => p.runId === runId && p.job.kind === "resume");
+    if (i < 0) return;
+    this.pending.splice(i, 1);
+    this.removalUnsaved = true;
+    if (!this.saveRemoval()) (this.o.onProblem ?? ((l) => console.error(l)))(`✘ the queue file still holds the resume of ${runId}; it is taken out again before a restart`);
+  }
+
+  /** Writes the queue file again when a removal did not reach it yet. True when it is written (or nothing was to write). */
+  private saveRemoval(): boolean {
+    if (!this.removalUnsaved) return true;
+    try {
+      this.persist();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private saveResumes(): boolean {
@@ -1146,13 +1209,18 @@ export class Scheduler {
   }
 
   private persist() {
-    if (!this.o.queueFile) return;
+    if (!this.o.queueFile) {
+      this.removalUnsaved = false;
+      return;
+    }
     mkdirSync(dirname(this.o.queueFile), { recursive: true });
     // write beside the file and rename, so a failed write leaves the old queue file whole
     const tmp = `${this.o.queueFile}.tmp`;
     try {
       writeFileSync(tmp, JSON.stringify(this.pending, null, 2));
       renameSync(tmp, this.o.queueFile);
+      // the file now holds the queue in memory, so a removal made before is in it too
+      this.removalUnsaved = false;
     } catch (e) {
       rmSync(tmp, { force: true });
       throw e;
@@ -1823,6 +1891,7 @@ export class Scheduler {
             vars: j.vars,
             frozenVars: j.frozenVars,
             ...(j.files ? { files: j.files } : {}),
+            ...(j.envRestarts ? { envRestarts: j.envRestarts } : {}),
             ...(j.references ? { references: j.references } : {}),
             workspace: queuedWorkspace(q),
             source: q.source,
@@ -1848,6 +1917,8 @@ export class Scheduler {
         this.passGate();
         // saved before `done` resolves, so a restart that waits for this run cannot exit without it
         if (a.requeue && ended?.status === "cancelled" && ended.reason === RESTART_INTERRUPTED) this.requeueInterrupted(q, common.log);
+        // a saved resume goes only when the run ended with an outcome: a failed engine promise may have left its state unwritten
+        else if (a.savedAhead && ended && ended.status !== "running") this.dropSavedAhead(a);
         this.recent.set(q.runId, a);
         setTimeout(() => this.recent.delete(q.runId), 10 * 60_000).unref();
         try {

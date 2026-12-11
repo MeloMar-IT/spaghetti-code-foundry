@@ -138,7 +138,8 @@ describe("Settings → Ask Foundry", () => {
     expect(t.indexOf("Simple view")).toBe(t.indexOf("Ask Foundry") + 1);
     expect(t.indexOf("Delivery")).toBe(t.indexOf("Simple view") + 1);
     expect(t.indexOf("SonarQube")).toBe(t.indexOf("Delivery") + 1);
-    expect(t.indexOf("Notifications")).toBe(t.indexOf("SonarQube") + 1);
+    expect(t.indexOf("E-mail")).toBe(t.indexOf("SonarQube") + 1);
+    expect(t.indexOf("Notifications")).toBe(t.indexOf("E-mail") + 1);
   });
 
   it("has a Simple view card whose first text input is the help contact (the starters settings follow it)", async () => {
@@ -973,6 +974,27 @@ describe("Settings → Skills", () => {
     save(main);
     await flush();
     expect(puts[0].skills).toEqual(skills);
+  });
+});
+
+describe("Settings → E-mail", () => {
+  it("saves the mail card and loads the panel again", async () => {
+    const { main, puts } = await render({});
+    const card = main.all("div").find((d) => (d.attrs.class ?? "").split(" ").includes("card") && d.all("h3")[0]?.textContent === "E-mail")!;
+    const host = card.all("input")[0] as any;
+    host.value = "smtp.example.invalid";
+    host.fire("input", { target: host });
+    host.fire("change", { target: host });
+    const real = (globalThis as any).fetch;
+    let loads = 0;
+    (globalThis as any).fetch = async (url: string, init?: any) => {
+      if (url.endsWith("/api/admin/mail")) loads++;
+      return real(url, init);
+    };
+    main.all("button").find((b) => b.textContent === "Save")!.click();
+    await flush();
+    expect(puts[0].mail).toMatchObject({ host: "smtp.example.invalid", security: "starttls" });
+    expect(loads).toBe(1);
   });
 });
 

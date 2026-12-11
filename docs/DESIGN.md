@@ -1824,6 +1824,14 @@ mirror, 10 cloned from an old copy because GitHub is unreachable, 3 not used (th
 clones from GitHub), 2 usage. The clone sets `origin` to `$FACTORY_REPO_URL` afterwards. In `feature_branch` a 0 or 10
 means no fetch of the step's own; a 10 also skips the develop sync and the develop creation push.
 
+Crash and stall handling (#1341): before a clone the tool writes `clone-<SHA-256 of the destination>` in the mirror
+folder (the mirror path and the address); it is removed once `origin` is set. `repo-mirror recover <dest>` (run first by
+`issue-plan`, under the lock) empties a destination only when its record exists and `origin` is not the address the
+clone was made for. The default branch of the mirror is kept in `head-pending` during a fetch and HEAD moves only after
+the fetch worked; the next run repairs HEAD from that file. A fetch or `ls-remote` ended by the tool's deadline is
+treated as "GitHub cannot be reached" (exit 10 when the mirror is filled). Names, folders and records live in
+`tools/repo-mirror-names.mjs`.
+
 ---
 
 ## 7. Watchers: from GitHub issue to merged code
