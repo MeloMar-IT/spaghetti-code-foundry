@@ -84,10 +84,15 @@ export const SONAR_TIMEOUT_MS = 45000;
 /** How long the preview of a watcher change may take. */
 export const PREVIEW_TIMEOUT_MS = 15000;
 
+/** The url with `?reason=` when a reason is given (a blank one is not sent). */
+const withReason = (url, reason) => (reason?.trim() ? `${url}?reason=${enc(reason.trim())}` : url);
+
 const previewHeader = (shown) => (shown ? { "x-watcher-preview": shown } : undefined);
 
 /** How long a save of a watcher may take. */
 export const SAVE_TIMEOUT_MS = 15000;
+/** The review of a watcher may include one model call of up to 120 s. */
+export const REVIEW_TIMEOUT_MS = 150000;
 /** The words when a save's answer is late: the save may have been written, so the watcher is looked at again. */
 export const SAVE_LATE_TEXT = "The save did not finish in time. It may have been saved: look at the watcher, then save again.";
 
@@ -141,6 +146,7 @@ export const api = {
   session: () => req("GET", "/api/session", undefined, false, true),
   signIn: (email, password) => req("POST", "/api/session", { email, password }),
   setPassword: (token, password) => req("POST", "/api/set-password", { token, password }),
+  forgotPassword: (email) => req("POST", "/api/forgot-password", { email }),
   changePassword: (current, password) => req("POST", "/api/password", { current, password }),
   myView: () => req("GET", "/api/me/view", undefined, false, false, undefined, AbortSignal.timeout(VIEW_TIMEOUT_MS)),
   setView: (view) => req("PUT", "/api/me/view", { view }, false, false, undefined, AbortSignal.timeout(VIEW_TIMEOUT_MS)),
@@ -244,11 +250,27 @@ export const api = {
   transferRepo: (id, email) => req("POST", `/api/admin/repos/${enc(id)}/transfer`, { email }),
   previewRepoWatcher: (repoId, body) => watcherPreview(`/api/admin/repos/${enc(repoId)}/watchers/preview`, body),
   previewRepoWatcherChange: (repoId, id, body) => watcherPreview(`/api/admin/repos/${enc(repoId)}/watchers/${enc(id)}/preview`, body),
+  // "Check my setup": the wrong or risky values of a stored watcher; saves nothing
+  reviewRepoWatcher: (repoId, id) => req("POST", `/api/admin/repos/${enc(repoId)}/watchers/${enc(id)}/review`, {}, false, false, undefined, AbortSignal.timeout(REVIEW_TIMEOUT_MS)),
   // `shown`: the value of the preview the person confirmed; the server refuses the save when it is stale
-  addRepoWatcher: (repoId, body, shown) => watcherSave("POST", `/api/admin/repos/${enc(repoId)}/watchers`, body, shown),
-  saveRepoWatcher: (repoId, id, body, shown) => watcherSave("PUT", `/api/admin/repos/${enc(repoId)}/watchers/${enc(id)}`, body, shown),
-  removeRepoWatcher: (repoId, id) => req("DELETE", `/api/admin/repos/${enc(repoId)}/watchers/${enc(id)}`),
+  // `reason`: why the change is made, kept with its backup (optional)
+  addRepoWatcher: (repoId, body, shown, reason) => watcherSave("POST", withReason(`/api/admin/repos/${enc(repoId)}/watchers`, reason), body, shown),
+  saveRepoWatcher: (repoId, id, body, shown, reason) => watcherSave("PUT", withReason(`/api/admin/repos/${enc(repoId)}/watchers/${enc(id)}`, reason), body, shown),
+  removeRepoWatcher: (repoId, id, reason) => req("DELETE", withReason(`/api/admin/repos/${enc(repoId)}/watchers/${enc(id)}`, reason)),
+  // The recent changes of watchers, newest first; `{ repo, watcher, limit }` are optional. Both calls have a time limit.
+  settingBackups: ({ repo, watcher, limit } = {}) => {
+    const q = new URLSearchParams();
+    if (repo) q.set("repo", repo);
+    if (watcher) q.set("watcher", watcher);
+    if (limit) q.set("limit", String(limit));
+    return req("GET", `/api/admin/setting-backups${q.size ? `?${q}` : ""}`, undefined, false, false, undefined, AbortSignal.timeout(SAVE_TIMEOUT_MS));
+  },
+  undoSettingBackup: (id, reason) => req("POST", withReason(`/api/admin/setting-backups/${enc(id)}/undo`, reason), undefined, false, false, undefined, AbortSignal.timeout(SAVE_TIMEOUT_MS)),
   allCredentials: () => req("GET", "/api/admin/credentials"),
+  aiAccounts: () => req("GET", "/api/admin/ai-accounts"),
+  addAiAccount: (body) => req("POST", "/api/admin/ai-accounts", body),
+  removeAiAccount: (id) => req("DELETE", `/api/admin/ai-accounts/${enc(id)}`),
+  setUserAiAccount: (id, body) => req("PUT", `/api/users/${enc(id)}/ai-account`, body),
   plugins: () => req("GET", "/api/plugins"),
   pluginUi: () => req("GET", "/api/plugins/ui"),
   adminComponents:() => req("GET", "/api/admin/components"),

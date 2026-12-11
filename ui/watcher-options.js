@@ -150,7 +150,7 @@ export function watcherOptions(w, flows) {
 }
 
 // A browser has `contains`; its `children` is an HTMLCollection (no `some`). The fake DOM of the tests has only an array.
-const hasChild = (node, target) => typeof node.contains === "function"
+export const hasChild =(node, target) => typeof node.contains === "function"
   ? node.contains(target)
   : Array.from(node.children ?? []).some((c) => c === target || (typeof c === "object" && hasChild(c, target)));
 

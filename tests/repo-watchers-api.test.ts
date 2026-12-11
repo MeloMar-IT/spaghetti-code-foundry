@@ -15,7 +15,8 @@ import { signInAs, type TestSession } from "./helpers/session.js";
 import { fakeKeygen, type FakeKeygen } from "./helpers/ssh-keygen.js";
 
 let base: string;
-const TOKEN = ["github", "pat", ""].join("_") + "Zx9".repeat(12);
+// a clearly fake stored credential (the prefix only is the real one the store checks): the redactor must still hide it
+const TOKEN = "github_pat_FAKE_CREDENTIAL_FOR_TESTS_ONLY";
 const UNKNOWN = "00000000-0000-4000-8000-000000000000";
 const INTERNAL = "the repository list is not working; see the server log";
 let tmp: string;
@@ -524,6 +525,103 @@ describe("watchers of a repository: the routes", () => {
     expect(enabling.json().shown).toBeUndefined();
     expect((await call(admin, "POST", `${url}/broken-w/preview`, { flow: "issue-gitflow" })).json().ok).toBe(true);
     expect((await call(admin, "DELETE", `${url}/broken-w`)).status).toBe(200);
+  });
+
+  it("keeps a backup of a change with its reason, lists it without raw values, and undoes it once (#1310)", async () => {
+    const url = path(adminRepo);
+    const backups = "/api/admin/setting-backups";
+    expect((await call(admin, "POST", url, { id: "bk-w", every: "5m", task: "private task text" })).status).toBe(201);
+    expect((await call(admin, "PUT", `${url}/bk-w?reason=${encodeURIComponent("testing\u0007 it")}`, { every: "10m", task: "other private text" })).status).toBe(200);
+    const list = await call(admin, "GET", `${backups}?repo=${adminRepo}&watcher=bk-w`);
+    expect(list.status).toBe(200);
+    const [change, added] = list.json() as { id: string; by: { name: string }; reason?: string; action: string; changes: { path: string; old?: string }[]; canUndo: boolean }[];
+    expect(added).toMatchObject({ action: "add", canUndo: false });
+    expect(change).toMatchObject({ action: "change", by: { name: expect.any(String) }, reason: "testing  it", canUndo: true });
+    expect(change!.changes).toEqual(expect.arrayContaining([{ path: "every", old: '"5m"', new: '"10m"' }, { path: "task" }]));
+    expect(list.text).not.toContain("private task text");
+    expect(list.text).not.toContain("other private text");
+    expect(list.text).not.toMatch(/"(before|after)"/);
+    expect((await call(ann, "GET", backups)).status).toBe(403);
+    expect((await call(ann, "POST", `${backups}/${change!.id}/undo`)).status).toBe(403);
+
+    const undone = await call(admin, "POST", `${backups}/${change!.id}/undo?reason=back`);
+    expect(undone.status).toBe(200);
+    expect(undone.json().undo).toMatchObject({ action: "undo", reason: "back", undoOf: change!.id });
+    expect(((await call(admin, "GET", url)).json() as Row[]).find((w) => w.id === "bk-w")).toMatchObject({ every: "5m", task: "private task text" });
+    expect((await call(admin, "POST", `${backups}/${change!.id}/undo`)).status).toBe(409);
+    expect((await call(admin, "POST", `${backups}/${UNKNOWN}/undo`)).status).toBe(404);
+    expect(await audit()).toContain("watcher bk-w (undo): every: ");
+    expect((await call(admin, "DELETE", `${url}/bk-w`)).status).toBe(200);
+  });
+
+  it("answers 400 for a reason over 200 characters and saves nothing (#1310)", async () => {
+    const url = path(adminRepo);
+    expect((await call(admin, "POST", url, { id: "bk-long" })).status).toBe(201);
+    const text = stored();
+    const r = await call(admin, "PUT", `${url}/bk-long?reason=${"x".repeat(201)}`, { every: "9m" });
+    expect(r.status).toBe(400);
+    expect(stored()).toBe(text);
+    expect((await call(admin, "GET", "/api/admin/setting-backups?limit=0")).status).toBe(400);
+    expect((await call(admin, "GET", "/api/admin/setting-backups?repo=nope")).status).toBe(400);
+    expect((await call(admin, "DELETE", `${url}/bk-long`)).status).toBe(200);
+  });
+
+  it("Check my setup finds a test command the Foundry cannot read; its fix goes through the preview, the save and Undo (#1306)", async () => {
+    const url = path(adminRepo);
+    const review = `${url}/rv-w/review`;
+    const vars = { test_cmd: "npx vitest --watch", quick_test_cmd: "auto", other: "keep" };
+    addRepoWatcher(adminRepo, { id: "rv-w", vars });
+    const before = stored();
+    expect((await call(ann, "POST", review, {})).status).toBe(403);
+    expect((await call(admin, "POST", `${url}/nope-rv/review`, {})).status).toBe(404);
+    const r = await call(admin, "POST", review, {});
+    expect(r.status).toBe(200);
+    const finding = r.json().findings.find((f: { path: string }) => f.path === "vars.test_cmd");
+    expect(finding).toMatchObject({ level: "wrong", by: "rules" });
+    expect(finding.fix.patch).toEqual({ vars: { ...vars, quick_test_cmd: "off", test_lanes: "no" } });
+    expect(stored()).toBe(before); // the review saves nothing
+
+    const put = (shown: string, body: unknown) =>
+      fetch(base + `${url}/rv-w?reason=${encodeURIComponent("Fix from Check my setup")}`, {
+        method: "PUT",
+        headers: { "content-type": "application/json", ...admin.headers("PUT"), "x-watcher-preview": shown },
+        body: JSON.stringify(body),
+      });
+    const backups = async () => (await call(admin, "GET", `/api/admin/setting-backups?repo=${adminRepo}&watcher=rv-w`)).json() as { id: string; action: string }[];
+    const shownOf = async (patch: unknown) => (await call(admin, "POST", `${url}/rv-w/preview`, patch)).json().shown as string;
+    const shown = await shownOf(finding.fix.patch);
+    expect(shown).toMatch(/^[0-9a-f]{64}$/);
+    const saved = await put(shown, finding.fix.patch);
+    expect(saved.status).toBe(200);
+    expect(listRepoWatchers().find((w) => w.id === "rv-w")!.vars).toEqual({ ...vars, quick_test_cmd: "off", test_lanes: "no" });
+    const kept = await backups();
+    expect(kept.filter((b) => b.action === "change")).toHaveLength(1);
+    const reviewed = await call(admin, "POST", review, {});
+    expect(reviewed.json().findings.some((f: { path: string }) => f.path === "vars.test_cmd")).toBe(false);
+
+    // a second save with the old preview is stale: nothing is written, no backup is made
+    const after = stored();
+    expect((await put(shown, finding.fix.patch)).status).toBe(409);
+    expect(stored()).toBe(after);
+    expect(await backups()).toHaveLength(kept.length);
+
+    const change = kept.find((b) => b.action === "change")!;
+    expect((await call(admin, "POST", `/api/admin/setting-backups/${change.id}/undo`)).status).toBe(200);
+    expect(listRepoWatchers().find((w) => w.id === "rv-w")!.vars).toEqual(vars);
+    expect((await call(admin, "DELETE", `${url}/rv-w`)).status).toBe(200);
+  });
+
+  it("Check my setup offers no fix for a watcher that holds a stored credential, and does not show it (#1306)", async () => {
+    const url = path(adminRepo);
+    addRepoWatcher(adminRepo, { id: "rv-c", vars: { test_cmd: "npx vitest --watch", quick_test_cmd: "auto", other: TOKEN } });
+    const r = await call(admin, "POST", `${url}/rv-c/review`, {});
+    expect(r.status).toBe(200);
+    expect(r.text).not.toContain(TOKEN);
+    const finding = r.json().findings.find((f: { path: string }) => f.path === "vars.test_cmd");
+    expect(finding).toBeDefined();
+    expect(finding.fix).toBeUndefined();
+    expect(r.json().fallback).toBe("private-input");
+    expect((await call(admin, "DELETE", `${url}/rv-c`)).status).toBe(200);
   });
 
   it("never shows the token", () => {

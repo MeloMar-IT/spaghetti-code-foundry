@@ -18,6 +18,7 @@ import { checkFlow } from "./flow/check.js";
 import { pinBuiltinSkillsAtStart } from "./skills/registry.js";
 import { factoryHome, listFlows, loadFlow, parseFlow, resolveFlowPath } from "./flow/load.js";
 import { startServer, type ApiContext } from "./server/server.js";
+import { RESET_DRAIN_MS, closeResets } from "./server/forgot-password.js";
 import { warmUpFromEnv } from "./server/warm-up.js";
 import { startProgress } from "./start-progress.js";
 import { previewsOf } from "./server/api-preview.js";
@@ -781,7 +782,8 @@ async function main(argv: string[]): Promise<number> {
       }, ctx.services);
       // a step of the updater runs in its own process group: it must not outlive the server
       // (the groups of shell steps are killed by the exit hook in steps/process.ts)
-      const quickStop = (code: number) => { updater.stop(); void Promise.all([previewsOf(ctx).stopAll(), ctx.services?.stop()]).finally(() => exitAfterTelemetry(code)); };
+      // accepted password-reset mails get RESET_DRAIN_MS before the exit; a send still running then is cut off (the user asks again)
+      const quickStop = (code: number) => { updater.stop(); void Promise.all([previewsOf(ctx).stopAll(), ctx.services?.stop(), closeResets(ctx, RESET_DRAIN_MS)]).finally(() => exitAfterTelemetry(code)); };
       for (const [sig, code] of [["SIGTERM", 143], ["SIGINT", 130]] as const) process.on(sig, () => {
         if (!stopsInContainer(sig, container)) return quickStop(code);
         if (ctx.stopping) return; // a second SIGTERM: the stop is on its way
