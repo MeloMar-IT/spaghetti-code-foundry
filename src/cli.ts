@@ -131,7 +131,7 @@ Usage:
   scf user delete <e-mail>                       Delete an account and wipe its stored credentials
   scf credential rotate-key | check              Re-encrypt stored credentials; check the secret store
   scf auth set-token | status | clear-token      Keep the Claude token in the secret store (set-token takes no option)
-  scf monitor off|on|status                      Stop or allow the monitor's bug stories; print the state
+  scf monitor off|on|status|steps [days]         Stop or allow the monitor's bug stories; print the state; print step measures
   scf incidents list [--json]                    List the incidents the Foundry recorded by itself
   scf metrics preview [--day YYYY-MM-DD]         Print the numbers-only shared metrics report of a day (default yesterday); nothing is sent
   scf metrics send [--day YYYY-MM-DD]            Send the shared metrics report of one ended day (default yesterday) to the receiver now
@@ -1015,7 +1015,8 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case "monitor": {
-      const { monitorCommand } = await import("./monitor/cli.js");
+      const { monitorCommand, monitorStepsCommand } = await import("./monitor/cli.js");
+      if (positionals[1] === "steps") return monitorStepsCommand(positionals.slice(2), (line) => void process.stdout.write(line + "\n"));
       return monitorCommand(positionals.slice(1), (line) => void process.stdout.write(line + "\n"));
     }
 

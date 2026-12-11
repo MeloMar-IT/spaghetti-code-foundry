@@ -81,15 +81,15 @@ export function processTableAsync(timeoutMs = 5000): Promise<ProcRow[] | undefin
 }
 
 /** Every descendant of `root` (not root itself), breadth first. */
-export function descendants(rows: ProcRow[], root: number): ProcRow[] {
-  const kids = new Map<number, ProcRow[]>();
+export function descendants<R extends { pid: number; ppid: number }>(rows: R[], root: number): R[] {
+  const kids = new Map<number, R[]>();
   for (const r of rows) {
     const l = kids.get(r.ppid);
     if (l) l.push(r);
     else kids.set(r.ppid, [r]);
   }
   const seen = new Set<number>([root]);
-  const out: ProcRow[] = [];
+  const out: R[] = [];
   const queue = [root];
   while (queue.length) {
     for (const k of kids.get(queue.shift()!) ?? []) {
