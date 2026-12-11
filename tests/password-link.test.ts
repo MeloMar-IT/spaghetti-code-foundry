@@ -333,7 +333,14 @@ describe("the file format", () => {
     expect(loadCode()).toBeUndefined();
   });
 
-  it("rejects a bad link, a hash with a link and a link id used twice", () => {
+  it("rejects a hash together with a link, so an older build refuses only files this build never writes", () => {
+    put([record({ passwordLink: link() })]);
+    expect(loadCode()).toBe("wrong-format");
+    put([record({ passwordLink: link({ id: "b".repeat(64), expires: "2000-01-01T00:00:00.000Z" }) })]);
+    expect(loadCode()).toBe("wrong-format");
+  });
+
+  it("rejects a bad link and a link id used twice", () => {
     const none = { passwordHash: undefined };
     put([record({ ...none, passwordLink: link({ id: "xyz" }) })]);
     expect(loadCode()).toBe("wrong-format");
@@ -341,10 +348,129 @@ describe("the file format", () => {
     expect(loadCode()).toBe("wrong-format");
     put([record({ ...none, passwordLink: { ...link(), extra: 1 } })]);
     expect(loadCode()).toBe("wrong-format");
-    put([record({ passwordLink: link() })]);
-    expect(loadCode()).toBe("wrong-format");
     put([record({ ...none, passwordLink: link() }), record({ ...none, email: "b@example.com", passwordLink: link() })]);
     expect(loadCode()).toBe("wrong-format");
+  });
+});
+
+describe("a reset link for an account with a password (keepPassword, #1374)", () => {
+  const withPassword = async () => {
+    const r = await createUserWithLink(newcomer());
+    await redeemPasswordLink(r.token, PW);
+    return r.user;
+  };
+
+  it("keeps the password and the sessions, replaces the earlier link, and gives a 43-character token", async () => {
+    const user = await withPassword();
+    const hash = getUser(user.id)!.passwordHash;
+    const session = startSession(user.id, hash)!;
+    const first = await newPasswordLink(user.id, { keepPassword: true, expectEmail: user.email });
+    const second = await newPasswordLink(user.id, { keepPassword: true, expectEmail: user.email });
+    expect(second.token).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(getUser(user.id)!.passwordHash).toBe(hash);
+    expect(readSessions().some((s) => s.id === sessionId(session.token))).toBe(true);
+    expect(Date.parse(second.expires) - Date.now()).toBeLessThanOrEqual(LINK_TTL_MS);
+    expect(await redeemPasswordLink(first.token, PW2)).toBeUndefined();
+    expect(audit().filter((e) => e.action === "link")).toEqual([]);
+    expect(readFileSync(usersPath(), "utf8")).not.toContain(second.token);
+  });
+
+  it("refuses a blocked, break-glass, provider and passwordless account and a changed e-mail, writing nothing", async () => {
+    const user = await withPassword();
+    const fresh = await createUserWithLink(newcomer({ email: "fresh@example.com" }));
+    expect(await code(newPasswordLink(fresh.user.id, { keepPassword: true }))).toBe("no-password");
+    const before = bytes();
+    expect(await code(newPasswordLink(user.id, { keepPassword: true, expectEmail: "other@example.com" }))).toBe("changed");
+    expect(bytes()).toEqual(before);
+    await setStatus(user.id, "blocked");
+    expect(await code(newPasswordLink(user.id, { keepPassword: true }))).toBe("blocked");
+    await setStatus(user.id, "active");
+    put([record({ role: "admin", breakGlass: true })]);
+    const [glass] = listUsers();
+    expect(await code(newPasswordLink(glass!.id, { keepPassword: true }))).toBe("break-glass");
+    put([record({ passwordHash: undefined, source: "provider" })]);
+    expect(await code(newPasswordLink(listUsers()[0]!.id, { keepPassword: true }))).toBe("provider-account");
+  });
+
+  it("redeeming ends all sessions, sets the new password, and works only once", async () => {
+    const user = await withPassword();
+    const hash = getUser(user.id)!.passwordHash;
+    const session = startSession(user.id, hash)!;
+    const r = await newPasswordLink(user.id, { keepPassword: true, expectEmail: user.email });
+    expect(await redeemPasswordLink(r.token, PW2)).toBeDefined();
+    expect(readSessions().some((s) => s.id === sessionId(session.token))).toBe(false);
+    expect(getUser(user.id)!.passwordHash).not.toBe(hash);
+    expect(getUser(user.id)!.passwordLink).toBeUndefined();
+    expect(await checkSignIn(user.email, PW)).toBeUndefined();
+    expect(await checkSignIn(user.email, PW2)).toBeDefined();
+    expect(await redeemPasswordLink(r.token, PW2)).toBeUndefined();
+  });
+
+  it("a password change removes a pending reset link", async () => {
+    const user = await withPassword();
+    const r = await newPasswordLink(user.id, { keepPassword: true });
+    await setPassword(user.id, PW2);
+    expect(getUser(user.id)!.passwordLink).toBeUndefined();
+    expect(await redeemPasswordLink(r.token, PW2)).toBeUndefined();
+  });
+
+  it("an e-mail change ends a reset link, also when the address changes back; an invite link is kept", async () => {
+    const user = await withPassword();
+    const r = await newPasswordLink(user.id, { keepPassword: true });
+    await updateUser(user.id, { email: "moved@example.com" });
+    await updateUser(user.id, { email: user.email });
+    expect(await redeemPasswordLink(r.token, PW2)).toBeUndefined();
+    const invited = await createUserWithLink(newcomer({ email: "invite@example.com" }));
+    await updateUser(invited.user.id, { email: "invite2@example.com" });
+    expect(getUser(invited.user.id)!.passwordLink).toBeDefined();
+  });
+
+  /** Makes every write of reset-links.json fail (its temp path is a non-empty folder) while reading it still works. */
+  const blockResetWrites = () => {
+    mkdirSync(join(home, "reset-links.json.tmp"));
+    writeFileSync(join(home, "reset-links.json.tmp", "keep"), "x");
+  };
+
+  it("a failed cleanup of the used link does not undo or fail the new password", async () => {
+    const user = await withPassword();
+    const session = startSession(user.id, getUser(user.id)!.passwordHash)!;
+    const r = await newPasswordLink(user.id, { keepPassword: true, expectEmail: user.email });
+    const lines = () => audit().filter((e) => e.action === "password" && e.userId === user.id).length;
+    const before = lines();
+    blockResetWrites();
+    expect(await redeemPasswordLink(r.token, PW2)).toBeDefined();
+    expect(await checkSignIn(user.email, PW2)).toBeDefined();
+    expect(await checkSignIn(user.email, PW)).toBeUndefined();
+    expect(readSessions().some((s) => s.id === sessionId(session.token))).toBe(false);
+    expect(lines()).toBe(before + 1);
+    expect(await redeemPasswordLink(r.token, PW2)).toBeUndefined(); // the left-over entry is dead
+  });
+
+  it("a failed cleanup after an e-mail change does not fail the change", async () => {
+    const user = await withPassword();
+    const r = await newPasswordLink(user.id, { keepPassword: true });
+    blockResetWrites();
+    expect((await updateUser(user.id, { email: "moved2@example.com" })).email).toBe("moved2@example.com");
+    expect(await redeemPasswordLink(r.token, PW2)).toBeUndefined();
+  });
+
+  it("keeps the reset link out of users.json, so the file keeps the format older builds read", async () => {
+    const user = await withPassword();
+    const r = await newPasswordLink(user.id, { keepPassword: true });
+    const file = readFileSync(usersPath(), "utf8");
+    expect(file).not.toContain("passwordLink");
+    expect(file).not.toContain(sessionId(r.token));
+    expect(readFileSync(join(home, "reset-links.json"), "utf8")).toContain(sessionId(r.token));
+  });
+
+  it("a block ends a reset link while it lasts, and an admin reset (no password any more) ends it for good", async () => {
+    const user = await withPassword();
+    const r = await newPasswordLink(user.id, { keepPassword: true });
+    await setStatus(user.id, "blocked");
+    expect(await redeemPasswordLink(r.token, PW2)).toBeUndefined();
+    await setStatus(user.id, "active");
+    await resetPassword(user.id, { by: "cli" });
+    expect(await redeemPasswordLink(r.token, PW2)).toBeUndefined();
   });
 });
 

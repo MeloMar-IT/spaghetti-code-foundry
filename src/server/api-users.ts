@@ -20,6 +20,7 @@ const INTERNAL = "the account list is not working; see the server log";
 const STATUS: Record<UserErrorCode, number> = {
   "bad-name": 400, "bad-email": 400, "bad-password": 400, "bad-role": 400, "email-taken": 409, "admin-exists": 409, "not-found": 404, "last-admin": 409, "has-password": 409,
   "wrong-password": 403, "no-password": 409, "bad-limits": 400, "provider-account": 409, "service-account": 409, "name-taken": 409, "bad-answer": 400,
+  blocked: 409, "break-glass": 409, changed: 409,
 };
 
 /** Turns an error into a 4xx for input problems; anything else is logged (file and kind, never a path or value) and answered with a plain 500. */

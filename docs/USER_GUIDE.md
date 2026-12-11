@@ -83,8 +83,17 @@ starts, and if that log cannot be written the sign-in fails. The session lasts 7
 checked with the provider. Keep the password of this account safe: it works whenever the Foundry is
 reachable, provider or not.
 
-**Forgot password.** The sign-in form says so: ask an admin for a new set-password link (the admin
-uses **Reset password** on the Users page), or run `scf user password <e-mail>` on the machine.
+**Forgot password.** When e-mail is set up (see **E-mail (SMTP)** below) and **Public address** is set, the
+sign-in page has a **Forgot password** button. Type your e-mail address and press **Send link**. The page always
+answers "If an account exists, a link was sent.", whether or not the address has an account. The e-mail is sent
+after that answer, so a slow mail server shows nothing. An active local account with a password gets a one-time set-password link by e-mail. It works
+once and for 24 hours, like a link from an admin. Until you use it, your current password and your sessions keep
+working. Using it sets the new password and signs out every session of the account. A new request replaces the
+link sent before. Accounts of an identity provider, service accounts and blocked accounts get no e-mail. Requests
+are limited per address and per client: after a burst of five, the page says to wait (429). Without e-mail or a
+public address, the button is not shown, the route answers 404, and the page says to ask an admin. Each sent reset
+is written to the audit log as `password-reset-mail` (`ok` or `failed`, with the account id); the link is never
+logged. An admin can still use **Reset password** on the Users page, or run `scf user password <e-mail>` on the machine.
 
 **Change password.** **Change password** in the account menu asks for your current password and the new
 one (twice). The new password follows the same rules (12 to 200 characters, not a common one).
@@ -6370,7 +6379,7 @@ The Foundry uses its own small mail client (no extra software). Passwords are se
 
 Saving a setting, storing or removing the password, and each test send are written to the audit log as `mail-password-set`, `mail-password-clear` and `mail-test` (`ok` or `failed`); the password is never in it. Only admins can see or change the e-mail settings, store or remove the password, or send the test (see the table of routes in chapter 7, `/api/admin/mail`).
 
-**Going back to an older version.** The `mail` block is new, and an older version refuses a `config.yaml` that has it (the file has unknown keys there). Before you go back, remove the `mail:` block from `config.yaml`; the stored password can stay where it is.
+**Going back to an older version.** The `mail` block is new, and an older version refuses a `config.yaml` that has it (the file has unknown keys there). Before you go back, remove the `mail:` block from `config.yaml`; the stored password can stay where it is. Forgot-password links are kept in `reset-links.json` in the data folder; an older version ignores that file, so pending reset links stop working after you go back (ask for a new link later, or use **Reset password**).
 
 **Budget & capacity** — the daily budget stops new work when today's (estimated) spend reaches
 it; paused runs continue the next day. An admin can also set a daily budget per user (Administration › People and access › **Users**). Flows can also cap one run (`limits.max_cost_usd`).
@@ -7238,6 +7247,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/next` | yes | no | summary | what happens next, for all runs |
 | `GET /api/health` | yes | no | admin | server health, with the package version (`package`) |
 | `GET /api/live` | yes | yes | summary | liveness check of a container (`scf live` calls it): needs no session, answers only `{"ok":true}`; a service token is refused |
+| `POST /api/forgot-password` | yes | yes | summary | ask for a one-time set-password link by e-mail (`email`): needs no session, answers the same text for every address, sends only to an active local account with a password; 429 after too many tries; 404 when e-mail or the public address is not set up; a service token is refused |
 | `GET /api/board` | yes | no | summary | the board of all work |
 | `GET /api/search` | yes | yes | summary | find runs, repositories, refinement sessions and flows by text or id (a user: their own and the flows they can start; an admin: all accounts and the board's issues) |
 | `GET /api/since` | yes | no | summary | what changed since a time |

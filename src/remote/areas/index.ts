@@ -11,6 +11,7 @@ export const ALL: Cmd[] = [...SYSTEM, ...WORK, ...SETUP, ...PEOPLE, ...REFINE, .
 
 /** Calls of the server that have no command, each with the reason. A test fails when a call is in neither list. */
 export const API_ONLY: Record<string, string> = {
+  "POST forgot-password": "asks for a set-password link by e-mail (#1374) before sign-in, for the sign-in page; it needs no session, so the command line (which signs in first) has no command for it",
   "GET live": "the liveness check of a container (#1369); on the server's computer `scf live` calls it",
   "POST admin/repos/:id/watchers/preview": "the preview before a save (#1309), for the web interface; `scf watch --preview` shows the settings of a watcher of the command line",
   "POST admin/repos/:id/watchers/:wid/preview": "the preview before a save (#1309), for the web interface; `scf admin watcher-set` is checked by the same code when it saves",

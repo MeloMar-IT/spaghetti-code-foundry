@@ -375,9 +375,44 @@ describe("ensureSignedIn on the fake DOM", () => {
   });
 
   it("signInCopy: plain while no provider, the emergency form with a provider, an alert when it fails", () => {
-    expect(auth.signInCopy({})).toEqual({ heading: "Sign in", note: "", alert: "", forgot: true });
-    expect(auth.signInCopy({ identityProvider: true })).toEqual({ heading: auth.EMERGENCY_HEADING, note: auth.PROVIDER_NOTE, alert: "", forgot: false });
+    expect(auth.signInCopy({})).toEqual({ heading: "Sign in", note: "", alert: "", forgot: true, reset: false });
+    expect(auth.signInCopy({ passwordReset: true })).toMatchObject({ forgot: true, reset: true });
+    expect(auth.signInCopy({ identityProvider: true })).toEqual({ heading: auth.EMERGENCY_HEADING, note: auth.PROVIDER_NOTE, alert: "", forgot: false, reset: false });
+    expect(auth.signInCopy({ identityProvider: true, passwordReset: true }).reset).toBe(false);
     expect(auth.signInCopy({ identityProvider: true, identityError: true }).alert).toBe(auth.IDENTITY_DOWN_TEXT);
+  });
+
+  it("with passwordReset the sign-in form has a Forgot password button instead of the ask-an-admin line", async () => {
+    void auth.ensureSignedIn(fakeApi({ user: null, setupNeeded: false, passwordReset: true }), reload);
+    await vi.waitFor(() => expect(form()).toBeDefined());
+    expect(form().textContent).not.toContain(auth.FORGOT_TEXT);
+    const forgot = form().all("button").find((b) => b.textContent === "Forgot password")!;
+    expect(forgot.attrs.type).toBe("button");
+  });
+
+  it("the forgot form has a labelled E-mail input, posts it and shows the same sentence; Back returns to sign-in", async () => {
+    const forgotPassword = vi.fn(async () => ({ message: auth.FORGOT_SENT }));
+    void auth.ensureSignedIn(fakeApi({ user: null, setupNeeded: false, passwordReset: true }, { forgotPassword }), reload);
+    await vi.waitFor(() => expect(form()).toBeDefined());
+    form().all("button").find((b) => b.textContent === "Forgot password")!.fire("click");
+    expect(form().all("h2")[0]!.textContent).toBe("Forgot password");
+    expect(form().all("label")[0]!.textContent).toContain("E-mail");
+    fill(["ann@example.com"]);
+    submit();
+    await vi.waitFor(() => expect(form().textContent).toContain(auth.FORGOT_SENT));
+    expect(forgotPassword).toHaveBeenCalledExactlyOnceWith("ann@example.com");
+    form().all("button").find((b) => b.textContent === "Back to sign-in")!.fire("click");
+    expect(form().all("h2")[0]!.textContent).toBe("Sign in");
+  });
+
+  it("submitForgot: an empty address is not sent; a 404 shows the ask-an-admin line; another error shows its text", async () => {
+    const a = { forgotPassword: vi.fn(async () => { throw Object.assign(new Error("password reset by e-mail is not set up"), { status: 404 }); }) };
+    expect(await auth.submitForgot(a, "  ")).toEqual({ text: "Fill in your e-mail." });
+    expect(a.forgotPassword).not.toHaveBeenCalled();
+    expect(await auth.submitForgot(a, "a@example.com")).toEqual({ text: auth.FORGOT_TEXT });
+    const busy = { forgotPassword: vi.fn(async () => { throw Object.assign(new Error("too many tries"), { status: 429 }); }) };
+    expect(await auth.submitForgot(busy, "a@example.com")).toEqual({ text: "too many tries" });
+    expect(await auth.submitForgot({ forgotPassword: async () => ({}) }, " a@example.com ")).toEqual({ sent: true });
   });
 
   it("provider mode: the emergency heading and note, no forgotten-password line", async () => {
