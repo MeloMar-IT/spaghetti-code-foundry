@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeElement, installFakeDom } from "./helpers/fake-dom.js";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -77,8 +77,9 @@ describe("Watchers states", () => {
     expect(main.textContent).toContain("Loading watchers…");
     g.release();
     await done;
-    expect(busy(main)).toBe(false);
+    await vi.waitFor(() => expect(busy(main)).toBe(false)); // the "Recent changes" part loads on its own
     expect(row(main)).toBeDefined();
+    expect(main.textContent).toContain("Recent changes");
   });
 
   it("the detail draws a skeleton while the GETs are held", async () => {
@@ -91,7 +92,7 @@ describe("Watchers states", () => {
     expect(main.textContent).toContain("Loading the watcher…");
     g.release();
     await done;
-    expect(busy(main)).toBe(false);
+    await vi.waitFor(() => expect(busy(main)).toBe(false)); // the "Recent changes" part loads on its own
     expect(button(main, "Check now")).toBeDefined();
   });
 

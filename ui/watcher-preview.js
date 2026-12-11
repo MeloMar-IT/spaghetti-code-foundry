@@ -1,4 +1,5 @@
 import { confirmDialog, h } from "./dom.js";
+import { reasonField } from "./setting-backups.js";
 
 // What a change of a watcher will do, shown before it is saved.
 
@@ -14,18 +15,28 @@ export function previewView(p) {
   return h("div", { class: "stack" }, diff, problems);
 }
 
+/**
+ * Shows the preview with a "Why (optional)" field. Answers `{ shown, reason }` for a change that was confirmed (`reason` may be
+ * empty), null when the person said no. Throws the first problem of a preview that cannot be saved.
+ */
+export async function confirmChange(p, ask = confirmDialog, words = {}) {
+  if (!p.ok) throw Object.assign(new Error(problemLine(p.problems[0])), { status: p.problems[0].path === "id" ? 409 : 400 });
+  const why = reasonField();
+  const yes = await ask({ title: "Save this change?", confirm: "Confirm and save", cancel: "Cancel", ...words, body: h("div", { class: "stack" }, previewView(p), why.node), danger: false });
+  return yes ? { shown: p.shown, reason: why.value() } : null;
+}
+
 /** The `shown` of a preview that was confirmed; null when the person said no. Throws the first problem of one that cannot be saved. */
 export async function confirmPreview(p, ask = confirmDialog, words = {}) {
-  if (!p.ok) throw Object.assign(new Error(problemLine(p.problems[0])), { status: p.problems[0].path === "id" ? 409 : 400 });
-  const yes = await ask({ title: "Save this change?", confirm: "Confirm and save", cancel: "Cancel", ...words, body: previewView(p), danger: false });
-  return yes ? p.shown : null;
+  const c = await confirmChange(p, ask, words);
+  return c ? c.shown : null;
 }
 
 /** Enables or disables a watcher after showing the change. Answers false when the person said no. */
 export async function toggleWatcher(a, repoId, w, ask = confirmDialog) {
   const change = { enabled: !w.enabled };
-  const shown = await confirmPreview(await a.previewRepoWatcherChange(repoId, w.id, change), ask);
-  if (shown === null) return false;
-  await a.saveRepoWatcher(repoId, w.id, change, shown);
+  const c = await confirmChange(await a.previewRepoWatcherChange(repoId, w.id, change), ask);
+  if (c === null) return false;
+  await a.saveRepoWatcher(repoId, w.id, change, c.shown, c.reason);
   return true;
 }

@@ -10,6 +10,12 @@ import { nextList, statusMark, watcherNext } from "./next.js";
 import { optionNotes } from "./watcher-options.js";
 import { monitorDialog, repoWatcherDialog } from "./watcher-form.js";
 import { toggleWatcher } from "./watcher-preview.js";
+import { reasonField, renderRecentChanges } from "./setting-backups.js";
+
+/** Draws the "Recent changes" of watchers into `box`, without waiting for it; `onUndone` runs after an undo worked. */
+function recentChanges(box, opts) {
+  renderRecentChanges(box, opts).catch((e) => toast(e.message, "error"));
+}
 
 /** The notes of a watcher's status (what waits or is wrong with the monitor's bug stories) as a list, or null when there are none. */
 export const watcherNotes = (st) => (st?.notes?.length ? h("ul", { class: "holds" }, st.notes.map((n) => h("li", {}, n))) : null);
@@ -164,6 +170,9 @@ export async function renderWatchers(main, { data, readOnly = false } = {}) {
       table(["Watcher", "State", "What it does", "Last successful check"], list.map((w) => row(w, kind)), { label: title, class: "compact" }))
     : null);
   const addWatcher = async () => (await repoWatcherDialog({ repos, flows, existing: null })) && reload();
+  // the recent changes of watchers of repositories, with Undo
+  const recent = h("section", { class: "mt-16" });
+  recentChanges(recent, { limit: 20, readOnly, onUndone: reload });
 
   mount(main,
     pageHeader({ layout: "toolbar", title: "Watchers",
@@ -181,6 +190,7 @@ export async function renderWatchers(main, { data, readOnly = false } = {}) {
       section("From config.yaml", file, "file", h("p", { class: "muted flush mb-6" }, FILE_NOTE)),
     ] : emptyState("No watchers yet. A watcher checks a GitHub repo on a schedule and runs a flow: for labelled issues, review comments, red CI on the default branch, or a recurring chore.",
       readOnly ? undefined : { label: "+ Add watcher", onClick: addWatcher }),
+    recent,
     h("p", { class: "muted mt-16" },
       "Watchers run inside this server. To keep them running after you close the terminal or restart your Mac: ",
       h("code", {}, "scf service install")));
@@ -265,11 +275,18 @@ export async function renderWatcherDetail(main, id, { data, readOnly = false } =
     } }, "Check now");
     return [busy, btn];
   };
-  const sure = () => confirmDialog({ title: `Delete watcher ${w.id}?`, text: "The watcher stops checking. You can add it again later.", confirm: "Delete watcher" });
-  const remove = (fn) => async () => {
-    if (!(await sure())) return;
+  // `asksWhy`: a watcher of a repository keeps a backup of its deletion, so the dialog asks why (optional)
+  const sure = async (asksWhy) => {
+    const why = asksWhy ? reasonField() : null;
+    const text = "The watcher stops checking. You can add it again later.";
+    const yes = await confirmDialog({ title: `Delete watcher ${w.id}?`, text, body: why ? h("div", { class: "stack" }, h("p", {}, text), why.node) : undefined, confirm: "Delete watcher" });
+    return yes ? { reason: why?.value() } : null;
+  };
+  const remove = (fn, asksWhy = false) => async () => {
+    const answer = await sure(asksWhy);
+    if (!answer) return;
     try {
-      await fn();
+      await fn(answer.reason);
       toast("Deleted");
     } catch (e) {
       toast(e.message, "error");
@@ -293,13 +310,16 @@ export async function renderWatcherDetail(main, id, { data, readOnly = false } =
         edit(() => repoWatcherDialog({ repos, flows, existing: w })),
         h("button", { class: "small", onClick: () => act(() => toggleWatcher(api, w.repoId, w)) }, w.enabled ? "Disable" : "Enable")];
     }
-    del = remove(() => api.removeRepoWatcher(w.repoId, w.id));
+    del = remove((reason) => api.removeRepoWatcher(w.repoId, w.id, reason), true);
   }
   if (readOnly) {
     actions = [];
     del = null;
   }
   const hasActions = actions.some(Boolean);
+  // the changes of this watcher, with Undo: only a watcher of a repository (or one whose repository is gone) keeps backups
+  const recent = kind === "repo" || kind === "gone" ? h("section", {}) : null;
+  if (recent) recentChanges(recent, { watcher: w.id, limit: 10, readOnly, onUndone: reload });
 
   mount(main,
     pageHeader({ layout: "toolbar", title: w.id,
@@ -321,6 +341,7 @@ export async function renderWatcherDetail(main, id, { data, readOnly = false } =
     watcherNotes(st),
     st?.lastError ? h("details", {}, h("summary", {}, "Error details"), h("pre", { class: "mono" }, st.lastError)) : null,
     st?.lastActions?.length ? h("details", {}, h("summary", {}, `Recent activity (${st.lastActions.length})`), h("pre", { class: "mono" }, st.lastActions.join("\n"))) : null,
+    recent,
     hasActions ? h("section", { class: "action-group" }, h("h2", {}, "Actions"), h("div", { class: "row" }, actions)) : null,
     del ? h("section", { class: "action-group danger-group" },
       h("h2", {}, "Danger"),
