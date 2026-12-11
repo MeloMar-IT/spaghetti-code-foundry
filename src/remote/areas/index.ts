@@ -53,6 +53,8 @@ export const API_ONLY: Record<string, string> = {
   "GET me/view": "the view of the web interface (#595): it changes only what the interface shows; the command line has no views",
   "PUT me/view": "chooses that view; done with the switch in the top bar",
   "GET account/metrics-sharing": "the own answer to sharing the metrics of one's runs (#887); asked on Today and changed in Account settings of the web interface",
+  "GET account/mail-notifications": "the own e-mail switches (#1375); changed in the account menu of the web interface",
+  "PUT account/mail-notifications": "sets the own e-mail switches; done in the account menu of the web interface",
   "PUT account/metrics-sharing": "sets that answer; done on Today or in Account settings",
   "GET account/metrics-sharing/preview": "what the shared metrics would send and sent last (#888); shown in the What is shared dialog; `scf metrics preview` prints the next report on the machine itself",
   "POST help/conversations/:id/actions": "a button of a reply in the Ask Foundry drawer: it opens a page, runs a read-only check, or previews an action Ask Foundry proposed (#568); the command line has none of these",

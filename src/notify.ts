@@ -226,3 +226,41 @@ export async function notifyRun(config: Config, s: RunSummary): Promise<void> {
     child.on("error", r);
   });
 }
+
+/** One line of a notification e-mail (#1375): the run's title (already redacted), a fixed state phrase and the link. */
+export interface MailItem {
+  title: string;
+  state: string;
+  url: string;
+}
+
+/** "needs me": the Your turn kinds that wait for the owner. A failed run is not one of them (its finish is mailed by "finished"). */
+const NEEDS_STATES: Record<string, string> = {
+  questions: "has questions for you",
+  planner_questions: "has questions for you",
+  approve_plan: "waits for your approval",
+  approve_split: "waits for your approval",
+  approval: "waits for your approval",
+  owner_action: "waits for you to do something",
+};
+
+/** "finished": the run statuses that are mailed. */
+const DONE_STATES: Record<string, string> = { succeeded: "succeeded", failed: "failed" };
+
+/** The fixed phrase for a Your turn kind that waits for the owner; undefined for any other kind. */
+export const needsState = (kind: string): string | undefined => (Object.hasOwn(NEEDS_STATES, kind) ? NEEDS_STATES[kind] : undefined);
+
+/** The fixed phrase for a finished run status; undefined for any other status (stopped, cancelled, running). */
+export const doneState = (status: string): string | undefined => (Object.hasOwn(DONE_STATES, status) ? DONE_STATES[status] : undefined);
+
+const MAIL_TITLE_MAX = 150;
+/** One line without control, format or line-separator characters, cut to a fixed length. */
+const mailTitle = (s: string): string => cut(s.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").replace(/\s+/g, " ").trim(), MAIL_TITLE_MAX) || "a run";
+
+/** The e-mail for one person: title, state and link of each item, nothing else. Undefined without items. */
+export function composeMail(items: MailItem[]): { subject: string; text: string } | undefined {
+  if (!items.length) return undefined;
+  const subject = items.length === 1 ? `Foundry · ${mailTitle(items[0]!.title)} ${items[0]!.state}` : `Foundry · ${items.length} updates on your runs`;
+  const blocks = items.map((i) => `${mailTitle(i.title)} — ${i.state}\n${i.url}\n`);
+  return { subject, text: `${blocks.join("\n")}\nYou get this e-mail because you switched on e-mail notifications in the Foundry.\n` };
+}

@@ -140,3 +140,39 @@ export async function sendTestMail(cfg: Config, to: string, by: string, log?: Lo
   }
   return result;
 }
+
+/** Is e-mail set up: a mail server and a sender address? */
+export const mailReady = (cfg: Pick<Config, "mail">): boolean => !!smtpSettings(cfg)?.from;
+
+/** `sent`; `uncertain` (the server may have taken it, its answer was lost: not repeated); `failed` (tried again later). */
+export type NoticeMailResult = "sent" | "uncertain" | "failed";
+
+/**
+ * Sends a notification e-mail (#1375). Never throws, writes no audit line. Logs only a fixed category and the reply
+ * code, never the server's text (it can quote the address).
+ */
+export async function sendNoticeMail(cfg: Config, to: string, msg: { subject: string; text: string }, log?: Log, opts: SendMailOptions | undefined = testTransport): Promise<NoticeMailResult> {
+  try {
+    const settings = smtpSettings(cfg);
+    if (!settings?.from) {
+      log?.("mail: not ready");
+      return "failed";
+    }
+    const stored = readSmtpPassword(log);
+    if (stored === "unreadable") return "failed";
+    try {
+      await sendMail({ ...settings, from: settings.from }, stored === "missing" ? undefined : stored.value, { to, subject: msg.subject, text: msg.text }, opts);
+      return "sent";
+    } catch (e) {
+      if (e instanceof SmtpError && e.unconfirmed) {
+        log?.("mail: unconfirmed");
+        return "uncertain";
+      }
+      log?.(e instanceof SmtpError && e.reply !== undefined ? `mail: refused ${e.reply}` : "mail: error");
+      return "failed";
+    }
+  } catch {
+    log?.("mail: error");
+    return "failed";
+  }
+}

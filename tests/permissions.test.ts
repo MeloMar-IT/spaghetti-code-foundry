@@ -252,6 +252,8 @@ const EXAMPLES: Record<string, Example> = {
   "PUT me/view": { path: "me/view", body: {}, user: 400, admin: 400 },
   "GET account/metrics-sharing": { path: "account/metrics-sharing", user: 200, admin: 200 },
   "PUT account/metrics-sharing": { path: "account/metrics-sharing", body: {}, user: 400, admin: 400 },
+  "GET account/mail-notifications": { path: "account/mail-notifications", user: 200, admin: 200 },
+  "PUT account/mail-notifications": { path: "account/mail-notifications", body: {}, user: 400, admin: 400 },
   "GET account/metrics-sharing/preview": { path: "account/metrics-sharing/preview", user: 200, admin: 200 },
   "DELETE users/:id": no(`users/${UNKNOWN}`, 404),
   "GET service-accounts": no("service-accounts", 200),

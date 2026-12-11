@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ConfigSchema } from "../src/config.js";
 import { redactText } from "../src/credentials/redact.js";
-import { checkSmtpPassword, clearSmtpPassword, hasSmtpPassword, sendTestMail, setSmtpPassword, smtpSettings } from "../src/mail/settings.js";
+import { checkSmtpPassword, clearSmtpPassword, hasSmtpPassword, sendNoticeMail, sendTestMail, setSmtpPassword, smtpSettings } from "../src/mail/settings.js";
 
 import { fakeSmtp } from "./helpers/fake-smtp.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
@@ -124,5 +124,39 @@ describe("sendTestMail", () => {
     expect(result).toEqual({ sent: false, error: "the stored password could not be read; see the server log" });
     expect(server.targets).toEqual([]);
     expect(logs).toEqual(["mail: keychain failed"]);
+  });
+});
+
+describe("sendNoticeMail", () => {
+  const msg = { subject: "Foundry · Fix it waits for your approval", text: "Fix it — waits for your approval\n" };
+  const to = "private-person@example.invalid";
+
+  it("sends, and is not ready without a sender address", async () => {
+    setSmtpPassword(secret);
+    const server = fakeSmtp();
+    expect(await sendNoticeMail(ready, to, msg, undefined, server.options)).toBe("sent");
+    expect(server.message()).toContain(`To: ${to}`);
+    const logs: string[] = [];
+    expect(await sendNoticeMail(config({ host: "smtp.example.invalid" }), to, msg, (m) => logs.push(m))).toBe("failed");
+    expect(logs).toEqual(["mail: not ready"]);
+  });
+
+  it("tells a refusal from an uncertain handover, and logs no address and no server text", async () => {
+    const logs: string[] = [];
+    const refused = fakeSmtp({ at: { RCPT: `550 no such user ${to}` } });
+    expect(await sendNoticeMail(ready, to, msg, (m) => logs.push(m), refused.options)).toBe("failed");
+    const lost = fakeSmtp({ at: { END: "close" } });
+    expect(await sendNoticeMail(ready, to, msg, (m) => logs.push(m), lost.options)).toBe("uncertain");
+    expect(logs).toEqual(["mail: refused 550", "mail: unconfirmed"]);
+    expect(logs.join("")).not.toContain("private-person");
+  });
+
+  it("does not connect when the password cannot be read", async () => {
+    kc.fail("find");
+    const server = fakeSmtp();
+    const result = await sendNoticeMail(ready, to, msg, undefined, server.options);
+    kc.fail();
+    expect(result).toBe("failed");
+    expect(server.targets).toEqual([]);
   });
 });
