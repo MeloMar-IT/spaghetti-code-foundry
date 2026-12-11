@@ -57,6 +57,7 @@ export const PAGES = [
   { id: "user", path: "#/users/:id", title: (id) => id, area: "administration", dest: "administration", parent: "users", nav: "detail", label: {}, roles: A },
   { ...adminPage("all-repos", "All repositories", "access"), scope: true },
   adminPage("credentials", "Credentials", "access"),
+  adminPage("ai-accounts", "AI accounts", "access"),
   adminPage("audit", "Audit", "access"),
   adminPage("autonomy", "Autonomy", "access"),
   adminPage("settings", "Settings", "system"),
