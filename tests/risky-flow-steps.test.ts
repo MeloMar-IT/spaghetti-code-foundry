@@ -48,7 +48,9 @@ describe("the risky-area steps in the story flows", () => {
     expect(round).toMatchObject({ max_visits: 2, jump_only: true, on_success: "address_reliability" });
     expect(round.routes?.map((r) => r.goto)).toEqual(["fix_chain"]);
     const review = stepOf(name, "reliability_review") as ClaudeStep;
-    expect(review).toMatchObject({ agent: "codex", permission_mode: "dontAsk", allowed_tools: ["Read", "Glob", "Grep"], on_success: "risky_round" });
+    expect(review).toMatchObject({ agent_role: "reviewer", permission_mode: "dontAsk", allowed_tools: ["Read", "Glob", "Grep"], on_success: "risky_round" });
+    // the reviewer role gives Codex unless roles.reviewer says otherwise (#1388): no fixed agent on the step
+    expect(review.agent).toBeUndefined();
     expect(review.on_failure).toBeUndefined();
     expect(review.skill_role).toBeUndefined();
     expect(review.routes?.map((r) => r.goto)).toEqual(["risky_round", "risky_approve"]);

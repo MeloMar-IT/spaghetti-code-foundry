@@ -92,6 +92,13 @@ function state() {
 function prText(branch, note = "") {
   const b = base();
   const subjects = git("log", "--reverse", "--format=%s", `${b}..origin/${branch}`).split("\n").filter(Boolean);
+  // "reviewed by …" from each story's commit message, so every story keeps its own reviewer
+  const reviewers = new Map();
+  for (const message of git("log", "--reverse", "--format=%B%x00", `${b}..origin/${branch}`).split("\0")) {
+    const n = /^Resolve #(\d+)/.exec(message.trimStart())?.[1];
+    const by = /^Written by [A-Za-z]+, reviewed by ([A-Za-z ]+), tests passing\./m.exec(message)?.[1];
+    if (n && by) reviewers.set(n, by);
+  }
   const issues = [];
   for (const s of subjects) {
     const m = /^Resolve #(\d+):?\s*(.*)$/.exec(s);
@@ -103,7 +110,7 @@ function prText(branch, note = "") {
     "the Foundry runs the full tests and build here and comments the result.",
     "",
     "### Issues",
-    ...(issues.length ? issues.map((i) => `- #${i.n} ${i.title}`) : ["- (no issue commits)"]),
+    ...(issues.length ? issues.map((i) => `- #${i.n} ${i.title}${reviewers.has(i.n) ? ` (reviewed by ${reviewers.get(i.n)})` : ""}`) : ["- (no issue commits)"]),
     "",
     "### Commits",
     ...subjects.map((s) => `- ${s}`),

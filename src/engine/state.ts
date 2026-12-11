@@ -146,6 +146,8 @@ export interface RunSummary {
   flow: string;
   /** The flow definition the run started with, so resumes behave the same. */
   flowDef: Flow;
+  /** The coder and reviewer specs the run started with (#1388); a resume uses them. Absent on older runs: none set. */
+  roles?: { coder?: string; reviewer?: string };
   task: string;
   vars: Record<string, string>;
   repo: string;

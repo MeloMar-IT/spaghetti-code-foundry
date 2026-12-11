@@ -3883,6 +3883,47 @@ Agent steps run on one of two command-line agents:
 
 The **Coding agents** panel shows whether each is installed and logged in.
 
+### Coder and reviewer
+
+The built-in coding flows use two roles. The **coder** writes the code; the **reviewer** checks the
+plan and the code. Each role is a model spec (see below), set in `config.yaml`:
+
+```yaml
+roles:
+  coder: sonnet               # steps that write code
+  reviewer: codex             # steps that review (plan review, code review, reliability review)
+  repositories:               # optional: one repository gets its own roles
+    owner/name:               # lower case, "owner/name"
+      reviewer: opus          # a role that is not written here keeps the Foundry setting
+```
+
+With nothing set, the built-in flows run as before: Claude writes the code and Codex reviews it.
+The reviewer role is Codex unless `roles.reviewer` says otherwise, and a `default_model` of Codex
+still applies to the review.
+
+What wins over a role, in this order:
+
+1. A **routing rule** (see [Routing](#routing)). Rules are the admin's policy, also a rule that sets only a model.
+2. A step, flow or block that names an **agent**, a **provider** or a **model**.
+3. The role. Only a step with `agent_role: coder` or `agent_role: reviewer` takes its role; a flow's
+   `defaults.agent_role` applies to every step of that flow that does not set one.
+
+A run keeps the roles it started with. A change to `roles` applies to the runs that start after it,
+and a run that is resumed keeps the agents it began with.
+
+The review texts name the agent that really ran: the commit message, the pull request and the
+comments say "reviewed by Claude" or "reviewed by Codex", not a fixed name.
+
+**A reviewer that is signed out.** A code or reliability review waits for a sign-in, as a coder does: the
+run pauses and continues by itself once you sign in. Plan review is advisory, so it does not hold the
+run. When its agent is signed out, the plan review fails with the reason, the flow follows its failure
+path, and the plan is posted with a note that it was not checked against the code. A usage limit pauses
+plan review too.
+
+**Going back to an older version.** An older version of the Foundry does not know `roles`, and it would
+review a run that started on the new version with Claude. Before you go back, finish or cancel the runs
+that are waiting or stopped.
+
 ### Model specs
 
 Wherever you can pick a model — a step, a flow's defaults, a routing rule, an eval — you write a
@@ -3920,8 +3961,8 @@ visit number (`From visit 2` = only retries). The **Agent** column narrows a rul
 - **Small jobs on <local model>** — triage and learning steps run locally. It is offered only
   when a local model is set up.
 
-Without a matching rule, a step uses its own model, then the flow's default, then the
-**Default model**.
+Without a matching rule, a step uses its own model, then the flow's default, then its role (see
+[Coder and reviewer](#coder-and-reviewer)), then the **Default model**.
 
 **Fallback models** are tried in order when a model hits a rate or usage limit. With **Continue on
 the first free one (local / ChatGPT) when a budget runs out, instead of pausing** ticked, runs switch

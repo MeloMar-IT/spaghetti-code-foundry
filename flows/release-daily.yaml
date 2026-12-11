@@ -516,7 +516,8 @@ steps:
           echo
         fi
         echo "### Issues"
-        for n in $nums; do echo "- #$n $(git log --format=%s "origin/$main..origin/$dev" | grep -m1 -E "^(Merge|Resolve) #$n:" | sed "s/^[^:]*: *//")"; done
+        for n in $nums; do by=$(git log --format=%B --grep="^Resolve #$n:" "origin/$main..origin/$dev" | sed -n "s/^Written by [A-Za-z]*, reviewed by \([A-Za-z ]*\), tests passing\..*/\1/p" | head -1)
+          echo "- #$n $(git log --format=%s "origin/$main..origin/$dev" | grep -m1 -E "^(Merge|Resolve) #$n:" | sed "s/^[^:]*: *//")${by:+ (reviewed by $by)}"; done
         echo; for n in $nums; do echo "Closes #$n"; done; echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID release -->"; } > "{{run.dir}}/pr.md"
       title="Release $day: $(for n in $nums; do printf '#%s ' "$n"; done | sed 's/ $//; s/ /, /g')"
       if printf '%s\n' "$FACTORY_OUT_VERIFY" | grep -q "^CHECKS: no"; then ok=no; first="$FACTORY_FIRST_DRAFT"; else ok=yes; first="$FACTORY_FIRST_MERGE_RELEASE"; fi
