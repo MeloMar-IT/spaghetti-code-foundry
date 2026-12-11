@@ -32,6 +32,7 @@ import { redactedJson } from "../credentials/redact.js";
 import { reviewWatcher } from "../setup-agent/review.js";
 import { watcherAuditPrefix } from "../repos/watcher-preview.js";
 import type { BackupMeta } from "../repos/setting-backups.js";
+import type { ControllerChecks } from "../repos/watcher-controller.js";
 import { reasonOf } from "./change-reason.js";
 import { readFileSync } from "node:fs";
 import { parseFlow, resolveFlowPath } from "../flow/load.js";
@@ -394,6 +395,14 @@ function previewHeader(req: IncomingMessage): string | undefined {
   return value;
 }
 
+/** What a preview and a save of a watcher check with (also used by the suggestions of the controller, #1316). */
+export async function watcherChecks(ctx: ApiContext, rec: RepoRecord): Promise<ControllerChecks> {
+  return {
+    describe: describeVars(ctx), rules: await loadSettingsRules(flowVarsOf(ctx), ctx.diagLog), local: rec.method === "local",
+    references: (names: string[]) => referenceProblem(rec, names), flowError: flowErrorOf(ctx),
+  };
+}
+
 /** The watchers whose review runs now, as `repoId/watcherId`. A second review of the same one answers 409. */
 const reviewing = new Set<string>();
 
@@ -416,10 +425,7 @@ async function adminWatchers(ctx: ApiContext, req: IncomingMessage, res: ServerR
     return send(res, 200, watcherRows(ctx).filter((w) => w.repoId === repoId)), true;
   }
   // What the preview and the save check with.
-  const checks = async (rec: RepoRecord) => ({
-    describe: describeVars(ctx), rules: await loadSettingsRules(flowVarsOf(ctx), ctx.diagLog), local: rec.method === "local",
-    references: (names: string[]) => referenceProblem(rec, names), flowError: flowErrorOf(ctx), actor: "person" as const,
-  });
+  const checks = async (rec: RepoRecord) => ({ ...(await watcherChecks(ctx, rec)), actor: "person" as const });
   const taken = () => ctx.fileConfig().watchers.map((x) => x.id);
   const addable = (rec: RepoRecord) => {
     const problem = guardedRepos(ctx, () => watcherRepoProblem(rec, getUser(rec.owner)));

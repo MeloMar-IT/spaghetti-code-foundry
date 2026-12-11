@@ -266,6 +266,17 @@ export const api = {
     return req("GET", `/api/admin/setting-backups${q.size ? `?${q}` : ""}`, undefined, false, false, undefined, AbortSignal.timeout(SAVE_TIMEOUT_MS));
   },
   undoSettingBackup: (id, reason) => req("POST", withReason(`/api/admin/setting-backups/${enc(id)}/undo`, reason), undefined, false, false, undefined, AbortSignal.timeout(SAVE_TIMEOUT_MS)),
+  // Suggested changes that wait for an admin: `{ repo, watcher, limit }` are optional.
+  controllerSuggestions: ({ repo, watcher, limit } = {}) => {
+    const q = new URLSearchParams();
+    if (repo) q.set("repo", repo);
+    if (watcher) q.set("watcher", watcher);
+    if (limit) q.set("limit", String(limit));
+    return req("GET", `/api/admin/controller-suggestions${q.size ? `?${q}` : ""}`, undefined, false, false, undefined, AbortSignal.timeout(SAVE_TIMEOUT_MS));
+  },
+  previewControllerSuggestion: (id) => req("POST", `/api/admin/controller-suggestions/${enc(id)}/preview`, undefined, false, false, undefined, AbortSignal.timeout(SAVE_TIMEOUT_MS)),
+  approveControllerSuggestion: (id, shown) => req("POST", `/api/admin/controller-suggestions/${enc(id)}/approve`, { shown }, false, false, undefined, AbortSignal.timeout(SAVE_TIMEOUT_MS)),
+  dismissControllerSuggestion: (id, reason) => req("POST", withReason(`/api/admin/controller-suggestions/${enc(id)}/dismiss`, reason), undefined, false, false, undefined, AbortSignal.timeout(SAVE_TIMEOUT_MS)),
   allCredentials: () => req("GET", "/api/admin/credentials"),
   aiAccounts: () => req("GET", "/api/admin/ai-accounts"),
   addAiAccount: (body) => req("POST", "/api/admin/ai-accounts", body),
