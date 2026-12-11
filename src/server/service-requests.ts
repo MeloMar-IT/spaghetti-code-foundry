@@ -25,7 +25,7 @@ import type { ApiContext } from "./server.js";
  */
 
 /** The routes that need no session. A service token is refused there: it never gets the answer of a cookie account. */
-const PUBLIC_AUTH = new Set(["session", "setup", "set-password", "live"]);
+const PUBLIC_AUTH = new Set(["session", "setup", "set-password", "forgot-password", "live"]);
 
 const BEARER_RE = /^Bearer (scf_svc_\S*)$/i;
 

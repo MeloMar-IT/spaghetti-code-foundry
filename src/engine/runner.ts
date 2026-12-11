@@ -16,6 +16,7 @@ import { factoryHome } from "../flow/load.js";
 import { claimRunStart, workspaceHome } from "../home.js";
 import { providerKeyVars, roleSpecs } from "../agents/targets.js";
 import { CANNOT_READ, hideKeyVars, redactText, requireRedaction } from "../credentials/redact.js";
+import { aiAccountIdsOf, hideAiAccounts } from "../auth/ai-accounts.js";
 import { hideAiToken } from "../auth/ai-token.js";
 import { stepRepoOps, type Flow, type Step } from "../flow/schema.js";
 import { notifyRun } from "../notify.js";
@@ -237,6 +238,7 @@ export async function runFlow(flow: Flow, opts: RunOptions): Promise<RunSummary>
   const refused = earlyRefused ?? workspaceRefused(flow.workspace, owner, workspace);
   const runDir = join(workspaceRunsDir(opts.runsDir, workspace), runId);
   const referenceRepos = checkedReferences(opts.references);
+  const aiAccounts = aiAccountIdsOf(owner);
   const summary: RunSummary = {
     runId,
     autonomy: autonomy.autonomy,
@@ -257,6 +259,7 @@ export async function runFlow(flow: Flow, opts: RunOptions): Promise<RunSummary>
     pid: process.pid,
     ...(opts.source ? { source: opts.source } : {}),
     ...(owner ? { owner } : {}),
+    ...(aiAccounts ? { aiAccounts } : {}),
     ...(referenceRepos ? { referenceRepos } : {}),
     // never the raw value: JSON would drop a function and the run would quietly get the generated profile
     ...(opts.toolProfile !== undefined ? { toolProfile: snapshotToolProfile(opts.toolProfile) } : {}),
@@ -527,6 +530,7 @@ async function drive(
   if (lent === "write-back-failed" || lent === "not-removed") return finish(summary, opts, config, { outcome: "failed", reason: CODEX_LOGIN_NOT_RETURNED, next: summary.state.next, lastOutput: "" });
   hideKeyVars(providerKeyVars(config));
   hideAiToken();
+  hideAiAccounts();
   try {
     requireRedaction();
   } catch (e) {
