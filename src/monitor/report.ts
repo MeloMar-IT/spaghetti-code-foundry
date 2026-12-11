@@ -5,9 +5,10 @@ import { safeTestFile } from "../self-update-tests.js";
 import { storeFor } from "../stories/store.js";
 import { LABEL_WORDS } from "../words.js";
 import { storyKey } from "./breaker.js";
+import { attemptsOf } from "./attempts.js";
 import { causeOf, fixNoteFor, joinStory, openSiblings, storyMarkerKey, storyMates } from "./cause.js";
 import { cleanLines, cleanTestNames, type CleanDeps, type Names } from "./clean.js";
-import { dayOf, episodeOf, type Finding, type FindingInvestigation, type Severity, type StoryRef } from "./findings.js";
+import { dayOf, episodeOf, type Finding, type FindingInvestigation, type Severity, type StoryAttempt, type StoryRef } from "./findings.js";
 import { cleanAnswer, heldOneOff, MAX_INVESTIGATIONS_PER_CHECK } from "./investigate.js";
 import { buildableParts, checkStoryText, handedToPerson, type BuildableParts } from "./story-shape.js";
 import { cameBack as fixCameBack, fixState, forgetFix, MAX_TRIES, mayFollow, triesOf } from "./fix.js";
@@ -130,7 +131,10 @@ export function adoptIssue(f: Finding, issue: RestIssue, target: string, stamp: 
   }
   // A story recovered here carries the marker of this finding: it gets the cause the finding has now, so others can join it.
   const cause = known ? undefined : causeOf(f);
-  const r: StoryRef = m && m.issue === issue.number ? { ...m } : { repo: target, issue: issue.number, url: issue.html_url, at: issue.created_at, seen: 0, lookedAt: stamp, ...(cause ? { cause } : {}) };
+  // What a story that is taken up tried is only its title, from GitHub (a title with a hidden comment is not kept).
+  const title = known || typeof issue.title !== "string" || issue.title.includes("<!--") ? undefined : issue.title;
+  const tried = title ? attemptOf(title) : undefined;
+  const r: StoryRef = m && m.issue === issue.number ? { ...m } : { repo: target, issue: issue.number, url: issue.html_url, at: issue.created_at, seen: 0, lookedAt: stamp, ...(cause ? { cause } : {}), ...(tried?.title ? { attempt: tried } : {}) };
   let next: StoryRef = r;
   let notPlanned = false;
   if (issue.state === "open") {
@@ -193,9 +197,17 @@ async function storyEvidence(f: Finding, target: string, names: Names, deps?: Cl
   };
 }
 /** The reference of a story made just now, with the cause it was made for. */
-function newStory(f: Finding, target: string, issue: RestIssue, stamp: string): StoryRef {
+function newStory(f: Finding, target: string, issue: RestIssue, stamp: string, tried?: StoryAttempt): StoryRef {
   const cause = causeOf(f);
-  return { repo: target, issue: issue.number, url: issue.html_url, at: stamp, seen: 0, lookedAt: stamp, ...(cause ? { cause } : {}) };
+  return { repo: target, issue: issue.number, url: issue.html_url, at: stamp, seen: 0, lookedAt: stamp, ...(cause ? { cause } : {}), ...(tried && (tried.title || tried.cause) ? { attempt: tried } : {}) };
+}
+
+/** What a story tried, to be kept with it (#1360): its title and, for a buildable story, its cleaned cause. Texts are cut to what is stored. */
+function attemptOf(title: string, cause?: string): StoryAttempt {
+  const cut = (t: string | undefined) => (t ? t.replace(/\s+/g, " ").trim().slice(0, 300) : undefined);
+  const t = cut(title);
+  const c = cut(cause);
+  return { ...(t ? { title: t } : {}), ...(c ? { cause: c } : {}) };
 }
 
 const plural = (n: number) =>`${n} bug ${n === 1 ? "story waits" : "stories wait"}`;
@@ -315,7 +327,7 @@ export class Reporter {
         if (afterLabel) return afterLabel;
       }
       const names = this.d.names(target);
-      const story = buildStory(f, { ...(await storyEvidence(f, target, names, this.d.clean)), previous, builtinSteps: this.d.builtinSteps(), names });
+      const story = buildStory(f, { ...(await storyEvidence(f, target, names, this.d.clean)), previous, builtinSteps: this.d.builtinSteps(), names, attempts: attemptsOf(f, target) });
       if ((await checkStoryText(story, f.fingerprint, names, this.d.clean)) !== "ok") return no("text_check");
       const late = stopped();
       if (late) return late;
@@ -334,7 +346,7 @@ export class Reporter {
       delete f.due;
       delete f.skipped;
       delete f.investigation;
-      f.report = newStory(f, target, issue, stamp);
+      f.report = newStory(f, target, issue, stamp, attemptOf(story.title));
       save(f);
       return { ok: true, made: true, issue: issue.number, url: issue.html_url };
     } catch (e) {
@@ -686,6 +698,7 @@ export class Reporter {
         }
         // A bug verdict is written as a story only in a buildable shape; the texts are cleaned again, against the names of now.
         const nowNames = this.d.names(target);
+        const attempts = attemptsOf(f, target);
         let parts: BuildableParts | undefined;
         if (verdict?.verdict === "bug") {
           const cleaned = await cleanAnswer(verdict, nowNames, this.d.clean);
@@ -693,9 +706,10 @@ export class Reporter {
             skip(f, "text_check");
             continue;
           }
-          parts = buildableParts(cleaned);
+          // A problem that came back needs the account of the earlier try and a different line, or a person decides (#1360).
+          parts = buildableParts(cleaned, attempts.length > 0);
           if (!parts) {
-            f.investigation = handedToPerson(f, stamp, target, "not_buildable");
+            f.investigation = handedToPerson(f, stamp, target, "not_buildable", attempts.length > 0);
             f.needsYou = stamp;
             delete f.due;
             this.d.record?.({ event: "story-skipped", reason: "not_buildable", detector: f.detector, fingerprint: f.fingerprint, repo: target });
@@ -720,7 +734,7 @@ export class Reporter {
         if (stopped) break;
         const previous = mine(f)?.issue;
         const evidence = await storyEvidence(f, target, names!, this.d.clean);
-        const story = buildStory(f, { ...evidence, previous, builtinSteps: this.d.builtinSteps(), buildable: parts, names: nowNames });
+        const story = buildStory(f, { ...evidence, previous, builtinSteps: this.d.builtinSteps(), buildable: parts, names: nowNames, attempts });
         // The whole text is checked last. Nothing is awaited between the checks of the switch and the mutes below and the call.
         const text = await checkStoryText(story, f.fingerprint, nowNames, this.d.clean);
         if (text === "unavailable") {
@@ -756,7 +770,7 @@ export class Reporter {
         recordRepair(bugStoryMade({ detector: f.detector, repo: target, issue: issue.number }));
         f.tries = triesOf(f) + 1;
         delete f.needsYou;
-        f.report = newStory(f, target, issue, stamp);
+        f.report = newStory(f, target, issue, stamp, attemptOf(parts?.title ?? story.title, parts?.cause));
         delete f.due;
         delete f.skipped;
         delete f.investigation;

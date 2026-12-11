@@ -158,7 +158,7 @@ describe("user guide: self-repair", () => {
     const headingsOf = (file: string) => [...readFileSync(file, "utf8").matchAll(/"## ([A-Z][^"]+)"/g)].map((m) => m[1]!);
     // The fixed template, and the shape of a story from an investigation.
     expect(headingsOf("src/monitor/story.ts")).toHaveLength(9);
-    expect(headingsOf("src/monitor/story-shape.ts")).toHaveLength(9);
+    expect(headingsOf("src/monitor/story-shape.ts")).toHaveLength(10); // the nine of a story, and Tried before (#1360)
     const headings = [...headingsOf("src/monitor/story.ts"), ...headingsOf("src/monitor/story-shape.ts")];
     const flat = chapter.replace(/\s+/g, " "); // a heading may wrap onto the next line
     for (const h of headings) expect(flat, h).toContain(h);

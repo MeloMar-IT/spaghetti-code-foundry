@@ -3,7 +3,7 @@ import { BLOCKED, makeRedactor } from "../src/credentials/redact.js";
 import { namedWordIn, type Names } from "../src/monitor/clean.js";
 import type { Finding } from "../src/monitor/findings.js";
 import { buildStory, hashIn, markerFor, markerHash } from "../src/monitor/story.js";
-import { buildableParts, checkStoryText, handedToPerson, NOT_BUILDABLE_TODO, UNSAFE_TEXT_TODO, verifyCommand, type BuildableParts } from "../src/monitor/story-shape.js";
+import { buildableParts, checkStoryText, handedToPerson, NOT_BUILDABLE_TODO, UNSAFE_TEXT_TODO, NOT_DIFFERENT_TODO, verifyCommand, type BuildableParts } from "../src/monitor/story-shape.js";
 
 const steps = { "issue-gitflow": ["claim_areas", "build"], daily: ["go"] };
 const FP = "restart-loop|issue-gitflow|claim_areas|x";
@@ -211,5 +211,39 @@ describe("handedToPerson", () => {
     const f = finding();
     expect(handedToPerson(f, "2026-10-01T12:00:00.000Z", "acme/app", "not_buildable")).toMatchObject({ verdict: "person", why: "not_buildable", for: "acme/app", todo: NOT_BUILDABLE_TODO });
     expect(handedToPerson(f, "2026-10-01T12:00:00.000Z", "acme/app", "unsafe_text")).toMatchObject({ why: "unsafe_text", todo: UNSAFE_TEXT_TODO });
+  });
+});
+
+describe("a story that follows an earlier one (#1360)", () => {
+  const answer = { title: PARTS.title, cause: PARTS.cause, criteria: PARTS.criteria, verify: PARTS.verify };
+
+  it("needs tried and different, and only a follow-up asks for them", () => {
+    expect(buildableParts(answer)).toBeDefined();
+    expect(buildableParts(answer)).not.toHaveProperty("tried");
+    expect(buildableParts(answer, true)).toBeUndefined();
+    expect(buildableParts({ ...answer, tried: "It waited." }, true)).toBeUndefined();
+    expect(buildableParts({ ...answer, different: "   ", tried: "It waited." }, true)).toBeUndefined();
+    expect(buildableParts({ ...answer, tried: " It waited. ", different: "It clears the timer." }, true)).toMatchObject({ tried: "It waited.", different: "It clears the timer." });
+  });
+
+  it("hands a follow-up to a person with its own to-do", () => {
+    expect(handedToPerson(finding(), "2026-10-01T12:00:00.000Z", "acme/app", "not_buildable", true).todo).toBe(NOT_DIFFERENT_TODO);
+    expect(handedToPerson(finding(), "2026-10-01T12:00:00.000Z", "acme/app", "unsafe_text", true).todo).toBe(UNSAFE_TEXT_TODO);
+  });
+
+  it("the story has the Tried before part, and the markup of the agent's texts is made plain", () => {
+    const parts = { ...PARTS, tried: "It waited <!-- x --> for @someone.", different: "It clears the timer." };
+    const attempts = [{ issue: 7, title: "The first story", changed: ["src/a.ts"], closedAt: "2026-09-30T00:00:00.000Z", cameBack: "2026-10-01T00:00:00.000Z" }];
+    const { body } = buildStory(finding(), { lines: [], builtinSteps: steps, buildable: parts, names: NAMES, attempts });
+    expect(body).toContain('## Tried before\n\n- Story #7 ("The first story") was closed on 2026-09-30; its fix changed `src/a.ts`; the problem came back on 2026-10-01.');
+    expect(body).toContain("**Inferred:** It waited &lt;!-- x --> for");
+    expect(body).not.toContain("@someone");
+    expect(body).toContain("**This story's line:** It clears the timer.");
+    expect(body.match(/<!--/g)).toHaveLength(1);
+  });
+
+  it("a story without earlier ones has no Tried before", () => {
+    expect(buildStory(finding(), { lines: [], builtinSteps: steps, buildable: PARTS, names: NAMES }).body).not.toContain("Tried before");
+    expect(buildStory(finding(), { lines: [], builtinSteps: steps, attempts: [] }).body).not.toContain("Tried before");
   });
 });

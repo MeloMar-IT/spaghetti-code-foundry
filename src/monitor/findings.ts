@@ -57,6 +57,23 @@ export interface FindingInput {
   repo?: string;
 }
 
+/** What a bug story tried (#1360): its published title and, for a buildable story, its cleaned cause. */
+export interface StoryAttempt { title?: string; cause?: string }
+
+/** A bug story a newer one replaced (#1360 keeps what it tried, for the next investigation and for a person). */
+export interface EarlierStory {
+  repo: string;
+  issue: number;
+  url?: string;
+  closedAt?: string;
+  attempt?: StoryAttempt;
+  /** Bare paths of the files its fix commit changed (at most 10). */
+  changed?: string[];
+  seenAfter?: string;
+  clockAt?: string;
+  clockWhy?: "update" | "restart" | "waited";
+}
+
 /** The bug story written for a finding (see report.ts). Times are ISO text. */
 export interface StoryRef {
   /** owner/repo the story lives in. */
@@ -94,6 +111,10 @@ export interface StoryRef {
   shares?: string;
   /** A finding that shares this story came back: no "not seen since the fix" comment for it. */
   noNote?: boolean;
+  /** What this story tried (#1360). */
+  attempt?: StoryAttempt;
+  /** The files the fix commit changed, as bare paths (at most 10). Missing: not read yet or not known. */
+  changed?: string[];
 }
 
 /** The local day of a time, as YYYY-MM-DD. */
@@ -131,6 +152,9 @@ export interface FindingInvestigation {
   verify?: string;
   unknowns?: string[];
   todo?: string;
+  /** For a bug that came back after a fix (#1360): what the earlier fix tried and why it did not work, and how this one differs. */
+  tried?: string;
+  different?: string;
 }
 
 export interface Finding extends FindingInput {
@@ -159,7 +183,7 @@ export interface Finding extends FindingInput {
   /** First seen during the quiet time after a restart: it does not count for the circuit breaker. */
   quietStart?: boolean;
   /** Bug stories this finding had before, which a newer story replaced (newest last, at most 10). */
-  earlier?: { repo: string; issue: number; url?: string; closedAt?: string }[];
+  earlier?: EarlierStory[];
   /** Bug stories made for this finding since the count started. Missing: 1 with a story, else 0. */
   tries?: number;
   /** Since when the finding needs a person: two stories did not fix it, so no third is made. */
@@ -328,9 +352,39 @@ const validReport = (r: unknown): r is StoryRef => {
 };
 /** A story reference without malformed fields of a shared story: the reference itself stays. */
 function tidyReport(r: StoryRef): StoryRef {
-  const { cause, shares, noNote, ...rest } = r;
+  const { cause, shares, noNote, attempt, changed, ...rest } = r;
   const text = (x: unknown): x is string => typeof x === "string" && x.length > 0 && x.length <= 1000;
-  return { ...rest, ...(text(cause) ? { cause } : {}), ...(text(shares) ? { shares } : {}), ...(noNote === true ? { noNote } : {}) };
+  const tried = tidyAttempt(attempt);
+  const files = tidyChanged(changed);
+  return { ...rest, ...(text(cause) ? { cause } : {}), ...(text(shares) ? { shares } : {}), ...(noNote === true ? { noNote } : {}), ...(tried ? { attempt: tried } : {}), ...(files ? { changed: files } : {}) };
+}
+const shortText = (t: unknown): t is string => typeof t === "string" && t.length > 0 && t.length <= 300;
+/** What a story tried, with only well-formed texts; undefined when none is left. */
+function tidyAttempt(v: unknown): StoryAttempt | undefined {
+  const x = v as { title?: unknown; cause?: unknown } | null | undefined;
+  if (!x || typeof x !== "object") return undefined;
+  const out: StoryAttempt = { ...(shortText(x.title) ? { title: x.title } : {}), ...(shortText(x.cause) ? { cause: x.cause } : {}) };
+  return out.title || out.cause ? out : undefined;
+}
+/** The changed files of a fix: at most 10 paths of at most 200 characters. An empty list is a known empty change. */
+function tidyChanged(v: unknown): string[] | undefined {
+  return Array.isArray(v) && v.length <= 10 && v.every((p) => typeof p === "string" && p.length > 0 && p.length <= 200) ? [...v] : undefined;
+}
+/** An entry of `earlier` with only well-formed fields. */
+function tidyEarlier(e: EarlierStory): EarlierStory {
+  const attempt = tidyAttempt(e.attempt);
+  const changed = tidyChanged(e.changed);
+  return {
+    repo: e.repo,
+    issue: e.issue,
+    ...(typeof e.url === "string" ? { url: e.url } : {}),
+    ...(isTime(e.closedAt) ? { closedAt: e.closedAt } : {}),
+    ...(attempt ? { attempt } : {}),
+    ...(changed ? { changed } : {}),
+    ...(isTime(e.seenAfter) ? { seenAfter: e.seenAfter } : {}),
+    ...(isTime(e.clockAt) ? { clockAt: e.clockAt } : {}),
+    ...(e.clockWhy === "update" || e.clockWhy === "restart" || e.clockWhy === "waited" ? { clockWhy: e.clockWhy } : {}),
+  };
 }
 const VERDICTS = new Set(["bug", "one-off", "person", "template"]);
 const WHYS = new Set(["limit", "failed", "unclear", "not_buildable", "unsafe_text"]);
@@ -364,6 +418,8 @@ function tidyInvestigation(v: unknown): FindingInvestigation | undefined {
     ...(texts(x.where) ? { where: x.where } : {}),
     ...(texts(x.reproduce) ? { reproduce: x.reproduce } : {}),
     ...(text(x.todo) ? { todo: x.todo } : {}),
+    ...(text(x.tried) ? { tried: x.tried } : {}),
+    ...(text(x.different) ? { different: x.different } : {}),
   };
 }
 
@@ -385,7 +441,7 @@ function tidy(f: Finding): Finding {
     ...(isTime(missedAt) ? { missedAt } : {}),
     ...(fixFailed && typeof fixFailed === "object" && Number.isInteger(fixFailed.count) && fixFailed.count > 0 && isTime(fixFailed.at) ? { fixFailed: { count: fixFailed.count, at: fixFailed.at } } : {}),
     ...(quietStart === true ? { quietStart } : {}),
-    ...(Array.isArray(earlier) && earlier.length <= MAX_EARLIER && earlier.every((e) => !!e && typeof e === "object" && typeof e.repo === "string" && Number.isInteger(e.issue)) ? { earlier: earlier.map((e) => ({ repo: e.repo, issue: e.issue, ...(typeof e.url === "string" ? { url: e.url } : {}), ...(isTime(e.closedAt) ? { closedAt: e.closedAt } : {}) })) } : {}),
+    ...(Array.isArray(earlier) && earlier.length <= MAX_EARLIER && earlier.every((e) => !!e && typeof e === "object" && typeof e.repo === "string" && Number.isInteger(e.issue)) ? { earlier: earlier.map(tidyEarlier) } : {}),
     ...(Number.isInteger(tries) && tries! >= 0 ? { tries } : {}),
     ...(isTime(needsYou) && !orphanPerson ? { needsYou } : {}),
     ...(autoDemote && typeof autoDemote === "object" && isTime(autoDemote.at) && Array.isArray(autoDemote.left) && autoDemote.left.length <= 100 && autoDemote.left.every((k) => typeof k === "string" && k.length <= 300) ? { autoDemote: { at: autoDemote.at, left: [...autoDemote.left] } } : {}),
