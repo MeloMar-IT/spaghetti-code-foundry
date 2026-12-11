@@ -235,6 +235,12 @@ describe("next-step records, one per kind", () => {
     expect(again.why.startsWith("The monitor gave up after two bug stories")).toBe(true);
   });
 
+  it("passes the line on what each bug story tried through (#1360)", () => {
+    const stories = [{ issue: 101, url: "https://github.com/acme/app/issues/101", tried: '"Spread the calls" — changed 1 file (src/a.ts)' }, { issue: 102 }];
+    const n = nextStep("monitor_needs_you", base, { reason: "x", stories, monitor: { finding: "0123456789abcdef", act: "try_again" } });
+    expect(n.stories).toEqual(stories);
+  });
+
   it("words a finding only a person can fix, with the to-do as the action", () => {
     const n = nextStep("monitor_needs_you", base, { reason: "A sign-in ended.", todo: "Sign in again.", monitor: { finding: "0123456789abcdef", act: "person" } });
     expect(n).toMatchObject({ who: "You", status: "waiting for you — only a person can fix it", action: "Sign in again." });

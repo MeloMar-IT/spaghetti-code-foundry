@@ -9,6 +9,7 @@ import { factoryHome } from "../home.js";
 import { monitorAlarm } from "../monitor/builtin.js";
 import { evidenceLines, readFindings } from "../monitor/findings.js";
 import { asksPerson, waitsForPerson } from "../monitor/fix.js";
+import { attemptLine } from "../monitor/attempts.js";
 import { heldGaps } from "../monitor/gap-stories.js";
 import { gapHash, gapTitle } from "../monitor/gaps.js";
 import { incidentsFile, readIncidents } from "../monitor/incidents.js";
@@ -157,7 +158,12 @@ function monitorFindings(target: string | undefined, watcher: string, now: Date)
     const data: NextData = { reason: f.summary, evidence: evidenceLines(f.evidence), ...(change ? { change } : {}) };
     let since: string;
     if (needs) {
-      const link = (s: { repo: string; issue: number; url?: string }) => ({ issue: s.issue, url: s.url ?? `https://github.com/${s.repo}/issues/${s.issue}` });
+      const link = (s: { repo: string; issue: number; url?: string; attempt?: { title?: string }; changed?: string[]; seenAfter?: string }) => ({
+        issue: s.issue,
+        url: s.url ?? `https://github.com/${s.repo}/issues/${s.issue}`,
+        // One line on what the story tried (#1360).
+        tried: attemptLine({ issue: s.issue, ...(s.attempt?.title ? { title: s.attempt.title } : {}), ...(s.changed ? { changed: s.changed } : {}), ...(s.seenAfter ? { cameBack: s.seenAfter } : {}) }),
+      });
       // The two newest distinct stories, oldest first (the current story and the earlier ones may overlap).
       const seen = new Set<string>();
       data.stories = [...(f.earlier ?? []), ...(f.report ? [f.report] : [])]

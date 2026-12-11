@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { markRefusedLines } from "../stories/refused-lines.js";
 import { isMemorySample, type Finding } from "./findings.js";
 import { namedWordIn, type Names } from "./clean.js";
-import { buildableSections, type BuildableParts } from "./story-shape.js";
+import { buildableSections, triedBeforeSection, type BuildableParts } from "./story-shape.js";
+import { triedBeforeLines, type Attempt } from "./attempts.js";
 import type { DeadReason } from "./chains.js";
 import type { ShareDay } from "./test-times.js";
 
@@ -80,6 +81,8 @@ export interface StoryOptions {
   buildable?: BuildableParts;
   /** The names of this install: a value of the evidence that holds one is left out. */
   names?: Names;
+  /** The earlier stories of this problem that were closed (see attempts.ts): the story has a "Tried before" part. */
+  attempts?: Attempt[];
 }
 
 interface Template {
@@ -420,9 +423,10 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
 
   const watches = flowName ? [`The detector watches flow ${flowName}${stepText ? `, ${stepText}` : ""}.`] : [];
   const lookAt = t.where.map((w) => `Look at ${w}.`);
+  const tried = triedBeforeLines(o.attempts ?? [], o.names);
   if (o.buildable) {
     const observed = [...(o.previous !== undefined ? [`An earlier story, #${o.previous}, was closed, and the problem occurs again.`] : []), t.happened, ...(since ? [since] : [])];
-    const text = buildableSections(o.buildable, { observed, evidence: evidenceText, scope: [...watches, ...lookAt], steps: t.reproduce });
+    const text = buildableSections(o.buildable, { observed, evidence: evidenceText, scope: [...watches, ...lookAt], steps: t.reproduce, ...(tried.length ? { tried } : {}) });
     return { title: plain(o.buildable.title), body: markRefusedLines([text, markerFor(f.fingerprint)].join("\n\n")).text };
   }
   const where = watches.concat(lookAt);
@@ -430,6 +434,7 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
   let body = [
     "## What happened",
     o.previous !== undefined ? `**Came back after the fix.** An earlier story, #${o.previous}, was closed, and the problem occurs again.\n\n${t.happened}` : t.happened,
+    ...triedBeforeSection(tried.length ? [...tried, "The fix of the earlier story did not work. Find out why before changing the code again, and take a different line."] : []),
     "## Since when and how often",
     since || "Not recorded.",
     "## Effect on work",

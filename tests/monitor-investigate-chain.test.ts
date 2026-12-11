@@ -1,6 +1,6 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { hashIn, markerHash } from "../src/monitor/story.js";
-import { NOT_BUILDABLE_TODO } from "../src/monitor/story-shape.js";
+import { hashIn, markerFor, markerHash } from "../src/monitor/story.js";
+import { NOT_BUILDABLE_TODO, NOT_DIFFERENT_TODO } from "../src/monitor/story-shape.js";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema, type Config } from "../src/config.js";
@@ -200,6 +200,61 @@ describe("the monitor investigates before it files", () => {
     await check(cfg, () => LIMIT);
     expect(gh.createdBodies()).toEqual([]);
     expect(stored()).toMatchObject({ investigation: { verdict: "person", why: "not_buildable" } });
+  });
+
+  describe("a problem that comes back after its fix (#1360)", () => {
+    const hours = (h: number) => new Date(Date.now() + h * 3_600_000).toISOString();
+    const FP = "github-limit|core";
+    /** Story `issue` is closed on GitHub, its fix ran (the clock started) and the problem came back. */
+    const cameBackAfter = (f: Finding, issue: number, extra: Partial<Finding> = {}): Finding => ({
+      ...f, ...extra, lastSeen: hours(-1), count: 5, streak: 5, gone: false,
+      report: { ...f.report!, repo: "acme/app", issue, url: `https://github.com/acme/app/issues/${issue}`, closedAt: hours(-20), clockAt: hours(-10), clockWhy: "update", seenAfter: hours(-2), lookedAt: hours(-30), ...(extra.report ?? {}) },
+    });
+    const closeOnGitHub = (f: Finding, title: string) => {
+      gh.setBugIssues([{ number: f.report!.issue, state: "closed", state_reason: "completed", title, body: `Story.\n\n${markerFor(FP)}`, labels: [{ name: "bug" }], html_url: f.report!.url, created_at: f.report!.at, closed_at: f.report!.closedAt! }]);
+    };
+    const first = (): Finding => ({
+      detector: "github-limit", fingerprint: FP, severity: "critical", summary: "GitHub's request limit (core) was hit.", about: "foundry",
+      evidence: { counts: { hits: 1 }, lines: [LIMIT], steps: [] }, firstSeen: hours(-100), lastSeen: hours(-1), count: 5, streak: 5, gone: false, tries: 1,
+      report: { repo: "acme/app", issue: 41, url: "https://github.com/acme/app/issues/41", at: hours(-50), seen: 3, attempt: { title: "Spread the calls to GitHub out" }, changed: ["src/github.ts"] },
+    });
+
+    it("the second story says what the first tried; after it fails too, a person gets both, each with what it tried", async () => {
+      const capture = join(gh.tmp, "calls.jsonl");
+      process.env.FAKE_INVESTIGATE_CAPTURE = capture;
+      const cfg = config();
+      try {
+        // The first fix did not work: the investigator gets earlier.md and names a different line.
+        const one = cameBackAfter(first(), 41);
+        saveFindings([one], findingsFile());
+        closeOnGitHub(one, "Spread the calls to GitHub out");
+        process.env.FAKE_INVESTIGATE = bug({ title: "The limit is read once and then never again", tried: "It spread the calls but kept the old limit.", different: "This one reads the limit again before each call." });
+        await check(cfg, () => LIMIT);
+        const earlier = (JSON.parse(readFileSync(capture, "utf8").split("\n")[0]!) as { files: Record<string, string> }).files["earlier.md"]!;
+        expect(earlier).toContain("Story #41");
+        expect(earlier).toContain("src/github.ts");
+        expect(gh.createdBodies()).toHaveLength(1);
+        const body = gh.createdBodies()[0]!.body;
+        for (const part of ["## Tried before", "Story #41", "Spread the calls to GitHub out", "`src/github.ts`", "It spread the calls but kept the old limit.", "This one reads the limit again before each call."]) expect(body).toContain(part);
+        expect(stored()).toMatchObject({ tries: 2, report: { attempt: { title: "The limit is read once and then never again" } }, earlier: [{ issue: 41, attempt: { title: "Spread the calls to GitHub out" }, changed: ["src/github.ts"] }] });
+
+        // The second fix did not work either: no third story, no new call, and Your turn lists both.
+        const two = cameBackAfter(stored(), stored().report!.issue);
+        saveFindings([two], findingsFile());
+        closeOnGitHub(two, "The limit is read once and then never again");
+        await check(cfg, () => LIMIT);
+        expect(gh.createdBodies()).toHaveLength(1);
+        expect(readFileSync(capture, "utf8").split("\n").filter(Boolean)).toHaveLength(1);
+        expect(stored().needsYou).toBeDefined();
+        const [item] = items(cfg);
+        expect(item!.next.stories).toHaveLength(2);
+        expect(item!.next.stories![0]).toMatchObject({ issue: 41, tried: expect.stringContaining("Spread the calls to GitHub out") });
+        expect(item!.next.stories![1]).toMatchObject({ tried: expect.stringContaining("The limit is read once and then never again") });
+      } finally {
+        delete process.env.FAKE_INVESTIGATE_CAPTURE;
+      }
+    });
+
   });
 
   it("an injected title gives one marker, the finding's own", async () => {

@@ -308,6 +308,15 @@ describe("renderYourTurn", () => {
       item({ key: "monitor|x", dismissable: false }, nextStep("monitor_needs_you", { title: "Monitor" }, { reason: "It breaks.", change: "Close the issue.", monitor: { finding: "0123456789abcdef", act, ...(noTarget ? { noTarget } : {}) } }));
     const button = (main: FakeElement, name: string) => main.all("button").find((b) => b.textContent === name);
 
+    it("shows the line on what each bug story tried, below the links (#1360)", async () => {
+      const stories = [{ issue: 1, url: "https://github.com/acme/app/issues/1", tried: '"Spread the calls" — changed 1 file (src/a.ts)' }, { issue: 2 }];
+      const tried = item({ key: "monitor|y", dismissable: false }, nextStep("monitor_needs_you", { title: "Monitor" }, { reason: "It breaks.", stories, monitor: { finding: "0123456789abcdef", act: "try_again" } }));
+      const { main, cleanup } = await open(data([tried]));
+      expect(main.textContent).toContain('#1: "Spread the calls" — changed 1 file (src/a.ts)');
+      expect(main.textContent).not.toContain("#2:");
+      cleanup();
+    });
+
     it.each([["approve", "Approve", "/api/monitor/story"], ["try_again", "Try again", "/api/monitor/retry"]] as const)("%s calls its route and reads the page again", async (act, name, url) => {
       const { main, cleanup } = await open(data([monitorItem(act)]));
       expect(main.textContent).toContain("The change: Close the issue.");

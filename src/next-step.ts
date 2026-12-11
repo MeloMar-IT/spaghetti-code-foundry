@@ -69,7 +69,7 @@ export interface NextStep {
   failure?: FailureSummary;
   /** `monitor_needs_you`: the finding's evidence as plain lines, and its bug stories. `home_changed`: the changes. Never in `text`. */
   evidence?: string[];
-  stories?: { issue: number; url?: string }[];
+  stories?: { issue: number; url?: string; tried?: string }[];
   /** `monitor_needs_you`: the exact change a bug story would make, and the one action the item offers. Never in `text`. */
   change?: string;
   monitor?: MonitorAct;
@@ -255,7 +255,7 @@ export interface NextData {
   fix?: string;
   /** `monitor_needs_you`: the evidence lines and the bug stories of the finding. `home_changed`: the changes. */
   evidence?: string[];
-  stories?: { issue: number; url?: string }[];
+  stories?: { issue: number; url?: string; tried?: string }[];
   change?: string;
   monitor?: MonitorAct;
   /** `monitor_needs_you` with act `person`: what the investigation says the person should do (cleaned). */

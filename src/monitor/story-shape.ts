@@ -23,6 +23,9 @@ export interface BuildableParts {
   criteria: string[];
   verify: string;
   unknowns: string[];
+  /** For a story that follows an earlier one (#1360): what the earlier fix tried, and how this one differs. */
+  tried?: string;
+  different?: string;
 }
 
 const MAX_COMMAND = 200;
@@ -60,15 +63,22 @@ export const testFileOf = (command: string): string => command.slice(PREFIXES.fi
 const TITLE_MIN = 10;
 const TITLE_MAX = 120;
 
-/** The parts of a buildable story, or undefined: a clear title, a cause, one criterion and an accepted command are needed. */
-export function buildableParts(a: Partial<Pick<FindingInvestigation, "title" | "cause" | "facts" | "where" | "outOfScope" | "reproduce" | "criteria" | "verify" | "unknowns">>): BuildableParts | undefined {
+/**
+ * The parts of a buildable story, or undefined: a clear title, a cause, one criterion and an accepted command are needed.
+ * For a follow-up (the problem came back after a fix) what the earlier fix tried and how this one differs are needed too.
+ */
+export function buildableParts(a: Partial<Pick<FindingInvestigation, "title" | "cause" | "facts" | "where" | "outOfScope" | "reproduce" | "criteria" | "verify" | "unknowns" | "tried" | "different">>, followUp = false): BuildableParts | undefined {
   const title = (a.title ?? "").replace(/\s+/g, " ").trim();
   if (title.length < TITLE_MIN || title.length > TITLE_MAX || title.split(" ").length < 3) return undefined;
   const cause = a.cause?.trim();
   const criteria = (a.criteria ?? []).map((c) => c.trim()).filter(Boolean);
   const verify = verifyCommand(a.verify);
   if (!cause || !criteria.length || !verify) return undefined;
+  const tried = a.tried?.trim();
+  const different = a.different?.trim();
+  if (followUp && (!tried || !different)) return undefined;
   return {
+    ...(followUp && tried && different ? { tried, different } : {}),
     title,
     cause,
     facts: a.facts ?? [],
@@ -93,6 +103,21 @@ export interface ShapeContext {
   scope: string[];
   /** Steps of the template, used when the agent gave none. */
   steps: string[];
+  /** The monitor's facts about the earlier stories (one plain line each); set for a story that follows one (#1360). */
+  tried?: string[];
+}
+
+/** The "Tried before" part: the monitor's facts, then the agent's account of it when there is one. */
+export function triedBeforeSection(lines: string[], agent?: { tried?: string; different?: string }): string[] {
+  if (!lines.length) return [];
+  return [
+    "## Tried before",
+    bullets([
+      ...lines,
+      ...(agent?.tried ? [`**Inferred:** ${plain(agent.tried)}`] : []),
+      ...(agent?.different ? [`**This story's line:** ${plain(agent.different)}`] : []),
+    ]),
+  ];
 }
 
 /** The text blocks of a buildable story in order, without the hidden marker. */
@@ -108,6 +133,7 @@ export function buildableSections(p: BuildableParts, c: ShapeContext): string {
   return [
     "## Context",
     bullets(facts),
+    ...triedBeforeSection(c.tried ?? [], p),
     "## Evidence",
     c.evidence,
     "## Scope",
@@ -175,9 +201,11 @@ export async function checkStoryText(story: { title: string; body: string }, fin
 }
 
 export const NOT_BUILDABLE_TODO = "The investigation found a bug but gave no story that can be built (a clear title, a cause, acceptance criteria and a test command). Read the finding and write the story, or press Make a bug story for the standard one.";
-export const UNSAFE_TEXT_TODO = "The text of the bug story did not pass the last check before GitHub. Read the finding, or press Make a bug story to try the standard one.";
+export const NOT_DIFFERENT_TODO = "The problem came back after a fix, and the investigation named no different line: it did not say what the earlier fix tried and why it did not work, or how a new fix would differ. Read the earlier story and the finding, then write the story, or press Make a bug story for the standard one.";
+export const UNSAFE_TEXT_TODO ="The text of the bug story did not pass the last check before GitHub. Read the finding, or press Make a bug story to try the standard one.";
 
 /** The verdict that hands a finding to a person because no story could be filed. */
-export function handedToPerson(f: Finding, at: string, target: string, why: "not_buildable" | "unsafe_text"): FindingInvestigation {
-  return { at, for: target, episode: episodeOf(f), verdict: "person", why, todo: why === "not_buildable" ? NOT_BUILDABLE_TODO : UNSAFE_TEXT_TODO };
+export function handedToPerson(f: Finding, at: string, target: string, why: "not_buildable" | "unsafe_text", followUp = false): FindingInvestigation {
+  const todo = why === "unsafe_text" ? UNSAFE_TEXT_TODO : followUp ? NOT_DIFFERENT_TODO : NOT_BUILDABLE_TODO;
+  return { at, for: target, episode: episodeOf(f), verdict: "person", why, todo };
 }
