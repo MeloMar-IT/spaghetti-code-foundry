@@ -21,6 +21,7 @@ import { renderRunDetail, renderRunsList } from "./runs.js";
 import { allAttention, renderAllRepos } from "./admin-repos.js";
 import { adminSections, adminSource } from "./repo-admin-sections.js";
 import { renderCredentials } from "./admin-credentials.js";
+import { renderAiAccounts } from "./admin-ai-accounts.js";
 import { renderOperations } from "./operations.js";
 import { renderEpic } from "./epic-page.js";
 import { renderEpics } from "./epics.js";
@@ -203,6 +204,11 @@ async function route() {
     }
     else if (section === "credentials") {
       const off = await renderCredentials(main);
+      if (mine === routeGen) S.cleanup = off;
+      else off(); // the person went on to another page meanwhile
+    }
+    else if (section === "ai-accounts") {
+      const off = await renderAiAccounts(main, { readOnly });
       if (mine === routeGen) S.cleanup = off;
       else off(); // the person went on to another page meanwhile
     }

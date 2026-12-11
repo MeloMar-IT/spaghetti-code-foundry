@@ -110,7 +110,7 @@ export async function launchApp(real: Record<string, any>, hash: string, over: R
     "./runs-filter.js": await import("../../ui/runs-filter.js" as string),
     "./work.js": never,
   };
-  for (const n of ["./admin.js", "./watchers.js", "./maintenance.js", "./dashboard.js", "./problems.js", "./runs.js", "./admin-repos.js", "./admin-credentials.js", "./operations.js",
+  for (const n of ["./admin.js", "./watchers.js", "./maintenance.js", "./dashboard.js", "./problems.js", "./runs.js", "./admin-repos.js", "./admin-credentials.js", "./admin-ai-accounts.js", "./operations.js",
     "./epic-page.js", "./epics.js", "./refinement.js", "./repos.js", "./repo-view.js", "./repo-admin-sections.js", "./users.js", "./service-accounts.js", "./user-detail.js", "./user/start.js", "./setup-check.js", "./onboarding-agents.js", "./audit.js", "./autonomy.js", "./board.js", "./simple.js", "./simple-change.js"]) deps[n] = never;
   // The flow page is its own module: load it with the same stubs and hand the app the page it makes.
   deps["./viewport.js"] = await import("../../ui/viewport.js" as string);

@@ -1,6 +1,7 @@
 import { api } from "./api.js";
 import { errorText } from "./auth.js";
-import { h, mount, toast } from "./dom.js";
+import { h, mount, showUnexpected, toast } from "./dom.js";
+import { aiAccountCard, aiAccountDialog } from "./user-ai-account.js";
 import { card } from "./kit/display.js";
 import { pageHeader, statusSummary } from "./kit/product.js";
 import { loadingState, staleNote } from "./states.js";
@@ -25,6 +26,9 @@ export function groupsFor(u, now = Date.now()) {
 // Each render gets a number; an answer for an older render, or that arrives after the person left the page, is dropped.
 let generation = 0;
 let reloads = 0; // the newest reload wins
+
+// The people, the limits and the AI accounts (null when that list cannot be loaded: the card says so).
+const loadAll = async () => [...(await loadUsers()), await api.aiAccounts().catch(() => null)];
 
 /** True when the id is a service account (the list of people does not hold them). Any failure counts as no. */
 async function isServiceAccount(id) {
@@ -56,7 +60,7 @@ export async function renderUserDetail(main, id, { me = "", page = browserPage, 
   const mine = ++generation;
   const live = () => mine === generation && onAccount(id);
   if (!data && live()) mount(main, loadingState("Loading the account…", { rows: 4, shape: "detail" }));
-  const [users, limits] = data ?? await loadUsers();
+  const [users, limits, ai = null] = data ?? await loadAll();
   if (!live()) return () => {};
   const u = users.find((x) => x.id === id);
   const stop = () => {
@@ -80,7 +84,7 @@ export async function renderUserDetail(main, id, { me = "", page = browserPage, 
     const my = ++reloads;
     let fresh;
     try {
-      fresh = await loadUsers();
+      fresh = await loadAll();
     } catch {
       if (my === reloads && live()) mount(note, noticeLine(next), staleNote(at, { failed: true, onRetry: () => reload(next) }));
       return;
@@ -123,6 +127,18 @@ export async function renderUserDetail(main, id, { me = "", page = browserPage, 
     }
   };
 
+  // The dialog says what it saw last; a failed save reads the list again, because a change may have been saved.
+  const changeAi = async () => {
+    try {
+      const answer = await aiAccountDialog(u, ai, { reloadAccounts: () => api.aiAccounts() });
+      if (!live()) return;
+      if (answer) toast("Saved");
+      return await reload();
+    } catch (e) {
+      showUnexpected(e);
+    }
+  };
+
   const button = (k) => h("button", { class: k === "delete" ? "danger" : null, disabled: k === "limits" && limits === null, onClick: () => (k === "view" ? view() : act(k)) }, LABELS[k]);
   const items = [
     { label: "E-mail", value: u.email || "—" },
@@ -140,6 +156,7 @@ export async function renderUserDetail(main, id, { me = "", page = browserPage, 
     pageHeader({ title: u.name, back: { label: "Users", href: "#/users" }, meta: [userStatusPill(u),u.id === me ? h("span", { class: "muted" }, " (you)") : null] }),
     note,
     card({ title: "Account" }, statusSummary({ label: "Account", items })),
+    aiAccountCard(u, ai, { readOnly, onChange: changeAi }),
     groups.map((g) => card({ title: g.label, tone: g.id === "danger" ? "fail" : "neutral" }, h("div", { class: "row" }, g.kinds.map(button)))));
   return stop;
 }
