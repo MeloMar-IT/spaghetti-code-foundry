@@ -286,6 +286,27 @@ if (prompt.startsWith("Setup agent: propose a watcher")) {
   await new Promise((resolve) => process.stdout.write("", resolve));
   process.exit(fail ? 1 : 0);
 }
+// The setup agent's watcher review ("Setup agent: review a watcher"): FAKE_SETUP_REVIEW is the answer (default: no findings);
+// FAKE_SETUP_REVIEW_FAIL=error gives an error result. FAKE_SETUP_REVIEW_CAPTURE (a file path) gets one JSON line per call: args, tokens, prompt.
+if (prompt.startsWith("Setup agent: review a watcher")) {
+  const capture = process.env.FAKE_SETUP_REVIEW_CAPTURE;
+  if (capture) {
+    const tokens = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"].filter((n) => process.env[n] !== undefined);
+    appendFileSync(capture, `${JSON.stringify({ args, tokens, prompt })}\n`);
+  }
+  const fail = process.env.FAKE_SETUP_REVIEW_FAIL;
+  emit({
+    type: "result",
+    subtype: "success",
+    is_error: Boolean(fail),
+    result: fail ? "API Error: 500 internal error" : process.env.FAKE_SETUP_REVIEW ?? '{"findings":[]}',
+    session_id: "s",
+    total_cost_usd: 0.02,
+    num_turns: 1,
+  });
+  await new Promise((resolve) => process.stdout.write("", resolve));
+  process.exit(fail ? 1 : 0);
+}
 // Canned answers for the built-in blocks, so whole flows can run offline.
 let canned;
 let noResult = false;

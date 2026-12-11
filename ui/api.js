@@ -91,6 +91,8 @@ const previewHeader = (shown) => (shown ? { "x-watcher-preview": shown } : undef
 
 /** How long a save of a watcher may take. */
 export const SAVE_TIMEOUT_MS = 15000;
+/** The review of a watcher may include one model call of up to 120 s. */
+export const REVIEW_TIMEOUT_MS = 150000;
 /** The words when a save's answer is late: the save may have been written, so the watcher is looked at again. */
 export const SAVE_LATE_TEXT = "The save did not finish in time. It may have been saved: look at the watcher, then save again.";
 
@@ -232,6 +234,8 @@ export const api = {
   transferRepo: (id, email) => req("POST", `/api/admin/repos/${enc(id)}/transfer`, { email }),
   previewRepoWatcher: (repoId, body) => watcherPreview(`/api/admin/repos/${enc(repoId)}/watchers/preview`, body),
   previewRepoWatcherChange: (repoId, id, body) => watcherPreview(`/api/admin/repos/${enc(repoId)}/watchers/${enc(id)}/preview`, body),
+  // "Check my setup": the wrong or risky values of a stored watcher; saves nothing
+  reviewRepoWatcher: (repoId, id) => req("POST", `/api/admin/repos/${enc(repoId)}/watchers/${enc(id)}/review`, {}, false, false, undefined, AbortSignal.timeout(REVIEW_TIMEOUT_MS)),
   // `shown`: the value of the preview the person confirmed; the server refuses the save when it is stale
   // `reason`: why the change is made, kept with its backup (optional)
   addRepoWatcher: (repoId, body, shown, reason) => watcherSave("POST", withReason(`/api/admin/repos/${enc(repoId)}/watchers`, reason), body, shown),

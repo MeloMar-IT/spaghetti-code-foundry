@@ -23,13 +23,13 @@ type Rule = (vars: Record<string, string>, read: ReadTestCommand | undefined) =>
 const QUICK_RUNNERS = new Set(["vitest", "jest", "pytest", "package script"]);
 
 /** The settings that are on and only work when the test command can be read, each with the way to switch it off. */
-function dependents(vars: Record<string, string>, runner: string | undefined): { setting: string; off: string }[] {
-  const out: { setting: string; off: string }[] = [];
-  if (vars.quick_test_cmd?.trim() === "auto") out.push({ setting: "quick_test_cmd auto", off: "set quick_test_cmd to a command or off" });
+function dependents(vars: Record<string, string>, runner: string | undefined): { setting: string; off: string; name: string; value: string }[] {
+  const out: { setting: string; off: string; name: string; value: string }[] = [];
+  if (vars.quick_test_cmd?.trim() === "auto") out.push({ setting: "quick_test_cmd auto", off: "set quick_test_cmd to a command or off", name: "quick_test_cmd", value: "off" });
   // as tools/test-lanes.mjs reads them: lanes are on unless test_lanes or test_sizes is no, and a missing one counts as yes
   // (the flow's default is yes too). pytest has no lanes.
   const lanes = (vars.test_lanes ?? "yes").trim().toLowerCase() !== "no" && (vars.test_sizes ?? "yes").trim().toLowerCase() !== "no";
-  if (lanes && runner !== "pytest") out.push({ setting: "test_lanes yes", off: "set test_lanes to no" });
+  if (lanes && runner !== "pytest") out.push({ setting: "test_lanes yes", off: "set test_lanes to no", name: "test_lanes", value: "no" });
   return out;
 }
 
@@ -84,4 +84,23 @@ export function settingsRuleProblems(input: Record<string, unknown>, rules: Sett
   const source = typeof input.source === "string" ? input.source : "issues";
   const vars = { ...rules.flowVars?.({ flow, source }), ...stringVars(input.vars) };
   return RULES.flatMap((rule) => rule(vars, rules.read) ?? []);
+}
+
+/**
+ * The watcher's own vars with the settings that need a readable test command switched off. Undefined when the rule finds
+ * nothing to fix, or when the test command reader did not load (then the command cannot be judged).
+ */
+export function unreadableTestCommandFix(input: Record<string, unknown>, rules: SettingsRules): Record<string, string> | undefined {
+  if (!rules.read) return undefined;
+  const flow = typeof input.flow === "string" ? input.flow : "default";
+  const source = typeof input.source === "string" ? input.source : "issues";
+  const own = stringVars(input.vars);
+  const vars = { ...rules.flowVars?.({ flow, source }), ...own };
+  const cmd = vars.test_cmd?.trim();
+  if (!cmd || cmd === "auto") return undefined;
+  const r = rules.read(cmd);
+  if (r.reading !== "unreadable" || !QUICK_RUNNERS.has(r.runner ?? "")) return undefined;
+  const needed = dependents(vars, r.runner);
+  if (!needed.length) return undefined;
+  return { ...own, ...Object.fromEntries(needed.map((d) => [d.name, d.value])) };
 }
