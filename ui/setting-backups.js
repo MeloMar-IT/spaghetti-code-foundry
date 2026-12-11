@@ -1,7 +1,6 @@
 import { api } from "./api.js";
 import { confirmDialog, h, mount, table, timeAgo, toast } from "./dom.js";
 import { errorState, explainError, loadingState } from "./states.js";
-import { f, input } from "./watcher-options.js";
 
 // "Recent changes" of watchers: who changed what and why, with an Undo for each change that can be undone.
 
@@ -10,8 +9,9 @@ export const REASON_MAX = 200;
 
 /** A labelled "Why (optional)" input. `value()` is the text typed, trimmed. */
 export function reasonField() {
-  const el = input("", { maxlength: REASON_MAX });
-  return { node: f("Why (optional)", el), value: () => el.value.trim() };
+  // not the helpers of watcher-options.js: this module is also loaded by the page of a normal user
+  const el = h("input", { value: "", maxlength: REASON_MAX });
+  return { node: h("label", { class: "field" }, h("span", {}, "Why (optional)"), el), value: () => el.value.trim() };
 }
 
 const ACTION_WORDS = { add: "Added", change: "Changed", remove: "Deleted", undo: "Undone" };
