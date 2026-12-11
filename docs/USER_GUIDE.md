@@ -1126,7 +1126,7 @@ Today asks again every 30 seconds; Your turn on the admin page every 5 seconds.
 
 **Your turn** lists only what waits for you, one button each: questions to answer, approvals, failed or stopped work, a release pull request to merge, and a watcher that has an error. In the Admin view it is part of **Today**, below the Today cards; the old address `#/your-turn` opens Today. It never lists work that is running, queued, paused by a limit or waiting for another story, and never evaluation runs.
 
-- **The monitor:** admins also see an item when the circuit breaker stopped bug stories, and one item per finding that needs a person. A finding needs a person in two cases: two bug stories did not fix it (the item offers **Try again**, and shows the sentence, the evidence and links to the two stories), or its detector asks you first (the item shows the sentence, the exact change the bug story would make, and **Approve**, which makes the bug story now). The item is shown with or without `monitor.report_to`; without it, the item says to set `monitor.report_to` on the Watchers page, and neither button works. An item cannot be dismissed; it goes when you press its button or mute the finding on the Watchers page (**Administration → Watchers**; see "Two tries, then a person"). A finding that asks first and is gone, or whose repair later succeeded, removes its item.
+- **The monitor:** admins also see an item when the circuit breaker stopped bug stories, and one item per finding that needs a person. A finding needs a person in two cases: two bug stories did not fix it (the item offers **Try again**, and shows the sentence, the evidence and links to the two stories), or its detector asks you first (the item shows the sentence, the exact change the bug story would make, and **Approve**, which makes the bug story now), or the investigation found that only a person can fix it (the item shows what to do, and **Make a bug story**, which makes the bug story now; see "Investigation first" under [Bug stories from the monitor](#bug-stories-from-the-monitor)). The item is shown with or without `monitor.report_to`; without it, the item says to set `monitor.report_to` on the Watchers page, and neither button works. An item cannot be dismissed; it goes when you press its button or mute the finding on the Watchers page (**Administration → Watchers**; see "Two tries, then a person"). A finding that asks first and is gone, or whose repair later succeeded, removes its item.
 - **The queue:** admins see one item when jobs do not start although a slot is free and no reason is known (see "The queue's watchdog" under "Why is nothing happening?"). **Dismiss** hides it.
 - **Owner (admins):** an item that has a run shows the owner's name, `deleted user` when the account is gone, and nothing otherwise. Users see no owner name.
 - **Order:** the item that holds back the most stories comes first, then the one that waits longest. Items are grouped by repository.
@@ -4354,10 +4354,23 @@ monitor:
   cooldown_minutes: 10                          # quiet time after a server start; 0: none
   fix_wait_days: 7                              # watch a closed story anyway after this many days
   breaker: { new_findings: 5, within_minutes: 60, failed_fixes: 3 }   # the circuit breaker
+  investigate: { enabled: true, per_finding_usd: 0.5, per_day_usd: 3, timeout_seconds: 120 }
 ```
 
 - **When.** Critical and major findings: after 2 checks in a row. Minor: after 3 different days. A
   story that is owed is made later even if the problem has gone away.
+- **Investigation first.** Before a story is filed, an agent that can only read looks at the finding
+  and the end of the server log, and at the Foundry's code. It decides one of three things. **A bug:**
+  the story gets a **Cause** heading (what it found), where to look and how to see it again. **A
+  one-off** (a network or service hiccup, a restart): no story for 24 hours. **Only a person can fix
+  it** (a sign-in, a setting, the machine): no story; the finding appears in **Your turn** with a
+  sentence on what to do and **Make a bug story**, which files the story when you press it. The
+  agent cannot change files, issues or settings. The log and issue text are data, never run and
+  never followed. Its answer is checked and cleaned like the rest of the story. Limits: `per_finding_usd`
+  for one investigation, `per_day_usd` for all of a day (both under `daily_budget_usd`), and
+  `timeout_seconds` for one. When a limit is reached, the call fails or takes too long, the agent
+  gives no usable answer, or `enabled` is off, the story is made from the fixed template, as before.
+  Each investigation's spending is counted in today's spend.
 - **What.** Labels `bug` and the build label of the repository's issue watcher (with several
   watchers: the `issue-gitflow` one). With no watcher the story only gets `bug`, and the card says
   so. The exception is a `slow-test-file` story: it gets only the `enhancement` label, never the
@@ -4459,7 +4472,7 @@ One switch stops the monitor from making bug stories. It needs no GitHub.
 - **The log.** `monitor-log.jsonl` in the data folder has one JSON line per event: `off`, `on`,
   `story-made`, `story-shared` (a finding joined a story with the same cause), `story-skipped`, `breaker-open`, `breaker-closed`, `fix-failed`, `clock-started` (reason `update`, `restart` or `waited`), `fixed`,
   `came-back`, `try-again` (with `by`, the account id), `mute-made` and `mute-ended`, with the reason for a skipped story (`off`, `cooldown`, `unreadable`, `breaker`,
-  `muted`, `two_tries`, `day_limit`, `check_limit`, `request_limit`, `github`). A story skipped because of a
+  `muted`, `two_tries`, `day_limit`, `check_limit`, `request_limit`, `github`, `one_off` (the investigation found a one-off), `for_person` (only a person can fix it)). A story skipped because of a
   mute also has the mute's id and its reason text. A skipped story is written once per finding and reason, not at every
   check (and again each time the circuit breaker opens). The file moves to `monitor-log.1.jsonl` at 512 KiB, so it keeps
   between 512 KiB and 1 MiB of history. Lines from the server also show in the card's recent
@@ -11458,9 +11471,9 @@ lines written before this change have no subject and are not counted.
 ### What a bug story looks like
 
 One GitHub issue with the labels `bug` and the build label of the repository's issue watcher. A
-fixed template writes it, with no AI. It has nine headings: What happened; Since when and how
-often; Effect on work; Evidence; What should happen instead; How to see it again; Where to look in
-the code; Acceptance criteria; About this story.
+fixed template writes it. It has these headings: What happened; Since when and how often; Cause
+(only when an investigation found one); Effect on work; Evidence; What should happen instead; How
+to see it again; Where to look in the code; Acceptance criteria; About this story.
 
 - **Hidden marker.** A comment line `<!-- claude-factory monitor=… -->` tells the monitor that the
   story exists, so it is made only once, also when the findings file is lost.

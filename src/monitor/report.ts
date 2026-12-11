@@ -7,7 +7,8 @@ import { LABEL_WORDS } from "../words.js";
 import { storyKey } from "./breaker.js";
 import { causeOf, fixNoteFor, joinStory, openSiblings, storyMarkerKey, storyMates } from "./cause.js";
 import { cleanLines, cleanTestNames, type CleanDeps, type Names } from "./clean.js";
-import { dayOf, type Finding, type Severity, type StoryRef } from "./findings.js";
+import { dayOf, episodeOf, type Finding, type FindingInvestigation, type Severity, type StoryRef } from "./findings.js";
+import { cleanAnswer, heldOneOff, MAX_INVESTIGATIONS_PER_CHECK, type AnswerTexts } from "./investigate.js";
 import { cameBack as fixCameBack, fixState, forgetFix, MAX_TRIES, mayFollow, triesOf } from "./fix.js";
 import type { LogEntry, Mute, Verdict } from "./guard.js";
 import { muteFor } from "./mutes.js";
@@ -96,6 +97,8 @@ export interface ReporterDeps {
   asks?: (detector: string) => boolean;
   /** The server log: only a cleaned error line goes there. */
   log?: (msg: string) => void;
+  /** Looks at a finding before its story is made (see investigate.ts). Undefined: switched off. Without it, no finding is looked at. */
+  investigate?: (f: Finding, target: string, now: Date) => Promise<FindingInvestigation | undefined>;
   /** For tests. */
   clean?: CleanDeps;
 }
@@ -260,7 +263,9 @@ export class Reporter {
     if (stop) return stop;
     // A finding that asks first gets its next story here too (an approval), once the one it has did not fix it.
     const previous = f.report && same(f.report.repo, target) ? f.report.issue : undefined;
-    if (previous !== undefined && !(this.asks(f) && mayFollow(f))) return no("exists");
+    // So does one the investigation handed to a person.
+    const handed = !!f.needsYou && f.investigation?.verdict === "person";
+    if (previous !== undefined && !((this.asks(f) || handed) && mayFollow(f))) return no("exists");
     if (muteFor(this.d.mutes?.(now) ?? [], f)) return no(MUTED);
     if (triesOf(f) >= MAX_TRIES) return no("two_tries");
     const rate = this.d.rateLimit?.();
@@ -325,6 +330,7 @@ export class Reporter {
       delete f.needsYou;
       delete f.due;
       delete f.skipped;
+      delete f.investigation;
       f.report = newStory(f, target, issue, stamp);
       save(f);
       return { ok: true, made: true, issue: issue.number, url: issue.html_url };
@@ -383,7 +389,7 @@ export class Reporter {
     const cameBack = (f: Finding): boolean => fixCameBack(f, { target, stamp });
     /** A story is owed for this finding (it is seen now, lasts, and has no story or a closed one). */
     const wouldOwe = (f: Finding): boolean => {
-      if (!seenNow(f) || muted(f)) return false;
+      if (!seenNow(f) || muted(f) || heldOneOff(f, t)) return false;
       const m = mine(f);
       return (!m && ripe(f)) || (!!m?.closedAt && cameBack(f));
     };
@@ -391,7 +397,7 @@ export class Reporter {
     const spent = (f: Finding): boolean => triesOf(f) >= MAX_TRIES;
     /** A finding that asks first is never owed a story: an admin approves it. It still goes to a person after two tries. */
     const asks = (f: Finding): boolean => this.asks(f);
-    const owes = (f: Finding): boolean => !asks(f) && wouldOwe(f) && !spent(f);
+    const owes = (f: Finding): boolean => !asks(f) && wouldOwe(f) && !spent(f) && !f.needsYou;
     /** The gate: once it has said no in this check, it stays no. */
     let shut = undefined as Extract<Verdict, { go: false }> | undefined; // set by go(); the cast keeps TypeScript from narrowing it to undefined
     const go = (): boolean => {
@@ -606,6 +612,7 @@ export class Reporter {
         if (unresolved.has(f)) continue; // GitHub was not asked about its story: decided at a later check
         f.needsYou = stamp;
         delete f.due;
+        delete f.investigation; // an earlier verdict says nothing about this
         touched = true;
         this.d.record?.({ event: "story-skipped", reason: "two_tries", detector: f.detector, fingerprint: f.fingerprint, repo: target, ...(mine(f) ? { issue: mine(f)!.issue } : {}) });
       }
@@ -637,13 +644,39 @@ export class Reporter {
       let budgetOut = false;
       const names = queue.length ? this.d.names(target) : undefined;
       let slots = 0;
+      let investigated = 0;
       for (const f of queue) {
         // Joined just now, or the story it may join could not be asked about yet: none of its own is made.
         if (!f.due || open(f) || siblings(f).length) continue;
         if (slots >= allowed || !go()) break;
-        slots++;
         const wanted = storyLabels(f.detector, label);
         const missing = wanted.filter((l) => !this.labelsOk.has(`${target}|${l.name}`));
+        // No money is spent on a finding whose story has no calls left in this check.
+        if (calls + missing.length + 1 > CALL_BUDGET) {
+          budgetOut = true;
+          break;
+        }
+        // A verdict from before (the story was not made then) holds while the same story is owed for the same repository.
+        const kept = f.investigation;
+        let verdict = kept && (kept.verdict === "bug" || kept.verdict === "template") && Date.parse(kept.at) >= Date.parse(f.due) && same(kept.for, target) && kept.episode === episodeOf(f) ? kept : undefined;
+        if (!verdict && this.d.investigate) {
+          if (investigated >= MAX_INVESTIGATIONS_PER_CHECK) continue;
+          verdict = await this.d.investigate(f, target, now);
+          if (verdict) {
+            investigated++;
+            f.investigation = verdict;
+            const held = verdict.verdict === "one-off" || verdict.verdict === "person";
+            if (held) {
+              delete f.due;
+              if (verdict.verdict === "person") f.needsYou = stamp;
+              this.d.record?.({ event: "story-skipped", reason: verdict.verdict === "person" ? "for_person" : "one_off", detector: f.detector, fingerprint: f.fingerprint, repo: target });
+            }
+            commit();
+            if (!go()) break;
+            if (held) continue;
+          }
+        }
+        slots++;
         if (!spend(missing.length + 1)) {
           budgetOut = true;
           break;
@@ -659,7 +692,10 @@ export class Reporter {
         }
         if (stopped) break;
         const previous = mine(f)?.issue;
-        const story = buildStory(f, { ...(await storyEvidence(f, target, names!, this.d.clean)), previous, builtinSteps: this.d.builtinSteps() });
+        const evidence = await storyEvidence(f, target, names!, this.d.clean);
+        // Cleaned again right before it is written, against the names of now: a stored verdict may be old.
+        const found: AnswerTexts | undefined = verdict?.verdict === "bug" ? await cleanAnswer(verdict, this.d.names(target), this.d.clean) : undefined;
+        const story = buildStory(f, { ...evidence, previous, builtinSteps: this.d.builtinSteps(), investigation: found });
         if (!go()) break; // asked again right before the call, after the awaits and the building of the text
         // A mute may have come in during the check (another process): no story. The slot is not given to another finding.
         mutes = this.d.mutes?.(now) ?? mutes;
@@ -684,6 +720,7 @@ export class Reporter {
         f.report = newStory(f, target, issue, stamp);
         delete f.due;
         delete f.skipped;
+        delete f.investigation;
         commit();
         made++;
         actions.push(`bug story #${issue.number} made (${f.detector})`);

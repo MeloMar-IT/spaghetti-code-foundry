@@ -1,3 +1,4 @@
+// test-budget: several minutes alone, from before #1358: end-to-end watcher cases with real runs, a real git remote and the fake gh. #1358 only adds a config default here.
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { StatusComments } from "../src/queue/status-comment.js";
@@ -85,6 +86,7 @@ describe("monitor entries in the config", () => {
       cooldown_minutes: 10,
       fix_wait_days: 7,
       breaker: { new_findings: 5, within_minutes: 60, failed_fixes: 3 },
+      investigate: { enabled: true, per_finding_usd: 0.5, per_day_usd: 3, timeout_seconds: 120 },
     });
     expect(() => ConfigSchema.parse({ monitor: { same_step_failing: { issues: 1 } } })).toThrow();
     expect(() => ConfigSchema.parse({ monitor: { slow_step: { factor: 1 } } })).toThrow();

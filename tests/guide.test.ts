@@ -157,7 +157,7 @@ describe("user guide: self-repair", () => {
     for (const { name } of detectorInfo().filter((d) => d.name !== "skill-source-check")) expect(chapter, name).toContain(`\`${name}\``);
     const story = readFileSync("src/monitor/story.ts", "utf8");
     const headings = [...story.matchAll(/"## ([A-Z][^"]+)"/g)].map((m) => m[1]!);
-    expect(headings).toHaveLength(9);
+    expect(headings).toHaveLength(10);
     const flat = chapter.replace(/\s+/g, " "); // a heading may wrap onto the next line
     for (const h of headings) expect(flat, h).toContain(h);
   });
