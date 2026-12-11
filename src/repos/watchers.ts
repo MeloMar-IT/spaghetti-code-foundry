@@ -216,20 +216,21 @@ export function addRepoWatcher(repoId: string, input: unknown, opts: WatcherChan
 }
 
 /** Changes a watcher: a value sets, `null` removes an option. The id cannot change. `changed` names the options that differ. */
-export function updateRepoWatcher(repoId: string, id: string, patch: unknown, opts: WatcherChangeOptions = {}): { watcher: StoredWatcher; changed: string[]; before: Record<string, unknown>; after: Record<string, unknown> } {
+export function updateRepoWatcher(repoId: string, id: string, patch: unknown, opts: WatcherChangeOptions = {}): { watcher: StoredWatcher; changed: string[]; before: Record<string, unknown>; after: Record<string, unknown>; backupId?: string } {
   return withAuthLock(() => {
     const all = read();
     settleFirst(all);
     const plan = planWatcherChange(all, repoId, { kind: "change", id, patch }, opts);
     const watcher = checkPlan(plan, opts.shown);
     const { changed, before, after } = plan.preview;
+    let backupId: string | undefined;
     if (changed.length) {
       const old = all[plan.at]!;
       const write = () => save(all.map((w, i) => (i === plan.at ? watcher : w)));
-      if (opts.backup) withBackupLocked({ meta: opts.backup, action: "change", repoId, watcherId: id, before: old, after: watcher, entryOf: entriesOf(all) }, write);
+      if (opts.backup) backupId = withBackupLocked({ meta: opts.backup, action: "change", repoId, watcherId: id, before: old, after: watcher, entryOf: entriesOf(all) }, write).backup.id;
       else write();
     }
-    return { watcher, changed, before: before!, after: after! };
+    return { watcher, changed, before: before!, after: after!, ...(backupId ? { backupId } : {}) };
   });
 }
 
