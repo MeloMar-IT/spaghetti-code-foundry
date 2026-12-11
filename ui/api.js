@@ -125,6 +125,7 @@ export const api = {
   session: () => req("GET", "/api/session", undefined, false, true),
   signIn: (email, password) => req("POST", "/api/session", { email, password }),
   setPassword: (token, password) => req("POST", "/api/set-password", { token, password }),
+  forgotPassword: (email) => req("POST", "/api/forgot-password", { email }),
   changePassword: (current, password) => req("POST", "/api/password", { current, password }),
   myView: () => req("GET", "/api/me/view", undefined, false, false, undefined, AbortSignal.timeout(VIEW_TIMEOUT_MS)),
   setView: (view) => req("PUT", "/api/me/view", { view }, false, false, undefined, AbortSignal.timeout(VIEW_TIMEOUT_MS)),

@@ -35,6 +35,7 @@ import { reportDockerApi } from "../test-env-report.js";
 import { RunIndex } from "../engine/run-index.js";
 import { steppedAsideFor } from "../queue/watcher.js";
 import { WatcherManager } from "../queue/watchers.js";
+import { RESET_DRAIN_MS, closeResets } from "./forgot-password.js";
 import { SESSION_RECHECK_MS, authRoutes, meRoutes, passwordRoutes, requireSession, sessionAlive } from "./api-auth.js";
 import { metricsShareRoutes } from "./api-metrics-share.js";
 import { adminRoutes } from "./api-admin.js";
@@ -1062,6 +1063,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       notices?.stop();
       watchers.stopAll();
       stopSignIns();
+      void closeResets(ctx, RESET_DRAIN_MS); // no new reset mail; accepted ones are given 5 s
       void closeTelemetry();
       // no plugin handler gets another event; queued ones are dropped
       plugins.dispose?.();
