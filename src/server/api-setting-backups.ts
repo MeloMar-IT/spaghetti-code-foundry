@@ -1,4 +1,4 @@
-import { auditActions } from "../auth/audit.js";
+import { MONITOR_ACTOR, auditActions } from "../auth/audit.js";
 import { changeDetail, watcherChanges } from "../auth/audit-changes.js";
 import { getRepo } from "../auth/repos.js";
 import { DELETED_OWNER, ownerNames } from "../auth/run-owner.js";
@@ -42,13 +42,18 @@ function filterOf(req: { url?: string }) {
   return { ...(repo !== null ? { repoId: repo } : {}), ...(watcher !== null ? { watcherId: watcher } : {}), limit: n };
 }
 
+/** Who made a change, in words: the Foundry's own controller is no account. */
+export function backupByName(by: string, names: Map<string, string>): string {
+  return by === MONITOR_ACTOR ? "the Foundry" : (names.get(by) ?? DELETED_OWNER);
+}
+
 /** A backup for the API: who, when, why, the masked diff and whether it can be undone. Never the stored values. */
 function view(b: SettingBackup, names: Map<string, string>, why: string | undefined) {
   const changes = b.withheld
     ? (b.paths ?? []).map((path) => ({ path }))
     : watcherChanges(b.before ?? {}, b.after ?? {}).map((c) => ({ path: c.path, ...(c.old !== undefined && c.new !== undefined ? { old: c.old, new: c.new } : {}) }));
   return {
-    id: b.id, at: b.at, by: { id: b.by, name: names.get(b.by) ?? DELETED_OWNER }, actor: b.actor,
+    id: b.id, at: b.at, by: { id: b.by, name: backupByName(b.by, names) }, actor: b.actor,
     ...(b.reason ? { reason: b.reason } : {}), action: b.action, repoId: b.repoId, watcherId: b.watcherId,
     ...(b.undoOf ? { undoOf: b.undoOf } : {}), ...(b.withheld ? { withheld: true } : {}), changes,
     canUndo: why === undefined, ...(why !== undefined ? { cannotUndo: why } : {}),
