@@ -115,12 +115,13 @@ const fromCheck = (c: ProposalCheck, costUsd: number, fallback?: ProposalFallbac
     ? { ok: true, by: "rules", watcher: c.watcher, reasons: c.reasons, ...(fallback ? { fallback } : {}), costUsd }
     : { ok: false, problems: c.problems, ...(fallback ? { fallback } : {}), costUsd };
 
-async function askModel(prompt: string, ai: ProposeAi): Promise<{ answer?: unknown; costUsd: number; failed: boolean }> {
+export async function askModel(prompt: string, ai: ProposeAi): Promise<{ answer?: unknown; costUsd: number; failed: boolean }> {
   const picked = helpTarget(ai.config);
   if (!("target" in picked)) return { costUsd: 0, failed: true };
   const model = picked.target;
-  const dir = mkdtempSync(join(tmpdir(), "scf-setup-"));
+  let dir: string | undefined;
   try {
+    dir = mkdtempSync(join(tmpdir(), "scf-setup-"));
     const vars = tokenVarNames(ai.config);
     const r = await runClaude({
       prompt,
@@ -143,7 +144,7 @@ async function askModel(prompt: string, ai: ProposeAi): Promise<{ answer?: unkno
     return { costUsd: 0, failed: true };
   } finally {
     try {
-      rmSync(dir, { recursive: true, force: true });
+      if (dir) rmSync(dir, { recursive: true, force: true });
     } catch {
       // a temporary folder that stays is no reason to fail
     }
