@@ -10,7 +10,7 @@ export const MAIL_NOTIFY = {
   dialog: "E-mail notifications",
   needs: "E-mail me when a run of mine needs me",
   done: "E-mail me when a run of mine finishes",
-  info: "The e-mail holds the title of the run, what happened and a link to the run. It goes to your own address, only for your own runs, and not during quiet hours. It needs the public address of the Foundry to be set.",
+  info: "The e-mail has the title of the run, what happened and a link to the run. It goes to your own address, only for your own runs, and not during quiet hours. It needs the public address of the Foundry to be set.",
   off: "E-mail is not set up, or your account has no e-mail address. Ask an admin.",
   failed: "Your choice was not saved.",
 };
