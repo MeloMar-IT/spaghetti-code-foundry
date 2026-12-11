@@ -74,6 +74,32 @@ describe("suggestions card", () => {
     expect(calls.list).toEqual([[{ repo: "r1", watcher: "w1" }]]);
   });
 
+  it("asks for all watchers (up to 100) without a watcher and links each card to its watcher", async () => {
+    const box = new FakeElement("div");
+    const all = mod.renderSuggestions(box, { a: a(), ask });
+    await all.settled();
+    expect(calls.list).toEqual([[{ repo: undefined, limit: 100 }]]);
+    expect(box.all("a").some((l) => l.attrs.href === "#/watchers/w1")).toBe(true);
+  });
+
+  it("draws no buttons in read-only view", async () => {
+    const box = new FakeElement("div");
+    await mod.renderSuggestions(box, { a: a(), readOnly: true, ask }).settled();
+    expect(box.textContent).toContain("Why: runs are late");
+    expect(button(box, "Approve")).toBeUndefined();
+    expect(button(box, "Dismiss")).toBeUndefined();
+  });
+
+  it("shows the empty text when it is given, and nothing otherwise", async () => {
+    list = [];
+    const box = new FakeElement("div");
+    await mod.renderSuggestions(box, { a: a(), empty: "None wait.", ask }).settled();
+    expect(box.textContent).toContain("None wait.");
+    const plain = new FakeElement("div");
+    await mod.renderSuggestions(plain, { a: a(), ask }).settled();
+    expect(plain.textContent).toBe("");
+  });
+
   it("shows the setting, the reason, the expected effect, the change and both buttons", async () => {
     const box = await draw();
     expect(box.textContent).toContain("Suggestions");

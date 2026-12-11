@@ -20,6 +20,7 @@ export const API_ONLY: Record<string, string> = {
   "POST admin/repos/:id/watchers/preview": "the preview before a save (#1309), for the web interface; `scf watch --preview` shows the settings of a watcher of the command line",
   "POST admin/repos/:id/watchers/:wid/preview": "the preview before a save (#1309), for the web interface; `scf admin watcher-set` is checked by the same code when it saves",
   "POST admin/repos/:id/watchers/:wid/review": "Check my setup (#1306), for the web interface; it saves nothing, and a fix goes through the preview and the save",
+  "GET monitor/trends": "the step trends, setting-change outcomes and monitor counts of the Trends page (#1313), for the web interface; `scf api GET monitor/trends` makes the call, and `scf monitor steps` shows the step measures",
   "GET admin/controller-suggestions": "the suggested watcher changes that wait for an approval (#1316), for the card on the watcher's page; `scf api GET admin/controller-suggestions` makes the call",
   "POST admin/controller-suggestions/:id/preview": "the fresh preview before an approval (#1316), for the web interface; it saves nothing",
   "POST admin/controller-suggestions/:id/approve": "approves a suggested change (#1316) with the `shown` of its preview, for the web interface; `scf api POST` makes the same call",

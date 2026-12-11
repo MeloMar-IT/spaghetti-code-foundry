@@ -13,7 +13,7 @@ const lineList = (lines) => h("ul", { class: "flush" }, lines.map((x) => h("li",
  * latest load, approval or dismissal, for tests. `onApproved()` runs after a change was saved. `a` is the API, `ask` the confirm dialog.
  * Errors are shown as toasts here, so the caller needs no `.catch`.
  */
-export function renderSuggestions(box, { a = api, repoId, watcher, onApproved, ask = confirmDialog } = {}) {
+export function renderSuggestions(box, { a = api, repoId, watcher, onApproved, ask = confirmDialog, readOnly = false, empty } = {}) {
   let inflight = Promise.resolve();
   let busy = false;
   const track = (p) => {
@@ -62,23 +62,31 @@ export function renderSuggestions(box, { a = api, repoId, watcher, onApproved, a
   });
 
   const card = (s) => {
-    const approveButton = h("button", { class: "small", onClick: () => track(approve(s)) }, "Approve");
-    const dismissButton = h("button", { class: "small secondary", onClick: () => track(dismiss(s)) }, "Dismiss");
-    buttons.push(approveButton, dismissButton);
-    return h("div", { class: "card" },
+    const parts = [
       h("strong", {}, "Change ", h("span", { class: "mono" }, s.path)),
       h("div", { class: "muted text-sm" }, s.why),
+      // Without a watcher filter the card says which watcher it is for.
+      ...(watcher ? [] : [h("p", {}, "Watcher ", h("a", { class: "mono", href: `#/watchers/${encodeURIComponent(s.watcherId)}` }, s.watcherId))]),
       h("p", {}, `Why: ${s.reason}`),
       h("p", {}, `Expected effect: ${s.effect}`),
       lineList(s.lines ?? []),
-      h("div", { class: "row" }, approveButton, dismissButton));
+    ];
+    if (!readOnly) {
+      const approveButton = h("button", { class: "small", onClick: () => track(approve(s)) }, "Approve");
+      const dismissButton = h("button", { class: "small secondary", onClick: () => track(dismiss(s)) }, "Dismiss");
+      buttons.push(approveButton, dismissButton);
+      parts.push(h("div", { class: "row" }, approveButton, dismissButton));
+    }
+    return h("div", { class: "card" }, ...parts);
   };
 
   const load = async () => {
     try {
-      const list = await a.controllerSuggestions({ repo: repoId, watcher: watcher.id });
+      // All watchers: ask for the most the store holds (100), the default answer is cut at 50.
+      const list = await a.controllerSuggestions(watcher ? { repo: repoId, watcher: watcher.id } : { repo: repoId, limit: 100 });
       buttons.length = 0;
-      mount(box, ...(list.length ? [h("h3", {}, "Suggestions"), ...list.map(card)] : []));
+      if (list.length) mount(box, h("h3", {}, "Suggestions"), ...list.map(card));
+      else mount(box, ...(empty ? [h("h3", {}, "Suggestions"), h("p", { class: "muted" }, empty)] : []));
     } catch (e) {
       mount(box, h("h3", {}, "Suggestions"), errorState(explainError(e, { what: "Could not load the suggestions." }), { onRetry: () => track(load()) }));
     }

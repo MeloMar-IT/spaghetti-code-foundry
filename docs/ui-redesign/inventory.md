@@ -44,6 +44,7 @@ The page at `/`. 25 route rows (21 sections in `route()` at `ui/app.js:75` and 4
 | `#/settings` | Settings | `ui/admin.js` | `renderSettings` | `api-admin.ts` | admin display only | Change server settings | Save | Shares a file with Watchers (F6) |
 | `#/operations` | Overview | `ui/operations.js` | `renderOperations` | `health.ts`, `api-admin.ts`, `api-runs.ts`, `api-repos.ts`, `api-audit.ts` | admin display only | See what needs attention | Cancel run (Health card) | — |
 | `#/problems` | Problems | `ui/problems.js`, `ui/monitor.js` | `renderProblems` | `api-monitor.ts`, `api-admin.ts` (config) | admin display only | See what the monitor found; mute or retry | Retry / Mute | Same monitor confirm text as `admin.js:41` (`problems.js:88`) |
+| `#/trends` | Trends | `ui/trends.js`, `ui/controller-suggestions.js` | `renderTrends` | `api-monitor.ts`, `api-setting-backups.ts` | admin display only | See what waits for you (suggestions, problems), the outcome of setting changes and the step trends | Approve / Dismiss | No buttons in read-only view |
 | `#/problems/:id` | — | `ui/problems.js`, `ui/monitor.js` | `renderProblemDetail` | `api-monitor.ts` | admin display only | See one finding with evidence, bug stories and runs; make a story, retry or mute it | Make a story now | Buttons in a Bug story group and a Mute group |
 | `#/models` | Models | `ui/models.js` | `renderModels` | `api-admin.ts` (config, providers) | admin display only | Choose which model runs which step; test a model | Save | 3 tables, none inside `.table-box` |
 | `#/models/:name` | — | `ui/models.js` | `renderModelDetail` | `api-admin.ts` (config, providers) | admin display only | See, test, change or remove one provider | Save provider, Remove provider | Remove asks first; built-in providers are saved as an override |
@@ -136,6 +137,7 @@ Loading, empty, error and live update per route, from the code. "Errors" means t
 | `#/settings` | no empty state | errors box | none |
 | `#/operations` | per card: "Nothing is waiting.", "No entries.", "No account is at a limit." | "Not available" in the cards and tiles that depend on the failed call | none; open it again |
 | `#/problems` | none found | `h1` plus `status bad` line (`problems.js:214`) | none |
+| `#/trends` | a plain sentence in each section | skeleton, then `errorState` with Retry | none |
 | `#/problems/:id` | `errorState` for an unknown id, with a link back | skeleton, then `errorState` with Retry | none |
 | `#/models` | none found | errors box | none |
 | `#/models/:name` | "This provider is not set up." | `errorState` with Retry | none |
@@ -198,6 +200,7 @@ From code, not measured. `ui/style.css` has two width rules. R1 is `max-width: 1
 | `#/settings` | Form | Probably fits |
 | `#/operations` | `.dash-grid` one column (R1); 2 compact tables | Probably overflows |
 | `#/problems` | Compact tables not in `.table-box` | Probably overflows |
+| `#/trends` | Compact tables | Probably fits |
 | `#/problems/:id` | Single column | Probably fits |
 | `#/models` | 3 tables not in `.table-box` | Probably overflows |
 | `#/models/:name` | Cards in one column | Same |
