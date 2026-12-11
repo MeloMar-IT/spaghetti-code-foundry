@@ -108,7 +108,7 @@ function groupVisits(input: DetectorInput, hours: number, keep: (v: StepVisit) =
 const stepLatencyP95: Detector = {
   name: "step-latency-p95",
   repair: "auto",
-  description: "The slowest usual visits of a step take longer than the limit. Something may be slow, such as a tool, a model or the machine.",
+  description: "The slowest usual visits of a step take longer than the limit, not counting waits for a test slot or overload pauses. Something may be slow, such as a tool, a model or the machine.",
   slo: {
     owner: "admin",
     threshold: (c) => `p95 above ${c.step_latency_p95.minutes} minutes, from at least ${plural(c.step_latency_p95.min_visits, "visit")}`,

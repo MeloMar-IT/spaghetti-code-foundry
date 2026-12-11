@@ -6,6 +6,7 @@ import type { RunSummary, StepRecord } from "../engine/state.js";
 import { parseEvidenceEventLine } from "../evidence/parse.js";
 import { TERMINAL_RUN_STATUSES, type EvidenceEvent } from "../evidence/schema.js";
 import { EVIDENCE_EVENTS_FILE, EVIDENCE_INCOMPLETE_FILE, EVIDENCE_MANIFEST_FILE } from "../evidence/version.js";
+import { workMs } from "../estimate.js";
 import { deliberateRefusal } from "../agents/command-allow.js";
 import { ownerRepo } from "./detectors.js";
 
@@ -24,6 +25,7 @@ const MAX_CACHE = 1000;
 const HOUR = 3_600_000;
 
 /** One finished visit of a step. `at` is when it ended (ms). */
+/** `durationMs` is the working time of the visit (`workMs`: without the wait for a test slot and overload pauses); `at` is the real end. */
 export interface StepVisit { flow: string; step: string; type: StepRecord["type"]; repo?: string; at: number; durationMs?: number; tokensOut?: number }
 /** The refusals of one tool in one visit of a step (the larger of the run record and the evidence, never their sum). */
 export interface ToolDenial {
@@ -195,10 +197,11 @@ function measure(run: RunSummary, facts: EventFacts | undefined): MeasuredRun {
     if (typeof rec.id !== "string") continue;
     const visit = typeof rec.visit === "number" && rec.visit >= 1 ? Math.round(rec.visit) : 1;
     const dur = typeof rec.durationMs === "number" && Number.isFinite(rec.durationMs) && rec.durationMs >= 0 ? Math.round(rec.durationMs) : undefined;
+    const work = dur !== undefined ? Math.round(workMs({ durationMs: dur, slotWaitMs: rec.slotWaitMs, pausedMs: rec.pausedMs })) : undefined;
     const started = stamp(rec.startedAt);
     const end = Number.isFinite(started) ? started + (dur ?? 0) : Number.NaN;
     const tokensOut = typeof rec.tokens?.output === "number" && Number.isFinite(rec.tokens.output) && rec.tokens.output >= 0 ? Math.round(rec.tokens.output) : undefined;
-    if (Number.isFinite(end)) out.visits.push({ flow: out.flow, step: rec.id, type: rec.type as StepRecord["type"], ...(repo ? { repo } : {}), at: end, ...(dur !== undefined ? { durationMs: dur } : {}), ...(tokensOut !== undefined ? { tokensOut } : {}) });
+    if (Number.isFinite(end)) out.visits.push({ flow: out.flow, step: rec.id, type: rec.type as StepRecord["type"], ...(repo ? { repo } : {}), at: end, ...(work !== undefined ? { durationMs: work } : {}), ...(tokensOut !== undefined ? { tokensOut } : {}) });
     // the same visit can be run again (a resume): the n-th record is the n-th start in the evidence
     // A record's id of a nested step already starts with its parent ("build/test"); evidence names it id "test", parent "build".
     const parent = typeof rec.parent === "string" && rec.parent ? rec.parent : undefined;
