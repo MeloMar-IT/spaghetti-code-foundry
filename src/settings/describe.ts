@@ -259,7 +259,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "monitor.policy_service_failure.within_hours": M("Policy service failure window (hours)", "The time in which policy decisions that failed are counted."),
   "monitor.evidence_finalization.runs": M("Evidence not finalized: runs", "A report is made when this many ended runs have no evidence manifest or an incomplete evidence stream."),
   "monitor.evidence_finalization.within_hours": M("Evidence not finalized window (hours)", "How far back ended runs are checked for a missing evidence manifest."),
-  "monitor.step_latency_p95.minutes": M("Step latency p95 (minutes)", "A report is made when the p95 of a step's working time is above this many minutes (waits for a test slot and overload pauses do not count)."),
+  "monitor.step_latency_p95.minutes": M("Step latency p95 (minutes)", "A report is made when the p95 of a step's working time is above this many minutes and at least 2 visits (1 when least visits is 1) are above it (waits for a test slot and overload pauses do not count)."),
   "monitor.step_latency_p95.min_visits": M("Step latency: least visits", "The fewest visits of a step needed before its p95 is judged."),
   "monitor.step_latency_p95.within_hours": M("Step latency window (hours)", "The time in which step visits are counted."),
   "monitor.repeated_tool_denial.times": M("Repeated tool denial: times", "A report is made when the same tool was refused this many times in one repository, in at least 2 runs (with 1, a single refusal is reported); a refused shell command counts only in a step that failed or whose outcome is unknown, and git push and Keychain reads and deletes never count."),
