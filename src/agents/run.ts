@@ -612,6 +612,8 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
   let toolTimes: StepResult["tools"];
   let contextTokens: number | undefined;
   let slotWaitMs = 0;
+  // Time lost to the network: tries that failed because the service could not be reached, and the waits before the next try.
+  let lostMs = 0;
   // The cost of earlier tries. Each is already in the run's total: it goes in only when another try follows.
   let earlier = 0;
   // The same cost by the account of the try that spent it (#1379): "" is the owner's setup. A fallback may change the account.
@@ -640,6 +642,7 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
     ...(toolTimes ? { tools: toolTimes } : {}),
     ...(contextTokens !== undefined ? { contextTokens } : {}),
     ...(slotWaitMs ? { slotWaitMs } : {}),
+    ...(lostMs ? { netLostMs: lostMs } : {}),
     ...(earlier ? { earlierCostUsd: earlier, earlierCostByAccount: Object.fromEntries(earlierByAccount) } : {}),
   });
   // Built once: one log line and the same bytes for every try, retries and fallbacks included.
@@ -754,8 +757,11 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
       return { ok: false, output: reason, error: reason, held: classified.held.sha256, ...tries() };
     }
     launchedOn = accountOfTarget();
+    const tryStarted = Date.now();
     const { final, lostSession, ...r } = await runOn(target, own, scope, engine, logFile, timeoutMs, iso, boxed, session.payload, blips + models > 0 || lost, Boolean(session.draft), catalogue, session.tools && { tools, check: session.tools }, { mapping: gated.mapping, toolProfile: resolved.session.profile, bounded: classified, readOnlyDirs }, records, meter);
     seen(r);
+    // A failed try that could not reach the service counts once, whatever follows (a retry, a fallback, the end).
+    if (!r.ok && !final && isTransientError(r.error, r.output) && !isQuotaError(r.error, r.output) && !isAuthError(r.error, r.output)) lostMs += Date.now() - tryStarted;
     // A step that still needs a refused command stops here, before any repository request (commit, push, pull request) is applied.
     if (r.ok || final) {
       const stop = refusedCommandStop(step, engine, { ...r, ...tries() }, target.agent, () => storyOfRun(engine.summary.runDir));
@@ -777,7 +783,10 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
       const wait = waits[blips++]!;
       engine.log(`    ↻ ${target.label}: ${(r.error || r.output).trim().split("\n")[0]!.slice(0, 120)} — trying again in ${Math.round(wait / 1000)}s`);
       // cancelled during the wait: the failed try is the step's own result, and recordStep adds its cost
-      if (!(await pause(wait, engine.signal))) return { ...r, ...tries() };
+      const waitStarted = Date.now();
+      const waited = await pause(wait, engine.signal);
+      if (!isQuotaError(r.error, r.output)) lostMs += Date.now() - waitStarted; // also when cancelled: the time was spent
+      if (!waited) return { ...r, ...tries() };
       paid(r);
       engine.evidence?.stepRetried(identity, "outage");
       continue;

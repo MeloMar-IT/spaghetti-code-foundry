@@ -53,6 +53,8 @@ export interface StepRecord {
   contextTokens?: number;
   /** Time (ms) the step waited for a test slot, over all its tries; the time limit does not count it. Absent on older runs and on steps that did not wait. */
   slotWaitMs?: number;
+  /** Time (ms) an AI step lost to the network: tries that failed because the service could not be reached, and the waits before the next try. Absent on older runs, shell steps and steps without an outage. */
+  netLostMs?: number;
   /** Time (ms) test runs of the step were paused while the machine was overloaded (shell steps); the time limit does not count it. Absent on older runs, agent steps and steps that were not paused. */
   pausedMs?: number;
   /** What the test runs of the step left running (see tools/test-slot). Absent on older runs and on steps whose tests were not checked. */

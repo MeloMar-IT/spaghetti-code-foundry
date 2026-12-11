@@ -104,6 +104,7 @@ function textOf(item: CatalogueItem, path: string, f: Folders): string {
       return lines(records("time", () => ({ userId: USER_ID, by: "cli", action: "sign-in" })));
     case "monitor-log*.jsonl":
     case "monitor-repairs*.jsonl":
+    case "step-stats*.jsonl":
       return lines(records("at"));
     case "monitor-findings.json":
       return json({ version: 1, findings: records("lastSeen", (age) => ({ detector: "sample", fingerprint: `f${age}`, severity: "minor", summary: "A made-up finding", firstSeen: ago(age), count: 1, gone: false, evidence: { file: join(f.data, "runs") } })) });
