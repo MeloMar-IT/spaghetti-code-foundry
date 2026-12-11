@@ -34,6 +34,7 @@ var_info:
     kind: text
 steps:
   - id: clone
+    on_failure: fail
     type: shell
     repo_access: true
     description: Clone, check out the newest main and record its commit; a run that resumes keeps the draft of its skill
@@ -51,6 +52,7 @@ steps:
       echo "Skills in this repository:"; s=$(git ls-tree -d --name-only HEAD skills/ 2>/dev/null); if [ -n "$s" ]; then printf '%s/\n' $s; else echo "(none)"; fi
       [ -z "$keep" ] || echo "DRAFT: skills/$keep holds the draft of the last try (kept, not on main): build on it"
   - id: read_issue
+    on_failure: fail
     type: shell
     repo_access: true
     description: Read the issue with its comments as plain text
@@ -112,6 +114,7 @@ steps:
         goto: ask_for_info
     on_success: pick
   - id: pick
+    on_failure: fail
     type: shell
     repo_access: true
     description: Take the name and the kind of change from the plan and check them against the repository; an improve issue must name the same skill and be a change
@@ -224,6 +227,7 @@ steps:
       When you are done, say in one line what you wrote.
     on_success: check
   - id: check
+    on_failure: fail
     type: shell
     description: Check that only the skill folder changed, its format, size, credentials, the scan and the sample tasks (no agent)
     max_visits: 11
@@ -242,6 +246,7 @@ steps:
       case "$issue" in ''|*[!0-9]*) echo "set the issue variable to an issue number"; exit 1;; esac
       node "$FACTORY_TOOLS/skill-check" "$name" "$base"
   - id: screen
+    on_failure: fail
     type: shell
     timeout_sec: 7200
     max_visits: 11
@@ -268,6 +273,7 @@ steps:
       [ "$code" -eq 0 ] || { echo "screen failed"; exit 1; }
       if printf '%s\n' "$out" | grep -q '^SCREEN: retask'; then echo "SCREEN_ROUND: $((rounds + 1))"; echo "SCREEN: retask"; else echo "SCREEN_ROUND: $rounds"; echo "SCREEN: ok"; fi
   - id: measure
+    on_failure: fail
     type: shell
     timeout_sec: 28800
     description: Run the sample tasks with and without the skill (scf skills effect), for a change also the old version, and record the tree that was measured
@@ -367,6 +373,7 @@ steps:
     on_success: ask_for_info
     run: "if printf '%s\\n' \"$FACTORY_OUT_AFTER_REVIEW\" | grep -q '^REVIEW: rewrite'; then echo \"REVIEW: ask\"; else echo \"REVIEW: rewrite\"; fi"
   - id: publish
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -412,6 +419,7 @@ steps:
       echo "PUBLISHED: $(git rev-parse HEAD)"
     on_success: report
   - id: report
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -439,6 +447,7 @@ steps:
       node "$FACTORY_TOOLS/story" close --reason completed || exit 1
     on_success: end
   - id: ask_for_info
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true

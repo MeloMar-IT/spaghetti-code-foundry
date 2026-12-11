@@ -114,7 +114,7 @@ import { ServiceSupervisor, type ServicesHandle } from "../services/supervisor.j
 import { watchServiceConfig } from "../services/watch.js";
 import { auditNetworkRefusal, auditRefused, checkServiceRepos, clientLabel, newServiceCall, serviceBearer, serviceCaller, serviceOk, serviceStillAllowed, type ServiceCall } from "./service-requests.js";
 import { logRing, readAllAreaLocks } from "../monitor/monitor.js";
-import { diskWatch, gbText, readFreeSpace, underGb, type FreeSpace } from "../disk.js";
+import { diskIsLow, diskWatch, gbText, readFreeSpace, underGb, type FreeSpace } from "../disk.js";
 import { WorkspaceCleaner } from "../engine/workspace-cleanup.js";
 import { authorize, findRule, ruleKey } from "./permissions.js";
 import { sinceRoutes } from "./since.js";
@@ -465,12 +465,14 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     },
   });
   if (held) scheduler.holdUntil(held);
-  // Ended runs lose their workspace folder after `limits.workspace_keep_days`: once at start, then at most once an hour.
+  // Ended runs lose their workspace folder after `limits.workspace_keep_days` (sooner while the disk is nearly full):
+  // once at start, then at most once an hour.
   const workspaceCleaner = process.env.FACTORY_NO_WORKSPACE_CLEANUP === "1" && !opts.cleanupNow
     ? undefined
     : new WorkspaceCleaner({
         runsDir: opts.runsDir,
         days: () => effective.limits.workspace_keep_days,
+        diskLow: freeSpace ? () => diskIsLow(freeSpace, dataDir, effective.monitor.disk_low.percent) : undefined,
         candidates: (match) => scheduler.newestWhere(match, Number.MAX_SAFE_INTEGER),
         isBusy: (id) => scheduler.isActive(id) || scheduler.isQueued(id) || !!scheduler.heldBy(id),
         holders: () => new Set(readAllAreaLocks().flatMap((l) => [l.runId, resolve(l.runDir)])),

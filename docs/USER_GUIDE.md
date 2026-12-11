@@ -625,6 +625,10 @@ A run that stops waits as needs you, and the reason names the command, for examp
 A long command is shortened at a space. The step is not retried by its `on_failure` branch, and a stop from a sub-flow
 stops the parent run too.
 
+A built-in shell step that stops a run on purpose, such as a failed baseline, a refused push or an input check, is marked
+`on_failure: "fail"`. Such a step is not retried after a short outage or by the watcher's time-limit retry, because a
+wait would not change its answer.
+
 When the story itself asks for the refused command, the reason says so (#1088). The Foundry reads the "Done when",
 "Acceptance criteria" and "Tests" lines of the story the run read (`issue-body.md`) and looks for one that asks for
 what the refused command does (for example `stress`, `yes > /dev/null` or `security dump-keychain`). The reason then
@@ -3952,6 +3956,8 @@ then the repository) has a **Watchers** section too.
 For a **schedule**, the text becomes the run's task. Intervals: `30s`, `5m`, `1h`, `7d`; or set
 **Once a day at** `17:00` with a time zone.
 
+**Preview before you save.** **Save watcher** first shows what the change will do: the settings after the change, each value that differs from the current one (before and after), and every problem. Press **Confirm and save** to save exactly what was shown; **Cancel** saves nothing. Enabling or disabling a watcher shows the change the same way. If you change the form after the preview, **Save watcher** makes a new preview first. A save that is sent with an out-of-date preview is refused (409), and nothing is saved. The save runs the same checks as the preview, so nothing is saved without them passing. The Get started guide's automatic watcher shows its change the same way.
+
 **Checked when you save.** The Foundry checks the watcher's settings before it saves them: the type, the range and the format of every option, the check interval and the variables the flow asks for. All problems are listed at once, each with a fix (for example "every: use e.g. 30s, 5m, 1h or 7d"). **Max new runs per check** takes whole numbers of 1 or more; any other text is refused with a message and the field is marked. The same rules apply on the command line (`scf watch` prints every problem before it asks GitHub anything) and in the monitor's settings in `config.yaml`. A watcher saved earlier with a value that is now refused still loads and runs; change it to a valid value when you next edit it.
 
 **Schedule runs have their own lane.** A run a schedule watcher starts (the daily release, the daily report) uses no story slot and goes before queued stories, also when a helper's cap or the usage limit holds back new stories: these runs use no agent, so they cost nothing; their only load is one test run, which still waits for a free test slot. One schedule run works at a time on the whole machine, in the order they were queued. A spent daily budget of the watcher's owner still holds them. A daily run belongs to the day it was queued for: a release that waited in the queue past midnight still counts for the day before, so the next day gets its own release. A schedule run that has not started an hour after its time shows a late warning on **Today** and in the [health line](#the-health-line), with the reason it waits; the warning goes away when the run starts. A run that was never queued keeps its warning until the next day's time.
@@ -6099,7 +6105,10 @@ runs are not touched.
 its `workspace/` folder (the clone of the repository, often hundreds of MB) is only needed while the run can still
 be resumed. When the server starts, and then at most once an hour, it removes the `workspace/` folder of every run
 that succeeded, failed, was cancelled or stopped more than `limits.workspace_keep_days` days ago (default 3; 0 never
-removes). A failed or stopped run that ended within that time keeps its workspace, so it can be resumed as before.
+removes). While the disk of the data folder is under `monitor.disk_low.percent` (the low-disk check below), the limit
+is 1 day instead, so the folder goes sooner; the log of the clean-up says so. A failed or stopped run that ended within
+that time keeps its workspace, so it can be resumed as before. A `git worktree` command that does not answer within
+30 s is stopped, and the folder is removed anyway.
 Never touched: a run that is running, queued, waiting for a decision, driven by another process or holding a code
 area, and a run whose work folder is not its own `workspace/` folder (a run in place works in the folder of a
 project, also a local project's own folder). The clean-up reads the run list from the run index and opens a
@@ -7198,9 +7207,11 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `PUT /api/admin/repos/:id/ready` | yes | no | admin | set the Definition of Ready of a repository, or put the default list back |
 | `POST /api/admin/repos/:id/transfer` | yes | no | admin | move a repository to another account, by e-mail |
 | `GET /api/admin/repos/:id/watchers` | yes | no | admin | the watchers of a repository, with status and holds |
-| `POST /api/admin/repos/:id/watchers` | yes | no | admin | add a watcher to a repository (GitHub, with a sign-in that can call the GitHub API) |
-| `PUT /api/admin/repos/:id/watchers/:wid` | yes | no | admin | change a watcher of a repository, or enable or disable it |
+| `POST /api/admin/repos/:id/watchers` | yes | no | admin | add a watcher to a repository (GitHub, with a sign-in that can call the GitHub API); send the `shown` of its preview as X-Watcher-Preview to have a stale one refused with 409 |
+| `PUT /api/admin/repos/:id/watchers/:wid` | yes | no | admin | change a watcher of a repository, or enable or disable it; send the `shown` of its preview as X-Watcher-Preview to have a stale one refused with 409 |
 | `DELETE /api/admin/repos/:id/watchers/:wid` | yes | no | admin | delete a watcher of a repository |
+| `POST /api/admin/repos/:id/watchers/preview` | yes | no | admin | show what adding a watcher would do: the settings, the diff and every problem; saves nothing |
+| `POST /api/admin/repos/:id/watchers/:wid/preview` | yes | no | admin | show what a change of a watcher would do: before, after, the diff and every problem; saves nothing; send its `shown` as X-Watcher-Preview with the save to have a stale one refused with 409 |
 | `POST /api/admin/view-as` | yes | no | secret | start a read-only view of one user's display for 30 minutes (GET calls with ?as=<id> are then answered as for that user); writes an audit line |
 | `DELETE /api/admin/view-as` | yes | no | secret | end the view of a user's display |
 | `GET /api/admin/credentials` | yes | no | secret | the stored credentials of all accounts, without any secret |
@@ -9074,7 +9085,7 @@ A final plan that is ready to code ends with one line, `SKILL_REQUEST: {"version
 
 - **In the posted plan:** the plan comment gets a "Required skills" section (`None.` when empty). The line itself is not posted and is removed from notes, send-back comments and created split issues.
 - **Which plans:** only plans that are ready to code. Plans that ask questions, are not code, or are too big do not carry a request. A request in the issue text or its comments is never copied.
-- **What fails the run:** a line that is present but not valid (bad JSON, unknown version or key, too many skills, a bad id, reason or evidence, a repeated id, two request lines, a line over 8,000 bytes). The run stops at the plan gate (`risk_gate` in `issue-gitflow`, `post_plan` in `issue-plan`), before any coding, and nothing is posted. A plan with no line at all is accepted as an empty request. Start the run again to plan again.
+- **What fails the run:** a line that is present but not valid (bad JSON, unknown version or key, too many skills, a bad id, reason or evidence, a repeated id, two request lines, a line over 8,000 bytes). In `issue-gitflow` the plan goes back to the planner once (`plan_rewrite`) with a `SKILL LINE: …` problem, and the planner writes the line again. The run stops at the plan gate (`risk_gate` in `issue-gitflow`, `post_plan` in `issue-plan`) only if the line is still unreadable after that rewrite; nothing is posted and no coding starts. A plan with no line at all is accepted as an empty request. Start the run again to plan again.
 - **Checked, locked and loaded.** After the plan gate the run checks the ids; see [Missing and conflicting skills](#missing-and-conflicting-skills). The planner picks from the [skill catalogue](#skill-catalogue); the run checks the ids, locks them and loads them into agent sessions (see [Skills in Claude sessions](#skills-in-claude-sessions) and [Skills in Codex and local-model sessions](#skills-in-codex-and-local-model-sessions)). A plan that picks nothing gives an empty request.
 - **`issue-code-daily`** has no plan gate, so it takes the request from the plan record, never from a comment; see [Skills from the plan to the coding run](#skills-from-the-plan-to-the-coding-run).
 - **Docker mode** needs `node` in the image for the checking tool, as `create-split` does.
@@ -10454,7 +10465,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf release-build init --repo <owner/name> [--write]` | Print a suggested `.factory/release-build.yaml` from the build files of a repository; `--write` opens a pull request that adds it, on the branch `release-build-recipe` ([Suggest a recipe](#suggest-a-recipe)) |
 | `scf validate <flow or file>` | Check a flow without running it; prints its warnings too and exits 0 when there are only warnings |
 | `scf flow-guide` | Print the flow-writing guide for AI assistants ([Let any AI write a flow](#let-any-ai-write-a-flow)) |
-| `scf watch [flow] --var github_repo=o/r [--source …] [--once]` | Run one watcher from the terminal |
+| `scf watch [flow] --var github_repo=o/r [--source …] [--once] [--preview]` | Run one watcher from the terminal; with `--preview` only print its settings against the flow's defaults and every problem, and save and start nothing |
 | `scf admin import-status` / `scf admin import-confirm [--override]` | After an import: what is still to do, and start watchers, schedules and queued runs (admin) ([Import a bundle](#import-a-bundle)) |
 | `scf admin install` / `scf admin retire --to <name>` / `scf admin activate` / `scf admin watch-again` | This install: retire the old computer, make it active again, or watch again after another install was seen (admin) ([Only one active install](#only-one-active-install)) |
 | `scf plugins` (or `scf plugins list`) | List the plugins loaded at server start, with version, module and what each registered; needs a running, signed-in server (admin) ([Plugins](#plugins)) |

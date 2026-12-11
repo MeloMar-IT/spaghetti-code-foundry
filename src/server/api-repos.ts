@@ -27,7 +27,8 @@ import { AutonomyLevelSchema, type AutonomyLevel } from "../governance/autonomy.
 import { AutonomyRefused, checkReason, initialLevelNeedsAdmin, setInitialLevelLocked } from "../governance/autonomy-change.js";
 import { type FlowVarsOf, loadSettingsRules } from "../repos/settings-rules.js";
 import { effectiveVars } from "../engine/runner.js";
-import { type DescribeVars, RepoWatcherError, addRepoWatcher, listRepoWatchers, removeRepoWatcher,updateRepoWatcher, watcherRepoProblem } from "../repos/watchers.js";
+import { type DescribeVars, RepoWatcherError, addRepoWatcher, listRepoWatchers, previewRepoWatcher, removeRepoWatcher, updateRepoWatcher, watcherRepoProblem, type WatcherChangeRequest } from "../repos/watchers.js";
+import { watcherAuditPrefix } from "../repos/watcher-preview.js";
 import { readFileSync } from "node:fs";
 import { parseFlow, resolveFlowPath } from "../flow/load.js";
 import { DEFAULT_FLOWS } from "../queue/watcher.js";
@@ -71,7 +72,7 @@ export function guardedRepos<T>(ctx: ApiContext, fn: () => T): T {
   }
 }
 
-const WATCHER_STATUS = { "bad-watcher": 400, duplicate: 409, "not-found": 404 } as const;
+const WATCHER_STATUS = { "bad-watcher": 400, duplicate: 409, "not-found": 404, stale: 409 } as const;
 
 /** Like guardedRepos, for the watcher store: its input errors become 4xx; a broken store gives the fixed 500. */
 export function guardedWatchers<T>(ctx: ApiContext, fn: () => T): T {
@@ -332,7 +333,7 @@ async function adminRepos(ctx: ApiContext, req: IncomingMessage, res: ServerResp
     const row = adminRow(r.repo, undefined, undefined, r.repo.method === "local" ? await localHasRemote(r.repo.url) : undefined);
     return send(res, 200, row, publicKeys([row])), true;
   }
-  if (seg[3] === "watchers" && seg.length <= 5) return adminWatchers(ctx, req, res, seg, method, by);
+  if (seg[3] === "watchers" && seg.length <= 6) return adminWatchers(ctx, req, res, seg, method, by);
   return false;
 }
 
@@ -356,6 +357,12 @@ function describeVars(ctx: ApiContext): DescribeVars {
   return (w) => read(w)?.var_info;
 }
 
+/** The reason a watcher's flow cannot be loaded (missing, unreadable or malformed); undefined when it can. */
+function flowErrorOf(ctx: ApiContext) {
+  const read = readFlowOf(ctx);
+  return (w: { flow: string; source: string }) => (read(w) ? undefined : `the flow "${w.flow}" cannot be loaded: check its name and that its file is valid`);
+}
+
 /** The variables a run of the watcher starts with before its own: those of the flow and of the server folder, as a run merges them. */
 function flowVarsOf(ctx: ApiContext): FlowVarsOf {
   const read = readFlowOf(ctx);
@@ -375,7 +382,15 @@ export function referenceProblem(rec: Pick<RepoRecord, "owner" | "url">, names: 
   return undefined;
 }
 
-/** The watchers of one repository (admin only): list, add, change (also enable and disable), delete. */
+/** The `shown` of a preview that a save sends along; undefined without the header. */
+function previewHeader(req: IncomingMessage): string | undefined {
+  const value = req.headers["x-watcher-preview"];
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !/^[0-9a-f]{64}$/.test(value)) throw new HttpError(400, "x-watcher-preview must be the shown value of a preview");
+  return value;
+}
+
+/** The watchers of one repository (admin only): list, preview, add, change (also enable and disable), delete. */
 async function adminWatchers(ctx: ApiContext, req: IncomingMessage, res: ServerResponse, seg: string[], method: string, by: string): Promise<boolean> {
   const repoId = seg[2]!;
   const wid = seg[4];
@@ -391,24 +406,49 @@ async function adminWatchers(ctx: ApiContext, req: IncomingMessage, res: ServerR
     guardedWatchers(ctx, listRepoWatchers); // a store that cannot be read is an error here, not an empty list
     return send(res, 200, watcherRows(ctx).filter((w) => w.repoId === repoId)), true;
   }
-  if (seg.length === 4 && method === "POST") {
-    const body = await readJson(req);
-    const rec = known();
+  // What the preview and the save check with.
+  const checks = async (rec: RepoRecord) => ({
+    describe: describeVars(ctx), rules: await loadSettingsRules(flowVarsOf(ctx), ctx.diagLog), local: rec.method === "local",
+    references: (names: string[]) => referenceProblem(rec, names), flowError: flowErrorOf(ctx), actor: "person" as const,
+  });
+  const taken = () => ctx.fileConfig().watchers.map((x) => x.id);
+  const addable = (rec: RepoRecord) => {
     const problem = guardedRepos(ctx, () => watcherRepoProblem(rec, getUser(rec.owner)));
     if (problem) throw new HttpError(400, problem);
-    const rules = await loadSettingsRules(flowVarsOf(ctx), ctx.diagLog);
-    const w = guardedWatchers(ctx, () => addRepoWatcher(repoId, body, { taken: ctx.fileConfig().watchers.map((x) => x.id), describe: describeVars(ctx), rules, local: rec.method === "local", references: (names) => referenceProblem(rec, names) }));
+  };
+  const preview = async (rec: RepoRecord, request: WatcherChangeRequest) => {
+    const opts = { ...(await checks(rec)), taken: taken() };
+    return send(res, 200, guardedWatchers(ctx, () => previewRepoWatcher(repoId, request, opts))), true;
+  };
+  if (method === "POST" && seg.length === 5 && wid === "preview") {
+    const body = await readJson(req);
+    const rec = known();
+    addable(rec);
+    return preview(rec, { kind: "add", input: body });
+  }
+  if (method === "POST" && seg.length === 6 && seg[5] === "preview") {
+    const body = await readJson(req);
+    return preview(known(), { kind: "change", id: wid!, patch: body });
+  }
+  if (seg.length === 4 && method === "POST") {
+    const shown = previewHeader(req);
+    const body = await readJson(req);
+    const rec = known();
+    addable(rec);
+    const opts = { ...(await checks(rec)), taken: taken(), shown };
+    const w = guardedWatchers(ctx, () => addRepoWatcher(repoId, body, opts));
     audit(`watcher ${w.id}: added`);
     ctx.watchers.sync();
     return send(res, 201, rowOf(w.id, w)), true;
   }
   if (seg.length === 5 && method === "PUT") {
+    const shown = previewHeader(req);
     const body = await readJson(req);
     const rec = known();
-    const rules = await loadSettingsRules(flowVarsOf(ctx), ctx.diagLog);
-    const r = guardedWatchers(ctx, () => updateRepoWatcher(repoId, wid!, body, { describe: describeVars(ctx), rules, local: rec.method === "local", references: (names) => referenceProblem(rec, names) }));
+    const opts = { ...(await checks(rec)), shown };
+    const r = guardedWatchers(ctx, () => updateRepoWatcher(repoId, wid!, body, opts));
     if (r.changed.length) {
-      auditActions(ctx.diagLog, by, "repo-change", repoId, watcherChanges(r.before, r.after).map((c) => changeDetail(c, `watcher ${wid}: `)));
+      auditActions(ctx.diagLog, by, "repo-change", repoId, watcherChanges(r.before, r.after).map((c) => changeDetail(c, watcherAuditPrefix(wid!, "person"))));
       ctx.watchers.sync();
     }
     return send(res, 200, rowOf(wid!, r.watcher)), true;

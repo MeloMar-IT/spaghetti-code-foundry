@@ -3,6 +3,7 @@ import { fieldFor, h, modal, showError } from "./dom.js";
 import { mergeVars, splitVars, varFields } from "./var-fields.js";
 
 import { check, f, input, optionsBody, watcherOptions } from "./watcher-options.js";
+import { previewView, problemLine } from "./watcher-preview.js";
 
 const SOURCES = {
   issues: "GitHub issues with a label → run a flow (default issue-gitflow)",
@@ -205,6 +206,43 @@ export function repoWatcherDialog({ repos, flows, existing }) {
     };
     const noRepo = !existing && !available.length;
     let waiting = false;
+    // The preview on the screen: the body it was made for and the value the save sends.
+    let pending = null;
+    const previewBox = h("div", { "aria-live": "polite" });
+    const forget = () => {
+      pending = null;
+      save.textContent = "Save watcher";
+    };
+    // An error of the confirmed save: the preview does not count any more.
+    const markStale = (m) => {
+      if (m) {
+        forget();
+        previewBox.replaceChildren();
+      }
+      mark(m);
+    };
+    const preview = async (body, repoId) => {
+      state.busy = true;
+      save.disabled = true;
+      mark("");
+      forget();
+      previewBox.replaceChildren();
+      try {
+        const p = await (existing ? api.previewRepoWatcherChange(repoId, existing.id, body) : api.previewRepoWatcher(repoId, body));
+        previewBox.replaceChildren(previewView(p));
+        if (p.ok) {
+          pending = { json: JSON.stringify([repoId, body]), shown: p.shown };
+          save.textContent = "Confirm and save";
+        }
+        save.disabled = false;
+        if (!p.ok) mark(problemLine(p.problems[0]));
+      } catch (e) {
+        save.disabled = false;
+        mark(e instanceof TypeError ? "Could not reach the server." : e.message);
+      } finally {
+        state.busy = false;
+      }
+    };
     const save = h("button", { class: "primary", disabled: noRepo, onClick: async () => {
       if (state.busy || noRepo || waiting) return;
       waiting = true;
@@ -226,8 +264,12 @@ export function repoWatcherDialog({ repos, flows, existing }) {
         id: id.value, source: source.value, flow: flow.value, label: label.value, exclude: exclude.value, every: every.value, max: max.value,
         enabled: enabled.el.checked, vars: mergeVars({ ...held(), ...parsed.vars }, read.values), task: task.value, branch: branch.value, at: at.value, timezone: tz.value, releaseBuild: isLocal() ? false : releaseBuild.el.checked, options: opts.values(),
       }, !!existing);
-      const send = () => (existing ? api.saveRepoWatcher(existing.repoId, existing.id, body) : api.addRepoWatcher(repo.value, body));
-      return guarded(state, save, send, close, mark)();
+      const repoId = existing ? existing.repoId : repo.value;
+      // first the preview; a form that changed since then gets a new one
+      if (pending?.json !== JSON.stringify([repoId, body])) return preview(body, repoId);
+      const confirmed = pending.shown;
+      const send = () => (existing ? api.saveRepoWatcher(repoId, existing.id, body, confirmed) : api.addRepoWatcher(repoId, body, confirmed));
+      return guarded(state, save, send, close, markStale)();
     } }, "Save watcher");
     const labelPart = f("Trigger label", label);
     const localNote = h("p", { class: "muted text-sm flush" }, 'A local project: the watcher starts the changes set to "Yes, build this" (state go). Review comments, CI failures and release files need GitHub.');
@@ -276,7 +318,7 @@ export function repoWatcherDialog({ repos, flows, existing }) {
       fieldsBox,
       f("Variables for each run", vars, "For variables the flow does not describe. One name=value per line. github_repo and issue/pr are set automatically."),
       opts.el,
-      enabled.row, err, h("div", { class: "row" }, h("span", { class: "spacer" }), save));
+      enabled.row, previewBox, err,h("div", { class: "row" }, h("span", { class: "spacer" }), save));
   }, { busy: () => state.busy });
 }
 

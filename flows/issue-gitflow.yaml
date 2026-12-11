@@ -312,6 +312,7 @@ var_info:
 steps:
   - id: pull_ticket
     type: shell
+    on_failure: fail
     repo_access: true
     description: Read the GitHub issue as plain text
     run: |
@@ -323,6 +324,7 @@ steps:
       node "$FACTORY_TOOLS/story" text
     max_visits: 5
   - id: feature_branch
+    on_failure: fail
     type: shell
     repo_access: true
     description: Clone, make sure develop exists, and start (or continue) this issue's feature branch from develop
@@ -563,6 +565,7 @@ steps:
     jump_only: true
     on_success: hotfix_branch
   - id: hotfix_branch
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -951,6 +954,7 @@ steps:
         goto: send_back
     on_success: stop
   - id: send_back
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -1133,6 +1137,7 @@ steps:
     on_success: create_split
     on_failure: pull_ticket
   - id: create_split
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -1284,6 +1289,7 @@ steps:
     on_failure: risk_gate
     max_visits: 5
   - id: risk_gate
+    on_failure: fail
     type: shell
     repo_access: true
     description: Post the plan with its risk score; above the threshold (or with the review label) a human approves first
@@ -1299,11 +1305,20 @@ steps:
       out="$FACTORY_OUT_PLAN"; notes=""
       if printf '%s\n' "$FACTORY_OUT_REVISE_PLAN" | grep -q "^PLAN_STATUS: READY"; then out="$FACTORY_OUT_REVISE_PLAN"
       elif [ -n "$FACTORY_OUT_PLAN_REVIEW" ]; then notes="$FACTORY_OUT_PLAN_REVIEW"; fi
-      # Criteria and tests that ask for an action the agents are refused: back to the planner once (plan_rewrite), then marked for a person.
+      # Criteria and tests that ask for an action the agents are refused, or a skill line that cannot be read: back to the planner once (plan_rewrite).
+      # After that, a refused line is marked for a person and a broken skill line (the draft's too) fails the step.
       rw=0; [ "${FACTORY_RAN_PLAN_REWRITE:-0}" -gt "${FACTORY_RAN_PLAN:-0}" ] && rw=1
       if [ "$rw" = 1 ] && printf '%s\n' "$FACTORY_OUT_PLAN_REWRITE" | grep -q "^PLAN_STATUS: READY"; then out="$FACTORY_OUT_PLAN_REWRITE"; fi
       chk=$(printf '%s\n' "$out" | node "$FACTORY_TOOLS/refused-lines" check)
-      if [ "$rw" = 0 ] && printf '%s\n' "$chk" | grep -q "^REFUSED: [1-9]"; then printf 'PLAN_REFUSED\n%s\n=== THE PLAN ===\n%s\n' "$chk" "$out"; exit 0; fi
+      sk=""
+      if [ "$rw" = 0 ] && ! printf '%s\n' "$out" | node "$FACTORY_TOOLS/skill-request" >/dev/null; then
+        if ! { printf '%s\n' "$FACTORY_OUT_PLAN" | grep -q "^SKILL_REQUEST: " && printf '%s\n' "$FACTORY_OUT_PLAN" | node "$FACTORY_TOOLS/skill-request" >/dev/null; }; then
+          sk=$(printf '%s\n' "$out" | node "$FACTORY_TOOLS/skill-request" | sed -n 's/^skill request: /SKILL LINE: /p' | head -1)
+        fi
+      fi
+      if [ "$rw" = 0 ] && { printf '%s\n' "$chk" | grep -q "^REFUSED: [1-9]" || [ -n "$sk" ]; }; then
+        printf 'PLAN_REFUSED\n%s\n' "$chk"; [ -n "$sk" ] && printf '%s\n' "$sk"; printf '=== THE PLAN ===\n%s\n' "$out"; exit 0
+      fi
       out=$(printf '%s\n' "$out" | node "$FACTORY_TOOLS/refused-lines" mark)
       if ! req=$(printf '%s\n' "$out" | node "$FACTORY_TOOLS/skill-request"); then
         draft=${FACTORY_OUT_PLAN:-}
@@ -1368,13 +1383,19 @@ steps:
       - Read
       - Glob
       - Grep
-    description: Rewrite the lines of the plan that ask for a refused action (once; a line that still matches gets the person mark)
+    description: Rewrite the lines of the plan that ask for a refused action, or its skill line that cannot be read (once)
     prompt: |-
-      Below is a plan. Some lines of its "Acceptance criteria" or "Tests" ask for an action the coding agents are refused. The lines are listed first, each with the reason.
+      Below is a plan with problems, listed first: lines of its "Acceptance criteria" or "Tests" that ask for an action the coding agents are refused (each with the reason), and/or a SKILL LINE problem: its SKILL_REQUEST line cannot be read. There may be only one of the two kinds.
 
       {{steps.risk_gate.output}}
 
-      Write the whole plan again, with the same sections and the same decisions. Change only those lines: write a check the agents can run (see the rules below) that still shows the same thing. If a line cannot be checked that way, keep it as it is: the Foundry marks it for a person. Keep every other line as it is, also the RISK_SCORE, RISK_REASON, MECHANICAL and SKILL_REQUEST lines.
+      Write the whole plan again, with the same sections and the same decisions. Change only those lines: write a check the agents can run (see the rules below) that still shows the same thing. If a line cannot be checked that way, keep it as it is: the Foundry marks it for a person. Keep every other line as it is, also the RISK_SCORE, RISK_REASON and MECHANICAL lines, and the SKILL_REQUEST line unless a SKILL LINE problem is listed.
+
+      If a SKILL LINE problem is listed, write the SKILL_REQUEST line again, with the same skill ids, as exactly one line in this form:
+      SKILL_REQUEST: {"version":1,"skills":[{"id":"<skill id>","reason":"<one sentence>","evidence":["path:<file in the repository>"]}]}
+        Start the line at the first column, with no quotes or code block around it. Use only the keys version and skills, and
+        in each skill only id, reason and evidence. A reason has no backticks, < or >. evidence: 1-5 entries, each starting
+        with catalogue:, issue: or path:.
 
       === What the coding agents may run ===
       The steps that write the code may use only this (from their permission rules):
@@ -2289,6 +2310,7 @@ steps:
       - read_only
   - id: risky_check
     type: shell
+    on_failure: fail
     timeout_sec: 7500
     max_visits: 6
     description: "Risky areas: runs the chain tests of the areas the story touches and keeps proof (RISKY: none, ok or missing); no verdict fails the run"
@@ -2665,6 +2687,7 @@ steps:
       - project_scripts
       - read_only
   - id: risky_approve
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -2927,6 +2950,7 @@ steps:
       - project_scripts
       - read_only
   - id: commit
+    on_failure: fail
     type: shell
     repo_access: true
     run: |-
@@ -2944,6 +2968,7 @@ steps:
       - if: "^RISKY_RECHECK:"
         goto: risky_check
   - id: push_feature
+    on_failure: fail
     type: shell
     repo_access: true
     run: |-
@@ -3063,6 +3088,7 @@ steps:
       exit 0
     on_success: merge_develop
   - id: merge_develop
+    on_failure: fail
     type: shell
     repo_access: true
     max_visits: 10
@@ -3159,6 +3185,7 @@ steps:
     on_failure: resolve_conflicts
   - id: check_merge
     type: shell
+    on_failure: fail
     jump_only: true
     max_visits: 3
     description: "The conflict agent ended without a result: check the work tree itself (no unmerged paths, no conflict markers, the merge committed)"
@@ -3410,6 +3437,7 @@ steps:
     on_failure: red_develop
     jump_only: true
   - id: red_develop
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -3508,6 +3536,7 @@ steps:
       - project_scripts
       - read_only
   - id: commit_develop_fix
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -3525,6 +3554,7 @@ steps:
       git push -q origin "$f" && echo "pushed $f" || { echo "the fix is committed on $f but could not be pushed (see above)"; exit 1; }
     on_success: merge_develop
   - id: risky_gate_develop
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -3556,6 +3586,7 @@ steps:
         goto: risky_check
     on_success: push_develop
   - id: push_develop
+    on_failure: fail
     type: shell
     repo_access: true
     description: Push develop; if it moved meanwhile, merge again (after 3 moves, wait for a quiet moment first)
@@ -3648,6 +3679,7 @@ steps:
     run: "\"$FACTORY_TOOLS/area-lock\" release \"$FACTORY_RUN_ID\" @develop >/dev/null 2>&1; printf '%s\\n' \"$FACTORY_OUT_PUSH_DEVELOP\" | grep \"^PAUSED:\" | tail -1"
     on_success: stop
   - id: wait_quiet_develop
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -3690,6 +3722,7 @@ steps:
       exit 1
     on_success: merge_develop
   - id: merge_main
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -3750,6 +3783,7 @@ steps:
     on_success: push_main
     on_failure: red_main
   - id: red_main
+    on_failure: fail
     type: shell
     jump_only: true
     run: |-
@@ -3757,6 +3791,7 @@ steps:
       echo "The tests fail on $FACTORY_VAR_MAIN_BRANCH with the fix merged in. Nothing was pushed to $FACTORY_VAR_MAIN_BRANCH."
       echo "The hotfix branch is kept. Fix the problem on it, or remove the hotfix label and build this issue as a feature."; exit 1
   - id: push_main
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -3787,6 +3822,7 @@ steps:
         goto: merge_main
     on_success: merge_back
   - id: merge_back
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -3876,6 +3912,7 @@ steps:
     on_failure: resolve_back
   - id: check_merge_back
     type: shell
+    on_failure: fail
     jump_only: true
     max_visits: 3
     description: "Hotfix: the conflict agent ended without a result: check the work tree itself (no unmerged paths, no conflict markers, the merge committed)"
@@ -4134,6 +4171,7 @@ steps:
       if git diff --cached --quiet; then echo "the fix changed nothing — testing again"; else git commit -q -m "Fix #$FACTORY_VAR_ISSUE after merging main into develop" && git log --oneline -1; fi
     on_success: test_back
   - id: risky_gate_back
+    on_failure: fail
     type: shell
     jump_only: true
     description: "Hotfix: before develop is pushed, a repair of the merge of main goes back to the chain tests and the reliability review"
@@ -4242,6 +4280,7 @@ steps:
         goto: hotfix_done
     on_success: hotfix_done
   - id: push_back
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -4270,6 +4309,7 @@ steps:
         goto: hotfix_done
     on_success: hotfix_done
   - id: hotfix_done
+    on_failure: fail
     type: shell
     repo_access: true
     jump_only: true
@@ -4415,6 +4455,7 @@ steps:
       exit 0
     on_success: end
   - id: baseline_failed
+    on_failure: fail
     type: shell
     jump_only: true
     description: "Stop: the tests fail before any change, and not only the tests the issue names to fix"

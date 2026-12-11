@@ -71,13 +71,15 @@ export const PLAN_PHASE_STEPS = new Set<string>([...SKILL_REQUEST_GATES, "plan",
 
 /**
  * The step record of a run's final READY plan gate; undefined when there is none: the plan was not READY, it is
- * being planned again, or the run is older than the check (its gate came from a flow that did not run
+ * being planned again, it is waiting for its rewrite, or the run is older than the check (its gate came from a flow that did not run
  * tools/skill-request, so its output holds the planner's raw text).
  * Pass `flowDef` (as stored in the run) to have that provenance checked; without it only the history is read.
  */
 export function planGateRecord(run: Pick<RunSummary, "history"> & Partial<Pick<RunSummary, "flowDef">>): StepRecord | undefined {
   const last = [...run.history].reverse().find((r) => !r.parent && PLAN_PHASE_STEPS.has(r.id));
   if (!last || !last.ok || !(SKILL_REQUEST_GATES as readonly string[]).includes(last.id)) return undefined;
+  // risk_gate sent the plan back to plan_rewrite: that plan, and its skill line, are not final.
+  if (last.id === "risk_gate" && /^PLAN_REFUSED[ \t]*\r?\n/.test(last.output)) return undefined;
   // Provenance: only a gate of a flow that checks the line with the tool produced a validated one.
   if (run.flowDef) {
     const def = run.flowDef.steps?.find((s) => s.id === last.id);
