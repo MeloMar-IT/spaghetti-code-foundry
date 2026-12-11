@@ -358,6 +358,7 @@ export const api = {
   resetSetting: (key, version) => req("POST", "/api/settings/reset", { key }, false, false, version ? { "x-config-version": version } : undefined),
   watchers: () => req("GET", "/api/watchers"),
   monitor: () => req("GET", "/api/monitor"),
+  monitorTrends: (days) => req("GET", `/api/monitor/trends${days ? `?days=${enc(String(days))}` : ""}`, undefined, false, false, undefined, AbortSignal.timeout(SAVE_TIMEOUT_MS)),
   monitorOff: () => req("POST", "/api/monitor/off", {}),
   monitorOn: () => req("POST", "/api/monitor/on", {}),
   muteMonitor: (body) => req("POST", "/api/monitor/mutes", body),

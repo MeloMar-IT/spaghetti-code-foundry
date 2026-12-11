@@ -153,6 +153,7 @@ const EXAMPLES: Record<string, Example> = {
   "DELETE monitor/mutes/:id": no("monitor/mutes/0000000000000000", 404),
   "POST monitor/retry": no("monitor/retry", 400, {}),
   "GET monitor/findings/:id": no("monitor/findings/0000000000000000", 404),
+  "GET monitor/trends": no("monitor/trends", 200),
   "POST monitor/story": no("monitor/story", 400, {}),
   "POST clean": no("clean", 200, {}),
   "GET providers": no("providers", 200),

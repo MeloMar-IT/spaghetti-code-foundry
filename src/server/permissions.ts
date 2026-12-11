@@ -80,6 +80,7 @@ export const RULES: Rule[] = [
   r("DELETE", "busy", "no", "switch busy mode off; busy mode that comes from a running program of `governor.busy_apps` stays until the program ends"),
   r("GET", "monitor", "no", "whether the monitor makes bug stories (on, off, quiet after a restart, or stopped by the circuit breaker), when it last checked, how many stories it made today, its findings with their states, its detectors and its mutes, and the monitor's settings with their ranges, defaults, values and whether config.yaml states them"),
   r("GET", "monitor/findings/:id", "no", "the evidence, bug stories and runs of one finding of the monitor"),
+  r("GET", "monitor/trends", "no", "the trends of the monitor over the last `days` (1 to 30, default 7): per flow and step the failed share and median time against the days before, the outcome of each setting change of the last 30 days, and how many findings are open and wait for you; read-only"),
   r("POST", "monitor/story", "no", "make the bug story of one finding of the monitor now (the waiting rules do not apply; the off switch, mutes and the two tries do)"),
   r("POST", "monitor/off", "no", "stop the monitor from making bug stories"),
   r("POST", "monitor/on", "no", "let the monitor make bug stories again"),

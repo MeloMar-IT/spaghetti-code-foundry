@@ -490,7 +490,7 @@ describe("user router", () => {
 describe("admin router", () => {
   const stub = (over: Record<string, any> = {}) => {
     const names = [
-      "./editor.js", "./graph.js", "./library.js", "./admin.js", "./watchers.js", "./maintenance.js", "./models.js", "./dashboard.js", "./problems.js", "./flow-problems.js", "./runs.js",
+      "./editor.js", "./graph.js", "./library.js", "./admin.js", "./watchers.js", "./maintenance.js", "./models.js", "./dashboard.js", "./problems.js", "./trends.js", "./flow-problems.js", "./runs.js",
       "./admin-repos.js", "./admin-credentials.js", "./admin-ai-accounts.js", "./operations.js", "./epic-page.js", "./epics.js", "./refinement.js", "./repos.js", "./repo-view.js", "./repo-admin-sections.js", "./users.js", "./service-accounts.js", "./user-detail.js", "./user/start.js", "./setup-check.js", "./onboarding-agents.js", "./audit.js", "./autonomy.js", "./board.js", "./simple.js", "./simple-change.js",
     ];
     return {
@@ -580,6 +580,14 @@ describe("admin router", () => {
       expect(mocks[fn].mock.calls[0]!.slice(1), hash).toEqual(expected);
       for (const [name, other] of Object.entries(mocks)) if (name !== fn) expect(other, hash).not.toHaveBeenCalled();
     }
+  });
+
+  it("routes the Trends page", async () => {
+    setup("#/trends");
+    const renderTrends = vi.fn(async (box: FakeElement) => { real.dom.mount(box, el("trends page")); });
+    await loadRouter("app.js", stub({ "./trends.js": { renderTrends } }));
+    await vi.waitFor(() => expect(renderTrends).toHaveBeenCalledTimes(1));
+    expect(renderTrends.mock.calls[0]!.slice(1)).toEqual([{ readOnly: false }]);
   });
 
   it("starts Ask Foundry for an admin", async () => {
@@ -716,7 +724,7 @@ describe("support levels", () => {
     "./health.js": { loadHealth: vi.fn(), startHealth: vi.fn() },
     "./since.js": { startSince: vi.fn() },
     "./turn.js": { renderYourTurn: vi.fn(), startBadge: async () => 0, startHash: () => null },
-    ...Object.fromEntries(["./library.js", "./admin.js", "./watchers.js", "./maintenance.js", "./dashboard.js", "./problems.js", "./runs.js", "./admin-repos.js",
+    ...Object.fromEntries(["./library.js", "./admin.js", "./watchers.js", "./maintenance.js", "./dashboard.js", "./problems.js", "./trends.js", "./runs.js", "./admin-repos.js",
       "./admin-credentials.js", "./admin-ai-accounts.js", "./operations.js", "./epic-page.js", "./epics.js", "./refinement.js", "./repos.js", "./repo-view.js", "./repo-admin-sections.js", "./users.js", "./service-accounts.js", "./user-detail.js", "./user/start.js", "./setup-check.js", "./onboarding-agents.js", "./audit.js", "./autonomy.js", "./board.js", "./simple.js", "./simple-change.js"].map((n) => [n, never])),
     "./models.js": { refreshModelLists: vi.fn(), renderModels: vi.fn(), renderModelDetail: vi.fn() },
     "./flow-page.js": { createFlowPage: () => ({ refreshFlows: async () => {}, renderSidebar: vi.fn(), renderFlowView: vi.fn(), openFlow: vi.fn(), openNew: vi.fn(), newBlank: vi.fn(), save: vi.fn(), generateDialog: vi.fn(), confirmDiscard: async () => true, dialogOpen: () => dialogs > 0 }) },

@@ -136,7 +136,7 @@ lists every place of the Admin view and the pages in it:
 | **Board** | Board | `#/board`. Admin view only. Where every change is, in columns per repository |
 | **Repositories** | My repositories | `#/repos`. The repositories you work in, and how the Foundry signs in to them. In the Advanced view the place itself is called **My repositories** |
 | **Flows** | Flows, Library | Admin view only. Flows: your flows and the built-in ones: edit, create, run. Library: reusable blocks of steps to drop into flows |
-| **Administration** | Overview, Problems, Watchers, Models, Dashboard, Users, All repositories, Credentials, AI accounts, Audit, Autonomy, Settings, Maintenance | `#/operations`. Admin view only. Overview: what needs attention, on one page; the Problems page lists what the monitor found. Watchers: automatic runs from GitHub issues, PR comments, red CI, or a schedule. Models: which agents and models are available, and which model runs which step. Dashboard: spend, success rate, where runs fail, eval results. Users: the accounts: add, edit, block and delete them. All repositories: the repositories of all accounts, their settings, and transfer to another account. Credentials: the stored credentials of all accounts, without any secret. AI accounts: the shared AI accounts for Claude and Codex steps; add and remove them, no secret is shown. Audit: who did what, with filters and a CSV export. Autonomy: the autonomy level of every repository and flow, and the requests that wait. Settings: budget, safety, notifications, bot identity. Maintenance: clean up old run workspaces |
+| **Administration** | Overview, Problems, Trends, Watchers, Models, Dashboard, Users, All repositories, Credentials, AI accounts, Audit, Autonomy, Settings, Maintenance | `#/operations`. Admin view only. Overview: what needs attention, on one page; the Problems page lists what the monitor found. Watchers: automatic runs from GitHub issues, PR comments, red CI, or a schedule. Models: which agents and models are available, and which model runs which step. Dashboard: spend, success rate, where runs fail, eval results. Users: the accounts: add, edit, block and delete them. All repositories: the repositories of all accounts, their settings, and transfer to another account. Credentials: the stored credentials of all accounts, without any secret. AI accounts: the shared AI accounts for Claude and Codex steps; add and remove them, no secret is shown. Audit: who did what, with filters and a CSV export. Autonomy: the autonomy level of every repository and flow, and the requests that wait. Settings: budget, safety, notifications, bot identity. Maintenance: clean up old run workspaces |
 
 Which of these places you see depends on your view:
 
@@ -4674,6 +4674,16 @@ sidebar, then **Problems** under **Operations**.
   only when the setting is in the file. A comment on the same line goes with it; comment lines above
   it stay. A section left empty goes too.
 
+#### The Trends page
+
+**Trends** (`#/trends`, admins only) puts three things on one page: what waits for you, what the setting changes did, and how the steps move. To open it, switch to the **Admin** view, choose **Administration** in the sidebar, then **Trends** under **Operations**. It only reads; it changes nothing.
+
+- **Waiting for you.** The controller's suggestions that wait for an approval, as cards with **Approve** and **Dismiss** (the same cards as on a watcher's page; in a read-only view they have no buttons). Each card links to its watcher. Without a suggestion the page says "No suggestions wait for you." Below them one sentence on the monitor's problems: "N problems of the monitor wait for you", with a link to the [Problems page](#the-problems-page). If the findings file cannot be read, the sentence says so.
+- **Setting changes.** Each change of a repository watcher's settings in the last 30 days, with the same verdict as `scf monitor changes`: when, the watcher, the names of the settings that changed, the outcome (`better`, `worse`, `unclear`, or `so far` while the period is still open), the reason, and the failed share, median and slot wait before and after. No value of a setting is shown. If the setting history cannot be read, the section says so.
+- **Steps.** For each flow and step: the failed share and the median time of the last days against the days before. Pick the period with **Period** (7, 14 or 30 days; 7 is the default). Held, limit and network failures are not counted. A side with fewer than 5 steps shows "too few runs" and no direction. Steps that got better or worse are listed first; the others are under **Other steps**. If some step measures are lost or cannot be read, the page says so, and the numbers may be off.
+
+The same data is at `GET /api/monitor/trends?days=N` (admins only; `days` is a whole number from 1 to 30, default 7; any other value gives 400).
+
 ### How issue watchers use labels
 
 For each issue with the trigger label the watcher sets status labels, so you can follow along
@@ -6329,7 +6339,7 @@ The Foundry can run in a container. The image sets `SCF_CONTAINER=1`; on macOS a
 
 | Group | Pages | Address |
 |---|---|---|
-| **Operations** | Overview, Problems, Watchers, Models, Dashboard | `#/operations`, `#/problems`, `#/watchers`, `#/models`, `#/dashboard` |
+| **Operations** | Overview, Problems, Trends, Watchers, Models, Dashboard | `#/operations`, `#/problems`, `#/trends`, `#/watchers`, `#/models`, `#/dashboard` |
 | **People and access** | Users, All repositories, Credentials, AI accounts, Audit, Autonomy | `#/users`, `#/all-repos`, `#/credentials`, `#/ai-accounts`, `#/audit`, `#/autonomy` |
 | **System** | Settings, Maintenance | `#/settings`, `#/maintenance` |
 
@@ -7208,6 +7218,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `DELETE /api/busy` | yes | no | admin | switch busy mode off; busy mode that comes from a running program of `governor.busy_apps` stays until the program ends |
 | `GET /api/monitor` | yes | no | admin | whether the monitor makes bug stories (on, off, quiet after a restart, or stopped by the circuit breaker), when it last checked, how many stories it made today, its findings with their states, its detectors and its mutes, and the monitor's settings with their ranges, defaults, values and whether config.yaml states them |
 | `GET /api/monitor/findings/:id` | yes | no | admin | the evidence, bug stories and runs of one finding of the monitor |
+| `GET /api/monitor/trends` | yes | no | admin | the trends of the monitor over the last `days` (1 to 30, default 7): per flow and step the failed share and median time against the days before, the outcome of each setting change of the last 30 days, and how many findings are open and wait for you; read-only |
 | `POST /api/monitor/story` | yes | no | admin | make the bug story of one finding of the monitor now (the waiting rules do not apply; the off switch, mutes and the two tries do) |
 | `POST /api/monitor/off` | yes | no | admin | stop the monitor from making bug stories |
 | `POST /api/monitor/on` | yes | no | admin | let the monitor make bug stories again |
