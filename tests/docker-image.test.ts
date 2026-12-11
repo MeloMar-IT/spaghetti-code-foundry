@@ -1,0 +1,197 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import { parse } from "yaml";
+import { DEFAULT_STOP_GRACE_SECONDS } from "../src/container.js";
+
+const read = (p: string): string => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
+
+/** Dockerfile stages: split at FROM lines, join `\` continuations, drop comments. */
+function stages(): string[][] {
+  const lines = read("Dockerfile").replace(/\\\n/g, " ").split("\n")
+    .map((l) => l.trim()).filter((l) => l !== "" && !l.startsWith("#"));
+  const out: string[][] = [];
+  for (const l of lines) {
+    if (l.startsWith("FROM ")) out.push([]);
+    out[out.length - 1]?.push(l);
+  }
+  return out;
+}
+
+const SECRETISH = /KEY|TOKEN|SECRET|PASSWORD/i;
+const all = stages();
+const last = all[all.length - 1] ?? [];
+const lastText = last.join("\n");
+
+interface Compose {
+  services: Record<string, {
+    image: string; ports: string[]; volumes: string[]; secrets: string[];
+    environment: Record<string, string>; stop_grace_period: string;
+  }>;
+  volumes: Record<string, unknown>;
+  secrets: Record<string, Record<string, unknown>>;
+}
+const compose = parse(read("compose.yaml")) as Compose;
+const svc = Object.values(compose.services)[0];
+
+describe("Dockerfile", () => {
+  it("builds, packs and installs production dependencies in earlier stages", () => {
+    expect(all.length).toBeGreaterThanOrEqual(2);
+    const first = (all[0] ?? []).join("\n");
+    expect(first).toMatch(/npm ci/);
+    expect(first).toMatch(/npm run build/);
+    expect(first).toMatch(/mkdir -p \/out[^\n]*npm pack/);
+    const early = all.slice(0, -1).flat().join("\n");
+    expect(early).toMatch(/npm ci --omit=dev/);
+  });
+
+  it("uses one pinned base image", () => {
+    const froms = all.map((s) => s[0] ?? "");
+    expect(froms.every((f) => /node:22-bookworm-slim/.test(f) && !/:latest/.test(f))).toBe(true);
+  });
+
+  it("runs as a non-root user, set after the last RUN", () => {
+    const users = last.filter((l) => l.startsWith("USER "));
+    expect(users).toHaveLength(1);
+    expect(users[0]).not.toMatch(/^USER (root|0)\b/);
+    const lastRun = last.map((l, i) => (l.startsWith("RUN ") ? i : -1)).reduce((a, b) => Math.max(a, b), -1);
+    expect(last.indexOf(users[0] ?? "")).toBeGreaterThan(lastRun);
+  });
+
+  it("sets the container environment and a health check", () => {
+    expect(lastText).toMatch(/SCF_CONTAINER=1/);
+    expect(lastText).toMatch(/SCF_HOME=\/data(\s|$)/m);
+    expect(lastText).toMatch(/CODEX_HOME=\/data\//);
+    expect(lastText).toMatch(/HEALTHCHECK .*"scf", "live"/);
+  });
+
+  it("copies into the final stage only from other stages", () => {
+    const copies = last.filter((l) => l.startsWith("COPY "));
+    expect(copies.length).toBeGreaterThan(0);
+    expect(copies.every((l) => l.includes("--from="))).toBe(true);
+  });
+
+  it("has no compilers or test tools in the final stage", () => {
+    expect(lastText).not.toMatch(/build-essential|\bgcc\b|g\+\+|\bmake\b|python3|vitest|typescript|npm run build/);
+  });
+
+  it("has no secret-looking ENV or ARG names", () => {
+    const names = all.flat().filter((l) => /^(ENV|ARG) /.test(l))
+      .flatMap((l) => l.replace(/^(ENV|ARG) /, "").split(/\s+/).map((kv) => kv.split("=")[0] ?? ""));
+    expect(names.filter((n) => SECRETISH.test(n))).toEqual([]);
+  });
+
+  it("starts through tini", () => {
+    expect(lastText).toMatch(/ENTRYPOINT \["\/usr\/bin\/tini", "--", "scf"\]/);
+  });
+});
+
+describe(".dockerignore", () => {
+  const rules = read(".dockerignore").split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+
+  it("keeps out the repository, dependencies, secrets and tests", () => {
+    for (const r of [".git", "node_modules", ".env*", "scf-credential-key*", "tests"]) {
+      expect(rules).toContain(r);
+    }
+  });
+
+  it("keeps every file of package.json files except dist", () => {
+    const files = (JSON.parse(read("package.json")) as { files: string[] }).files;
+    const dropped = files.filter((f) => f !== "dist").filter((f) => {
+      const ignored = rules.filter((r) => !r.startsWith("!")).some((r) => {
+        const base = r.replace(/\/\*$/, "");
+        return f === base || f.startsWith(`${base}/`);
+      });
+      const brought = rules.filter((r) => r.startsWith("!")).some((r) => {
+        const keep = r.slice(1).replace(/\/$/, "");
+        return f === keep || f.startsWith(`${keep}/`);
+      });
+      return ignored && !brought;
+    });
+    expect(dropped).toEqual([]);
+  });
+});
+
+describe("compose.yaml", () => {
+  it("has one service with one volume at /data", () => {
+    expect(Object.keys(compose.services)).toHaveLength(1);
+    expect(svc?.volumes).toHaveLength(1);
+    const [name, target] = (svc?.volumes[0] ?? "").split(":");
+    expect(target).toBe("/data");
+    expect(Object.keys(compose.volumes)).toContain(name);
+  });
+
+  it("gets the key from a file secret, not the environment", () => {
+    expect(svc?.secrets).toContain("scf-credential-key");
+    const secret = compose.secrets["scf-credential-key"];
+    expect(secret?.file).toBeTruthy();
+    expect(secret).not.toHaveProperty("environment");
+    const env = Object.keys(svc?.environment ?? {});
+    expect(env.filter((n) => SECRETISH.test(n) || n === "SCF_CREDENTIAL_KEY_FILE")).toEqual([]);
+  });
+
+  it("binds every port to 127.0.0.1", () => {
+    expect(svc?.ports.length).toBeGreaterThan(0);
+    expect(svc?.ports.every((p) => p.startsWith("127.0.0.1:"))).toBe(true);
+  });
+
+  it("waits longer than the stop grace time", () => {
+    const grace = Number.parseInt(svc?.environment.SCF_STOP_GRACE_SECONDS ?? "", 10);
+    const seconds = Number.isNaN(grace) ? DEFAULT_STOP_GRACE_SECONDS : grace;
+    expect(Number.parseInt(svc?.stop_grace_period ?? "0", 10)).toBeGreaterThan(seconds);
+  });
+
+  it("names the image by tag, never latest", () => {
+    expect(svc?.image).toMatch(/^ghcr\.io\/melomar-it\/spaghetti-code-foundry:/);
+    expect(svc?.image).not.toMatch(/:latest$/);
+  });
+});
+
+describe("image workflow", () => {
+  interface Step { name?: string; run?: string; if?: string; with?: Record<string, unknown>; uses?: string }
+  const wf = parse(read(".github/workflows/image.yml")) as {
+    on: { push: { tags: string[] } };
+    permissions: Record<string, string>;
+    jobs: { image: { permissions: Record<string, string>; env: Record<string, string>; steps: Step[] } };
+  };
+  const job = wf.jobs.image;
+
+  it("runs for version tags with the smallest permissions", () => {
+    expect(wf.on.push.tags).toEqual(["v*.*.*"]);
+    expect(wf.permissions).toEqual({});
+    expect(job.permissions).toEqual({ contents: "read", packages: "write" });
+  });
+
+  it("has no expression inside a run script", () => {
+    const runs = job.steps.map((s) => s.run ?? "");
+    expect(runs.filter((r) => r.includes("${{"))).toEqual([]);
+  });
+
+  it("checks the tag against package.json", () => {
+    expect(job.steps.some((s) => /package\.json/.test(s.run ?? "") && /\$TAG/.test(s.run ?? ""))).toBe(true);
+  });
+
+  it("fails closed when the registry check fails for another reason", () => {
+    const guard = job.steps.find((s) => s.name?.startsWith("Guard"))?.run ?? "";
+    expect(guard).toMatch(/MANIFEST_UNKNOWN/);
+    expect(guard).toMatch(/exit 1/);
+    expect(guard).not.toMatch(/\|\|\s*echo/);
+  });
+
+  it("runs the smoke container with the gateway trusted, as compose does", () => {
+    const smoke = job.steps.find((s) => s.name === "Smoke test")?.run ?? "";
+    expect(smoke).toMatch(/-e SCF_TRUST_GATEWAY=1/);
+    expect(smoke).toMatch(/-p 127\.0\.0\.1:4777:4777/);
+  });
+
+  it("guards against replacing a published tag before pushing", () => {
+    expect(job.steps.some((s) => /imagetools inspect/.test(s.run ?? ""))).toBe(true);
+    const push = job.steps.find((s) => s.with?.push === true);
+    expect(push?.if).toMatch(/guard\.outputs\.exists != 'true'/);
+    expect(String(push?.with?.platforms)).toContain("linux/arm64");
+    expect(push?.with?.tags).toBe("${{ env.IMAGE }}:${{ steps.v.outputs.version }}");
+  });
+
+  it("publishes to the project image name", () => {
+    expect(job.env.IMAGE).toMatch(/^ghcr\.io\/melomar-it\/spaghetti-code-foundry$/);
+  });
+});

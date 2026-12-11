@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TOOLS_DIR } from "../src/engine/guards.js";
 import { outputEnvName, varEnvName } from "../src/engine/template.js";
 import { parseFlow } from "../src/flow/load.js";
@@ -54,6 +54,18 @@ describe("runShellStepAlone", () => {
       `FACTORY_WORKDIR=${workspace}`,
       "SCF_VAR_GITHUB_REPO=x",
     ]) expect(env).toContain(line);
+  });
+
+  it("removes an inherited variable when its env value is undefined", async () => {
+    vi.stubEnv("SOME_HARNESS_VAR", "inherited");
+    try {
+      const kept = await run('echo "${SOME_HARNESS_VAR-unset}"');
+      const gone = await run('echo "${SOME_HARNESS_VAR-unset}"', { env: { SOME_HARNESS_VAR: undefined } });
+      expect(kept.output.trim()).toBe("inherited");
+      expect(gone.output.trim()).toBe("unset");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("does not pass on the values of a live run", async () => {

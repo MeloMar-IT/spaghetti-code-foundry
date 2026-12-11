@@ -257,12 +257,56 @@ if (prompt.startsWith("Investigate one finding of the Foundry's monitor")) {
       type: "result",
       subtype: fail === "budget" ? "error_max_budget_usd" : "success",
       is_error: Boolean(fail),
-      result: fail ? "API Error: 500 internal error" : process.env.FAKE_INVESTIGATE ?? '{"verdict":"bug","cause":"The timer of the check is not cleared.","where":["src/queue/watcher.ts"],"reproduce":["Start a watcher and wait."]}',
+      result: fail ? "API Error: 500 internal error" : process.env.FAKE_INVESTIGATE ?? '{"verdict":"bug","title":"The timer of the watcher check is never cleared","cause":"The timer of the check is not cleared.","facts":[{"kind":"observed","text":"The server log shows the check running twice."},{"kind":"unknown","text":"Whether a restart clears it."}],"where":["src/queue/watcher.ts"],"out_of_scope":["The scheduler."],"reproduce":["Start a watcher and wait."],"criteria":["The timer is cleared when the watcher stops."],"verify":"npm test -- tests/watcher-move.test.ts","unknowns":["Whether other watchers are affected."]}',
       session_id: "s",
       total_cost_usd: Number(process.env.FAKE_INVESTIGATE_COST ?? 0.02),
       num_turns: 1,
     });
   }
+  await new Promise((resolve) => process.stdout.write("", resolve));
+  process.exit(fail ? 1 : 0);
+}
+// The setup agent's watcher proposal ("Setup agent: propose a watcher"): FAKE_SETUP_PROPOSAL replaces the answer (default: the JSON after the line "Draft: ");
+// FAKE_SETUP_PROPOSAL_FAIL=error gives an error result. FAKE_SETUP_PROPOSAL_CAPTURE (a file path) gets one JSON line per call: args, cwd, files, tokens, prompt.
+if (prompt.startsWith("Setup agent: propose a watcher")) {
+  const capture = process.env.FAKE_SETUP_PROPOSAL_CAPTURE;
+  if (capture) {
+    const files = Object.fromEntries(readdirSync(".").sort().map((n) => [n, readFileSync(n, "utf8")]));
+    const tokens = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"].filter((n) => process.env[n] !== undefined);
+    appendFileSync(capture, `${JSON.stringify({ args, cwd: process.cwd(), files, tokens, prompt })}\n`);
+  }
+  const fail = process.env.FAKE_SETUP_PROPOSAL_FAIL;
+  const draft = prompt.split("\n").find((l) => l.startsWith("Draft: "))?.slice("Draft: ".length) ?? "{}";
+  emit({
+    type: "result",
+    subtype: "success",
+    is_error: Boolean(fail),
+    result: fail ? "API Error: 500 internal error" : process.env.FAKE_SETUP_PROPOSAL ?? draft,
+    session_id: "s",
+    total_cost_usd: 0.02,
+    num_turns: 1,
+  });
+  await new Promise((resolve) => process.stdout.write("", resolve));
+  process.exit(fail ? 1 : 0);
+}
+// The setup agent's watcher review ("Setup agent: review a watcher"): FAKE_SETUP_REVIEW is the answer (default: no findings);
+// FAKE_SETUP_REVIEW_FAIL=error gives an error result. FAKE_SETUP_REVIEW_CAPTURE (a file path) gets one JSON line per call: args, tokens, prompt.
+if (prompt.startsWith("Setup agent: review a watcher")) {
+  const capture = process.env.FAKE_SETUP_REVIEW_CAPTURE;
+  if (capture) {
+    const tokens = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"].filter((n) => process.env[n] !== undefined);
+    appendFileSync(capture, `${JSON.stringify({ args, tokens, prompt })}\n`);
+  }
+  const fail = process.env.FAKE_SETUP_REVIEW_FAIL;
+  emit({
+    type: "result",
+    subtype: "success",
+    is_error: Boolean(fail),
+    result: fail ? "API Error: 500 internal error" : process.env.FAKE_SETUP_REVIEW ?? '{"findings":[]}',
+    session_id: "s",
+    total_cost_usd: 0.02,
+    num_turns: 1,
+  });
   await new Promise((resolve) => process.stdout.write("", resolve));
   process.exit(fail ? 1 : 0);
 }

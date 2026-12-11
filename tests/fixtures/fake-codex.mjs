@@ -13,6 +13,7 @@
 // The line ends with login=<yes|no> env=<yes|no> (whether $CODEX_HOME/auth.json and $CODEX_HOME/.env exist).
 // "CODEX_REFRESH <text>" (a whole line) writes <text> to $CODEX_HOME/auth.json, to stand in for a token refresh.
 // It reads $CODEX_HOME (never $HOME/.codex) and $HOME/.agents/skills (the trailing agents_skills=<names|-> part, as the real CLI does); config.toml is "ignored" (no MCP names) when --ignore-user-config is in the args.
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 
@@ -171,6 +172,9 @@ for (const line of prompt.split("\n")) {
   if (cw) child(CHILD_WRITE, cw[1], cw[2]);
   const sv = line.match(/^SHOWVARS (.*)$/);
   if (sv) shown.push(...sv[1].split(/\s+/).filter(Boolean).map((n) => `${n}=${process.env[n] ?? "(unset)"}`));
+  // "SHOWHASH A": "hash of A: <SHA-256>" (or "(unset)"), to prove which value a step got when the output hides it.
+  const sh = line.match(/^SHOWHASH (\S+)$/);
+  if (sh) shown.push(`hash of ${sh[1]}: ${process.env[sh[1]] === undefined ? "(unset)" : createHash("sha256").update(process.env[sh[1]]).digest("hex")}`);
   if (line === "SHOWALLENV") shown.push(`env: ${Object.keys(process.env).sort().join(" ")}`);
   if (line === "SHOWCODEXHOME") codexHomeLine = showCodexHome();
   const rf = line.match(/^CODEX_REFRESH (.*)$/);

@@ -11,6 +11,7 @@ const wrongKind: Record<string, string[]> = {
   "api-restart": ["monitor-repairs.jsonl"],
   "auto-retry": ["monitor-repairs.jsonl"],
   "break-glass": ["audit.jsonl"],
+  "controller-rollback": ["audit.jsonl"],
   "feed-api": ["feed.json"],
   "issue-list": ["issue-lists"],
   "keychain-doctor": ["credentials.json"],

@@ -16,6 +16,7 @@ import { SESSION_TTL_MS, csrfToken, findSession, revokeSession, sessionId } from
 import { StoreError } from "../auth/store.js";
 import { homeMoved } from "../home.js";
 import { HttpError, readJson, send, str } from "./http.js";
+import { forgotPasswordRoute, resetMailReady } from "./forgot-password.js";
 import { localGateway } from "./gateway.js";
 import { clientAddress, isLoopback, requestAccess } from "./net.js";
 import type { ApiContext, Route } from "./server.js";
@@ -28,13 +29,21 @@ export const SESSION_RECHECK_MS = 4000;
 export interface Throttles {
   accounts: Throttle;
   clients: Throttle;
+  /** Forgot-password requests per address and per client (#1374): separate from sign-in, never lock. */
+  resetAddresses: Throttle;
+  resetClients: Throttle;
 }
 const throttles = new WeakMap<ApiContext, Throttles>();
 export function throttlesOf(ctx: ApiContext): Throttles {
   let t = throttles.get(ctx);
   if (!t) {
     const now = ctx.opts.signInClock;
-    t = { accounts: new Throttle({ lock: true, now }), clients: new Throttle({ lock: false, now }) };
+    t = {
+      accounts: new Throttle({ lock: true, now }),
+      clients: new Throttle({ lock: false, now }),
+      resetAddresses: new Throttle({ lock: false, now }),
+      resetClients: new Throttle({ lock: false, now }),
+    };
     throttles.set(ctx, t);
   }
   return t;
@@ -348,7 +357,7 @@ async function setup(ctx: ApiContext, req: IncomingMessage, res: ServerResponse)
   });
 }
 
-/** The routes that need no session: GET /api/live and /api/ready, GET/POST/DELETE /api/session, POST /api/setup and POST /api/set-password. */
+/** The routes that need no session: GET /api/live and /api/ready, GET/POST/DELETE /api/session, POST /api/setup, POST /api/set-password and POST /api/forgot-password. */
 export async function authRoutes(ctx: ApiContext, req: IncomingMessage, res: ServerResponse, seg: string[], method: string): Promise<boolean> {
   if (seg.length !== 1) return false;
   // Liveness for a container's health check (#1369): no session, from anywhere, says nothing.
@@ -360,12 +369,17 @@ export async function authRoutes(ctx: ApiContext, req: IncomingMessage, res: Ser
   }
   if (seg[0] === "setup" && method === "POST") return await setup(ctx, req, res), true;
   if (seg[0] === "set-password" && method === "POST") return await setPasswordWithLink(ctx, req, res), true;
+  if (seg[0] === "forgot-password" && method === "POST") {
+    notMoved();
+    return await forgotPasswordRoute(ctx, req, res, throttlesOf(ctx), clientKey(req)), true;
+  }
   if (seg[0] !== "session") return false;
   if (method === "GET") {
     if (hasIdentityProvider()) return await providerSessionView(ctx, req, res), true;
     await guarded(ctx, () => {
       const cur = currentSession(ctx, req);
-      send(res, 200, { user: cur ? publicFields(cur.user) : null, ...(cur ? { csrfToken: csrfToken(cur.token) } : {}), setupNeeded: !hasAdmin() });
+      const passwordReset = resetMailReady(ctx.config()) ? { passwordReset: true } : {};
+      send(res, 200, { user: cur ? publicFields(cur.user) : null, ...(cur ? { csrfToken: csrfToken(cur.token) } : {}), setupNeeded: !hasAdmin(), ...passwordReset });
     });
     return true;
   }

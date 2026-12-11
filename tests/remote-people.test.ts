@@ -34,7 +34,7 @@ describe("accounts and administration", () => {
     // every call that blocks, deletes, resets, transfers or changes a role asks first
     const asks = PEOPLE.filter((c) => c.confirm).map((c) => `${c.area} ${c.action}`).sort();
     expect(cmd("admin", "ai-account-add").prompts).toEqual([{ field: "secret", label: "Secret", hidden: true }]);
-    expect(asks).toEqual(["admin ai-account-remove", "admin repo-ready", "admin repo-settings", "admin repo-transfer", "admin watcher-remove", "secrets remove", "service-accounts revoke", "service-accounts rotate", "service-accounts set", "users add", "users block", "users remove", "users reset", "users role", "users set-app-repos"]);
+    expect(asks).toEqual(["admin ai-account-remove", "admin repo-ready", "admin repo-settings", "admin repo-transfer", "admin settings-undo", "admin watcher-remove", "secrets remove", "service-accounts revoke", "service-accounts rotate", "service-accounts set", "users add", "users block", "users remove", "users reset", "users role", "users set-app-repos"]);
   });
 
   it("adds an account and hands its set-password token over once", async () => {
@@ -262,6 +262,15 @@ describe("accounts and administration", () => {
     expect(listed[0]).toMatch(/^ID +SOURCE +FLOW +EVERY +ENABLED +STATE$/);
     expect(listed[1]).toMatch(/^nightly +issues +default +10m +false +disabled$/);
     expect((await scf(["admin", "watcher-set", id, "nightly", "--every", "30m", "--max-per-tick", "2", "--json"])).json()).toMatchObject({ id: "nightly", every: "30m", max_per_tick: 2, enabled: false });
+    // a change with a reason is kept; settings-undo puts the earlier value back (#1310)
+    await scf(["admin", "watcher-set", id, "nightly", "--every", "40m", "--reason", "slower"]);
+    const history = (await scf(["admin", "settings-history", "--json"])).json<{ id: string; reason?: string; canUndo: boolean }[]>();
+    expect(history[0]).toMatchObject({ reason: "slower", canUndo: true });
+    expect((await scf(["admin", "settings-history", "--limit", "1"])).out).toMatch(/slower/);
+    await expect(scf(["admin", "settings-undo", history[0]!.id])).rejects.toThrow("puts the watcher back");
+    expect((await scf(["admin", "settings-undo", history[0]!.id, "--reason", "back", "--yes"])).out).toBe("undone: nightly");
+    expect((await scf(["admin", "watchers", id, "--json"])).json<{ id: string; every: string }[]>()[0]).toMatchObject({ id: "nightly", every: "30m" });
+    expect(parseCmd(cmd("admin", "settings-undo"), ["b1", "--reason", "x"]).call).toMatchObject({ method: "POST", path: "admin/setting-backups/b1/undo", query: { reason: "x" } });
     expect((await scf(["admin", "watcher-disable", id, "nightly"])).out).toMatch(/^enabled: +false$/m);
     expect(parseCmd(cmd("admin", "watcher-enable"), ["r1", "w1"]).call).toEqual({ method: "PUT", path: "admin/repos/r1/watchers/w1", body: { enabled: true } });
     await expect(scf(["admin", "watcher-remove", id, "nightly"])).rejects.toThrow("This deletes the watcher; it starts no more runs.");

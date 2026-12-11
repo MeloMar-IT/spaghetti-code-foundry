@@ -48,6 +48,7 @@ beforeEach(async () => {
     "GET /api/config": () => ({ body: structuredClone(config) }),
     "PUT /api/config": (b) => { saved.push(b); config = b; return { body: {} }; },
     "GET /api/providers": () => ({ body: { agents, providers: providerList() } }),
+    "GET /api/agent-roles": () => ({ body: { foundry: { coder: null, reviewer: null }, effective: { coder: null, reviewer: null }, defaults: { coder: { spec: "", label: "Default: the flow's own model", ready: true, state: "ready", detail: "ready" }, reviewer: { spec: "", label: "Default: Codex", ready: true, state: "ready", detail: "ready" } }, choices: [] } }),
     "POST /api/providers/test": (b) => { tested.push(b.spec); return { body: { ok: true, target: b.spec, seconds: 2 } }; },
   };
   sentVersions = [];
@@ -78,7 +79,7 @@ const alerts = () => main().all("div").filter((d) => d.getAttribute("role") === 
 describe("Models list", () => {
   it("links each provider and shows ready or not ready, with no Remove", async () => {
     await page.renderModels(main());
-    expect(titles()).toEqual(["Coding agents", "Providers", "Routing"]);
+    expect(titles()).toEqual(["Coding agents", "Coder and reviewer", "Providers", "Routing"]);
     const link = row("ollama").all("a")[0]!;
     expect(link.getAttribute("href")).toBe("#/models/ollama");
     expect(row("ollama").textContent).toContain("ready");

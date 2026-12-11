@@ -18,6 +18,7 @@ import { checkFlow } from "./flow/check.js";
 import { pinBuiltinSkillsAtStart } from "./skills/registry.js";
 import { factoryHome, listFlows, loadFlow, parseFlow, resolveFlowPath } from "./flow/load.js";
 import { startServer, type ApiContext } from "./server/server.js";
+import { RESET_DRAIN_MS, closeResets } from "./server/forgot-password.js";
 import { warmUpFromEnv } from "./server/warm-up.js";
 import { startProgress } from "./start-progress.js";
 import { previewsOf } from "./server/api-preview.js";
@@ -130,7 +131,7 @@ Usage:
   scf user delete <e-mail>                       Delete an account and wipe its stored credentials
   scf credential rotate-key | check              Re-encrypt stored credentials; check the secret store
   scf auth set-token | status | clear-token      Keep the Claude token in the secret store (set-token takes no option)
-  scf monitor off|on|status                      Stop or allow the monitor's bug stories; print the state
+  scf monitor off|on|status|steps [days]         Stop or allow the monitor's bug stories; print the state; print step measures
   scf incidents list [--json]                    List the incidents the Foundry recorded by itself
   scf metrics preview [--day YYYY-MM-DD]         Print the numbers-only shared metrics report of a day (default yesterday); nothing is sent
   scf metrics send [--day YYYY-MM-DD]            Send the shared metrics report of one ended day (default yesterday) to the receiver now
@@ -781,7 +782,8 @@ async function main(argv: string[]): Promise<number> {
       }, ctx.services);
       // a step of the updater runs in its own process group: it must not outlive the server
       // (the groups of shell steps are killed by the exit hook in steps/process.ts)
-      const quickStop = (code: number) => { updater.stop(); void Promise.all([previewsOf(ctx).stopAll(), ctx.services?.stop()]).finally(() => exitAfterTelemetry(code)); };
+      // accepted password-reset mails get RESET_DRAIN_MS before the exit; a send still running then is cut off (the user asks again)
+      const quickStop = (code: number) => { updater.stop(); void Promise.all([previewsOf(ctx).stopAll(), ctx.services?.stop(), closeResets(ctx, RESET_DRAIN_MS)]).finally(() => exitAfterTelemetry(code)); };
       for (const [sig, code] of [["SIGTERM", 143], ["SIGINT", 130]] as const) process.on(sig, () => {
         if (!stopsInContainer(sig, container)) return quickStop(code);
         if (ctx.stopping) return; // a second SIGTERM: the stop is on its way
@@ -1013,7 +1015,8 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case "monitor": {
-      const { monitorCommand } = await import("./monitor/cli.js");
+      const { monitorCommand, monitorStepsCommand } = await import("./monitor/cli.js");
+      if (positionals[1] === "steps") return monitorStepsCommand(positionals.slice(2), (line) => void process.stdout.write(line + "\n"));
       return monitorCommand(positionals.slice(1), (line) => void process.stdout.write(line + "\n"));
     }
 

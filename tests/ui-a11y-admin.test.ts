@@ -14,7 +14,7 @@ beforeAll(async () => {
   restore = installFakeDom();
   for (const [k, f] of Object.entries({
     dom: "dom", auth: "auth", users: "users", userDetail: "user-detail", repos: "repos", adminRepos: "admin-repos", admin: "admin", watchers: "watchers", watcherForm: "watcher-form",
-    models: "models", audit: "audit", monitor: "monitor", problems: "problems", adminCredentials: "admin-credentials",
+    models: "models", audit: "audit", monitor: "monitor", problems: "problems", adminCredentials: "admin-credentials", adminAiAccounts: "admin-ai-accounts",
   })) m[k] = await import(`../ui/${f}.js` as string);
 });
 afterAll(() => restore());
@@ -134,6 +134,16 @@ const providers = {
   agents: [{ agent: "claude", installed: true, loggedIn: true, version: "1.0", detail: "" }],
   providers: [{ name: "local", kind: "ollama", base_url: "http://localhost:11434", ok: true, detail: "", models: ["qwen3-coder"], agents: ["claude"] }],
 };
+const readyChoice = { ready: true, state: "ready", detail: "ready" };
+/** The answer of GET /api/agent-roles: nothing set, Claude Sonnet and a signed-out Codex to choose from. */
+const agentRoles = {
+  foundry: { coder: null, reviewer: null }, effective: { coder: null, reviewer: null },
+  defaults: { coder: { spec: "", label: "Default: the flow's own model", ...readyChoice }, reviewer: { spec: "", label: "Default: Codex", ...readyChoice } },
+  choices: [
+    { spec: "sonnet", label: "Claude Sonnet", agent: "claude", ...readyChoice },
+    { spec: "codex", label: "Codex (ChatGPT)", agent: "codex", ready: false, state: "signed-out", detail: "Codex is not signed in" },
+  ],
+};
 const watchers = [
   { id: "w1", repoId: "r1", source: "issues", flow: "issue-gitflow", label: "claude-factory", every: "5m", max_per_tick: 1, enabled: true, vars: {}, github_repo: "acme/app" },
   { id: "monitor", source: "monitor", every: "1h", enabled: true },
@@ -213,7 +223,7 @@ describe("pages", () => {
     noViolations(main());
   });
   it("Models", async () => {
-    routes = { "GET /api/config": config, "GET /api/providers": providers };
+    routes = { "GET /api/config": config, "GET /api/providers": providers, "GET /api/agent-roles": agentRoles };
     await m.models.renderModels(main());
     noViolations(main());
     tablesOk(main());
@@ -290,6 +300,17 @@ describe("pages", () => {
     noViolations(main());
     headOk(main(), "Credentials");
     tablesOk(main());
+  });
+  it("AI accounts and its Add dialog", async () => {
+    routes = { "GET /api/admin/ai-accounts": AI_ACCOUNTS };
+    await m.adminAiAccounts.renderAiAccounts(main());
+    noViolations(main());
+    headOk(main(), "AI accounts");
+    tablesOk(main());
+    press(button(main(), "+ Add AI account"));
+    await dialogUp();
+    noViolations(modalRoot());
+    expect(named(modalRoot(), "secret").attrs.type).toBe("password");
   });
 });
 
@@ -374,12 +395,18 @@ describe("errorField", () => {
 
 // ---- users --------------------------------------------------------------------------------------
 
+const AI_ACCOUNTS = [
+  { id: "a1", name: "Team key", kind: "anthropic-api-key", created: NOW, fingerprint: "0123456789abcdef", ready: true, assigned: [{ userId: "u1", agent: "claude", userName: "Ann" }] },
+  { id: "a2", name: "Codex key", kind: "openai-api-key", created: NOW, fingerprint: "fedcba9876543210", ready: true, assigned: [] },
+];
+
 describe("users", () => {
   // The actions are on the account's page: open it, then press the button.
   const detailOf = (name: string) => m.userDetail.renderUserDetail(main(), USERS.find((u) => u.name === name)!.id, { me: "me", page });
   const show = async () => {
     routes = {
       ...routes, "GET /api/users": USERS, "GET /api/users/limits": { defaults: { maxRunsPerDay: 10 }, users: {} }, "GET /api/users/u1/app-repos": { repos: ["acme/app"] },
+      "GET /api/admin/ai-accounts": AI_ACCOUNTS,
     };
     await m.users.renderUsers(main(), { me: "me", page });
   };
@@ -392,14 +419,14 @@ describe("users", () => {
     await show();
     await detailOf("Ann");
     noViolations(main());
-    expect(main().all("h2").map((h) => h.textContent)).toEqual(["Account", "Actions", "Security", "Danger"]);
+    expect(main().all("h2").map((h) => h.textContent)).toEqual(["Account", "AI accounts", "Actions", "Security", "Danger"]);
     await m.userDetail.renderUserDetail(main(), "nobody", { me: "me", page });
     expect(main().textContent).toContain("This account does not exist.");
     noViolations(main());
   });
   const dialogs: [string, string][] = [
     ["Ann", "Edit"], ["Ann", "Limits"], ["Ann", "App repositories"], ["Ann", "Reset password"], ["Ann", "Block"], ["Ann", "Delete"],
-    ["Cy", "New link"], ["Lou", "Unlock"], ["Bob", "Unblock"],
+    ["Cy", "New link"], ["Lou", "Unlock"], ["Bob", "Unblock"], ["Ann", "Change AI accounts"],
   ];
   it.each(dialogs)("the dialog of %s → %s has no violations", async (name, label) => {
     await show();
@@ -847,7 +874,7 @@ describe("Audit", () => {
 
 describe("Models", () => {
   const show = async () => {
-    routes = { "GET /api/config": config, "GET /api/providers": providers };
+    routes = { "GET /api/config": config, "GET /api/providers": providers, "GET /api/agent-roles": agentRoles };
     await m.models.renderModels(main());
   };
   it("names the routing controls", async () => {

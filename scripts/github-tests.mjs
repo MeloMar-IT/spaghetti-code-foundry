@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url";
 
 /** Test files with tests that are skipped on Linux. tests/github-tests.test.ts checks that the list is complete. */
 export const MAC_TESTS = [
-  "agent-sandbox", "os-sandbox-agent-run", "os-sandbox-run", "reference-repos", "scheduler-workspaces", "skill-effect-agent",
+  "agent-sandbox", "ai-account-steps", "os-sandbox-agent-run", "os-sandbox-run", "reference-repos", "scheduler-workspaces", "skill-effect-agent",
   "skill-evaluate-agent", "slot-wait-flow", "test-slot", "workspace-sandbox-run", "workspace-skills-run",
 ].map((n) => `tests/${n}.test.ts`);
 
