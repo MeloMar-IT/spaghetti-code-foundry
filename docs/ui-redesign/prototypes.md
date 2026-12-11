@@ -88,6 +88,7 @@ Every address of the audit (`inventory.md`) still works. New places get new addr
 | `#/repos/:id` | both | One repository, in sections | yes | Not prototyped |
 | `#/all-repos` | admin | Repositories, scope All | yes | |
 | `#/credentials` | admin | Repositories, Credentials column and settings panel | yes | |
+| `#/ai-accounts` | admin | Administration, AI accounts (title only) | yes | |
 | `#/maintenance` | admin | Administration, Maintenance (title only) | yes | |
 | `#/watchers` | admin | Administration, Watchers (title only) | yes | |
 | `#/watchers/:id` | admin | Administration, Watchers (title only) | yes | |

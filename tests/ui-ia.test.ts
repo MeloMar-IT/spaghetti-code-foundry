@@ -129,8 +129,8 @@ describe("the navigation lists", () => {
 
   it("lists the secondary pages of a destination", () => {
     const adm = ia.subnavFor("admin", "administration");
-    expect(adm.map((l: any) => l.label)).toEqual(["Overview", "Problems", "Watchers", "Models", "Dashboard", "Users", "All repositories", "Credentials", "Audit", "Autonomy", "Settings", "Maintenance"]);
-    expect(adm.map((l: any) => l.section)).toEqual([...Array(5).fill("operations"), ...Array(5).fill("access"), "system", "system"]);
+    expect(adm.map((l: any) => l.label)).toEqual(["Overview", "Problems", "Watchers", "Models", "Dashboard", "Users", "All repositories", "Credentials", "AI accounts", "Audit", "Autonomy", "Settings", "Maintenance"]);
+    expect(adm.map((l: any) => l.section)).toEqual([...Array(5).fill("operations"), ...Array(6).fill("access"), "system", "system"]);
     expect(ia.subnavFor("admin", "flows").map((l: any) => l.href)).toEqual(["#/flows", "#/library"]);
     expect(ia.subnavFor("admin", "flows").every((l: any) => l.section === undefined)).toBe(true);
     expect(ia.subnavFor("admin", "repos")).toEqual([]);
@@ -264,7 +264,7 @@ describe("resolve for a user", () => {
   });
 
   it("sends admin pages to My runs", () => {
-    for (const h of ["#/users", "#/operations", "#/your-turn", "#/board", "#/maintenance", "#/all-repos", "#/credentials", "#/models", "#/models/ollama"]) expect(r(h), h).toMatchObject({ hash: "#/runs", redirected: true, reason: "unknown" });
+    for (const h of ["#/users", "#/operations", "#/your-turn", "#/board", "#/maintenance", "#/all-repos", "#/credentials", "#/ai-accounts", "#/models", "#/models/ollama"]) expect(r(h), h).toMatchObject({ hash: "#/runs", redirected: true, reason: "unknown" });
     expect(auth.isUserHash("#/models/ollama")).toBe(false);
   });
 
@@ -277,7 +277,7 @@ describe("resolve for a user", () => {
 
   it("has no link to the admin-only pages in the user HTML", () => {
     const html = read("ui/user/index.html");
-    for (const h of ["#/maintenance", "#/all-repos", "#/credentials", "#/operations"]) expect(html).not.toContain(h);
+    for (const h of ["#/maintenance", "#/all-repos", "#/credentials", "#/ai-accounts", "#/operations"]) expect(html).not.toContain(h);
   });
 
   it("builds crumbs", () => {

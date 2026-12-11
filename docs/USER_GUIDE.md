@@ -136,7 +136,7 @@ lists every place of the Admin view and the pages in it:
 | **Board** | Board | `#/board`. Admin view only. Where every change is, in columns per repository |
 | **Repositories** | My repositories | `#/repos`. The repositories you work in, and how the Foundry signs in to them. In the Advanced view the place itself is called **My repositories** |
 | **Flows** | Flows, Library | Admin view only. Flows: your flows and the built-in ones: edit, create, run. Library: reusable blocks of steps to drop into flows |
-| **Administration** | Overview, Problems, Watchers, Models, Dashboard, Users, All repositories, Credentials, Audit, Autonomy, Settings, Maintenance | `#/operations`. Admin view only. Overview: what needs attention, on one page; the Problems page lists what the monitor found. Watchers: automatic runs from GitHub issues, PR comments, red CI, or a schedule. Models: which agents and models are available, and which model runs which step. Dashboard: spend, success rate, where runs fail, eval results. Users: the accounts: add, edit, block and delete them. All repositories: the repositories of all accounts, their settings, and transfer to another account. Credentials: the stored credentials of all accounts, without any secret. Audit: who did what, with filters and a CSV export. Autonomy: the autonomy level of every repository and flow, and the requests that wait. Settings: budget, safety, notifications, bot identity. Maintenance: clean up old run workspaces |
+| **Administration** | Overview, Problems, Watchers, Models, Dashboard, Users, All repositories, Credentials, AI accounts, Audit, Autonomy, Settings, Maintenance | `#/operations`. Admin view only. Overview: what needs attention, on one page; the Problems page lists what the monitor found. Watchers: automatic runs from GitHub issues, PR comments, red CI, or a schedule. Models: which agents and models are available, and which model runs which step. Dashboard: spend, success rate, where runs fail, eval results. Users: the accounts: add, edit, block and delete them. All repositories: the repositories of all accounts, their settings, and transfer to another account. Credentials: the stored credentials of all accounts, without any secret. AI accounts: the shared AI accounts for Claude and Codex steps; add and remove them, no secret is shown. Audit: who did what, with filters and a CSV export. Autonomy: the autonomy level of every repository and flow, and the requests that wait. Settings: budget, safety, notifications, bot identity. Maintenance: clean up old run workspaces |
 
 Which of these places you see depends on your view:
 
@@ -150,7 +150,7 @@ Which of these places you see depends on your view:
 
 Under the top bar of the Admin view, a second row groups the pages of one place: Repositories (My repositories),
 Flows (Flows, Library) and Administration. Administration has labelled sections: **Operations** (Overview,
-Problems, Watchers, Models, Dashboard), **People and access** (Users, All repositories, Credentials, Audit,
+Problems, Watchers, Models, Dashboard), **People and access** (Users, All repositories, Credentials, AI accounts, Audit,
 Autonomy) and **System** (Settings, Maintenance).
 
 **The repository switcher.** In the sidebar (at its top in **Current**, near its bottom in **Hearth**) you choose the repository you are working on, or
@@ -6320,7 +6320,7 @@ The Foundry can run in a container. The image sets `SCF_CONTAINER=1`; on macOS a
 | Group | Pages | Address |
 |---|---|---|
 | **Operations** | Overview, Problems, Watchers, Models, Dashboard | `#/operations`, `#/problems`, `#/watchers`, `#/models`, `#/dashboard` |
-| **People and access** | Users, All repositories, Credentials, Audit, Autonomy | `#/users`, `#/all-repos`, `#/credentials`, `#/audit`, `#/autonomy` |
+| **People and access** | Users, All repositories, Credentials, AI accounts, Audit, Autonomy | `#/users`, `#/all-repos`, `#/credentials`, `#/ai-accounts`, `#/audit`, `#/autonomy` |
 | **System** | Settings, Maintenance | `#/settings`, `#/maintenance` |
 
 To change a setting, open **Administration** in the sidebar, then **Settings** under **System**. Users with the role `user` never see Administration; the server refuses its calls for them (see [Roles and permissions](#roles-and-permissions)).
@@ -6378,6 +6378,14 @@ Nothing is pushed. When the loop ends, the checkout is back on `develop` at the 
 **How runs use a shared AI account (#1378).** When a run starts, the Foundry records the account ids of its owner in the run's `run.json` (`aiAccounts`: the Claude and the Codex account). The ids never include a secret, and a resumed run keeps the ids it started with, so changing the choice does not change a run that is already going. A Claude step on the Anthropic provider signs in with the Claude account, and a Codex step with the OpenAI account; the step gets that key and never the Foundry token or the owner's own login. A step with an account runs without the owner's personal Claude setup, and a Codex step runs in the run's clean Codex folder. Two things stop a step before it starts, with a sentence that holds no secret: the account was removed or its secret cannot be read, or the repository's `.claude/settings*.json` sets its own sign-in. The run then stops for an admin to check the account. A key the service refuses (signed out, or a wrong key) fails the run with "The AI account was refused" and is not paused for a sign-in on this Mac. There is no fallback to the owner's login, so costs are never billed to another account. A person with no account, and a run with no owner, behave as before.
 
 Rollback: an account run cannot be resumed on a version before #1378. Do not resume it there.
+
+**How to add an AI account and give it to a person (admin).** You do not need the command line for this.
+1. Open **Administration** in the sidebar, then **AI accounts** under **People and access** (`#/ai-accounts`).
+2. Choose **+ Add AI account**. Type a **Name**, choose the **Kind** and type the secret in the password field, then choose **Add**. The field is cleared after saving, and the secret is never shown again.
+3. To remove an account, choose **Remove** on its row and confirm. An account that someone still uses cannot be removed: the error says so.
+4. To choose an account for a person, open **Users**, then the person (`#/users/<id>`). The **AI accounts** card shows their account for **Claude steps** and for **Codex steps**; "Owner's setup" means no account is chosen. Choose **Change AI accounts**, pick the accounts (or **Owner's setup**) and choose **Save**.
+
+The AI accounts page and the card are for admins only: a person who is not an admin does not see them. If the list cannot be loaded, the page says so and offers **Retry**; the card says "not available" and has no button, so reload the page.
 
 **E-mail (SMTP).** The Foundry can send e-mail through a mail server you set up. It is off by default. An admin sets it on the Settings page, in the **E-mail** card, or in the optional block `mail` of `config.yaml`: `host` (the mail server, for example `smtp.example.org`; empty means e-mail is off, and nothing else changes), `port` (not set means 587 for `starttls`, 465 for `tls` and 25 for `none`), `security` (`starttls` upgrades a plain connection, `tls` is encrypted from the start, `none` is not encrypted; default `starttls`), `user` (the sign-in name; empty when the server needs none) and `from` (the sender address). Settings are checked when saved: a bad host, a bad address or a control character is refused with a message.
 

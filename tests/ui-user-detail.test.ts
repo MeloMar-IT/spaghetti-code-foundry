@@ -62,6 +62,7 @@ beforeEach(() => {
       return reply(users.map((u) => ({ ...u })));
     }
     if (url === "/api/service-accounts" && init.method === "GET") return reply({ accounts: services, grantable: [] });
+    if (url === "/api/admin/ai-accounts" && init.method === "GET") return reply([]);
     if (url.endsWith("/limits") && init.method === "GET") return limitsFail ? reply({ error: "broken" }, 500) : reply(limits);
     if (url.endsWith("/app-repos") && init.method === "GET") {
       const a = answers.shift();
@@ -82,7 +83,7 @@ beforeEach(() => {
         }
         return;
       }
-      if (init.method === "PUT" && target && !url.endsWith("/app-repos")) Object.assign(target, body);
+      if (init.method === "PUT" && target && !url.endsWith("/app-repos") && !url.endsWith("/ai-account")) Object.assign(target, body);
       if (url.endsWith("/block") && target) target.status = "blocked";
       if (url.endsWith("/unblock") && target) target.status = "active";
       if (url.endsWith("/unlock") && target) target.lockedUntil = null;
@@ -172,7 +173,7 @@ describe("the page", () => {
     expect(fact("Runs")).toBe("2");
     expect(fact("Limits")).toBe("2 at a time · $5 a day (own)");
     expect(fact("Id")).toBe("u1");
-    expect(main().all("h2").map((h) => h.textContent)).toEqual(["Account", "Actions", "Security", "Danger"]);
+    expect(main().all("h2").map((h) => h.textContent)).toEqual(["Account", "AI accounts", "Actions", "Security", "Danger"]);
     expect(labelsIn("Actions")).toEqual(["Edit", "Limits", "App repositories", "View as user"]);
     expect(labelsIn("Security")).toEqual(["Reset password", "Block"]);
     expect(labelsIn("Danger")).toEqual(["Delete"]);
@@ -523,13 +524,13 @@ describe("read-only account page", () => {
   const headings = () => main().all("h2").map((h) => h.textContent);
   it("offers only View as user and keeps the Account card", async () => {
     await show("u1", { readOnly: true });
-    expect(headings()).toEqual(["Account", "Actions"]);
+    expect(headings()).toEqual(["Account", "AI accounts", "Actions"]);
     expect(texts()).toEqual(["View as user"]);
     expect(fact("E-mail")).toBe("ann@example.com");
   });
   it("offers nothing for an admin account", async () => {
     await show("me", { readOnly: true });
-    expect(headings()).toEqual(["Account"]);
+    expect(headings()).toEqual(["Account", "AI accounts"]);
     expect(texts()).toEqual([]);
   });
 });
