@@ -6092,7 +6092,10 @@ runs are not touched.
 its `workspace/` folder (the clone of the repository, often hundreds of MB) is only needed while the run can still
 be resumed. When the server starts, and then at most once an hour, it removes the `workspace/` folder of every run
 that succeeded, failed, was cancelled or stopped more than `limits.workspace_keep_days` days ago (default 3; 0 never
-removes). A failed or stopped run that ended within that time keeps its workspace, so it can be resumed as before.
+removes). While the disk of the data folder is under `monitor.disk_low.percent` (the low-disk check below), the limit
+is 1 day instead, so the folder goes sooner; the log of the clean-up says so. A failed or stopped run that ended within
+that time keeps its workspace, so it can be resumed as before. A `git worktree` command that does not answer within
+30 s is stopped, and the folder is removed anyway.
 Never touched: a run that is running, queued, waiting for a decision, driven by another process or holding a code
 area, and a run whose work folder is not its own `workspace/` folder (a run in place works in the folder of a
 project, also a local project's own folder). The clean-up reads the run list from the run index and opens a

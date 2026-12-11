@@ -315,7 +315,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   cost_limits: A("Enforce cost limits", "Stop runs at the run, step and daily budgets; off still records costs but never stops a run because of money.", "new-runs"),
   daily_budget_usd: A("Daily budget ($)", "When today's spending reaches this, runs pause and resume the next day.", "new-runs"),
   "limits.issue_cost_usd": N("Spending limit per issue ($)", "The most one issue may cost, with its split parts and retries, after which the run stops and waits for a person; empty means no limit."),
-  "limits.workspace_keep_days": G("Keep a run's workspace (days)", "A run that ended keeps its workspace folder this many days, then the folder is removed to free disk space; the record, logs and evidence stay, and a resume clones again; 0 never removes it."),
+  "limits.workspace_keep_days": G("Keep a run's workspace (days)", "A run that ended keeps its workspace folder this many days, then the folder is removed to free disk space (while the disk is nearly full, under monitor.disk_low.percent, at most 1 day); the record, logs and evidence stay, and a resume clones again; 0 never removes it."),
   "limits.min_free_gb": G("Least free disk space (GB)", "No new run starts while less than this much disk space is free on the disk of the data folder; runs that work go on; 0 turns the check off."),
   "limits.monthly_budget_usd": G("Monthly budget ($)", "When this month's spending (UTC) of all runs reaches this, new runs wait until next month; empty means no limit."),
   simple_project_daily_budget_usd: A("Daily cap per Simple project ($)", "A project whose owner uses the Simple view pauses for the day when its runs of today reach this; empty means no default cap.", "now"),

@@ -21,22 +21,35 @@ describe("the server removes old workspaces and holds new runs under the free-sp
       runId, flow: "f", task: "t", status: "failed", startedAt: "2026-12-01T12:00:00Z", finishedAt: "2026-12-01T12:05:00Z", vars: {}, history: [], totalCostUsd: 0,
       runDir, workdir: join(runDir, "workspace"), state: { next: "a", steps: {}, visits: {} }, flowDef: { name: "f", workspace: "empty", steps: [] },
     } as unknown as RunSummary);
+    // Ended 2 days before the fake clock: within the 3 days that are kept while there is enough disk space.
+    const recentId = "20261208-120000-abcd";
+    const recentDir = join(runsDir, recentId);
+    mkdirSync(join(recentDir, "workspace"), { recursive: true });
+    saveRun({
+      runId: recentId, flow: "f", task: "t", status: "failed", startedAt: "2026-12-08T11:55:00Z", finishedAt: "2026-12-08T12:00:00Z", vars: {}, history: [], totalCostUsd: 0,
+      runDir: recentDir, workdir: join(recentDir, "workspace"), state: { next: "a", steps: {}, visits: {} }, flowDef: { name: "f", workspace: "empty", steps: [] },
+    } as unknown as RunSummary);
     const lines: string[] = [];
     const { startServer } = await import("../src/server/server.js");
     const server = await startServer({
       repo: dir, runsDir, port: 0, log: (m: string) => lines.push(m), watchers: false,
       freeSpace: () => ({ freeBytes: freeGb.value * GB, totalBytes: 100 * GB }), cleanupNow: () => now,
     });
-    return { server, lines, runsDir, runId, runDir };
+    return { server, lines, runsDir, runId, runDir, recentId, recentDir };
   };
 
   it("cleans at start, and holds a new run while little disk space is free", async () => {
     const free = { value: 2 };
-    const { server, lines, runsDir, runId, runDir } = await start(free, Date.parse("2026-12-10T12:00:00Z"));
+    const { server, lines, runsDir, runId, runDir, recentId, recentDir } = await start(free, Date.parse("2026-12-10T12:00:00Z"));
     try {
-      await vi.waitFor(() => expect(existsSync(join(runDir, "workspace"))).toBe(false), { timeout: 10_000, interval: 20 });
-      expect(loadRun(runsDir, runId)?.workspaceRemovedAt).toBe("2026-12-10T12:00:00.000Z");
-      expect(lines.some((l) => l.includes("[clean-up]") && l.includes("removed the workspace of 1 run"))).toBe(true);
+      // The summary line is written after the last run, so everything is looked at in one wait.
+      await vi.waitFor(() => {
+        expect(existsSync(join(runDir, "workspace"))).toBe(false);
+        expect(existsSync(join(recentDir, "workspace"))).toBe(false);
+        expect(loadRun(runsDir, runId)?.workspaceRemovedAt).toBe("2026-12-10T12:00:00.000Z");
+        expect(loadRun(runsDir, recentId)?.workspaceRemovedAt).toBe("2026-12-10T12:00:00.000Z");
+        expect(lines.some((l) => l.includes("[clean-up]") && l.includes("removed the workspace of 2 runs") && l.includes("(the disk is nearly full)"))).toBe(true);
+      }, { timeout: 10_000, interval: 20 });
 
       const flow = parseFlow("name: quick\nworkspace: empty\nsteps:\n  - {id: a, type: shell, run: 'echo hi'}\n");
       const id = server.ctx.scheduler.submit({ kind: "run", flow, task: "t", repo: runsDir, vars: {} }, { source: "test" });
