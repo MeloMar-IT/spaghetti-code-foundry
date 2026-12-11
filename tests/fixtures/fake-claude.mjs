@@ -254,7 +254,7 @@ if (prompt.startsWith("Investigate one finding of the Foundry's monitor")) {
       type: "result",
       subtype: fail === "budget" ? "error_max_budget_usd" : "success",
       is_error: Boolean(fail),
-      result: fail ? "API Error: 500 internal error" : process.env.FAKE_INVESTIGATE ?? '{"verdict":"bug","cause":"The timer of the check is not cleared.","where":["src/queue/watcher.ts"],"reproduce":["Start a watcher and wait."]}',
+      result: fail ? "API Error: 500 internal error" : process.env.FAKE_INVESTIGATE ?? '{"verdict":"bug","title":"The timer of the watcher check is never cleared","cause":"The timer of the check is not cleared.","facts":[{"kind":"observed","text":"The server log shows the check running twice."},{"kind":"unknown","text":"Whether a restart clears it."}],"where":["src/queue/watcher.ts"],"out_of_scope":["The scheduler."],"reproduce":["Start a watcher and wait."],"criteria":["The timer is cleared when the watcher stops."],"verify":"npm test -- tests/watcher-move.test.ts","unknowns":["Whether other watchers are affected."]}',
       session_id: "s",
       total_cost_usd: Number(process.env.FAKE_INVESTIGATE_COST ?? 0.02),
       num_turns: 1,

@@ -135,6 +135,20 @@ export function blockedWords(names: Names): Set<string> {
 }
 
 /**
+ * Does the text hold a word of a name of this install (see `blockedWords`)? The words of the target repository are not
+ * names and do not count. Works word by word, so `tests/Jane.test.ts` holds `jane`. E-mail addresses are not split into
+ * words here (their domain, such as `example`, is a common word): they are checked whole by the callers. Pure.
+ */
+export function namedWordIn(text: string, names: Names): boolean {
+  const own = new Set(names.target.toLowerCase().split(/[\s/@._-]+/).filter(Boolean));
+  const blocked = blockedWords({ ...names, emails: [] });
+  return text
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .some((w) => w !== "" && blocked.has(w) && !own.has(w));
+}
+
+/**
  * Keeps only words of a fixed public list, numbers of up to 5 digits and our own placeholders (`<path>`).
  * Everything else (a user name, a repository name, a branch name) becomes `…`. Undefined when no word is left.
  */
@@ -187,7 +201,7 @@ export interface CleanDeps {
 const MAX_TEST_NAMES = 20;
 const MAX_TEST_NAME = 200;
 /** Paths that `cleanText` does not cover: Windows drive and share paths, and system folders. */
-const EXTRA_PATHS = [/[A-Za-z]:\\/, /\\\\[\w.-]+\\/, /(?:^|[\s"'(=])\/(?:etc|var|tmp|opt|root|private|mnt|srv)\//];
+export const EXTRA_PATHS = [/[A-Za-z]:\\/, /\\\\[\w.-]+\\/, /(?:^|[\s"'(=])\/(?:etc|var|tmp|opt|root|private|mnt|srv)\//];
 
 /**
  * Cleans the names of failing tests for a bug story. Unlike `cleanLines` it keeps the words, so a name that still

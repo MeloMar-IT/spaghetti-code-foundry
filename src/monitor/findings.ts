@@ -118,10 +118,18 @@ export interface FindingInvestigation {
   /** `template`: no usable answer, the story is made from the fixed template. */
   verdict: "bug" | "one-off" | "person" | "template";
   /** For `template`: why. */
-  why?: "limit" | "failed" | "unclear";
+  why?: "limit" | "failed" | "unclear" | "not_buildable" | "unsafe_text" | "text_check";
+  title?: string;
   cause?: string;
+  /** What the agent knows, each fact marked as seen, concluded or not known. */
+  facts?: { kind: "observed" | "inferred" | "unknown"; text: string }[];
   where?: string[];
+  outOfScope?: string[];
   reproduce?: string[];
+  criteria?: string[];
+  /** One offline test command of a fixed shape (see story-shape.ts). */
+  verify?: string;
+  unknowns?: string[];
   todo?: string;
 }
 
@@ -325,7 +333,8 @@ function tidyReport(r: StoryRef): StoryRef {
   return { ...rest, ...(text(cause) ? { cause } : {}), ...(text(shares) ? { shares } : {}), ...(noNote === true ? { noNote } : {}) };
 }
 const VERDICTS = new Set(["bug", "one-off", "person", "template"]);
-const WHYS = new Set(["limit", "failed", "unclear"]);
+const WHYS = new Set(["limit", "failed", "unclear", "not_buildable", "unsafe_text"]);
+const FACT_KINDS = new Set(["observed", "inferred", "unknown"]);
 /** A stored investigation with only well-formed fields; undefined without a time and a verdict. */
 function tidyInvestigation(v: unknown): FindingInvestigation | undefined {
   const x = v as Partial<Record<keyof FindingInvestigation, unknown>> | null | undefined;
@@ -333,9 +342,21 @@ function tidyInvestigation(v: unknown): FindingInvestigation | undefined {
   if (typeof x.episode !== "string" || !/^[0-9a-f]{16}$/.test(x.episode)) return undefined;
   const text = (t: unknown): t is string => typeof t === "string" && t.length > 0 && t.length <= 300;
   const texts = (a: unknown): a is string[] => Array.isArray(a) && a.length > 0 && a.length <= 6 && a.every(text);
+  const facts = Array.isArray(x.facts)
+    ? x.facts.slice(0, 6).flatMap((p: unknown) => {
+        const q = p as { kind?: unknown; text?: unknown } | null;
+        return q && typeof q === "object" && typeof q.kind === "string" && FACT_KINDS.has(q.kind) && text(q.text) ? [{ kind: q.kind as "observed" | "inferred" | "unknown", text: q.text }] : [];
+      })
+    : [];
   return {
     at: x.at,
     episode: x.episode,
+    ...(text(x.title) ? { title: x.title } : {}),
+    ...(facts.length ? { facts } : {}),
+    ...(texts(x.outOfScope) ? { outOfScope: x.outOfScope } : {}),
+    ...(texts(x.criteria) ? { criteria: x.criteria } : {}),
+    ...(text(x.verify) ? { verify: x.verify } : {}),
+    ...(texts(x.unknowns) ? { unknowns: x.unknowns } : {}),
     verdict: x.verdict as FindingInvestigation["verdict"],
     ...(text(x.for) ? { for: x.for } : {}),
     ...(typeof x.why === "string" && WHYS.has(x.why) ? { why: x.why as FindingInvestigation["why"] } : {}),

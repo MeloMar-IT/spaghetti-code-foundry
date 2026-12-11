@@ -13,6 +13,7 @@ import { runClaude } from "../steps/claude.js";
 import { cleanValues, type CleanDeps, type Names } from "./clean.js";
 import type { LogLine } from "./detectors.js";
 import { episodeOf, type Finding, type FindingInvestigation } from "./findings.js";
+import { testFileOf, verifyCommand, type Fact } from "./story-shape.js";
 
 /**
  * Before the monitor files a bug story, an agent that can only read looks at the finding, the server log and the Foundry's
@@ -58,8 +59,11 @@ export function investigationPrompt(codeDir: string): string {
     '- "one-off": it happened once for a passing reason (a network or service hiccup, a restart) and needs no change.',
     '- "person": only a person can fix it (a sign-in, a setting, the machine, a service outside the code).',
     "Answer with one JSON object and nothing else:",
-    '{"verdict": "bug" | "one-off" | "person", "cause": "one sentence", "where": ["file or function, relative to the code folder"], "reproduce": ["one step"], "todo": "what a person should do"}',
-    'Give "cause" for a bug, and "todo" for a person. Every text is one line of at most 200 characters, at most 6 entries in a list.',
+    '{"verdict": "bug" | "one-off" | "person", "title": "a clear title of the story", "cause": "one sentence", "facts": [{"kind": "observed" | "inferred" | "unknown", "text": "one fact"}], "where": ["file or function, relative to the code folder"], "out_of_scope": ["what the fix must not touch"], "reproduce": ["one step"], "criteria": ["one observable result"], "verify": "one command", "unknowns": ["what you could not find out"], "todo": "what a person should do"}',
+    'For a bug, "title" (10 to 120 characters, at least 3 words), "cause", "criteria" (numbered later, each one observable) and "verify" are required: without them no story is made. For a person, give "todo".',
+    'A fact is "observed" when you saw it in the finding, the log or the code, "inferred" when you conclude it, "unknown" when you could not find it out.',
+    `"verify" is exactly one of these two forms, with nothing else: npm test -- tests/<path>.test.ts   or   npx vitest run tests/<path>.test.ts   (optionally followed by -t "<test name>"). It names the test that asserts the bug you observed, fails before the fix and runs offline. The test file must already be in the code folder (a new case goes into an existing file). If you cannot name such a test, say so under "unknowns" and leave "verify" out.`,
+    "Every text is one line of at most 200 characters, at most 6 entries in a list.",
     "Never put names of people or other repositories, absolute paths, e-mail addresses, keys or tokens in a text.",
   ].join("\n");
 }
@@ -80,16 +84,28 @@ export function findingFacts(f: Finding): string {
 
 const Answer = z.object({
   verdict: z.enum(["bug", "one-off", "person"]),
+  title: z.string().nullish(),
   cause: z.string().nullish(),
+  facts: z.array(z.object({ kind: z.enum(["observed", "inferred", "unknown"]), text: z.string() })).nullish(),
   where: z.array(z.string()).nullish(),
+  out_of_scope: z.array(z.string()).nullish(),
   reproduce: z.array(z.string()).nullish(),
+  criteria: z.array(z.string()).nullish(),
+  verify: z.string().nullish(),
+  unknowns: z.array(z.string()).nullish(),
   todo: z.string().nullish(),
 });
 
 export interface AnswerTexts {
+  title?: string;
   cause?: string;
+  facts?: Fact[];
   where?: string[];
+  outOfScope?: string[];
   reproduce?: string[];
+  criteria?: string[];
+  verify?: string;
+  unknowns?: string[];
   todo?: string;
 }
 
@@ -97,14 +113,31 @@ export interface AnswerTexts {
 export function parseAnswer(output: string): (AnswerTexts & { verdict: "bug" | "one-off" | "person" }) | undefined {
   const r = Answer.safeParse(jsonOf(output));
   if (!r.success) return undefined;
-  const { verdict, cause, where, reproduce, todo } = r.data;
+  const { verdict, title, cause, facts, where, out_of_scope, reproduce, criteria, verify, unknowns, todo } = r.data;
+  const top = (l: string[] | null | undefined): string[] => (l ?? []).slice(0, LIST);
   return {
     verdict,
+    ...(title ? { title } : {}),
     ...(cause ? { cause } : {}),
-    ...(where?.length ? { where: where.slice(0, LIST) } : {}),
-    ...(reproduce?.length ? { reproduce: reproduce.slice(0, LIST) } : {}),
+    ...(facts?.length ? { facts: facts.slice(0, LIST) } : {}),
+    ...(where?.length ? { where: top(where) } : {}),
+    ...(out_of_scope?.length ? { outOfScope: top(out_of_scope) } : {}),
+    ...(reproduce?.length ? { reproduce: top(reproduce) } : {}),
+    ...(criteria?.length ? { criteria: top(criteria) } : {}),
+    ...(unknowns?.length ? { unknowns: top(unknowns) } : {}),
+    ...(verify ? { verify } : {}),
     ...(todo ? { todo } : {}),
   };
+}
+
+/** A text that says its verdict is "bug", even when it is no valid JSON. */
+const SAYS_BUG = /["']verdict["']\s*:\s*["']\s*bug\s*["']/i;
+
+/** Does an answer that could not be read claim a bug? */
+function claimsBug(output: string): boolean {
+  const raw = jsonOf(output) as { verdict?: unknown } | null | undefined;
+  const verdict = raw && typeof raw === "object" ? raw.verdict : undefined;
+  return (typeof verdict === "string" && verdict.trim().toLowerCase() === "bug") || SAYS_BUG.test(output);
 }
 
 /**
@@ -116,14 +149,41 @@ export async function cleanAnswer(a: AnswerTexts, names: Names, deps: CleanDeps 
   const where = (a.where ?? []).filter((p) => inCode(codeDir, p));
   // A text that names a repository or a path (`owner/name`) keeps it only when it is the target or a file of the code folder.
   const checked = (t: string | undefined) => (t && namesVerified(t, names.target, codeDir) ? t : "");
-  const reproduce = (a.reproduce ?? []).map(checked);
-  const cleaned = await cleanValues([checked(a.cause), checked(a.todo), ...where, ...reproduce], names, deps);
+  const lists = {
+    reproduce: (a.reproduce ?? []).map(checked),
+    outOfScope: (a.outOfScope ?? []).map(checked),
+    criteria: (a.criteria ?? []).map(checked),
+    unknowns: (a.unknowns ?? []).map(checked),
+    facts: (a.facts ?? []).map((x) => checked(x.text)),
+  };
+  // The command is kept only in its fixed shape, when its test file is in the code folder, and when cleaning leaves it as it is.
+  const shaped = verifyCommand(a.verify);
+  const command = shaped && inCode(codeDir, testFileOf(shaped)) ? shaped : undefined;
+  const cleaned = await cleanValues([checked(a.title), checked(a.cause), checked(a.todo), command ?? "", ...where, ...lists.reproduce, ...lists.outOfScope, ...lists.criteria, ...lists.unknowns, ...lists.facts], names, deps);
   if (!cleaned) return undefined;
-  const [cause, todo, ...rest] = cleaned;
+  const [title, cause, todo, verified, ...rest] = cleaned;
+  let at = 0;
+  const take = (n: number) => rest.slice(at, (at += n));
   const kept = (list: (string | undefined)[]) => list.filter((x): x is string => !!x);
-  const w = kept(rest.slice(0, where.length));
-  const r = kept(rest.slice(where.length));
-  return { ...(cause ? { cause } : {}), ...(todo ? { todo } : {}), ...(w.length ? { where: w } : {}), ...(r.length ? { reproduce: r } : {}) };
+  const w = kept(take(where.length));
+  const r = kept(take(lists.reproduce.length));
+  const o = kept(take(lists.outOfScope.length));
+  const c = kept(take(lists.criteria.length));
+  const u = kept(take(lists.unknowns.length));
+  // A fact whose text was dropped is dropped whole.
+  const facts = take(lists.facts.length).flatMap((t, i) => (t ? [{ kind: a.facts![i]!.kind, text: t }] : []));
+  return {
+    ...(title ? { title } : {}),
+    ...(cause ? { cause } : {}),
+    ...(facts.length ? { facts } : {}),
+    ...(todo ? { todo } : {}),
+    ...(w.length ? { where: w } : {}),
+    ...(o.length ? { outOfScope: o } : {}),
+    ...(r.length ? { reproduce: r } : {}),
+    ...(c.length ? { criteria: c } : {}),
+    ...(command && verified === command ? { verify: command } : {}),
+    ...(u.length ? { unknowns: u } : {}),
+  };
 }
 
 /** A name written as `folder/name` in a text (a repository, or a path). */
@@ -169,11 +229,18 @@ function guardedLog(lines: LogLine[], guard: GuardOptions): string {
 /** The code folder is removed from the texts, so a path in it stays readable. */
 function relative(a: AnswerTexts, codeDir: string): AnswerTexts {
   const cut = (t: string) => t.split(`${codeDir}/`).join("");
+  const cuts = (l: string[] | undefined) => (l ? l.map((t) => cut(t)) : undefined);
   return {
+    ...(a.title ? { title: cut(a.title) } : {}),
     ...(a.cause ? { cause: cut(a.cause) } : {}),
+    ...(a.facts ? { facts: a.facts.map((x) => ({ kind: x.kind, text: cut(x.text) })) } : {}),
     ...(a.todo ? { todo: cut(a.todo) } : {}),
-    ...(a.where ? { where: a.where.map(cut) } : {}),
-    ...(a.reproduce ? { reproduce: a.reproduce.map(cut) } : {}),
+    ...(a.where ? { where: cuts(a.where) } : {}),
+    ...(a.outOfScope ? { outOfScope: cuts(a.outOfScope) } : {}),
+    ...(a.reproduce ? { reproduce: cuts(a.reproduce) } : {}),
+    ...(a.criteria ? { criteria: cuts(a.criteria) } : {}),
+    ...(a.verify ? { verify: a.verify } : {}),
+    ...(a.unknowns ? { unknowns: cuts(a.unknowns) } : {}),
   };
 }
 
@@ -191,7 +258,8 @@ function reserve(i: InvestigateDeps, config: Config, now: Date): MonitorReservat
 
 /**
  * Looks at one finding. Undefined when switched off. `template` when there is no usable answer: a limit is reached, the
- * call failed or timed out, the spend cannot be recorded, or the answer cannot be read or cleaned. Never throws.
+ * call failed or timed out, the spend cannot be reserved, or the answer cannot be read. An answer that claims a bug but cannot
+ * be read is a bare `bug` verdict; one that cannot be cleaned now is `template` with `text_check`, to be asked again. Never throws.
  */
 export async function investigateFinding(f: Finding, target: string, now: Date, i: InvestigateDeps): Promise<FindingInvestigation | undefined> {
   const base = { at: now.toISOString(), for: target, episode: episodeOf(f) };
@@ -238,17 +306,33 @@ export async function investigateFinding(f: Finding, target: string, now: Date, 
       env: { ...claudeProviderEnv(model, vars), ...Object.fromEntries(vars.map((n) => [n, undefined])) },
     });
     // Without a cost (a time-out, no result) the reserved amount stays counted.
-    if (reservation && r.costUsd !== undefined) settleMonitorSpend(i.runsDir, reservation, r.costUsd);
+    if (reservation && r.costUsd !== undefined) {
+      try {
+        settleMonitorSpend(i.runsDir, reservation, r.costUsd);
+      } catch (e) {
+        // The reserved amount stays counted. The answer is not thrown away for it.
+        i.log?.(`spend of an investigation was not saved: ${(e as Error).message.slice(0, 200)}`);
+      }
+    }
     if (!r.ok) {
       const code = classifyFailure(r);
       i.log?.(`investigation of ${f.detector} gave no answer (${code})`);
       return template(code === "limit" ? "limit" : "failed");
     }
     const answer = parseAnswer(r.output);
-    if (!answer) return template("unclear");
-    const texts = await cleanAnswer(relative(answer, codeDir), i.names(target), i.clean, codeDir);
-    // A bug without a cause that may be published, or a person's item without a to-do, says nothing.
-    if ((answer.verdict === "bug" && !texts?.cause) || (answer.verdict === "person" && !texts?.todo)) return template("unclear");
+    // A bug answer that cannot be read (a field of the wrong kind, broken JSON) is a bug story that cannot be built: the
+    // reporter hands it to a person. Only an answer that claims no bug gets the template story.
+    if (!answer) return claimsBug(r.output) ? { ...base, verdict: "bug" } : template("unclear");
+    let texts: AnswerTexts | undefined;
+    try {
+      texts = await cleanAnswer(relative(answer, codeDir), i.names(target), i.clean, codeDir);
+    } catch (e) {
+      i.log?.(`the answer of an investigation was not cleaned: ${(e as Error).message.slice(0, 200)}`);
+    }
+    // Cleaning that cannot run says nothing about the finding: the reporter does not store this, and asks again at the next
+    // check. A bug without a cause or the rest of the shape goes on: the reporter hands it to a person (see story-shape.ts).
+    if (!texts) return template("text_check");
+    if (answer.verdict === "person" && !texts.todo) return template("unclear");
     return { ...base, verdict: answer.verdict, ...texts };
   } catch (e) {
     i.log?.(`investigation of ${f.detector} failed: ${(e as Error).message.slice(0, 200)}`);
