@@ -9,6 +9,8 @@ import {
   offerControllerSuggestion, previewControllerSuggestion, suggestionKey,
 } from "../src/repos/controller-suggestions.js";
 import { listSettingBackups, settingBackupsPath } from "../src/repos/setting-backups.js";
+import type { ControllerSettings } from "../src/config.js";
+import { setRepoController } from "../src/repos/controller-limits.js";
 import type { ControllerChecks, ControllerDeps, ControllerProposal } from "../src/repos/watcher-controller.js";
 import { addRepoWatcher, listRepoWatchers, removeRepoWatcher, repoWatchersPath, storedEntryOf, updateRepoWatcher } from "../src/repos/watchers.js";
 
@@ -20,9 +22,10 @@ let saved: string | undefined;
 const goodChecks = (): ControllerChecks => ({
   describe: () => ({}), rules: { read: undefined, flowVars: () => ({}) }, flowError: () => undefined, local: false, references: () => undefined,
 });
+const LOOSE: ControllerSettings = { enabled: true, per_day: 1000, same_setting_hours: 1, max_factor: 1000 };
 const audit = vi.fn<(by: string, repoId: string, lines: string[]) => void>();
 const deps = (o: Partial<ControllerDeps> = {}): ControllerDeps => ({
-  checksFor: async () => goodChecks(), audit, onSaved: () => undefined, isAdmin: (id) => id === ADMIN, redactor: emptyRedactor, ...o,
+  checksFor: async () => goodChecks(), audit, onSaved: () => undefined, isAdmin: (id) => id === ADMIN, redactor: emptyRedactor, settings: () => LOOSE, ...o,
 });
 const every = (o: Partial<ControllerProposal> = {}): ControllerProposal => ({
   repoId: repo, watcherId: "w1", path: "every", value: "30m", reason: "runs are late", effect: "checks every 30 minutes instead", ...o,
@@ -204,5 +207,32 @@ describe("approving", () => {
     await offerOne();
     removeRepoWatcher(repo, "w1", { by: ADMIN });
     expect(listControllerSuggestions()).toEqual([]);
+  });
+});
+
+describe("the controller switch (#1317)", () => {
+  it("offers nothing and approves nothing while the repository is off; the pending suggestion stays", async () => {
+    const s = await offerOne();
+    const shown = await shownOf(s.id);
+    const before = fileText();
+    setRepoController(repo, false);
+    expect(await offerControllerSuggestion(every({ value: "45m" }), deps())).toMatchObject({ status: "refused", why: "the controller is off for this repository" });
+    expect(await previewControllerSuggestion(s.id, deps())).toMatchObject({ status: "refused" });
+    expect(await approveControllerSuggestion(s.id, { by: ADMIN, shown }, deps())).toMatchObject({ status: "refused", why: "the controller is off for this repository" });
+    expect(fileText()).toBe(before);
+    expect(suggestionsFile().pending).toHaveLength(1);
+    setRepoController(repo, true);
+    expect((await approveControllerSuggestion(s.id, { by: ADMIN, shown }, deps())).status).toBe("applied");
+  });
+
+  it("offers nothing when the switch goes off while the preview waits", async () => {
+    let on = true;
+    const turnOff = async () => {
+      on = false;
+      return goodChecks();
+    };
+    const out = await offerControllerSuggestion(every(), deps({ settings: () => ({ ...LOOSE, enabled: on }), checksFor: turnOff }));
+    expect(out).toMatchObject({ status: "refused" });
+    expect(existsSync(controllerSuggestionsPath())).toBe(false);
   });
 });

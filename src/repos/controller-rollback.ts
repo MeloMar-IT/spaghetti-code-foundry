@@ -1,6 +1,8 @@
 import { auditActions } from "../auth/audit.js";
 import { changeDetail, watcherChanges } from "../auth/audit-changes.js";
 import { liveRedactor, type Redactor } from "../credentials/redact.js";
+import type { ControllerSettings } from "../config.js";
+import { controllerOffWhy, reserveControllerRollback } from "./controller-limits.js";
 import { REASON_MAX, SettingBackupError, UNDO_WORDS, cleanReason, listSettingBackups } from "./setting-backups.js";
 import { CONTROLLER_BY } from "./watcher-controller.js";
 import { watcherAuditPrefix } from "./watcher-preview.js";
@@ -42,6 +44,8 @@ export interface RollbackDeps {
   onSaved?: () => void;
   redactor?: Redactor;
   measureTimeoutMs?: number;
+  /** The switch, read on every call (#1317). Required: it cannot be skipped by accident. */
+  settings: () => ControllerSettings;
 }
 
 export interface Verdict {
@@ -138,6 +142,9 @@ export async function reviewControllerChange(backupId: string, deps: RollbackDep
     const b = listSettingBackups({}, storedEntryOf()).find((x) => x.id === backupId);
     if (!b) return refused(UNDO_WORDS["not-found"]);
     if (b.actor !== "controller" || b.action !== "change") return refused("only a change the controller made is rolled back");
+    // off: nothing is measured and nothing is rolled back (#1317)
+    const off = controllerOffWhy(deps.settings(), b.repoId);
+    if (off) return refused(off);
     const problem = undoProblems()(b);
     if (problem) return refused(problem);
 
@@ -158,13 +165,24 @@ export async function reviewControllerChange(backupId: string, deps: RollbackDep
     const verdict = judgeChange(before, after);
     if (!verdict.worse) return { status: "kept", backupId, why: verdict.why, before, after };
 
-    const paths = watcherChanges(b.before ?? {}, b.after ?? {}).map((c) => c.path).join(", ");
+    const changedPaths = watcherChanges(b.before ?? {}, b.after ?? {}).map((c) => c.path);
+    const paths = changedPaths.join(", ");
     const reason = (cleanReason(`rolled back ${paths}: ${verdict.why}`, redactor) ?? "rolled back").slice(0, REASON_MAX);
+    // the measure took time: the switch is looked at again, and the cooldown of the settings is written BEFORE the undo,
+    // so a failed write stops the rollback and a restart in between cannot restore a setting without its cooldown
+    const offNow = controllerOffWhy(deps.settings(), b.repoId);
+    if (offNow) return refused(offNow);
+    const noted = reserveControllerRollback({ repoId: b.repoId, watcherId: b.watcherId, paths: changedPaths }, new Date(now));
+    if (!noted.ok) return refused(noted.why);
     let undone;
     try {
       undone = undoWatcherChange(backupId, { by: CONTROLLER_BY, actor: "controller", reason, redactor });
     } catch (e) {
-      if (e instanceof SettingBackupError) return refused(scrub(e.message));
+      // a refused undo wrote nothing, so its cooldown entries go again; any other error may have written: they stay (safe side)
+      if (e instanceof SettingBackupError) {
+        const left = noted.release();
+        return refused(scrub(left ? `${e.message}; ${left}` : e.message));
+      }
       return { status: "failed", backupId, why: scrub(e instanceof Error ? e.message : "the rollback failed") || "the rollback failed" };
     }
 

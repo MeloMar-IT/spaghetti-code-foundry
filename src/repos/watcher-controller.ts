@@ -2,6 +2,8 @@ import { MONITOR_ACTOR, auditActions } from "../auth/audit.js";
 import { VALUE_MAX, changeDetail, watcherChanges } from "../auth/audit-changes.js";
 import { getUser } from "../auth/users.js";
 import { liveRedactor, type Redactor } from "../credentials/redact.js";
+import type { ControllerSettings } from "../config.js";
+import { controllerOffWhy, reserveControllerChange, stepProblem } from "./controller-limits.js";
 import { REASON_MAX, cleanReason } from "./setting-backups.js";
 import { changeTier, tierWhy, type SettingTier } from "./setting-tiers.js";
 import { watcherAuditPrefix } from "./watcher-preview.js";
@@ -12,7 +14,9 @@ import type { WatcherProblem } from "./watcher-settings.js";
  * The controller of watcher settings (#1314, epic #1297). One proposal changes one setting. Tier 1 (inside its safe range) is
  * applied by the controller itself; tier 2 only with the approval of an active admin who saw exactly this preview (`shown`);
  * tier 3 never. Every change goes through the preview of the watcher validator and is saved by `updateRepoWatcher` with a
- * backup (`actor: "controller"`), so Undo works. Nothing calls it yet: what proposes the changes is a later part of the epic.
+ * backup (`actor: "controller"`), so Undo works. Since #1317 a switch (Foundry-wide and per repository) stops every change, preview
+ * and approval, and tier-1 changes are limited (per day, per setting, and the size of a step; `controller-limits.ts`). The switch is
+ * checked again after every wait, because it can be turned off while the checks run. Nothing calls it yet: what proposes the changes is a later part of the epic.
  * An outcome never holds a secret: it has a sanitized proposal and preview, never the stored watcher.
  */
 
@@ -52,6 +56,10 @@ export interface ControllerDeps {
   /** For tests: the redactor to scrub with (default: the stored secrets). */
   redactor?: Redactor;
   checksTimeoutMs?: number;
+  /** The switch and the limits, read on every call so a change of the Settings applies at once. Required: it cannot be skipped by accident. */
+  settings: () => ControllerSettings;
+  /** For tests: the clock of the limits. */
+  now?: () => Date;
 }
 
 export interface SafeProposal {
@@ -99,6 +107,21 @@ function completeChecks(c: unknown): c is ControllerChecks {
   );
 }
 
+const storedOf = (repoId: string, watcherId: string) => listRepoWatchers().find((w) => w.repoId === repoId && w.id === watcherId);
+const valueIn = (w: { vars?: Record<string, unknown> } | undefined, path: string): string =>
+  JSON.stringify(path.startsWith("vars.") ? w?.vars?.[path.slice("vars.".length)] : (w as Record<string, unknown> | undefined)?.[path]) ?? "";
+
+/** The value the step limit starts from: the stored one, or for a variable the flow's default. */
+function currentValue(stored: { vars?: Record<string, unknown>; flow?: unknown; source?: unknown }, path: string, checks: ControllerChecks): unknown {
+  if (!path.startsWith("vars.")) return (stored as Record<string, unknown>)[path];
+  const name = path.slice("vars.".length);
+  if (stored.vars && Object.hasOwn(stored.vars, name)) return stored.vars[name];
+  const flow = typeof stored.flow === "string" ? stored.flow : "";
+  const source = typeof stored.source === "string" ? stored.source : "";
+  const defaults = checks.rules.flowVars?.({ flow, source });
+  return defaults && Object.hasOwn(defaults, name) ? defaults[name] : undefined;
+}
+
 /** Waits for the checks, at most `ms`. A late answer is ignored and the signal tells the caller to stop. */
 async function boundedChecks(deps: ControllerDeps, repoId: string, controller: AbortController): Promise<ControllerChecks | undefined | "timeout"> {
   const ms = deps.checksTimeoutMs ?? CHECKS_TIMEOUT_MS;
@@ -140,6 +163,9 @@ export async function applyControllerChange(p: ControllerProposal, deps: Control
   }
   if (tier === 3) return refuse(`${p.path} is never changed by the controller: ${tierWhy(p.path)}`);
 
+  const off = controllerOffWhy(deps.settings(), p.repoId);
+  if (off) return refuse(off);
+
   const controller = new AbortController();
   try {
     const checks = await boundedChecks(deps, p.repoId, controller);
@@ -173,6 +199,9 @@ export async function applyControllerChange(p: ControllerProposal, deps: Control
 
     // the diff masks what must not be shown (agent_env, notify secrets, task, owner); every other old and new value is shown, scrubbed
     const safePreview: SafePreview = { shown: preview.shown, changed: [...preview.changed], lines: preview.diff.map((c) => scrub(changeDetail(c))), problems: [] };
+    // the switch can change while the checks run: look again before anything is returned or saved
+    const offNow = controllerOffWhy(deps.settings(), p.repoId);
+    if (offNow) return refuse(offNow);
     if (tier === 2 && !approval) return { status: "needs-approval", tier: 2, proposal, preview: safePreview };
     if (tier === 2 && approval) {
       const isAdmin = deps.isAdmin ?? defaultIsAdmin;
@@ -182,7 +211,35 @@ export async function applyControllerChange(p: ControllerProposal, deps: Control
 
     const by = tier === 2 && approval ? approval.by : CONTROLLER_BY;
     if (controller.signal.aborted) return { status: "failed", tier, proposal, why: "the checks did not answer in time" };
-    const saved = updateRepoWatcher(p.repoId, p.watcherId, patch, { ...opts, shown: preview.shown, backup: { by, actor: "controller", reason: p.reason, ...(deps.redactor ? { redactor: deps.redactor } : {}) } });
+    let release: (() => string | undefined) | undefined;
+    if (tier === 1) {
+      // from here to the save nothing is awaited: the limit check and the entry are one step
+      const s = deps.settings();
+      const step = stepProblem(p.path, currentValue(stored, p.path, checks), p.value, s.max_factor);
+      if (step) return refuse(step);
+      const got = reserveControllerChange({ repoId: p.repoId, watcherId: p.watcherId, path: p.path }, s, (deps.now ?? (() => new Date()))());
+      if (!got.ok) return refuse(got.why);
+      release = got.release;
+    }
+    const before = valueIn(storedOf(p.repoId, p.watcherId), p.path);
+    let saved: ReturnType<typeof updateRepoWatcher>;
+    try {
+      saved = updateRepoWatcher(p.repoId, p.watcherId, patch, { ...opts, shown: preview.shown, backup: { by, actor: "controller", reason: p.reason, ...(deps.redactor ? { redactor: deps.redactor } : {}) } });
+    } catch (e) {
+      // Only a confirmed non-write gives the quota back: a validation refusal, or the stored value is still the old one.
+      // A failed unlock after a successful write keeps the entry, so that change still counts.
+      let unchanged = e instanceof RepoWatcherError;
+      if (!unchanged) {
+        try {
+          unchanged = valueIn(storedOf(p.repoId, p.watcherId), p.path) === before;
+        } catch {
+          unchanged = false;
+        }
+      }
+      const left = unchanged ? release?.() : undefined;
+      if (left) throw new Error(`${e instanceof Error ? e.message : "the change failed"}; ${left}`, { cause: e });
+      throw e;
+    }
 
     const lines = watcherChanges(saved.before, saved.after).map((c) => scrub(changeDetail(c, watcherAuditPrefix(p.watcherId, "controller"))));
     const warnings: string[] = [];
