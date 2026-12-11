@@ -83,7 +83,9 @@ describe("sonar_scan: the flow", () => {
   it("sits between rehearsal and contracts and never routes", () => {
     const ids = flow.steps.filter((s) => !s.jump_only).map((s) => s.id);
     expect(ids.indexOf("sonar_scan")).toBe(ids.indexOf("rehearsal") + 1);
-    expect(ids.indexOf("contracts")).toBe(ids.indexOf("sonar_scan") + 1);
+    // the fix loop (#1404) starts between the scan and the contract check; it is off by default
+    expect(ids.indexOf("sonar_fix_start")).toBe(ids.indexOf("sonar_scan") + 1);
+    expect(ids.indexOf("contracts")).toBe(ids.indexOf("sonar_fix_start") + 1);
     const s = flow.steps.find((x) => x.id === "sonar_scan")!;
     expect(s.on_failure).toBe("contracts");
     expect(s.routes).toBeUndefined();
