@@ -19,6 +19,7 @@ import type { WatcherProblem } from "./watcher-settings.js";
 /** Who a tier-1 change is recorded as: "the Foundry". */
 export const CONTROLLER_BY = MONITOR_ACTOR;
 export const CHECKS_TIMEOUT_MS = 10_000;
+export const EFFECT_MAX = 200;
 
 export interface ControllerProposal {
   repoId: string;
@@ -29,6 +30,8 @@ export interface ControllerProposal {
   value: unknown;
   /** One line; kept in the backup. */
   reason: string;
+  /** One line, up to EFFECT_MAX characters: what the change is expected to do. Optional; a suggestion needs it (#1316). */
+  effect?: string;
 }
 
 export interface ControllerApproval {
@@ -56,6 +59,8 @@ export interface SafeProposal {
   watcherId: string;
   path: string;
   reason: string;
+  /** The expected effect, scrubbed; only when the proposal had one. */
+  effect?: string;
   /** Only a plain number or flag inside the tier-1 range; otherwise "(hidden)". */
   value: unknown;
 }
@@ -123,13 +128,15 @@ export async function applyControllerChange(p: ControllerProposal, deps: Control
   const value = !pathOk || tier === 3 ? HIDDEN : p.value === null ? null : scrub(JSON.stringify(p.value) ?? HIDDEN).slice(0, VALUE_MAX);
   const proposal: SafeProposal = {
     repoId: text(p?.repoId, 100), watcherId: text(p?.watcherId, 100), path: pathOk ? p.path : "(invalid)",
-    reason: typeof p?.reason === "string" ? scrub(p.reason.slice(0, REASON_MAX)) : "(invalid)", value,
+    reason: typeof p?.reason === "string" ? scrub(p.reason.slice(0, REASON_MAX)) : "(invalid)",
+    ...(p?.effect === undefined ? {} : { effect: typeof p.effect === "string" ? scrub(p.effect.slice(0, EFFECT_MAX)) : "(invalid)" }), value,
   };
   const refuse = (why: string, problems?: WatcherProblem[]): ControllerOutcome => ({ status: "refused", tier, proposal, why, ...(problems ? { problems } : {}) });
 
   const reasonOk = typeof p?.reason === "string" && p.reason.length >= 1 && p.reason.length <= REASON_MAX && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(p.reason) && p.reason.trim() !== "";
-  if (!pathOk || typeof p.repoId !== "string" || !p.repoId || typeof p.watcherId !== "string" || !p.watcherId || !reasonOk || p.value === undefined) {
-    return refuse("the proposal is not valid: it needs a repository, a watcher, a setting name, a value and a one-line reason");
+  const effectOk = p?.effect === undefined || (typeof p.effect === "string" && p.effect.length >= 1 && p.effect.length <= EFFECT_MAX && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(p.effect) && p.effect.trim() !== "");
+  if (!pathOk || !effectOk || typeof p.repoId !== "string" || !p.repoId || typeof p.watcherId !== "string" || !p.watcherId || !reasonOk || p.value === undefined) {
+    return refuse("the proposal is not valid: it needs a repository, a watcher, a setting name, a value and a one-line reason (and, when given, a one-line effect)");
   }
   if (tier === 3) return refuse(`${p.path} is never changed by the controller: ${tierWhy(p.path)}`);
 

@@ -1,4 +1,4 @@
-// test-budget: about 19 s on a quiet machine: the tool and the feature_branch step run as real processes against a bare repository (that is the point of the file)
+// test-budget: about 26 s on a quiet machine (6 s of it is the deadline test, which waits for a real deadline): the tool and the feature_branch step run as real processes against a bare repository (that is the point of the file)
 // The local mirror of a GitHub repository (#1325): the id and folder (unit), tools/repo-mirror (spawned, with a bare repository as
 // GitHub), the sandbox profile, git-retry's give-up line, and the feature_branch step run alone.
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -388,8 +388,18 @@ describe("tools/repo-mirror", () => {
 
   it("ends a git that runs past its deadline with everything it started, and leaves nothing behind", async () => {
     const hang = hangingGit("timeout");
+    // The first start of a script that was just written can take seconds on a busy machine (the system checks a new executable
+    // first), and the deadline runs from the start of the tool's git: a git that is ended before it ran proves nothing. So the
+    // script is started once and ended first, the deadline is generous, and the test waits until the git has really started.
+    const probe = spawn(hang.script, [], { detached: true, stdio: "ignore" });
+    await appears(hang.pidFile);
+    if (probe.pid !== undefined) process.kill(-probe.pid, "SIGKILL");
+    spawnSync("kill", ["-9", readFileSync(hang.pidFile, "utf8").trim()]);
+    rmSync(hang.pidFile);
     const d = dest();
-    const r = await clone(d, { FAKE_GIT_REAL: hang.script, FACTORY_MIRROR_GIT_TIMEOUT_SEC: "1" });
+    const t = start(["clone", d], env({ FAKE_GIT_REAL: hang.script, FACTORY_MIRROR_GIT_TIMEOUT_SEC: "6" }));
+    await appears(hang.pidFile);
+    const r = await t.done;
     expect(r.code).toBe(3);
     expect(r.out).toContain("not used");
     expect(readdirSync(d)).toEqual([]);

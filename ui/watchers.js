@@ -12,6 +12,7 @@ import { monitorDialog, repoWatcherDialog } from "./watcher-form.js";
 import { toggleWatcher } from "./watcher-preview.js";
 import { reasonField, renderRecentChanges } from "./setting-backups.js";
 import { renderSetupReview } from "./setup-review.js";
+import { renderSuggestions } from "./controller-suggestions.js";
 
 /** Draws the "Recent changes" of watchers into `box`, without waiting for it; `onUndone` runs after an undo worked. */
 function recentChanges(box, opts) {
@@ -323,6 +324,8 @@ export async function renderWatcherDetail(main, id, { data, readOnly = false } =
   if (recent) recentChanges(recent, { watcher: w.id, limit: 10, readOnly, onUndone: reload });
   // "Check my setup": only for a watcher of a repository that can be changed
   const review = kind === "repo" && !readOnly ? h("section", { class: "mt-16" }) : null;
+  const suggestions = kind === "repo" && !readOnly ? h("section", { class: "mt-16" }) : null;
+  if (suggestions) renderSuggestions(suggestions, { repoId: w.repoId, watcher: w, onApproved: reload });
   if (review) renderSetupReview(review, { repoId: w.repoId, watcher: w, onFixed: reload });
 
   mount(main,
@@ -345,6 +348,7 @@ export async function renderWatcherDetail(main, id, { data, readOnly = false } =
     watcherNotes(st),
     st?.lastError ? h("details", {}, h("summary", {}, "Error details"), h("pre", { class: "mono" }, st.lastError)) : null,
     st?.lastActions?.length ? h("details", {}, h("summary", {}, `Recent activity (${st.lastActions.length})`), h("pre", { class: "mono" }, st.lastActions.join("\n"))) : null,
+    suggestions,
     review,
     recent,
     hasActions ? h("section", { class: "action-group" }, h("h2", {}, "Actions"), h("div", { class: "row" }, actions)) : null,
