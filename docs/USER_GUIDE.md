@@ -11616,6 +11616,12 @@ A story written after an investigation found a bug has these headings: Context; 
 Out of scope; How to see it again; Acceptance criteria; Verification; Unknowns; About this story.
 See "Investigation first" under [Bug stories from the monitor](#bug-stories-from-the-monitor).
 
+When a problem comes back after its bug story was fixed, the new story has one more heading, Tried
+before, after Context (after What happened in a template story). It names each earlier story, the
+files its fix changed and when the problem came back. A story from an investigation also says what
+the earlier fix tried and how the new fix takes a different line; without that line the finding goes
+to a person.
+
 - **Hidden marker.** A comment line `<!-- claude-factory monitor=… -->` tells the monitor that the
   story exists, so it is made only once, also when the findings file is lost.
 - **Cleaning.** Other repositories, people, e-mail addresses, folders, links and keys are removed.
