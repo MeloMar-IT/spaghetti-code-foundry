@@ -26,6 +26,11 @@ beforeEach(() => {
   const reply = (body: unknown, status = 200) => ({ ok: status < 400, status, statusText: "x", json: async () => body });
   (globalThis as any).fetch = async (url: string, init: { method: string; body?: string }) => {
     if (init.method === "GET") return reply([]);
+    // The preview of a save is answered as fine and confirmed at once (the two steps are tested in ui-watchers.test.ts).
+    if (url.endsWith("/preview")) {
+      setTimeout(() => button("Confirm and save")?.click(), 0);
+      return reply({ ok: true, action: "add", after: {}, diff: [], problems: [], shown: "a".repeat(64) });
+    }
     sent.push({ method: init.method, url, body: init.body ? JSON.parse(init.body) : undefined });
     const answer = answers.shift();
     return answer ? reply({ error: answer.error }, answer.status) : reply({});

@@ -56,6 +56,15 @@ const party = (v: unknown): string => {
   const p = obj(v);
   return String(p.name ?? p.text ?? p.type ?? "");
 };
+
+const AI_COLS: Column[] = cols("id", "name", "kind", "fingerprint", "created", "ready", "assigned");
+const aiAccounts = (d: unknown) =>
+  table(list(d).map((a) => ({ ...obj(a), assigned: list(obj(a).assigned).map((u) => `${String(obj(u).userName)} (${String(obj(u).agent)})`).join(", ") })), AI_COLS, "no AI accounts");
+const aiAccountsOf = (d: unknown) =>
+  ["claude", "codex"].map((agent) => {
+    const a = obj(obj(d)[agent]);
+    return `${agent}: ${a.id === undefined ? "the owner's setup" : `${String(a.name)} (${String(a.id)})`}`;
+  }).join("\n");
 function audit(d: unknown): string {
   const rows = list(obj(d).entries).map((e) => ({ ...obj(e), actor: party(obj(e).actor), target: party(obj(e).target) }));
   const more = obj(d).more ? "\nThere are older lines: narrow the search with --to, or use scf audit export." : "";
@@ -120,6 +129,13 @@ export const PEOPLE: Cmd[] = [
     flags: { repos: { type: "string", as: "list", required: true, help: 'all allowed repositories, with commas: owner/name or owner/*; "" allows none' } },
     help: "set the repositories an account may connect through the GitHub App (replaces the list)",
     confirm: "This replaces the whole list of repositories the account may connect through the GitHub App.", show: appRepos },
+
+  { area: "users", action: "ai-account", method: "PUT", path: "users/:id/ai-account", args: ["id"],
+    flags: {
+      claude: { type: "string", help: 'the id of the AI account for Claude steps; "" for the owner\'s setup' },
+      codex: { type: "string", help: 'the id of the AI account for Codex steps; "" for the owner\'s setup' },
+    },
+    help: "choose the shared AI account of an account for its Claude and Codex steps", show: aiAccountsOf },
 
   // ---- service accounts (admin): accounts for programs, with a bearer token and a scope of routes ----
   { area: "service-accounts", action: "list", method: "GET", path: "service-accounts", help: "the service accounts with their scope, token state and last use",
@@ -190,6 +206,13 @@ export const PEOPLE: Cmd[] = [
     confirm: "This deletes the watcher; it starts no more runs.", show: () => "removed" },
   { area: "admin", action: "secrets", method: "GET", path: "admin/credentials", help: "the stored secrets of all accounts (never their values)",
     show: (d) => table(list(d), [{ key: "ownerName", head: "owner" }, ...SECRET_COLS], "no stored secrets") },
+  { area: "admin", action: "ai-accounts", method: "GET", path: "admin/ai-accounts", help: "the shared AI accounts and who uses them (never their secrets)", show: aiAccounts },
+  { area: "admin", action: "ai-account-add", method: "POST", path: "admin/ai-accounts", args: ["name"],
+    flags: { kind: { type: "string", required: true, help: "anthropic-api-key, claude-oauth-token or openai-api-key" } },
+    prompts: [{ field: "secret", label: "Secret", hidden: true }],
+    help: "store a shared AI account; its secret is asked for and never shown again", show: (d) => fields(d, ["id", "name", "kind", "fingerprint", "created"]) },
+  { area: "admin", action: "ai-account-remove", method: "DELETE", path: "admin/ai-accounts/:id", args: ["id"], help: "remove a shared AI account that nobody uses",
+    confirm: "This removes the AI account and its secret for good.", show: () => "removed" },
   { area: "admin", action: "view-as", method: "POST", path: "admin/view-as", args: ["userId"],
     help: "start a read-only view of a user's display for 30 minutes: then scf api GET '<path>?as=<userId>'",
     show: (d) => `viewing as ${String(pick(d, "name") ?? "")} (${String(pick(d, "id") ?? "")}) for 30 minutes; read with: scf api GET '<path>?as=${String(pick(d, "id") ?? "")}'` },

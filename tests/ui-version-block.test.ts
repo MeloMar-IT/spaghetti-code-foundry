@@ -54,6 +54,7 @@ describe("the Version block", () => {
     expect(texts(health())).toEqual(["Running: 3800cec (27 Nov, 23:00), version 1.2.3", "Self-update does not run on this server."]);
     expect(texts(health({}))).toContain("Not checked yet whether main has a newer version.");
     expect(texts(health({ stage: { kind: "off" } })).slice(2)).toEqual(["Self-update is off."]);
+    expect(texts(health({ stage: { kind: "off", reason: "container" } })).slice(2)).toEqual(["Updates come from the image: change the image tag."]);
   });
 
   it.each([

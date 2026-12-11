@@ -6,8 +6,10 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { withAuthLock } from "../src/auth/store.js";
 import { WatcherSchema } from "../src/config.js";
 import {
-  OWNER_BLOCKED, addRepoWatcher, configIdProblem, effectiveRepoWatchers, fileWatcherProblem, listRepoWatchers, localWatcherProblem, moveRepoWatchers, removeOrphanWatchers, removeRepoWatcher, removeWatchersOfRepos, removeWatchersOfReposLocked, repoWatchersMtime, repoWatchersPath, updateRepoWatcher, watcherRepoProblem,
+  OWNER_BLOCKED, addRepoWatcher, configIdProblem, effectiveRepoWatchers, fileWatcherProblem, listRepoWatchers, localWatcherProblem, moveRepoWatchers, previewRepoWatcher, removeOrphanWatchers, removeRepoWatcher, removeWatchersOfRepos, removeWatchersOfReposLocked, repoWatchersMtime, repoWatchersPath, updateRepoWatcher, watcherRepoProblem,
 } from "../src/repos/watchers.js";
+import { previewFlowVars, previewHash, watchPreviewText, watcherAuditPrefix } from "../src/repos/watcher-preview.js";
+import { problemsSummary } from "../src/repos/watcher-settings.js";
 
 let home: string;
 let saved: string | undefined;
@@ -419,6 +421,129 @@ describe("fileWatcherProblem", () => {
     expect(fileWatcherProblem([w("a")], [w("a")])).toBeUndefined();
     expect(fileWatcherProblem([mon], [])).toBeUndefined();
     expect(fileWatcherProblem([], [w("a")])).toBeUndefined();
+  });
+});
+
+describe("the preview of a change (#1309)", () => {
+  const change = (patch: unknown, opts: Parameters<typeof previewRepoWatcher>[2] = {}) => previewRepoWatcher(repo, { kind: "change", id: "w1", patch }, opts);
+
+  it("shows before, after and the diff of a change, and writes nothing", () => {
+    addRepoWatcher(repo, { id: "w1", every: "5m" });
+    const mtime = repoWatchersMtime();
+    const p = change({ every: "10m" });
+    expect(p).toMatchObject({ action: "change", repoId: repo, id: "w1", actor: "person", ok: true, changed: ["every"], problems: [] });
+    expect(p.before).toMatchObject({ every: "5m" });
+    expect(p.after).toMatchObject({ every: "10m" });
+    expect(p.diff).toEqual([{ path: "every", old: '"5m"', new: '"10m"' }]);
+    expect(p.shown).toMatch(/^[0-9a-f]{64}$/);
+    expect(repoWatchersMtime()).toBe(mtime);
+  });
+
+  it("shows an add with nothing before it", () => {
+    const p = previewRepoWatcher(repo, { kind: "add", input: { id: "w1" } });
+    expect(p).toMatchObject({ action: "add", id: "w1", before: null, ok: true });
+    expect(p.diff).toContainEqual({ path: "id", old: "(not set)", new: '"w1"' });
+    expect(listRepoWatchers()).toEqual([]);
+  });
+
+  it("shows a long value whole, and masks the task", () => {
+    const long = "a".repeat(90);
+    addRepoWatcher(repo, { id: "w1", source: "schedule", task: "one", vars: { k: `${long}x` } });
+    const p = change({ vars: { k: `${long}y` }, task: "two" });
+    expect(p.diff).toEqual([{ path: "task" }, { path: "vars.k", old: `"${long}x"`, new: `"${long}y"` }]);
+  });
+
+  it("lists every problem, and then has no shown value", () => {
+    const p = previewRepoWatcher(repo, { kind: "add", input: { id: "w1", every: "5x", max_per_tick: 0 } });
+    expect(p.problems.map((x) => x.path)).toEqual(["max_per_tick", "every"]);
+    expect(p).toMatchObject({ ok: false, after: null, diff: [], id: "w1" });
+    expect(p.shown).toBeUndefined();
+    expect(() => addRepoWatcher(repo, { id: "w1", every: "5x", max_per_tick: 0 })).toThrow(problemsSummary(p.problems));
+  });
+
+  it("names a duplicate id, an unknown watcher and a change that is none", () => {
+    addRepoWatcher(repo, { id: "w1" });
+    const p = previewRepoWatcher(repo, { kind: "add", input: { id: "w1" } });
+    expect(p.problems).toEqual([{ path: "id", message: expect.stringContaining("exists already") }]);
+    refused(() => addRepoWatcher(repo, { id: "w1" }), "duplicate");
+    refused(() => previewRepoWatcher(repo, { kind: "change", id: "nope", patch: {} }), "not-found");
+    refused(() => change("x"), "bad-watcher");
+  });
+
+  it("a flow that cannot be loaded is a problem with no shown value; a save without one still goes through, and disabling is not asked", () => {
+    const flowError = () => 'the flow "x" cannot be loaded';
+    const p = previewRepoWatcher(repo, { kind: "add", input: { id: "w1", flow: "x" } }, { flowError });
+    expect(p).toMatchObject({ ok: false, problems: [{ path: "flow" }] });
+    expect(p.shown).toBeUndefined();
+    refused(() => addRepoWatcher(repo, { id: "w1", flow: "x" }, { flowError, shown: "b".repeat(64) }), "stale");
+    expect(listRepoWatchers()).toEqual([]);
+    expect(addRepoWatcher(repo, { id: "w1", flow: "x" }, { flowError }).id).toBe("w1");
+    expect(previewRepoWatcher(repo, { kind: "change", id: "w1", patch: { enabled: false } }, { flowError }).ok).toBe(true);
+    // regression: enabling a broken watcher, or changing another option of it, is previewed with the flow problem and no hash
+    for (const patch of [{ enabled: true }, { every: "10m" }]) {
+      const p2 = previewRepoWatcher(repo, { kind: "change", id: "w1", patch }, { flowError });
+      expect(p2, JSON.stringify(patch)).toMatchObject({ ok: false, problems: [{ path: "flow" }] });
+      expect(p2.shown).toBeUndefined();
+    }
+  });
+
+  it("saves with the shown value of the preview, and refuses a stale one", () => {
+    addRepoWatcher(repo, { id: "w1", every: "5m" });
+    const first = change({ every: "10m" });
+    updateRepoWatcher(repo, "w1", { every: "7m" });
+    refused(() => updateRepoWatcher(repo, "w1", { every: "10m" }, { shown: first.shown }), "stale");
+    expect(listRepoWatchers()[0]!.every).toBe("7m");
+    updateRepoWatcher(repo, "w1", { every: "10m" }, { shown: change({ every: "10m" }).shown });
+    expect(listRepoWatchers()[0]!.every).toBe("10m");
+  });
+
+  it("refuses an add whose body is not the one shown", () => {
+    const { shown } = previewRepoWatcher(repo, { kind: "add", input: { id: "w1" } });
+    refused(() => addRepoWatcher(repo, { id: "w1", every: "1h" }, { shown }), "stale");
+    expect(listRepoWatchers()).toEqual([]);
+  });
+
+  it("serves the setup agent and the controller, and says who asked", () => {
+    for (const [id, actor] of [["a", "setup-agent"], ["b", "controller"]] as const) {
+      const p = previewRepoWatcher(repo, { kind: "add", input: { id } }, { actor });
+      expect(p.actor).toBe(actor);
+      addRepoWatcher(repo, { id }, { actor, shown: p.shown });
+    }
+    expect(listRepoWatchers().map((w) => w.id)).toEqual(["a", "b"]);
+  });
+
+  it("words the audit prefix per actor", () => {
+    expect([watcherAuditPrefix("w"), watcherAuditPrefix("w", "setup-agent"), watcherAuditPrefix("w", "controller")])
+      .toEqual(["watcher w: ", "watcher w (setup agent): ", "watcher w (controller): "]);
+  });
+
+  it("hashes the same for another order of the keys, and not for another value", () => {
+    expect(previewHash("r", "w", null, { a: 1, b: { c: 2, d: 3 } })).toBe(previewHash("r", "w", null, { b: { d: 3, c: 2 }, a: 1 }));
+    expect(previewHash("r", "w", null, { a: 1 })).not.toBe(previewHash("r", "w", null, { a: 2 }));
+  });
+
+  it("a flow that is missing or malformed is a problem of the preview, not a gap", () => {
+    expect(previewFlowVars(() => ({ a: "1" }))).toEqual({ vars: { a: "1" } });
+    expect(previewFlowVars(() => { throw new Error("no such flow: nope"); })).toEqual({ problem: { path: "flow", message: "the flow cannot be loaded: no such flow: nope" } });
+    expect(previewFlowVars(() => { throw new Error("bad yaml\nline 2"); }).problem?.message).toBe("the flow cannot be loaded: bad yaml line 2");
+  });
+
+  it("prints the settings, the variables against the flow and the problems", () => {
+    const settings = { id: "cli", every: "5x", task: "two\nlines", branch: undefined, vars: { a: "1", same: "s", extra: "e" } };
+    const text = watchPreviewText(settings, { a: "0", same: "s", only: "o", github_repo: "owner/repo" }, [{ path: "every", message: "bad" }]);
+    expect(text.split("\n")).toEqual([
+      "Preview of the watcher (nothing is saved and nothing starts):",
+      "  every: 5x",
+      '  task: "two\\nlines"',
+      "  vars.a: 1 (the flow: 0)",
+      "  vars.extra: e (not in the flow)",
+      "  vars.only: o (the flow's default)",
+      "  vars.same: s",
+      "Problems:",
+      "  every: bad",
+      "",
+    ]);
+    expect(watchPreviewText({ every: "5m" }, undefined, [])).toContain("No problems.");
   });
 });
 

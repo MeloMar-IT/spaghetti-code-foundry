@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { markRefusedLines } from "../stories/refused-lines.js";
-import { isMemorySample, type Finding } from "./findings.js";
+import { isMemorySample, type Finding, type FindingInvestigation } from "./findings.js";
 import type { DeadReason } from "./chains.js";
 import type { ShareDay } from "./test-times.js";
 
@@ -74,6 +74,8 @@ export interface StoryOptions {
   slowest?: string[];
   /** True only when the finding explicitly belongs to the story's own repository: then issue numbers may be printed. Default false. */
   localIssues?: boolean;
+  /** What the investigation found (a `bug` verdict), cleaned right before. */
+  investigation?: Pick<FindingInvestigation, "cause" | "where" | "reproduce">;
 }
 
 interface Template {
@@ -191,6 +193,14 @@ const TEMPLATES: Record<string, Template> = {
     expected: "A red branch is green again within 30 minutes, through its fix story or a new commit.",
     reproduce: ["Open the GitHub CI section of the repository named on the Problems page.", "Look at the newest runs of the branch, and at the fix story of the red base branch if there is one.", "Run the failing tests on the newest commit of the branch."],
     where: ["the workflow files of the repository under `.github/workflows/`", "the code or tests that fail on the branch", "`src/ci-watch.ts` and `src/red-base.ts` (the stories that fix a red branch)"],
+  },
+  "red-fix-blocked": {
+    title: "A red branch cannot get its fix story",
+    happened: "A develop or main branch of a watched repository is red, and the latest attempt to make or start the story that would fix it was blocked. The evidence names the reason.",
+    effect: "The branch stays red until the reason is gone, and the stories of the repository wait or fail meanwhile. After an hour the Foundry records an incident.",
+    expected: "Every red branch gets a fix story that can start, or the owner is told at once why not.",
+    reproduce: ["Open the red base branch or GitHub CI section of the repository named on the Problems page.", "Read the stored reason why no fix story was made or started.", "Check the labels of the trigger, the autonomy level of the flow, and whether the fix story was closed while the branch is still red."],
+    where: ["`src/red-base.ts` and `src/ci-watch.ts` (where the reason is set)", "the run settings and labels of the repository"],
   },
   "bot-prs": {
     title: "Pull requests of dependency-update bots are open",
@@ -333,6 +343,9 @@ function testFileEvidence(test: ReturnType<typeof safeTestFile>): string {
 
 const list = (items: string[]) => items.map((i) => `- ${i}`).join("\n");
 
+/** A model's text as plain text: no markup, no mention, no issue reference and no hidden comment comes of it. */
+const plain = (t: string) => t.replace(/[\r\n]+/g, " ").replace(/`/g, "'").replace(/</g, "&lt;").replace(/@(?=\w)/g, "@​").replace(/#(?=\d)/g, "#​").replace(/[[\]]/g, "\\$&");
+
 /** A fence longer than any run of backticks in the text. */
 function fenced(lines: string[]): string {
   const safe = lines.map((l) => l.replace(/`/g, "'").replace(/[\r\n]+/g, " "));
@@ -399,12 +412,15 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
     checks !== undefined ? `Seen in ${checks} check${checks === 1 ? "" : "s"}.` : "",
   ].filter(Boolean).join(" ");
 
-  const where = (flowName ? [`The detector watches flow ${flowName}${stepText ? `, ${stepText}` : ""}.`] : []).concat(t.where.map((w) => `Look at ${w}.`));
+  const found = o.investigation?.cause ? o.investigation : undefined;
+  const where = (found?.where ?? []).map(plain).concat(flowName ? [`The detector watches flow ${flowName}${stepText ? `, ${stepText}` : ""}.`] : [], t.where.map((w) => `Look at ${w}.`));
+  const steps = found?.reproduce?.length ? found.reproduce.map(plain) : t.reproduce;
   let body = [
     "## What happened",
     o.previous !== undefined ? `**Came back after the fix.** An earlier story, #${o.previous}, was closed, and the problem occurs again.\n\n${t.happened}` : t.happened,
     "## Since when and how often",
     since || "Not recorded.",
+    ...(found ? ["## Cause", plain(found.cause!)] : []),
     "## Effect on work",
     t.effect,
     "## Evidence",
@@ -412,13 +428,14 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
     "## What should happen instead",
     t.expected,
     "## How to see it again",
-    t.reproduce.map((s, i) => `${i + 1}. ${s}`).join("\n"),
+    steps.map((s, i) => `${i + 1}. ${s}`).join("\n"),
     "## Where to look in the code",
     list(where),
     "## Acceptance criteria",
     (t.criteria ?? ["The symptom no longer occurs.", "A test covers the situation."]).map((c) => `- [ ] ${c}`).join("\n"),
     "## About this story",
     "The monitor of the Foundry wrote this story from a fixed template. It checked its text and left out names of other repositories, people, folders and keys.",
+    ...(found ? ["An agent that could only read looked at the finding first. The cause, and what it added about where to look and how to see it again, are its findings: check them."] : []),
     markerFor(f.fingerprint),
   ].join("\n\n");
   // A criterion that asks for a refused action gets the person mark (#1087).

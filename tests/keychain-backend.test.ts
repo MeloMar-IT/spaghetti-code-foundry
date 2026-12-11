@@ -3,8 +3,9 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { KEYCHAIN_SERVICE, KeyError, addKey, deleteKey, findKey, setKeychainBackendForTests, setKeychainSpawnObserverForTests } from "../src/credentials/keychain.js";
+import { KEYCHAIN_SERVICE, KeyError, KeyWriteUnconfirmed, addItem, addKey, deleteKey, findKey, setKeychainBackendForTests, setKeychainSpawnObserverForTests } from "../src/credentials/keychain.js";
 import { addCredential, checkKeychain, readSecret, removeCredential } from "../src/credentials/store.js";
+import { fakeSecurity } from "./fixtures/fake-keychain-core.mjs";
 import { useDefaultKeychain } from "./helpers/default-keychain.js";
 import { fakeKeychain, fakeKeychainTool,fakeToken, type FakeKeychain } from "./helpers/keychain.js";
 import { recordSpawn, takeToolSpawns, unexpectedSpawns } from "./helpers/keychain-spawns.js";
@@ -51,6 +52,54 @@ function sequence() {
   deleteKey(ID);
   return [found, findKey(ID)];
 }
+
+describe("a store that is not confirmed", () => {
+  const add = () => addItem("example-service", "example-account", "example-value");
+
+  it("is told apart when the read-back fails", () => {
+    kc = fakeKeychain();
+    kc.fail("find");
+    const error = caught(add);
+    kc.fail();
+    expect(error).toBeInstanceOf(KeyWriteUnconfirmed);
+    expect(error).toMatchObject({ code: "failed", message: "the Keychain could not be read (is the login keychain locked?)" });
+    expect(kc.items()["example-service\0example-account"]).toBe("example-value");
+  });
+
+  it("is told apart when the tool does not finish the write", () => {
+    kc = fakeKeychain();
+    setKeychainBackendForTests({
+      bin: process.env.SCF_SECURITY_BIN as string,
+      run: () => {
+        throw new KeyError("failed", "the Keychain tool could not run (ETIMEDOUT)");
+      },
+    });
+    expect(caught(add)).toBeInstanceOf(KeyWriteUnconfirmed);
+  });
+
+  it("is told apart when the tool ends without an exit code after storing", () => {
+    kc = fakeKeychain();
+    setKeychainBackendForTests({
+      bin: process.env.SCF_SECURITY_BIN as string,
+      run: (args, input) => {
+        fakeSecurity(args, input ?? "");
+        return { status: null, stdout: "" };
+      },
+    });
+    const error = caught(add);
+    expect(error).toBeInstanceOf(KeyWriteUnconfirmed);
+    expect(error).toMatchObject({ code: "failed", message: "the Keychain did not accept the value" });
+    expect(kc.items()["example-service\0example-account"]).toBe("example-value");
+  });
+
+  it("is not claimed when the Keychain refuses the write", () => {
+    kc = fakeKeychain();
+    kc.fail("add");
+    const error = caught(add);
+    expect(error).toBeInstanceOf(KeyError);
+    expect(error).not.toBeInstanceOf(KeyWriteUnconfirmed);
+  });
+});
 
 describe("the in-process fake Keychain", () => {
   it("starts no tool for any Keychain call", () => {

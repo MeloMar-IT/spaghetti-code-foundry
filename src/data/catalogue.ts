@@ -78,6 +78,8 @@ const ACCOUNTS: CatalogueItem[] = [
   item("essential", "credentials.json", "stored credentials", { ...SECRET, ...VERSIONED }),
   item("essential", "secrets.json", "encrypted tokens and credential keys (systems without the Keychain)", { ...SECRET, ...VERSIONED }),
   item("essential", "repos.json", "connected repositories", { ...PERSONAL, v: 2, field: "version" }),
+  item("essential", "sonar-off.json", "repositories kept out of SonarQube", VERSIONED),
+  item("essential", "ai-accounts.json", "shared AI accounts (no secret) and which one each account's runs use", { ...PERSONAL, ...VERSIONED }),
   item("essential", "app-repos.json", "repositories of the GitHub App", { ...PERSONAL, ...VERSIONED }),
   item("essential", "limits.json", "limits per account", { ...PERSONAL, ...VERSIONED }),
   item("essential", "services-accounts.json", "the accounts of managed services", { ...PERSONAL, ...VERSIONED }),
@@ -205,6 +207,7 @@ const JOBS: CatalogueItem[] = [
   item("state", "monitor-guard.json","the monitor's switch and circuit breaker", PERSONAL),
   item("state", "monitor-guard.json.broken*", "a guard file that could not be read", PERSONAL),
   item("state", "monitor-alarm.json", "since when the monitor has been off or silent"),
+  item("state", "monitor-investigations.json", "what the monitor's investigations cost today"),
   item("state", "monitor-repair-state.json","how often in a row each automatic repair failed", VERSIONED),
   item("state", "monitor-repair-state.json.broken", "a repair state file that could not be read"),
   tree("lock", "monitor-repair-state.lock", "lock of the repair state"),
@@ -245,6 +248,7 @@ const RUN_DATA: CatalogueItem[] = [
   tree("state", "learnings", "what runs learned about repositories", { scope: "workspace" }),
   tree("cache", "agent-java", "the Java stand-in for agents", { scope: "workspace" }),
   tree("cache", "cache", "package caches of sandboxed steps", { scope: "workspace" }),
+  tree("cache", "mirrors", "local copies of GitHub repositories that runs clone from"),
   tree("cache", "ws-fix", "throwaway copies of workspaces for the dry check of a workspace fix"),
 ];
 

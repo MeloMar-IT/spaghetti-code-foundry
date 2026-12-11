@@ -154,11 +154,127 @@ describe("the SonarQube token panel", () => {
     expect(sonarCheckText({ state: "toString", message: "x" })).toBe("The check gave no answer that can be shown.");
   });
 
-  it("shows nothing when the call fails", async () => {
+  const alerts = (root: FakeElement) => root.all("p").filter((p) => p.attrs.role === "alert").map((p) => p.textContent);
+  const ok = (body: unknown) => ({ ok: true, status: 200, statusText: "OK", headers: { get: () => null }, json: async () => body });
+  const SET = { tokenSet: true, tokenSetAt: "2026-12-10T10:00:00.000Z" };
+  /** Answers some calls from `handle`; `undefined` leaves the call to the usual fake. */
+  const override = (handle: (key: string) => Promise<unknown> | undefined) => {
+    const usual = globalThis.fetch as any;
+    (globalThis as any).fetch = (url: string, init?: { method?: string }) => {
+      const key = `${init?.method ?? "GET"} ${url}`;
+      const own = handle(key);
+      if (!own) return usual(url, init);
+      sent.push({ key, body: undefined });
+      return own;
+    };
+  };
+  const removes = () => override((key) => (key === "DELETE /api/admin/sonar/token" ? Promise.resolve(ok({ removed: true })) : undefined));
+  const removeToken = async (root: FakeElement) => {
+    button(root, "Remove token")!.click();
+    await vi.waitFor(() => expect((document as any).getElementById("modal-root").children.length).toBeGreaterThan(0));
+    await answerDialog(true);
+  };
+  const save = (root: FakeElement) => {
+    root.all("input")[0]!.value = "typed-value";
+    button(root, "Save token")!.click();
+  };
+  const late = () => Object.assign(new Error("late"), { name: "TimeoutError" });
+
+  it("shows an unknown status with a retry when the first read fails", async () => {
     answer = "fail";
     const root = sonarPanel();
-    await vi.waitFor(() => expect(sent).toHaveLength(1));
-    await Promise.resolve();
-    expect(root.textContent).toBe("");
+    await shown(root, "Token: unknown");
+    expect(alerts(root)).toHaveLength(1);
+    answer = { tokenSet: false };
+    button(root, "Retry")!.click();
+    await shown(root, "Token: not set");
+    expect(alerts(root)).toEqual([]);
+    expect(button(root, "Retry")).toBeUndefined();
+  });
+
+  it("shows an unknown status for an answer it does not expect", async () => {
+    answer = { x: 1 };
+    const root = sonarPanel();
+    await shown(root, "Token: unknown");
+    expect(alerts(root)).toEqual(["The token status could not be loaded."]);
+  });
+
+  it("shows the removed state when the refresh fails", async () => {
+    answer = SET;
+    const root = sonarPanel();
+    await shown(root, "Token: set on 2026-12-10");
+    removes();
+    answer = "fail";
+    await removeToken(root);
+    await shown(root, "may be out of date");
+    expect(root.textContent).toContain("Token: not set");
+    expect(button(root, "Retry")).toBeDefined();
+  });
+
+  it("ignores an earlier load that answers after a remove", async () => {
+    answer = SET;
+    const root = sonarPanel();
+    await shown(root, "Token: set on 2026-12-10");
+    removes();
+    // a save whose refresh fails leaves the panel out of date, with Retry
+    answer = "fail";
+    save(root);
+    await shown(root, "may be out of date");
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((done) => void (release = done));
+    let held = false;
+    let read = false;
+    override((key) => {
+      if (held || key !== "GET /api/admin/sonar") return undefined;
+      held = true;
+      return gate.then(() => ({ ...ok(SET), json: async () => ((read = true), SET) }));
+    });
+    button(root, "Retry")!.click();
+    answer = { tokenSet: false };
+    await removeToken(root);
+    await shown(root, "Token: not set");
+    release();
+    await vi.waitFor(() => expect(read).toBe(true));
+    await new Promise((done) => setImmediate(done));
+    expect(root.textContent).toContain("Token: not set");
+    expect(root.textContent).not.toContain("Token: set");
+  });
+
+  it.each([
+    ["the request", () => Promise.reject(late())],
+    ["the body", () => Promise.resolve({ ...ok({}), json: () => Promise.reject(late()) })],
+  ])("says that a save may have worked when %s times out", async (_name, put) => {
+    const root = sonarPanel();
+    await shown(root, "Token: not set");
+    override((key) => (key === "PUT /api/admin/sonar/token" ? put() : undefined));
+    save(root);
+    await shown(root, "The server did not answer in time. The token may have been saved.");
+    expect(sent.map((s) => s.key).slice(-2)).toEqual(["PUT /api/admin/sonar/token", "GET /api/admin/sonar"]);
+    expect(root.textContent).not.toContain("was not saved");
+    expect(root.all("input")[0]!.value).toBe("typed-value");
+  });
+
+  it("says that an unconfirmed save may have worked", async () => {
+    const root = sonarPanel();
+    await shown(root, "Token: not set");
+    const unconfirmed = { ok: false, status: 500, statusText: "x", json: async () => ({ error: "x", stored: "unknown" }) };
+    override((key) => (key === "PUT /api/admin/sonar/token" ? Promise.resolve(unconfirmed) : undefined));
+    save(root);
+    await shown(root, "The token may have been saved.");
+    expect(root.textContent).not.toContain("was not saved");
+  });
+
+  it("gives the three token calls a time limit", async () => {
+    const signals: unknown[] = [];
+    (globalThis as any).fetch = async (_url: string, init: { signal?: unknown }) => {
+      signals.push(init.signal);
+      return ok({});
+    };
+    const { api, SONAR_TIMEOUT_MS } = (await import("../ui/api.js" as string)) as any;
+    await api.sonar();
+    await api.setSonarToken("typed-value");
+    await api.clearSonarToken();
+    expect(signals.map((s) => s instanceof AbortSignal && !s.aborted)).toEqual([true, true, true]);
+    expect(SONAR_TIMEOUT_MS).toBeGreaterThan(0);
   });
 });

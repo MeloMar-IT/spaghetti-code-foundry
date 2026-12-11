@@ -1,3 +1,4 @@
+// test-budget: 46 s alone under a load average of 43; the file starts one real test server (the API is the thing under test) and most of the time is module transform. Not split: the server is shared by all its cases.
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";import { rand
 import { addRepo, removeRepo, reposPath } from "../src/auth/repos.js";
 import { saveConfig } from "../src/config.js";
 import { parseFlow } from "../src/flow/load.js";
-import { OWNER_BLOCKED, addRepoWatcher, listRepoWatchers, repoWatchersPath } from "../src/repos/watchers.js";
+import { OWNER_BLOCKED, STALE_WATCHER, addRepoWatcher,listRepoWatchers, repoWatchersPath } from "../src/repos/watchers.js";
 import { fakeGithub } from "./helpers/fake-github.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
 import { startTestServer } from "./helpers/port.js";
@@ -404,6 +405,29 @@ describe("watchers of a repository: the routes", () => {
       await clean("dv5");
     });
 
+    it("refuses a test command that cannot be read when a setting needs it, with the folder's own variables over the flow's", async () => {
+      writeFileSync(flowFile("quick"), `name: quick\nvars:\n  test_cmd: auto\n  quick_test_cmd: auto\n  test_lanes: "no"\nsteps:\n  - {id: a, type: shell, run: echo}\n`);
+      const repoConfig = join(tmp, ".claude-factory", "config.yaml");
+      const unreadable = { test_cmd: "npx vitest --watch" };
+      try {
+        const r = await post({ id: "dv7", flow: "quick", vars: unreadable });
+        expect([r.status, (r.json() as { issues: { path: string }[] }).issues[0]!.path]).toEqual([400, "vars.test_cmd"]);
+        expect((await post({ id: "dv7", flow: "quick", vars: { ...unreadable, quick_test_cmd: "off" } })).status).toBe(201);
+        expect((await call(admin, "PUT", path(annRepo, "dv7"), { vars: unreadable })).status).toBe(400);
+        await clean("dv7");
+        writeFileSync(repoConfig, "vars:\n  quick_test_cmd: off\n");
+        expect((await post({ id: "dv7", flow: "quick", vars: unreadable })).status).toBe(201);
+        await clean("dv7");
+        // the flow "described" has no quick tests, and its lanes default to yes; the folder switches quick tests on
+        writeFileSync(repoConfig, "vars:\n  quick_test_cmd: auto\n");
+        expect((await post({ id: "dv7", flow: "described", vars: unreadable })).status).toBe(400);
+      } finally {
+        rmSync(repoConfig, { force: true });
+        rmSync(flowFile("quick"), { force: true });
+        await clean("dv7");
+      }
+    });
+
     it("answers GET /api/flows/<name> with the variables and their descriptions", async () => {
       const r = (await call(admin, "GET", "/api/flows/described")).json() as { vars: object; var_info: Record<string, unknown> };
       expect(r.vars).toEqual({ risk_threshold: "75", note: "x", run_id: "" });
@@ -457,6 +481,49 @@ describe("watchers of a repository: the routes", () => {
     const put = await call(admin, "PUT", path(local.id, "l-issues"), { source: "ci-failures" });
     expect([put.status, put.error()]).toEqual([400, expect.stringMatching(/^source: /)]);
     await call(admin, "DELETE", path(local.id, "l-issues"));
+  });
+
+  it("previews a change without saving it, and refuses a stale or bad preview value (#1309)", async () => {
+    const send = async (method: string, url: string, body: unknown, shown?: string) => {
+      const r = await fetch(base + url, { method, headers: { "content-type": "application/json", ...admin.headers(method), ...(shown ? { "x-watcher-preview": shown } : {}) }, body: JSON.stringify(body) });
+      return { status: r.status, body: (await r.json()) as any };
+    };
+    const url = path(adminRepo);
+    const adding = await send("POST", `${url}/preview`, { id: "pre-w" });
+    expect([adding.status, adding.body.ok, adding.body.actor]).toEqual([200, true, "person"]);
+    expect(listRepoWatchers().some((w) => w.id === "pre-w")).toBe(false);
+    expect((await send("POST", url, { id: "pre-w" }, adding.body.shown)).status).toBe(201);
+
+    const first = await send("POST", `${url}/pre-w/preview`, { every: "10m" });
+    expect(first.body.diff).toEqual([{ path: "every", old: '"5m"', new: '"10m"' }]);
+    expect((await send("PUT", `${url}/pre-w`, { every: "7m" })).status).toBe(200); // without the header, as before
+    const stale = await send("PUT", `${url}/pre-w`, { every: "10m" }, first.body.shown);
+    expect([stale.status, stale.body.error]).toEqual([409, STALE_WATCHER]);
+    expect((await send("PUT", `${url}/pre-w`, { every: "10m" }, "abc")).status).toBe(400);
+    const bad = await send("PUT", `${url}/pre-w`, { every: "5x" });
+    expect([bad.status, bad.body.issues[0].path]).toEqual([400, "every"]);
+    expect(listRepoWatchers().find((w) => w.id === "pre-w")!.every).toBe("7m");
+
+    const problems = await send("POST", `${url}/pre-w/preview`, { every: "5x" });
+    expect([problems.status, problems.body.ok]).toEqual([200, false]);
+    expect((await send("POST", `${url}/nope/preview`, {})).status).toBe(404);
+    expect((await call(ann, "POST", `${url}/pre-w/preview`, {})).status).toBe(403);
+    await call(admin, "DELETE", `${url}/pre-w`);
+  });
+
+  it("a flow that cannot be loaded gives a preview with no shown value, and a broken watcher can still be disabled (#1309)", async () => {
+    const url = path(adminRepo);
+    const p = await call(admin, "POST", `${url}/preview`, { id: "noflow-w", flow: "no-such-flow-1309" });
+    expect(p.status).toBe(200);
+    expect(p.json().problems.map((x: { path: string }) => x.path)).toEqual(["flow"]);
+    expect(p.json().shown).toBeUndefined();
+    addRepoWatcher(adminRepo, { id: "broken-w", flow: "no-such-flow-1309" }); // stored before the check, as an older install has it
+    expect((await call(admin, "PUT", `${url}/broken-w`, { enabled: false })).json()).toMatchObject({ enabled: false });
+    const enabling = await call(admin, "POST", `${url}/broken-w/preview`, { enabled: true });
+    expect(enabling.json()).toMatchObject({ ok: false, problems: [{ path: "flow" }] });
+    expect(enabling.json().shown).toBeUndefined();
+    expect((await call(admin, "POST", `${url}/broken-w/preview`, { flow: "issue-gitflow" })).json().ok).toBe(true);
+    expect((await call(admin, "DELETE", `${url}/broken-w`)).status).toBe(200);
   });
 
   it("never shows the token", () => {

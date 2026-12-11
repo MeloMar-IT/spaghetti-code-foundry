@@ -20,12 +20,13 @@ import { dependencies } from "../src/queue/deps.js";
 const REPO = "acme/app";
 const LABELS = { working: "Factory_working", done: "Factory_done", needs_info: "Factory_needs_info", waiting: "Factory_waiting", failed: "Factory_ERROR" };
 const VARS = { test_cmd: "! grep -q BUG feature.txt 2>/dev/null", forbidden_paths: "connector-geni/", docs_required: "docs/CHANGELOG.md" };
-const FAKES = ["FAKE_GH_CLOSED_ISSUES", "FAKE_GH_PARENT", "FAKE_RISK", "FAKE_CODEX_RISK", "FAKE_CODEX_VERDICT", "FAKE_GH_ISSUE_LABELS", "FAKE_QUESTIONS_FOR", "FAKE_GH_COMMENTS", "FAKE_GH_PERMISSION", "FAKE_ISSUE_PLAN", "FAKE_SKILL_REQUEST"];
+const FAKES = ["FAKE_GH_CLOSED_ISSUES", "FAKE_GH_PARENT", "FAKE_RISK", "FAKE_CODEX_RISK", "FAKE_CODEX_VERDICT", "FAKE_GH_ISSUE_LABELS", "FAKE_QUESTIONS_FOR", "FAKE_GH_COMMENTS", "FAKE_GH_PERMISSION", "FAKE_ISSUE_PLAN", "FAKE_SKILL_REQUEST", "FAKE_PLAN_REWRITE"];
 
 beforeAll(() => {
   process.env.FACTORY_CODEX_BIN = resolve("tests/fixtures/fake-codex.mjs");
 });
 
+// test-budget: end-to-end cases for the wiring of the flow in the engine, each a full pipeline run.
 // Full pipeline runs: about 40 s alone, past the 60 s default on a busy machine.
 describe("deliver pipeline", { timeout: 180_000 }, () => {
   let gh: ReturnType<typeof fakeGithub>;
@@ -120,7 +121,21 @@ describe("deliver pipeline", { timeout: 180_000 }, () => {
     expect(planSkillRequest(run)).toEqual(TS_REQUEST);
   });
 
-  it("fails at the gate for a request that is not valid: no plan comment, no coding", async () => {
+  it("goes on when the rewrite repairs a request that is not valid", async () => {
+    process.env.FAKE_SKILL_REQUEST = '{"version":2,"skills":[]}';
+    process.env.FAKE_PLAN_REWRITE = '## Acceptance criteria\n- [ ] `npm test` passes\nRISK_SCORE: 20\nSKILL_REQUEST: {"version":1,"skills":[]}\nPLAN_STATUS: READY';
+    issues([5, ["Factory_go"]]);
+    await watcher().tick();
+    await settle();
+    const run = runOf("issue-deliver", "5")!;
+    expect(run.reason).toBeUndefined();
+    expect(run.status).toBe("succeeded");
+    expect(run.history.filter((h) => h.id === "plan_rewrite").map((h) => h.ok)).toEqual([true]);
+    expect(run.history.some((h) => h.id === "implement")).toBe(true);
+    expect(planSkillRequest(run)).toEqual({ version: 1, skills: [] });
+  });
+
+  it("fails at the gate for a request that stays not valid after one rewrite: no plan comment, no coding", async () => {
     process.env.FAKE_SKILL_REQUEST = '{"version":2,"skills":[]}';
     issues([5, ["Factory_go"]]);
     await watcher().tick();
@@ -128,7 +143,11 @@ describe("deliver pipeline", { timeout: 180_000 }, () => {
     const run = runOf("issue-deliver", "5")!;
     expect(run.status).toBe("failed");
     expect(run.reason).toContain('step "risk_gate" failed');
-    expect(run.history.find((h) => h.id === "risk_gate")!.output).toBe("skill request: unknown version\nplanning failed: the skill request of the plan is not valid\n");
+    expect(run.history.filter((h) => h.id === "plan_rewrite").map((h) => h.ok)).toEqual([true]);
+    const gates = run.history.filter((h) => h.id === "risk_gate").map((h) => h.output);
+    expect(gates[0]).toMatch(/^PLAN_REFUSED\n/);
+    expect(gates[0]).toContain("SKILL LINE: unknown version");
+    expect(gates.at(-1)).toBe("skill request: unknown version\nplanning failed: the skill request of the plan is not valid\n");
     expect(run.history.some((h) => h.id === "implement")).toBe(false);
     expect(gh.comments().some((c) => c.body.includes("Spaghetti Code Foundry plan**"))).toBe(false);
   });

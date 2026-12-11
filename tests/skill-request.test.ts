@@ -159,6 +159,12 @@ describe("planSkillRequest", () => {
     expect(planGateRecord({ history: [g] })).toBe(g);
   });
 
+  it("takes a plan that waits for its rewrite as not final", () => {
+    const waiting = rec("risk_gate", { output: 'PLAN_REFUSED\nREFUSED: 0\nSKILL LINE: unknown version\n=== THE PLAN ===\nSKILL_REQUEST: {"version":2,"skills":[]}\n' });
+    expect(planGateRecord({ history: [rec("plan"), waiting] })).toBeUndefined();
+    expect(run([rec("plan"), waiting])).toBeUndefined();
+  });
+
   it("reads the line of the last ok risk_gate and of post_plan", () => {
     expect(run([rec("plan"), gate(L(req()))])).toEqual(req());
     expect(run([rec("plan"), gate(L(req()), "post_plan")])).toEqual(req());

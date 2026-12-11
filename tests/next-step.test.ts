@@ -235,6 +235,12 @@ describe("next-step records, one per kind", () => {
     expect(again.why.startsWith("The monitor gave up after two bug stories")).toBe(true);
   });
 
+  it("words a finding only a person can fix, with the to-do as the action", () => {
+    const n = nextStep("monitor_needs_you", base, { reason: "A sign-in ended.", todo: "Sign in again.", monitor: { finding: "0123456789abcdef", act: "person" } });
+    expect(n).toMatchObject({ who: "You", status: "waiting for you — only a person can fix it", action: "Sign in again." });
+    expect(n.why).toBe("The monitor found a problem only a person can fix: A sign-in ended");
+  });
+
   it("words the first line for spot checks and odd records", () => {
     expect(firstLine(nextStep("questions", base, { ...data, questions: 3 }))).toMatch(/Answer 3 questions\.$/);
     const failed = firstLine(nextStep("failed", base, data));

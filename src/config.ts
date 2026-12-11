@@ -215,6 +215,8 @@ const MonitorSchema = z
     report_limits: z.object({ per_day: z.number().int().min(1).max(50).default(3), per_check: z.number().int().min(1).max(3).default(1) }).strict().prefault({}),
     /** For this many minutes after the server started no bug story is made and none becomes owed (0: no quiet time). */
     cooldown_minutes: z.number().int().min(0).max(1440).default(10),
+    /** Before a bug story is filed, a read-only agent looks at the finding (#1358). Both amounts are under `daily_budget_usd`. */
+    investigate: z.object({ enabled: z.boolean().default(true), per_finding_usd: z.number().min(0.05).max(10).default(0.5), per_day_usd: z.number().min(0).max(100).default(3), timeout_seconds: z.number().int().min(30).max(600).default(120) }).strict().prefault({}),
     /** A closed bug story whose fix is not running yet is watched anyway after this many days (the 24-hour clock starts then). */
     fix_wait_days: z.number().int().min(1).max(365).default(7),
     /** The circuit breaker: bug stories stop when more than `new_findings` different findings first appear within `within_minutes`, or when the newest `failed_fixes` finished runs of bug stories all failed. */

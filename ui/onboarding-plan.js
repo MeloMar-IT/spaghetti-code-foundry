@@ -4,6 +4,7 @@ import {
 } from "./onboarding-guide-model.js";
 import { GUIDE, plainWords, safeText } from "./simple-words.js";
 import { loadingState } from "./states.js";
+import { confirmPreview } from "./watcher-preview.js";
 
 // Steps 6 and 7 of the Get started guide: your plan, and watch it grow. Each step is a controller like those of onboarding-project.js:
 // `{ start(), canContinue(), leave?(), stop() }`.
@@ -20,18 +21,30 @@ const heading = (title) => [h("h1", {}, GUIDE.title), h("h2", {}, title)];
 /**
  * Makes sure the project has an enabled watcher for its stories, then asks it to look now. An enabled one that is there is used; else
  * `guide-<8 characters of the id>` is added (or switched on again). A failed look is not a failure: the watcher looks again by itself.
+ * The change is shown first (`ask`); when the person says no, nothing is saved and the answer is null.
  */
-export async function ensureWatcher(a, repoId) {
+export async function ensureWatcher(a, repoId, ask) {
   const id = guideWatcherId(repoId);
   let found = issuesWatcherOf(await a.repoWatchers(repoId));
   if (!found) {
+    const words = GUIDE.plan.watcherConfirm;
     try {
-      found = await a.addRepoWatcher(repoId, { id, source: "issues" });
+      const body = { id, source: "issues" };
+      const shown = await confirmPreview(await a.previewRepoWatcher(repoId, body), ask, words);
+      if (shown === null) return null;
+      found = await a.addRepoWatcher(repoId, body, shown);
     } catch (e) {
       if (e?.status !== 409) throw e;
       const rows = await a.repoWatchers(repoId); // made meanwhile (another tab), or switched off
       const own = (Array.isArray(rows) ? rows : []).find((w) => w?.id === id);
-      found = issuesWatcherOf(rows) ?? (own && own.enabled === false ? await a.saveRepoWatcher(repoId, id, { enabled: true }) : own);
+      found = issuesWatcherOf(rows);
+      if (!found && own?.enabled === false) {
+        const change = { enabled: true };
+        const shown = await confirmPreview(await a.previewRepoWatcherChange(repoId, id, change), ask, words);
+        if (shown === null) return null;
+        found = await a.saveRepoWatcher(repoId, id, change, shown);
+      }
+      found ??= own;
       if (!found) throw e;
     }
   }
@@ -265,8 +278,9 @@ export function planStep(env) {
 
   // Everything is on its way: the watcher builds it. The guide is saved as done before it leaves for the project's page.
   async function finish() {
-    await ensureWatcher(a, repoId());
+    const watcher = await ensureWatcher(a, repoId(), ask);
     if (!ok()) return;
+    if (!watcher) return stopBuild(W.noWatcher);
     setAnswer("build", null, false);
     setAnswer("plan", "built", false);
     await store();

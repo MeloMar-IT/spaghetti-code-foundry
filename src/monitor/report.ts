@@ -4,8 +4,11 @@ import { ghLogin, type RateReading, type RestIssue } from "../github.js";
 import { safeTestFile } from "../self-update-tests.js";
 import { storeFor } from "../stories/store.js";
 import { LABEL_WORDS } from "../words.js";
+import { storyKey } from "./breaker.js";
+import { causeOf, fixNoteFor, joinStory, openSiblings, storyMarkerKey, storyMates } from "./cause.js";
 import { cleanLines, cleanTestNames, type CleanDeps, type Names } from "./clean.js";
-import { dayOf, type Finding, type Severity, type StoryRef } from "./findings.js";
+import { dayOf, episodeOf, type Finding, type FindingInvestigation, type Severity, type StoryRef } from "./findings.js";
+import { cleanAnswer, heldOneOff, MAX_INVESTIGATIONS_PER_CHECK, type AnswerTexts } from "./investigate.js";
 import { cameBack as fixCameBack, fixState, forgetFix, MAX_TRIES, mayFollow, triesOf } from "./fix.js";
 import type { LogEntry, Mute, Verdict } from "./guard.js";
 import { muteFor } from "./mutes.js";
@@ -94,6 +97,8 @@ export interface ReporterDeps {
   asks?: (detector: string) => boolean;
   /** The server log: only a cleaned error line goes there. */
   log?: (msg: string) => void;
+  /** Looks at a finding before its story is made (see investigate.ts). Undefined: switched off. Without it, no finding is looked at. */
+  investigate?: (f: Finding, target: string, now: Date) => Promise<FindingInvestigation | undefined>;
   /** For tests. */
   clean?: CleanDeps;
 }
@@ -122,7 +127,9 @@ export function adoptIssue(f: Finding, issue: RestIssue, target: string, stamp: 
     f.tries = triesOf(f) + 1;
     delete f.needsYou;
   }
-  const r: StoryRef = m && m.issue === issue.number ? { ...m } : { repo: target, issue: issue.number, url: issue.html_url, at: issue.created_at, seen: 0, lookedAt: stamp };
+  // A story recovered here carries the marker of this finding: it gets the cause the finding has now, so others can join it.
+  const cause = known ? undefined : causeOf(f);
+  const r: StoryRef = m && m.issue === issue.number ? { ...m } : { repo: target, issue: issue.number, url: issue.html_url, at: issue.created_at, seen: 0, lookedAt: stamp, ...(cause ? { cause } : {}) };
   let next: StoryRef = r;
   let notPlanned = false;
   if (issue.state === "open") {
@@ -184,7 +191,13 @@ async function storyEvidence(f: Finding, target: string, names: Names, deps?: Cl
     slowest: slow.length === 0 ? [] : foreign ? undefined : await cleanTestNames(slow, names, deps),
   };
 }
-const plural = (n: number) => `${n} bug ${n === 1 ? "story waits" : "stories wait"}`;
+/** The reference of a story made just now, with the cause it was made for. */
+function newStory(f: Finding, target: string, issue: RestIssue, stamp: string): StoryRef {
+  const cause = causeOf(f);
+  return { repo: target, issue: issue.number, url: issue.html_url, at: stamp, seen: 0, lookedAt: stamp, ...(cause ? { cause } : {}) };
+}
+
+const plural = (n: number) =>`${n} bug ${n === 1 ? "story waits" : "stories wait"}`;
 const stories = (n: number) => `${n} new bug ${n === 1 ? "story" : "stories"}`;
 // "at most 3 new bug stories a day" / "at most 1 new bug story per check"
 
@@ -250,7 +263,9 @@ export class Reporter {
     if (stop) return stop;
     // A finding that asks first gets its next story here too (an approval), once the one it has did not fix it.
     const previous = f.report && same(f.report.repo, target) ? f.report.issue : undefined;
-    if (previous !== undefined && !(this.asks(f) && mayFollow(f))) return no("exists");
+    // So does one the investigation handed to a person.
+    const handed = !!f.needsYou && f.investigation?.verdict === "person";
+    if (previous !== undefined && !((this.asks(f) || handed) && mayFollow(f))) return no("exists");
     if (muteFor(this.d.mutes?.(now) ?? [], f)) return no(MUTED);
     if (triesOf(f) >= MAX_TRIES) return no("two_tries");
     const rate = this.d.rateLimit?.();
@@ -259,7 +274,8 @@ export class Reporter {
     try {
       const wanted = storyLabels(f.detector, this.d.buildLabel(target));
       const lookup = ownLabels(f.detector) ? await openStories(target, wanted[0]!.name, NOW_LOOKUP_PAGES) : undefined;
-      let match = (lookup?.stories ?? storiesByMarker(await storeFor(target).listByLabel(BUG.name, CALL_TIMEOUT_MS))).get(markerHash(f.fingerprint));
+      const listed = lookup?.stories ?? storiesByMarker(await storeFor(target).listByLabel(BUG.name, CALL_TIMEOUT_MS));
+      let match = listed.get(markerHash(f.fingerprint));
       // The story that is followed up may be outside the newest 100: it is read, as it may be open again.
       if (!match && previous !== undefined) match = (await storeFor(target).get(previous, CALL_TIMEOUT_MS)) ?? undefined;
       const afterList = stopped();
@@ -277,6 +293,20 @@ export class Reporter {
       }
       // Not every open story was read: one with this marker cannot be ruled out, so none is made.
       if (lookup && !lookup.complete) return no("incomplete");
+      // A finding with the same cause has an open story: joined once GitHub says it is open still.
+      for (const lead of openSiblings(f, input, target)) {
+        const number = lead.report!.issue;
+        const hit = listed.get(markerHash(storyMarkerKey(lead)));
+        const issue = hit?.number === number ? hit : await storeFor(target).get(number, CALL_TIMEOUT_MS);
+        const afterRead = stopped();
+        if (afterRead) return afterRead;
+        if (issue?.state !== "open") continue;
+        if (muteFor(this.d.mutes?.(now) ?? [], f)) return no(MUTED);
+        joinStory(f, lead, stamp);
+        save(f);
+        this.d.record?.({ event: "story-shared", detector: f.detector, fingerprint: f.fingerprint, repo: target, issue: number, by });
+        return { ok: true, made: false, issue: number, url: issue.html_url };
+      }
       for (const l of wanted.filter((x) => !this.labelsOk.has(`${target}|${x.name}`))) {
         await storeFor(target).createLabelIfMissing(l.name, l.color, l.description, CALL_TIMEOUT_MS);
         this.labelsOk.add(`${target}|${l.name}`);
@@ -300,7 +330,8 @@ export class Reporter {
       delete f.needsYou;
       delete f.due;
       delete f.skipped;
-      f.report = { repo: target, issue: issue.number, url: issue.html_url, at: stamp, seen: 0, lookedAt: stamp };
+      delete f.investigation;
+      f.report = newStory(f, target, issue, stamp);
       save(f);
       return { ok: true, made: true, issue: issue.number, url: issue.html_url };
     } catch (e) {
@@ -340,7 +371,11 @@ export class Reporter {
           touched = true;
         }
       }
-      for (const f of findings) if (f.report && same(f.report.repo, target) && f.report.muted && !f.gone) notes.push(`Bug story #${f.report.issue} was closed as not planned: no new story until it is reopened.`);
+      for (const f of findings) {
+        if (!(f.report && same(f.report.repo, target) && f.report.muted && !f.gone)) continue;
+        const text = `Bug story #${f.report.issue} was closed as not planned: no new story until it is reopened.`;
+        if (!notes.includes(text)) notes.push(text); // once for a shared story
+      }
       if (touched) commit();
       return { findings, actions, notes, made };
     };
@@ -354,7 +389,7 @@ export class Reporter {
     const cameBack = (f: Finding): boolean => fixCameBack(f, { target, stamp });
     /** A story is owed for this finding (it is seen now, lasts, and has no story or a closed one). */
     const wouldOwe = (f: Finding): boolean => {
-      if (!seenNow(f) || muted(f)) return false;
+      if (!seenNow(f) || muted(f) || heldOneOff(f, t)) return false;
       const m = mine(f);
       return (!m && ripe(f)) || (!!m?.closedAt && cameBack(f));
     };
@@ -362,7 +397,7 @@ export class Reporter {
     const spent = (f: Finding): boolean => triesOf(f) >= MAX_TRIES;
     /** A finding that asks first is never owed a story: an admin approves it. It still goes to a person after two tries. */
     const asks = (f: Finding): boolean => this.asks(f);
-    const owes = (f: Finding): boolean => !asks(f) && wouldOwe(f) && !spent(f);
+    const owes = (f: Finding): boolean => !asks(f) && wouldOwe(f) && !spent(f) && !f.needsYou;
     /** The gate: once it has said no in this check, it stays no. */
     let shut = undefined as Extract<Verdict, { go: false }> | undefined; // set by go(); the cast keeps TypeScript from narrowing it to undefined
     const go = (): boolean => {
@@ -432,15 +467,23 @@ export class Reporter {
     /** Findings that would be owed a story but have used their tries: they become "needs you" once GitHub has been asked. */
     const handOver = () => findings.filter((f) => wouldOwe(f) && spent(f) && !f.needsYou && !muteOf(f));
     const queueOf = () => findings.filter((f) => f.due && !muted(f) && !open(f) && !muteOf(f)).sort((a, b) => RANK[a.severity] - RANK[b.severity] || Date.parse(a.due!) - Date.parse(b.due!));
-    const madeToday = () => findings.filter((f) => f.report && dayOf(new Date(f.report.at)) === dayOf(now)).length;
+    // A shared story is one story.
+    const madeToday = () => new Set(findings.flatMap((f) => (f.report && dayOf(new Date(f.report.at)) === dayOf(now) ? [storyKey(f.report.repo, f.report.issue)] : []))).size;
+    const siblings = (f: Finding) => openSiblings(f, findings, target);
     const allowedNow = () => Math.max(0, Math.min(per_check, per_day - madeToday()));
     let queue = queueOf();
     const look = findings.filter((f) => seenNow(f) && !muteOf(f) && mine(f) && t - Date.parse(mine(f)!.lookedAt ?? mine(f)!.at) >= COMMENT_EVERY_MS);
     const lookedAt = (f: Finding) => Date.parse(mine(f)!.lookedAt ?? mine(f)!.at);
     /** Stories of findings that are not seen now, not asked about for 6 hours (a close or a reopen is noticed this way), oldest first. */
     const quiet = findings.filter((f) => !seenNow(f) && mine(f) && !mine(f)!.muted && !muteOf(f) && t - lookedAt(f) >= COMMENT_EVERY_MS).sort((a, b) => lookedAt(a) - lookedAt(b));
+    for (const f of findings) {
+      if (!mine(f)?.fixNote || fixNoteFor(f, findings) !== "drop") continue;
+      const { fixNote, ...rest } = mine(f)!;
+      f.report = rest;
+      touched = true;
+    }
     /** The finding whose "not seen since the fix" comment is owed (one per check, the oldest first). */
-    const note = findings.filter((f) => mine(f)?.fixNote && !muteOf(f)).sort((a, b) => Date.parse(mine(a)!.fixedAt ?? stamp) - Date.parse(mine(b)!.fixedAt ?? stamp))[0];
+    const note = findings.filter((f) => mine(f)?.fixNote && !muteOf(f) && fixNoteFor(f, findings) === "post").sort((a, b) => Date.parse(mine(a)!.fixedAt ?? stamp) - Date.parse(mine(b)!.fixedAt ?? stamp))[0];
 
     // 6. Notes that need no call.
     const label = this.d.buildLabel(target);
@@ -458,7 +501,7 @@ export class Reporter {
     // 7. Nothing to ask GitHub?
     const dayNote = (left: number) => `${plural(left)}: at most ${stories(per_day)} a day.`;
     const checkNote = (left: number) => `${plural(left)}: at most ${stories(per_check)} per check.`;
-    if (!look.length && !quiet.length && !note && !handOver().length && (!queue.length || allowedNow() === 0)) {
+    if (!look.length && !quiet.length && !note && !handOver().length && (!queue.length || (allowedNow() === 0 && !queue.some((f) => siblings(f).length)))) {
       if (queue.length) {
         notes.push(dayNote(queue.length));
         for (const f of queue) skip(f, "day_limit");
@@ -497,15 +540,28 @@ export class Reporter {
       const lookups = new Map<string, Lookup>();
       const lookupLabel = (f: Finding): string | undefined => ownLabels(f.detector)?.[0]?.name;
       const storyOf = (f: Finding): RestIssue | undefined => {
-        const own = lookupLabel(f);
-        return (own === undefined ? bugStories : lookups.get(own)?.stories)?.get(markerHash(f.fingerprint));
+        const label = lookupLabel(f);
+        const list = label === undefined ? bugStories : lookups.get(label)?.stories;
+        const own = list?.get(markerHash(f.fingerprint));
+        const m = mine(f);
+        if (!m?.shares) return own;
+        // A shared finding takes the story it joined, or a newer one of its own (made, but the save was lost).
+        if (own && own.number !== m.issue && !(f.earlier ?? []).some((e) => same(e.repo, target) && e.issue === own.number)) return own;
+        const shared = list?.get(markerHash(storyMarkerKey(f)));
+        return shared?.number === m.issue ? shared : undefined;
       };
+      /** The findings whose story GitHub told about in this check: only such a story is joined. */
+      const confirmed = new Set<Finding>();
       /** Applies what GitHub says about the story of a finding. */
       const apply = (f: Finding, issue: RestIssue) => {
-        if (adoptIssue(f, issue, target, stamp)) actions.push(`bug story #${issue.number} was closed as not planned: muted`);
+        const text = `bug story #${issue.number} was closed as not planned: muted`;
+        if (adoptIssue(f, issue, target, stamp) && !actions.includes(text)) actions.push(text);
+        confirmed.add(f);
         touched = true;
       };
-      const syncing = findings.filter((f) => !muteOf(f) && (queue.includes(f) || (seenNow(f) && mine(f)) || quiet.includes(f) || f === note));
+      // The stories that a waiting finding may join.
+      const leads = new Set(findings.filter((f) => !muteOf(f) && (f.due || owes(f)) && !open(f)).flatMap(siblings));
+      const syncing = findings.filter((f) => leads.has(f) || (!muteOf(f) && (queue.includes(f) || (seenNow(f) && mine(f)) || quiet.includes(f) || f === note)));
       // Only a finding that needs GitHub's word now costs the extra calls.
       const asked = new Set([...queue, ...look, ...quiet, ...handOver(), ...(note ? [note] : [])]);
       // The search keeps free what any waiting story needs (its new labels and itself), so it never holds up another story for good.
@@ -525,7 +581,7 @@ export class Reporter {
         }
         const m = mine(f);
         // Quiet stories outside the newest 100 are read after the comments, with what is left of the budget.
-        if (!m || !(queue.includes(f) || look.includes(f) || f === note || handOver().includes(f))) continue;
+        if (!m || !(leads.has(f) || queue.includes(f) || look.includes(f) || f === note || handOver().includes(f))) continue;
         // Not in the newest 100: read it, before a successor or a comment is decided from the local state.
         if (!go() || !spend(1)) {
           unresolved.add(f);
@@ -556,6 +612,7 @@ export class Reporter {
         if (unresolved.has(f)) continue; // GitHub was not asked about its story: decided at a later check
         f.needsYou = stamp;
         delete f.due;
+        delete f.investigation; // an earlier verdict says nothing about this
         touched = true;
         this.d.record?.({ event: "story-skipped", reason: "two_tries", detector: f.detector, fingerprint: f.fingerprint, repo: target, ...(mine(f) ? { issue: mine(f)!.issue } : {}) });
       }
@@ -566,16 +623,60 @@ export class Reporter {
         if (own !== undefined && !lookups.get(own)?.complete) unsearched.add(f);
       }
 
+      /** A waiting finding joins the open story of its cause: no call, no limit. */
+      const joinOpen = () => {
+        for (const f of queueOf()) {
+          const lead = shut || unresolved.has(f) ? undefined : siblings(f).find((x) => confirmed.has(x));
+          if (!lead) continue;
+          joinStory(f, lead, stamp);
+          touched = true;
+          const issue = f.report!.issue;
+          this.d.record?.({ event: "story-shared", detector: f.detector, fingerprint: f.fingerprint, repo: target, issue });
+          actions.push(`bug story #${issue} shared (${f.detector})`);
+        }
+      };
+      joinOpen();
+
       // Recount: adopted stories count against the limits.
       queue = queueOf().filter((f) => !unresolved.has(f) && !unsearched.has(f));
       const allowed = allowedNow();
       const dayLeft = per_day - madeToday();
       let budgetOut = false;
       const names = queue.length ? this.d.names(target) : undefined;
-      for (const f of queue.slice(0, allowed)) {
-        if (!go()) break;
+      let slots = 0;
+      let investigated = 0;
+      for (const f of queue) {
+        // Joined just now, or the story it may join could not be asked about yet: none of its own is made.
+        if (!f.due || open(f) || siblings(f).length) continue;
+        if (slots >= allowed || !go()) break;
         const wanted = storyLabels(f.detector, label);
         const missing = wanted.filter((l) => !this.labelsOk.has(`${target}|${l.name}`));
+        // No money is spent on a finding whose story has no calls left in this check.
+        if (calls + missing.length + 1 > CALL_BUDGET) {
+          budgetOut = true;
+          break;
+        }
+        // A verdict from before (the story was not made then) holds while the same story is owed for the same repository.
+        const kept = f.investigation;
+        let verdict = kept && (kept.verdict === "bug" || kept.verdict === "template") && Date.parse(kept.at) >= Date.parse(f.due) && same(kept.for, target) && kept.episode === episodeOf(f) ? kept : undefined;
+        if (!verdict && this.d.investigate) {
+          if (investigated >= MAX_INVESTIGATIONS_PER_CHECK) continue;
+          verdict = await this.d.investigate(f, target, now);
+          if (verdict) {
+            investigated++;
+            f.investigation = verdict;
+            const held = verdict.verdict === "one-off" || verdict.verdict === "person";
+            if (held) {
+              delete f.due;
+              if (verdict.verdict === "person") f.needsYou = stamp;
+              this.d.record?.({ event: "story-skipped", reason: verdict.verdict === "person" ? "for_person" : "one_off", detector: f.detector, fingerprint: f.fingerprint, repo: target });
+            }
+            commit();
+            if (!go()) break;
+            if (held) continue;
+          }
+        }
+        slots++;
         if (!spend(missing.length + 1)) {
           budgetOut = true;
           break;
@@ -591,7 +692,10 @@ export class Reporter {
         }
         if (stopped) break;
         const previous = mine(f)?.issue;
-        const story = buildStory(f, { ...(await storyEvidence(f, target, names!, this.d.clean)), previous, builtinSteps: this.d.builtinSteps() });
+        const evidence = await storyEvidence(f, target, names!, this.d.clean);
+        // Cleaned again right before it is written, against the names of now: a stored verdict may be old.
+        const found: AnswerTexts | undefined = verdict?.verdict === "bug" ? await cleanAnswer(verdict, this.d.names(target), this.d.clean) : undefined;
+        const story = buildStory(f, { ...evidence, previous, builtinSteps: this.d.builtinSteps(), investigation: found });
         if (!go()) break; // asked again right before the call, after the awaits and the building of the text
         // A mute may have come in during the check (another process): no story. The slot is not given to another finding.
         mutes = this.d.mutes?.(now) ?? mutes;
@@ -613,12 +717,15 @@ export class Reporter {
         recordRepair(bugStoryMade({ detector: f.detector, repo: target, issue: issue.number }));
         f.tries = triesOf(f) + 1;
         delete f.needsYou;
-        f.report = { repo: target, issue: issue.number, url: issue.html_url, at: stamp, seen: 0, lookedAt: stamp };
+        f.report = newStory(f, target, issue, stamp);
         delete f.due;
         delete f.skipped;
+        delete f.investigation;
         commit();
         made++;
         actions.push(`bug story #${issue.number} made (${f.detector})`);
+        confirmed.add(f);
+        joinOpen();
       }
 
       // Comment: at most one, on an open story that was last looked at 6 hours ago or more.
@@ -635,35 +742,41 @@ export class Reporter {
       const next = open1[0];
       if (next) mutes = this.d.mutes?.(now) ?? mutes;
       if (next && !muteOf(next) && go() && spend(1)) {
-        const before = mine(next)!;
-        next.report = { ...before, lookedAt: stamp };
+        // All findings of the story: none of them may comment on it again for 6 hours.
+        const group = [next, ...storyMates(next, findings)].filter(mine);
+        const before = group.map((f) => mine(f)!);
+        for (const f of group) f.report = { ...mine(f)!, lookedAt: stamp };
         commit(); // saved first: a lost answer must not mean a second comment
         if (go()) {
           await storeFor(target).comment(mine(next)!.issue,seenAgainComment(next), CALL_TIMEOUT_MS);
           actions.push(`commented on bug story #${mine(next)!.issue}: seen again`);
         } else {
           // switched off while saving: no comment, and the story is looked at again later
-          next.report = before;
+          group.forEach((f, i) => (f.report = before[i]));
           commit();
         }
       }
 
       // "Not seen since the fix": at most one comment, on a story the sync just confirmed is still closed. Saved before the post.
-      const owed = note && !unresolved.has(note) && mine(note)?.fixNote ? note : undefined;
+      const owed = note && !unresolved.has(note) && mine(note)?.fixNote && fixNoteFor(note, findings) === "post" ? note : undefined;
       if (owed) mutes = this.d.mutes?.(now) ?? mutes;
       if (owed && !muteOf(owed) && go()) {
         const number = mine(owed)!.issue;
+        // The one comment is for every finding of the story: they all remember the try and the post.
+        const group = [owed, ...storyMates(owed, findings).filter((f) => mine(f)?.fixNote)];
         const setNote = (v: "due" | "tried" | undefined) => {
-          const { fixNote, ...rest } = mine(owed)!;
-          owed.report = v ? { ...rest, fixNote: v } : rest;
+          for (const f of group) {
+            const { fixNote, ...rest } = mine(f)!;
+            f.report = v ? { ...rest, fixNote: v } : rest;
+          }
         };
         const written = () => {
           setNote(undefined);
-          owed.report = { ...mine(owed)!, notedAt: stamp };
+          for (const f of group) f.report = { ...mine(f)!, notedAt: stamp };
           commit();
         };
         let post = true;
-        if (mine(owed)!.fixNote === "tried") {
+        if (group.some((f) => mine(f)!.fixNote === "tried")) {
           // A post was started before and the answer was lost: look for our comment first (once is all there is).
           if (spend(2)) {
             let found = false;
@@ -706,7 +819,7 @@ export class Reporter {
       // Quiet stories that were not in the newest 100: open and unsettled ones are read, as far as the budget goes.
       for (const f of quiet) {
         const m = mine(f);
-        if (!m || m.lookedAt !== stamp || storyOf(f) !== undefined || (f === note && !unresolved.has(f))) continue;
+        if (!m || m.lookedAt !== stamp || confirmed.has(f) || storyOf(f) !== undefined || (f === note && !unresolved.has(f))) continue;
         const state = fixState(m);
         if (!(open(f) || state === "waiting" || state === "watched")) continue;
         if (go() && spend(1)) {

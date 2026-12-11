@@ -72,6 +72,7 @@ var_info:
   chore_watcher: *a1
 steps:
   - id: clone
+    on_failure: fail
     type: shell
     repo_access: true
     description: Clone the repository into repo/ (ref, else develop_branch, else develop, else the default branch); the checks cannot push
@@ -97,6 +98,7 @@ steps:
       git -C repo remote remove origin 2>/dev/null || true
       git -C repo config --local --unset-all credential.helper 2>/dev/null || true
   - id: checks
+    on_failure: fail
     type: shell
     description: Build and test the repository, and name the failing tests from the JUnit reports
     timeout_sec: 68400
@@ -252,6 +254,7 @@ steps:
       Answer with the whole corrected JSON object only.
     on_success: check_verify
   - id: plan_stories
+    on_failure: fail
     type: shell
     description: Check every file:line ref, drop duplicates, order by severity, cap at max_stories, and print the summary
     run: node "$FACTORY_TOOLS/repo-review" plan "{{run.dir}}"

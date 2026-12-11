@@ -166,7 +166,9 @@ function monitorFindings(target: string | undefined, watcher: string, now: Date)
         .slice(0, 2)
         .reverse()
         .map(link);
-      data.monitor = { finding: hash, act: "try_again" };
+      const todo = f.investigation?.verdict === "person" ? f.investigation.todo : undefined;
+      if (todo) data.todo = todo;
+      data.monitor = todo ? { finding: hash, act: "person", ...(target ? {} : { noTarget: true as const }) } : { finding: hash, act: "try_again" };
       since = f.needsYou!;
     } else {
       data.monitor = { finding: hash, act: "approve", ...(target ? {} : { noTarget: true as const }) };

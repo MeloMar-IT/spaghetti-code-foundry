@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema } from "../src/config.js";
-import { diskWatch, freePercent, GB, readFreeSpace, underGb, underPercent, type DiskSpace } from "../src/disk.js";
+import { diskIsLow, diskWatch, freePercent, GB, readFreeSpace, underGb, underPercent, type DiskSpace } from "../src/disk.js";
 import { parseFlow } from "../src/flow/load.js";
 import { runDetectors, type DetectorInput } from "../src/monitor/detectors.js";
 import { ALL_DETECTORS } from "../src/monitor/work-detectors.js";
@@ -28,6 +28,14 @@ describe("free space", () => {
     expect(underGb(space(2.9), 3)).toBe(true);
     expect(underGb(space(3), 3)).toBe(false);
     expect(underGb(space(0), 0)).toBe(false);
+  });
+
+  it("says a disk is low only when its free space is read and under the percent", () => {
+    expect(diskIsLow(() => space(5), "/data", 10)).toBe(true);
+    expect(diskIsLow(() => space(10), "/data", 10)).toBe(false);
+    expect(diskIsLow(() => space(5), "/data", 0)).toBe(false);
+    expect(diskIsLow(() => undefined, "/data", 10)).toBe(false);
+    expect(diskIsLow(() => { throw new Error("no disk"); }, "/data", 10)).toBe(false);
   });
 });
 

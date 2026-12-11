@@ -41,6 +41,7 @@ var_info:
     min: 0
 steps:
   - id: clone
+    on_failure: fail
     type: shell
     repo_access: true
     description: Clone the repository into repo/ and check out the develop branch; the tests cannot push
@@ -62,6 +63,7 @@ steps:
       git -C repo remote remove origin 2>/dev/null || true
       git -C repo config --local --unset-all credential.helper 2>/dev/null || true
   - id: slow_tests
+    on_failure: fail
     type: shell
     description: Run the large and slow tests
     timeout_sec: 68400

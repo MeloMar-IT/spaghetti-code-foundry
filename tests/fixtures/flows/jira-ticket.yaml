@@ -18,6 +18,7 @@ vars:
 steps:
   - id: pull_ticket
     type: shell
+    on_failure: fail
     run: |
       case "$FACTORY_VAR_TICKET" in *[!A-Za-z0-9-]*|'') echo "set var ticket to a Jira key like PROJ-123"; exit 1;; esac
       : "${JIRA_BASE_URL:?set JIRA_BASE_URL}" "${JIRA_EMAIL:?set JIRA_EMAIL}" "${JIRA_API_TOKEN:?set JIRA_API_TOKEN}"
@@ -57,6 +58,7 @@ steps:
     on_failure: ask_for_info
   - id: ask_for_info
     type: shell
+    on_failure: fail
     jump_only: true
     description: Show Claude's questions and stop; answer on the ticket, then resume the run
     run: |-
@@ -66,6 +68,7 @@ steps:
     resume_from: pull_ticket
   - id: jira_push_plan
     type: shell
+    on_failure: fail
     run: |
       case "$FACTORY_VAR_TICKET" in *[!A-Za-z0-9-]*|'') echo "set var ticket to an issue key like PROJ-123"; exit 1;; esac
       text=$(printf "🤖 Spaghetti Code Foundry plan:\n\n%s\n" "$(printf "%s\n" "$FACTORY_OUT_PLAN" | sed -E "/^(PLAN_STATUS|ROUTE):/d")")
@@ -214,6 +217,7 @@ steps:
     on_success: run_tests
   - id: commit
     type: shell
+    on_failure: fail
     run: |
       git add -A
       if git diff --cached --quiet; then echo "nothing to commit"; exit 1; fi
@@ -226,6 +230,7 @@ steps:
     run: git push -q -u origin HEAD && echo "pushed $(git branch --show-current)"
   - id: jira_push_result
     type: shell
+    on_failure: fail
     run: |
       case "$FACTORY_VAR_TICKET" in *[!A-Za-z0-9-]*|'') echo "set var ticket to an issue key like PROJ-123"; exit 1;; esac
       text=$(printf "✅ Spaghetti Code Foundry finished: branch %s\n\n%s\n" "$(git branch --show-current)" "$FACTORY_OUT_IMPLEMENT")

@@ -31,26 +31,23 @@ const lines = <T>(file: string): T[] =>
 export function fakeKeygen(): FakeKeygen {
   const dir = mkdtempSync(join(tmpdir(), "fake-keygen-"));
   const bin = join(dir, "ssh-keygen");
-  writeFileSync(bin, `#!/bin/sh\nexec "${process.execPath}" "${FAKE}" "$@"\n`);
-  chmodSync(bin, 0o755);
   const log = join(dir, "calls.log");
   const keys = join(dir, "keys.log");
+  const failFile = join(dir, "fail");
+  // The wrapper gives the fake its settings itself: on Linux CI a child sometimes got none of the variables set here after a
+  // helper had replaced `process.env`, so the keys it made were not logged.
+  writeFileSync(bin, `#!/bin/sh\nexport FAKE_KEYGEN_LOG='${log}' FAKE_KEYGEN_KEYS='${keys}'\nFAKE_KEYGEN_FAIL=\nif [ -f '${failFile}' ]; then FAKE_KEYGEN_FAIL=$(cat '${failFile}'); fi\nexport FAKE_KEYGEN_FAIL\nexec "${process.execPath}" "${FAKE}" "$@"\n`);
+  chmodSync(bin, 0o755);
   process.env.SCF_SSH_KEYGEN_BIN = bin;
-  process.env.FAKE_KEYGEN_LOG = log;
-  process.env.FAKE_KEYGEN_KEYS = keys;
-  delete process.env.FAKE_KEYGEN_FAIL;
   return {
     calls: () => lines<KeygenCall>(log),
     pairs: () => lines<{ privateKey: string; publicKey: string }>(keys),
     fail: (mode) => {
-      if (mode) process.env.FAKE_KEYGEN_FAIL = mode;
-      else delete process.env.FAKE_KEYGEN_FAIL;
+      if (mode) writeFileSync(failFile, mode);
+      else rmSync(failFile, { force: true });
     },
     remove: () => {
       delete process.env.SCF_SSH_KEYGEN_BIN;
-      delete process.env.FAKE_KEYGEN_LOG;
-      delete process.env.FAKE_KEYGEN_KEYS;
-      delete process.env.FAKE_KEYGEN_FAIL;
       rmSync(dir, { recursive: true, force: true });
     },
   };

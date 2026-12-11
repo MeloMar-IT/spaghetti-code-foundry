@@ -1,4 +1,5 @@
 import { basename } from "node:path";
+import { AI_ACCOUNTS_OWNER } from "../auth/ai-accounts.js";
 import { auditAction } from "../auth/audit.js";
 import { StoreError } from "../auth/store.js";
 import { KeyError } from "../credentials/keychain.js";
@@ -39,6 +40,7 @@ function guarded<T>(log: ((m: string) => void) | undefined, fn: () => T): T {
 function adminList() {
   const names = ownerNames();
   return listAllCredentials()
+    .filter((c) => c.userId !== AI_ACCOUNTS_OWNER) // the shared AI accounts have their own list
     .map((c) => ({ id: c.id, type: c.type, name: c.name, created: c.created, lastUsed: c.lastUsed, fingerprint: c.fingerprint,
       owner: c.userId, ownerName: names.get(c.userId) ?? "deleted account" }))
     .sort((a, b) => a.ownerName.localeCompare(b.ownerName) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
