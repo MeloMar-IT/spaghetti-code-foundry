@@ -748,6 +748,34 @@ describe("slow step", () => {
     expect(find("slow-step", { runs: long({ slotWaitMs: 30 * MIN, pausedMs: 30 * MIN }), history: usual })).toEqual([]);
   });
 
+  it("does not report a step that ran the full suite several times (test_develop, #1441)", () => {
+    const withRuns = (b: number, testRuns: object) =>
+      done(b, { history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "b", durationMs: b * MIN, testRuns, startedAt: ago(40 * MIN) })] });
+    const usual = buildHistory(Array.from({ length: 10 }, () => withRuns(10, { full: 1 })));
+    const visits = (full: number, recorded = true) =>
+      [10, 20, 30].map((end) =>
+        done(50, { ...(recorded ? { testRecording: 1 as const } : {}), history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "b", durationMs: 50 * MIN, testRuns: { full }, startedAt: ago((end + 50) * MIN) })] }));
+    expect(find("slow-step", { runs: visits(5), history: usual })).toEqual([]);
+    const f = find("slow-step", { runs: visits(1), history: usual });
+    expect(f).toHaveLength(1);
+    expect(f[0]!.evidence.counts).toEqual({ slow_visits: 3, visits: 3, usual_slow_percent: 0, usual_minutes: 10, slowest_minutes: 50 });
+    const mixed = buildHistory([...Array.from({ length: 7 }, () => withRuns(10, { full: 1 })), ...Array.from({ length: 3 }, () => withRuns(30, { full: 3 }))]);
+    const g = find("slow-step", { runs: visits(1), history: mixed });
+    expect(g).toHaveLength(1);
+    expect(g[0]!.evidence.counts).toMatchObject({ usual_minutes: 10, slowest_minutes: 50 });
+    // Visits of a run from before the counts were recorded are whole-visit times: not judged against a per-run baseline.
+    expect(find("slow-step", { runs: visits(1, false), history: mixed })).toEqual([]);
+  });
+
+  it("reports the slowest visit per full test run, not the whole visit (#1441 review)", () => {
+    const usual = buildHistory(Array.from({ length: 10 }, () => done(10)));
+    const twoRuns = [10, 20, 30].map((end) =>
+      done(100, { history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "b", durationMs: 100 * MIN, testRuns: { full: 2 }, startedAt: ago((end + 100) * MIN) })] }));
+    const f = find("slow-step", { runs: twoRuns, history: usual });
+    expect(f).toHaveLength(1);
+    expect(f[0]!.evidence.counts).toMatchObject({ usual_minutes: 10, slowest_minutes: 50 });
+  });
+
   it("does not count a visit outside the window, and needs a history", () => {
     expect(find("slow-step", { runs: [slow(10), slow(20), slow(25 * 60)], history })).toEqual([]);
     expect(find("slow-step", { runs: [slow(10), slow(20), slow(30)] })).toEqual([]);

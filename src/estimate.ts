@@ -21,8 +21,10 @@ export interface FlowHistory {
   built: number[];
   /** Time of one visit of a step ("id#visit"). */
   ms: Record<string, number[]>;
-  /** Time of one visit of a step ("id#visit") without the wait for a test slot and overload pauses. */
+  /** Time of one visit of a step ("id#visit") without the wait for a test slot and overload pauses, per full test run (see perRunWorkMs). */
   work: Record<string, number[]>;
+  /** How many samples of `work` ("id#visit") were divided by more than one full test run. Those samples are per run, not whole-visit times. */
+  scaled: Record<string, number>;
   /** Time from the start of a step visit ("id#visit") to the end of the run. */
   left: Record<string, number[]>;
   /** Time after a step visit has ended, to the end of the run. */
@@ -36,6 +38,27 @@ const validMs = (n: unknown): n is number => typeof n === "number" && Number.isF
 /** A step's time without the wait for a test slot and overload pauses, never below 0. It can still hold retries. */
 export function workMs(r: Pick<StepRecord, "durationMs" | "slotWaitMs" | "pausedMs">): number {
   return Math.max(0, r.durationMs - (validMs(r.slotWaitMs) ? r.slotWaitMs : 0) - (validMs(r.pausedMs) ? r.pausedMs : 0));
+}
+
+/**
+ * How many full test-suite runs a visit made: 1 when the count is absent or invalid. A record with `testRunsMissing`
+ * has an unknown count; it is left out of per-run comparisons (see `hasKnownRuns`), so this returns 1 for it only as a safe value.
+ */
+function fullRuns(r: Pick<StepRecord, "testRuns" | "testRunsMissing">): number {
+  if (r.testRunsMissing) return 1;
+  const full: unknown = r.testRuns?.full;
+  return typeof full === "number" && Number.isSafeInteger(full) && full >= 2 ? full : 1;
+}
+
+/** False when the test counts of a visit are incomplete: its time cannot be put on a per-run scale, so it is neither a sample nor judged. */
+const hasKnownRuns = (r: Pick<StepRecord, "testRunsMissing">): boolean => !r.testRunsMissing;
+
+/**
+ * A step's working time per full test-suite run: a visit that ran the full suite N times on purpose
+ * (a batch search, a retry) is judged per run.
+ */
+export function perRunWorkMs(r: Pick<StepRecord, "durationMs" | "slotWaitMs" | "pausedMs" | "testRuns" | "testRunsMissing">): number {
+  return workMs(r) / fullRuns(r);
 }
 
 function keyOf(run: RunSummary): string | undefined {
@@ -80,7 +103,7 @@ export function buildHistory(runs: RunSummary[]): DurationHistory {
     if (!key) continue;
     const recs = counted(run);
     if (!recs.length || !recs.every((r) => validMs(r.durationMs))) continue;
-    const h = out.get(key) ?? { totals: [], built: [], ms: {}, work: {}, left: {}, after: {} };
+    const h = out.get(key) ?? { totals: [], built: [], ms: {}, work: {}, scaled: {}, left: {}, after: {} };
     out.set(key, h);
     const total = recs.reduce((a, r) => a + r.durationMs, 0);
     h.totals.push(total);
@@ -90,7 +113,10 @@ export function buildHistory(runs: RunSummary[]): DurationHistory {
     for (const r of recs) {
       const visit = (seen[r.id] = (seen[r.id] ?? 0) + 1);
       push(h.ms, `${r.id}#${visit}`, r.durationMs);
-      push(h.work, `${r.id}#${visit}`, workMs(r));
+      if (hasKnownRuns(r)) {
+        push(h.work, `${r.id}#${visit}`, perRunWorkMs(r));
+        if (fullRuns(r) > 1) h.scaled[`${r.id}#${visit}`] = (h.scaled[`${r.id}#${visit}`] ?? 0) + 1;
+      }
       push(h.left, `${r.id}#${visit}`, total - done);
       done += r.durationMs;
       push(h.after, `${r.id}#${visit}`, total - done);
@@ -198,6 +224,8 @@ export interface StepVisit extends SlowVisit {
   slow: boolean;
   /** Share (0–1) of the usual times of this visit that were slow by the same rule. */
   usualSlowShare: number;
+  /** The working time per full test run (see perRunWorkMs), the figure the slow rule compares. */
+  perRunMs: number;
 }
 
 /**
@@ -213,15 +241,20 @@ export function stepVisits(run: RunSummary, history: DurationHistory, factor = S
   for (const r of counted(run)) {
     const visit = (seen[r.id] = (seen[r.id] ?? 0) + 1);
     const ms = h.work[`${r.id}#${visit}`];
-    if (!ms || ms.length < minSamples || !validMs(r.durationMs)) continue;
+    if (!ms || ms.length < minSamples || !validMs(r.durationMs) || !hasKnownRuns(r)) continue;
+    // A run from before the test counts were recorded (or whose counts are unknown) has whole-visit times only.
+    // Against a per-run baseline they would look several times slower, so such a visit is not judged.
+    if (h.scaled[`${r.id}#${visit}`] && (run.testRecording !== 1 || run.testCountsUnknown)) continue;
     const took = workMs(r);
+    const perRun = perRunWorkMs(r);
     const started = Date.parse(r.startedAt);
     if (!Number.isFinite(started)) continue;
     const usualMs = quantile(ms, 0.5);
     out.push({
       id: r.id, visit, endedAt: started + r.durationMs, durationMs: took, usualMs: Math.round(usualMs),
-      slow: slowBy(took, usualMs, factor),
+      slow: slowBy(perRun, usualMs, factor),
       usualSlowShare: ms.filter((m) => slowBy(m, usualMs, factor)).length / ms.length,
+      perRunMs: perRun,
     });
   }
   return out;

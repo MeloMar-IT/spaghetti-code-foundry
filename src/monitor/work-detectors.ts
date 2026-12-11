@@ -516,7 +516,7 @@ const ROUNDING = 1e-9;
 const slowStep: Detector = {
   name: "slow-step",
   repair: "auto",
-  description: "A step took much longer than its usual time, several times in a day, not counting waits for a test slot or overload pauses. Something may have slowed down, such as a tool, the network or the machine.",
+  description: "A step took much longer than its usual time, several times in a day, not counting test slot waits or overload pauses, and counted per full test run. Something may have slowed down, such as a tool, the network or the machine.",
   run({ now, config, runs, history }) {
     if (!history?.size) return [];
     const { factor, times, within_hours } = config.slow_step;
@@ -532,7 +532,7 @@ const slowStep: Detector = {
         g.expected += v.usualSlowShare;
         if (!v.slow) continue;
         g.ends.push(v.endedAt);
-        g.slowest = Math.max(g.slowest, v.durationMs);
+        g.slowest = Math.max(g.slowest, v.perRunMs);
         g.usual = Math.min(g.usual, v.usualMs);
       }
     }
