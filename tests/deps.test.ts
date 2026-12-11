@@ -2,8 +2,74 @@ import { describe, expect, it } from "vitest";
 import {
   DEPS_MARK, DEPS_MARK_END, DEP_REF_SOURCE, cleanReason, dependencies, dependencyDone, dependencyRange, dependencyText, foundryDependsOn,
   mergeDependsOn, openDependencies, removeFromDependsOn, titleIndex, withoutFoundryPart, crossDependencies, crossState, closedNotPlanned,
-  closedDependencies,
+  closedDependencies, splitDeps, withSplitParts,
 } from "../src/queue/deps.js";
+
+describe("withSplitParts (#1421)", () => {
+  const issue = (number: number, state = "OPEN", stateReason?: string) => ({ number, title: `t${number}`, state, ...(stateReason ? { stateReason } : {}) });
+  const parts = (...pairs: [number, number][]) => new Map<number, number>(pairs);
+  const all = [issue(4, "CLOSED", "NOT_PLANNED"), issue(5), issue(10, "CLOSED", "COMPLETED"), issue(11, "CLOSED", "COMPLETED")];
+  const twoParts = parts([10, 4], [11, 4]);
+
+  it("replaces a split original by its parts, in either spelling", () => {
+    expect(withSplitParts([4], 5, all, twoParts)).toEqual([10, 11]);
+    expect(withSplitParts([4], 5, [issue(4, "closed", "not_planned"), issue(10), issue(11)], twoParts)).toEqual([10, 11]);
+    expect(openDependencies(withSplitParts([4], 5, all, twoParts), all, [])).toEqual([]);
+  });
+
+  it("leaves other dependencies as they are", () => {
+    expect(withSplitParts([4], 5, [issue(4, "CLOSED", "NOT_PLANNED")], new Map())).toEqual([4]);
+    expect(withSplitParts([4], 5, [issue(4, "CLOSED", "COMPLETED"), issue(10)], parts([10, 4]))).toEqual([4]);
+    expect(withSplitParts([4], 5, [issue(4), issue(10)], parts([10, 4]))).toEqual([4]);
+    expect(withSplitParts([99, 3], 5, all, twoParts)).toEqual([99, 3]);
+  });
+
+  it("resolves nested splits and ends on a loop", () => {
+    const nested = [issue(4, "CLOSED", "NOT_PLANNED"), issue(10), issue(11, "CLOSED", "NOT_PLANNED"), issue(20)];
+    expect(withSplitParts([4], 5, nested, parts([10, 4], [11, 4], [20, 11]))).toEqual([10, 20]);
+    const loop = [issue(4, "CLOSED", "NOT_PLANNED"), issue(5, "CLOSED", "NOT_PLANNED")];
+    // Split originals that are parts of each other: no part can be done, so the original keeps holding the story.
+    expect(withSplitParts([4], 9, loop, parts([5, 4], [4, 5]))).toEqual([4]);
+    expect(openDependencies(withSplitParts([4], 9, loop, parts([5, 4], [4, 5])), loop, [])).toEqual([4]);
+    // A loop does not hide a part that is not done, and a done part does not release the loop.
+    const withPart = [...loop, issue(10, "CLOSED", "COMPLETED")];
+    const mixed = withSplitParts([4], 9, withPart, parts([5, 4], [4, 5], [10, 4]));
+    expect(mixed).toEqual([4, 10]);
+    expect(openDependencies(mixed, withPart, [])).toEqual([4]);
+  });
+
+  it("drops the story itself and the original it is a part of, also through earlier splits", () => {
+    expect(withSplitParts([4], 10, all, twoParts)).toEqual([]);
+    const nested = [issue(4, "CLOSED", "NOT_PLANNED"), issue(11, "CLOSED", "NOT_PLANNED"), issue(20), issue(12)];
+    expect(withSplitParts([4], 20, nested, parts([11, 4], [12, 4], [20, 11]))).toEqual([]);
+    expect(withSplitParts([4, 10], 10, all, twoParts)).toEqual([]);
+    expect(withSplitParts([4], 5, all, parts([10, 4], [5, 4]))).toEqual([]);
+  });
+
+  it("keeps an open original that the story is a part of", () => {
+    expect(withSplitParts([4], 10, [issue(4), issue(10)], parts([10, 4]))).toEqual([4]);
+  });
+
+  it("gives each number once, parts ascending", () => {
+    expect(withSplitParts([4, 10], 5, all, parts([11, 4], [10, 4]))).toEqual([10, 11]);
+  });
+
+  it("keeps the original when the issue list is incomplete (cut or fallback)", () => {
+    const some = [issue(4, "CLOSED", "NOT_PLANNED"), issue(10, "CLOSED", "COMPLETED")];
+    // 11 is missing from a cut list: expanding 4 would start the story early, so 4 stays.
+    expect(splitDeps([4], 5, some, twoParts, false)).toEqual([4]);
+    expect(splitDeps([4], 5, all, twoParts, true)).toEqual([10, 11]);
+    expect(openDependencies(splitDeps([4], 5, some, twoParts, false), some, [])).toEqual([4]);
+  });
+
+  it("waits for open parts only", () => {
+    const some = [issue(4, "CLOSED", "NOT_PLANNED"), issue(10, "CLOSED", "COMPLETED"), issue(11)];
+    expect(openDependencies(withSplitParts([4], 5, some, twoParts), some, [])).toEqual([11]);
+    const labelled = [issue(4, "CLOSED", "NOT_PLANNED"), { ...issue(10), labels: [{ name: "done" }] }, issue(11, "CLOSED", "COMPLETED")];
+    expect(openDependencies(withSplitParts([4], 5, labelled, twoParts), labelled, { doneLabels: [], doneLabel: "done", gitflow: true })).toEqual([]);
+    expect(openDependencies(withSplitParts([4], 5, labelled, twoParts), labelled, { doneLabels: [], doneLabel: "done", gitflow: false })).toEqual([10]);
+  });
+});
 
 describe("closed as not planned (#959)", () => {
   const rule = { doneLabels: ["done-x"] };
