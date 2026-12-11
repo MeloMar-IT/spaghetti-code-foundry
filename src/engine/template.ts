@@ -54,6 +54,16 @@ export function ranEnvName(stepId: string): string {
   return "FACTORY_RAN_" + envSuffix(stepId);
 }
 
+/** Env var name for the agent ("Claude" or "Codex") that ran a step, e.g. "review_1" -> FACTORY_AGENT_OF_REVIEW_1. */
+export function agentEnvName(stepId: string): string {
+  return "FACTORY_AGENT_OF_" + envSuffix(stepId);
+}
+
+/** Env var name that is "1" when a step's latest run failed. */
+export function failedEnvName(stepId: string): string {
+  return "FACTORY_FAILED_" + envSuffix(stepId);
+}
+
 /** Env var name for a flow variable, e.g. "github_repo" -> FACTORY_VAR_GITHUB_REPO. */
 export function varEnvName(name: string): string {
   return "FACTORY_VAR_" + envSuffix(name);

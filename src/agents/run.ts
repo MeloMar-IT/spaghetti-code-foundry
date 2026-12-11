@@ -38,7 +38,8 @@ import { CODEX_PUSH_BLOCKED_LINE, codexHomeId, codexIsolationLine, codexIsolatio
 import { discoverJavaHome, javaStandIn } from "./java-gate.js";
 import { quickTestEnv, stepQuickTests, type AgentQuickTests } from "./quick-tests.js";
 import { agentHomeEnv, agentKeyNames, codexKeyEnv, dropLoginVars, missingAgentKey, noAgentKey } from "./boxed.js";
-import { BUILTIN_PROVIDERS, claudeProviderEnv, fallbackTargets, formatSpec, isAuthError, isSignInError, isLimitError, isQuotaError, isTransientError, LOCAL_KINDS, providerKeyVars, resolveTarget, stepRoute, type Target } from "./targets.js";
+import { BUILTIN_PROVIDERS, claudeProviderEnv, fallbackTargets, formatSpec, isAuthError, isSignInError, isLimitError, isQuotaError, isTransientError, LOCAL_KINDS, providerKeyVars, resolveTarget, runRoles, stepRoute, type RoleSpecs, type Target } from "./targets.js";
+import { CODEX_NO_LOGIN } from "./codex-login.js";
 import { stepOverride, type Override } from "../analyst/overrides.js";
 import { modelOf } from "../analyst/reference.js";
 import type { Config } from "../config.js";
@@ -163,7 +164,8 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
     if (boxed) {
       const missing = missingAgentKey(t, env);
       if (missing) {
-        engine.accessFailed = true;
+        // an advisory review without its key fails its own step (on_failure is followed); other steps end the run
+        if (!step.skip_if_signed_out) engine.accessFailed = true;
         return { ok: false, output: missing, error: missing, final: true };
       }
       // a team's step reaches only its model host, through its own proxy; a model host that is not allowed fails the step (#785)
@@ -323,13 +325,13 @@ function catalogueRecord(o: WithOptions): Pick<StepResult, "skillCatalogue"> {
  * step's own target: the agent and the provider stay, and it must be a Claude step (the analyst only
  * knows the Claude model levels).
  */
-export function analystSet(step: ClaudeStep, flow: Flow, config: Config, visit: number): { target?: Target; effort?: Override["effort"] } {
+export function analystSet(step: ClaudeStep, flow: Flow, config: Config, visit: number, roles?: RoleSpecs): { target?: Target; effort?: Override["effort"] } {
   const o = stepOverride(flow.name, step.id);
   if (!o.model && !o.effort) return {};
-  if (stepRoute(step, flow, config, visit)) return {};
+  if (stepRoute(step, flow, config, visit, roles)) return {};
   let own: Target;
   try {
-    own = resolveTarget(step, flow, config, visit);
+    own = resolveTarget(step, flow, config, visit, roles);
   } catch {
     return {}; // the step's own target is the error to report, not the override
   }
@@ -350,7 +352,7 @@ async function runWith(t: Target, step: ClaudeStep, scope: Scope, engine: Engine
   // profiles may not nest: the outer profile holds a boxed step, so the agent's own sandbox is off
   const sandboxed = boxed ? false : o.mapping.claudeSandbox;
   if (boxed && asked && t.agent === "claude") engine.log("    · Claude's own sandbox is off: the run's sandbox holds this step");
-  const tuned = analystSet(step, flow, engine.config, scope.visits[step.id] ?? 1).effort;
+  const tuned = analystSet(step, flow, engine.config, scope.visits[step.id] ?? 1, runRoles(engine.summary)).effort;
   if (tuned && tuned !== (step.effort ?? d.effort)) engine.log(`    · effort ${tuned}: set by the analyst`);
   const effort = tuned ?? step.effort ?? d.effort;
   const { asked: resumeAsked, id: askedId, prevAgent, holds } = sessionToResume(step, o.records, t.agent);
@@ -393,7 +395,8 @@ async function runWith(t: Target, step: ClaudeStep, scope: Scope, engine: Engine
         repo: ctx.vars.github_repo,
       });
       if ("refused" in made) {
-        if (made.access) engine.accessFailed = true;
+        // for a review that may be skipped, no Codex login at all means "not signed in", not a refusal that ends the run
+        if (made.access && !(step.skip_if_signed_out && made.refused === CODEX_NO_LOGIN)) engine.accessFailed = true;
         return { ok: false, output: made.refused, error: made.refused, final: true };
       }
       clean = made;
@@ -570,9 +573,10 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
   let target: Target;
   try {
     const visit = scope.visits[step.id] ?? 1;
+    const roles = runRoles(engine.summary);
     // your router rules are your policy and win; below them the analyst may have set another model for this step
-    const tuned = engine.budgetFallback ? undefined : analystSet(step, scope.flow, config, visit).target;
-    target = engine.budgetFallback ?? tuned ?? resolveTarget(step, scope.flow, config, visit);
+    const tuned = engine.budgetFallback ? undefined : analystSet(step, scope.flow, config, visit, roles).target;
+    target = engine.budgetFallback ?? tuned ?? resolveTarget(step, scope.flow, config, visit, roles);
     if (tuned) engine.log(`    · model ${tuned.model}: set by the analyst`);
   } catch (e) {
     return { ok: false, output: "", error: (e as Error).message };
@@ -746,6 +750,11 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
     // Signed out: pause like a usage limit (the run is tried again by itself) instead of failing.
     if (isAuthError(r.error, r.output)) {
       const ai = target.agent === "claude" && target.provider.kind === "anthropic";
+      // An advisory review does not wait for a sign-in: it fails, and the flow follows its `on_failure`.
+      if (step.skip_if_signed_out) {
+        if (ai && userAccount(engine.summary.owner) === undefined) noteSignInError((m) => engine.log(`    ! ${m}`));
+        return { ...r, ...tries(), error: `the ${target.agent === "codex" ? "Codex" : "Claude"} reviewer is signed out` };
+      }
       // A boxed step has no login of the Mac to renew: the server's key is missing or wrong, and the run ends here.
       // A Claude token that expired or cannot be renewed is different: a new sign-in fixes it, so that run waits.
       if (boxed && !LOCAL_KINDS.includes(target.provider.kind) && !(ai && isSignInError(r.error, r.output))) {

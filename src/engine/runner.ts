@@ -14,7 +14,7 @@ import { nextStepEnv } from "../next-step.js";
 import { loadConfig, loadRepoVars, type Config } from "../config.js";
 import { factoryHome } from "../flow/load.js";
 import { claimRunStart, workspaceHome } from "../home.js";
-import { providerKeyVars } from "../agents/targets.js";
+import { providerKeyVars, roleSpecs } from "../agents/targets.js";
 import { CANNOT_READ, hideKeyVars, redactText, requireRedaction } from "../credentials/redact.js";
 import { hideAiToken } from "../auth/ai-token.js";
 import { stepRepoOps, type Flow, type Step } from "../flow/schema.js";
@@ -242,6 +242,7 @@ export async function runFlow(flow: Flow, opts: RunOptions): Promise<RunSummary>
     testRecording: 1,
     flow: flow.name,
     flowDef: flow,
+    roles: roleSpecs(config, vars.github_repo),
     task: opts.task,
     vars,
     repo: opts.repo,

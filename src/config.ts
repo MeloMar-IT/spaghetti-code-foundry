@@ -519,6 +519,25 @@ export type ServiceConfig = z.infer<typeof ServiceSchema>;
 /** The id of a starter (the name of its folder). */
 export const STARTER_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
+const roleSpec = z.string().trim().min(1).max(200).optional();
+
+/** Which agent codes and which reviews, as model specs ("sonnet", "codex:gpt-5"); a repository's entry wins, one role at a time. */
+const RolesSchema = z
+  .object({
+    coder: roleSpec,
+    reviewer: roleSpec,
+    repositories: z
+      .record(
+        z.string().regex(/^[a-z0-9][a-z0-9_.-]{0,99}\/[a-z0-9_.-]{1,100}$/, 'must be a repository as "owner/name" in lower case'),
+        z.object({ coder: roleSpec, reviewer: roleSpec }).strict(),
+      )
+      .refine((r) => Object.keys(r).length <= 50, "at most 50 repositories")
+      .default({}),
+  })
+  .strict()
+  .prefault({});
+export type RolesConfig = z.infer<typeof RolesSchema>;
+
 export const ConfigSchema = z
   .object({
     /** Where and for whom the web UI is reachable. */
@@ -533,6 +552,7 @@ export const ConfigSchema = z
     /** Extra or overridden providers; anthropic, openai, ollama and lmstudio are built in. */
     providers: z.record(z.string().regex(/^[a-z][\w-]*$/), ProviderSchema).default({}),
     router: RouterSchema,
+    roles: RolesSchema,
     /**
      * false: costs are still recorded and reported, but nothing stops on money — no run limit
      * (`limits.max_cost_usd`), no step limit (`max_budget_usd`), no daily budget. For fixed-price

@@ -33,7 +33,7 @@ export { isChoreRun, ownLane };
 import { runIdsStartedToday } from "./usage.js";
 import { MERGE_GUARD, mergeStarted } from "./overrule.js";
 import { stepIs, type QueueLimit } from "../next-step.js";
-import { needsClaudeSignIn } from "../agents/targets.js";
+import { needsClaudeSignIn, roleSpecs, runRoles } from "../agents/targets.js";
 import type { Actor } from "../evidence/identity.js";
 import { actorOf } from "../evidence/record.js";
 
@@ -1450,10 +1450,10 @@ export class Scheduler {
       let needs = claudeJobs.get(q.runId);
       if (needs === undefined) {
         try {
-          if (q.job.kind === "run") needs = needsClaudeSignIn(q.job.flow, this.o.config(), q.job.repo);
+          if (q.job.kind === "run") needs = needsClaudeSignIn(q.job.flow, this.o.config(), q.job.repo, undefined, undefined, undefined, roleSpecs(this.o.config(), q.job.vars.github_repo));
           else {
             const run = loadRun(this.o.runsDir, q.runId);
-            needs = !!run?.flowDef && needsClaudeSignIn(run.flowDef, this.o.config(), run.repo);
+            needs = !!run?.flowDef && needsClaudeSignIn(run.flowDef, this.o.config(), run.repo, undefined, undefined, undefined, runRoles(run));
           }
         } catch {
           needs = false;

@@ -42,6 +42,7 @@ defaults:                     # optional, apply to every agent step unless the s
   model: claude-sonnet-5-5
   agent: claude               # claude | codex
   provider: anthropic
+  agent_role: coder           # coder | reviewer: the agent set for that role in the config
   effort: high                # low | medium | high | xhigh | max
   permission_mode: acceptEdits
   allowed_tools: [Read, Edit, Write, Glob, Grep, "Bash(npm *)"]
@@ -170,6 +171,8 @@ or running, so fix it when it is a mistake and leave it when it is on purpose.
   model: claude-sonnet-5-5          # optional; see "Models" below
   agent: codex                      # optional: claude (default) or codex
   provider: ollama                  # optional: a provider name (anthropic, openai, ollama, lmstudio, or the user's own)
+  agent_role: reviewer              # optional: coder or reviewer; takes the model set in config.yaml (roles.*) unless model, agent or provider is set
+  skip_if_signed_out: true          # optional: when the agent is signed out, fail the step (follow on_failure) instead of pausing
   effort: high                      # optional: low | medium | high | xhigh | max
   system_prompt: You are a careful senior engineer.   # optional, appended to the agent's system prompt
   permission_mode: acceptEdits      # optional: acceptEdits | auto | bypassPermissions | default | dontAsk | plan
