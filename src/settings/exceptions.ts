@@ -3,10 +3,10 @@
  * setting that has neither a control nor an entry here, and for an entry whose key is gone or now has a control.
  */
 export const SETTING_EXCEPTIONS: Record<string, string> = {
-  "roles.coder": "The choice of coder and reviewer gets its own page with a readiness check (#1389); until then it is set in config.yaml.",
-  "roles.reviewer": "The choice of coder and reviewer gets its own page with a readiness check (#1389); until then it is set in config.yaml.",
-  "roles.repositories.*.coder": "The choice of coder and reviewer gets its own page with a readiness check (#1389); until then it is set in config.yaml.",
-  "roles.repositories.*.reviewer": "The choice of coder and reviewer gets its own page with a readiness check (#1389); until then it is set in config.yaml.",
+  "roles.coder": "Chosen from lists with a readiness check on the Models page (ui/agent-roles.js), not by a generated Settings control.",
+  "roles.reviewer": "Chosen from lists with a readiness check on the Models page (ui/agent-roles.js), not by a generated Settings control.",
+  "roles.repositories.*.coder": "Chosen from lists with a readiness check in the repository view (ui/agent-roles.js), not by a generated Settings control.",
+  "roles.repositories.*.reviewer": "Chosen from lists with a readiness check in the repository view (ui/agent-roles.js), not by a generated Settings control.",
   "help.disabled_accounts": "A list of account ids cannot be typed sensibly; a switch per account on the account page is a follow-up.",
   "help.pilot_accounts": "A list of account ids cannot be typed sensibly; a switch per account on the account page is a follow-up.",
   "governance.owner": "An account id cannot be typed sensibly; the owner who approves a promotion is set in config.yaml, and a control on the account page is a follow-up.",

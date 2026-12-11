@@ -3910,6 +3910,14 @@ With nothing set, the built-in flows run as before: Claude writes the code and C
 The reviewer role is Codex unless `roles.reviewer` says otherwise, and a `default_model` of Codex
 still applies to the review.
 
+**Pick the roles in the UI.** On the Models page, the card **Coder and reviewer** has two lists,
+**Main coder** and **Reviewer**, so you do not type a model spec. Each entry shows whether its agent is
+installed, signed in and reachable. A choice that is not ready is shown as such and cannot be saved.
+Choosing the same agent for both roles saves, with a warning that the review is then less independent.
+In a repository's run settings, a repository admin sees the same two lists, starting with the Foundry
+setting; **Use the Foundry setting** removes the repository's own roles. Only admins can change the
+roles; everyone else gets a refusal.
+
 What wins over a role, in this order:
 
 1. A **routing rule** (see [Routing](#routing)). Rules are the admin's policy, also a rule that sets only a model.
@@ -7204,6 +7212,8 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `POST /api/monitor/retry` | yes | no | admin | let the monitor try again for a finding that waits for a person (two bug stories did not fix it) |
 | `POST /api/clean` | yes | no | admin | clean up old runs |
 | `GET /api/providers` | yes | no | admin | agent providers |
+| `GET /api/agent-roles` | yes | no | secret | the coder and the reviewer: the Foundry setting, what is in effect, and the choices with whether each is installed, signed in and reachable; `warning` when both roles use the same agent |
+| `PUT /api/agent-roles` | yes | no | secret | set `coder` and/or `reviewer` (a model such as `sonnet` or `codex`; `null` puts the default back; a key left out is kept); a choice that is not ready is refused (400 with `issues`), the same agent for both saves with a `warning`; a stale X-Config-Version is refused (409); writes an audit line |
 | `GET /api/onboarding/progress` | yes | yes | admin | where this account is in the Get started guide: `{ step, answers, at }`, or `{ step: null, answers: {} }` when nothing is saved; only your own account |
 | `PUT /api/onboarding/progress` | yes | yes | admin | save where this account is in the Get started guide (`step`: one of the guide's steps; optional `answers`: an object of at most 20 keys, each a lowercase name, at most 16384 bytes as JSON and nested at most 8 deep); the guide's own answers are checked too (`starter`, `about` with `who` and `what`, `name`, `style`, `where`: `local` or `github`; length limits, no control characters); a bad body answers 400 without the value, answers that are too large 413; replaces the saved entry, but `repoId` (the made project) and `making` (a project being made) are only set by the server and stay as stored; only your own account |
 | `DELETE /api/onboarding/progress` | yes | yes | admin | clear where this account is in the Get started guide; answers 200 also when nothing is saved; only your own account |
@@ -7338,6 +7348,8 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `PUT /api/admin/repos/:id/budget` | yes | no | admin | set (a number above 0) or clear (null) the daily spending cap of a repository; writes an audit line |
 | `PUT /api/admin/repos/:id/workspace` | yes | no | admin | set the workspace of a repository (`workspace`: an id from `workspaces` in config.yaml or from a plugin; `null` or `default` puts it back in the default workspace); writes an audit line |
 | `PUT /api/admin/repos/:id/ready` | yes | no | admin | set the Definition of Ready of a repository, or put the default list back |
+| `GET /api/admin/repos/:id/agent-roles` | yes | no | secret | the coder and the reviewer of a GitHub repository: its own choice, the Foundry setting, what is in effect and the choices with their readiness; `repository: null` and a `note` for a repository that is not on GitHub |
+| `PUT /api/admin/repos/:id/agent-roles` | yes | no | secret | set the own `coder` and/or `reviewer` of a GitHub repository (`null` puts the Foundry setting back); a choice that is not ready is refused (400), a repository that is not on GitHub gets 409, a stale X-Config-Version 409; writes an audit line |
 | `POST /api/admin/repos/:id/transfer` | yes | no | admin | move a repository to another account, by e-mail |
 | `GET /api/admin/repos/:id/watchers` | yes | no | admin | the watchers of a repository, with status and holds |
 | `POST /api/admin/repos/:id/watchers` | yes | no | admin | add a watcher to a repository (GitHub, with a sign-in that can call the GitHub API); send the `shown` of its preview as X-Watcher-Preview to have a stale one refused with 409 |

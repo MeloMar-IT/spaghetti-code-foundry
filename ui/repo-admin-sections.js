@@ -1,5 +1,6 @@
 // The admin part of the repository view (#/repos/:id): where an admin's record comes from, and the extra sections.
 // Only the admin router imports this file, so a user's page never loads it.
+import { repoRolesSection } from "./agent-roles.js";
 import { api } from "./api.js";
 import { confirmDialog, h, toast } from "./dom.js";
 import { statusPill } from "./icons.js";
@@ -191,6 +192,7 @@ export function adminSections(base) {
   const added = [
     { id: "branches", title: "Branches", show, draw: branches },
     { id: "run-settings", title: "Run settings", show, draw: runSettings },
+    { id: "agent-roles", title: "Coder and reviewer", show, draw: repoRolesSection },
     { id: "release-recipe", title: "Release recipe", show, draw: releaseRecipe },
     { id: "release-tag", title: "Release tag", show, draw: releaseTag },
     { id: "watchers", title: "Watchers", show, draw: watchers },

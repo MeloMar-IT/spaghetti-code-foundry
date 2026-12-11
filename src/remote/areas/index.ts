@@ -12,6 +12,10 @@ export const ALL: Cmd[] = [...SYSTEM, ...WORK, ...SETUP, ...PEOPLE, ...REFINE, .
 /** Calls of the server that have no command, each with the reason. A test fails when a call is in neither list. */
 export const API_ONLY: Record<string, string> = {
   "POST forgot-password": "asks for a set-password link by e-mail (#1374) before sign-in, for the sign-in page; it needs no session, so the command line (which signs in first) has no command for it",
+  "GET agent-roles": "the coder and reviewer lists of the Models page (#1389); `scf api GET agent-roles` makes the call, and `roles` in config.yaml sets the same",
+  "PUT agent-roles": "saves the coder and reviewer from the Models page (#1389), with a readiness check; `scf api PUT agent-roles` makes the call, and `roles` in config.yaml sets the same",
+  "GET admin/repos/:id/agent-roles": "the coder and reviewer lists of the repository view (#1389); `scf api GET admin/repos/<id>/agent-roles` makes the call",
+  "PUT admin/repos/:id/agent-roles": "saves the own coder and reviewer of a repository (#1389), with a readiness check; `scf api PUT admin/repos/<id>/agent-roles` makes the call",
   "GET live": "the liveness check of a container (#1369); on the server's computer `scf live` calls it",
   "POST admin/repos/:id/watchers/preview": "the preview before a save (#1309), for the web interface; `scf watch --preview` shows the settings of a watcher of the command line",
   "POST admin/repos/:id/watchers/:wid/preview": "the preview before a save (#1309), for the web interface; `scf admin watcher-set` is checked by the same code when it saves",

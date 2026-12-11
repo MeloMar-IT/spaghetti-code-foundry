@@ -134,6 +134,16 @@ const providers = {
   agents: [{ agent: "claude", installed: true, loggedIn: true, version: "1.0", detail: "" }],
   providers: [{ name: "local", kind: "ollama", base_url: "http://localhost:11434", ok: true, detail: "", models: ["qwen3-coder"], agents: ["claude"] }],
 };
+const readyChoice = { ready: true, state: "ready", detail: "ready" };
+/** The answer of GET /api/agent-roles: nothing set, Claude Sonnet and a signed-out Codex to choose from. */
+const agentRoles = {
+  foundry: { coder: null, reviewer: null }, effective: { coder: null, reviewer: null },
+  defaults: { coder: { spec: "", label: "Default: the flow's own model", ...readyChoice }, reviewer: { spec: "", label: "Default: Codex", ...readyChoice } },
+  choices: [
+    { spec: "sonnet", label: "Claude Sonnet", agent: "claude", ...readyChoice },
+    { spec: "codex", label: "Codex (ChatGPT)", agent: "codex", ready: false, state: "signed-out", detail: "Codex is not signed in" },
+  ],
+};
 const watchers = [
   { id: "w1", repoId: "r1", source: "issues", flow: "issue-gitflow", label: "claude-factory", every: "5m", max_per_tick: 1, enabled: true, vars: {}, github_repo: "acme/app" },
   { id: "monitor", source: "monitor", every: "1h", enabled: true },
@@ -213,7 +223,7 @@ describe("pages", () => {
     noViolations(main());
   });
   it("Models", async () => {
-    routes = { "GET /api/config": config, "GET /api/providers": providers };
+    routes = { "GET /api/config": config, "GET /api/providers": providers, "GET /api/agent-roles": agentRoles };
     await m.models.renderModels(main());
     noViolations(main());
     tablesOk(main());
@@ -864,7 +874,7 @@ describe("Audit", () => {
 
 describe("Models", () => {
   const show = async () => {
-    routes = { "GET /api/config": config, "GET /api/providers": providers };
+    routes = { "GET /api/config": config, "GET /api/providers": providers, "GET /api/agent-roles": agentRoles };
     await m.models.renderModels(main());
   };
   it("names the routing controls", async () => {

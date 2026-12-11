@@ -120,6 +120,22 @@ async function watcherPreview(url, body) {
   return p;
 }
 
+/** How long a read or save of the coder and the reviewer may take: the setup check and the provider probes come first. */
+export const ROLES_TIMEOUT_MS = 60000;
+/** The words when a save of the coder and the reviewer is late: it may have been written, so the page is loaded again first. */
+export const ROLES_LATE_TEXT = "The save did not finish in time. It may have been saved: reload the page, then save again.";
+
+/** A save of the roles with a time limit and the config version of the answer `from`, so a stale save is refused (409). */
+async function rolesSave(url, change, from) {
+  const v = from ? configVersions.get(from) : undefined;
+  try {
+    return await req("PUT", url, change, false, false, v ? { "x-config-version": v } : undefined, AbortSignal.timeout(ROLES_TIMEOUT_MS));
+  } catch (e) {
+    if (e?.name === "TimeoutError") throw new Error(ROLES_LATE_TEXT);
+    throw e;
+  }
+}
+
 /** The audit filters as a query: only the ones that are set, in the order user, action, client, from, to. "" for none. */
 const auditQuery = (f = {}) => {
   const q = ["user", "action", "client", "from", "to"].filter((k) => f[k]).map((k) => `${k}=${enc(f[k])}`).join("&");
@@ -346,6 +362,11 @@ export const api = {
     const v = from ? configVersions.get(from) : undefined;
     return req("PUT", "/api/onboarding/agents", { answers, replace }, false, false, v ? { "x-config-version": v } : undefined);
   },
+  // The coder and the reviewer (#1389). The server runs the setup check first (several programs in a row), so the time limit is generous.
+  agentRoles: () => req("GET", "/api/agent-roles", undefined, false, false, undefined, AbortSignal.timeout(ROLES_TIMEOUT_MS)),
+  saveAgentRoles: (change, from) => rolesSave("/api/agent-roles", change, from),
+  repoAgentRoles: (id) => req("GET", `/api/admin/repos/${enc(id)}/agent-roles`, undefined, false, false, undefined, AbortSignal.timeout(ROLES_TIMEOUT_MS)),
+  saveRepoAgentRoles: (id, change, from) => rolesSave(`/api/admin/repos/${enc(id)}/agent-roles`, change, from),
   // Where this account is in the Get started guide: { step, answers }.
   starters: () => req("GET", "/api/starters"),
   startProject: (id, body) => req("POST", `/api/starters/${enc(id)}/project`, body, false, false, undefined, AbortSignal.timeout(START_TIMEOUT_MS)),

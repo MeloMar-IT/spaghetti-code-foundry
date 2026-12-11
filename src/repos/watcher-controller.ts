@@ -68,7 +68,7 @@ export interface SafePreview {
 }
 
 export type ControllerOutcome =
-  | { status: "applied"; tier: 1 | 2; proposal: SafeProposal; lines: string[]; warning?: string }
+  | { status: "applied"; tier: 1 | 2; proposal: SafeProposal; lines: string[]; backupId?: string; warning?: string }
   | { status: "needs-approval"; tier: 2; proposal: SafeProposal; preview: SafePreview }
   | { status: "refused"; tier: SettingTier; proposal: SafeProposal; why: string; problems?: WatcherProblem[] }
   | { status: "failed"; tier: SettingTier; proposal: SafeProposal; why: string };
@@ -189,7 +189,7 @@ export async function applyControllerChange(p: ControllerProposal, deps: Control
     } catch {
       warnings.push("the change is saved, but the follow-up after the save failed");
     }
-    return { status: "applied", tier: tier === 1 ? 1 : 2, proposal, lines, ...(warnings.length ? { warning: warnings.join("; ") } : {}) };
+    return { status: "applied", tier: tier === 1 ? 1 : 2, proposal, lines, ...(saved.backupId ? { backupId: saved.backupId } : {}), ...(warnings.length ? { warning: warnings.join("; ") } : {}) };
   } catch (e) {
     if (e instanceof RepoWatcherError) return refuse(scrub(e.message), e.problems?.map((x) => ({ path: x.path, message: scrub(x.message) })));
     return { status: "failed", tier, proposal, why: scrub(e instanceof Error ? e.message : "the change failed") || "the change failed" };
