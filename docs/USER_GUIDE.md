@@ -4489,7 +4489,9 @@ The monitor stops making stories by itself when many things go wrong at once. It
 - **When it opens.** More than `new_findings` (default 5) different findings first appear within
   `within_minutes` (60), or the newest `failed_fixes` (3) finished runs of bug stories all failed.
   A succeeded run between failed ones resets the count; cancelled, stopped and interrupted runs
-  neither count nor reset. Findings first seen in the quiet time after a restart do not count.
+  neither count nor reset. Nor does a run that was no real try at a fix: it failed before the work started (workspace or branch
+  setup), its tests were already failing before the change, or it hit a network failure or a usage limit.
+  Findings first seen in the quiet time after a restart do not count.
 - **What stops.** No story, as with the off switch. Findings are still recorded. The log has a
   `breaker-open` line and one `story-skipped` line (reason `breaker`) for each story that is owed.
   The reason and the time are kept in `monitor-guard.json`, so a restart does not close it.
@@ -4717,7 +4719,7 @@ watchers:
 | `auto_defaults` | `true`: the watcher answers the Foundry's questions itself with the recommendations (it posts `/defaults` on the issue), so nothing waits for a person. Its question comments then say "Nothing needed from you", and the questions are not in **Your turn**: an issue that waits for other issues is answered when it can start, and you may answer first. At most twice per issue; if the planner still asks after that, a person answers. Default `false` |
 | `pause_while_pr_open` | Start nothing while a PR from a branch with this prefix is open (for the older two-label pipeline) |
 | `comment_on_failure` | On by default: post the failure reason and output on the issue |
-| `restart_on_environment_failure` | On by default: when a run fails because of the network or the machine, not the code (a cut `git fetch`, a TLS time-out, a lost connection), the watcher restarts the same run by itself after 5, 15 and 45 minutes, at most 3 times. Before each restart it checks that GitHub can be reached; if not, the try is not used up. The run page shows how many restarts were used. After the third failed restart the story keeps its failed label and gets a comment that says it tried 3 times and why it stopped. A failure of the code is never restarted. Off: nothing restarts by itself |
+| `restart_on_environment_failure` | On by default: when a run fails because of the network or the machine, not the code (a cut `git fetch`, a TLS time-out, a lost connection), the watcher restarts the same run by itself after 5, 15 and 45 minutes, at most 3 times. Before each restart it checks that GitHub can be reached; if not, the try is not used up. The run page shows how many restarts were used. After the third failed restart the story keeps its failed label and gets a comment that says it tried 3 times and why it stopped. A failure of the code is never restarted. A run that failed before the work started (workspace or branch setup) is also tried again, as a new run when its workspace was never made; a usage limit is tried again at most 3 times, after longer waits for a stopped run (30 minutes, 2 and 6 hours). When the tests are still red before the change after 3 more tries, the story keeps its failed label for a person. Off: nothing restarts by itself |
 | `status_comment` | On by default: keep one status comment on every issue the watcher follows (see "The status comment") |
 | `owner` | Only for watchers in `config.yaml`: the e-mail of the account that owns the watcher's runs and may read and approve them. Empty: the first admin. It must be an account. A watcher of a repository uses the repository's owner |
 | `release_build` | Schedule watchers only. `true`: after each new commit on main that has a release-build recipe, build the release files once (see [Sources](#sources)). Default `false` |

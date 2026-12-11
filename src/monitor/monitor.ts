@@ -5,6 +5,7 @@ import type { DiskInput } from "../disk.js";
 import type { MonitorConfig, WatcherConfig } from "../config.js";
 import { pidAlive, runFile, type RunBrief, type RunSummary } from "../engine/state.js";
 import { errorLine, GITHUB_LIMIT_RE } from "../errors.js";
+import { notAFixOf } from "../failure.js";
 import { buildHistory, type DurationHistory } from "../estimate.js";
 import { factoryHome } from "../flow/load.js";
 import type { RateReading } from "../github.js";
@@ -235,6 +236,8 @@ export class Monitor {
   private manual = false;
   /** Run folder of a story's run → "none" (read, no commit line) or the number of failed reads so far. */
   private fixRuns = new Map<string, "none" | number>();
+  /** Failed story runs already read: whether they were no real try at a fix, by the time they were last written. */
+  private notFixRuns = new Map<string, { updatedAt: string; notFix: boolean }>();
   /** Area lock key → when the monitor first saw it without a running owner. */
   private orphans = new Map<string, string>();
   /** Repositories whose locks the server freed since the last saved check, with the number of the latest notice for each. */
@@ -351,6 +354,7 @@ export class Monitor {
     // Runs that build a bug story of the monitor are never looked at: a story about its own repair would run in circles.
     const stories = storyKeys(stored.findings);
     const storyRuns = briefs.filter((b) => isStoryRun(b, stories));
+    const notFix = await this.notFixes(storyRuns);
     const allRuns = await this.collect(briefs, start, config);
     const queue = this.d.scheduler.queue();
     const allActive: ActiveRun[] = queue.active.flatMap((a) => {
@@ -421,7 +425,7 @@ export class Monitor {
     let loaded: Loaded | undefined;
     if (guard) {
       if (inQuietTime(start, guard.startedAt, config.cooldown_minutes)) for (const f of merged.fresh) f.quietStart = true;
-      ({ findings, failed } = failedFixes(findings, storyRuns));
+      ({ findings, failed } = failedFixes(findings, storyRuns, notFix));
       if (config.report_to) {
         const target = config.report_to;
         const contains = this.d.self && this.d.self.repo.toLowerCase() === target.toLowerCase() ? this.d.self.contains : undefined;
@@ -466,10 +470,10 @@ export class Monitor {
         // Muted findings, and the runs of their stories, do not count.
         const decide = (l: Loaded) => {
           const mutes = activeMutes(l, start);
-          if (!mutes.length) return decideBreaker({ findings, storyRuns, config: config.breaker, now: start, from });
+          if (!mutes.length) return decideBreaker({ findings, storyRuns, config: config.breaker, now: start, from, notFix });
           const muted = findings.filter((f) => muteFor(mutes, f));
           const keys = storyKeys(muted);
-          return decideBreaker({ findings: findings.filter((f) => !muted.includes(f)), storyRuns: storyRuns.filter((b) => !isStoryRun(b, keys)), config: config.breaker, now: start, from });
+          return decideBreaker({ findings: findings.filter((f) => !muted.includes(f)), storyRuns: storyRuns.filter((b) => !isStoryRun(b, keys)), config: config.breaker, now: start, from, notFix });
         };
         const why = decide(loaded);
         if (why) {
@@ -596,6 +600,37 @@ export class Monitor {
     const next = this.wishes.then(run, run);
     this.wishes = next.catch(() => undefined);
     return next.catch((): MonitorStoryResult => ({ ok: false, code: "failed" }));
+  }
+
+  /**
+   * The folder names of failed story runs that were no real try at a fix (see `notAFixOf`). One run file is read per failed
+   * run and only again when the run changed; a file that cannot be read counts as a real failure. Yields while it reads.
+   */
+  private async notFixes(storyRuns: RunBrief[]): Promise<Set<string>> {
+    const out = new Set<string>();
+    const seen = new Set<string>();
+    let loads = 0;
+    for (const b of storyRuns) {
+      if (b.status !== "failed" || b.interrupted) continue;
+      seen.add(b.dirName);
+      let hit = this.notFixRuns.get(b.dirName);
+      if (!hit || hit.updatedAt !== b.updatedAt) {
+        if (loads > 0 && loads % YIELD_EVERY === 0) await new Promise<void>((r) => setImmediate(r));
+        loads++;
+        let notFix = false;
+        try {
+          const run = this.d.scheduler.get(b.dirName);
+          notFix = !!run && notAFixOf(run) !== undefined;
+        } catch {
+          notFix = false;
+        }
+        hit = { updatedAt: b.updatedAt, notFix };
+        this.notFixRuns.set(b.dirName, hit);
+      }
+      if (hit.notFix) out.add(b.dirName);
+    }
+    for (const k of [...this.notFixRuns.keys()]) if (!seen.has(k)) this.notFixRuns.delete(k);
+    return out;
   }
 
   /**

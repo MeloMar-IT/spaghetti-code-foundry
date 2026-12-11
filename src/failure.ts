@@ -297,6 +297,30 @@ export function isEnvironmentFailure(run: Pick<RunSummary, "status" | "reason" |
   return f.what === NETWORK_WHAT || (run.failureNote?.kind === "environment" && f.what === run.failureNote.why);
 }
 
+/** The kinds of failed run that were no real try at a fix: they neither count for the circuit breaker nor reset it. */
+export type NotAFix = "setup" | "baseline" | "network" | "limit";
+
+/** The steps that only make ready: workspace and branch setup and the tests before any change. `plan` and later steps are work. */
+export const SETUP_STEPS: readonly string[] = ["pull_ticket", "feature_branch", "daily_branch", "hotfix_branch", "fetch_main", "baseline_tests", "baseline_main"];
+
+/**
+ * Did this run fail without a real try at a fix? Fixed rules only: a model's note never decides, so untrusted output
+ * can not make a real failure go uncounted. `undefined` for a real failure and for any run that did not fail. Pure.
+ */
+export function notAFixOf(run: Pick<RunSummary, "status" | "reason" | "history">): NotAFix | undefined {
+  if (run.status !== "failed") return undefined;
+  const history = Array.isArray(run.history) ? run.history : [];
+  if (isBaselineStop(history)) return "baseline";
+  const rec = history[failedIndex(history)];
+  if (rec?.unreachable) return "network";
+  if (rec?.limited) return "limit";
+  const f = classifyFailure({ status: run.status, reason: run.reason, history, failureNote: undefined });
+  if (f.cause === "factory" && f.what === NETWORK_WHAT) return "network";
+  const work = history.filter((r) => r.id !== OWNER_FIX_STEP);
+  if (work.every((r) => typeof r.id === "string" && SETUP_STEPS.includes(r.id.split("/").at(-1) ?? ""))) return "setup";
+  return undefined;
+}
+
 function rulesFailure(run: Pick<RunSummary, "status" | "reason" | "history">): Failure {
   const reason = (run.reason ?? "").trim();
   const history = Array.isArray(run.history) ? run.history : undefined;
