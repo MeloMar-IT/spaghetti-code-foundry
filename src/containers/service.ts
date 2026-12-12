@@ -11,14 +11,14 @@ import { runAwaitsResume } from "../engine/running.js";
 import { pidAlive, runDirOf } from "../engine/state.js";
 import { factoryHome } from "../home.js";
 import { inContainer } from "../platform/setup.js";
-import { ContainerRefusal, imageInspectArgs, checkCacheMounts, checkRunMounts, containerName, credentialsArgs, detailArgs, egressName, listArgs, logsArgs, startArgs, statusArgs, stepCancelArgs, stepExecArgs, stopArgs } from "./args.js";
+import { ContainerRefusal, containerImageArgs, imageInspectArgs, checkCacheMounts, checkRunMounts, containerName, credentialsArgs, detailArgs, egressName, listArgs, logsArgs, startArgs, statusArgs, stepCancelArgs, stepExecArgs, stopArgs } from "./args.js";
 import type { KeptDockerExec } from "./kept-exec.js";
 import { acquireLock, clearStaleSocket, prepareFolder, removeOwnSocket, shelterForeignSocket, socketInode } from "./lock.js";
 import { type DockerCall, type RunState as NetworkRunState, notFound, prepareRunNetwork, removeRunNetwork, sweepRunNetworks, undoPrepared } from "./network.js";
 import type { RegistryLookup } from "./npm-registry.js";
-import { containerImageRefusal, imageMissingText, releaseVersion, runImageOf, versionMismatchText } from "./run-image.js";
+import { containerImageRefusal, imageMissingText, releaseVersion, runImageOf, storedRunImage, versionMismatchText } from "./run-image.js";
 import { PackageCache } from "./package-cache.js";
-import { type ContainerResponse, type RunCredential, type StepState, ContainerRequestSchema, STEP_LOST_ERROR, MAX_REQUEST_BYTES, containersSocket, stepStatesDir } from "./requests.js";
+import { type ContainerResponse, type RunCredential, type RunImage, IMAGE_ID_RE, type StepState, ContainerRequestSchema, STEP_LOST_ERROR, MAX_REQUEST_BYTES, containersSocket, stepStatesDir } from "./requests.js";
 
 /**
  * The container service (#1450): the only part of the Foundry that talks to Docker. It listens on a Unix socket (mode 0600
@@ -321,14 +321,8 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string, credent
     forgetSteps(o, st, runId);
   }
   const cfg = o.config();
-  const chosen = runImageOf(cfg, own);
-  if (!chosen) return refuse(containerImageRefusal({ ...cfg, runs: "on" }, { version: undefined }) ?? "the run image is not known");
-  if (chosen.local) {
-    // the local run image must exist before a network or a container is made; an override is left to Docker's own pull
-    const seen = await run(st, o, imageInspectArgs(chosen.image), OP_TIMEOUT_MS);
-    if (!seen.timedOut && seen.code !== 0 && seen.stderr.includes("No such image")) return refuse(imageMissingText(chosen.image));
-    if (seen.code !== 0 || seen.timedOut) return dockerError(seen);
-  }
+  const chosen = await imageForStart(o, st, runId, runDir, cfg, own);
+  if (chosen.kind === "refuse") return chosen.response;
   await cacheOf(o, st).prepare(runId); // the run's own cache, filled from the shared one; it never waits for a merge
   mounts.push(...checkCacheMounts({ dataDir: o.dataDir, runId }));
   const deadline = now() + cfg.max_minutes * (o.minuteMs ?? 60_000);
@@ -377,13 +371,66 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string, credent
     id = made.kind === "found" ? made.id : "";
   }
   if (!id) return refuse("docker did not tell the id of the container");
+  // #1462: the id of the image Docker used. Without it the run could not be pinned, so the start fails and what it made is removed
+  let usedId: string | undefined;
+  if (serverVersion !== undefined) {
+    usedId = await usedImageId(o, st, name);
+    if (usedId === undefined) {
+      o.log(`could not read the image of the container of run ${runId}; the start is undone`);
+      const left = await inspect(o, st, name);
+      if (left.kind !== "absent") await run(st, o, stopArgs(name), OP_TIMEOUT_MS);
+      await undoPrepared(call, o.installId, runId, prepared.networkCreated, o.log);
+      return refuse("the image of the run container could not be read");
+    }
+  }
   arm(o, st, runId, name, id, deadline);
   const failed = await giveCredentials(o, st, runId, name, credentials, prepared.networkCreated);
   if (failed) return failed;
   // the ids only (a fixed, checked pattern), never a value
   o.log(`started the container of run ${runId}${docker === true ? " with its own Docker" : ""}${credentials?.length ? ` with the credentials ${credentials.map((c) => c.id).join(", ")}` : ""}`);
   o.onEvent?.({ kind: "started", runId });
-  return { ok: true, state: "running" };
+  // the image fields only for an engine that sent its version: older engines parse the answer strictly
+  if (usedId === undefined) return { ok: true, state: "running" };
+  return { ok: true, state: "running", image: { ref: chosen.ref, id: usedId }, ...(chosen.gone ? { imageGone: chosen.gone } : {}) };
+}
+
+type ImageChoice = { kind: "use"; image: string; ref: string; gone?: RunImage } | { kind: "refuse"; response: ContainerResponse };
+
+/**
+ * The image of a new run container (#1462). A run that has a stored image uses it by its id while Docker still has it; when Docker
+ * says it is gone the current image is used and `gone` names the old one. The stored value is read from the run's own record
+ * (never from a request) and checked before it reaches a Docker argument. A record that cannot be read, or another Docker failure,
+ * refuses the start: the image is never changed by a guess.
+ */
+async function imageForStart(o: ServiceOptions, st: ServiceState, runId: string, runDir: string, cfg: ContainersConfig, own: string | undefined): Promise<ImageChoice> {
+  const stored = storedRunImage(runDir);
+  if (stored === "unreadable") return { kind: "refuse", response: refuse("the record of the run could not be read, so its image is not known; try again") };
+  let gone: RunImage | undefined;
+  if (stored === "invalid") o.log(`run ${runId}: the image stored with the run is not valid; the current image is used`);
+  else if (stored) {
+    const seen = await run(st, o, imageInspectArgs(stored.id), OP_TIMEOUT_MS);
+    if (!seen.timedOut && seen.code === 0) return { kind: "use", image: stored.id, ref: stored.ref };
+    if (seen.timedOut || !seen.stderr.includes("No such image")) return { kind: "refuse", response: dockerError(seen) };
+    o.log(`run ${runId}: its image ${stored.ref} is gone; the current image is used`);
+    gone = stored;
+  }
+  const chosen = runImageOf(cfg, own);
+  if (!chosen) return { kind: "refuse", response: refuse(containerImageRefusal({ ...cfg, runs: "on" }, { version: undefined }) ?? "the run image is not known") };
+  if (chosen.local) {
+    // the local run image must exist before a network or a container is made; an override is left to Docker's own pull
+    const seen = await run(st, o, imageInspectArgs(chosen.image), OP_TIMEOUT_MS);
+    if (!seen.timedOut && seen.code !== 0 && seen.stderr.includes("No such image")) return { kind: "refuse", response: refuse(imageMissingText(chosen.image)) };
+    if (seen.code !== 0 || seen.timedOut) return { kind: "refuse", response: dockerError(seen) };
+  }
+  return { kind: "use", image: chosen.image, ref: chosen.image, ...(gone ? { gone } : {}) };
+}
+
+/** The id of the image a container uses, only when Docker answers with a well-formed one. */
+async function usedImageId(o: ServiceOptions, st: ServiceState, name: string): Promise<string | undefined> {
+  const r = await run(st, o, containerImageArgs(name), OP_TIMEOUT_MS);
+  if (r.timedOut || r.code !== 0) return undefined;
+  const id = r.stdout.trim();
+  return IMAGE_ID_RE.test(id) ? id : undefined;
 }
 
 async function status(o: ServiceOptions, st: ServiceState, runId: string): Promise<ContainerResponse> {

@@ -13,8 +13,8 @@ import { EGRESS_ALIAS, EGRESS_PORT, HOME_IN_CONTAINER, MOUNTS } from "./args.js"
 import { containerRequest } from "./client.js";
 import { hideValueSource } from "../credentials/redact.js";
 import { KeptStepUnknownError, keptStepGone, type StepKeeper } from "./kept-steps.js";
-import { IMAGE_MISSING_ERROR, VERSION_MISMATCH_ERROR, releaseVersion } from "./run-image.js";
-import { STEP_LOST_ERROR, type ContainerRequest, type ContainerResponse, type RunCredential, type StepState } from "./requests.js";
+import { IMAGE_MISSING_ERROR, VERSION_MISMATCH_ERROR, releaseVersion, shortImageId } from "./run-image.js";
+import { STEP_LOST_ERROR, type ContainerRequest, type ContainerResponse, type RunImage, type RunCredential, type StepState } from "./requests.js";
 
 /** The credential values of the runs of this process, per run id: hidden in every log and output while the run lasts (#1452). */
 const heldCredentials = new Map<string, readonly string[]>();
@@ -128,12 +128,14 @@ const message = (e: unknown): string => (e instanceof Error ? e.message : String
 
 export interface StartDeps {
   client: ContainerClient;
-  summary: Pick<RunSummary, "runId" | "runDir" | "containerStarts" | "containerStep">;
+  summary: Pick<RunSummary, "runId" | "runDir" | "containerStarts" | "containerStep" | "containerImage">;
   signal?: AbortSignal;
   log: (line: string) => void;
   /** The wait for the step runner (default 20 s) and the pause between looks; only tests shorten them. */
   readyMs?: number;
   pollMs?: number;
+  /** Saves the run record (#1462): called as soon as the service has named the image of a new container. */
+  save?: () => void;
   /** Tests that run the step runner on this machine keep the program paths as given. */
   commands?: "name" | "keep";
   /** Folders of the tools and the hooks as the steps know them (default: the engine's own). */
@@ -261,10 +263,14 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
     const { gone } = await removeContainer(client, summary.runId);
     if (gone) removeBox(runDir);
   };
+  let image: RunImage | undefined;
+  let imageGone: RunImage | undefined;
   try {
     const serverVersion = releaseVersion();
     const r = await client.request({ op: "start", runId: summary.runId, ...(serverVersion ? { serverVersion } : {}), ...(d.credentials?.length ? { credentials: d.credentials } : {}), ...(d.docker ? { docker: true as const } : {}), ...(d.hosts ? { hosts: d.hosts } : {}) }, { signal: d.signal });
     if (!r.ok) throw new Error(r.error);
+    image = r.image;
+    imageGone = r.imageGone;
   } catch (e) {
     await undo();
     if (d.signal?.aborted) throw new Error("cancelled while the run container started");
@@ -272,6 +278,16 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
     if (message(e).startsWith(IMAGE_MISSING_ERROR) || message(e).startsWith(VERSION_MISMATCH_ERROR)) throw new Error(message(e));
     throw fail(`the run container could not be started: ${message(e)}`);
   }
+  // #1462: the image is saved before the wait for the step runner, so a stop or a crash during that wait keeps the pin of the run
+  if (image) {
+    summary.containerImage = image;
+    try {
+      d.save?.();
+    } catch (e) {
+      await undo(); // a container that is not saved must not stay: a later start could not keep its image
+      throw e;
+    }
+  } else if (imageGone) delete summary.containerImage;
   // the step runner writes `ready` first thing; an old service would start a container without it
   // counted from the answer of the start: an image pull may take minutes, and the runner gets its full wait after it
   const readyBy = Date.now() + (d.readyMs ?? READY_WAIT_MS);
@@ -299,7 +315,8 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
   if (reuse && keptStep) d.log(`· run container kept from before the restart: step "${keptStep.stepId}" went on in it`);
   else {
     summary.containerStarts = [...(summary.containerStarts ?? []), { at: new Date(began).toISOString(), ms }].slice(-MAX_STARTS);
-    d.log(`· run container started in ${ms} ms`);
+    if (imageGone) d.log(`! the image this run started with is gone: ${imageGone.ref} (${shortImageId(imageGone.id)}); the run uses the current image${image ? ` ${image.ref}` : ""}`);
+    d.log(`· run container started in ${ms} ms${image ? ` with the image ${image.ref} (${shortImageId(image.id)})` : ""}`);
   }
   const hooks = d.hooksDir ?? engineHooksDir();
   const tools = d.toolsDir ?? TOOLS_FOLDER;

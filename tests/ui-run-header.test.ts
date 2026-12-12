@@ -88,6 +88,10 @@ describe("pure helpers", () => {
     expect(rh.containerStartText([{ at: "t", ms: 840 }, { at: "t", ms: 0 }])).toBe("run container started 2 times, last in 0 ms");
     expect(rh.containerStartText([{ ms: 5 }, { ms: "x" }, { ms: -1 }, { ms: 1.5 }, null])).toBe("run container started in 5 ms");
     for (const bad of [undefined, null, [], "x", {}, [{ ms: "7" }], [null]]) expect(rh.containerStartText(bad)).toBe("");
+    // #1462: the image of the run
+    const start = [{ at: "t", ms: 840 }];
+    expect(rh.containerStartText(start, { ref: "scf-run:1.2.3", id: `sha256:${"a".repeat(64)}` })).toBe("run container started in 840 ms, image scf-run:1.2.3 (sha256:aaaaaaaaaaaa)");
+    for (const bad of [{}, { ref: 1 }, { ref: "x", id: "sha256:12" }, null, "x"]) expect(rh.containerStartText(start, bad)).toBe("run container started in 840 ms");
   });
 
   it("headerFacts: the container start time is for an administrator only", () => {
