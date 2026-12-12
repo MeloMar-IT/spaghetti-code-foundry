@@ -12,6 +12,7 @@ const root = realpathSync(mkdtempSync(join(tmpdir(), "containers-args-")));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
 const INSTALL = "0123456789abcdef0123456789abcdef";
+const NET = `scf-${INSTALL.slice(0, 12)}-r1`;
 let n = 0;
 /** A data folder with `runs/<id>/run.json` and, unless told otherwise, a workspace. */
 function makeData(runId = "r1", workspace = true) {
@@ -36,7 +37,7 @@ const mountsOf = (d: ReturnType<typeof makeData>) => [...checkRun(d), ...checkCa
 const check = (d:ReturnType<typeof makeData>, runDir = d.runDir, runId = d.runId) => checkWorkspaceMount({ runDir, dataDir: d.data, runsDir: d.runsDir, runId });
 const limits = { memoryMb: 2048, cpus: 2, maxMinutes: 120 };
 const build = (mounts: CheckedMount[], over: Record<string, unknown> = {}) =>
-  startArgs({ installId: INSTALL, runId: "r1", image: "node:22-slim", uid: 501, gid: 20, limits, deadline: 1_800_000_000_000, mounts, ...over });
+  startArgs({ installId: INSTALL, runId: "r1", network: NET, image: "node:22-slim", uid: 501, gid: 20, limits, deadline: 1_800_000_000_000, mounts, ...over });
 const pairs = (a: string[], flag: string) => a.flatMap((x, i) => (x === flag ? [a[i + 1]] : []));
 
 describe("startArgs", () => {
@@ -55,6 +56,7 @@ describe("startArgs", () => {
       "--tmpfs", "/scf/secrets:rw,nosuid,nodev,noexec,size=1m,mode=0700,uid=501,gid=20",
       "-e", "HOME=/home/scf",
       "--memory", "2048m", "--memory-swap", "2048m", "--cpus", "2", "--pids-limit", String(PIDS_LIMIT),
+      "--network", NET,
       "--workdir", "/work",
       "--mount", `type=bind,source=${ws},target=/work`,
       "--mount", `type=bind,source=${real}/container/requests,target=/scf/requests,readonly`,
@@ -91,13 +93,14 @@ describe("startArgs", () => {
     expect(args.indexOf("--entrypoint")).toBeLessThan(args.indexOf("node:22-slim"));
     expect(RUNNER_IN_CONTAINER).toBe("/scf/tools/containers/step-runner.mjs");
     for (const f of FORBIDDEN) expect(args.some((a) => a.startsWith(f))).toBe(false);
-    for (const f of ["--network", "--pid", "--ipc", "-v", "--volume"]) expect(args).not.toContain(f);
+    for (const f of ["--pid", "--ipc", "-v", "--volume", "--network-alias", "--add-host", "-p", "--publish", "--dns", "--ip"]) expect(args).not.toContain(f);
+    expect(pairs(args, "--network")).toEqual([NET]);
     expect(Object.keys(MOUNTS)).toEqual(["workspace", "requests", "results", "tools", "hooks", "sharedCache", "runCache"]);
   });
 
   it("puts a run id like --privileged into a name and a label, never alone", () => {
     const e = makeData("--privileged");
-    const a = build(mountsOf(e), { runId: "--privileged" });
+    const a = build(mountsOf(e), { runId: "--privileged", network: containerName(INSTALL, "--privileged") });
     expect(a).not.toContain("--privileged");
     expect(a).toContain("scf-0123456789ab---privileged");
     expect(containerName(INSTALL, "--privileged")).toBe("scf-0123456789ab---privileged");

@@ -155,6 +155,40 @@ describe("the run's credentials in a step request (#1452)", () => {
   });
 });
 
+describe("the proxy of a run container in a step request (#1468)", () => {
+  const proxy = { host: "scf-egress", port: 3128 };
+  /** The environment of a step request, for a step with this environment in the workspace. */
+  const envOf = (c: StepContainer, workspace: string, env: Record<string, string> = {}) => stepRequest(c, "a".repeat(32), input({ cwd: workspace, env })).env as Record<string, string>;
+
+  it("gives the step the proxy variables, an empty NO_PROXY and no non-essential agent traffic", () => {
+    const { c, workspace } = makeRun({ proxy });
+    const env = envOf(c, workspace);
+    for (const k of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "npm_config_proxy", "npm_config_https_proxy"]) expect(env[k]).toBe("http://scf-egress:3128");
+    expect(env.NO_PROXY).toBe("");
+    expect(env.no_proxy).toBe("");
+    expect(env.JAVA_TOOL_OPTIONS).toContain("-Dhttps.proxyHost=scf-egress");
+    expect(env.JAVA_TOOL_OPTIONS).toContain("-Dhttps.proxyPort=3128");
+    expect(env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe("1");
+  });
+
+  it("replaces a proxy variable the step brought, and a NO_PROXY list", () => {
+    const { c, workspace } = makeRun({ proxy });
+    const env = envOf(c, workspace, { HTTPS_PROXY: "http://127.0.0.1:9", http_proxy: "http://127.0.0.1:9", NO_PROXY: "*", no_proxy: "github.com" });
+    expect(env.HTTPS_PROXY).toBe("http://scf-egress:3128");
+    expect(env.http_proxy).toBe("http://scf-egress:3128");
+    expect(env.NO_PROXY).toBe("");
+    expect(env.no_proxy).toBe("");
+  });
+
+  it("sets nothing of this without a proxy", () => {
+    const { c, workspace } = makeRun();
+    const env = envOf(c, workspace, { HTTPS_PROXY: "http://example.invalid:1" });
+    expect(env.HTTPS_PROXY).toBe("http://example.invalid:1");
+    expect(env).not.toHaveProperty("NO_PROXY");
+    expect(env).not.toHaveProperty("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
+  });
+});
+
 describe("writeStepRequest", () => {
   it("writes the request with mode 0600, leaves no temp file, and gives a new random id each time", () => {
     const { workspace, c } = makeRun();
@@ -289,6 +323,15 @@ describe("startRunContainer", () => {
     expect(svc.requests.find((r) => r.op === "start")).toEqual({ op: "start", runId: "r1", credentials });
     expect(JSON.stringify(c)).not.toContain("fake-credential-value-aaaa");
     expect(c.credentialRefs?.get("fake-credential-value-aaaa")).toBe("claude");
+  });
+
+  it("sends the hosts of the run's proxy with the start, and gives the container the proxy it reaches (#1468)", async () => {
+    const { runDir } = makeRun();
+    const svc = fakeService();
+    const hosts = ["github.com", "api.anthropic.com:443"];
+    const c = await start(runDir, svc, { hosts }).done;
+    expect(svc.requests.find((r) => r.op === "start")).toEqual({ op: "start", runId: "r1", hosts });
+    expect(c.proxy).toEqual({ host: "scf-egress", port: 3128 });
   });
 
   it("sends a plain start when the run has no credentials", async () => {

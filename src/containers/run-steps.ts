@@ -8,7 +8,8 @@ import { heldWorkspace } from "../engine/isolation.js";
 import { packageCacheEnv } from "../engine/os-sandbox.js";
 import type { RunSummary } from "../engine/state.js";
 import { KNOWN_KEY_VARS } from "../agents/targets.js";
-import { HOME_IN_CONTAINER, MOUNTS } from "./args.js";
+import { proxyEnv } from "../engine/egress.js";
+import { EGRESS_ALIAS, EGRESS_PORT, HOME_IN_CONTAINER, MOUNTS } from "./args.js";
 import { containerRequest } from "./client.js";
 import { hideValueSource } from "../credentials/redact.js";
 import type { ContainerRequest, ContainerResponse, RunCredential } from "./requests.js";
@@ -78,6 +79,8 @@ export interface StepContainer {
   readonly keyVars?: readonly string[];
   /** "name": a program given by a path outside the mapped folders is started by its file name (it is the one of the image). "keep": as given (tests). */
   readonly commands: "name" | "keep";
+  /** The run's egress proxy as the container reaches it (#1468): every step gets the proxy variables for it. */
+  readonly proxy?: { readonly host: string; readonly port: number };
 }
 
 /** Why this run cannot run in a container (the run fails before its first step), or undefined. */
@@ -132,6 +135,8 @@ export interface StartDeps {
   credentials?: RunCredential[];
   /** The provider key variables of the config (see StepContainer.keyVars). */
   keyVars?: readonly string[];
+  /** The hosts the run's proxy lets through (#1468); sent with the start. Without it the proxy allows nothing. */
+  hosts?: string[];
 }
 
 const box = (runDir: string): string => join(runDir, "container");
@@ -226,7 +231,7 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
     if (gone) removeBox(runDir);
   };
   try {
-    const r = await client.request({ op: "start", runId: summary.runId, ...(d.credentials?.length ? { credentials: d.credentials } : {}) }, { signal: d.signal });
+    const r = await client.request({ op: "start", runId: summary.runId, ...(d.credentials?.length ? { credentials: d.credentials } : {}), ...(d.hosts ? { hosts: d.hosts } : {}) }, { signal: d.signal });
     if (!r.ok) throw new Error(r.error);
   } catch (e) {
     await undo();
@@ -285,6 +290,7 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
     credentialRefs: new Map((d.credentials ?? []).map((c) => [c.value, c.id])),
     keyVars: d.keyVars ?? KNOWN_KEY_VARS,
     commands: d.commands ?? "name",
+    proxy: { host: EGRESS_ALIAS, port: EGRESS_PORT },
   };
 }
 
@@ -370,6 +376,8 @@ export function stepRequest(c: StepContainer, id: string, o: StepRequestInput): 
     else env[k] = mapText(c, v);
   }
   Object.assign(env, packageCacheEnv(MOUNTS.runCache.target, env.MAVEN_OPTS, posix.join));
+  // the container has no route out but its proxy: these replace any proxy variable the step brought (#1468)
+  if (c.proxy) Object.assign(env, proxyEnv(c.proxy.port, env, [], c.proxy.host), { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" });
   env.HOME = HOME_IN_CONTAINER;
   env.PATH = CONTAINER_PATH;
   env.TMPDIR = "/tmp";

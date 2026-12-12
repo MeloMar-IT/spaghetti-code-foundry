@@ -417,8 +417,8 @@ calls it yet, so runs behave as before. Epic #1238 splits the rest into later pa
     `--memory-reservation`, `--cpu-shares` and the CPU pinning options are never passed.
   - never has `--privileged`, `--network host` (or `--net`), `--pid host`, `--ipc host`, `--cap-add`, `--device`,
     a volume flag or `--userns`. A final check of the finished argument list refuses any of them.
-  The network is Docker's default; the service does not set it. The image is `containers.image`, checked against the
-  Docker image name rule.
+  The network is the run's own internal network (#1468, see "Run container network"); the image is `containers.image`,
+  checked against the Docker image name rule.
 - **Config.** `containers.image` (`node:22-slim`), `containers.memory_mb` (2048, 256 to 65536), `containers.cpus`
   (2, 0.5 to 64) and `containers.max_minutes` (120, 5 to 1440). Each is shown in Settings (the Run containers card).
 - **Time limit.** The container runs `sleep <max_minutes × 60>`, and the service keeps a timer from the `scf.deadline`
@@ -540,6 +540,60 @@ A crash can leave a run container or a workspace behind. The container service f
 - **Tests.** `tests/containers-sweep.test.ts` and `tests/containers-lifecycle.test.ts` run the sweep against the in-memory
   fake `docker`, with real folders and real driver locks. `tests/clean-left-behind.test.ts` runs the workspace pass on
   real folders. Nothing starts a separate driver process.
+
+### Run container network (#1468)
+
+A run container must not reach the Foundry server or other services on this computer (the agent could call the server's
+API). Its network is therefore not Docker's default.
+
+- **Two networks per install and run.**
+  - The run network `scf-<install12>-<run id>` (`networkCreateArgs`, `runNetworkName`) is created with `--internal` and
+    `com.docker.network.bridge.inhibit_ipv4=true`, so it has no route out and no gateway address on the host. The
+    labels are `scf.install`, `scf.run` and `scf.role=run`. The run container joins only this network.
+  - The egress network `scf-<install12>.egress` (`egressNetworkCreateArgs`, one per install) is a normal bridge with
+    `enable_icc=false`, so the proxies of different runs cannot talk to each other. Its label is `scf.role=egress`.
+- **The proxy.** A container `scf-<install12>-<run id>.egress` (`egressArgs`) runs `tools/containers/egress-proxy.mjs`
+  from the read-only tools mount, with the same hardening as the run container (non-root, `--cap-drop ALL`,
+  `no-new-privileges`, `--read-only`, a 16 MiB `/tmp`, 256 MiB, 0.5 CPU, 64 processes). It is created on the run network
+  with the alias `scf-egress` (`EGRESS_ALIAS`, port 3128) and then connected to the egress network. It starts with the
+  listed hosts as arguments; the list is `runEgressHosts` in `src/containers/hosts.ts`, sent with the start request.
+  The proxy only answers `CONNECT` for listed `host[:port]` entries (a missing port means 443). It resolves the name
+  itself and refuses every address that is not public (the Docker host, the gateway, the LAN, loopback, link-local),
+  then connects to the address it checked. Anything that is not `CONNECT` gets 403. It prints `listening 3128` once it
+  listens, and `refused <host:port>` for each refused target (at most 50). `startEgress` in `src/engine/egress.ts`
+  is the same logic for the server; a table test keeps the two equal.
+- **Allowed hosts.** GitHub (`GITHUB_HOSTS`), the package registries (`PACKAGE_HOSTS`), the model hosts of every agent
+  target the flow can use (`modelHosts`, worked out from the environment the agent step gets, so an AI account's
+  cleared endpoint overrides count), and the workspace's own `hosts`. The list is capped at 64 entries; when it is cut,
+  the model hosts are kept and the workspace's hosts are dropped first.
+- **Start order** (`start` in `src/containers/service.ts`): ensure the egress network; ensure the run network and
+  check it with `checkNetworkInspect` (`internal`, `bridge`, this install, this run, `inhibit_ipv4`); create the proxy,
+  connect it to the egress network and start it; wait up to `PROXY_READY_MS` (10 s, polled every `PROXY_POLL_MS`)
+  for `listening`; then create and start the run container on the run network. Each failed step removes what this
+  attempt created, and nothing else: a network that was already there and is not this install's, or a proxy with another
+  install's or run's labels, is never removed. A network create is re-inspected once, because a race may have made it.
+- **Stop, expiry and failure.** Stop, the deadline timer, a failed run start and a failed credential write remove the
+  proxy, then the run network. A running run container whose proxy is gone is rebuilt, so its steps get a proxy again.
+- **Crash leftovers.** The sweep (#1454) lists the proxies (`scf.role=egress`) and the run networks (`scf.role=run`) with
+  this install's label, and removes those of runs that are not active, as for containers. The sweep does not treat a
+  proxy's name `<run name>.egress` as a run container. A failed `network ls` is logged; runs that still have a proxy are cleaned,
+  and a network with no proxy is left for the next sweep.
+- **Steps.** A step in a run container gets the proxy variables for `scf-egress:3128` (`proxyEnv` in
+  `src/engine/egress.ts`), with an empty `NO_PROXY`, so no step reaches a host outside the list directly. The
+  run log has a `· run container: network: …` line with the host names.
+- **Args check.** `checkDockerArgs` in `src/containers/args.ts` is the last check of every run and proxy argument list.
+  It lets exactly one `--network` through (the run network, or the egress network for the proxy's own create) and
+  `--network-alias` only for the proxy. It refuses every other network, port publishing, DNS, IP, link and host-network
+  option in every spelling (`--net`, `--network=`, `--dns`, `--add-host`, `--publish`, `--link`, `--ip` and the rest).
+- **Limits of this design.** The proxy is the only way out, so a model or GitHub host that is not on the list fails
+  for the step. A local model on this computer is not reachable from a run container. The proxy does not inspect the
+  traffic inside a tunnel. The Docker behaviour (`inhibit_ipv4` on an internal network, the alias on the run network,
+  `scf-egress` resolving) was not run on a real Docker Engine: a person must check it on Docker Desktop for macOS.
+- **Tests.** `tests/containers-network-args.test.ts` and `tests/containers-args.test.ts` check the arguments and the
+  final check. `tests/containers-network.test.ts` checks the make, check, wait and cleanup paths with the in-memory
+  fake `docker`. `tests/containers-egress-proxy.test.ts` starts the real proxy process and checks the tunnel and the
+  refusals. `tests/containers-hosts.test.ts` checks the list. `tests/containers-service.test.ts`,
+  `tests/containers-sweep.test.ts` and `tests/containers-lifecycle.test.ts` check the start order and the leftovers.
 
 ### Run container credentials (#1452)
 

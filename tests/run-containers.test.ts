@@ -132,7 +132,8 @@ const start = { readyMs: 5000, pollMs: 10, commands: "keep" as const };
 const go = (yaml: string, client: ContainerClient, over: Record<string, unknown> = {}) =>
   runFlow(parseFlow(yaml), { task: "t", repo, runsDir, claudeBin, codexBin, runId: "rc1", config: conf(), containerClient: client, containerStart: start, ...over });
 const runJson = (id = "rc1") => JSON.parse(readFileSync(join(runsDir, id, "run.json"), "utf8"));
-const dockerOps = () => mem.calls.map((c) => c[0]).filter((c) => c === "run" || c === "rm");
+/** The calls that make or remove the run container (not its proxy, #1468). */
+const dockerOps = () => mem.calls.filter((c) => c[0] === "run" || (c[0] === "rm" && !c.at(-1)?.endsWith(".egress"))).map((c) => c[0]);
 
 const THREE = `
 name: three
@@ -282,9 +283,26 @@ describe("the credentials of a run container (#1452)", () => {
     const client = startService();
     const s = await go(`name: s\nworkspace: empty\nsteps:\n  - {id: a, type: shell, run: "echo hi"}\n`, client);
     expect(s.status).toBe("succeeded");
-    expect(requests.find((r) => r.op === "start")).toEqual({ op: "start", runId: "rc1" });
+    const start = requests.find((r) => r.op === "start");
+    expect(start).toMatchObject({ op: "start", runId: "rc1" });
+    expect(start).not.toHaveProperty("credentials");
     expect(mem.calls.some((c) => c[0] === "exec")).toBe(false);
     expect(readFileSync(join(runsDir, "rc1", "live.log"), "utf8")).toContain("the run container got no credentials");
+  });
+
+  it("sends the hosts of the run's proxy with the start, logs them, and puts the run's container on its own network (#1468)", async () => {
+    resetSandboxCache(false);
+    withToken();
+    const client = startService();
+    const s = await go(`name: s\nworkspace: empty\nsteps:\n  - {id: a, type: shell, run: "echo hi"}\n  - {id: b, type: claude, prompt: "SAY hi"}\n`, client);
+    expect(s.status).toBe("succeeded");
+    const start = requests.find((r) => r.op === "start") as { hosts?: string[] } | undefined;
+    expect(start?.hosts).toEqual(expect.arrayContaining(["github.com", "registry.npmjs.org", "api.anthropic.com:443"]));
+    expect(readFileSync(join(runsDir, "rc1", "live.log"), "utf8")).toMatch(/· run container: network: \d+ hosts through the run's proxy: .*api\.anthropic\.com:443/);
+    const run = mem.calls.find((c) => c[0] === "run");
+    expect(run?.[run.indexOf("--network") + 1]).toBe(`scf-${INSTALL.slice(0, 12)}-rc1`);
+    expect(mem.networks.has(`scf-${INSTALL.slice(0, 12)}-rc1`)).toBe(false); // gone with the container
+    expect(mem.boxes.size).toBe(0);
   });
 
   it("still starts when the credentials cannot be written, and fails the run with a fixed text and no value", async () => {
