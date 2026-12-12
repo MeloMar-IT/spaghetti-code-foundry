@@ -1,9 +1,13 @@
 #!/usr/bin/env node
 // The git and file work of the SonarQube fix loop of release-daily (#1404). The decisions are in dist/sonar-fix.js.
+// repo-access: remote for deliver-end (it asks the remote whether the push arrived).
 // Usage, in the checkout:  sonar-fix <start|batch|guard|rescan|end> <run-dir>
 //                          sonar-fix claims <run-dir>       (Claude's "SonarQube is wrong" claims and Codex's second opinions; #1405)
 //                          sonar-fix tests <run-dir> <passed|failed|noslot|nocmd> [tested commit]
 //                          sonar-fix verdict <run-dir>      (the review answer on stdin)
+//                          sonar-fix kept <run-dir>         (prints "<branch> <good commit>" when a fix is there to deliver; #1406)
+//                          sonar-fix deliver-end <run-dir>  (after the delivery to develop: the checkout, the tracking ref and sonar.md)
+// `end` prints "SONAR FIX: deliver <branch> <good>" or "SONAR FIX: nothing to deliver" as its last line.
 // The branch, base and last good commit come only from the step outputs the engine records (FACTORY_OUT_SONAR_FIX_*), never
 // from a file in the run folder. A handled problem exits 0 with a "SONAR FIX: …" line; exit 1 goes to sonar_fix_end, and
 // from `end` it stops the run, because the checkout could not be put back.
@@ -22,10 +26,13 @@ if (!command || !dirArg) {
 const mod = await import(new URL("../dist/sonar-fix.js", import.meta.url).href);
 const claimsMod = await import(new URL("../dist/sonar-claims.js", import.meta.url).href);
 const exc = await import(new URL("../dist/sonar-exceptions.js", import.meta.url).href);
+const del = await import(new URL("../dist/sonar-deliver.js", import.meta.url).href);
 const runDir = resolve(dirArg);
 const fixDir = join(runDir, mod.FIX_DIR);
 const stateFile = join(fixDir, "state.json");
 const agreedFile = join(fixDir, "agreed.json");
+// The scan of the last accepted commit (#1406): what the delivery reports as still open. A rejected round never replaces it.
+const acceptedFile = join(fixDir, "accepted.json");
 const reportFile = join(runDir, mod.FIX_REPORT);
 const develop = env.FACTORY_VAR_DEVELOP_BRANCH || "develop";
 const tested = /^TESTED: ([0-9a-f]{40})$/m.exec(env.FACTORY_OUT_VERIFY ?? "")?.[1];
@@ -115,6 +122,7 @@ function start() {
   for (let n = 2; ok("rev-parse", "-q", "--verify", `refs/heads/${branch}`); n++) branch = `${day}-${n}`;
   mkdirSync(fixDir, { recursive: true });
   rmSync(reportFile, { force: true, recursive: false });
+  rmSync(acceptedFile, { force: true, recursive: false });
   save(state);
   git("checkout", "-q", "-b", branch, tested);
   say(`BRANCH: ${branch}`);
@@ -299,6 +307,7 @@ function verdict() {
   resetTo("HEAD");
   say(`GOOD: ${head()} ${branch}`);
   save(mod.afterReview(state, result, new Set(remaining.map((f) => f.key)), answer));
+  writeAtomic(acceptedFile, `${JSON.stringify({ version: 1, findings: remaining })}\n`);
   say("SONAR FIX: approved — the fix is kept");
 }
 
@@ -310,11 +319,20 @@ function isFile(file) {
   }
 }
 
+/** The last line of `end`: the next step delivers only a fix that was kept. */
+function deliverLine() {
+  const at = recorded();
+  say(at && at.good !== at.base ? `SONAR FIX: deliver ${at.branch} ${at.good}` : "SONAR FIX: nothing to deliver");
+}
+
 function end() {
   const at = recorded();
   const base = at?.base ?? tested;
   const restored = () => base !== undefined && currentBranch() === develop && clean() && head() === base;
-  if (restored() && isFile(reportFile)) return say("SONAR FIX: ended — nothing to do");
+  if (restored() && isFile(reportFile)) {
+    say("SONAR FIX: ended — nothing to do");
+    return deliverLine();
+  }
   if (at && currentBranch() === at.branch && ok("merge-base", "--is-ancestor", at.base, at.good)) resetTo(at.good);
   if (currentBranch() !== develop) ok("checkout", "-q", develop);
   if (!restored()) {
@@ -331,9 +349,84 @@ function end() {
   const total = (counts) => Object.values(counts).reduce((a, b) => a + b, 0);
   const left = total(report.counts.excepted);
   say(`SONAR FIX: ended — ${total(report.counts.fixed)} fixed, ${total(report.counts.dropped)} dropped, ${total(report.counts.open)} open${left > 0 ? `, ${left} left as SonarQube is wrong` : ""}`);
+  deliverLine();
 }
 
-const commands = { start, batch, claims, guard, tests, rescan, verdict, end };
+/** Prints "<branch> <good>" only for a kept fix whose branch is really at the last good commit, ahead of the tested base. */
+function kept() {
+  const at = recorded();
+  if (!at || at.good === at.base) return;
+  const tip = ok("rev-parse", "-q", "--verify", `refs/heads/${at.branch}`) ? git("rev-parse", `refs/heads/${at.branch}`) : "";
+  if (tip === at.good && ok("merge-base", "--is-ancestor", at.base, at.good)) say(`${at.branch} ${at.good}`);
+}
+
+const stepEnv = (id) => ({ out: env[`FACTORY_OUT_SONAR_DELIVER_${id}`] ?? "", ran: num(`FACTORY_RAN_SONAR_DELIVER_${id}`) });
+
+/**
+ * The head of develop on the remote when it holds the commit, "" when it does not; undefined when the remote could not be asked
+ * (nothing is assumed then).
+ */
+function remoteHolding(commit) {
+  try {
+    execFileSync("git", ["-c", "core.hooksPath=/dev/null", "fetch", "-q", "origin", develop], { stdio: "ignore", timeout: 120_000 });
+  } catch {
+    return undefined;
+  }
+  return ok("merge-base", "--is-ancestor", commit, "FETCH_HEAD") ? git("rev-parse", "FETCH_HEAD") : "";
+}
+
+/** Puts the checkout and the tracking ref of develop where the outcome says, then writes the fix part of sonar.md. */
+function deliverEnd() {
+  const at = recorded();
+  const base = at?.base ?? tested;
+  const ran = { merge: stepEnv("MERGE").ran, risky: stepEnv("RISKY").ran, tests: stepEnv("TESTS").ran, push: stepEnv("PUSH").ran };
+  let outcome = del.deliveryOutcome({
+    endOutput: env.FACTORY_OUT_SONAR_FIX_END ?? "",
+    ran,
+    mergeOutput: stepEnv("MERGE").out,
+    pushOutput: stepEnv("PUSH").out,
+    pushFailed: env.FACTORY_FAILED_SONAR_DELIVER_PUSH === "1",
+  });
+  const fail = (why) => {
+    say(`SONAR DELIVER: ${why} — the run stops`);
+    process.exitCode = 1;
+  };
+  if (!base) return fail("the tested commit is not known");
+  // A push that failed without a clear refusal (a timeout, a lost answer) may have reached the remote. The remote decides, never the
+  // step output: the tested merge is the checkout's HEAD (the push step pushes exactly that commit).
+  // The fixes are in the remote's develop when it holds the last good commit of the fix branch, whatever the later steps did (another
+  // writer may have moved develop on, and the delivery may have ended in a new merge after a push that lost its answer).
+  if (at && del.mayHaveArrived(outcome, ran)) {
+    const arrived = remoteHolding(at.good);
+    if (arrived === undefined) return fail("the remote could not be asked whether the push arrived, so the outcome is unknown");
+    if (arrived) outcome = { state: "delivered", commit: arrived };
+  }
+  let expect = base;
+  if (outcome.state === "delivered") {
+    if (!at || !ok("cat-file", "-e", `${outcome.commit}^{commit}`) || !ok("merge-base", "--is-ancestor", at.good, outcome.commit)) return fail("the pushed commit does not hold the fixes");
+    expect = outcome.commit;
+  }
+  if (outcome.state !== "none") {
+    ok("merge", "--abort");
+    ok("checkout", "-q", "-f", "-B", develop, expect);
+    ok("clean", "-fdq");
+    ok("update-ref", `refs/remotes/origin/${develop}`, expect);
+  }
+  if (currentBranch() !== develop || !clean() || head() !== expect) return fail("the checkout could not be put back");
+  const file = join(runDir, "sonar.md");
+  if (regular(file, false) === true) {
+    const report = del.parseFixReport(read(reportFile));
+    const section = del.renderFixSection(report, outcome, at?.branch, mod.parseFindingsFile(read(acceptedFile)));
+    writeAtomic(file, del.withFixSection(read(file), section), 0o644);
+  }
+  // The checks run again on a delivered develop (sonar_deliver_end → verify); this marks that the loop and the scan do not start again.
+  if (outcome.state === "delivered") writeAtomic(join(runDir, "sonar-delivered"), `${outcome.commit}\n`);
+  if (outcome.state === "delivered") say(`SONAR DELIVER: delivered ${outcome.commit.slice(0, 7)}`);
+  else if (outcome.state === "not-delivered") say(`SONAR DELIVER: not delivered — ${del.DELIVER_REASONS[outcome.reason]}`);
+  else say("SONAR DELIVER: nothing to deliver");
+}
+
+const commands = { start, batch, claims, guard, tests, rescan, verdict, end, kept, "deliver-end": deliverEnd };
 if (!Object.hasOwn(commands, command)) {
   process.stderr.write("sonar-fix: unknown command\n");
   process.exit(1);

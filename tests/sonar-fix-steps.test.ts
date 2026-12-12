@@ -116,7 +116,7 @@ describe("sonar_fix_start", () => {
   it("does nothing with sonar_fix no, and sends the run to contracts", async () => {
     const r = await step("sonar_fix_start", { sonar_fix: "no" });
     expect(r.output).toMatch(/^SONAR FIX: skip — sonar_fix is no/);
-    expect(flow.vars?.sonar_fix).toBe("no");
+    expect(flow.vars?.sonar_fix).toBe("yes");
     expect(flow.steps.find((s) => s.id === "sonar_fix_start")?.routes).toEqual([{ if: "^SONAR FIX: skip", goto: "contracts" }]);
     expect([branch(), git(work, "rev-parse", "HEAD"), status(), git(work, "branch", "--format=%(refname:short)")]).toEqual(["develop", tested, "", "develop"]);
     expect(r.runFiles.filter((x) => x.startsWith("sonar-fix"))).toEqual([]);
@@ -294,6 +294,20 @@ describe("sonar_fix_verdict", () => {
     expect(state().items.map((i) => i.state)).toEqual(["fixed", "fixed"]);
   });
 
+  it("keeps the scan of the last accepted round when a later round is rejected", async () => {
+    const accepted = () => (JSON.parse(readFileSync(join(runDir, "sonar-fix", "accepted.json"), "utf8")) as { findings: { key: string }[] }).findings.map((f) => f.key);
+    await started();
+    await candidate();
+    listed("B1");
+    await rescan();
+    await review("VERDICT: APPROVE");
+    expect(accepted()).toEqual(["B1"]);
+    listed("B1", "H1");
+    await rescan();
+    expect((await review("VERDICT: REJECT")).output).toContain("SONAR FIX: rejected");
+    expect(accepted()).toEqual(["B1"]);
+  });
+
   it("approves nothing when HEAD is not the tested fix", async () => {
     await reviewed();
     git(work, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "later");
@@ -326,11 +340,15 @@ describe("sonar_fix_end", () => {
     const sha = await kept();
     const fixBranch = branch();
     fix("export const a = 9; // not approved");
-    expect((await step("sonar_fix_end")).output).toContain("SONAR FIX: ended — 2 fixed, 0 dropped, 0 open");
+    const ended = (await step("sonar_fix_end")).output;
+    expect(ended).toContain("SONAR FIX: ended — 2 fixed, 0 dropped, 0 open");
+    expect(ended.trimEnd().split("\n").at(-1)).toBe(`SONAR FIX: deliver ${fixBranch} ${sha}`);
     expect([branch(), git(work, "rev-parse", "HEAD"), status()]).toEqual(["develop", tested, ""]);
     expect(git(work, "rev-parse", fixBranch)).toBe(sha);
     expect(report()).toMatchObject({ head: sha, branch: fixBranch });
-    expect((await step("sonar_fix_end")).output).toContain("nothing to do");
+    const again = (await step("sonar_fix_end")).output;
+    expect(again).toContain("nothing to do");
+    expect(again.trimEnd().split("\n").at(-1)).toBe(`SONAR FIX: deliver ${fixBranch} ${sha}`);
     expect([git(work, "rev-parse", "develop"), git(work, "rev-parse", fixBranch)]).toEqual([tested, sha]);
   });
 
@@ -348,6 +366,12 @@ describe("sonar_fix_end", () => {
     expect(r.exitCode).toBe(0);
     expect(r.output).toContain("sonar-fix.json could not be written");
     expect([branch(), status()]).toEqual(["develop", ""]);
+  });
+
+  it("says there is nothing to deliver when no fix was kept", async () => {
+    await started();
+    const r = await step("sonar_fix_end");
+    expect(r.output.trimEnd().split("\n").at(-1)).toBe("SONAR FIX: nothing to deliver");
   });
 
   it("fails when develop moved: no release on an unknown checkout", async () => {

@@ -79,6 +79,9 @@ const loop = (severity = "Blocker", key = "B1"): Flow => {
         shell("verify", `git clone -q '${template}' . && echo "TESTED: $(git rev-parse HEAD)"`),
         shell("sonar_scan", `printf '%s' '${findings}' > "{{run.dir}}/sonar-findings.json"`),
         ...shipped.steps.filter((s) => s.id.startsWith("sonar_fix_")),
+        // The delivery to develop has its own tests (tests/sonar-deliver-flow.test.ts); here it only hands over to contracts.
+        { ...shell("sonar_deliver_merge", "true"), jump_only: true },
+        { ...shell("sonar_deliver_end", "true"), jump_only: true },
         shell("contracts", 'echo "on $(git rev-parse --abbrev-ref HEAD)"'),
       ],
     }),
@@ -114,7 +117,7 @@ describe("a claim that SonarQube is wrong", () => {
     vi.stubEnv("FAKE_CODEX_OPINION", "REASON: the check is made elsewhere.\\nOPINION: AGREE");
     const s = await start(undefined, loop("Medium", "M1"));
     expect(s.status).toBe("succeeded");
-    expect(s.history.map((h) => h.id)).toEqual(["verify", "sonar_scan", "sonar_fix_start", "sonar_fix_batch", "sonar_fix_code", "sonar_fix_claims", "sonar_fix_opinion", "sonar_fix_claims", "sonar_fix_guard", "sonar_fix_tests", "sonar_fix_rescan", "sonar_fix_review", "sonar_fix_verdict", "sonar_fix_batch", "sonar_fix_end", "contracts"]);
+    expect(s.history.map((h) => h.id).filter((id) => !id.startsWith("sonar_deliver_"))).toEqual(["verify", "sonar_scan", "sonar_fix_start", "sonar_fix_batch", "sonar_fix_code", "sonar_fix_claims", "sonar_fix_opinion", "sonar_fix_claims", "sonar_fix_guard", "sonar_fix_tests", "sonar_fix_rescan", "sonar_fix_review", "sonar_fix_verdict", "sonar_fix_batch", "sonar_fix_end", "contracts"]);
     expect(idsOf(s, "sonar_fix_opinion")[0]?.output).toContain("OPINION: AGREE");
     const entry = git(s.workdir!, "show", `${fixBranchOf(s.workdir!)}:docs/SONAR_EXCEPTIONS.md`);
     expect(entry).toContain("- Key: `M1`");
@@ -170,7 +173,7 @@ describe("the fix loop through the engine", () => {
   it("fixes a finding on the fix branch, checked by Codex, and goes on to contracts on develop", async () => {
     const s = await start();
     expect(s.status).toBe("succeeded");
-    expect(s.history.map((h) => h.id)).toEqual(["verify", "sonar_scan", "sonar_fix_start", "sonar_fix_batch", "sonar_fix_code", "sonar_fix_claims", "sonar_fix_guard", "sonar_fix_tests", "sonar_fix_rescan", "sonar_fix_review", "sonar_fix_verdict", "sonar_fix_batch", "sonar_fix_end", "contracts"]);
+    expect(s.history.map((h) => h.id).filter((id) => !id.startsWith("sonar_deliver_"))).toEqual(["verify", "sonar_scan", "sonar_fix_start", "sonar_fix_batch", "sonar_fix_code", "sonar_fix_claims", "sonar_fix_guard", "sonar_fix_tests", "sonar_fix_rescan", "sonar_fix_review", "sonar_fix_verdict", "sonar_fix_batch", "sonar_fix_end", "contracts"]);
     const out = (id: string) => s.history.find((h) => h.id === id)?.output ?? "";
     expect(out("sonar_fix_end")).toContain("1 fixed, 0 dropped, 0 open");
     expect(out("contracts")).toContain("on develop");

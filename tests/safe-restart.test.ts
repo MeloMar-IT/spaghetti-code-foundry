@@ -19,7 +19,7 @@ const fake = (runs: Record<string, string>) => {
 
 describe("which steps must not be cut", () => {
   it("knows the push, merge and release steps", () => {
-    const listed = ["push", "push_feature", "merge_develop", "push_develop", "merge_main", "push_main", "merge_back", "push_back", "release_pr", "publish"];
+    const listed = ["push", "push_feature", "merge_develop", "push_develop", "merge_main", "push_main", "merge_back", "push_back", "release_pr", "publish", "sonar_deliver_merge", "sonar_deliver_push"];
     expect([...UNCUTTABLE_STEPS]).toEqual(listed);
     for (const id of listed) expect([mustNotCut(id), mustNotCut(`deliver/${id}`)]).toEqual([true, true]);
     for (const id of ["implement", "test_develop", "merge", "pushx", "", null, undefined]) expect(mustNotCut(id)).toBe(false);
