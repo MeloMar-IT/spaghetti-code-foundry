@@ -128,8 +128,8 @@ describe("readCommitFacts", () => {
 
   it("refuses a detached HEAD, too many locks and too much data", () => {
     const f = fresh();
-    expect(fault(() => readCommitFacts(f.work, { maxLockFiles: 1 }))).toBe("the commit has too many lock or workflow files");
-    expect(fault(() => readCommitFacts(f.work, { maxBytes: 10 }))).toBe("the data of the commit is too large");
+    expect(fault(() => readCommitFacts(f.work, { maxLockFiles: 1, budgetMs: 60_000 }))).toBe("the commit has too many lock or workflow files");
+    expect(fault(() => readCommitFacts(f.work, { maxBytes: 10, budgetMs: 60_000 }))).toBe("the data of the commit is too large");
     git(f.work, "checkout", "-q", "--detach");
     expect(fault(() => readCommitFacts(f.work))).toBe("the workspace is not on a branch");
   });
@@ -139,6 +139,14 @@ describe("readCommitFacts", () => {
     writeFileSync(slow, "#!/bin/sh\nexec sleep 5\n", { mode: 0o755 });
     const t = Date.now();
     expect(fault(() => readCommitFacts(base, { gitBin: slow, budgetMs: 200 }))).toBe("reading the commit took too long");
+    expect(Date.now() - t).toBeLessThan(3000);
+  });
+
+  it("reports too much data when git is still running at the overflow", () => {
+    const chatty = join(tmp, "chatty-git");
+    writeFileSync(chatty, "#!/bin/sh\nprintf '%s\\n' 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\nexec sleep 5\n", { mode: 0o755 });
+    const t = Date.now();
+    expect(fault(() => readCommitFacts(base, { gitBin: chatty, maxBytes: 10, budgetMs: 60_000 }))).toBe("the data of the commit is too large");
     expect(Date.now() - t).toBeLessThan(3000);
   });
 
