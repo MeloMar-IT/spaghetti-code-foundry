@@ -8,9 +8,9 @@ import { ensureInstall } from "../data/install.js";
 import { runDirOf } from "../engine/state.js";
 import { factoryHome } from "../home.js";
 import { inContainer } from "../platform/setup.js";
-import { ContainerRefusal, checkRunMounts, containerName, detailArgs, listArgs, logsArgs, startArgs, statusArgs, stopArgs } from "./args.js";
+import { ContainerRefusal, checkRunMounts, containerName, credentialsArgs, detailArgs, listArgs, logsArgs, startArgs, statusArgs, stopArgs } from "./args.js";
 import { acquireLock, clearStaleSocket, prepareFolder, removeOwnSocket, shelterForeignSocket, socketInode } from "./lock.js";
-import { type ContainerResponse, ContainerRequestSchema, MAX_REQUEST_BYTES, containersSocket } from "./requests.js";
+import { type ContainerResponse, type RunCredential, ContainerRequestSchema, MAX_REQUEST_BYTES, containersSocket } from "./requests.js";
 
 /**
  * The container service (#1450): the only part of the Foundry that talks to Docker. It listens on a Unix socket (mode 0600
@@ -19,7 +19,8 @@ import { type ContainerResponse, ContainerRequestSchema, MAX_REQUEST_BYTES, cont
  */
 
 export type DockerResult = { code: number; stdout: string; stderr: string; timedOut: boolean };
-export type DockerExec = (args: string[], timeoutMs: number, signal?: AbortSignal) => Promise<DockerResult>;
+/** `input` is written to the standard input of the command (the run credentials; never an argument). */
+export type DockerExec = (args: string[], timeoutMs: number, signal?: AbortSignal, input?: string) => Promise<DockerResult>;
 
 export type ServiceEvent = { kind: "refused" | "started" | "stopped" | "expired" | "expiry-skipped" | "expiry-failed"; runId?: string };
 
@@ -79,14 +80,18 @@ export function newServiceState(): ServiceState {
 
 /** Runs `docker` with an argument array and no shell. */
 export function dockerExec(bin: string, pre: string[] = [], env: NodeJS.ProcessEnv = process.env): DockerExec {
-  return (args, timeoutMs, signal) =>
+  return (args, timeoutMs, signal, input) =>
     new Promise((resolve) => {
-      execFile(bin, [...pre, ...args], { timeout: timeoutMs, maxBuffer: 1024 * 1024, env, windowsHide: true, ...(signal ? { signal } : {}) }, (err, stdout, stderr) => {
+      const child = execFile(bin, [...pre, ...args], { timeout: timeoutMs, maxBuffer: 1024 * 1024, env, windowsHide: true, ...(signal ? { signal } : {}) }, (err, stdout, stderr) => {
         if (!err) return resolve({ code: 0, stdout, stderr, timedOut: false });
         const e = err as NodeJS.ErrnoException & { killed?: boolean };
         const timedOut = e.killed === true && e.name !== "AbortError";
         resolve({ code: typeof e.code === "number" ? e.code : 1, stdout: stdout ?? "", stderr: stderr || e.message, timedOut });
       });
+      if (input !== undefined) {
+        child.stdin?.on("error", () => undefined); // a command that ends early: its exit code tells
+        child.stdin?.end(input);
+      }
     });
 }
 
@@ -109,8 +114,8 @@ async function inspect(o: ServiceOptions, st: ServiceState, name: string): Promi
   return { kind: "found", id, status, deadline: Number.isSafeInteger(deadline) ? deadline : undefined };
 }
 
-function run(st: ServiceState, o: ServiceOptions, args: string[], timeoutMs: number): Promise<DockerResult> {
-  const p = o.docker(args, timeoutMs, st.controller.signal);
+function run(st: ServiceState, o: ServiceOptions, args: string[], timeoutMs: number, input?: string): Promise<DockerResult> {
+  const p = input === undefined ? o.docker(args, timeoutMs, st.controller.signal) : o.docker(args, timeoutMs, st.controller.signal, input);
   st.inflight.add(p);
   const done = (): void => void st.inflight.delete(p);
   void p.then(done, done);
@@ -209,7 +214,25 @@ function refused(o: ServiceOptions, why: string): ContainerResponse {
 
 const cleanPath = (p: readonly PropertyKey[]): string => p.map(String).join(".").replace(/[^\w.-]/g, "_").slice(0, 80);
 
-async function start(o: ServiceOptions, st: ServiceState, runId: string): Promise<ContainerResponse> {
+const CREDENTIALS_FAILED = "the credentials could not be given to the run container";
+
+/**
+ * Writes the run's credentials into the container (#1452). The expiry timer is armed before this is called. When the write
+ * fails or times out, the container is removed; the timer is disarmed only after Docker confirms the removal (otherwise expiry
+ * removes it). The answer is a fixed text: what Docker said is not repeated.
+ */
+async function giveCredentials(o: ServiceOptions, st: ServiceState, runId: string, name: string, credentials: RunCredential[] | undefined): Promise<ContainerResponse | undefined> {
+  if (!credentials || credentials.length === 0) return undefined;
+  const args = credentialsArgs(o.installId, runId, o.uid ?? 0, o.gid ?? 0);
+  const r = await run(st, o, args, OP_TIMEOUT_MS, JSON.stringify(credentials));
+  if (r.code === 0 && !r.timedOut) return undefined;
+  const rm = await run(st, o, stopArgs(name), OP_TIMEOUT_MS);
+  if (rm.code === 0 && !rm.timedOut) disarm(st, runId);
+  o.log(`could not give the credentials to the container of run ${runId}`);
+  return refuse(CREDENTIALS_FAILED);
+}
+
+async function start(o: ServiceOptions, st: ServiceState, runId: string, credentials?: RunCredential[]): Promise<ContainerResponse> {
   const name = containerName(o.installId, runId);
   const runDir = runDirOf(o.runsDir, runId);
   if (!runDir) return refuse("no such run");
@@ -222,7 +245,8 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string): Promis
   if (have.kind === "found") {
     if (have.status === "running") {
       if (runState(st, runId).armedId !== have.id) arm(o, st, runId, name, have.id, have.deadline ?? now(), 1);
-      return { ok: true, state: "running" };
+      const failed = await giveCredentials(o, st, runId, name, credentials);
+      return failed ?? { ok: true, state: "running" };
     }
     disarm(st, runId);
     const rm = await run(st, o, stopArgs(name), OP_TIMEOUT_MS);
@@ -254,7 +278,10 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string): Promis
   }
   if (!id) return refuse("docker did not tell the id of the container");
   arm(o, st, runId, name, id, deadline);
-  o.log(`started the container of run ${runId}`);
+  const failed = await giveCredentials(o, st, runId, name, credentials);
+  if (failed) return failed;
+  // the ids only (a fixed, checked pattern), never a value
+  o.log(`started the container of run ${runId}${credentials?.length ? ` with the credentials ${credentials.map((c) => c.id).join(", ")}` : ""}`);
   o.onEvent?.({ kind: "started", runId });
   return { ok: true, state: "running" };
 }
@@ -301,7 +328,7 @@ export async function handleRequest(raw: string, o: ServiceOptions, st: ServiceS
   const req = parsed.data;
   switch (req.op) {
     case "start":
-      return enqueue(st, req.runId, () => start(o, st, req.runId));
+      return enqueue(st, req.runId, () => start(o, st, req.runId, req.credentials));
     case "stop":
       return enqueue(st, req.runId, () => stop(o, st, req.runId));
     case "status":

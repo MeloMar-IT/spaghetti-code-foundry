@@ -4,15 +4,35 @@ import { RUN_ID_RE } from "../engine/state.js";
 
 /** The wire format of the container service (#1450): one JSON line in, one JSON line out. */
 
-export const MAX_REQUEST_BYTES = 16 * 1024;
+/** A `start` request may carry credentials (#1452), so the limit is larger than the 16 KiB of the first version. */
+export const MAX_REQUEST_BYTES = 64 * 1024;
 export const MAX_LOG_LINES = 1000;
 export const DEFAULT_LOG_LINES = 100;
 
 export const RUN_ID = z.string().max(128).regex(RUN_ID_RE);
 
-/** Only a run id (and `lines` for `logs`). No other field is allowed: the service builds every Docker argument itself. */
+/** The id of a credential: how a step names it. The value is never named in a request, a log or an answer. */
+export const CREDENTIAL_ID = /^[a-z][a-z0-9-]{0,31}$/;
+/** A credential value: 8 to 4096 printable ASCII characters, no spaces. */
+export const CREDENTIAL_VALUE = /^[\x21-\x7e]{8,4096}$/;
+export const MAX_CREDENTIALS = 8;
+
+export const RunCredentialSchema = z.object({ id: z.string().regex(CREDENTIAL_ID), value: z.string().regex(CREDENTIAL_VALUE) }).strict();
+export type RunCredential = z.infer<typeof RunCredentialSchema>;
+
+/** Only a run id (and `lines` for `logs`, `credentials` for `start`). No other field is allowed: the service builds every Docker argument itself. */
 export const ContainerRequestSchema = z.discriminatedUnion("op", [
-  z.object({ op: z.literal("start"), runId: RUN_ID }).strict(),
+  z
+    .object({
+      op: z.literal("start"),
+      runId: RUN_ID,
+      credentials: z
+        .array(RunCredentialSchema)
+        .max(MAX_CREDENTIALS)
+        .refine((list) => new Set(list.map((c) => c.id)).size === list.length)
+        .optional(),
+    })
+    .strict(),
   z.object({ op: z.literal("stop"), runId: RUN_ID }).strict(),
   z.object({ op: z.literal("status"), runId: RUN_ID }).strict(),
   z.object({ op: z.literal("logs"), runId: RUN_ID, lines: z.number().int().min(1).max(MAX_LOG_LINES).default(DEFAULT_LOG_LINES) }).strict(),

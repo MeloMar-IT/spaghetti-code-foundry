@@ -1,12 +1,12 @@
 // The step runner and the relay of a run container (#1451), in this process with temporary folders: no Docker, no server.
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
-import { RELAY_FAILED, relayStep, startStepRunner, validateRequest } from "../tools/containers/step-runner.mjs";
+import { RELAY_FAILED, makeMasker, readCredentials, relayStep, startStepRunner, validateRequest, writeCredentials } from "../tools/containers/step-runner.mjs";
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "scf-runner-")));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -42,7 +42,7 @@ const startRunner = (over: Record<string, unknown> = {}) => {
 /** A valid request for `/bin/sh -c script`, written the way the server does (temp file, then rename). */
 function submit(script: string, over: Record<string, unknown> = {}): string {
   const id = randomBytes(16).toString("hex");
-  const body = { v: 1, id, cmd: "/bin/sh", args: ["-c", script], cwd: dirs.work, env: { PATH: "/usr/bin:/bin" }, stdin: "", ...over };
+  const body = { v: 2, id, cmd: "/bin/sh", args: ["-c", script], cwd: dirs.work, env: { PATH: "/usr/bin:/bin" }, stdin: "", ...over };
   writeFileSync(join(dirs.requests, `${id}.tmp`), JSON.stringify(body));
   renameSync(join(dirs.requests, `${id}.tmp`), join(dirs.requests, `${id}.json`));
   return id;
@@ -61,7 +61,7 @@ async function relay(id: string, over: Record<string, unknown> = {}) {
 }
 
 const stepDir = (id: string) => join(dirs.results, id);
-const goodExit = (over: Record<string, unknown> = {}) => JSON.stringify({ v: 1, code: 0, signal: null, stdoutBytes: 0, stderrBytes: 0, ...over });
+const goodExit = (over: Record<string, unknown> = {}) => JSON.stringify({ v: 2, code: 0, signal: null, stdoutBytes: 0, stderrBytes: 0, ...over });
 /** A result folder that a (fake) runner made by hand. */
 function fakeStep(id: string, files: Record<string, string>) {
   mkdirSync(stepDir(id));
@@ -76,8 +76,8 @@ describe("the runner and the relay", () => {
     expect(r.code).toBe(3);
     expect(r.stdout).toBe("out\n");
     expect(r.stderr).toBe("err\n");
-    expect(JSON.parse(readFileSync(join(dirs.results, "ready"), "utf8"))).toEqual({ protocol: 1 });
-    expect(JSON.parse(readFileSync(join(stepDir(id), "exit.json"), "utf8"))).toMatchObject({ v: 1, code: 3, signal: null, stdoutBytes: 4, stderrBytes: 4 });
+    expect(JSON.parse(readFileSync(join(dirs.results, "ready"), "utf8"))).toEqual({ protocol: 2 });
+    expect(JSON.parse(readFileSync(join(stepDir(id), "exit.json"), "utf8"))).toMatchObject({ v: 2, code: 3, signal: null, stdoutBytes: 4, stderrBytes: 4 });
     expect(existsSync(join(stepDir(id), "started"))).toBe(true);
   });
 
@@ -196,7 +196,7 @@ describe("cancel", () => {
 
 describe("a request is checked", () => {
   const bad: [string, Record<string, unknown>][] = [
-    ["another version", { v: 2 }],
+    ["another version", { v: 1 }],
     ["an id that does not match", { id: "a".repeat(32) }],
     ["an empty command", { cmd: "" }],
     ["a relative folder", { cwd: "work" }],
@@ -219,7 +219,7 @@ describe("a request is checked", () => {
 
   it("validateRequest takes a good request and refuses text that is not JSON", () => {
     const id = "b".repeat(32);
-    const good = JSON.stringify({ v: 1, id, cmd: "x", args: [], cwd: "/w", env: {}, stdin: "" });
+    const good = JSON.stringify({ v: 2, id, cmd: "x", args: [], cwd: "/w", env: {}, stdin: "" });
     expect(validateRequest(good, id)).toMatchObject({ ok: true });
     expect(validateRequest("nope", id)).toMatchObject({ ok: false });
     expect(validateRequest(good, "c".repeat(32))).toMatchObject({ ok: false });
@@ -232,7 +232,7 @@ describe("what the container wrote is not trusted", () => {
     ["a result of more than 4 KiB", goodExit({ error: undefined, pad: "x".repeat(5000) })],
     ["a result with a code that is not a number", goodExit({ code: "0" })],
     ["a result with neither a code nor a signal", goodExit({ code: null })],
-    ["a result with another version", goodExit({ v: 2 })],
+    ["a result with another version", goodExit({ v: 1 })],
     ["a result with a signal name that is not one", goodExit({ code: null, signal: "kill -9" })],
   ];
   it.each(bad)("fails the step (125) for %s", async (_what, text) => {
@@ -421,5 +421,163 @@ describe("the command line (real processes)", () => {
     const child = spawn(process.execPath, [script, "nonsense"], { stdio: "ignore" });
     children.push(child);
     expect(await new Promise<number | null>((resolve) => child.on("close", (c) => resolve(c)))).toBe(2);
+  });
+
+  it("writes the credentials from stdin in `credentials` mode, and prints no value when they are refused", async () => {
+    const script = join(import.meta.dirname, "..", "tools", "containers", "step-runner.mjs");
+    const secrets = join(dirs.work, "secrets");
+    mkdirSync(secrets);
+    const run = async (input: string) => {
+      const child = spawn(process.execPath, [script, "credentials", secrets], { stdio: ["pipe", "pipe", "pipe"] });
+      children.push(child);
+      let text = "";
+      child.stdout.on("data", (b: Buffer) => (text += b.toString()));
+      child.stderr.on("data", (b: Buffer) => (text += b.toString()));
+      child.stdin.end(input);
+      const code = await new Promise<number | null>((resolve) => child.on("close", (c) => resolve(c)));
+      return { code, text };
+    };
+    const refused = await run(JSON.stringify([{ id: "claude", value: `${CRED_A} with spaces` }]));
+    expect(refused.code).toBe(2);
+    expect(refused.text).not.toContain(CRED_A);
+    expect(existsSync(join(secrets, "credentials.json"))).toBe(false);
+    const ok = await run(JSON.stringify([{ id: "claude", value: CRED_A }]));
+    expect(ok).toEqual({ code: 0, text: "" });
+    expect(readCredentials(secrets)).toEqual({ claude: CRED_A });
+  });
+});
+
+// clearly fake values
+const CRED_A = "fake-credential-value-aaaa";
+const CRED_B = "fake-credential-value-bbbb";
+
+describe("the run's credentials (#1452)", () => {
+  const list = (...c: [string, string][]) => JSON.stringify(c.map(([id, value]) => ({ id, value })));
+  const secretsDir = () => {
+    const d = join(dirs.work, "secrets");
+    mkdirSync(d, { recursive: true });
+    return d;
+  };
+
+  it("writes a file of mode 0600 that holds the values by id, and reads it back", () => {
+    const dir = secretsDir();
+    expect(writeCredentials(list(["claude", CRED_A], ["github", CRED_B]), dir)).toEqual(["claude", "github"]);
+    expect(statSync(join(dir, "credentials.json")).mode & 0o777).toBe(0o600);
+    expect(readdirSync(dir)).toEqual(["credentials.json"]);
+    expect(readCredentials(dir)).toEqual({ claude: CRED_A, github: CRED_B });
+    expect(readCredentials(join(dir, "missing"))).toEqual({});
+  });
+
+  const refused: [string, string][] = [
+    ["text that is not JSON", `not json ${CRED_A}`],
+    ["an object", JSON.stringify({ claude: CRED_A })],
+    ["an empty list", "[]"],
+    ["a bad id", list(["Claude", CRED_A])],
+    ["a value with a space", list(["claude", `${CRED_A} x`])],
+    ["a value that is too long", list(["claude", "x".repeat(4097)])],
+    ["a duplicate id", list(["claude", CRED_A], ["claude", CRED_B])],
+    ["an extra field", JSON.stringify([{ id: "claude", value: CRED_A, more: 1 }])],
+  ];
+  it.each(refused)("writes no file for %s, and the error holds no value", (_what, text) => {
+    const dir = secretsDir();
+    let message = "";
+    try {
+      writeCredentials(text, dir);
+    } catch (e) {
+      message = (e as Error).message;
+    }
+    expect(message).not.toBe("");
+    expect(message).not.toMatch(/fake-credential|xxxx/);
+    expect(readdirSync(dir)).toEqual([]);
+  });
+
+  it("does not read a file that is a link or not valid", () => {
+    const dir = secretsDir();
+    writeFileSync(join(dir, "real"), JSON.stringify({ claude: CRED_A }));
+    symlinkSync(join(dir, "real"), join(dir, "credentials.json"));
+    expect(readCredentials(dir)).toBeUndefined();
+    rmSync(join(dir, "credentials.json"));
+    writeFileSync(join(dir, "credentials.json"), JSON.stringify({ claude: "short" }));
+    expect(readCredentials(dir)).toBeUndefined();
+  });
+
+  it("gives a step the value of its reference, and the request file never needed it", async () => {
+    const dir = secretsDir();
+    writeCredentials(list(["claude", CRED_A]), dir);
+    const seen: Record<string, string | undefined>[] = [];
+    startRunner({ secretsDir: dir, hostEnv: (e: Record<string, string>) => (seen.push(e), { ...e, PATH: process.env.PATH }) });
+    const id = submit('printf "%s" "$TOKEN_X" > out.txt', { credentials: { TOKEN_X: "claude" } });
+    expect((await relay(id)).code).toBe(0);
+    expect(seen[0]?.TOKEN_X).toBe(CRED_A);
+    expect(readFileSync(join(dirs.work, "out.txt"), "utf8")).toBe(CRED_A);
+  });
+
+  it("fails a step that names a credential the container does not have (125, a fixed message)", async () => {
+    const dir = secretsDir();
+    writeCredentials(list(["claude", CRED_A]), dir);
+    startRunner({ secretsDir: dir });
+    const marker = join(dirs.work, "ran");
+    const id = submit(`touch ${marker}`, { credentials: { TOKEN_X: "github" } });
+    const r = await relay(id);
+    expect(r.code).toBe(RELAY_FAILED);
+    expect(r.stderr).toContain("the run container has no credential this step needs");
+    expect(existsSync(marker)).toBe(false);
+    expect(JSON.parse(readFileSync(join(stepDir(id), "exit.json"), "utf8")).error).toBe("the run container has no credential this step needs");
+  });
+
+  it("refuses a request with a bad reference", () => {
+    const id = "b".repeat(32);
+    const base = { v: 2, id, cmd: "x", args: [], cwd: "/w", env: {}, stdin: "" };
+    const check = (credentials: unknown) => validateRequest(JSON.stringify({ ...base, credentials }), id).ok;
+    expect([check({ TOKEN_X: "claude" }), check({ "bad name": "claude" }), check({ TOKEN_X: "Claude" }), check({ TOKEN_X: 5 }), check([]), check(null)]).toEqual([true, false, false, false, false, false]);
+    expect(check(Object.fromEntries(Array.from({ length: 33 }, (_, i) => [`V${i}`, "claude"])))).toBe(false);
+    expect(validateRequest(JSON.stringify(base), id)).toMatchObject({ ok: true, request: { credentials: {} } });
+  });
+
+  it("hides a credential in stdout and stderr files, and counts what it wrote (the split across chunks is tested on makeMasker)", async () => {
+    const dir = secretsDir();
+    writeCredentials(list(["claude", CRED_A]), dir);
+    startRunner({ secretsDir: dir });
+    // the value is printed whole and in two writes: whatever the chunks the pipe delivers, the files hold no value
+    const half = Math.floor(CRED_A.length / 2);
+    const script = [
+      `printf "before ${CRED_A} after\\n"`,
+      `printf "${CRED_A.slice(0, half)}"; printf "${CRED_A.slice(half)} end\\n"`,
+      `printf "err ${CRED_A}\\n" >&2`,
+      `printf "${CRED_A.slice(0, half)}" >&2; printf "${CRED_A.slice(half)}" >&2`,
+    ].join("; ");
+    const id = submit(script);
+    const r = await relay(id);
+    expect(r.code).toBe(0);
+    expect(r.stdout).toBe("before *** after\n*** end\n");
+    expect(r.stderr).toBe("err ***\n***");
+    for (const f of ["stdout", "stderr"]) expect(readFileSync(join(stepDir(id), f), "utf8")).not.toContain(CRED_A);
+    expect(JSON.parse(readFileSync(join(stepDir(id), "exit.json"), "utf8"))).toMatchObject({ stdoutBytes: Buffer.byteLength(r.stdout), stderrBytes: Buffer.byteLength(r.stderr) });
+  });
+
+  it("masks a value split at every point between two chunks, and at three points (no process, no timing)", () => {
+    for (let at = 1; at < CRED_A.length; at++) {
+      const m = makeMasker([CRED_A]);
+      const out = Buffer.concat([m.push(Buffer.from(`x${CRED_A.slice(0, at)}`)), m.push(Buffer.from(`${CRED_A.slice(at)}y`)), m.end()]).toString("utf8");
+      expect(out, `split at ${at}`).toBe("x***y");
+    }
+    const m = makeMasker([CRED_A]);
+    const a = CRED_A.slice(0, 4);
+    const b = CRED_A.slice(4, 9);
+    const c = CRED_A.slice(9);
+    expect(Buffer.concat([m.push(Buffer.from(a)), m.push(Buffer.from(b)), m.push(Buffer.from(c)), m.end()]).toString("utf8")).toBe("***");
+  });
+
+  it("masks a value at the very end of the output, and passes other bytes through unchanged", () => {
+    const m = makeMasker([CRED_A, CRED_B]);
+    const parts = [m.push(Buffer.from("a ")), m.push(Buffer.from(CRED_A.slice(0, 5))), m.push(Buffer.from(`${CRED_A.slice(5)}${CRED_B.slice(0, 3)}`)), m.push(Buffer.from(`${CRED_B.slice(3)}é\n`)), m.end()];
+    expect(Buffer.concat(parts).toString("utf8")).toBe("a ******é\n");
+    const plain = makeMasker([]);
+    const bytes = Buffer.from([0xff, 0xfe, 0x00]);
+    expect(plain.push(bytes)).toBe(bytes);
+    // the bytes of a character that is split across chunks come out whole
+    const w = makeMasker([CRED_A]);
+    const out = Buffer.concat([w.push(Buffer.from([0xc3])), w.push(Buffer.from([0xa9])), w.end()]);
+    expect(out.toString("utf8")).toBe("é");
   });
 });

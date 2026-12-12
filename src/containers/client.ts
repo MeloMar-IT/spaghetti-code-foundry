@@ -11,7 +11,10 @@ const MAX_RESPONSE_BYTES = 512 * 1024;
  * An aborted `signal` closes the connection and rejects (the service may still have done the work: ask `status` after it).
  */
 export async function containerRequest(socketPath: string, req: ContainerRequest, o?: { timeoutMs?: number; signal?: AbortSignal }): Promise<ContainerResponse> {
-  const checked = ContainerRequestSchema.parse(req);
+  // the schema's own error is not passed on: it could name a part of a credential
+  const parsed = ContainerRequestSchema.safeParse(req);
+  if (!parsed.success) throw new Error("The request to the container service is not valid.");
+  const checked = parsed.data;
   const timeoutMs = o?.timeoutMs ?? (checked.op === "start" ? START_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
   return new Promise<ContainerResponse>((resolve, reject) => {
     const socket = connect(socketPath);

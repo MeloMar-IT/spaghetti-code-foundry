@@ -14,7 +14,9 @@ import { nextStepEnv } from "../next-step.js";
 import { loadConfig, loadRepoVars, type Config } from "../config.js";
 import { factoryHome } from "../flow/load.js";
 import { claimRunStart, workspaceHome } from "../home.js";
-import { providerKeyVars, roleSpecs } from "../agents/targets.js";
+import { providerKeyVars, roleSpecs, runRoles } from "../agents/targets.js";
+import { releaseRunCredentials, runCredentials } from "../containers/credentials.js";
+import { containerRepoToken } from "./repo-broker.js";
 import { CANNOT_READ, hideKeyVars, redactText, requireRedaction } from "../credentials/redact.js";
 import { aiAccountIdsOf, hideAiAccounts } from "../auth/ai-accounts.js";
 import { hideAiToken } from "../auth/ai-token.js";
@@ -714,7 +716,21 @@ async function drive(
     // the container starts inside the try whose finally removes it: a failure while starting or saving cannot leave one behind
     if (inContainer) {
       try {
-        box = await startRunContainer({ client, summary, signal: opts.signal, log, ...opts.containerStart });
+        // the credentials this run's steps need, chosen here and given to the container with its start (#1452); the log names kinds only
+        const chosen = summary.flowDef
+          ? await runCredentials({
+              runId: summary.runId,
+              config,
+              flow: summary.flowDef,
+              repo: summary.repo,
+              vars: scope.ctx.vars,
+              accounts: summary.aiAccounts,
+              roles: runRoles(summary),
+              repoToken: () => containerRepoToken({ engine, vars: scope.ctx.vars }),
+            })
+          : undefined;
+        for (const line of chosen?.lines ?? []) log(`· run container: ${line}`);
+        box = await startRunContainer({ client, summary, signal: opts.signal, log, keyVars: providerKeyVars(config), ...(chosen ? { credentials: chosen.credentials } : {}), ...opts.containerStart });
       } catch (e) {
         if (opts.signal?.aborted) return finish(summary, opts, config, { outcome: "cancelled", reason: "cancelled by user", next: summary.state.next, lastOutput: "" });
         return finish(summary, opts, config, { outcome: "failed", reason: (e as Error).message, next: summary.state.next, lastOutput: "" });
@@ -728,6 +744,7 @@ async function drive(
   } finally {
     // the container goes before the run is marked as no longer running; a run another process took over keeps its container
     if (box && !lost()) await stopRunContainer({ client, summary, log });
+    releaseRunCredentials(summary.runId);
     unmarkRunning(summary.runId, marker, summary.workspace);
   }
   result = completeRun(policy, evidence, result, summary.totalCostUsd, log);

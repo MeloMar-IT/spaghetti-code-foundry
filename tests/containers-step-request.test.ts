@@ -71,7 +71,7 @@ describe("stepRequest", () => {
     expect(r.args).toEqual(["-c", `ls /work/x ${workspace}2`]); // a folder that only starts like the workspace is left alone
     expect(r.stdin).toBe("work in /work.");
     expect(r.env).toMatchObject({ FACTORY_TOOLS: "/scf/tools", FACTORY_WORKDIR: "/work", GIT_CONFIG_VALUE_0: "/scf/hooks", FACTORY_SECRET_SCAN: "/scf/tools/secret-scan" });
-    expect(r).toMatchObject({ v: 1, id: "a".repeat(32), cmd: "/bin/sh" });
+    expect(r).toMatchObject({ v: 2, id: "a".repeat(32), cmd: "/bin/sh" });
   });
 
   it("refuses a folder outside the workspace", () => {
@@ -102,6 +102,43 @@ describe("stepRequest", () => {
   });
 });
 
+describe("the run's credentials in a step request (#1452)", () => {
+  const VALUE = "fake-credential-value-aaaa";
+  const refs = new Map([[VALUE, "claude"]]);
+
+  it("turns a value that is a credential into a reference, and leaves other values alone", () => {
+    const { workspace, c } = makeRun({ credentialRefs: refs });
+    const r = stepRequest(c, "a".repeat(32), input({ cwd: workspace, env: { CLAUDE_CODE_OAUTH_TOKEN: VALUE, OTHER: "plain", NOT_EQUAL: `${VALUE}x` } }));
+    expect(r.credentials).toEqual({ CLAUDE_CODE_OAUTH_TOKEN: "claude" });
+    expect(r.env).not.toHaveProperty("CLAUDE_CODE_OAUTH_TOKEN");
+    expect(r.env).toMatchObject({ OTHER: "plain", NOT_EQUAL: `${VALUE}x` });
+    // a request of a run without credentials has no such field
+    expect(stepRequest({ ...c, credentialRefs: undefined }, "a".repeat(32), input({ cwd: workspace })).credentials).toBeUndefined();
+  });
+
+  it("refuses a provider key that changed during the run, and writes no request file for it", () => {
+    // the sign-in of step one was given to the container at the start; the account was rotated before step two
+    const ROTATED = "fake-rotated-claude-value-0007";
+    const { workspace, c } = makeRun({ credentialRefs: refs });
+    expect(stepRequest(c, "a".repeat(32), input({ cwd: workspace, env: { CLAUDE_CODE_OAUTH_TOKEN: VALUE } })).credentials).toEqual({ CLAUDE_CODE_OAUTH_TOKEN: "claude" });
+    expect(() => stepRequest(c, "a".repeat(32), input({ cwd: workspace, env: { CLAUDE_CODE_OAUTH_TOKEN: ROTATED } }))).toThrow(/not given to the run container/);
+    expect(() => writeStepRequest(c, input({ cwd: workspace, env: { ANTHROPIC_API_KEY: ROTATED } }))).toThrow(/ANTHROPIC_API_KEY/);
+    expect(readdirSync(c.requestsDir)).toEqual([]);
+    // a provider key of a name the config names (keyVars) is covered too; any other variable is not refused
+    const other = makeRun({ keyVars: ["PROXY_KEY_VAR"] });
+    expect(() => stepRequest(other.c, "a".repeat(32), input({ cwd: other.workspace, env: { PROXY_KEY_VAR: ROTATED } }))).toThrow(/PROXY_KEY_VAR/);
+    expect(stepRequest(other.c, "a".repeat(32), input({ cwd: other.workspace, env: { OTHER: ROTATED } })).env).toMatchObject({ OTHER: ROTATED });
+  });
+
+  it("never writes the value to the request file", () => {
+    const { workspace, c } = makeRun({ credentialRefs: refs });
+    const id = writeStepRequest(c, input({ cwd: workspace, env: { CLAUDE_CODE_OAUTH_TOKEN: VALUE } }));
+    const text = readFileSync(join(c.requestsDir, `${id}.json`), "utf8");
+    expect(text).not.toContain(VALUE);
+    expect(JSON.parse(text)).toMatchObject({ v: 2, credentials: { CLAUDE_CODE_OAUTH_TOKEN: "claude" } });
+  });
+});
+
 describe("writeStepRequest", () => {
   it("writes the request with mode 0600, leaves no temp file, and gives a new random id each time", () => {
     const { workspace, c } = makeRun();
@@ -111,7 +148,7 @@ describe("writeStepRequest", () => {
     expect(a).not.toBe(b);
     expect(readdirSync(c.requestsDir).sort((x, y) => (x < y ? -1 : 1))).toEqual([`${a}.json`, `${b}.json`].sort((x, y) => (x < y ? -1 : 1)));
     expect(statSync(join(c.requestsDir, `${a}.json`)).mode & 0o777).toBe(0o600);
-    expect(JSON.parse(readFileSync(join(c.requestsDir, `${a}.json`), "utf8"))).toMatchObject({ v: 1, id: a, cwd: "/work" });
+    expect(JSON.parse(readFileSync(join(c.requestsDir, `${a}.json`), "utf8"))).toMatchObject({ v: 2, id: a, cwd: "/work" });
   });
 
   it("refuses a request that is too large, and one whose folder is outside the workspace, and leaves nothing", () => {
@@ -170,11 +207,13 @@ describe("containerRunRefusal", () => {
 /** A container service of one run, answered from memory. */
 function fakeService(over: { state?: "absent" | "running"; startFails?: boolean; startLosesAnswer?: boolean; ready?: string | null; readyLateMs?: number; stopFails?: boolean; statusThrows?: boolean; onStart?: () => Promise<void> } = {}) {
   const calls: string[] = [];
+  const requests: ContainerRequest[] = [];
   const runDirRef: { dir?: string } = {};
   let present = over.state === "running";
   const client: ContainerClient = {
     async request(req: ContainerRequest, o): Promise<ContainerResponse> {
       calls.push(req.op);
+      requests.push(req);
       if (req.op === "status") {
         if (over.statusThrows) throw new Error("Cannot reach the container service: ENOENT");
         return { ok: true, state: present ? "running" : "absent" };
@@ -192,7 +231,7 @@ function fakeService(over: { state?: "absent" | "running"; startFails?: boolean;
         if (over.startLosesAnswer) throw new Error("The container service did not answer in time.");
         // the runner writes `ready` when it starts: `readyLateMs` puts that after the answer of the start, as a real container does
         const write = (): void => {
-          if (over.ready !== null && runDirRef.dir) writeFileSync(join(runDirRef.dir, "container", "results", "ready"), over.ready ?? '{"protocol":1}');
+          if (over.ready !== null && runDirRef.dir) writeFileSync(join(runDirRef.dir, "container", "results", "ready"), over.ready ?? '{"protocol":2}');
         };
         if (over.readyLateMs) setTimeout(write, over.readyLateMs);
         else write();
@@ -201,7 +240,7 @@ function fakeService(over: { state?: "absent" | "running"; startFails?: boolean;
       return { ok: true };
     },
   };
-  return { client, calls, runDirRef, isPresent: () => present };
+  return { client, calls, requests, runDirRef, isPresent: () => present };
 }
 
 describe("startRunContainer", () => {
@@ -224,6 +263,23 @@ describe("startRunContainer", () => {
     expect(s.summary.containerStarts).toHaveLength(1);
     expect(Number.isInteger(s.summary.containerStarts?.[0]?.ms)).toBe(true);
     expect(s.logs.join("\n")).toMatch(/run container started in \d+ ms/);
+  });
+
+  it("sends the credentials with the start, and keeps them out of the container object's JSON (#1452)", async () => {
+    const { runDir } = makeRun();
+    const svc = fakeService();
+    const credentials = [{ id: "claude", value: "fake-credential-value-aaaa" }];
+    const c = await start(runDir, svc, { credentials }).done;
+    expect(svc.requests.find((r) => r.op === "start")).toEqual({ op: "start", runId: "r1", credentials });
+    expect(JSON.stringify(c)).not.toContain("fake-credential-value-aaaa");
+    expect(c.credentialRefs?.get("fake-credential-value-aaaa")).toBe("claude");
+  });
+
+  it("sends a plain start when the run has no credentials", async () => {
+    const { runDir } = makeRun();
+    const svc = fakeService();
+    await start(runDir, svc, { credentials: [] }).done;
+    expect(svc.requests.find((r) => r.op === "start")).toEqual({ op: "start", runId: "r1" });
   });
 
   it("keeps the last 50 start times", async () => {
@@ -301,7 +357,7 @@ describe("startRunContainer", () => {
 
   it("fails with the restart hint for a runner of another protocol", async () => {
     const { runDir } = makeRun();
-    const svc = fakeService({ ready: '{"protocol":2}' });
+    const svc = fakeService({ ready: '{"protocol":1}' });
     await expect(start(runDir, svc).done).rejects.toThrow(/another version.*scf containers/);
     expect(svc.isPresent()).toBe(false);
   });
@@ -309,7 +365,7 @@ describe("startRunContainer", () => {
   it("does not read a ready file that is a link", async () => {
     const { runDir } = makeRun();
     const target = join(root, "ready-target");
-    writeFileSync(target, '{"protocol":1}');
+    writeFileSync(target, '{"protocol":2}');
     const svc = fakeService({ ready: null, onStart: async () => (await import("node:fs")).symlinkSync(target, join(runDir, "container", "results", "ready")) });
     await expect(start(runDir, svc).done).rejects.toThrow(/did not start in time/);
   });

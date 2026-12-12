@@ -41,6 +41,9 @@ export interface ContainerLimits {
 }
 
 export const PIDS_LIMIT = 512;
+/** The tmpfs that holds the run's credentials (#1452): written once after the container starts, gone with the container. */
+export const SECRETS_IN_CONTAINER = "/scf/secrets";
+export const CREDENTIALS_FILE = "credentials.json";
 export const HOME_IN_CONTAINER = "/home/scf";
 
 export const FORBIDDEN = ["--privileged", "--network=host", "--pid=host", "--ipc=host", "--memory-reservation", "--cpu-shares", "--cpuset-cpus", "--cpu-rt-"] as const;
@@ -186,6 +189,7 @@ export function startArgs(o: {
     "--read-only",
     "--tmpfs", "/tmp:rw,nosuid,nodev,size=256m,mode=1777",
     "--tmpfs", `${home}:rw,nosuid,nodev,size=256m,mode=0700,uid=${o.uid},gid=${o.gid}`,
+    "--tmpfs", `${SECRETS_IN_CONTAINER}:rw,nosuid,nodev,noexec,size=1m,mode=0700,uid=${o.uid},gid=${o.gid}`,
     "-e", `HOME=${home}`,
     "--memory", `${memoryMb}m`,
     "--memory-swap", `${memoryMb}m`,
@@ -203,7 +207,19 @@ export function startArgs(o: {
   return args;
 }
 
-export const stopArgs = (name: string): string[] => ["rm", "-f", name];
+/**
+ * The call that writes the run's credentials into the container (#1452): the runner's `credentials` mode reads them from stdin.
+ * Nothing secret is in these arguments.
+ */
+export function credentialsArgs(installId: string, runId: string, uid: number, gid: number): string[] {
+  const name = containerName(installId, runId);
+  if (!Number.isInteger(uid) || !Number.isInteger(gid) || uid <= 0 || gid < 0) throw new ContainerRefusal("the container must not run as root");
+  const args = ["exec", "-i", "--user", `${uid}:${gid}`, name, "node", RUNNER_IN_CONTAINER, "credentials", SECRETS_IN_CONTAINER];
+  if (args.some(isForbiddenArg)) throw new ContainerRefusal("a forbidden Docker option");
+  return args;
+}
+
+export const stopArgs =(name: string): string[] => ["rm", "-f", name];
 export const statusArgs = (name: string): string[] => ["inspect", "--format", "{{.State.Status}}", name];
 export const logsArgs = (name: string, lines: number): string[] => ["logs", "--tail", String(lines), name];
 export const listArgs = (installId: string): string[] => ["ps", "-a", "--filter", `label=scf.install=${installId}`, "--format", "{{.Names}}"];

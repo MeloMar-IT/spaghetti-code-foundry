@@ -25,7 +25,7 @@ import { lockRoot } from "../engine/running.js";
 import { noSonarEnv } from "../engine/sonar-step.js";
 import { runSandbox, sandboxHomeEnv, sandboxProfile, stepSandboxPaths, workspaceCacheEnv, workspaceJavaDir, workspaceSlotsDir } from "../engine/os-sandbox.js";
 import { modelHosts, proxyEnv, startEgress, type Egress } from "../engine/egress.js";
-import { shortEnv, shortEnvRun } from "../engine/short-env.js";
+import { containerSignInEnv, shortEnv, shortEnvRun } from "../engine/short-env.js";
 import { addAiToken } from "../auth/ai-token.js";
 import { accountIdFor, aiAccountRefused, aiAccountSettingsConflict, aiAccountSignIn, claudeSettingsConflict } from "./ai-account-env.js";
 import { type StepCommands, gateDenied, readGateRefusals, refusedCommandStop, stepCommands, storyOfRun } from "./command-allow.js";
@@ -127,6 +127,8 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
     // A user's run gets only the short environment plus what this agent and provider need (see short-env.ts).
     const short = shortEnvRun(engine.summary.owner, engine.summary.workspace);
     if (short) env = shortEnv(env, engine.config, { agent: t.agent, kind: t.provider.kind });
+    // an admin's step in a run container has none of the server's variables: it gets the sign-in its agent and provider permit (#1452)
+    else if (engine.container) env = containerSignInEnv(env, { agent: t.agent, kind: t.provider.kind });
     if (t.agent === "claude") env = { ...env, ...claudeProviderEnv(t, tokenVarNames(engine.config)) };
     // the owner's shared AI account (#1378) replaces every other sign-in; a broken one stops the step, with no fallback
     const account = aiAccountSignIn(engine.summary.aiAccounts, t);

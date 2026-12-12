@@ -1,0 +1,181 @@
+import { aiAccountSignIn, CLAUDE_LOGIN_VARS, CODEX_LOGIN_VARS } from "../agents/ai-account-env.js";
+import { fallbackTargets, LOCAL_KINDS, resolveTarget, type Agent, type RoleSpecs, type Target } from "../agents/targets.js";
+import { readAiToken } from "../auth/ai-token.js";
+import type { RunAiAccounts } from "../auth/ai-accounts.js";
+import type { Config } from "../config.js";
+import type { ContainerRepoToken } from "../engine/repo-broker.js";
+import { loadFlow } from "../flow/load.js";
+import type { Flow } from "../flow/schema.js";
+import { inheritedEnv } from "../steps/process.js";
+import { CREDENTIAL_VALUE, MAX_CREDENTIALS, type RunCredential } from "./requests.js";
+import { holdRunCredentials } from "./run-steps.js";
+
+export { releaseRunCredentials } from "./run-steps.js";
+
+/**
+ * The credentials a run container gets (#1452): the agent sign-in of every agent and provider the flow uses, and a read-only
+ * GitHub token for the run's own repository. The server chooses them here, from the same sources a step uses today, and hands
+ * them to the container service in the `start` request. The lines for the run log name the kinds only, never a value.
+ */
+
+export interface CredentialDeps {
+  runId: string;
+  config: Config;
+  flow: Flow;
+  /** The repository of the run, to find sub-flows. */
+  repo: string;
+  /** The run's variables: `github_repo` is the repository of the GitHub token. */
+  vars: Record<string, string>;
+  /** The AI accounts of the run's owner (#1378), as recorded in the run. */
+  accounts?: RunAiAccounts;
+  roles?: RoleSpecs;
+  /** The server's environment (default: the one a step inherits). */
+  env?: NodeJS.ProcessEnv;
+  /** The stored Claude token (`scf auth set-token`); default: the Keychain. */
+  readToken?: () => string | undefined;
+  readAccount?: Parameters<typeof aiAccountSignIn>[2];
+  load?: typeof loadFlow;
+  /** The read-only GitHub token of the run's repository (see `containerRepoToken`). Not called for a run without a repository. */
+  repoToken: () => Promise<ContainerRepoToken>;
+}
+
+export interface ChosenCredentials {
+  credentials: RunCredential[];
+  /** One line for each kind of credential (or why there is none). No value is in any line. */
+  lines: string[];
+}
+
+/** How deep sub-flows are looked into (the engine's own limit). */
+const SUB_FLOW_DEPTH = 5;
+
+/** Every target an agent step of this flow, or of a sub-flow, can run on: for each visit the router tells apart, and the fallbacks. */
+export function flowAgentTargets(flow: Flow, config: Config, repo: string, load: typeof loadFlow, roles?: RoleSpecs, seen: ReadonlySet<string> = new Set(), depth = 0): Target[] {
+  const visits = [...new Set([1, ...config.router.rules.map((r) => r.min_visit ?? 1)])];
+  const out: Target[] = [];
+  let agentStep = false;
+  for (const step of flow.steps) {
+    try {
+      if (step.type === "claude") {
+        agentStep = true;
+        for (const visit of visits) {
+          try {
+            out.push(resolveTarget(step, flow, config, visit, roles));
+          } catch {
+            // a target that cannot be worked out reports its own error when the step runs
+          }
+        }
+      } else if (step.type === "flow" && depth < SUB_FLOW_DEPTH) {
+        const child = load(step.flow, repo);
+        if (seen.has(child.path)) continue;
+        out.push(...flowAgentTargets(child.flow, config, repo, load, roles, new Set([...seen, child.path]), depth + 1));
+      }
+    } catch {
+      // a sub-flow that cannot be loaded reports its own error when it runs
+    }
+  }
+  if (agentStep) out.push(...fallbackTargets(config));
+  return out;
+}
+
+const kindText = (t: Target): string => `${t.agent} (${t.providerName})`;
+const LOGIN_VARS: Record<Agent, readonly string[]> = { claude: CLAUDE_LOGIN_VARS, codex: CODEX_LOGIN_VARS };
+
+/** The sign-in values of one target: [source text, values]. Never throws; `note` is a line when the sign-in cannot be found. */
+function signInOf(t: Target, d: CredentialDeps, env: NodeJS.ProcessEnv): { values: string[]; note?: string } {
+  const values: string[] = [];
+  const account = aiAccountSignIn(d.accounts, t, d.readAccount);
+  if (account) {
+    if ("refused" in account) return { values, note: `the AI account for ${t.agent} cannot be read` };
+    for (const v of Object.values(account.env)) if (typeof v === "string") values.push(v);
+    return { values };
+  }
+  const own = t.agent === "claude" ? t.provider.kind === "anthropic" : t.provider.kind === "openai";
+  if (own) {
+    for (const name of LOGIN_VARS[t.agent]) {
+      const v = env[name];
+      if (v) values.push(v);
+    }
+    // the stored Claude token, when the step would get no key variable
+    if (t.agent === "claude" && values.length === 0) {
+      const token = d.readToken ? d.readToken() : readAiToken();
+      if (token !== undefined) values.push(token);
+    }
+  }
+  const keyVar = t.provider.api_key_env;
+  if (keyVar && !LOCAL_KINDS.includes(t.provider.kind)) {
+    const v = (d.env ?? process.env)[keyVar]; // the variable a provider step reads (claudeProviderEnv)
+    if (v) values.push(v);
+  }
+  return { values };
+}
+
+/**
+ * Chooses the credentials of a run. Never throws: a source that fails gives a line and no credential. A run with no agent
+ * step gets no agent sign-in; a run with no repository gets no GitHub token.
+ */
+export async function runCredentials(d: CredentialDeps): Promise<ChosenCredentials> {
+  const credentials: RunCredential[] = [];
+  const lines: string[] = [];
+  const ids = new Map<string, string>();
+  const add = (id: string, value: string): boolean => {
+    if (!CREDENTIAL_VALUE.test(value)) return false;
+    if (ids.has(value)) return true;
+    if (credentials.length >= MAX_CREDENTIALS) return false;
+    ids.set(value, id);
+    credentials.push({ id, value });
+    return true;
+  };
+
+  let targets: Target[] = [];
+  try {
+    targets = flowAgentTargets(d.flow, d.config, d.repo, d.load ?? loadFlow, d.roles);
+  } catch {
+    lines.push("agent sign-in: the flow's agents could not be worked out, so the steps bring their own sign-in");
+  }
+  const env = d.env ?? inheritedEnv();
+  const done = new Set<string>();
+  let providerNo = 0;
+  for (const t of targets) {
+    const key = `${t.agent}:${t.providerName}`;
+    if (done.has(key)) continue;
+    done.add(key);
+    if (LOCAL_KINDS.includes(t.provider.kind)) continue; // a local provider needs no sign-in
+    let found: ReturnType<typeof signInOf>;
+    try {
+      found = signInOf(t, d, env);
+    } catch {
+      found = { values: [], note: `the sign-in for ${t.agent} could not be read` };
+    }
+    if (found.note) lines.push(`no agent sign-in for ${kindText(t)}: ${found.note}`);
+    const base = t.providerName === (t.agent === "codex" ? "openai" : "anthropic") ? t.agent : `provider-${++providerNo}`;
+    let n = 0;
+    let given = 0;
+    let rejected = false;
+    for (const value of found.values) {
+      const id = n === 0 ? base : `${base}-${n + 1}`.slice(0, 32);
+      if (add(id, value)) {
+        given++;
+        n++;
+      } else rejected = true;
+    }
+    if (given > 0) lines.push(`agent sign-in for ${kindText(t)}`);
+    else if (!found.note) lines.push(rejected ? `no agent sign-in for ${kindText(t)}: the value cannot be given to a container` : `no agent sign-in for ${kindText(t)}: none is set`);
+  }
+
+  if (!d.vars.github_repo?.trim()) {
+    lines.push("no GitHub token: the run has no repository");
+  } else {
+    let token: ContainerRepoToken;
+    try {
+      token = await d.repoToken();
+    } catch {
+      token = { none: "the token could not be made" };
+    }
+    if ("none" in token) lines.push(`no GitHub token: ${token.none}`);
+    else if (add("github", token.token)) lines.push("GitHub token (read-only, the run's repository)");
+    else lines.push("no GitHub token: the token cannot be given to a container");
+  }
+  if (credentials.length === 0) lines.push("the run container got no credentials");
+  holdRunCredentials(d.runId, credentials);
+  return { credentials, lines };
+}

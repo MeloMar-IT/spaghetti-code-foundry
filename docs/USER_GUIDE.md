@@ -6322,6 +6322,7 @@ What happens then:
 - A run refuses at once, before its first step, when it cannot run in a container: a team's run, a flow whose workspace is not `empty`, or the default image. It fails with the reason; set `containers.runs` to `off` to run it as before.
 - A shell step with its own Docker image (`sandbox.docker_image` in the flow) fails at once with a message, because a container cannot start another container. Remove the image from the step, or turn `containers.runs` off.
 - Limits (`containers.memory_mb`, `containers.cpus`, `containers.max_minutes`) apply to the run's container as before.
+- **Credentials.** A run's container gets only what its steps need: the agent sign-in for each agent and provider the flow uses (none when the flow has no agent step), and a read-only GitHub token for the run's repository (none when the run has no repository, or when the repository uses a personal token or a deploy key). The credentials live in a memory file in the container and are gone when it is removed. The run log says which kinds it gave, and why there is no GitHub token. The stored Claude token is a long-lived token: the copy in the container stays valid after the run, so rotate it if you think it leaked. See "Run containers (#1238)" in `docs/THREAT_MODEL.md` for what an agent in a container can and cannot do.
 
 Nothing has been run against a real Docker Engine yet, so check the first run on your machine.
 

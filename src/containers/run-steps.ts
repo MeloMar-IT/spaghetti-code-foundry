@@ -6,9 +6,25 @@ import type { Config } from "../config.js";
 import { engineHooksDir } from "../engine/guards.js";
 import { heldWorkspace } from "../engine/isolation.js";
 import type { RunSummary } from "../engine/state.js";
+import { KNOWN_KEY_VARS } from "../agents/targets.js";
 import { HOME_IN_CONTAINER, MOUNTS } from "./args.js";
 import { containerRequest } from "./client.js";
-import type { ContainerRequest, ContainerResponse } from "./requests.js";
+import { hideValueSource } from "../credentials/redact.js";
+import type { ContainerRequest, ContainerResponse, RunCredential } from "./requests.js";
+
+/** The credential values of the runs of this process, per run id: hidden in every log and output while the run lasts (#1452). */
+const heldCredentials = new Map<string, readonly string[]>();
+
+/** Hides the values of a run's credentials until `releaseRunCredentials`. */
+export function holdRunCredentials(runId: string, credentials: readonly RunCredential[]): void {
+  if (credentials.length === 0) return;
+  heldCredentials.set(runId, credentials.map((c) => c.value));
+  hideValueSource("run-container-credentials", () => [...heldCredentials.values()].flat());
+}
+
+export function releaseRunCredentials(runId: string): void {
+  heldCredentials.delete(runId);
+}
 
 /**
  * The steps of a run in its run container (#1451): the lifecycle (start before the first step, stop when the run ends or waits),
@@ -17,7 +33,9 @@ import type { ContainerRequest, ContainerResponse } from "./requests.js";
 
 export const RUN_CONTAINER_HINT = "start `scf containers` on this computer (and restart it after an upgrade)";
 export const OWN_IMAGE_IN_RUN_CONTAINER = "this step has its own Docker image, which a run container cannot use; remove sandbox.docker_image for the step or turn containers.runs off";
-export const REQUEST_VERSION = 1;
+/** 2 (#1452): a request may hold references to the run's credentials. The step runner has the same number as its protocol. */
+export const REQUEST_VERSION = 2;
+export const RUNNER_PROTOCOL = 2;
 /** The most a request file may hold (the prompt of an agent step is in it). */
 export const MAX_STEP_REQUEST_BYTES = 16 * 1024 * 1024;
 const READY_WAIT_MS = 20_000;
@@ -50,6 +68,13 @@ export interface StepContainer {
   /** The folders that the container sees, as the paths a step knows them by and the paths in the container. */
   readonly roots: readonly { host: string; target: string }[];
   readonly relayScript: string;
+  /**
+   * The run's credentials: value -> id. A step's environment value that equals one is not written to the request file;
+   * the request names the id and the step runner fills the value in. A Map, so a stray JSON.stringify shows `{}`.
+   */
+  readonly credentialRefs?: ReadonlyMap<string, string>;
+  /** The variables that hold a provider key: a value of one of them that is not a reference is refused (default: the known ones). */
+  readonly keyVars?: readonly string[];
   /** "name": a program given by a path outside the mapped folders is started by its file name (it is the one of the image). "keep": as given (tests). */
   readonly commands: "name" | "keep";
 }
@@ -102,6 +127,10 @@ export interface StartDeps {
   /** Folders of the tools and the hooks as the steps know them (default: the engine's own). */
   toolsDir?: string;
   hooksDir?: string;
+  /** The credentials the container gets with its start (#1452); steps get them by reference. */
+  credentials?: RunCredential[];
+  /** The provider key variables of the config (see StepContainer.keyVars). */
+  keyVars?: readonly string[];
 }
 
 const box = (runDir: string): string => join(runDir, "container");
@@ -196,7 +225,7 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
     if (gone) removeBox(runDir);
   };
   try {
-    const r = await client.request({ op: "start", runId: summary.runId }, { signal: d.signal });
+    const r = await client.request({ op: "start", runId: summary.runId, ...(d.credentials?.length ? { credentials: d.credentials } : {}) }, { signal: d.signal });
     if (!r.ok) throw new Error(r.error);
   } catch (e) {
     await undo();
@@ -222,7 +251,7 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
   } catch {
     protocol = undefined;
   }
-  if (protocol !== 1) {
+  if (protocol !== RUNNER_PROTOCOL) {
     await undo();
     throw fail(ready === undefined ? "the step runner in the run container did not start in time" : "the step runner in the run container is of another version");
   }
@@ -252,6 +281,8 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
       ...hosts(hooks).map((host) => ({ host, target: MOUNTS.hooks.target })),
     ],
     relayScript: join(tools, "containers", "step-runner.mjs"),
+    credentialRefs: new Map((d.credentials ?? []).map((c) => [c.value, c.id])),
+    keyVars: d.keyVars ?? KNOWN_KEY_VARS,
     commands: d.commands ?? "name",
   };
 }
@@ -262,6 +293,7 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
  * when its time is up.
  */
 export async function stopRunContainer(d: { client: ContainerClient; summary: Pick<RunSummary, "runId" | "runDir">; log: (line: string) => void }): Promise<void> {
+  releaseRunCredentials(d.summary.runId);
   let why = "";
   let gone = false;
   try {
@@ -324,13 +356,24 @@ export function stepRequest(c: StepContainer, id: string, o: StepRequestInput): 
     const v = process.env[k];
     if (v !== undefined) env[k] = v;
   }
-  for (const [k, v] of Object.entries(o.env)) if (v !== undefined) env[k] = mapText(c, v);
+  // a value that is one of the run's credentials is never written: the request names its id, the runner fills it in
+  const credentials: Record<string, string> = {};
+  const keyVars = c.keyVars ?? KNOWN_KEY_VARS;
+  for (const [k, v] of Object.entries(o.env)) {
+    if (v === undefined) continue;
+    const ref = c.credentialRefs?.get(v);
+    if (ref !== undefined) credentials[k] = ref;
+    // a sign-in that was not given to the container (it changed during the run, e.g. a rotated AI account): it would reach the
+    // host's request file and no output mask, so the step is refused instead
+    else if (keyVars.includes(k)) throw new Error(`the sign-in in ${k} was not given to the run container when the run started; the step cannot run in the run container`);
+    else env[k] = mapText(c, v);
+  }
   env.HOME = HOME_IN_CONTAINER;
   env.PATH = CONTAINER_PATH;
   env.TMPDIR = "/tmp";
   let cmd = mapText(c, o.cmd);
   if (c.commands === "name" && cmd.startsWith("/") && !cmd.startsWith("/work/") && !cmd.startsWith("/scf/") && !SYSTEM_PATH.test(cmd)) cmd = basename(cmd);
-  return { v: REQUEST_VERSION, id, cmd, args: o.args.map((a) => mapText(c, a)), cwd: mapCwd(c, o.cwd), env, stdin: mapText(c, o.stdin) };
+  return { v: REQUEST_VERSION, id, cmd, args: o.args.map((a) => mapText(c, a)), cwd: mapCwd(c, o.cwd), env, stdin: mapText(c, o.stdin), ...(Object.keys(credentials).length > 0 ? { credentials } : {}) };
 }
 
 /** Writes the request (mode 0600, temp file then rename) and returns its id. The relay removes it when the step has started. */

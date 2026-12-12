@@ -2,7 +2,8 @@
 // The step runner and the relay of a run container (#1451). Plain JavaScript, Node built-ins only: the runner starts inside the
 // container from the read-only tools mount, the relay runs on the server.
 //
-//   step-runner.mjs serve <seconds> [requestsDir resultsDir]   the runner (in the container)
+//   step-runner.mjs serve <seconds> [requestsDir resultsDir [secretsDir]]   the runner (in the container)
+//   step-runner.mjs credentials [dir]                          writes the run's credentials, read from stdin (in the container)
 //   step-runner.mjs relay <requestsDir> <resultsDir> <id>      the relay (on the server; one per step)
 //
 // The server writes a request file `<id>.json` (and, to cancel, `<id>.cancel`) into the request folder, which the container can
@@ -15,7 +16,15 @@ import { constants as osConstants } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-export const PROTOCOL = 1;
+export const PROTOCOL = 2;
+/** The run's credentials (#1452): `credentials` mode writes them here from stdin; a step names them by id. */
+export const SECRETS_DIR = "/scf/secrets";
+export const CREDENTIALS_FILE = "credentials.json";
+const CREDENTIAL_ID_RE = /^[a-z][a-z0-9-]{0,31}$/;
+const CREDENTIAL_VALUE_RE = /^[\x21-\x7e]{8,4096}$/;
+const MAX_CREDENTIALS = 8;
+const MAX_CREDENTIALS_BYTES = 64 * 1024;
+const MASK = "***";
 /** The exit code the relay gives when the step could not be run or its result cannot be trusted. */
 export const RELAY_FAILED = 125;
 const ID_RE = /^[0-9a-f]{32}$/;
@@ -52,7 +61,108 @@ export function validateRequest(raw, id) {
   if (typeof r.env !== "object" || r.env === null || Array.isArray(r.env)) return { ok: false, error: "the environment is not valid" };
   for (const [k, v] of Object.entries(r.env)) if (!NAME_RE.test(k) || k.length > 256 || !isText(v, MAX_REQUEST_BYTES)) return { ok: false, error: "the environment is not valid" };
   if (typeof r.stdin !== "string" || r.stdin.length > MAX_REQUEST_BYTES) return { ok: false, error: "the input is not valid" };
-  return { ok: true, request: { cmd: r.cmd, args: r.args, cwd: r.cwd, env: r.env, stdin: r.stdin } };
+  // references to the run's credentials: variable name -> credential id (never a value)
+  let credentials = {};
+  if (r.credentials !== undefined) {
+    const bad = typeof r.credentials !== "object" || r.credentials === null || Array.isArray(r.credentials) || Object.keys(r.credentials).length > 32;
+    if (bad || Object.entries(r.credentials).some(([k, v]) => !NAME_RE.test(k) || k.length > 256 || typeof v !== "string" || !CREDENTIAL_ID_RE.test(v))) return { ok: false, error: "the credentials are not valid" };
+    credentials = r.credentials;
+  }
+  return { ok: true, request: { cmd: r.cmd, args: r.args, cwd: r.cwd, env: r.env, stdin: r.stdin, credentials } };
+}
+
+// ── the run's credentials ──
+
+/**
+ * `credentials` mode: checks the list the service sends on stdin (`[{ id, value }]`) and writes `<dir>/credentials.json`
+ * (an object id -> value, mode 0600, temp file then rename). Throws an Error with a fixed text that never holds a value.
+ */
+export function writeCredentials(text, dir) {
+  let list;
+  try {
+    list = JSON.parse(text);
+  } catch {
+    throw new Error("the credentials are not JSON");
+  }
+  if (!Array.isArray(list) || list.length === 0 || list.length > MAX_CREDENTIALS) throw new Error("the credentials are not a valid list");
+  const out = {};
+  for (const c of list) {
+    const ok = typeof c === "object" && c !== null && !Array.isArray(c) && Object.keys(c).length === 2 && typeof c.id === "string" && typeof c.value === "string";
+    if (!ok || !CREDENTIAL_ID_RE.test(c.id) || !CREDENTIAL_VALUE_RE.test(c.value) || Object.hasOwn(out, c.id)) throw new Error("a credential is not valid");
+    out[c.id] = c.value;
+  }
+  const file = join(dir, CREDENTIALS_FILE);
+  try {
+    writeAtomic(file, JSON.stringify(out));
+  } catch {
+    rmSync(`${file}.tmp`, { force: true });
+    throw new Error("the credentials could not be written");
+  }
+  return Object.keys(out);
+}
+
+/** The credentials of the run (id -> value): `{}` when there is no file, undefined when it cannot be trusted. Plain file only, size-capped. */
+export function readCredentials(dir) {
+  const file = join(dir, CREDENTIALS_FILE);
+  try {
+    const st = lstatSync(file);
+    if (!st.isFile() || st.isSymbolicLink() || st.size > MAX_CREDENTIALS_BYTES) return undefined;
+    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    let text;
+    try {
+      const buf = Buffer.alloc(st.size);
+      const n = readSync(fd, buf, 0, buf.length, 0);
+      text = buf.subarray(0, n).toString("utf8");
+    } finally {
+      closeSync(fd);
+    }
+    const data = JSON.parse(text);
+    if (typeof data !== "object" || data === null || Array.isArray(data)) return undefined;
+    const out = {};
+    for (const [id, value] of Object.entries(data)) {
+      if (!CREDENTIAL_ID_RE.test(id) || typeof value !== "string" || !CREDENTIAL_VALUE_RE.test(value)) return undefined;
+      out[id] = value;
+    }
+    return out;
+  } catch (e) {
+    return e?.code === "ENOENT" ? {} : undefined;
+  }
+}
+
+/**
+ * Hides the values in a stream of chunks: every value becomes `***`. The last `longest - 1` characters of a chunk are kept back,
+ * so a value that is split across two chunks is still found. `push(buf)` and `end()` return the Buffer to write.
+ * Values are printable ASCII, so the bytes are looked at as latin1 text (one character a byte).
+ */
+export function makeMasker(values) {
+  const list = [...new Set(values)].filter((v) => v.length > 0).sort((a, b) => b.length - a.length);
+  if (list.length === 0) return { push: (buf) => buf, end: () => Buffer.alloc(0) };
+  const longest = list[0].length;
+  const first = new Set(list.map((v) => v[0]));
+  let carry = "";
+  const scan = (text, final) => {
+    const safeEnd = final ? text.length : text.length - (longest - 1);
+    const parts = [];
+    let runStart = 0;
+    let i = 0;
+    while (i < safeEnd) {
+      const hit = first.has(text[i]) ? list.find((v) => text.startsWith(v, i)) : undefined;
+      if (hit) {
+        parts.push(text.slice(runStart, i), MASK);
+        i += hit.length;
+        runStart = i;
+      } else {
+        i++;
+      }
+    }
+    parts.push(text.slice(runStart, i));
+    carry = final ? "" : text.slice(i);
+    return Buffer.from(parts.join(""), "latin1");
+  };
+  return {
+    push: (buf) => scan(carry + buf.toString("latin1"), false),
+    end: () => scan(carry, true),
+  };
 }
 
 const endStream = (s) =>
@@ -73,6 +183,7 @@ export function startStepRunner(o) {
   const pollMs = o.pollMs ?? 100;
   const graceMs = o.killGraceMs ?? 5000;
   const hostPath = o.hostPath ?? ((p) => p);
+  const secretsDir = o.secretsDir ?? SECRETS_DIR;
   const seen = new Set();
   const running = new Map();
   let stopped = false;
@@ -105,12 +216,25 @@ export function startStepRunner(o) {
       }
     };
     if (existsSync(join(requestsDir, `${id}.cancel`))) return fail("cancelled before it started");
+    // the run's credentials: a step names them by id; its environment gets the values here, and they are hidden in its output
+    const all = secretsDir ? readCredentials(secretsDir) : {};
+    const wanted = Object.entries(req.credentials ?? {});
+    let stepEnv = req.env;
+    if (wanted.length > 0) {
+      if (!all || wanted.some(([, credentialId]) => !Object.hasOwn(all, credentialId))) return fail("the run container has no credential this step needs");
+      stepEnv = { ...req.env };
+      for (const [varName, credentialId] of wanted) stepEnv[varName] = all[credentialId];
+    }
+    const hidden = Object.values(all ?? {});
+    const outMask = makeMasker(hidden);
+    const errMask = makeMasker(hidden);
     // `openOutput` is for tests: a stand-in for a disk that is full
     const open = o.openOutput ?? ((file) => createWriteStream(file, { flags: "wx", mode: 0o600 }));
     const out = open(join(dir, "stdout"));
     const err = open(join(dir, "stderr"));
     const bytes = { stdout: 0, stderr: 0 };
     let outputError = false;
+    let flushOutput = () => {};
     let child;
     let ended = false;
     let killTimer;
@@ -148,6 +272,7 @@ export function startStepRunner(o) {
         ended = true;
         clearTimeout(killTimer);
         signalGroup("SIGKILL"); // what the step left running does not outlive it
+        flushOutput(); // the characters kept back for the masker
         await endStream(out);
         await endStream(err);
         try {
@@ -160,24 +285,36 @@ export function startStepRunner(o) {
       };
       let exited;
       try {
-        child = spawn(hostPath(req.cmd), req.args, { cwd: hostPath(req.cwd), env: o.hostEnv ? o.hostEnv(req.env) : req.env, detached: true, stdio: ["pipe", "pipe", "pipe"] });
+        child = spawn(hostPath(req.cmd), req.args, { cwd: hostPath(req.cwd), env: o.hostEnv ? o.hostEnv(stepEnv) : stepEnv, detached: true, stdio: ["pipe", "pipe", "pipe"] });
       } catch (e) {
         void conclude(null, null, `failed to start: ${e?.code ?? "error"}`);
         return;
       }
-      const sink = (stream, file, name) => {
-        stream.on("data", (buf) => {
-          if (outputError) return;
+      // what is written (and counted) is the masked text: the result files never hold a credential value
+      const sink = (stream, file, name, mask) => {
+        const write = (buf) => {
+          if (buf.length === 0) return true;
           bytes[name] += buf.length;
-          if (!file.write(buf)) {
+          return file.write(buf);
+        };
+        stream.on("data", (chunk) => {
+          if (outputError) return;
+          if (!write(mask.push(chunk))) {
             stream.pause();
             file.once("drain", () => stream.resume());
           }
         });
         stream.on("error", outputFailed);
+        return () => {
+          if (!outputError) write(mask.end());
+        };
       };
-      sink(child.stdout, out, "stdout");
-      sink(child.stderr, err, "stderr");
+      const flushStdout = sink(child.stdout, out, "stdout", outMask);
+      const flushStderr = sink(child.stderr, err, "stderr", errMask);
+      flushOutput = () => {
+        flushStdout();
+        flushStderr();
+      };
       child.stdin.on("error", () => {});
       child.stdin.end(req.stdin);
       child.on("error", (e) => void conclude(null, null, `failed to start: ${e?.code ?? "error"}`));
@@ -498,14 +635,34 @@ export async function relayStep(o) {
 // ── command line ──
 
 async function main(argv) {
-  const [mode, a, b, c] = argv;
+  const [mode, a, b, c, d] = argv;
+  if (mode === "credentials") {
+    // the service pipes the run's credentials in on stdin (never an argument); nothing is printed but a fixed text on failure
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of process.stdin) {
+      size += chunk.length;
+      if (size > MAX_CREDENTIALS_BYTES) {
+        process.stderr.write("step runner: the credentials are too long\n");
+        return 2;
+      }
+      chunks.push(chunk);
+    }
+    try {
+      writeCredentials(Buffer.concat(chunks).toString("utf8"), a ?? SECRETS_DIR);
+      return 0;
+    } catch (e) {
+      process.stderr.write(`step runner: ${e instanceof Error ? e.message : "the credentials were not written"}\n`);
+      return 2;
+    }
+  }
   if (mode === "serve") {
     const seconds = Number.parseInt(a ?? "", 10);
     if (!Number.isSafeInteger(seconds) || seconds < 1) {
-      process.stderr.write("usage: step-runner.mjs serve <seconds> [requestsDir resultsDir]\n");
+      process.stderr.write("usage: step-runner.mjs serve <seconds> [requestsDir resultsDir [secretsDir]]\n");
       return 2;
     }
-    const runner = startStepRunner({ requestsDir: b ?? "/scf/requests", resultsDir: c ?? "/scf/results" });
+    const runner = startStepRunner({ requestsDir: b ?? "/scf/requests", resultsDir: c ?? "/scf/results", secretsDir: d ?? SECRETS_DIR });
     await new Promise((resolve) => {
       const done = () => resolve();
       const timer = setTimeout(done, seconds * 1000);
@@ -521,7 +678,7 @@ async function main(argv) {
     process.once("SIGINT", () => controller.abort());
     return relayStep({ requestsDir: a, resultsDir: b, id: c, stdout: process.stdout, stderr: process.stderr, signal: controller.signal });
   }
-  process.stderr.write("usage: step-runner.mjs serve <seconds> | relay <requestsDir> <resultsDir> <id>\n");
+  process.stderr.write("usage: step-runner.mjs serve <seconds> | credentials [dir] | relay <requestsDir> <resultsDir> <id>\n");
   return 2;
 }
 

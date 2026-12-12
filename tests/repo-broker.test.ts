@@ -10,7 +10,7 @@ import { NO_COMMIT_IDENTITY, TOKEN_REFUSED_RUN } from "../src/engine/guards.js";
 import type { Engine, Scope } from "../src/engine/execute.js";
 import { baselineEntry, RunPolicy } from "../src/engine/policy-hooks.js";
 import { FactsSchema } from "../src/policy/schema.js";
-import { APP_PERMISSIONS, brokerRequest, type BrokerContext, type BrokerExec, type ExecResult, type RepoGrant } from "../src/engine/repo-broker.js";
+import { APP_PERMISSIONS, brokerRequest, containerRepoToken, NO_CONTAINER_TOKEN, type BrokerContext, type BrokerExec, type ExecResult, type RepoGrant } from "../src/engine/repo-broker.js";
 import { otherRepository, REPO_OPERATIONS, RepoRequestSchema, tailBytes, unsafeGitSettings, validBranchName } from "../src/engine/repo-request.js";
 import { BASELINE_PACK, BASELINE_POLICY_ID, NO_BASELINE_CONTROLS } from "../src/policy/baseline.js";
 import { parseEvidenceEventLine } from "../src/evidence/parse.js";
@@ -894,5 +894,83 @@ describe("a team's run (#785)", () => {
     const r = rig({ exec: f.exec });
     (r.engine.summary as { workspace?: string }).workspace = "default";
     expect(await brokerRequest(r.ctx, { op: "status" }, grant({ credential: "none" }))).toMatchObject({ outcome: "done" });
+  });
+});
+
+describe("the read-only token of a run container (#1452)", () => {
+  const tokenCalls = () => app.calls.filter((c) => c.path.endsWith("/access_tokens"));
+  const appRepo = () => addRepo(admin.id, { url: "acme/app", method: "github-app" }, { installationId: "77" });
+  const ask = (r: Rig, vars = r.engine.summary.vars as Record<string, string>) => containerRepoToken({ engine: r.engine, vars });
+  const none = (t: unknown) => (t as { none?: string }).none;
+
+  it("asks the App for a token limited to the repository and to reading", async () => {
+    appRepo();
+    const r = rig({ config: { github_app: app.config() } });
+    const t = await ask(r);
+    expect(t).toMatchObject({ token: app.tokens.at(-1) });
+    expect(tokenCalls().map((c) => c.body)).toEqual([{ repositories: ["app"], permissions: { contents: "read" } }]);
+  });
+
+  it("gives no token for a personal token, a deploy key or a repository that is not listed, and asks the App for nothing", async () => {
+    process.env.BROKER_BOT_TOKEN = BOT_TOKEN;
+    tokenRepo(admin);
+    expect(none(await ask(rig({ config: { github_app: app.config() } })))).toBe(NO_CONTAINER_TOKEN.personalToken);
+    rmSync(reposPath(), { force: true });
+    addRepo(admin.id, { url: "git@github.com:acme/app.git", method: "ssh-deploy-key", key: "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n" } as never);
+    expect(none(await ask(rig({ config: { github_app: app.config() } })))).toBe(NO_CONTAINER_TOKEN.deployKey);
+    rmSync(reposPath(), { force: true });
+    // not listed: the bot token and the bot App are set up, and are never used
+    expect(none(await ask(rig({ config: { github_app: { ...app.config(), installation_id: "5" } } })))).toBe(NO_CONTAINER_TOKEN.noApp);
+    expect(tokenCalls()).toEqual([]);
+  });
+
+  it("gives no token without a single repository", async () => {
+    appRepo();
+    for (const github_repo of ["acme/*", "", "not a repo", "a/b/c"]) {
+      const r = rig({ config: { github_app: app.config() }, vars: { github_repo } });
+      expect(await ask(r), github_repo).toEqual({ none: NO_CONTAINER_TOKEN.noTarget });
+    }
+    expect(tokenCalls()).toEqual([]);
+  });
+
+  it("asks nothing of the App when the autonomy level, the tool profile or the policy refuses reading", async () => {
+    appRepo();
+    const observe = rig({ config: { github_app: app.config() } });
+    observe.engine.summary.autonomy = { level: "observe", flow: "observe" };
+    expect(await ask(observe)).toEqual({ none: NO_CONTAINER_TOKEN.autonomy });
+
+    // a declared tool profile that has no git grant for the repository
+    const profile = { version: 1, profile: { id: "declared", version: "1" }, grants: [grant({ targets: ["other/repo"] })] };
+    const granted = rig({ config: { github_app: app.config() } });
+    (granted.engine as { toolProfile?: unknown }).toolProfile = profile;
+    expect(await ask(granted)).toEqual({ none: NO_CONTAINER_TOKEN.toolGrant });
+
+    const hard = rig({ config: { github_app: app.config() } });
+    (hard.engine as { policy?: RunPolicy }).policy = new RunPolicy({ runId: "r", packs: [{ layer: "mandatory", id: "p1", problem: "policy.unavailable", detail: "x" }], base: {}, log: () => {}, evidence: hard.engine.evidence });
+    expect(await ask(hard)).toEqual({ none: NO_CONTAINER_TOKEN.policy });
+    expect(tokenCalls()).toEqual([]);
+  });
+
+  it("honors the credential ceiling of the grant that allows reading: none means no token request", async () => {
+    appRepo();
+    const none = rig({ config: { github_app: app.config() } });
+    (none.engine as { toolProfile?: unknown }).toolProfile = { version: 1, profile: { id: "declared", version: "1" }, grants: [grant({ credential: "none" })] };
+    expect(await ask(none)).toEqual({ none: NO_CONTAINER_TOKEN.noCredential });
+    expect(tokenCalls()).toEqual([]);
+    // the same grant with the repository's own sign-in ceiling gives the token
+    const repo = rig({ config: { github_app: app.config() } });
+    (repo.engine as { toolProfile?: unknown }).toolProfile = { version: 1, profile: { id: "declared", version: "1" }, grants: [grant({ credential: "repository" })] };
+    expect(await ask(repo)).toMatchObject({ token: app.tokens.at(-1) });
+  });
+
+  it("gives no token for a team's run, and a fixed reason when the App refuses", async () => {
+    appRepo();
+    const team = rig({ config: { github_app: app.config() } });
+    (team.engine.summary as { workspace?: string }).workspace = "team-a";
+    expect(await ask(team)).toEqual({ none: NO_CONTAINER_TOKEN.held });
+    app.force.token = { status: 403, body: "{}" };
+    const refused = await ask(rig({ config: { github_app: app.config() } }));
+    expect(none(refused)).toMatch(/app/i);
+    expect(JSON.stringify(refused)).not.toContain("403");
   });
 });
