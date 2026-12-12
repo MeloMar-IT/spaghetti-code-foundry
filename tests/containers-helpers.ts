@@ -1,10 +1,14 @@
 // Shared helpers of the container service tests (#1450): an in-memory `docker` (no process is started) and a harness of options.
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ContainersConfig } from "../src/config.js";
 import { containerName } from "../src/containers/args.js";
 import { type DockerExec, type DockerResult, type ServiceEvent, type ServiceOptions, handleRequest, newServiceState } from "../src/containers/service.js";
+
+/** The image id of a reference in the fake (#1462): an id is its own id, a name has the id of its hash. */
+export const imageId = (ref: string): string => (ref.startsWith("sha256:") ? ref : `sha256:${createHash("sha256").update(ref).digest("hex")}`);
 
 export const INSTALL = "0123456789abcdef0123456789abcdef";
 export const NAME = containerName(INSTALL, "r1");
@@ -20,6 +24,8 @@ export interface Box {
   networks?: string[];
   /** How many times `logs` was asked (a proxy reports `listening` after `proxy.readyAfter` looks). */
   looks?: number;
+  /** The image the container was made from, as it was asked for. */
+  image?: string;
 }
 
 export interface Net {
@@ -99,8 +105,11 @@ export function memoryDocker(): MemoryDocker {
           const labels = labelsOf(args);
           const net = after("--network");
           if (net && !mem.networks.has(net)) return fails(`docker: Error response from daemon: network ${net} not found.`, 125);
+          const image = args[args.indexOf("--entrypoint") + 2] ?? "";
+          if (image.startsWith("sha256:") && ![...mem.images].some((i) => imageId(i) === image)) return fails(`Unable to find image '${image}' locally`, 125);
+          if (image && !image.startsWith("sha256:")) mem.images.add(image); // Docker pulls what is not there
           const id = `id${String(nextId++).padStart(4, "0")}`;
-          mem.boxes.set(name, { id, status: cmd === "run" ? "running" : "created", labels, networks: net ? [net] : [] });
+          mem.boxes.set(name, { id, status: cmd === "run" ? "running" : "created", labels, networks: net ? [net] : [], image });
           return mem.failAfterRun && cmd === "run" ? fails("context deadline exceeded") : ok(`${id}\n`);
         }
         case "start": {
@@ -118,6 +127,7 @@ export function memoryDocker(): MemoryDocker {
           const box = mem.boxes.get(last);
           if (!box) return fails(`Error: No such object: ${last}`);
           const format = after("--format");
+          if (format === "{{.Image}}") return ok(`${imageId(box.image ?? "")}\n`);
           if (format.includes(".Id")) return ok(`${box.id} ${box.status} ${box.labels["scf.deadline"] ?? ""} ${box.exitCode ?? 0} ${box.oomKilled === true}\n`);
           if (format.includes("scf.install")) return ok(`${box.labels["scf.install"] ?? ""} ${box.labels["scf.run"] ?? ""} ${box.status}\n`);
           return ok(`${box.status}\n`);
@@ -138,7 +148,7 @@ export function memoryDocker(): MemoryDocker {
         }
         case "image":
           // `docker image inspect --format … <ref>` (#1461)
-          return args[1] === "inspect" && mem.images.has(last) ? ok("sha256:present\n") : fails(`Error response from daemon: No such image: ${last}`);
+          return args[1] === "inspect" && (mem.images.has(last) || [...mem.images].some((i) => imageId(i) === last)) ? ok("sha256:present\n") : fails(`Error response from daemon: No such image: ${last}`);
         default:
           return fails(`unknown command ${cmd}`);
       }

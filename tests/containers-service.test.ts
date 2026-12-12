@@ -1,9 +1,9 @@
 // The container service (#1450): request checks, the docker calls, the per-run queue and the time limit. In-memory docker, fake clock.
-import { rmSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { credentialsArgs } from "../src/containers/args.js";
-import { INSTALL, NAME, harness, hold, makeRoot } from "./containers-helpers.js";
+import { credentialsArgs, runNetworkName } from "../src/containers/args.js";
+import { INSTALL, NAME, harness, hold, imageId, makeRoot } from "./containers-helpers.js";
 
 const root = makeRoot();
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -336,5 +336,88 @@ describe("a start with a Docker of the run's own (#1240)", () => {
     const h = harness(root);
     expect(await h.req({ op: "start", runId: "r1", docker: value })).toMatchObject({ ok: false });
     expect(h.mem.calls).toEqual([]);
+  });
+});
+
+describe("the image of a run (#1462)", () => {
+  const CURRENT = "example.invalid/scf-run:test";
+  const OLD = "example.invalid/old:1";
+  const stored = (ref: string): { ref: string; id: string } => ({ ref, id: imageId(ref) });
+  const mk = (h: ReturnType<typeof harness>): string[][] => h.mem.calls.filter((c) => c[0] === "run" || c[0] === "create");
+  const withImage = (h: ReturnType<typeof harness>, containerImage: unknown): void => writeFileSync(join(h.runDir, "run.json"), JSON.stringify({ containerImage }));
+
+  it("answers the image of a start to an engine that sent its version, and nothing to one that did not", async () => {
+    const h = harness(root, { version: "9.8.7" });
+    expect(await h.req({ op: "start", runId: "r1", serverVersion: "9.8.7" })).toEqual({ ok: true, state: "running", image: stored(CURRENT) });
+    await h.req({ op: "stop", runId: "r1" });
+    expect(await h.req({ op: "start", runId: "r1" })).toEqual({ ok: true, state: "running" });
+  });
+
+  it("starts the run container and its proxy with the stored image id, not the configured image", async () => {
+    const h = harness(root, { version: "9.8.7" });
+    h.mem.images.add(OLD);
+    withImage(h, stored(OLD));
+    const r = await h.req({ op: "start", runId: "r1", serverVersion: "9.8.7" });
+    expect(r).toEqual({ ok: true, state: "running", image: stored(OLD) });
+    expect(mk(h).length).toBe(2);
+    for (const c of mk(h)) {
+      expect(c).toContain(imageId(OLD));
+      expect(c).not.toContain(CURRENT);
+    }
+  });
+
+  it("uses the current image and names the old one when Docker no longer has the stored image", async () => {
+    const h = harness(root, { version: "9.8.7" });
+    withImage(h, stored(OLD));
+    const r = await h.req({ op: "start", runId: "r1", serverVersion: "9.8.7" });
+    expect(r).toEqual({ ok: true, state: "running", image: stored(CURRENT), imageGone: stored(OLD) });
+    for (const c of mk(h)) expect(c).toContain(CURRENT);
+    expect(h.logs.some((l) => l.includes(OLD) && l.includes("gone"))).toBe(true);
+  });
+
+  it("refuses the start when Docker fails to look for the stored image, and makes nothing", async () => {
+    const h = harness(root, { version: "9.8.7" });
+    withImage(h, stored(OLD));
+    h.mem.fail.add("image");
+    const r = await h.req({ op: "start", runId: "r1", serverVersion: "9.8.7" });
+    expect(r.ok === false && r.error).toMatch(/docker failed/);
+    expect(mk(h)).toEqual([]);
+  });
+
+  it("does not use an invalid stored value", async () => {
+    const h = harness(root, { version: "9.8.7" });
+    withImage(h, { ref: "Bad Ref", id: "sha256:12" });
+    const r = await h.req({ op: "start", runId: "r1", serverVersion: "9.8.7" });
+    expect(r).toMatchObject({ ok: true, image: stored(CURRENT) });
+    expect(h.logs.some((l) => l.includes("not valid"))).toBe(true);
+    expect(h.mem.calls.flat().some((a) => a.includes("Bad Ref") || a.includes("sha256:12"))).toBe(false);
+  });
+
+  it("refuses the start when the record of the run cannot be read, so the image is not changed by a guess", async () => {
+    const h = harness(root, { version: "9.8.7" });
+    writeFileSync(join(h.runDir, "run.json"), "{not json");
+    const r = await h.req({ op: "start", runId: "r1", serverVersion: "9.8.7" });
+    expect(r.ok === false && r.error).toMatch(/record of the run/);
+    expect(mk(h)).toEqual([]);
+    expect(h.mem.calls.some((c) => c[0] === "network")).toBe(false);
+    h.mem.images.add(OLD);
+    withImage(h, stored(OLD));
+    expect(await h.req({ op: "start", runId: "r1", serverVersion: "9.8.7" })).toMatchObject({ ok: true, image: stored(OLD) });
+  });
+
+  it("undoes the start when the image of the container cannot be read", async () => {
+    const h = harness(root, { version: "9.8.7" });
+    const exec = h.mem.exec;
+    h.o.docker = async (args, t, s, i) => (args[0] === "inspect" && args[2] === "{{.Image}}" ? { code: 0, stdout: "garbage\n", stderr: "", timedOut: false } : exec(args, t, s, i));
+    const r = await h.req({ op: "start", runId: "r1", serverVersion: "9.8.7" });
+    expect(r.ok === false && r.error).toMatch(/image of the run container/);
+    expect(h.mem.boxes.size).toBe(0);
+    expect(h.mem.networks.has(runNetworkName(INSTALL, "r1"))).toBe(false);
+  });
+
+  it("answers no image for a container that already runs", async () => {
+    const h = harness(root, { version: "9.8.7" });
+    await h.req({ op: "start", runId: "r1", serverVersion: "9.8.7" });
+    expect(await h.req({ op: "start", runId: "r1", serverVersion: "9.8.7" })).toEqual({ ok: true, state: "running" });
   });
 });
