@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ControllerSettings } from "../src/config.js";
 import { auditPath } from "../src/auth/audit.js";
 import { emptyRedactor, makeRedactor } from "../src/credentials/redact.js";
+import { controllerChangesPath, controllerOffPath, setRepoController } from "../src/repos/controller-limits.js";
 import { listSettingBackups, settingBackupsPath } from "../src/repos/setting-backups.js";
 import type { TestCommandReading } from "../src/repos/settings-rules.js";
 import { applyControllerChange, applyControllerChanges, type ControllerChecks, type ControllerDeps, type ControllerProposal } from "../src/repos/watcher-controller.js";
@@ -20,10 +22,12 @@ let saved: string | undefined;
 const goodChecks = (flowVars: () => Record<string, string> = () => ({})): ControllerChecks => ({
   describe: () => ({}), rules: { read: undefined, flowVars }, flowError: () => undefined, local: false, references: () => undefined,
 });
+/** Switch on, limits out of the way: the older cases make several changes in a row. */
+const LOOSE: ControllerSettings = { enabled: true, per_day: 1000, same_setting_hours: 1, max_factor: 1000 };
 const audit = vi.fn<(by: string, repoId: string, lines: string[]) => void>();
 const onSaved = vi.fn<() => void>();
 const deps = (o: Partial<ControllerDeps> = {}): ControllerDeps => ({
-  checksFor: async () => goodChecks(), audit, onSaved, isAdmin: (id) => id === ADMIN, redactor: emptyRedactor, ...o,
+  checksFor: async () => goodChecks(), audit, onSaved, isAdmin: (id) => id === ADMIN, redactor: emptyRedactor, settings: () => LOOSE, ...o,
 });
 const prop = (o: Partial<ControllerProposal> = {}): ControllerProposal => ({ repoId: repo, watcherId: "w1", path: "vars.test_slots", value: "3", reason: "tests were slow", ...o });
 const fileText = () => readFileSync(repoWatchersPath(), "utf8");
@@ -256,7 +260,7 @@ describe("failures", () => {
 
 describe("the real audit log", () => {
   it("gets the controller line", async () => {
-    const out = await applyControllerChange(prop(), { checksFor: async () => goodChecks(), redactor: emptyRedactor });
+    const out = await applyControllerChange(prop(), { checksFor: async () => goodChecks(), redactor: emptyRedactor, settings: () => LOOSE });
     expect(out.status).toBe("applied");
     const text = readFileSync(auditPath(), "utf8");
     expect(text).toContain("watcher w1 (controller): vars.test_slots");
@@ -268,6 +272,124 @@ describe("a batch", () => {
   it("gives one outcome per proposal in order", async () => {
     const outs = await applyControllerChanges([prop(), prop({ path: "every", value: "45m" }), prop({ path: "vars.agent_env", value: "A=1" })], deps());
     expect(outs.map((o) => o.status)).toEqual(["applied", "needs-approval", "refused"]);
+  });
+});
+
+describe("the switch and the limits (#1317)", () => {
+  const DEFAULTS: ControllerSettings = { enabled: true, per_day: 3, same_setting_hours: 24, max_factor: 2 };
+  const NOW = new Date("2026-06-10T12:00:00.000Z");
+  const limited = (o: Partial<ControllerSettings> = {}, now: () => Date = () => NOW) => deps({ settings: () => ({ ...DEFAULTS, ...o }), now });
+  const ledger = () => (JSON.parse(readFileSync(controllerChangesPath(), "utf8")) as { changes: { kind: string; repoId: string }[] }).changes;
+  const every = prop({ path: "every", value: "30m" });
+
+  it("with the Foundry switch off, changes nothing and does not even ask for the checks", async () => {
+    const before = fileText();
+    const checksFor = vi.fn(async () => goodChecks());
+    const out = await applyControllerChange(prop(), { ...limited({ enabled: false }), checksFor });
+    expect(out).toMatchObject({ status: "refused", why: expect.stringContaining("whole Foundry") });
+    expect(checksFor).not.toHaveBeenCalled();
+    expect(fileText()).toBe(before);
+    expect(existsSync(settingBackupsPath())).toBe(false);
+    expect(existsSync(controllerChangesPath())).toBe(false);
+  });
+
+  it("with the repository off, refuses tier 1, never previews tier 2 and refuses an approval; other repositories are not affected", async () => {
+    const other = randomUUID();
+    addRepoWatcher(other, { id: "w9" });
+    setRepoController(repo, false);
+    const before = fileText();
+    expect(await applyControllerChange(prop(), limited())).toMatchObject({ status: "refused", why: "the controller is off for this repository" });
+    expect(await applyControllerChange(every, limited())).toMatchObject({ status: "refused" });
+    expect(await applyControllerChange(every, limited(), { by: ADMIN, shown: "a".repeat(64) })).toMatchObject({ status: "refused" });
+    expect(fileText()).toBe(before);
+    expect(await applyControllerChange(prop({ repoId: other, watcherId: "w9" }), limited())).toMatchObject({ status: "applied" });
+  });
+
+  it("looks again after the checks: a switch turned off meanwhile stops a save and a preview", async () => {
+    let on = true;
+    const turnOff = async () => {
+      on = false;
+      return goodChecks();
+    };
+    const mine = { ...limited(), settings: () => ({ ...DEFAULTS, enabled: on }), checksFor: turnOff };
+    const before = fileText();
+    expect(await applyControllerChange(prop(), mine)).toMatchObject({ status: "refused", why: expect.stringContaining("whole Foundry") });
+    on = true;
+    expect(await applyControllerChange(every, mine)).toMatchObject({ status: "refused" });
+    expect(fileText()).toBe(before);
+    expect(existsSync(controllerChangesPath())).toBe(false);
+  });
+
+  it("refuses the 4th change in a day, not for another repository, and passes after 24 hours", async () => {
+    const other = randomUUID();
+    addRepoWatcher(other, { id: "w9" });
+    addRepoWatcher(repo, { id: "w4" });
+    for (const [path, value] of [["vars.test_slots", "3"], ["vars.large_test_slots", "1"], ["max_per_tick", 2]] as const) {
+      expect(await applyControllerChange(prop({ path, value }), limited())).toMatchObject({ status: "applied" });
+    }
+    const fourth = await applyControllerChange(prop({ watcherId: "w4", value: "1" }), limited());
+    expect(fourth).toMatchObject({ status: "refused", why: expect.stringContaining("at most 3") });
+    expect(listRepoWatchers().find((w) => w.id === "w4")!.vars ?? {}).not.toHaveProperty("test_slots");
+    expect(await applyControllerChange(prop({ repoId: other, watcherId: "w9", value: "1" }), limited())).toMatchObject({ status: "applied" });
+    const later = () => new Date(NOW.getTime() + 24 * 3_600_000 + 1);
+    expect(await applyControllerChange(prop({ watcherId: "w4", value: "1" }), limited({}, later))).toMatchObject({ status: "applied" });
+  });
+
+  it("changes the same setting again only after the hours; another setting passes", async () => {
+    const s = { per_day: 50 };
+    expect(await applyControllerChange(prop({ value: "2" }), limited(s))).toMatchObject({ status: "applied" });
+    expect(await applyControllerChange(prop({ value: "3" }), limited(s))).toMatchObject({ status: "refused", why: expect.stringContaining("less than 24 hours ago") });
+    expect(await applyControllerChange(prop({ path: "vars.large_test_slots", value: "1" }), limited(s))).toMatchObject({ status: "applied" });
+    const later = () => new Date(NOW.getTime() + 25 * 3_600_000);
+    expect(await applyControllerChange(prop({ value: "3" }), limited(s, later))).toMatchObject({ status: "applied" });
+    expect(ledger().every((e) => e.kind === "change")).toBe(true);
+  });
+
+  it("limits the size of a step from the stored value, from the flow's default, and skips it without a value", async () => {
+    addRepoWatcher(repo, { id: "w2", vars: { test_slots: "2" } });
+    const s = { per_day: 50 };
+    expect(await applyControllerChange(prop({ watcherId: "w2", value: "5" }), limited(s))).toMatchObject({ status: "refused", why: expect.stringContaining("factor 2") });
+    expect(await applyControllerChange(prop({ watcherId: "w2", value: "4" }), limited(s))).toMatchObject({ status: "applied" });
+    // no stored value: the flow's default is the start
+    const viaFlow = { ...limited(s), checksFor: async () => goodChecks(() => ({ test_slots: "2" })) };
+    expect(await applyControllerChange(prop({ value: "5" }), viaFlow)).toMatchObject({ status: "refused", why: expect.stringContaining("from 2 to between 1 and 4") });
+    expect(await applyControllerChange(prop({ value: "4" }), viaFlow)).toMatchObject({ status: "applied" });
+    // no value and no default
+    addRepoWatcher(repo, { id: "w3" });
+    expect(await applyControllerChange(prop({ watcherId: "w3", value: "3" }), limited(s))).toMatchObject({ status: "applied" });
+  });
+
+  it("does not count or block an approved tier-2 change", async () => {
+    const full = [1, 2, 3].map((i) => ({ id: `e${i}`, at: NOW.toISOString(), repoId: repo, watcherId: "w1", path: "every", kind: "change" }));
+    writeFileSync(controllerChangesPath(), JSON.stringify({ version: 1, changes: full }));
+    const s = limited({ per_day: 1 });
+    expect(await applyControllerChange(prop(), s)).toMatchObject({ status: "refused" });
+    const shown = (await applyControllerChange(every, s)) as { preview: { shown: string } };
+    expect(await applyControllerChange(every, s, { by: ADMIN, shown: shown.preview.shown })).toMatchObject({ status: "applied", tier: 2 });
+    expect(ledger()).toHaveLength(3);
+  });
+
+  it("gives the quota back when the save is refused after the reservation, and a retry passes", async () => {
+    let calls = 0;
+    // the preview is fine; the save (a later call of the same check) finds a problem
+    const flaky: ControllerChecks = { ...goodChecks(), flowError: () => (++calls > 1 ? "the flow cannot be read" : undefined) };
+    const out = await applyControllerChange(prop(), { ...limited(), checksFor: async () => flaky });
+    expect(out.status).not.toBe("applied");
+    expect(calls).toBeGreaterThan(1);
+    expect(existsSync(controllerChangesPath()) ? ledger() : []).toEqual([]);
+    expect(await applyControllerChange(prop(), limited())).toMatchObject({ status: "applied" });
+    expect(ledger()).toHaveLength(1);
+  });
+
+  it("fails closed on a broken limits or switch file: nothing is saved", async () => {
+    writeFileSync(controllerChangesPath(), "not json");
+    const before = fileText();
+    expect(await applyControllerChange(prop(), limited())).toMatchObject({ status: "refused", why: expect.stringContaining("nothing is changed") });
+    expect(fileText()).toBe(before);
+    rmSync(controllerChangesPath());
+    writeFileSync(controllerOffPath(), "not json");
+    expect(await applyControllerChange(prop(), limited())).toMatchObject({ status: "refused", why: expect.stringContaining("could not be read") });
+    expect(fileText()).toBe(before);
   });
 });
 

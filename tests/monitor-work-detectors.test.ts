@@ -748,6 +748,34 @@ describe("slow step", () => {
     expect(find("slow-step", { runs: long({ slotWaitMs: 30 * MIN, pausedMs: 30 * MIN }), history: usual })).toEqual([]);
   });
 
+  it("does not report a step that ran the full suite several times (test_develop, #1441)", () => {
+    const withRuns = (b: number, testRuns: object) =>
+      done(b, { history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "b", durationMs: b * MIN, testRuns, startedAt: ago(40 * MIN) })] });
+    const usual = buildHistory(Array.from({ length: 10 }, () => withRuns(10, { full: 1 })));
+    const visits = (full: number, recorded = true) =>
+      [10, 20, 30].map((end) =>
+        done(50, { ...(recorded ? { testRecording: 1 as const } : {}), history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "b", durationMs: 50 * MIN, testRuns: { full }, startedAt: ago((end + 50) * MIN) })] }));
+    expect(find("slow-step", { runs: visits(5), history: usual })).toEqual([]);
+    const f = find("slow-step", { runs: visits(1), history: usual });
+    expect(f).toHaveLength(1);
+    expect(f[0]!.evidence.counts).toEqual({ slow_visits: 3, visits: 3, usual_slow_percent: 0, usual_minutes: 10, slowest_minutes: 50 });
+    const mixed = buildHistory([...Array.from({ length: 7 }, () => withRuns(10, { full: 1 })), ...Array.from({ length: 3 }, () => withRuns(30, { full: 3 }))]);
+    const g = find("slow-step", { runs: visits(1), history: mixed });
+    expect(g).toHaveLength(1);
+    expect(g[0]!.evidence.counts).toMatchObject({ usual_minutes: 10, slowest_minutes: 50 });
+    // Visits of a run from before the counts were recorded are whole-visit times: not judged against a per-run baseline.
+    expect(find("slow-step", { runs: visits(1, false), history: mixed })).toEqual([]);
+  });
+
+  it("reports the slowest visit per full test run, not the whole visit (#1441 review)", () => {
+    const usual = buildHistory(Array.from({ length: 10 }, () => done(10)));
+    const twoRuns = [10, 20, 30].map((end) =>
+      done(100, { history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "b", durationMs: 100 * MIN, testRuns: { full: 2 }, startedAt: ago((end + 100) * MIN) })] }));
+    const f = find("slow-step", { runs: twoRuns, history: usual });
+    expect(f).toHaveLength(1);
+    expect(f[0]!.evidence.counts).toMatchObject({ usual_minutes: 10, slowest_minutes: 50 });
+  });
+
   it("does not count a visit outside the window, and needs a history", () => {
     expect(find("slow-step", { runs: [slow(10), slow(20), slow(25 * 60)], history })).toEqual([]);
     expect(find("slow-step", { runs: [slow(10), slow(20), slow(30)] })).toEqual([]);
@@ -1067,11 +1095,19 @@ describe("a chain that can never start", () => {
 
 describe("test leftovers", () => {
   const DAY = 24 * HOUR;
-  const checked = (days: number, processes: number, repo = "acme/app") => ({ repo, at: NOW.getTime() - days * DAY, processes, steps: processes ? ["run_tests"] : [] });
+  const checked = (days: number, processes: number, repo = "acme/app", flow?: string) => ({ repo, at: NOW.getTime() - days * DAY, processes, steps: processes ? ["run_tests"] : [], ...(flow ? { flow } : {}) });
+
+  it("records the distinct flows of the streak's runs, newest first", () => {
+    const f = find("test-leftovers", { testRuns: [checked(1, 1, "acme/app", "issue-gitflow"), checked(2, 1, "acme/app", "issue-gitflow"), checked(3, 1, "acme/app", "issue-code-daily")] });
+    expect(f[0]!.fingerprint).toBe("test-leftovers|acme/app");
+    expect(f[0]!.evidence.flows).toEqual(["issue-gitflow", "issue-code-daily"]);
+    expect(f[0]!.evidence.counts).toEqual({ runs_in_a_row: 3, processes: 3 });
+  });
 
   it("finds a repository whose 3 newest checked runs left processes behind, also across many days", () => {
     const f = find("test-leftovers", { testRuns: [checked(9, 1), checked(1, 2), checked(5, 3), checked(12, 0)] });
     expect(f).toHaveLength(1);
+    expect(f[0]!.evidence.flows).toBeUndefined();
     expect(f[0]).toMatchObject({ severity: "minor", about: "project", repo: "acme/app", fingerprint: "test-leftovers|acme/app", evidence: { counts: { runs_in_a_row: 3, processes: 6 }, steps: ["run_tests"] } });
   });
 
@@ -1107,6 +1143,7 @@ describe("test leftovers", () => {
       brief({ githubRepo: "owner/repo" }), brief({ githubRepo: undefined }), brief({ testLeftovers: undefined }),
     ]);
     expect(out).toEqual([{ repo: "acme/app", at: 1, processes: 1, steps: [] }, { repo: "acme/app", at: 1, processes: 1, steps: [] }]);
+    expect(testRunsOf([brief({ flow: "issue-gitflow" })])).toEqual([{ repo: "acme/app", flow: "issue-gitflow", at: 1, processes: 1, steps: [] }]);
   });
 });
 

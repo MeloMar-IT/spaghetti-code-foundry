@@ -17,6 +17,7 @@ import { renderMaintenance } from "./maintenance.js";
 import { refreshModelLists, renderModelDetail, renderModels } from "./models.js";
 import { renderDashboard } from "./dashboard.js";
 import { renderProblems, renderProblemDetail } from "./problems.js";
+import { renderTrends } from "./trends.js";
 import { renderRunDetail, renderRunsList } from "./runs.js";
 import { allAttention, renderAllRepos } from "./admin-repos.js";
 import { adminSections, adminSource } from "./repo-admin-sections.js";
@@ -187,6 +188,7 @@ async function route() {
     // These four draw into their own box, so a slow answer that comes after a hash change cannot touch the next page.
     else if (section === "dashboard") await renderInBox(renderDashboard);
     else if (section === "watchers") await renderInBox(arg ? (box) => renderWatcherDetail(box, arg, { readOnly }) : (box) => renderWatchers(box, { readOnly }));
+    else if (section === "trends") await renderInBox((box) => renderTrends(box, { readOnly }));
     else if (section === "problems") await renderInBox(arg ? (box) => renderProblemDetail(box, arg) : renderProblems);
     else if (section === "settings") {
       const box = h("div", {});

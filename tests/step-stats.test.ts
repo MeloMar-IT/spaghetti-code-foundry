@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { StepRecord } from "../src/engine/state.js";
-import { failureOf, olderStepStatsFile, parseStepStat, readStepStats, recordStepStat, stepStatOf, stepSummaryLine, summarizeStepStats, type StepStat } from "../src/monitor/step-stats.js";
+import { failureOf, inspectStepStats, olderStepStatsFile, parseStepStat, readStepStats, recordStepStat, stepStatOf, stepSummaryLine, summarizeStepStats, type StepStat } from "../src/monitor/step-stats.js";
 
 let dir: string;
 let file: string;
@@ -109,6 +109,22 @@ describe("recordStepStat and readStepStats", () => {
     expect(recordStepStat(stat({ step: "b" }), { file })).toBe(true);
     recordStepStat(stat({ step: "c" }), { file });
     expect(readStepStats({ file }).map((s) => s.step)).toEqual(["a", "b", "c"]);
+  });
+});
+
+describe("inspectStepStats", () => {
+  it("says what it could not use: lines with a time that could be read, lines without one, and files not read", () => {
+    const good = JSON.stringify(stat());
+    const cutKnown = '{"v":1,"at":"2026-12-01T10:00:02.500Z","runId":';
+    const cutOld = '{"v":1,"at":"2026-01-01T10:00:02.500Z","runId":';
+    writeFileSync(file, [good, cutKnown, cutOld, '{"v":1,"at":', "garbage", ""].join("\n"));
+    const r = inspectStepStats({ file, since: Date.parse("2026-06-01T00:00:00Z") });
+    expect(r.stats).toHaveLength(1);
+    expect(r.lostAt).toEqual([Date.parse("2026-12-01T10:00:02.500Z")]); // the old one is before `since`
+    expect(r.lostUnknown).toBe(2);
+    expect(r.unreadable).toBe(0);
+    rmSync(file);
+    expect(inspectStepStats({ file })).toEqual({ stats: [], unreadable: 0, lostAt: [], lostUnknown: 0 }); // a missing file is nothing
   });
 });
 

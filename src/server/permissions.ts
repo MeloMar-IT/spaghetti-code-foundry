@@ -40,7 +40,7 @@ export type RuleScope = "admin" | "run" | "repo" | "repo-name" | "session" | "li
 
 /** The scope of every `yes` rule that is not a `repo`, `session` or `none` rule by its path (see scopeOfYes). */
 const LIST_PATHS = new Set(["feed", "changes", "queue", "runs", "run-filters", "outcomes", "test-times", "search", "repos", "refinement", "refinement/backlog", "help/context", "help/conversations/:id/actions", "help/conversations/:id/actions/confirm", "help/conversations/:id/handoffs"]);
-const NONE_PATHS = new Set(["plugins/ui","flows", "password", "me/view", "account/metrics-sharing", "account/metrics-sharing/preview", "credentials", "credentials/:id", "repos/methods", "onboarding/progress"]);
+const NONE_PATHS = new Set(["plugins/ui","flows", "password", "me/view", "account/metrics-sharing", "account/metrics-sharing/preview", "account/mail-notifications", "credentials", "credentials/:id", "repos/methods", "onboarding/progress"]);
 
 function scopeOfYes(path: string): RuleScope | undefined {
   if (path === "repos/methods") return "none";
@@ -80,6 +80,7 @@ export const RULES: Rule[] = [
   r("DELETE", "busy", "no", "switch busy mode off; busy mode that comes from a running program of `governor.busy_apps` stays until the program ends"),
   r("GET", "monitor", "no", "whether the monitor makes bug stories (on, off, quiet after a restart, or stopped by the circuit breaker), when it last checked, how many stories it made today, its findings with their states, its detectors and its mutes, and the monitor's settings with their ranges, defaults, values and whether config.yaml states them"),
   r("GET", "monitor/findings/:id", "no", "the evidence, bug stories and runs of one finding of the monitor"),
+  r("GET", "monitor/trends", "no", "the trends of the monitor over the last `days` (1 to 30, default 7): per flow and step the failed share and median time against the days before, the outcome of each setting change of the last 30 days, and how many findings are open and wait for you; read-only"),
   r("POST", "monitor/story", "no", "make the bug story of one finding of the monitor now (the waiting rules do not apply; the off switch, mutes and the two tries do)"),
   r("POST", "monitor/off", "no", "stop the monitor from making bug stories"),
   r("POST", "monitor/on", "no", "let the monitor make bug stories again"),
@@ -169,6 +170,8 @@ export const RULES: Rule[] = [
   r("PUT", "me/view", "yes", "choose your view (`view`: `simple`, `advanced` or `admin`); it is kept for your account and used at the next sign-in on any device; a view your role may not use is refused with 403. The view changes only what the display shows, never what the server allows"),
   r("GET", "account/metrics-sharing", "yes", "your own answer to \"may the metrics of your runs be shared?\": `allowed` (whether an admin allows sharing), `answer` (`unasked`, `yes` or `no`) and `changed` (when it last changed, or null); only your own account, also for an admin; a call with `as=` (a preview of another account) is refused with 403"),
   r("PUT", "account/metrics-sharing", "yes", "set your own sharing answer (`answer`: `yes` or `no`) and write an audit line; the same answer again changes nothing; refused with 409 while an admin does not allow sharing, and with 403 for a call with `as=`; there is no way to set the answer of another account"),
+  r("GET", "account/mail-notifications", "yes", "your own e-mail switches (#1375): `available` (e-mail is set up and your account has a real address), `needs` (mail when a run of yours needs you) and `done` (mail when a run of yours finishes); only your own account, also for an admin; a call with `as=` is refused with 403"),
+  r("PUT", "account/mail-notifications", "yes", "set your own e-mail switches (`needs` and/or `done`, true or false); refused with 409 while e-mail is not set up or your account has no real address, and with 403 for a call with `as=`; there is no way to set the switches of another account"),
   r("GET", "account/metrics-sharing/preview", "yes", "what the shared metrics would send and what was sent last: `next` (the day and the report of the next push) and `last` (time, day and the receiver's answer, or null before any send); a user gets a report of their own runs only and no body of the last report, an admin the install's report and the last report; the install id is always zeros; a call with `as=` is refused with 403"),
   r("GET", "credentials", "yes", "your stored credentials"),
   r("POST", "credentials", "yes", "store a credential"),
@@ -219,7 +222,8 @@ export const RULES: Rule[] = [
   r("DELETE", "repos/:owner/:name", "yes", "remove a GitHub repository by name (old form)"),
   r("GET", "admin/repos", "no", "the repositories of all accounts, with their settings and autonomy level"),
   r("PUT", "admin/repos/:id/settings", "no", "set the test command, docs, protected branches, branch names, release-build recipe (`releaseRecipe`, YAML text up to 16384 characters, checked like `.factory/release-build.yaml`), the release tag pattern (`release_tag`, e.g. `release-{date}`; `{date}` and `{n}`; no v1.2.3-like names) and the decide-technical-questions switch (`questions: { decide_technical: boolean }`, on unless `false`) of a repository; writes an audit line. It cannot turn `pushRemote` on (409): that is the owner's Yes, publish (`POST repos/:id/publish-remote`); keeping it on and turning it off work"),
-  r("GET", "admin/repos/:id/budget", "no", "the daily spending cap of a repository, the Simple default, the cap in effect and today's spend"),
+  r("PUT", "admin/repos/:id/controller", "no", "turn the controller on or off for one repository (`{ on: boolean }`); off, it changes, offers, approves and rolls back nothing there; writes an audit line"),
+  r("GET", "admin/repos/:id/budget","no", "the daily spending cap of a repository, the Simple default, the cap in effect and today's spend"),
   r("PUT", "admin/repos/:id/budget", "no", "set (a number above 0) or clear (null) the daily spending cap of a repository; writes an audit line"),
   r("PUT", "admin/repos/:id/workspace", "no", "set the workspace of a repository (`workspace`: an id from `workspaces` in config.yaml or from a plugin; `null` or `default` puts it back in the default workspace); writes an audit line"),
   r("PUT", "admin/repos/:id/ready", "no", "set the Definition of Ready of a repository, or put the default list back"),
@@ -230,6 +234,10 @@ export const RULES: Rule[] = [
   r("POST", "admin/repos/:id/watchers", "no", "add a watcher to a repository (GitHub, with a sign-in that can call the GitHub API); send the `shown` of its preview as X-Watcher-Preview to have a stale one refused with 409"),
   r("PUT", "admin/repos/:id/watchers/:wid", "no", "change a watcher of a repository, or enable or disable it; send the `shown` of its preview as X-Watcher-Preview to have a stale one refused with 409"),
   r("DELETE", "admin/repos/:id/watchers/:wid", "no", "delete a watcher of a repository; every save may send `?reason=` (at most 200 characters), kept with the backup of the change"),
+  r("GET", "admin/controller-suggestions", "no", "the changes the controller suggests that wait for an approval (`repo`, `watcher`, `limit`): the setting, why, the expected effect and the change lines; never a secret"),
+  r("POST", "admin/controller-suggestions/:id/preview", "no", "a fresh preview of a suggested change, with the `shown` code that an approval needs; saves nothing"),
+  r("POST", "admin/controller-suggestions/:id/approve", "no", "approves a suggested change: the body is `{ shown }` of the preview just seen; saves it with a backup in the admin's name (409 when the preview is stale or the change is refused); audited"),
+  r("POST", "admin/controller-suggestions/:id/dismiss", "no", "dismisses a suggestion; the same proposal is not offered again unless its value differs; optional `?reason=`; audited"),
   r("GET", "admin/setting-backups", "no", "the backups of watcher changes, newest first (`repo`, `watcher`, `limit`): who, when, why, the changes (never the raw values) and whether each can be undone"),
   r("POST", "admin/setting-backups/:id/undo", "no", "undo one change of a watcher: puts the earlier value back exactly (409 when the watcher changed since, the change was undone already, its values were left out because of a secret, or its id is taken); optional `?reason=`; audited"),
   r("POST", "admin/repos/:id/watchers/preview", "no", "show what adding a watcher would do: the settings, the diff and every problem; saves nothing"),
@@ -341,7 +349,7 @@ export const ruleKey = (rule: Rule) => `${rule.method} ${rule.path}`;
 export const NEVER_GRANTED: readonly string[] = [
   "credentials", "admin/credentials", "admin/ai-accounts", "users", "service-accounts", "admin/view-as", "password", "account",
   "config", "settings", "restart", "onboarding/agents", "agent-roles", "admin/repos/:id/agent-roles", "admin/repos/:id/settings", "repos/:id/publish-remote",
-  "autonomy", "self-update", "plugins", "audit/export", "admin/data/export-hold", "admin/data/export-release", "admin/data/import", "admin/data/import-confirm", "admin/install", "admin/sonar", "admin/mail",
+  "autonomy", "self-update", "plugins", "audit/export", "admin/data/export-hold", "admin/data/export-release", "admin/data/import", "admin/data/import-confirm", "admin/install", "admin/sonar", "admin/mail", "admin/controller-suggestions",
 ];
 
 /** True when no scope may hold a rule with this path. */

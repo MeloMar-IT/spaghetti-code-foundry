@@ -2381,7 +2381,7 @@ Plain JavaScript modules, no build step, no framework.
 
 - **Top bar:** the brand, the page title, then **Search** (the command palette, `ui/palette.js`, Ctrl+K or Cmd+K), **Ask Foundry** (the Ask Foundry drawer, only when Ask Foundry is on), **+ New change** (`#/start`, `NEW_CHANGE` in `ui/ia.js`) and, in the admin display, the **Health** chip. The account menu holds the name, **Appearance** (theme, density and look, `ui/prefs.js`), **View** (Simple, Advanced, Admin; `mountViewSwitch` in `ui/view-mode.js`) and **Accessibility**.
 - **Sidebar:** the repository switcher at the top (`#context`, `ui/context.js`; "All repositories" or one repository), then the five places every view shows (`SIDEBAR_MAIN`): **Today** (`#/home`), **Changes** (`#/runs`), **Ideas** (`#/refinement`), **Releases** (`#/epics`) and **Help** (`#/help`). Below a divider come the extra pages of the view (`SIDEBAR_EXTRA`): none in Simple; **My repositories** in Advanced; **Board**, **Repositories**, **Flows** and **Administration** (`#/operations`) in Admin. The links are static in the two HTML files; `showViewNav` hides the divider and the extra pages (`data-extra`) in Simple, and `ui/shell.js` marks the current link with `aria-current`. On a narrow screen the sidebar is a drawer opened with the menu button.
-- **Secondary row and breadcrumb:** `subnavFor` and `resolve` of `ui/ia.js` still work on the destinations below. Administration has three labelled sections (`SECTIONS`): Operations (Overview, Problems, Watchers, Models, Dashboard), People and access (Users, All repositories, Credentials, AI accounts, Audit, Autonomy) and System (Settings, Maintenance).
+- **Secondary row and breadcrumb:** `subnavFor` and `resolve` of `ui/ia.js` still work on the destinations below. Administration has three labelled sections (`SECTIONS`): Operations (Overview, Problems, Trends, Watchers, Models, Dashboard), People and access (Users, All repositories, Credentials, AI accounts, Audit, Autonomy) and System (Settings, Maintenance).
 
 **Destinations.** `DESTINATIONS` in `ui/ia.js` group the pages for the secondary row, the breadcrumb, and the active sidebar link. Their labels are the breadcrumb names, not the sidebar names. Those of the admin display:
 
@@ -2394,7 +2394,7 @@ Plain JavaScript modules, no build step, no framework.
 | **Runs** | — | Every run, live log, steps and transcripts, changes |
 | **Repositories** | — | Repositories and how the Foundry signs in |
 | **Flows** | Flows, Library | Edit and create flows; reusable blocks |
-| **Administration** | Overview, Problems, Watchers, Models, Dashboard, Users, All repositories, Credentials, AI accounts, Audit, Autonomy, Settings, Maintenance | Findings of the monitor, automation from GitHub, routing, cost, accounts, all repositories and credentials, audit log, autonomy levels with their gate and history, settings, workspace clean-up |
+| **Administration** | Overview, Problems, Trends, Watchers, Models, Dashboard, Users, All repositories, Credentials, AI accounts, Audit, Autonomy, Settings, Maintenance | Findings of the monitor, automation from GitHub, routing, cost, accounts, all repositories and credentials, audit log, autonomy levels with their gate and history, settings, workspace clean-up |
 
 **User display:** destinations **Home**, **Epics**, **My runs**, **My repositories**, **Refinement**; **Start work** is the action page (`#/start`). The source is `ui/ia.js`. In the sidebar they appear as Today, Releases, Changes, My repositories and Ideas, and the action as + New change.
 

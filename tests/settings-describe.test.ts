@@ -139,7 +139,10 @@ describe("what is described", () => {
     expect(described.find((d) => d.key === "restarts.drain_limit_minutes")).toMatchObject({ kind: "number", integer: true, min: 0, max: 10080, default: 60, effect: "now", control: "generated" });
     expect(described.find((d) => d.key === "help.act_alone")).toMatchObject({ kind: "yes-no", default: false });
     expect(described.find((d) => d.key === "mail.port")).toMatchObject({ kind: "number", integer: true, min: 1, max: 65535, optional: true, control: "generated" });
-    expect(described).toHaveLength(203);
+    expect(described.find((d) => d.key === "controller.enabled")).toMatchObject({ kind: "yes-no", default: true, control: "generated" });
+    expect(described.find((d) => d.key === "controller.max_factor")).toMatchObject({ kind: "number", min: 1.1, max: 10, default: 2 });
+    expect(described.find((d) => d.key === "controller.per_day")).toMatchObject({ integer: true, min: 1, max: 50, default: 3 });
+    expect(described).toHaveLength(207);
   });
 
   it("describes the look-ups of Ask Foundry, and says that the limits of one call are per model call", () => {

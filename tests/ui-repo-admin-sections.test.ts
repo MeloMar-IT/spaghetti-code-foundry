@@ -692,11 +692,32 @@ describe("Watchers", () => {
     expect(section("watchers").textContent).not.toContain("could not be loaded");
   });
 
+  it("says what the controller does in plain words (#1317)", () => {
+    expect(sections.controllerText({ on: true, foundryOn: true })).toContain("on: it may change");
+    expect(sections.controllerText({ on: false, foundryOn: true })).toBe("off for this repository");
+    expect(sections.controllerText({ on: true, foundryOn: false })).toContain("off for the whole Foundry");
+    expect(sections.controllerText(undefined)).toBe("could not be read");
+  });
+
+  it("Turn off sends the switch; a repository without the field has no button (#1317)", async () => {
+    const r = rec({ controller: { on: true, foundryOn: true } });
+    await show(r);
+    expect(section("watchers").textContent).toContain("on: it may change");
+    press(action("controller-toggle"));
+    await settle();
+    expect(sent).toEqual([{ method: "PUT", url: `/api/admin/repos/${r.id}/controller`, body: { on: false } }]);
+    all = [];
+    await show(rec());
+    expect(section("watchers").textContent).toContain("could not be read");
+    expect(action("controller-toggle")).toBeUndefined();
+  });
+
   it("draws no buttons in a read-only view", async () => {
-    const r = rec();
+    const r = rec({ controller: { on: false, foundryOn: true } });
     watchers = [watcher({ id: "w", repoId: r.id })];
     await show(r, { readOnly: true });
     expect(section("watchers").textContent).toContain("w");
+    expect(action("controller-toggle")).toBeUndefined();
     for (const name of ["watcher-add", "watcher-toggle-w", "watcher-delete-w", "branches", "run-settings", "ready-edit", "transfer"]) expect(action(name), name).toBeUndefined();
   });
 });

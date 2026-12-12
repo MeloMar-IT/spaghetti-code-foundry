@@ -154,6 +154,9 @@ export const api = {
   metricsSharing: () => (viewAs ? Promise.reject(Object.assign(new Error(PREVIEW_TEXT), { preview: true })) : req("GET", "/api/account/metrics-sharing", undefined, false, false, undefined, AbortSignal.timeout(VIEW_TIMEOUT_MS))),
   // what the shared metrics would send and sent last (#888); like metricsSharing, never in a preview of another account
   metricsSharePreview: () => (viewAs ? Promise.reject(Object.assign(new Error(PREVIEW_TEXT), { preview: true })) : req("GET", "/api/account/metrics-sharing/preview")),
+  // the caller's own e-mail switches (#1375); never in a preview of another account (the server refuses it)
+  mailNotify: () => (viewAs ? Promise.reject(Object.assign(new Error(PREVIEW_TEXT), { preview: true })) : req("GET", "/api/account/mail-notifications", undefined, false, false, undefined, AbortSignal.timeout(VIEW_TIMEOUT_MS))),
+  setMailNotify: (change) => req("PUT", "/api/account/mail-notifications", change, false, false, undefined, AbortSignal.timeout(VIEW_TIMEOUT_MS)),
   setMetricsSharing: (answer) => req("PUT", "/api/account/metrics-sharing", { answer }, false, false, undefined, AbortSignal.timeout(VIEW_TIMEOUT_MS)),
   signOut: () => req("DELETE", "/api/session", undefined, false, true),
   startViewAs: (userId) => req("POST", "/api/admin/view-as", { userId }, false, true),
@@ -244,7 +247,8 @@ export const api = {
   auditExportUrl:(filters) => `/api/audit/export${auditQuery(filters)}`,
   allRepos: () => req("GET", "/api/admin/repos"),
   setRepoSettings: (id, body) => req("PUT", `/api/admin/repos/${enc(id)}/settings`, body),
-  setRepoReady: (id, body) => req("PUT", `/api/admin/repos/${enc(id)}/ready`, body),
+  setRepoController: (id, on) => req("PUT", `/api/admin/repos/${enc(id)}/controller`, { on }),
+  setRepoReady:(id, body) => req("PUT", `/api/admin/repos/${enc(id)}/ready`, body),
   repoBudget: (id) => req("GET", `/api/admin/repos/${enc(id)}/budget`),
   setRepoBudget: (id, usd) => req("PUT", `/api/admin/repos/${enc(id)}/budget`, { dailyBudgetUsd: usd }),
   transferRepo: (id, email) => req("POST", `/api/admin/repos/${enc(id)}/transfer`, { email }),
@@ -266,6 +270,17 @@ export const api = {
     return req("GET", `/api/admin/setting-backups${q.size ? `?${q}` : ""}`, undefined, false, false, undefined, AbortSignal.timeout(SAVE_TIMEOUT_MS));
   },
   undoSettingBackup: (id, reason) => req("POST", withReason(`/api/admin/setting-backups/${enc(id)}/undo`, reason), undefined, false, false, undefined, AbortSignal.timeout(SAVE_TIMEOUT_MS)),
+  // Suggested changes that wait for an admin: `{ repo, watcher, limit }` are optional.
+  controllerSuggestions: ({ repo, watcher, limit } = {}) => {
+    const q = new URLSearchParams();
+    if (repo) q.set("repo", repo);
+    if (watcher) q.set("watcher", watcher);
+    if (limit) q.set("limit", String(limit));
+    return req("GET", `/api/admin/controller-suggestions${q.size ? `?${q}` : ""}`, undefined, false, false, undefined, AbortSignal.timeout(SAVE_TIMEOUT_MS));
+  },
+  previewControllerSuggestion: (id) => req("POST", `/api/admin/controller-suggestions/${enc(id)}/preview`, undefined, false, false, undefined, AbortSignal.timeout(SAVE_TIMEOUT_MS)),
+  approveControllerSuggestion: (id, shown) => req("POST", `/api/admin/controller-suggestions/${enc(id)}/approve`, { shown }, false, false, undefined, AbortSignal.timeout(SAVE_TIMEOUT_MS)),
+  dismissControllerSuggestion: (id, reason) => req("POST", withReason(`/api/admin/controller-suggestions/${enc(id)}/dismiss`, reason), undefined, false, false, undefined, AbortSignal.timeout(SAVE_TIMEOUT_MS)),
   allCredentials: () => req("GET", "/api/admin/credentials"),
   aiAccounts: () => req("GET", "/api/admin/ai-accounts"),
   addAiAccount: (body) => req("POST", "/api/admin/ai-accounts", body),
@@ -347,6 +362,7 @@ export const api = {
   resetSetting: (key, version) => req("POST", "/api/settings/reset", { key }, false, false, version ? { "x-config-version": version } : undefined),
   watchers: () => req("GET", "/api/watchers"),
   monitor: () => req("GET", "/api/monitor"),
+  monitorTrends: (days) => req("GET", `/api/monitor/trends${days ? `?days=${enc(String(days))}` : ""}`, undefined, false, false, undefined, AbortSignal.timeout(SAVE_TIMEOUT_MS)),
   monitorOff: () => req("POST", "/api/monitor/off", {}),
   monitorOn: () => req("POST", "/api/monitor/on", {}),
   muteMonitor: (body) => req("POST", "/api/monitor/mutes", body),

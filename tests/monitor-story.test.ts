@@ -165,6 +165,57 @@ describe("buildStory", () => {
     }
   });
 
+  it("has its own text for step-latency-p95", () => {
+    const fp = "step-latency-p95|acme/app|issue-gitflow|run_tests";
+    const { title, body } = buildStory(
+      finding({ detector: "step-latency-p95", fingerprint: fp, about: "foundry", repo: "acme/app", evidence: { counts: { visits: 5, p95_minutes: 61, slowest_minutes: 120 }, steps: ["run_tests"], flows: ["issue-gitflow"] } }),
+      { lines: [], builtinSteps: { "issue-gitflow": ["run_tests"] } },
+    );
+    expect(title).toBe("A step's working-time p95 is above the monitor's limit");
+    for (const h of HEADINGS) expect(body).toContain(`## ${h}`);
+    expect(body.match(/- \[ \]/g)).toHaveLength(2);
+    expect(body).toContain("src/monitor/slo-detectors.ts");
+    expect(body).toContain("p95 minutes: 61");
+    expect(body).not.toContain("src/monitor/detectors.ts");
+    expect(hashIn(body)).toBe(markerHash(fp));
+  });
+
+  it("keeps count keys with a short number and leaves out longer ones", () => {
+    const { body } = buildStory(
+      finding({ detector: "step-latency-p95", fingerprint: "step-latency-p95|a|b|c", evidence: { counts: { p95_minutes: 3, k1234_x: 9, runs: 2 } } }),
+      { lines: [] },
+    );
+    expect(body).toContain("p95 minutes: 3");
+    expect(body).toContain("runs: 2");
+    expect(body).not.toContain("k1234");
+  });
+
+  it("has its own text for test-leftovers, and names the step only for a built-in flow", () => {
+    const build = (flows: string[] | undefined) => buildStory(
+      finding({ detector: "test-leftovers", fingerprint: "test-leftovers|acme/app", about: "project", repo: "acme/app", evidence: { counts: { runs_in_a_row: 6, processes: 49 }, steps: ["run_tests"], flows, repos: ["acme/app"] } }),
+      { lines: [], builtinSteps: { "issue-gitflow": ["run_tests"] } },
+    );
+    const { title, body } = build(["issue-gitflow"]);
+    expect(title).toBe("The tests of a watched repository leave processes running");
+    expect(title).not.toBe("The monitor found a problem of the Foundry");
+    for (const h of HEADINGS) expect(body).toContain(`## ${h}`);
+    expect(body.match(/- \[ \]/g)).toHaveLength(2);
+    expect(hashIn(body)).toBe(markerHash("test-leftovers|acme/app"));
+    expect(body).toContain("tools/test-slot");
+    expect(body).toContain("src/monitor/work-detectors.ts");
+    expect(body).toContain("runs in a row: 6");
+    expect(body).not.toContain("src/monitor/detectors.ts");
+    expect(body).not.toContain("acme/app");
+    expect(body).not.toContain("a person checks this");
+    expect(body.split("\n")).toContain("- Flow: issue-gitflow");
+    expect(body.split("\n")).toContain("- Step: `run_tests`");
+    for (const flows of [undefined, ["my-private-flow"]]) {
+      const b = build(flows).body;
+      expect(b.split("\n")).toContain("- Step: a step");
+      expect(b).not.toContain("my-private-flow");
+    }
+  });
+
   it("leaves out values that are not what they should be", () => {
     const f = finding({
       detector: TOKEN,

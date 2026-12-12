@@ -25,7 +25,7 @@ export const CLASS_KEYS: Readonly<Record<GrantableClass, readonly string[]>> = {
   ],
   admin: [
     "GET info", "GET watchers", "POST watchers/:id/tick", "POST watchers/:id/pause", "POST watchers/:id/resume", "GET governor", "GET busy", "POST busy", "DELETE busy",
-    "GET monitor", "GET reliability", "GET reliability/week", "POST reliability/override", "GET monitor/findings/:id", "POST monitor/story", "POST monitor/off", "POST monitor/on", "POST monitor/mutes", "DELETE monitor/mutes/:id", "POST monitor/retry",
+    "GET monitor", "GET reliability", "GET reliability/week", "POST reliability/override", "GET monitor/findings/:id", "GET monitor/trends", "POST monitor/story", "POST monitor/off", "POST monitor/on", "POST monitor/mutes", "DELETE monitor/mutes/:id", "POST monitor/retry",
     "POST clean", "GET providers", "POST providers/test", "GET onboarding/progress", "PUT onboarding/progress", "DELETE onboarding/progress",
     "POST onboarding/sign-in", "POST onboarding/test-call", "GET starters", "POST starters/:id/project", "GET setup-check", "GET evals",
     "GET flows", "GET flows/:name", "PUT flows/:name", "DELETE flows/:name", "GET promotions", "POST promotions",
@@ -34,7 +34,7 @@ export const CLASS_KEYS: Readonly<Record<GrantableClass, readonly string[]>> = {
     "GET skills/lifecycle", "POST skills/lifecycle", "POST skills/lifecycle/allow-run",
     "GET repos/methods", "POST repos", "PUT repos/:id/auth", "POST repos/:id/move-to-github", "POST repos/:id/test", "POST repos/:id/safe-points/restore",
     "POST repos/:id/preview", "DELETE repos/:id/preview", "DELETE repos/:id", "DELETE repos/:owner/:name",
-    "GET admin/repos", "GET admin/repos/:id/budget", "PUT admin/repos/:id/budget", "PUT admin/repos/:id/workspace", "PUT admin/repos/:id/ready",
+    "GET admin/repos", "GET admin/repos/:id/budget", "PUT admin/repos/:id/budget", "PUT admin/repos/:id/workspace", "PUT admin/repos/:id/ready", "PUT admin/repos/:id/controller",
     "POST admin/repos/:id/transfer", "GET admin/repos/:id/watchers", "POST admin/repos/:id/watchers", "PUT admin/repos/:id/watchers/:wid", "DELETE admin/repos/:id/watchers/:wid",
     "POST admin/repos/:id/watchers/preview", "POST admin/repos/:id/watchers/:wid/preview", "POST admin/repos/:id/watchers/:wid/review", "GET admin/setting-backups", "POST admin/setting-backups/:id/undo",
     "GET admin/components", "GET help/usage", "POST audit/service-line", "GET admin/data/inventory",

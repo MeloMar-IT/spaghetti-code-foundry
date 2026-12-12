@@ -57,6 +57,9 @@ export function failureOf(rec: Pick<StepRecord, "ok" | "held" | "unreachable" | 
   return "error";
 }
 
+/** The repository name as a step line holds it: lower case, cut to MAX_NAME. Comparisons use this too, so a long name still matches. */
+export const statRepoName = (name: string): string => name.trim().toLowerCase().slice(0, MAX_NAME);
+
 const num = (n: number | undefined): number | undefined => (typeof n === "number" && Number.isFinite(n) && n > 0 ? Math.round(n) : undefined);
 
 /** The line of a step record. Never throws; undefined when the record cannot be turned into one. */
@@ -154,26 +157,56 @@ export interface ReadOptions {
   since?: number;
 }
 
-/** The lines of both files, the older file first. Broken lines are skipped. Never throws; a missing file gives nothing. */
-export function readStepStats(o: ReadOptions = {}): StepStat[] {
+/** What a read of the step lines found, and what it could not use. */
+export interface StepStatsRead {
+  stats: StepStat[];
+  /** Files that exist but were not read (an error, or past the size bound). A missing file is not counted. */
+  unreadable: number;
+  /** Lines that were not a line of this version (a fragment of a crash is one of them) whose time could be read from them, in ms; those before `since` are left out. */
+  lostAt: number[];
+  /** Such lines whose time could not be read: what they held, and when, is not known. */
+  lostUnknown: number;
+}
+
+/** The time of a line that does not parse (it is the second member of a line, so a cut line often still has it). Bounded, no nested quantifiers. */
+const LOST_AT = /"at":"(\d{4}-\d{2}-\d{2}T[\d:.]{8,12}Z)"/;
+
+/** The lines of both files, the older file first, and what was left out. Never throws; a missing file gives nothing. */
+export function inspectStepStats(o: ReadOptions = {}): StepStatsRead {
   const file = o.file ?? stepStatsFile();
-  const out: StepStat[] = [];
+  const read: StepStatsRead = { stats: [], unreadable: 0, lostAt: [], lostUnknown: 0 };
   for (const f of [olderStepStatsFile(file), file]) {
     let text: string;
     try {
       // bounded: a file past twice its limit is not read
-      if (statSync(f).size > 4 * STEP_STATS_MAX_BYTES) continue;
+      if (statSync(f).size > 4 * STEP_STATS_MAX_BYTES) {
+        read.unreadable++;
+        continue;
+      }
       text = readFileSync(f, "utf8");
-    } catch {
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") read.unreadable++;
       continue;
     }
     for (const line of text.split("\n")) {
       if (!line) continue;
       const s = parseStepStat(line);
-      if (s && (o.since === undefined || Date.parse(s.at) >= o.since)) out.push(s);
+      if (s) {
+        if (o.since === undefined || Date.parse(s.at) >= o.since) read.stats.push(s);
+        continue;
+      }
+      const m = LOST_AT.exec(line.slice(0, 200));
+      const at = Date.parse(m?.[1] ?? "");
+      if (!Number.isFinite(at)) read.lostUnknown++;
+      else if (o.since === undefined || at >= o.since) read.lostAt.push(at);
     }
   }
-  return out;
+  return read;
+}
+
+/** The lines of both files, the older file first. Broken lines are skipped. Never throws; a missing file gives nothing. */
+export function readStepStats(o: ReadOptions = {}): StepStat[] {
+  return inspectStepStats(o).stats;
 }
 
 export interface StepSummary {

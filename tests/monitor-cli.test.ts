@@ -7,7 +7,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import type { FindingInput } from "../src/monitor/findings.js";
 import { MAX_LOG_BYTES, storiesVerdict } from "../src/monitor/guard.js";
-import { monitorStepsCommand } from "../src/monitor/cli.js";
+import { monitorChangesCommand, monitorStepsCommand } from "../src/monitor/cli.js";
 import { Monitor } from "../src/monitor/monitor.js";
 import { Reporter } from "../src/monitor/report.js";
 import { Scheduler } from "../src/queue/scheduler.js";
@@ -104,6 +104,35 @@ describe("scf monitor", () => {
     const out: string[] = [];
     expect(monitorStepsCommand(["30"], (l) => out.push(l))).toBe(0);
     expect(out).toEqual(["step measures of the last 30 days", "  story/build: 1 run, median 2.0s, longest 2.0s"]);
+  });
+
+  it("changes prints the outcome lines, says so when there are none, and reports an unreadable source", () => {
+    const now = new Date("2026-12-10T12:00:00.000Z");
+    const empty = { backups: () => [], repoKey: () => undefined, stats: () => ({ stats: [], incomplete: false }) };
+    const none: string[] = [];
+    expect(monitorChangesCommand([], (l) => none.push(l), now, empty)).toBe(0);
+    expect(none).toEqual(["no setting changes in the last 30 days"]);
+    const b = { id: "b1", at: "2026-12-09T12:00:00.000Z", by: "u", actor: "person" as const, kind: "watcher" as const, action: "change" as const, repoId: "rid", watcherId: "w1", before: { max_per_tick: 1 }, after: { max_per_tick: 2 } };
+    const out: string[] = [];
+    expect(monitorChangesCommand(["7"], (l) => out.push(l), now, { ...empty, backups: () => [b], repoKey: () => "owner/repo" })).toBe(0);
+    expect(out[0]).toBe("outcome of the setting changes of the last 7 days");
+    expect(out[1]).toMatch(/^ {2}2026-12-09 12:00 w1 max_per_tick: unclear so far — too few steps/);
+    const err: string[] = [];
+    expect(monitorChangesCommand([], (l) => err.push(l), now, { ...empty, backups: () => { throw new Error("x"); } })).toBe(1);
+    expect(err).toEqual(["the setting changes cannot be read (setting history)"]);
+  });
+
+  it("changes with a wrong day count throws the usage", () => {
+    for (const args of [["abc"], ["0"], ["91"], ["1", "2"]]) {
+      expect(() => monitorChangesCommand(args, () => {})).toThrow(/scf monitor changes/);
+    }
+  });
+
+  it("changes is reached from the command line", () => {
+    const r = run("monitor", "changes");
+    expect(r.err).toBe("");
+    expect(r).toMatchObject({ code: 0, out: "no setting changes in the last 30 days\n" });
+    expect(run("monitor", "changes", "abc").code).toBe(1);
   });
 
   it("steps with a wrong day count throws the usage", () => {

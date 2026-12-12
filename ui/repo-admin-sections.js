@@ -28,7 +28,7 @@ export const adminSource = (me) => ({
   foreign: (repo) => repo.owner !== me,
   back: (repo) => (repo.owner !== me ? { label: "Repositories", href: "#/all-repos" } : undefined),
   // the answer of "Generate a new key" is the public record: these keys are kept from the admin record
-  keep: ["owner", "settings", "ready", "account", "watcherProblem", "offAppList", "sonar"],
+  keep: ["owner", "settings", "ready", "account", "watcherProblem", "offAppList", "sonar", "controller"],
 });
 
 /** The SonarQube status of a repository (#1223) in plain words. `view` is the `sonar` of the admin row. */
@@ -134,6 +134,14 @@ function releaseTag(ctx) {
   ];
 }
 
+/** The controller line of a repository (#1317). `view` is the `controller` of the admin row. */
+export function controllerText(view) {
+  if (!view) return "could not be read";
+  if (!view.foundryOn) return "off for the whole Foundry (Settings › Controller)";
+  if (view.on) return "on: it may change these watchers' settings by itself, within its limits";
+  return "off for this repository";
+}
+
 function watchers(ctx) {
   const { repo, readOnly, extra } = ctx;
   if (repo.watcherProblem) return h("p", { class: "status bad" }, repo.watcherProblem);
@@ -166,8 +174,14 @@ function watchers(ctx) {
         toast("Deleted");
       }) }, "Delete"),
     ]);
+  const cs = repo.controller;
   return [
     extra.watchers.length ? extra.watchers.map(row) : h("p", { class: "muted" }, "No watchers yet."),
+    h("div", { class: "row", "data-controller": "" },
+      "Controller: ", h("span", { class: "muted" }, controllerText(cs)),
+      readOnly || !cs ? null : h("button", { class: "small", "data-action": "controller-toggle", onClick: run("controller-toggle", async () => {
+        await api.setRepoController(repo.id, !cs.on);
+      }) }, cs.on ? "Turn off" : "Turn on")),
     readOnly ? null : h("div", { class: "row" },
       h("button", { "data-action": "watcher-add", onClick: run("watcher-add", () => repoWatcherDialog({ repos: [repo], flows, existing: null })) }, "+ Add watcher")),
   ];
