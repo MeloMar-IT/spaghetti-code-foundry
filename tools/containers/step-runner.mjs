@@ -150,10 +150,12 @@ export function readCredentials(dir) {
  */
 export function makeMasker(values) {
   const list = [...new Set(values)].filter((v) => v.length > 0).sort((a, b) => b.length - a.length);
-  if (list.length === 0) return { push: (buf) => buf, end: () => Buffer.alloc(0) };
+  // `masked()` tells whether a value was hidden: the server reads it from exit.json, never from the text (#1469)
+  if (list.length === 0) return { push: (buf) => buf, end: () => Buffer.alloc(0), masked: () => false };
   const longest = list[0].length;
   const first = new Set(list.map((v) => v[0]));
   let carry = "";
+  let hid = false;
   const scan = (text, final) => {
     const safeEnd = final ? text.length : text.length - (longest - 1);
     const parts = [];
@@ -162,6 +164,7 @@ export function makeMasker(values) {
     while (i < safeEnd) {
       const hit = first.has(text[i]) ? list.find((v) => text.startsWith(v, i)) : undefined;
       if (hit) {
+        hid = true;
         parts.push(text.slice(runStart, i), MASK);
         i += hit.length;
         runStart = i;
@@ -176,6 +179,7 @@ export function makeMasker(values) {
   return {
     push: (buf) => scan(carry + buf.toString("latin1"), false),
     end: () => scan(carry, true),
+    masked: () => hid,
   };
 }
 
@@ -319,7 +323,8 @@ export function runStep(o) {
       await endStream(err);
       let wrote = true;
       try {
-        writeResult({ code, signal, stdoutBytes: bytes.stdout, stderrBytes: bytes.stderr, ...(outputError ? { error: "output write failed" } : error ? { error } : {}) });
+        // stdoutMasked: a run credential was hidden in the stdout file (the server then refuses it as a git fact, #1469)
+        writeResult({ code, signal, stdoutBytes: bytes.stdout, stderrBytes: bytes.stderr, ...(outMask.masked() ? { stdoutMasked: true } : {}), ...(outputError ? { error: "output write failed" } : error ? { error } : {}) });
       } catch {
         wrote = false; // no result: the relay fails the step
       }

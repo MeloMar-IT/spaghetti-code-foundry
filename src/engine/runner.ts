@@ -60,11 +60,12 @@ import { recordRepair, retryRepair } from "../monitor/repair-log.js";
 import { answerRoom, appendLiveLog, claimRunDir, ensureWorkspaceTestSlots, isStoppedCancel, listRunBriefs, loadRun, RUN_ID_RE, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, workspaceRunsDir, LOCAL_TEST_LINE, PROMOTION_REFUSED, runFile, saveRun, PROJECT_BUDGET_REASON, projectOfVars, spentToday, spentTodayBy, spentTodayByProject, STOPPED_CANCEL_REASON, taskWithAnswers, USER_BUDGET_REASON, TASK_MAX_BYTES, type ProjectRef, type RunStatus, type RunSummary } from "./state.js";
 import { render } from "./template.js";
 import { isPersonActor, type OutputClassifier } from "./untrusted.js";
-import { carryRunSkills, markPlanCheckFailed } from "./plan-carry.js";
+import { carryDepsInContainer, carryRunSkills, markPlanCheckFailed, PLAN_CHECK_STEP } from "./plan-carry.js";
+import { deliveryAfterStepInContainer } from "../delivery/write.js";
 import { endCheckRound, recordPlanChecks } from "./plan-checks.js";
 import { flowSkillSource, planRunSkills, recheckRunSkills, startRunSkills } from "../skills/run-plan.js";
 import { cloneStepBefore, copyInputFiles, prepareWorkspace, restoreWorkspace, type RunInputFile } from "./workspace.js";
-import { contextBeforeStep } from "./run-context.js";
+import { contextBeforeStep, contextBeforeStepInContainer } from "./run-context.js";
 import { checkedReferences, prepareReferences, referenceHold, removeReferences } from "./reference-repos.js";
 import type { Actor } from "../evidence/identity.js";
 import { logAutonomyProblems, recordRunAutonomy, runAutonomyAtStart, runAutonomyOnResume } from "../governance/run-autonomy.js";
@@ -337,10 +338,13 @@ async function startClaimed(flow: Flow, opts: RunOptions, config: Config, summar
     const ws = prepareWorkspace(flow.workspace, opts.repo, runDir, runId);
     summary.workdir = ws.workdir;
     summary.branch = ws.branch;
-    try {
-      summary.baseSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: ws.workdir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-    } catch {
-      // not a git checkout yet (e.g. empty workspace)
+    // a run in a container with an empty workspace has no repository yet, and the host never runs git in its folder (#1469)
+    if (!(runContainersOn(config) && flow.workspace === "empty")) {
+      try {
+        summary.baseSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: ws.workdir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+      } catch {
+        // not a git checkout yet (e.g. empty workspace)
+      }
     }
     if (opts.files?.length) copyInputFiles(ws.workdir, opts.files);
   } catch (e) {
@@ -1037,7 +1041,14 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     const visit = (visits[step.id] = (visits[step.id] ?? 0) + 1);
     const maxVisits = step.max_visits ?? flow.defaults.max_visits ?? DEFAULT_MAX_VISITS;
     if (visit > maxVisits) return { outcome: "failed", reason: `step "${scope.prefix}${step.id}" exceeded max_visits (${maxVisits})`, ...here() };
-    if (top && step.type !== "shell" && step.type !== "approval") contextBeforeStep(engine);
+    if (top && step.type !== "shell" && step.type !== "approval") {
+      if (engine.container) {
+        await contextBeforeStepInContainer(engine);
+        if (engine.lost?.()) return lostResult(); // the context wait may have cost the run its owner
+      } else {
+        contextBeforeStep(engine);
+      }
+    }
 
     engine.log(`▶ ${scope.prefix}${step.id} (${step.type}${visit > 1 ? `, visit ${visit}` : ""})`);
     const startedAt = new Date();
@@ -1107,6 +1118,11 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
       summary.shellRetry = { step: retryKey, tries: tries + 1 };
     }
     const rec = recordStep(step, scope, engine, res, startedAt, logFile, visit, meter, paths);
+    // the delivery contract of a run in a container reads its git facts through the container, after the step is recorded (#1469)
+    if (!scope.prefix && engine.container) {
+      await deliveryAfterStepInContainer(engine);
+      if (engine.lost?.()) return lostResult();
+    }
     res = { ...res, ok: rec.ok, error: rec.error, held: rec.held, limited: rec.limited };
     lastOutput = res.output;
     if (res.held && top) {
@@ -1170,7 +1186,10 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
       return { outcome: "failed", reason: `step "force_split" failed: ${res.ok ? "the planner gave no split and no question" : (res.error ?? "the planner failed")} (${tooBig})`, ...here(), failedStep: identity };
     }
     if (top && !res.ok) markPlanCheckFailed(summary, step.id);
-    const carryStop = top && res.ok ? carryRunSkills(summary, config, step.id, engine.log) : undefined;
+    // a run in a container gets the git facts of plan carry from the container first; the owner is checked again after the wait
+    const carryDeps = top && res.ok && engine.container && (step.id === "post_plan" || step.id === PLAN_CHECK_STEP) ? await carryDepsInContainer(summary, step.id, engine.container, engine.signal) : {};
+    if (engine.container && engine.lost?.()) return lostResult();
+    const carryStop = top && res.ok ? carryRunSkills(summary, config, step.id, engine.log, carryDeps) : undefined;
     const skillStop = carryStop ?? (top && res.ok ? planRunSkills(summary, config, step.id, engine.log) : undefined);
     if (top && res.ok) recordPlanChecks(summary, step.id, engine.log);
     // after a retry: once the areas are claimed again, go on at the step that ran out of time (a WAIT_AREA route keeps it)

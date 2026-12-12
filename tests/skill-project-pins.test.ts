@@ -3,7 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { CHOICE_LIMITS, PINS_FILE } from "../src/skills/choice-rules.js";
-import { readChoiceFile, readProjectPins, type GitRun } from "../src/skills/project-pins.js";
+import type { AsyncGitCall, GitOutcome } from "../src/engine/local-git.js";
+import { readChoiceFile, readProjectPins, readProjectPinsAsync, type GitRun } from "../src/skills/project-pins.js";
 
 const COMMIT = "c".repeat(40);
 const BLOB = "b".repeat(40);
@@ -114,5 +115,35 @@ overrides:
     expect(readChoiceFile(join(dir, "bad.yaml"), "project-pins").state).toBe("invalid");
     mkdirSync(join(dir, "d"));
     expect(readChoiceFile(join(dir, "d"), "project-pins").state).toBe("invalid");
+  });
+});
+
+describe("readProjectPinsAsync (#1469)", () => {
+  /** The same answers as the sync fakes, through the async shape of a call in the run container. */
+  const asAsync = (git: GitRun): AsyncGitCall => async (args) => {
+    const r = git(args);
+    return { code: r.status, stdout: r.stdout, stderr: "", timedOut: false, tooLarge: false };
+  };
+  const cases: [string, Record<string, Answer>][] = [
+    ["ok", ok()],
+    ["no default branch", ok({ "symbolic-ref": { status: 1 } })],
+    ["git failed", ok({ "rev-parse": { status: 128 } })],
+    ["no pins file", ok({ "ls-tree": { status: 0, out: "" } })],
+    ["invalid YAML", ok({ "cat-file blob": { status: 0, out: ": : :\n\t- [" } })],
+    ["too large", ok({ "cat-file -s": { status: 0, out: `${CHOICE_LIMITS.bytes + 1}\n` } })],
+  ];
+  for (const [name, answers] of cases) {
+    it(`gives the same as the sync reader: ${name}`, async () => {
+      expect(await readProjectPinsAsync(asAsync(fake(answers).git))).toEqual(readProjectPins("/w", { git: fake(answers).git }));
+    });
+  }
+
+  it("treats a call that failed, timed out or was cut as git-failed, and never rejects", async () => {
+    const stub = (over: Partial<GitOutcome>): AsyncGitCall => async () => ({ code: 0, stdout: Buffer.alloc(0), stderr: "", timedOut: false, tooLarge: false, ...over });
+    for (const over of [{ failed: "output was masked" }, { timedOut: true }, { tooLarge: true }]) {
+      expect(await readProjectPinsAsync(stub(over))).toEqual({ state: "unreadable", why: "git-failed" });
+    }
+    const boom: AsyncGitCall = () => Promise.reject(new Error("boom"));
+    expect(await readProjectPinsAsync(boom)).toEqual({ state: "unreadable", why: "git-failed" });
   });
 });

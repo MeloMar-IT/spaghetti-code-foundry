@@ -1,4 +1,5 @@
 import type { Step } from "../flow/schema.js";
+import { containerPathsGit } from "../containers/run-git.js";
 import { runChangedPaths, ensurePathsBase } from "./diff.js";
 import type { Engine, Scope } from "./execute.js";
 import { runSandbox } from "./os-sandbox.js";
@@ -23,7 +24,7 @@ export function shellSandboxed(engine: Engine, scope: Scope, step: Pick<Step, "t
  */
 export async function stepAfterPaths(engine: Engine): Promise<string[] | undefined> {
   try {
-    const opts = { signal: engine.signal };
+    const opts = { signal: engine.signal, ...(engine.container ? { via: containerPathsGit(engine.container) } : {}) };
     if (engine.policy?.needsFact("step.after", "paths")) return await runChangedPaths(engine.summary, opts);
     await ensurePathsBase(engine.summary, opts);
   } catch {
