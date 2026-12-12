@@ -99,6 +99,7 @@ export const API_ONLY: Record<string, string> = {
   "GET admin/sonar": "the SonarQube token panel of the Settings page (#1322); a secret is never typed on a command line",
   "PUT admin/sonar/token": "stores the SonarQube token from the Settings page (#1322); a secret is never typed on a command line",
   "DELETE admin/sonar/token": "removes the SonarQube token from the Settings page (#1322)",
+  "PUT admin/repos/:id/run-docker": "allows or forbids Docker for tests in the run containers of one repository (#1240), for the repository page; `scf api PUT` makes the same call",
   "PUT admin/repos/:id/controller": "turns the controller on or off for one repository (#1317), for the repository page; `scf api PUT` makes the same call",
   "GET admin/mail":"the E-mail panel of the Settings page (#1373); a secret is never typed on a command line",
   "PUT admin/mail/password": "stores the SMTP password from the Settings page (#1373); a secret is never typed on a command line",

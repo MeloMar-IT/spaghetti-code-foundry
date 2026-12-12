@@ -28,7 +28,7 @@ export const adminSource = (me) => ({
   foreign: (repo) => repo.owner !== me,
   back: (repo) => (repo.owner !== me ? { label: "Repositories", href: "#/all-repos" } : undefined),
   // the answer of "Generate a new key" is the public record: these keys are kept from the admin record
-  keep: ["owner", "settings", "ready", "account", "watcherProblem", "offAppList", "sonar", "controller"],
+  keep: ["owner", "settings", "ready", "account", "watcherProblem", "offAppList", "sonar", "controller", "runDocker"],
 });
 
 /** The SonarQube status of a repository (#1223) in plain words. `view` is the `sonar` of the admin row. */
@@ -76,6 +76,28 @@ function branches(ctx) {
   ];
 }
 
+/** The switch for Docker for tests in run containers (#1240). Allow asks first; Turn off does not. */
+function runDockerRow(ctx) {
+  const { repo, readOnly } = ctx;
+  const view = repo.runDocker;
+  const act = (on) => ctx.once("run-docker-toggle", async () => {
+    try {
+      if (on) {
+        const ok = await confirmDialog({ title: "Allow Docker for tests?", text: RUN_DOCKER_TRADE_OFF, confirm: "Allow Docker" });
+        if (!ok) return undefined;
+      }
+      await api.setRepoRunDocker(repo.id, on);
+    } catch (e) {
+      toast(e.message, "error");
+    }
+    return ctx.reload();
+  });
+  return h("div", { class: "row", "data-run-docker": "" },
+    "Docker for tests (run containers): ", h("span", { class: "muted" }, runDockerText(view)),
+    readOnly || !view ? null : h("button", { class: "small", "data-action": "run-docker-toggle", onClick: act(!view.on) }, view.on ? "Turn off" : "Allow"),
+    view?.on ? null : h("small", {}, " Off by default. Allowing it loosens the sandbox of those runs."));
+}
+
 function runSettings(ctx) {
   const { repo, readOnly } = ctx;
   const s = repo.settings;
@@ -96,6 +118,7 @@ function runSettings(ctx) {
         ] }),
         readOnly ? null : h("div", { class: "row" },
           h("button", { "data-action": "run-settings", onClick: editSettings(ctx, "run-settings", ["kind", "testCommand", "docs", "decideTechnical", "servicesNone", "botPrs", "sonar", ...(pushable ? ["pushRemote"] : [])], "Run settings") }, "Edit")),
+        runDockerRow(ctx),
       ]
       : unavailable("The settings"),
     h("div", { class: "field mt-6" },
@@ -132,6 +155,16 @@ function releaseTag(ctx) {
     readOnly ? null : h("div", { class: "row" },
       h("button", { "data-action": "release-tag", onClick: editSettings(ctx, "release-tag", ["release_tag"], "Release tag") }, "Edit")),
   ];
+}
+
+/** What turning on Docker for tests means (the same words as RUN_DOCKER_TRADE_OFF on the server). */
+export const RUN_DOCKER_TRADE_OFF =
+  "Runs of this repository get a Docker of their own inside their run container, removed with the run. To run it, their sandbox is loosened: no seccomp or AppArmor profile, and the rights to map users. The host's Docker is never shared. It works only when containers.runs is on and the image has rootless Docker.";
+
+/** The "Docker for tests" line of a repository (#1240). `view` is the `runDocker` of the admin row. */
+export function runDockerText(view) {
+  if (!view) return "could not be read";
+  return view.on ? "On: its run containers get a Docker of their own" : "Off";
 }
 
 /** The controller line of a repository (#1317). `view` is the `controller` of the admin row. */

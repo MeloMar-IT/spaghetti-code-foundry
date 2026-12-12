@@ -41,7 +41,7 @@ describe("sweepContainers", () => {
     h.mem.boxes.set(NAME, { id: "r", status: "running", labels: label() });
     await sweepContainers(h.o, h.st);
     expect(h.mem.boxes.has(NAME)).toBe(false);
-    expect(rmCalls(h)).toEqual([["rm", "-f", NAME]]);
+    expect(rmCalls(h)).toEqual([["rm", "-f", "-v", NAME]]);
     expect(h.events.map((e) => e.kind)).toContain("orphan-removed");
     expect(existsSync(join(h.runDir, "container"))).toBe(false);
     expect(existsSync(join(h.runDir, "workspace"))).toBe(true);

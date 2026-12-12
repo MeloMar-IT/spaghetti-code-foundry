@@ -79,7 +79,7 @@ describe("start, stop, status and logs", () => {
     box.status = "exited";
     expect(await h.req({ op: "start", runId: "r1" })).toEqual({ ok: true, state: "running" });
     expect(h.mem.calls.filter((c) => c[0] === "run")).toHaveLength(2);
-    expect(h.mem.calls).toContainEqual(["rm", "-f", NAME]);
+    expect(h.mem.calls).toContainEqual(["rm", "-f", "-v", NAME]);
     await h.req({ op: "stop", runId: "r1" });
   });
 
@@ -96,7 +96,7 @@ describe("start, stop, status and logs", () => {
     await h.req({ op: "start", runId: "r1" });
     expect(await h.req({ op: "status", runId: "r1" })).toEqual({ ok: true, state: "running" });
     expect(await h.req({ op: "stop", runId: "r1" })).toEqual({ ok: true, state: "stopped" });
-    expect(h.mem.calls.at(-1)).toEqual(["rm", "-f", NAME]);
+    expect(h.mem.calls.at(-1)).toEqual(["rm", "-f", "-v", NAME]);
     expect(await h.req({ op: "status", runId: "r1" })).toEqual({ ok: true, state: "absent" });
     h.mem.fail.add("inspect");
     const failed = await h.req({ op: "status", runId: "r1" });
@@ -159,7 +159,7 @@ describe("the time limit", () => {
     await h.req({ op: "start", runId: "r1" });
     await vi.advanceTimersByTimeAsync(100);
     await h.waitFor("expired");
-    expect(h.mem.calls).toContainEqual(["rm", "-f", NAME]);
+    expect(h.mem.calls).toContainEqual(["rm", "-f", "-v", NAME]);
     expect(h.mem.boxes.size).toBe(0);
   });
 
@@ -305,5 +305,35 @@ describe("the credentials of a start (#1452)", () => {
     expect(h.mem.calls).toEqual([]);
     expect(h.logs).toHaveLength(1);
     expect(h.logs[0]).not.toMatch(/fake-credential|xxxx|1234567/);
+  });
+});
+
+describe("a start with a Docker of the run's own (#1240)", () => {
+  const runCall = (h: ReturnType<typeof harness>): string[] => h.mem.calls.find((c) => c[0] === "run") ?? [];
+
+  it("starts the container with the Docker block, and says so in the log", async () => {
+    const h = harness(root);
+    expect(await h.req({ op: "start", runId: "r1", docker: true })).toEqual({ ok: true, state: "running" });
+    const a = runCall(h);
+    expect(a).toContain("seccomp=unconfined");
+    expect(a).toContain("FACTORY_OWN_DOCKER=1");
+    expect(a).not.toContain("no-new-privileges");
+    expect(h.logs.some((l) => l.includes("with its own Docker"))).toBe(true);
+    await h.req({ op: "stop", runId: "r1" });
+  });
+
+  it("starts without the block when docker is absent", async () => {
+    const h = harness(root);
+    await h.req({ op: "start", runId: "r1" });
+    const a = runCall(h);
+    expect(a).toContain("no-new-privileges");
+    expect(a).not.toContain("seccomp=unconfined");
+    await h.req({ op: "stop", runId: "r1" });
+  });
+
+  it.each([["false", false], ["a string", "yes"], ["a number", 1]])("refuses docker as %s and calls no docker", async (_what, value) => {
+    const h = harness(root);
+    expect(await h.req({ op: "start", runId: "r1", docker: value })).toMatchObject({ ok: false });
+    expect(h.mem.calls).toEqual([]);
   });
 });

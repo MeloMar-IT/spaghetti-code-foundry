@@ -712,6 +712,47 @@ describe("Watchers", () => {
     expect(action("controller-toggle")).toBeUndefined();
   });
 
+  it("says what Docker for tests means in plain words (#1240)", () => {
+    expect(sections.runDockerText(undefined)).toBe("could not be read");
+    expect(sections.runDockerText({ on: true })).toContain("On:");
+    expect(sections.runDockerText({ on: false })).toBe("Off");
+  });
+
+  it("Allow asks first, with the trade-off, and sends the switch only after the confirmation (#1240)", async () => {
+    const r = rec({ runDocker: { on: false } });
+    await show(r);
+    expect(section("run-settings").textContent).toContain("Docker for tests (run containers): Off");
+    press(action("run-docker-toggle"));
+    await flush();
+    expect(root().textContent).toContain("Allow Docker for tests?");
+    expect(root().textContent).toContain("host's Docker is never shared");
+    press(button(root(), "Cancel"));
+    await settle();
+    expect(sent).toEqual([]);
+    press(action("run-docker-toggle"));
+    await flush();
+    press(button(root(), "Allow Docker"));
+    await settle();
+    expect(sent).toEqual([{ method: "PUT", url: `/api/admin/repos/${r.id}/run-docker`, body: { on: true } }]);
+  });
+
+  it("Turn off sends false at once, without a dialog (#1240)", async () => {
+    const r = rec({ runDocker: { on: true } });
+    await show(r);
+    expect(section("run-settings").textContent).toContain("On: its run containers get a Docker of their own");
+    press(action("run-docker-toggle"));
+    await settle();
+    expect(sent).toEqual([{ method: "PUT", url: `/api/admin/repos/${r.id}/run-docker`, body: { on: false } }]);
+  });
+
+  it("draws no Docker button without the field or when read-only (#1240)", async () => {
+    await show(rec());
+    expect(section("run-settings").textContent).toContain("could not be read");
+    expect(action("run-docker-toggle")).toBeUndefined();
+    await show(rec({ runDocker: { on: false } }), { readOnly: true });
+    expect(action("run-docker-toggle")).toBeUndefined();
+  });
+
   it("draws no buttons in a read-only view", async () => {
     const r = rec({ controller: { on: false, foundryOn: true } });
     watchers = [watcher({ id: "w", repoId: r.id })];

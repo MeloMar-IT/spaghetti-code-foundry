@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { FORBIDDEN, MOUNTS, PIDS_LIMIT, RUNNER_IN_CONTAINER, checkCacheMounts, checkRunMounts, checkWorkspaceMount, containerName, credentialsArgs, startArgs, type CheckedMount } from "../src/containers/args.js";
+import { DOCKER_BLOCK, DOCKER_DATA_IN_CONTAINER, DOCKER_PIDS_LIMIT, FORBIDDEN, MOUNTS, PIDS_LIMIT, RUNNER_IN_CONTAINER, checkCacheMounts, checkRunMounts, checkWorkspaceMount, containerName, credentialsArgs, startArgs, stopArgs, type CheckedMount } from "../src/containers/args.js";
 import { ConfigSchema } from "../src/config.js";
 import { matchItem } from "../src/data/catalogue.js";
 import { SETTING_TEXTS, describeSettings, isCovered } from "../src/settings/describe.js";
@@ -311,5 +311,45 @@ describe("the settings and the catalogue", () => {
       const item = matchItem(rel, rel === "containers" ? "dir" : "file");
       expect(item?.kind).toBe("machine");
     }
+  });
+});
+
+describe("startArgs with a Docker of the run's own (#1240)", () => {
+  const d = makeData();
+  const plain = build(mountsOf(d));
+  const withDocker = build(mountsOf(d), { docker: true });
+
+  it("gives the same list as before with docker false or absent", () => {
+    expect(build(mountsOf(d), { docker: false })).toEqual(plain);
+    expect(plain).toContain("no-new-privileges");
+    expect(pairs(plain, "--pids-limit")).toEqual(["512"]);
+  });
+
+  it("puts the fixed block in place of no-new-privileges, and raises the process limit", () => {
+    expect(withDocker).not.toContain("no-new-privileges");
+    const at = withDocker.indexOf("--security-opt");
+    expect(withDocker.slice(at, at + DOCKER_BLOCK.length)).toEqual([...DOCKER_BLOCK]);
+    expect(pairs(withDocker, "--pids-limit")).toEqual([String(DOCKER_PIDS_LIMIT)]);
+    expect(DOCKER_PIDS_LIMIT).toBe(4096);
+    expect(withDocker.slice(0, at)).toEqual(plain.slice(0, at));
+    expect(withDocker.at(-1)).toBe(plain.at(-1));
+  });
+
+  it("never passes the options that share the host, and no socket", () => {
+    for (const a of withDocker) {
+      expect(a, a).not.toMatch(/^--(privileged|network|net|pid|ipc|uts|userns|volumes-from|volume)(=|$)/);
+      expect(a, a).not.toMatch(/^-v$/);
+      expect(a, a).not.toContain("docker.sock");
+    }
+    expect(pairs(withDocker, "--cap-add")).toEqual(["SETUID", "SETGID"]);
+    expect(pairs(withDocker, "--device")).toEqual(["/dev/net/tun"]);
+    const volumes = pairs(withDocker, "--mount").filter((m) => m?.startsWith("type=volume"));
+    expect(volumes).toEqual(["type=volume,target=/scf/docker"]);
+    expect(DOCKER_DATA_IN_CONTAINER).toBe("/scf/docker");
+  });
+
+  it("holds a frozen block, and a stop that removes the volume", () => {
+    expect(Object.isFrozen(DOCKER_BLOCK)).toBe(true);
+    expect(stopArgs("x")).toEqual(["rm", "-f", "-v", "x"]);
   });
 });

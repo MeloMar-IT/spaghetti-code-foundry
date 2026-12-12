@@ -247,6 +247,7 @@ export const api = {
   auditExportUrl:(filters) => `/api/audit/export${auditQuery(filters)}`,
   allRepos: () => req("GET", "/api/admin/repos"),
   setRepoSettings: (id, body) => req("PUT", `/api/admin/repos/${enc(id)}/settings`, body),
+  setRepoRunDocker: (id, on) => req("PUT", `/api/admin/repos/${enc(id)}/run-docker`, { on }),
   setRepoController: (id, on) => req("PUT", `/api/admin/repos/${enc(id)}/controller`, { on }),
   setRepoReady:(id, body) => req("PUT", `/api/admin/repos/${enc(id)}/ready`, body),
   repoBudget: (id) => req("GET", `/api/admin/repos/${enc(id)}/budget`),

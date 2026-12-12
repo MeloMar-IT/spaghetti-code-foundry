@@ -5,7 +5,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpath
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
-import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
+import { DOCKER_DATA_IN_CONTAINER } from "../src/containers/args.js";
+import { RUN_DOCKER_SOCKET } from "../src/containers/run-steps.js";
+import { DOCKER_DATA, DOCKER_SOCKET, startRunDocker } from "../tools/containers/run-docker.mjs";
 import { RELAY_FAILED, makeMasker, readCredentials, relayStep, startStepRunner, validateRequest, writeCredentials } from "../tools/containers/step-runner.mjs";
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "scf-runner-")));
@@ -579,5 +582,55 @@ describe("the run's credentials (#1452)", () => {
     const w = makeMasker([CRED_A]);
     const out = Buffer.concat([w.push(Buffer.from([0xc3])), w.push(Buffer.from([0xa9])), w.end()]);
     expect(out.toString("utf8")).toBe("é");
+  });
+});
+
+describe("the run's own Docker (#1240)", () => {
+  it("uses the same paths as the server", () => {
+    expect(DOCKER_SOCKET).toBe(RUN_DOCKER_SOCKET);
+    expect(DOCKER_DATA).toBe(DOCKER_DATA_IN_CONTAINER);
+  });
+
+  it("starts the daemon with the fixed arguments in its own group, and stop() ends it", async () => {
+    const dir = join(root, `docker${n++}`);
+    const data = join(root, `data${n}`);
+    mkdirSync(data);
+    const argvFile = join(root, `argv${n}`);
+    const bin = join(root, `fake-dockerd${n}`);
+    // writes its arguments and XDG_RUNTIME_DIR, then waits for a signal
+    writeFileSync(bin, `#!/bin/sh\necho "$XDG_RUNTIME_DIR $*" > "${argvFile}"\ntrap 'exit 0' TERM\nwhile true; do sleep 0.1; done\n`, { mode: 0o755 });
+    const logs: string[] = [];
+    const d = startRunDocker({ bin, dir, dataRoot: data, log: (t: string) => logs.push(t), stopWaitMs: 5000 });
+    // registered at once: a failing assertion below must not leave the loop running
+    onTestFinished(() => d.stop());
+    await until(() => existsSync(argvFile) && readFileSync(argvFile, "utf8").endsWith("\n"));
+    expect(readFileSync(argvFile, "utf8").trim()).toBe(`${dir} --data-root ${data} --exec-root ${dir}/exec --pidfile ${dir}/docker.pid -H unix://${dir}/docker.sock`);
+    expect(statSync(dir).mode & 0o777).toBe(0o700);
+    await d.stop();
+    expect(logs.join("\n")).toMatch(/the run's Docker stopped \(exit 0\)/);
+    await d.stop(); // a second stop is harmless
+  });
+
+  it("logs a fixed line when the program is missing, and does not throw", async () => {
+    const logs: string[] = [];
+    const data = join(root, `data${n}`);
+    mkdirSync(data);
+    const d = startRunDocker({ bin: join(root, "no-such-dockerd"), dir: join(root, `docker${n++}`), dataRoot: data, log: (t: string) => logs.push(t) });
+    await until(() => logs.length > 0);
+    expect(logs).toEqual(["the run's Docker could not be started: ENOENT"]);
+    await d.stop();
+  });
+
+  it("does not start the daemon when the data folder is not writable for this user", () => {
+    const logs: string[] = [];
+    let spawned = 0;
+    const spawnFn = () => {
+      spawned++;
+      throw new Error("must not be called");
+    };
+    const d = startRunDocker({ bin: "unused", dir: join(root, `docker${n++}`), dataRoot: join(root, "no-such-data-folder"), spawnFn, log: (t: string) => logs.push(t) });
+    expect(spawned).toBe(0);
+    expect(logs).toEqual([`the run's Docker was not started: the data folder ${join(root, "no-such-data-folder")} is not writable by this user (the image must provide it)`]);
+    return d.stop();
   });
 });

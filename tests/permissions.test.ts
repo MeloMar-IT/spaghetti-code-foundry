@@ -1,12 +1,15 @@
 // test-budget: an end-to-end file: one real server is started once for all 89 cases (its sign-ins, runs and flows), so the file takes about 45 s alone; splitting it would start the server again per file.
 import { execFileSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { parse, stringify } from "yaml";
 import { userCommand } from "../src/auth/cli.js";
+import { auditPath } from "../src/auth/audit.js";
+import { reposPath } from "../src/auth/repos.js";
+import { readRunDockerAllowed } from "../src/containers/run-docker.js";
 import { parseFlow } from "../src/flow/load.js";
 import { emptyRedactor } from "../src/credentials/redact.js";
 import { controllerSuggestionsPath, offerControllerSuggestion, suggestionKey } from "../src/repos/controller-suggestions.js";
@@ -397,6 +400,7 @@ const EXAMPLES: Record<string, Example> = {
   "PUT admin/repos/:id/watchers/:wid": no(`admin/repos/${UNKNOWN}/watchers/x`, 404, {}),
   "DELETE admin/repos/:id/watchers/:wid": no(`admin/repos/${UNKNOWN}/watchers/x`, 404),
   "PUT admin/repos/:id/controller": no(`admin/repos/${UNKNOWN}/controller`, 404, { on: false }),
+  "PUT admin/repos/:id/run-docker": no(`admin/repos/${UNKNOWN}/run-docker`, 404, { on: true }),
   "GET admin/controller-suggestions": no("admin/controller-suggestions", 200),
   "POST admin/controller-suggestions/:id/preview": no(`admin/controller-suggestions/${UNKNOWN}/preview`, 404, {}),
   "POST admin/controller-suggestions/:id/approve": no(`admin/controller-suggestions/${UNKNOWN}/approve`, 404, { shown: "a".repeat(64) }),
@@ -1253,6 +1257,41 @@ describe("the controller switch of a repository over HTTP (#1317)", () => {
       expect(listRepoWatchers().find((w) => w.id === "sw")!.every).toBe("30m");
     } finally {
       removeRepoWatcher(repoId, "sw", { by: "test" });
+    }
+  });
+});
+
+describe("the Docker-for-tests switch of a repository over HTTP (#1240)", () => {
+  it("is set by an admin with an audit line, shows the effective state in the rows, and covers every record of the repository", async () => {
+    const mine = ((await call(ann, "GET", "/api/repos")).json() as { id: string; github?: string }[]).find((r) => r.github === "acme/app")!.id;
+    const path = (id: string) => `/api/admin/repos/${id}/run-docker`;
+    const rows = async () => (await call(admin, "GET", "/api/admin/repos")).json() as { id: string; url: string; runDocker?: { on: boolean } }[];
+    const on = async (id: string) => (await rows()).find((r) => r.id === id)?.runDocker?.on;
+    const audits = () => readFileSync(auditPath(), "utf8").split("\n").filter((l) => l.includes("Docker for tests"));
+    // an old install can hold a second record of the same repository: write it next to the first
+    const file = reposPath();
+    const original = readFileSync(file, "utf8");
+    const parsed = JSON.parse(original) as { repos: { id: string; owner: string; url: string }[] };
+    const twin = { ...parsed.repos.find((r) => r.id === mine)!, id: randomUUID(), owner: randomUUID() };
+    writeFileSync(file, JSON.stringify({ ...parsed, repos: [...parsed.repos, twin] }));
+    try {
+      expect((await call(ann, "PUT", path(mine), { on: true })).status).toBe(403);
+      for (const bad of [{ on: "yes" }, {}, []]) expect((await call(admin, "PUT", path(mine), bad)).status).toBe(400);
+      expect(await on(mine)).toBe(false);
+      const before = audits().length;
+      const turned = await call(admin, "PUT", path(mine), { on: true });
+      expect([turned.status, turned.json()]).toEqual([200, { on: true }]);
+      expect(audits()).toHaveLength(before + 1);
+      expect((await call(admin, "PUT", path(mine), { on: true })).status).toBe(200);
+      expect(audits()).toHaveLength(before + 1); // unchanged: no new line
+      // one record of the repository is allowed: both rows say on
+      expect([await on(mine), await on(twin.id)]).toEqual([true, true]);
+      // turning off through the other record removes the first one too
+      expect((await call(admin, "PUT", path(twin.id), { on: false })).json()).toEqual({ on: false });
+      expect([await on(mine), await on(twin.id)]).toEqual([false, false]);
+      expect(readRunDockerAllowed().size).toBe(0);
+    } finally {
+      writeFileSync(file, original);
     }
   });
 });

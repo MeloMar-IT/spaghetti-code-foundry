@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vit
 import { ConfigSchema, type Config } from "../src/config.js";
 import type { ContainerRequest } from "../src/containers/requests.js";
 import type { ContainerClient, StepContainer } from "../src/containers/run-steps.js";
+import { setRepoRunDocker } from "../src/containers/run-docker.js";
 import { makeRedactor } from "../src/credentials/redact.js";
 import { runProcess } from "../src/steps/process.js";
 import { type DockerExec, type ServiceOptions, handleRequest, newServiceState } from "../src/containers/service.js";
@@ -298,6 +299,35 @@ describe("the credentials of a run container (#1452)", () => {
     expect(s.reason).not.toContain(TOKEN);
     expect(wholeRun()).not.toContain(TOKEN);
     expect(mem.boxes.size).toBe(0);
+  });
+});
+
+describe("Docker for tests in a run container (#1240)", () => {
+  const SAY = `name: d\nworkspace: empty\nsteps:\n  - {id: say, type: shell, run: 'echo "$FACTORY_RUN_DOCKER|$DOCKER_HOST"'}\n`;
+  const startOf = () => requests.find((r) => r.op === "start");
+  // the data folder of a test run is shared by its tests: leave the switch off
+  afterEach(() => void setRepoRunDocker({ id: "repo-docker-1", all: ["repo-docker-1", "other-repo"] }, false));
+
+  it("sends docker: true and gives the steps the run's own Docker when the repository is allowed", async () => {
+    resetSandboxCache(false);
+    setRepoRunDocker({ id: "repo-docker-1", all: ["repo-docker-1"] }, true);
+    const s = await go(SAY, startService(), { vars: { repo_id: "repo-docker-1" } });
+    expect(s.status).toBe("succeeded");
+    expect(startOf()).toMatchObject({ op: "start", docker: true });
+    expect(mem.calls.find((c) => c[0] === "run")).toContain("seccomp=unconfined");
+    expect(s.history[0]?.output).toContain("on|unix:///tmp/scf-docker/docker.sock");
+    expect(readFileSync(join(runsDir, "rc1", "live.log"), "utf8")).toContain("Docker for tests is on for this repository");
+  });
+
+  it("sends no docker field, and steps get FACTORY_RUN_DOCKER=off and no DOCKER_HOST, when the repository is not allowed", async () => {
+    resetSandboxCache(false);
+    setRepoRunDocker({ id: "other-repo", all: ["other-repo"] }, true);
+    const s = await go(SAY, startService(), { vars: { repo_id: "repo-docker-1" } });
+    expect(s.status).toBe("succeeded");
+    expect(startOf()).not.toHaveProperty("docker");
+    expect(mem.calls.find((c) => c[0] === "run")).toContain("no-new-privileges");
+    expect(s.history[0]?.output).toContain("off|");
+    expect(s.history[0]?.output).not.toContain("docker.sock");
   });
 });
 
