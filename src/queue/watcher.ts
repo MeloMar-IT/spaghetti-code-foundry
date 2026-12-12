@@ -2857,7 +2857,10 @@ export class Watcher {
       const split = run?.status === "succeeded" && run.history.at(-1)?.id === "create_split";
       const outcome = run && !split && (run.status === "succeeded" || run.status === "failed") ? labelFor(run, this.L) : undefined;
       const target = outcome === this.L.working || outcome === this.L.waiting || outcome === this.L.queued ? undefined : outcome;
-      await this.store.setLabels(issue.number, target, [...this.allStatus, ...this.cfg.remove_on_done].filter((l) => names.includes(l) && l !== target));
+      const drop = [...this.allStatus, ...this.cfg.remove_on_done].filter((l) => names.includes(l) && l !== target);
+      // The issue already carries the right label: nothing to change, nothing to log (it was set again every check).
+      if (target && names.includes(target) && !drop.length) continue;
+      await this.store.setLabels(issue.number, target, drop);
       this.act(`#${issue.number} (closed) label → ${target ?? "none"}`);
     }
     return closed.length < limit;

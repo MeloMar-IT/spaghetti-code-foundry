@@ -352,6 +352,14 @@ describe("watcher", () => {
     };
     afterEach(clearFakes);
 
+    it("does not touch a closed issue again once its label is right", async () => {
+      const { w } = await failedRun();
+      const before = gh.ghLog().length;
+      await closeIssue(w, 8, "factory:failed");
+      await closeIssue(w, 8, "factory:failed");
+      expect(gh.ghLog().slice(before)).not.toMatch(/issue edit 8 /);
+    });
+
     it("puts the failed label back and starts nothing", async () => {
       const { w } = await failedRun();
       expect(gh.ghLog()).toMatch(/issue edit 8 .*--remove-label factory:failed/);
