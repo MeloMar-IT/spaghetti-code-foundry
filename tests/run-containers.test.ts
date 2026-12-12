@@ -6,7 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
 import { ConfigSchema, type Config } from "../src/config.js";
-import type { ContainerRequest } from "../src/containers/requests.js";
+import type { ContainerRequest, ContainerResponse } from "../src/containers/requests.js";
 import type { ContainerClient, StepContainer } from "../src/containers/run-steps.js";
 import { makeRedactor } from "../src/credentials/redact.js";
 import { runProcess } from "../src/steps/process.js";
@@ -15,7 +15,7 @@ import { resetSandboxCache } from "../src/engine/os-sandbox.js";
 import { engineHooksDir } from "../src/engine/guards.js";
 import { resumeRun, runFlow } from "../src/engine/runner.js";
 import { parseFlow } from "../src/flow/load.js";
-import { startStepRunner, writeCredentials } from "../tools/containers/step-runner.mjs";
+import { cancelStep, runStep, startStepRunner, writeCredentials } from "../tools/containers/step-runner.mjs";
 import { INSTALL, memoryDocker, type MemoryDocker } from "./containers-helpers.js";
 
 const claudeBin = resolve("tests/fixtures/fake-claude.mjs");
@@ -30,6 +30,11 @@ let order: string[];
 let calls: string[];
 let requests: ContainerRequest[];
 let runners: Map<string, { stop(): Promise<void>; results: string }>;
+/** The run containers of the in-memory docker: where `exec … step` runs the step (#1466). */
+let boxes: Map<string, { opts: Record<string, unknown>; results: string; controllers: Set<AbortController>; running: Set<Promise<number>> }>;
+/** The `docker exec … step` calls, and a code that replaces what the step gave (Docker's word, not the container's). */
+let stepExecs: string[][];
+let forcedCode: number | undefined;
 let service: { o: ServiceOptions; st: ReturnType<typeof newServiceState> };
 /** The environment each step got, the text of the exchange folders before the container went, and the service's log lines. */
 let stepEnvs: Record<string, string>[];
@@ -57,6 +62,9 @@ beforeEach(() => {
   calls = [];
   requests = [];
   runners = new Map();
+  boxes = new Map();
+  stepExecs = [];
+  forcedCode = undefined;
   mem = memoryDocker();
 });
 afterEach(async () => {
@@ -75,6 +83,25 @@ function runnerDocker(): DockerExec {
   return async (args, timeoutMs, signal, input) => {
     const res = await mem.exec(args, timeoutMs, signal, input);
     const name = args[0] === "run" ? args[args.indexOf("--name") + 1]! : args[0] === "rm" ? args[args.length - 1]! : args[0] === "exec" ? args[args.indexOf("--user") + 2]! : "";
+    // `docker exec … step <id>` and `… cancel <id>` (#1466): the runner's own modes, on the folders that stand for the container's mounts
+    const mode = args[0] === "exec" ? args.find((a) => a === "step" || a === "cancel") : undefined;
+    if (mode && res.code === 0) {
+      const box = boxes.get(name);
+      const id = args[args.length - 1]!;
+      if (!box) return { code: 1, stdout: "", stderr: "No such container", timedOut: false };
+      if (mode === "cancel") {
+        await cancelStep(box.results, id, 500);
+        return res;
+      }
+      const controller = new AbortController();
+      box.controllers.add(controller);
+      stepExecs.push(args);
+      const done = runStep({ ...box.opts, id, signal: controller.signal }) as Promise<number>;
+      box.running.add(done);
+      const code = await done;
+      box.controllers.delete(controller);
+      return { code: forcedCode ?? code, stdout: "", stderr: "", timedOut: false };
+    }
     // `docker exec -i … credentials`: the runner's own `credentials` mode, on the folder that stands for the container's tmpfs
     if (args[0] === "exec" && res.code === 0) writeCredentials(input ?? "", join(tmp, `secrets-${name}`));
     if (args[0] === "run" && res.code === 0) {
@@ -85,8 +112,20 @@ function runnerDocker(): DockerExec {
         const hit = maps.find(([t]) => p === t || p.startsWith(`${t}/`));
         return hit ? hit[1] + p.slice(hit[0].length) : p;
       };
-      const r = startStepRunner({ requestsDir: mountSource(args, "/scf/requests"), resultsDir: results, pollMs: 10, heartbeatMs: 50, killGraceMs: 200, hostPath, secretsDir: join(tmp, `secrets-${name}`), hostEnv: (env: Record<string, string>) => (stepEnvs.push(env), { ...env, PATH: `${dirname(process.execPath)}:${env.PATH ?? ""}` }) });
-      runners.set(name, { stop: () => r.stop(), results });
+      const requestsDir = mountSource(args, "/scf/requests");
+      const r = startStepRunner({ requestsDir, resultsDir: results, heartbeatMs: 50 });
+      const opts = { requestsDir, resultsDir: results, pollMs: 10, killGraceMs: 200, hostPath, secretsDir: join(tmp, `secrets-${name}`), hostEnv: (env: Record<string, string>) => (stepEnvs.push(env), { ...env, PATH: `${dirname(process.execPath)}:${env.PATH ?? ""}` }) };
+      const box = { opts, results, controllers: new Set<AbortController>(), running: new Set<Promise<number>>() };
+      boxes.set(name, box);
+      runners.set(name, {
+        stop: async () => {
+          // the container's processes end with it
+          for (const c of box.controllers) c.abort();
+          await Promise.allSettled([...box.running]);
+          await r.stop();
+        },
+        results,
+      });
       order.push("start");
     }
     if (args[0] === "rm" && runners.has(name)) {
@@ -283,7 +322,7 @@ describe("the credentials of a run container (#1452)", () => {
     const s = await go(`name: s\nworkspace: empty\nsteps:\n  - {id: a, type: shell, run: "echo hi"}\n`, client);
     expect(s.status).toBe("succeeded");
     expect(requests.find((r) => r.op === "start")).toEqual({ op: "start", runId: "rc1" });
-    expect(mem.calls.some((c) => c[0] === "exec")).toBe(false);
+    expect(mem.calls.some((c) => c[0] === "exec" && c.includes("credentials"))).toBe(false); // steps are run with exec, credentials are not written
     expect(readFileSync(join(runsDir, "rc1", "live.log"), "utf8")).toContain("the run container got no credentials");
   });
 
@@ -381,10 +420,59 @@ describe("runProcess with a container (the shared path of claude, codex and shel
     const requestsDir = join(base, "container", "requests");
     const resultsDir = join(base, "container", "results");
     for (const d of [workspace, requestsDir, resultsDir]) mkdirSync(d, { recursive: true });
-    const runner = startStepRunner({ requestsDir, resultsDir, pollMs: 10, heartbeatMs: 50, killGraceMs: 200, hostPath: (p: string) => (p === "/work" || p.startsWith("/work/") ? workspace + p.slice(5) : p) });
-    runners.set("box", { stop: () => runner.stop(), results: resultsDir });
-    const container: StepContainer = { runId: "r1", runDir: base, requestsDir, resultsDir, roots: [{ host: workspace, target: "/work" }], relayScript: resolve("tools/containers/step-runner.mjs"), commands: "keep" };
-    return { workspace, container, log: join(base, "step.log") };
+    const runner = startStepRunner({ requestsDir, resultsDir, heartbeatMs: 50 });
+    const opts = { requestsDir, resultsDir, pollMs: 10, killGraceMs: 200, hostPath: (p: string) => (p === "/work" || p.startsWith("/work/") ? workspace + p.slice(5) : p) };
+    // a stand-in for the container service: `exec` runs the step with the runner's `step` mode, and `step` answers with a code that
+    // the test may set (Docker's word); `status` is what the test says the container is
+    const svc = {
+      requests: [] as ContainerRequest[],
+      /** Replaces the code of every finished step. */
+      forcedCode: undefined as number | undefined,
+      refuseExec: false,
+      status: (): ContainerResponse => ({ ok: true, state: "running" }),
+      onExec: (_id: string): void => undefined,
+      finished: new Map<string, number>(),
+      controllers: new Set<AbortController>(),
+      /** Every step this fake started: teardown aborts and awaits them, so none outlives its test. */
+      running: new Set<Promise<unknown>>(),
+    };
+    const client: ContainerClient = {
+      request: async (req) => {
+        svc.requests.push(req);
+        switch (req.op) {
+          case "exec": {
+            if (svc.refuseExec) return { ok: false, error: "refused: not a valid request" };
+            svc.onExec(req.stepId);
+            const controller = new AbortController();
+            svc.controllers.add(controller);
+            const step = (runStep({ ...opts, id: req.stepId, signal: controller.signal }) as Promise<number>).then((code) => svc.finished.set(req.stepId, svc.forcedCode ?? code));
+            svc.running.add(step);
+            return { ok: true };
+          }
+          case "step": {
+            const code = svc.finished.get(req.stepId);
+            return { ok: true, step: code === undefined ? { state: "running" } : { state: "finished", code } };
+          }
+          case "status":
+            return svc.status();
+          case "cancel":
+            await cancelStep(resultsDir, req.stepId, 500);
+            return { ok: true };
+          default:
+            return { ok: false, error: "not used here" };
+        }
+      },
+    };
+    runners.set("box", {
+      stop: async () => {
+        for (const c of svc.controllers) c.abort();
+        await Promise.allSettled([...svc.running]); // the steps end before the folders are removed
+        await runner.stop();
+      },
+      results: resultsDir,
+    });
+    const container: StepContainer = { runId: "r1", runDir: base, requestsDir, resultsDir, roots: [{ host: workspace, target: "/work" }], relayScript: resolve("tools/containers/step-runner.mjs"), client, pollMs: { step: 10, status: 20, lost: 3000, final: 200 }, commands: "keep" };
+    return { workspace, container, log: join(base, "step.log"), svc, resultsDir, requestsDir };
   }
 
   it("relays input, output, the exit code and the log, with the server's redaction in the path", async () => {
@@ -395,22 +483,119 @@ describe("runProcess with a container (the shared path of claude, codex and shel
     expect(r.stdout).toBe(`hello\n${realpathSync(workspace)}\n`);
     expect(seen).toEqual(["hello", realpathSync(workspace)]);
     expect(readFileSync(log, "utf8")).toContain("err");
-    expect(readdirSync(container.requestsDir)).toEqual([]); // the request (with its environment) is gone
+    expect(readdirSync(container.requestsDir).filter((f) => f.endsWith(".json"))).toEqual([]); // the request (with its environment) is gone
   });
 
   it("cancels: the abort ends the step and the result says aborted", async () => {
-    const { workspace, container, log } = boxOf();
+    const { workspace, container, log, svc } = boxOf();
     const controller = new AbortController();
     const done = runProcess("/bin/sh", ["-c", "echo up; sleep 30"], { container, cwd: workspace, env: {}, logFile: log, signal: controller.signal, redactor: makeRedactor([]), onLine: () => controller.abort() });
     const r = await done;
     expect(r.aborted).toBe(true);
-    expect(r.exitCode).not.toBe(0);
+    expect(r.exitCode).toBe(143);
+    expect(svc.requests.some((q) => q.op === "cancel")).toBe(true); // the service was asked to stop the step
   });
 
   it("times out: the time limit ends the step", async () => {
-    const { workspace, container, log } = boxOf();
+    const { workspace, container, log, svc } = boxOf();
     const r = await runProcess("/bin/sh", ["-c", "sleep 30"], { container, cwd: workspace, env: {}, logFile: log, timeoutMs: 300, redactor: makeRedactor([]) });
     expect(r.timedOut).toBe(true);
+    expect(r.exitCode).toBe(143);
+    expect(svc.requests.some((q) => q.op === "cancel")).toBe(true);
+  });
+
+  it("takes the exit code from Docker: an exit.json that says 0 does not decide it (#1466)", async () => {
+    const { workspace, container, log, svc, resultsDir } = boxOf();
+    svc.forcedCode = 3;
+    const r = await runProcess("/bin/sh", ["-c", "echo done"], { container, cwd: workspace, env: {}, logFile: log, redactor: makeRedactor([]) });
+    const written = readdirSync(resultsDir).filter((e) => /^[0-9a-f]{32}$/.test(e));
+    expect(JSON.parse(readFileSync(join(resultsDir, written[0]!, "exit.json"), "utf8")).code).toBe(0); // the container said 0
+    expect(r.exitCode).toBe(3); // Docker said 3
+    expect(r.stdout).toBe("done\n");
+  });
+
+  it("says out of memory, and fails the step, when the container was killed for its memory", async () => {
+    const { workspace, container, log, svc } = boxOf();
+    svc.forcedCode = 137;
+    svc.status = () => ({ ok: true, state: "running", oomKilled: true });
+    const r = await runProcess("/bin/sh", ["-c", "true"], { container, cwd: workspace, env: {}, logFile: log, redactor: makeRedactor([]) });
+    expect(r.exitCode).toBe(137);
+    expect(readFileSync(log, "utf8")).toContain("out of memory");
+  });
+
+  it("sees an out-of-memory kill or a removal that came after the last poll (the final look)", async () => {
+    for (const [after, text, code] of [
+      [{ ok: true, state: "exited", exitCode: 137, oomKilled: true }, "out of memory", 137],
+      [{ ok: true, state: "absent" }, "the run container stopped", 125],
+    ] as const) {
+      const { workspace, container, log, svc } = boxOf();
+      svc.forcedCode = 137;
+      // healthy while the step runs; changed the moment it finishes
+      let over = false;
+      svc.status = () => (over ? after : { ok: true, state: "running" });
+      svc.onExec = () => void setTimeout(() => (over = true), 0);
+      const r = await runProcess("/bin/sh", ["-c", "true"], { container, cwd: workspace, env: {}, logFile: log, redactor: makeRedactor([]) });
+      expect(r.exitCode, text).toBe(code);
+      expect(readFileSync(log, "utf8"), text).toContain(text);
+      rmSync(log);
+    }
+  });
+
+  it.each([
+    ["absent", { ok: true, state: "absent" } as const],
+    ["exited", { ok: true, state: "exited", exitCode: 137, oomKilled: true } as const],
+  ])("fails the step (125, 'the run container stopped') when Docker's code is 0 and the container is %s", async (_what, after) => {
+    const { workspace, container, log, svc } = boxOf();
+    svc.forcedCode = 0;
+    let over = false;
+    svc.status = () => (over ? after : { ok: true, state: "running" });
+    svc.onExec = () => void setTimeout(() => (over = true), 0);
+    const r = await runProcess("/bin/sh", ["-c", "true"], { container, cwd: workspace, env: {}, logFile: log, redactor: makeRedactor([]) });
+    expect(r.exitCode).toBe(125);
+    expect(readFileSync(log, "utf8")).toContain("the run container stopped");
+  });
+
+  it("a step that exits 0 in a running container stays 0, although the out-of-memory flag was set earlier (the flag stays)", async () => {
+    const { workspace, container, log, svc } = boxOf();
+    svc.forcedCode = 0;
+    svc.status = () => ({ ok: true, state: "running", oomKilled: true });
+    const r = await runProcess("/bin/sh", ["-c", "true"], { container, cwd: workspace, env: {}, logFile: log, redactor: makeRedactor([]) });
+    expect(r.exitCode).toBe(0);
+  });
+
+  it("fails the step (125, 'the run container stopped') when the container is gone while it runs", async () => {
+    const { workspace, container, log, svc } = boxOf();
+    svc.status = () => ({ ok: true, state: "absent" });
+    const r = await runProcess("/bin/sh", ["-c", "sleep 30"], { container, cwd: workspace, env: {}, logFile: log, redactor: makeRedactor([]) });
+    expect(r.exitCode).toBe(125);
+    expect(readFileSync(log, "utf8")).toContain("the run container stopped");
+    expect(svc.requests.some((q) => q.op === "cancel")).toBe(true); // the step process is told to stop
+  });
+
+  it("fails the step (125) with the restart hint when the service refuses `exec` (an old service)", async () => {
+    const { workspace, container, log, svc } = boxOf();
+    svc.refuseExec = true;
+    const r = await runProcess("/bin/sh", ["-c", "true"], { container, cwd: workspace, env: {}, logFile: log, redactor: makeRedactor([]) });
+    expect(r.exitCode).toBe(125);
+    expect(readFileSync(log, "utf8")).toContain("restart `scf containers`");
+  });
+
+  it("fails the step (125) in bounded time when the end marker cannot be written, although the heartbeat is healthy", async () => {
+    const { workspace, container, log, svc, requestsDir } = boxOf();
+    // a folder where the temporary file of the marker should be: the write fails
+    svc.onExec = (id) => mkdirSync(join(requestsDir, `${id}.end.tmp`));
+    const began = Date.now();
+    const r = await runProcess("/bin/sh", ["-c", "true"], { container, cwd: workspace, env: {}, logFile: log, redactor: makeRedactor([]) });
+    expect(r.exitCode).toBe(125);
+    expect(Date.now() - began).toBeLessThan(8000);
+  });
+
+  it("fails the step (125) when the service stops answering", async () => {
+    const { workspace, container, log, svc } = boxOf();
+    const slow: StepContainer = { ...container, client: { request: (q, o) => (q.op === "exec" ? svc.requests.push(q) && Promise.resolve({ ok: true }) : Promise.reject(new Error(`no answer ${String(o?.timeoutMs)}`))) }, pollMs: { step: 10, status: 20, lost: 100, final: 20 } };
+    const r = await runProcess("/bin/sh", ["-c", "true"], { container: slow, cwd: workspace, env: {}, logFile: log, redactor: makeRedactor([]) });
+    expect(r.exitCode).toBe(125);
+    expect(readFileSync(log, "utf8")).toContain("did not answer");
   });
 
   it("rejects a step whose folder is outside the workspace, and writes nothing", async () => {

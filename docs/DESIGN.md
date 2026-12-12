@@ -499,7 +499,7 @@ touch the server's files: the engine, `run.json`, logs and evidence stay on the 
 - **Results.** The runner writes `ready` and `heartbeat` in `container/results`, and for each step `<id>/started`,
   `<id>/stdout`, `<id>/stderr` and `<id>/exit.json`, each written to a temporary file and renamed. The relay
   (`step-runner.mjs relay`, started on the server by `src/steps/process.ts` for each step) copies the output to the
-  step's own stdout and stderr and exits with the step's exit code. Anything the container wrote is untrusted: the relay
+  step's own stdout and stderr and exits with its own result; the step's exit code comes from Docker (#1466, below). Anything the container wrote is untrusted: the relay
   reads plain files only (no links, checked with `O_NOFOLLOW`, at most a fixed size), and any doubt fails the step with
   exit code 125 (`RELAY_FAILED`).
 - **Shared path.** `claude.ts`, `codex.ts` and `shell.ts` all reach the container through `src/steps/process.ts`
@@ -515,6 +515,41 @@ touch the server's files: the engine, `run.json`, logs and evidence stay on the 
   real child process (a step runs as a process on this machine, with paths mapped). `tests/containers-args.test.ts`
   checks the mounts. Nothing has run in a real container: a person must check the mounts and the runner with Docker
   Desktop on macOS and the Foundry server image.
+
+### Run container steps (#1466)
+
+The exit code of a step in a run container is the one Docker reports, never one the container wrote.
+
+- **Requests to the service.** `exec`, `step` and `cancel` in `src/containers/requests.ts` each take a run id and a step
+  id (`^[0-9a-f]{32}$`), and are strict zod schemas. `exec` starts `docker exec … step-runner.mjs step <id>` through
+  `src/containers/args.ts` (`stepExecArgs`, `stepCancelArgs`: no shell, `execFile`, refused for root and bad ids; the
+  exec-only options are checked by `NEVER_EXACT` and `FORBIDDEN`). It runs outside the run's queue
+  (`src/containers/service.ts`), so `status`, `stop`, `step` and `cancel` still answer while a step runs.
+- **Where the code is kept.** The service writes Docker's exit code to `<data>/containers/steps/<run>/<step>.json`
+  (folder 0700, file 0600). That folder is not a mount of the run, so the container cannot write it. The record is
+  deleted on a confirmed `stop`, on expiry, and when a run that is not active is removed; a late `exec` answer cannot
+  bring a deleted record back.
+- **Container state.** `status` also reports the container's state from `docker inspect`: `running`, exited with its
+  exit code, `OOMKilled`, or gone. A plain running container still answers exactly `{ok:true,state:"running"}`.
+- **Server side.** `followContainerStep` in `src/containers/run-steps.ts` sends `exec`, polls `step` and `status`, makes
+  one final `status` look, and then writes the step's `<id>.end` marker atomically. The relay
+  (`step-runner.mjs relay`) ends on `<id>.end` and never decides the exit code. `src/steps/process.ts` uses Docker's
+  code when the relay returns 0, and keeps the relay's own result otherwise (for example 125 `RELAY_FAILED`). If the
+  `.end` marker cannot be written, the relay is killed and the step ends with 125.
+- **Messages.** A container that ran out of memory fails the step with "the run container ran out of memory"; one that
+  is gone fails it with "the run container stopped". The `OOMKilled` flag stays set for the life of the container, so
+  a later failing step may also be reported as out of memory.
+- **Time limit, cancel and abort.** These still end the step. The service asks the runner to cancel it
+  (`step-runner.mjs cancel <id>`), which stops the step's process group. The step log still grows while the step runs,
+  so the no-output checks still see it.
+- **Protocol.** `REQUEST_VERSION` and `RUNNER_PROTOCOL` are 3. An older service refuses `exec`, so a container step
+  fails with 125 and a hint to restart `scf containers`.
+- **Tests.** `tests/fixtures/fake-docker.mjs` (extended for `exec`, `inspect` and a hold file the test releases) and the
+  in-memory docker in `tests/containers-helpers.ts` stand in for Docker. `tests/containers-boundary.test.ts`,
+  `tests/containers-step-runner.test.ts`, `tests/containers-step-request.test.ts` and `tests/run-containers.test.ts`
+  cover Docker's code 3 against `exit.json` 0, out of memory, a container gone between polls, a refused `exec`, an
+  `.end` write failure, a silent service, and cancel and time limit. Nothing has run against a real Docker Engine: a
+  person must check `docker exec` exit codes and `OOMKilled` on Docker Desktop for macOS.
 
 ### Crash leftovers (#1454)
 

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
-import { RELAY_FAILED, makeMasker, readCredentials, relayStep, startStepRunner, validateRequest, writeCredentials } from "../tools/containers/step-runner.mjs";
+import { RELAY_FAILED, cancelStep, makeMasker, readCredentials, relayStep, runStep, startStepRunner, validateRequest, writeCredentials } from "../tools/containers/step-runner.mjs";
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "scf-runner-")));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -14,14 +14,25 @@ afterAll(() => rmSync(root, { recursive: true, force: true }));
 let n = 0;
 let dirs: { requests: string; results: string; work: string };
 let runner: { stop(): Promise<void> } | undefined;
+/** The options of `runStep` for the steps that `relay()` runs: set by `startRunner`. */
+let stepOpts: Record<string, unknown> | undefined;
+/** The exit code each step process gave (the code Docker would report). */
+const stepCodes = new Map<string, number>();
+/** Every step that `launch` started: teardown aborts and awaits them, so a failed test leaves no step process behind. */
+const launched: { controller: AbortController; done: Promise<unknown> }[] = [];
 const children: { kill(): void }[] = [];
 
 beforeEach(() => {
+  stepOpts = undefined;
+  stepCodes.clear();
+  launched.length = 0;
   const base = join(root, `t${n++}`);
   dirs = { requests: join(base, "requests"), results: join(base, "results"), work: join(base, "work") };
   for (const d of Object.values(dirs)) mkdirSync(d, { recursive: true });
 });
 afterEach(async () => {
+  for (const l of launched.splice(0)) l.controller.abort();
+  await Promise.allSettled(launched.map((l) => l.done));
   await runner?.stop();
   runner = undefined;
   for (const c of children.splice(0)) c.kill();
@@ -35,21 +46,42 @@ const until = async (fn: () => boolean, ms = 10_000) => {
   }
 };
 
+/** The container's runner (ready and heartbeat); `relay()` then runs each step with `runStep`, like `docker exec … step <id>`. */
 const startRunner = (over: Record<string, unknown> = {}) => {
-  runner = startStepRunner({ requestsDir: dirs.requests, resultsDir: dirs.results, pollMs: 10, killGraceMs: 200, heartbeatMs: 50, ...over });
+  runner = startStepRunner({ requestsDir: dirs.requests, resultsDir: dirs.results, heartbeatMs: 50 });
+  stepOpts = { requestsDir: dirs.requests, resultsDir: dirs.results, pollMs: 10, killGraceMs: 200, ...over };
 };
+
+/** The marker the server writes when Docker says the step is over (temp file, then rename). */
+function writeEnd(id: string, why?: string) {
+  writeFileSync(join(dirs.requests, `${id}.end.tmp`), JSON.stringify(why ? { why } : {}));
+  renameSync(join(dirs.requests, `${id}.end.tmp`), join(dirs.requests, `${id}.end`));
+}
+
+/** Runs the step like `docker exec … step <id>` and writes the end marker when it is over, like the server does. */
+function launch(id: string, why?: string): Promise<number> {
+  const controller = new AbortController();
+  const done = (runStep({ ...stepOpts, id, signal: controller.signal }) as Promise<number>).then((code) => {
+    stepCodes.set(id, code);
+    writeEnd(id, why);
+    return code;
+  });
+  launched.push({ controller, done });
+  return done;
+}
 
 /** A valid request for `/bin/sh -c script`, written the way the server does (temp file, then rename). */
 function submit(script: string, over: Record<string, unknown> = {}): string {
   const id = randomBytes(16).toString("hex");
-  const body = { v: 2, id, cmd: "/bin/sh", args: ["-c", script], cwd: dirs.work, env: { PATH: "/usr/bin:/bin" }, stdin: "", ...over };
+  const body = { v: 3, id, cmd: "/bin/sh", args: ["-c", script], cwd: dirs.work, env: { PATH: "/usr/bin:/bin" }, stdin: "", ...over };
   writeFileSync(join(dirs.requests, `${id}.tmp`), JSON.stringify(body));
   renameSync(join(dirs.requests, `${id}.tmp`), join(dirs.requests, `${id}.json`));
   return id;
 }
 
-/** Runs the relay of a step and collects what it writes. */
+/** Runs the relay of a step (and, after `startRunner`, the step itself) and collects what it writes. `stepCode` is what the step process exited with. */
 async function relay(id: string, over: Record<string, unknown> = {}) {
+  const step = stepOpts ? launch(id) : undefined;
   const stdout = new PassThrough();
   const stderr = new PassThrough();
   const out: Buffer[] = [];
@@ -57,27 +89,30 @@ async function relay(id: string, over: Record<string, unknown> = {}) {
   stdout.on("data", (b: Buffer) => out.push(b));
   stderr.on("data", (b: Buffer) => err.push(b));
   const code = (await relayStep({ requestsDir: dirs.requests, resultsDir: dirs.results, id, stdout, stderr, pollMs: 10, staleMs: 10_000, takeMs: 10_000, cancelWaitMs: 5000, ...over })) as number;
-  return { code, stdout: Buffer.concat(out).toString("utf8"), stderr: Buffer.concat(err).toString("utf8"), bytes: Buffer.concat(out).length };
+  const stepCode = step ? await step : undefined;
+  return { code, stepCode, stdout: Buffer.concat(out).toString("utf8"), stderr: Buffer.concat(err).toString("utf8"), bytes: Buffer.concat(out).length };
 }
 
 const stepDir = (id: string) => join(dirs.results, id);
-const goodExit = (over: Record<string, unknown> = {}) => JSON.stringify({ v: 2, code: 0, signal: null, stdoutBytes: 0, stderrBytes: 0, ...over });
-/** A result folder that a (fake) runner made by hand. */
-function fakeStep(id: string, files: Record<string, string>) {
+const goodExit = (over: Record<string, unknown> = {}) => JSON.stringify({ v: 3, code: 0, signal: null, stdoutBytes: 0, stderrBytes: 0, ...over });
+/** A result folder that a (fake) runner made by hand, and (unless `ended` is false) the end marker: the step is over. */
+function fakeStep(id: string, files: Record<string, string>, ended = true) {
   mkdirSync(stepDir(id));
   for (const [k, v] of Object.entries(files)) writeFileSync(join(stepDir(id), k), v);
+  if (ended) writeEnd(id);
 }
 
 describe("the runner and the relay", () => {
-  it("relays the output and the exit code, and writes the files the protocol names", async () => {
+  it("relays the output; the step process exits with the step's code and the relay gives 0, and the files are the ones the protocol names", async () => {
     startRunner();
     const id = submit("echo out; echo err >&2; exit 3");
     const r = await relay(id);
-    expect(r.code).toBe(3);
+    expect(r.stepCode).toBe(3);
+    expect(r.code).toBe(0); // the relay never decides the exit code
     expect(r.stdout).toBe("out\n");
     expect(r.stderr).toBe("err\n");
-    expect(JSON.parse(readFileSync(join(dirs.results, "ready"), "utf8"))).toEqual({ protocol: 2 });
-    expect(JSON.parse(readFileSync(join(stepDir(id), "exit.json"), "utf8"))).toMatchObject({ v: 2, code: 3, signal: null, stdoutBytes: 4, stderrBytes: 4 });
+    expect(JSON.parse(readFileSync(join(dirs.results, "ready"), "utf8"))).toEqual({ protocol: 3 });
+    expect(JSON.parse(readFileSync(join(stepDir(id), "exit.json"), "utf8"))).toMatchObject({ v: 3, code: 3, signal: null, stdoutBytes: 4, stderrBytes: 4 });
     expect(existsSync(join(stepDir(id), "started"))).toBe(true);
   });
 
@@ -100,7 +135,7 @@ describe("the runner and the relay", () => {
     const done = relay(id, { signal: controller.signal });
     await until(() => existsSync(join(stepDir(id), "started")) && !existsSync(join(dirs.requests, `${id}.json`)));
     controller.abort();
-    expect((await done).code).toBe(128 + 15);
+    expect((await done).stepCode).toBe(128 + 15);
   });
 
   it("relays big output completely", async () => {
@@ -137,7 +172,8 @@ describe("cancel", () => {
     await until(() => existsSync(join(stepDir(id), "started")));
     controller.abort();
     const r = await done;
-    expect(r.code).toBe(143);
+    expect(r.stepCode).toBe(143);
+    expect(r.code).toBe(0);
     expect(existsSync(join(dirs.requests, `${id}.cancel`))).toBe(true);
   });
 
@@ -150,16 +186,15 @@ describe("cancel", () => {
     const done = relay(id, { signal: controller.signal });
     await until(() => existsSync(ready));
     controller.abort();
-    expect((await done).code).toBe(128 + 9);
+    expect((await done).stepCode).toBe(128 + 9);
   });
 
   it("is not started when the cancel file is there first", async () => {
     startRunner();
     const marker = join(dirs.work, "ran");
-    const controller = new AbortController();
-    controller.abort();
     const id = submit(`touch ${marker}`);
-    const r = await relay(id, { signal: controller.signal });
+    writeFileSync(join(dirs.requests, `${id}.cancel`), "");
+    const r = await relay(id);
     expect(r.code).toBe(RELAY_FAILED);
     expect(existsSync(marker)).toBe(false);
   });
@@ -184,7 +219,7 @@ describe("cancel", () => {
   it("gives up after cancelWaitMs when the runner never reports an exit (125)", async () => {
     // no runner: a fake step that started and never ends
     const id = randomBytes(16).toString("hex");
-    fakeStep(id, { started: "{}" });
+    fakeStep(id, { started: "{}" }, false);
     writeFileSync(join(dirs.results, "heartbeat"), "1");
     const controller = new AbortController();
     controller.abort();
@@ -219,7 +254,7 @@ describe("a request is checked", () => {
 
   it("validateRequest takes a good request and refuses text that is not JSON", () => {
     const id = "b".repeat(32);
-    const good = JSON.stringify({ v: 2, id, cmd: "x", args: [], cwd: "/w", env: {}, stdin: "" });
+    const good = JSON.stringify({ v: 3, id, cmd: "x", args: [], cwd: "/w", env: {}, stdin: "" });
     expect(validateRequest(good, id)).toMatchObject({ ok: true });
     expect(validateRequest("nope", id)).toMatchObject({ ok: false });
     expect(validateRequest(good, "c".repeat(32))).toMatchObject({ ok: false });
@@ -289,6 +324,7 @@ describe("what the container wrote is not trusted", () => {
     const controller = new AbortController();
     const stdout = new PassThrough();
     const seen = new Promise<void>((resolve) => stdout.once("data", () => resolve()));
+    void launch(id);
     const done = relayStep({ requestsDir: dirs.requests, resultsDir: dirs.results, id, stdout, stderr: new PassThrough(), pollMs: 10, signal: controller.signal, cancelWaitMs: 3000 });
     await seen;
     renameSync(stepDir(id), `${stepDir(id)}.moved`);
@@ -347,6 +383,96 @@ describe("what the container wrote is not trusted", () => {
   });
 });
 
+describe("the exit code is not the relay's and not the container's (#1466)", () => {
+  it("gives 0 although the result file of the container says the code is 7", async () => {
+    const id = randomBytes(16).toString("hex");
+    fakeStep(id, { started: "{}", stdout: "", stderr: "", "exit.json": goodExit({ code: 7 }) });
+    const r = await relay(id);
+    expect(r.code).toBe(0);
+  });
+
+  it("says out of memory and gives 0 for the reason oom (the code is Docker's); an unknown reason says nothing", async () => {
+    const oom = randomBytes(16).toString("hex");
+    fakeStep(oom, { started: "{}", stdout: "", stderr: "", "exit.json": goodExit() }, false);
+    writeEnd(oom, "oom");
+    const r = await relay(oom);
+    expect(r.code).toBe(0);
+    expect(r.stderr).toContain("the run container ran out of memory");
+    const other = randomBytes(16).toString("hex");
+    fakeStep(other, { started: "{}", stdout: "", stderr: "", "exit.json": goodExit() }, false);
+    writeEnd(other, "do-what-i-say");
+    const o = await relay(other);
+    expect(o.code).toBe(0);
+    expect(o.stderr).toBe("");
+  });
+
+  it.each([
+    ["gone", /the run container stopped/],
+    ["lost", /service did not answer/],
+    ["refused", /restart `scf containers`/],
+  ])("fails the step (125) with a fixed text for the reason %s", async (why, text) => {
+    const id = randomBytes(16).toString("hex");
+    fakeStep(id, { started: "{}", stdout: "", stderr: "" }, false);
+    writeEnd(id, why);
+    const r = await relay(id);
+    expect(r.code).toBe(RELAY_FAILED);
+    expect(r.stderr).toMatch(text);
+  });
+
+  it("fails (125) when the step never ran and the marker says so", async () => {
+    const id = randomBytes(16).toString("hex");
+    writeEnd(id);
+    const r = await relay(id);
+    expect(r.code).toBe(RELAY_FAILED);
+    expect(r.stderr).toMatch(/did not run/);
+  });
+
+  it.each([
+    ["not JSON", "nope"],
+    ["not an object", "[1]"],
+    ["too long", JSON.stringify({ why: "x".repeat(300) })],
+  ])("fails (125) for an end marker that is %s", async (_what, text) => {
+    const id = randomBytes(16).toString("hex");
+    fakeStep(id, { started: "{}", stdout: "", stderr: "" }, false);
+    writeFileSync(join(dirs.requests, `${id}.end`), text);
+    const r = await relay(id);
+    expect(r.code).toBe(RELAY_FAILED);
+    expect(r.stderr).toMatch(/end marker/);
+  });
+
+  it("does not read an end marker that is a link", async () => {
+    const id = randomBytes(16).toString("hex");
+    fakeStep(id, { started: "{}", stdout: "", stderr: "" }, false);
+    writeFileSync(join(root, `end${n}`), "{}");
+    symlinkSync(join(root, `end${n}`), join(dirs.requests, `${id}.end`));
+    expect((await relay(id)).code).toBe(RELAY_FAILED);
+  });
+
+  it("cancelStep ends a running step (143), and does nothing for a step that has not started", async () => {
+    startRunner();
+    const id = submit("echo up; sleep 30");
+    const step = launch(id);
+    await until(() => existsSync(join(stepDir(id), "started")));
+    expect(await cancelStep(dirs.results, id, 2000)).toBe(0);
+    expect(await step).toBe(143);
+    expect(await cancelStep(dirs.results, randomBytes(16).toString("hex"), 100)).toBe(0);
+    expect(await cancelStep(dirs.results, "not-an-id", 100)).toBe(2);
+  });
+
+  it("runStep gives 125 for a request that is not there, and does not make the folder", async () => {
+    const id = randomBytes(16).toString("hex");
+    expect(await runStep({ requestsDir: dirs.requests, resultsDir: dirs.results, id })).toBe(RELAY_FAILED);
+    expect(existsSync(stepDir(id))).toBe(false);
+  });
+
+  it("runStep gives 125 when the folder of its id exists already (it is not ours to trust)", async () => {
+    const id = submit("echo hi");
+    mkdirSync(stepDir(id));
+    expect(await runStep({ requestsDir: dirs.requests, resultsDir: dirs.results, id })).toBe(RELAY_FAILED);
+    expect(readdirSync(stepDir(id))).toEqual([]);
+  });
+});
+
 describe("a step that is not taken or not alive", () => {
   it("is not started in time: 125, the request removed, the cancel file written", async () => {
     const id = submit("echo never");
@@ -369,7 +495,7 @@ describe("a step that is not taken or not alive", () => {
 
   it("a heartbeat that stands still fails the step (125)", async () => {
     const id = randomBytes(16).toString("hex");
-    fakeStep(id, { started: "{}" });
+    fakeStep(id, { started: "{}" }, false);
     writeFileSync(join(dirs.results, "heartbeat"), "1");
     const r = await relay(id, { staleMs: 80, cancelWaitMs: 60 });
     expect(r.code).toBe(RELAY_FAILED);
@@ -398,22 +524,40 @@ describe("output that cannot be written", () => {
 });
 
 describe("the command line (real processes)", () => {
-  it("serves and relays through the files, as the container and the server do", async () => {
-    const script = join(import.meta.dirname, "..", "tools", "containers", "step-runner.mjs");
+  const script = join(import.meta.dirname, "..", "tools", "containers", "step-runner.mjs");
+  const closed = (child: ReturnType<typeof spawn>) => new Promise<number | null>((resolve) => child.on("close", (c) => resolve(c)));
+
+  it("serves, runs a step with `step` and relays through the files, as the container and the server do", async () => {
     const serve = spawn(process.execPath, [script, "serve", "30", dirs.requests, dirs.results], { stdio: "ignore" });
     children.push(serve);
     await until(() => existsSync(join(dirs.results, "ready")));
     const id = submit("echo from the runner; exit 4");
+    const stepChild = spawn(process.execPath, [script, "step", id, dirs.requests, dirs.results], { stdio: "ignore" });
+    children.push(stepChild);
     const relayChild = spawn(process.execPath, [script, "relay", dirs.requests, dirs.results, id], { stdio: ["ignore", "pipe", "pipe"] });
     children.push(relayChild);
     let out = "";
     relayChild.stdout.on("data", (b: Buffer) => (out += b.toString()));
-    const code = await new Promise<number | null>((resolve) => relayChild.on("close", (c) => resolve(c)));
-    expect(code).toBe(4);
+    // Docker's exit code of `docker exec … step <id>` is the step's; then the server writes the marker
+    expect(await closed(stepChild)).toBe(4);
+    writeEnd(id);
+    expect(await closed(relayChild)).toBe(0);
     expect(out).toBe("from the runner\n");
-    const ended = new Promise<number | null>((resolve) => serve.on("close", (c) => resolve(c)));
+    const ended = closed(serve);
     serve.kill("SIGTERM");
     expect(await ended).toBe(0);
+  });
+
+  it("stops a step with `cancel`: the step process exits 143", async () => {
+    const id = submit("echo up; sleep 30");
+    const stepChild = spawn(process.execPath, [script, "step", id, dirs.requests, dirs.results], { stdio: "ignore" });
+    children.push(stepChild);
+    await until(() => existsSync(join(stepDir(id), "started")));
+    const cancelChild = spawn(process.execPath, [script, "cancel", id, dirs.results], { stdio: "ignore" });
+    children.push(cancelChild);
+    const stepEnded = closed(stepChild); // listened to before the cancel: the close event is not repeated
+    expect(await closed(cancelChild)).toBe(0);
+    expect(await stepEnded).toBe(143);
   });
 
   it("prints a usage line and exits 2 for a wrong command", async () => {
@@ -527,7 +671,7 @@ describe("the run's credentials (#1452)", () => {
 
   it("refuses a request with a bad reference", () => {
     const id = "b".repeat(32);
-    const base = { v: 2, id, cmd: "x", args: [], cwd: "/w", env: {}, stdin: "" };
+    const base = { v: 3, id, cmd: "x", args: [], cwd: "/w", env: {}, stdin: "" };
     const check = (credentials: unknown) => validateRequest(JSON.stringify({ ...base, credentials }), id).ok;
     expect([check({ TOKEN_X: "claude" }), check({ "bad name": "claude" }), check({ TOKEN_X: "Claude" }), check({ TOKEN_X: 5 }), check([]), check(null)]).toEqual([true, false, false, false, false, false]);
     expect(check(Object.fromEntries(Array.from({ length: 33 }, (_, i) => [`V${i}`, "claude"])))).toBe(false);

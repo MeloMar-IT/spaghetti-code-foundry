@@ -2,6 +2,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { SCANNER_IMAGE_RE } from "../config.js";
 import { RUN_ID_RE, runsArchiveDir } from "../engine/state.js";
+import { STEP_ID_RE } from "./requests.js";
 
 /**
  * The arguments of every `docker` call of the container service (#1450). Nothing here comes from a caller:
@@ -51,6 +52,9 @@ export const HOME_IN_CONTAINER = "/home/scf";
 export const FORBIDDEN = ["--privileged", "--network=host", "--pid=host", "--ipc=host", "--memory-reservation", "--cpu-shares", "--cpuset-cpus", "--cpu-rt-"] as const;
 /** Options that the builder never passes at all (also not with another value). */
 const NEVER_EXACT = new Set(["--privileged", "--network", "--net", "--pid", "--ipc", "--uts", "--userns", "--cap-add", "--device", "-v", "--volume", "--volumes-from"]);
+
+/** Options of `docker exec` that the builder never passes: a step's command, folder and environment are in its request file, not in Docker's arguments. */
+const EXEC_NEVER = new Set(["-d", "--detach", "-e", "--env", "--env-file", "-w", "--workdir", "-t", "--tty", "--privileged", "--detach-keys"]);
 
 const isForbiddenArg = (a: string): boolean => NEVER_EXACT.has(a) || FORBIDDEN.some((f) => a.startsWith(f));
 
@@ -235,13 +239,29 @@ export function startArgs(o: {
 export function credentialsArgs(installId: string, runId: string, uid: number, gid: number): string[] {
   const name = containerName(installId, runId);
   if (!Number.isInteger(uid) || !Number.isInteger(gid) || uid <= 0 || gid < 0) throw new ContainerRefusal("the container must not run as root");
-  const args = ["exec", "-i", "--user", `${uid}:${gid}`, name, "node", RUNNER_IN_CONTAINER, "credentials", SECRETS_IN_CONTAINER];
-  if (args.some(isForbiddenArg)) throw new ContainerRefusal("a forbidden Docker option");
+  return checkExec(["exec", "-i", "--user", `${uid}:${gid}`, name, "node", RUNNER_IN_CONTAINER, "credentials", SECRETS_IN_CONTAINER]);
+}
+
+/** The last check of every `docker exec` list, before it can reach Docker. */
+function checkExec(args: string[]): string[] {
+  if (args.some((a) => isForbiddenArg(a) || EXEC_NEVER.has(a))) throw new ContainerRefusal("a forbidden Docker option");
   return args;
 }
+
+function stepRunnerArgs(mode: "step" | "cancel", installId: string, runId: string, stepId: string, uid: number, gid: number): string[] {
+  const name = containerName(installId, runId);
+  if (!STEP_ID_RE.test(stepId)) throw new ContainerRefusal("not a valid step id");
+  if (!Number.isInteger(uid) || !Number.isInteger(gid) || uid <= 0 || gid < 0) throw new ContainerRefusal("the container must not run as root");
+  return checkExec(["exec", "--user", `${uid}:${gid}`, name, "node", RUNNER_IN_CONTAINER, mode, stepId]);
+}
+
+/** The call that runs one step in the run container (#1466): the runner's `step` mode reads the request file of this id. */
+export const stepExecArgs = (installId: string, runId: string, stepId: string, uid: number, gid: number): string[] => stepRunnerArgs("step", installId, runId, stepId, uid, gid);
+/** The call that stops one step: the runner's `cancel` mode ends the step's process group. */
+export const stepCancelArgs = (installId: string, runId: string, stepId: string, uid: number, gid: number): string[] => stepRunnerArgs("cancel", installId, runId, stepId, uid, gid);
 
 export const stopArgs =(name: string): string[] => ["rm", "-f", name];
 export const statusArgs = (name: string): string[] => ["inspect", "--format", "{{.State.Status}}", name];
 export const logsArgs = (name: string, lines: number): string[] => ["logs", "--tail", String(lines), name];
 export const listArgs = (installId: string): string[] => ["ps", "-a", "--filter", `label=scf.install=${installId}`, "--format", "{{.Names}}"];
-export const detailArgs = (name: string): string[] => ["inspect", "--format", '{{.Id}} {{.State.Status}} {{index .Config.Labels "scf.deadline"}}', name];
+export const detailArgs = (name: string): string[] => ["inspect", "--format", '{{.Id}} {{.State.Status}} {{index .Config.Labels "scf.deadline"}} {{.State.ExitCode}} {{.State.OOMKilled}}', name];

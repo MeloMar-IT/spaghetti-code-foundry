@@ -698,6 +698,7 @@ With `containers.runs: on` (#1451, #1452) every step of a run runs in one contai
 - **Get the server's login or other runs' credentials.** A run gets only its own container's credentials. A run has no GitHub token for another repository, and no machine credential.
 - **Keep a privilege.** The container runs with `--read-only`, no privileged mode, no host network, no host PID or IPC namespace and no added capability; the tmpfs `/scf/secrets` is `noexec`.
 - **Keep the credentials after the run.** The tmpfs is gone with the container, and a failed write removes the container at once.
+- **Fake a step's exit code or hide a crash (#1466).** The exit code comes from `docker exec` and `docker inspect` through the container service, and is kept under `<data>/containers/steps/`, which is not a mount of the run. A container's own `exit.json` cannot change it: a `{"code":0}` written by the container with Docker's 3 fails the step with 3. An out-of-memory or stopped container fails the step with a log line saying so.
 
 **Not protected against.**
 - **A credential that is still valid.** The copy of a long-lived Claude token or an AI account key outlives the run. Only the owner can revoke it.

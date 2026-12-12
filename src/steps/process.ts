@@ -3,7 +3,7 @@ import { accessSync, constants, createWriteStream, statSync } from "node:fs";
 import { getPriority } from "node:os";
 import { resolve as resolvePath } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { relayTarget, writeStepRequest, type StepContainer } from "../containers/run-steps.js";
+import { followContainerStep, relayTarget, RELAY_FAILED, writeStepRequest, type StepContainer, type StepFollower } from "../containers/run-steps.js";
 import { busyHolds } from "../ops/busy.js";
 import { collected, LineSplitter, MAX_LINE, outputSink, pacedWriter, TailText } from "./output-tail.js";
 import { anyPidAlive, markStep, ProcessTracker, processTable, processTableAsync, signalRows, type ProcRow } from "./proc-tree.js";
@@ -320,9 +320,11 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
     }
     // a step in the run container: its request is written first; a request that cannot be written fails the step
     let relay: { cmd: string; args: string[] } | undefined;
+    let stepId: string | undefined;
     if (opts.container) {
       try {
-        relay = relayTarget(opts.container, writeStepRequest(opts.container, { cmd, args, cwd: opts.cwd, env: opts.env ?? {}, stdin: opts.stdin ?? "" }));
+        stepId = writeStepRequest(opts.container, { cmd, args, cwd: opts.cwd, env: opts.env ?? {}, stdin: opts.stdin ?? "" });
+        relay = relayTarget(opts.container, stepId);
       } catch (e) {
         return reject(e);
       }
@@ -341,6 +343,15 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
       stdio: ["pipe", "pipe", "pipe"],
       ...(grouped ? { detached: true } : {}),
     }) as ChildProcessWithoutNullStreams;
+    // the exit code of a container step is Docker's, told by the container service; the relay only copies the output (#1466)
+    const follow: StepFollower | undefined = opts.container && stepId ? followContainerStep(opts.container, stepId) : undefined;
+    let followFailed = false;
+    void follow?.done.then((o) => {
+      if (!o.failed) return;
+      // the relay waits for an end marker that cannot be written: it is stopped now, and the step fails (the step itself is over)
+      followFailed = true;
+      child.kill("SIGKILL");
+    });
     const unmark = child.pid ? markStep(opts.logFile, child.pid) : () => {};
     const tracker = opts.groupKill && child.pid ? new ProcessTracker(child.pid, { everyMs: opts.trackEveryMs ?? 10_000 }) : undefined;
     if (grouped && child.pid) {
@@ -402,6 +413,7 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
       const first = !killedAt;
       killedAt ||= Date.now();
       logPace.release(); // a paused stream would never end, and the step would never close
+      follow?.stop(); // the container service ends the step in its container; the relay waits for it
       if (!killTimer) {
         killTimer = setTimeout(hardKill, graceMs);
         if (!grouped) killTimer.unref(); // a group is waited for, so its timer must stay
@@ -496,6 +508,8 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
       opts.signal?.removeEventListener("abort", onAbort);
     };
     child.on("error", (err) => {
+      follow?.stop();
+      void follow?.result(RELAY_FAILED);
       if (child.pid) liveGroups.delete(child.pid);
       unmark();
       cleanup();
@@ -506,8 +520,13 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
     });
     child.on("close", (code) => {
       cleanup();
-      if (grouped && child.pid && killedAt) void groupGone().then(() => settle(code));
-      else settle(code);
+      const finish = (exit: number | null) => {
+        if (grouped && child.pid && killedAt) void groupGone().then(() => settle(exit));
+        else settle(exit);
+      };
+      if (!follow) return finish(code);
+      // the relay copied everything (0): the exit code is the one Docker reported; any other relay result stands
+      void follow.result(followFailed ? RELAY_FAILED : code).then((o) => finish(o.failed ? RELAY_FAILED : o.code));
     });
     const settle = (code: number | null) => {
       clearTimeout(killTimer);
