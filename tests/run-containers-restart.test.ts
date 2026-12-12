@@ -140,7 +140,9 @@ const go = (yaml: string, client: ContainerClient, over: Record<string, unknown>
 const resume = (client: ContainerClient, over: Record<string, unknown> = {}) => resumeRun({ runId: "rc1", ...common(client), ...over });
 const runJson = () => JSON.parse(readFileSync(join(runsDir, "rc1", "run.json"), "utf8"));
 const liveLog = () => readFileSync(join(runsDir, "rc1", "live.log"), "utf8");
-const dockerOps = () => mem.calls.map((c) => c[0]).filter((c) => c === "run" || c === "rm");
+// the egress container of the run (#1468) is a second `run` and `rm`; only the run container counts here
+const dockerOps = () => mem.calls.filter((c) => c[0] === "run" || (c[0] === "rm" && !c.at(-1)?.endsWith(".egress"))).map((c) => c[0]);
+const runBoxes = () => [...mem.boxes.keys()].filter((n) => !n.endsWith(".egress"));
 const workspace = () => join(runsDir, "rc1", "workspace");
 const release = () => writeFileSync(join(workspace(), "go"), "");
 
@@ -168,20 +170,20 @@ const WAIT = `
 name: wait
 workspace: empty
 steps:
-  - {id: wait, type: shell, run: 'echo one; while [ ! -f go ]; do sleep 0.02; done; echo two; exit 3'}
+  - {id: wait, type: shell, run: 'echo one; i=0; while [ ! -f go ] && [ $i -lt 1500 ]; do sleep 0.02; i=$((i+1)); done; echo two; exit 3'}
 `;
 const PARTIAL = `
 name: partial
 workspace: empty
 steps:
-  - {id: wait, type: shell, run: 'echo one; printf partial; while [ ! -f go ]; do sleep 0.02; done; echo " rest"; exit 3'}
+  - {id: wait, type: shell, run: 'echo one; printf partial; i=0; while [ ! -f go ] && [ $i -lt 1500 ]; do sleep 0.02; i=$((i+1)); done; echo " rest"; exit 3'}
 `;
 const TWO_STEPS = `
 name: two
 workspace: empty
 steps:
   - {id: first, type: shell, run: 'echo first'}
-  - {id: wait, type: shell, run: 'echo one; while [ ! -f go ]; do sleep 0.02; done; echo two; exit 3'}
+  - {id: wait, type: shell, run: 'echo one; i=0; while [ ! -f go ] && [ $i -lt 1500 ]; do sleep 0.02; i=$((i+1)); done; echo two; exit 3'}
 `;
 
 /** Starts the run, waits until the step has printed `one`, and restarts the server (the abort). Returns the first result. */
@@ -203,7 +205,7 @@ describe("a restart of the server (#1467)", () => {
     expect(requests.some((q) => q.op === "cancel")).toBe(false);
     expect(readdirSync(join(runsDir, "rc1", "container", "requests")).filter((f) => f.endsWith(".cancel"))).toEqual([]);
     expect(dockerOps()).toEqual(["run"]);
-    expect(mem.boxes.size).toBe(1);
+    expect(runBoxes()).toHaveLength(1);
     const kept = runJson().containerStep;
     expect(kept).toMatchObject({ stepId: "wait", stdoutBytes: "one\n".length, stderrBytes: 0 });
     expect(kept.requestId).toMatch(/^[0-9a-f]{32}$/);

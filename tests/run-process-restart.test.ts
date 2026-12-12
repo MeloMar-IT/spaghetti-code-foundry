@@ -83,7 +83,7 @@ function boxOf() {
   return { workspace, requestsDir, svc, keeper, container, log: join(tmp, "step.log") };
 }
 
-const SCRIPT = 'echo up; printf partial; while [ ! -f go ]; do sleep 0.02; done; echo " rest"; exit 4';
+const SCRIPT = 'echo up; printf partial; i=0; while [ ! -f go ] && [ $i -lt 1500 ]; do sleep 0.02; i=$((i+1)); done; echo " rest"; exit 4';
 
 describe("a container step at a restart of the server (#1467)", () => {
   it("detaches: flushes the log to the last line, records those bytes, stops nothing, and drops the held line", async () => {
@@ -230,7 +230,7 @@ describe("a container step at a restart of the server (#1467)", () => {
     const { workspace, keeper, container, log } = boxOf();
     const { k, kept } = keeper();
     const controller = new AbortController();
-    await runProcess("/bin/sh", ["-c", "echo out1; echo err1 >&2; echo out2; while [ ! -f go ]; do sleep 0.02; done"], {
+    await runProcess("/bin/sh", ["-c", "echo out1; echo err1 >&2; echo out2; i=0; while [ ! -f go ] && [ $i -lt 300 ]; do sleep 0.02; i=$((i+1)); done"], {
       container: container(k),
       cwd: workspace,
       env: {},
