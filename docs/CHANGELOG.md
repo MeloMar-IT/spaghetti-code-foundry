@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#1448): the test "after the tool is killed during a fetch" of `tests/repo-mirror.test.ts` no longer fails on a busy machine: it read the pid file of its fake git before the pid was written (and got 0). The fake git now writes the file in one rename, and the test waits for the file without missing it. The holder file and the ending of a dead run's git groups moved from `tools/repo-mirror` to `tools/repo-mirror-lock.mjs` (no change in behaviour), so they have unit tests (`tests/repo-mirror-lock.test.ts`).
 - Fixed: a closed issue that already has the right outcome label (for example `Factory_ERROR` after a failed run) is no longer set again and logged at every check of the watcher (`tidyClosed` in `src/queue/watcher.ts`).
 - Fixed: a `node_modules` link that was committed by mistake is removed from the repository, and `.gitignore` now ignores `node_modules` also when it is a link.
 - Added (#1406): SonarQube 5e. The daily release now brings the SonarQube fixes to `develop` the normal way: it merges the fix branch, runs the checks and the tests again, and pushes. If the push loses its answer, the Foundry asks the remote whether the fixes arrived before it says "not delivered" (also after a branch-rule refusal). The daily pull request lists what is still open (`src/sonar-deliver.ts`, `tools/sonar-fix`).

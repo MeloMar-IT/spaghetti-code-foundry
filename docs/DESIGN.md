@@ -1865,7 +1865,8 @@ folder (the mirror path and the address); it is removed once `origin` is set. `r
 clone was made for. The default branch of the mirror is kept in `head-pending` during a fetch and HEAD moves only after
 the fetch worked; the next run repairs HEAD from that file. A fetch or `ls-remote` ended by the tool's deadline is
 treated as "GitHub cannot be reached" (exit 10 when the mirror is filled). Names, folders and records live in
-`tools/repo-mirror-names.mjs`.
+`tools/repo-mirror-names.mjs`. The lock's holder file and the ending of a dead run's git process groups live in
+`tools/repo-mirror-lock.mjs`, so the tests can call them directly (#1448).
 
 ---
 
