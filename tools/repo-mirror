@@ -9,7 +9,8 @@
 //                                3  the mirror is not used and <dest> is left empty: the caller clones from GitHub as before
 //                                2  wrong usage
 //   repo-mirror recover <dest> empties <dest> when this tool started a clone into it that was cut off; run it before <dest> is
-//                              used again. Exit 0: nothing to do, or done; 1: could not tell or could not empty it; 2: usage.
+//                              used again. Without a record (#1394, also with another or no mirror id) it also empties a checkout
+//                              whose origin is a mirror folder of this repository, if it holds no local work (else exit 1, so that nothing resets it). Exit 0: nothing to do, or done; 1: could not tell or could not empty it; 2: usage.
 //   repo-mirror path           prints the mirror folder (exit 3 when there is none)
 //
 // The mirror is <data>/mirrors/<owner>/<name>/<FACTORY_MIRROR_ID>/repo.git. The server makes the id from the run owner and the
@@ -32,7 +33,7 @@ import { closeSync, existsSync, fsyncSync, mkdirSync, mkdtempSync, openSync, rea
 import { uptime } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { cleanupVerdict, dropClone, headRepair, locate, readRecord, recordOf, urlProblem } from "./repo-mirror-names.mjs";
+import { CUT_OFF_MARK, cleanupVerdict, dropClone, emptyFolder, hasLocalWork, headRepair, locate, mirrorCheckout, readRecord, recordOf, repoParts, urlProblem } from "./repo-mirror-names.mjs";
 
 const NOT_USED = 3, OFFLINE = 10;
 const PENDING = "head-pending"; // the default branch a fetch is about to move HEAD to (see update())
@@ -398,12 +399,65 @@ async function checkoutOrigin(idDir, dest) {
   return { hasConfig: true, origin: o.out.trim() };
 }
 
+/** The git facts of local work: changes, ignored files, and commits (on any branch or in a stash) that no origin ref has. */
+async function localWorkOf(dest) {
+  const status = await git(["-C", dest, "status", "--porcelain", "--ignored"], { echo: false });
+  const revs = await git(["-C", dest, "rev-list", "--all", "--not", "--glob=refs/remotes/origin/*"], { echo: false });
+  return hasLocalWork({ status, revs });
+}
+
+const isCurrentMirror = (idDir, origin) => !!idDir && typeof origin === "string" && origin.replace(/\/+$/, "") === join(idDir, "repo.git");
+
+/**
+ * Whether dest is a clone that was cut off (#1394), found without a clone record: its origin is a mirror folder of this
+ * repository. A cleanup that was already started (the marker in .git) may also have lost its config; it goes on. Undefined: leave it.
+ */
+async function cutOffOrigin(dest, parts) {
+  const resuming = existsSync(join(dest, ".git", CUT_OFF_MARK));
+  let c;
+  try {
+    c = await checkoutOrigin(dest, dest);
+  } catch {
+    return undefined; // git cannot tell
+  }
+  if (c.hasConfig ? !mirrorCheckout(c.origin, parts) : !resuming) return undefined;
+  return { resuming, origin: c.origin };
+}
+
+/** #1394: no clone record to reach. Empties dest only when it is a cut-off clone and holds no local work. */
+async function recoverUnrecorded(idDir, dest) {
+  const parts = repoParts(process.env.FACTORY_VAR_GITHUB_REPO);
+  if (process.env.FACTORY_LOCAL_REPO_DIR || !parts) return 0;
+  const first = await cutOffOrigin(dest, parts);
+  if (!first) return 0;
+  const lock = !!idDir && (first.resuming || isCurrentMirror(idDir, first.origin));
+  if (lock && !(await acquire(idDir)).got) throw new Error("waited too long for another run");
+  try {
+    const now = lock ? await cutOffOrigin(dest, parts) : first; // read again under the lock
+    if (!now) return 0;
+    if (!now.resuming) {
+      if (await localWorkOf(dest)) {
+        // failing stops feature_branch: it would reset --hard and clean this checkout, and fetch from the mirror folder
+        say("a checkout with local work is left as it is");
+        return 1;
+      }
+      // the marker goes in before anything is removed: an interrupted cleanup then finishes on the next try
+      writeFileSync(join(dest, ".git", CUT_OFF_MARK), "");
+    }
+    emptyFolder(dest);
+    if (readdirSync(dest).length > 0) throw new Error("the folder could not be emptied");
+    say("a clone that was cut off is removed");
+    return 0;
+  } finally {
+    if (lock) release();
+  }
+}
+
 async function recover(folder) {
   const idDir = locate().dir;
-  if (!idDir) return 0;
   const dest = realpathSync(folder); // absolute: git runs in another folder
-  const record = recordOf(idDir, dest);
-  if (!existsSync(record)) return 0;
+  const record = idDir ? recordOf(idDir, dest) : "";
+  if (!idDir || !existsSync(record)) return recoverUnrecorded(idDir, dest);
   // taking the lock ends the git that a killed run left behind: it must not write into dest while it is emptied
   if (!(await acquire(idDir)).got) throw new Error("waited too long for another run");
   try {

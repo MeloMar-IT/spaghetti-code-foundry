@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CATALOGUE } from "../src/data/catalogue.js";
 import { mirrorDir, mirrorIdentity, mirrorRepoParts, stepMirror, type MirrorAccess } from "../src/engine/repo-mirror.js";
+import { CUT_OFF_MARK, emptyFolder, hasLocalWork, mirrorCheckout, repoParts } from "../tools/repo-mirror-names.mjs";
 import { sandboxProfile, type SandboxPaths } from "../src/engine/os-sandbox.js";
 import { parseFlow } from "../src/flow/load.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
@@ -530,9 +531,9 @@ describe("feature_branch with the mirror", () => {
   afterEach(() => gh.restore());
 
   const commands = () => readFileSync(cmdLog, "utf8").split("\n").filter(Boolean);
-  const step = async (e: Record<string, string> = {}) => {
-    const workspace = join(gh.tmp, `ws-${++n}`);
-    mkdirSync(workspace);
+  const step = async (e: Record<string, string> = {}, existing?: string) => {
+    const workspace = existing ?? join(gh.tmp, `ws-${++n}`);
+    if (!existing) mkdirSync(workspace);
     const r = await runShellStepAlone({
       flow, stepId: "feature_branch", workspace, runDir: gh.tmp, runId: `r-${n}`,
       vars: { github_repo: "acme/app", issue: "7", develop_branch: "develop", main_branch: "main", hotfix_labels: "", feature_prefix: "feature/" },
@@ -586,5 +587,200 @@ describe("feature_branch with the mirror", () => {
     expect(b.ok, b.output + b.stderr).toBe(true);
     expect(b.output).toContain("not used");
     expect(existsSync(join(home, "mirrors"))).toBe(false);
+  });
+
+  describe("a clone from the mirror that was cut off, with no clone record (#1394)", () => {
+    const OTHER = "fedcba9876543210fedcba9876543210";
+    const idDir = () => join(home, "mirrors", "acme", "app", ID);
+    const git = (ws: string, ...a: string[]) => execFileSync("git", ["-C", ws, ...a], { encoding: "utf8" }).trim();
+    const origin = (ws: string) => git(ws, "config", "--get", "remote.origin.url");
+    // a checkout whose origin is still the mirror folder, made without the tool: there is no record
+    const cutOff = () => {
+      mkdirSync(join(gh.tmp, "fill"));
+      const ok = spawnSync("node", [TOOL, "clone", join(gh.tmp, "fill")], { env: { ...process.env, SCF_HOME: home, FACTORY_MIRROR_ID: ID, FACTORY_VAR_GITHUB_REPO: "acme/app", FACTORY_REPO_URL: URL }, encoding: "utf8" });
+      expect(ok.status, ok.stderr).toBe(0);
+      const ws = join(gh.tmp, `cut-${++n}`);
+      execFileSync("git", ["clone", "-q", "--", join(idDir(), "repo.git"), ws], { env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" } });
+      expect(origin(ws)).toBe(join(idDir(), "repo.git"));
+      return ws;
+    };
+
+    it("is removed and cloned again with another mirror id, and never fetched as it was", async () => {
+      const ws = cutOff();
+      const r = await step({ FACTORY_MIRROR_ID: OTHER }, ws);
+      expect(r.ok, r.output + r.stderr).toBe(true);
+      expect(r.output).toContain("a clone that was cut off is removed");
+      expect(origin(ws)).toBe(URL);
+      expect(commands().filter((l) => /^fetch -q origin\b/.test(l))).toEqual([]);
+    });
+
+    it("is removed and cloned again from GitHub with no mirror id", async () => {
+      const ws = cutOff();
+      const r = await step({ FACTORY_MIRROR_ID: "" }, ws);
+      expect(r.ok, r.output + r.stderr).toBe(true);
+      expect(r.output).toContain("a clone that was cut off is removed");
+      expect(origin(ws)).toBe(URL);
+    });
+
+    const recoverWith = (ws: string, mirrorId: string) => spawnSync("node", [TOOL, "recover", ws], { env: { ...process.env, SCF_HOME: home, FACTORY_MIRROR_ID: mirrorId, FACTORY_VAR_GITHUB_REPO: "acme/app" }, encoding: "utf8" });
+    const identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+
+    it("is left alone with a branch that was never pushed, while the default branch is checked out", () => {
+      const ws = cutOff();
+      git(ws, ...identity, "checkout", "-q", "-b", "unpublished");
+      git(ws, ...identity, "commit", "-q", "--allow-empty", "-m", "local");
+      git(ws, "checkout", "-q", "-");
+      const r = recoverWith(ws, "");
+      expect(r.status, r.stderr).toBe(1); // a failure: the flow must not go on and reset the checkout
+      expect(r.stdout).toContain("left as it is");
+      expect(origin(ws)).toBe(join(idDir(), "repo.git"));
+    });
+
+    it("keeps local work in the feature_branch step: it stops before the reset and the clean", async () => {
+      const ws = cutOff();
+      git(ws, ...identity, "checkout", "-q", "-b", "unpublished");
+      git(ws, ...identity, "commit", "-q", "--allow-empty", "-m", "local");
+      git(ws, "checkout", "-q", "-");
+      writeFileSync(join(ws, "mine.txt"), "x"); // untracked: git clean would delete it
+      const r = await step({ FACTORY_MIRROR_ID: "" }, ws);
+      expect(r.ok).toBe(false);
+      expect(r.output + r.stderr).toContain("left as it is");
+      expect(existsSync(join(ws, "mine.txt"))).toBe(true);
+      expect(git(ws, "branch", "--list", "unpublished")).toContain("unpublished");
+      expect(origin(ws)).toBe(join(idDir(), "repo.git"));
+    });
+
+    it("is left alone with changes in the stash", () => {
+      const ws = cutOff();
+      writeFileSync(join(ws, "stashed.txt"), "x");
+      git(ws, "add", "stashed.txt");
+      git(ws, ...identity, "stash", "-q");
+      const r = recoverWith(ws, "");
+      expect(r.status, r.stderr).toBe(1);
+      expect(r.stdout).toContain("left as it is");
+      expect(origin(ws)).toBe(join(idDir(), "repo.git"));
+    });
+
+    it("finishes a cleanup that was cut off after its first step: the next recover empties it", () => {
+      const ws = cutOff();
+      const objects = join(ws, ".git", "objects");
+      chmodSync(objects, 0o555); // removing its entries fails: the cleanup stops inside .git
+      try {
+        const first = recoverWith(ws, ID);
+        expect(first.status).toBe(1);
+        expect(first.stderr + first.stdout).toContain("could not be emptied");
+        expect(existsSync(join(ws, ".git", "config"))).toBe(true);
+        expect(existsSync(join(ws, ".git", CUT_OFF_MARK))).toBe(true);
+      } finally {
+        chmodSync(objects, 0o755);
+      }
+      const second = recoverWith(ws, ID);
+      expect(second.status, second.stderr).toBe(0);
+      expect(second.stdout).toContain("a clone that was cut off is removed");
+      expect(readdirSync(ws)).toEqual([]);
+    });
+
+    it("finishes a cleanup whose config is already gone, with no mirror id", () => {
+      const ws = cutOff();
+      writeFileSync(join(ws, ".git", CUT_OFF_MARK), "");
+      rmSync(join(ws, ".git", "config"));
+      const r = recoverWith(ws, "");
+      expect(r.status, r.stderr).toBe(0);
+      expect(r.stdout).toContain("a clone that was cut off is removed");
+      expect(readdirSync(ws)).toEqual([]);
+    });
+
+    it("leaves a normal checkout alone: .git is kept", async () => {
+      const a = await step({ FACTORY_MIRROR_ID: "" });
+      expect(a.ok, a.output + a.stderr).toBe(true);
+      writeFileSync(join(a.workspace, ".git", "keep-me"), "x");
+      const b = await step({ FACTORY_MIRROR_ID: "" }, a.workspace);
+      expect(b.ok, b.output + b.stderr).toBe(true);
+      expect(b.output).not.toContain("cut off");
+      expect(existsSync(join(a.workspace, ".git", "keep-me"))).toBe(true);
+    });
+  });
+});
+
+describe("mirrorCheckout, repoParts, emptyFolder", () => {
+  const parts = ["acme", "app"];
+  const id = "0123456789abcdef0123456789abcdef";
+  it("accepts an absolute mirror path of the repository, in any case, with or without a trailing slash", () => {
+    expect(mirrorCheckout(`/data/mirrors/acme/app/${id}/repo.git`, parts)).toBe(true);
+    expect(mirrorCheckout(`/data/mirrors/acme/app/${id}/repo.git/`, parts)).toBe(true);
+    expect(mirrorCheckout(`/data/mirrors/Acme/APP/${id}/repo.git`, parts)).toBe(true);
+  });
+  it.each([
+    "https://github.com/acme/app",
+    `file:///data/mirrors/acme/app/${id}/repo.git`,
+    `mirrors/acme/app/${id}/repo.git`,
+    `/data/mirrors/other/thing/${id}/repo.git`,
+    "/data/mirrors/acme/app/0123/repo.git",
+    `/data/mirrors/acme/app/${id}/repo.git/extra`,
+    "",
+    null,
+  ])("rejects %s", (o) => {
+    expect(mirrorCheckout(o, parts)).toBe(false);
+  });
+  it("makes lowercase parts", () => {
+    expect(repoParts("Acme/App")).toEqual(["acme", "app"]);
+  });
+  const clean = { code: 0, out: "" };
+  it("finds no local work when git reports nothing and every commit is on origin", () => {
+    expect(hasLocalWork({ status: clean, revs: clean })).toBe(false);
+  });
+  it.each([
+    ["a changed file", { status: { code: 0, out: " M a.txt\n" }, revs: clean }],
+    ["an ignored file", { status: { code: 0, out: "!! a.log\n" }, revs: clean }],
+    ["a commit no origin ref has", { status: clean, revs: { code: 0, out: "abc123\n" } }],
+    ["a failing status", { status: { code: 128, out: "" }, revs: clean }],
+    ["a failing rev-list", { status: clean, revs: { code: 128, out: "" } }],
+  ])("finds local work for %s", (_name, facts) => {
+    expect(hasLocalWork(facts)).toBe(true);
+  });
+  it("empties a folder completely", () => {
+    const d = mkdtempSync(join(tmpdir(), "empty-"));
+    try {
+      mkdirSync(join(d, ".git", "objects"), { recursive: true });
+      writeFileSync(join(d, ".git", "config"), "x");
+      writeFileSync(join(d, "a.txt"), "x");
+      emptyFolder(d);
+      expect(readdirSync(d)).toEqual([]);
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
+  it("removes the marker last, after .git/config", () => {
+    const d = mkdtempSync(join(tmpdir(), "empty-"));
+    try {
+      mkdirSync(join(d, ".git"));
+      writeFileSync(join(d, ".git", "config"), "x");
+      writeFileSync(join(d, ".git", CUT_OFF_MARK), "");
+      writeFileSync(join(d, ".git", "HEAD"), "x");
+      emptyFolder(d);
+      expect(readdirSync(d)).toEqual([]);
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
+  it("keeps .git/config when the cleanup is cut off, so a second run finishes it", () => {
+    const d = mkdtempSync(join(tmpdir(), "empty-"));
+    const objects = join(d, ".git", "objects");
+    try {
+      mkdirSync(objects, { recursive: true });
+      writeFileSync(join(d, ".git", "config"), "x");
+      writeFileSync(join(d, "a.txt"), "x");
+      writeFileSync(join(objects, "o"), "x");
+      chmodSync(objects, 0o555); // removing its entry fails: the cleanup stops here
+      emptyFolder(d);
+      expect(existsSync(join(d, ".git", "config"))).toBe(true);
+      expect(existsSync(join(d, "a.txt"))).toBe(false);
+      chmodSync(objects, 0o755);
+      emptyFolder(d);
+      expect(readdirSync(d)).toEqual([]);
+    } finally {
+      if (existsSync(objects)) chmodSync(objects, 0o755);
+      rmSync(d, { recursive: true, force: true });
+    }
   });
 });
