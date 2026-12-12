@@ -8,6 +8,9 @@
 // exists (a test releases it), a `cancel` of the step is made (exit 143), or the container is gone (exit 137); without it the step
 // ends at once. It ends with FAKE_DOCKER_EXEC_CODE (default 0). `exec … cancel <id>` marks the step as cancelled.
 // Networks (#1468): `network create/inspect/connect/rm/ls`, `create` and `start` for the proxy; a proxy prints `listening 3128` in its logs.
+// Images (#1461): `image inspect <ref>` (prints the id, or "No such image"), `pull <ref>` and `build … --tag <ref>` keep { id, labels, buildArgs }
+// in state.images[ref]; `tag <from> <to>` copies a tag and `image rm <ref>` removes one. FAKE_DOCKER_FAIL=pull|build|tag fails that command;
+// FAKE_DOCKER_FAIL=inspect-after-build fails `image inspect` once a build ran.
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 
 const argv = process.argv.slice(2);
@@ -18,6 +21,7 @@ const stateFile = env.FAKE_DOCKER_STATE;
 const load = () => {
   const s = stateFile && existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, "utf8")) : { next: 1, boxes: {} };
   s.networks ??= {};
+  s.images ??= {};
   return s;
 };
 // atomic: a step that waits reads the file while other calls write it
@@ -142,6 +146,34 @@ if (cmd === "run" || cmd === "create") {
       if (wanted.every((w) => n.labels[w.split("=")[0]] === w.slice(w.indexOf("=") + 1))) process.stdout.write(`${name}\n`);
     }
   } else fail(`unknown command network ${sub}`);
+} else if (cmd === "image" && argv[1] === "inspect") {
+  // an image check fails once a build ran when FAKE_DOCKER_FAIL=inspect-after-build
+  if (env.FAKE_DOCKER_FAIL === "inspect-after-build" && (state.builds ?? 0) > 0) fail("Error response from daemon: the daemon went away");
+  const img = state.images[last];
+  if (!img) fail(`Error response from daemon: No such image: ${last}`);
+  process.stdout.write(`${img.id}\n`);
+} else if (cmd === "image" && argv[1] === "rm") {
+  if (!state.images[last]) fail(`Error response from daemon: No such image: ${last}`);
+  delete state.images[last];
+  save(state);
+} else if (cmd === "tag") {
+  // `tag <from> <to>`: the tag moves to the same image (the promotion of a candidate)
+  const from = argv[1];
+  if (!state.images[from]) fail(`Error response from daemon: No such image: ${from}`);
+  state.images[argv[2]] = { ...state.images[from] };
+  save(state);
+} else if (cmd === "pull") {
+  state.images[last] = state.images[last] ?? { id: "sha256:base" };
+  save(state);
+  process.stdout.write(`${last}\n`);
+} else if (cmd === "build") {
+  // tags only when the build works (FAKE_DOCKER_FAIL=build makes it fail before that)
+  const tag = after("--tag");
+  state.builds = (state.builds ?? 0) + 1;
+  const buildArgs = argv.flatMap((a, i) => (argv[i - 1] === "--build-arg" ? [a] : []));
+  state.images[tag] = { id: `sha256:built${state.builds}`, labels: labelsOf(argv), buildArgs };
+  save(state);
+  process.stdout.write(`${state.images[tag].id}\n`);
 } else {
   fail(`unknown command ${cmd}`);
 }

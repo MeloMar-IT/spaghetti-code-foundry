@@ -56,6 +56,8 @@ export interface MemoryDocker {
   gate: Map<string, () => Promise<void>>;
   /** The networks (#1468), by name. */
   networks: Map<string, Net>;
+  /** The images on this computer (#1461), by reference. */
+  images: Set<string>;
   /** How the proxy container behaves: it prints `listening` after `readyAfter` looks (never: `Infinity`), or exits when it starts. */
   proxy: { readyAfter: number; exitOnStart: boolean };
 }
@@ -77,6 +79,7 @@ export function memoryDocker(): MemoryDocker {
     failAfterRun: false,
     gate: new Map(),
     networks: new Map(),
+    images: new Set(),
     proxy: { readyAfter: 0, exitOnStart: false },
     exec: async (args, _timeoutMs, _signal, input) => {
       mem.calls.push(args);
@@ -133,6 +136,9 @@ export function memoryDocker(): MemoryDocker {
           const want = after("--filter").replace(/^label=/, "");
           return ok([...mem.boxes].filter(([, b]) => `scf.install=${b.labels["scf.install"]}` === want).map(([name]) => `${name}\n`).join(""));
         }
+        case "image":
+          // `docker image inspect --format … <ref>` (#1461)
+          return args[1] === "inspect" && mem.images.has(last) ? ok("sha256:present\n") : fails(`Error response from daemon: No such image: ${last}`);
         default:
           return fails(`unknown command ${cmd}`);
       }
@@ -254,7 +260,7 @@ export function harness(root: string, over: Partial<ServiceOptions> = {}, config
     runsDir: join(data, "runs"),
     toolsDir,
     installId: INSTALL,
-    config: () => ({ image: "node:22-slim", memory_mb: 2048, cpus: 2, max_minutes: 120, runs: "off", ...config }),
+    config: () => ({ image: "example.invalid/scf-run:test", memory_mb: 2048, cpus: 2, max_minutes: 120, runs: "off", ...config }),
     docker: mem.exec,
     log: (l) => logs.push(l),
     uid: 501,

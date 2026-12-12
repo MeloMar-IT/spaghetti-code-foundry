@@ -59,6 +59,8 @@ export const ContainerRequestSchema = z.discriminatedUnion("op", [
       docker: z.literal(true).optional(),
       /** The hosts the run's egress proxy lets through (#1468); without it the proxy allows nothing. */
       hosts: z.array(z.string().max(260).refine(isEgressHost)).max(MAX_EGRESS_HOSTS).optional(),
+      /** The version of the server (#1461): the service refuses when it runs another one, so it never uses another release's run image. Absent: an old engine. */
+      serverVersion: z.string().max(50).regex(/^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-[0-9A-Za-z.]{1,40})?$/).optional(),
     })
     .strict(),
   z.object({ op: z.literal("stop"), runId: RUN_ID }).strict(),

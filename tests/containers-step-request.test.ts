@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { ConfigSchema } from "../src/config.js";
 import type { ContainerRequest, ContainerResponse } from "../src/containers/requests.js";
+import { imageMissingText, releaseVersion, versionMismatchText } from "../src/containers/run-image.js";
 import {
   CONTAINER_PATH,
   DEFAULT_CONTAINER_IMAGE,
@@ -255,11 +256,12 @@ describe("writeStepRequest", () => {
 });
 
 describe("the decisions of a run container, each on its own", () => {
-  it("refuses the default image only when runs are on", () => {
+  it("refuses the default image only when runs are on and the version is unknown (the image is checked by the service)", () => {
     expect(ConfigSchema.parse({}).containers.image).toBe(DEFAULT_CONTAINER_IMAGE);
-    expect(containerImageRefusal({ runs: "on", image: DEFAULT_CONTAINER_IMAGE })).toMatch(/default/);
-    expect(containerImageRefusal({ runs: "on", image: "example.invalid/scf:1" })).toBeUndefined();
-    expect(containerImageRefusal({ runs: "off", image: DEFAULT_CONTAINER_IMAGE })).toBeUndefined();
+    expect(containerImageRefusal({ runs: "on", image: DEFAULT_CONTAINER_IMAGE }, { version: undefined })).toMatch(/cannot be read/);
+    expect(containerImageRefusal({ runs: "on", image: DEFAULT_CONTAINER_IMAGE }, { version: "9.8.7" })).toBeUndefined();
+    expect(containerImageRefusal({ runs: "on", image: "example.invalid/scf:1" }, { version: undefined })).toBeUndefined();
+    expect(containerImageRefusal({ runs: "off", image: DEFAULT_CONTAINER_IMAGE }, { version: undefined })).toBeUndefined();
   });
 
   it("refuses a sandboxed shell step with its own image only inside a container", () => {
@@ -295,7 +297,7 @@ describe("containerRunRefusal", () => {
 });
 
 /** A container service of one run, answered from memory. */
-function fakeService(over: { state?: "absent" | "running"; startFails?: boolean; startLosesAnswer?: boolean; ready?: string | null; readyLateMs?: number; stopFails?: boolean; statusThrows?: boolean; onStart?: () => Promise<void> } = {}) {
+function fakeService(over: { state?: "absent" | "running"; startFails?: boolean | string; startLosesAnswer?: boolean; ready?: string | null; readyLateMs?: number; stopFails?: boolean; statusThrows?: boolean; onStart?: () => Promise<void> } = {}) {
   const calls: string[] = [];
   const requests: ContainerRequest[] = [];
   const runDirRef: { dir?: string } = {};
@@ -317,7 +319,7 @@ function fakeService(over: { state?: "absent" | "running"; startFails?: boolean;
         present = true;
         if (over.onStart) await over.onStart();
         if (o?.signal?.aborted) throw new Error("The request to the container service was cancelled.");
-        if (over.startFails) return { ok: false, error: "docker failed: no image" };
+        if (over.startFails) return { ok: false, error: typeof over.startFails === "string" ? over.startFails : "docker failed: no image" };
         if (over.startLosesAnswer) throw new Error("The container service did not answer in time.");
         // the runner writes `ready` when it starts: `readyLateMs` puts that after the answer of the start, as a real container does
         const write = (): void => {
@@ -360,7 +362,7 @@ describe("startRunContainer", () => {
     const svc = fakeService();
     const credentials = [{ id: "claude", value: "fake-credential-value-aaaa" }];
     const c = await start(runDir, svc, { credentials }).done;
-    expect(svc.requests.find((r) => r.op === "start")).toEqual({ op: "start", runId: "r1", credentials });
+    expect(svc.requests.find((r) => r.op === "start")).toEqual({ op: "start", runId: "r1", serverVersion: releaseVersion(), credentials });
     expect(JSON.stringify(c)).not.toContain("fake-credential-value-aaaa");
     expect(c.credentialRefs?.get("fake-credential-value-aaaa")).toBe("claude");
   });
@@ -370,7 +372,7 @@ describe("startRunContainer", () => {
     const svc = fakeService();
     const hosts = ["github.com", "api.anthropic.com:443"];
     const c = await start(runDir, svc, { hosts }).done;
-    expect(svc.requests.find((r) => r.op === "start")).toEqual({ op: "start", runId: "r1", hosts });
+    expect(svc.requests.find((r) => r.op === "start")).toEqual({ op: "start", runId: "r1", serverVersion: releaseVersion(), hosts });
     expect(c.proxy).toEqual({ host: "scf-egress", port: 3128 });
   });
 
@@ -378,7 +380,7 @@ describe("startRunContainer", () => {
     const { runDir } = makeRun();
     const svc = fakeService();
     await start(runDir, svc, { credentials: [] }).done;
-    expect(svc.requests.find((r) => r.op === "start")).toEqual({ op: "start", runId: "r1" });
+    expect(svc.requests.find((r) => r.op === "start")).toEqual({ op: "start", runId: "r1", serverVersion: releaseVersion() });
   });
 
   it("keeps the last 50 start times", async () => {
@@ -422,6 +424,27 @@ describe("startRunContainer", () => {
     expect(svc.calls).toEqual(["status", "start", "status", "stop"]);
     expect(svc.isPresent()).toBe(false);
     expect(existsSync(join(runDir, "container"))).toBe(false);
+  });
+
+  it("passes the refusal of a missing image or another version on as it is, without the hint to start the service", async () => {
+    for (const text of [imageMissingText("scf-run:9.8.7"), versionMismatchText("9.9.0", "9.8.7")]) {
+      const { runDir } = makeRun();
+      const svc = fakeService({ startFails: text });
+      const got = await start(runDir, svc).done.then(() => "", (e: unknown) => (e instanceof Error ? e.message : String(e)));
+      expect(got).toBe(text);
+      expect(got).not.toContain(RUN_CONTAINER_HINT);
+      expect(svc.isPresent()).toBe(false);
+      expect(existsSync(join(runDir, "container"))).toBe(false);
+    }
+  });
+
+  it("sends the version of the server with the start request", async () => {
+    const { runDir } = makeRun();
+    const svc = fakeService();
+    await start(runDir, svc).done;
+    const req = svc.requests.find((r) => r.op === "start");
+    expect(req).toMatchObject({ op: "start", serverVersion: releaseVersion() });
+    expect(releaseVersion()).toMatch(/^\d+\.\d+\.\d+/);
   });
 
   it("removes a container whose start answer was lost", async () => {

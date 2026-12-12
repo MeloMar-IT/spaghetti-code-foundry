@@ -167,6 +167,7 @@ Usage:
                                                  account, secrets, audit, admin, refine, watchers, server, autonomy.
                                                  \`scf <area>\` lists an area's commands; \`scf api routes\` lists every call
   scf containers                                 Start the container service (the only part that talks to Docker; nothing uses it yet)
+  scf images build                               Build the local run image (the published base with Claude Code at this release's version); never pushed
   scf analyst run|report|install|uninstall|status|auto on|off|reset
                                                  Every 6 hours: how each model does per step, and where another level fits;
                                                  with \`auto on\` it tries that level by itself and puts it back when worse
@@ -988,6 +989,11 @@ async function main(argv: string[]): Promise<number> {
     case "containers": {
       const { containersCommand } = await import("./containers/command.js");
       return containersCommand(positionals.slice(1), { out: (s) => void process.stdout.write(s + "\n") });
+    }
+    case "images": {
+      const { imagesCommand } = await import("./containers/images.js");
+      const out = (line: string): void => void process.stdout.write(line + "\n");
+      return imagesCommand(positionals.slice(1), { out });
     }
     case "analyst": {
       const { analystCommand } = await import("./analyst/cli.js");
