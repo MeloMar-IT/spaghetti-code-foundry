@@ -153,6 +153,42 @@ describe("rules for every run Dockerfile", () => {
   });
 });
 
+describe("licence notices", () => {
+  const notices = read("images/run/notices.sh");
+  const LABEL = 'com.spaghetti-code-foundry.licenses="/usr/share/licenses/scf"';
+
+  it("labels every image with the folder notices.sh writes to", () => {
+    expect(notices).toContain("dest=/usr/share/licenses/scf");
+    for (const n of IMAGES) expect(lastOf(n).some((l) => l.startsWith("LABEL ") && l.includes(LABEL)), n).toBe(true);
+  });
+  it("runs notices.sh with its own image name through a bind mount, before the final USER node", () => {
+    for (const n of IMAGES) {
+      const last = lastOf(n);
+      const at = last.findIndex((l) => l.startsWith("RUN --mount=type=bind,source=notices.sh,") && l.endsWith(` sh /tmp/scf-notices.sh ${n}`));
+      expect(at, n).toBeGreaterThan(-1);
+      expect(at, n).toBeLessThan(last.lastIndexOf("USER node"));
+      expect(last.slice(0, at).some((l) => l === "USER root") || n === "base" || n === "python" || n === "browser", n).toBe(true);
+    }
+  });
+  it("upgrades the Debian packages in the base", () => {
+    expect(lastOf("base").join("\n")).toContain("apt-get upgrade -y");
+  });
+  it("stops on errors, never overwrites and fails without a Debian notice", () => {
+    expect(notices).toMatch(/^set -eu$/m);
+    expect(notices).toMatch(/\[ ! -e /);
+    expect(notices).toMatch(/exit 1/);
+    expect(notices).not.toMatch(/\bcp [^\n]*(\/etc|\/usr\/bin)/);
+  });
+  it("matches every licence file of the bundled fonts", () => {
+    const patterns = [...notices.matchAll(/-iname '([^']+)'/g)].map((m) => m[1] ?? "");
+    expect(patterns.length).toBeGreaterThan(0);
+    const regexes = patterns.map((p) => new RegExp(`^${p.replace(/[.+^${}()|\\]/g, "\\$&").replace(/\*/g, ".*")}$`, "i"));
+    const fonts = readdirSync(new URL("../ui/layouts/fonts", import.meta.url)).filter((f) => !f.endsWith(".ttf"));
+    expect(fonts.sort(byText)).toEqual(["DejaVu-LICENSE.txt", "NotoSerif-OFL.txt", "OpenSans-OFL.txt"]);
+    for (const f of fonts) expect(regexes.some((r) => r.test(f)), f).toBe(true);
+  });
+});
+
 interface Step { name?: string; run?: string; env?: Record<string, string> }
 interface Workflow { jobs: Record<string, { env: Record<string, string>; steps: Step[] }> }
 

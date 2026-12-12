@@ -360,9 +360,10 @@ built and published by `.github/workflows/image.yml` on each `v*.*.*` tag.
   fetches the GitHub CLI keyring, so `curl` stays out of the final image. The final image runs as `node` (uid 1000),
   with `SCF_CONTAINER=1`, `SCF_HOME=/data` and `CODEX_HOME=/data/.codex`. `tini` is the entry point, so signals reach
   the server.
-- **What the image holds for running flows.** Git, `gh`, Claude Code and Codex, because flows run them as steps, and
-  Node.js from the base image. The CLI versions are build arguments (`CLAUDE_CODE_VERSION`, `CODEX_VERSION`, default
-  `latest`). Not included: the Docker CLI, Java, Python, Xcode and simulators. A flow that needs one of them does not
+- **What the image holds for running flows.** Git, `gh` and Codex, because flows run them as steps, and Node.js from
+  the base image. Codex's CLI version is a build argument (`CODEX_VERSION`, default `latest`). Claude Code is not in the
+  image (#1460); the local build in #1461 adds it back. The image carries the licence notices of what it holds (see
+  "Publishing the run images" below). Not included: the Docker CLI, Java, Python, Xcode and simulators. A flow that needs one of them does not
   run in this image. Steps marked **Run in Docker** need a Docker daemon the image does not reach.
 - **Base image.** The choice is provisional: `node:22-bookworm-slim` (Debian slim). Three candidates were compared on
   size and on whether the whole server, its agent steps and the tools above work:
@@ -762,6 +763,37 @@ do that), so the Foundry's behaviour is unchanged. The aim is that a run gets on
   user, cache cleanup, no Claude Code, and layers built on the base. `tests/image-budget.test.ts` checks the budget
   parsing and comparison. The forbidden list and the layer check are covered by the same test file. Nothing has been built on a Docker host yet:
   a person must run the `run images` job once, because a wrong pin makes it fail.
+
+### Publishing the run images (#1460)
+
+`.github/workflows/run-images.yml` publishes the five run images to GHCR as `ghcr.io/<owner>/spaghetti-code-foundry-run-<name>`
+(`base`, `java`, `python`, `go`, `browser`). The server image is published by `image.yml` (see "The server image").
+
+- **Tags.** The base image and each layer are built once for the same version and pushed with these tags:
+  - On a `v*.*.*` tag, `X.Y.Z` (the release version). The job builds the pinned versions of that release.
+  - On the weekly schedule (Monday 05:23 UTC) and by hand, the newest release is rebuilt with the latest base packages
+    and pushed as `X.Y.Z-YYYYMMDD` (UTC date). A weekly run never pushes `X.Y.Z`.
+  - `X.Y.Z-latest` is the moving tag. The job moves it to the tag it has just published, and it is never built on its own.
+  - An immutable tag is never replaced: the guard skips an image whose tag is already published, and the job fails when it
+    cannot tell whether the tag exists. Each run's image is pinned
+    by digest (#1462), so a moving tag does not change a run that is in progress. Installs pull the moving tag, which is
+    the only way a security rebuild reaches them.
+- **Scan.** Every image is scanned with Trivy (pinned version) for both platforms before anything is pushed. The push
+  stops when a finding is HIGH or CRITICAL and has a fix. Findings without a fix are printed in the log but do not stop
+  the push, because a rebuild cannot cure them (`scripts/image-publish.mjs scan`). A report that cannot be read fails.
+- **Contents.** Each image is checked by `scripts/image-contents.mjs` (no Claude Code, no sign-in or key file) before the push.
+- **Licence notices.** `images/run/notices.sh` copies the Debian copyright files of the installed packages and the
+  licence-like files under `/usr/local`, `/opt` and `/app` into `/usr/share/licenses/scf`, and each image has the OCI label `com.spaghetti-code-foundry.licenses` with that
+  path. The script never overwrites a file and fails when it finds no Debian notice.
+- **Push.** The images are built into a local registry, and what is pushed is copied by digest (`skopeo copy --all
+  --preserve-digests`), so the published image is the one that was scanned. Each run's tags are pushed before the moving
+  tag moves, and a rerun finishes an interrupted move.
+- **Packages.** A package first pushed by the workflow is private until its owner makes it public in the package settings.
+  Installs pull without a sign-in, so the owner makes each run image package public after its first push.
+- **Secrets.** The registry token is used only by `docker login`. No image holds a sign-in, token or key.
+- **Tests.** `tests/image-publish.test.ts` covers the tag rules and the scan decision; `tests/run-images.test.ts` and
+  `tests/docker-image.test.ts` read the workflows as text (the scan step, the guard, the weekly schedule, the Claude Code
+  check). Nothing has been built or pushed on GitHub Actions yet.
 
 ### The skill path
 

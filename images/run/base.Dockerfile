@@ -14,13 +14,15 @@ ARG GIT_VERSION
 ARG GH_VERSION
 ARG CODEX_VERSION
 LABEL org.opencontainers.image.source="https://github.com/MeloMar-IT/spaghetti-code-foundry"
+LABEL com.spaghetti-code-foundry.licenses="/usr/share/licenses/scf"
 COPY --from=gh-key /githubcli.gpg /etc/apt/keyrings/githubcli-archive-keyring.gpg
 RUN test -n "$GIT_VERSION" && test -n "$GH_VERSION" && test -n "$CODEX_VERSION" \
-    && apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends ca-certificates \
     && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" > /etc/apt/sources.list.d/github-cli.list \
     && apt-get update && apt-get install -y --no-install-recommends "git=1:${GIT_VERSION}-*" "gh=${GH_VERSION}" \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb \
     && npm install -g "@openai/codex@${CODEX_VERSION}" \
     && npm cache clean --force \
     && rm -rf /tmp/* /root/.npm
+RUN --mount=type=bind,source=notices.sh,target=/tmp/scf-notices.sh sh /tmp/scf-notices.sh base
 USER node
