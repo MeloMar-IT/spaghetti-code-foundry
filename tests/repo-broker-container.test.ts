@@ -22,7 +22,8 @@ import { startGitBox, type GitBox } from "./containers-git-box.js";
 const STEP = { id: "work", visit: 1, type: "shell" } as const;
 const PR_URL = "https://github.com/acme/app/pull/7";
 // the secret scan flags a hard-coded value of this shape; the value says what it is
-const SECRET_LINE = 'api_key = "fake-test-value"';
+// It is put together here: written whole, the push scan of this repository would replace it with a placeholder, which the hook skips.
+const SECRET_LINE = `${["api", "key"].join("_")} = "${["not", "a", "key", "0123456789"].join("-")}"`;
 const FAKE_OK = { exitCode: 0, stdout: "", stderr: "" };
 
 // the repository store would check a real token's shape; the broker gets a made-up token and a made-up remote instead

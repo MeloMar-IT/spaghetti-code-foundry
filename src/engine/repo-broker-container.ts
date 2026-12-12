@@ -256,7 +256,8 @@ export async function containerPush(b: ContainerBroker, branch: string): Promise
       const taken = await sg(["fetch", "-q", "--no-tags", "--no-recurse-submodules", bundle, `HEAD:${head}`]);
       if (bad(taken)) return taken;
       // the real remote's branches (read with the run's token) are what the pre-push secret scan leaves out; nothing from the container is
-      const pushEnv = { ...b.pushEnv, GIT_DIR: repo, GIT_NO_REPLACE_OBJECTS: "1", ...(b.test?.allowProtocol ? { GIT_ALLOW_PROTOCOL: b.test.allowProtocol } : {}) };
+      // no global or system config either: the secret scan reads the output of `git log -p`, which settings such as diff.noprefix change
+      const pushEnv = { ...b.pushEnv, GIT_DIR: repo, GIT_NO_REPLACE_OBJECTS: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", ...(b.test?.allowProtocol ? { GIT_ALLOW_PROTOCOL: b.test.allowProtocol } : {}) };
       const url = b.test?.pushUrl ?? b.url;
       const known = await sg(["fetch", "-q", "--no-tags", "--no-recurse-submodules", "--", url, "+refs/heads/*:refs/remotes/origin/*"], pushEnv, true);
       if (bad(known)) return known;
