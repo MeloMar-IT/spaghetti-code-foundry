@@ -432,6 +432,38 @@ describe("files", () => {
       expect(f[0]!.evidence.counts).toEqual({ visits: 5, slow_visits: 5, p95_minutes: 120, slowest_minutes: 120 });
     });
 
+    it("measures a batched test_develop visit per full test run (#1475)", async () => {
+      const build = async (extra: object, durationMs = 120 * MIN) => {
+        const history = [1, 2, 3, 4, 5].map((n) => rec({ id: "test_develop", visit: n, startedAt: iso(at(150 * MIN)), durationMs, ...extra }));
+        const r = makeRun({ history: history as never }, []);
+        return (await new SloInputCache().build([r], stamps([r]), NOW, config)).measures;
+      };
+      expect(find("step-latency-p95", { measures: await build({ testRuns: { full: 3 } }) })).toEqual([]);
+      const f = find("step-latency-p95", { measures: await build({}) });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence.counts).toEqual({ visits: 5, slow_visits: 5, p95_minutes: 120, slowest_minutes: 120 });
+      expect(find("step-latency-p95", { measures: await build({ testRunsMissing: true }) })).toEqual([]);
+      const slow = find("step-latency-p95", { measures: await build({ testRuns: { full: 2 } }, 150 * MIN) });
+      expect(slow[0]!.evidence.counts).toMatchObject({ slowest_minutes: 75 });
+    });
+
+    it("takes the slot wait out before dividing by the runs (#1475)", async () => {
+      const v = await measure({ startedAt: iso(at(130 * MIN)), durationMs: 120 * MIN, slotWaitMs: 50 * MIN, testRuns: { full: 2 } });
+      expect(v.durationMs).toBe(35 * MIN);
+      expect(v.at).toBe(at(10 * MIN));
+    });
+
+    it("keeps the whole time when the run count is 1, absent, unusable or missing (#1475)", async () => {
+      for (const extra of [{ testRuns: { full: 1 } }, { testRuns: {} }, { testRuns: { full: "x" } }, { testRuns: { full: 2.5 } }]) {
+        expect((await measure({ durationMs: 120 * MIN, ...extra })).durationMs).toBe(120 * MIN);
+      }
+      // an unknown run count: no time sample, but the visit itself is kept
+      const missing = await measure({ durationMs: 120 * MIN, testRuns: { full: 4 }, testRunsMissing: true });
+      expect(missing.durationMs).toBeUndefined();
+      expect(missing.step).toBe("build");
+      expect((await measure({ durationMs: 0, testRuns: { full: 3 } })).durationMs).toBe(0);
+    });
+
     it("takes only a failed run with a reason that starts with the word as interrupted", () => {
       expect(interruptedBeforeEnd({ status: "failed", reason: 123 as never })).toBe(false);
       expect(interruptedBeforeEnd({ status: "failed", reason: "interruptedX" })).toBe(false);

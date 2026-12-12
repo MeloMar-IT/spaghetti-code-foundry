@@ -247,9 +247,9 @@ const TEMPLATES: Record<string, Template> = {
   },
   "step-latency-p95": {
     title: "A step's working-time p95 is above the monitor's limit",
-    happened: "The slowest usual visits of a step took longer than the monitor's limit (p95 of working time, not counting waits for a test slot or overload pauses).",
+    happened: "The slowest usual visits of a step took longer than the monitor's limit (p95 of working time per full test run, not counting waits for a test slot or overload pauses).",
     effect: "Stories that pass this step take longer, and the step may reach its own time limit.",
-    expected: "The p95 of the step's working time stays below the monitor's limit.",
+    expected: "The p95 of the step's working time per full test run stays below the monitor's limit.",
     reproduce: [
       "Open the Problems page and read the step, the flow and the p95.",
       "Open the newest runs of that flow and read the log of the step for its own time and its waits.",

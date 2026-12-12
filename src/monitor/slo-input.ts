@@ -6,7 +6,7 @@ import type { RunSummary, StepRecord } from "../engine/state.js";
 import { parseEvidenceEventLine } from "../evidence/parse.js";
 import { TERMINAL_RUN_STATUSES, type EvidenceEvent } from "../evidence/schema.js";
 import { EVIDENCE_EVENTS_FILE, EVIDENCE_INCOMPLETE_FILE, EVIDENCE_MANIFEST_FILE } from "../evidence/version.js";
-import { workMs } from "../estimate.js";
+import { perRunWorkMs } from "../estimate.js";
 import { deliberateRefusal } from "../agents/command-allow.js";
 import { ownerRepo } from "./detectors.js";
 
@@ -25,7 +25,7 @@ const MAX_CACHE = 1000;
 const HOUR = 3_600_000;
 
 /** One finished visit of a step. `at` is when it ended (ms). */
-/** `durationMs` is the working time of the visit (`workMs`: without the wait for a test slot and overload pauses); `at` is the real end. */
+/** `durationMs` is the working time of the visit per full test run (`perRunWorkMs`: without the wait for a test slot and overload pauses); `at` is the real end. */
 export interface StepVisit { flow: string; step: string; type: StepRecord["type"]; repo?: string; at: number; durationMs?: number; tokensOut?: number }
 /** The refusals of one tool in one visit of a step (the larger of the run record and the evidence, never their sum). */
 export interface ToolDenial {
@@ -197,7 +197,8 @@ function measure(run: RunSummary, facts: EventFacts | undefined): MeasuredRun {
     if (typeof rec.id !== "string") continue;
     const visit = typeof rec.visit === "number" && rec.visit >= 1 ? Math.round(rec.visit) : 1;
     const dur = typeof rec.durationMs === "number" && Number.isFinite(rec.durationMs) && rec.durationMs >= 0 ? Math.round(rec.durationMs) : undefined;
-    const work = dur !== undefined ? Math.round(workMs({ durationMs: dur, slotWaitMs: rec.slotWaitMs, pausedMs: rec.pausedMs })) : undefined;
+    // A visit whose test runs were not recorded has an unknown divisor: it is left out of the time samples (like `slow-step`).
+    const work = dur !== undefined && rec.testRunsMissing !== true ? Math.round(perRunWorkMs({ durationMs: dur, slotWaitMs: rec.slotWaitMs, pausedMs: rec.pausedMs, testRuns: rec.testRuns })) : undefined;
     const started = stamp(rec.startedAt);
     const end = Number.isFinite(started) ? started + (dur ?? 0) : Number.NaN;
     const tokensOut = typeof rec.tokens?.output === "number" && Number.isFinite(rec.tokens.output) && rec.tokens.output >= 0 ? Math.round(rec.tokens.output) : undefined;
