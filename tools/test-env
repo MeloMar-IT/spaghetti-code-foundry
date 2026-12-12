@@ -22,7 +22,6 @@ import { execFile } from "node:child_process";
 import { closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { basename, join, relative } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { socketOfHost, waitForEngine } from "./containers/engine-wait.mjs";
 
 const USAGE = "usage: test-env docker <run-dir> <test-cmd> | check <marker> <run-dir> [no-hung|<log-name>] | silence <command> [args…]";
 const INFO_LIMIT_MS = 20_000;
@@ -230,6 +229,8 @@ const SWITCH_HINT = "an administrator can allow it on the repository page (Docke
 
 /** Waits for the run's own Docker on its socket, up to FACTORY_DOCKER_WAIT_SEC (default 180). The wait is in tools/containers/engine-wait.mjs. */
 async function ownEngine(runDir) {
+  // loaded only here: the self-update copies this tool alone, and every other path must run without the sibling file
+  const { socketOfHost, waitForEngine } = await import("./containers/engine-wait.mjs");
   const waitMs = num(process.env.FACTORY_DOCKER_WAIT_SEC, 180) * 1000;
   const pollMs = num(process.env.FACTORY_DOCKER_POLL_MS, 1000) || 1000;
   const socket = socketOfHost(process.env.DOCKER_HOST);
