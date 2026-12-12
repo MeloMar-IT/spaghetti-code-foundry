@@ -74,7 +74,7 @@ const VAR_INFO = {
   develop_branch: { label: "Develop branch", help: "The branch that feature branches are merged into.", kind: "text" },
   main_branch: { label: "Main branch", help: "The branch that releases go to.", kind: "text" },
   feature_prefix: { label: "Feature branch prefix", help: "Feature branches start with this text, followed by the issue.", kind: "text" },
-  sonar_fix: { label: "Fix SonarQube findings", help: "The daily release fixes findings of its SonarQube scan on a local fix branch: Claude fixes a batch; a guard, tests, a new scan and a Codex review decide if it is kept. A Medium finding stays only if both agree SonarQube is wrong. At most 3 rounds. Nothing is pushed. yes or no (default).", kind: "yes_no" },
+  sonar_fix: { label: "Fix SonarQube findings", help: "The daily release fixes SonarQube findings on a local branch: Claude fixes a batch; a guard, tests, a new scan and a Codex review decide if it is kept (3 rounds at most). Kept fixes go into develop like a story's change; if that fails, develop stays as it was. yes (default) or no.", kind: "yes_no" },
   sonar_fix_size: { label: "Findings per fix batch", help: "How many SonarQube findings the fix step gets at once, highest severity first. 1 to 50.", kind: "number", min: 1, max: 50 },
   release_pr_waits: { label: "Release pull request retry waits (seconds)", help: "When GitHub fails for a moment while the release pull request is made, the step waits this long, then tries again; one wait per extra try, separated by spaces. Default: 120 180.", kind: "text" },
   hotfix_prefix: { label: "Hotfix branch prefix", help: "Hotfix branches start with this text, followed by the issue.", kind: "text" },
@@ -1025,6 +1025,10 @@ write("issue-plan", {
     },
   ],
 });
+
+// The steps of a story that put a change into develop, for the delivery of the SonarQube fixes of release-daily (#1406).
+// Filled inside the block below; release-daily takes copies and changes only their wiring and one message.
+const STORY_DEVELOP = {};
 
 {
   const ADD_NEW = 'git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers';
@@ -3364,6 +3368,7 @@ write("issue-plan", {
     // Only a develop that moved meanwhile means "merge again"; any other push error stops the run.
     routes: [{ if: "^MOVED\\s*$", goto: "wait_quiet_develop" }, { if: "^LOCAL_BUSY\\s*$", goto: "wait_local_tree" }, { if: "^BATCH_CHANGED\\s*$", goto: "merge_develop" }],
   };
+  Object.assign(STORY_DEVELOP, { testDevelop, pushDevelop, RISKY_GATE, UNTESTED });
   // develop keeps moving: count each tested commit that could not be pushed (develop-moves, kept by a resume). After the
   // 3rd move, give up develop, wait for a quiet moment and try once more; a further move stops the run. That stop stays
   // "pending" until the engine has recorded it (it writes develop-stop-recorded), so an interruption cannot skip it.
@@ -3826,6 +3831,8 @@ const SONAR_FIX_STEPS = [
     on_failure: "sonar_fix_end",
     run: [
       'case "$FACTORY_VAR_SONAR_FIX" in yes) ;; *) echo "SONAR FIX: skip — sonar_fix is no"; exit 0 ;; esac',
+      // The checks run again after a delivery (sonar_deliver_end → verify); the loop does not start again.
+      '[ ! -f "{{run.dir}}/sonar-delivered" ] || { echo "SONAR FIX: skip — the fixes of this run are delivered"; exit 0; }',
       `${SONAR_FIX_TOOL} start "{{run.dir}}"`,
     ].join("\n"),
   },
@@ -3983,10 +3990,103 @@ const SONAR_FIX_STEPS = [
     type: "shell",
     jump_only: true,
     description: "Back to the tested develop; write sonar-fix.json",
-    on_success: "contracts",
+    // A kept fix is delivered to develop (#1406); otherwise the loop is over.
+    routes: [{ if: "^SONAR FIX: nothing to deliver", goto: "sonar_deliver_end" }],
+    on_success: "sonar_deliver_merge",
     run: `${SONAR_FIX_TOOL} end "{{run.dir}}"`,
   },
 ];
+
+// ── The delivery of the kept fixes to develop, the way a story's change is delivered (#1406) ──
+// merge turn → merge into the newest develop → risky gate → the story's tests → the story's push. The test and push steps are copies
+// of test_develop and push_develop of issue-gitflow (only wiring and one message change). Any failure leaves develop as it was and
+// goes to sonar_deliver_end, which says why in sonar.md and always goes on to contracts. Nothing is repaired here.
+const DELIVER_END = "sonar_deliver_end";
+const DELIVER_NOT = "The SonarQube fixes are not delivered: develop stays as it was, and the release goes on.";
+const SONAR_DELIVER_STEPS = (() => {
+  const { testDevelop, pushDevelop, RISKY_GATE, UNTESTED } = STORY_DEVELOP;
+  const tests = structuredClone(testDevelop);
+  const push = structuredClone(pushDevelop);
+  Object.assign(tests, {
+    id: "sonar_deliver_tests",
+    jump_only: true,
+    max_visits: 3,
+    description: "The merge of the SonarQube fixes with the newest develop must pass the story's tests before it is pushed",
+    run: swap(tests.run, UNTESTED, DELIVER_NOT),
+    routes: [{ if: "^NOT_ON_DEVELOP\\s*$", goto: DELIVER_END }],
+    on_success: "sonar_deliver_push",
+    on_failure: DELIVER_END,
+  });
+  Object.assign(push, {
+    id: "sonar_deliver_push",
+    jump_only: true,
+    max_visits: 3,
+    description: "Push the tested merge of the SonarQube fixes to develop (the story's push, with its rules)",
+    // The fix branch is local: there is no remote branch to delete.
+    run: "FACTORY_VAR_DELETE_MERGED_BRANCHES=no\n" + swap(push.run, UNTESTED, DELIVER_NOT),
+    routes: [{ if: "^MOVED\\s*$", goto: "sonar_deliver_merge" }, { if: "^LOCAL_BUSY\\s*$", goto: DELIVER_END }, { if: "^BATCH_CHANGED\\s*$", goto: DELIVER_END }],
+    on_success: DELIVER_END,
+    on_failure: DELIVER_END,
+  });
+  return [
+    {
+      id: "sonar_deliver_merge",
+      type: "shell",
+      repo_access: true,
+      jump_only: true,
+      max_visits: 4,
+      timeout_sec: 4000,
+      description: "Take the merge turn of develop and merge the kept SonarQube fixes into the newest develop",
+      run: [
+        'dev="$FACTORY_VAR_DEVELOP_BRANCH"; d="{{run.dir}}/sonar-deliver"',
+        'no() { echo "SONAR DELIVER: not delivered — $1"; exit 0; }',
+        'mkdir -p "$d" || exit 1',
+        'n=$(($(cat "$d/merges" 2>/dev/null || echo 0) + 1)); echo "$n" > "$d/merges" || exit 1; [ "$n" -le 3 ] || no moved',
+        `kept=$(${SONAR_FIX_TOOL} kept "{{run.dir}}") || exit 1; set -- $kept; f="$1"; good="$2"`,
+        '[ -n "$f" ] && [ -n "$good" ] || no checkout',
+        '# A new merge is never pushed on the strength of an earlier test.',
+        'rm -f "{{run.dir}}/develop-tested" "{{run.dir}}/merge-conflicts" "{{run.dir}}/batch.json" "{{run.dir}}/batch-landed"',
+        'echo "$f" > "{{run.dir}}/feature-branch" || exit 1',
+        '"$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 3600 >/dev/null || no locked',
+        'git merge --abort >/dev/null 2>&1 || true; { git reset -q --hard && git clean -qfd; } || no checkout',
+        'git fetch -q origin "$dev" || no fetch',
+        'git checkout -q -B "$dev" "origin/$dev" || no checkout',
+        'if git merge --no-ff --no-edit -m "Merge SonarQube fixes ($f)" "$f" >/dev/null 2>&1; then echo "MERGED: $f into $dev"; exit 0; fi',
+        'git merge --abort >/dev/null 2>&1 || true; no conflicts',
+      ].join("\n"),
+      routes: [{ if: "^SONAR DELIVER: not delivered", goto: DELIVER_END }],
+      on_success: "sonar_deliver_risky",
+      on_failure: DELIVER_END,
+    },
+    {
+      id: "sonar_deliver_risky",
+      type: "shell",
+      jump_only: true,
+      max_visits: 3,
+      description: "A fix that touches a risky area is not pushed: it needs a reliability approval a release cannot give",
+      run: RISKY_GATE("sonar_deliver_push", "events").join("\n"),
+      routes: [{ if: "^RISKY_RECHECK:", goto: DELIVER_END }],
+      on_success: "sonar_deliver_tests",
+      on_failure: DELIVER_END,
+    },
+    tests,
+    push,
+    {
+      // No on_failure: an unknown checkout must not be released.
+      id: DELIVER_END,
+      type: "shell",
+      // The remote is asked when a push ended without an answer (a lost acknowledgement): the verdict never rests on the step output alone.
+      repo_access: true,
+      timeout_sec: 600,
+      jump_only: true,
+      description: "Give up the merge turn; put the checkout and develop where they belong; write the fix part of sonar.md; after a delivery run the release checks again",
+      run: '"$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" @develop >/dev/null 2>&1 || true\n' + `${SONAR_FIX_TOOL} deliver-end "{{run.dir}}"`,
+      // Develop changed: the release checks (tests, build, slow tests, update rehearsal) run against the delivered commit. The fix loop does not start again.
+      routes: [{ if: "^SONAR DELIVER: delivered", goto: "verify" }],
+      on_success: "contracts",
+    },
+  ];
+})();
 
 // ── release-daily: develop → main once a day (gitflow) ──
 write("release-daily", {
@@ -4004,6 +4104,7 @@ write("release-daily", {
     "                                   → update rehearsal (rehearsal_cmd) when set and the checks passed; a failure stops the release (no pull request; an open one becomes a draft)",
     "                                   → SonarQube scan of develop (when on; never holds the release; the PR says when it was not scanned)",
     "                                   → sonar_fix yes: at most 3 rounds of fix (Claude; a Medium finding may stay when Codex agrees that SonarQube is wrong) → guard → tests → new scan → review (Codex) on a local fix branch",
+    "                                   → a kept fix is delivered to develop like a story's change: merge turn, merge, risky gate, tests, push; on any failure develop stays as it was and the PR says why",
     "                                   → contract check against the real tools (repositories with release tools; never holds the release)",
     "                                   → open / update the PR develop → main",
     "                                   (lists and closes the merged issues; draft while red or not finished in time) → comment the checks",
@@ -4016,7 +4117,7 @@ write("release-daily", {
   description: "Once a day: full tests and build on develop, then one pull request develop → main that closes the merged issues",
   workspace: "empty",
   defaults: { timeout_sec: 3600 },
-  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", rehearsal_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2", trigger_label: "", release_pr_waits: "120 180", sonar_fix: "no", sonar_fix_size: "10" },
+  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", rehearsal_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2", trigger_label: "", release_pr_waits: "120 180", sonar_fix: "yes", sonar_fix_size: "10" },
   steps: [
     clone,
     {
@@ -4207,11 +4308,14 @@ write("release-daily", {
       timeout_sec: 3600,
       on_failure: "contracts",
       run: [
+        // After a delivery the checks run again; the report (with its fix part) stays, and develop is scanned again by the next daily run.
+        '[ ! -f "{{run.dir}}/sonar-delivered" ] || { echo "SonarQube: develop is not scanned again after the delivery of the fixes; the report is of develop before them"; exit 0; }',
         'case "$FOUNDRY_SONAR" in on|fail) : > "{{run.dir}}/sonar.on"; rm -f "{{run.dir}}/sonar.md" ;; *) rm -f "{{run.dir}}/sonar.on" "{{run.dir}}/sonar.md" ;; esac',
         'node "$FACTORY_TOOLS/sonar-scan" "{{run.dir}}"',
       ].join("\n"),
     },
     ...SONAR_FIX_STEPS,
+    ...SONAR_DELIVER_STEPS,
     {
       // The contract check of the release (#1065). It never holds the release: the tool ends green, and a step that is cut
       // off goes on to release_pr. The suites run repository code, so only the second step may reach the repository.

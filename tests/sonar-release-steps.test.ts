@@ -468,6 +468,16 @@ describe("release_pr with the SonarQube section", () => {
     expect(r.gh.lastIndexOf("\nchecks\n")).toBeLessThan(r.gh.lastIndexOf("### SonarQube on"));
   });
 
+  it("puts the fix part of sonar.md above the issues, and in the comment", async () => {
+    writeFileSync(join(runDir, "sonar.on"), "");
+    writeFileSync(join(runDir, "sonar.md"), "### SonarQube on `develop`\n\n**1** open finding\n\n<!-- sonar-fix -->\n\n**SonarQube fixes** — not delivered: the fixes conflict with the newest develop.\n");
+    const r = await release();
+    expect(r.status).toBe(0);
+    expect(r.pr.indexOf("**SonarQube fixes** — not delivered: the fixes conflict with the newest develop")).toBeGreaterThan(-1);
+    expect(r.pr.indexOf("**SonarQube fixes**")).toBeLessThan(r.pr.indexOf("### Issues"));
+    expect(r.gh).toContain("**SonarQube fixes** — not delivered");
+  });
+
   it("says not scanned when the scan was on and left no report", async () => {
     writeFileSync(join(runDir, "sonar.on"), "");
     const r = await release();

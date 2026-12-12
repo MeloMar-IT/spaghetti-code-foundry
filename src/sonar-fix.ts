@@ -74,7 +74,7 @@ function parseJson(text: string): unknown {
   }
 }
 
-function finding(v: unknown): SonarListedFinding | undefined {
+export function parseFinding(v: unknown): SonarListedFinding | undefined {
   if (!isSonarObject(v)) return undefined;
   const { key, severity, rule, path, line, message } = v;
   if (typeof key !== "string" || key === "" || !isSeverity(severity)) return undefined;
@@ -89,7 +89,7 @@ export function parseFindingsFile(text: string): SonarListedFinding[] | undefine
   if (!isSonarObject(doc) || doc.version !== 1 || !Array.isArray(doc.findings)) return undefined;
   const out: SonarListedFinding[] = [];
   for (const raw of doc.findings as unknown[]) {
-    const f = finding(raw);
+    const f = parseFinding(raw);
     if (!f) return undefined;
     out.push(f);
   }
@@ -97,7 +97,7 @@ export function parseFindingsFile(text: string): SonarListedFinding[] | undefine
 }
 
 function item(v: unknown): FixItem | undefined {
-  const f = finding(v);
+  const f = parseFinding(v);
   if (!f || !isSonarObject(v)) return undefined;
   const { state, tried, why, noClaim, claude, codex } = v;
   if ((state !== "open" && state !== "fixed" && state !== "dropped" && state !== "excepted") || typeof tried !== "boolean" || typeof why !== "string") return undefined;
