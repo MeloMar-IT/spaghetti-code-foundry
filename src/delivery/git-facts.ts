@@ -72,8 +72,9 @@ export function readCommitFacts(workdir: string, o: CommitFactsOptions = {}): Co
       });
     } catch (e) {
       const err = e as NodeJS.ErrnoException & { signal?: string };
-      if (err.code === "ETIMEDOUT" || err.signal === "SIGKILL") throw new CommitFactsError("timeout");
+      // Node kills the child with killSignal on a maxBuffer overflow, so the signal alone does not mean a timeout.
       if (err.code === "ENOBUFS") throw new CommitFactsError("tooLarge");
+      if (err.code === "ETIMEDOUT" || err.signal === "SIGKILL") throw new CommitFactsError("timeout");
       throw new CommitFactsError(failure);
     }
   };
