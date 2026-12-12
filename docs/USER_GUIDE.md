@@ -570,7 +570,7 @@ The tool `tools/repo-mirror` updates it with one fetch, under a lock. A run that
 mirror fetched since it started does not fetch again, so runs that start together fetch once. The clone then points
 `origin` at the real GitHub address, so pushes still go to GitHub. When a run is killed during a fetch, the next run
 ends the git it left behind before it uses the mirror. A lock is never taken from a run that is still alive.
-A clone that was cut off (the run stopped before `origin` was set) is emptied before the next run uses its folder.
+A clone that was cut off (the run stopped before `origin` was set) is emptied before the next run uses its folder, also when the run has no record of it. A checkout with uncommitted changes or commits that GitHub does not have is left as it is, and the step stops with a message.
 
 - **Who reads it.** Only runs whose owner and stored credential (token, GitHub App or deploy key) made the mirror
   read it. The id is a hash of them, never the token, and a step can read and write only its own mirror folder.

@@ -1862,7 +1862,11 @@ means no fetch of the step's own; a 10 also skips the develop sync and the devel
 Crash and stall handling (#1341): before a clone the tool writes `clone-<SHA-256 of the destination>` in the mirror
 folder (the mirror path and the address); it is removed once `origin` is set. `repo-mirror recover <dest>` (run first by
 `issue-plan`, under the lock) empties a destination only when its record exists and `origin` is not the address the
-clone was made for. The default branch of the mirror is kept in `head-pending` during a fetch and HEAD moves only after
+clone was made for. Without a record (#1394) it also empties a checkout whose `origin` is a mirror folder of this
+repository (`mirrorCheckout()`), unless the checkout holds local work (`hasLocalWork()`: changes, ignored files, or a
+commit no origin ref has; then it exits 1). The cleanup writes `.git/scf-cut-off` first and removes `.git` last, so an
+interrupted cleanup is finished by the next try. `feature_branch` calls `recover .` before its own checkout also when
+no mirror id is set. The default branch of the mirror is kept in `head-pending` during a fetch and HEAD moves only after
 the fetch worked; the next run repairs HEAD from that file. A fetch or `ls-remote` ended by the tool's deadline is
 treated as "GitHub cannot be reached" (exit 10 when the mirror is filled). Names, folders and records live in
 `tools/repo-mirror-names.mjs`.
