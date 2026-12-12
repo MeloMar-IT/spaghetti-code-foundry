@@ -1,23 +1,27 @@
 #!/usr/bin/env node
-// The step runner and the relay of a run container (#1451). Plain JavaScript, Node built-ins only: the runner starts inside the
+// The step runner and the relay of a run container (#1451, #1466). Plain JavaScript, Node built-ins only: the runner starts inside the
 // container from the read-only tools mount, the relay runs on the server.
 //
-//   step-runner.mjs serve <seconds> [requestsDir resultsDir [secretsDir]]   the runner (in the container)
+//   step-runner.mjs serve <seconds> [requestsDir resultsDir]   writes `ready` and the heartbeat (in the container; it runs no step)
+//   step-runner.mjs step <id> [requestsDir resultsDir [secretsDir]]   runs one step and exits with its code (in the container, by `docker exec`)
+//   step-runner.mjs cancel <id> [resultsDir]                   stops the step's process group (in the container, by `docker exec`)
 //   step-runner.mjs credentials [dir]                          writes the run's credentials, read from stdin (in the container)
 //   step-runner.mjs relay <requestsDir> <resultsDir> <id>      the relay (on the server; one per step)
 //
 // The server writes a request file `<id>.json` (and, to cancel, `<id>.cancel`) into the request folder, which the container can
-// only read. The runner writes `ready`, `heartbeat` and, for each step, `<id>/started`, `<id>/stdout`, `<id>/stderr` and
-// `<id>/exit.json` into the result folder. The relay copies the output to its own stdout and stderr and exits with the step's
-// exit code. Everything the container wrote is untrusted: the relay reads plain files only, and any doubt fails the step (125).
+// only read. The container service starts `step <id>` with `docker exec`; Docker's exit code of that process is the step's exit
+// code, and only the server reads it from the service. The step writes `<id>/started`, `<id>/stdout`, `<id>/stderr` and
+// `<id>/exit.json` into the result folder. The relay copies the output to its own stdout and stderr; it ends when the server writes
+// `<id>.end` (the step is over) and it never decides the exit code: it returns 0, or 125 when the copy is not complete and safe.
+// Everything the container wrote is untrusted: the relay reads plain files only, and any doubt fails the step (125).
 import { spawn } from "node:child_process";
-import { closeSync, constants, createWriteStream, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, createWriteStream, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { constants as osConstants } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { startRunDocker } from "./run-docker.mjs";
 
-export const PROTOCOL = 2;
+export const PROTOCOL = 3;
 /** The run's credentials (#1452): `credentials` mode writes them here from stdin; a step names them by id. */
 export const SECRETS_DIR = "/scf/secrets";
 export const CREDENTIALS_FILE = "credentials.json";
@@ -31,9 +35,17 @@ export const RELAY_FAILED = 125;
 const ID_RE = /^[0-9a-f]{32}$/;
 const MAX_REQUEST_BYTES = 16 * 1024 * 1024;
 const MAX_EXIT_BYTES = 4096;
+const MAX_END_BYTES = 256;
 const MAX_ARGS = 20_000;
 const CHUNK = 64 * 1024;
 const NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+/** What the server may say with `<id>.end` (#1466): a fixed table, so the container's output never decides a text. */
+const END_REASONS = Object.freeze({
+  oom: { text: "the run container ran out of memory", fails: false },
+  gone: { text: "the run container stopped", fails: true },
+  lost: { text: "the run container service did not answer", fails: true },
+  refused: { text: "the run container service did not take the step; restart `scf containers` after an upgrade", fails: true },
+});
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -174,20 +186,11 @@ const endStream = (s) =>
   });
 
 /**
- * The runner: polls the request folder, runs each valid request as a process group of its own and writes its result.
- * `hostPath` maps a path of a request to a path on this machine (identity in a container; tests map /work to a folder);
- * `hostEnv` may change the environment of a step (tests only: the program of a test must find `node`).
- * Returns `stop()`, which kills the steps that still run.
+ * The runner of a container: writes `ready` and a heartbeat into the result folder, so the server knows the container is up and
+ * that it is not frozen. It runs no step (`runStep` does, one process for each step). Returns `stop()`.
  */
 export function startStepRunner(o) {
-  const { requestsDir, resultsDir } = o;
-  const pollMs = o.pollMs ?? 100;
-  const graceMs = o.killGraceMs ?? 5000;
-  const hostPath = o.hostPath ?? ((p) => p);
-  const secretsDir = o.secretsDir ?? SECRETS_DIR;
-  const seen = new Set();
-  const running = new Map();
-  let stopped = false;
+  const { resultsDir } = o;
   writeAtomic(join(resultsDir, "ready"), JSON.stringify({ protocol: PROTOCOL }));
   let beat = 0;
   const heartbeat = () => {
@@ -199,207 +202,226 @@ export function startStepRunner(o) {
   };
   heartbeat();
   const beater = setInterval(heartbeat, o.heartbeatMs ?? 1000);
-
-  const writeResult = (id, body) => writeAtomic(join(resultsDir, id, "exit.json"), JSON.stringify({ v: PROTOCOL, ...body }));
-
-  function execute(id, req) {
-    const dir = join(resultsDir, id);
-    try {
-      mkdirSync(dir, { mode: 0o700 });
-    } catch {
-      return; // a folder of this id exists: it is not ours to trust or to write
-    }
-    const fail = (error) => {
-      try {
-        writeResult(id, { code: null, signal: null, stdoutBytes: 0, stderrBytes: 0, error });
-      } catch {
-        // nothing more can be done: the relay fails the step when no result comes
-      }
-    };
-    if (existsSync(join(requestsDir, `${id}.cancel`))) return fail("cancelled before it started");
-    // the run's credentials: a step names them by id; its environment gets the values here, and they are hidden in its output
-    const all = secretsDir ? readCredentials(secretsDir) : {};
-    const wanted = Object.entries(req.credentials ?? {});
-    let stepEnv = req.env;
-    if (wanted.length > 0) {
-      if (!all || wanted.some(([, credentialId]) => !Object.hasOwn(all, credentialId))) return fail("the run container has no credential this step needs");
-      stepEnv = { ...req.env };
-      for (const [varName, credentialId] of wanted) stepEnv[varName] = all[credentialId];
-    }
-    const hidden = Object.values(all ?? {});
-    const outMask = makeMasker(hidden);
-    const errMask = makeMasker(hidden);
-    // `openOutput` is for tests: a stand-in for a disk that is full
-    const open = o.openOutput ?? ((file) => createWriteStream(file, { flags: "wx", mode: 0o600 }));
-    const out = open(join(dir, "stdout"));
-    const err = open(join(dir, "stderr"));
-    const bytes = { stdout: 0, stderr: 0 };
-    let outputError = false;
-    let flushOutput = () => {};
-    let child;
-    let ended = false;
-    let killTimer;
-    const signalGroup = (sig) => {
-      if (!child?.pid) return;
-      try {
-        process.kill(-child.pid, sig);
-      } catch {
-        // already gone
-      }
-    };
-    const outputFailed = () => {
-      if (outputError) return;
-      outputError = true;
-      signalGroup("SIGKILL");
-      child?.stdout?.resume();
-      child?.stderr?.resume();
-    };
-    out.on("error", outputFailed);
-    err.on("error", outputFailed);
-    const entry = {
-      cancel() {
-        if (ended || killTimer) return;
-        signalGroup("SIGTERM");
-        killTimer = setTimeout(() => signalGroup("SIGKILL"), graceMs);
-      },
-      kill() {
-        signalGroup("SIGKILL");
-      },
-      done: Promise.resolve(),
-    };
-    running.set(id, entry);
-    entry.done = new Promise((resolve) => {
-      const conclude = async (code, signal, error) => {
-        ended = true;
-        clearTimeout(killTimer);
-        signalGroup("SIGKILL"); // what the step left running does not outlive it
-        flushOutput(); // the characters kept back for the masker
-        await endStream(out);
-        await endStream(err);
-        try {
-          writeResult(id, { code, signal, stdoutBytes: bytes.stdout, stderrBytes: bytes.stderr, ...(outputError ? { error: "output write failed" } : error ? { error } : {}) });
-        } catch {
-          // no result: the relay fails the step
-        }
-        running.delete(id);
-        resolve();
-      };
-      let exited;
-      try {
-        child = spawn(hostPath(req.cmd), req.args, { cwd: hostPath(req.cwd), env: o.hostEnv ? o.hostEnv(stepEnv) : stepEnv, detached: true, stdio: ["pipe", "pipe", "pipe"] });
-      } catch (e) {
-        void conclude(null, null, `failed to start: ${e?.code ?? "error"}`);
-        return;
-      }
-      // what is written (and counted) is the masked text: the result files never hold a credential value
-      const sink = (stream, file, name, mask) => {
-        const write = (buf) => {
-          if (buf.length === 0) return true;
-          bytes[name] += buf.length;
-          return file.write(buf);
-        };
-        stream.on("data", (chunk) => {
-          if (outputError) return;
-          if (!write(mask.push(chunk))) {
-            stream.pause();
-            file.once("drain", () => stream.resume());
-          }
-        });
-        stream.on("error", outputFailed);
-        return () => {
-          if (!outputError) write(mask.end());
-        };
-      };
-      const flushStdout = sink(child.stdout, out, "stdout", outMask);
-      const flushStderr = sink(child.stderr, err, "stderr", errMask);
-      flushOutput = () => {
-        flushStdout();
-        flushStderr();
-      };
-      child.stdin.on("error", () => {});
-      child.stdin.end(req.stdin);
-      child.on("error", (e) => void conclude(null, null, `failed to start: ${e?.code ?? "error"}`));
-      child.on("spawn", () => {
-        try {
-          writeAtomic(join(dir, "started"), JSON.stringify({ pid: child.pid }));
-        } catch {
-          outputFailed();
-        }
-        if (existsSync(join(requestsDir, `${id}.cancel`))) entry.cancel();
-      });
-      child.on("exit", (code, signal) => {
-        exited = { code, signal };
-        signalGroup("SIGKILL");
-        // the streams end when nothing holds them; a process that left the group may keep them: stop waiting after 3 s
-        const t = setTimeout(() => {
-          child.stdout.destroy();
-          child.stderr.destroy();
-        }, 3000);
-        child.once("close", () => clearTimeout(t));
-      });
-      child.on("close", (code, signal) => {
-        if (ended) return;
-        void conclude(exited?.code ?? code, exited?.signal ?? signal, undefined);
-      });
-    });
-  }
-
-  function begin(id) {
-    const file = join(requestsDir, `${id}.json`);
-    let raw;
-    try {
-      const st = lstatSync(file);
-      if (!st.isFile() || st.size > MAX_REQUEST_BYTES * 2) throw new Error("not a plain file");
-      raw = readFileSync(file, "utf8");
-    } catch (e) {
-      if (e?.code === "ENOENT") return; // the relay gave up and removed it
-      raw = "";
-    }
-    const checked = validateRequest(raw, id);
-    if (!checked.ok) {
-      try {
-        mkdirSync(join(resultsDir, id), { mode: 0o700 });
-        writeResult(id, { code: null, signal: null, stdoutBytes: 0, stderrBytes: 0, error: `invalid request: ${checked.error}` });
-      } catch {
-        // a folder of this id exists already
-      }
-      return;
-    }
-    execute(id, checked.request);
-  }
-
-  const scan = () => {
-    if (stopped) return;
-    let names;
-    try {
-      names = readdirSync(requestsDir);
-    } catch {
-      return;
-    }
-    for (const n of names) {
-      if (n.endsWith(".cancel")) {
-        running.get(n.slice(0, -7))?.cancel();
-      } else if (n.endsWith(".json")) {
-        const id = n.slice(0, -5);
-        if (!ID_RE.test(id) || seen.has(id)) continue;
-        seen.add(id);
-        begin(id);
-      }
-    }
-  };
-  const poller = setInterval(scan, pollMs);
-  scan();
-
   return {
     async stop() {
-      stopped = true;
-      clearInterval(poller);
       clearInterval(beater);
-      const all = [...running.values()];
-      for (const e of all) e.kill();
-      await Promise.all(all.map((e) => e.done));
     },
   };
+}
+
+/** The exit code of a finished process, the way a shell shows it: its code, or 128 and the signal number. */
+const codeOf = (code, signal) => (code !== null && code !== undefined ? code : 128 + (osConstants.signals[signal] ?? 1));
+
+/**
+ * Runs the step `id` in the foreground as a process group of its own and returns its exit code (the process exit code of
+ * `step` mode, which Docker reports to the container service). Writes the output files and `exit.json` (for the relay's byte
+ * counts; its code is not trusted by anyone). 125 for a request that is missing or not valid, or a step that could not start.
+ * `hostPath` maps a path of a request to a path on this machine (identity in a container; tests map /work to a folder);
+ * `hostEnv` may change the environment of a step (tests only: the program of a test must find `node`).
+ * `signal` stops the step (SIGTERM, and SIGKILL after `killGraceMs`); so does a file `<id>.cancel` in the request folder.
+ */
+export function runStep(o) {
+  const { requestsDir, resultsDir, id } = o;
+  if (!ID_RE.test(id)) return Promise.resolve(RELAY_FAILED);
+  const pollMs = o.pollMs ?? 100;
+  const graceMs = o.killGraceMs ?? 5000;
+  const hostPath = o.hostPath ?? ((p) => p);
+  const secretsDir = o.secretsDir ?? SECRETS_DIR;
+  const dir = join(resultsDir, id);
+  const cancelFile = join(requestsDir, `${id}.cancel`);
+  const writeResult = (body) => writeAtomic(join(dir, "exit.json"), JSON.stringify({ v: PROTOCOL, ...body }));
+  const failure = (error) => {
+    try {
+      writeResult({ code: null, signal: null, stdoutBytes: 0, stderrBytes: 0, error });
+    } catch {
+      // nothing more can be done: the relay fails the step when no result comes
+    }
+    return RELAY_FAILED;
+  };
+
+  let raw;
+  try {
+    const file = join(requestsDir, `${id}.json`);
+    const st = lstatSync(file);
+    if (!st.isFile() || st.size > MAX_REQUEST_BYTES * 2) throw new Error("not a plain file");
+    raw = readFileSync(file, "utf8");
+  } catch (e) {
+    if (e?.code === "ENOENT") return Promise.resolve(RELAY_FAILED); // the relay gave up and removed it
+    raw = "";
+  }
+  const checked = validateRequest(raw, id);
+  try {
+    mkdirSync(dir, { mode: 0o700 });
+  } catch {
+    return Promise.resolve(RELAY_FAILED); // a folder of this id exists: it is not ours to trust or to write
+  }
+  if (!checked.ok) return Promise.resolve(failure(`invalid request: ${checked.error}`));
+  const req = checked.request;
+  if (existsSync(cancelFile)) return Promise.resolve(failure("cancelled before it started"));
+
+  // the run's credentials: a step names them by id; its environment gets the values here, and they are hidden in its output
+  const all = secretsDir ? readCredentials(secretsDir) : {};
+  const wanted = Object.entries(req.credentials ?? {});
+  let stepEnv = req.env;
+  if (wanted.length > 0) {
+    if (!all || wanted.some(([, credentialId]) => !Object.hasOwn(all, credentialId))) return Promise.resolve(failure("the run container has no credential this step needs"));
+    stepEnv = { ...req.env };
+    for (const [varName, credentialId] of wanted) stepEnv[varName] = all[credentialId];
+  }
+  const hidden = Object.values(all ?? {});
+  const outMask = makeMasker(hidden);
+  const errMask = makeMasker(hidden);
+  // `openOutput` is for tests: a stand-in for a disk that is full
+  const open = o.openOutput ?? ((file) => createWriteStream(file, { flags: "wx", mode: 0o600 }));
+  const out = open(join(dir, "stdout"));
+  const err = open(join(dir, "stderr"));
+  const bytes = { stdout: 0, stderr: 0 };
+  let outputError = false;
+  let flushOutput = () => {};
+  let child;
+  let ended = false;
+  let killTimer;
+  const signalGroup = (sig) => {
+    if (!child?.pid) return;
+    try {
+      process.kill(-child.pid, sig);
+    } catch {
+      // already gone
+    }
+  };
+  const outputFailed = () => {
+    if (outputError) return;
+    outputError = true;
+    signalGroup("SIGKILL");
+    child?.stdout?.resume();
+    child?.stderr?.resume();
+  };
+  out.on("error", outputFailed);
+  err.on("error", outputFailed);
+  const cancel = () => {
+    if (ended || killTimer) return;
+    signalGroup("SIGTERM");
+    killTimer = setTimeout(() => signalGroup("SIGKILL"), graceMs);
+  };
+
+  return new Promise((resolve) => {
+    let watcher;
+    const onAbort = () => cancel();
+    const conclude = async (code, signal, error) => {
+      ended = true;
+      clearTimeout(killTimer);
+      clearInterval(watcher);
+      o.signal?.removeEventListener("abort", onAbort);
+      signalGroup("SIGKILL"); // what the step left running does not outlive it
+      flushOutput(); // the characters kept back for the masker
+      await endStream(out);
+      await endStream(err);
+      let wrote = true;
+      try {
+        writeResult({ code, signal, stdoutBytes: bytes.stdout, stderrBytes: bytes.stderr, ...(outputError ? { error: "output write failed" } : error ? { error } : {}) });
+      } catch {
+        wrote = false; // no result: the relay fails the step
+      }
+      resolve(outputError || error || !wrote ? RELAY_FAILED : codeOf(code, signal));
+    };
+    let exited;
+    try {
+      child = spawn(hostPath(req.cmd), req.args, { cwd: hostPath(req.cwd), env: o.hostEnv ? o.hostEnv(stepEnv) : stepEnv, detached: true, stdio: ["pipe", "pipe", "pipe"] });
+    } catch (e) {
+      void conclude(null, null, `failed to start: ${e?.code ?? "error"}`);
+      return;
+    }
+    watcher = setInterval(() => {
+      if (existsSync(cancelFile)) cancel();
+    }, pollMs);
+    if (o.signal?.aborted) cancel();
+    else o.signal?.addEventListener("abort", onAbort, { once: true });
+    // what is written (and counted) is the masked text: the result files never hold a credential value
+    const sink = (stream, file, name, mask) => {
+      const write = (buf) => {
+        if (buf.length === 0) return true;
+        bytes[name] += buf.length;
+        return file.write(buf);
+      };
+      stream.on("data", (chunk) => {
+        if (outputError) return;
+        if (!write(mask.push(chunk))) {
+          stream.pause();
+          file.once("drain", () => stream.resume());
+        }
+      });
+      stream.on("error", outputFailed);
+      return () => {
+        if (!outputError) write(mask.end());
+      };
+    };
+    const flushStdout = sink(child.stdout, out, "stdout", outMask);
+    const flushStderr = sink(child.stderr, err, "stderr", errMask);
+    flushOutput = () => {
+      flushStdout();
+      flushStderr();
+    };
+    child.stdin.on("error", () => {});
+    child.stdin.end(req.stdin);
+    child.on("error", (e) => void conclude(null, null, `failed to start: ${e?.code ?? "error"}`));
+    child.on("spawn", () => {
+      try {
+        writeAtomic(join(dir, "started"), JSON.stringify({ pid: child.pid }));
+      } catch {
+        outputFailed();
+      }
+      if (existsSync(cancelFile)) cancel();
+    });
+    child.on("exit", (code, signal) => {
+      exited = { code, signal };
+      signalGroup("SIGKILL");
+      // the streams end when nothing holds them; a process that left the group may keep them: stop waiting after 3 s
+      const t = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }, 3000);
+      child.once("close", () => clearTimeout(t));
+    });
+    child.on("close", (code, signal) => {
+      if (ended) return;
+      void conclude(exited?.code ?? code, exited?.signal ?? signal, undefined);
+    });
+  });
+}
+
+/**
+ * `cancel` mode: ends the process group of the step `id` (SIGTERM, then SIGKILL after `graceMs`). The group is the one in
+ * `<id>/started`. A step that has not started has no such file: nothing to do (the request file `<id>.cancel` stops it at its start).
+ */
+export async function cancelStep(resultsDir, id, graceMs = 5000) {
+  if (!ID_RE.test(id)) return 2;
+  let pid;
+  try {
+    pid = JSON.parse(readPlain(resultsDir, [id, "started"], 0, 256)?.data.toString("utf8") ?? "null")?.pid;
+  } catch {
+    return 0;
+  }
+  if (!Number.isSafeInteger(pid) || pid <= 1) return 0;
+  const signal = (sig) => {
+    try {
+      process.kill(-pid, sig);
+    } catch {
+      // already gone
+    }
+  };
+  const alive = () => {
+    try {
+      process.kill(-pid, 0);
+      return true;
+    } catch (e) {
+      return e?.code === "EPERM";
+    }
+  };
+  signal("SIGTERM");
+  const until = Date.now() + graceMs;
+  while (alive() && Date.now() < until) await sleep(50);
+  if (alive()) signal("SIGKILL");
+  return 0;
 }
 
 // ── the relay ──
@@ -488,6 +510,21 @@ function checkExit(text) {
   return { code: r.code, signal: r.signal, stdoutBytes: r.stdoutBytes, stderrBytes: r.stderrBytes, error: r.error };
 }
 
+/** The marker `<id>.end` that the server writes when the step is over: `{}` or `{ "why": "<key of END_REASONS>" }`. A key that is not known is ignored. */
+function readEnd(requestsDir, id) {
+  const got = readPlain(requestsDir, [`${id}.end`], 0, MAX_END_BYTES + 1);
+  if (!got) return undefined;
+  if (got.size > MAX_END_BYTES) throw new Unsafe("the end marker of the step is too long");
+  let r;
+  try {
+    r = JSON.parse(got.data.toString("utf8"));
+  } catch {
+    throw new Unsafe("the end marker of the step is not valid");
+  }
+  if (typeof r !== "object" || r === null || Array.isArray(r)) throw new Unsafe("the end marker of the step is not valid");
+  return { why: typeof r.why === "string" && Object.hasOwn(END_REASONS, r.why) ? r.why : undefined };
+}
+
 const writeTo = (stream, buf) =>
   new Promise((resolve, reject) => {
     if (stream.destroyed) return reject(new Error("the output is closed"));
@@ -495,9 +532,11 @@ const writeTo = (stream, buf) =>
   });
 
 /**
- * The relay of one step: copies its output to `stdout` and `stderr` as it arrives and returns the exit code of the step.
- * 125 (RELAY_FAILED) for a step that never ran, an untrusted or missing result, an output that is not complete and a failed relay.
- * `signal` aborts: the relay asks the runner to stop the step and keeps relaying until the runner reports its exit (at most `cancelWaitMs`).
+ * The relay of one step: copies its output to `stdout` and `stderr` as it arrives, until the server writes `<id>.end`.
+ * It never decides the exit code of the step (that comes from Docker, through the server): it returns 0 when the copy is
+ * complete and safe, and 125 (RELAY_FAILED) for a step that never ran, an untrusted result, an output that is not complete,
+ * a failed relay, and an end marker with a reason that fails the step (the container stopped).
+ * `signal` aborts: the relay asks the step to stop and keeps relaying until the end marker comes (at most `cancelWaitMs`).
  */
 export async function relayStep(o) {
   const { requestsDir, resultsDir, id, stdout, stderr } = o;
@@ -564,7 +603,10 @@ export async function relayStep(o) {
   try {
     for (;;) {
       let exit;
+      let end;
       try {
+        // the marker is read first: when it is there, the step is over and everything it wrote is on disk, so the last pump takes it all
+        end = readEnd(requestsDir, id);
         if (dirCheck()) {
           const got = readPlain(resultsDir, [id, "exit.json"], 0, MAX_EXIT_BYTES + 1, o.beforeOpen);
           if (got) {
@@ -576,8 +618,8 @@ export async function relayStep(o) {
             started = true;
             rmSync(reqFile, { force: true }); // the request holds the step's environment: it goes as soon as the step runs
           }
-          await pump("stdout", Boolean(exit));
-          await pump("stderr", Boolean(exit));
+          await pump("stdout", Boolean(end));
+          await pump("stderr", Boolean(end));
         }
       } catch (e) {
         if (e instanceof Unsafe) {
@@ -589,12 +631,18 @@ export async function relayStep(o) {
         }
         return RELAY_FAILED;
       }
-      if (exit) {
-        if (exit.error) return failed(exit.error);
-        if (offsets.stdout !== exit.stdoutBytes || offsets.stderr !== exit.stderrBytes) return failed("the output of the step is not complete");
+      if (end) {
+        if (dirIno === undefined) return failed(end.why ? END_REASONS[end.why].text : "the step did not run");
+        // what the step wrote about itself is only checked, never believed: a failure it names, and the bytes it counted
+        if (exit?.error) return failed(exit.error);
+        if (exit && (offsets.stdout !== exit.stdoutBytes || offsets.stderr !== exit.stderrBytes)) return failed("the output of the step is not complete");
         if (forced) return RELAY_FAILED;
-        if (exit.code !== null) return exit.code;
-        return 128 + (osConstants.signals[exit.signal] ?? 1);
+        if (end.why) {
+          const reason = END_REASONS[end.why];
+          say(reason.text);
+          return reason.fails ? RELAY_FAILED : 0;
+        }
+        return 0;
       }
       const now = Date.now();
       if (cancelAt !== undefined && now - cancelAt > cancelWaitMs) {
@@ -676,13 +724,20 @@ async function main(argv) {
     await docker?.stop();
     return 0;
   }
+  if (mode === "step" && a) {
+    const controller = new AbortController();
+    process.once("SIGTERM", () => controller.abort());
+    process.once("SIGINT", () => controller.abort());
+    return runStep({ requestsDir: b ?? "/scf/requests", resultsDir: c ?? "/scf/results", id: a, secretsDir: d ?? SECRETS_DIR, signal: controller.signal });
+  }
+  if (mode === "cancel" && a) return cancelStep(b ?? "/scf/results", a);
   if (mode === "relay" && a && b && c) {
     const controller = new AbortController();
     process.once("SIGTERM", () => controller.abort());
     process.once("SIGINT", () => controller.abort());
     return relayStep({ requestsDir: a, resultsDir: b, id: c, stdout: process.stdout, stderr: process.stderr, signal: controller.signal });
   }
-  process.stderr.write("usage: step-runner.mjs serve <seconds> | credentials [dir] | relay <requestsDir> <resultsDir> <id>\n");
+  process.stderr.write("usage: step-runner.mjs serve <seconds> | step <id> | cancel <id> | credentials [dir] | relay <requestsDir> <resultsDir> <id>\n");
   return 2;
 }
 

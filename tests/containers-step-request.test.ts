@@ -57,6 +57,7 @@ function makeRun(over: Partial<StepContainer> = {}) {
       { host: hooks, target: "/scf/hooks" },
     ],
     relayScript: join(tools, "containers", "step-runner.mjs"),
+    client: { request: () => Promise.reject(new Error("not used here")) },
     commands: "name",
     ...over,
   };
@@ -72,7 +73,7 @@ describe("stepRequest", () => {
     expect(r.args).toEqual(["-c", `ls /work/x ${workspace}2`]); // a folder that only starts like the workspace is left alone
     expect(r.stdin).toBe("work in /work.");
     expect(r.env).toMatchObject({ FACTORY_TOOLS: "/scf/tools", FACTORY_WORKDIR: "/work", GIT_CONFIG_VALUE_0: "/scf/hooks", FACTORY_SECRET_SCAN: "/scf/tools/secret-scan" });
-    expect(r).toMatchObject({ v: 2, id: "a".repeat(32), cmd: "/bin/sh" });
+    expect(r).toMatchObject({ v: 3, id: "a".repeat(32), cmd: "/bin/sh" });
   });
 
   it("refuses a folder outside the workspace", () => {
@@ -144,7 +145,7 @@ describe("the run's own Docker in a step request (#1240)", () => {
         request: async (req): Promise<ContainerResponse> => {
           seen.push(req);
           if (req.op === "status") return { ok: true, state: "absent" };
-          if (req.op === "start") writeFileSync(join(runDir, "container", "results", "ready"), JSON.stringify({ protocol: 2 }));
+          if (req.op === "start") writeFileSync(join(runDir, "container", "results", "ready"), JSON.stringify({ protocol: 3 }));
           return { ok: true };
         },
       };
@@ -190,7 +191,7 @@ describe("the run's credentials in a step request (#1452)", () => {
     const id = writeStepRequest(c, input({ cwd: workspace, env: { CLAUDE_CODE_OAUTH_TOKEN: VALUE } }));
     const text = readFileSync(join(c.requestsDir, `${id}.json`), "utf8");
     expect(text).not.toContain(VALUE);
-    expect(JSON.parse(text)).toMatchObject({ v: 2, credentials: { CLAUDE_CODE_OAUTH_TOKEN: "claude" } });
+    expect(JSON.parse(text)).toMatchObject({ v: 3, credentials: { CLAUDE_CODE_OAUTH_TOKEN: "claude" } });
   });
 });
 
@@ -203,7 +204,7 @@ describe("writeStepRequest", () => {
     expect(a).not.toBe(b);
     expect(readdirSync(c.requestsDir).sort((x, y) => (x < y ? -1 : 1))).toEqual([`${a}.json`, `${b}.json`].sort((x, y) => (x < y ? -1 : 1)));
     expect(statSync(join(c.requestsDir, `${a}.json`)).mode & 0o777).toBe(0o600);
-    expect(JSON.parse(readFileSync(join(c.requestsDir, `${a}.json`), "utf8"))).toMatchObject({ v: 2, id: a, cwd: "/work" });
+    expect(JSON.parse(readFileSync(join(c.requestsDir, `${a}.json`), "utf8"))).toMatchObject({ v: 3, id: a, cwd: "/work" });
   });
 
   it("refuses a request that is too large, and one whose folder is outside the workspace, and leaves nothing", () => {
@@ -286,7 +287,7 @@ function fakeService(over: { state?: "absent" | "running"; startFails?: boolean;
         if (over.startLosesAnswer) throw new Error("The container service did not answer in time.");
         // the runner writes `ready` when it starts: `readyLateMs` puts that after the answer of the start, as a real container does
         const write = (): void => {
-          if (over.ready !== null && runDirRef.dir) writeFileSync(join(runDirRef.dir, "container", "results", "ready"), over.ready ?? '{"protocol":2}');
+          if (over.ready !== null && runDirRef.dir) writeFileSync(join(runDirRef.dir, "container", "results", "ready"), over.ready ?? '{"protocol":3}');
         };
         if (over.readyLateMs) setTimeout(write, over.readyLateMs);
         else write();
@@ -420,7 +421,7 @@ describe("startRunContainer", () => {
   it("does not read a ready file that is a link", async () => {
     const { runDir } = makeRun();
     const target = join(root, "ready-target");
-    writeFileSync(target, '{"protocol":2}');
+    writeFileSync(target, '{"protocol":3}');
     const svc = fakeService({ ready: null, onStart: async () => (await import("node:fs")).symlinkSync(target, join(runDir, "container", "results", "ready")) });
     await expect(start(runDir, svc).done).rejects.toThrow(/did not start in time/);
   });

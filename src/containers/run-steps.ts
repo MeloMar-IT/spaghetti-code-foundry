@@ -11,7 +11,7 @@ import { KNOWN_KEY_VARS } from "../agents/targets.js";
 import { HOME_IN_CONTAINER, MOUNTS } from "./args.js";
 import { containerRequest } from "./client.js";
 import { hideValueSource } from "../credentials/redact.js";
-import type { ContainerRequest, ContainerResponse, RunCredential } from "./requests.js";
+import type { ContainerRequest, ContainerResponse, RunCredential, StepState } from "./requests.js";
 
 /** The credential values of the runs of this process, per run id: hidden in every log and output while the run lasts (#1452). */
 const heldCredentials = new Map<string, readonly string[]>();
@@ -34,9 +34,11 @@ export function releaseRunCredentials(runId: string): void {
 
 export const RUN_CONTAINER_HINT = "start `scf containers` on this computer (and restart it after an upgrade)";
 export const OWN_IMAGE_IN_RUN_CONTAINER = "this step has its own Docker image, which a run container cannot use; remove sandbox.docker_image for the step or turn containers.runs off";
-/** 2 (#1452): a request may hold references to the run's credentials. The step runner has the same number as its protocol. */
-export const REQUEST_VERSION = 2;
-export const RUNNER_PROTOCOL = 2;
+/** 3 (#1466): the exit code of a step comes from Docker through the container service (`exec`, `step`, `cancel`). The step runner has the same number as its protocol. */
+export const REQUEST_VERSION = 3;
+export const RUNNER_PROTOCOL = 3;
+/** The exit code of a step that could not be run or followed (the same as the relay's own). */
+export const RELAY_FAILED = 125;
 /** The most a request file may hold (the prompt of an agent step is in it). */
 export const MAX_STEP_REQUEST_BYTES = 16 * 1024 * 1024;
 const READY_WAIT_MS = 20_000;
@@ -69,6 +71,10 @@ export interface StepContainer {
   /** The folders that the container sees, as the paths a step knows them by and the paths in the container. */
   readonly roots: readonly { host: string; target: string }[];
   readonly relayScript: string;
+  /** The container service: it runs the steps, and tells the exit code that Docker reported (#1466). */
+  readonly client: ContainerClient;
+  /** How often a step's state and the container's state are asked, how long the service may stay silent, and how long the last look waits for Docker's code. Only tests shorten them. */
+  readonly pollMs?: { step?: number; status?: number; lost?: number; final?: number };
   /**
    * The run's credentials: value -> id. A step's environment value that equals one is not written to the request file;
    * the request names the id and the step runner fills the value in. A Map, so a stray JSON.stringify shows `{}`.
@@ -289,6 +295,9 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
       ...hosts(hooks).map((host) => ({ host, target: MOUNTS.hooks.target })),
     ],
     relayScript: join(tools, "containers", "step-runner.mjs"),
+    client,
+    // only tests give a short poll: the steps then follow the service as fast as the start did
+    ...(d.pollMs === undefined ? {} : { pollMs: { step: d.pollMs, status: d.pollMs * 10 } }),
     credentialRefs: new Map((d.credentials ?? []).map((c) => [c.value, c.id])),
     keyVars: d.keyVars ?? KNOWN_KEY_VARS,
     commands: d.commands ?? "name",
@@ -413,4 +422,168 @@ export function writeStepRequest(c: StepContainer, o: StepRequestInput): string 
 /** The process the server starts for a step: the relay. It has no environment of its own. */
 export function relayTarget(c: StepContainer, id: string): { cmd: string; args: string[] } {
   return { cmd: process.execPath, args: [c.relayScript, "relay", c.requestsDir, c.resultsDir, id] };
+}
+
+// ── the exit code of a step comes from Docker (#1466) ──
+
+/** What `followContainerStep` found: the step's exit code as Docker reported it, or `failed` when the follower could not do its work. */
+export interface StepOutcome {
+  code: number | null;
+  /** Set when the end marker could not be written: the relay would wait for it for ever, so the caller stops it and fails the step. */
+  failed?: string;
+}
+
+export interface StepFollower {
+  /** Asks the service to stop the step (once). The follower goes on until the step is over, and gives up after a limit. */
+  stop(): void;
+  /** Resolves when the follower is done (the end marker is written, or it gave up). Never rejects. */
+  done: Promise<StepOutcome>;
+  /**
+   * The step's exit code once the relay ended with `relayCode`: when the relay copied everything (0) it is Docker's code; any other
+   * relay result is the step's result, and the follower stops. Never rejects.
+   */
+  result(relayCode: number | null): Promise<StepOutcome>;
+}
+
+const STEP_POLL_MS = 250;
+const STATUS_POLL_MS = 2000;
+const LOST_MS = 30_000;
+/** How long a step may take to end after the service was asked to stop it. */
+const STOP_WAIT_MS = 15_000;
+const FINAL_WAIT_MS = 3000;
+const ASK_TIMEOUT_MS = 10_000;
+
+type EndReason = "oom" | "gone" | "lost" | "refused";
+
+/** Writes `<id>.end` (temp file, then rename) into the request folder, which the container can only read. The reason is a key of a fixed table in the relay. */
+function writeEndMarker(c: StepContainer, id: string, why: EndReason | undefined): void {
+  const file = join(c.requestsDir, `${id}.end`);
+  const tmp = `${file}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(why ? { why } : {}), { mode: 0o600 });
+    renameSync(tmp, file);
+  } catch (e) {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      // the write error below is the one that counts
+    }
+    throw e;
+  }
+}
+
+/**
+ * Follows one step of a run container for the server: asks the service to run it (`exec`), asks for its state until Docker reports an
+ * exit code, and looks at the container's own state (gone, out of memory). Then it writes the end marker for the relay, which copies
+ * the last output and ends. The relay never decides the exit code and an `exit.json` of the container is not read for it.
+ * A final look at the container's state comes before the marker, so an out-of-memory kill or a removal that happened since the last poll is seen.
+ */
+export function followContainerStep(c: StepContainer, id: string): StepFollower {
+  const stepMs = c.pollMs?.step ?? STEP_POLL_MS;
+  const statusMs = c.pollMs?.status ?? STATUS_POLL_MS;
+  const lostMs = c.pollMs?.lost ?? LOST_MS;
+  const finalMs = c.pollMs?.final ?? FINAL_WAIT_MS;
+  const stopWaitMs = Math.min(lostMs, STOP_WAIT_MS);
+  const wait = new AbortController();
+  let stopAt: number | undefined;
+  let halted = false;
+  const base = { runId: c.runId, stepId: id } as const;
+  const ask = async (req: ContainerRequest, signal?: AbortSignal): Promise<ContainerResponse | undefined> => {
+    try {
+      return await c.client.request(req, { timeoutMs: ASK_TIMEOUT_MS, ...(signal ? { signal } : {}) });
+    } catch {
+      return undefined; // the service did not answer: the caller counts the silence
+    }
+  };
+  const lookStep = async (): Promise<StepState | undefined> => {
+    const r = await ask({ op: "step", ...base }, wait.signal);
+    return r?.ok ? r.step : undefined;
+  };
+  const lookStatus = async (): Promise<(ContainerResponse & { ok: true }) | undefined> => {
+    const r = await ask({ op: "status", runId: c.runId }, wait.signal);
+    return r?.ok ? r : undefined;
+  };
+  const end = (code: number, why?: EndReason): StepOutcome => {
+    try {
+      writeEndMarker(c, id, why);
+      return { code };
+    } catch (e) {
+      return { code: RELAY_FAILED, failed: `the end of the step could not be written (${(e as NodeJS.ErrnoException).code ?? "error"})` };
+    }
+  };
+
+  /** The step is over, or its container is: one more look at the container, then the marker. `known` is Docker's code, when it is known. */
+  const finish = async (known: number | undefined): Promise<StepOutcome> => {
+    let code = known;
+    const container = await lookStatus();
+    // the container is going: Docker's code for the step comes a moment later
+    if (code === undefined) {
+      const until = Date.now() + finalMs;
+      while (!halted) {
+        const s = await lookStep();
+        if (s?.state === "finished") {
+          code = s.code;
+          break;
+        }
+        if (Date.now() >= until) break;
+        await sleep(stepMs, wait.signal);
+      }
+    }
+    const gone = container !== undefined && container.state !== "running";
+    // the flag stays set for the container's life: a step that exits 0 is not failed for it (a later step would fail too)
+    if (container?.oomKilled && code !== 0) return end(code ?? 137, "oom"); // 137: the kernel's kill, as a shell shows it
+    // a container that is gone fails the step, also when Docker's code is 0
+    if (gone) return end(RELAY_FAILED, "gone");
+    if (code === 0) return end(0);
+    if (code !== undefined) return end(code);
+    return end(RELAY_FAILED, "lost");
+  };
+
+  const follow = async (): Promise<StepOutcome> => {
+    const started = await ask({ op: "exec", ...base }, wait.signal);
+    if (!started?.ok) return end(RELAY_FAILED, started ? "refused" : "lost");
+    let heardAt = Date.now();
+    let statusAt = heardAt;
+    while (!halted) {
+      const s = await lookStep();
+      let now = Date.now();
+      if (s) {
+        heardAt = now;
+        if (s.state === "finished") return finish(s.code);
+      }
+      if (now - statusAt >= statusMs) {
+        const container = await lookStatus();
+        now = Date.now();
+        statusAt = now;
+        if (container) {
+          heardAt = now;
+          if (container.state !== "running") return finish(undefined);
+        }
+      }
+      if (now - heardAt > lostMs || (stopAt !== undefined && now - stopAt > stopWaitMs)) return end(RELAY_FAILED, "lost");
+      await sleep(stepMs, wait.signal);
+    }
+    return { code: null };
+  };
+
+  const done: Promise<StepOutcome> = follow().catch(() => ({ code: RELAY_FAILED, failed: "the step could not be followed" }));
+  const stop = (): void => {
+    if (stopAt !== undefined) return;
+    stopAt = Date.now();
+    void ask({ op: "cancel", ...base });
+  };
+  return {
+    stop,
+    done,
+    async result(relayCode) {
+      if (relayCode === 0) {
+        const o = await done;
+        return o.failed ? { code: RELAY_FAILED, failed: o.failed } : o;
+      }
+      stop();
+      halted = true;
+      wait.abort();
+      return { code: relayCode };
+    },
+  };
 }

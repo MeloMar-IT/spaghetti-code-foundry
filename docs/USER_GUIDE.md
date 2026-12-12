@@ -6318,6 +6318,7 @@ What happens then:
 
 - Before the first step, the server asks the service to start the run's container; after the run ends (done, failed, stopped or waiting), it stops the container. A run that waits for you has no container while it waits; when you resume it, it gets a new container with the same workspace.
 - The time to start the container is shown on the run page ("run container started in N ms").
+- A step's result comes from Docker, not from the container. If the container ran out of memory, the step fails with "the run container ran out of memory" in its log; if the container was stopped or removed while the step ran, it fails with "the run container stopped". Raise `containers.memory_mb` if a step runs out of memory. A time limit or a cancel still ends the step. Restart `scf containers` after an upgrade, or container steps fail with a hint to do so.
 - The engine, `run.json`, the logs and the evidence stay on the server. Only the workspace is writable inside the container.
 - If the server or the machine crashes, a container can be left running. `scf containers` checks at its start and then every 5 minutes, and removes each of this Foundry's containers whose run is no longer active. A container of a run that is still active, and containers of other installs, are never touched.
 - A run refuses at once, before its first step, when it cannot run in a container: a team's run, a flow whose workspace is not `empty`, or the default image. It fails with the reason; set `containers.runs` to `off` to run it as before.

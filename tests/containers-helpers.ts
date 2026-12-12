@@ -13,6 +13,9 @@ export interface Box {
   id: string;
   status: string;
   labels: Record<string, string>;
+  /** What `docker inspect` says of an exited container (#1466). */
+  exitCode?: number;
+  oomKilled?: boolean;
 }
 
 export interface MemoryDocker {
@@ -74,7 +77,7 @@ export function memoryDocker(): MemoryDocker {
         case "inspect": {
           const box = mem.boxes.get(last);
           if (!box) return fails(`Error: No such object: ${last}`);
-          return ok(after("--format").includes(".Id") ? `${box.id} ${box.status} ${box.labels["scf.deadline"] ?? ""}\n` : `${box.status}\n`);
+          return ok(after("--format").includes(".Id") ? `${box.id} ${box.status} ${box.labels["scf.deadline"] ?? ""} ${box.exitCode ?? 0} ${box.oomKilled === true}\n` : `${box.status}\n`);
         }
         case "logs": {
           if (!mem.boxes.has(last)) return fails(`Error: No such container: ${last}`);

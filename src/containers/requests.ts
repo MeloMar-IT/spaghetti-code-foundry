@@ -17,6 +17,10 @@ export const CREDENTIAL_ID = /^[a-z][a-z0-9-]{0,31}$/;
 export const CREDENTIAL_VALUE = /^[\x21-\x7e]{8,4096}$/;
 export const MAX_CREDENTIALS = 8;
 
+/** The id of a step (#1466): the id of its request file, 32 lowercase hex characters. */
+export const STEP_ID_RE = /^[0-9a-f]{32}$/;
+export const STEP_ID = z.string().regex(STEP_ID_RE);
+
 export const RunCredentialSchema = z.object({ id: z.string().regex(CREDENTIAL_ID), value: z.string().regex(CREDENTIAL_VALUE) }).strict();
 export type RunCredential = z.infer<typeof RunCredentialSchema>;
 
@@ -38,11 +42,34 @@ export const ContainerRequestSchema = z.discriminatedUnion("op", [
   z.object({ op: z.literal("stop"), runId: RUN_ID }).strict(),
   z.object({ op: z.literal("status"), runId: RUN_ID }).strict(),
   z.object({ op: z.literal("logs"), runId: RUN_ID, lines: z.number().int().min(1).max(MAX_LOG_LINES).default(DEFAULT_LOG_LINES) }).strict(),
+  /** #1466: runs one step (by its request id) in the run's container; the answer comes at once, the step goes on. */
+  z.object({ op: z.literal("exec"), runId: RUN_ID, stepId: STEP_ID }).strict(),
+  /** The state of a step: running, or finished with the exit code that Docker reported. */
+  z.object({ op: z.literal("step"), runId: RUN_ID, stepId: STEP_ID }).strict(),
+  /** Asks the container to stop the step (not the container). */
+  z.object({ op: z.literal("cancel"), runId: RUN_ID, stepId: STEP_ID }).strict(),
 ]);
 export type ContainerRequest = z.input<typeof ContainerRequestSchema>;
 
+export const StepStateSchema = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("running") }).strict(),
+  z.object({ state: z.literal("finished"), code: z.number().int().min(0).max(255) }).strict(),
+]);
+export type StepState = z.infer<typeof StepStateSchema>;
+
 export const ContainerResponseSchema = z.union([
-  z.object({ ok: z.literal(true), state: z.enum(["running", "exited", "absent", "stopped"]).optional(), logs: z.string().optional() }).strict(),
+  z
+    .object({
+      ok: z.literal(true),
+      state: z.enum(["running", "exited", "absent", "stopped"]).optional(),
+      logs: z.string().optional(),
+      /** From `docker inspect` (#1466): the exit code of an exited container, and whether the kernel killed it for its memory. */
+      exitCode: z.number().int().optional(),
+      oomKilled: z.literal(true).optional(),
+      /** The answer to `step`. */
+      step: StepStateSchema.optional(),
+    })
+    .strict(),
   z.object({ ok: z.literal(false), error: z.string() }).strict(),
 ]);
 export type ContainerResponse = z.infer<typeof ContainerResponseSchema>;
@@ -54,4 +81,6 @@ export function packageCachePaths(home: string, runId: string): { shared: string
   const base = packageCacheDir(home);
   return { shared: join(base, "shared"), run: join(base, "runs", runId), pending: join(base, "pending") };
 }
+/** The state files of the steps of a run (#1466): outside every mount of the run, so a container cannot write them. */
+export const stepStatesDir = (home: string, runId: string): string => join(containersDir(home), "steps", runId);
 export const containersSocket =(home: string): string => join(containersDir(home), "service.sock");

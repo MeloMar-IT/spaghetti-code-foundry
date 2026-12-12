@@ -1,19 +1,20 @@
 import { execFile } from "node:child_process";
-import { chmodSync, mkdirSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { lstatSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { z } from "zod";
 import type { ContainersConfig } from "../config.js";
 import { runDirCandidates, runIsDriven } from "../engine/run-driver.js";
 import { runDirOf } from "../engine/state.js";
 import { factoryHome } from "../home.js";
 import { inContainer } from "../platform/setup.js";
-import { ContainerRefusal, checkCacheMounts, checkRunMounts, containerName, credentialsArgs, detailArgs, listArgs, logsArgs, startArgs, statusArgs, stopArgs } from "./args.js";
+import { ContainerRefusal, checkCacheMounts, checkRunMounts, containerName, credentialsArgs, detailArgs, listArgs, logsArgs, startArgs, statusArgs, stepCancelArgs, stepExecArgs, stopArgs } from "./args.js";
 import { acquireLock, clearStaleSocket, prepareFolder, removeOwnSocket, shelterForeignSocket, socketInode } from "./lock.js";
 import type { RegistryLookup } from "./npm-registry.js";
 import { PackageCache } from "./package-cache.js";
-import { type ContainerResponse, type RunCredential, ContainerRequestSchema, MAX_REQUEST_BYTES, containersSocket } from "./requests.js";
+import { type ContainerResponse, type RunCredential, type StepState, ContainerRequestSchema, MAX_REQUEST_BYTES, containersSocket, stepStatesDir } from "./requests.js";
 
 /**
  * The container service (#1450): the only part of the Foundry that talks to Docker. It listens on a Unix socket (mode 0600
@@ -25,7 +26,7 @@ export type DockerResult = { code: number; stdout: string; stderr: string; timed
 /** `input` is written to the standard input of the command (the run credentials; never an argument). */
 export type DockerExec = (args: string[], timeoutMs: number, signal?: AbortSignal, input?: string) => Promise<DockerResult>;
 
-export type ServiceEvent = { kind: "refused" | "started" | "stopped" | "expired" | "expiry-skipped" | "expiry-failed" | "orphan-removed" | "cache-merged"; runId?: string };
+export type ServiceEvent = { kind: "refused" | "started" | "stopped" | "expired" | "expiry-skipped" | "expiry-failed" | "orphan-removed" | "cache-merged" | "step-started" | "step-finished"; runId?: string };
 
 export interface ServiceOptions {
   socketPath: string;
@@ -79,6 +80,8 @@ interface RunState {
 
 export interface ServiceState {
   runs: Map<string, RunState>;
+  /** The steps this service started (#1466), by "runId/stepId": a live one has its `docker exec` running; a finished one keeps its code in case the state file cannot be read. */
+  steps: Map<string, { finished?: number }>;
   closed: boolean;
   controller: AbortController;
   inflight: Set<Promise<unknown>>;
@@ -86,7 +89,7 @@ export interface ServiceState {
 }
 
 export function newServiceState(): ServiceState {
-  return { runs: new Map(), closed: false, controller: new AbortController(), inflight: new Set() };
+  return { runs: new Map(), steps: new Map(), closed: false, controller: new AbortController(), inflight: new Set() };
 }
 
 const cacheOf = (o: ServiceOptions, st: ServiceState): PackageCache =>
@@ -117,15 +120,16 @@ function dockerError(r: DockerResult): ContainerResponse {
   return refuse(r.timedOut ? "docker did not answer in time" : `docker failed: ${r.stderr}`);
 }
 
-type Found = { kind: "found"; id: string; status: string; deadline: number | undefined } | { kind: "absent" } | { kind: "error"; response: ContainerResponse };
+type Found = { kind: "found"; id: string; status: string; deadline: number | undefined; exitCode: number | undefined; oomKilled: boolean } | { kind: "absent" } | { kind: "error"; response: ContainerResponse };
 
 async function inspect(o: ServiceOptions, st: ServiceState, name: string): Promise<Found> {
   const r = await run(st, o, detailArgs(name), OP_TIMEOUT_MS);
   if (r.code !== 0 || r.timedOut) return !r.timedOut && r.stderr.includes("No such object") ? { kind: "absent" } : { kind: "error", response: dockerError(r) };
-  const [id, status, label] = r.stdout.trim().split(" ");
+  const [id, status, label, code, oom] = r.stdout.trim().split(" ");
   if (!id || !status) return { kind: "error", response: refuse("docker gave an answer that is not understood") };
   const deadline = Number.parseInt(label ?? "", 10);
-  return { kind: "found", id, status, deadline: Number.isSafeInteger(deadline) ? deadline : undefined };
+  const exitCode = Number.parseInt(code ?? "", 10);
+  return { kind: "found", id, status, deadline: Number.isSafeInteger(deadline) ? deadline : undefined, exitCode: Number.isSafeInteger(exitCode) ? exitCode : undefined, oomKilled: oom === "true" };
 }
 
 function run(st: ServiceState, o: ServiceOptions, args: string[], timeoutMs: number, input?: string): Promise<DockerResult> {
@@ -204,6 +208,7 @@ async function expire(o: ServiceOptions, st: ServiceState, runId: string, name: 
     const r = await run(st, o, stopArgs(name), OP_TIMEOUT_MS);
     if (r.code === 0 && !r.timedOut) {
       disarm(st, runId);
+      forgetSteps(o, st, runId);
       cacheOf(o, st).release(runId);
       o.log(`removed the container of run ${runId}: its time is up`);
       o.onEvent?.({ kind: "expired", runId });
@@ -266,6 +271,7 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string, credent
     disarm(st, runId);
     const rm = await run(st, o, stopArgs(name), OP_TIMEOUT_MS);
     if (rm.code !== 0 || rm.timedOut) return dockerError(rm);
+    forgetSteps(o, st, runId);
   }
   await cacheOf(o, st).prepare(runId); // the run's own cache, filled from the shared one; it never waits for a merge
   mounts.push(...checkCacheMounts({ dataDir: o.dataDir, runId }));
@@ -308,9 +314,114 @@ async function status(o: ServiceOptions, st: ServiceState, runId: string): Promi
   const found = await inspect(o, st, containerName(o.installId, runId));
   if (found.kind === "absent") return { ok: true, state: "absent" };
   if (found.kind === "error") return found.response;
-  if (["running", "restarting", "paused"].includes(found.status)) return { ok: true, state: "running" };
-  if (["exited", "dead", "created", "removing"].includes(found.status)) return { ok: true, state: "exited" };
+  const oom = found.oomKilled ? { oomKilled: true as const } : {};
+  if (["running", "restarting", "paused"].includes(found.status)) return { ok: true, state: "running", ...oom };
+  if (["exited", "dead", "created", "removing"].includes(found.status)) return { ok: true, state: "exited", ...(found.exitCode === undefined ? {} : { exitCode: found.exitCode }), ...oom };
   return refuse("docker gave a state that is not understood");
+}
+
+// ── the steps of a run container (#1466) ──
+
+const StepRecordSchema = z.discriminatedUnion("state", [
+  z.object({ v: z.literal(1), state: z.literal("running") }).strict(),
+  z.object({ v: z.literal(1), state: z.literal("finished"), code: z.number().int().min(0).max(255) }).strict(),
+]);
+const MAX_STEP_RECORD_BYTES = 1024;
+/** The exit code of a step that Docker reported none for (the call timed out, or the code is not 0 to 255): the relay's "failed". */
+const STEP_FAILED = 125;
+
+const stepKey = (runId: string, stepId: string): string => `${runId}/${stepId}`;
+
+/** Writes the state of a step (temp file, then rename; mode 0600 in a folder with mode 0700). Outside every mount of the run. */
+function writeStepRecord(o: ServiceOptions, runId: string, stepId: string, rec: z.input<typeof StepRecordSchema>): void {
+  const dir = stepStatesDir(o.dataDir, runId);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = join(dir, `${stepId}.json`);
+  const tmp = `${file}.tmp`;
+  writeFileSync(tmp, JSON.stringify(rec), { mode: 0o600 });
+  renameSync(tmp, file);
+}
+
+/** The stored state of a step: a plain file of at most 1 KiB that the service wrote. undefined when it is missing or not understood. */
+function readStepRecord(o: ServiceOptions, runId: string, stepId: string): StepState | undefined {
+  try {
+    const file = join(stepStatesDir(o.dataDir, runId), `${stepId}.json`);
+    if (!lstatSync(file).isFile()) return undefined;
+    const text = readFileSync(file, "utf8");
+    if (text.length > MAX_STEP_RECORD_BYTES) return undefined;
+    const rec = StepRecordSchema.safeParse(JSON.parse(text));
+    if (!rec.success) return undefined;
+    return rec.data.state === "running" ? { state: "running" } : { state: "finished", code: rec.data.code };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Deletes what is kept of the steps of a run: its container is gone for good (a confirmed stop, an expiry, a removal of a run that is not active). */
+function forgetSteps(o: ServiceOptions, st: ServiceState, runId: string): void {
+  for (const k of [...st.steps.keys()]) if (k.startsWith(`${runId}/`)) st.steps.delete(k);
+  try {
+    rmSync(stepStatesDir(o.dataDir, runId), { recursive: true, force: true });
+  } catch {
+    o.log(`could not remove the step records of run ${runId}`);
+  }
+}
+
+/**
+ * Starts `docker exec … step <id>` in the run's container and answers at once. The exec is NOT on the run's queue, so `status`,
+ * `step`, `cancel` and `stop` still answer while the step runs. When the exec ends, the code Docker reported is stored.
+ */
+async function execStep(o: ServiceOptions, st: ServiceState, runId: string, stepId: string): Promise<ContainerResponse> {
+  const name = containerName(o.installId, runId);
+  const key = stepKey(runId, stepId);
+  if (st.steps.has(key) || readStepRecord(o, runId, stepId)) return refuse("this step was already started");
+  const found = await inspect(o, st, name);
+  if (found.kind === "error") return found.response;
+  if (found.kind === "absent" || found.status !== "running") return refuse("the run container is not running");
+  const args = stepExecArgs(o.installId, runId, stepId, o.uid ?? 0, o.gid ?? 0);
+  try {
+    writeStepRecord(o, runId, stepId, { v: 1, state: "running" });
+  } catch {
+    return refuse("the state of the step could not be stored");
+  }
+  st.steps.set(key, {});
+  const limitMs = o.config().max_minutes * (o.minuteMs ?? 60_000);
+  const exec = run(st, o, args, limitMs);
+  o.onEvent?.({ kind: "step-started", runId });
+  void exec.then(
+    (r) => {
+      if (st.closed) return; // the service ends: the step stays "running" until its time limit (no code that was not seen)
+      if (!st.steps.has(key)) return; // the container was stopped for good meanwhile: its records are gone and stay gone
+      const code = r.timedOut || !Number.isInteger(r.code) || r.code < 0 || r.code > 255 ? STEP_FAILED : r.code;
+      st.steps.set(key, { finished: code });
+      try {
+        writeStepRecord(o, runId, stepId, { v: 1, state: "finished", code });
+      } catch {
+        o.log(`could not store the exit code of a step of run ${runId}`);
+      }
+      o.onEvent?.({ kind: "step-finished", runId });
+    },
+    () => undefined,
+  );
+  return ok();
+}
+
+/** The state of a step, from its file (not queued: a file read). The memory answers when the file cannot be read. */
+function stepState(o: ServiceOptions, st: ServiceState, runId: string, stepId: string): ContainerResponse {
+  const mem = st.steps.get(stepKey(runId, stepId));
+  const file = readStepRecord(o, runId, stepId);
+  if (file?.state === "finished") return { ok: true, step: file };
+  if (mem?.finished !== undefined) return { ok: true, step: { state: "finished", code: mem.finished } };
+  if (file) return { ok: true, step: file };
+  return refuse("no such step");
+}
+
+/** Asks the container to stop one step: the runner's `cancel` mode ends its process group. Nothing to do for a step that is not live here. */
+async function cancelStep(o: ServiceOptions, st: ServiceState, runId: string, stepId: string): Promise<ContainerResponse> {
+  const live = st.steps.get(stepKey(runId, stepId));
+  if (!live || live.finished !== undefined) return ok();
+  const r = await run(st, o, stepCancelArgs(o.installId, runId, stepId, o.uid ?? 0, o.gid ?? 0), OP_TIMEOUT_MS);
+  return r.code === 0 && !r.timedOut ? ok() : refuse("the step could not be told to stop");
 }
 
 async function stop(o: ServiceOptions, st: ServiceState, runId: string): Promise<ContainerResponse> {
@@ -318,6 +429,7 @@ async function stop(o: ServiceOptions, st: ServiceState, runId: string): Promise
   // the timer stays armed until Docker confirms the removal: a failed removal is still enforced by expiry
   if (r.code !== 0 || r.timedOut) return dockerError(r);
   disarm(st, runId);
+  forgetSteps(o, st, runId);
   cacheOf(o, st).release(runId);
   o.onEvent?.({ kind: "stopped", runId });
   return { ok: true, state: "stopped" };
@@ -354,6 +466,12 @@ export async function handleRequest(raw: string, o: ServiceOptions, st: ServiceS
       return enqueue(st, req.runId, () => status(o, st, req.runId));
     case "logs":
       return enqueue(st, req.runId, () => logs(o, st, req.runId, req.lines));
+    case "exec":
+      return enqueue(st, req.runId, () => execStep(o, st, req.runId, req.stepId));
+    case "step":
+      return stepState(o, st, req.runId, req.stepId);
+    case "cancel":
+      return enqueue(st, req.runId, () => cancelStep(o, st, req.runId, req.stepId));
     default: {
       const never: never = req;
       return never;
@@ -404,6 +522,7 @@ async function sweepOne(o: ServiceOptions, st: ServiceState, runId: string, name
   const rm = await run(st, o, stopArgs(name), OP_TIMEOUT_MS);
   if (rm.code === 0 && !rm.timedOut) {
     disarm(st, runId);
+    forgetSteps(o, st, runId);
     o.log(`removed the container of run ${runId}: its run is not active`);
     o.onEvent?.({ kind: "orphan-removed", runId });
     return undefined;
