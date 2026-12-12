@@ -111,10 +111,10 @@ const MIN_SLOW_VISITS = 2;
 const stepLatencyP95: Detector = {
   name: "step-latency-p95",
   repair: "auto",
-  description: "At least 2 visits of a step (1 when least visits is 1) and its p95 are above the limit, not counting waits for a test slot or pauses. Something may be slow, such as a tool, a model or the machine.",
+  description: "At least 2 visits of a step (1 when least visits is 1) and its p95 are above the limit, not counting waits for a test slot or pauses, and counted per full test run. Something may be slow, such as a tool, a model or the machine.",
   slo: {
     owner: "admin",
-    threshold: (c) => `p95 above ${c.step_latency_p95.minutes} minutes, from at least ${plural(c.step_latency_p95.min_visits, "visit")}, with at least ${Math.min(MIN_SLOW_VISITS, c.step_latency_p95.min_visits)} above it`,
+    threshold: (c) => `p95 above ${c.step_latency_p95.minutes} minutes of working time per full test run, from at least ${plural(c.step_latency_p95.min_visits, "visit")}, with at least ${Math.min(MIN_SLOW_VISITS, c.step_latency_p95.min_visits)} above it`,
     window: (c) => hours(c.step_latency_p95.within_hours),
     action: "Look at the slowest visits of the step, then speed up its tool, model or machine, or give it a longer timeout.",
   },
