@@ -25,20 +25,19 @@
 // A lock folder is made complete and then renamed to its number, so only one run gets each number. A lock is taken over only
 // when its holder process is gone, and after that holder's git groups are ended (none after a restart of the computer, when
 // their numbers may belong to other programs). Age never breaks a live holder's lock.
+// The holder file and the ending of a dead holder's git groups are in repo-mirror-lock.mjs.
 // Env: SCF_HOME / FACTORY_HOME (the data folder, like area-lock), FACTORY_VAR_GITHUB_REPO, FACTORY_REPO_URL, FACTORY_MIRROR_ID,
 // FACTORY_LOCAL_REPO_DIR (set: not used), FACTORY_MIRROR_WAIT_SEC (900), FACTORY_MIRROR_POLL_MS (200),
 // FACTORY_MIRROR_GIT_TIMEOUT_SEC (600).
 import { spawn } from "node:child_process";
-import { closeSync, existsSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
-import { uptime } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { endGroups, holderFile, signalGroup, stateOf, writeHolder } from "./repo-mirror-lock.mjs";
 import { CUT_OFF_MARK, cleanupVerdict, dropClone, emptyFolder, hasLocalWork, headRepair, locate, mirrorCheckout, readRecord, recordOf, repoParts, urlProblem } from "./repo-mirror-names.mjs";
 
 const NOT_USED = 3, OFFLINE = 10;
 const PENDING = "head-pending"; // the default branch a fetch is about to move HEAD to (see update())
-const NO_HOLDER_STALE_MS = 30_000;
-const GROUP_END_MS = 5_000;
 // the command starts only after a line on stdin, which comes once the group is in the holder file. Stdin closes when this
 // process ends, so the command then never starts.
 const GATE = 'read -r _ || exit 1; exec "$@" </dev/null';
@@ -55,14 +54,6 @@ const say = (line) => console.log(`MIRROR: ${line}`);
 
 const state = { child: undefined, childDone: undefined, locked: undefined, groups: [], dest: undefined, record: undefined, cleanDest: false };
 
-/** Signals a whole process group (git-retry's shell and the git it runs); a gone group is not an error. */
-function signalGroup(pgid, signal) {
-  try {
-    process.kill(-pgid, signal);
-  } catch {
-    // the group is gone already
-  }
-}
 const killGroup = (child, signal) => signalGroup(child.pid, signal);
 
 /** The holder file now lists this process and the groups it runs. Written before a group's command starts. */
@@ -135,48 +126,7 @@ const gaveUp = (r) => r.timedOut || /git-retry: network error, gave up after/.te
 
 // ── the lock ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-const pidAlive = (pid) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return e?.code === "EPERM";
-  }
-};
-
-/** Whether a process group still has a process (a group we may not signal counts as there). */
-const groupAlive = (pgid) => {
-  try {
-    process.kill(-pgid, 0);
-    return true;
-  } catch (e) {
-    return e?.code === "EPERM";
-  }
-};
-
 const LOCK_NAME = /^lock\.(\d+)$/;
-
-/** The holder file of a lock folder, parsed; undefined when there is none or it is not JSON. */
-const holderFile = (dir) => {
-  try {
-    return JSON.parse(readFileSync(join(dir, "holder"), "utf8"));
-  } catch {
-    return undefined;
-  }
-};
-
-/** Writes the holder file: flushed to disk in a temporary file, then renamed over the old one. */
-function writeHolder(dir, holder) {
-  const tmp = join(dir, `holder.${process.pid}.tmp`);
-  const fd = openSync(tmp, "w");
-  try {
-    writeSync(fd, JSON.stringify(holder));
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  renameSync(tmp, join(dir, "holder"));
-}
 
 /** The lock folders of this mirror, lowest number first. */
 const generations = (idDir) =>
@@ -185,45 +135,6 @@ const generations = (idDir) =>
     .filter(Boolean)
     .map((m) => ({ n: Number.parseInt(m[1], 10), dir: join(idDir, m[0]) }))
     .sort((a, b) => a.n - b.n);
-
-/** "live": its holder runs; "dead": it is gone (`groups`: its git groups); "free": released, or no holder for 30 s. */
-function stateOf(dir) {
-  const h = holderFile(dir);
-  if (Number.isInteger(h?.pid) && h.pid > 0) {
-    if (pidAlive(h.pid)) return { state: "live" };
-    const booted = Date.now() - uptime() * 1000;
-    const groups = Array.isArray(h.groups) && statSync(join(dir, "holder")).mtimeMs > booted ? h.groups.filter((g) => Number.isInteger(g) && g > 0) : [];
-    return { state: "dead", groups };
-  }
-  if (h && h.pid === null) return { state: "free" };
-  try {
-    return { state: Date.now() - statSync(dir).mtimeMs > NO_HOLDER_STALE_MS ? "free" : "live" };
-  } catch {
-    return { state: "free" }; // gone already
-  }
-}
-
-/** Waits until a process group is gone, for at most GROUP_END_MS. */
-async function waitGroupGone(pgid) {
-  const limit = Date.now() + GROUP_END_MS;
-  while (groupAlive(pgid)) {
-    if (Date.now() > limit) return false;
-    await sleep(pollMs());
-  }
-  return true;
-}
-
-/** Ends what a dead holder started: SIGTERM, then SIGKILL. True when none of those groups is left. */
-async function endGroups(pgids) {
-  for (const g of pgids) {
-    if (!groupAlive(g)) continue;
-    signalGroup(g, "SIGTERM");
-    if (await waitGroupGone(g)) continue;
-    signalGroup(g, "SIGKILL");
-    if (!(await waitGroupGone(g))) return false;
-  }
-  return true;
-}
 
 /** A folder with this process as holder, made in full before it is renamed to its lock number. */
 function newLockFolder(idDir) {
@@ -240,7 +151,7 @@ async function tryTake(idDir) {
     const s = stateOf(top.dir);
     if (s.state === "live") return false;
     // a dead holder's git may still write into the mirror: it must be gone first
-    if (s.state === "dead" && !(await endGroups(s.groups))) return false;
+    if (s.state === "dead" && !(await endGroups(s.groups, pollMs()))) return false;
   }
   const n = (top?.n ?? 0) + 1;
   const dir = join(idDir, `lock.${n}`);

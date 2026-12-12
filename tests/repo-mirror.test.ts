@@ -363,10 +363,19 @@ describe("tools/repo-mirror", () => {
   // A git that starts a long sleep (its grandchild), writes the sleep's pid, then waits. The tool must end the sleep too.
   const hangingGit = (name: string) => {
     const script = join(gh.tmp, `${name}.sh`), pidFile = join(gh.tmp, `${name}.pid`);
-    pidFiles.push(pidFile);
-    writeFileSync(script, `#!/bin/sh\nsleep 60 &\necho $! > "${pidFile}"\necho started >&2\nwait\n`);
+    pidFiles.push(pidFile, `${pidFile}.tmp`);
+    // the pid file is written aside and renamed, so it never exists half written (an empty file read as pid 0, #1448)
+    writeFileSync(script, `#!/bin/sh\nsleep 60 &\necho $! > "${pidFile}.tmp"\nmv "${pidFile}.tmp" "${pidFile}"\necho started >&2\nwait\n`);
     chmodSync(script, 0o755);
-    return { script, pidFile, pid: () => Number(readFileSync(pidFile, "utf8")) };
+    return {
+      script,
+      pidFile,
+      pid: () => {
+        const text = readFileSync(pidFile, "utf8").trim();
+        if (!/^[1-9]\d*$/.test(text)) throw new Error(`the pid file holds ${JSON.stringify(text)}, not a pid`);
+        return Number.parseInt(text, 10);
+      },
+    };
   };
   /** A process that is still running (a zombie is not). */
   const running = (pid: number) => {
@@ -377,14 +386,22 @@ describe("tools/repo-mirror", () => {
   const groupOf = (pid: number) => Number(spawnSync("ps", ["-o", "pgid=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim());
   /** Resolves when the file exists; the folder is watched, so no timer is used. */
   const appears = (file: string) =>
-    new Promise<void>((ok) => {
-      if (existsSync(file)) return ok();
+    new Promise<void>((ok, fail) => {
       const w = watch(gh.tmp, () => {
         if (existsSync(file)) {
           w.close();
           ok();
         }
       });
+      w.on("error", (e) => {
+        w.close();
+        fail(e);
+      });
+      // the file may have appeared before the watcher was ready: no event would come then
+      if (existsSync(file)) {
+        w.close();
+        ok();
+      }
     });
 
   it("ends a git that runs past its deadline with everything it started, and leaves nothing behind", async () => {
@@ -425,6 +442,7 @@ describe("tools/repo-mirror", () => {
     const hang = hangingGit("killed");
     const first = start(["clone", dest()], env({ FAKE_GIT_REAL: hang.script }));
     await appears(hang.pidFile);
+    expect(hang.pid()).toBeGreaterThan(0);
     // the git's group was written into the holder before the git started
     const holder = JSON.parse(readFileSync(join(lockDir(), "holder"), "utf8"));
     expect(holder.pid).toBe(first.child.pid);
